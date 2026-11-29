@@ -454,42 +454,7 @@ jvm_add_object(struct jvm *jvm, const struct jvm_object *o)
             n[JVM_OBJECT_METHOD], n[JVM_OBJECT_CLASS], n[JVM_OBJECT_STRING]);
     /* Which class the leaked handles belong to.  "65,000 opaque objects"
      * names the symptom; the class names the caller. */
-    {
-      struct {
-        const char *name;
-        size_t n, bridge, arrays;
-        unsigned long long refs, globals;
-      } tally[256] = {0};
-      size_t ntally = 0;
-      for (size_t k = 0; k < ARRAY_SIZE(jvm->objects); ++k) {
-        if (jvm->objects[k].type != JVM_OBJECT_OPAQUE) continue;
-        struct jvm_object *ko =
-          jvm_get_object(jvm, jvm->objects[k].this_klass);
-        const char *nm = (ko && ko->type == JVM_OBJECT_CLASS &&
-                          ko->klass.name.data) ? ko->klass.name.data : "?";
-        size_t t = 0;
-        while (t < ntally && strcmp(tally[t].name, nm)) ++t;
-        if (t == ntally) {
-          if (ntally == ARRAY_SIZE(tally)) continue;
-          tally[ntally++].name = nm;
-        }
-        ++tally[t].n;
-        tally[t].bridge += jvm->objects[k].bridge_owned;
-        tally[t].arrays += jvm->objects[k].array_refs > 0;
-        tally[t].globals += (unsigned)jvm->objects[k].global_refs;
-        if (jvm->objects[k].refs > 0) tally[t].refs += (unsigned)jvm->objects[k].refs;
-      }
-      for (size_t shown = 0; shown < 12; ++shown) {
-        size_t best = 0;
-        for (size_t t = 1; t < ntally; ++t)
-          if (tally[t].n > tally[best].n) best = t;
-        if (!ntally || !tally[best].n) break;
-        fprintf(stderr, "[jvm]   %8zu  %s (bridge=%zu array-owned=%zu total-refs=%llu global-refs=%llu)\n",
-                tally[best].n, tally[best].name, tally[best].bridge,
-                tally[best].arrays, tally[best].refs,tally[best].globals);
-        tally[best].n = 0;
-      }
-    }
+    jvm_report_live_classes(jvm);
     /* An allocation failure, not a reason to kill the host: the caller gets
      * NULL, as NewObject does when the heap is exhausted. */
     fprintf(stderr, "[jvm] object limit reached: allocation fails\n");
@@ -645,6 +610,48 @@ jvm_bridge_ref_count(struct jvm *jvm, jobject object)
   int refs = o->type == JVM_OBJECT_NONE ? 0 : o->refs;
   jvm_meta_unlock();
   return refs;
+}
+
+/* Which class the live handles belong to.  "65,000 opaque objects" names the symptom; the class
+ * names the caller. */
+void jvm_report_live_classes(struct jvm *jvm)
+{
+
+      struct {
+        const char *name;
+        size_t n, bridge, arrays;
+        unsigned long long refs, globals;
+      } tally[256] = {0};
+      size_t ntally = 0;
+      for (size_t k = 0; k < ARRAY_SIZE(jvm->objects); ++k) {
+        if (jvm->objects[k].type != JVM_OBJECT_OPAQUE) continue;
+        struct jvm_object *ko =
+          jvm_get_object(jvm, jvm->objects[k].this_klass);
+        const char *nm = (ko && ko->type == JVM_OBJECT_CLASS &&
+                          ko->klass.name.data) ? ko->klass.name.data : "?";
+        size_t t = 0;
+        while (t < ntally && strcmp(tally[t].name, nm)) ++t;
+        if (t == ntally) {
+          if (ntally == ARRAY_SIZE(tally)) continue;
+          tally[ntally++].name = nm;
+        }
+        ++tally[t].n;
+        tally[t].bridge += jvm->objects[k].bridge_owned;
+        tally[t].arrays += jvm->objects[k].array_refs > 0;
+        tally[t].globals += (unsigned)jvm->objects[k].global_refs;
+        if (jvm->objects[k].refs > 0) tally[t].refs += (unsigned)jvm->objects[k].refs;
+      }
+      for (size_t shown = 0; shown < 12; ++shown) {
+        size_t best = 0;
+        for (size_t t = 1; t < ntally; ++t)
+          if (tally[t].n > tally[best].n) best = t;
+        if (!ntally || !tally[best].n) break;
+        fprintf(stderr, "[jvm]   %8zu  %s (bridge=%zu array-owned=%zu total-refs=%llu global-refs=%llu)\n",
+                tally[best].n, tally[best].name, tally[best].bridge,
+                tally[best].arrays, tally[best].refs,tally[best].globals);
+        tally[best].n = 0;
+      }
+    
 }
 
 size_t jvm_live_objects(struct jvm *jvm,uint64_t *allocations)
@@ -1974,8 +1981,8 @@ jvm_wrap_method(struct jvm *jvm, jmethodID method_id)
     off = (e && (e[0] == '0' || e[0] == 'n' || e[0] == 'N')) ? 1 : 0;
   }
   const bool cacheable = !off && jvm && idx > 0 && idx <= ARRAY_SIZE(jvm->objects);
+  const unsigned epoch = cacheable ? dvm_jni_dex_epoch() : 0;
   if (cacheable) {
-    const unsigned epoch = dvm_jni_dex_epoch();
     if (jvm->wrap_epoch != epoch) {
       memset(jvm->wrap_cached, 0, sizeof jvm->wrap_cached);
       jvm->wrap_epoch = epoch;
@@ -1998,7 +2005,7 @@ jvm_wrap_method(struct jvm *jvm, jmethodID method_id)
   jvm_meta_lock();
   g_wrap_resolve_ns += wrap_now_ns() - t0;
   ++g_wrap_resolves;
-  if (cacheable) {
+  if (cacheable && jvm->wrap_epoch == epoch && dvm_jni_dex_epoch() == epoch) {
     jvm->wrap_cache[idx - 1] = r;
     jvm->wrap_cached[idx - 1] = true;
   }
@@ -2612,15 +2619,27 @@ jvm_make_method(struct jvm *jvm, jclass klass, const char *name, const char *sig
 }
 
 static jmethodID
+jvm_resolve_method(JNIEnv *env, jclass klass, const char *name, const char *sig)
+{
+  struct jvm *jvm = jnienv_get_jvm(env);
+  const char *class_name = klass ? jvm_get_class_name(jvm, klass) : NULL;
+  if (dvm_jni_method_missing(class_name, name, sig)) {
+    jvm_throw_new(jvm, "java/lang/NoSuchMethodError", name);
+    return NULL;
+  }
+  return jvm_make_method(jvm, klass, name, sig);
+}
+
+static jmethodID
 JNIEnv_GetMethodID(JNIEnv* p0, jclass klass, const char* name, const char* sig)
 {
-  return jvm_make_method(jnienv_get_jvm(p0), klass, name, sig);
+  return jvm_resolve_method(p0, klass, name, sig);
 }
 
 static jmethodID
 JNIEnv_GetStaticMethodID(JNIEnv* p0, jclass klass, const char* name, const char* sig)
 {
-  return jvm_make_method(jnienv_get_jvm(p0), klass, name, sig);
+  return jvm_resolve_method(p0, klass, name, sig);
 }
 
 static jfieldID
@@ -3218,7 +3237,13 @@ JNIEnv_UnregisterNatives(JNIEnv* p0, jclass p1)
 static jint
 JNIEnv_MonitorEnter(JNIEnv* p0, jobject p1)
 {
-  assert(p0 && p1);
+  assert(p0);
+  jint result;
+  if (dvm_jni_monitor(p0, p1, true, &result)) return result;
+  if (!p1) {
+    jvm_throw_new(jnienv_get_jvm(p0), "java/lang/NullPointerException", "JNI MonitorEnter null");
+    return JNI_ERR;
+  }
   struct jvm *jvm = jnienv_get_jvm(p0);
   struct jvm_object *o = jvm_get_object(jvm, p1);
   if (!o) return JNI_ERR;
@@ -3249,7 +3274,13 @@ JNIEnv_MonitorEnter(JNIEnv* p0, jobject p1)
 static jint
 JNIEnv_MonitorExit(JNIEnv* p0, jobject p1)
 {
-  assert(p0 && p1);
+  assert(p0);
+  jint result;
+  if (dvm_jni_monitor(p0, p1, false, &result)) return result;
+  if (!p1) {
+    jvm_throw_new(jnienv_get_jvm(p0), "java/lang/NullPointerException", "JNI MonitorExit null");
+    return JNI_ERR;
+  }
   struct jvm_object *o = jvm_get_object(jnienv_get_jvm(p0), p1);
   const uint64_t me = jni_monitor_token();
   pthread_mutex_lock(&g_jni_monitor_mutex);
@@ -3714,6 +3745,8 @@ static jint
 JavaVM_AttachCurrentThread(JavaVM *vm, JNIEnv **env, void *args)
 {
   assert(vm && env);
+  if (getenv("LUNARIA_TRACE_JNI"))
+    fprintf(stderr, "[jni] AttachCurrentThread live=%zu\n", jvm_live_objects(javavm_get_jvm(vm), NULL));
   *env = &javavm_get_jvm(vm)->env;
   return JNI_OK;
 }
@@ -3722,6 +3755,8 @@ static jint
 JavaVM_DetachCurrentThread(JavaVM *vm)
 {
   assert(vm);
+  if (getenv("LUNARIA_TRACE_JNI"))
+    fprintf(stderr, "[jni] DetachCurrentThread live=%zu\n", jvm_live_objects(javavm_get_jvm(vm), NULL));
   memset(jvm_exception_state(javavm_get_jvm(vm)), 0, sizeof(struct jvm_exception_state));
   return JNI_OK;
 }

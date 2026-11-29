@@ -3029,8 +3029,9 @@ L_1d: /* monitor-enter */
     case 0x1e:
 L_1e: /* monitor-exit */
       REQ(AA(u0));
-      if (!dvm__monitor_exit(vm, r[AA(u0)])) goto exception;
+      /* Dalvik selects the exception handler from the following PC. */
       fr->pc = pc + 1;
+      if (!dvm__monitor_exit(vm, r[AA(u0)])) goto exception;
       DISPATCH();
 
     case 0x1f:
@@ -4888,8 +4889,12 @@ bool dvm__monitor_held(struct dvm *vm, dvm_ref ref)
 bool dvm__monitor_exit(struct dvm *vm, dvm_ref ref)
 {
   struct dvm_object *o = dvm__obj(vm, ref);
+  if (!o) {
+    dvm__throw(vm, "java/lang/NullPointerException", "monitor-exit null");
+    return false;
+  }
   const uint64_t me = monitor_thread_token(vm);
-  if (!o || o->monitor_owner != me || !o->monitor_depth) {
+  if (o->monitor_owner != me || !o->monitor_depth) {
     dvm__throw(vm, "java/lang/IllegalMonitorStateException",
                "monitor-exit without ownership");
     return false;
@@ -7016,6 +7021,14 @@ bool dvm_add_dex(struct dvm *vm, const char *path)
   return true;
 }
 
+/* Invalidate JNI method resolution caches when a new DEX is published. */
+static atomic_uint g_dex_epoch;
+
+unsigned dvm_jni_dex_epoch(void)
+{
+  return atomic_load_explicit(&g_dex_epoch, memory_order_relaxed);
+}
+
 bool dvm_add_dex_memory(struct dvm *vm, const void *data, size_t len,
                         const char *name)
 {
@@ -7056,6 +7069,7 @@ bool dvm_add_dex_memory(struct dvm *vm, const void *data, size_t len,
   dd->string_cache = calloc(dd->file.string_ids_size + 1u, sizeof *dd->string_cache);
 
   vm->dexes[vm->ndexes++] = dd;
+  atomic_fetch_add_explicit(&g_dex_epoch, 1, memory_order_relaxed);
   fprintf(stderr, "[dvm] loaded %s (%zu bytes): %u classes, %u methods\n",
           name ? name : "in-memory dex", len,
           dd->file.class_defs_size, dd->file.method_ids_size);

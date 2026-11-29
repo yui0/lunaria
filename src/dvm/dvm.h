@@ -867,6 +867,8 @@ struct dvm_jni_method_metadata {
 };
 bool dvm_jni_describe_method(JNIEnv *env, jmethodID method,
                               struct dvm_jni_method_metadata *out);
+/* Returns false when no DVM is available and the host must handle the monitor. */
+bool dvm_jni_monitor(JNIEnv *env, jobject object, bool enter, jint *result);
 /* Invoke an ART quick bridge using VM references, not JNI handles. */
 bool dvm_jni_quick_invoke(JNIEnv *env, jmethodID method, dvm_ref self,
                            const union dvm_value *args, int nargs,
@@ -882,10 +884,6 @@ bool dvm_jni_quick_invoke(JNIEnv *env, jmethodID method, dvm_ref self,
 bool dvm_jni_method_in_dex(const char *class_name, const char *method,
                            const char *sig);
 
-/* Register a dex the guest loaded at runtime (InMemoryDexClassLoader over a
- * direct ByteBuffer, or a DexClassLoader over a file).  See
- * dvm_add_dex_memory(). */
-bool dvm_jni_add_dex_memory(const void *data, size_t len, const char *name);
 /* Bumped whenever a dex arrives; anything memoised from the class hierarchy
  * has to be dropped when this changes. */
 unsigned dvm_jni_dex_epoch(void);
@@ -899,6 +897,9 @@ unsigned dvm_jni_dex_epoch(void);
 bool dvm_jni_field(JNIEnv *env, jobject obj, jfieldID field, bool set,
                    uint64_t *bits);
 /* True when a known field has a different descriptor or storage class. */
+jobject dvm_jni_register_receiver(JNIEnv *env, jobject receiver, jobject filter);
+bool dvm_jni_method_missing(const char *class_name, const char *name,
+                             const char *sig);
 bool dvm_jni_field_signature_mismatch(const char *class_name, const char *name,
                                       const char *type, bool statics);
 

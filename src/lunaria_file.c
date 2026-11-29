@@ -226,7 +226,24 @@ void luna_symlink_set_mapper(luna_symlink_mapper mapper,luna_symlink_mapper reve
 }
 static void verdicts_changed(void);
 static luna_file_inode_mapper inode_mapper;
+static luna_file_mac_check mac_check;
+static luna_file_dir_hide dir_hide;
+static luna_file_dir_extra dir_extra;
 static unsigned file_uid,file_gid;
+void luna_file_set_dir_view(luna_file_dir_hide hide,luna_file_dir_extra extra)
+{
+  sym_enter();
+  dir_hide=hide;
+  dir_extra=extra;
+  sym_leave();
+}
+void luna_file_set_mac(luna_file_mac_check check)
+{
+  sym_enter();
+  verdicts_changed();
+  mac_check=check;
+  sym_leave();
+}
 void luna_file_set_credentials(unsigned uid,unsigned gid,luna_file_inode_mapper mapper)
 {
   sym_enter();
@@ -318,7 +335,7 @@ static int sym_permission_uncached(const char *path,int mode,int directory)
   }
   if (!sym_inode(path,&info)) return 0;
   unsigned bits=info.mode>>(file_uid==info.uid ? 6 : file_gid==info.gid ? 3 : 0);
-  if (((unsigned)mode&bits)==(unsigned)mode) return 0;
+  if (((unsigned)mode&bits)==(unsigned)mode && !(mac_check && mac_check(path,mode))) return 0;
   errno=EACCES;
   return -1;
 }
@@ -1236,6 +1253,7 @@ struct sym_directory {
   luna_directory *native;
   char *path;
   luna_directory_entry entry;
+  unsigned extras;
   struct sym_directory *next;
 };
 static struct sym_directory *directories;
@@ -1279,6 +1297,7 @@ luna_directory_entry *luna_symlink_directory_read(luna_directory *dir)
   while (record && record->native!=dir) record=record->next;
   luna_directory_entry *entry;
   while ((entry=luna_directory_read(dir)) && record) {
+    if (dir_hide && dir_hide(record->path,entry->d_name)) continue;
     if (strncmp(entry->d_name,".sym.",5) && strncmp(entry->d_name,".sym-stage-",11)) break;
     char full[SYM_PATH],target[SYM_PATH];
     int n=snprintf(full,sizeof full,"%s/%s",record->path,entry->d_name);
@@ -1293,6 +1312,18 @@ luna_directory_entry *luna_symlink_directory_read(luna_directory *dir)
     record->entry.d_type=LUNA_DT_LNK;
     entry=&record->entry;
     break;
+  }
+  if (!entry && record && dir_extra) {
+    unsigned char type=LUNA_DT_REG;
+    const char *name=dir_extra(record->path,record->extras,&type);
+    if (name) {
+      ++record->extras;
+      memset(&record->entry,0,sizeof record->entry);
+      record->entry.d_ino=1000000u+record->extras;
+      record->entry.d_type=type;
+      snprintf(record->entry.d_name,sizeof record->entry.d_name,"%s",name);
+      entry=&record->entry;
+    }
   }
   sym_leave();
   return entry;
@@ -1327,6 +1358,9 @@ static const struct {
   {"data/misc",01771,1000,9998},{"data/system",0775,1000,1000},
   /* The read-only platform: root's, with /system/bin in the shell group. */
   {"system",0755,0,0},{"system/bin",0755,0,2000},{"system/usr",0755,0,0},
+  {"system/app",0755,0,0},{"system/priv-app",0755,0,0},{"system/framework",0755,0,0},
+  {"system/etc",0755,0,0},{"product",0755,0,0},{"product/app",0755,0,0},
+  {"product/priv-app",0755,0,0},{"system_ext",0755,0,0},
 };
 /* Files the platform image carries (see android_system_bin() in apk.c): same owner as bin. */
 static const struct {
@@ -1343,11 +1377,22 @@ static const struct {
  * is on the mounted device, as are its children. */
 static void luna_android_platform_device(const char *path,luna_file_info *info)
 {
-  static const char *const roots[]={"/system","/system_ext","/product","/vendor","/apex",NULL};
-  for (const char *const *r=roots; *r; ++r) {
-    size_t n=strlen(*r);
-    if (strncmp(path,*r,n) || (path[n] && path[n]!='/')) continue;
-    const unsigned minor=!strcmp(*r,"/vendor") ? 22u : !strcmp(*r,"/apex") ? 29u : 21u;
+  luna_android_mount_device(path,info);
+}
+/* The device a path's filesystem has on the modeled device, from the same mount table the
+ * process's mountinfo prints: / (with /system, /product) 0:21, /vendor 0:22, /data 0:23,
+ * /storage/emulated 0:24, /proc 0:5, /apex 0:29.  Everything under one mount shares one
+ * st_dev; the host's own device numbers (its tmpfs, its disk) belong to no such mount. */
+void luna_android_mount_device(const char *path,luna_file_info *info)
+{
+  static const struct { const char *root; unsigned minor; } mounts[]={
+    {"/system",21},{"/system_ext",21},{"/product",21},{"/vendor",22},{"/apex",29},
+    {"/data",23},{"/storage",24},{"/sdcard",24},{"/mnt/user",24},{"/proc",5},{NULL,0}
+  };
+  for (unsigned i=0; mounts[i].root; ++i) {
+    size_t n=strlen(mounts[i].root);
+    if (strncmp(path,mounts[i].root,n) || (path[n] && path[n]!='/')) continue;
+    const unsigned minor=mounts[i].minor;
     info->device=(uint64_t)(minor&0xffu)|((uint64_t)(minor&~0xffu)<<12);
     return;
   }

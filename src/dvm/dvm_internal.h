@@ -811,6 +811,8 @@ struct dvm_sqlite_field {
 };
 
 extern const struct dvm_sqlite_method dvm_sqlite_database_methods[];
+extern const struct dvm_sqlite_method dvm_sqlite_session_methods[];
+extern const struct dvm_sqlite_field dvm_sqlite_session_fields[];
 extern const struct dvm_sqlite_field  dvm_sqlite_database_fields[];
 extern const struct dvm_sqlite_method dvm_sqlite_cursor_methods[];
 extern const struct dvm_sqlite_field  dvm_sqlite_cursor_fields[];

@@ -2518,6 +2518,8 @@ static bool context_get_application_info(struct dvm *vm, dvm_ref self,
   (void)(dvm_set_field)(vm, ai, "processName", "Ljava/lang/String;", v);
   v.i = arm_exec_guest_uid();
   (void)(dvm_set_field)(vm, ai, "uid", "I", v);
+  v.i = lunaria_app_min_sdk();
+  (void)(dvm_set_field)(vm, ai, "minSdkVersion", "I", v);
   v.i = lunaria_app_target_sdk();
   (void)(dvm_set_field)(vm, ai, "targetSdkVersion", "I", v);
   /* The application's own <meta-data>, as the installed record carries it. */
@@ -13562,6 +13564,37 @@ static dvm_ref dx_build(struct dvm *vm, struct dx *x, const struct dx_tag *t,
     if (chosen) dvm_unpin(vm, chosen);
     return chosen;
   }
+  if (!strcmp(t->name, "animation-list")) {
+    dvm_ref animation = dx_new(vm, "Landroid/graphics/drawable/AnimationDrawable;");
+    if (!animation) return 0;
+    dvm_pin(vm, animation);
+    union dvm_value ignored = {0};
+    bool good = drawable_list_init(vm, animation, NULL, 0, &ignored);
+    rt_set_int(vm, animation, "oneShot", dx_int(x, t, "oneshot", 0) != 0);
+    (void)(dvm_set_field)(vm, animation, "visible", "Z",
+                          (union dvm_value){.i = dx_int(x, t, "visible", 1) != 0});
+    struct dx_tag item;
+    while (good && dx_next(x, &item) == 0x0102) {
+      if (strcmp(item.name, "item")) {
+        dx_skip(x);
+        continue;
+      }
+      const int32_t duration = dx_int(x, &item, "duration", -1);
+      if (duration < 0) {
+        dvm__throw(vm, "org/xmlpull/v1/XmlPullParserException",
+                   "<animation-list> item requires a non-negative duration");
+        good = false;
+        break;
+      }
+      const dvm_ref child = dx_item_drawable(vm, x, &item, depth);
+      union dvm_value frame[2] = {{.l = child}, {.i = duration}};
+      if (child) dvm_pin(vm, child);
+      good = child && anim_drawable_add(vm, animation, frame, 2, &ignored);
+      if (child) dvm_unpin(vm, child);
+    }
+    dvm_unpin(vm, animation);
+    return good ? animation : 0;
+  }
   const bool selector = !strcmp(t->name, "selector");
   const bool transition = !strcmp(t->name, "transition");
   const bool layers = transition || !strcmp(t->name, "layer-list") || !strcmp(t->name, "ripple");
@@ -13585,7 +13618,7 @@ static dvm_ref dx_build(struct dvm *vm, struct dx *x, const struct dx_tag *t,
     dvm_pin(vm, list);
     if (selector) {
       union dvm_value ignored= {0};
-      if (!sld_init(vm,list,NULL,0,&ignored)) {
+      if (!drawable_list_init(vm,list,NULL,0,&ignored)) {
         dvm_unpin(vm,list);
         return 0;
       }
@@ -14137,6 +14170,13 @@ static void ax_apply_attribute(struct dvm *vm, dvm_ref view, const char *name,
       ax_set_int(vm, view, "backgroundColor", argb);
     if (type == AX_REFERENCE) {
       ax_set_int(vm, view, "backgroundResource", (int32_t)data);
+      /* android:background="@null" is setBackground(null): it removes the background the widget's
+       * theme style gave it (an EditText's underline or box), it does not leave it alone. */
+      if (!data) {
+        (void)(dvm_set_field)(vm, view, "background",
+                            "Landroid/graphics/drawable/Drawable;", (union dvm_value) { .l = 0 });
+        return;
+      }
       /* A drawable XML (<shape>, <selector>, ...) is built, as the platform
        * does when it resolves the attribute to a Drawable. */
       union dvm_value theme = {0};
@@ -14175,6 +14215,13 @@ static void ax_apply_attribute(struct dvm *vm, dvm_ref view, const char *name,
   if (!strcmp(name, "drawablePadding"))
   {
     ax_set_int(vm, view, "drawablePadding", ax_dimension_px(vm, context.l, type, data));
+    return;
+  }
+  /* android:scaleType is the ImageView.ScaleType ordinal; the field keeps it plus one so that 0 means
+   * "never set" (fitCenter), as setScaleType does. */
+  if (!strcmp(name, "scaleType"))
+  {
+    ax_set_int(vm, view, "scaleType", (int32_t)data + 1);
     return;
   }
   if (!strcmp(name, "src") || !strcmp(name, "srcCompat"))
@@ -15670,11 +15717,26 @@ static dvm_ref ui_view_background(struct dvm *vm, dvm_ref view)
                                         "Landroid/graphics/drawable/Drawable;"));
 }
 
+static const char *ui_drawable_src(struct dvm *vm, int32_t res_id);
+
+/* A background that is a resource the renderer can load as an image (a vector, say) and that no
+ * drawable object stands for: it fills the box like any background. */
+static void ui_emit_background_resource(struct dvm *vm, struct ui_buf *css, dvm_ref view)
+{
+  const char *src = ui_drawable_src(vm, ui_int(vm, view, "backgroundResource"));
+  if (src)
+    ui_printf(css, "background-image:url('%s');background-size:100%% 100%%;"
+                   "background-repeat:no-repeat;", src);
+}
+
 static void ui_emit_background_shape(struct dvm *vm, struct ui_buf *css,
                                      dvm_ref view, int32_t *radius)
 {
   dvm_ref bg = ui_view_background(vm, view);
-  if (!bg) return;
+  if (!bg) {
+    ui_emit_background_resource(vm, css, view);
+    return;
+  }
   struct dvm_class *gc =
     dvm__class_by_desc(vm, "Landroid/graphics/drawable/GradientDrawable;");
   struct dvm_class *bc =
@@ -15726,6 +15788,8 @@ static void ui_emit_background_shape(struct dvm *vm, struct ui_buf *css,
     if (png)
       ui_printf(css, "background-image:url('%s');background-size:100%% 100%%;",
                 png);
+  } else {
+    ui_emit_background_resource(vm, css, view);
   }
 }
 
@@ -15984,7 +16048,9 @@ static void ui_emit_drawables(struct dvm *vm, struct ui_buf *css, dvm_ref view,
     dvm_ref b = d ? ui_obj(vm, d, "bitmap", "Landroid/graphics/Bitmap;") : 0;
     if (b) src = bitmap_png_path(vm, b);
   }
-  if (!src) src = ui_drawable_src(vm, ui_int(vm, view, "backgroundResource"));
+  /* The view's background is not a source image: ui_emit_background_shape draws it, once, by what
+   * kind of drawable it is.  Drawing the background resource here as well put a second, unstretched
+   * copy of a nine-patch in the middle of the box. */
   if (src) {
     /* contain, because the entry resources.arsc names is whichever density
      * bucket this build shipped and the view was sized in dp. */
@@ -16849,6 +16915,10 @@ static void ui_measure_linear(struct dvm *vm, dvm_ref view, struct ui_ms ws,
   int32_t total = 0, max_cross = 0;
   float total_weight = 0.f;
   bool match_cross = false;
+  /* alternativeMaxWidth/Height: in a layout that is not measured exactly, a MATCH_PARENT child does
+   * not decide the size (it is measured again at whatever the others settle on). */
+  int32_t alt_cross = 0;
+  bool all_fill = true;
   for (uint32_t i = 0; i < nk; ++i) {
     if (ui_gone(vm, kids[i])) continue;
     struct ui_lp *lp = &lps[i];
@@ -16875,6 +16945,12 @@ static void ui_measure_linear(struct dvm *vm, dvm_ref view, struct ui_ms ws,
     struct ui_node *c = ui_node(vm, kids[i]);
     const int32_t cw = skipped[i] ? 0 : (vertical ? c->w : c->h);
     if (cw + mcross > max_cross) max_cross = cw + mcross;
+    {
+      const bool match_local = cross_s.mode != UI_MS_EXACT && lcross == -1;
+      const int32_t alt = match_local ? mcross : cw + mcross;
+      if (alt > alt_cross) alt_cross = alt;
+      if (lcross != -1) all_fill = false;
+    }
   }
   total += main_pad;
   int32_t min_main = view_suggested_minimum(vm, view, vertical);
@@ -16884,6 +16960,7 @@ static void ui_measure_linear(struct dvm *vm, dvm_ref view, struct ui_ms ws,
     const float specified_weight=ui_float(vm,view,"weightSum");
     float weight_sum = specified_weight>0.f ? specified_weight : total_weight;
     max_cross = 0;
+    alt_cross = 0;
     for (uint32_t i = 0; i < nk; ++i) {
       if (ui_gone(vm, kids[i])) continue;
       struct ui_lp *lp = &lps[i];
@@ -16904,8 +16981,13 @@ static void ui_measure_linear(struct dvm *vm, dvm_ref view, struct ui_ms ws,
       }
       const int32_t cw = vertical ? c->w : c->h;
       if (cw + mcross > max_cross) max_cross = cw + mcross;
+      {
+        const int32_t alt = cross_s.mode != UI_MS_EXACT && lcross == -1 ? mcross : cw + mcross;
+        if (alt > alt_cross) alt_cross = alt;
+      }
     }
   }
+  if (cross_s.mode != UI_MS_EXACT && !all_fill) max_cross = alt_cross;
   int32_t cross_want = max_cross + cross_pad;
   int32_t min_cross = view_suggested_minimum(vm, view, !vertical);
   const int32_t cross_size = ui_resolve(cross_want > min_cross ? cross_want : min_cross, cross_s);
@@ -17125,6 +17207,24 @@ static int32_t ui_rl_spec_size(int32_t start, int32_t end, int32_t dim,
 }
 
 /* RelativeLayout.onMeasure, left to right. */
+/* View.getBaseline(): -1 for a view without text.  TextView.getBaseline() is the first line's
+ * baseline below the top padding, moved down by the vertical gravity when the box is taller than
+ * the text (a CheckBox centres its label; a TextView keeps it at the top). */
+static int32_t ui_view_baseline(struct dvm *vm, dvm_ref view, int32_t box_height)
+{
+  if (!ui_is_a(vm, view, "android/widget/TextView")) return -1;
+  const struct textview_layout *layout = layout_data(vm, view);
+  if (!layout || !layout->count) return -1;
+  int32_t pad[4];
+  ui_pad(vm, view, pad);
+  const int32_t vg = ui_int(vm, view, "gravity") & 0x70;
+  const int32_t free_space = box_height - pad[1] - pad[3] - (int32_t)layout->height;
+  int32_t offset = 0;
+  if (free_space > 0 && vg == UI_GRAVITY_CENTER_V) offset = free_space / 2;
+  else if (free_space > 0 && vg == UI_GRAVITY_BOTTOM) offset = free_space;
+  return pad[1] + offset + (int32_t)layout->lines[0].baseline;
+}
+
 static void ui_measure_relative(struct dvm *vm, dvm_ref view, struct ui_ms ws,
                                 struct ui_ms hs, struct ui_node *n, unsigned depth)
 {
@@ -17230,8 +17330,15 @@ static void ui_measure_relative(struct dvm *vm, dvm_ref view, struct ui_ms ws,
           if ((a = ui_rl_anchor(vm, kids, lps, nk, lp->rules[RL_ALIGN_BOTTOM], RL_ALIGN_BOTTOM)) >= 0)
             c->b = ui_node(vm, kids[a])->b - lp->mb;
           if ((a = ui_rl_anchor(vm, kids, lps, nk, lp->rules[RL_ALIGN_BASELINE], RL_ALIGN_BASELINE)) >= 0) {
-            /* Baselines are not tracked; same-height rows share a top. */
-            c->t = ui_node(vm, kids[a])->t;
+            /* getRelatedViewBaselineOffset: the anchor's top plus its baseline, less the child's own
+             * baseline; an anchor without a baseline leaves the child where the other rules put it. */
+            const struct ui_node *an = ui_node(vm, kids[a]);
+            const int32_t anchor_baseline = ui_view_baseline(vm, kids[a], an->h);
+            if (anchor_baseline >= 0) {
+              const int32_t own = ui_view_baseline(vm, kids[i], c->h);
+              c->t = an->t + anchor_baseline - (own >= 0 ? own : 0);
+              c->b = -1;
+            }
           }
           if (lp->rules[RL_ALIGN_PARENT_TOP]) c->t = pad[1] + lp->mt;
           if (lp->rules[RL_ALIGN_PARENT_BOTTOM] && my_h >= 0)
@@ -17469,12 +17576,13 @@ static void ui_measure(struct dvm *vm, dvm_ref view, struct ui_ms ws,
     int32_t pad[4];
     ui_pad(vm, view, pad);
     fprintf(stderr, "[ui-layout] %*s%s v%u spec=%c%d x %c%d lp=%d x %d "
-                    "m=%d,%d,%d,%d p=%d,%d,%d,%d w=%g o=%d -> %d x %d\n",
+                    "m=%d,%d,%d,%d p=%d,%d,%d,%d w=%g o=%d lg=%d g=%d -> %d x %d\n",
             (int)(depth * 2), "",
             ui_class_simple_name(vm, view), (unsigned)view,
             mode[ws.mode], ws.size, mode[hs.mode], hs.size, lp.w, lp.h,
             lp.ml, lp.mt, lp.mr, lp.mb, pad[0], pad[1], pad[2], pad[3],
             (double)lp.weight, ui_int(vm, view, "orientation"),
+            lp.gravity, ui_int(vm, view, "gravity"),
             n ? n->w : -1, n ? n->h : -1);
   }
 }
@@ -18729,13 +18837,17 @@ static void ui_rebuild(struct dvm *vm)
   g_ui_measure_dirty = false;
   if (b.p && css.p) {
     if (getenv("LUNARIA_UI_DUMP")) {
-      FILE *df = luna_file_fopen("/tmp/lunaria-ui.html", "w");
+      /* One file per rebuild: the page of interest is rarely the last one written. */
+      static unsigned dump_seq;
+      char dump_path[64];
+      snprintf(dump_path, sizeof dump_path, "/tmp/lunaria-ui-%04u.html", dump_seq++);
+      FILE *df = luna_file_fopen(dump_path, "w");
       if (df) {
         fprintf(df, "<!DOCTYPE html><html><head><meta charset=utf-8>"
                     "<style>%s</style></head>%s</html>\n", css.p, b.p);
         fclose(df);
         fprintf(stderr, "[ui] document dumped (%zu+%zu bytes) -> "
-                        "/tmp/lunaria-ui.html\n", b.len, css.len);
+                        "%s\n", b.len, css.len, dump_path);
       }
     }
     luna_overlay_set_document(b.p, css.p);

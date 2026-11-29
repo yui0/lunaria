@@ -271,17 +271,8 @@ static void a64_preload_platform_libs(void)
 
   if (!sys) return;
 
-  /* libc as a pure-code provider only — see the comment at the ELF-path
-   * call site.  Full ctor/TLS bootstrap is still the emulator's job. */
-  {
-    if (a64_platform_image_path(libpath, sizeof libpath, sys, "libc.so")) {
-      printf("preloading arm64 pure-code library: %s\n", libpath);
-      if (arm64_exec_load_library(libpath, 0) < 0)
-        warnx("failed to load pure-code library %s", libpath);
-    }
-  }
-
-  /* Guest-side malloc family as in-process code instead of traps. */
+  /* Publish guest ABI entry points before libc pulls in libdl, whose
+   * relocations need the linker entry points at load time. */
   {
     const char *off = getenv("LUNARIA_GUEST_LIBC");
     if (!(off && !strcmp(off, "0")) &&
@@ -291,6 +282,16 @@ static void a64_preload_platform_libs(void)
       printf("preloading arm64 guest libc: %s\n", libpath);
       if (arm64_exec_load_library(libpath, 0) < 0)
         warnx("failed to load guest libc %s", libpath);
+    }
+  }
+
+  /* libc as a pure-code provider only — see the comment at the ELF-path
+   * call site.  Full ctor/TLS bootstrap is still the emulator's job. */
+  {
+    if (a64_platform_image_path(libpath, sizeof libpath, sys, "libc.so")) {
+      printf("preloading arm64 pure-code library: %s\n", libpath);
+      if (arm64_exec_load_library(libpath, 0) < 0)
+        warnx("failed to load pure-code library %s", libpath);
     }
   }
 
@@ -2944,6 +2945,15 @@ main(int argc, const char *argv[])
             fd, null_path);
   }
 
+#ifdef LUNARIA_IOS
+  if (argc == 2) {
+    const char *extension = strrchr(argv[1], '.');
+    if (extension && !strcasecmp(extension, ".ipa")) {
+      extern int luna_ios_launch(const char *);
+      return luna_ios_launch(argv[1]);
+    }
+  }
+#endif
   int launch = luna_apk_prepare(&argc, &argv);
   if (launch) return launch < 0 ? EXIT_FAILURE : EXIT_SUCCESS;
 

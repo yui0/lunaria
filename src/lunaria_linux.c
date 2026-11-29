@@ -889,6 +889,28 @@ void luna_os_audio_set_pull(void (*pull)(void))
 }
 static atomic_int g_audio_fallback;          /* playing into the null sink because no card opened */
 
+/* An empty selection follows the host default and then the available cards.
+ * The outer plug must receive the complete parameterized dmix name. */
+static int audio_open_output(AUDIO *output, const char *selection, unsigned rate,
+                             int channels, int period)
+{
+  int rc = AUDIO_init(output, *selection ? selection : "default", rate,
+                      channels, period, 1, SND_PCM_FORMAT_S16_LE);
+  if (!rc || *selection) return rc;
+
+  int card = -1;
+  while (snd_card_next(&card) >= 0 && card >= 0) {
+    char device[64];
+    snprintf(device, sizeof device, "plug:\"dmix:CARD=%d,DEV=0\"", card);
+    if (!AUDIO_init(output, device, rate, channels, period, 1, SND_PCM_FORMAT_S16_LE))
+      return 0;
+    snprintf(device, sizeof device, "plughw:%d,0", card);
+    if (!AUDIO_init(output, device, rate, channels, period, 1, SND_PCM_FORMAT_S16_LE))
+      return 0;
+  }
+  return rc;
+}
+
 static void *luna_audio_thread(void *arg)
 {
   (void)arg;
@@ -903,7 +925,7 @@ static void *luna_audio_thread(void *arg)
   clock_gettime(CLOCK_MONOTONIC, &deadline);
   uint64_t submitted = 0;
   unsigned long starved_periods = 0, starved_frames = 0;
-  uint64_t off_start_ns = 0, off_retired = 0;
+  uint64_t off_start_ns = 0, off_retired = 0, next_try = 0;
   while (!atomic_load_explicit(&g_audio_stop, memory_order_acquire)) {
     /* Hand the card a whole period every period, always.  A mixer does not
      * stop when the application is late; it plays what it has and silence
@@ -927,9 +949,10 @@ static void *luna_audio_thread(void *arg)
       for (unsigned c = 0; c < g_audio_ch; ++c)
         chunk[i * g_audio_ch + c] = g_audio_ring[src + c];
     }
-    if (have < period && g_audio.handle) {
+    if (have < period)
       memset(chunk + (size_t)have * g_audio_ch, 0,
              (size_t)(period - have) * g_audio_ch * sizeof *chunk);
+    if (have < period && g_audio.handle) {
       /* Say so: silence covers the gap, it does not fill it.  A run that
        * reports these is one whose guest mixer is not being asked for
        * audio often enough, and that is a bug upstream of the card. */
@@ -953,12 +976,13 @@ static void *luna_audio_thread(void *arg)
     if (atomic_exchange_explicit(&g_audio_dev_switch, 0, memory_order_acq_rel)) {
       char want[128];
       pthread_mutex_lock(&g_audio_dev_lock);
-      snprintf(want, sizeof want, "%s", g_audio_dev_want[0] ? g_audio_dev_want : "default");
+      snprintf(want, sizeof want, "%s", g_audio_dev_want);
       pthread_mutex_unlock(&g_audio_dev_lock);
       if (!strcmp(want, "off")) {
         /* Close the PCM.  While it stays open, even muted, dmix cannot
          * hand the card to another program. */
         if (g_audio.handle) AUDIO_close(&g_audio);
+        atomic_store(&g_audio_fallback, 0);
         pthread_mutex_lock(&g_audio_dev_lock);
         snprintf(g_audio_dev_now, sizeof g_audio_dev_now, "off");
         pthread_mutex_unlock(&g_audio_dev_lock);
@@ -966,15 +990,16 @@ static void *luna_audio_thread(void *arg)
       } else {
         AUDIO next;
         memset(&next, 0, sizeof next);
-        int opened = !strcmp(want, g_audio_dev_now) ? 2 :
-                     AUDIO_init(&next, want, g_audio.freq, (int)g_audio_ch,
-                                (int)g_audio.req_frames, 1, SND_PCM_FORMAT_S16_LE);
-        if (opened == 1) {
+        int opened = g_audio.handle && !strcmp(want, g_audio_dev_now) ? 2 :
+                     audio_open_output(&next, want, g_audio.freq, (int)g_audio_ch,
+                                       g_audio.req_frames);
+        const int had_output = g_audio.handle != NULL;
+        if (opened == 1 && had_output) {
           /* Two ALSA names may address one exclusive card.  Release the
            * old PCM, retry, then restore it if the requested PCM fails. */
           AUDIO_release(&g_audio);
-          opened = AUDIO_init(&next, want, g_audio.freq, (int)g_audio_ch,
-                              (int)g_audio.req_frames, 1, SND_PCM_FORMAT_S16_LE);
+          opened = audio_open_output(&next, want, g_audio.freq, (int)g_audio_ch,
+                                     g_audio.req_frames);
           if (opened != 0 && AUDIO_reopen(&g_audio) != 0)
             fprintf(stderr, "[audio] cannot reopen previous output '%s'\n",
                     g_audio_dev_now);
@@ -988,7 +1013,7 @@ static void *luna_audio_thread(void *arg)
             int16_t *grown = (int16_t *)realloc(chunk, (size_t)np * g_audio_ch * sizeof *chunk);
             if (!grown) {
               AUDIO_close(&next);
-              if (!g_audio.handle) (void)AUDIO_reopen(&g_audio);
+              if (had_output && !g_audio.handle) (void)AUDIO_reopen(&g_audio);
               fprintf(stderr, "[audio] cannot buffer ALSA '%s'; keeping '%s'\n",
                       want, g_audio_dev_now);
               continue;
@@ -997,14 +1022,20 @@ static void *luna_audio_thread(void *arg)
           }
           AUDIO_close(&g_audio);
           g_audio = next;
+          atomic_store(&g_audio_fallback, 0);
           pthread_mutex_lock(&g_audio_dev_lock);
-          snprintf(g_audio_dev_now, sizeof g_audio_dev_now, "%s", want);
+          snprintf(g_audio_dev_now, sizeof g_audio_dev_now, "%s", g_audio.dev);
           pthread_mutex_unlock(&g_audio_dev_lock);
-          fprintf(stderr, "[audio] output switched to '%s'\n", want);
+          fprintf(stderr, "[audio] output switched to '%s'\n", g_audio.dev);
         } else if (opened == 1) {
-          if (next.handle) AUDIO_close(&next);
+          if (!g_audio.handle) {
+            atomic_store(&g_audio_fallback, 1);
+            pthread_mutex_lock(&g_audio_dev_lock);
+            snprintf(g_audio_dev_now, sizeof g_audio_dev_now, "off");
+            pthread_mutex_unlock(&g_audio_dev_lock);
+          }
           fprintf(stderr, "[audio] cannot switch output to '%s'; keeping '%s'\n",
-                  want, g_audio_dev_now);
+                  *want ? want : "default", g_audio_dev_now);
         }
       }
     }
@@ -1028,17 +1059,10 @@ static void *luna_audio_thread(void *arg)
       /* The card that was busy may be free now: ask for it again every few
        * seconds (the switch above does the opening and keeps the null sink
        * if it still will not). */
-      if (atomic_load(&g_audio_fallback)) {
-        static uint64_t next_try;
-        if (wall_ns >= next_try) {
-          next_try = wall_ns + 3000000000ull;
-          if (next_try > 3000000000ull && off_retired) {
-            pthread_mutex_lock(&g_audio_dev_lock);
-            snprintf(g_audio_dev_want, sizeof g_audio_dev_want, "default");
-            pthread_mutex_unlock(&g_audio_dev_lock);
-            atomic_store_explicit(&g_audio_dev_switch, 1, memory_order_release);
-          }
-        }
+      if (atomic_load(&g_audio_fallback) && wall_ns >= next_try) {
+        if (next_try)
+          atomic_store_explicit(&g_audio_dev_switch, 1, memory_order_release);
+        next_try = wall_ns + 3000000000ull;
       }
       const uint64_t due = (wall_ns - off_start_ns) * freq / 1000000000ull;
       unsigned retire = due > off_retired ? (unsigned)(due - off_retired) : 0u;
@@ -1139,22 +1163,17 @@ int luna_os_audio_open(unsigned rate, unsigned channels)
   if (!rate) rate = 48000u;
   if (channels < 1u || channels > 8u) channels = 2u;
   const char *dev = getenv("LUNARIA_ALSA_DEVICE");
-  /* "default" is the plug layer: it converts rate and channel count when the
-   * card cannot do what the guest asked for, which a hw: device would simply
-   * refuse.  A caller who names a bare "hw:" device is asking for that
-   * device specifically — LUNARIA_ALSA_DEVICE is not rewritten — but a rate
-   * mismatch on a hw: device is then real (see the [audio] log line this
-   * function prints: compare its Hz against the [opensles] CreateAudioPlayer
-   * line) and the fix is to name "plughw:" instead, not for this function to
-   * silently substitute one for the other. */
-  char devbuf[128];
-  snprintf(devbuf, sizeof devbuf, "%s", (dev && *dev) ? dev : "default");
-  int start_off = !strcmp(devbuf, "off") || !strcmp(devbuf, "none");
-  /* A period of about 10 ms: small enough that the guest's own buffer queue
-   * keeps its timing, large enough not to wake the thread constantly. */
+  char selection[128];
+  snprintf(selection, sizeof selection, "%s", dev ? dev : "");
+  if (!strcmp(selection, "none"))
+    snprintf(selection, sizeof selection, "off");
+  const int start_off = !strcmp(selection, "off");
+  /* A period of about 10 ms keeps the wake-ups and queue latency bounded. */
   unsigned period = rate / 100u;
   if (period < 64u) period = 64u;
-  if (start_off) {
+  const int fallback = !start_off &&
+      audio_open_output(&g_audio, selection, rate, (int)channels, (int)period);
+  if (start_off || fallback) {
     memset(&g_audio, 0, sizeof g_audio);
     g_audio.freq = rate;
     g_audio.ch = (int)channels;
@@ -1162,66 +1181,8 @@ int luna_os_audio_open(unsigned rate, unsigned channels)
     g_audio.req_frames = (int)period;
     g_audio.flag = 1;
     g_audio.format = SND_PCM_FORMAT_S16_LE;
-    snprintf(devbuf, sizeof devbuf, "off");
-  } else if (AUDIO_init(&g_audio, devbuf, rate, (int)channels, (int)period, 1,
-                        SND_PCM_FORMAT_S16_LE) != 0) {
-    /* "default" on this host is whatever asound.conf names, and that is
-     * often card 0 even when the only card is not 0.  An implicit request
-     * then walks the cards and opens the first one that plays.  An explicit
-     * LUNARIA_ALSA_DEVICE is left alone: the caller named that device. */
-    int opened = -1;
-    if (!(dev && *dev)) {
-      int c = -1;
-      while (snd_card_next(&c) >= 0 && c >= 0) {
-        char alt[32];
-        /* Shared first: dmix mixes every lunaria (and any other dmix client)
-         * on the card, where plughw takes it exclusively and a second
-         * instance is left with the silent sink.  An exclusive hw PCM is the
-         * fallback for a card dmix cannot drive. */
-        int ok = 0;
-        for (int shared = 1; shared >= 0 && !ok; --shared) {
-          if (shared) snprintf(alt, sizeof alt, "plug:dmix:CARD=%d,DEV=0", c);
-          else snprintf(alt, sizeof alt, "plughw:%d,0", c);
-          ok = AUDIO_init(&g_audio, alt, rate, (int)channels, (int)period, 1,
-                          SND_PCM_FORMAT_S16_LE) == 0;
-        }
-        if (ok) {
-          snprintf(devbuf, sizeof devbuf, "%s", alt);
-          opened = 0;
-          fprintf(stderr, "[audio] ALSA 'default' did not open; using '%s'\n",
-                  alt);
-          break;
-        }
-      }
-    }
-    if (opened != 0) {
-      /* The usual reason on a desktop is that something else holds the card
-       * exclusively (a player on hw:N,0 keeps even dmix from opening it).
-       * Say so, and name the way out, rather than reporting "no audio". */
-      /* The caller retries, so say it once and then rarely: a line every few
-       * seconds for a whole session buries everything else. */
-      static unsigned complained;
-      if (complained++ % 10u == 0u)
-        fprintf(stderr, "[audio] cannot open ALSA '%s' — is another program "
-                        "using the card?  LUNARIA_ALSA_DEVICE names a different one, "
-                        "LUNARIA_AUDIO=0 turns playback off\n", devbuf);
-      /* Play on into a sink that is not there instead of failing the stream.  The
-       * player's clock is the audio clock: with no sink consuming samples at the
-       * rate they are played, a video ran at two thirds speed and dropped frames
-       * for as long as the card was held by another program.  The menu's audio
-       * output choice moves the stream to a card when one is free. */
-      start_off = 1;
-      atomic_store(&g_audio_fallback, 1);
-      memset(&g_audio, 0, sizeof g_audio);
-      g_audio.freq = rate;
-      g_audio.ch = (int)channels;
-      g_audio.frames = period;
-      g_audio.req_frames = (int)period;
-      g_audio.flag = 1;
-      g_audio.format = SND_PCM_FORMAT_S16_LE;
-      snprintf(devbuf, sizeof devbuf, "off");
-    }
   }
+  atomic_store(&g_audio_fallback, fallback);
   g_audio_ring = (int16_t *)calloc((size_t)LUNA_AUDIO_RING_FRAMES * channels,
                                    sizeof *g_audio_ring);
   if (!g_audio_ring) {
@@ -1233,6 +1194,20 @@ int luna_os_audio_open(unsigned rate, unsigned channels)
   atomic_store_explicit(&g_audio_tail, 0u, memory_order_relaxed);
   atomic_store_explicit(&g_audio_played, 0u, memory_order_relaxed);
   atomic_store_explicit(&g_audio_stop, 0, memory_order_relaxed);
+  pthread_mutex_lock(&g_audio_dev_lock);
+  snprintf(g_audio_dev_want, sizeof g_audio_dev_want, "%s", selection);
+  snprintf(g_audio_dev_now, sizeof g_audio_dev_now, "%s", g_audio.handle ? g_audio.dev : "off");
+  atomic_store(&g_audio_dev_switch, 0);
+  pthread_mutex_unlock(&g_audio_dev_lock);
+  if (fallback)
+    fprintf(stderr, "[audio] no ALSA output for '%s'; retrying while the audio clock runs\n",
+            *selection ? selection : "default");
+  else if (start_off)
+    fprintf(stderr, "[audio] output off (%u Hz %u ch)\n", g_audio.freq, channels);
+  else
+    fprintf(stderr, "[audio] ALSA '%s' %u Hz %u ch, %lu-frame periods\n",
+            g_audio.dev, g_audio.freq, channels, (unsigned long)g_audio.frames);
+
   g_audio_open = 1;
   if (pthread_create(&g_audio_thread, NULL, luna_audio_thread, NULL) != 0) {
     g_audio_open = 0;
@@ -1241,13 +1216,6 @@ int luna_os_audio_open(unsigned rate, unsigned channels)
     AUDIO_close(&g_audio);
     return -1;
   }
-  snprintf(g_audio_dev_now, sizeof g_audio_dev_now, "%s", devbuf);
-  if (start_off)
-    fprintf(stderr, "[audio] output off (%u Hz %u ch); no ALSA device is held\n",
-            g_audio.freq, channels);
-  else
-    fprintf(stderr, "[audio] ALSA '%s' %u Hz %u ch, %lu-frame periods\n",
-            devbuf, g_audio.freq, channels, (unsigned long)g_audio.frames);
   return 0;
 }
 

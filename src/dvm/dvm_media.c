@@ -876,6 +876,7 @@ struct lm_outbuf {
   size_t cap, len;
   int w, h;
   int64_t pts_us;
+  uint64_t sequence;
   int flags;
   bool busy;               /* handed to the caller, not yet released */
   bool ready;              /* holds a decoded picture */
@@ -932,6 +933,7 @@ struct lm_codec {
 
   struct lm_inbuf in[LM_IN_BUFS];
   struct lm_outbuf out[LM_OUT_BUFS];
+  uint64_t output_sequence;
 
   struct {
     uint8_t *p;
@@ -1200,6 +1202,7 @@ static bool keep_picture(struct lm_codec *c, uint8_t *const planes[3],
   o->h = h;
   o->pts_us = pts_us;
   o->flags = 0;
+  o->sequence = ++c->output_sequence;
   o->ready = true;
   c->width = w;
   c->height = h;
@@ -1243,8 +1246,9 @@ static bool avcodec_decode_packet(struct lm_codec *c, const uint8_t *data,
   }
   memcpy(pkt + AVPKT_DATA_OFF, &pdata, sizeof pdata);
   memcpy(pkt + AVPKT_SIZE_OFF, &psize, 4);
-  memcpy(pkt + AVPKT_PTS_OFF, &pts_us, 8);
-  memcpy(pkt + AVPKT_DTS_OFF, &pts_us, 8);
+  /* MediaCodec supplies presentation time only. For reordered streams
+   * it is not a decode timestamp. av_init_packet leaves DTS unset. */
+  if (pdata) memcpy(pkt + AVPKT_PTS_OFF, &pts_us, sizeof pts_us);
 
   int got = 0;
   int used = av.decode_video2(c->vctx, c->vframe, &got, pkt);
@@ -1411,6 +1415,7 @@ static void *codec_thread_main(void *arg)
       pthread_mutex_lock(&c->mu);
       if (epoch != c->epoch) continue;
       if (!got || !avcodec_keep_frame(c)) c->drained = true;
+      lm_media_wake();
       pthread_cond_broadcast(&c->cv);
       continue;
     }
@@ -1665,12 +1670,7 @@ static bool decode_aac(struct lm_codec *c, const uint8_t *data, size_t len,
     return false;
   }
 
-  struct lm_outbuf *o = NULL;
-  for (int i = 0; i < LM_OUT_BUFS; ++i)
-    if (!c->out[i].busy && !c->out[i].ready) {
-      o = &c->out[i];
-      break;
-    }
+  struct lm_outbuf *o = free_outbuf(c);
   if (!o) {
     free(buf);
     return true;
@@ -1698,6 +1698,7 @@ static bool decode_aac(struct lm_codec *c, const uint8_t *data, size_t len,
   o->w = o->h = 0;
   o->pts_us = pts_us;
   o->flags = 0;
+  o->sequence = ++c->output_sequence;
   o->ready = true;
   if (c->rate != rate || c->channels != ch)
     fprintf(stderr, "[media] AAC %d Hz, %d channel(s)\n", rate, ch);
@@ -1832,7 +1833,8 @@ bool lm_codec_dequeue_ready(struct lm_codec *c, bool output)
   if (output) {
     ready |= !c->announced_format && (c->video ? c->width : c->rate) > 0;
     ready |= c->got_eos && !c->sent_eos &&
-             (!c->vctx || (!c->pending_decodes && c->drained));
+             (!c->vctx || (!c->pending_decodes && c->drained)) &&
+             free_outbuf(c) != NULL;
     for (int i = 0; !ready && i < LM_OUT_BUFS; ++i)
       ready = c->out[i].ready && !c->out[i].busy;
   } else if (codec_input_credit(c) > 0) {
@@ -1957,17 +1959,23 @@ static int codec_dequeue_output_locked(struct lm_codec *c, int64_t *pts_us,
     return LM_INFO_OUTPUT_FORMAT_CHANGED;
   }
 
+  /* Buffer indices are reused as soon as the caller releases them. */
+  int oldest = -1;
   for (int i = 0; i < LM_OUT_BUFS; ++i) {
     if (!c->out[i].ready || c->out[i].busy) continue;
-    c->out[i].busy = true;
-    c->out[i].ready = false;
-    if (pts_us) *pts_us = c->out[i].pts_us;
-    if (size) *size = (int)c->out[i].len;
-    if (flags) *flags = c->out[i].flags;
+    if (oldest < 0 || c->out[i].sequence < c->out[oldest].sequence) oldest = i;
+  }
+  if (oldest >= 0) {
+    struct lm_outbuf *o = &c->out[oldest];
+    o->busy = true;
+    o->ready = false;
+    if (pts_us) *pts_us = o->pts_us;
+    if (size) *size = (int)o->len;
+    if (flags) *flags = o->flags;
     if (trace_media())
       fprintf(stderr, "[media] dequeueOutput idx=%d size=%d pts=%lld\n",
-              i, (int)c->out[i].len, (long long)c->out[i].pts_us);
-    return i;
+              oldest, (int)o->len, (long long)o->pts_us);
+    return oldest;
   }
 
   /* Pictures libavcodec holds back for B-frame reordering are pulled by the
@@ -1983,6 +1991,7 @@ static int codec_dequeue_output_locked(struct lm_codec *c, int64_t *pts_us,
       c->sent_eos = true;
       c->out[i].busy = true;
       c->out[i].len = 0;
+      c->out[i].pts_us = 0;
       c->out[i].flags = LM_BUFFER_FLAG_END_OF_STREAM;
       if (flags) *flags = LM_BUFFER_FLAG_END_OF_STREAM;
       return i;

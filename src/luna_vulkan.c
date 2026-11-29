@@ -1325,8 +1325,10 @@ static void h_queue_present(HostCallArgs *a, uintptr_t idx)
       pthread_mutex_unlock(&g_queue_mu);
     }
     if (r == VK_SUCCESS) {
-      r = wait(sc->dev, 1, &sc->fence, VK_TRUE, 2000000000ull);
-      reset(sc->dev, 1, &sc->fence);
+      /* The next present reuses this fence and the mapped buffer.  Only
+       * reset after the GPU has finished accessing both. */
+      r = wait(sc->dev, 1, &sc->fence, VK_TRUE, UINT64_MAX);
+      if (r == VK_SUCCESS) r = reset(sc->dev, 1, &sc->fence);
     }
     if (r == VK_SUCCESS) {
       const bool bgra = sc->format == VK_FORMAT_B8G8R8A8_UNORM ||

@@ -930,6 +930,8 @@ static bool kf_rsa_public_spec(struct dvm *vm, dvm_ref spec,
   RETL(key_make(vm,kf_key_class("RSA",2),encoded,"RSA",2));
 }
 
+static bool kf_ec_public_spec(struct dvm *vm, dvm_ref spec, union dvm_value *out);
+
 /* generatePrivate / generatePublic: the spec's bytes become the key's encoded
  * form; OpenSSL parses them when the cipher is used, which is where a
  * malformed key should surface. */
@@ -947,6 +949,9 @@ static bool kf_generate(struct dvm *vm, dvm_ref self,
       dvm__class_assignable(vm,spec_class,
                             dvm__class_by_desc(vm,"Ljava/security/spec/RSAPublicKeySpec;")))
     return kf_rsa_public_spec(vm,ARG(0).l,out);
+  if (kind == 2 && alg_name && !strcasecmp(alg_name, "EC") &&
+      object_is_a(vm, ARG(0).l, "Ljava/security/spec/ECPublicKeySpec;"))
+    return kf_ec_public_spec(vm, ARG(0).l, out);
   if (!enc.l) {
     if (getenv("LUNARIA_DVM_TRACE")) {
       struct dvm_class *spec = dvm_object_class(vm, ARG(0).l);
@@ -3135,6 +3140,98 @@ static bool ec_store_group(struct dvm *vm,dvm_ref generator,EC_GROUP *group)
     .l=bytes
   });
 }
+
+static bool ec_public_spec_init(struct dvm *vm, dvm_ref self,
+                                const union dvm_value *args, int nargs, union dvm_value *out)
+{
+  if (!ARG(0).l || !ARG(1).l) {
+    dvm__throw(vm, "java/lang/NullPointerException", !ARG(0).l ? "w" : "params");
+    return false;
+  }
+  union dvm_value x = {0};
+  (dvm_get_field)(vm, ARG(0).l, "x", "Ljava/math/BigInteger;", &x);
+  if (!x.l) {
+    dvm__throw(vm, "java/lang/IllegalArgumentException", "Point at infinity");
+    return false;
+  }
+  (dvm_set_field)(vm, self, "w", "Ljava/security/spec/ECPoint;", ARG(0));
+  (dvm_set_field)(vm, self, "params", "Ljava/security/spec/ECParameterSpec;", ARG(1));
+  RETV();
+}
+
+static bool ec_public_spec_value(struct dvm *vm, dvm_ref self,
+                                 const union dvm_value *args, int nargs, union dvm_value *out)
+{
+  (void)args;
+  (void)nargs;
+  if (!strcmp(builtin_name(), "getW"))
+    return (dvm_get_field)(vm, self, "w", "Ljava/security/spec/ECPoint;", out);
+  return (dvm_get_field)(vm, self, "params", "Ljava/security/spec/ECParameterSpec;", out);
+}
+
+static bool kf_ec_public_spec(struct dvm *vm, dvm_ref spec, union dvm_value *out)
+{
+  union dvm_value w = {0}, params = {0};
+  (dvm_get_field)(vm, spec, "w", "Ljava/security/spec/ECPoint;", &w);
+  (dvm_get_field)(vm, spec, "params", "Ljava/security/spec/ECParameterSpec;", &params);
+  EC_GROUP *group = ec_group_from_spec(vm, params.l);
+  EC_POINT *point = group ? EC_POINT_new(group) : NULL;
+  BIGNUM *x = ec_bn_field(vm, w.l, "x"), *y = ec_bn_field(vm, w.l, "y");
+  const BIGNUM *field = group ? EC_GROUP_get0_field(group) : NULL;
+  unsigned char *octets = NULL, *der = NULL;
+  size_t length = 0;
+  int der_size = 0;
+  if (point && x && y && field && !BN_is_negative(x) && !BN_is_negative(y) &&
+      BN_cmp(x, field) < 0 && BN_cmp(y, field) < 0 &&
+      EC_POINT_set_affine_coordinates(group, point, x, y, NULL))
+    length = EC_POINT_point2buf(group, point, POINT_CONVERSION_UNCOMPRESSED, &octets, NULL);
+
+  X509_PUBKEY *spki = length && length <= INT_MAX ? X509_PUBKEY_new() : NULL;
+  if (spki) {
+    const int nid = EC_GROUP_check_named_curve(group, 0, NULL);
+    ASN1_OBJECT *algorithm = OBJ_dup(OBJ_nid2obj(NID_X9_62_id_ecPublicKey));
+    ASN1_OBJECT *named = nid > 0 ? OBJ_dup(OBJ_nid2obj(nid)) : NULL;
+    ASN1_STRING *explicit_params = NULL;
+    if (nid <= 0) {
+      unsigned char *parameters = NULL;
+      const int size = i2d_ECPKParameters(group, &parameters);
+      explicit_params = size > 0 ? ASN1_STRING_type_new(V_ASN1_SEQUENCE) : NULL;
+      if (explicit_params) ASN1_STRING_set0(explicit_params, parameters, size);
+      else OPENSSL_free(parameters);
+    }
+    if (algorithm && (named || explicit_params) &&
+        X509_PUBKEY_set0_param(spki, algorithm, named ? V_ASN1_OBJECT : V_ASN1_SEQUENCE,
+                              named ? (void *)named : (void *)explicit_params, octets, (int)length)) {
+      octets = NULL;
+      der_size = i2d_X509_PUBKEY(spki, &der);
+    } else {
+      ASN1_OBJECT_free(algorithm);
+      ASN1_OBJECT_free(named);
+      ASN1_STRING_free(explicit_params);
+    }
+  }
+  BN_free(x);
+  BN_free(y);
+  EC_POINT_free(point);
+  EC_GROUP_free(group);
+  X509_PUBKEY_free(spki);
+  OPENSSL_free(octets);
+  const unsigned char *cursor = der;
+  EVP_PKEY *key = der_size > 0 ? d2i_PUBKEY(NULL, &cursor, der_size) : NULL;
+  EVP_PKEY_CTX *check = key ? EVP_PKEY_CTX_new(key, NULL) : NULL;
+  bool valid = check && EVP_PKEY_public_check(check) > 0;
+  EVP_PKEY_CTX_free(check);
+  EVP_PKEY_free(key);
+  if (!valid) {
+    OPENSSL_free(der);
+    dvm__throw(vm, "java/security/spec/InvalidKeySpecException", "Invalid EC public point or parameters");
+    return false;
+  }
+  dvm_ref encoded = make_bytes(vm, der, (uint32_t)der_size);
+  OPENSSL_free(der);
+  if (!encoded) return false;
+  RETL(key_make(vm, kf_key_class("EC", 2), encoded, "EC", 2));
+}
 static bool ec_key_number(struct dvm *vm,dvm_ref self,const char *name,union dvm_value *out)
 {
   uint32_t n=0;
@@ -3237,6 +3334,15 @@ static bool ec_key_params(struct dvm *vm,dvm_ref self,const union dvm_value *arg
   RETL(result);
 }
 static const struct rt_field rt_ec_gen_fields[]= {{"name","Ljava/lang/String;"},F_END};
+static const struct rt_field rt_ec_public_spec_fields[] = {
+  {"w", "Ljava/security/spec/ECPoint;"}, {"params", "Ljava/security/spec/ECParameterSpec;"}, F_END
+};
+static const struct rt_method rt_ec_public_spec[] = {
+  M("<init>", "(Ljava/security/spec/ECPoint;Ljava/security/spec/ECParameterSpec;)V", ec_public_spec_init),
+  M("getW", "()Ljava/security/spec/ECPoint;", ec_public_spec_value),
+  M("getParams", "()Ljava/security/spec/ECParameterSpec;", ec_public_spec_value),
+  M_END
+};
 static const struct rt_method rt_ec_gen[]= {M("<init>","(Ljava/lang/String;)V",ec_gen_init),M("getName","()Ljava/lang/String;",ec_name),M_END};
 static const struct rt_field rt_ec_point_fields[]= {{"x","Ljava/math/BigInteger;"},{"y","Ljava/math/BigInteger;"},F_END};
 static const struct rt_method rt_ec_point[]= {M("<init>","(Ljava/math/BigInteger;Ljava/math/BigInteger;)V",ec_point_init),M("getAffineX","()Ljava/math/BigInteger;",ec_value),M("getAffineY","()Ljava/math/BigInteger;",ec_value),M_END};

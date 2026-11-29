@@ -1,17 +1,17 @@
 # Lunaria
 
-### Android apps and games, on your desktop.
+### iOS/Android apps and games, on your desktop.
 
-No Android system image required. ARM32 and ARM64, from the original package.
+No iOS/Android system image required. ARM32 and ARM64, from the original package.
 
 [![License: MPL 2.0](https://img.shields.io/badge/license-MPL--2.0-5b5bd6.svg)](LICENSE)
 [![Guests](https://img.shields.io/badge/guest-ARM32%20%7C%20ARM64-20232a.svg)](#how-it-works)
-[![Engines](https://img.shields.io/badge/engines-Unity%20%7C%20Unreal%20%7C%20native-20232a.svg)](#compatibility)
+[![Engines](https://img.shields.io/badge/engines-Unity%20%7C%20Unreal%20%7C%20native-20232a.svg)](COMPATIBILITY.md)
 [![Sponsor](https://img.shields.io/badge/sponsor-%E2%99%A5-ea4aaa.svg)](https://github.com/sponsors/yui0)
 
-[Install](#install) · [Usage](#usage) · [Gallery](#gallery) · [Compatibility](#compatibility) · [日本語](README.ja.md)
+[Install](#install) · [Usage](#usage) · [Gallery](#gallery) · [Compatibility](COMPATIBILITY.md) · [日本語](README.ja.md)
 
-**Lunaria runs Android apps and games on the desktop without booting Android.**
+**Lunaria runs iOS/Android apps and games on the desktop without booting iOS/Android.**
 It loads the app's own package, executes its ARM32 or ARM64 code with
 [dynarmic](https://github.com/merryhime/dynarmic), and bridges JNI, EGL, OpenGL ES, MediaCodec and other
 Android services to the host. A built-in Dalvik interpreter runs the app's `classes*.dex`.
@@ -19,11 +19,9 @@ Android services to the host. A built-in Dalvik interpreter runs the app's `clas
 Open an `.apk`, `.apkm`, `.xapk`, `.apks`, or `.aab` directly; extraction, split APKs, caching and per-account
 profiles are handled for you. WebView content uses Chrome/Chromium or the bundled [luna-browser](luna-browser/).
 
-**Demonstrated:** Genshin Impact, Ni no Kuni: Cross Worlds, Where Winds Meet (NetEase Messiah engine),
-Gakuen Idolmaster, Magia Exedra (Madoka Magica), Royal Revolt 2, Alchemia Story, Shironeko Project, Kikyu! Aeronaut (a 2013 ARM32 APK), Layton Brothers:
-Mystery Room, Black Clover: Asta Fight, Kingdoms & Lords, other Unity and Unreal titles,
-and Java apps such as TVer (full-episode playback), WhatsApp, LINE, TumuTumu and APKPure.
-See [Compatibility](#compatibility) for exact stages and limits.
+<a id="compatibility"></a>
+
+The [compatibility list](COMPATIBILITY.md) records the stages reached and known limits for each tested Android and iOS title.
 
 > [!IMPORTANT]
 > **Experimental software.** Lunaria is a compatibility layer, not a complete Android emulator.
@@ -213,15 +211,24 @@ Lunaria presents a Pixel-like device to the app, including `com.google.android.g
 - **Sign-in environments:** **Sign in to a new environment…** creates `system/gms/gms-N/`, which any app can reuse. Select one from the menu or with `LUNARIA_GMS_PROFILE=gms-2`; restart the app afterward. This is independent of `--profile`.
 - **Service hosting:** a Service of another installed package is bound in that package's own process (`LUNARIA_SERVICE_HOSTS=com.android.vending,com.google.android.gms`).
 - **Without GMS:** drop them from the ledger with `LUNARIA_PACKAGES=default;-com.google.android.gms;-com.google.android.gsf` for a device that has none.
-- **Limits:** Google Play billing is not supported (Genshin Impact, for example). Results depend on the title; see [Compatibility](#compatibility).
+- **Limits:** Google Play billing is not supported (Genshin Impact, for example). Results depend on the title; see [Compatibility](COMPATIBILITY.md).
 
 See `lunaria.conf.sample` for the full set of package and service-host options.
 
 ## Gallery
 
+### Ms. PAC-MAN on iOS
+
+<p align="center">
+  <img src="shots/ms-pac-man-title.png" width="32%" alt="Ms. PAC-MAN title screen with the yellow arcade logo on a blue starburst">
+  <img src="shots/ms-pac-man-stage-1.png" width="32%" alt="Ms. PAC-MAN crossing the orange maze in stage 1, with ghosts in pursuit and a score of 190">
+</p>
+
+Lunaria runs the unmodified **Ms. PAC-MAN 4.1.2** IPA. Swipe to steer through the maze and collect dots.
+
 ### Java apps: TVer plays video
 
-Lunaria runs app dex bytecode and implements Android views, layouts, text, resources and lifecycle on the host. **TVer 6.40.0** goes from the welcome screen through the home feed (with video tiles) into episode details, the ad break, and full-episode playback from its unmodified XAPK. Startup is heavy and a few screens keep layout gaps.
+Lunaria runs app dex bytecode and implements Android views, layouts, text, resources and lifecycle on the host. **TVer 6.40.0** goes from the welcome screen through the home feed (with video tiles) into episode details, the ad break, and full-episode playback from its unmodified XAPK.
 
 <p align="center">
   <img src="shots/tver-playback.png" width="26%" alt="TVer playing an episode of The Apothecary Diaries: the video frame above the episode title, broadcast dates, and Watch Later / Favorite buttons in Japanese">
@@ -358,10 +365,7 @@ Unreal Engine 4: login and server selection through character creation, the star
 ### Magia Exedra (まどか☆マギカ Magia Exedra)
 
 Unity IL2CPP with CRIWARE and the SPARKGEAR SDK, `arm64-v8a`, version **3.24.5**, **1024 × 576**. The title screen, first asset download,
-opening movie, 3D field and battle scenes with the touch HUD render, and taps reach the game. This title drove several fixes: the
-`MotionEvent.getDevice()` input source Unity uses to classify taps, a stack for CRI's host-driven audio thread, and two JNI handle bugs
-(a freed local reference reused by another thread, and a stale handle that kept the game's request signing from ever completing).
-Rendering used to stall in about half of runs; it did not in 30+ runs after the fix.
+opening movie, 3D field and battle scenes with the touch HUD render, and taps reach the game.
 
 <p align="center">
   <img src="shots/madoka-exedra-title.png" width="48%" alt="Magia Exedra title screen, the pink Madoka Magica logo above TAP TO START, version 3.24.5">
@@ -376,6 +380,20 @@ Rendering used to stall in about half of runs; it did not in 30+ runs after the 
 </p>
 
 <p align="center"><sub>Title · opening movie while assets download · battle skill cut-in · 3D field</sub></p>
+
+Madoka’s bow attack and Homura’s cutscene render at 1024 × 576. The post-battle Result screen shows player level 2 and 22 XP earned.
+
+<p align="center">
+  <img src="shots/madoka-exedra-bow.png" width="48%" alt="Madoka draws her glowing pink bow in battle, with party portraits and skill controls visible">
+  &nbsp;
+  <img src="shots/madoka-exedra-rooftop.png" width="48%" alt="Homura crouches on a ledge above a street filled with purple mist">
+</p>
+
+<p align="center">
+  <img src="shots/madoka-exedra-homura.png" width="48%" alt="Close-up of Homura in violet light">
+  &nbsp;
+  <img src="shots/madoka-exedra-result.png" width="48%" alt="Madoka on the Result screen beside player level 2 and 22 experience points earned">
+</p>
 
 ### Where Winds Meet (燕雲十六声)
 
@@ -396,8 +414,6 @@ NDK MediaFormat and the AAC encoder.
 
 白猫プロジェクト 5.62.0 (`jp.colopl.wcat`), Unity 2022.3 IL2CPP, `armeabi-v7a`, portrait `576 × 1024`.
 The title, data-download dialog, START, prologue cutscene and first 3D stage render, and taps reach the game.
-Google Play services are absent, so Firebase reports unavailable; this drove fixes for A32
-`madvise(MADV_DONTNEED)`, separate depth/stencil renderbuffers and missing NEON `VADDHN` instructions.
 
 <p align="center">
   <img src="shots/shironeko-prologue.png" width="26%" alt="Shironeko Project prologue cutscene, with a SKIP button and speech bubbles">
@@ -459,7 +475,7 @@ Google Play services are absent, so Firebase reports unavailable; this drove fix
   <img src="shots/another-eden-dialogue.png" width="48%" alt="Another Eden Japanese dialogue scene, with AUTO and a download indicator">
 </p>
 
-<p align="center"><sub>Another Eden: in-game dialogue renders; loading the game still aborts</sub></p>
+<p align="center"><sub>Another Eden: in-game dialogue renders</sub></p>
 
 <p align="center">
   <img src="shots/bedrock-addons.png" width="30%" alt="A Flutter-based Minecraft Bedrock add-on manager showing Villager Soldier, Dragon Bedrock, Zombie Bedrock and Simple Magnets Bedrock add-ons">
@@ -502,71 +518,6 @@ Gakuen Idolmaster 3.5.3: setup and consent screens, first asset download from th
 </details>
 
 Programmatic taps use `LUNARIA_TOUCH_TEST`: a bare `x,y` is a percentage of the framebuffer (`50,84` = `50%,84%`), `640px,606px` is a guest pixel. GLFW ignores `xdotool` synthetic clicks.
-
-## Compatibility
-
-Results describe **what was actually observed** on particular builds and machines, not a guarantee. Details and launch notes are in [PROGRESS.md](PROGRESS.md).
-
-| Title | Engine / ABI | Current result |
-|---|---|---|
-| **Shironeko Project 5.62.0** | Unity 2022.3 IL2CPP · ARM32 XAPK | Title, data download, START, prologue and first 3D stage; taps work. No GMS, so Firebase is unavailable. |
-| **TumuTumu 12.11.0** | Cocos2dx + LIAPP v5 · AArch64 XAPK | Packed Application and native libraries start; title, terms WebView and LINE login page render. Idles after the first title tap; not playable. |
-| **WhatsApp 2.26.39.74** | Java / dex Android UI · AArch64 XAPK | EULA and phone-number registration (+81 / 日本) render; about 1.4 s startup after indexing the APK once. Account creation untested. |
-| **Ni no Kuni: Cross Worlds** | Unreal Engine 4 · AArch64 XAPK | Linux: login, server and character selection, village, dialogue, voiced cutscenes, field gameplay; SharedPreferences persist. Apple Silicon: 5.04.12 reached the opening movie, 3D intro and terms dialog; later stages unverified. |
-| **Magia Exedra 3.24.5** | Unity IL2CPP (CRIWARE, SPARKGEAR) · AArch64 | Title, first asset download, opening movie, 3D field and battle scenes render; taps work. Rendering stalls (about half of runs before 2026-11-27) and a stale-handle hang at "Now Loading" are fixed; the asset download (about 2.2 GB) is the next step. |
-| **Where Winds Meet** | NetEase Messiah · AArch64 XAPK | Title with resource download, Japanese news, login choice (NetEase / Google / Guest), consent and guide screens, character creation. Gameplay not yet reached; startup videos need Main/High H.264. |
-| **Gakuen Idolmaster 3.5.3** | Unity 6000.0 IL2CPP (Vulkan, CRI) · AArch64 XAPK | Setup and consent screens render; the first asset download from the game CDN starts (~806 MB observed). Gameplay not yet reached. |
-| **Blade & Soul Masia** | Unreal Engine 5 · AArch64 APKS | Opening video completes, title screen appears, accepting the additional-patch prompt starts the download. |
-| **Genshin Impact 7.2.0** | Unity IL2CPP · AArch64 XAPK | Open world on Linux (prologue, Mondstadt, gliding). Login, server and audio settings survive restart; keyboard movement works; about 18–22 fps in the field and 30 fps in menus on one test host. Account WebView opens; Play billing unsupported. |
-| **Royal Revolt 2** | Android game · ABI not recorded | Storybook intro and the first tutorial stage render, Japanese tutorial text included. Further progress unverified. |
-| **Alchemia Story 1.0.154** | Unity IL2CPP · AArch64 APK | Title, Japanese story scenes (landscape and portrait), character-creation room (2026-10-09). |
-| **Kikyu! Aeronaut** | native `armeabi` · ARM32 APK (2013) | Title screen draws and waits for Return. |
-| **Layton Brothers: Mystery Room** | Java / dex Android UI (2013) | Title screen and dialogue scenes render through the Android view layer. |
-| **Between Two Worlds** | Unity 2023 IL2CPP · ARMv7 / AArch64 | ARMv7: playable, reaches the main story scene. AArch64: main menu, recent checks reach language selection at about 70 fps. |
-| **FPSMobile** | Unreal Engine 4 · ARMv7 | FirstPersonExampleMap renders; 16,000+ swaps. |
-| **UnitySampleGame** | Unity · ARMv7 | Start opens the 3D gameplay scene. |
-| **TIME LOCKER** | Unity · ARMv7 | Reaches the portrait tutorial gameplay scene. |
-| **Black Clover: Asta Fight** | Unity IL2CPP · AArch64 XAPK | Base + split load; title, stage selection and gameplay render headlessly. |
-| **Blade & Soul Revolution** | Unreal Engine 4 · AArch64 | Boots to the game's own dialog; without a patch-server route it asks to reconnect. |
-| **Trickcal Chibi+Go 1.6.1** | Unity 6000.3 IL2CPP · ARMv7 XAPK | Terms Activity and server-configuration loading; gameplay unverified. |
-| **Disney Magic Kingdoms 12.1.1c** | Unity · ARMv7 XAPK | Content-verification screen draws; pauses asking its servers for an update. |
-| **Kingdoms & Lords** | Gameloft village builder | Island village, resource counters and dialogue render (2026-11-09); progression unverified. |
-| **TVer 6.40.0** | Java / dex Android UI | Welcome, home feed with playing tiles, episode details and main-feature playback. Heavy startup, some layout gaps. |
-| **LINE 15.15.1** | Java / dex Android UI | Welcome, phone-number registration and country selection (CollapsingToolbar + RecyclerView); scroll, Back and edge-swipe work. News feed and official-account messages render. Authentication beyond registration not reached. |
-| **APKPure 3.20.8002** | Java / dex Android UI | Store, recommendations, details and download manager render; download progress observed, completed install unverified. |
-| **Minecraft Bedrock add-on manager** | Flutter (dex + Skia) · ARM32/ARM64 APK | Startup, START, add-on list and detail WebView; Back returns to the list. The detail CDN answers 404, so add-on content does not load. |
-| **Another Eden** | Native · ARMv7 XAPK | Existing-account load and in-game dialogue screens render; loading the game aborts. |
-| **Daggerfall Unity** | Unity Mono · ARMv7 | Mono starts; rendering not yet working. |
-
-<details>
-<summary><strong>Run the open-source test titles</strong></summary>
-
-**FPSMobile** (Unreal Engine 4) — [Abhishrut/UnrealEngineAndroidSamples](https://github.com/Abhishrut/UnrealEngineAndroidSamples). Put both files in `test/`; a same-directory OBB is found automatically.
-
-```bash
-curl -L -o test/FPSMobile-armv7.apk \
-  "https://raw.githubusercontent.com/Abhishrut/UnrealEngineAndroidSamples/main/FPSMobile-armv7.apk"
-curl -L -o test/main.1.com.YourCompany.FPSMobile.obb \
-  "https://raw.githubusercontent.com/Abhishrut/UnrealEngineAndroidSamples/main/main.1.com.YourCompany.FPSMobile.obb"
-LUNARIA_ARCH=armeabi-v7a ./lunaria test/FPSMobile-armv7.apk
-```
-
-**Between Two Worlds** (Unity 2023 IL2CPP) — [ShutovKS/Between-two-worlds](https://github.com/ShutovKS/Between-two-worlds/releases/tag/1.0.5). The release `.apk` is really an App Bundle; Lunaria reads it directly.
-
-```bash
-make fetch-btw
-LUNARIA_ARCH=armeabi-v7a ./lunaria test/btw-android.apk
-LUNARIA_ARCH=arm64-v8a  ./lunaria test/btw-android.apk
-```
-
-**Daggerfall Unity** (Unity Mono) — [Vwing/daggerfall-unity-android](https://github.com/Vwing/daggerfall-unity-android/releases/tag/v1.1.1.8)
-
-```bash
-make fetch-libunity
-./lunaria test/dfu-mono-32bit.apk
-```
-
-</details>
 
 ## Keyboard controls
 

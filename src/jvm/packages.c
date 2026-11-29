@@ -74,6 +74,7 @@
 struct ledger_row {
   struct lunaria_android_package record;
   char *name;
+  char *shared_user;
   char *source_dir;
   char *data_dir;
   char *lib_dir;
@@ -104,6 +105,8 @@ static int current_package(struct lunaria_android_package *out)
   /* An installed app is FLAG_INSTALLED with code, backup and clearable data.
    * Zero said "not installed, no code" about the package that is running. */
   out->flags = AI_FLAGS_BASE;
+  if (getenv("ANDROID_SYSTEM_SOURCE_DIR")) out->flags |= AI_FLAG_SYSTEM;
+  out->min_sdk = lunaria_app_min_sdk();
   out->target_sdk = lunaria_app_target_sdk();
   return 1;
 }
@@ -129,16 +132,16 @@ static int current_package(struct lunaria_android_package *out)
  */
 static const char kDefaultLedger[] =
   "# <package>                        <uid>  <flags>            <sourceDir> [<versionName>/<versionCode>]\n"
-  "android                            1000   system,queryable   /system/framework/framework-res.apk\n"
-  "com.android.shell                  2000   system             /system/priv-app/Shell/Shell.apk\n"
-  "com.android.settings               1000   system             /system/priv-app/Settings/Settings.apk\n"
+  "android                            1000   system,queryable,shared=android.uid.system /system/framework/framework-res.apk\n"
+  "com.android.shell                  2000   system,shared=android.uid.shell /system/priv-app/Shell/Shell.apk\n"
+  "com.android.settings               1000   system,shared=android.uid.system /system/priv-app/Settings/Settings.apk\n"
   "com.android.systemui               10035  system             /system_ext/priv-app/SystemUI/SystemUI.apk\n"
-  "com.android.providers.settings     1000   system             /system/priv-app/SettingsProvider/SettingsProvider.apk\n"
+  "com.android.providers.settings     1000   system,shared=android.uid.system /system/priv-app/SettingsProvider/SettingsProvider.apk\n"
   "com.android.providers.media.module 10062  system             /apex/com.android.mediaprovider/priv-app/MediaProvider/MediaProvider.apk\n"
   "com.android.vending                10108  system,queryable,updated /product/priv-app/Phonesky/Phonesky.apk 38.5.21-31/83852130\n"
   "com.google.android.webview         10088  system,queryable   /product/app/WebViewGoogle/WebViewGoogle.apk 120.0.6099.230/609923033\n"
-  "com.google.android.gms             10109  system,queryable,updated /product/priv-app/PrebuiltGmsCore/PrebuiltGmsCore.apk 23.50.13/235013000\n"
-  "com.google.android.gsf             10109  system,queryable   /product/priv-app/GoogleServicesFramework/GoogleServicesFramework.apk\n"
+  "com.google.android.gms             10109  system,queryable,updated,shared=com.google.uid.shared /product/priv-app/PrebuiltGmsCore/PrebuiltGmsCore.apk 23.50.13/235013000\n"
+  "com.google.android.gsf             10109  system,queryable,shared=com.google.uid.shared /product/priv-app/GoogleServicesFramework/GoogleServicesFramework.apk\n"
   "com.android.chrome                 10091  system,updated     /product/app/Chrome/Chrome.apk 120.0.6099.230/609923033\n"
   "com.google.android.googlequicksearchbox 10092 system         /product/priv-app/Velvet/Velvet.apk\n"
   "com.google.android.inputmethod.latin    10093 system         /product/app/LatinIMEGooglePrebuilt/LatinIMEGooglePrebuilt.apk\n"
@@ -165,15 +168,19 @@ static const char *guest_root(void)
   return root;
 }
 
+/* The platform image is laid down by the platform, not by the app: /system and
+ * its siblings are root's read-only partitions as the guest sees them, so the
+ * guest-credential mkdir (luna_file_mkdir) would refuse here exactly as it
+ * refuses the app.  This is the device being provisioned, which is host work. */
 static void mkdir_p(char *path)
 {
   for (char *p = path + 1; *p; ++p) {
     if (*p != '/') continue;
     *p = '\0';
-    (void)luna_file_mkdir(path, 0755);
+    (void)mkdir(path, 0755);
     *p = '/';
   }
-  (void)luna_file_mkdir(path, 0755);
+  (void)mkdir(path, 0755);
 }
 
 /* The device's system image is shared by every app of this data folder:
@@ -233,7 +240,10 @@ static void ledger_materialise(const char *guest_path)
 
   if (shared_system_apk(guest_path, host)) return;
   f = fopen(host, "wb");
-  if (!f) return;
+  if (!f) {
+    fprintf(stderr, "[pm] cannot materialise %s: %s\n", host, strerror(errno));
+    return;
+  }
   (void)fwrite(eocd, 1, sizeof eocd, f);
   (void)fclose(f);
 }
@@ -331,16 +341,17 @@ static int row_reserve(void)
   return 1;
 }
 
-static int row_exists(const char *name)
+static struct ledger_row *row_find(const char *name)
 {
   for (size_t i = 0; i < g_nrows; ++i)
-    if (!strcmp(g_rows[i].name, name)) return 1;
-  return 0;
+    if (!strcmp(g_rows[i].name, name)) return &g_rows[i];
+  return NULL;
 }
 
 /* One ledger line:  <package> [uid] [flags] [sourceDir]
  *
- * flags is a comma-separated subset of {system, queryable, updated} or "-".
+ * flags is a comma-separated subset of {system, queryable, updated,
+ * shared=<shared-user-name>} or "-".
  * Everything after the package name may be left off; the defaults describe an
  * ordinary user-installed app, which is what a bare name in
  * LUNARIA_PACKAGES_EXTRA means. */
@@ -366,7 +377,9 @@ static void ledger_add_line(const char *line, size_t len)
   if (toklen[0] >= sizeof name) return;
   memcpy(name, tok[0], toklen[0]);
   name[toklen[0]] = '\0';
-  if (row_exists(name)) return;
+  struct ledger_row *existing = row_find(name);
+  const char *self = getenv("ANDROID_PACKAGE_NAME");
+  if (existing && (!self || strcmp(name, self))) return;
 
   /* An app uid that no other row claims, for entries that do not state one.
    * FIRST_APPLICATION_UID is 10000; the running app already holds one. */
@@ -376,6 +389,8 @@ static void ledger_add_line(const char *line, size_t len)
 
   int flags = AI_FLAGS_BASE;
   int queryable = 0;
+  const char *shared = NULL;
+  size_t shared_length = 0;
   if (ntok > 2) {
     const char *f = tok[2], *fend = tok[2] + toklen[2];
     while (f < fend) {
@@ -385,8 +400,18 @@ static void ledger_add_line(const char *line, size_t len)
       else if (n == 9 && !memcmp(f, "queryable", 9)) queryable = 1;
       else if (n == 7 && !memcmp(f, "updated", 7))
         flags |= AI_FLAG_UPDATED_SYSTEM_APP;
+      else if (n > 7 && n < 263 && !memcmp(f, "shared=", 7)) {
+        shared = f + 7;
+        shared_length = n - 7;
+      }
       f = comma ? comma + 1 : fend;
     }
+  }
+  if (existing) {
+    /* The running package already owns this row's identity and APK paths. */
+    if (shared && !existing->shared_user && existing->record.uid == uid)
+      existing->shared_user = dup_range(shared, shared_length);
+    return;
   }
 
   char apk[PATH_MAX];
@@ -431,13 +456,15 @@ static void ledger_add_line(const char *line, size_t len)
   row->data_dir = dup_range(data, strlen(data));
   row->lib_dir = dup_range(lib, strlen(lib));
   row->version_name = dup_range(version, strlen(version));
+  row->shared_user = shared ? dup_range(shared, shared_length) : NULL;
   if (!row->name || !row->source_dir || !row->data_dir || !row->lib_dir ||
-      !row->version_name) {
+      !row->version_name || (shared && !row->shared_user)) {
     free(row->name);
     free(row->source_dir);
     free(row->data_dir);
     free(row->lib_dir);
     free(row->version_name);
+    free(row->shared_user);
     return;
   }
   row->force_queryable = queryable;
@@ -450,6 +477,7 @@ static void ledger_add_line(const char *line, size_t len)
   row->record.version_name = row->version_name;
   row->record.version_code = version_code;
   /* A platform package targets the platform it shipped with. */
+  row->record.min_sdk = 1;
   row->record.target_sdk = lunaria_sdk_int();
   ++g_nrows;
 
@@ -509,6 +537,7 @@ static void ledger_remove(const char *name)
     free(g_rows[i].data_dir);
     free(g_rows[i].lib_dir);
     free(g_rows[i].version_name);
+    free(g_rows[i].shared_user);
     memmove(&g_rows[i], &g_rows[i + 1], (g_nrows - i - 1) * sizeof *g_rows);
     --g_nrows;
     return;
@@ -661,11 +690,11 @@ int lunaria_android_package_install(const char *name, uint32_t uid, const char *
 {
   char line[1024], guest[512], host[PATH_MAX], dir[PATH_MAX], *slash;
   ledger_ready();
-  if (!name || !*name || strlen(name) > 200 || row_exists(name)) return 0;
+  if (!name || !*name || strlen(name) > 200 || row_find(name)) return 0;
   char version[256];
-  int version_code = 0, target_sdk = 0;
+  int version_code = 0, min_sdk = 0, target_sdk = 0;
   bool have_manifest = host_apk && host_apk[0] == '/';
-  if (have_manifest && luna_apk_package_version(host_apk,name,&version_code,version,sizeof version,&target_sdk) < 1)
+  if (have_manifest && luna_apk_package_version(host_apk,name,&version_code,version,sizeof version,&min_sdk,&target_sdk) < 1)
     return -1;
   snprintf(guest, sizeof guest, "/data/app/%s/base.apk", name);
   snprintf(line, sizeof line, "%s %u - %s", name, uid, guest);
@@ -683,6 +712,7 @@ int lunaria_android_package_install(const char *name, uint32_t uid, const char *
     row->version_name = copy;
     row->record.version_name = *copy ? copy : NULL;
     row->record.version_code = version_code;
+    row->record.min_sdk = min_sdk;
     row->record.target_sdk = target_sdk;
   }
   if (!host_apk || host_apk[0] != '/') return 1;
@@ -763,6 +793,26 @@ int lunaria_android_package_visible(const struct lunaria_android_package *record
     return 1;
   if (csv_has(getenv("ANDROID_QUERY_PACKAGES"), record->name)) return 1;
   return 0;
+}
+
+const char *lunaria_android_package_uid_name(int uid, char *buffer, size_t capacity)
+{
+  if (uid < 0) return NULL;
+  /* PackageManager resolves an app ID in the calling user's settings. */
+  const int app_id = uid % 100000;
+  ledger_ready();
+  const char *self = getenv("ANDROID_PACKAGE_NAME");
+  const struct ledger_row *own = self ? row_find(self) : NULL;
+  for (size_t i = 0; i < g_nrows; ++i) {
+    const struct ledger_row *row = &g_rows[i];
+    if (row->record.uid != app_id ||
+        (!(own && own->record.uid == app_id) && !lunaria_android_package_visible(&row->record)))
+      continue;
+    if (!row->shared_user) return row->record.name;
+    int n = snprintf(buffer, capacity, "%s:%d", row->shared_user, app_id);
+    return n >= 0 && (size_t)n < capacity ? buffer : NULL;
+  }
+  return NULL;
 }
 
 /* Android's external-source policy is per installed package. Keep it under

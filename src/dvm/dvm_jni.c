@@ -1449,6 +1449,8 @@ static void dvm_fill_registered_application_info(
 {
   union dvm_value v = { .l = dvm_new_string(vm, record->name) };
   (void)(dvm_set_field)(vm, ai, "packageName", "Ljava/lang/String;", v);
+  v.i = record->min_sdk;
+  (void)(dvm_set_field)(vm, ai, "minSdkVersion", "I", v);
   v.i = record->target_sdk;
   (void)(dvm_set_field)(vm, ai, "targetSdkVersion", "I", v);
   v.i = record->uid;
@@ -2322,7 +2324,7 @@ static void collect_managed_bindings(struct dvm *vm,JNIEnv *env)
   static uint64_t last_allocation;
   struct jvm *jvm=jnienv_get_jvm(env);
   uint64_t allocations=0;
-  if (jvm_live_objects(jvm,&allocations)<49152 || allocations-last_allocation<4096) return;
+  if (jvm_live_objects(jvm,&allocations)<(dvm__env("LUNARIA_TRACE_JNI_GC")?1500:49152) || allocations-last_allocation<4096) return;
   last_allocation=allocations;
   struct binding_mark mark={.vm=vm,.frame_cap=16};
   size_t frames=0;
@@ -2369,17 +2371,32 @@ static void collect_managed_bindings(struct dvm *vm,JNIEnv *env)
     if (frame->result) binding_visit((dvm_ref)*frame->result,&mark);
     for (const struct dvm_local_root *root=frame->locals; root; root=root->next) binding_visit(root->ref,&mark);
   }
+  unsigned why[5]={0,0,0,0,0};
   for (dvm_ref ref=1; ref<=vm->heap_size; ++ref) {
     const struct dvm_object *object=dvm__obj(vm,ref);
     if (!object) continue;
     const unsigned owned=object->host_binding_owned ? 1u : 0u;
     bool root=object->pins>owned || object->monitor_depth ||
               (object->data && object->kind!=DVM_OBJ_ARRAY);
+    if (object->host_binding_owned) {
+      why[0]+=object->pins>owned;
+      why[1]+=object->monitor_depth!=0;
+      why[2]+=object->data && object->kind!=DVM_OBJ_ARRAY;
+    }
     if (object->host_handle && wrapper_current(env,object->host_handle,ref) &&
-        jvm_bridge_ref_count(jvm,(jobject)(uintptr_t)object->host_handle)>(int)owned) root=true;
-    if (object->builtin_frame && binding_frame_live(&mark,object->builtin_frame)) root=true;
+        jvm_bridge_ref_count(jvm,(jobject)(uintptr_t)object->host_handle)>(int)owned) {
+      root=true;
+      why[3]+=object->host_binding_owned;
+    }
+    if (object->builtin_frame && binding_frame_live(&mark,object->builtin_frame)) {
+      root=true;
+      why[4]+=object->host_binding_owned;
+    }
     if (root) binding_visit(ref,&mark);
   }
+  if (dvm__env("LUNARIA_TRACE_JNI_GC"))
+    fprintf(stderr,"[dvm-jni] binding roots among owned: pins=%u monitor=%u payload=%u bridge-refs=%u frame=%u\n",
+            why[0],why[1],why[2],why[3],why[4]);
   for (uint32_t cursor=0; cursor<mark.count; ++cursor) {
     const struct dvm_object *object=dvm__obj(vm,mark.work[cursor]);
     if (object->slots && object->cls)
@@ -2825,6 +2842,64 @@ bool dvm_jni_field_signature_mismatch(const char *class_name, const char *name,
   return named && !match;
 }
 
+/* Context.registerReceiver called from native code: the receiver and filter are the host's
+ * objects, and the VM's registry (sticky BATTERY_CHANGED / USB_STATE, delivery to the
+ * receiver) is the one place that answers it.  Returns the sticky Intent or NULL. */
+jobject dvm_jni_register_receiver(JNIEnv *env, jobject receiver, jobject filter)
+{
+  struct dvm *vm = vm_get();
+  if (!vm || dvm_jni_mode() == DVM_JNI_OFF || !env || !filter) return NULL;
+  const unsigned cookie = dvm_gil_enter_from_guest(vm);
+  union dvm_value args[2] = { { .l = receiver ? from_jobject(vm, env, receiver) : 0 },
+                              { .l = from_jobject(vm, env, filter) } };
+  union dvm_value out = { 0 };
+  jobject result = NULL;
+  if (args[1].l &&
+      dvm_runtime_context_broadcast(vm, "registerReceiver",
+                                    "(Landroid/content/BroadcastReceiver;Landroid/content/IntentFilter;)Landroid/content/Intent;",
+                                    0, args, 2, &out) && out.l)
+    result = to_jobject(vm, env, out.l);
+  dvm_gil_leave_to_guest(vm, cookie);
+  return result;
+}
+
+/* GetMethodID / GetStaticMethodID on a class the dex defines: ART resolves the method in
+ * the class, its superclasses and its interfaces and, finding none, returns NULL with
+ * NoSuchMethodError pending.  Native code probes for methods that are not there (a module
+ * checking whether its Java half was modified) and branches on the answer, so inventing an
+ * id for a method no class declares changes what that code concludes.
+ *
+ * True only when the question is settled by the dex: the class is defined by a dex, every
+ * superclass is too (or is java.lang.Object), and no interface the dex does not define could
+ * supply the name.  A platform superclass keeps the old behaviour, since the emulator's table
+ * of platform methods is not complete enough to call a miss there a real miss. */
+bool dvm_jni_method_missing(const char *class_name, const char *name, const char *sig)
+{
+  struct dvm *vm = vm_get();
+  if (!vm || dvm_jni_mode() == DVM_JNI_OFF || !class_name || !name || !sig)
+    return false;
+  const unsigned cookie = dvm_gil_enter_from_guest(vm);
+  bool missing = false;
+  struct dvm_class *cls = dvm_find_class(vm, class_name);
+  if (cls && cls->dex && !cls->external && !cls->synthesized && !cls->is_array &&
+      strcmp(name, "<init>") && strcmp(name, "<clinit>")) {
+    bool settled = true;
+    for (struct dvm_class *c = cls; c && settled; c = c->super) {
+      if (!c->dex && strcmp(c->name, "java/lang/Object")) settled = false;
+      for (int i = 0; i < c->nifaces && settled; ++i)
+        if (!c->ifaces[i] || !c->ifaces[i]->dex) {
+          /* A platform interface supplies abstract methods the class itself implements,
+           * so only the names it declares could be missing here; the dex class declares
+           * those.  Anything the emulator implements for it is looked up below. */
+          if (c->ifaces[i] && dvm_find_method(vm, c->ifaces[i], name, sig)) settled = false;
+        }
+    }
+    missing = settled && !dvm_find_method(vm, cls, name, sig);
+  }
+  dvm_gil_leave_to_guest(vm, cookie);
+  return missing;
+}
+
 bool dvm_jni_static_field_locked(JNIEnv *env, jclass cls_ref, jfieldID field, bool set,
                                  uint64_t *bits)
 {
@@ -3128,6 +3203,29 @@ bool dvm_jni_quick_invoke(JNIEnv *env, jmethodID method, dvm_ref self,
   return good;
 }
 
+bool dvm_jni_monitor(JNIEnv *env, jobject object, bool enter, jint *result)
+{
+  struct dvm *vm = vm_get();
+  if (!vm) return false;
+  JNIEnv *saved_env = g_env;
+  g_env = env;
+  g_env_any = env;
+  unsigned cookie = dvm_gil_enter_from_guest(vm);
+  dvm_ref ref = from_jobject(vm, env, object);
+  dvm_pin(vm, ref);
+  bool ok = enter ? dvm__monitor_enter(vm, ref) : dvm__monitor_exit(vm, ref);
+  dvm_unpin(vm, ref);
+  if (!ok && dvm_exception(vm)) {
+    jthrowable exception = (jthrowable)to_jobject(vm, env, dvm_exception(vm));
+    dvm_clear_exception(vm);
+    if (exception) (*env)->Throw(env, exception);
+  }
+  *result = ok ? JNI_OK : JNI_ERR;
+  dvm_gil_leave_to_guest(vm, cookie);
+  g_env = saved_env;
+  return true;
+}
+
 void dvm_jni_shutdown(void)
 {
   /* Do not initialize a VM just to shut the process down. All callbacks must
@@ -3157,30 +3255,6 @@ bool dvm_jni_method_in_dex(const char *class_name, const char *method,
   unsigned cookie = dvm_gil_enter_from_guest(vm);
   bool r = dvm_jni_method_in_dex_locked(class_name, method, sig);
   dvm_gil_leave_to_guest(vm, cookie);
-  return r;
-}
-
-bool dvm_jni_add_dex_memory_locked(const void *data, size_t len, const char *name)
-{
-  struct dvm *vm = vm_get();
-  return vm && dvm_add_dex_memory(vm, data, len, name);
-}
-
-/* Bumped whenever a dex arrives.  Callers that memoise anything derived from
- * the class hierarchy — jvm_wrap_method()'s stub resolution walks it — compare
- * this and drop what they cached. */
-static unsigned g_dex_epoch;
-unsigned dvm_jni_dex_epoch(void) {
-  return g_dex_epoch;
-}
-
-bool dvm_jni_add_dex_memory(const void *data, size_t len, const char *name)
-{
-  struct dvm *vm = vm_get();
-  unsigned cookie = dvm_gil_enter_from_guest(vm);
-  bool r = dvm_jni_add_dex_memory_locked(data, len, name);
-  dvm_gil_leave_to_guest(vm, cookie);
-  if (r) ++g_dex_epoch;
   return r;
 }
 

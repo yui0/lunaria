@@ -1,3 +1,4 @@
+#include <unistd.h>
 /*
  * Copyright © 2026 Yuichiro Nakada / Project Lunaria
  *
@@ -110,6 +111,15 @@ static bool dex_parse_header(struct dex_file *d)
 bool dex_open_memory(struct dex_file *d, const uint8_t *data, size_t len,
                      const char *path)
 {
+  /* LUNARIA_DUMP_DEX=<dir>: every dex the VM loads, as <dir>/<n>.dex, for offline reading. */
+  if (const char *dump = getenv("LUNARIA_DUMP_DEX")) {
+    static int seq;
+    char path[4096];
+    snprintf(path, sizeof path, "%s/%d-%d.dex", dump, (int)getpid(), seq++);
+    FILE *f = fopen(path, "wb");
+    if (f) { (void)fwrite(data, 1, len, f); (void)fclose(f); }
+  }
+
   memset(d, 0, sizeof *d);
   d->p = data;
   d->len = len;

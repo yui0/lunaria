@@ -927,7 +927,7 @@ int lunaria_app_target_sdk(void)
 /* See jvm.h: the device spelling of this install.  The installer segment
  * matches what the module list already reports for the app's libraries. */
 static void android_install_token(const char *label, const char *pkg,
-                                  char out[12])
+                                  char out[23])
 {
   static const char alphabet[] =
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
@@ -948,14 +948,17 @@ static void android_install_token(const char *label, const char *pkg,
       h ^= *s;
       h *= UINT64_C(1099511628211);
     }
-  for (unsigned i = 0; i < 11; ++i) {
+  /* PackageManagerService names the directory with 16 random bytes in URL-safe base64:
+   * 22 characters before the "==" padding.  16 bytes are 128 bits and 22 characters carry
+   * 132, so the last character holds only two bits and is one of A, Q, g, w. */
+  for (unsigned i = 0; i < 22; ++i) {
     h ^= h >> 12;
     h ^= h << 25;
     h ^= h >> 27;
     h *= UINT64_C(2685821657736338717);
-    out[i] = alphabet[h & 63u];
+    out[i] = i == 21 ? "AQgw"[(h >> 8) & 3u] : alphabet[h & 63u];
   }
-  out[11] = '\0';
+  out[22] = '\0';
 }
 
 const char *lunaria_android_apk_dir(void)
@@ -963,7 +966,7 @@ const char *lunaria_android_apk_dir(void)
   static char dir[PATH_MAX];
   const char *pkg = getenv("ANDROID_PACKAGE_NAME");
   if (!dir[0]) {
-    char installer[12], instance[12];
+    char installer[23], instance[23];
     pkg = (pkg && *pkg) ? pkg : "com.lunaria.app";
     android_install_token("installer", pkg, installer);
     android_install_token("instance", pkg, instance);
@@ -975,6 +978,8 @@ const char *lunaria_android_apk_dir(void)
 
 const char *lunaria_android_apk_path(void)
 {
+  const char *system_source = getenv("ANDROID_SYSTEM_SOURCE_DIR");
+  if (system_source && *system_source) return system_source;
   static char path[PATH_MAX];
   if (!path[0]) snprintf(path, sizeof path, "%s/base.apk", lunaria_android_apk_dir());
   return path;
@@ -1514,39 +1519,46 @@ android_content_Context_getExternalCacheDir(JNIEnv *env, jobject object, va_list
   return jvm_cached_object_init(env, &sv, "java/io/File", cached_file_initialize, &spec);
 }
 
-/* Context.getDir(name, mode) → File for app_<name> under the files dir.
- * libgpg uses getDir(".gpg.classloader", MODE_PRIVATE) to extract an embedded
- * classes jar; returning NULL made "Error emptying previous jar directory".
- * Prefer the arm_exec CallObjectMethod special-case (passes name); this stub
- * covers host-side calls that supply a real va_list. */
+jobject
+jni_context_get_dir(JNIEnv *env, jstring name, jint mode)
+{
+  if (lunaria_app_target_sdk() >= 24 && (mode & 3)) {
+    (*env)->ThrowNew(env, (*env)->FindClass(env, "java/lang/SecurityException"),
+                     (mode & 1) ? "MODE_WORLD_READABLE no longer supported"
+                                : "MODE_WORLD_WRITEABLE no longer supported");
+    return NULL;
+  }
+
+  const char *utf = name ? (*env)->GetStringUTFChars(env, name, NULL) : "null";
+  if (!utf) return NULL;
+  char path[PATH_MAX];
+  const bool invalid = strchr(utf, '/') != NULL;
+  int length = snprintf(path, sizeof path, "%s/app_%s", lunaria_android_data_path(), utf);
+  if (name) (*env)->ReleaseStringUTFChars(env, name, utf);
+  if (invalid || length < 0 || (size_t)length >= sizeof path) {
+    (*env)->ThrowNew(env, (*env)->FindClass(env, "java/lang/IllegalArgumentException"),
+                     invalid ? "Name contains a path separator" : "Path is too long");
+    return NULL;
+  }
+
+  char mapped[PATH_MAX];
+  const char *host = arm_exec_map_guest_path(path, mapped, sizeof mapped);
+  const unsigned permissions = 0771 | ((mode & 1) ? 0004 : 0) | ((mode & 2) ? 0002 : 0);
+  if (host && luna_file_mkdir(host, permissions) == 0)
+    (void)luna_file_chmodat(LUNA_AT_FDCWD, host, permissions, 0);
+  jobject file = (*env)->AllocObject(env, (*env)->FindClass(env, "java/io/File"));
+  jni_file_set_path(file, path);
+  return file;
+}
+
 jobject
 android_content_Context_getDir(JNIEnv *env, jobject object, va_list args)
 {
   assert(env && object);
-  char namebuf[256];
-  snprintf(namebuf, sizeof namebuf, "%s", "dir");
-  jstring js = NULL;
-  if (JVM_VA_HAS_ARGS(args)) {
-    js = va_arg(args, jstring);
-    (void)va_arg(args, jint); /* mode */
-    if (js) {
-      const char *utf = (*env)->GetStringUTFChars(env, js, NULL);
-      if (utf && *utf)
-        snprintf(namebuf, sizeof namebuf, "%s", utf);
-      if (utf)
-        (*env)->ReleaseStringUTFChars(env, js, utf);
-    }
-  }
-  const char *base = getenv("ANDROID_FILES_DIR");
-  if (!base || !*base)
-    base = "/tmp/lunaria-files";
-  luna_file_mkdir(base, 0755);
-  char path[PATH_MAX];
-  snprintf(path, sizeof path, "%s/app_%s", base, namebuf);
-  luna_file_mkdir(path, 0755);
-  jobject file = (*env)->AllocObject(env, (*env)->FindClass(env, "java/io/File"));
-  jni_file_set_path(file, path);
-  return file;
+  if (!JVM_VA_HAS_ARGS(args)) return NULL;
+  jstring name = va_arg(args, jstring);
+  jint mode = va_arg(args, jint);
+  return jni_context_get_dir(env, name, mode);
 }
 
 jstring
@@ -2762,9 +2774,12 @@ jobject java_lang_Class_getAssets(JNIEnv *env, jobject obj, va_list args)
 jobject
 android_content_Context_registerReceiver(JNIEnv *env, jobject object, va_list args)
 {
-  (void)args;
   if (!env || !object) return NULL;
-  return NULL;
+  jobject receiver = va_arg(args, jobject);
+  jobject filter = va_arg(args, jobject);
+  /* The VM's registry answers with the sticky broadcast a device holds for the filter
+   * (battery, USB state) and null for one it holds none for. */
+  return dvm_jni_register_receiver(env, receiver, filter);
 }
 jobject android_app_Activity_registerReceiver(JNIEnv *env, jobject obj, va_list args)
 {

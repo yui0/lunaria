@@ -479,7 +479,15 @@ build_package() {
 }
 
 # guest 側 AArch64 libm 等。無くても動く (SVC thunk 経由になるだけ) ので失敗は許容
-build_syslib() { make syslib guestlib || warn "syslib/guestlib をビルドできませんでした。無しで同梱します。"; }
+# NDK の取得 (数百 MB) は回線次第で途切れるので、make 側の再試行に加えて数回やり直す。
+build_syslib() {
+  local try
+  for try in 1 2 3; do
+    make syslib guestlib && return 0
+    warn "syslib/guestlib のビルドに失敗 ($try/3)。取得済みの分から再開します。"
+  done
+  warn "syslib/guestlib をビルドできませんでした。無しで同梱します。"
+}
 
 # ビルドツリー直下のアーキ依存成果物を消す (ネイティブ/クロスの混在防止)
 # runtime/framework-res は取得物でありビルド成果物ではないので残す

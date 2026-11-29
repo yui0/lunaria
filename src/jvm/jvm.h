@@ -227,6 +227,7 @@ struct lunaria_android_package {
   const char *lib_dir;
   int uid;
   int flags;
+  int min_sdk;
   int target_sdk;
   /* PackageInfo.versionName/versionCode of a ledger package.  NULL for the
    * running app, whose version comes from its own manifest. */
@@ -244,13 +245,14 @@ int lunaria_android_package_at(size_t index,
                                struct lunaria_android_package *out);
 int lunaria_android_package_find(const char *name,
                                  struct lunaria_android_package *out);
+const char *lunaria_android_package_uid_name(int uid, char *buffer, size_t capacity);
 /* Adds an installed package to the ledger (a peer's package, learned over
  * Binder), with its APK at `host_apk` shown at its sourceDir.  A name already
  * present is kept unchanged. */
 int lunaria_android_package_install(const char *name, uint32_t uid, const char *host_apk);
 /* Immutable manifest metadata read by the package registry when installing an APK. */
 int luna_apk_package_version(const char *apk, const char *package, int *code,
-                             char *name, size_t cap, int *target_sdk);
+                             char *name, size_t cap, int *min_sdk, int *target_sdk);
 
 /* Package visibility, as Android 11 defines it for PackageManager queries.
  *
@@ -495,6 +497,7 @@ jnienv_get_jvm(JNIEnv *env);
 
 /* Per-File path storage (java/io/File). jobject handles index this table. */
 void jni_file_set_path(jobject file, const char *path);
+jobject jni_context_get_dir(JNIEnv *env, jstring name, jint mode);
 const char *jni_file_get_path(jobject file);
 void jni_set_current_activity(JNIEnv *env, jobject activity);
 /* Host framework caches own strong JNI globals; every outward result is a
@@ -553,4 +556,5 @@ void jvm_binding_collection_begin(void);
 void jvm_binding_collection_end(void);
 
 /* Atomically release a bridge global only if no native strong reference remains. */
+void jvm_report_live_classes(struct jvm *jvm);
 bool jvm_release_unreachable_binding(struct jvm *jvm,jobject object,bool managed_instance);

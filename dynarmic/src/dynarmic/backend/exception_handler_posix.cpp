@@ -17,6 +17,8 @@
 
 #include <execinfo.h>
 
+#include <algorithm>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <functional>
@@ -50,10 +52,60 @@ struct CodeBlockInfo {
     std::function<FakeCall(u64)> cb;
 };
 
+/* sigaltstack belongs to the thread that installed it. Preserve stacks supplied
+ * by the host runtime and release an owned stack on that same thread. */
+class SignalStack {
+public:
+    bool Ensure() {
+        stack_t current{};
+        if (sigaltstack(nullptr, &current) != 0) {
+            return false;
+        }
+        if (!(current.ss_flags & SS_DISABLE)) {
+            return true;
+        }
+
+        const size_t size = std::max<size_t>(SIGSTKSZ, 2 * 1024 * 1024);
+        void* memory = std::malloc(size);
+        if (!memory) {
+            return false;
+        }
+        stack_t stack{};
+        stack.ss_sp = memory;
+        stack.ss_size = size;
+        if (sigaltstack(&stack, nullptr) != 0) {
+            std::free(memory);
+            return false;
+        }
+        owned = memory;
+        return true;
+    }
+
+    ~SignalStack() {
+        if (!owned) {
+            return;
+        }
+        stack_t current{};
+        if (sigaltstack(nullptr, &current) != 0) {
+            return;
+        }
+        if (!(current.ss_flags & SS_DISABLE) && current.ss_sp == owned) {
+            stack_t disabled{};
+            disabled.ss_flags = SS_DISABLE;
+            if (sigaltstack(&disabled, nullptr) != 0) {
+                return;
+            }
+        }
+        std::free(owned);
+    }
+
+private:
+    void* owned{};
+};
+
 class SigHandler {
 public:
     SigHandler();
-    ~SigHandler();
 
     void AddCodeBlock(CodeBlockInfo info);
     void RemoveCodeBlock(u64 host_pc);
@@ -66,8 +118,6 @@ private:
     }
 
     bool supports_fast_mem = true;
-
-    void* signal_stack_memory = nullptr;
 
     std::vector<CodeBlockInfo> code_block_infos;
     std::mutex code_block_infos_mutex;
@@ -89,15 +139,8 @@ void RegisterHandler() {
 }
 
 SigHandler::SigHandler() {
-    const size_t signal_stack_size = std::max<size_t>(SIGSTKSZ, 2 * 1024 * 1024);
-
-    signal_stack_memory = std::malloc(signal_stack_size);
-
-    stack_t signal_stack;
-    signal_stack.ss_sp = signal_stack_memory;
-    signal_stack.ss_size = signal_stack_size;
-    signal_stack.ss_flags = 0;
-    if (sigaltstack(&signal_stack, nullptr) != 0) {
+    static thread_local SignalStack signal_stack;
+    if (!signal_stack.Ensure()) {
         fmt::print(stderr, "dynarmic: POSIX SigHandler: init failure at sigaltstack\n");
         supports_fast_mem = false;
         return;
@@ -120,10 +163,6 @@ SigHandler::SigHandler() {
         return;
     }
 #endif
-}
-
-SigHandler::~SigHandler() {
-    std::free(signal_stack_memory);
 }
 
 void SigHandler::AddCodeBlock(CodeBlockInfo cbi) {

@@ -51,6 +51,19 @@ char *luna_file_canonical_namespace(const char *path,char *out,size_t capacity,
  * Unmanaged host scratch paths retain host semantics. */
 typedef int (*luna_file_inode_mapper)(const char *,luna_file_info *);
 void luna_file_set_credentials(unsigned uid,unsigned gid,luna_file_inode_mapper mapper);
+/* Mandatory access control, the second check an Android kernel makes after the mode bits:
+ * SELinux can refuse what the owner/group/other bits allow.  The hook gets the path and the
+ * access wanted (4 read, 2 write, 1 search/execute) and returns non-zero to refuse it. */
+typedef int (*luna_file_mac_check)(const char *,int);
+void luna_file_set_mac(luna_file_mac_check check);
+
+/* What a directory looks like to the guest, where the host's backing directory differs from
+ * the device's layout.  hide() names entries of the directory <dir> (a host path) the guest
+ * must not see; extra() names (and gives the d_type of), by index, entries the device has and the host directory lacks
+ * (NULL ends the list). */
+typedef int (*luna_file_dir_hide)(const char *dir,const char *name);
+typedef const char *(*luna_file_dir_extra)(const char *dir,unsigned index,unsigned char *type);
+void luna_file_set_dir_view(luna_file_dir_hide hide,luna_file_dir_extra extra);
 void luna_symlink_set_mapper(luna_symlink_mapper mapper,luna_symlink_mapper reverse);
 int luna_symlink_namespace(const char *path,char *out,size_t capacity,luna_symlink_mapper raw);
 int luna_symlink_create(const char *target,const char *path);
@@ -83,6 +96,7 @@ luna_directory_entry *luna_symlink_directory_read(luna_directory *dir);
 int luna_symlink_directory_close(luna_directory *dir);
 /* Device directories created before Android application processes. */
 int luna_android_fs_prepare(const char *root);
+void luna_android_mount_device(const char *path,luna_file_info *info);
 int luna_android_fs_inode(const char *guest_path, luna_file_info *info);
 /* ---- CA certificates (luna_certs.c) ---- */
 

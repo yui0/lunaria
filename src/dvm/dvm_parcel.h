@@ -20,6 +20,7 @@ enum {
   PARCEL_VAL_SHORT = 5, PARCEL_VAL_LONG = 6, PARCEL_VAL_FLOAT = 7,
   PARCEL_VAL_DOUBLE = 8, PARCEL_VAL_BOOLEAN = 9, PARCEL_VAL_CHARSEQUENCE = 10,
   PARCEL_VAL_LIST = 11, PARCEL_VAL_BYTEARRAY = 13, PARCEL_VAL_STRINGARRAY = 14,
+  PARCEL_VAL_IBINDER = 15,
   PARCEL_VAL_PARCELABLEARRAY = 16, PARCEL_VAL_INTARRAY = 18,
   PARCEL_VAL_LONGARRAY = 19, PARCEL_VAL_BYTE = 20
 };
@@ -989,6 +990,9 @@ static bool parcel_createStringArrayList(struct dvm *vm, dvm_ref self, const uni
 
 /* ---- generic values, Map, List, Bundle ---------------------------------- */
 
+static bool parcel_put_binder(struct dvm *vm, struct rt_parcel *p, dvm_ref binder);
+static dvm_ref parcel_take_binder(struct dvm *vm, struct rt_parcel *p);
+
 static bool parcel_write_value_inner(struct dvm *vm, dvm_ref self, struct rt_parcel *p, dvm_ref v);
 static bool parcel_write_value(struct dvm *vm, dvm_ref self, struct rt_parcel *p, dvm_ref v)
 {
@@ -1193,6 +1197,8 @@ static bool parcel_write_value_inner(struct dvm *vm, dvm_ref self, struct rt_par
     if (parcel_value_is(vm, v, "Landroid/os/Parcelable;"))
       return parcel_put_i32(vm, p, PARCEL_VAL_PARCELABLE) && parcel_write_class_name(vm, p, v) &&
              parcel_write_parcelable_body(vm, self, v, 0);
+    if (parcel_value_is(vm, v, "Landroid/os/IBinder;"))
+      return parcel_put_i32(vm, p, PARCEL_VAL_IBINDER) && parcel_put_binder(vm, p, v);
     if (parcel_value_is(vm, v, "Ljava/lang/CharSequence;")) {
       union dvm_value s = { 0 };
       if (!am_vcall(vm, v, "toString", "()Ljava/lang/String;", NULL, 0, &s)) return false;
@@ -1248,6 +1254,13 @@ static bool parcel_read_value_inner(struct dvm *vm, dvm_ref self, struct rt_parc
     return parcel_take_string(vm, p, out) || !dvm_exception(vm);
   case PARCEL_VAL_BUNDLE:
     return parcel_read_bundle(vm, self, p, out);
+  case PARCEL_VAL_IBINDER:
+    *out = parcel_take_binder(vm, p);
+    if (p->failed) {
+      dvm__throw(vm, "android/os/BadParcelableException", "Invalid Binder in Parcel");
+      return false;
+    }
+    return !dvm_exception(vm);
   case PARCEL_VAL_BYTEARRAY:
     *out = parcel_read_prim_array(vm, p, 'B', 0, &exc);
     return !exc;
@@ -1866,10 +1879,8 @@ static dvm_ref binder_from_handle(int32_t handle)
 /* A flat binder object is tag, handle and the process that owns the handle.  A
  * local binder is owned by this process; a BinderProxy is written back as the
  * remote handle it stands for, so the owner can recognise its own object. */
-static bool parcel_writeStrongBinder(struct dvm *vm, dvm_ref self, const union dvm_value *args, int nargs, union dvm_value *out)
+static bool parcel_put_binder(struct dvm *vm, struct rt_parcel *p, dvm_ref binder)
 {
-  PARCEL_SELF() (void)out;
-  dvm_ref binder = nargs > 0 ? ARG(0).l : 0;
   uint32_t owner = binder_self();
   int32_t handle = 0;
   if (!binder_proxy_identity(vm, binder, &owner, &handle)) handle = binder_handle_for(vm, binder);
@@ -1879,6 +1890,12 @@ static bool parcel_writeStrongBinder(struct dvm *vm, dvm_ref self, const union d
   }
   return parcel_put_i32(vm, p, (int32_t)PARCEL_BINDER_TAG) && parcel_put_i32(vm, p, handle) &&
          parcel_put_i32(vm, p, (int32_t)owner);
+}
+static bool parcel_writeStrongBinder(struct dvm *vm, dvm_ref self, const union dvm_value *args, int nargs, union dvm_value *out)
+{
+  PARCEL_SELF()
+  (void)out;
+  return parcel_put_binder(vm, p, ARG(0).l);
 }
 /* Parcel.writeStrongInterface delegates through IInterface.asBinder(), which
  * may return a BinderProxy rather than the Java interface wrapper itself. */
@@ -1898,18 +1915,22 @@ static bool parcel_writeStrongInterface(struct dvm *vm, dvm_ref self,
   }
   return parcel_writeStrongBinder(vm, self, &binder, 1, out);
 }
-static bool parcel_readStrongBinder(struct dvm *vm, dvm_ref self, const union dvm_value *args, int nargs, union dvm_value *out)
+static dvm_ref parcel_take_binder(struct dvm *vm, struct rt_parcel *p)
 {
-  PARCEL_SELF()
   if ((uint32_t)parcel_take_i32(p) != PARCEL_BINDER_TAG) {
     p->failed = true;
-    RETL(0);
+    return 0;
   }
   const int32_t handle = parcel_take_i32(p);
   const uint32_t owner = (uint32_t)parcel_take_i32(p);
-  if (handle <= 0) RETL(0);
-  if (owner == binder_self()) RETL(binder_from_handle(handle));
-  RETL(binder_proxy_get(vm, owner, handle));
+  if (p->failed || handle <= 0) return 0;
+  if (owner == binder_self()) return binder_from_handle(handle);
+  return binder_proxy_get(vm, owner, handle);
+}
+static bool parcel_readStrongBinder(struct dvm *vm, dvm_ref self, const union dvm_value *args, int nargs, union dvm_value *out)
+{
+  PARCEL_SELF()
+  RETL(parcel_take_binder(vm, p));
 }
 /* Bundle.CREATOR, the Parcelable.Creator every reader of a typed Bundle in a
  * Parcel reaches for (Parcel.createTypedArrayList(Bundle.CREATOR), the AIDL

@@ -31,7 +31,7 @@ typedef struct {
 	int format;
 } AUDIO;
 
-int AUDIO_init(AUDIO *thiz, char *dev, unsigned int freq, int ch, int frames, int flag, int format)
+int AUDIO_init(AUDIO *thiz, const char *dev, unsigned int freq, int ch, int frames, int flag, int format)
 {
 	// Remember the request so AUDIO_reopen() can recreate it later, after
 	// a AUDIO_release() has closed the handle to free up the sound card.

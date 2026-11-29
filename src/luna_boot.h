@@ -114,6 +114,7 @@ int luna_apk_google_profile_create(char *out, size_t cap);
 int luna_apk_system_archive(const char *package, char *out, size_t cap);
 /* Caller owns the returned manifest service table. */
 int luna_apk_service_manifest(const char *apk, char **services, char **providers, char *process, size_t cap);
+int luna_apk_provider_manifest(const char *apk, const char *package, char **providers);
 /* Cached installed-APK activity metadata. Caller owns both returned tables.
  * Rows: name|targetActivity|enabled|exported|processName|permission. */
 int luna_apk_activity_manifest(const char *apk, const char *package,

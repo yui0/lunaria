@@ -6135,6 +6135,37 @@ static bool thread_init_attributes(struct dvm *vm,dvm_ref self)
 
 static void thread_native_publish(struct dvm *, dvm_ref, int, bool);
 
+/* Membership follows the Java thread lifecycle under the VM lock. */
+static void thread_group_link(struct dvm *vm, dvm_ref thread)
+{
+  dvm_ref group = thread_base_get(vm, thread, "group", "Ljava/lang/ThreadGroup;").l;
+  if (!group) {
+    group = thread_group_root(vm);
+    if (!group) return;
+    thread_base_set(vm, thread, "group", "Ljava/lang/ThreadGroup;", (union dvm_value){ .l = group });
+  }
+  thread_base_set(vm, thread, "groupNext", "Ljava/lang/Thread;",
+                  group_base_get(vm, group, "firstThread", "Ljava/lang/Thread;"));
+  group_base_set(vm, group, "firstThread", "Ljava/lang/Thread;", (union dvm_value){ .l = thread });
+}
+
+static void thread_group_unlink(struct dvm *vm, dvm_ref thread)
+{
+  dvm_ref group = thread_base_get(vm, thread, "group", "Ljava/lang/ThreadGroup;").l;
+  if (!group) return;
+  dvm_ref prev = 0;
+  dvm_ref member = group_base_get(vm, group, "firstThread", "Ljava/lang/Thread;").l;
+  while (member && member != thread) {
+    prev = member;
+    member = thread_base_get(vm, member, "groupNext", "Ljava/lang/Thread;").l;
+  }
+  if (!member) return;
+  union dvm_value next = thread_base_get(vm, thread, "groupNext", "Ljava/lang/Thread;");
+  if (prev) thread_base_set(vm, prev, "groupNext", "Ljava/lang/Thread;", next);
+  else group_base_set(vm, group, "firstThread", "Ljava/lang/Thread;", next);
+  thread_base_set(vm, thread, "groupNext", "Ljava/lang/Thread;", (union dvm_value){0});
+}
+
 void dvm__thread_set_state(struct dvm *vm, dvm_ref thread,
                            enum dvm_thread_state state)
 {
@@ -6144,7 +6175,10 @@ void dvm__thread_set_state(struct dvm *vm, dvm_ref thread,
     .i=state
   });
   thread_native_publish(vm, thread, state == DVM_THREAD_RUNNABLE, false);
+  if (state == DVM_THREAD_RUNNABLE && !thread_base_get(vm, thread, "started", "Z").i)
+    thread_group_link(vm, thread);
   if(state==DVM_THREAD_TERMINATED) {
+    thread_group_unlink(vm, thread);
     thread_base_set(vm,thread,"group","Ljava/lang/ThreadGroup;",(union dvm_value) {
       0
     });
@@ -17125,6 +17159,9 @@ static const struct rt_method rt_throwable[] = {
   M("<init>", "(Ljava/lang/String;)V", th_init),
   M("<init>", "(Ljava/lang/String;Ljava/lang/Throwable;)V", th_init),
   M("<init>", "(Ljava/lang/Throwable;)V", th_init),
+  /* protected since API 24: the four constructors above plus this one are what
+   * Throwable.class.getDeclaredConstructors() counts on a device. */
+  M("<init>", "(Ljava/lang/String;Ljava/lang/Throwable;ZZ)V", th_init),
   M("getMessage", "()Ljava/lang/String;", th_getMessage),
   M("getLocalizedMessage", "()Ljava/lang/String;", th_getMessage),
   M("toString", "()Ljava/lang/String;", th_toString),
@@ -17338,7 +17375,10 @@ dvm_ref dvm__current_thread(struct dvm *vm)
   if (!token || !slot) return main_thread_of(vm);
   struct dvm_attached_thread *state = &vm->native_threads[slot];
   if (!state->thread || state->token != token) {
-    if (state->thread) dvm_unpin(vm, state->thread);
+    if (state->thread) {
+      dvm__thread_set_state(vm, state->thread, DVM_THREAD_TERMINATED);
+      dvm_unpin(vm, state->thread);
+    }
     state->thread = dvm_new_object(vm, dvm__class_by_desc(vm, "Ljava/lang/Thread;"));
     state->token = token;
     if (state->thread) {
@@ -17491,28 +17531,94 @@ static bool tg_get_parent(struct dvm *vm, dvm_ref self, const union dvm_value *a
   RETL(p.l);
 }
 
+static dvm_ref tg_next_group(struct dvm *vm, dvm_ref root, dvm_ref group, bool recurse)
+{
+  if (recurse || group == root) {
+    dvm_ref child = group_base_get(vm, group, "firstChild", "Ljava/lang/ThreadGroup;").l;
+    if (child) return child;
+  }
+  while (group != root) {
+    dvm_ref sibling = group_base_get(vm, group, "nextSibling", "Ljava/lang/ThreadGroup;").l;
+    if (sibling) return sibling;
+    group = group_base_get(vm, group, "parent", "Ljava/lang/ThreadGroup;").l;
+  }
+  return 0;
+}
+
+static bool tg_enumerate_groups(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                                int nargs, union dvm_value *out)
+{
+  dvm_ref *items = NULL;
+  uint32_t capacity = INT32_MAX;
+  if (nargs) {
+    if (!args[0].l) {
+      dvm__throw(vm, "java/lang/NullPointerException", "list");
+      return false;
+    }
+    items = dvm_array_data(vm, args[0].l);
+    capacity = dvm_array_length(vm, args[0].l);
+  }
+  bool recurse = nargs < 2 || args[1].i;
+  uint32_t count = 0;
+  dvm_ref group = self;
+  while (count < capacity && (group = tg_next_group(vm, self, group, recurse))) {
+    if (items) items[count] = group;
+    ++count;
+  }
+  RETI((int32_t)count);
+}
+
+static bool tg_enumerate_threads(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                                  int nargs, union dvm_value *out)
+{
+  dvm_ref *items = NULL;
+  struct dvm_class *element = NULL;
+  uint32_t capacity = INT32_MAX;
+  if (nargs) {
+    if (!args[0].l) {
+      dvm__throw(vm, "java/lang/NullPointerException", "list");
+      return false;
+    }
+    struct dvm_object *array = dvm__obj(vm, args[0].l);
+    items = dvm_array_data(vm, args[0].l);
+    capacity = dvm_array_length(vm, args[0].l);
+    if (array && array->cls && array->cls->desc[0] == '[')
+      element = dvm__class_by_desc(vm, array->cls->desc + 1);
+  }
+  bool recurse = nargs < 2 || args[1].i;
+  uint32_t count = 0;
+  for (dvm_ref group = self; group && count < capacity;
+       group = recurse ? tg_next_group(vm, self, group, true) : 0) {
+    for (dvm_ref thread = group_base_get(vm, group, "firstThread", "Ljava/lang/Thread;").l;
+         thread && count < capacity;
+         thread = thread_base_get(vm, thread, "groupNext", "Ljava/lang/Thread;").l) {
+      uint64_t token = thread_base_get(vm, thread, "nativeToken", "J").ju;
+      if (token && arm_exec_jni_thread_alive && !arm_exec_jni_thread_alive(token)) continue;
+      if (items) {
+        if (element && !dvm__class_assignable(vm, dvm_object_class(vm, thread), element)) {
+          dvm__throw(vm, "java/lang/ArrayStoreException", "ThreadGroup.enumerate");
+          return false;
+        }
+        items[count] = thread;
+      }
+      ++count;
+    }
+  }
+  RETI((int32_t)count);
+}
+
 static bool tg_max_priority(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
   if(!nargs) RETI(group_priority(vm,self));
   int requested=args[0].i;
   if(requested<1) requested=1;
   if(requested>10) requested=10;
-  dvm_ref group=self;
-  for(;;) {
+  for (dvm_ref group = self; group; group = tg_next_group(vm, self, group, true)) {
     dvm_ref parent=group_base_get(vm,group,"parent","Ljava/lang/ThreadGroup;").l;
     int maximum=parent ? group_priority(vm,parent) : 10;
     group_base_set(vm,group,"maxPriority","I",(union dvm_value) {
       .i=requested<maximum ? requested : maximum
     });
-    dvm_ref child=group_base_get(vm,group,"firstChild","Ljava/lang/ThreadGroup;").l;
-    if(child) {
-      group=child;
-      continue;
-    }
-    while(group!=self && !group_base_get(vm,group,"nextSibling","Ljava/lang/ThreadGroup;").l)
-      group=group_base_get(vm,group,"parent","Ljava/lang/ThreadGroup;").l;
-    if(group==self) break;
-    group=group_base_get(vm,group,"nextSibling","Ljava/lang/ThreadGroup;").l;
   }
   RETV();
 }
@@ -17522,12 +17628,19 @@ static const struct rt_method rt_thread_group[] = {
   M("<init>", "(Ljava/lang/ThreadGroup;Ljava/lang/String;)V", tg_init),
   M("getName", "()Ljava/lang/String;", tg_get_name),
   M("getParent", "()Ljava/lang/ThreadGroup;", tg_get_parent),
+  M("activeCount", "()I", tg_enumerate_threads),
+  M("enumerate", "([Ljava/lang/Thread;)I", tg_enumerate_threads),
+  M("enumerate", "([Ljava/lang/Thread;Z)I", tg_enumerate_threads),
+  M("activeGroupCount", "()I", tg_enumerate_groups),
+  M("enumerate", "([Ljava/lang/ThreadGroup;)I", tg_enumerate_groups),
+  M("enumerate", "([Ljava/lang/ThreadGroup;Z)I", tg_enumerate_groups),
   M("getMaxPriority", "()I", tg_max_priority),
   M("setMaxPriority", "(I)V", tg_max_priority),
   M_END,
 };
 
 static const struct rt_field rt_thread_group_fields[] = {
+  { "firstThread", "Ljava/lang/Thread;" },
   {"maxPriority","I"},{"firstChild","Ljava/lang/ThreadGroup;"},{"nextSibling","Ljava/lang/ThreadGroup;"},
   { "name", "Ljava/lang/String;" },
   { "parent", "Ljava/lang/ThreadGroup;" },
@@ -17802,6 +17915,7 @@ static const struct rt_field rt_thread_fields[] = {
   { "strictPolicy", "Landroid/os/StrictMode$ThreadPolicy;" },
   { "target", "Ljava/lang/Runnable;" },
   { "group", "Ljava/lang/ThreadGroup;" },
+  { "groupNext", "Ljava/lang/Thread;" },
   { "name", "Ljava/lang/String;" },
   { "tid", "J" },
   { "priority", "I" },
@@ -20112,6 +20226,17 @@ static bool bundle_getString(struct dvm *vm, dvm_ref self,
   RETL(nargs > 1 ? ARG(1).l : 0);
 }
 
+static bool bundle_getBinder(struct dvm *vm, dvm_ref self,
+                             const union dvm_value *args, int nargs,
+                             union dvm_value *out)
+{
+  union dvm_value value = {0};
+  if (!map_get(vm, self, args, nargs, &value)) return false;
+  struct dvm_class *type = dvm_object_class(vm, value.l);
+  struct dvm_class *binder = dvm__class_by_desc(vm, "Landroid/os/IBinder;");
+  RETL(type && binder && dvm__class_assignable(vm, type, binder) ? value.l : 0);
+}
+
 /* Array getters return the stored reference, or null for a different type. */
 static bool bundle_getPrimitiveArray(struct dvm *vm, dvm_ref self,
                                      const union dvm_value *args, int nargs,
@@ -20361,6 +20486,10 @@ static const struct rt_method rt_bundle[] = {
   M("putParcelable", "(Ljava/lang/String;Landroid/os/Parcelable;)V",
   bundle_putObject),
   M("putBundle", "(Ljava/lang/String;Landroid/os/Bundle;)V", bundle_putObject),
+  M("putBinder", "(Ljava/lang/String;Landroid/os/IBinder;)V", bundle_putObject),
+  M("putIBinder", "(Ljava/lang/String;Landroid/os/IBinder;)V", bundle_putObject),
+  M("getBinder", "(Ljava/lang/String;)Landroid/os/IBinder;", bundle_getBinder),
+  M("getIBinder", "(Ljava/lang/String;)Landroid/os/IBinder;", bundle_getBinder),
   M("putBooleanArray", "(Ljava/lang/String;[Z)V", bundle_putObject),
   M("getBooleanArray", "(Ljava/lang/String;)[Z", bundle_getPrimitiveArray),
   M("putByteArray", "(Ljava/lang/String;[B)V", bundle_putObject),
@@ -20547,6 +20676,7 @@ static const struct rt_field rt_appinfo_fields[] = {
   { "processName", "Ljava/lang/String;" },
   { "uid", "I" },
   { "flags", "I" },
+  { "minSdkVersion", "I" },
   { "targetSdkVersion", "I" },
   { "sourceDir", "Ljava/lang/String;" },
   { "publicSourceDir", "Ljava/lang/String;" },
@@ -57946,7 +58076,8 @@ static dvm_ref pm_component_info(struct dvm *vm, const char *desc)
 /* Authority resolution and process queries expose the same parsed manifest
  * providers used by loader.c, with independent ProviderInfo objects. */
 static dvm_ref pm_application_info(struct dvm *,const struct lunaria_android_package *);
-static dvm_ref pm_provider_info(struct dvm *vm,struct luna_provider *row,uint32_t flags)
+static dvm_ref pm_provider_info(struct dvm *vm,struct luna_provider *row,
+                                 const char *package_name,uint32_t flags)
 {
   char *entry=row->name,*authority=row->authority,*metadata=row->metadata;
   dvm_ref result = pm_component_info(vm, "Landroid/content/pm/ProviderInfo;");
@@ -57956,7 +58087,6 @@ static dvm_ref pm_provider_info(struct dvm *vm,struct luna_provider *row,uint32_
   (void)(dvm_set_field)(vm, result, "authority", "Ljava/lang/String;", value);
   value.l = dvm_new_string(vm, entry);
   (void)(dvm_set_field)(vm, result, "name", "Ljava/lang/String;", value);
-  const char *package_name = getenv("ANDROID_PACKAGE_NAME");
   value.l = dvm_new_string(vm, package_name ? package_name : "");
   (void)(dvm_set_field)(vm, result, "packageName", "Ljava/lang/String;", value);
   value.i=row->enabled;
@@ -58020,25 +58150,48 @@ static bool pm_provider_matches(const struct luna_provider *row,uint32_t flags)
   /* MATCH_DISABLED_COMPONENTS (formerly GET_DISABLED_COMPONENTS). */
   return row->enabled || (flags & 0x200u);
 }
+static dvm_ref pm_find_provider(struct dvm *vm,const char *table,const char *package,
+                                const char *authority,uint32_t flags)
+{
+  struct luna_providers providers;
+  if (luna_providers_open(&providers,table,package)<0) return 0;
+  dvm_ref result=0;
+  for(size_t i=0; i<providers.count; ++i) {
+    struct luna_provider *row=&providers.items[i];
+    if (pm_provider_matches(row,flags) && luna_provider_authority(row,authority)) {
+      result=pm_provider_info(vm,row,package,flags);
+      break;
+    }
+  }
+  luna_providers_close(&providers);
+  return result;
+}
+
 static bool pm_resolveProvider(struct dvm *vm,dvm_ref self,
                                const union dvm_value *args,int nargs,union dvm_value *out)
 {
   (void)self;
   (void)nargs;
-  const char *wanted=dvm_string_utf8(vm,ARG(0).l);
-  if (!wanted) RETL(0);
-  struct luna_providers providers;
-  if (luna_providers_open(&providers,getenv("ANDROID_CONTENT_PROVIDERS"),getenv("ANDROID_PACKAGE_NAME"))<0) RETL(0);
-  dvm_ref result=0;
-  uint32_t flags=(uint32_t)ARG(1).i;
-  for(size_t i=0; i<providers.count; ++i) {
-    struct luna_provider *row=&providers.items[i];
-    if (pm_provider_matches(row,flags) && luna_provider_authority(row,wanted)) {
-      result=pm_provider_info(vm,row,flags);
-      break;
-    }
+  const char *authority=dvm_string_utf8(vm,ARG(0).l);
+  if (!authority) RETL(0);
+  const uint32_t flags=(uint32_t)ARG(1).i;
+  const char *package=getenv("ANDROID_PACKAGE_NAME");
+  dvm_ref result=pm_find_provider(vm,getenv("ANDROID_CONTENT_PROVIDERS"),package,authority,flags);
+  if (result) RETL(result);
+
+  const size_t count=lunaria_android_package_count();
+  for (size_t i=0;i<count;++i) {
+    struct lunaria_android_package record;
+    if (!lunaria_android_package_at(i,&record) || !record.source_dir ||
+        (package && !strcmp(package,record.name)) ||
+        !lunaria_android_package_visible(&record)) continue;
+    char path[4096], *rows=NULL;
+    const char *apk=arm_exec_map_guest_path(record.source_dir,path,sizeof path);
+    if (!apk || luna_apk_provider_manifest(apk,record.name,&rows)) continue;
+    result=pm_find_provider(vm,rows,record.name,authority,flags);
+    free(rows);
+    if (result) break;
   }
-  luna_providers_close(&providers);
   RETL(result);
 }
 static bool pm_queryContentProviders(struct dvm *vm,dvm_ref self,
@@ -58068,7 +58221,7 @@ static bool pm_queryContentProviders(struct dvm *vm,dvm_ref self,
       dvm_pin(vm,result);
       list_init(vm,result,NULL,0,&ignored);
     }
-    union dvm_value item= {.l=pm_provider_info(vm,row,flags)};
+    union dvm_value item= {.l=pm_provider_info(vm,row,getenv("ANDROID_PACKAGE_NAME"),flags)};
     if (!item.l || !list_add(vm,result,&item,1,&ignored)) {
       good=false;
       break;
@@ -58362,6 +58515,16 @@ static bool pm_getPackagesForUid(struct dvm *vm, dvm_ref self,
   }
   dvm_unpin(vm, array);
   RETL(array);
+}
+
+static bool pm_get_name_for_uid(struct dvm *vm, dvm_ref self,
+                                const union dvm_value *args, int nargs,
+                                union dvm_value *out)
+{
+  (void)self;
+  char name[268];
+  const char *resolved = lunaria_android_package_uid_name(ARG(0).i, name, sizeof name);
+  RETL(resolved ? dvm_new_string(vm, resolved) : 0);
 }
 
 static bool pm_getInstalledApplications(struct dvm *vm, dvm_ref self,
@@ -58777,7 +58940,9 @@ static dvm_ref pm_application_info(struct dvm *vm,
   /* Manifest without android:process → processName equals packageName.  Left
    * null, Crashlytics builds `.crashlytics.v3` + null → `.crashlytics.v3null…`. */
   (void)(dvm_set_field)(vm, ai, "processName", "Ljava/lang/String;", pkg);
-  union dvm_value sdk = { .i = record->target_sdk };
+  union dvm_value sdk = { .i = record->min_sdk };
+  (void)(dvm_set_field)(vm, ai, "minSdkVersion", "I", sdk);
+  sdk.i = record->target_sdk;
   (void)(dvm_set_field)(vm, ai, "targetSdkVersion", "I", sdk);
   /* An installed app's ApplicationInfo.uid is its process uid, which is
    * >= FIRST_APPLICATION_UID.  Left unset it read as 0 -- root -- while
@@ -58873,6 +59038,19 @@ static dvm_ref pm_package_info(struct dvm *vm,
   } else {
     version_code = record->version_code;
     version_name = record->version_name;
+  }
+  /* PackageManagerService stamps an install when the APK lands: the installed app's APK
+   * has that moment as its modification time, and a platform package carries the image's
+   * build time.  Both times are equal until the package is updated. */
+  {
+    int64_t installed_ms = 0;
+    struct stat st;
+    const char *apk = (self && !strcmp(self, record->name)) ? getenv("ANDROID_APK_FILE") : NULL;
+    if (apk && stat(apk, &st) == 0) installed_ms = (int64_t)st.st_mtime * 1000;
+    else installed_ms = (int64_t)strtoll(lunaria_android_property("ro.build.date.utc"), NULL, 10) * 1000;
+    union dvm_value t = { .j = installed_ms };
+    (void)(dvm_set_field)(vm, pi, "firstInstallTime", "J", t);
+    (void)(dvm_set_field)(vm, pi, "lastUpdateTime", "J", t);
   }
   union dvm_value version = { .i = version_code };
   (void)(dvm_set_field)(vm, pi, "versionCode", "I", version);
@@ -59305,6 +59483,7 @@ static const struct rt_method rt_package_manager[] = {
   pm_setComponentEnabledSetting),
   M("getInstalledApplications", "(I)Ljava/util/List;", pm_getInstalledApplications),
   M("getPackagesForUid", "(I)[Ljava/lang/String;", pm_getPackagesForUid),
+  M("getNameForUid", "(I)Ljava/lang/String;", pm_get_name_for_uid),
   M("getInstalledPackages", "(I)Ljava/util/List;", pm_getInstalledPackages),
   M("queryIntentActivities",
   "(Landroid/content/Intent;I)Ljava/util/List;", pm_queryIntentActivities),
@@ -59342,6 +59521,8 @@ static const struct rt_field rt_package_info_fields[] = {
   { "versionName", "Ljava/lang/String;" },
   { "packageName", "Ljava/lang/String;" },
   { "applicationInfo", "Landroid/content/pm/ApplicationInfo;" },
+  { "firstInstallTime", "J" },
+  { "lastUpdateTime", "J" },
   /* Play Core's SplitInstallInfoProvider reads the installed split set here;
    * with the field missing the iget answered null and it concluded the app
    * has no splits at all. */
@@ -69996,7 +70177,7 @@ static const struct rt_method rt_drawable_container[] = {
   M("onStateChange","([I)Z",dc_state), M_END
 };
 
-static struct rt_list *sld_entries(struct dvm *vm,dvm_ref self,dvm_ref *ref)
+static struct rt_list *drawable_entries(struct dvm *vm,dvm_ref self,dvm_ref *ref)
 {
   union dvm_value entries= {0};
   (void)(dvm_get_field)(vm,self,"entries","Ljava/util/ArrayList;",&entries);
@@ -70029,7 +70210,7 @@ static bool sld_matches(struct dvm *vm,dvm_ref spec,dvm_ref state,bool wildcard)
 }
 static int sld_find(struct dvm *vm,dvm_ref self,dvm_ref state,bool wildcard)
 {
-  struct rt_list *entries=sld_entries(vm,self,NULL);
+  struct rt_list *entries=drawable_entries(vm,self,NULL);
   for (uint32_t i=0; entries && i<entries->size; ++i) {
     dvm_ref *pair=dvm_array_data(vm,entries->items[i]);
     if (pair && sld_matches(vm,pair[0],state,wildcard)) return (int)i;
@@ -70037,17 +70218,12 @@ static int sld_find(struct dvm *vm,dvm_ref self,dvm_ref state,bool wildcard)
   }
   return -1;
 }
-static bool sld_select(struct dvm *vm,dvm_ref self,int index,union dvm_value *out)
+static bool dc_select(struct dvm *vm, dvm_ref self, int index, dvm_ref child,
+                      union dvm_value *out)
 {
-  union dvm_value previous= {0},ignored= {0};
-  (void)(dvm_get_field)(vm,self,"currentIndex","I",&previous);
-  if (previous.i==index) RETI(0);
-  dvm_ref old=dc_current(vm,self),child=0;
-  struct rt_list *entries=sld_entries(vm,self,NULL);
-  if (index>=0 && entries && (uint32_t)index<entries->size) {
-    dvm_ref *pair=dvm_array_data(vm,entries->items[index]);
-    if (pair) child=pair[1];
-  } else index=-1;
+  union dvm_value ignored = {0};
+  if (rt_get_int(vm, self, "currentIndex") == index) RETI(0);
+  dvm_ref old = dc_current(vm, self);
   if (old) {
     union dvm_value hidden[2]= {{.i=0},{.i=0}};
     if (!am_vcall(vm,old,"setVisible","(ZZ)Z",hidden,2,&ignored)) return false;
@@ -70080,9 +70256,21 @@ static bool sld_select(struct dvm *vm,dvm_ref self,int index,union dvm_value *ou
     (void)(dvm_get_field)(vm,self,"hasColorFilter","Z",&filter_set);
     if (filter_set.i && !am_vcall(vm,child,"setColorFilter","(Landroid/graphics/ColorFilter;)V",&filter,1,&ignored)) return false;
   }
-  ui_invalidate();
   RETI(1);
 }
+static bool sld_select(struct dvm *vm, dvm_ref self, int index, union dvm_value *out)
+{
+  struct rt_list *entries = drawable_entries(vm, self, NULL);
+  const dvm_ref *pair = NULL;
+  if (index >= 0 && entries && (uint32_t)index < entries->size)
+    pair = dvm_array_data(vm, entries->items[index]);
+  else
+    index = -1;
+  if (!dc_select(vm, self, index, pair ? pair[1] : 0, out)) return false;
+  if (out->i) ui_invalidate();
+  return true;
+}
+
 static bool sld_onStateChange(struct dvm *vm,dvm_ref self,const union dvm_value *args,
                               int nargs,union dvm_value *out)
 {
@@ -70096,7 +70284,7 @@ static bool sld_onStateChange(struct dvm *vm,dvm_ref self,const union dvm_value 
   out->i=out->i || changed.i;
   return true;
 }
-static bool sld_init(struct dvm *vm,dvm_ref self,const union dvm_value *args,
+static bool drawable_list_init(struct dvm *vm,dvm_ref self,const union dvm_value *args,
                      int nargs,union dvm_value *out)
 {
   (void)args;
@@ -70118,9 +70306,9 @@ static bool sld_addState(struct dvm *vm,dvm_ref self,const union dvm_value *args
   (void)nargs;
   if (!ARG(1).l) RETV();
   dvm_ref entries=0;
-  if (!sld_entries(vm,self,&entries)) {
-    if (!sld_init(vm,self,NULL,0,out)) return false;
-    (void)sld_entries(vm,self,&entries);
+  if (!drawable_entries(vm,self,&entries)) {
+    if (!drawable_list_init(vm,self,NULL,0,out)) return false;
+    (void)drawable_entries(vm,self,&entries);
   }
   dvm_ref pair=dvm_new_array(vm,'L',"Ljava/lang/Object;",2);
   if (!pair) return false;
@@ -70146,7 +70334,7 @@ static bool sld_query(struct dvm *vm,dvm_ref self,const union dvm_value *args,
     if (dvm_exception(vm)) return false;
     RETI(index);
   }
-  struct rt_list *entries=sld_entries(vm,self,NULL);
+  struct rt_list *entries=drawable_entries(vm,self,NULL);
   if (!strcmp(name,"getStateCount")) RETI(entries ? (int32_t)entries->size : 0);
   int32_t index=ARG(0).i;
   if (!entries || index<0 || (uint32_t)index>=entries->size) {
@@ -70157,7 +70345,7 @@ static bool sld_query(struct dvm *vm,dvm_ref self,const union dvm_value *args,
   RETL(pair ? pair[!strcmp(name,"getStateDrawable")] : 0);
 }
 static const struct rt_method rt_state_list_drawable[] = {
-  M("<init>","()V",sld_init),
+  M("<init>","()V",drawable_list_init),
   M("addState","([ILandroid/graphics/drawable/Drawable;)V",sld_addState),
   M("onStateChange","([I)Z",sld_onStateChange),
   M("getStateCount","()I",sld_query),
@@ -70165,6 +70353,156 @@ static const struct rt_method rt_state_list_drawable[] = {
   M("getStateDrawable","(I)Landroid/graphics/drawable/Drawable;",sld_query),
   M("findStateDrawableIndex","([I)I",sld_query),
   M("isStateful","()Z",ret_true), M_END
+};
+
+static const struct rt_field rt_animation_drawable_fields[] = {
+  {"entries", "Ljava/util/ArrayList;"}, {"currentIndex", "I"},
+  {"oneShot", "I"}, {"animating", "I"}, {"running", "I"}, {"animationFrame", "I"}, F_END
+};
+static const char *const rt_animation_drawable_interfaces[] = {
+  "Ljava/lang/Runnable;", "Landroid/graphics/drawable/Animatable;",
+  "Landroid/graphics/drawable/Drawable$Callback;", NULL
+};
+
+static bool anim_drawable_unschedule(struct dvm *vm, dvm_ref self,
+                                     const union dvm_value *args, int nargs,
+                                     union dvm_value *out)
+{
+  rt_set_int(vm, self, "running", 0);
+  return drawable_notify_callback(vm, self, args, nargs, out);
+}
+
+static bool anim_drawable_frame(struct dvm *vm, dvm_ref self, int index,
+                               bool unschedule, bool animate, union dvm_value *out)
+{
+  struct rt_list *entries = drawable_entries(vm, self, NULL);
+  if (!entries || index < 0 || (uint32_t)index >= entries->size) RETV();
+  const dvm_ref *pair = dvm_array_data(vm, entries->items[index]);
+  const dvm_ref child = pair[1];
+  const int32_t duration = box_as_int(vm, pair[0]);
+  union dvm_value callback[2] = {{.l = self}, {0}}, ignored = {0};
+  rt_set_int(vm, self, "animating", animate);
+  rt_set_int(vm, self, "animationFrame", index);
+  if (!dc_select(vm, self, index, child, &ignored)) return false;
+  if (ignored.i && !am_vcall(vm, self, "invalidateSelf", "()V", NULL, 0, &ignored))
+    return false;
+  if ((unschedule || animate) &&
+      !am_vcall(vm, self, "unscheduleSelf", "(Ljava/lang/Runnable;)V", callback, 1, &ignored))
+    return false;
+  if (!animate) RETV();
+  rt_set_int(vm, self, "running", 1);
+  callback[1].j = (int64_t)(luna_os_uptime_ns() / 1000000ULL) + duration;
+  return am_vcall(vm, self, "scheduleSelf", "(Ljava/lang/Runnable;J)V", callback, 2, out);
+}
+
+static bool anim_drawable_add(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                             int nargs, union dvm_value *out)
+{
+  (void)nargs;
+  if (!ARG(0).l) {
+    dvm__throw(vm, "java/lang/NullPointerException", "frame");
+    return false;
+  }
+  dvm_ref entries = 0;
+  (void)drawable_entries(vm, self, &entries);
+  dvm_ref duration = box_make(vm, "Ljava/lang/Integer;", ARG(1));
+  if (!duration) return false;
+  dvm_pin(vm, duration);
+  dvm_ref pair = dvm_new_array(vm, 'L', "Ljava/lang/Object;", 2);
+  dvm_unpin(vm, duration);
+  if (!pair) return false;
+  dvm_ref *refs = dvm_array_data(vm, pair);
+  refs[0] = duration;
+  refs[1] = ARG(0).l;
+  union dvm_value added = {.l = pair}, callback = {.l = self}, ignored = {0};
+  if (!list_add(vm, entries, &added, 1, &ignored) || !ignored.i) {
+    dvm__throw(vm, "java/lang/OutOfMemoryError", "animation frame");
+    return false;
+  }
+  union dvm_value hidden[2] = {{0}, {0}};
+  if (!am_vcall(vm, ARG(0).l, "setVisible", "(ZZ)Z", hidden, 2, &ignored) ||
+      !am_vcall(vm, ARG(0).l, "setCallback", "(Landroid/graphics/drawable/Drawable$Callback;)V", &callback, 1, &ignored))
+    return false;
+  if (rt_get_int(vm, self, "running")) RETV();
+  return anim_drawable_frame(vm, self, 0, true, false, out);
+}
+
+static bool anim_drawable_playback(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                                  int nargs, union dvm_value *out)
+{
+  const char *name = builtin_name();
+  const bool running = rt_get_int(vm, self, "running");
+  const bool once = rt_get_int(vm, self, "oneShot");
+  const int current = rt_get_int(vm, self, "animationFrame");
+  const struct rt_list *entries = drawable_entries(vm, self, NULL);
+  const int count = entries ? (int)entries->size : 0;
+  union dvm_value callback = {.l = self}, ignored = {0};
+  if (!strcmp(name, "start")) {
+    rt_set_int(vm, self, "animating", 1);
+    if (running) RETV();
+    return anim_drawable_frame(vm, self, 0, false, !once || count > 1, out);
+  }
+  if (!strcmp(name, "stop")) {
+    rt_set_int(vm, self, "animating", 0);
+    if (!running) RETV();
+    rt_set_int(vm, self, "animationFrame", 0);
+    return am_vcall(vm, self, "unscheduleSelf", "(Ljava/lang/Runnable;)V", &callback, 1, out);
+  }
+  if (!strcmp(name, "setVisible")) {
+    if (!dc_visible(vm, self, args, nargs, out)) return false;
+    if (!ARG(0).i)
+      return am_vcall(vm, self, "unscheduleSelf", "(Ljava/lang/Runnable;)V", &callback, 1, &ignored);
+    if (!ARG(1).i && !out->i) return true;
+    int next = ARG(1).i || (!running && !once) || current >= count || current < 0 ? 0 : current;
+    return anim_drawable_frame(vm, self, next, true,
+                               rt_get_int(vm, self, "animating") != 0, &ignored);
+  }
+  int next = current + 1;
+  if (!once && next >= count) next = 0;
+  return anim_drawable_frame(vm, self, next, false, !once || next < count - 1, out);
+}
+
+static bool anim_drawable_query(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                               int nargs, union dvm_value *out)
+{
+  (void)nargs;
+  const char *name = builtin_name();
+  if (!strcmp(name, "isRunning")) RETI(rt_get_int(vm, self, "running"));
+  if (!strcmp(name, "isOneShot")) RETI(rt_get_int(vm, self, "oneShot"));
+  if (!strcmp(name, "setOneShot")) {
+    rt_set_int(vm, self, "oneShot", ARG(0).i != 0);
+    RETV();
+  }
+  struct rt_list *entries = drawable_entries(vm, self, NULL);
+  if (!strcmp(name, "getNumberOfFrames")) RETI(entries ? (int32_t)entries->size : 0);
+  const int32_t index = ARG(0).i;
+  if (!entries || index < 0 || (uint32_t)index >= entries->size) {
+    dvm__throw(vm, "java/lang/ArrayIndexOutOfBoundsException", "animation frame %d", index);
+    return false;
+  }
+  const dvm_ref *pair = dvm_array_data(vm, entries->items[index]);
+  if (!strcmp(name, "getDuration")) RETI(box_as_int(vm, pair[0]));
+  RETL(pair[1]);
+}
+
+static const struct rt_method rt_animation_drawable[] = {
+  M("<init>", "()V", drawable_list_init),
+  M("addFrame", "(Landroid/graphics/drawable/Drawable;I)V", anim_drawable_add),
+  M("getNumberOfFrames", "()I", anim_drawable_query),
+  M("getFrame", "(I)Landroid/graphics/drawable/Drawable;", anim_drawable_query),
+  M("getDuration", "(I)I", anim_drawable_query),
+  M("isOneShot", "()Z", anim_drawable_query),
+  M("setOneShot", "(Z)V", anim_drawable_query),
+  M("isRunning", "()Z", anim_drawable_query),
+  M("start", "()V", anim_drawable_playback),
+  M("stop", "()V", anim_drawable_playback),
+  M("run", "()V", anim_drawable_playback),
+  M("setVisible", "(ZZ)Z", anim_drawable_playback),
+  M("unscheduleSelf", "(Ljava/lang/Runnable;)V", anim_drawable_unschedule),
+  M("invalidateDrawable", "(Landroid/graphics/drawable/Drawable;)V", wrapper_callback),
+  M("scheduleDrawable", "(Landroid/graphics/drawable/Drawable;Ljava/lang/Runnable;J)V", wrapper_callback),
+  M("unscheduleDrawable", "(Landroid/graphics/drawable/Drawable;Ljava/lang/Runnable;)V", wrapper_callback),
+  M_END
 };
 
 static const struct rt_field rt_drawable_fields[] = {
@@ -80527,6 +80865,8 @@ _Static_assert(sizeof(struct dvm_sqlite_field) == sizeof(struct rt_field) &&
 #define rt_sqlite_helper_fields   ((const struct rt_field *)dvm_sqlite_helper_fields)
 #define rt_sqlite_database        ((const struct rt_method *)dvm_sqlite_database_methods)
 #define rt_sqlite_database_fields ((const struct rt_field *)dvm_sqlite_database_fields)
+#define rt_sqlite_session         ((const struct rt_method *)dvm_sqlite_session_methods)
+#define rt_sqlite_session_fields  ((const struct rt_field *)dvm_sqlite_session_fields)
 #define rt_cursor                 ((const struct rt_method *)dvm_sqlite_cursor_methods)
 #define rt_cursor_fields          ((const struct rt_field *)dvm_sqlite_cursor_fields)
 #define rt_matrix_cursor          ((const struct rt_method *)dvm_sqlite_matrix_cursor_methods)
@@ -84367,6 +84707,27 @@ static bool power_isIgnoringBatteryOptimizations(struct dvm *vm, dvm_ref self,
   RETI(0);   /* an app is not exempt unless the player granted it */
 }
 
+/* Android checks the package's installation UID and caller visibility. */
+static bool app_ops_check_package(struct dvm *vm, dvm_ref self,
+                                 const union dvm_value *args, int nargs,
+                                 union dvm_value *out)
+{
+  (void)self;
+  (void)nargs;
+  (void)out;
+  const char *name = dvm_string_utf8(vm, ARG(1).l);
+  if (!name) {
+    dvm__throw(vm, "java/lang/NullPointerException", "packageName");
+    return false;
+  }
+  struct lunaria_android_package record;
+  if (lunaria_android_package_find(name, &record) && record.uid == ARG(0).i &&
+      lunaria_android_package_visible(&record)) RETV();
+  dvm__throw(vm, "java/lang/SecurityException", "Package %s does not belong to %d",
+             name, ARG(0).i);
+  return false;
+}
+
 /* AppOpsManager.  Every operation an app asks about for its own package is
  * allowed here: nothing has revoked one, and a device-side grant or denial is
  * the player's setting rather than the emulator's.  MODE_ALLOWED is 0. */
@@ -84385,7 +84746,7 @@ static const struct rt_method rt_app_ops_manager[] = {
   M("startOpNoThrow", "(Ljava/lang/String;ILjava/lang/String;Ljava/lang/String;Ljava/lang/String;)I", ret_zero),
   M("finishOp", "(Ljava/lang/String;ILjava/lang/String;)V", nop_void),
   M("finishOp", "(Ljava/lang/String;ILjava/lang/String;Ljava/lang/String;)V", nop_void),
-  M("checkPackage", "(ILjava/lang/String;)V", nop_void),
+  M("checkPackage", "(ILjava/lang/String;)V", app_ops_check_package),
   M("startWatchingMode", "(Ljava/lang/String;Ljava/lang/String;Landroid/app/AppOpsManager$OnOpChangedListener;)V", nop_void),
   M("startWatchingMode", "(Ljava/lang/String;Ljava/lang/String;ILandroid/app/AppOpsManager$OnOpChangedListener;)V", nop_void),
   M("stopWatchingMode", "(Landroid/app/AppOpsManager$OnOpChangedListener;)V", nop_void),
@@ -90647,10 +91008,33 @@ static dvm_ref battery_intent(struct dvm *vm)
   return it;
 }
 
+/* ACTION_USB_STATE as UsbDeviceManager keeps it sticky.  Every device that has a USB gadget
+ * has posted this once it booted, so a registration always finds one.  This device sits
+ * unplugged with adb off (ro.adb.secure, init.svc.adbd=stopped): not connected, no host,
+ * not configured, no function enabled. */
+static dvm_ref usb_state_intent(struct dvm *vm)
+{
+  dvm_ref it = new_intent(vm, "android.hardware.usb.action.USB_STATE");
+  if (!it) return 0;
+  dvm_pin(vm, it);
+  static const char *const keys[] = { "connected", "host_connected", "configured", "unlocked" };
+  for (size_t i = 0; i < sizeof keys / sizeof keys[0]; ++i) {
+    union dvm_value kv[2] = {
+      { .l = dvm_new_string(vm, keys[i]) },
+      { .l = box_make(vm, "Ljava/lang/Boolean;", (union dvm_value) { .i = 0 }) },
+    }, ign;
+    (void)map_put(vm, it, kv, 2, &ign);
+  }
+  dvm_unpin(vm, it);
+  return it;
+}
+
 static dvm_ref sticky_for(struct dvm *vm, dvm_ref filter)
 {
   if (filter_has_action(vm, filter, "android.intent.action.BATTERY_CHANGED"))
     return battery_intent(vm);
+  if (filter_has_action(vm, filter, "android.hardware.usb.action.USB_STATE"))
+    return usb_state_intent(vm);
   if (!g_sticky) return 0;
   dvm_ref actions = if_actions(vm, filter);
   union dvm_value n = { 0 };
@@ -90951,6 +91335,9 @@ bool dvm_runtime_context_broadcast(struct dvm *vm, const char *method,
       return true;
     }
     dvm_ref sticky = filter ? sticky_for(vm, filter) : 0;
+    if (getenv("LUNARIA_TRACE_BROADCAST"))
+      fprintf(stderr, "[broadcast] registerReceiver sig=%s receiver=%p filter=%p sticky=%p\n",
+              sig, (void *)(uintptr_t)receiver, (void *)(uintptr_t)filter, (void *)(uintptr_t)sticky);
     if (receiver && filter) {
       bool dup = false;
       for (int i = 0; i < g_nreceivers && !dup; ++i)
@@ -96246,6 +96633,7 @@ static bool glview_renderer(struct dvm *vm,dvm_ref self,const union dvm_value *a
     --g_live_bytecode_threads;
     dvm_unpin(vm,self);
     dvm_unpin(vm,s->renderer);
+    dvm__thread_set_state(vm, s->java_thread, DVM_THREAD_TERMINATED);
     dvm_unpin(vm,s->java_thread);
     free(s);
     dvm__throw(vm,"java/lang/OutOfMemoryError","GLSurfaceView: %s",strerror(rc));
@@ -99696,6 +100084,10 @@ static const struct rt_class rt_classes[] = {
   { "Landroid/database/sqlite/SQLiteDatabase;", "Landroid/database/sqlite/SQLiteClosable;",
     rt_sqlite_database, rt_sqlite_database_fields, NULL
   },
+  { "Landroid/database/sqlite/SQLiteSession;", "Ljava/lang/Object;",
+    rt_sqlite_session, rt_sqlite_session_fields, NULL
+  },
+  { "Landroid/database/sqlite/SQLiteTransactionListener;", "Ljava/lang/Object;", NULL, NULL, NULL },
   { "Landroid/database/sqlite/SQLiteDatabase$OpenParams;", "Ljava/lang/Object;",
     rt_open_params, rt_open_params_fields, NULL
   },
@@ -99853,6 +100245,7 @@ static const struct rt_class rt_classes[] = {
   { "Ljava/security/spec/ECFieldFp;", "Ljava/lang/Object;", rt_ec_field, rt_ec_field_fields, rt_ec_field_ifaces },
   { "Ljava/security/spec/EllipticCurve;", "Ljava/lang/Object;", rt_ec_curve, rt_ec_curve_fields, NULL },
   { "Ljava/security/spec/ECParameterSpec;", "Ljava/lang/Object;", rt_ec_params, rt_ec_params_fields, rt_ec_param_ifaces },
+  { "Ljava/security/spec/ECPublicKeySpec;", "Ljava/lang/Object;", rt_ec_public_spec, rt_ec_public_spec_fields, rt_iface_key_spec },
   { "Lcom/android/org/conscrypt/OpenSSLECPublicKey;", "Ljava/security/PublicKey;", rt_ec_public_key, NULL, rt_ec_public_ifaces },
   { "Lcom/android/org/conscrypt/OpenSSLECPrivateKey;", "Ljava/security/PrivateKey;", rt_ec_private_key, NULL, rt_ec_private_ifaces },
   { "Ljava/security/KeyPairGenerator;", "Ljava/lang/Object;", rt_kpg, rt_kpg_fields, NULL },
@@ -100670,7 +101063,8 @@ static const struct rt_class rt_classes[] = {
     "Landroid/graphics/drawable/Drawable;", NULL, NULL, NULL
   },
   { "Landroid/graphics/drawable/AnimationDrawable;",
-    "Landroid/graphics/drawable/Drawable;", NULL, NULL, NULL
+    "Landroid/graphics/drawable/DrawableContainer;", rt_animation_drawable,
+    rt_animation_drawable_fields, rt_animation_drawable_interfaces
   },
   { "Landroid/view/SurfaceView;", "Landroid/view/View;", rt_surface_view,
     rt_surface_view_fields, NULL
@@ -100837,7 +101231,8 @@ static const struct rt_class rt_classes[] = {
   { "Landroid/database/DatabaseUtils;", "Ljava/lang/Object;", rt_database_utils, NULL, NULL },
   { "Landroid/provider/DeviceConfig;", "Ljava/lang/Object;", rt_device_config, NULL, NULL },
   { "Landroid/util/TimeUtils;", "Ljava/lang/Object;", rt_time_utils, NULL, NULL },
-  { "Landroid/os/WorkSource;", "Ljava/lang/Object;", rt_work_source, NULL, NULL },
+  { "Landroid/os/WorkSource;", "Ljava/lang/Object;", rt_work_source, rt_work_source_fields, NULL },
+  { work_chain_desc, "Ljava/lang/Object;", rt_work_chain, rt_work_source_fields, NULL },
   { "Landroid/app/backup/BackupManager;", "Ljava/lang/Object;", rt_backup_manager, NULL, NULL },
   { "Landroid/telephony/SubscriptionManager$OnSubscriptionsChangedListener;", "Ljava/lang/Object;",
     rt_subscriptions_listener, NULL, NULL
