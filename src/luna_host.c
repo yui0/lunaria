@@ -16,6 +16,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <strings.h>
+#ifndef _WIN32
+#include <netdb.h>
+#endif
 
 /* ---- fd readiness monitor ---- */
 #ifdef __linux__
@@ -690,3 +694,64 @@ void luna_gl_inspect_draw(uint64_t frame)
   }
   for (int b = 0; b < nb; ++b) free(blocks[b].bytes);
 }
+
+#ifndef _WIN32
+/* Name resolution with the user's host overrides (LUNARIA_HOSTS=/path/to/hosts, the /etc/hosts format, plus
+ * "*.domain" wildcards): a game whose server is gone can be pointed at a replacement of the user's own. Shared
+ * by every guest that resolves names through the host. */
+static const char *luna_hosts_lookup(const char *node) {
+  static char *table;
+  static int loaded;
+  if (!node) return NULL;
+  if (!loaded) {
+    loaded = 1;
+    const char *path = getenv("LUNARIA_HOSTS");
+    FILE *f = path && *path ? fopen(path, "r") : NULL;
+    if (f) {
+      char line[512];
+      size_t cap = 0, len = 0;
+      while (fgets(line, sizeof line, f)) {
+        char *hash = strchr(line, '#');
+        if (hash) *hash = 0;
+        size_t n = strlen(line);
+        if (len + n + 1 > cap) { cap = (len + n + 1) * 2; table = realloc(table, cap); if (!table) { fclose(f); return NULL; } }
+        memcpy(table + len, line, n);
+        len += n;
+        table[len] = 0;
+      }
+      fclose(f);
+    }
+  }
+  if (!table) return NULL;
+  static char found[64];
+  for (const char *p = table; *p; ) {
+    const char *end = strchr(p, '\n');
+    size_t n = end ? (size_t)(end - p) : strlen(p);
+    char line[512];
+    if (n >= sizeof line) n = sizeof line - 1;
+    memcpy(line, p, n);
+    line[n] = 0;
+    p += n + (end ? 1 : 0);
+    char *save = NULL, *addr = strtok_r(line, " \t\r", &save);
+    if (!addr) continue;
+    for (char *name = strtok_r(NULL, " \t\r", &save); name; name = strtok_r(NULL, " \t\r", &save)) {
+      int hit = !strcasecmp(name, node);
+      if (!hit && name[0] == '*' && name[1] == '.') {
+        size_t suffix = strlen(name) - 1, have = strlen(node);
+        hit = have > suffix && !strcasecmp(node + have - suffix, name + 1);
+      }
+      if (hit) { snprintf(found, sizeof found, "%s", addr); return found; }
+    }
+  }
+  return NULL;
+}
+int luna_socket_dns(const char *node, const char *service, const struct addrinfo *h, struct addrinfo **out) {
+  const char *override = luna_hosts_lookup(node);
+  if (override) {
+    struct addrinfo numeric = h ? *h : (struct addrinfo){0};
+    numeric.ai_flags |= AI_NUMERICHOST;
+    return getaddrinfo(override, service, &numeric, out);
+  }
+  return getaddrinfo(node,service,h,out);
+}
+#endif

@@ -85,7 +85,7 @@ build/luna-browser.o: luna-browser.c build/luna-browser.js.h build/run_cat.png.h
 	$(CC) $(CFLAGS) $(WARN) -Ibuild -I$(QJS) -I../src -I$(LUNA_UI) -c $< -o $@
 
 luna-browser: build/luna-browser.o $(QJS_OBJ)
-	$(CC) $(CFLAGS) $^ -o $@ $(LIBS)
+	$(CC) $(CFLAGS) $(LDFLAGS) $^ -o $@ $(LIBS)
 
 test: mutation-observer-test xhr-lifecycle-test form-navigation-test page-resources-test page-loading-test script-dom-test http-framing-test document-layout-test css-robust-test text-edit-test image-loading-test
 

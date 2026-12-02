@@ -1334,6 +1334,12 @@ AMediaFormat *lmc_output_format(struct lmc_codec *c)
         AMediaFormat_setInt32(copy,"height",h);
         AMediaFormat_setInt32(copy,"stride",w);
         AMediaFormat_setInt32(copy,"slice-height",h);
+        /* The visible rectangle, inclusive, as a device reports it; a client
+         * (Unity's video player) derives its texture scale from it. */
+        AMediaFormat_setInt32(copy,"crop-left",0);
+        AMediaFormat_setInt32(copy,"crop-top",0);
+        AMediaFormat_setInt32(copy,"crop-right",w-1);
+        AMediaFormat_setInt32(copy,"crop-bottom",h-1);
         AMediaFormat_setInt32(copy,"color-standard",standard);
         AMediaFormat_setInt32(copy,"color-range",range);
         AMediaFormat_setInt32(copy,"color-format",19);

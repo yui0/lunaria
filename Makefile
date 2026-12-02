@@ -876,9 +876,15 @@ symlink-file-test: test/symlink_file_test.c src/lunaria_file.c src/lunaria_file.
 $(BUILD_DIR)/arm_exec.o: src/lunaria_file.h src/lib/inc/log_assert.h
 
 ifeq ($(LUNA_OS_NAME),Linux)
-IOS_OBJ = $(BUILD_DIR)/ios_macho.o $(BUILD_DIR)/ios_host.o $(BUILD_DIR)/ios_objc.o $(BUILD_DIR)/ios_foundation.o $(BUILD_DIR)/ios_cxx.o $(BUILD_DIR)/ios_uikit.o $(BUILD_DIR)/ios_gles1.o $(BUILD_DIR)/ios_audio.o
+IOS_OBJ = $(BUILD_DIR)/ios_macho.o $(BUILD_DIR)/ios_host.o $(BUILD_DIR)/ios_objc.o $(BUILD_DIR)/ios_foundation.o $(BUILD_DIR)/ios_cxx.o $(BUILD_DIR)/ios_uikit.o $(BUILD_DIR)/ios_gles1.o $(BUILD_DIR)/ios_audio.o $(BUILD_DIR)/ios_metal_gl.o
 IOS_LIBS = $(shell pkg-config --libs libplist-2.0)
-$(BUILD_DIR)/ios_macho.o: src/ios_macho.c | $(BUILD_DIR)
+$(BUILD_DIR)/ios_libcpp64.inc: src/ios_libcpp64.c | $(BUILD_DIR)
+	clang --target=arm64-apple-ios10.0 -std=c11 -ffreestanding -O2 -c $< -o $(BUILD_DIR)/ios_libcpp64.o
+	ld64.lld -arch arm64 -platform_version ios 10.0 10.0 -dylib -install_name /usr/lib/libc++.1.dylib $(BUILD_DIR)/ios_libcpp64.o -o $(BUILD_DIR)/ios_libcpp64.dylib
+	od -An -v -tu1 $(BUILD_DIR)/ios_libcpp64.dylib | awk '{for (i=1; i<=NF; i++) printf "%s,", $$i; print ""}' > $@.tmp
+	mv $@.tmp $@
+$(BUILD_DIR)/ios_macho.o: CPPFLAGS += -I$(BUILD_DIR)
+$(BUILD_DIR)/ios_macho.o: src/ios_macho.c $(BUILD_DIR)/ios_libcpp64.inc | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(CPPFLAGS) $(shell pkg-config --cflags libplist-2.0) -c $< -o $@
 $(BUILD_DIR)/ios_host.o: src/ios_host.c src/ios_host.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(CPPFLAGS) -c $< -o $@
@@ -894,9 +900,22 @@ $(BUILD_DIR)/ios_uikit.o: src/ios_uikit.c src/ios_host.h src/ios_objc.h src/ios_
 	$(CC) $(CFLAGS) $(CPPFLAGS) -c $< -o $@
 $(BUILD_DIR)/ios_cxx.o: src/ios_cxx.c src/ios_host.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(CPPFLAGS) -c $< -o $@
+$(BUILD_DIR)/ios_metal_gl.o: src/ios_metal_gl.c src/ios_metal.h | $(BUILD_DIR)
+	$(CC) $(CFLAGS) $(CPPFLAGS) -c $< -o $@
+$(BUILD_DIR)/ios_macho.o: src/ios_metal.h
 $(BUILD_DIR)/ios_host.o: src/ios_objc.h
 $(BUILD_DIR)/ios_macho.o: src/ios_host.h src/ios_objc.h
-$(BUILD_DIR)/loader.o: CPPFLAGS += -DLUNARIA_IOS
+$(BUILD_DIR)/loader.o $(BUILD_DIR)/luna_boot.o: CPPFLAGS += -DLUNARIA_IOS
+
+# Host Metal runs inside the ARM64 iOS guest: a dylib built with clang and ld64.lld, which dyld
+# inserts (DYLD_INSERT_LIBRARIES) into the app and which replaces the system's Metal device.
+IOS_METAL = syslib-ios/arm64/usr/lib/libMetalHost.dylib
+$(IOS_METAL): src/ios_metal.c src/ios_metal.h | $(BUILD_DIR)
+	-@mkdir -p $(dir $@)
+	-clang --target=arm64-apple-ios10.0 -ffreestanding -nostdinc -isystem $$(clang -print-resource-dir)/include -O2 -Wall -Wextra -c $< -o $(BUILD_DIR)/ios_metal_guest.o
+	-printf -- '--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64-ios ]\ninstall-name: /System/Library/Frameworks/Metal.framework/Metal\ncurrent-version: 1\nexports:\n  - targets: [ arm64-ios ]\n    symbols: [ _MTLCreateSystemDefaultDevice ]\n...\n' > $(BUILD_DIR)/Metal.tbd
+	-ld64.lld -arch arm64 -platform_version ios 10.0 10.0 -dylib -undefined dynamic_lookup -install_name /usr/lib/libMetalHost.dylib $(BUILD_DIR)/ios_metal_guest.o $(BUILD_DIR)/Metal.tbd -o $@
+host-all: $(IOS_METAL)
 endif
 LUNARIA_OBJECTS = $(IOS_OBJ) $(BUILD_DIR)/apk.o $(BUILD_DIR)/loader.o $(BUILD_DIR)/arm_exec.o $(BUILD_DIR)/luna_vulkan.o $(BUILD_DIR)/luna_media_codec.o $(BUILD_DIR)/luna_qfkey.o $(BUILD_DIR)/binary128.o $(BUILD_DIR)/linker64.o $(BUILD_DIR)/arm.o $(BUILD_DIR)/stb_vorbis.o $(BUILD_DIR)/luna_host.o $(LUNA_OS_OBJ) $(LUNA_FNM_OBJ)
 ifneq (,$(filter src/lunaria_windows.c,$(LUNA_OS_SRC)))

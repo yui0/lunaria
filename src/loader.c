@@ -706,6 +706,9 @@ static void touch_test_tick(int frame_count)
 #undef TT_MAX
 }
 
+/* The same replay for hosts that count presented frames themselves (iOS). */
+void luna_touch_test_tick(int frame_count) { touch_test_tick(frame_count); }
+
 /* Set by the AArch64 run paths so the stall dump reports the A64 JIT state
  * instead of the (idle) A32 one. */
 static int g_dump_arm64;
@@ -2946,6 +2949,16 @@ main(int argc, const char *argv[])
   }
 
 #ifdef LUNARIA_IOS
+  if ((argc == 3 || (argc == 4 && !strcmp(argv[3], "--mach-socket"))) &&
+      !strcmp(argv[1], "--ios-xpc-service")) {
+    extern int luna_ios_launch_service(const char *, int);
+    return luna_ios_launch_service(argv[2], argc == 4);
+  }
+#endif
+  int launch = luna_apk_prepare(&argc, &argv);
+  if (launch) return launch < 0 ? EXIT_FAILURE : EXIT_SUCCESS;
+
+#ifdef LUNARIA_IOS
   if (argc == 2) {
     const char *extension = strrchr(argv[1], '.');
     if (extension && !strcasecmp(extension, ".ipa")) {
@@ -2954,9 +2967,6 @@ main(int argc, const char *argv[])
     }
   }
 #endif
-  int launch = luna_apk_prepare(&argc, &argv);
-  if (launch) return launch < 0 ? EXIT_FAILURE : EXIT_SUCCESS;
-
   /* An app's stdin is /dev/null whatever the launcher's was: a tty or a pipe
    * that never closes would block the guest's first read(0) for ever.  Only
    * a launched package is an app process; a bare test module keeps its input. */

@@ -598,6 +598,20 @@ jvm_mark_bridge_local(struct jvm *jvm, jobject object)
   jvm_meta_unlock();
 }
 
+/* A handle the bridge made for a Java object and gave to native code that is not inside a Java->native
+ * call (a native thread of its own calling Java through JNIEnv).  No bridge frame will release it; the
+ * caller owns it as an ordinary local reference, and it goes when that reference does.  Pinning it for
+ * the life of the process, as the singleton stubs are, filled the object table. */
+void
+jvm_mark_reclaimable(struct jvm *jvm, jobject object)
+{
+  if (!jvm || !object || (uintptr_t)object > ARRAY_SIZE(jvm->objects)) return;
+  jvm_meta_lock();
+  struct jvm_object *o = jvm_get_object(jvm, object);
+  if (o && o->type == JVM_OBJECT_OPAQUE) o->bridge_owned = true;
+  jvm_meta_unlock();
+}
+
 int
 jvm_bridge_ref_count(struct jvm *jvm, jobject object)
 {
@@ -2941,6 +2955,7 @@ jvm_get_array_elements(struct jvm *jvm, jobject array, jboolean *is_copy)
   if (is_copy)
     *is_copy = JNI_FALSE;
 
+  if (getenv("LUNARIA_DBG_VID")) { const struct jvm_array *ar=&jvm_get_object_of_type(jvm, array, JVM_OBJECT_ARRAY)->array; if (ar->size==16 && ar->element_sz==4) { const float *f=ar->data; fprintf(stderr,"[viddbg] jvm.c get_array_elements F16: %g %g %g %g | %g %g %g %g | %g %g %g %g | %g %g %g %g\n",f[0],f[1],f[2],f[3],f[4],f[5],f[6],f[7],f[8],f[9],f[10],f[11],f[12],f[13],f[14],f[15]); } }
   return jvm_get_object_of_type(jvm, array, JVM_OBJECT_ARRAY)->array.data;
 }
 
@@ -3024,6 +3039,7 @@ JNIEnv_GetLongArrayElements(JNIEnv* p0, jlongArray p1, jboolean* p2)
 static jfloat*
 JNIEnv_GetFloatArrayElements(JNIEnv* p0, jfloatArray p1, jboolean* p2)
 {
+  if (getenv("LUNARIA_DBG_VID")) fprintf(stderr,"[viddbg] jvm.c GetFloatArrayElements\n");
   return jvm_get_array_elements(jnienv_get_jvm(p0), p1, p2);
 }
 
@@ -3129,6 +3145,7 @@ JNIEnv_GetLongArrayRegion(JNIEnv* p0, jlongArray p1, jsize p2, jsize p3, jlong* 
 static void
 JNIEnv_GetFloatArrayRegion(JNIEnv* p0, jfloatArray p1, jsize p2, jsize p3, jfloat* p4)
 {
+  if (getenv("LUNARIA_DBG_VID") && p3==16) { const struct jvm_array *ar=&jvm_get_object_of_type(jnienv_get_jvm(p0), p1, JVM_OBJECT_ARRAY)->array; const float *f=ar->data; fprintf(stderr,"[viddbg] jvm.c GetFloatArrayRegion size=%zu esz=%zu data: %g %g %g %g | %g %g %g %g | %g %g %g %g | %g %g %g %g buf=%p\n",ar->size,ar->element_sz,f[0],f[1],f[2],f[3],f[4],f[5],f[6],f[7],f[8],f[9],f[10],f[11],f[12],f[13],f[14],f[15],(void*)p4); }
   jvm_get_array_region(jnienv_get_jvm(p0), p1, p2, p3, p4);
 }
 

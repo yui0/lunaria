@@ -188,3 +188,7 @@
 # Set 0 to expose OpenGL ES only. The right-click Graphics API menu saves
 # this choice per app; restart the app to apply. GLES-only apps still use GLES.
 # LUNARIA_VULKAN=1
+
+# Server stand-ins: names that resolve to addresses of your own, for games whose servers no longer exist.
+# The file is in /etc/hosts format; "*.example.com" matches every subdomain. Used for Android and iOS guests.
+#LUNARIA_HOSTS=/path/to/hosts

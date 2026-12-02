@@ -577,6 +577,9 @@ void ios_host_set_dirs(const char *bundle, const char *data)
 {
     snprintf(bundle_dir, sizeof bundle_dir, "%s", bundle);
     snprintf(data_dir, sizeof data_dir, "%s", data);
+    /* Guest daemons (installd, lsd) see the app's containers too: they inherit these. */
+    setenv("LUNARIA_IOS_BUNDLE_BASE", bundle, 1);
+    setenv("LUNARIA_IOS_DATA_BASE", data, 1);
 }
 
 const char *ios_host_bundle_virtual(void) { return BUNDLE_VIRT; }
@@ -585,6 +588,8 @@ const char *ios_host_data_virtual(void) { return DATA_VIRT; }
 /* Translate a guest path to a host path; returns out. */
 const char *ios_host_path(const char *guest, char *out, size_t cap)
 {
+    if (!bundle_dir[0] && getenv("LUNARIA_IOS_BUNDLE_BASE"))
+        ios_host_set_dirs(getenv("LUNARIA_IOS_BUNDLE_BASE"), getenv("LUNARIA_IOS_DATA_BASE"));
     if (!strncmp(guest, BUNDLE_VIRT, sizeof BUNDLE_VIRT - 1))
         snprintf(out, cap, "%s/Payload%s", bundle_dir, guest + sizeof BUNDLE_VIRT - 1);
     else if (!strncmp(guest, DATA_VIRT, sizeof DATA_VIRT - 1))

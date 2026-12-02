@@ -1,0 +1,3053 @@
+/*
+ * Copyright © 2026 Yuichiro Nakada / Project Lunaria
+ *
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+
+/*
+ * Host renderer for the iOS guest's Metal objects (see ios_metal.h and ios_metal.c).
+ *
+ * The guest records Metal work and this file runs it on OpenGL ES 3.2. One thread owns the GL context;
+ * every request is handed to it and waited for, so the guest sees Metal's own ordering.
+ *
+ * Metal differs from GL in three ways that matter here:
+ *  - clip space z runs 0..1 and y of a render target is stored top row first, so the vertex shader's
+ *    epilogue maps z to -1..1 and negates y (see msl.c-style translation below), and the front-face
+ *    winding is reversed to match;
+ *  - shaders arrive as MSL source, which is translated to GLSL ES 3.20 when a pipeline is created;
+ *  - constant buffers are raw bytes, read through a shader storage buffer so that MSL's layout
+ *    (half types, packed vectors) is honoured exactly.
+ */
+
+#define _GNU_SOURCE
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <pthread.h>
+#include <time.h>
+#include <ctype.h>
+#include <setjmp.h>
+#include <stdbool.h>
+#include <EGL/egl.h>
+#include <GLES3/gl32.h>
+#include <GLES2/gl2ext.h>
+
+#include "ios_metal.h"
+
+/* The result of translating one MSL entry point (see the translator at the end of this file). */
+struct msl_tex { char name[48]; int index, sampler; GLenum target; };
+struct msl_buf { int index; unsigned size; };
+struct msl_stage {
+    char *glsl;
+    int nbuf, ntex;
+    struct msl_buf buf[8];
+    struct msl_tex tex[16];
+};
+int msl_translate(const char *source, const char *entry, int vertex, struct msl_stage *out, char *error, size_t error_size);
+void msl_stage_free(struct msl_stage *stage);
+
+extern int arm_exec_host_egl_init(void);
+extern int arm_exec_host_egl_handles(void **display, void **config);
+extern void *arm_exec_a64_image_pointer(uint64_t address, size_t size, unsigned prot);
+extern bool luna_comp_active(void);
+extern int arm_exec_touch_poll(int *action, float *x, float *y);
+extern void luna_touch_test_tick(int frame_count);
+extern void arm_exec_pause_poll(void);
+extern void luna_comp_submit_pixels(int w, int h, const void *pixels, int stride, bool bgra, int swap_interval);
+
+static int trace_enabled;
+#define TRACE(...) do { if (trace_enabled) fprintf(stderr, "[metal-gl] " __VA_ARGS__); } while (0)
+
+/* ---- resources --------------------------------------------------------------------------------------- */
+
+struct texture {
+    GLuint gl;
+    GLenum target;
+    unsigned type, format, width, height, depth, mipmaps, samples, array;
+    GLenum internal, pixel_format, pixel_type;
+    unsigned bytes_per_pixel;
+    int swap_rb;          /* BGRA formats are stored as RGBA; uploads and readbacks swap */
+    int is_depth, has_stencil, is_integer;
+    unsigned block_bytes; /* compressed formats: bytes per 4x4 block, 0 for none */
+};
+
+struct sampler { GLuint gl; };
+
+struct library { char *source; size_t length; };
+
+struct pipeline {
+    GLuint program;
+    struct msl_stage vertex, fragment;
+    struct ios_metal_pipeline desc;
+    GLint vertex_flip;    /* unused: the flip is compiled into the vertex shader */
+};
+
+struct depthstencil { struct ios_metal_depthstencil desc; };
+
+struct resource {
+    int kind;
+    union {
+        struct texture *texture;
+        struct sampler *sampler;
+        struct library *library;
+        struct pipeline *pipeline;
+        struct depthstencil *depthstencil;
+    } u;
+};
+
+static struct resource *resources;
+static size_t resource_count;
+
+static struct resource *resource_at(unsigned long id, int kind)
+{
+    if (!id || id >= resource_count || resources[id].kind != kind) return NULL;
+    return &resources[id];
+}
+
+static struct resource *resource_new(unsigned long id, int kind)
+{
+    if (id >= resource_count) {
+        size_t count = resource_count ? resource_count : 1024;
+        while (count <= id) count *= 2;
+        struct resource *grown = realloc(resources, count * sizeof *grown);
+        if (!grown) return NULL;
+        memset(grown + resource_count, 0, (count - resource_count) * sizeof *grown);
+        resources = grown;
+        resource_count = count;
+    }
+    resources[id].kind = kind;
+    return &resources[id];
+}
+
+static struct texture *texture_of(unsigned long id)
+{
+    struct resource *r = resource_at(id, MTL_KIND_TEXTURE);
+    return r ? r->u.texture : NULL;
+}
+
+/* ---- the GL thread ------------------------------------------------------------------------------------ */
+
+static pthread_t gl_thread;
+static pthread_mutex_t gl_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t gl_request_cv = PTHREAD_COND_INITIALIZER, gl_done_cv = PTHREAD_COND_INITIALIZER;
+static int (*gl_job)(void *);
+static void *gl_job_arg;
+static int gl_job_result, gl_job_done, gl_started, gl_failed;
+static pthread_mutex_t call_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static EGLDisplay egl_display;
+static EGLContext egl_context;
+
+static int gl_setup(void);
+
+static void *gl_main(void *unused)
+{
+    (void)unused;
+    pthread_mutex_lock(&gl_lock);
+    if (gl_setup()) gl_failed = 1;
+    gl_started = 1;
+    pthread_cond_broadcast(&gl_done_cv);
+    while (!gl_failed) {
+        while (!gl_job) pthread_cond_wait(&gl_request_cv, &gl_lock);
+        int (*job)(void *) = gl_job;
+        void *arg = gl_job_arg;
+        pthread_mutex_unlock(&gl_lock);
+        int result = job(arg);
+        pthread_mutex_lock(&gl_lock);
+        gl_job_result = result;
+        gl_job = NULL;
+        gl_job_done = 1;
+        pthread_cond_broadcast(&gl_done_cv);
+    }
+    pthread_mutex_unlock(&gl_lock);
+    return NULL;
+}
+
+static int on_gl(int (*fn)(void *), void *arg)
+{
+    pthread_mutex_lock(&call_lock);
+    pthread_mutex_lock(&gl_lock);
+    if (!gl_started && !gl_failed) {
+        trace_enabled = getenv("LUNARIA_TRACE_METAL") != NULL;
+        if (pthread_create(&gl_thread, NULL, gl_main, NULL)) gl_failed = 1;
+        else while (!gl_started) pthread_cond_wait(&gl_done_cv, &gl_lock);
+    }
+    int result = -1;
+    if (!gl_failed) {
+        gl_job = fn;
+        gl_job_arg = arg;
+        gl_job_done = 0;
+        pthread_cond_signal(&gl_request_cv);
+        while (!gl_job_done) pthread_cond_wait(&gl_done_cv, &gl_lock);
+        result = gl_job_result;
+    }
+    pthread_mutex_unlock(&gl_lock);
+    pthread_mutex_unlock(&call_lock);
+    return result;
+}
+
+/* ---- formats ------------------------------------------------------------------------------------------- */
+
+static int pixel_format_describe(unsigned format, struct texture *t)
+{
+    t->swap_rb = t->is_depth = t->has_stencil = t->is_integer = 0;
+    t->block_bytes = 0;
+    switch (format) {
+    case 1:   t->internal = GL_R8; t->pixel_format = GL_RED; t->pixel_type = GL_UNSIGNED_BYTE; t->bytes_per_pixel = 1; break;
+    case 10:  t->internal = GL_R8; t->pixel_format = GL_RED; t->pixel_type = GL_UNSIGNED_BYTE; t->bytes_per_pixel = 1; break;
+    case 12:  t->internal = GL_R8_SNORM; t->pixel_format = GL_RED; t->pixel_type = GL_BYTE; t->bytes_per_pixel = 1; break;
+    case 13:  t->internal = GL_R8UI; t->pixel_format = GL_RED_INTEGER; t->pixel_type = GL_UNSIGNED_BYTE; t->bytes_per_pixel = 1; t->is_integer = 1; break;
+    case 20:  t->internal = 0x822A /* GL_R16_EXT */; t->pixel_format = GL_RED; t->pixel_type = GL_UNSIGNED_SHORT; t->bytes_per_pixel = 2; break;
+    case 41:  t->internal = GL_RGB5_A1; t->pixel_format = GL_RGBA; t->pixel_type = GL_UNSIGNED_SHORT_1_5_5_5_REV_EXT; t->bytes_per_pixel = 2; break;
+    case 42:  t->internal = GL_RGBA4; t->pixel_format = GL_RGBA; t->pixel_type = GL_UNSIGNED_SHORT_4_4_4_4; t->bytes_per_pixel = 2; break;
+    case 60:  t->internal = 0x822C /* GL_RG16_EXT */; t->pixel_format = GL_RG; t->pixel_type = GL_UNSIGNED_SHORT; t->bytes_per_pixel = 4; break;
+    case 110: t->internal = 0x805B /* GL_RGBA16_EXT */; t->pixel_format = GL_RGBA; t->pixel_type = GL_UNSIGNED_SHORT; t->bytes_per_pixel = 8; break;
+    case 25:  t->internal = GL_R16F; t->pixel_format = GL_RED; t->pixel_type = GL_HALF_FLOAT; t->bytes_per_pixel = 2; break;
+    case 23:  t->internal = GL_R16UI; t->pixel_format = GL_RED_INTEGER; t->pixel_type = GL_UNSIGNED_SHORT; t->bytes_per_pixel = 2; t->is_integer = 1; break;
+    case 30:  t->internal = GL_RG8; t->pixel_format = GL_RG; t->pixel_type = GL_UNSIGNED_BYTE; t->bytes_per_pixel = 2; break;
+    case 40:  t->internal = GL_RGB565; t->pixel_format = GL_RGB; t->pixel_type = GL_UNSIGNED_SHORT_5_6_5; t->bytes_per_pixel = 2; break;
+    case 53:  t->internal = GL_R32UI; t->pixel_format = GL_RED_INTEGER; t->pixel_type = GL_UNSIGNED_INT; t->bytes_per_pixel = 4; t->is_integer = 1; break;
+    case 55:  t->internal = GL_R32F; t->pixel_format = GL_RED; t->pixel_type = GL_FLOAT; t->bytes_per_pixel = 4; break;
+    case 65:  t->internal = GL_RG16F; t->pixel_format = GL_RG; t->pixel_type = GL_HALF_FLOAT; t->bytes_per_pixel = 4; break;
+    case 70:  t->internal = GL_RGBA8; t->pixel_format = GL_RGBA; t->pixel_type = GL_UNSIGNED_BYTE; t->bytes_per_pixel = 4; break;
+    case 71:  t->internal = GL_SRGB8_ALPHA8; t->pixel_format = GL_RGBA; t->pixel_type = GL_UNSIGNED_BYTE; t->bytes_per_pixel = 4; break;
+    case 72:  t->internal = GL_RGBA8_SNORM; t->pixel_format = GL_RGBA; t->pixel_type = GL_BYTE; t->bytes_per_pixel = 4; break;
+    case 73:  t->internal = GL_RGBA8UI; t->pixel_format = GL_RGBA_INTEGER; t->pixel_type = GL_UNSIGNED_BYTE; t->bytes_per_pixel = 4; t->is_integer = 1; break;
+    case 80:  t->internal = GL_RGBA8; t->pixel_format = GL_RGBA; t->pixel_type = GL_UNSIGNED_BYTE; t->bytes_per_pixel = 4; t->swap_rb = 1; break;
+    case 81:  t->internal = GL_SRGB8_ALPHA8; t->pixel_format = GL_RGBA; t->pixel_type = GL_UNSIGNED_BYTE; t->bytes_per_pixel = 4; t->swap_rb = 1; break;
+    case 90:  t->internal = GL_RGB10_A2; t->pixel_format = GL_RGBA; t->pixel_type = GL_UNSIGNED_INT_2_10_10_10_REV; t->bytes_per_pixel = 4; break;
+    case 92:  t->internal = GL_R11F_G11F_B10F; t->pixel_format = GL_RGB; t->pixel_type = GL_UNSIGNED_INT_10F_11F_11F_REV; t->bytes_per_pixel = 4; break;
+    case 105: t->internal = GL_RG32F; t->pixel_format = GL_RG; t->pixel_type = GL_FLOAT; t->bytes_per_pixel = 8; break;
+    case 115: t->internal = GL_RGBA16F; t->pixel_format = GL_RGBA; t->pixel_type = GL_HALF_FLOAT; t->bytes_per_pixel = 8; break;
+    case 125: t->internal = GL_RGBA32F; t->pixel_format = GL_RGBA; t->pixel_type = GL_FLOAT; t->bytes_per_pixel = 16; break;
+    case 252: t->internal = GL_DEPTH_COMPONENT32F; t->pixel_format = GL_DEPTH_COMPONENT; t->pixel_type = GL_FLOAT; t->bytes_per_pixel = 4; t->is_depth = 1; break;
+    case 253: t->internal = GL_STENCIL_INDEX8; t->pixel_format = GL_STENCIL_INDEX; t->pixel_type = GL_UNSIGNED_BYTE; t->bytes_per_pixel = 1; t->has_stencil = 1; break;
+    case 260: t->internal = GL_DEPTH32F_STENCIL8; t->pixel_format = GL_DEPTH_STENCIL; t->pixel_type = GL_FLOAT_32_UNSIGNED_INT_24_8_REV; t->bytes_per_pixel = 8; t->is_depth = 1; t->has_stencil = 1; break;
+    /* PVRTC 4bpp is decoded to RGBA8 on upload: the host GL has no such format. */
+    case 162: case 163: case 166: case 167:
+        t->internal = (format & 1) ? GL_SRGB8_ALPHA8 : GL_RGBA8; t->pixel_format = GL_RGBA; t->pixel_type = GL_UNSIGNED_BYTE;
+        t->bytes_per_pixel = 4; t->block_bytes = 8; break;
+    default: return -1;
+    }
+    return 0;
+}
+
+/* ---- GL state -------------------------------------------------------------------------------------------- */
+
+static GLuint fbo, resolve_fbo_read, resolve_fbo_draw, vao, ring_buffer;
+static size_t ring_size, ring_head;
+static unsigned commit_stamp;
+
+#define RING_BYTES (16u << 20)
+
+static int gl_setup(void)
+{
+    void *dpy, *cfg;
+    /* The display is made when the process starts; only a process that has none asks for it. */
+    if (!arm_exec_host_egl_handles(&dpy, &cfg) && (!arm_exec_host_egl_init() || !arm_exec_host_egl_handles(&dpy, &cfg))) { fprintf(stderr, "[metal-gl] host EGL handles unavailable\n"); return -1; }
+    egl_display = (EGLDisplay)dpy;
+    eglBindAPI(EGL_OPENGL_ES_API);
+    const EGLint attrs[] = {EGL_CONTEXT_MAJOR_VERSION, 3, EGL_CONTEXT_MINOR_VERSION, 2, EGL_NONE};
+    egl_context = eglCreateContext(egl_display, (EGLConfig)cfg, EGL_NO_CONTEXT, attrs);
+    if (egl_context == EGL_NO_CONTEXT) { fprintf(stderr, "[metal-gl] eglCreateContext failed (0x%x)\n", eglGetError()); return -1; }
+    if (!eglMakeCurrent(egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, egl_context)) {
+        fprintf(stderr, "[metal-gl] surfaceless context unavailable (0x%x)\n", eglGetError());
+        return -1;
+    }
+    fprintf(stderr, "[metal-gl] %s / %s\n", glGetString(GL_RENDERER), glGetString(GL_VERSION));
+    glGenFramebuffers(1, &fbo);
+    glGenFramebuffers(1, &resolve_fbo_read);
+    glGenFramebuffers(1, &resolve_fbo_draw);
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glGenBuffers(1, &ring_buffer);
+    glBindBuffer(GL_ARRAY_BUFFER, ring_buffer);
+    glBufferData(GL_ARRAY_BUFFER, RING_BYTES, NULL, GL_STREAM_DRAW);
+    ring_size = RING_BYTES;
+    return 0;
+}
+
+/* Copy bytes into the stream buffer at an aligned offset; returns the offset. */
+static size_t ring_put(const void *data, size_t size)
+{
+    size_t align = 256;
+    ring_head = (ring_head + align - 1) & ~(align - 1);
+    if (ring_head + size > ring_size) {
+        glBindBuffer(GL_ARRAY_BUFFER, ring_buffer);
+        glBufferData(GL_ARRAY_BUFFER, ring_size, NULL, GL_STREAM_DRAW); /* orphan */
+        ring_head = 0;
+    }
+    size_t at = ring_head;
+    glBindBuffer(GL_ARRAY_BUFFER, ring_buffer);
+    if (size > ring_size) return (size_t)-1;
+    glBufferSubData(GL_ARRAY_BUFFER, at, size, data);
+    ring_head += size;
+    return at;
+}
+
+/* Large vertex and index buffers are uploaded once per commit and reused by every draw in it. */
+struct mirror { const void *contents; GLuint gl; size_t size, capacity; unsigned stamp; };
+static struct mirror *mirrors;
+static size_t mirror_count;
+
+static struct mirror *mirror_for(const void *contents, size_t size)
+{
+    struct mirror *m = NULL;
+    for (size_t i = 0; i < mirror_count; i++) if (mirrors[i].contents == contents) { m = &mirrors[i]; break; }
+    if (!m) {
+        struct mirror *grown = realloc(mirrors, (mirror_count + 1) * sizeof *grown);
+        if (!grown) return NULL;
+        mirrors = grown;
+        m = &mirrors[mirror_count++];
+        memset(m, 0, sizeof *m);
+        m->contents = contents;
+        glGenBuffers(1, &m->gl);
+    }
+    if (m->stamp != commit_stamp || m->size < size) {
+        glBindBuffer(GL_COPY_WRITE_BUFFER, m->gl);
+        if (m->capacity < size) {
+            glBufferData(GL_COPY_WRITE_BUFFER, size, contents, GL_STREAM_DRAW);
+            m->capacity = size;
+        } else {
+            glBufferSubData(GL_COPY_WRITE_BUFFER, 0, size, contents);
+        }
+        m->size = size;
+        m->stamp = commit_stamp;
+    }
+    return m;
+}
+
+/* ---- texture, sampler, library, pipeline, depth-stencil creation --------------------------------------------- */
+
+static GLenum texture_target(unsigned type, unsigned samples)
+{
+    switch (type) {
+    case 3: return GL_TEXTURE_2D_ARRAY;
+    case 4: return GL_TEXTURE_2D_MULTISAMPLE;
+    case 5: return GL_TEXTURE_CUBE_MAP;
+    case 6: return GL_TEXTURE_CUBE_MAP_ARRAY;
+    case 7: return GL_TEXTURE_3D;
+    default: return samples > 1 ? GL_TEXTURE_2D_MULTISAMPLE : GL_TEXTURE_2D;
+    }
+}
+
+struct create_texture_args { unsigned long id, type, format, width, height, depth, mipmaps, samples, array, usage; };
+
+static int job_texture_create(void *p)
+{
+    struct create_texture_args *a = p;
+    struct texture *t = calloc(1, sizeof *t);
+    if (!t) return -1;
+    t->type = a->type; t->format = a->format; t->width = a->width; t->height = a->height;
+    t->depth = a->depth; t->mipmaps = a->mipmaps; t->samples = a->samples; t->array = a->array;
+    if (pixel_format_describe(a->format, t)) {
+        fprintf(stderr, "[metal-gl] unsupported pixel format %lu (%lux%lu)\n", a->format, a->width, a->height);
+        free(t);
+        return -1;
+    }
+    t->target = texture_target(a->type, a->samples);
+    glGenTextures(1, &t->gl);
+    glBindTexture(t->target, t->gl);
+    switch (t->target) {
+    case GL_TEXTURE_2D:
+        glTexStorage2D(t->target, t->mipmaps, t->internal, t->width, t->height); break;
+    case GL_TEXTURE_2D_MULTISAMPLE:
+        glTexStorage2DMultisample(t->target, t->samples, t->internal, t->width, t->height, GL_TRUE); break;
+    case GL_TEXTURE_CUBE_MAP:
+        glTexStorage2D(t->target, t->mipmaps, t->internal, t->width, t->height); break;
+    case GL_TEXTURE_2D_ARRAY:
+        glTexStorage3D(t->target, t->mipmaps, t->internal, t->width, t->height, t->array); break;
+    case GL_TEXTURE_3D:
+        glTexStorage3D(t->target, t->mipmaps, t->internal, t->width, t->height, t->depth); break;
+    default:
+        glTexStorage3D(t->target, t->mipmaps, t->internal, t->width, t->height, t->array * 6); break;
+    }
+    if (a->format == 1) { /* A8Unorm: alpha only */
+        glTexParameteri(t->target, GL_TEXTURE_SWIZZLE_R, GL_ZERO);
+        glTexParameteri(t->target, GL_TEXTURE_SWIZZLE_G, GL_ZERO);
+        glTexParameteri(t->target, GL_TEXTURE_SWIZZLE_B, GL_ZERO);
+        glTexParameteri(t->target, GL_TEXTURE_SWIZZLE_A, GL_RED);
+    }
+    struct resource *r = resource_new(a->id, MTL_KIND_TEXTURE);
+    if (!r) { glDeleteTextures(1, &t->gl); free(t); return -1; }
+    r->u.texture = t;
+    return 0;
+}
+
+/* PVRTC1 4 bits per pixel to RGBA8. Each 8-byte block holds 32 bits of modulation (two bits per pixel)
+ * and two 16-bit colours A and B. A and B are low resolution images with one sample per block, centred
+ * in it; a pixel bilinearly interpolates both from the four nearest blocks and then mixes them by its
+ * modulation. Blocks are stored in Morton order, wrapping at the edges. */
+static unsigned pvrtc_twiddle(unsigned ysize, unsigned xsize, unsigned y, unsigned x)
+{
+    unsigned min_dim = ysize < xsize ? ysize : xsize, max_value = ysize < xsize ? x : y;
+    unsigned twiddled = 0, src = 1, dst = 1, shift = 0;
+    while (src < min_dim) {
+        if (y & src) twiddled |= dst;
+        if (x & src) twiddled |= dst << 1;
+        src <<= 1; dst <<= 2; shift++;
+    }
+    return twiddled | ((max_value >> shift) << (2 * shift));
+}
+
+static void pvrtc_colors(const uint8_t *block, int a[4], int b[4])
+{
+    unsigned word = block[4] | block[5] << 8 | block[6] << 16 | (unsigned)block[7] << 24;
+    unsigned ca = word & 0xffff, cb = word >> 16;
+    if (ca & 0x8000) { /* opaque: R5 G5 B4 */
+        unsigned r = (ca >> 10) & 31, g = (ca >> 5) & 31, bl = (ca & 0x1e) >> 1;
+        a[0] = r << 3 | r >> 2; a[1] = g << 3 | g >> 2; a[2] = bl << 4 | bl; a[3] = 255;
+    } else {               /* A3 R4 G4 B3 */
+        unsigned al = (ca >> 12) & 7, r = (ca >> 8) & 15, g = (ca >> 4) & 15, bl = (ca & 0xe) >> 1;
+        a[0] = r << 4 | r; a[1] = g << 4 | g; a[2] = bl << 5 | bl << 2 | bl >> 1; a[3] = al << 5 | al << 2 | al >> 1;
+    }
+    if (cb & 0x8000) {     /* opaque: R5 G5 B5 */
+        unsigned r = (cb >> 10) & 31, g = (cb >> 5) & 31, bl = cb & 31;
+        b[0] = r << 3 | r >> 2; b[1] = g << 3 | g >> 2; b[2] = bl << 3 | bl >> 2; b[3] = 255;
+    } else {               /* A3 R4 G4 B4 */
+        unsigned al = (cb >> 12) & 7, r = (cb >> 8) & 15, g = (cb >> 4) & 15, bl = cb & 15;
+        b[0] = r << 4 | r; b[1] = g << 4 | g; b[2] = bl << 4 | bl; b[3] = al << 5 | al << 2 | al >> 1;
+    }
+}
+
+static void pvrtc4_decode(const uint8_t *data, unsigned w, unsigned h, int opaque, uint8_t *out)
+{
+    unsigned bw = w / 4 < 2 ? 2 : w / 4, bh = h / 4 < 2 ? 2 : h / 4;
+    static const int weight[4] = {0, 3, 5, 8};
+    for (unsigned y = 0; y < h; y++) {
+        int by0 = (int)((int)y - 2) >> 2;
+        unsigned fy = (unsigned)((int)y - 2) & 3;
+        for (unsigned x = 0; x < w; x++) {
+            int bx0 = (int)((int)x - 2) >> 2;
+            unsigned fx = (unsigned)((int)x - 2) & 3;
+            int a[4][4], b[4][4];
+            for (int k = 0; k < 4; k++) {
+                unsigned bx = (unsigned)(bx0 + (k & 1)) & (bw - 1), by = (unsigned)(by0 + (k >> 1)) & (bh - 1);
+                pvrtc_colors(data + 8 * pvrtc_twiddle(bh, bw, by, bx), a[k], b[k]);
+            }
+            const uint8_t *own = data + 8 * pvrtc_twiddle(bh, bw, (y / 4) & (bh - 1), (x / 4) & (bw - 1));
+            unsigned mod = own[0] | own[1] << 8 | own[2] << 16 | (unsigned)own[3] << 24;
+            int wgt = weight[(mod >> (2 * ((y & 3) * 4 + (x & 3)))) & 3];
+            uint8_t *o = out + 4 * ((size_t)y * w + x);
+            for (int c = 0; c < 4; c++) {
+                int pa = ((a[0][c] * (4 - fx) + a[1][c] * fx) * (4 - fy) + (a[2][c] * (4 - fx) + a[3][c] * fx) * fy) / 16;
+                int pb = ((b[0][c] * (4 - fx) + b[1][c] * fx) * (4 - fy) + (b[2][c] * (4 - fx) + b[3][c] * fx) * fy) / 16;
+                o[c] = (uint8_t)((pa * (8 - wgt) + pb * wgt) / 8);
+            }
+            if (opaque) o[3] = 255;
+        }
+    }
+}
+
+struct io_args {
+    unsigned long id, level, slice, x, y, z, w, h, d, row, image;
+    uint8_t *data;
+};
+
+static void swap_rb_copy(uint8_t *to, const uint8_t *from, size_t pixels)
+{
+    for (size_t i = 0; i < pixels; i++) {
+        uint8_t r = from[4*i], g = from[4*i+1], b = from[4*i+2], a = from[4*i+3];
+        to[4*i] = b; to[4*i+1] = g; to[4*i+2] = r; to[4*i+3] = a;
+    }
+}
+
+static GLenum face_target(struct texture *t, unsigned long slice)
+{
+    return t->target == GL_TEXTURE_CUBE_MAP ? GL_TEXTURE_CUBE_MAP_POSITIVE_X + (GLenum)slice : t->target;
+}
+
+static int job_texture_upload(void *p)
+{
+    struct io_args *a = p;
+    struct texture *t = texture_of(a->id);
+    if (!t) return -1;
+    size_t pixels = (size_t)a->w * a->h * (a->d ? a->d : 1);
+    uint8_t *swapped = NULL;
+    const uint8_t *data = a->data;
+    unsigned long row_pixels = t->bytes_per_pixel ? a->row / t->bytes_per_pixel : 0;
+    if (t->block_bytes) {
+        swapped = malloc((size_t)a->w * a->h * 4 + 16);
+        if (!swapped) return -1;
+        pvrtc4_decode(data, (unsigned)a->w, (unsigned)a->h, t->format < 164, swapped);
+        data = swapped;
+        row_pixels = a->w;
+    } else if (t->swap_rb && t->bytes_per_pixel == 4) {
+        swapped = malloc(a->row * a->h * (a->d ? a->d : 1) + 16);
+        if (!swapped) return -1;
+        swap_rb_copy(swapped, data, (a->row / 4) * a->h * (a->d ? a->d : 1));
+        data = swapped;
+    }
+    glBindTexture(t->target, t->gl);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, (GLint)(row_pixels == a->w ? 0 : row_pixels));
+    glPixelStorei(GL_UNPACK_IMAGE_HEIGHT, a->row && a->image ? (GLint)(a->image / a->row) : 0);
+    if (t->target == GL_TEXTURE_2D || t->target == GL_TEXTURE_CUBE_MAP)
+        glTexSubImage2D(face_target(t, a->slice), a->level, a->x, a->y, a->w, a->h, t->pixel_format, t->pixel_type, data);
+    else if (t->target == GL_TEXTURE_3D)
+        glTexSubImage3D(t->target, a->level, a->x, a->y, a->z, a->w, a->h, a->d ? a->d : 1, t->pixel_format, t->pixel_type, data);
+    else
+        glTexSubImage3D(t->target, a->level, a->x, a->y, a->slice, a->w, a->h, 1, t->pixel_format, t->pixel_type, data);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    glPixelStorei(GL_UNPACK_IMAGE_HEIGHT, 0);
+    free(swapped);
+    return 0;
+}
+
+static void attach_texture(GLenum fb_target, GLenum attachment, struct texture *t, unsigned level, unsigned slice)
+{
+    switch (t->target) {
+    case GL_TEXTURE_2D: case GL_TEXTURE_2D_MULTISAMPLE:
+        glFramebufferTexture2D(fb_target, attachment, t->target, t->gl, level); break;
+    case GL_TEXTURE_CUBE_MAP:
+        glFramebufferTexture2D(fb_target, attachment, GL_TEXTURE_CUBE_MAP_POSITIVE_X + slice, t->gl, level); break;
+    default:
+        glFramebufferTextureLayer(fb_target, attachment, t->gl, level, slice); break;
+    }
+}
+
+static int job_texture_read(void *p)
+{
+    struct io_args *a = p;
+    struct texture *t = texture_of(a->id);
+    if (!t || t->is_depth || t->has_stencil || t->block_bytes || t->target == GL_TEXTURE_3D) return -1;
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
+    attach_texture(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, t, (unsigned)a->level, (unsigned)a->slice);
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    glPixelStorei(GL_PACK_ROW_LENGTH, t->bytes_per_pixel ? (GLint)(a->row / t->bytes_per_pixel) : 0);
+    glReadPixels(a->x, a->y, a->w, a->h, t->pixel_format, t->pixel_type, a->data);
+    glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+    if (t->swap_rb && t->bytes_per_pixel == 4) swap_rb_copy(a->data, a->data, (a->row / 4) * a->h);
+    return 0;
+}
+
+static GLenum wrap_mode(unsigned m)
+{
+    switch (m) {
+    case 1: case 3: return GL_MIRRORED_REPEAT;
+    case 2: return GL_REPEAT;
+    case 4: return GL_CLAMP_TO_BORDER;
+    default: return GL_CLAMP_TO_EDGE;
+    }
+}
+
+static GLenum compare_func(unsigned f)
+{
+    static const GLenum map[] = {GL_NEVER, GL_LESS, GL_EQUAL, GL_LEQUAL, GL_GREATER, GL_NOTEQUAL, GL_GEQUAL, GL_ALWAYS};
+    return f < 8 ? map[f] : GL_ALWAYS;
+}
+
+struct sampler_args { unsigned long id; struct ios_metal_sampler d; };
+
+static int job_sampler_create(void *p)
+{
+    struct sampler_args *a = p;
+    struct sampler *s = calloc(1, sizeof *s);
+    if (!s) return -1;
+    glGenSamplers(1, &s->gl);
+    const struct ios_metal_sampler *d = &a->d;
+    GLenum minf;
+    if (d->mip_filter == 0) minf = d->min_filter ? GL_LINEAR : GL_NEAREST;
+    else if (d->mip_filter == 1) minf = d->min_filter ? GL_LINEAR_MIPMAP_NEAREST : GL_NEAREST_MIPMAP_NEAREST;
+    else minf = d->min_filter ? GL_LINEAR_MIPMAP_LINEAR : GL_NEAREST_MIPMAP_LINEAR;
+    glSamplerParameteri(s->gl, GL_TEXTURE_MIN_FILTER, minf);
+    glSamplerParameteri(s->gl, GL_TEXTURE_MAG_FILTER, d->mag_filter ? GL_LINEAR : GL_NEAREST);
+    glSamplerParameteri(s->gl, GL_TEXTURE_WRAP_S, wrap_mode(d->address_s));
+    glSamplerParameteri(s->gl, GL_TEXTURE_WRAP_T, wrap_mode(d->address_t));
+    glSamplerParameteri(s->gl, GL_TEXTURE_WRAP_R, wrap_mode(d->address_r));
+    glSamplerParameterf(s->gl, GL_TEXTURE_MIN_LOD, d->lod_min);
+    glSamplerParameterf(s->gl, GL_TEXTURE_MAX_LOD, d->lod_max > 0 ? d->lod_max : 1000.0f);
+    glSamplerParameteri(s->gl, GL_TEXTURE_COMPARE_MODE, d->compare ? GL_COMPARE_REF_TO_TEXTURE : GL_NONE);
+    glSamplerParameteri(s->gl, GL_TEXTURE_COMPARE_FUNC, compare_func(d->compare));
+    struct resource *r = resource_new(a->id, MTL_KIND_SAMPLER);
+    if (!r) { glDeleteSamplers(1, &s->gl); free(s); return -1; }
+    r->u.sampler = s;
+    return 0;
+}
+
+struct library_args { unsigned long id; const char *source; size_t length; };
+
+static int job_library_create(void *p)
+{
+    struct library_args *a = p;
+    struct library *l = calloc(1, sizeof *l);
+    if (!l) return -1;
+    l->source = malloc(a->length + 1);
+    if (!l->source) { free(l); return -1; }
+    memcpy(l->source, a->source, a->length);
+    l->source[a->length] = 0;
+    l->length = a->length;
+    struct resource *r = resource_new(a->id, MTL_KIND_LIBRARY);
+    if (!r) { free(l->source); free(l); return -1; }
+    r->u.library = l;
+    return 0;
+}
+
+static GLuint compile_shader(GLenum type, const char *source, const char *name)
+{
+    GLuint s = glCreateShader(type);
+    glShaderSource(s, 1, &source, NULL);
+    glCompileShader(s);
+    GLint ok = 0;
+    glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
+    if (!ok) {
+        char log[2048];
+        glGetShaderInfoLog(s, sizeof log, NULL, log);
+        fprintf(stderr, "[metal-gl] %s shader '%s' failed:\n%s\n", type == GL_VERTEX_SHADER ? "vertex" : "fragment", name, log);
+        if (getenv("LUNARIA_TRACE_METAL")) fprintf(stderr, "----\n%s\n----\n", source);
+        glDeleteShader(s);
+        return 0;
+    }
+    return s;
+}
+
+struct pipeline_args { unsigned long id; const struct ios_metal_pipeline *desc; };
+
+static int job_pipeline_create(void *p)
+{
+    struct pipeline_args *a = p;
+    struct resource *vl = resource_at(a->desc->vertex_library, MTL_KIND_LIBRARY);
+    struct resource *fl = a->desc->fragment_library ? resource_at(a->desc->fragment_library, MTL_KIND_LIBRARY) : NULL;
+    if (!vl) { fprintf(stderr, "[metal-gl] pipeline: vertex library %llu is unknown (fragment %llu)\n", (unsigned long long)a->desc->vertex_library, (unsigned long long)a->desc->fragment_library); return -1; }
+    struct pipeline *pl = calloc(1, sizeof *pl);
+    if (!pl) return -1;
+    pl->desc = *a->desc;
+    char error[256] = "";
+    if (msl_translate(vl->u.library->source, a->desc->vertex_name, 1, &pl->vertex, error, sizeof error) ||
+        (fl && msl_translate(fl->u.library->source, a->desc->fragment_name, 0, &pl->fragment, error, sizeof error))) {
+        fprintf(stderr, "[metal-gl] MSL translation of %s/%s failed: %s\n", a->desc->vertex_name,
+                a->desc->fragment_name, error);
+        if (getenv("LUNARIA_TRACE_METAL")) fprintf(stderr, "---- vertex library\n%s\n---- fragment library\n%s\n----\n", vl->u.library->source, fl ? fl->u.library->source : "");
+        free(pl);
+        return -1;
+    }
+    GLuint vs = compile_shader(GL_VERTEX_SHADER, pl->vertex.glsl, a->desc->vertex_name);
+    GLuint fs = fl ? compile_shader(GL_FRAGMENT_SHADER, pl->fragment.glsl, a->desc->fragment_name) :
+                     compile_shader(GL_FRAGMENT_SHADER, "#version 320 es\nprecision mediump float;\nvoid main(){}\n", "empty");
+    if (!vs || !fs) { free(pl); return -1; }
+    pl->program = glCreateProgram();
+    glAttachShader(pl->program, vs);
+    glAttachShader(pl->program, fs);
+    glLinkProgram(pl->program);
+    GLint ok = 0;
+    glGetProgramiv(pl->program, GL_LINK_STATUS, &ok);
+    glDeleteShader(vs);
+    glDeleteShader(fs);
+    if (!ok) {
+        char log[2048];
+        glGetProgramInfoLog(pl->program, sizeof log, NULL, log);
+        fprintf(stderr, "[metal-gl] link of %s/%s failed:\n%s\n", a->desc->vertex_name, a->desc->fragment_name, log);
+        glDeleteProgram(pl->program);
+        free(pl);
+        return -1;
+    }
+    /* Texture units are fixed by the translation: sampler uniforms are set once. */
+    glUseProgram(pl->program);
+    for (int s = 0; s < 2; s++) {
+        struct msl_stage *st = s ? &pl->fragment : &pl->vertex;
+        for (int i = 0; i < st->ntex; i++) {
+            GLint loc = glGetUniformLocation(pl->program, st->tex[i].name);
+            if (loc >= 0) glUniform1i(loc, s * 16 + st->tex[i].index);
+        }
+    }
+    struct resource *r = resource_new(a->id, MTL_KIND_PIPELINE);
+    if (!r) { glDeleteProgram(pl->program); free(pl); return -1; }
+    r->u.pipeline = pl;
+    TRACE("pipeline %lu %s/%s ok\n", a->id, a->desc->vertex_name, a->desc->fragment_name);
+    return 0;
+}
+
+struct depthstencil_args { unsigned long id; const struct ios_metal_depthstencil *desc; };
+
+static int job_depthstencil_create(void *p)
+{
+    struct depthstencil_args *a = p;
+    struct depthstencil *d = calloc(1, sizeof *d);
+    if (!d) return -1;
+    d->desc = *a->desc;
+    struct resource *r = resource_new(a->id, MTL_KIND_DEPTHSTENCIL);
+    if (!r) { free(d); return -1; }
+    r->u.depthstencil = d;
+    return 0;
+}
+
+struct release_args { unsigned long kind, id; };
+
+static int job_release(void *p)
+{
+    struct release_args *a = p;
+    struct resource *r = resource_at(a->id, (int)a->kind);
+    if (!r) return 0;
+    switch (r->kind) {
+    case MTL_KIND_TEXTURE: glDeleteTextures(1, &r->u.texture->gl); free(r->u.texture); break;
+    case MTL_KIND_SAMPLER: glDeleteSamplers(1, &r->u.sampler->gl); free(r->u.sampler); break;
+    case MTL_KIND_LIBRARY: free(r->u.library->source); free(r->u.library); break;
+    case MTL_KIND_PIPELINE:
+        glDeleteProgram(r->u.pipeline->program);
+        msl_stage_free(&r->u.pipeline->vertex);
+        msl_stage_free(&r->u.pipeline->fragment);
+        free(r->u.pipeline);
+        break;
+    case MTL_KIND_DEPTHSTENCIL: free(r->u.depthstencil); break;
+    }
+    r->kind = 0;
+    return 0;
+}
+
+/* ---- command execution --------------------------------------------------------------------------------------- */
+
+struct vertex_binding { const void *contents; size_t offset, length; };
+struct stage_buffer { const void *contents; size_t offset, length; const uint8_t *bytes; };
+
+static struct {
+    struct pipeline *pipeline;
+    struct depthstencil *depthstencil;
+    struct vertex_binding vertex[31];
+    struct stage_buffer buffer[2][31];
+    unsigned long texture[2][16], sampler[2][16];
+    int has_viewport;
+    double viewport[6];
+    unsigned long scissor[4];
+    int has_scissor;
+    unsigned cull, winding;
+    unsigned stencil_ref[2];
+    int in_pass;
+    unsigned pass_width, pass_height;
+    unsigned color_count;
+    struct ios_metal_pass pass;
+    struct texture *color_texture[4];
+} cs;
+
+static GLenum blend_factor(unsigned f)
+{
+    static const GLenum map[] = {GL_ZERO, GL_ONE, GL_SRC_COLOR, GL_ONE_MINUS_SRC_COLOR, GL_SRC_ALPHA,
+        GL_ONE_MINUS_SRC_ALPHA, GL_DST_COLOR, GL_ONE_MINUS_DST_COLOR, GL_DST_ALPHA, GL_ONE_MINUS_DST_ALPHA,
+        GL_SRC_ALPHA_SATURATE, GL_CONSTANT_COLOR, GL_ONE_MINUS_CONSTANT_COLOR, GL_CONSTANT_ALPHA,
+        GL_ONE_MINUS_CONSTANT_ALPHA};
+    return f < sizeof map / sizeof *map ? map[f] : GL_ONE;
+}
+
+static GLenum blend_op(unsigned o)
+{
+    static const GLenum map[] = {GL_FUNC_ADD, GL_FUNC_SUBTRACT, GL_FUNC_REVERSE_SUBTRACT, GL_MIN, GL_MAX};
+    return o < 5 ? map[o] : GL_FUNC_ADD;
+}
+
+static GLenum stencil_op(unsigned o)
+{
+    static const GLenum map[] = {GL_KEEP, GL_ZERO, GL_REPLACE, GL_INCR, GL_DECR, GL_INVERT, GL_INCR_WRAP, GL_DECR_WRAP};
+    return o < 8 ? map[o] : GL_KEEP;
+}
+
+static double bits_double(uint64_t w) { double d; memcpy(&d, &w, 8); return d; }
+
+static void pass_begin(const struct ios_metal_pass *pass)
+{
+    cs.pass = *pass;
+    cs.in_pass = 1;
+    cs.has_viewport = cs.has_scissor = 0;
+    cs.pipeline = NULL;
+    cs.depthstencil = NULL;
+    cs.cull = 0;
+    cs.winding = 0;
+    cs.pass_width = cs.pass_height = 0;
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    GLenum draws[4] = {GL_NONE, GL_NONE, GL_NONE, GL_NONE};
+    cs.color_count = 0;
+    for (int i = 0; i < 4; i++) {
+        const struct ios_metal_pass_color *c = &pass->color[i];
+        struct texture *t = texture_of(c->texture);
+        cs.color_texture[i] = t;
+        if (!t) { glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0 + i, GL_TEXTURE_2D, 0, 0); continue; }
+        attach_texture(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0 + i, t, (unsigned)c->level, (unsigned)c->slice);
+        draws[i] = GL_COLOR_ATTACHMENT0 + i;
+        cs.color_count = i + 1;
+        if (!cs.pass_width) { cs.pass_width = t->width >> c->level ? t->width >> c->level : 1; cs.pass_height = t->height >> c->level ? t->height >> c->level : 1; }
+    }
+    glDrawBuffers(4, draws);
+    struct texture *dt = texture_of(pass->depth_texture), *st = texture_of(pass->stencil_texture);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D, 0, 0);
+    if (dt) {
+        attach_texture(GL_FRAMEBUFFER, dt->has_stencil ? GL_DEPTH_STENCIL_ATTACHMENT : GL_DEPTH_ATTACHMENT, dt, 0, 0);
+        if (!cs.pass_width) { cs.pass_width = dt->width; cs.pass_height = dt->height; }
+    }
+    if (st && st != dt) {
+        attach_texture(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, st, 0, 0);
+        if (!cs.pass_width) { cs.pass_width = st->width; cs.pass_height = st->height; }
+    }
+    glDisable(GL_SCISSOR_TEST);
+    glViewport(0, 0, cs.pass_width, cs.pass_height);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glDepthMask(GL_TRUE);
+    glStencilMask(0xff);
+    for (int i = 0; i < 4; i++) {
+        const struct ios_metal_pass_color *c = &pass->color[i];
+        if (!cs.color_texture[i] || c->load != 2) continue;
+        if (cs.color_texture[i]->is_integer) {
+            GLuint v[4] = {(GLuint)c->clear[0], (GLuint)c->clear[1], (GLuint)c->clear[2], (GLuint)c->clear[3]};
+            glClearBufferuiv(GL_COLOR, i, v);
+        } else {
+            GLfloat v[4] = {(float)c->clear[0], (float)c->clear[1], (float)c->clear[2], (float)c->clear[3]};
+            glClearBufferfv(GL_COLOR, i, v);
+        }
+    }
+    if (dt && pass->depth_load == 2) {
+        GLfloat d = (float)pass->depth_clear;
+        if (dt->has_stencil && pass->stencil_load == 2) glClearBufferfi(GL_DEPTH_STENCIL, 0, d, (GLint)pass->stencil_clear);
+        else glClearBufferfv(GL_DEPTH, 0, &d);
+    } else if (st && pass->stencil_load == 2) {
+        GLint s = (GLint)pass->stencil_clear;
+        glClearBufferiv(GL_STENCIL, 0, &s);
+    }
+}
+
+static void pass_end(void)
+{
+    if (!cs.in_pass) return;
+    cs.in_pass = 0;
+    for (int i = 0; i < 4; i++) {
+        const struct ios_metal_pass_color *c = &cs.pass.color[i];
+        struct texture *src = cs.color_texture[i], *dst = texture_of(c->resolve);
+        if (!src || !dst || c->resolve == c->texture) continue;
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, resolve_fbo_read);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, resolve_fbo_draw);
+        attach_texture(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, src, (unsigned)c->level, (unsigned)c->slice);
+        attach_texture(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, dst, 0, 0);
+        glReadBuffer(GL_COLOR_ATTACHMENT0);
+        glBlitFramebuffer(0, 0, src->width, src->height, 0, 0, dst->width, dst->height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    }
+}
+
+static GLenum primitive(unsigned p)
+{
+    static const GLenum map[] = {GL_POINTS, GL_LINES, GL_LINE_STRIP, GL_TRIANGLES, GL_TRIANGLE_STRIP};
+    return p < 5 ? map[p] : GL_TRIANGLES;
+}
+
+static void apply_fixed_state(struct pipeline *pl)
+{
+    const struct ios_metal_pipeline *d = &pl->desc;
+    for (unsigned i = 0; i < 4; i++) {
+        const struct ios_metal_attachment_blend *b = &d->color[i];
+        if (!cs.color_texture[i]) continue;
+        glColorMaski(i, !!(b->write_mask & 8), !!(b->write_mask & 4), !!(b->write_mask & 2), !!(b->write_mask & 1));
+        if (b->blending) {
+            glEnablei(GL_BLEND, i);
+            glBlendEquationSeparatei(i, blend_op(b->rgb_op), blend_op(b->alpha_op));
+            glBlendFuncSeparatei(i, blend_factor(b->src_rgb), blend_factor(b->dst_rgb),
+                                 blend_factor(b->src_alpha), blend_factor(b->dst_alpha));
+        } else glDisablei(GL_BLEND, i);
+    }
+}
+
+static void apply_draw_state(struct pipeline *pl)
+{
+    apply_fixed_state(pl);
+    glUseProgram(pl->program);
+    /* Metal's front face is clockwise by default and y is flipped in the vertex shader. */
+    glFrontFace(cs.winding == 0 ? GL_CCW : GL_CW);
+    if (cs.cull == 0) glDisable(GL_CULL_FACE);
+    else { glEnable(GL_CULL_FACE); glCullFace(cs.cull == 1 ? GL_FRONT : GL_BACK); }
+    if (cs.has_viewport) {
+        glViewport((GLint)cs.viewport[0], (GLint)cs.viewport[1], (GLsizei)cs.viewport[2], (GLsizei)cs.viewport[3]);
+        glDepthRangef((float)cs.viewport[4], (float)cs.viewport[5]);
+    }
+    if (cs.has_scissor) {
+        glEnable(GL_SCISSOR_TEST);
+        glScissor((GLint)cs.scissor[0], (GLint)cs.scissor[1], (GLsizei)cs.scissor[2], (GLsizei)cs.scissor[3]);
+    } else glDisable(GL_SCISSOR_TEST);
+    if (cs.depthstencil) {
+        const struct ios_metal_depthstencil *d = &cs.depthstencil->desc;
+        int has_depth = pl->desc.depth_format != 0;
+        if (has_depth && (d->depth_compare != 7 || d->depth_write)) {
+            glEnable(GL_DEPTH_TEST);
+            glDepthFunc(compare_func(d->depth_compare));
+        } else glDisable(GL_DEPTH_TEST);
+        glDepthMask(d->depth_write && has_depth);
+        if (d->stencil_enabled && pl->desc.stencil_format) {
+            glEnable(GL_STENCIL_TEST);
+            glStencilFuncSeparate(GL_FRONT, compare_func(d->front.compare), cs.stencil_ref[0], d->front.read_mask);
+            glStencilOpSeparate(GL_FRONT, stencil_op(d->front.fail), stencil_op(d->front.depth_fail), stencil_op(d->front.depth_pass));
+            glStencilMaskSeparate(GL_FRONT, d->front.write_mask);
+            glStencilFuncSeparate(GL_BACK, compare_func(d->back.compare), cs.stencil_ref[1], d->back.read_mask);
+            glStencilOpSeparate(GL_BACK, stencil_op(d->back.fail), stencil_op(d->back.depth_fail), stencil_op(d->back.depth_pass));
+            glStencilMaskSeparate(GL_BACK, d->back.write_mask);
+        } else glDisable(GL_STENCIL_TEST);
+    } else {
+        glDisable(GL_DEPTH_TEST);
+        glDepthMask(GL_FALSE);
+        glDisable(GL_STENCIL_TEST);
+    }
+}
+
+/* Constant buffers are bound as SSBOs over a copy in the stream buffer. */
+static void bind_stage_buffers(struct pipeline *pl)
+{
+    for (int s = 0; s < 2; s++) {
+        struct msl_stage *st = s ? &pl->fragment : &pl->vertex;
+        for (int i = 0; i < st->nbuf; i++) {
+            const struct stage_buffer *b = &cs.buffer[s][st->buf[i].index];
+            size_t size = st->buf[i].size;
+            if (!size) { /* a pointer parameter: the whole bound range, up to 1 MiB */
+                const struct stage_buffer *sb = &cs.buffer[s][st->buf[i].index];
+                size = sb->bytes ? sb->length : (sb->length > sb->offset ? sb->length - sb->offset : 0);
+                if (size > (1u << 20)) size = 1u << 20;
+                size = (size + 15) & ~(size_t)15;
+                if (!size) size = 16;
+            }
+            const void *data = b->bytes ? (const void *)b->bytes : (b->contents ? (const uint8_t *)b->contents + b->offset : NULL);
+            size_t available = b->bytes ? b->length : (b->length > b->offset ? b->length - b->offset : 0);
+            uint8_t scratch[1024];
+            if (!data) { memset(scratch, 0, sizeof scratch); data = scratch; available = size < sizeof scratch ? size : sizeof scratch; }
+            uint8_t *copy = NULL;
+            if (available < size) {
+                copy = calloc(1, size);
+                if (!copy) continue;
+                memcpy(copy, data, available);
+                data = copy;
+            }
+            size_t at = ring_put(data, size);
+            free(copy);
+            if (at == (size_t)-1) continue;
+            glBindBufferRange(GL_SHADER_STORAGE_BUFFER, s * 8 + st->buf[i].index, ring_buffer, at, size);
+        }
+    }
+}
+
+static void bind_textures(struct pipeline *pl)
+{
+    for (int s = 0; s < 2; s++) {
+        struct msl_stage *st = s ? &pl->fragment : &pl->vertex;
+        for (int i = 0; i < st->ntex; i++) {
+            unsigned unit = s * 16 + st->tex[i].index;
+            struct texture *t = texture_of(cs.texture[s][st->tex[i].index]);
+            glActiveTexture(GL_TEXTURE0 + unit);
+            if (t) glBindTexture(t->target, t->gl); else glBindTexture(st->tex[i].target, 0);
+            struct resource *sr = resource_at(cs.sampler[s][st->tex[i].sampler], MTL_KIND_SAMPLER);
+            glBindSampler(unit, sr ? sr->u.sampler->gl : 0);
+        }
+    }
+}
+
+static GLenum vertex_type(unsigned format, int *size, int *normalized, int *integer)
+{
+    *normalized = *integer = 0;
+    if (format >= 1 && format <= 3)   { *size = format + 1; return GL_UNSIGNED_BYTE; }
+    if (format >= 4 && format <= 6)   { *size = format - 2; return GL_BYTE; }
+    if (format >= 7 && format <= 9)   { *size = format - 5; *normalized = 1; return GL_UNSIGNED_BYTE; }
+    if (format >= 10 && format <= 12) { *size = format - 8; *normalized = 1; return GL_BYTE; }
+    if (format >= 13 && format <= 15) { *size = format - 11; return GL_UNSIGNED_SHORT; }
+    if (format >= 16 && format <= 18) { *size = format - 14; return GL_SHORT; }
+    if (format >= 19 && format <= 21) { *size = format - 17; *normalized = 1; return GL_UNSIGNED_SHORT; }
+    if (format >= 22 && format <= 24) { *size = format - 20; *normalized = 1; return GL_SHORT; }
+    if (format >= 25 && format <= 27) { *size = format - 23; return GL_HALF_FLOAT; }
+    if (format >= 28 && format <= 31) { *size = format - 27; return GL_FLOAT; }
+    if (format >= 32 && format <= 35) { *size = format - 31; *integer = 1; return GL_INT; }
+    if (format >= 36 && format <= 39) { *size = format - 35; *integer = 1; return GL_UNSIGNED_INT; }
+    if (format == 40) { *size = 4; *normalized = 1; return GL_INT_2_10_10_10_REV; }
+    if (format == 41) { *size = 4; *normalized = 1; return GL_UNSIGNED_INT_2_10_10_10_REV; }
+    *size = 4;
+    return GL_FLOAT;
+}
+
+static unsigned vertex_format_bytes(unsigned format)
+{
+    int size, n, i;
+    GLenum t = vertex_type(format, &size, &n, &i);
+    unsigned each = (t == GL_UNSIGNED_BYTE || t == GL_BYTE) ? 1 : (t == GL_UNSIGNED_SHORT || t == GL_SHORT || t == GL_HALF_FLOAT) ? 2 : 4;
+    return (t == GL_INT_2_10_10_10_REV || t == GL_UNSIGNED_INT_2_10_10_10_REV) ? 4 : each * size;
+}
+
+static void bind_vertices(struct pipeline *pl, unsigned base_instance, unsigned long vertex_extent)
+{
+    (void)vertex_extent;
+    const struct ios_metal_pipeline *d = &pl->desc;
+    glBindVertexArray(vao);
+    for (unsigned a = 0; a < 16; a++) {
+        const struct ios_metal_vertex_attribute *attr = &d->attribute[a];
+        if (!attr->format) { glDisableVertexAttribArray(a); continue; }
+        const struct ios_metal_vertex_layout *lay = &d->layout[attr->buffer];
+        const struct vertex_binding *vb = &cs.vertex[attr->buffer];
+        if (!vb->contents) { glDisableVertexAttribArray(a); glVertexAttrib4f(a, 0, 0, 0, 1); continue; }
+        int size, normalized, integer;
+        GLenum type = vertex_type(attr->format, &size, &normalized, &integer);
+        size_t length = vb->length > vb->offset ? vb->length - vb->offset : 0;
+        struct mirror *m = mirror_for(vb->contents, vb->length);
+        if (!m || !length) { glDisableVertexAttribArray(a); continue; }
+        glBindBuffer(GL_ARRAY_BUFFER, m->gl);
+        size_t offset = vb->offset + attr->offset;
+        glEnableVertexAttribArray(a);
+        if (lay->step_function == 0) { /* constant: the first element for every vertex */
+            glDisableVertexAttribArray(a);
+            const uint8_t *p = (const uint8_t *)vb->contents + offset;
+            float v[4] = {0, 0, 0, 1};
+            if (type == GL_FLOAT) for (int k = 0; k < size && k < 4; k++) memcpy(&v[k], p + 4*k, 4);
+            glVertexAttrib4fv(a, v);
+            continue;
+        }
+        unsigned stride = lay->stride ? lay->stride : vertex_format_bytes(attr->format);
+        if (lay->step_function == 2) {
+            unsigned rate = lay->step_rate ? lay->step_rate : 1;
+            offset += (size_t)(base_instance / rate) * stride;
+            glVertexAttribDivisor(a, rate);
+        } else glVertexAttribDivisor(a, 0);
+        if (integer) glVertexAttribIPointer(a, size, type, stride, (const void *)offset);
+        else glVertexAttribPointer(a, size, type, normalized, stride, (const void *)offset);
+    }
+}
+
+static void exec_draw(const uint64_t *w)
+{
+    struct pipeline *pl = cs.pipeline;
+    if (!pl || !cs.in_pass || !pl->desc.rasterization) return;
+    apply_draw_state(pl);
+    bind_stage_buffers(pl);
+    bind_textures(pl);
+    bind_vertices(pl, (unsigned)w[4], 0);
+    if (w[3] > 1 || w[4]) glDrawArraysInstanced(primitive((unsigned)w[0]), (GLint)w[1], (GLsizei)w[2], (GLsizei)w[3]);
+    else glDrawArrays(primitive((unsigned)w[0]), (GLint)w[1], (GLsizei)w[2]);
+}
+
+static void exec_draw_indexed(const uint64_t *w)
+{
+    struct pipeline *pl = cs.pipeline;
+    if (!pl || !cs.in_pass || !pl->desc.rasterization) return;
+    apply_draw_state(pl);
+    bind_stage_buffers(pl);
+    bind_textures(pl);
+    bind_vertices(pl, (unsigned)w[7], 0);
+    size_t index_bytes = w[2] ? 4 : 2;
+    const uint8_t *indices = (const uint8_t *)w[3] + w[4];
+    size_t at = ring_put(indices, index_bytes * w[1]);
+    if (at == (size_t)-1) return;
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ring_buffer);
+    GLenum type = w[2] ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT;
+    glDrawElementsInstancedBaseVertex(primitive((unsigned)w[0]), (GLsizei)w[1], type, (const void *)at,
+                                      (GLsizei)w[5], (GLint)(int64_t)w[6]);
+}
+
+static void exec_blit_texture(const uint64_t *w)
+{
+    struct texture *src = texture_of(w[0]), *dst = texture_of(w[9]);
+    if (!src || !dst) return;
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, resolve_fbo_read);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, resolve_fbo_draw);
+    attach_texture(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, src, (unsigned)w[1], (unsigned)w[2]);
+    attach_texture(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, dst, (unsigned)w[10], (unsigned)w[11]);
+    glReadBuffer(GL_COLOR_ATTACHMENT0);
+    GLenum draw = GL_COLOR_ATTACHMENT0;
+    glDrawBuffers(1, &draw);
+    glDisable(GL_SCISSOR_TEST);
+    glBlitFramebuffer((GLint)w[3], (GLint)w[4], (GLint)(w[3] + w[6]), (GLint)(w[4] + w[7]),
+                      (GLint)w[12], (GLint)w[13], (GLint)(w[12] + w[6]), (GLint)(w[13] + w[7]),
+                      GL_COLOR_BUFFER_BIT, GL_NEAREST);
+}
+
+static void exec_blit_buffer_to_texture(const uint64_t *w)
+{
+    struct io_args a = {w[7], w[8], w[9], w[10], w[11], w[12], w[4], w[5], w[6], w[2], w[3],
+                        (uint8_t *)w[0] + w[1]};
+    job_texture_upload(&a);
+}
+
+static void exec_blit_texture_to_buffer(const uint64_t *w)
+{
+    struct io_args a = {w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[11], w[12],
+                        (uint8_t *)w[9] + w[10]};
+    job_texture_read(&a);
+}
+
+static void exec_generate_mipmaps(const uint64_t *w)
+{
+    struct texture *t = texture_of(w[0]);
+    if (!t || t->target == GL_TEXTURE_2D_MULTISAMPLE) return;
+    glBindTexture(t->target, t->gl);
+    glGenerateMipmap(t->target);
+}
+
+struct submit_args { const uint64_t *words; size_t count; unsigned long present; };
+
+static int job_submit(void *p)
+{
+    struct submit_args *a = p;
+    commit_stamp++;
+    memset(&cs, 0, sizeof cs);
+    TRACE("submit: %zu words, present texture %lu\n", a->count, a->present);
+    for (size_t i = 0; i < a->count;) {
+        const uint64_t *w = a->words + i + 1;
+        switch (a->words[i]) {
+        case MC_PASS_BEGIN: pass_begin((const struct ios_metal_pass *)w); i += 1 + IOS_METAL_PASS_WORDS; continue;
+        case MC_PASS_END: pass_end(); i += 2; continue;
+        case MC_PIPELINE: { struct resource *r = resource_at(w[0], MTL_KIND_PIPELINE); cs.pipeline = r ? r->u.pipeline : NULL; i += 2; continue; }
+        case MC_DEPTHSTENCIL: { struct resource *r = resource_at(w[0], MTL_KIND_DEPTHSTENCIL); cs.depthstencil = r ? r->u.depthstencil : NULL; i += 2; continue; }
+        case MC_BUFFER:
+            if (w[1] < 31) {
+                if (w[0] == 0) { cs.vertex[w[1]].contents = (const void *)w[2]; cs.vertex[w[1]].offset = w[3]; cs.vertex[w[1]].length = w[4]; }
+                struct stage_buffer *b = &cs.buffer[w[0] & 1][w[1]];
+                b->contents = (const void *)w[2]; b->offset = w[3]; b->length = w[4]; b->bytes = NULL;
+                if (w[0] == 0) { /* a vertex buffer may also be a constant buffer of the same index */ }
+            }
+            i += 6; continue;
+        case MC_BYTES: {
+            size_t length = w[2], words = (length + 7) / 8;
+            if (w[1] < 31) {
+                struct stage_buffer *b = &cs.buffer[w[0] & 1][w[1]];
+                b->contents = NULL; b->offset = 0; b->length = length; b->bytes = (const uint8_t *)(w + 3);
+                if (w[0] == 0) { cs.vertex[w[1]].contents = w + 3; cs.vertex[w[1]].offset = 0; cs.vertex[w[1]].length = length; }
+            }
+            i += 4 + words; continue;
+        }
+        case MC_TEXTURE: if (w[1] < 16) cs.texture[w[0] & 1][w[1]] = w[2]; i += 4; continue;
+        case MC_SAMPLER: if (w[1] < 16) cs.sampler[w[0] & 1][w[1]] = w[2]; i += 4; continue;
+        case MC_VIEWPORT:
+            for (int k = 0; k < 6; k++) cs.viewport[k] = bits_double(w[k]);
+            cs.has_viewport = 1; i += 7; continue;
+        case MC_SCISSOR: for (int k = 0; k < 4; k++) cs.scissor[k] = w[k]; cs.has_scissor = 1; i += 5; continue;
+        case MC_CULL: cs.cull = (unsigned)w[0]; i += 2; continue;
+        case MC_WINDING: cs.winding = (unsigned)w[0]; i += 2; continue;
+        case MC_FILL: i += 2; continue;
+        case MC_DEPTH_BIAS:
+            if (bits_double(w[0]) != 0 || bits_double(w[1]) != 0) {
+                glEnable(GL_POLYGON_OFFSET_FILL);
+                glPolygonOffset((float)bits_double(w[1]), (float)bits_double(w[0]));
+            } else glDisable(GL_POLYGON_OFFSET_FILL);
+            i += 4; continue;
+        case MC_STENCIL_REF: cs.stencil_ref[0] = (unsigned)w[0]; cs.stencil_ref[1] = (unsigned)w[1]; i += 3; continue;
+        case MC_BLEND_COLOR: glBlendColor((float)bits_double(w[0]), (float)bits_double(w[1]), (float)bits_double(w[2]), (float)bits_double(w[3])); i += 5; continue;
+        case MC_DRAW: TRACE("draw prim %llu start %llu count %llu inst %llu pipeline %p\n", (unsigned long long)w[0], (unsigned long long)w[1], (unsigned long long)w[2], (unsigned long long)w[3], (void *)cs.pipeline); exec_draw(w); i += 6; continue;
+        case MC_DRAW_INDEXED: exec_draw_indexed(w); i += 9; continue;
+        case MC_BLIT_TEXTURE: exec_blit_texture(w); i += 16; continue;
+        case MC_BLIT_BUFFER_TO_TEXTURE: exec_blit_buffer_to_texture(w); i += 14; continue;
+        case MC_BLIT_TEXTURE_TO_BUFFER: exec_blit_texture_to_buffer(w); i += 14; continue;
+        case MC_BLIT_GENERATE_MIPMAPS: exec_generate_mipmaps(w); i += 2; continue;
+        case MC_BUFFER_OFFSET:
+            if (w[1] < 31) {
+                cs.buffer[w[0] & 1][w[1]].offset = w[2];
+                if (w[0] == 0) cs.vertex[w[1]].offset = w[2];
+            }
+            i += 4; continue;
+        default:
+            fprintf(stderr, "[metal-gl] bad command %llu at %zu\n", (unsigned long long)a->words[i], i);
+            return -1;
+        }
+    }
+    pass_end();
+    if (a->present) {
+        struct texture *t = texture_of(a->present);
+        if (t) {
+            size_t bytes = (size_t)t->width * t->height * 4;
+            uint8_t *pixels = malloc(bytes);
+            if (pixels) {
+                glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
+                attach_texture(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, t, 0, 0);
+                glReadBuffer(GL_COLOR_ATTACHMENT0);
+                glPixelStorei(GL_PACK_ALIGNMENT, 1);
+                glReadPixels(0, 0, t->width, t->height, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+                /* Rows are stored top first, which is what the compositor takes. */
+                if (trace_enabled) {
+                    size_t lit = 0;
+                    for (size_t k = 0; k < bytes; k += 4) lit += pixels[k] | pixels[k+1] | pixels[k+2];
+                    fprintf(stderr, "[metal-gl] present %ux%u, pixel sum %zu, compositor %d\n", t->width, t->height, lit, (int)luna_comp_active());
+                }
+                luna_comp_submit_pixels((int)t->width, (int)t->height, pixels, (int)t->width * 4, false, 1);
+                static int frames;
+                { /* LUNARIA_SCREENSHOT_EVERY=<frames>: the guest's frame as PPM in $LUNARIA_DUMP_DIR (default /tmp), as on Android. */
+                    static long every = -1;
+                    if (every < 0) { const char *e = getenv("LUNARIA_SCREENSHOT_EVERY"); every = e ? atol(e) : 0; }
+                    if (every > 0 && frames % every == 0) {
+                        const char *dir = getenv("LUNARIA_DUMP_DIR");
+                        char path[1024];
+                        snprintf(path, sizeof path, "%s/ios_%06d.ppm", dir && *dir ? dir : "/tmp", frames);
+                        FILE *f = fopen(path, "wb");
+                        if (f) {
+                            fprintf(f, "P6\n%u %u\n255\n", t->width, t->height);
+                            for (size_t k = 0; k < bytes; k += 4) fwrite(pixels + k, 1, 3, f);
+                            fclose(f);
+                        }
+                    }
+                }
+                static struct timespec report;
+                struct timespec now_ts;
+                clock_gettime(CLOCK_MONOTONIC, &now_ts);
+                if (getenv("LUNARIA_TRACE_SCHED") && now_ts.tv_sec - report.tv_sec >= 5) {
+                    static int last_frames;
+                    fprintf(stderr, "[sched] presented %d frames in the last %ld s\n", frames - last_frames, (long)(now_ts.tv_sec - report.tv_sec));
+                    last_frames = frames;
+                    report = now_ts;
+                }
+                luna_touch_test_tick(++frames); /* LUNARIA_TOUCH_TEST / _FRAME / _HOLD / _GAP, shared with Android */
+                free(pixels);
+            }
+        }
+    } else glFlush();
+    return 0;
+}
+
+/* ---- entry from the guest's system call ------------------------------------------------------------------------- */
+
+int64_t ios_metal_call(uint64_t op, uint64_t block)
+{
+    const uint64_t *w = arm_exec_a64_image_pointer(block, 8 * 3, 1);
+    if (getenv("LUNARIA_TRACE_METAL")) fprintf(stderr, "[metal-gl] call %llu block %#llx\n", (unsigned long long)op, (unsigned long long)block);
+    if (!w) return -1;
+    switch (op) {
+    case MTL_TEXTURE_CREATE: {
+        const uint64_t *b = arm_exec_a64_image_pointer(block, 8 * 10, 1);
+        if (!b) return -1;
+        struct create_texture_args a = {b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9]};
+        return on_gl(job_texture_create, &a);
+    }
+    case MTL_TEXTURE_UPLOAD: case MTL_TEXTURE_READ: {
+        const uint64_t *b = arm_exec_a64_image_pointer(block, 8 * 12, 1);
+        if (!b) return -1;
+        struct io_args a = {b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], (uint8_t *)b[11]};
+        return on_gl(op == MTL_TEXTURE_UPLOAD ? job_texture_upload : job_texture_read, &a);
+    }
+    case MTL_SAMPLER_CREATE: {
+        const struct ios_metal_sampler *d = arm_exec_a64_image_pointer(w[1], sizeof *d, 1);
+        if (!d) return -1;
+        struct sampler_args a = {w[0], *d};
+        return on_gl(job_sampler_create, &a);
+    }
+    case MTL_LIBRARY_CREATE: {
+        const char *source = arm_exec_a64_image_pointer(w[1], w[2] ? w[2] : 1, 1);
+        if (!source) return -1;
+        struct library_args a = {w[0], source, w[2]};
+        return on_gl(job_library_create, &a);
+    }
+    case MTL_PIPELINE_CREATE: {
+        const struct ios_metal_pipeline *d = arm_exec_a64_image_pointer(w[1], sizeof *d, 1);
+        if (!d) return -1;
+        struct pipeline_args a = {w[0], d};
+        return on_gl(job_pipeline_create, &a);
+    }
+    case MTL_DEPTHSTENCIL_CREATE: {
+        const struct ios_metal_depthstencil *d = arm_exec_a64_image_pointer(w[1], sizeof *d, 1);
+        if (!d) return -1;
+        struct depthstencil_args a = {w[0], d};
+        return on_gl(job_depthstencil_create, &a);
+    }
+    case MTL_SUBMIT: {
+        const uint64_t *words = w[1] ? arm_exec_a64_image_pointer(w[0], w[1] * 8, 1) : (const uint64_t *)w;
+        if (!words) return -1;
+        struct submit_args a = {words, w[1], w[2]};
+        return on_gl(job_submit, &a);
+    }
+    case MTL_INPUT_POLL: {
+        arm_exec_pause_poll(); /* the host window's events (mouse, menu, close) are pumped once per frame, as on Android */
+        struct ios_metal_touch *t = arm_exec_a64_image_pointer(block, sizeof *t, 2);
+        int action;
+        if (!t || !arm_exec_touch_poll(&action, &t->x, &t->y)) return 0;
+        TRACE("pointer %d at %.0f,%.0f\n", action, t->x, t->y);
+        t->action = action;
+        return 1;
+    }
+    case MTL_RELEASE: {
+        struct release_args a = {w[0], w[1]};
+        return on_gl(job_release, &a);
+    }
+    }
+    return -1;
+}
+
+/* ======================================================================================================
+ * MSL to GLSL ES 3.20
+ *
+ * The shaders are the Metal Shading Language produced by Unity's HLSLcc: a C-like subset with vectors,
+ * texture methods and attribute-annotated entry points. The translator parses it with real types
+ * (GLSL ES has neither implicit conversions nor vector operators for comparisons), and emits
+ * one GLSL shader for the requested entry point.
+ * ====================================================================================================== */
+
+struct sb { char *p; size_t n, cap; };
+
+static void sb_add(struct sb *b, const char *s, size_t n)
+{
+    if (b->n + n + 1 > b->cap) {
+        size_t cap = b->cap ? b->cap * 2 : 256;
+        while (cap < b->n + n + 1) cap *= 2;
+        b->p = realloc(b->p, cap);
+        b->cap = cap;
+    }
+    memcpy(b->p + b->n, s, n);
+    b->n += n;
+    b->p[b->n] = 0;
+}
+static void sb_puts(struct sb *b, const char *s) { sb_add(b, s, strlen(s)); }
+static void sb_printf(struct sb *b, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+
+#include <stdarg.h>
+static void sb_printf(struct sb *b, const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    char tmp[512];
+    int n = vsnprintf(tmp, sizeof tmp, fmt, ap);
+    va_end(ap);
+    if (n < (int)sizeof tmp) { sb_add(b, tmp, n); return; }
+    char *big = malloc(n + 1);
+    va_start(ap, fmt);
+    vsnprintf(big, n + 1, fmt, ap);
+    va_end(ap);
+    sb_add(b, big, n);
+    free(big);
+}
+
+/* ---- tokens ---- */
+enum { TK_END, TK_ID, TK_NUM, TK_PUNCT };
+struct tok { int kind; char *s; };
+
+struct lexer { struct tok *t; size_t n, cap; };
+
+static void lex_push(struct lexer *l, int kind, const char *s, size_t n)
+{
+    if (l->n == l->cap) {
+        l->cap = l->cap ? l->cap * 2 : 1024;
+        l->t = realloc(l->t, l->cap * sizeof *l->t);
+    }
+    l->t[l->n].kind = kind;
+    l->t[l->n].s = strndup(s, n);
+    l->n++;
+}
+
+struct macro { char *name; struct lexer body; };
+struct pp {
+    struct macro *m; size_t nm;
+    int stack[32], depth;   /* 1 = active, 0 = skipping this branch, 2 = branch already taken */
+};
+
+static struct macro *macro_find(struct pp *pp, const char *name, size_t n)
+{
+    for (size_t i = 0; i < pp->nm; i++)
+        if (strlen(pp->m[i].name) == n && !memcmp(pp->m[i].name, name, n)) return &pp->m[i];
+    return NULL;
+}
+
+static int pp_active(struct pp *pp)
+{
+    for (int i = 0; i < pp->depth; i++) if (pp->stack[i] != 1) return 0;
+    return 1;
+}
+
+/* Evaluate a preprocessor condition: ! ( ) && || == != < > <= >= defined() numbers and macros. */
+struct cond { const char *p; struct pp *pp; };
+
+static long cond_or(struct cond *c);
+static void cond_ws(struct cond *c) { while (*c->p == ' ' || *c->p == '\t') c->p++; }
+
+static long cond_primary(struct cond *c)
+{
+    cond_ws(c);
+    if (*c->p == '!') { c->p++; return !cond_primary(c); }
+    if (*c->p == '(') { c->p++; long v = cond_or(c); cond_ws(c); if (*c->p == ')') c->p++; return v; }
+    if ((*c->p >= '0' && *c->p <= '9')) { char *e; long v = strtol(c->p, &e, 0); c->p = e; return v; }
+    if (isalpha((unsigned char)*c->p) || *c->p == '_') {
+        const char *s = c->p;
+        while (isalnum((unsigned char)*c->p) || *c->p == '_') c->p++;
+        size_t n = c->p - s;
+        if (n == 7 && !memcmp(s, "defined", 7)) {
+            cond_ws(c);
+            int paren = *c->p == '(';
+            if (paren) c->p++;
+            cond_ws(c);
+            const char *t = c->p;
+            while (isalnum((unsigned char)*c->p) || *c->p == '_') c->p++;
+            long v = macro_find(c->pp, t, c->p - t) != NULL;
+            cond_ws(c);
+            if (paren && *c->p == ')') c->p++;
+            return v;
+        }
+        struct macro *m = macro_find(c->pp, s, n);
+        if (m && m->body.n) return strtol(m->body.t[0].s, NULL, 0);
+        return 0;
+    }
+    return 0;
+}
+
+static long cond_cmp(struct cond *c)
+{
+    long a = cond_primary(c);
+    for (;;) {
+        cond_ws(c);
+        if (!strncmp(c->p, ">=", 2)) { c->p += 2; a = a >= cond_primary(c); }
+        else if (!strncmp(c->p, "<=", 2)) { c->p += 2; a = a <= cond_primary(c); }
+        else if (!strncmp(c->p, "==", 2)) { c->p += 2; a = a == cond_primary(c); }
+        else if (!strncmp(c->p, "!=", 2)) { c->p += 2; a = a != cond_primary(c); }
+        else if (*c->p == '>') { c->p++; a = a > cond_primary(c); }
+        else if (*c->p == '<') { c->p++; a = a < cond_primary(c); }
+        else return a;
+    }
+}
+
+static long cond_and(struct cond *c)
+{
+    long a = cond_cmp(c);
+    for (;;) { cond_ws(c); if (!strncmp(c->p, "&&", 2)) { c->p += 2; long b = cond_cmp(c); a = a && b; } else return a; }
+}
+
+static long cond_or(struct cond *c)
+{
+    long a = cond_and(c);
+    for (;;) { cond_ws(c); if (!strncmp(c->p, "||", 2)) { c->p += 2; long b = cond_and(c); a = a || b; } else return a; }
+}
+
+static void lex_text(struct lexer *l, const char *text, size_t length, struct pp *pp, int expand);
+
+static void pp_directive(struct lexer *l, struct pp *pp, const char *line, size_t n)
+{
+    char buf[1024];
+    if (n >= sizeof buf) n = sizeof buf - 1;
+    memcpy(buf, line, n);
+    buf[n] = 0;
+    const char *p = buf + 1;
+    while (*p == ' ' || *p == '\t') p++;
+    const char *word = p;
+    while (isalpha((unsigned char)*p)) p++;
+    size_t wn = p - word;
+    while (*p == ' ' || *p == '\t') p++;
+    #define IS(w) (wn == sizeof(w) - 1 && !memcmp(word, w, wn))
+    if (IS("if") || IS("ifdef") || IS("ifndef")) {
+        int value;
+        if (IS("if")) { struct cond c = {p, pp}; value = cond_or(&c) != 0; }
+        else {
+            const char *t = p;
+            while (isalnum((unsigned char)*p) || *p == '_') p++;
+            value = macro_find(pp, t, p - t) != NULL;
+            if (IS("ifndef")) value = !value;
+        }
+        if (pp->depth < 32) pp->stack[pp->depth++] = value ? 1 : 0;
+    } else if (IS("elif")) {
+        if (pp->depth) {
+            int *top = &pp->stack[pp->depth - 1];
+            if (*top == 0) { struct cond c = {p, pp}; *top = cond_or(&c) ? 1 : 0; }
+            else *top = 2;
+        }
+    } else if (IS("else")) {
+        if (pp->depth) { int *top = &pp->stack[pp->depth - 1]; *top = *top == 0 ? 1 : 2; }
+    } else if (IS("endif")) {
+        if (pp->depth) pp->depth--;
+    } else if (pp_active(pp) && IS("define")) {
+        const char *t = p;
+        while (isalnum((unsigned char)*p) || *p == '_') p++;
+        size_t nn = p - t;
+        if (*p == '(') return; /* function-like macros are not used by the generated shaders */
+        struct macro *m = macro_find(pp, t, nn);
+        if (!m) {
+            pp->m = realloc(pp->m, (pp->nm + 1) * sizeof *pp->m);
+            m = &pp->m[pp->nm++];
+            m->name = strndup(t, nn);
+        } else { for (size_t i = 0; i < m->body.n; i++) free(m->body.t[i].s); free(m->body.t); }
+        memset(&m->body, 0, sizeof m->body);
+        lex_text(&m->body, p, strlen(p), pp, 0);
+    } else if (pp_active(pp) && IS("undef")) {
+        const char *t = p;
+        while (isalnum((unsigned char)*p) || *p == '_') p++;
+        struct macro *m = macro_find(pp, t, p - t);
+        if (m) m->name[0] = '!'; /* hidden */
+    }
+    #undef IS
+    (void)l;
+}
+
+static const char *const puncts[] = {"<<=", ">>=", "<<", ">>", "<=", ">=", "==", "!=", "&&", "||", "++", "--",
+    "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "::", "->", NULL};
+
+static void lex_text(struct lexer *l, const char *text, size_t length, struct pp *pp, int expand)
+{
+    const char *p = text, *end = text + length;
+    int line_start = 1;
+    while (p < end) {
+        if (*p == '\n') { line_start = 1; p++; continue; }
+        if (*p == ' ' || *p == '\t' || *p == '\r') { p++; continue; }
+        if (p + 1 < end && p[0] == '/' && p[1] == '/') { while (p < end && *p != '\n') p++; continue; }
+        if (p + 1 < end && p[0] == '/' && p[1] == '*') { p += 2; while (p + 1 < end && !(p[0] == '*' && p[1] == '/')) p++; p += 2; continue; }
+        if (*p == '#' && line_start) {
+            const char *e = p;
+            while (e < end && *e != '\n') {
+                if (*e == '\\' && e + 1 < end && e[1] == '\n') e++;
+                e++;
+            }
+            if (expand) pp_directive(l, pp, p, e - p);
+            p = e;
+            continue;
+        }
+        line_start = 0;
+        if (expand && !pp_active(pp)) { p++; continue; }
+        if (isalpha((unsigned char)*p) || *p == '_') {
+            const char *s = p;
+            while (p < end && (isalnum((unsigned char)*p) || *p == '_')) p++;
+            size_t n = p - s;
+            struct macro *m = expand ? macro_find(pp, s, n) : NULL;
+            if (m) { for (size_t i = 0; i < m->body.n; i++) lex_push(l, m->body.t[i].kind, m->body.t[i].s, strlen(m->body.t[i].s)); continue; }
+            /* Namespaces are dropped: metal::, fast::, precise::. */
+            if ((n == 5 && !memcmp(s, "metal", 5)) || (n == 4 && !memcmp(s, "fast", 4)) || (n == 7 && !memcmp(s, "precise", 7))) {
+                const char *q = p;
+                while (q < end && (*q == ' ' || *q == '\t')) q++;
+                if (q + 1 < end && q[0] == ':' && q[1] == ':') { p = q + 2; continue; }
+            }
+            lex_push(l, TK_ID, s, n);
+            continue;
+        }
+        if (isdigit((unsigned char)*p) || (*p == '.' && p + 1 < end && isdigit((unsigned char)p[1]))) {
+            const char *s = p;
+            if (p[0] == '0' && p + 1 < end && (p[1] == 'x' || p[1] == 'X')) { p += 2; while (p < end && isxdigit((unsigned char)*p)) p++; }
+            else {
+                while (p < end && (isdigit((unsigned char)*p) || *p == '.')) p++;
+                if (p < end && (*p == 'e' || *p == 'E')) { p++; if (p < end && (*p == '+' || *p == '-')) p++; while (p < end && isdigit((unsigned char)*p)) p++; }
+            }
+            while (p < end && (*p == 'f' || *p == 'h' || *p == 'u' || *p == 'U' || *p == 'F' || *p == 'H')) p++;
+            lex_push(l, TK_NUM, s, p - s);
+            continue;
+        }
+        int matched = 0;
+        for (int i = 0; puncts[i]; i++) {
+            size_t pn = strlen(puncts[i]);
+            if ((size_t)(end - p) >= pn && !memcmp(p, puncts[i], pn)) { lex_push(l, TK_PUNCT, p, pn); p += pn; matched = 1; break; }
+        }
+        if (matched) continue;
+        lex_push(l, TK_PUNCT, p, 1);
+        p++;
+    }
+}
+
+/* ---- types ---- */
+enum { B_VOID, B_BOOL, B_INT, B_UINT, B_FLOAT, B_STRUCT, B_TEX, B_SAMPLER };
+enum { TX_2D = 1, TX_3D, TX_CUBE, TX_2DARRAY, TX_DEPTH2D, TX_DEPTHCUBE, TX_DEPTH2DARRAY };
+
+struct ty { int base, n, cols, bits, packed, sidx, arr, tk; };
+
+static struct ty mk(int base, int n) { struct ty t = {base, n, 0, 32, 0, 0, 0, 0}; return t; }
+
+static int rank_of(int base)
+{
+    switch (base) { case B_BOOL: return 0; case B_INT: return 1; case B_UINT: return 2; case B_FLOAT: return 3; }
+    return -1;
+}
+
+struct member { char name[64]; struct ty t; int attr, flat; long value; char user[64]; unsigned offset; };
+enum { A_NONE, A_ATTRIBUTE, A_USER, A_POSITION, A_COLOR, A_DEPTH, A_POINT_SIZE, A_CLIP, A_VERTEX_ID, A_INSTANCE_ID,
+       A_FRONT_FACING, A_BUFFER, A_TEXTURE, A_SAMPLER, A_STAGE_IN, A_BASE_INSTANCE, A_BASE_VERTEX, A_SAMPLE_ID };
+
+struct sdef { char name[64]; struct member m[96]; int count; unsigned size, align; };
+
+enum { S_VAR, S_BUFSTRUCT, S_BUFPTR, S_INPUT, S_OUTPUT, S_TEX, S_SAMPLER, S_EXPR };
+struct sym { char name[64]; struct ty t; int kind, idx, sidx; char glsl[96]; };
+struct func { char name[64]; struct ty ret; };
+
+struct ex {
+    char *s;
+    struct ty t;
+    int bufref;          /* the value lives in a constant buffer: s holds the byte offset */
+    int buf;
+    int sym;             /* texture or sampler symbol */
+};
+
+struct tr {
+    struct lexer lx;
+    size_t pos;
+    struct pp pp;
+    struct sdef *structs; int nstructs, cstructs;
+    struct sym syms[512]; int nsyms;
+    int scope[64], nscope;
+    struct func funcs[64]; int nfuncs;
+    char **arena; size_t narena, carena;
+    jmp_buf jb;
+    char *err; size_t err_size;
+    int vertex;
+    struct sb globals, helpers, body;
+    struct msl_stage *st;
+    int buf_used[32];
+    unsigned buf_size[32];
+    int in_used[96];
+    int out_sidx, in_sidx;
+    int tex_shadow[16], tex_sampler[16], tex_used[16], tex_kind[16];
+    char tex_name[16][48];
+    int in_main;
+    int ret_plain;
+    struct ty ret_ty;
+};
+
+static char *xs(struct tr *t, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+static char *xs(struct tr *t, const char *fmt, ...)
+{
+    va_list ap;
+    char tmp[2048];
+    va_start(ap, fmt);
+    int n = vsnprintf(tmp, sizeof tmp, fmt, ap);
+    va_end(ap);
+    char *s;
+    if (n < (int)sizeof tmp) s = strdup(tmp);
+    else { s = malloc(n + 1); va_start(ap, fmt); vsnprintf(s, n + 1, fmt, ap); va_end(ap); }
+    if (t->narena == t->carena) { t->carena = t->carena ? t->carena * 2 : 1024; t->arena = realloc(t->arena, t->carena * sizeof *t->arena); }
+    t->arena[t->narena++] = s;
+    return s;
+}
+
+static void fail(struct tr *t, const char *fmt, ...) __attribute__((noreturn, format(printf, 2, 3)));
+static void fail(struct tr *t, const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    char msg[200];
+    vsnprintf(msg, sizeof msg, fmt, ap);
+    va_end(ap);
+    const char *near = t->pos < t->lx.n ? t->lx.t[t->pos].s : "<end>";
+    snprintf(t->err, t->err_size, "%s (near '%s', token %zu)", msg, near, t->pos);
+    longjmp(t->jb, 1);
+}
+
+/* ---- token access ---- */
+static const char *tk(struct tr *t) { return t->pos < t->lx.n ? t->lx.t[t->pos].s : ""; }
+static int tk_kind(struct tr *t) { return t->pos < t->lx.n ? t->lx.t[t->pos].kind : TK_END; }
+static const char *tk_at(struct tr *t, size_t k) { return t->pos + k < t->lx.n ? t->lx.t[t->pos + k].s : ""; }
+static int is(struct tr *t, const char *s) { return t->pos < t->lx.n && !strcmp(t->lx.t[t->pos].s, s); }
+static int accept(struct tr *t, const char *s) { if (is(t, s)) { t->pos++; return 1; } return 0; }
+static void expect(struct tr *t, const char *s) { if (!accept(t, s)) fail(t, "expected '%s'", s); }
+static char *ident(struct tr *t)
+{
+    if (tk_kind(t) != TK_ID) fail(t, "identifier expected");
+    return t->lx.t[t->pos++].s;
+}
+
+/* ---- type names ---- */
+static int scalar_base(const char *s, int *bits)
+{
+    *bits = 32;
+    if (!strcmp(s, "float")) return B_FLOAT;
+    if (!strcmp(s, "half")) { *bits = 16; return B_FLOAT; }
+    if (!strcmp(s, "int")) return B_INT;
+    if (!strcmp(s, "uint")) return B_UINT;
+    if (!strcmp(s, "short")) { *bits = 16; return B_INT; }
+    if (!strcmp(s, "ushort")) { *bits = 16; return B_UINT; }
+    if (!strcmp(s, "char")) { *bits = 8; return B_INT; }
+    if (!strcmp(s, "uchar")) { *bits = 8; return B_UINT; }
+    if (!strcmp(s, "bool")) { *bits = 8; return B_BOOL; }
+    return -1;
+}
+
+/* Parse a builtin type spelled as one identifier; 0 if it is not one. */
+static int builtin_type(const char *name, struct ty *out)
+{
+    struct ty r = mk(B_VOID, 1);
+    if (!strcmp(name, "void")) { *out = r; return 1; }
+    if (!strncmp(name, "packed_", 7)) { r.packed = 1; name += 7; }
+    char base[16];
+    size_t n = 0;
+    while (name[n] && !isdigit((unsigned char)name[n]) && n < sizeof base - 1) { base[n] = name[n]; n++; }
+    base[n] = 0;
+    int bits, b = scalar_base(base, &bits);
+    if (b < 0) return 0;
+    r.base = b; r.bits = bits;
+    const char *rest = name + n;
+    if (!*rest) { *out = r; return 1; }
+    if (rest[0] >= '2' && rest[0] <= '4' && !rest[1]) { r.n = rest[0] - '0'; *out = r; return 1; }
+    if (rest[0] >= '2' && rest[0] <= '4' && rest[1] == 'x' && rest[2] >= '2' && rest[2] <= '4' && !rest[3] && b == B_FLOAT) {
+        r.cols = rest[0] - '0'; r.n = rest[2] - '0'; *out = r; return 1;
+    }
+    return 0;
+}
+
+static struct sdef *struct_find(struct tr *t, const char *name)
+{
+    for (int i = 0; i < t->nstructs; i++) if (!strcmp(t->structs[i].name, name)) return &t->structs[i];
+    return NULL;
+}
+
+static int is_qualifier(const char *s)
+{
+    return !strcmp(s, "const") || !strcmp(s, "constant") || !strcmp(s, "device") || !strcmp(s, "thread") ||
+           !strcmp(s, "threadgroup") || !strcmp(s, "static") || !strcmp(s, "constexpr") || !strcmp(s, "volatile");
+}
+
+static int texture_kind(const char *s)
+{
+    if (!strcmp(s, "texture2d")) return TX_2D;
+    if (!strcmp(s, "texture3d")) return TX_3D;
+    if (!strcmp(s, "texturecube")) return TX_CUBE;
+    if (!strcmp(s, "texture2d_array")) return TX_2DARRAY;
+    if (!strcmp(s, "depth2d")) return TX_DEPTH2D;
+    if (!strcmp(s, "depthcube")) return TX_DEPTHCUBE;
+    if (!strcmp(s, "depth2d_array")) return TX_DEPTH2DARRAY;
+    return 0;
+}
+
+static int is_type_start(struct tr *t)
+{
+    if (tk_kind(t) != TK_ID) return 0;
+    const char *s = tk(t);
+    struct ty tmp;
+    if (is_qualifier(s)) return 1;
+    if (builtin_type(s, &tmp)) return 1;
+    if (struct_find(t, s)) return 1;
+    return texture_kind(s) || !strcmp(s, "sampler");
+}
+
+struct tqual { int constant, device, thread; };
+
+static int parse_type(struct tr *t, struct ty *ty, struct tqual *q)
+{
+    struct tqual local = {0};
+    if (!q) q = &local;
+    while (tk_kind(t) == TK_ID && is_qualifier(tk(t))) {
+        if (!strcmp(tk(t), "constant")) q->constant = 1;
+        if (!strcmp(tk(t), "device")) q->device = 1;
+        if (!strcmp(tk(t), "thread")) q->thread = 1;
+        t->pos++;
+    }
+    if (tk_kind(t) != TK_ID) return 0;
+    const char *s = tk(t);
+    if (builtin_type(s, ty)) { t->pos++; return 1; }
+    struct sdef *sd = struct_find(t, s);
+    if (sd) { *ty = mk(B_STRUCT, 1); ty->sidx = (int)(sd - t->structs); t->pos++; return 1; }
+    int kind = texture_kind(s);
+    if (kind) {
+        t->pos++;
+        *ty = mk(B_TEX, 1);
+        ty->tk = kind;
+        if (accept(t, "<")) { int depth = 1; while (depth && t->pos < t->lx.n) { if (is(t, "<")) depth++; if (is(t, ">")) depth--; t->pos++; } }
+        return 1;
+    }
+    if (!strcmp(s, "sampler")) { t->pos++; *ty = mk(B_SAMPLER, 1); return 1; }
+    return 0;
+}
+
+static const char *ty_name(struct tr *t, struct ty y)
+{
+    static const char *vec_f[] = {"float", "vec2", "vec3", "vec4"};
+    static const char *vec_i[] = {"int", "ivec2", "ivec3", "ivec4"};
+    static const char *vec_u[] = {"uint", "uvec2", "uvec3", "uvec4"};
+    static const char *vec_b[] = {"bool", "bvec2", "bvec3", "bvec4"};
+    if (y.cols) return y.cols == y.n ? xs(t, "mat%d", y.cols) : xs(t, "mat%dx%d", y.cols, y.n);
+    switch (y.base) {
+    case B_FLOAT: return vec_f[y.n - 1];
+    case B_INT: return vec_i[y.n - 1];
+    case B_UINT: return vec_u[y.n - 1];
+    case B_BOOL: return vec_b[y.n - 1];
+    case B_VOID: return "void";
+    }
+    fail(t, "type has no GLSL spelling");
+}
+
+/* ---- MSL memory layout of a type (constant buffers are read as raw bytes) ---- */
+static void ty_layout(struct tr *t, struct ty y, unsigned *size, unsigned *align)
+{
+    unsigned elem;
+    if (y.base == B_STRUCT) {
+        struct sdef *sd = &t->structs[y.sidx];
+        *size = sd->size; *align = sd->align;
+    } else {
+        elem = y.bits / 8;
+        if (y.cols) { unsigned a = elem * (y.n == 3 ? 4 : y.n); *size = a * y.cols; *align = a; }
+        else if (y.n == 1) { *size = *align = elem; }
+        else if (y.packed) { *size = elem * y.n; *align = elem; }
+        else { unsigned a = elem * (y.n == 3 ? 4 : y.n); *size = a; *align = a; }
+    }
+    if (y.arr > 0) {
+        unsigned stride = (*size + *align - 1) & ~(*align - 1);
+        *size = stride * y.arr;
+    }
+}
+
+static unsigned ty_stride(struct tr *t, struct ty y)
+{
+    unsigned s, a;
+    struct ty e = y;
+    e.arr = 0;
+    ty_layout(t, e, &s, &a);
+    return (s + a - 1) & ~(a - 1);
+}
+
+/* ---- symbols ---- */
+static struct sym *sym_find(struct tr *t, const char *name)
+{
+    for (int i = t->nsyms - 1; i >= 0; i--) if (!strcmp(t->syms[i].name, name)) return &t->syms[i];
+    return NULL;
+}
+
+static struct sym *sym_add(struct tr *t, const char *name, struct ty ty, int kind)
+{
+    if (t->nsyms >= 512) fail(t, "too many symbols");
+    struct sym *s = &t->syms[t->nsyms++];
+    memset(s, 0, sizeof *s);
+    snprintf(s->name, sizeof s->name, "%s", name);
+    s->t = ty;
+    s->kind = kind;
+    snprintf(s->glsl, sizeof s->glsl, "m_%s", name);
+    return s;
+}
+
+static void scope_push(struct tr *t) { t->scope[t->nscope++] = t->nsyms; }
+static void scope_pop(struct tr *t) { t->nsyms = t->scope[--t->nscope]; }
+
+/* ---- expressions ---- */
+static struct ex ev(char *s, struct ty ty) { struct ex e = {s, ty, 0, 0, -1}; return e; }
+static struct ex parse_assign(struct tr *t);
+static struct ex parse_ternary(struct tr *t);
+
+/* Constant buffer access: the load of a scalar or vector at a byte offset. */
+static struct ex buf_load(struct tr *t, struct ex e)
+{
+    struct ty y = e.t;
+    if (y.base == B_STRUCT || y.arr) fail(t, "constant buffer aggregate used as a value");
+    const char *w = xs(t, "w_%d", e.buf + (t->vertex ? 0 : 8));
+    if (y.cols) {
+        unsigned col = ty_stride(t, (struct ty){y.base, y.n, 0, y.bits, 0, 0, 0, 0});
+        struct sb b = {0};
+        sb_printf(&b, "%s(", ty_name(t, y));
+        for (int c = 0; c < y.cols; c++) {
+            struct ex ce = {xs(t, "(%s + %uu)", e.s, col * c), (struct ty){y.base, y.n, 0, y.bits, 0, 0, 0, 0}, 1, e.buf, -1};
+            struct ex v = buf_load(t, ce);
+            sb_printf(&b, "%s%s", c ? ", " : "", v.s);
+        }
+        sb_puts(&b, ")");
+        struct ex r = ev(xs(t, "%s", b.p), y);
+        free(b.p);
+        return r;
+    }
+    const char *kind = NULL;
+    if (y.bits == 32) kind = y.base == B_FLOAT ? "LDF" : y.base == B_INT ? "LDI" : "LDU";
+    else if (y.bits == 16) kind = y.base == B_FLOAT ? "LDH" : y.base == B_INT ? "LDS" : "LDUS";
+    else if (y.base == B_BOOL) kind = "LDB";
+    if (!kind) fail(t, "unsupported constant buffer element type");
+    if (y.bits != 32 && y.n > 1 && y.base != B_FLOAT) fail(t, "unsupported narrow integer vector in constant buffer");
+    return ev(xs(t, "%s%d(%s, %s)", kind, y.n, w, e.s), (struct ty){y.base, y.n, 0, 32, 0, 0, 0, 0});
+}
+
+static struct ex val(struct tr *t, struct ex e) { return e.bufref ? buf_load(t, e) : e; }
+
+static struct ex conv(struct tr *t, struct ex e, int base)
+{
+    e = val(t, e);
+    if (e.t.base == base || e.t.base > B_FLOAT || e.t.base < B_BOOL || e.t.cols) return e;
+    struct ty y = e.t;
+    y.base = base;
+    y.bits = 32;
+    return ev(xs(t, "%s(%s)", ty_name(t, y), e.s), y);
+}
+
+static struct ex to_bool(struct tr *t, struct ex e)
+{
+    e = val(t, e);
+    if (e.t.base == B_BOOL) return e;
+    if (e.t.n != 1) fail(t, "vector used as a condition");
+    return ev(xs(t, "(%s != %s)", e.s, e.t.base == B_FLOAT ? "0.0" : e.t.base == B_UINT ? "0u" : "0"), mk(B_BOOL, 1));
+}
+
+static int max_base(struct ex *a, int n)
+{
+    int base = B_BOOL;
+    for (int i = 0; i < n; i++) if (rank_of(a[i].t.base) > rank_of(base)) base = a[i].t.base;
+    return base;
+}
+
+static struct ex swizzle(struct tr *t, struct ex e, const char *name)
+{
+    e = val(t, e);
+    size_t n = strlen(name);
+    if (n < 1 || n > 4 || e.t.arr || e.t.base > B_FLOAT) fail(t, "bad member '%s'", name);
+    for (size_t i = 0; i < n; i++) if (!strchr("xyzwrgbastpq", name[i])) fail(t, "bad swizzle '%s'", name);
+    struct ty y = e.t;
+    y.n = (int)n;
+    y.cols = 0;
+    if (e.t.n == 1) {
+        /* A scalar swizzled by repeating its only component. */
+        if (n == 1) return e;
+        return ev(xs(t, "%s(%s)", ty_name(t, y), e.s), y);
+    }
+    return ev(xs(t, "%s.%s", e.s, name), y);
+}
+
+static struct ex arith(struct tr *t, const char *op, struct ex a, struct ex b)
+{
+    a = val(t, a);
+    b = val(t, b);
+    if (a.t.cols || b.t.cols) {
+        struct ty r = a.t.cols ? a.t : b.t;
+        if (a.t.cols && b.t.cols) { r = a.t; r.cols = b.t.cols; }
+        else if (a.t.cols && b.t.n > 1 && !b.t.cols) { r = mk(B_FLOAT, a.t.n); }
+        else if (b.t.cols && a.t.n > 1 && !a.t.cols) { r = mk(B_FLOAT, b.t.cols); }
+        return ev(xs(t, "(%s %s %s)", a.s, op, b.s), r);
+    }
+    int base = rank_of(a.t.base) >= rank_of(b.t.base) ? a.t.base : b.t.base;
+    if (base == B_BOOL) base = B_INT;
+    a = conv(t, a, base);
+    b = conv(t, b, base);
+    struct ty r = mk(base, a.t.n > b.t.n ? a.t.n : b.t.n);
+    return ev(xs(t, "(%s %s %s)", a.s, op, b.s), r);
+}
+
+static struct ex compare(struct tr *t, const char *op, struct ex a, struct ex b)
+{
+    a = val(t, a);
+    b = val(t, b);
+    int base = rank_of(a.t.base) >= rank_of(b.t.base) ? a.t.base : b.t.base;
+    a = conv(t, a, base);
+    b = conv(t, b, base);
+    int n = a.t.n > b.t.n ? a.t.n : b.t.n;
+    if (n == 1) return ev(xs(t, "(%s %s %s)", a.s, op, b.s), mk(B_BOOL, 1));
+    if (a.t.n == 1) a = ev(xs(t, "%s(%s)", ty_name(t, mk(base, n)), a.s), mk(base, n));
+    if (b.t.n == 1) b = ev(xs(t, "%s(%s)", ty_name(t, mk(base, n)), b.s), mk(base, n));
+    const char *fn = !strcmp(op, "<") ? "lessThan" : !strcmp(op, ">") ? "greaterThan" : !strcmp(op, "<=") ? "lessThanEqual" :
+                     !strcmp(op, ">=") ? "greaterThanEqual" : !strcmp(op, "==") ? "equal" : "notEqual";
+    return ev(xs(t, "%s(%s, %s)", fn, a.s, b.s), mk(B_BOOL, n));
+}
+
+static struct ex parse_args_list(struct tr *t, struct ex *args, int *count, int max)
+{
+    *count = 0;
+    expect(t, "(");
+    if (!is(t, ")")) {
+        do {
+            if (*count >= max) fail(t, "too many arguments");
+            args[(*count)++] = parse_assign(t);
+        } while (accept(t, ","));
+    }
+    expect(t, ")");
+    return ev(NULL, mk(B_VOID, 1));
+}
+
+static struct ex join_args(struct tr *t, const char *fn, struct ex *a, int n, struct ty result)
+{
+    struct sb b = {0};
+    sb_printf(&b, "%s(", fn);
+    for (int i = 0; i < n; i++) sb_printf(&b, "%s%s", i ? ", " : "", val(t, a[i]).s);
+    sb_puts(&b, ")");
+    struct ex r = ev(xs(t, "%s", b.p), result);
+    free(b.p);
+    return r;
+}
+
+static void unify(struct tr *t, struct ex *a, int n)
+{
+    int base = max_base(a, n);
+    if (base == B_BOOL) return;
+    for (int i = 0; i < n; i++) a[i] = conv(t, a[i], base);
+}
+
+static int max_n(struct ex *a, int n) { int m = 1; for (int i = 0; i < n; i++) if (a[i].t.n > m) m = a[i].t.n; return m; }
+
+/* Builtin functions: name, GLSL name, kind. */
+enum { F_UNARY, F_BINARY, F_TERNARY, F_SCALAR, F_BOOLVEC, F_ANYALL };
+static const struct { const char *msl, *glsl; int kind; } builtins[] = {
+    {"abs","abs",F_UNARY},{"sign","sign",F_UNARY},{"floor","floor",F_UNARY},{"ceil","ceil",F_UNARY},
+    {"fract","fract",F_UNARY},{"trunc","trunc",F_UNARY},{"round","round",F_UNARY},{"rint","roundEven",F_UNARY},
+    {"sqrt","sqrt",F_UNARY},{"rsqrt","inversesqrt",F_UNARY},{"exp","exp",F_UNARY},{"exp2","exp2",F_UNARY},
+    {"log","log",F_UNARY},{"log2","log2",F_UNARY},{"sin","sin",F_UNARY},{"cos","cos",F_UNARY},{"tan","tan",F_UNARY},
+    {"asin","asin",F_UNARY},{"acos","acos",F_UNARY},{"atan","atan",F_UNARY},{"sinh","sinh",F_UNARY},
+    {"cosh","cosh",F_UNARY},{"tanh","tanh",F_UNARY},{"normalize","normalize",F_UNARY},
+    {"dfdx","dFdx",F_UNARY},{"dfdy","dFdy",F_UNARY},{"fwidth","fwidth",F_UNARY},{"transpose","transpose",F_UNARY},
+    {"min","min",F_BINARY},{"max","max",F_BINARY},{"pow","pow",F_BINARY},{"atan2","atan",F_BINARY},
+    {"step","step",F_BINARY},{"cross","cross",F_BINARY},{"reflect","reflect",F_BINARY},
+    {"clamp","clamp",F_TERNARY},{"mix","mix",F_TERNARY},{"smoothstep","smoothstep",F_TERNARY},{"fma","fma",F_TERNARY},
+    {"length","length",F_SCALAR},{"distance","distance",F_SCALAR},{"dot","dot",F_SCALAR},
+    {"isnan","isnan",F_BOOLVEC},{"isinf","isinf",F_BOOLVEC},{"any","any",F_ANYALL},{"all","all",F_ANYALL},
+    {NULL,NULL,0}
+};
+
+static struct ex parse_texture_method(struct tr *t, struct ex tex, const char *method);
+
+static struct ex call_builtin(struct tr *t, const char *name)
+{
+    struct ex a[8];
+    int n;
+    parse_args_list(t, a, &n, 8);
+    for (int i = 0; i < n; i++) if (a[i].s && a[i].s[0] != '\1') a[i] = val(t, a[i]);
+    if (!strcmp(name, "saturate")) {
+        a[0] = conv(t, a[0], B_FLOAT);
+        return ev(xs(t, "clamp(%s, 0.0, 1.0)", a[0].s), a[0].t);
+    }
+    if (!strcmp(name, "fmod")) {
+        unify(t, a, 2);
+        struct ty r = mk(B_FLOAT, max_n(a, 2));
+        return ev(xs(t, "(%s - %s * trunc(%s / %s))", a[0].s, a[1].s, a[0].s, a[1].s), r);
+    }
+    if (!strcmp(name, "isfinite")) return ev(xs(t, "(!isnan(%s) && !isinf(%s))", a[0].s, a[0].s), mk(B_BOOL, 1));
+    if (!strcmp(name, "length_squared")) return ev(xs(t, "dot(%s, %s)", a[0].s, a[0].s), mk(B_FLOAT, 1));
+    if (!strcmp(name, "select")) {
+        a[0] = val(t, a[0]); a[1] = val(t, a[1]);
+        struct ex sel[2] = {a[0], a[1]};
+        unify(t, sel, 2);
+        struct ex c = val(t, a[2]);
+        struct ty r = sel[0].t;
+        if (c.t.base != B_BOOL) c = to_bool(t, c);
+        r.n = sel[0].t.n > sel[1].t.n ? sel[0].t.n : sel[1].t.n;
+        return ev(xs(t, "mix(%s, %s, %s)", sel[0].s, sel[1].s, c.s), r);
+    }
+    if (!strcmp(name, "level") || !strcmp(name, "bias") || !strcmp(name, "gradient2d") || !strcmp(name, "gradientcube") ||
+        !strcmp(name, "gradient3d") || !strcmp(name, "min_lod_clamp")) {
+        struct sb b = {0};
+        sb_printf(&b, "\1%s", name);
+        for (int i = 0; i < n; i++) sb_printf(&b, "\2%s", conv(t, a[i], B_FLOAT).s);
+        struct ex r = ev(xs(t, "%s", b.p), mk(B_VOID, 1));
+        free(b.p);
+        return r;
+    }
+    if (!strcmp(name, "popcount")) return ev(xs(t, "uint(bitCount(%s))", a[0].s), mk(B_UINT, a[0].t.n));
+    if (!strcmp(name, "mulhi") || !strcmp(name, "ctz") || !strcmp(name, "clz")) fail(t, "unsupported builtin '%s'", name);
+    for (int i = 0; builtins[i].msl; i++) {
+        if (strcmp(builtins[i].msl, name)) continue;
+        switch (builtins[i].kind) {
+        case F_UNARY:
+            if (a[0].t.base == B_INT || a[0].t.base == B_UINT) { if (strcmp(name, "abs") && strcmp(name, "sign")) a[0] = conv(t, a[0], B_FLOAT); }
+            return join_args(t, builtins[i].glsl, a, 1, a[0].t);
+        case F_BINARY: case F_TERNARY: {
+            int count = builtins[i].kind == F_BINARY ? 2 : 3;
+            if (n < count) fail(t, "too few arguments to '%s'", name);
+            if (!strcmp(name, "mix") && a[2].t.base == B_BOOL) {
+                struct ex m[2] = {a[0], a[1]};
+                unify(t, m, 2);
+                a[0] = m[0]; a[1] = m[1];
+            } else unify(t, a, count);
+            if (!strcmp(name, "fma") || !strcmp(name, "pow") || !strcmp(name, "atan2") || !strcmp(name, "cross") ||
+                !strcmp(name, "reflect") || (!strcmp(name, "mix") && a[2].t.base != B_BOOL)) {
+                int width = max_n(a, count), from = !strcmp(name, "mix") ? 2 : count;
+                for (int k = 0; k < from; k++)
+                    if (a[k].t.n == 1 && width > 1)
+                        a[k] = ev(xs(t, "%s(%s)", ty_name(t, mk(a[k].t.base, width)), a[k].s), mk(a[k].t.base, width));
+            }
+            struct ty r = a[0].t;
+            r.n = max_n(a, count);
+            if (!strcmp(name, "step")) r = a[1].t;
+            return join_args(t, builtins[i].glsl, a, count, r);
+        }
+        case F_SCALAR: {
+            unify(t, a, n);
+            return join_args(t, builtins[i].glsl, a, n, mk(B_FLOAT, 1));
+        }
+        case F_BOOLVEC: return join_args(t, builtins[i].glsl, a, 1, mk(B_BOOL, a[0].t.n));
+        case F_ANYALL: return join_args(t, builtins[i].glsl, a, 1, mk(B_BOOL, 1));
+        }
+    }
+    fail(t, "unknown function '%s'", name);
+}
+
+static struct ex parse_primary(struct tr *t)
+{
+    if (tk_kind(t) == TK_NUM) {
+        char *s = t->lx.t[t->pos++].s;
+        size_t n = strlen(s);
+        int hex = n > 1 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X');
+        char buf[64];
+        snprintf(buf, sizeof buf, "%s", s);
+        size_t bn = strlen(buf);
+        int is_float = 0, is_uint = 0;
+        while (bn && (strchr(hex ? "uU" : "fFhHuU", buf[bn - 1]))) {
+            if (!hex && strchr("fFhH", buf[bn - 1])) is_float = 1;
+            if (strchr("uU", buf[bn - 1])) is_uint = 1;
+            buf[--bn] = 0;
+        }
+        if (!hex && (strchr(buf, '.') || strchr(buf, 'e') || strchr(buf, 'E'))) is_float = 1;
+        if (is_float) {
+            if (!strchr(buf, '.') && !strchr(buf, 'e') && !strchr(buf, 'E')) strcat(buf, ".0");
+            else if (buf[strlen(buf) - 1] == '.') strcat(buf, "0");
+            return ev(xs(t, "%s", buf), mk(B_FLOAT, 1));
+        }
+        if (is_uint) return ev(xs(t, "%su", buf), mk(B_UINT, 1));
+        return ev(xs(t, "%s", buf), mk(B_INT, 1));
+    }
+    if (accept(t, "(")) {
+        /* A C-style cast or a parenthesised expression. */
+        size_t save = t->pos;
+        struct ty ty;
+        if (is_type_start(t) && parse_type(t, &ty, NULL) && accept(t, ")")) {
+            struct ex v = conv(t, parse_ternary(t), ty.base);
+            if (v.t.n != ty.n && v.t.n == 1) return ev(xs(t, "%s(%s)", ty_name(t, ty), v.s), ty);
+            return v;
+        }
+        t->pos = save;
+        struct ex e = parse_assign(t);
+        expect(t, ")");
+        e = val(t, e);
+        return ev(xs(t, "(%s)", e.s), e.t);
+    }
+    if (tk_kind(t) != TK_ID) fail(t, "expression expected");
+    const char *name = tk(t);
+    /* as_type<T>(x) */
+    if (!strcmp(name, "as_type")) {
+        t->pos++;
+        expect(t, "<");
+        struct ty to;
+        if (!parse_type(t, &to, NULL)) fail(t, "type expected in as_type");
+        expect(t, ">");
+        expect(t, "(");
+        struct ex v = val(t, parse_assign(t));
+        expect(t, ")");
+        const char *fn = NULL;
+        if (to.base == B_FLOAT && v.t.base == B_UINT) fn = "uintBitsToFloat";
+        else if (to.base == B_FLOAT && v.t.base == B_INT) fn = "intBitsToFloat";
+        else if (to.base == B_UINT && v.t.base == B_FLOAT) fn = "floatBitsToUint";
+        else if (to.base == B_INT && v.t.base == B_FLOAT) fn = "floatBitsToInt";
+        else if (to.base == v.t.base) return v;
+        else if (to.base == B_INT && v.t.base == B_UINT) return ev(xs(t, "%s(%s)", ty_name(t, to), v.s), to);
+        else if (to.base == B_UINT && v.t.base == B_INT) return ev(xs(t, "%s(%s)", ty_name(t, to), v.s), to);
+        if (!fn) fail(t, "unsupported as_type");
+        return ev(xs(t, "%s(%s)", fn, v.s), to);
+    }
+    struct ty ty;
+    if (builtin_type(name, &ty) && !strcmp(tk_at(t, 1), "(")) {
+        t->pos++;
+        struct ex a[16];
+        int n;
+        parse_args_list(t, a, &n, 16);
+        for (int i = 0; i < n; i++) a[i] = val(t, a[i]);
+        if (ty.base == B_BOOL) ty.bits = 32; else ty.bits = 32;
+        if (n == 1 && ty.n == 1 && !ty.cols) return ev(xs(t, "%s(%s)", ty_name(t, ty), a[0].s), ty);
+        return join_args(t, ty_name(t, ty), a, n, ty);
+    }
+    if (!strcmp(name, "true") || !strcmp(name, "false")) { t->pos++; return ev(xs(t, "%s", name), mk(B_BOOL, 1)); }
+    struct sym *s = sym_find(t, name);
+    if (s) {
+        t->pos++;
+        switch (s->kind) {
+        case S_BUFSTRUCT: case S_BUFPTR: {
+            struct ex e = ev(xs(t, "0u"), s->t);
+            e.bufref = 1;
+            e.buf = s->idx;
+            e.sym = (int)(s - t->syms);
+            if (s->kind == S_BUFPTR) e.t.arr = -1;
+            return e;
+        }
+        case S_TEX: case S_SAMPLER: {
+            struct ex e = ev(xs(t, "%s", s->glsl), s->t);
+            e.sym = (int)(s - t->syms);
+            return e;
+        }
+        default: {
+            struct ex e = ev(xs(t, "%s", s->glsl), s->t);
+            e.sym = (int)(s - t->syms);
+            return e;
+        }
+        }
+    }
+    for (int i = 0; i < t->nfuncs; i++) {
+        if (strcmp(t->funcs[i].name, name) || strcmp(tk_at(t, 1), "(")) continue;
+        t->pos++;
+        struct ex a[16];
+        int n;
+        parse_args_list(t, a, &n, 16);
+        return join_args(t, xs(t, "m_%s", name), a, n, t->funcs[i].ret);
+    }
+    if (!strcmp(tk_at(t, 1), "(")) {
+        t->pos++;
+        if (!strcmp(name, "discard_fragment")) { expect(t, "("); expect(t, ")"); return ev(xs(t, "discard"), mk(B_VOID, 1)); }
+        return call_builtin(t, name);
+    }
+    fail(t, "undeclared identifier '%s'", name);
+}
+
+static struct member *find_member(struct tr *t, struct sdef *sd, const char *name)
+{
+    (void)t;
+    for (int i = 0; i < sd->count; i++) if (!strcmp(sd->m[i].name, name)) return &sd->m[i];
+    return NULL;
+}
+
+static const char *vary_name(struct tr *t, struct member *m)
+{
+    return xs(t, "v_%s", m->user[0] ? m->user : m->name);
+}
+
+static const char *out_member_glsl(struct tr *t, struct member *m)
+{
+    switch (m->attr) {
+    case A_POSITION: return "gl_Position";
+    case A_POINT_SIZE: return "gl_PointSize";
+    case A_DEPTH: return "gl_FragDepth";
+    case A_COLOR: return xs(t, "fo_%ld", m->value);
+    case A_CLIP: return "gl_Position.x";
+    default: return vary_name(t, m);
+    }
+}
+
+static struct ex parse_postfix(struct tr *t)
+{
+    struct ex e = parse_primary(t);
+    for (;;) {
+        if (accept(t, ".")) {
+            const char *name = ident(t);
+            if (e.bufref && e.t.base == B_STRUCT && !e.t.arr) {
+                struct sdef *sd = &t->structs[e.t.sidx];
+                struct member *m = find_member(t, sd, name);
+                if (!m) fail(t, "no member '%s' in %s", name, sd->name);
+                int buf = e.buf;
+                e = ev(xs(t, "(%s + %uu)", e.s, m->offset), m->t);
+                e.bufref = 1;
+                e.buf = buf;
+                continue;
+            }
+            if (e.t.base == B_TEX) { e = parse_texture_method(t, e, name); continue; }
+            struct sym *base = e.sym >= 0 && e.sym < t->nsyms ? &t->syms[e.sym] : NULL;
+            if (base && base->kind == S_INPUT && !strcmp(e.s, base->glsl)) {
+                struct sdef *sd = &t->structs[base->t.sidx];
+                struct member *m = find_member(t, sd, name);
+                if (!m) fail(t, "no member '%s' in %s", name, sd->name);
+                t->in_used[m - sd->m] = 1;
+                const char *g = t->vertex ? xs(t, "in_%s", m->name) :
+                    m->attr == A_POSITION ? "gl_FragCoord" : vary_name(t, m);
+                e = ev((char *)g, m->t);
+                if (!t->vertex && m->attr == A_FRONT_FACING) e = ev("gl_FrontFacing", m->t);
+                continue;
+            }
+            if (base && base->kind == S_OUTPUT && !strcmp(e.s, base->glsl)) {
+                struct sdef *sd = &t->structs[base->t.sidx];
+                struct member *m = find_member(t, sd, name);
+                if (!m) fail(t, "no member '%s' in %s", name, sd->name);
+                const char *g;
+                switch (m->attr) {
+                case A_POSITION: g = "gl_Position"; break;
+                case A_POINT_SIZE: g = "gl_PointSize"; break;
+                case A_DEPTH: g = "gl_FragDepth"; break;
+                case A_COLOR: g = xs(t, "fo_%ld", m->value); break;
+                case A_CLIP: g = "gl_Position.x"; break; /* clip distances are not forwarded */
+                default: g = vary_name(t, m); break;
+                }
+                e = ev((char *)g, m->t);
+                if (m->attr == A_CLIP) e.t = mk(B_FLOAT, 1);
+                continue;
+            }
+            e = swizzle(t, e, name);
+            continue;
+        }
+        if (is(t, "[") ) {
+            if (e.bufref && (e.t.arr)) {
+                t->pos++;
+                struct ex i = conv(t, parse_assign(t), B_UINT);
+                i = val(t, i);
+                expect(t, "]");
+                unsigned stride = ty_stride(t, e.t);
+                struct ty el = e.t;
+                el.arr = 0;
+                int buf = e.buf;
+                e = ev(xs(t, "(%s + %uu * uint(%s))", e.s, stride, i.s), el);
+                e.bufref = 1;
+                e.buf = buf;
+                continue;
+            }
+            e = val(t, e);
+            t->pos++;
+            struct ex i = val(t, parse_assign(t));
+            expect(t, "]");
+            if (i.t.base == B_FLOAT) i = conv(t, i, B_INT);
+            struct ty el = e.t;
+            if (e.t.arr) el.arr = 0;
+            else if (e.t.cols) { el.cols = 0; }
+            else el.n = 1;
+            e = ev(xs(t, "%s[%s]", e.s, i.s), el);
+            continue;
+        }
+        if (is(t, "++") || is(t, "--")) {
+            const char *op = t->lx.t[t->pos++].s;
+            e = val(t, e);
+            e = ev(xs(t, "%s%s", e.s, op), e.t);
+            continue;
+        }
+        break;
+    }
+    return e;
+}
+
+static struct ex parse_unary(struct tr *t)
+{
+    if (is(t, "-") || is(t, "+") || is(t, "!") || is(t, "~")) {
+        const char *op = t->lx.t[t->pos++].s;
+        struct ex e = val(t, parse_unary(t));
+        if (!strcmp(op, "!")) {
+            if (e.t.base != B_BOOL) e = to_bool(t, e);
+            return ev(xs(t, e.t.n > 1 ? "not(%s)" : "(!%s)", e.s), e.t);
+        }
+        if (!strcmp(op, "+")) return e;
+        return ev(xs(t, "(%s%s)", op, e.s), e.t);
+    }
+    if (is(t, "++") || is(t, "--")) {
+        const char *op = t->lx.t[t->pos++].s;
+        struct ex e = val(t, parse_unary(t));
+        return ev(xs(t, "(%s%s)", op, e.s), e.t);
+    }
+    return parse_postfix(t);
+}
+
+static int binary_prec(const char *op)
+{
+    if (!strcmp(op, "||")) return 1;
+    if (!strcmp(op, "&&")) return 2;
+    if (!strcmp(op, "|")) return 3;
+    if (!strcmp(op, "^")) return 4;
+    if (!strcmp(op, "&")) return 5;
+    if (!strcmp(op, "==") || !strcmp(op, "!=")) return 6;
+    if (!strcmp(op, "<") || !strcmp(op, ">") || !strcmp(op, "<=") || !strcmp(op, ">=")) return 7;
+    if (!strcmp(op, "<<") || !strcmp(op, ">>")) return 8;
+    if (!strcmp(op, "+") || !strcmp(op, "-")) return 9;
+    if (!strcmp(op, "*") || !strcmp(op, "/") || !strcmp(op, "%")) return 10;
+    return 0;
+}
+
+static struct ex parse_binary(struct tr *t, int min_prec)
+{
+    struct ex a = parse_unary(t);
+    for (;;) {
+        if (tk_kind(t) != TK_PUNCT) return a;
+        const char *op = tk(t);
+        int prec = binary_prec(op);
+        if (!prec || prec < min_prec) return a;
+        t->pos++;
+        struct ex b = parse_binary(t, prec + 1);
+        a = val(t, a); b = val(t, b);
+        if (prec <= 2) {
+            a = to_bool(t, a); b = to_bool(t, b);
+            a = ev(xs(t, "(%s %s %s)", a.s, op, b.s), mk(B_BOOL, 1));
+        } else if (prec == 6 || prec == 7) a = compare(t, op, a, b);
+        else if (prec == 3 || prec == 4 || prec == 5) {
+            if (a.t.base == B_BOOL && b.t.base == B_BOOL)
+                a = ev(xs(t, "(%s %s %s)", a.s, op[0] == '&' ? "&&" : op[0] == '|' ? "||" : "!=", b.s), mk(B_BOOL, 1));
+            else {
+                int base = rank_of(a.t.base) >= rank_of(b.t.base) ? a.t.base : b.t.base;
+                if (base == B_BOOL) base = B_INT;
+                a = conv(t, a, base); b = conv(t, b, base);
+                a = ev(xs(t, "(%s %s %s)", a.s, op, b.s), mk(base, a.t.n > b.t.n ? a.t.n : b.t.n));
+            }
+        } else if (prec == 8) {
+            a = ev(xs(t, "(%s %s %s)", a.s, op, b.s), a.t);
+        } else a = arith(t, op, a, b);
+    }
+}
+
+static struct ex parse_ternary(struct tr *t)
+{
+    struct ex c = parse_binary(t, 1);
+    if (!accept(t, "?")) return c;
+    c = to_bool(t, c);
+    struct ex a = val(t, parse_assign(t));
+    expect(t, ":");
+    struct ex b = val(t, parse_assign(t));
+    struct ex u[2] = {a, b};
+    unify(t, u, 2);
+    return ev(xs(t, "(%s ? %s : %s)", c.s, u[0].s, u[1].s), u[0].t);
+}
+
+static struct ex parse_assign(struct tr *t)
+{
+    struct ex l = parse_ternary(t);
+    if (tk_kind(t) == TK_PUNCT) {
+        const char *op = tk(t);
+        if (!strcmp(op, "=") || !strcmp(op, "+=") || !strcmp(op, "-=") || !strcmp(op, "*=") || !strcmp(op, "/=") ||
+            !strcmp(op, "%=") || !strcmp(op, "&=") || !strcmp(op, "|=") || !strcmp(op, "^=") || !strcmp(op, "<<=") ||
+            !strcmp(op, ">>=")) {
+            t->pos++;
+            l = val(t, l);
+            struct ex r = val(t, parse_assign(t));
+            if (l.t.base <= B_FLOAT && l.t.base >= B_BOOL && !l.t.cols) {
+                r = conv(t, r, l.t.base);
+                if (r.t.n == 1 && l.t.n > 1 && !strcmp(op, "=")) r = ev(xs(t, "%s(%s)", ty_name(t, l.t), r.s), l.t);
+            }
+            return ev(xs(t, "%s %s %s", l.s, op, r.s), l.t);
+        }
+    }
+    return l;
+}
+
+/* ---- texture methods ---- */
+static const char *marker_arg(const char *m, int index)
+{
+    /* "\1name\2arg0\2arg1" */
+    const char *p = m + 1;
+    while (*p && *p != '\2') p++;
+    for (int i = 0; i <= index; i++) {
+        if (*p != '\2') return NULL;
+        p++;
+        if (i == index) return p;
+        while (*p && *p != '\2') p++;
+    }
+    return NULL;
+}
+
+static char *marker_arg_dup(struct tr *t, const char *m, int index)
+{
+    const char *p = marker_arg(m, index);
+    if (!p) return NULL;
+    const char *e = p;
+    while (*e && *e != '\2') e++;
+    return xs(t, "%.*s", (int)(e - p), p);
+}
+
+static int is_marker(struct ex e, const char *name)
+{
+    return e.s && e.s[0] == '\1' && !strncmp(e.s + 1, name, strlen(name)) && (e.s[1 + strlen(name)] == '\2' || !e.s[1 + strlen(name)]);
+}
+
+static struct ex parse_texture_method(struct tr *t, struct ex tex, const char *method)
+{
+    struct sym *ts = &t->syms[tex.sym];
+    int ti = ts->idx, kind = ts->t.tk;
+    struct ex a[8];
+    int n;
+    parse_args_list(t, a, &n, 8);
+    t->tex_used[ti] = 1;
+    t->tex_kind[ti] = kind;
+    snprintf(t->tex_name[ti], sizeof t->tex_name[ti], "%s", ts->glsl);
+    int depth = kind == TX_DEPTH2D || kind == TX_DEPTHCUBE || kind == TX_DEPTH2DARRAY;
+    int array = kind == TX_2DARRAY || kind == TX_DEPTH2DARRAY;
+    int dims = (kind == TX_3D || kind == TX_CUBE || kind == TX_DEPTHCUBE) ? 3 : 2;
+    const char *T = ts->glsl;
+    if (!strcmp(method, "get_width") || !strcmp(method, "get_height") || !strcmp(method, "get_depth")) {
+        int level = n > 0 ? 1 : 0;
+        const char *c = !strcmp(method, "get_width") ? "x" : !strcmp(method, "get_height") ? "y" : "z";
+        return ev(xs(t, "uint(textureSize(%s, %s).%s)", T, level ? conv(t, a[0], B_INT).s : "0", c), mk(B_UINT, 1));
+    }
+    if (!strcmp(method, "read")) {
+        struct ex c = conv(t, a[0], B_INT);
+        int idx = 1;
+        const char *coord = c.s;
+        if (array) { struct ex slice = conv(t, a[idx++], B_INT); coord = xs(t, "ivec%d(%s, %s)", dims + 1, c.s, slice.s); }
+        const char *lod = n > idx ? conv(t, a[idx], B_INT).s : "0";
+        return ev(xs(t, "texelFetch(%s, %s, %s)%s", T, coord, lod, depth ? ".x" : ""), depth ? mk(B_FLOAT, 1) : mk(B_FLOAT, 4));
+    }
+    int compare = !strcmp(method, "sample_compare");
+    if (!compare && strcmp(method, "sample")) fail(t, "unsupported texture method '%s'", method);
+    if (n < 2) fail(t, "too few texture arguments");
+    if (a[0].sym >= 0 && t->syms[a[0].sym].kind == S_SAMPLER && t->tex_sampler[ti] == 0)
+        t->tex_sampler[ti] = t->syms[a[0].sym].idx + 1;
+    struct ex c = conv(t, a[1], B_FLOAT);
+    int idx = 2;
+    const char *coord = c.s;
+    const char *slice = NULL;
+    if (array) { slice = conv(t, a[idx++], B_FLOAT).s; }
+    const char *ref = NULL;
+    if (compare) ref = conv(t, a[idx++], B_FLOAT).s;
+    if (compare) {
+        t->tex_shadow[ti] = 1;
+        if (slice) coord = xs(t, "vec4(%s, %s, %s)", c.s, slice, ref);
+        else coord = xs(t, "vec%d(%s, %s)", dims + 1, c.s, ref);
+    } else if (slice) coord = xs(t, "vec%d(%s, %s)", dims + 1, c.s, slice);
+    const char *form = "texture";
+    char *extra = NULL, *extra2 = NULL;
+    for (; idx < n; idx++) {
+        if (is_marker(a[idx], "level")) { form = "textureLod"; extra = marker_arg_dup(t, a[idx].s, 0); }
+        else if (is_marker(a[idx], "bias")) { form = "texture"; extra = marker_arg_dup(t, a[idx].s, 0); }
+        else if (is_marker(a[idx], "gradient2d") || is_marker(a[idx], "gradient3d") || is_marker(a[idx], "gradientcube")) {
+            form = "textureGrad"; extra = marker_arg_dup(t, a[idx].s, 0); extra2 = marker_arg_dup(t, a[idx].s, 1);
+        } else if (is_marker(a[idx], "min_lod_clamp")) { /* a clamp of the lod: not representable, ignored */ }
+        else fail(t, "unsupported texture sample argument");
+    }
+    char *call = extra2 ? xs(t, "%s(%s, %s, %s, %s)", form, T, coord, extra, extra2) :
+                 extra ? xs(t, "%s(%s, %s, %s)", form, T, coord, extra) : xs(t, "%s(%s, %s)", form, T, coord);
+    if (compare) return ev(call, mk(B_FLOAT, 1));
+    if (depth) return ev(xs(t, "%s.x", call), mk(B_FLOAT, 1));
+    return ev(call, mk(B_FLOAT, 4));
+}
+
+/* ---- attributes ---- */
+struct attrs { int attr, flat; long value; char user[64]; int bind; };
+
+static void parse_attrs(struct tr *t, struct attrs *a)
+{
+    memset(a, 0, sizeof *a);
+    while (is(t, "[") && !strcmp(tk_at(t, 1), "[")) {
+        t->pos += 2;
+        for (;;) {
+            if (is(t, "]")) { t->pos++; expect(t, "]"); break; }
+            const char *name = ident(t);
+            char arg[96] = "";
+            if (accept(t, "(")) {
+                int depth = 1;
+                while (depth && t->pos < t->lx.n) {
+                    if (is(t, "(")) depth++;
+                    else if (is(t, ")")) { if (--depth == 0) { t->pos++; break; } }
+                    if (strlen(arg) + strlen(tk(t)) < sizeof arg - 1) strcat(arg, tk(t));
+                    t->pos++;
+                }
+            }
+            const char *digits = arg;
+            while (*digits && !isdigit((unsigned char)*digits)) digits++;
+            long number = *digits ? strtol(digits, NULL, 10) : 0;
+            if (!strcmp(name, "attribute")) { a->attr = A_ATTRIBUTE; a->value = number; }
+            else if (!strcmp(name, "user")) { a->attr = A_USER; snprintf(a->user, sizeof a->user, "%s", arg); }
+            else if (!strcmp(name, "position")) a->attr = A_POSITION;
+            else if (!strcmp(name, "color")) { a->attr = A_COLOR; a->value = number; }
+            else if (!strcmp(name, "depth")) a->attr = A_DEPTH;
+            else if (!strcmp(name, "point_size")) a->attr = A_POINT_SIZE;
+            else if (!strcmp(name, "clip_distance")) a->attr = A_CLIP;
+            else if (!strcmp(name, "vertex_id")) a->attr = A_VERTEX_ID;
+            else if (!strcmp(name, "instance_id")) a->attr = A_INSTANCE_ID;
+            else if (!strcmp(name, "front_facing")) a->attr = A_FRONT_FACING;
+            else if (!strcmp(name, "base_instance")) a->attr = A_BASE_INSTANCE;
+            else if (!strcmp(name, "base_vertex")) a->attr = A_BASE_VERTEX;
+            else if (!strcmp(name, "sample_id")) a->attr = A_SAMPLE_ID;
+            else if (!strcmp(name, "buffer")) { a->attr = A_BUFFER; a->bind = (int)number; }
+            else if (!strcmp(name, "texture")) { a->attr = A_TEXTURE; a->bind = (int)number; }
+            else if (!strcmp(name, "sampler")) { a->attr = A_SAMPLER; a->bind = (int)number; }
+            else if (!strcmp(name, "stage_in")) a->attr = A_STAGE_IN;
+            else if (!strcmp(name, "flat")) a->flat = 1;
+            accept(t, ",");
+        }
+    }
+}
+
+/* ---- statements ---- */
+static void stmt(struct tr *t, struct sb *o);
+
+static int const_int(struct tr *t)
+{
+    if (tk_kind(t) == TK_NUM) return atoi(t->lx.t[t->pos++].s);
+    struct ex e = parse_ternary(t);
+    return atoi(e.s);
+}
+
+static void parse_declaration(struct tr *t, struct sb *o, int global)
+{
+    struct tqual q = {0};
+    int is_const = 0;
+    for (size_t p = t->pos; p < t->lx.n && tk_kind(t) == TK_ID; p++) {
+        const char *s = t->lx.t[p].s;
+        if (!is_qualifier(s)) break;
+        if (!strcmp(s, "constant") || !strcmp(s, "constexpr") || !strcmp(s, "const")) is_const = 1;
+    }
+    struct ty ty;
+    if (!parse_type(t, &ty, &q)) fail(t, "type expected");
+    do {
+        struct ty y = ty;
+        accept(t, "&");
+        const char *name = ident(t);
+        int unsized = 0;
+        while (is(t, "[") && strcmp(tk_at(t, 1), "[")) {
+            t->pos++;
+            if (accept(t, "]")) unsized = 1;
+            else { y.arr = const_int(t); expect(t, "]"); }
+        }
+        struct attrs at;
+        parse_attrs(t, &at);
+        if (y.base == B_STRUCT && !global) {
+            struct sdef *sd = &t->structs[y.sidx];
+            if (sd == &t->structs[t->out_sidx] && t->out_sidx >= 0) {
+                struct sym *s = sym_add(t, name, y, S_OUTPUT);
+                (void)s;
+                continue;
+            }
+            fail(t, "local variables of structure type are not supported");
+        }
+        char *init = NULL;
+        if (accept(t, "=")) {
+            if (accept(t, "{")) {
+                struct sb b = {0};
+                int count = 0;
+                struct ty el = y;
+                el.arr = 0;
+                sb_printf(&b, "%s[%%d](", ty_name(t, el));
+                struct sb items = {0};
+                while (!is(t, "}")) {
+                    struct ex e = val(t, parse_assign(t));
+                    if (e.t.base != el.base && rank_of(e.t.base) >= 0) e = conv(t, e, el.base);
+                    sb_printf(&items, "%s%s", count ? ", " : "", e.s);
+                    count++;
+                    if (!accept(t, ",")) break;
+                }
+                expect(t, "}");
+                if (unsized || !y.arr) y.arr = count;
+                char head[96];
+                snprintf(head, sizeof head, b.p, y.arr);
+                init = xs(t, "%s%s)", head, items.p ? items.p : "");
+                free(b.p);
+                free(items.p);
+            } else {
+                struct ex e = val(t, parse_assign(t));
+                if (e.t.base != y.base && rank_of(e.t.base) >= 0 && rank_of(y.base) >= 0) e = conv(t, e, y.base);
+                if (e.t.n == 1 && y.n > 1 && !y.cols) e = ev(xs(t, "%s(%s)", ty_name(t, y), e.s), y);
+                init = e.s;
+            }
+        }
+        struct sym *s = sym_add(t, name, y, S_VAR);
+        struct ty el = y;
+        el.arr = 0;
+        char dims[32] = "";
+        if (y.arr > 0) snprintf(dims, sizeof dims, "[%d]", y.arr);
+        sb_printf(o, "%s%s %s%s%s%s;\n", is_const && (init || global) ? "const " : "", ty_name(t, el), s->glsl, dims,
+                  init ? " = " : "", init ? init : "");
+    } while (accept(t, ","));
+    expect(t, ";");
+}
+
+static void epilogue(struct tr *t, struct sb *o)
+{
+    (void)t;
+    if (t->vertex) sb_puts(o, "gl_Position.z = gl_Position.z * 2.0 - gl_Position.w; gl_Position.y = -gl_Position.y;\n");
+}
+
+static void stmt(struct tr *t, struct sb *o)
+{
+    if (accept(t, ";")) return;
+    if (accept(t, "{")) {
+        sb_puts(o, "{\n");
+        scope_push(t);
+        while (!is(t, "}")) {
+            if (t->pos >= t->lx.n) fail(t, "unterminated block");
+            stmt(t, o);
+        }
+        t->pos++;
+        scope_pop(t);
+        sb_puts(o, "}\n");
+        return;
+    }
+    if (accept(t, "if")) {
+        expect(t, "(");
+        struct ex c = to_bool(t, parse_assign(t));
+        expect(t, ")");
+        sb_printf(o, "if (%s) ", c.s);
+        scope_push(t);
+        stmt(t, o);
+        scope_pop(t);
+        if (accept(t, "else")) {
+            sb_puts(o, "else ");
+            scope_push(t);
+            stmt(t, o);
+            scope_pop(t);
+        }
+        return;
+    }
+    if (accept(t, "for")) {
+        expect(t, "(");
+        scope_push(t);
+        struct sb init = {0};
+        if (is_type_start(t)) {
+            parse_declaration(t, &init, 0);
+            if (init.n && init.p[init.n - 2] == ';') init.p[init.n - 2] = 0; /* "...;\n" */
+            else if (init.n) init.p[init.n - 1] = 0;
+        } else if (!accept(t, ";")) {
+            struct ex e = val(t, parse_assign(t));
+            sb_puts(&init, e.s);
+            expect(t, ";");
+        }
+        struct ex c = ev("true", mk(B_BOOL, 1));
+        if (!is(t, ";")) c = to_bool(t, parse_assign(t));
+        expect(t, ";");
+        struct ex step = ev("", mk(B_VOID, 1));
+        if (!is(t, ")")) step = val(t, parse_assign(t));
+        expect(t, ")");
+        sb_printf(o, "for (%s; %s; %s) ", init.p ? init.p : "", c.s, step.s);
+        free(init.p);
+        stmt(t, o);
+        scope_pop(t);
+        return;
+    }
+    if (accept(t, "while")) {
+        expect(t, "(");
+        struct ex c = to_bool(t, parse_assign(t));
+        expect(t, ")");
+        sb_printf(o, "while (%s) ", c.s);
+        scope_push(t);
+        stmt(t, o);
+        scope_pop(t);
+        return;
+    }
+    if (accept(t, "do")) {
+        sb_puts(o, "do ");
+        scope_push(t);
+        stmt(t, o);
+        scope_pop(t);
+        expect(t, "while");
+        expect(t, "(");
+        struct ex c = to_bool(t, parse_assign(t));
+        expect(t, ")");
+        expect(t, ";");
+        sb_printf(o, "while (%s);\n", c.s);
+        return;
+    }
+    if (accept(t, "switch")) {
+        expect(t, "(");
+        struct ex c = val(t, parse_assign(t));
+        expect(t, ")");
+        sb_printf(o, "switch (%s) ", c.s);
+        expect(t, "{");
+        sb_puts(o, "{\n");
+        scope_push(t);
+        while (!is(t, "}")) {
+            if (accept(t, "case")) { struct ex v = val(t, parse_ternary(t)); expect(t, ":"); sb_printf(o, "case %s:\n", v.s); }
+            else if (accept(t, "default")) { expect(t, ":"); sb_puts(o, "default:\n"); }
+            else stmt(t, o);
+        }
+        t->pos++;
+        scope_pop(t);
+        sb_puts(o, "}\n");
+        return;
+    }
+    if (accept(t, "break")) { expect(t, ";"); sb_puts(o, "break;\n"); return; }
+    if (accept(t, "continue")) { expect(t, ";"); sb_puts(o, "continue;\n"); return; }
+    if (accept(t, "return")) {
+        if (t->in_main) {
+            size_t save = t->pos;
+            struct ty lit;
+            if (t->ret_plain) {
+                struct ex e = conv(t, parse_assign(t), t->ret_ty.base);
+                expect(t, ";");
+                sb_printf(o, "fo_0 = %s;\n", e.s);
+            } else if (accept(t, "(") && is_type_start(t) && parse_type(t, &lit, NULL) && lit.base == B_STRUCT &&
+                       accept(t, ")") && accept(t, "{")) {
+                /* (Output){ .member = value, ... }: each member is assigned to its stage output. */
+                struct sdef *sd = &t->structs[lit.sidx];
+                for (int index = 0; !is(t, "}"); index++) {
+                    struct member *m = &sd->m[index < sd->count ? index : 0];
+                    if (accept(t, ".")) {
+                        const char *name = ident(t);
+                        expect(t, "=");
+                        m = find_member(t, sd, name);
+                        if (!m) fail(t, "no member '%s' in %s", name, sd->name);
+                    }
+                    struct ex e = val(t, parse_assign(t));
+                    if (rank_of(e.t.base) >= 0 && m->t.base <= B_FLOAT) e = conv(t, e, m->t.base);
+                    sb_printf(o, "%s = %s;\n", out_member_glsl(t, m), e.s);
+                    if (!accept(t, ",")) break;
+                }
+                expect(t, "}");
+                expect(t, ";");
+            } else {
+                t->pos = save;
+                if (!is(t, ";")) parse_assign(t);
+                expect(t, ";");
+            }
+            epilogue(t, o);
+            sb_puts(o, "return;\n");
+        } else if (accept(t, ";")) sb_puts(o, "return;\n");
+        else {
+            struct ex e = val(t, parse_assign(t));
+            expect(t, ";");
+            sb_printf(o, "return %s;\n", e.s);
+        }
+        return;
+    }
+    if (is_type_start(t)) { parse_declaration(t, o, 0); return; }
+    struct ex e = val(t, parse_assign(t));
+    expect(t, ";");
+    sb_printf(o, "%s;\n", e.s);
+}
+
+/* ---- top level ---- */
+static void parse_struct(struct tr *t)
+{
+    expect(t, "struct");
+    const char *name = ident(t);
+    if (t->nstructs == t->cstructs) { t->cstructs = t->cstructs ? t->cstructs * 2 : 16; t->structs = realloc(t->structs, t->cstructs * sizeof *t->structs); }
+    struct sdef *sd = &t->structs[t->nstructs];
+    memset(sd, 0, sizeof *sd);
+    snprintf(sd->name, sizeof sd->name, "%s", name);
+    expect(t, "{");
+    unsigned offset = 0, align = 1;
+    while (!is(t, "}")) {
+        struct ty ty;
+        if (!parse_type(t, &ty, NULL)) fail(t, "member type expected");
+        do {
+            struct ty y = ty;
+            const char *mname = ident(t);
+            while (is(t, "[") && strcmp(tk_at(t, 1), "[")) { t->pos++; y.arr = const_int(t); expect(t, "]"); }
+            struct attrs at;
+            parse_attrs(t, &at);
+            if (sd->count >= 96) fail(t, "struct too large");
+            struct member *m = &sd->m[sd->count++];
+            snprintf(m->name, sizeof m->name, "%s", mname);
+            m->t = y;
+            m->attr = at.attr; m->flat = at.flat; m->value = at.value;
+            snprintf(m->user, sizeof m->user, "%s", at.user);
+            unsigned size, a;
+            ty_layout(t, y, &size, &a);
+            unsigned al = y.arr > 0 ? (y.base == B_STRUCT ? t->structs[y.sidx].align : a) : a;
+            if (y.arr > 0) { struct ty e = y; e.arr = 0; unsigned es, ea; ty_layout(t, e, &es, &ea); al = ea; }
+            offset = (offset + al - 1) & ~(al - 1);
+            m->offset = offset;
+            offset += size;
+            if (al > align) align = al;
+        } while (accept(t, ","));
+        expect(t, ";");
+    }
+    expect(t, "}");
+    accept(t, ";");
+    sd->align = align;
+    sd->size = (offset + align - 1) & ~(align - 1);
+    t->nstructs++;
+}
+
+static void skip_braces(struct tr *t)
+{
+    expect(t, "{");
+    int depth = 1;
+    while (depth && t->pos < t->lx.n) {
+        if (is(t, "{")) depth++;
+        else if (is(t, "}")) depth--;
+        t->pos++;
+    }
+}
+
+static int is_entry_qualifier(const char *s) { return !strcmp(s, "vertex") || !strcmp(s, "fragment") || !strcmp(s, "kernel"); }
+
+static void decl_attr_in(struct tr *t, struct sb *g, struct sdef *sd)
+{
+    for (int i = 0; i < sd->count; i++) {
+        struct member *m = &sd->m[i];
+        if (!t->in_used[i]) continue;
+        if (t->vertex) {
+            if (m->attr != A_ATTRIBUTE) continue;
+            sb_printf(g, "layout(location = %ld) in %s in_%s;\n", m->value, ty_name(t, m->t), m->name);
+        } else {
+            if (m->attr != A_USER && m->attr != A_NONE) continue;
+            int integer = m->t.base == B_INT || m->t.base == B_UINT;
+            sb_printf(g, "%s in %s %s;\n", m->flat || integer ? "flat" : "", ty_name(t, m->t), vary_name(t, m));
+        }
+    }
+}
+
+static void decl_outputs(struct tr *t, struct sb *g, struct sdef *sd)
+{
+    for (int i = 0; i < sd->count; i++) {
+        struct member *m = &sd->m[i];
+        int integer = m->t.base == B_INT || m->t.base == B_UINT;
+        if (t->vertex) {
+            if (m->attr == A_USER || m->attr == A_NONE)
+                sb_printf(g, "%s out %s %s;\n", m->flat || integer ? "flat" : "", ty_name(t, m->t), vary_name(t, m));
+        } else if (m->attr == A_COLOR) {
+            sb_printf(g, "layout(location = %ld) out %s fo_%ld;\n", m->value, ty_name(t, m->t), m->value);
+        }
+    }
+}
+
+static const char *const ld_macros =
+    "#define LDF1(W,o) uintBitsToFloat(W[(o)>>2u])\n"
+    "#define LDF2(W,o) vec2(LDF1(W,o), LDF1(W,(o)+4u))\n"
+    "#define LDF3(W,o) vec3(LDF1(W,o), LDF1(W,(o)+4u), LDF1(W,(o)+8u))\n"
+    "#define LDF4(W,o) vec4(LDF1(W,o), LDF1(W,(o)+4u), LDF1(W,(o)+8u), LDF1(W,(o)+12u))\n"
+    "#define LDI1(W,o) int(W[(o)>>2u])\n"
+    "#define LDI2(W,o) ivec2(LDI1(W,o), LDI1(W,(o)+4u))\n"
+    "#define LDI3(W,o) ivec3(LDI1(W,o), LDI1(W,(o)+4u), LDI1(W,(o)+8u))\n"
+    "#define LDI4(W,o) ivec4(LDI1(W,o), LDI1(W,(o)+4u), LDI1(W,(o)+8u), LDI1(W,(o)+12u))\n"
+    "#define LDU1(W,o) W[(o)>>2u]\n"
+    "#define LDU2(W,o) uvec2(LDU1(W,o), LDU1(W,(o)+4u))\n"
+    "#define LDU3(W,o) uvec3(LDU1(W,o), LDU1(W,(o)+4u), LDU1(W,(o)+8u))\n"
+    "#define LDU4(W,o) uvec4(LDU1(W,o), LDU1(W,(o)+4u), LDU1(W,(o)+8u), LDU1(W,(o)+12u))\n"
+    "#define LDH1(W,o) unpackHalf2x16(W[(o)>>2u])[((o)>>1u)&1u]\n"
+    "#define LDH2(W,o) unpackHalf2x16(W[(o)>>2u])\n"
+    "#define LDH3(W,o) vec3(unpackHalf2x16(W[(o)>>2u]), LDH1(W,(o)+4u))\n"
+    "#define LDH4(W,o) vec4(unpackHalf2x16(W[(o)>>2u]), unpackHalf2x16(W[((o)>>2u)+1u]))\n"
+    "#define LDB1(W,o) (((W[(o)>>2u] >> (((o)&3u)*8u)) & 255u) != 0u)\n"
+    "#define LDS1(W,o) (int((W[(o)>>2u] >> (((o)&2u)*8u)) & 65535u) << 16 >> 16)\n"
+    "#define LDUS1(W,o) ((W[(o)>>2u] >> (((o)&2u)*8u)) & 65535u)\n";
+
+static const char *sampler_type(int kind, int shadow)
+{
+    switch (kind) {
+    case TX_2D: return "sampler2D";
+    case TX_3D: return "sampler3D";
+    case TX_CUBE: return "samplerCube";
+    case TX_2DARRAY: return "sampler2DArray";
+    case TX_DEPTH2D: return shadow ? "sampler2DShadow" : "sampler2D";
+    case TX_DEPTHCUBE: return shadow ? "samplerCubeShadow" : "samplerCube";
+    case TX_DEPTH2DARRAY: return shadow ? "sampler2DArrayShadow" : "sampler2DArray";
+    }
+    return "sampler2D";
+}
+
+static GLenum sampler_target(int kind)
+{
+    switch (kind) {
+    case TX_3D: return GL_TEXTURE_3D;
+    case TX_CUBE: case TX_DEPTHCUBE: return GL_TEXTURE_CUBE_MAP;
+    case TX_2DARRAY: case TX_DEPTH2DARRAY: return GL_TEXTURE_2D_ARRAY;
+    }
+    return GL_TEXTURE_2D;
+}
+
+static void parse_params(struct tr *t, int entry, struct sb *decl_params)
+{
+    expect(t, "(");
+    int first = 1;
+    while (!is(t, ")")) {
+        struct tqual q = {0};
+        struct ty ty;
+        if (!parse_type(t, &ty, &q)) fail(t, "parameter type expected");
+        int ref = accept(t, "&"), ptr = accept(t, "*");
+        const char *name = ident(t);
+        while (is(t, "[") && strcmp(tk_at(t, 1), "[")) { t->pos++; if (!accept(t, "]")) { ty.arr = const_int(t); expect(t, "]"); } }
+        struct attrs at;
+        parse_attrs(t, &at);
+        if (entry) {
+            struct sym *s;
+            switch (at.attr) {
+            case A_STAGE_IN:
+                s = sym_add(t, name, ty, S_INPUT);
+                t->in_sidx = ty.sidx;
+                break;
+            case A_BUFFER: {
+                if (at.bind < 0 || at.bind >= 8) fail(t, "constant buffer index %d is out of range", at.bind);
+                s = sym_add(t, name, ty, ptr ? S_BUFPTR : S_BUFSTRUCT);
+                s->idx = at.bind;
+                t->buf_used[at.bind] = 1;
+                if (ty.base == B_STRUCT) t->buf_size[at.bind] = t->structs[ty.sidx].size;
+                else t->buf_size[at.bind] = 0;
+                if (ptr) t->buf_size[at.bind] = 0;
+                break;
+            }
+            case A_TEXTURE:
+                if (at.bind < 0 || at.bind >= 16) fail(t, "texture index out of range");
+                s = sym_add(t, name, ty, S_TEX);
+                s->idx = at.bind;
+                break;
+            case A_SAMPLER:
+                s = sym_add(t, name, ty, S_SAMPLER);
+                s->idx = at.bind;
+                break;
+            case A_VERTEX_ID: s = sym_add(t, name, mk(B_UINT, 1), S_EXPR); snprintf(s->glsl, sizeof s->glsl, "uint(gl_VertexID)"); break;
+            case A_INSTANCE_ID: s = sym_add(t, name, mk(B_UINT, 1), S_EXPR); snprintf(s->glsl, sizeof s->glsl, "uint(gl_InstanceID)"); break;
+            case A_BASE_INSTANCE: case A_BASE_VERTEX: s = sym_add(t, name, mk(B_UINT, 1), S_EXPR); snprintf(s->glsl, sizeof s->glsl, "0u"); break;
+            case A_POSITION: s = sym_add(t, name, mk(B_FLOAT, 4), S_EXPR); snprintf(s->glsl, sizeof s->glsl, "gl_FragCoord"); break;
+            case A_FRONT_FACING: s = sym_add(t, name, mk(B_BOOL, 1), S_EXPR); snprintf(s->glsl, sizeof s->glsl, "gl_FrontFacing"); break;
+            default: fail(t, "unsupported entry parameter '%s'", name);
+            }
+            (void)ref;
+        } else {
+            struct sym *s = sym_add(t, name, ty, S_VAR);
+            sb_printf(decl_params, "%s%s%s %s", first ? "" : ", ", ref && !q.constant ? "inout " : "", ty_name(t, ty), s->glsl);
+            first = 0;
+        }
+        if (!accept(t, ",")) break;
+    }
+    expect(t, ")");
+}
+
+static void finish_stage(struct tr *t, struct sb *out, struct sdef *in_def, struct sdef *out_def, struct sb *main_body)
+{
+    sb_puts(out, "#version 320 es\nprecision highp float;\nprecision highp int;\nprecision highp sampler2D;\n"
+                 "precision highp sampler3D;\nprecision highp samplerCube;\nprecision highp sampler2DArray;\n"
+                 "precision highp sampler2DShadow;\nprecision highp samplerCubeShadow;\nprecision highp sampler2DArrayShadow;\n");
+    sb_puts(out, ld_macros);
+    struct msl_stage *st = t->st;
+    for (int i = 0; i < 8; i++) {
+        if (!t->buf_used[i]) continue;
+        int binding = i + (t->vertex ? 0 : 8);
+        sb_printf(out, "layout(std430, binding = %d) readonly buffer B%d { uint w_%d[]; };\n", binding, binding, binding);
+        st->buf[st->nbuf].index = i;
+        st->buf[st->nbuf].size = t->buf_size[i];
+        st->nbuf++;
+    }
+    for (int i = 0; i < 16; i++) {
+        if (!t->tex_used[i]) continue;
+        sb_printf(out, "uniform highp %s %s;\n", sampler_type(t->tex_kind[i], t->tex_shadow[i]), t->tex_name[i]);
+        struct msl_tex *x = &st->tex[st->ntex++];
+        snprintf(x->name, sizeof x->name, "%s", t->tex_name[i]);
+        x->index = i;
+        x->sampler = t->tex_sampler[i] ? t->tex_sampler[i] - 1 : i;
+        x->target = sampler_target(t->tex_kind[i]);
+    }
+    if (in_def) decl_attr_in(t, out, in_def);
+    if (out_def) decl_outputs(t, out, out_def);
+    if (t->ret_plain) sb_printf(out, "layout(location = 0) out %s fo_0;\n", ty_name(t, t->ret_ty));
+    sb_puts(out, t->globals.p ? t->globals.p : "");
+    sb_puts(out, t->helpers.p ? t->helpers.p : "");
+    sb_puts(out, "void main()\n");
+    sb_puts(out, main_body->p ? main_body->p : "{}\n");
+}
+
+static void free_translator(struct tr *t)
+{
+    for (size_t i = 0; i < t->lx.n; i++) free(t->lx.t[i].s);
+    free(t->lx.t);
+    for (size_t i = 0; i < t->narena; i++) free(t->arena[i]);
+    free(t->arena);
+    for (size_t i = 0; i < t->pp.nm; i++) {
+        free(t->pp.m[i].name);
+        for (size_t k = 0; k < t->pp.m[i].body.n; k++) free(t->pp.m[i].body.t[k].s);
+        free(t->pp.m[i].body.t);
+    }
+    free(t->pp.m);
+    free(t->structs);
+    free(t->globals.p); free(t->helpers.p); free(t->body.p);
+}
+
+void msl_stage_free(struct msl_stage *stage)
+{
+    free(stage->glsl);
+    memset(stage, 0, sizeof *stage);
+}
+
+int msl_translate(const char *source, const char *entry, int vertex, struct msl_stage *out, char *error, size_t error_size)
+{
+    struct tr *t = calloc(1, sizeof *t);
+    if (!t) return -1;
+    t->err = error;
+    t->err_size = error_size;
+    t->vertex = vertex;
+    t->st = out;
+    t->out_sidx = -1;
+    t->in_sidx = -1;
+    memset(out, 0, sizeof *out);
+    /* Predefined macros of the Metal compiler for this device. */
+    static const char *const defs[][2] = {{"__HAVE_FMA__", "1"}, {"__METAL_VERSION__", "120"}, {"__METAL_IOS__", "1"}};
+    for (unsigned i = 0; i < 3; i++) {
+        t->pp.m = realloc(t->pp.m, (t->pp.nm + 1) * sizeof *t->pp.m);
+        struct macro *m = &t->pp.m[t->pp.nm++];
+        m->name = strdup(defs[i][0]);
+        memset(&m->body, 0, sizeof m->body);
+        lex_push(&m->body, TK_NUM, defs[i][1], strlen(defs[i][1]));
+    }
+    lex_text(&t->lx, source, strlen(source), &t->pp, 1);
+    int result = -1;
+    struct sb final = {0}, main_body = {0};
+    if (setjmp(t->jb)) goto done;
+    t->nsyms = 0;
+    while (t->pos < t->lx.n) {
+        if (is(t, "using")) { while (!is(t, ";")) t->pos++; t->pos++; continue; }
+        if (is(t, "struct")) { parse_struct(t); continue; }
+        int qualifier = tk_kind(t) == TK_ID && is_entry_qualifier(tk(t));
+        if (qualifier) t->pos++;
+        /* Global constants (constexpr constant ...) and functions. */
+        size_t start = t->pos;
+        struct ty ty;
+        struct tqual q = {0};
+        if (!parse_type(t, &ty, &q)) fail(t, "declaration expected");
+        const char *name = ident(t);
+        if (!is(t, "(")) {
+            t->pos = start;
+            parse_declaration(t, &t->globals, 1);
+            continue;
+        }
+        int wanted = qualifier ? !strcmp(name, entry) : 0;
+        if (qualifier && !wanted) { while (!is(t, "{")) t->pos++; skip_braces(t); continue; }
+        if (wanted) {
+            /* Entry point: its return structure carries the stage outputs. */
+            struct sdef *ret = ty.base == B_STRUCT ? &t->structs[ty.sidx] : NULL;
+            if (ret) t->out_sidx = ty.sidx;
+            else if (!vertex && ty.base >= B_BOOL && ty.base <= B_FLOAT) { t->ret_plain = 1; t->ret_ty = ty; }
+            else fail(t, "entry point must return a structure or a fragment colour");
+            scope_push(t);
+            struct sb none = {0};
+            parse_params(t, 1, &none);
+            struct attrs at;
+            parse_attrs(t, &at);
+            t->in_main = 1;
+            stmt(t, &main_body);
+            t->in_main = 0;
+            scope_pop(t);
+            finish_stage(t, &final, t->in_sidx >= 0 ? &t->structs[t->in_sidx] : NULL, ret, &main_body);
+            result = 0;
+            goto done;
+        }
+        /* A helper function. */
+        if (t->nfuncs >= 64) fail(t, "too many functions");
+        struct func *f = &t->funcs[t->nfuncs++];
+        snprintf(f->name, sizeof f->name, "%s", name);
+        f->ret = ty;
+        scope_push(t);
+        struct sb params = {0}, body = {0};
+        parse_params(t, 0, &params);
+        sb_printf(&t->helpers, "%s m_%s(%s)\n", ty_name(t, ty), name, params.p ? params.p : "");
+        stmt(t, &body);
+        sb_puts(&t->helpers, body.p ? body.p : "{}\n");
+        free(params.p);
+        free(body.p);
+        scope_pop(t);
+    }
+    snprintf(error, error_size, "entry point '%s' not found", entry);
+done:
+    if (result == 0) { out->glsl = final.p; final.p = NULL; }
+    free(final.p);
+    free(main_body.p);
+    free_translator(t);
+    free(t);
+    return result;
+}

@@ -6,25 +6,27 @@ No iOS/Android system image required. ARM32 and ARM64, from the original package
 
 [![License: MPL 2.0](https://img.shields.io/badge/license-MPL--2.0-5b5bd6.svg)](LICENSE)
 [![Guests](https://img.shields.io/badge/guest-ARM32%20%7C%20ARM64-20232a.svg)](#how-it-works)
+[![Packages](https://img.shields.io/badge/package-APK%20%7C%20IPA-20232a.svg)](#usage)
 [![Engines](https://img.shields.io/badge/engines-Unity%20%7C%20Unreal%20%7C%20native-20232a.svg)](COMPATIBILITY.md)
 [![Sponsor](https://img.shields.io/badge/sponsor-%E2%99%A5-ea4aaa.svg)](https://github.com/sponsors/yui0)
 
 [Install](#install) · [Usage](#usage) · [Gallery](#gallery) · [Compatibility](COMPATIBILITY.md) · [日本語](README.ja.md)
 
-**Lunaria runs iOS/Android apps and games on the desktop without booting iOS/Android.**
+**Lunaria runs iOS/Android apps and games on the desktop without booting iOS or Android.**
 It loads the app's own package, executes its ARM32 or ARM64 code with
 [dynarmic](https://github.com/merryhime/dynarmic), and bridges JNI, EGL, OpenGL ES, MediaCodec and other
-Android services to the host. A built-in Dalvik interpreter runs the app's `classes*.dex`.
+Android services to the host. A built-in Dalvik interpreter runs the app's `classes*.dex`. For iOS IPAs,
+a host-side layer loads Mach-O binaries and supports Objective-C/Foundation, UIKit, OpenGL ES 1 and audio.
 
-Open an `.apk`, `.apkm`, `.xapk`, `.apks`, or `.aab` directly; extraction, split APKs, caching and per-account
+Open an `.apk`, `.apkm`, `.xapk`, `.apks`, `.aab` or `.ipa` directly; extraction, split APKs, caching and per-account
 profiles are handled for you. WebView content uses Chrome/Chromium or the bundled [luna-browser](luna-browser/).
 
 <a id="compatibility"></a>
 
-The [compatibility list](COMPATIBILITY.md) records the stages reached and known limits for each tested Android and iOS title.
+The [compatibility list](COMPATIBILITY.md) records the stages reached and known limits for each tested Android and iOS title. Verified highlights include Genshin Impact 7.2.0 in the open world, Ni no Kuni: Cross Worlds in the field, Magia Exedra 3.24.5 in battle, TVer video playback, Blue Archive story scenes, MapleStory M's character and download flow, and Ms. PAC-MAN 4.1.2 from an unmodified iOS IPA.
 
 > [!IMPORTANT]
-> **Experimental software.** Lunaria is a compatibility layer, not a complete Android emulator.
+> **Experimental software.** Lunaria is a compatibility layer, not a complete emulator.
 > Some titles reach gameplay; others stop at menus or fail to render. All screenshots are real Lunaria output.
 
 <p align="center">
@@ -36,12 +38,12 @@ The [compatibility list](COMPATIBILITY.md) records the stages reached and known 
   &nbsp;
   <img src="shots/cross-worlds-portal.png" width="23%" alt="Ni no Kuni: Cross Worlds, a glowing blue portal in a golden hall with characters and a familiar">
   &nbsp;
-  <img src="shots/shironeko-first-stage.png" width="23%" alt="Shironeko Project: the portrait first stage, with its in-game HUD and tutorial dialog">
+  <img src="shots/maple-story-m-sia-download.png" width="23%" alt="MapleStory M: Sia character screen during the 11 GB background data download">
   &nbsp;
   <img src="shots/madoka-exedra-battle.png" width="23%" alt="Magia Exedra: Homura holds out her shield in a battle skill cut-in, with the turn order and skill buttons around her">
 </p>
 
-<p align="center"><sub>Genshin Impact 7.2.0 · Ni no Kuni: Cross Worlds · Shironeko Project · Magia Exedra 3.24.5</sub></p>
+<p align="center"><sub>Genshin Impact 7.2.0 · Ni no Kuni: Cross Worlds · MapleStory M 2.460.5325 · Magia Exedra 3.24.5 — all rendered by Lunaria</sub></p>
 
 ## Install
 
@@ -149,7 +151,7 @@ make dist-mac    # Lunaria.app + .tar.gz (Darwin only)
 
 ```bash
 lunaria                        # graphical launcher (drop a package on the window)
-lunaria path/to/app.apk        # or .apkm / .xapk / .apks / .aab
+lunaria path/to/app.apk        # or .apkm / .xapk / .apks / .aab / .ipa
 LUNARIA_ARCH=arm64-v8a lunaria app.apk   # pick an ABI when a package has several
 ```
 
@@ -192,10 +194,11 @@ From a source build, use `./lunaria` in place of `lunaria`.
 
 | Feature | What it does |
 |---|---|
-| **No Android image** | Launches `.apk`, `.apkm`, `.xapk`, `.apks`, `.aab` without a VM. |
+| **No system image** | Launches Android `.apk`, `.apkm`, `.xapk`, `.apks`, `.aab` and iOS `.ipa` packages without booting a guest OS. |
 | **ARM32 + ARM64** | ARMv7 and AArch64 through dynarmic's JIT; optional parallel engines (`LUNARIA_A64_ENGINES`). |
-| **Host graphics** | EGL and OpenGL ES 3 on the host GPU; Vulkan when the bridge is available. |
+| **Host graphics** | EGL and OpenGL ES 3 on the host GPU; OpenGL ES 1 for iOS titles; Vulkan when the bridge is available. |
 | **Android services** | JNI, AssetManager, OBB, pthread, OpenSL ES and compatible Android APIs. |
+| **iOS layer** | Mach-O loader with Objective-C/Foundation, UIKit, OpenGL ES 1 and audio for supported IPAs. |
 | **Java and UI** | Dalvik interpreter for `classes*.dex`; Android views, text and layouts rendered by the host. |
 | **Media and WebView** | H.264 via OpenH264, AAC via libavcodec; WebView through Chrome/Chromium or luna-browser. `ACTION_VIEW https://` intents open a WebView-backed system browser whose `intent:` redirects return to the app. |
 | **Input** | Keyboard/mouse mapped to touch, with macros and record/replay. |
@@ -217,32 +220,48 @@ See `lunaria.conf.sample` for the full set of package and service-host options.
 
 ## Gallery
 
-### Ms. PAC-MAN on iOS
+### iOS IPAs
 
 <p align="center">
-  <img src="shots/ms-pac-man-title.png" width="32%" alt="Ms. PAC-MAN title screen with the yellow arcade logo on a blue starburst">
-  <img src="shots/ms-pac-man-stage-1.png" width="32%" alt="Ms. PAC-MAN crossing the orange maze in stage 1, with ghosts in pursuit and a score of 190">
+  <img src="shots/ms-pac-man-title.png" width="46%" alt="Ms. PAC-MAN title screen with the yellow arcade logo on a blue starburst">
+  &nbsp;
+  <img src="shots/ms-pac-man-stage-1.png" width="46%" alt="Ms. PAC-MAN crossing the orange maze in stage 1, with ghosts in pursuit and a score of 190">
 </p>
 
+<p align="center"><sub>Ms. PAC-MAN 4.1.2 · title and stage 1</sub></p>
+
 Lunaria runs the unmodified **Ms. PAC-MAN 4.1.2** IPA. Swipe to steer through the maze and collect dots.
+The IPA uses an ARMv7 Mach-O executable, UIKit and OpenGL ES 1; the host-side iOS layer loads it without an iOS system image. iOS support is early: Ms. PAC-MAN is the verified title so far.
+
+### MapleStory M 2.460.5325 (メイプルストーリーM)
+
+Nexon's Android MMORPG reaches its NEXON splash, character-introduction screens and the background data download from the unmodified XAPK. The 11,179 MB download is still in progress at the captured stages; gameplay is not claimed here.
+
+<p align="center">
+  <img src="shots/maple-story-m-sia-download.png" width="48%" alt="MapleStory M: Sia, guardian of the stars, while new data downloads at 29 MB of 11,179 MB">
+  &nbsp;
+  <img src="shots/maple-story-m-lynn-download.png" width="48%" alt="MapleStory M: Lynn, a forest child with her guardian, while new data downloads at 269 MB of 11,179 MB">
+</p>
+
+<p align="center"><sub>Sia · Lynn · background download in progress</sub></p>
 
 ### Java apps: TVer plays video
 
-Lunaria runs app dex bytecode and implements Android views, layouts, text, resources and lifecycle on the host. **TVer 6.40.0** goes from the welcome screen through the home feed (with video tiles) into episode details, the ad break, and full-episode playback from its unmodified XAPK.
+Lunaria runs app dex bytecode and implements Android views, layouts, text, resources and lifecycle on the host. **TVer** goes from the welcome screen through the home feed (with video tiles) into episode details, the ad break, and full-episode playback from its unmodified XAPK. The screenshots are from 6.40.0; 7.4.1 is the current test build, and its playback drove the Compose Canvas and RenderNode replay optimizations.
 
 <p align="center">
-  <img src="shots/tver-playback.png" width="26%" alt="TVer playing an episode of The Apothecary Diaries: the video frame above the episode title, broadcast dates, and Watch Later / Favorite buttons in Japanese">
+  <img src="shots/tver-playback.png" width="22%" alt="TVer playing an episode of The Apothecary Diaries: the video frame above the episode title, broadcast dates, and Watch Later / Favorite buttons in Japanese">
   &nbsp;
-  <img src="shots/tver-episode-portrait.png" width="26%" alt="TVer episode details in portrait: a pink-haired heroine in the video frame above episode 5, broadcast dates, and a favorite button">
+  <img src="shots/tver-episode-portrait.png" width="22%" alt="TVer episode details in portrait: a pink-haired heroine in the video frame above episode 5, broadcast dates, and a favorite button">
   &nbsp;
-  <img src="shots/tver-playback-portrait.png" width="26%" alt="TVer playing episode 54 of The Apothecary Diaries in portrait: Maomao peeking through a sliding door in the video frame above the episode details">
+  <img src="shots/tver-playback-portrait.png" width="22%" alt="TVer playing episode 54 of The Apothecary Diaries in portrait: Maomao peeking through a sliding door in the video frame above the episode details">
   &nbsp;
-  <img src="shots/tver-series-portrait.png" width="26%" alt="TVer series page in portrait: the playing video above a like / pin / share row, the series card with a favorite button, and the episode list">
+  <img src="shots/tver-series-portrait-playing-ep1.png" width="22%" alt="TVer portrait series page with episode 1 playing: the video above the series card and episode list">
   &nbsp;
-  <img src="shots/tver-welcome.png" width="12%" alt="TVer portrait welcome screen with program artwork and the consent button">
+  <img src="shots/tver-welcome.png" width="10%" alt="TVer portrait welcome screen with program artwork and the consent button">
 </p>
 
-<p align="center"><sub>TVer 6.40.0 · landscape playback · episode details · portrait playback · series page · welcome screen</sub></p>
+<p align="center"><sub>TVer · landscape playback · episode details · portrait playback · series page playing episode 1 · welcome screen</sub></p>
 
 APKPure renders its store, app details and download manager (download progress observed; completed install not yet verified).
 
@@ -267,6 +286,26 @@ and the LINE login page now open: `ACTION_VIEW https://` intents get a WebView-b
 </p>
 
 <p align="center"><sub>TumuTumu title · LINE news feed · LINEMO official-account auto-reply</sub></p>
+
+### Blue Archive (ブルーアーカイブ)
+
+Blue Archive's story presentation renders from the unmodified XAPK through its Unity runtime: character introductions, street and classroom scenes, and dialogue with the game's own AUTO / MENU controls. Gameplay is not yet verified.
+
+<p align="center">
+  <img src="shots/blue-archive-character-intro.png" width="32%" alt="Blue Archive character introduction: a blue-haired girl in a white dress and black gloves before a blue background with mathematical symbols">
+  &nbsp;
+  <img src="shots/blue-archive-street-scene.png" width="32%" alt="Blue Archive story scene: two students talking in a street">
+  &nbsp;
+  <img src="shots/blue-archive-classroom-scene.png" width="32%" alt="Blue Archive classroom scene: a student at a desk by the window">
+</p>
+
+<p align="center">
+  <img src="shots/blue-archive-classroom-blue-hair.png" width="48%" alt="Blue Archive classroom scene with a blue-haired student">
+  &nbsp;
+  <img src="shots/blue-archive-arona-dialogue.png" width="48%" alt="Blue Archive dialogue with Arona, the AUTO and MENU controls visible, Japanese text reading くすん">
+</p>
+
+<p align="center"><sub>Character introduction · street · classroom · dialogue (Arona)</sub></p>
 
 ### Genshin Impact 7.2.0
 
@@ -583,6 +622,7 @@ Frames are saved as `lunaria_0000.png`. Creating `$LUNARIA_SHOT_TRIGGER` (defaul
 - **Audio:** OpenSL ES, AAudio and `AudioTrack` share one mixer that outputs through ALSA; blocking writes do not stall the frame pump.
 - **WebView:** talks to a host browser over the DevTools pipe and shows the page as an image in the view. `LUNARIA_WEB_ENGINE` is `auto` (Chrome/Chromium, else luna-browser), `chrome`, `luna` or `off`; `LUNARIA_WEB_BROWSER` names a binary. Build the fallback with `make luna-browser`. An app's `ACTION_VIEW https://` intent opens a WebView-backed system browser, whose `intent:` navigations come back as app intents.
 - **Vulkan:** guest `vk*` calls reach the host loader, with Android surfaces and swapchains emulated. Games that don't use Vulkan keep using GLES, the path behind the demos above.
+- **iOS:** an IPA takes a parallel path. A Mach-O loader maps the app's ARMv7 or ARM64 executable, then a host-side user-space layer provides Objective-C/Foundation, UIKit, OpenGL ES 1 and audio. iOS packages do not use the Android service bridge.
 
 ## Runtime controls
 
@@ -632,6 +672,7 @@ The launcher activity and application class are passed as `ANDROID_LAUNCH_ACTIVI
 | Path | Role |
 |---|---|
 | `src/arm_exec.cpp`, `src/arm.c` / `.h` | dynarmic engines, SVC dispatch, JNI, EGL/GLES, threading, shared ARM lock |
+| `src/ios_macho.c` | Mach-O loader and iOS user-space bridge (Objective-C/Foundation, UIKit, GLES1, audio) |
 | `src/dvm/` | Dalvik interpreter for the APK's `classes*.dex` (media queues in `dvm_media.c`, signing blocks in `apk_signers.c`) |
 | `src/loader.c` | Application, providers, launcher Activity and the frame pump |
 | `src/apk.c` | Package extraction, manifest parsing, caching and launch |

@@ -27184,19 +27184,33 @@ static bool assets_open_xml(struct dvm *vm, dvm_ref self, const union dvm_value 
   union dvm_value list = { 0 };
   (void)(dvm_get_field)(vm, self, "paths", "Ljava/lang/String;", &list);
   const char *scan = list.l ? dvm_string_utf8(vm, list.l) : "";
-  char archive[1024] = "";
-  int at = 1;
-  for (const char *q = scan; cookie > 0 && *q; ++at) {
-    const char *end = strchr(q, '\n');
-    const size_t len = end ? (size_t)(end - q) : strlen(q);
-    if (at == cookie) {
-      snprintf(archive, sizeof archive, "%.*s", (int)len, q);
-      break;
-    }
-    q += len + (end ? 1 : 0);
-  }
+  /* A cookie names one archive.  Cookie 0 names none: the file is looked up
+   * in every asset path, the most recently added first, which is how
+   * openXmlResourceParser(fileName) finds an app's own AndroidManifest.xml. */
   size_t len = 0;
-  unsigned char *data = name && *archive ? arm_exec_zip_read(archive, name, &len) : NULL;
+  unsigned char *data = NULL;
+  if (name) {
+    int total = 0;
+    for (const char *q = scan; *q; q = strchr(q, '\n') ? strchr(q, '\n') + 1 : q + strlen(q)) ++total;
+    for (int want = cookie > 0 ? cookie : total; want >= 1 && !data; --want) {
+      int at = 1;
+      for (const char *q = scan; *q; ++at) {
+        const char *end = strchr(q, '\n');
+        const size_t plen = end ? (size_t)(end - q) : strlen(q);
+        if (at == want) {
+          char archive[1024];
+          snprintf(archive, sizeof archive, "%.*s", (int)plen, q);
+          data = arm_exec_zip_read(archive, name, &len);
+          break;
+        }
+        q += plen + (end ? 1 : 0);
+      }
+      if (cookie > 0) break;
+    }
+    /* The application's own APK is always among a context's assets. */
+    const char *own = dvm__env("ANDROID_APK_FILE");
+    if (!data && cookie <= 0 && own && *own) data = arm_exec_zip_read(own, name, &len);
+  }
   if (!data) {
     dvm__throw(vm, "java/io/FileNotFoundException", "Asset XML file: %s", name ? name : "null");
     return false;
@@ -28823,18 +28837,42 @@ static bool object_stream_reference(struct dvm *vm,dvm_ref stream,dvm_ref value,
   return true;
 }
 
+/* A class descriptor.  flags is the SC_* byte (0: the default for the kind of
+ * class); prim is the primitive a boxed type carries as its only field (0 for
+ * everything else); super_name/super_uid describe a serializable superclass
+ * with no fields of its own, as java.lang.Number is for most boxes. */
 struct object_stream_type {
   const char *name,*class_name;
   uint64_t uid;
   unsigned nfields;
   struct { unsigned type; const char *name; } fields[2];
+  unsigned flags;
+  char prim;
+  const char *super_name,*super_class;
+  uint64_t super_uid;
 };
+#define OSB(n,u,k,sup) {"java.lang." n,"java/lang/" n,UINT64_C(u),1,{{k,"value"},{0,NULL}},2,k,\
+  sup ? "java.lang.Number" : NULL,sup ? "java/lang/Number" : NULL,\
+  sup ? UINT64_C(0x86ac951d0b94e08b) : 0}
 static const struct object_stream_type object_stream_types[]={
   {"java.util.HashMap","java/util/HashMap",UINT64_C(0x0507dac1c31660d1),2,
-    {{'F',"loadFactor"},{'I',"threshold"}}},
+    {{'F',"loadFactor"},{'I',"threshold"}},3},
   {"java.util.ArrayList","java/util/ArrayList",UINT64_C(0x7881d21d99c7619d),1,
-    {{'I',"size"},{0,NULL}}}
+    {{'I',"size"},{0,NULL}},3},
+  OSB("Long",0x3b8be490cc8f23df,'J',1),
+  OSB("Integer",0x12e2a0a4f7818738,'I',1),
+  OSB("Short",0x684d37133460da52,'S',1),
+  OSB("Byte",0x9c4e6084ee50f51c,'B',1),
+  OSB("Float",0xdaedc9a2db3cf0ec,'F',1),
+  OSB("Double",0x80b3c24a296bfb04,'D',1),
+  OSB("Boolean",0xcd207280d59cfaee,'Z',0),
+  OSB("Character",0x348b47d96b1a2678,'C',0),
+  {"java.util.HashSet","java/util/HashSet",UINT64_C(0xba44859596b8b734),0,{{0,NULL},{0,NULL}},3}
 };
+static unsigned object_stream_flags(const struct object_stream_type *type)
+{
+  return type->flags ? type->flags : type->class_name[0]=='[' ? 2u : 3u;
+}
 
 static bool object_stream_encode(const char *text,size_t length,struct rt_bytes *encoded)
 {
@@ -28935,14 +28973,36 @@ static const struct rt_method rt_object_stream_class[]={
 
 /* Private descriptor handles are distinct from the java.lang.Class instance
  * that an application may itself pass to writeObject. */
-static bool object_stream_descriptor_add(struct dvm *vm,dvm_ref stream,
-                                          const struct object_stream_type *type)
+static bool object_stream_marker_add(struct dvm *vm,dvm_ref stream,const char *class_name)
 {
   dvm_ref marker=dvm_new_object(vm,dvm_find_class(vm,"java/io/ObjectStreamClass"));
   struct dvm_object *object=marker ? dvm__obj(vm,marker) : NULL;
   if (!object) return false;
-  object->klass=dvm_find_class(vm,type->class_name);
+  object->klass=dvm_find_class(vm,class_name);
   return object_stream_handle(vm,stream,marker);
+}
+
+static bool object_stream_descriptor_add(struct dvm *vm,dvm_ref stream,
+                                          const struct object_stream_type *type)
+{
+  return object_stream_marker_add(vm,stream,type->class_name);
+}
+
+/* The handle already given to class_name's descriptor, if the stream has one. */
+static bool object_stream_marker_find(struct dvm *vm,dvm_ref stream,const char *class_name,
+                                       uint32_t *index)
+{
+  struct rt_list *handles=list_of(vm,object_stream_handles(vm,stream));
+  if (!handles) return false;
+  for (uint32_t i=0;i<handles->size;++i) {
+    struct dvm_object *object=dvm__obj(vm,handles->items[i]);
+    if (object && object->cls && !strcmp(object->cls->name,"java/io/ObjectStreamClass") &&
+        object->klass && !strcmp(object->klass->name,class_name)) {
+      *index=i;
+      return true;
+    }
+  }
+  return false;
 }
 
 static bool object_stream_ascii(struct dvm *vm,dvm_ref stream,const char *text,
@@ -28976,12 +29036,25 @@ static bool object_stream_descriptor_write(struct dvm *vm,dvm_ref stream,
       !object_stream_ascii(vm,stream,type->name,out) ||
       !data_write_be(vm,stream,type->uid,8,out) ||
       !object_stream_descriptor_add(vm,stream,type) ||
-      !data_write_be(vm,stream,type->class_name[0]=='[' ? 2 : 3,1,out) ||
+      !data_write_be(vm,stream,object_stream_flags(type),1,out) ||
       !data_write_be(vm,stream,type->nfields,2,out)) return false;
   for (unsigned i=0;i<type->nfields;++i)
     if (!data_write_be(vm,stream,type->fields[i].type,1,out) ||
         !object_stream_ascii(vm,stream,type->fields[i].name,out)) return false;
-  return data_write_be(vm,stream,0x7870,2,out);
+  if (!data_write_be(vm,stream,0x78,1,out)) return false;
+  if (!type->super_name) return data_write_be(vm,stream,0x70,1,out);
+  uint32_t at;
+  if (object_stream_marker_find(vm,stream,type->super_class,&at))
+    return data_write_be(vm,stream,0x71,1,out) &&
+           data_write_be(vm,stream,0x7e0000u+at,4,out);
+  /* The superclass declares no fields and has no superclass of its own. */
+  return data_write_be(vm,stream,0x72,1,out) &&
+         object_stream_ascii(vm,stream,type->super_name,out) &&
+         data_write_be(vm,stream,type->super_uid,8,out) &&
+         object_stream_marker_add(vm,stream,type->super_class) &&
+         data_write_be(vm,stream,2,1,out) &&
+         data_write_be(vm,stream,0,2,out) &&
+         data_write_be(vm,stream,0x7870,2,out);
 }
 
 static const struct object_stream_type *object_stream_descriptor_read(struct dvm *vm,dvm_ref stream,
@@ -29026,15 +29099,32 @@ static const struct object_stream_type *object_stream_descriptor_read(struct dvm
     if (!object_stream_descriptor_add(vm,stream,type) ||
         !data_read_be(vm,stream,1,&flags) ||
         !data_read_be(vm,stream,2,&count)) return NULL;
-    if (flags!=(type->class_name[0]=='[' ? 2u : 3u) || count!=type->nfields) goto corrupt;
+    if (flags!=object_stream_flags(type) || count!=type->nfields) goto corrupt;
     for (unsigned i=0;i<type->nfields;++i) {
       if (!data_read_be(vm,stream,1,&token) ||
           !object_stream_read_utf(vm,stream,2,&name)) return NULL;
       if (token!=type->fields[i].type ||
           strcmp(dvm_string_utf8(vm,name.l),type->fields[i].name)) goto corrupt;
     }
-    if (!data_read_be(vm,stream,2,&token)) return NULL;
-    if (token==0x7870) return type;
+    if (!data_read_be(vm,stream,1,&token) || token!=0x78 ||
+        !data_read_be(vm,stream,1,&token)) return NULL;
+    if (token==0x70) {
+      if (!type->super_name) return type;
+    } else if (token==0x71 && type->super_name) {
+      if (!data_read_be(vm,stream,4,&uid)) return NULL;
+      uint32_t at;
+      if (object_stream_marker_find(vm,stream,type->super_class,&at) &&
+          uid==0x7e0000u+at) return type;
+    } else if (token==0x72 && type->super_name) {
+      if (!object_stream_read_utf(vm,stream,2,&name) ||
+          strcmp(dvm_string_utf8(vm,name.l),type->super_name) ||
+          !data_read_be(vm,stream,8,&uid) || uid!=type->super_uid ||
+          !object_stream_marker_add(vm,stream,type->super_class) ||
+          !data_read_be(vm,stream,1,&flags) || flags!=2 ||
+          !data_read_be(vm,stream,2,&count) || count!=0 ||
+          !data_read_be(vm,stream,2,&token)) goto corrupt;
+      if (token==0x7870) return type;
+    }
   }
 corrupt:
   dvm__throw(vm,"java/io/StreamCorruptedException","invalid collection descriptor");
@@ -29153,6 +29243,55 @@ static bool object_stream_read_list(struct dvm *vm,dvm_ref stream,union dvm_valu
   return true;
 }
 
+/* HashSet.writeObject: default fields (none), then capacity, load factor and
+ * size in one block, then the elements. */
+static bool object_stream_write_set(struct dvm *vm,dvm_ref stream,dvm_ref value,
+                                     const struct object_stream_type *type,union dvm_value *out)
+{
+  const struct rt_list *list=list_of(vm,value);
+  const uint32_t count=list ? list->size : 0;
+  uint32_t capacity=16;
+  while (capacity<UINT32_C(0x40000000) && count>capacity-capacity/4) capacity*=2;
+  if (!data_write_be(vm,stream,0x73,1,out) ||
+      !object_stream_descriptor_write(vm,stream,type,out) ||
+      !object_stream_handle(vm,stream,value) ||
+      !data_write_be(vm,stream,0x770c,2,out) ||
+      !data_write_be(vm,stream,capacity,4,out) ||
+      !data_write_be(vm,stream,0x3f400000u,4,out) ||
+      !data_write_be(vm,stream,count,4,out)) return false;
+  for (uint32_t i=0;i<count;++i)
+    if (!object_stream_write(vm,stream,list->items[i],out)) return false;
+  return data_write_be(vm,stream,0x78,1,out);
+}
+
+static bool object_stream_read_set(struct dvm *vm,dvm_ref stream,union dvm_value *out)
+{
+  dvm_ref value=coll_new_list(vm,"Ljava/util/HashSet;");
+  if (!value || !object_stream_handle(vm,stream,value)) return false;
+  uint64_t capacity,factor,count,token;
+  if (!object_stream_block(vm,stream,12) || !data_read_be(vm,stream,4,&capacity) ||
+      !data_read_be(vm,stream,4,&factor) || !data_read_be(vm,stream,4,&count)) return false;
+  if (count>INT32_MAX) {
+    dvm__throw(vm,"java/io/InvalidObjectException","Illegal size");
+    return false;
+  }
+  for (uint64_t i=0;i<count;++i) {
+    union dvm_value item={0},ignored={0};
+    if (!object_stream_read(vm,stream,&item)) return false;
+    dvm_pin(vm,item.l);
+    const bool ok=am_vcall(vm,value,"add","(Ljava/lang/Object;)Z",&item,1,&ignored);
+    dvm_unpin(vm,item.l);
+    if (!ok) return false;
+  }
+  if (!data_read_be(vm,stream,1,&token)) return false;
+  if (token!=0x78) {
+    dvm__throw(vm,"java/io/StreamCorruptedException","missing HashSet end block");
+    return false;
+  }
+  out->l=value;
+  return true;
+}
+
 static bool object_stream_write_array(struct dvm *vm,dvm_ref stream,dvm_ref value,
                                        union dvm_value *out)
 {
@@ -29224,6 +29363,64 @@ static bool object_stream_read_array(struct dvm *vm,dvm_ref stream,
   RETL(value);
 }
 
+/* A boxed primitive is a TC_OBJECT whose only data is its value field. */
+static bool object_stream_write_box(struct dvm *vm,dvm_ref stream,dvm_ref value,
+                                     const struct object_stream_type *type,union dvm_value *out)
+{
+  const union dvm_value v=box_get(vm,value);
+  uint64_t bits;
+  switch (type->prim) {
+  case 'J': bits=v.ju; break;
+  case 'D':
+    if (isnan(v.d)) bits=UINT64_C(0x7ff8000000000000); else memcpy(&bits,&v.d,8);
+    break;
+  case 'F': {
+    uint32_t f;
+    if (isnan(v.f)) f=UINT32_C(0x7fc00000); else memcpy(&f,&v.f,4);
+    bits=f;
+    break;
+  }
+  case 'Z': bits=v.i!=0; break;
+  case 'S': case 'C': bits=(uint16_t)v.i; break;
+  case 'B': bits=(uint8_t)v.i; break;
+  default: bits=(uint32_t)v.i;
+  }
+  const unsigned width=type->prim=='J' || type->prim=='D' ? 8 :
+                       type->prim=='I' || type->prim=='F' ? 4 :
+                       type->prim=='S' || type->prim=='C' ? 2 : 1;
+  return data_write_be(vm,stream,0x73,1,out) &&
+         object_stream_descriptor_write(vm,stream,type,out) &&
+         object_stream_handle(vm,stream,value) &&
+         data_write_be(vm,stream,bits,width,out);
+}
+
+static bool object_stream_read_box(struct dvm *vm,dvm_ref stream,
+                                    const struct object_stream_type *type,union dvm_value *out)
+{
+  const unsigned width=type->prim=='J' || type->prim=='D' ? 8 :
+                       type->prim=='I' || type->prim=='F' ? 4 :
+                       type->prim=='S' || type->prim=='C' ? 2 : 1;
+  uint64_t bits;
+  if (!data_read_be(vm,stream,width,&bits)) return false;
+  union dvm_value v={0};
+  switch (type->prim) {
+  case 'J': v.j=(int64_t)bits; break;
+  case 'D': memcpy(&v.d,&bits,8); break;
+  case 'F': { uint32_t f=(uint32_t)bits; memcpy(&v.f,&f,4); break; }
+  case 'Z': v.i=bits!=0; break;
+  case 'S': v.i=(int16_t)bits; break;
+  case 'B': v.i=(int8_t)bits; break;
+  case 'C': v.i=(uint16_t)bits; break;
+  default: v.i=(int32_t)bits;
+  }
+  char desc[64];
+  snprintf(desc,sizeof desc,"L%s;",type->class_name);
+  dvm_ref box=box_make(vm,desc,v);
+  if (!box || !object_stream_handle(vm,stream,box)) return false;
+  out->l=box;
+  return true;
+}
+
 static bool object_stream_write(struct dvm *vm, dvm_ref stream, dvm_ref value,
                                 union dvm_value *out)
 {
@@ -29238,6 +29435,14 @@ static bool object_stream_write(struct dvm *vm, dvm_ref stream, dvm_ref value,
     return object_stream_write_map(vm,stream,value,out);
   if (object && object->cls && !strcmp(object->cls->name,"java/util/ArrayList"))
     return object_stream_write_list(vm,stream,value,out);
+  if (object && object->cls)
+    for (unsigned i=0;i<sizeof object_stream_types/sizeof object_stream_types[0];++i)
+      if (object_stream_types[i].prim && !strcmp(object->cls->name,object_stream_types[i].class_name))
+        return object_stream_write_box(vm,stream,value,&object_stream_types[i],out);
+  if (object && object->cls && !strcmp(object->cls->name,"java/util/HashSet"))
+    for (unsigned i=0;i<sizeof object_stream_types/sizeof object_stream_types[0];++i)
+      if (!strcmp(object_stream_types[i].class_name,"java/util/HashSet"))
+        return object_stream_write_set(vm,stream,value,&object_stream_types[i],out);
   if (!object || object->kind != DVM_OBJ_STRING) {
     dvm__throw(vm, "java/io/NotSerializableException", "%s",
                object && object->cls ? object->cls->name : "unknown object");
@@ -29308,6 +29513,8 @@ static bool object_stream_read(struct dvm *vm, dvm_ref stream,
     if (token==0x75) return object_stream_read_array(vm,stream,type,out);
     if (type==&object_stream_types[0]) return object_stream_read_map(vm,stream,out);
     if (type==&object_stream_types[1]) return object_stream_read_list(vm,stream,out);
+    if (type->prim) return object_stream_read_box(vm,stream,type,out);
+    if (!strcmp(type->class_name,"java/util/HashSet")) return object_stream_read_set(vm,stream,out);
     dvm__throw(vm,"java/io/InvalidClassException","array class in object record"); return false;
   }
   if (token != 0x74 && token != 0x7c) {
@@ -32789,10 +32996,14 @@ static bool conn_perform(struct dvm *vm, dvm_ref self, struct rt_conn *c)
     for (int i = 0; verbose && i < c->resp.nheaders; ++i)
       fprintf(stderr, "[http] < %s: %s\n", c->resp.headers[i].name,
               c->resp.headers[i].value);
-    if (dvm_http_slurp(&c->resp) && c->resp.body_len)
+    if (dvm_http_slurp(&c->resp) && c->resp.body_len) {
+      /* LUNARIA_HTTP_BODY_MAX: how much of a response body to print. */
+      const char *cap_env = dvm__env("LUNARIA_HTTP_BODY_MAX");
+      const size_t cap = cap_env ? (size_t)strtoul(cap_env, NULL, 0) : 512u;
       fprintf(stderr, "[http] < body: %.*s\n",
-              (int)(c->resp.body_len > 512 ? 512 : c->resp.body_len),
+              (int)(c->resp.body_len > cap ? cap : c->resp.body_len),
               (const char *)c->resp.body);
+    }
   }
   (void)self;
   return true;
@@ -37495,6 +37706,7 @@ static bool cs_compareTo(struct dvm *vm, dvm_ref self, const union dvm_value *ar
 }
 
 static bool cs_decode(struct dvm *, dvm_ref, const union dvm_value *, int, union dvm_value *);
+static bool cs_encode(struct dvm *, dvm_ref, const union dvm_value *, int, union dvm_value *);
 static bool cs_new_encoder(struct dvm *, dvm_ref, const union dvm_value *, int, union dvm_value *);
 static bool cs_init(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
@@ -37518,6 +37730,8 @@ static const struct rt_method rt_charset[] = {
   SM("defaultCharset", "()Ljava/nio/charset/Charset;", cs_defaultCharset),
   M("name", "()Ljava/lang/String;", cs_name),
   M("decode", "(Ljava/nio/ByteBuffer;)Ljava/nio/CharBuffer;", cs_decode),
+  M("encode", "(Ljava/nio/CharBuffer;)Ljava/nio/ByteBuffer;", cs_encode),
+  M("encode", "(Ljava/lang/String;)Ljava/nio/ByteBuffer;", cs_encode),
   M("displayName", "()Ljava/lang/String;", cs_name),
   M("toString", "()Ljava/lang/String;", cs_name),
   M("equals", "(Ljava/lang/Object;)Z", cs_equals),
@@ -40145,6 +40359,39 @@ static bool cs_decode(struct dvm *vm,dvm_ref self,const union dvm_value *args,in
   stream_set_field(vm,input,"pos",limit);
   RETL(result);
 }
+
+/* Charset.encode(CharBuffer) / encode(String): everything between the
+ * buffer's position and limit, in this charset, as a ByteBuffer ready to
+ * read.  The buffer is consumed, as it is on a device. */
+static bool cs_encode(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
+{
+  (void)nargs;
+  dvm_ref input=ARG(0).l;
+  if(!input)return sb_fail(vm,"java/lang/NullPointerException");
+  union dvm_value text= {0};
+  if(dvm_object_class(vm,input)==dvm__class_by_desc(vm,"Ljava/lang/String;"))text.l=input;
+  else if(!cb_to_string(vm,input,NULL,0,&text))return false;
+  union dvm_value name= {0};
+  (void)(dvm_get_field)(vm,self,"name","Ljava/lang/String;",&name);
+  const char *charset=name.l ? dvm_string_utf8(vm,name.l) : "UTF-8";
+  struct jcs cs;
+  if(!jcs_lookup(charset,&cs))return sb_fail(vm,"java/nio/charset/UnsupportedCharsetException");
+  size_t length=0,encoded=0;
+  const char *utf8=text.l ? sdata(vm,text.l,&length) : NULL;
+  uint8_t *bytes=jcs_encode(&cs,utf8 ? utf8 : "",utf8 ? length : 0,&encoded);
+  if(!bytes)return sb_fail(vm,"java/lang/OutOfMemoryError");
+  dvm_ref array=dvm_new_array(vm,'B',"B",(uint32_t)encoded);
+  if(!array) {
+    free(bytes);
+    return false;
+  }
+  if(encoded)memcpy(dvm_array_data(vm,array),bytes,encoded);
+  free(bytes);
+  if(input!=text.l)stream_set_field(vm,input,"pos",sb_field(vm,input,"count"));
+  union dvm_value wrapped= {0},source= {.l=array};
+  if(!bb_wrap(vm,0,&source,1,&wrapped))return false;
+  RETL(wrapped.l);
+}
 static const struct rt_field rt_charbuffer_fields[]= {
   {"sequence","Ljava/lang/CharSequence;"},
   {"chars","[C"},{"offset","I"},{"capacity","I"},{"pos","I"},{"count","I"},{"mark","I"},
@@ -41465,6 +41712,17 @@ struct lm_sink *dvm_surface_acquire_sink(struct dvm *vm, dvm_ref surface)
   return sink;
 }
 
+bool dvm_surface_is_window(struct dvm *vm, dvm_ref surface)
+{
+  union dvm_value v = {0};
+  if (!vm || !surface) return false;
+  (void)(dvm_get_field)(vm, surface, "st", "Landroid/graphics/SurfaceTexture;", &v);
+  if (v.l) return false;
+  v.i = 0;
+  (void)(dvm_get_field)(vm, surface, "window", "Z", &v);
+  return v.i != 0;
+}
+
 struct rt_surface_texture {
   struct dvm *vm;
   dvm_ref self;
@@ -41682,6 +41940,7 @@ static bool sfxt_getTransformMatrix(struct dvm *vm, dvm_ref self,
     0, 1, 0, 1,
   };
   memcpy(m, flip_t, sizeof flip_t);
+  if (getenv("LUNARIA_DBG_VID")) fprintf(stderr,"[viddbg] getTransformMatrix len=%d arr=%p m5=%g m13=%g\n",(int)dvm_array_length(vm, ARG(0).l),(void*)m,m[5],m[13]);
   RETV();
 }
 
@@ -65780,7 +66039,7 @@ static const struct rt_field rt_view_fields[] = {
    * target id is kept so a fuller solver can use it; today's emitter treats
    * any alignTop+alignRight (or the Parent forms) as top-right placement,
    * which is what WebViewDialog's close button declares. */
-  { "alignTop", "I" }, { "alignBottom", "I" },
+  { "alignTop", "I" }, { "alignBottom", "I" }, { "alignBaseline", "I" },
   { "alignLeft", "I" }, { "alignRight", "I" },
   /* The rest of RelativeLayout's XML rules: sibling ids for the relational
    * ones, 1 for the centring flags. */
@@ -76318,9 +76577,31 @@ static bool frag_noop(struct dvm *vm, dvm_ref self, const union dvm_value *args,
   return true;
 }
 
+/* Fragment.onGetLayoutInflater(): the activity's inflater. */
+static bool frag_get_layout_inflater(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                                     int nargs, union dvm_value *out)
+{
+  (void)args;
+  (void)nargs;
+  union dvm_value activity = { 0 };
+  (void)(dvm_get_field)(vm, self, "mActivity", "Landroid/app/Activity;", &activity);
+  out->l = 0;
+  if (!activity.l) return true;
+  return am_vcall(vm, activity.l, "getLayoutInflater", "()Landroid/view/LayoutInflater;",
+                  NULL, 0, out);
+}
+static bool frag_get_view(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                          int nargs, union dvm_value *out)
+{
+  (void)args;
+  (void)nargs;
+  (void)(dvm_get_field)(vm, self, "mView", "Landroid/view/View;", out);
+  return true;
+}
 static const struct rt_field rt_fragment_fields[] = {
   { "mTag", "Ljava/lang/String;" }, { "mArguments", "Landroid/os/Bundle;" },
-  { "mActivity", "Landroid/app/Activity;" }, { "mAdded", "Z" }, F_END,
+  { "mActivity", "Landroid/app/Activity;" }, { "mAdded", "Z" },
+  { "mView", "Landroid/view/View;" }, F_END,
 };
 static const struct rt_method rt_fragment[] = {
   M("<init>", "()V", empty_void),
@@ -76329,8 +76610,12 @@ static const struct rt_method rt_fragment[] = {
   M("getActivity", "()Landroid/app/Activity;", frag_get_activity),
   M("isAdded", "()Z", frag_is_added),
   M("getTag", "()Ljava/lang/String;", frag_get_tag),
+  M("getView", "()Landroid/view/View;", frag_get_view),
   /* The lifecycle callbacks exist to be overridden, and an override calls
    * up to them. */
+  M("onGetLayoutInflater", "(Landroid/os/Bundle;)Landroid/view/LayoutInflater;", frag_get_layout_inflater),
+  M("onCreateView", "(Landroid/view/LayoutInflater;Landroid/view/ViewGroup;Landroid/os/Bundle;)Landroid/view/View;", frag_noop),
+  M("onViewCreated", "(Landroid/view/View;Landroid/os/Bundle;)V", frag_noop),
   M("onAttach", "(Landroid/app/Activity;)V", frag_noop),
   M("onCreate", "(Landroid/os/Bundle;)V", frag_noop),
   M("onActivityCreated", "(Landroid/os/Bundle;)V", frag_noop),
@@ -76359,33 +76644,104 @@ static bool dfrag_on_create_dialog(struct dvm *vm, dvm_ref self, const union dvm
   RETL(dialog);
 }
 
+/* DialogFragment builds its dialog in onGetLayoutInflater(), which runs just
+ * before onCreateView() so that the view can ask getDialog() for it; once the
+ * activity is created the view becomes the dialog's content, and the dialog is
+ * shown when the fragment starts. */
+static bool dfrag_on_get_layout_inflater(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                                         int nargs, union dvm_value *out)
+{
+  (void)nargs;
+  union dvm_value ignored = { 0 }, shows = { 0 }, activity = { 0 }, inflater = { 0 };
+  (void)(dvm_get_field)(vm, self, "mActivity", "Landroid/app/Activity;", &activity);
+  if (activity.l)
+    (void)am_vcall(vm, activity.l, "getLayoutInflater", "()Landroid/view/LayoutInflater;",
+                   NULL, 0, &inflater);
+  (void)(dvm_get_field)(vm, self, "mShowsDialog", "I", &shows);
+  if (shows.i == 2) RETL(inflater.l);     /* setShowsDialog(false): the fragment is a plain view */
+  struct dvm_class *c = dvm_object_class(vm, self);
+  struct dvm_method *m = c ? dvm_find_method(vm, c, "onCreateDialog",
+                         "(Landroid/os/Bundle;)Landroid/app/Dialog;") : NULL;
+  union dvm_value dialog = { 0 }, bundle = { .l = args[0].l };
+  if (!m || !dvm_call(vm, m, self, &bundle, 1, &dialog)) return false;
+  if (dialog.l) {
+    (void)(dvm_set_field)(vm, self, "mDialog", "Landroid/app/Dialog;", dialog);
+    union dvm_value me = { .l = self };
+    (void)dialog_set_dismiss_listener(vm, dialog.l, &me, 1, &ignored);
+    (void)dialog_set_cancel_listener(vm, dialog.l, &me, 1, &ignored);
+  }
+  RETL(inflater.l);
+}
+
+static bool dfrag_on_activity_created(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                                      int nargs, union dvm_value *out)
+{
+  (void)args;
+  (void)nargs;
+  (void)out;
+  union dvm_value dialog = { 0 }, view = { 0 }, ignored = { 0 };
+  (void)(dvm_get_field)(vm, self, "mDialog", "Landroid/app/Dialog;", &dialog);
+  (void)(dvm_get_field)(vm, self, "mView", "Landroid/view/View;", &view);
+  if (dialog.l && view.l &&
+      !am_vcall(vm, dialog.l, "setContentView", "(Landroid/view/View;)V", &view, 1, &ignored))
+    return false;
+  RETV();
+}
+
+static bool dfrag_on_start(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                           int nargs, union dvm_value *out)
+{
+  (void)args;
+  (void)nargs;
+  (void)out;
+  union dvm_value dialog = { 0 }, ignored = { 0 };
+  (void)(dvm_get_field)(vm, self, "mDialog", "Landroid/app/Dialog;", &dialog);
+  if (dialog.l && !dialog_show(vm, dialog.l, NULL, 0, &ignored)) return false;
+  RETV();
+}
+
+/* getShowsDialog() is true unless setShowsDialog(false) said otherwise; the
+ * field holds 0 (unset), 1 (shows) or 2 (does not), as mCancelable does. */
+static bool dfrag_get_shows_dialog(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                                   int nargs, union dvm_value *out)
+{
+  (void)args;
+  (void)nargs;
+  union dvm_value v = { 0 };
+  (void)(dvm_get_field)(vm, self, "mShowsDialog", "I", &v);
+  RETI(v.i != 2);
+}
+
+static bool dfrag_set_shows_dialog(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                                   int nargs, union dvm_value *out)
+{
+  (void)nargs;
+  (void)out;
+  (void)(dvm_set_field)(vm, self, "mShowsDialog", "I", (union dvm_value) {
+    .i = args[0].i ? 1 : 2
+  });
+  RETV();
+}
+
+/* show(manager, tag) is add(this, tag) in a transaction that commits. */
 static bool dfrag_show(struct dvm *vm, dvm_ref self, const union dvm_value *args,
                        int nargs, union dvm_value *out)
 {
   (void)nargs;
   (void)out;
-  union dvm_value added = { 0 }, ignored = { 0 };
+  union dvm_value added = { 0 }, transaction = { 0 }, ignored = { 0 };
   (void)(dvm_get_field)(vm, self, "mAdded", "Z", &added);
+  if (getenv("LUNARIA_TRACE_FRAGMENTS"))
+    fprintf(stderr, "[fragment] DialogFragment.show %s tag=%s%s\n", dvm_class_name(dvm_object_class(vm, self)),
+            args[1].l ? dvm_string_utf8(vm, args[1].l) : "(null)", added.i ? " (already added)" : "");
   if (added.i) RETV();   /* show() on a fragment that is already up */
-  (void)(dvm_set_field)(vm, self, "mTag", "Ljava/lang/String;", args[1]);
-  union dvm_value activity = { .l = g_nacts ? g_acts[g_nacts - 1].activity : 0 };
-  (void)(dvm_set_field)(vm, self, "mActivity", "Landroid/app/Activity;", activity);
-  union dvm_value yes = { .i = 1 }, bundle = { 0 };
-  (void)(dvm_set_field)(vm, self, "mAdded", "Z", yes);
-  act_call(vm, self, "onAttach", "(Landroid/app/Activity;)V", &activity, 1);
-  act_call(vm, self, "onCreate", "(Landroid/os/Bundle;)V", &bundle, 1);
-
-  struct dvm_class *c = dvm_object_class(vm, self);
-  struct dvm_method *m = c ? dvm_find_method(vm, c, "onCreateDialog",
-                         "(Landroid/os/Bundle;)Landroid/app/Dialog;") : NULL;
-  union dvm_value dialog = { 0 };
-  if (!m || !dvm_call(vm, m, self, &bundle, 1, &dialog)) return false;
-  if (!dialog.l) RETV();
-  (void)(dvm_set_field)(vm, self, "mDialog", "Landroid/app/Dialog;", dialog);
-  union dvm_value me = { .l = self };
-  (void)dialog_set_dismiss_listener(vm, dialog.l, &me, 1, &ignored);
-  (void)dialog_set_cancel_listener(vm, dialog.l, &me, 1, &ignored);
-  return dialog_show(vm, dialog.l, NULL, 0, &ignored);
+  if (!am_vcall(vm, args[0].l, "beginTransaction", "()Landroid/app/FragmentTransaction;",
+                NULL, 0, &transaction)) return false;
+  union dvm_value add[2] = { { .l = self }, { .l = args[1].l } };
+  if (!am_vcall(vm, transaction.l, "add",
+                "(Landroid/app/Fragment;Ljava/lang/String;)Landroid/app/FragmentTransaction;",
+                add, 2, &ignored)) return false;
+  return am_vcall(vm, transaction.l, "commitAllowingStateLoss", "()I", NULL, 0, &ignored);
 }
 
 static bool dfrag_dismiss(struct dvm *vm, dvm_ref self, const union dvm_value *args,
@@ -76448,12 +76804,18 @@ static bool dfrag_is_cancelable(struct dvm *vm, dvm_ref self, const union dvm_va
 }
 
 static const struct rt_field rt_dialog_fragment_fields[] = {
-  { "mDialog", "Landroid/app/Dialog;" }, { "mCancelable", "I" }, F_END,
+  { "mDialog", "Landroid/app/Dialog;" }, { "mCancelable", "I" }, { "mShowsDialog", "I" }, F_END,
 };
 static const struct rt_method rt_dialog_fragment[] = {
   M("<init>", "()V", empty_void),
   M("show", "(Landroid/app/FragmentManager;Ljava/lang/String;)V", dfrag_show),
+  M("onGetLayoutInflater", "(Landroid/os/Bundle;)Landroid/view/LayoutInflater;", dfrag_on_get_layout_inflater),
+  M("onActivityCreated", "(Landroid/os/Bundle;)V", dfrag_on_activity_created),
+  M("onStart", "()V", dfrag_on_start),
   M("dismiss", "()V", dfrag_dismiss),
+  M("dismissAllowingStateLoss", "()V", dfrag_dismiss),
+  M("getShowsDialog", "()Z", dfrag_get_shows_dialog),
+  M("setShowsDialog", "(Z)V", dfrag_set_shows_dialog),
   M("getDialog", "()Landroid/app/Dialog;", dfrag_get_dialog),
   M("onCreateDialog", "(Landroid/os/Bundle;)Landroid/app/Dialog;", dfrag_on_create_dialog),
   M("onDismiss", "(Landroid/content/DialogInterface;)V", dfrag_on_dismiss),
@@ -99279,6 +99641,14 @@ static const struct rt_class rt_classes[] = {
   { "Ljava/util/ArrayDeque;", "Ljava/util/ArrayList;",
     rt_deque_methods, NULL, rt_iface_queue
   },
+  /* ConcurrentLinkedDeque is the Deque a Kotlin `by lazy { ConcurrentLinkedDeque() }`
+   * holds and then walks as an Iterable (NUITermsRecyclerItem's checkbox
+   * listeners): without it the check-cast to Iterable failed and the
+   * notification never reached its listeners.  This VM runs a Deque as a
+   * list-backed one, as ArrayDeque, under the interpreter lock. */
+  { "Ljava/util/concurrent/ConcurrentLinkedDeque;", "Ljava/util/ArrayList;",
+    rt_deque_methods, NULL, rt_iface_queue
+  },
   { "Ljava/util/LinkedList;", "Ljava/util/ArrayList;",
     rt_deque_methods, NULL, rt_iface_list, NULL, false,
     "<E:Ljava/lang/Object;>Ljava/lang/Object;Ljava/util/List<TE;>;Ljava/util/Deque<TE;>;Ljava/lang/Cloneable;Ljava/io/Serializable;"
@@ -100260,7 +100630,7 @@ static const struct rt_class rt_classes[] = {
   { "Ljavax/crypto/KeyGenerator;", "Ljava/lang/Object;", rt_key_generator,
     rt_key_generator_fields, NULL
   },
-  { "Ljava/security/SecureRandom;", "Ljava/lang/Object;", rt_secure_random,
+  { "Ljava/security/SecureRandom;", "Ljava/util/Random;", rt_secure_random,
     NULL, NULL
   },
   { "Landroid/content/SharedPreferences$OnSharedPreferenceChangeListener;", "Ljava/lang/Object;",

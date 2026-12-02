@@ -6505,6 +6505,7 @@ static const char *synthetic_proc_name(const char *host, char *out, size_t cap)
 }
 static const char *map_guest_path(const char *path, char *buf, size_t bufsz);
 static const std::string &guest_env_initial_block(void);
+static uint64_t guest_auxv_value(ArmExecCtx &ctx, uint64_t type, bool *present_out);
 static const char *synthetic_proc_path_raw(const char *path);
 static const char *synth_guest_fd_dir(uint32_t pid);
 static const char *synthetic_proc_path(const char *path)
@@ -6706,6 +6707,24 @@ static const char *synthetic_proc_path_raw(const char *path) {
       return synth_guest_stat(proc_child);
     if (slash && proc_subject_live && !strcmp(slash, "/status"))
       return synth_guest_status(proc_child);
+    /* /proc/self/auxv: the ELF auxiliary vector the kernel handed the process, as
+     * (type,value) words, ended by AT_NULL.  Same answers as getauxval(). */
+    if (slash && proc_subject_live && !strcmp(slash, "/auxv")) {
+      static char f[SYNTH_TMP_PATH] = "";
+      static const uint64_t types[] = { 16, 6, 17, 3, 4, 5, 7, 9, 11, 12, 13, 14, 23, 25, 26 };
+      std::vector<uint8_t> body;
+      const bool w64 = g_ctx && g_ctx->is_arm64;
+      auto put = [&](uint64_t v) {
+        for (int b = 0; b < (w64 ? 8 : 4); b++) body.push_back((uint8_t)(v >> (8 * b)));
+      };
+      for (uint64_t t : types) {
+        bool present = true;
+        const uint64_t v = g_ctx ? guest_auxv_value(*g_ctx, t, &present) : 0;
+        if (present) { put(t); put(v); }
+      }
+      put(0); put(0);
+      return synth_proc_constant(f, sizeof f, "auxv", (const char *)body.data(), body.size());
+    }
     if (slash && proc_subject_live && !strcmp(slash, "/statm"))
       return synth_guest_statm();
     if (slash && proc_child && !strcmp(slash, "/comm")) {
@@ -18139,6 +18158,95 @@ static GLuint gl_mapping_buffer(GLenum target) {
   return (GLuint)buffer;
 }
 
+static bool g_dbg_vid_started;
+static void dbg_vid_uniforms(void) {
+  static const bool on = lunaria_env("LUNARIA_DBG_VID") != nullptr;
+  if (!on || !g_dbg_vid_started) return;
+  static std::set<GLint> seen; static int calls;
+  GLint prog=0; pfn_glGetIntegerv(0x8B8D,&prog);
+  static int pr; if (!prog || pr>=8) return;
+  typedef void (*PFa)(GLuint,GLuint,GLsizei,GLsizei*,GLint*,GLenum*,char*); typedef GLint (*PFl)(GLuint,const char*); typedef void (*PFf)(GLuint,GLint,GLfloat*); typedef void (*PFi)(GLuint,GLenum,GLint*);
+  auto act=(PFa)eglGetProcAddress("glGetActiveUniform"); auto loc=(PFl)eglGetProcAddress("glGetUniformLocation"); auto gf=(PFf)eglGetProcAddress("glGetUniformfv"); auto pi=(PFi)eglGetProcAddress("glGetProgramiv");
+  GLint n=0; pi(prog,0x8B86,&n); if (loc(prog,"_MainTex_ST")<0) return; ++pr; fprintf(stderr,"[viddbg] prog %d (has _MainTex_ST) draw after video start, %d uniforms\n",prog,n);
+  for (GLint i=0;i<n;i++){ char nm[96]; GLsizei l=0; GLint sz=0; GLenum ty=0; act(prog,i,sizeof nm,&l,&sz,&ty,nm); if (ty==0x8B52||ty==0x8B51) { GLint lc=loc(prog,nm); GLfloat v[4]={0,0,0,0}; if (lc>=0) gf(prog,lc,v); fprintf(stderr,"[viddbg]   %s = %g %g %g %g\n",nm,v[0],v[1],v[2],v[3]); } else if (ty==0x8B5E||ty==0x8D66) fprintf(stderr,"[viddbg]   sampler %s\n",nm); }
+}
+static void dbg_vid_dump_after(const char *kind) {
+  static const bool on = lunaria_env("LUNARIA_DBG_VID") != nullptr;
+  if (!on || !g_dbg_vid_started) return;
+  static uint64_t target; if (!target) target = g_guest_egl_swap_count + 200;
+  if (g_guest_egl_swap_count != target) return;
+  static int seq;
+  GLint prog=0, vp[4]; pfn_glGetIntegerv(0x8B8D,&prog); pfn_glGetIntegerv(0x0BA2,vp);
+  int w=vp[2], h=vp[3]; if (w<=0||h<=0||w>4096||h>4096) return;
+  pfn_glFinish();
+  std::vector<uint8_t> px((size_t)w*h*4);
+  typedef void (*PFr)(GLint,GLint,GLsizei,GLsizei,GLenum,GLenum,void*);
+  ((PFr)eglGetProcAddress("glReadPixels"))(vp[0],vp[1],w,h,0x1908,0x1401,px.data());
+  char n[96]; snprintf(n,sizeof n,"/tmp/vidseq%02d_p%d.ppm",seq++,prog);
+  if (FILE*fp=fopen(n,"wb")) { fprintf(fp,"P6 %d %d 255\n",w,h); for(int i=0;i<w*h;i++) fwrite(&px[(size_t)i*4],1,3,fp); fclose(fp); }
+  fprintf(stderr,"[viddbg] dumped %s (%s %dx%d)\n",n,kind,w,h);
+  if (prog==13) { GLint t=0; pfn_glGetIntegerv(0x8069,&t); auto itz=g_gl_tex_size.find((GLuint)t); if (t && itz!=g_gl_tex_size.end()) { int tw=itz->second.first, th=itz->second.second; GLint oldfb=0; pfn_glGetIntegerv(0x8CA6,&oldfb); typedef void (*PFg)(GLsizei,GLuint*); typedef void (*PFb)(GLenum,GLuint); typedef void (*PFt)(GLenum,GLenum,GLenum,GLuint,GLint);
+      GLuint f=0; ((PFg)eglGetProcAddress("glGenFramebuffers"))(1,&f); ((PFb)eglGetProcAddress("glBindFramebuffer"))(0x8D40,f); ((PFt)eglGetProcAddress("glFramebufferTexture2D"))(0x8D40,0x8CE0,0x0DE1,(GLuint)t,0);
+      std::vector<uint8_t> q((size_t)tw*th*4); ((PFr)eglGetProcAddress("glReadPixels"))(0,0,tw,th,0x1908,0x1401,q.data()); ((PFb)eglGetProcAddress("glBindFramebuffer"))(0x8D40,(GLuint)oldfb);
+      if (FILE*fp=fopen("/tmp/vidsrc_p13.ppm","wb")) { fprintf(fp,"P6 %d %d 255\n",tw,th); for(int i=0;i<tw*th;i++) fwrite(&q[(size_t)i*4],1,3,fp); fclose(fp);} fprintf(stderr,"[viddbg] source tex %d (%dx%d) dumped\n",t,tw,th); } }
+}
+static void dbg_vid_frame(const char *kind, long count) {
+  static const bool on = lunaria_env("LUNARIA_DBG_VID") != nullptr;
+  if (!on || !g_dbg_vid_started) return;
+  static uint64_t first_swap; if (!first_swap) first_swap = g_guest_egl_swap_count + 200;
+  if (g_guest_egl_swap_count != first_swap) return;
+  GLint prog=0, fb=0, vp[4]; pfn_glGetIntegerv(0x8B8D,&prog); pfn_glGetIntegerv(0x8CA6,&fb); pfn_glGetIntegerv(0x0BA2,vp);
+  GLint t0=0; pfn_glGetIntegerv(0x8069,&t0);
+  fprintf(stderr,"[viddbg] FRAME %lu %s n=%ld prog=%d fb=%d vp=%dx%d tex2d=%d\n",(unsigned long)g_guest_egl_swap_count,kind,count,prog,fb,vp[2],vp[3],t0);
+}
+static void dbg_vid_p13(const char *kind, long count) {
+  static const bool on = lunaria_env("LUNARIA_DBG_VID") != nullptr;
+  static int n;
+  if (!on || !g_dbg_vid_started || n >= 6) return;
+  GLint prog=0, fb=0, vp[4]; pfn_glGetIntegerv(0x8B8D,&prog); pfn_glGetIntegerv(0x8CA6,&fb); pfn_glGetIntegerv(0x0BA2,vp);
+  if (prog != 13) return;
+  ++n;
+  GLint sc[4]; pfn_glGetIntegerv(0x0C10,sc); typedef GLboolean (*PFe)(GLenum); auto ie=(PFe)eglGetProcAddress("glIsEnabled");
+  fprintf(stderr,"[viddbg] P13 %s count=%ld fb=%d vp=%d,%d,%d,%d scissor_en=%d box=%d,%d,%d,%d blend=%d depth=%d\n",kind,count,fb,vp[0],vp[1],vp[2],vp[3],(int)ie(0x0C11),sc[0],sc[1],sc[2],sc[3],(int)ie(0x0BE2),(int)ie(0x0B71));
+  { typedef GLint (*PFl)(GLuint,const char*); typedef void (*PFf)(GLuint,GLint,GLfloat*); auto loc=(PFl)eglGetProcAddress("glGetUniformLocation"); auto gf=(PFf)eglGetProcAddress("glGetUniformfv");
+    for (const char *base : {"hlslcc_mtx4x4unity_ObjectToWorld","hlslcc_mtx4x4unity_MatrixVP"}) for (int r=0;r<4;r++){ char nm[96]; snprintf(nm,sizeof nm,"%s[%d]",base,r); GLint l=loc(prog,nm); GLfloat v[4]={0,0,0,0}; if(l>=0) gf(prog,l,v); fprintf(stderr,"[viddbg]   %s = %g %g %g %g\n",nm,v[0],v[1],v[2],v[3]); } }
+  { GLint smp=0, tex=0; pfn_glGetIntegerv(0x8919,&smp); pfn_glGetIntegerv(0x8069,&tex); typedef void (*PFs)(GLuint,GLenum,GLint*); typedef void (*PFsf)(GLuint,GLenum,GLfloat*); typedef void (*PFt)(GLenum,GLenum,GLint*); typedef void (*PFtf)(GLenum,GLenum,GLfloat*);
+    auto gs=(PFs)eglGetProcAddress("glGetSamplerParameteriv"); auto gsf=(PFsf)eglGetProcAddress("glGetSamplerParameterfv"); auto gt=(PFt)eglGetProcAddress("glGetTexParameteriv"); auto gtf=(PFtf)eglGetProcAddress("glGetTexParameterfv");
+    GLint smin=0,smag=0,sw=0,swt=0; GLfloat slodmin=0,slodmax=0,sbias=0;
+    if (smp) { gs((GLuint)smp,0x2801,&smin); gs((GLuint)smp,0x2800,&smag); gs((GLuint)smp,0x2802,&sw); gs((GLuint)smp,0x2803,&swt); gsf((GLuint)smp,0x813A,&slodmin); gsf((GLuint)smp,0x813B,&slodmax); }
+    GLint tmin=0,tmag=0,tbase=0,tmax=0; GLfloat tlmin=0,tlmax=0; gt(0x0DE1,0x2801,&tmin); gt(0x0DE1,0x2800,&tmag); gt(0x0DE1,0x813C,&tbase); gt(0x0DE1,0x813D,&tmax); gtf(0x0DE1,0x813A,&tlmin); gtf(0x0DE1,0x813B,&tlmax);
+    fprintf(stderr,"[viddbg]   unit0 sampler=%d (min=0x%x mag=0x%x wrap=0x%x/0x%x lod=%g..%g) tex=%d (min=0x%x mag=0x%x base=%d max=%d lod=%g..%g)\n",smp,smin,smag,sw,swt,slodmin,slodmax,tex,tmin,tmag,tbase,tmax,tlmin,tlmax); }
+  for (GLenum at : {0x8D00u,0x8D20u,0x821Au}) { GLint ty=0,nm=0; pfn_glGetFramebufferAttachmentParameteriv(0x8D40,at,0x8CD0,&ty); pfn_glGetFramebufferAttachmentParameteriv(0x8D40,at,0x8CD1,&nm); fprintf(stderr,"[viddbg]   attachment 0x%x type=0x%x name=%d\n",at,ty,nm);
+    if (ty==0x8D41 && nm) { typedef void (*PFb)(GLenum,GLuint); typedef void (*PFq)(GLenum,GLenum,GLint*); GLint ob=0; pfn_glGetIntegerv(0x8CA7,&ob); ((PFb)eglGetProcAddress("glBindRenderbuffer"))(0x8D41,(GLuint)nm); GLint rw=0,rh=0; auto q=(PFq)eglGetProcAddress("glGetRenderbufferParameteriv"); q(0x8D41,0x8D42,&rw); q(0x8D41,0x8D43,&rh); ((PFb)eglGetProcAddress("glBindRenderbuffer"))(0x8D41,(GLuint)ob); fprintf(stderr,"[viddbg]     renderbuffer %d storage %dx%d\n",nm,rw,rh); } }
+  { GLint ct=0; pfn_glGetFramebufferAttachmentParameteriv(0x8D40,0x8CE0,0x8CD1,&ct); GLint prevb=0; pfn_glGetIntegerv(0x8069,&prevb); typedef void (*PFq)(GLenum,GLint,GLenum,GLint*); auto q=(PFq)eglGetProcAddress("glGetTexLevelParameteriv"); GLint tw=0,th=0,tf=0; pfn_glBindTexture(0x0DE1,(GLuint)ct); q(0x0DE1,0,0x1000,&tw); q(0x0DE1,0,0x1001,&th); q(0x0DE1,0,0x1003,&tf); pfn_glBindTexture(0x0DE1,(GLuint)prevb); fprintf(stderr,"[viddbg]   fb color attachment tex=%d host storage %dx%d ifmt=0x%x\n",ct,tw,th,tf); }
+  for (const auto &u : g_gl_texture_bindings) for (const auto &t : u.second) if (t.second) { auto sz=g_gl_tex_size.find(t.second); fprintf(stderr,"[viddbg]   unit 0x%x target 0x%x tex %u size %dx%d\n",u.first,t.first,t.second, sz!=g_gl_tex_size.end()?(int)sz->second.first:-1, sz!=g_gl_tex_size.end()?(int)sz->second.second:-1); }
+}
+static void dbg_vid_draw(const char *kind, long count) {
+  static const bool on = lunaria_env("LUNARIA_DBG_VID") != nullptr;
+  static int n;
+  if (!on || !g_dbg_vid_started || n >= 12 || !pfn_glGetVertexAttribiv) return;
+  bool hit = false; GLuint unit_hit = 0;
+  for (const auto &u : g_gl_texture_bindings) for (const auto &t : u.second) if (t.second == 74u) { hit = true; unit_hit = u.first; }
+  if (!hit) return;
+  ++n;
+  GLint prog = 0, fb = 0, vp[4] = {0,0,0,0}, abuf = 0;
+  pfn_glGetIntegerv(0x8B8D, &prog); pfn_glGetIntegerv(0x8CA6, &fb); pfn_glGetIntegerv(0x0BA2, vp); pfn_glGetIntegerv(0x8894,&abuf);
+  fprintf(stderr, "[viddbg] %s count=%ld prog=%d fb=%d vp=%d,%d,%d,%d unit=%u arraybuf=%d\n", kind, count, prog, fb, vp[0],vp[1],vp[2],vp[3], unit_hit, abuf);
+  for (GLuint a = 0; a < 6; ++a) {
+    GLint en=0,sz=0,ty=0,nm=0,st=0,bf=0,dv=0;
+    pfn_glGetVertexAttribiv(a,0x8622,&en); pfn_glGetVertexAttribiv(a,0x8623,&sz); pfn_glGetVertexAttribiv(a,0x8624,&st);
+    pfn_glGetVertexAttribiv(a,0x8625,&ty); pfn_glGetVertexAttribiv(a,0x886A,&nm); pfn_glGetVertexAttribiv(a,0x889F,&bf);
+    pfn_glGetVertexAttribiv(a,0x88FE,&dv);
+    if (en) { fprintf(stderr, "[viddbg]   attr%u size=%d type=0x%x norm=%d stride=%d buf=%d divisor=%d\n", a, sz, ty, nm, st, bf, dv);
+      typedef void (*PFp)(GLuint,GLenum,void**); typedef void* (*PFm)(GLenum,GLintptr,GLsizeiptr,GLbitfield); typedef GLboolean (*PFu)(GLenum);
+      auto gp=(PFp)eglGetProcAddress("glGetVertexAttribPointerv"); auto mp=(PFm)eglGetProcAddress("glMapBufferRange"); auto um=(PFu)eglGetProcAddress("glUnmapBuffer");
+      void *off=nullptr; gp(a,0x8645,&off);
+      if (bf && sz>0 && mp) { GLint old=0; pfn_glGetIntegerv(0x8894,&old); typedef void (*PFb)(GLenum,GLuint); auto bb=(PFb)eglGetProcAddress("glBindBuffer"); bb(0x8892,(GLuint)bf); GLint bsz=0; typedef void (*PFg)(GLenum,GLenum,GLint*); ((PFg)eglGetProcAddress("glGetBufferParameteriv"))(0x8892,0x8764,&bsz);
+        size_t o=(size_t)(uintptr_t)off; size_t stv= st? (size_t)st : (size_t)sz*4;
+        if (o+3*stv+sz*4 <= (size_t)bsz) { const uint8_t *base=(const uint8_t*)mp(0x8892,0,bsz,1); if (base) { for (int v=0; v<4; v++) { const float *f=(const float*)(base+o+v*stv); fprintf(stderr,"[viddbg]     v%d: %g %g %g %g\n",v,f[0],sz>1?f[1]:0.f,sz>2?f[2]:0.f,sz>3?f[3]:0.f); } um(0x8892); } }
+        bb(0x8892,(GLuint)old); } }
+  }
+}
 static void gl_restore_texture_units() {
   /* Disabled for UE: our shadow map often holds BindTexture(...,0) from
    * FBO-attach unbinds, and restoring it right before Draw* clears the
@@ -18289,7 +18397,13 @@ static bool edge_back_pointer(int overlay_action, float x, float y) {
 
 static void touch_contact(int id, int action, float x, float y) {
   TouchEvent ev;
-  if (!luna_touch_update(&g_touch_state, id, action, x, y, touch_now_ms(), &ev)) return;
+  if (!luna_touch_update(&g_touch_state, id, action, x, y, touch_now_ms(), &ev)) {
+    if (lunaria_env("LUNARIA_TRACE_TOUCH"))
+      fprintf(stderr, "[touch] contact %d action %d at %.0f,%.0f rejected (%d points down)\n", id, action, x, y, g_touch_state.count);
+    return;
+  }
+  if (lunaria_env("LUNARIA_TRACE_TOUCH"))
+    fprintf(stderr, "[touch] contact %d action %d at %.0f,%.0f queued (%zu waiting)\n", id, action, x, y, g_touch_queue.size());
   { /* recorded as fractions of the view, so a replay fits any size */
     float vw, vh;
     keymap_size(vw, vh);
@@ -18399,6 +18513,27 @@ static void window_to_surface(double *x, double *y) {
   *y = *y * (double)sh / (double)wh;
 }
 
+struct NativeSinkWindow {
+  struct NativeSinkWindow *next;
+  struct lm_sink *sink;
+  uint32_t handle, references;
+  unsigned width, height;
+  /* An app window's surface: it is as large as the display, always. */
+  bool display;
+};
+static struct NativeSinkWindow *g_sink_windows;
+static void sink_windows_resize(int w, int h) {
+  if (!g_ctx) return;
+  const AnwLayout &L = anw_layout(g_ctx->is_arm64);
+  for (struct NativeSinkWindow *sw=g_sink_windows; sw; sw=sw->next) {
+    if (!sw->display) continue;
+    sw->width=(unsigned)w;
+    sw->height=(unsigned)h;
+    g_ctx->mem.write32(sw->handle + anw_geom_off(L, 0), (uint32_t)w);
+    g_ctx->mem.write32(sw->handle + anw_geom_off(L, 1), (uint32_t)h);
+  }
+}
+
 /* The operator resized the window. On a device this is a display or surface
  * change, and the framework answers it with surfaceChanged(): the app is
  * told the new size and rebuilds its swapchain, its viewport and its input
@@ -18425,6 +18560,7 @@ static void apply_display_size(int w, int h) {
     const AnwLayout &L = anw_layout(g_ctx->is_arm64);
     g_ctx->mem.write32(g_fake_anw_va + anw_geom_off(L, 0), (uint32_t)(g_anw_buf_w>0 ? g_anw_buf_w : w));
     g_ctx->mem.write32(g_fake_anw_va + anw_geom_off(L, 1), (uint32_t)(g_anw_buf_h>0 ? g_anw_buf_h : h));
+    sink_windows_resize(w, h);
   }
 }
 
@@ -19127,12 +19263,6 @@ static uint32_t ensure_fake_anative_window(ArmExecCtx &ctx) {
 
 /* Sink windows have their own identity and lifetime. A reader owns one native
  * reference; Java Surfaces independently retain the producer sink. */
-struct NativeSinkWindow {
-  struct NativeSinkWindow *next;
-  struct lm_sink *sink;
-  uint32_t handle, references;
-  unsigned width, height;
-};
 struct NativeImageEvent {
   struct NativeImageEvent *next;
   GuestVA function, context;
@@ -19157,7 +19287,6 @@ struct NativeImage {
   uint32_t handle;
   uint32_t pixels;
 };
-static struct NativeSinkWindow *g_sink_windows;
 static struct NativeReader *g_image_readers;
 static struct NativeImage *g_reader_images;
 
@@ -19533,6 +19662,40 @@ static uint32_t image_reader_close(ArmExecCtx &ctx, struct NativeReader *reader)
   }
   image_reader_wake(reader);
   return reader->worker;
+}
+/* A native window for a producer sink.  Takes over the caller's reference on
+ * `sink`; on failure the sink is freed.  Every Surface that has a sink
+ * (SurfaceTexture, ImageReader) reaches native code through one of these. */
+static struct NativeSinkWindow *sink_window_new(ArmExecCtx &ctx, struct lm_sink *sink,
+    unsigned width, unsigned height) {
+  const AnwLayout &layout=anw_layout(ctx.is_arm64);
+  uint32_t prototype=sink ? ensure_fake_anative_window(ctx) : 0u;
+  struct NativeSinkWindow *window=prototype ? (struct NativeSinkWindow *)calloc(1,sizeof *window) : NULL;
+  uint32_t handle=window ? arm_malloc(ctx,layout.size) : 0u;
+  if (!handle) {
+    free(window);
+    lm_sink_free(sink);
+    return NULL;
+  }
+  memcpy(ctx.mem.ptr(handle),ctx.mem.ptr(prototype),layout.size);
+  if (ctx.is_arm64) {
+    ctx.mem.write64(handle+layout.incref,TRAMP_BASE+SVC_ANW_ACQUIRE*TRAMP_STRIDE);
+    ctx.mem.write64(handle+layout.decref,TRAMP_BASE+SVC_ANW_RELEASE*TRAMP_STRIDE);
+  } else {
+    ctx.mem.write32(handle+layout.incref,TRAMP_BASE+SVC_ANW_ACQUIRE*TRAMP_STRIDE);
+    ctx.mem.write32(handle+layout.decref,TRAMP_BASE+SVC_ANW_RELEASE*TRAMP_STRIDE);
+  }
+  ctx.mem.write32(handle+anw_geom_off(layout,0),width);
+  ctx.mem.write32(handle+anw_geom_off(layout,1),height);
+  ctx.mem.write32(handle+anw_geom_off(layout,2),1); /* RGBA8888 */
+  window->sink=sink;
+  window->handle=handle;
+  window->references=1;
+  window->width=width;
+  window->height=height;
+  window->next=g_sink_windows;
+  g_sink_windows=window;
+  return window;
 }
 static struct NativeReader *image_reader_new(ArmExecCtx &ctx, unsigned width,
     unsigned height, unsigned max_images) {
@@ -21078,10 +21241,15 @@ static const uint8_t *scale_rgba(const uint8_t *src, int sw, int sh,
  * device does not redefine the texture either: MediaPlayer14's
  * BitmapRenderer draws the frame into the destination at the destination's
  * own size. So do that: respect the existing storage and scale to fit it. */
+/* Textures whose storage refused a video frame, by host name.  A name is only
+ * meaningful while the texture lives, so glDeleteTextures forgets it. */
+static std::set<GLuint> g_gl_media_rejected_tex;
 extern "C" void arm_exec_upload_texture_rgba(int tex, const uint8_t *rgba,
     int w, int h)
 {
   if (tex <= 0 || !rgba || w <= 0 || h <= 0) return;
+  g_dbg_vid_started = (w==1560);
+  { static int dbg=0; if (lunaria_env("LUNARIA_DBG_VID") && w==1560 && dbg<2 && ++dbg) { char n[64]; snprintf(n,sizeof n,"/tmp/vid%d.ppm",dbg); FILE*f=fopen(n,"wb"); if(f){fprintf(f,"P6 %d %d 255\n",w,h); for(int i=0;i<w*h;i++) fwrite(rgba+i*4,1,3,f); fclose(f);} fprintf(stderr,"[viddbg] tex=%d %dx%d\n",tex,w,h);} }
   if (!pfn_glBindTexture || !pfn_glTexImage2D) return;
   if (g_egl_dpy == EGL_NO_DISPLAY || g_egl_ctx == EGL_NO_CONTEXT) return;
   egl_ensure_window_surface_current();
@@ -21100,10 +21268,9 @@ extern "C" void arm_exec_upload_texture_rgba(int tex, const uint8_t *rgba,
    * two-channel render target, say — rejects the upload, and retrying it
    * every frame would only keep raising GL errors inside the guest's own
    * command stream.  Ask once and remember the answer. */
-  static std::set<GLuint> rejected;
   auto known = external == g_gl_external_backing.end()
                ? g_gl_tex_size.find((GLuint)tex) : g_gl_tex_size.end();
-  if (rejected.count(host_tex)) {
+  if (g_gl_media_rejected_tex.count(host_tex)) {
     pfn_glBindTexture(target, (GLuint)prev);
     return;
   }
@@ -21121,7 +21288,7 @@ extern "C" void arm_exec_upload_texture_rgba(int tex, const uint8_t *rgba,
                         pixels);
     GLenum err = pfn_glGetError ? pfn_glGetError() : 0;
     if (err) {
-      rejected.insert(host_tex);
+      g_gl_media_rejected_tex.insert(host_tex);
       fprintf(stderr, "[media] texture %d (%dx%d) will not take an RGBA8 "
                       "frame (GL 0x%04x); video frames are not being presented\n",
               tex, dw, dh, (unsigned)err);
@@ -21140,6 +21307,15 @@ extern "C" void arm_exec_upload_texture_rgba(int tex, const uint8_t *rgba,
     if (external == g_gl_external_backing.end()) {
       g_gl_tex_size[(GLuint)tex] = { (GLsizei)w, (GLsizei)h };
       g_gl_media_owned_tex.insert((GLuint)tex);
+    }
+  }
+  if (lunaria_env("LUNARIA_DBG_VID") && w == 1560) {
+    static int rb; if (rb++ == 5) {
+      typedef void (*PFg)(GLsizei, GLuint*); typedef void (*PFb)(GLenum, GLuint); typedef void (*PFt)(GLenum, GLenum, GLenum, GLuint, GLint); typedef void (*PFr)(GLint,GLint,GLsizei,GLsizei,GLenum,GLenum,void*);
+      auto gen=(PFg)eglGetProcAddress("glGenFramebuffers"); auto bind=(PFb)eglGetProcAddress("glBindFramebuffer"); auto att=(PFt)eglGetProcAddress("glFramebufferTexture2D"); auto rd=(PFr)eglGetProcAddress("glReadPixels");
+      GLint oldfb=0; pfn_glGetIntegerv(0x8CA6,&oldfb); GLuint f=0; gen(1,&f); bind(0x8D40,f); att(0x8D40,0x8CE0,target,host_tex,0);
+      std::vector<uint8_t> px((size_t)w*h*4); rd(0,0,w,h,0x1908,0x1401,px.data()); bind(0x8D40,(GLuint)oldfb);
+      FILE*fp=fopen("/tmp/vidtex.ppm","wb"); if(fp){fprintf(fp,"P6 %d %d 255\n",w,h); for(int i=0;i<w*h;i++) fwrite(&px[i*4],1,3,fp); fclose(fp);} fprintf(stderr,"[viddbg] readback host_tex=%u ext=%d\n",host_tex,(int)(external!=g_gl_external_backing.end()));
     }
   }
   pfn_glBindTexture(target, (GLuint)prev);
@@ -25250,6 +25426,29 @@ static int device_cmd_pm(int argc, char *const argv[], std::string &out) {
 }
 
 // grep [-w] [-i] [-v] [-E] PATTERN — the subset a device's toybox grep shares.
+/* getprop [NAME [DEFAULT]]: the system property table, as /system/bin/getprop
+ * reads it.  With no argument every property is listed as "[name]: [value]";
+ * with a name, its value (DEFAULT, or an empty line, when the device has no
+ * such property).  The table is the one __system_property_get() and
+ * android.os.Build read, so the three cannot disagree. */
+static int device_cmd_getprop(int argc, char *const argv[], std::string &out) {
+  if (argc <= 1) {
+    for (size_t i = 0; const char *name = lunaria_android_property_name(i); ++i) {
+      out += '[';
+      out += name;
+      out += "]: [";
+      out += lunaria_android_property(name);
+      out += "]\n";
+    }
+    return 0;
+  }
+  const char *value = lunaria_android_property(argv[1]);
+  if (!*value && argc > 2) value = argv[2];
+  out += value;
+  out += '\n';
+  return 0;
+}
+
 static int device_cmd_grep(int argc, char *const argv[], const std::string &in,
                            std::string &out) {
   bool word = false, ignore_case = false, invert = false;
@@ -25517,6 +25716,7 @@ static int device_run_command(const std::vector<std::string> &words,
     return 127;
   }
   if (!strcmp(name, "pm"))   return device_cmd_pm(argc, argv.data(), out);
+  if (!strcmp(name, "getprop")) return device_cmd_getprop(argc, argv.data(), out);
   if (!strcmp(name, "grep")) return device_cmd_grep(argc, argv.data(), in, out);
   if (!strcmp(name, "cat"))  {
     out = in;
@@ -25599,7 +25799,7 @@ static int device_exec(const char *path, const std::vector<std::string> &words,
   if (!path || !*path) return -1;
   const char *name = strrchr(path, '/');
   name = name ? name + 1 : path;
-  static const char *const known[] = { "sh", "pm", "grep", "cat", "echo",
+  static const char *const known[] = { "sh", "pm", "getprop", "grep", "cat", "echo",
                                        "toybox", "toolbox", nullptr
                                      };
   bool have = false;
@@ -25912,9 +26112,18 @@ static int guest_openat_path(int dirfd, const char *path, int flags, mode_t mode
       fprintf(stderr, "[open] %s (dirfd=%d flags=0x%x) tid=%u\n",
               path, dirfd, (unsigned)flags, g_current_tid);
   }
-  if (dirfd == LUNA_AT_FDCWD || path[0] == '/' || strncmp(path, "file://", 7) == 0)
-    return guest_open_path(path, flags, mode);
-  return luna_file_openat(dirfd, path, host_open_flags(flags), mode);
+  const bool trace_result = lunaria_env("LUNARIA_TRACE_OPEN") != nullptr;
+  const int fd = (dirfd == LUNA_AT_FDCWD || path[0] == '/' || strncmp(path, "file://", 7) == 0)
+                   ? guest_open_path(path, flags, mode)
+                   : luna_file_openat(dirfd, path, host_open_flags(flags), mode);
+  /* A refusal is what an environment check acts on: say which path and why. */
+  if (trace_result && fd < 0) {
+    static int n_fail = 0;
+    if (n_fail++ < trace_open_cap())
+      fprintf(stderr, "[open-fail] %s -> errno=%d (%s) tid=%u\n", path, errno, strerror(errno),
+              g_current_tid);
+  }
+  return fd;
 }
 
 
@@ -26723,7 +26932,9 @@ static uint32_t jni_array_bytes(struct jvm *jvm, JNIEnv *env, jarray arr) {
   if (!arr) return 0;
   const uint32_t len = (uint32_t)jvm->native.GetArrayLength(env, arr);
   uint32_t width = 1;
-  if (const char *cls = jvm_get_class_name(jvm, arr)) {
+  /* jvm_get_class_name() takes a class handle; an instance names no class. */
+  jclass klass = jvm->native.GetObjectClass(env, arr);
+  if (const char *cls = klass ? jvm_get_class_name(jvm, klass) : nullptr) {
     const char t = (cls[0] == '[') ? cls[1] : cls[0];
     switch (t) {
     case 'C':
@@ -38577,6 +38788,30 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
         a64_dump_guest_backtrace("OnHackDetected", g_current_tid,
                                  g_svc_jit64->GetRegister(29));
     }
+    /* NGS-X (Nexon) reports init/run results through on*Callback(...). Log the
+     * arguments so the verdict the module reached is visible. */
+    if (mname && lunaria_env("LUNARIA_TRACE_NGSX") &&
+        (!strcmp(mname, "onInitCallback") || !strcmp(mname, "onRunCallback") ||
+         !strcmp(mname, "onSwitchCallback") || !strcmp(mname, "onDetectCallback"))) {
+      const int variant = (int)svc_no - 61;
+      const char *msig = nullptr;
+      if (midx > 0 && midx <= 65536) {
+        auto &mo = jvm->objects[midx - 1];
+        if (mo.type == jvm_object::JVM_OBJECT_METHOD && mo.method.signature.data)
+          msig = mo.method.signature.data;
+      }
+      fprintf(stderr, "[ngsx] %s%s tid=%u", mname, msig ? msig : "?", g_current_tid);
+      for (int i = 0; i < 4; i++) {
+        const uint32_t a = jni_arg_word(ctx, regs, variant, i);
+        const char *s = nullptr;
+        if (a > 0 && a <= 65536u &&
+            jvm->objects[a - 1].type == jvm_object::JVM_OBJECT_STRING)
+          s = jvm->objects[a - 1].string.data;
+        if (s) fprintf(stderr, " a%d=\"%s\"", i, s);
+        else   fprintf(stderr, " a%d=0x%x", i, a);
+      }
+      fputc('\n', stderr);
+    }
     if (mname && !strcmp(mname, "DetectCallBack")) {
       static int n = 0;
       if (n++ < 4) {
@@ -39763,6 +39998,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
           break;
         }
         if (auto *p = ctx.mem.ptr(addr)) memcpy(p, host, bytes);
+        if (t == 6 && alen == 16 && lunaria_env("LUNARIA_DBG_VID")) { const float *fv=(const float*)host; fprintf(stderr,"[viddbg] GetFloatArrayElements 16: %g %g %g %g | %g %g %g %g | %g %g %g %g | %g %g %g %g\n",fv[0],fv[1],fv[2],fv[3],fv[4],fv[5],fv[6],fv[7],fv[8],fv[9],fv[10],fv[11],fv[12],fv[13],fv[14],fv[15]); }
         GuestVA is_copy = ctx.is_arm64 ? g_svc_args64[2] : (GuestVA)r2;
         if (is_copy)
           if (auto *q = ctx.mem.ptr(is_copy)) *q = 1;  /* JNI_TRUE */
@@ -39787,6 +40023,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
 
     /* Get/Set<Type>ArrayRegion(env, array, start, len, buf) */
     uint32_t start = r2, count = r3;
+    if (t == 6 && lunaria_env("LUNARIA_DBG_VID")) { static int n; if (n++<40) fprintf(stderr,"[viddbg] %s alen=%u start=%u count=%u\n",kElemName(group,t),alen,start,count); }
     GuestVA buf = ctx.is_arm64 ? g_svc_args64[4] : (GuestVA)arg32(4);
     if ((int32_t)start < 0 || (int32_t)count < 0 ||
         (uint64_t)start + count > alen) {
@@ -39806,6 +40043,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
     }
     uint8_t *p = ctx.mem.ptr(buf);
     if (p) {
+      if (group == 3 && t == 6 && count == 16 && lunaria_env("LUNARIA_DBG_VID")) { const float *fv=(const float*)(host+(size_t)start*width); static int n; if (n++<6) fprintf(stderr,"[viddbg] GetFloatArrayRegion 16: %g %g %g %g | %g %g %g %g | %g %g %g %g | %g %g %g %g\n",fv[0],fv[1],fv[2],fv[3],fv[4],fv[5],fv[6],fv[7],fv[8],fv[9],fv[10],fv[11],fv[12],fv[13],fv[14],fv[15]); }
       if (group == 3) memcpy(p, host + (size_t)start * width, (size_t)count * width);
       else            memcpy(host + (size_t)start * width, p, (size_t)count * width);
     }
@@ -39905,6 +40143,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
       break;
     }
     if (auto *p = ctx.mem.ptr(addr)) memcpy(p, host, bytes);
+    if (bytes == 64 && lunaria_env("LUNARIA_DBG_VID")) { const float *fv=(const float*)host; static int n; if (n++<6) fprintf(stderr,"[viddbg] GetPrimCritical 64B: %g %g %g %g | %g %g %g %g | %g %g %g %g | %g %g %g %g\n",fv[0],fv[1],fv[2],fv[3],fv[4],fv[5],fv[6],fv[7],fv[8],fv[9],fv[10],fv[11],fv[12],fv[13],fv[14],fv[15]); }
     GuestVA is_copy = ctx.is_arm64 ? g_svc_args64[2] : (GuestVA)r2;
     if (is_copy)
       if (auto *q = ctx.mem.ptr(is_copy)) *q = 1;   /* JNI_TRUE */
@@ -40191,6 +40430,10 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
       if (!p || !*p) return false;
       if (g_loaded_lib_paths.find(p) != g_loaded_lib_paths.end())
         return true;
+      /* A path names one file: the linker matches it by identity, never by leaf name, so
+       * a same-named library in another directory is a different object.  Only a bare
+       * soname is matched against what is already mapped. */
+      if (strchr(p, '/')) return false;
       const char *base = strrchr(p, '/');
       base = base ? base + 1 : p;
       for (const auto &lp : g_loaded_lib_paths) {
@@ -41016,10 +41259,22 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
           found=w;
           break;
         }
-      lm_sink_free(sink);
       if (found) {
+        lm_sink_free(sink);
         ++found->references;
         retptr(native_pointer(ctx,found->handle));
+        break;
+      }
+      if (sink) {
+        /* A SurfaceView's surface is the app's window: Android reports its
+         * size as the view's, and Vulkan's surface queries (and so the
+         * swapchain extent) read it from here. */
+        const bool display=dvm_jni_surface_is_window(&ctx.jvm->env,
+                           (jobject)(uintptr_t)argp(1));
+        found=sink_window_new(ctx,sink,display ? (unsigned)arm_exec_fb_width() : 0u,
+                              display ? (unsigned)arm_exec_fb_height() : 0u);
+        if (found) found->display=display;
+        retptr(found ? native_pointer(ctx,found->handle) : 0u);
         break;
       }
     }
@@ -42782,84 +43037,9 @@ aaudio_write_retry:
      * which a caller cannot tell from a legitimate zero. AT_RANDOM in particular
      * has to be sixteen real bytes: libraries seed from them, and a null pointer
      * there is a crash on a device. */
-    uint64_t v = 0;
     bool present = true;
-    switch (r0) {
-    case 3u:                       /* AT_PHDR */
-    case 4u:                       /* AT_PHENT */
-    case 5u:                       /* AT_PHNUM */
-    case 9u: {                     /* AT_ENTRY */
-      uint32_t parent, group, session;
-      bool execed = false;
-      guest_process_ids(guest_pid(), &parent, &group, &session, &execed);
-      present = !execed && ctx.app_phdr;
-      if (present) {
-        if (r0 == 3u) v = ctx.app_phdr;
-        else if (r0 == 4u) v = ctx.app_phent;
-        else if (r0 == 5u) v = ctx.app_phnum;
-        else v = ctx.app_entry;
-      }
-      break;
-    }
-    case 7u: {                      /* AT_BASE */
-      uint32_t parent, group, session;
-      bool execed = false;
-      guest_process_ids(guest_pid(), &parent, &group, &session, &execed);
-      /* An exec image entered through Lunaria's loader has AT_BASE = 0
-       * on its initial stack. An app process inherits the interpreter
-       * mapping from the zygote. */
-      if (!execed) v = ctx.interpreter_base;
-      present = execed || v != 0;
-      break;
-    }
-    case 6u:
-      v = 4096u;
-      break;                     /* AT_PAGESZ */
-    case 11u:
-    case 12u:
-      v = 10000u;
-      break;          /* AT_UID / AT_EUID */
-    case 13u:
-    case 14u:
-      v = 10000u;
-      break;          /* AT_GID / AT_EGID */
-    case 17u:
-      v = 100u;
-      break;                      /* AT_CLKTCK */
-    case 23u:
-      v = 0u;
-      break;                        /* AT_SECURE */
-    case 16u:                                       /* AT_HWCAP */
-      v = ctx.is_arm64 ? 0x000000FFull   /* fp,asimd,…,crc32 */
-          : 0x0017B0D7ull;  /* ARMv7 + NEON */
-      break;
-    case 26u:
-      v = 0u;
-      break;                        /* AT_HWCAP2 */
-    case 25u: {                                     /* AT_RANDOM */
-      static GuestVA rnd_va = 0;
-      if (!rnd_va) {
-        const uint32_t backing = arm_malloc(ctx, 16u);
-        if (backing) {
-          rnd_va = ctx.is_arm64 ? a64_guest_va(backing)
-                   : (GuestVA)backing;
-          if (uint8_t *seed = ctx.mem.ptr(rnd_va))
-            for (int i = 0; i < 16; ++i)
-              seed[i] = (uint8_t)(rand() & 0xff);
-        }
-      }
-      v = rnd_va;
-      present = rnd_va != 0;
-      break;
-    }
-    default:
-      present = false;
-      break;
-    }
-    if (!present) {
-      arm_set_errno(ctx, ENOENT);
-      v = 0;
-    }
+    const uint64_t v = guest_auxv_value(ctx, r0, &present);
+    if (!present) arm_set_errno(ctx, ENOENT);
     static int ga = 0;
     if (ga++ < 6)
       fprintf(stderr, "[arm_exec] getauxval(%" PRIu64 ") -> 0x%llx%s (%s)\n",
@@ -44015,6 +44195,8 @@ aaudio_write_retry:
       for (uint32_t i = 0; i < r0; ++i) {
         GLuint guest = ctx.mem.read32(r1 + i * 4u);
         g_gl_media_owned_tex.erase(guest);
+        g_gl_media_rejected_tex.erase(guest);
+        g_gl_tex_size.erase(guest);
         auto external = g_gl_external_backing.find(guest);
         if (external != g_gl_external_backing.end()) {
           GLuint backing = external->second;
@@ -44624,6 +44806,7 @@ aaudio_write_retry:
       {
         static const char *kExternal = "samplerExternalOES";
         bool rewrote = false;
+        if (lunaria_env("LUNARIA_DBG_VID") && src.find("textureCoord")!=std::string::npos) fprintf(stderr,"[viddbg] SHADER>>>\n%s\n<<<\n",src.c_str());
         for (size_t at = src.find(kExternal); at != std::string::npos;
              at = src.find(kExternal, at)) {
           src.replace(at, strlen(kExternal), "sampler2D");
@@ -44902,6 +45085,7 @@ aaudio_write_retry:
   case SVC_GL_Uniform4fv: {
     const GLfloat *uv = (r2 && pfn_glUniform4fv)
                         ? (const GLfloat*)ctx.mem.ptr(r2) : nullptr;
+    if (uv && r1==1 && lunaria_env("LUNARIA_DBG_VID")) { static std::set<std::string> seen; GLint prog=0; if (pfn_glGetIntegerv) pfn_glGetIntegerv(0x8B8D,&prog); char k[160]; snprintf(k,sizeof k,"p%d l%d %g %g %g %g",prog,(int)r0,uv[0],uv[1],uv[2],uv[3]); if (seen.size()<400 && seen.insert(k).second && (uv[1]!=1.f||uv[0]!=1.f)) fprintf(stderr,"[viddbg] U4 %s lr=0x%08x\n",k,(unsigned)lr); if (prog==4 && uv[0]==1.f && uv[1]==0.f) { static int bt; if (bt++<2) { uint64_t fp=regs[29]; for (int i=0;i<10 && fp;i++){ uint64_t l=ctx.mem.read64(fp+8); fprintf(stderr,"[viddbg]   bt%d lr=0x%llx (off in libunity 0x%llx)\n",i,(unsigned long long)l,(unsigned long long)(l-0x118a0000ull)); fp=ctx.mem.read64(fp);} } } }
     if (g_guest_egl_swap_count <= 2 && uv) {
       static int u4n = 0;
       if (u4n++ < 48) {
@@ -44933,6 +45117,7 @@ aaudio_write_retry:
   case SVC_GL_UniformMatrix4fv: {
     if (pfn_glUniformMatrix4fv && r3) {
       const GLfloat *m = (const GLfloat*)ctx.mem.ptr(r3);
+      if (lunaria_env("LUNARIA_DBG_VID") && m[5]==-1.f && m[13]==1.f) { static int n; if (n++<5) fprintf(stderr,"[viddbg] UniformMatrix4fv loc=%d cnt=%d transpose=%d\n",(int)r0,(int)r1,(int)r2); }
       static int mm4log = 0;
       static const char *const trace_matrix = lunaria_env("LUNARIA_TRACE_MATRIX");
       static const bool trace_cam = lunaria_env("LUNARIA_TRACE_CAM") != nullptr;
@@ -45039,6 +45224,7 @@ aaudio_write_retry:
       }
       break;
     }
+    dbg_vid_draw("DrawArrays",(long)(int)r2); dbg_vid_p13("DrawArrays",(long)(int)r2); dbg_vid_frame("DA",(long)(int)r2); dbg_vid_uniforms();
     gldraw_trace_texture("DrawArrays");
     // Drain sticky errors so we attribute INVALID_* to this draw, not a prior Tex/Map call that Unity never polled.
     if (gldraw_traced() && pfn_glGetError) {
@@ -45057,6 +45243,7 @@ aaudio_write_retry:
       ArmLockDropped gl_unlocked;   /* see SVC_GL_Flush */
       pfn_glDrawArrays((GLenum)r0,(GLint)r1,(GLsizei)r2);
     }
+    dbg_vid_dump_after("DA");
     gl_trace_fb0_draw_after();
     if (gldraw_traced() && pfn_glGetError) {
       GLenum e = pfn_glGetError();
@@ -45077,6 +45264,7 @@ aaudio_write_retry:
   case SVC_GL_DrawElements:
     // r0=mode r1=count r2=type r3=indices_va (IBO bound -> byte offset)
     ++g_gl_draw_count;
+    dbg_vid_draw("DrawElements",(long)(int)r1); dbg_vid_p13("DrawElements",(long)(int)r1); dbg_vid_frame("DE",(long)(int)r1); dbg_vid_uniforms();
     gldraw_trace_texture("DrawElements");
     if (gldraw_traced() && pfn_glGetError) {
       GLenum pre;
@@ -45160,6 +45348,8 @@ aaudio_write_retry:
           pfn_glDrawElements((GLenum)r0,(GLsizei)r1,(GLenum)r2,
                              idx);
         }
+        dbg_vid_dump_after("DE");
+        if (g_dbg_vid_started && lunaria_env("LUNARIA_DBG_VID")) { GLint pg=0; pfn_glGetIntegerv(0x8B8D,&pg); GLint vp[4]; pfn_glGetIntegerv(0x0BA2,vp); static int rbn; if (pg==13 && vp[2]==2340 && rbn++==3) { int w=2340,h=1080; std::vector<uint8_t> px((size_t)w*h*4); pfn_glFinish(); typedef void (*PFr)(GLint,GLint,GLsizei,GLsizei,GLenum,GLenum,void*); ((PFr)eglGetProcAddress("glReadPixels"))(0,0,w,h,0x1908,0x1401,px.data()); FILE*fp=fopen("/tmp/vidrt13.ppm","wb"); if(fp){fprintf(fp,"P6 %d %d 255\n",w,h); for(int i=0;i<w*h;i++) fwrite(&px[i*4],1,3,fp); fclose(fp);} fprintf(stderr,"[viddbg] RT readback written\n"); } }
       }
       if (g_guest_egl_swap_count <= 3) {
         GLenum e = pfn_glGetError ? pfn_glGetError() : 0;
@@ -45393,6 +45583,7 @@ aaudio_write_retry:
   case SVC_GL_Uniform4f: {
     // (loc, v0,v1,v2,v3) — A64: x4 holds bits of 5th float; A32: [sp]
     uint32_t v3 = ctx.is_arm64 ? regs[4] : ctx.mem.read32(regs[13]);
+    if (g_dbg_vid_started && lunaria_env("LUNARIA_DBG_VID")) { static int n; if (n++<20) { GLint prog=0; pfn_glGetIntegerv(0x8B8D,&prog); fprintf(stderr,"[viddbg] Uniform4f prog=%d loc=%d %g %g %g %g (raw %08x %08x %08x %08x)\n",prog,(int)r0,rf(r1),rf(r2),rf(r3),rf(v3),(unsigned)r1,(unsigned)r2,(unsigned)r3,v3);} }
     if (pfn_glUniform4f) pfn_glUniform4f((GLint)r0, rf(r1), rf(r2), rf(r3), rf(v3));
     break;
   }
@@ -69554,6 +69745,89 @@ extern "C" int arm_exec_a32_image_start(uint32_t entry, uint32_t sp) {
   return arm_exec_a32_image_call(entry, 0, 0, 0, 0, &result) ? -1 : result;
 }
 
+/* Image loaders request a preferred guest address without replacing host mappings. */
+extern "C" uint64_t arm_exec_a64_image_allocate(uint64_t hint, uint64_t size,
+    uint64_t mask, uint32_t prot, int anywhere) {
+  if (!size || (size & 4095) || (mask & (mask+1)) || mask > UINT64_MAX - size ||
+      (prot & ~7u) || (!anywhere && (!a64_va_usable((void *)hint, size) || (hint & mask))))
+    return 0;
+  const uint64_t reserve = size + (anywhere ? mask & ~UINT64_C(4095) : 0);
+  // iPhoneOS class pointers and the Mach VM map share a 36-bit address space.
+  constexpr GuestVA limit = 0xfc0000000ull;
+  GuestVA top = limit, base = 0;
+  if (reserve > limit - A64_GUEST_SIZE) return 0;
+  if (hint > limit-reserve) {
+    if (!anywhere) return 0;
+    hint = 0;
+  }
+  while (!base) {
+    GuestVA candidate = hint ? hint : a64_topdown_gap(reserve, top, A64_GUEST_SIZE);
+    if (!candidate) return 0;
+    base = a64_va_map(candidate, reserve, prot);
+    if (base == candidate) break;
+    if (base) a64_map_remove(base, base+reserve, true);
+    if (!anywhere) return 0;
+    if (!hint) top = candidate;
+    hint = base = 0;
+  }
+  GuestVA address = (base+mask) & ~mask;
+  if (address != base) a64_map_remove(base, address, true);
+  if (address+size < base+reserve) a64_map_remove(address+size, base+reserve, true);
+  return address;
+}
+
+/* Keep MAP_FIXED confined to a reservation in the guest address space. */
+extern "C" uint64_t arm_exec_a64_image_mmap_file(uint64_t hint, uint64_t size, unsigned prot,
+    int shared, int fixed, int fd, uint64_t offset) {
+  uint64_t base = hint;
+  bool reserved = false;
+  if (fixed) {
+    if (!a64_va_usable((void *)base, size) || base + size < base) return 0;
+    std::shared_lock<std::shared_mutex> lock(g_a64_maps_mu);
+    for (GuestVA cursor = base; cursor < base + size;) {
+      const A64Mapping *mapping = a64_find_locked(cursor);
+      if (!mapping || !mapping->owned) break;
+      cursor = std::min(mapping->hi, base + size);
+      if (cursor == base + size) reserved = true;
+    }
+  } else {
+    base = arm_exec_a64_image_allocate(hint, size, 16383, 0, 1);
+    if (!base) return 0;
+    reserved = true;
+  }
+  const int flags = (shared ? LUNA_MAP_SHARED : LUNA_MAP_PRIVATE) |
+                    (reserved ? LUNA_MAP_FIXED : LUNA_MAP_NOREPLACE);
+  GuestVA result = a64_va_mmap_file(base, size, prot, flags, fd, offset);
+  if (!result && !fixed) a64_map_remove(base, base + size, true);
+  return result;
+}
+
+extern "C" int arm_exec_a64_image_file(uint64_t address, uint64_t size, unsigned prot,
+    int fd, uint64_t offset) {
+  if (!size || ((address | size | offset) & 4095u) || (prot & ~7u) ||
+      offset > INT64_MAX || !a64_va_usable((void *)address, size)) return -1;
+  return a64_va_mmap_file(address, size, prot, LUNA_MAP_PRIVATE | LUNA_MAP_NOREPLACE,
+                          fd, offset) == address ? 0 : -1;
+}
+
+extern "C" int arm_exec_a64_image_segment(uint64_t address, uint64_t size,
+    uint32_t protection, const uint8_t *bytes, size_t length) {
+  if (!a64_va_usable((void *)address, size) || (address & 4095) ||
+      !size || length > size || (protection & ~7u)) return -1;
+  GuestVA mapped = a64_va_map(address, size, protection);
+  if (!mapped) return -1;
+  if (mapped != address) {
+    a64_map_remove(mapped, mapped + ((size + 4095) & ~UINT64_C(4095)), true);
+    return -1;
+  }
+  memcpy((void *)mapped, bytes, length);
+  return 0;
+}
+
+extern "C" void arm_exec_a64_image_unmap(uint64_t address, uint64_t size) {
+  a64_map_remove(address, address + ((size + 4095) & ~UINT64_C(4095)), true);
+}
+
 extern "C" int arm_exec_a32_image_segment(void *path, uint32_t address,
     uint32_t size, uint32_t protection, const uint8_t *bytes,
     uint32_t file_size, uint32_t file_offset) {
@@ -70375,6 +70649,13 @@ extern "C" void arm_exec_sync_mono_domain_slot(void) {
 
 extern "C" int arm_exec_host_egl_init(void) {
   return init_host_egl() ? 1 : 0;
+}
+/* The host display and config, for renderers that own their GL context (host Metal). */
+extern "C" int arm_exec_host_egl_handles(void **display, void **config) {
+  if (g_egl_dpy == EGL_NO_DISPLAY || !g_egl_cfg) return 0;
+  *display = (void *)g_egl_dpy;
+  *config = (void *)g_egl_cfg;
+  return 1;
 }
 extern "C" int arm_exec_host_activity_egl_init(void) {
   bool pbuffer = lunaria_env("LUNARIA_PBUFFER") && lunaria_env("LUNARIA_PBUFFER")[0] != '0';
@@ -71563,8 +71844,8 @@ public:
     Arm64Callbacks *self = running;
     if (!self || !self->jit64) return;
     Dynarmic::A64::Jit *j = self->jit64;
-    fprintf(stderr, "[arm64]   regs (%s) tid=%u sp=0x%llx pc=0x%llx\n",
-            why, g_current_tid, (unsigned long long)j->GetSP(),
+    fprintf(stderr, "[arm64]   regs (%s) pid=%d tid=%u sp=0x%llx pc=0x%llx\n",
+            why, (int)getpid(), g_current_tid, (unsigned long long)j->GetSP(),
             (unsigned long long)j->GetPC());
     for (int i = 0; i < 31; i += 4) {
       fprintf(stderr, "[arm64]  ");
@@ -71573,6 +71854,18 @@ public:
                 (unsigned long long)j->GetRegister((size_t)k));
       fprintf(stderr, "\n");
     }
+    /* The AArch64 frame chain: each frame is {previous x29, return address}. */
+    fprintf(stderr, "[arm64]   frames: lr=0x%llx", (unsigned long long)j->GetRegister(30));
+    for (uint64_t fp = j->GetRegister(29), n = 0; fp && !(fp & 15) && n < 16; ++n) {
+      GuestVA bad = fp;
+      uint64_t frame[2];
+      if (a64_access_fault_for_prot(fp, 16u, 1u, &bad)) break;
+      memcpy(frame, (const void *)fp, sizeof frame);
+      fprintf(stderr, " 0x%llx", (unsigned long long)frame[1]);
+      if (frame[0] <= fp) break;
+      fp = frame[0];
+    }
+    fprintf(stderr, "\n");
     /* The instructions around pc, to disassemble offline (e.g. `llvm-mc --disassemble`). */
     if (self->ctx) {
       /* LUNARIA_FAULT_CODE_OFFSET=<bytes from pc> shifts the window, e.g. to a branch target. */
@@ -74923,6 +75216,21 @@ a64_hooks_done:
                 (unsigned long long)x0, (unsigned long long)x1,
                 (unsigned long long)x2, (unsigned long long)x30,
                 (long long)ret, eno);
+        if (svc_no) {
+          const char *sn = svc_symbol_name(svc_no);
+          static const char *const path_first[] = { "fopen", "access", "opendir", "stat", "lstat",
+            "open", "readlink", "dlopen", "getenv", "__system_property_get", "statfs", "fopen64",
+            "stat64", "lstat64", "open64", "realpath", nullptr };
+          for (int pi = 0; sn && path_first[pi]; pi++)
+            if (!strcmp(sn, path_first[pi])) {
+              if (x0 > 0x10000 && x0 < 0x7fffffffffffull)
+                fprintf(stderr, "[svc-ret]   %s(\"%.200s\")\n", sn, ctx->mem.cstr((GuestVA)x0));
+              break;
+            }
+        }
+        if (svc_no && !strcmp(svc_symbol_name(svc_no), "dlsym") && x1 > 0x10000 && x1 < 0x7fffffffffffull)
+          fprintf(stderr, "[svc-ret]   dlsym(handle=0x%llx, \"%.200s\")\n", (unsigned long long)x0,
+                  ctx->mem.cstr((GuestVA)x1));
         if (svc_no && ret && !strcmp(svc_symbol_name(svc_no), "realpath"))
           fprintf(stderr, "[svc-ret]   realpath -> %.300s\n", ctx->mem.cstr((GuestVA)ret));
         /* What a raw stat or readlink handed back: integrity code compares these fields
@@ -75177,6 +75485,382 @@ a64_hooks_done:
 };
 
 thread_local Arm64Callbacks *Arm64Callbacks::running = nullptr;
+
+/* Start an A64 interpreter image with the register state supplied by its
+ * process loader. System calls follow that loader's ABI. */
+extern "C" void *arm_exec_a64_image_pointer(uint64_t address, size_t size, unsigned prot) {
+  if (address < A64_GUEST_SIZE || a64_is_guest_va(address) || !size ||
+      address + size < address || a64_mapped_span(address) < size) return nullptr;
+  GuestVA fault;
+  if (a64_access_fault_for_prot(address, size, prot, &fault)) return nullptr;
+  return (void *)(uintptr_t)address;
+}
+
+extern "C" int arm_exec_a64_image_protect(uint64_t address, uint64_t length, unsigned prot) {
+  bool changed = false;
+  if (a64_map_set_prot(address, address + length, prot, &changed)) return errno;
+  if (changed) Arm64Callbacks::running->jit64->InvalidateCacheRange(address, length);
+  return 0;
+}
+
+struct ImageThread64 {
+  std::array<uint64_t, 31> regs{};
+  std::array<Dynarmic::A64::Vector, 32> vectors{};
+  uint64_t pc{}, sp{}, tls{};
+  uint32_t pstate{}, fpcr{}, fpsr{}, wait_port{};
+  bool exited{}, parked{};
+  uint32_t suspend_count{};
+  bool yielded{};
+  bool runnable() const { return !exited && !parked && !wait_port && !suspend_count; }
+};
+static std::vector<ImageThread64> image_threads64;
+static size_t image_current64;
+
+extern "C" uint32_t arm_exec_a64_image_tid(void) {
+  return (uint32_t)image_current64 + 1;
+}
+
+static bool image_other_runnable64() {
+  for (size_t i = 0; i < image_threads64.size(); ++i)
+    if (i != image_current64 && image_threads64[i].runnable()) return true;
+  return false;
+}
+
+extern "C" void arm_exec_a64_image_yield(void) {
+  if (!image_other_runnable64()) return;
+  image_threads64[image_current64].yielded = true;
+  Arm64Callbacks::running->jit64->HaltExecution();
+}
+
+extern "C" int arm_exec_a64_image_suspend(uint32_t tid, int resume) {
+  if (!tid || tid > image_threads64.size() || image_threads64[tid-1].exited) return 37;
+  auto &thread = image_threads64[tid-1];
+  if (resume) {
+    if (!thread.suspend_count) return 5;
+    --thread.suspend_count;
+  } else {
+    if (thread.suspend_count == UINT32_MAX) return 3;
+    ++thread.suspend_count;
+    if (tid == image_current64+1) Arm64Callbacks::running->jit64->HaltExecution();
+  }
+  return 0;
+}
+
+extern "C" int arm_exec_a64_image_registers(uint32_t tid, uint64_t regs[31],
+    uint64_t *sp, uint64_t *pc, uint32_t *pstate) {
+  if (!tid || tid > image_threads64.size()) return -1;
+  const auto &thread = image_threads64[tid-1];
+  if (thread.exited) return -1;
+  if (tid-1 == image_current64) {
+    auto *jit = Arm64Callbacks::running->jit64;
+    auto current = jit->GetRegisters();
+    std::copy(current.begin(), current.end(), regs);
+    *sp = jit->GetSP();
+    *pc = jit->GetPC();
+    *pstate = jit->GetPstate();
+  } else {
+    std::copy(thread.regs.begin(), thread.regs.end(), regs);
+    *sp = thread.sp;
+    *pc = thread.pc;
+    *pstate = thread.pstate;
+  }
+  return 0;
+}
+
+extern "C" int arm_exec_a64_image_thread(uint64_t entry, uint64_t sp,
+    const uint64_t args[6], uint64_t tls) {
+  if (image_threads64.empty() || image_threads64.size() >= INT_MAX) return -1;
+  ImageThread64 thread{};
+  thread.pc = entry;
+  thread.sp = sp;
+  thread.tls = tls;
+  std::copy_n(args, 6, thread.regs.begin());
+  image_threads64.push_back(thread);
+  return (int)image_threads64.size();
+}
+
+extern "C" void arm_exec_a64_image_restart(uint32_t tid, uint64_t entry, uint64_t sp,
+                                            const uint64_t args[6], uint64_t tls) {
+  auto &thread = image_threads64.at(tid - 1);
+  uint32_t suspend_count = thread.suspend_count;
+  thread = {};
+  thread.suspend_count = suspend_count;
+  thread.pc = entry;
+  thread.sp = sp;
+  thread.tls = tls;
+  std::copy_n(args, 6, thread.regs.begin());
+}
+
+extern "C" void arm_exec_a64_image_wait_port(uint32_t port) {
+  image_threads64[image_current64].wait_port = port;
+}
+
+extern "C" void arm_exec_a64_image_wake_port(uint32_t port) {
+  for (auto &thread : image_threads64)
+    if (thread.wait_port == port) thread.wait_port = 0;
+}
+
+using ImageTrap64 = int (*)(unsigned, uint64_t *, uint32_t *, uint64_t *);
+class ImageCallbacks64 final : public Arm64Callbacks {
+public:
+  ImageTrap64 trap;
+  uint64_t thread_pointer = 0;
+  uint64_t ro_base;
+  const uint8_t *ro_bytes;
+  size_t ro_length;
+  template<class T> bool read_rom(uint64_t va, T &value) const {
+    uint64_t offset = va - ro_base;
+    if (offset > ro_length || sizeof value > ro_length - offset) return false;
+    memcpy(&value, ro_bytes + offset, sizeof value);
+    return true;
+  }
+  uint8_t MemoryRead8(uint64_t va) override {
+    uint8_t value;
+    return read_rom(va, value) ? value : Arm64Callbacks::MemoryRead8(va);
+  }
+  uint16_t MemoryRead16(uint64_t va) override {
+    uint16_t value;
+    return read_rom(va, value) ? value : Arm64Callbacks::MemoryRead16(va);
+  }
+  uint32_t MemoryRead32(uint64_t va) override {
+    uint32_t value;
+    return read_rom(va, value) ? value : Arm64Callbacks::MemoryRead32(va);
+  }
+  uint64_t MemoryRead64(uint64_t va) override {
+    uint64_t value;
+    return read_rom(va, value) ? value : Arm64Callbacks::MemoryRead64(va);
+  }
+  Dynarmic::A64::Vector MemoryRead128(uint64_t va) override {
+    Dynarmic::A64::Vector value;
+    return read_rom(va, value) ? value : Arm64Callbacks::MemoryRead128(va);
+  }
+  bool stopped = false;
+  int status = -1;
+  void CallSVC(uint32_t immediate) override {
+    auto regs = jit64->GetRegisters();
+    uint32_t flags = jit64->GetPstate();
+    brk_poll();
+    int action = trap(immediate, regs.data(), &flags, &thread_pointer);
+    if (action == 3) { /* workqueue continuation on the current thread */
+      const auto &in = image_threads64[image_current64];
+      jit64->SetRegisters(in.regs);
+      jit64->SetPC(in.pc);
+      jit64->SetSP(in.sp);
+      jit64->SetPstate(in.pstate);
+      jit64->SetVectors(in.vectors);
+      jit64->SetFpcr(in.fpcr);
+      jit64->SetFpsr(in.fpsr);
+      jit64->ClearExclusiveState();
+      thread_pointer = in.tls;
+      jit64->HaltExecution();
+    } else if (action == 4) {
+      image_threads64[image_current64].parked = true;
+      jit64->HaltExecution();
+    } else if (action == 2) {
+      image_threads64[image_current64].exited = true;
+      jit64->HaltExecution();
+    } else if (image_threads64[image_current64].wait_port) {
+      // Retry the receive with its original arguments after a sender wakes it.
+      jit64->SetPC(jit64->GetPC() - 4);
+      jit64->HaltExecution();
+    } else if (action) {
+      stopped = true;
+      if (action > 0) status = (int)regs[0];
+      jit64->HaltExecution();
+    } else {
+      jit64->SetRegisters(regs);
+      jit64->SetPstate(flags);
+    }
+  }
+  /* LUNARIA_A64_BREAK=<address>: a one-shot debugger breakpoint. The first hit dumps the registers
+   * and the 128 bytes at register LUNARIA_A64_BREAK_DUMP (default x19), then the instruction runs. */
+  static inline uint64_t brk_addr = 0;
+  static inline uint32_t brk_orig = 0;
+  static inline bool brk_armed = false;
+  static inline bool brk_step = false;
+  static void brk_poll() {
+    if (brk_armed) return;
+    static const uint64_t want = (uint64_t)lunaria_env_long("LUNARIA_A64_BREAK", 0);
+    if (!want) return;
+    GuestVA bad = want;
+    if (a64_access_fault_for_prot(want, 4u, 1u, &bad)) return;
+    const uint64_t page = want & ~UINT64_C(16383);
+    memcpy(&brk_orig, (const void *)want, 4);
+    /* The image may not be mapped yet: arm only once the expected instruction is there. */
+    if (brk_orig != (uint32_t)lunaria_env_long("LUNARIA_A64_BREAK_WORD", 0)) return;
+    if (arm_exec_a64_image_protect(page, 16384, 3)) return;
+    const uint32_t brk = 0xd4200000; /* BRK #0 */
+    memcpy((void *)want, &brk, 4);
+    arm_exec_a64_image_protect(page, 16384, 5);
+    brk_addr = want;
+    brk_armed = true;
+    fprintf(stderr, "[arm64] breakpoint armed at %#llx (was %08x)\n", (unsigned long long)want, brk_orig);
+  }
+  void ExceptionRaised(uint64_t pc, Dynarmic::A64::Exception ex) override {
+    if (brk_armed && brk_addr && pc == brk_addr && ex == Dynarmic::A64::Exception::Breakpoint) {
+      static long skip = lunaria_env_long("LUNARIA_A64_BREAK_SKIP", 0);
+      if (skip > 0) { /* run this instruction, then plant the breakpoint again */
+        --skip;
+        fprintf(stderr, "[arm64] breakpoint skip: x0=%#llx x19=%#llx lr=%#llx\n", (unsigned long long)jit64->GetRegister(0), (unsigned long long)jit64->GetRegister(19), (unsigned long long)jit64->GetRegister(30));
+        const uint64_t page = pc & ~UINT64_C(16383);
+        arm_exec_a64_image_protect(page, 16384, 3);
+        memcpy((void *)pc, &brk_orig, 4);
+        arm_exec_a64_image_protect(page, 16384, 5);
+        jit64->InvalidateCacheRange(pc, 4);
+        jit64->SetPC(pc);
+        brk_step = true;
+        jit64->HaltExecution();
+        return;
+      }
+      dump_regs("breakpoint");
+      for (int v = 0; v < 4; ++v) {
+        const auto q = jit64->GetVectors()[(size_t)v];
+        double d; memcpy(&d, &q[0], 8);
+        fprintf(stderr, "[arm64]   d%d=%g (%016llx)\n", v, d, (unsigned long long)q[0]);
+      }
+      const long reg = lunaria_env_long("LUNARIA_A64_BREAK_DUMP", 19);
+      const uint64_t at = lunaria_env_long("LUNARIA_A64_BREAK_ADDR", 0) ? (uint64_t)lunaria_env_long("LUNARIA_A64_BREAK_ADDR", 0) : jit64->GetRegister((size_t)reg);
+      GuestVA bad = at;
+      const unsigned len = (unsigned)lunaria_env_long("LUNARIA_A64_BREAK_LEN", 128);
+      if (!a64_access_fault_for_prot(at, len, 1u, &bad)) {
+        fprintf(stderr, "[arm64]   x%ld ->", reg);
+        for (unsigned i = 0; i < len; i += 4) {
+          uint32_t w;
+          memcpy(&w, (const void *)(at + i), 4);
+          fprintf(stderr, "%s%08x", i % 32 ? " " : "\n[arm64]    ", w);
+        }
+        fprintf(stderr, "\n");
+      }
+      const uint64_t page = pc & ~UINT64_C(16383);
+      arm_exec_a64_image_protect(page, 16384, 3);
+      memcpy((void *)pc, &brk_orig, 4);
+      arm_exec_a64_image_protect(page, 16384, 5);
+      jit64->InvalidateCacheRange(pc, 4);
+      jit64->SetPC(pc);
+      brk_addr = 0;
+      jit64->HaltExecution();
+      return;
+    }
+    if (ex == Dynarmic::A64::Exception::Yield || ex == Dynarmic::A64::Exception::WaitForEvent ||
+        ex == Dynarmic::A64::Exception::SendEvent || ex == Dynarmic::A64::Exception::SendEventLocal)
+      return;
+    fprintf(stderr, "[image] ARM64 exception %u at %#llx\n", (unsigned)ex, (unsigned long long)pc);
+    stopped = true;
+    jit64->HaltExecution();
+  }
+};
+
+/* The image window is identity mapped (guest address == host address) with real host protections, so
+ * guest loads and stores run as plain host accesses; an access the host refuses faults into the
+ * callbacks, which apply the guest's own rules. */
+static void a64_image_fastmem(Dynarmic::A64::UserConfig &cfg) {
+  const char *e = lunaria_env("LUNARIA_A64_FASTMEM");
+  if (e && (e[0] == '0' || e[0] == 'n')) return;
+  cfg.fastmem_pointer = 0;
+  cfg.fastmem_address_space_bits = 64;
+  cfg.silently_mirror_fastmem = false;
+  cfg.recompile_on_fastmem_failure = false;
+  const char *xe = lunaria_env("LUNARIA_A64_FASTMEM_EXCLUSIVE");
+  cfg.fastmem_exclusive_access = !(xe && (xe[0] == '0' || xe[0] == 'n'));
+  cfg.recompile_on_exclusive_fastmem_failure = true;
+}
+
+extern "C" int arm_exec_a64_image_start(uint64_t entry, uint64_t sp, ImageTrap64 trap, int (*poll_events)(int),
+    uint64_t ro_base, const uint8_t *ro_bytes, size_t ro_length) {
+  ArmExecCtx context;
+  ImageCallbacks64 callbacks;
+  callbacks.ctx = &context;
+  callbacks.trap = trap;
+  callbacks.ro_base = ro_base;
+  callbacks.ro_bytes = ro_bytes;
+  callbacks.ro_length = ro_length;
+  Dynarmic::A64::UserConfig config;
+  config.callbacks = &callbacks;
+  // Apple ARM64 system libraries use overlapping STLXR data/status registers.
+  config.define_unpredictable_behaviour = true;
+  config.tpidrro_el0 = &callbacks.thread_pointer;
+  config.processor_id = EXCL_ID_MAIN;
+  config.global_monitor = &context.excl_mon;
+  config.enable_cycle_counting = true;
+  config.check_halt_on_memory_access = true;
+  a64_image_fastmem(config);
+  config.code_cache_size = a64_code_cache_size();
+  Dynarmic::A64::Jit jit(config);
+  callbacks.jit64 = &jit;
+  jit.SetPC(entry);
+  jit.SetSP(sp);
+  Arm64Callbacks *previous = Arm64Callbacks::running;
+  Arm64Callbacks::running = &callbacks;
+  image_threads64.resize(1);
+  image_current64 = 0;
+  while (!callbacks.stopped) {
+    callbacks.ticks_remaining = image_threads64.size() == 1 ? 50000000 : 100000;
+    auto reason = jit.Run();
+    if (ImageCallbacks64::brk_step) { /* step over the removed breakpoint, then plant it again */
+      ImageCallbacks64::brk_step = false;
+      const uint64_t at = jit.GetPC();
+      jit.Step();
+      const uint64_t page = at & ~UINT64_C(16383);
+      const uint32_t brk = 0xd4200000;
+      arm_exec_a64_image_protect(page, 16384, 3);
+      memcpy((void *)at, &brk, 4);
+      arm_exec_a64_image_protect(page, 16384, 5);
+      jit.InvalidateCacheRange(at, 4);
+      continue;
+    }
+    if (Dynarmic::Has(reason, Dynarmic::HaltReason::MemoryAbort) || g_a64_fault.valid) {
+      fprintf(stderr, "[image] ARM64 memory fault at %#llx pc=%#llx\n",
+              (unsigned long long)g_a64_fault.addr, (unsigned long long)jit.GetPC());
+      callbacks.dump_regs("ARM64 image fault");
+      break;
+    }
+    if (callbacks.stopped) break;
+    /* Polling can immediately reuse this worker after workq_kernreturn.
+     * Save its old context before a new workqueue upcall can replace it. */
+    auto &out = image_threads64[image_current64];
+    out = {jit.GetRegisters(), jit.GetVectors(), jit.GetPC(), jit.GetSP(),
+           callbacks.thread_pointer, jit.GetPstate(), jit.GetFpcr(), jit.GetFpsr(), out.wait_port, out.exited, out.parked, out.suspend_count, out.yielded};
+    if (poll_events(0) < 0) break;
+    if (image_threads64.size() > 1 || !image_threads64[image_current64].runnable()) {
+      size_t prev = image_current64;
+      do {
+        do {
+          image_current64 = (image_current64 + 1) % image_threads64.size();
+        } while (!image_threads64[image_current64].runnable() && image_current64 != prev);
+      } while (!image_threads64[image_current64].runnable() && poll_events(1) > 0);
+      if (!image_threads64[image_current64].runnable()) {
+        if (std::all_of(image_threads64.begin(), image_threads64.end(),
+                        [](const ImageThread64 &thread) { return thread.exited; })) callbacks.status = 0;
+        else {
+          fprintf(stderr, "[image] all live ARM64 threads waiting for guest IPC (pid %d):", (int)getpid());
+          for (size_t t = 0; t < image_threads64.size(); ++t)
+            if (!image_threads64[t].exited) fprintf(stderr, " [%zu] wait=%#x pc=%#llx", t, image_threads64[t].wait_port,
+                                                    (unsigned long long)image_threads64[t].pc);
+          fputc('\n', stderr);
+        }
+        break;
+      }
+      auto &in = image_threads64[image_current64];
+      if (in.yielded) {
+        in.regs[0] = image_other_runnable64();
+        in.yielded = false;
+      }
+      jit.SetRegisters(in.regs);
+      jit.SetVectors(in.vectors);
+      jit.SetPC(in.pc);
+      jit.SetSP(in.sp);
+      jit.SetPstate(in.pstate);
+      jit.SetFpcr(in.fpcr);
+      jit.SetFpsr(in.fpsr);
+      jit.ClearExclusiveState();
+      callbacks.thread_pointer = in.tls;
+    }
+  }
+  image_threads64.clear();
+  Arm64Callbacks::running = previous;
+  return callbacks.status;
+}
+
 // Let ArmMemory's diagnostics reach the register file (declared far above).
 static const bool g_a64_regdump_installed =
   (g_a64_regdump = &Arm64Callbacks::dump_regs, true);
@@ -80933,6 +81617,88 @@ extern "C" int arm64_exec_context_init(struct jvm *jvm) {
  * substitute for a second process where one is genuinely required. */
 
 // Linux auxiliary-vector entries the crt and libc actually read.
+/* One auxv entry of the emulated process: shared by getauxval() and /proc/self/auxv so the
+ * two can never disagree.  Absent entries report present=false and 0. */
+static uint64_t guest_auxv_value(ArmExecCtx &ctx, uint64_t type, bool *present_out) {
+    uint64_t v = 0;
+    bool present = true;
+    switch (type) {
+    case 3u:                       /* AT_PHDR */
+    case 4u:                       /* AT_PHENT */
+    case 5u:                       /* AT_PHNUM */
+    case 9u: {                     /* AT_ENTRY */
+      uint32_t parent, group, session;
+      bool execed = false;
+      guest_process_ids(guest_pid(), &parent, &group, &session, &execed);
+      present = !execed && ctx.app_phdr;
+      if (present) {
+        if (type == 3u) v = ctx.app_phdr;
+        else if (type == 4u) v = ctx.app_phent;
+        else if (type == 5u) v = ctx.app_phnum;
+        else v = ctx.app_entry;
+      }
+      break;
+    }
+    case 7u: {                      /* AT_BASE */
+      uint32_t parent, group, session;
+      bool execed = false;
+      guest_process_ids(guest_pid(), &parent, &group, &session, &execed);
+      /* An exec image entered through Lunaria's loader has AT_BASE = 0
+       * on its initial stack. An app process inherits the interpreter
+       * mapping from the zygote. */
+      if (!execed) v = ctx.interpreter_base;
+      present = execed || v != 0;
+      break;
+    }
+    case 6u:
+      v = 4096u;
+      break;                     /* AT_PAGESZ */
+    case 11u:
+    case 12u:
+      v = 10000u;
+      break;          /* AT_UID / AT_EUID */
+    case 13u:
+    case 14u:
+      v = 10000u;
+      break;          /* AT_GID / AT_EGID */
+    case 17u:
+      v = 100u;
+      break;                      /* AT_CLKTCK */
+    case 23u:
+      v = 0u;
+      break;                        /* AT_SECURE */
+    case 16u:                                       /* AT_HWCAP */
+      v = ctx.is_arm64 ? 0x000000FFull   /* fp,asimd,…,crc32 */
+          : 0x0017B0D7ull;  /* ARMv7 + NEON */
+      break;
+    case 26u:
+      v = 0u;
+      break;                        /* AT_HWCAP2 */
+    case 25u: {                                     /* AT_RANDOM */
+      static GuestVA rnd_va = 0;
+      if (!rnd_va) {
+        const uint32_t backing = arm_malloc(ctx, 16u);
+        if (backing) {
+          rnd_va = ctx.is_arm64 ? a64_guest_va(backing)
+                   : (GuestVA)backing;
+          if (uint8_t *seed = ctx.mem.ptr(rnd_va))
+            for (int i = 0; i < 16; ++i)
+              seed[i] = (uint8_t)(rand() & 0xff);
+        }
+      }
+      v = rnd_va;
+      present = rnd_va != 0;
+      break;
+    }
+    default:
+      present = false;
+      break;
+    }
+  if (!present) v = 0;
+  if (present_out) *present_out = present;
+  return v;
+}
+
 enum {
   GUEST_AT_NULL = 0, GUEST_AT_PHDR = 3, GUEST_AT_PHENT = 4,
   GUEST_AT_PHNUM = 5, GUEST_AT_PAGESZ = 6, GUEST_AT_BASE = 7,

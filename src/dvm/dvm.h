@@ -143,6 +143,9 @@ struct lm_sink;
 dvm_ref dvm_surface_from_sink(struct dvm *vm, struct lm_sink *sink);
 /* Returns an owned sink reference, or NULL for a released/invalid Surface. */
 struct lm_sink *dvm_surface_acquire_sink(struct dvm *vm, dvm_ref surface);
+/* True for a Surface that stands for an app window (a SurfaceView's), false
+ * for one that feeds a SurfaceTexture or has no backing yet. */
+bool dvm_surface_is_window(struct dvm *vm, dvm_ref surface);
 /* Bind ContextImpl/LoadedApk before app construction; publish Application
  * after attachBaseContext and before providers/onCreate. */
 bool dvm_bind_application(struct dvm *vm, dvm_ref base, dvm_ref application);
@@ -934,6 +937,7 @@ void dvm_jni_show_activity(JNIEnv *env, jobject activity);
 struct lm_sink;
 jobject dvm_jni_surface_from_sink(JNIEnv *env, struct lm_sink *sink);
 struct lm_sink *dvm_jni_surface_acquire_sink(JNIEnv *env, jobject surface);
+bool dvm_jni_surface_is_window(JNIEnv *env, jobject surface);
 void dvm_jni_main_transaction(JNIEnv *env, bool begin);
 /* Names the platform code that is calling into Java on this thread -- "application.attach",
  * "activity.onCreate", ... (see the platform frames section of dvm_runtime.c) -- so the frames a device would show

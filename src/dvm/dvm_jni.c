@@ -354,8 +354,13 @@ bool dvm_jni_release_idle_wrapper(struct dvm *vm, dvm_ref ref, uint32_t host)
 static void bridge_record(jobject handle, dvm_ref source, bool direct)
 {
   struct bridge_frame *f = g_bridge_frame;
-  if (!f || !handle) return;
+  if (!handle) return;
   JNIEnv *env = current_env();
+  if (!f) {
+    /* Not inside a Java->native call: the native caller owns the handle as a local reference. */
+    if (env) jvm_mark_reclaimable(jnienv_get_jvm(env), handle);
+    return;
+  }
   if (env) jvm_mark_bridge_local(jnienv_get_jvm(env), handle);
   if (f->count == f->capacity) {
     size_t cap = f->capacity ? f->capacity * 2 : 16;
@@ -614,6 +619,7 @@ static void array_sync_back(struct dvm *vm, JNIEnv *env, jobject o, dvm_ref r)
     return;
   void *src = dvm_array_data(vm, r);
   jsize n = (jsize)dvm_array_length(vm, r);
+  if (getenv("LUNARIA_DBG_VID") && kind=='F' && n==16) fprintf(stderr,"[viddbg] sync_back F16 src=%p m5=%g hostlen=%d\n",src,src?((float*)src)[5]:0.f,(int)(*env)->GetArrayLength(env, o));
   if (src && n > 0 && n == (*env)->GetArrayLength(env, o))
     ARRAY_REGION(env, Set, kind, o, n, src);
 }
@@ -1960,6 +1966,19 @@ static bool hook_call_native(void *user, struct dvm *vm, const char *class_name,
   jvalue ret;
   memset(&ret, 0, sizeof ret);
   jobject jself = self ? to_jobject(vm, env, self) : NULL;
+  if (dvm__env("LUNARIA_TRACE_NATIVE_CALLS"))
+    {
+      /* JNIBridge.invoke(ptr, Class, Method, Object[]): which Java interface
+       * method C# is being asked to implement is the one thing worth naming. */
+      const char *what = "";
+      if (!strcmp(method, "invoke") && nargs >= 3 && args[2].l) {
+        union dvm_value mn = { 0 };
+        if ((dvm_get_field)(vm, args[2].l, "name", "Ljava/lang/String;", &mn) && mn.l)
+          what = dvm_string_utf8(vm, mn.l);
+      }
+      fprintf(stderr, "[native-call] %s.%s%s %s\n", class_name ? class_name : "?", method,
+              sig ? sig : "", what);
+    }
   if (dvm__env("LUNARIA_TRACE_UNITY_MSG") && !strcmp(method, "nativeUnitySendMessage") && nargs >= 3) {
     uint32_t blen = args[2].l ? dvm_array_length(vm, args[2].l) : 0;
     const uint8_t *bytes = args[2].l ? dvm_array_data(vm, args[2].l) : NULL;
@@ -2630,6 +2649,21 @@ struct lm_sink *dvm_jni_surface_acquire_sink(JNIEnv *env, jobject surface)
   g_env=saved;
   dvm_gil_leave_to_guest(vm,cookie);
   return sink;
+}
+
+bool dvm_jni_surface_is_window(JNIEnv *env, jobject surface)
+{
+  struct dvm *vm=dvm_jni_vm();
+  if (!vm || !env || !surface) return false;
+  unsigned cookie=dvm_gil_enter_from_guest(vm);
+  JNIEnv *saved=g_env;
+  g_env=env;
+  g_env_any=env;
+  dvm_ref ref=from_jobject(vm,env,surface);
+  const bool window=ref && dvm_surface_is_window(vm,ref);
+  g_env=saved;
+  dvm_gil_leave_to_guest(vm,cookie);
+  return window;
 }
 
 void dvm_jni_main_transaction(JNIEnv *env, bool begin)

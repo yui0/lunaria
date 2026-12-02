@@ -256,7 +256,7 @@ if [[ "$HOST_OS" == "Linux" ]] && command -v apt-get &>/dev/null; then
   APT_PKGS=(
     build-essential nasm cmake ninja-build clang libclang-dev pkg-config
     libboost-dev libssl-dev libglfw3-dev libgles2-mesa-dev libegl1-mesa-dev
-    libasound2-dev libbsd-dev libunwind-dev zlib1g-dev libvulkan-dev
+    libasound2-dev libbsd-dev libunwind-dev zlib1g-dev libvulkan-dev libplist-dev
     libxcb1-dev libxcb-shm0-dev libxcb-randr0-dev
     python3 curl jq zip unzip bzip2 xz-utils zstd git
   )
@@ -545,6 +545,8 @@ if [[ "$HOST_OS" == "Linux" && "$LINUX_CROSS" == "true" ]]; then
     dist
     "DIST_NAME=$NAME" "DIST_ARCH=$CROSS_ARCH" "OPENH264_ARCH=$CROSS_OPENH264"
     "CC=$CROSS_TRIPLE-gcc" "CXX=$CROSS_TRIPLE-g++"
+    # ICU は任意依存。ホストの pkg-config でクロス用 ICU の有無を判定できない。
+    "LB_ICU=0"
     "HOST_CPPFLAGS="
     "HOST_GL_LIBS=$CROSS_LIB_FLAGS -lEGL -lGLESv2"
     "HOST_WINDOW_LIBS=$CROSS_LIB_FLAGS -lglfw"

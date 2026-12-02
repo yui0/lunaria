@@ -223,6 +223,37 @@ static void vk_generic(HostCallArgs *a, uintptr_t idx)
 
 /* ---- trampolines and proc addresses ------------------------------------ */
 
+/* LUNARIA_TRACE_VK=2: the name of every non-recording command the guest
+ * issues, with its result.  Command-buffer recording (vkCmd*) is skipped; it
+ * is the bulk of the traffic and says nothing about setup. */
+static int vk_trace_level(void)
+{
+  static int level = -1;
+  if (level < 0) {
+    const char *e = getenv("LUNARIA_TRACE_VK");
+    level = e ? atoi(e) : 0;
+  }
+  return level;
+}
+
+static void vk_traced_call(HostCallArgs *a, uintptr_t idx)
+{
+  const struct lvk_cmd *c = &lvk_cmds[idx];
+  if (g_special[idx]) g_special[idx](a, idx);
+  else vk_generic(a, idx);
+  if (strncmp(c->name, "vkCmd", 5) != 0) {
+    static _Atomic(unsigned) n;
+    static unsigned skip = (unsigned)-1;
+    if (skip == (unsigned)-1) {
+      const char *e = getenv("LUNARIA_TRACE_VK_SKIP");
+      skip = e ? (unsigned)strtoul(e, NULL, 0) : 0u;
+    }
+    const unsigned k = atomic_fetch_add(&n, 1);
+    if (k >= skip && k < skip + 3000)
+      fprintf(stderr, "[vk] %s -> %d\n", c->name, (int)a->ret);
+  }
+}
+
 static uint64_t tramp_at(int i)
 {
   uint64_t t = atomic_load_explicit(&g_tramp[i], memory_order_acquire);
@@ -233,7 +264,8 @@ static uint64_t tramp_at(int i)
     const unsigned flags = HOSTCALL_LOCKFREE |
                            (lvk_cmds[i].float_mask ? HOSTCALL_FLOATS : 0u);
     t = luna_host_call_tramp(lvk_cmds[i].name,
-                             g_special[i] ? g_special[i] : vk_generic,
+                             vk_trace_level() >= 2 ? vk_traced_call
+                               : g_special[i] ? g_special[i] : vk_generic,
                              (uintptr_t)i, flags);
     atomic_store_explicit(&g_tramp[i], t, memory_order_release);
   }
@@ -1333,6 +1365,13 @@ static void h_queue_present(HostCallArgs *a, uintptr_t idx)
     if (r == VK_SUCCESS) {
       const bool bgra = sc->format == VK_FORMAT_B8G8R8A8_UNORM ||
                         sc->format == VK_FORMAT_B8G8R8A8_SRGB;
+      {
+        static atomic_uint presented;
+        const unsigned n = atomic_fetch_add(&presented, 1) + 1;
+        if (n == 1 || (getenv("LUNARIA_TRACE_VK") && n % 60 == 0))
+          fprintf(stderr, "[vulkan] vkQueuePresentKHR #%u %ux%u\n", n,
+                  sc->extent.width, sc->extent.height);
+      }
       luna_qfkey_start("lunaria", (int)sc->extent.width, (int)sc->extent.height);
       luna_qfkey_publish(sc->map, (int)sc->extent.width, (int)sc->extent.height,
                          (int)sc->extent.width * 4, bgra);

@@ -318,9 +318,8 @@ static inline int luna_socket_poll(struct pollfd *fds, size_t n, int ms) {
   return poll(fds,n,ms);
 }
 #endif
-static inline int luna_socket_dns(const char *node, const char *service, const struct addrinfo *h, struct addrinfo **out) {
-  return getaddrinfo(node,service,h,out);
-}
+/* Name resolution, with the user's host overrides (LUNARIA_HOSTS); implemented in luna_host.c. */
+int luna_socket_dns(const char *node, const char *service, const struct addrinfo *h, struct addrinfo **out);
 static inline int luna_socket_available(int fd, int *bytes) {
   return ioctl(fd,FIONREAD,bytes);
 }

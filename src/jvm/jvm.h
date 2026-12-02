@@ -557,4 +557,5 @@ void jvm_binding_collection_end(void);
 
 /* Atomically release a bridge global only if no native strong reference remains. */
 void jvm_report_live_classes(struct jvm *jvm);
+void jvm_mark_reclaimable(struct jvm *jvm, jobject object);
 bool jvm_release_unreachable_binding(struct jvm *jvm,jobject object,bool managed_instance);

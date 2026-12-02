@@ -573,6 +573,13 @@ inline A64Mapping a64_mapping_slice(A64Mapping mapping, GuestVA lo, GuestVA hi) 
   return mapping;
 }
 
+/* Index of the first mapping that ends above `lo`: everything before it is entirely below. The table is sorted by
+ * start and disjoint, so the ends are sorted too. Caller holds g_a64_maps_mu. */
+inline size_t a64_first_ending_above(GuestVA lo) {
+  return (size_t)(std::partition_point(g_a64_maps.begin(), g_a64_maps.end(),
+                                       [lo](const A64Mapping &m) { return m.hi <= lo; }) - g_a64_maps.begin());
+}
+
 // Drop [lo,hi) from the table, splitting/trimming entries as needed.
 inline bool a64_map_remove(GuestVA lo, GuestVA hi, bool release,
                            bool keep_backing = false) {
@@ -582,9 +589,10 @@ inline bool a64_map_remove(GuestVA lo, GuestVA hi, bool release,
   bool removed_exec = false;
   const GuestVA page = a64_host_page_size();
   std::vector<std::pair<GuestVA, GuestVA>> released;
-  for (size_t i = 0; i < g_a64_maps.size();) {
+  for (size_t i = a64_first_ending_above(lo); i < g_a64_maps.size();) {
     A64Mapping &m = g_a64_maps[i];
-    if (m.hi <= lo || m.lo >= hi) {
+    if (m.lo >= hi) break;
+    if (m.hi <= lo) {
       ++i;
       continue;
     }
@@ -658,9 +666,10 @@ inline int a64_map_set_prot(GuestVA lo, GuestVA hi, uint32_t prot, bool *code_ch
                              prot, a64_host_page_size(), luna_os_protect))
       return -1;
   }
-  for (size_t i = 0; i < g_a64_maps.size(); ++i) {
+  for (size_t i = a64_first_ending_above(lo); i < g_a64_maps.size(); ++i) {
     A64Mapping &m = g_a64_maps[i];
-    if (m.hi <= lo || m.lo >= hi || m.prot == prot) continue;
+    if (m.lo >= hi) break;
+    if (m.hi <= lo || m.prot == prot) continue;
     *code_changed |= ((m.prot ^ prot) & 4u) != 0;
     GuestVA clo = std::max(m.lo, lo), chi = std::min(m.hi, hi);
     if (m.lo == clo && m.hi == chi) {
@@ -713,9 +722,10 @@ inline int a64_map_set_name(GuestVA lo, GuestVA hi, uint32_t name_id) {
     }
     cursor = std::min(hi, m->hi);
   }
-  for (size_t i = 0; i < g_a64_maps.size(); ++i) {
+  for (size_t i = a64_first_ending_above(lo); i < g_a64_maps.size(); ++i) {
     A64Mapping &m = g_a64_maps[i];
-    if (m.hi <= lo || m.lo >= hi || m.name_id == name_id) continue;
+    if (m.lo >= hi) break;
+    if (m.hi <= lo || m.name_id == name_id) continue;
     const GuestVA clo = std::max(m.lo, lo), chi = std::min(m.hi, hi);
     if (m.lo == clo && m.hi == chi) {
       m.name_id = name_id;
@@ -748,8 +758,8 @@ inline bool a64_va_usable(void *p, uint64_t len) {
 
 /* The highest gap of at least `len` bytes between the top of the mmap area and its floor, as Linux's top-down
  * allocator picks it (vm_unmapped_area): an address freed by munmap is found again here. 0 if there is none. */
-inline GuestVA a64_topdown_gap(uint64_t len) {
-  constexpr GuestVA kTop = 0x7f00000000ull, kFloor = 0x7200000000ull;
+inline GuestVA a64_topdown_gap(uint64_t len, GuestVA kTop = 0x7f00000000ull,
+                               GuestVA kFloor = 0x7200000000ull) {
   len = (len + 0xffffull) & ~0xffffull;
   std::shared_lock<std::shared_mutex> lk(g_a64_maps_mu);
   GuestVA cur = kTop;

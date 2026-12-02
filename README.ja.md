@@ -1,31 +1,33 @@
 # Lunaria
 
-### Androidアプリやゲームを、いつものPCで。
+### iOS／Androidアプリやゲームを、いつものPCで。
 
-Androidのシステムイメージは不要。ARM32／ARM64のコードを、元のパッケージのまま実行します。
+iOS／Androidのシステムイメージは不要。ARM32／ARM64のコードを、元のパッケージのまま実行します。
 
 [![License: MPL 2.0](https://img.shields.io/badge/license-MPL--2.0-5b5bd6.svg)](LICENSE)
 [![Guests](https://img.shields.io/badge/guest-ARM32%20%7C%20ARM64-20232a.svg)](#仕組み)
+[![Packages](https://img.shields.io/badge/package-APK%20%7C%20IPA-20232a.svg)](#使い方)
 [![Engines](https://img.shields.io/badge/engines-Unity%20%7C%20Unreal%20%7C%20native-20232a.svg)](#互換性)
 [![Sponsor](https://img.shields.io/badge/sponsor-%E2%99%A5-ea4aaa.svg)](https://github.com/sponsors/yui0)
 
 [インストール](#インストール) · [使い方](#使い方) · [ギャラリー](#ギャラリー) · [互換性](#互換性) · [English](README.md)
 
-**Lunariaは、Androidを起動せずにAndroidアプリやゲームをPCで動かす互換レイヤーです。**
+**Lunariaは、iOS／Androidを起動せずにiOS／AndroidアプリやゲームをPCで動かす互換レイヤーです。**
 アプリ本体を直接読み込み、ARM32／ARM64のコードを[dynarmic](https://github.com/merryhime/dynarmic)で実行します。
 JNI、EGL、OpenGL ES、MediaCodecなどのAndroid機能はホスト側へ橋渡しし、APK内の`classes*.dex`は内蔵のDalvikインタプリタで処理します。
+iOSのIPAには、Mach-Oローダー、Objective-C／Foundation、UIKit、OpenGL ES 1、音声を備えたホスト側レイヤーを使用します。
 
-`.apk`、`.apkm`、`.xapk`、`.apks`、`.aab`をそのまま開けます。展開、split APKの統合、キャッシュ、アカウント別のデータ分離はLunariaが行います。
+`.apk`、`.apkm`、`.xapk`、`.apks`、`.aab`、`.ipa`をそのまま開けます。展開、split APKの統合、キャッシュ、アカウント別のデータ分離はLunariaが行います。
 WebViewにはChrome／Chromium、または内蔵の[luna-browser](luna-browser/)を使います。
 
-**動作を確認したタイトル：** 原神、二ノ国：Cross Worlds、燕雲十六声（NetEase Messiahエンジン）、学園アイドルマスター、
-まどか☆マギカ Magia Exedra、白猫プロジェクト、Royal Revolt 2、アルケミアストーリー、気球！エアロノート（2013年のARM32向けAPK）、
-レイトン ブラザーズ ミステリールーム、Black Clover: Asta Fight、Kingdoms & Lords、そのほかのUnity／Unrealタイトル、
-TVer（本編再生）、WhatsApp、LINE、ツムツム、APKPureなどのJavaアプリ。
+**動作を確認したタイトル：** 原神、二ノ国：Cross Worlds、メイプルストーリーM、ブルーアーカイブ、Ms. PAC-MAN（iOS IPA）、燕雲十六声（NetEase Messiahエンジン）、
+学園アイドルマスター、まどか☆マギカ Magia Exedra、白猫プロジェクト、Royal Revolt 2、アルケミアストーリー、
+気球！エアロノート（2013年のARM32向けAPK）、レイトン ブラザーズ ミステリールーム、Black Clover: Asta Fight、
+Kingdoms & Lords、そのほかのUnity／Unrealタイトル、TVer（本編再生）、WhatsApp、LINE、ツムツム、APKPureなどのJavaアプリ。
 どこまで進めたかは[互換性](#互換性)をご覧ください。
 
 > [!IMPORTANT]
-> **実験的なソフトウェアです。** 完全なAndroidエミュレーターではなく、プレイできるタイトルもあれば、メニューまでで止まるもの、描画できないものもあります。
+> **実験的なソフトウェアです。** 完全なエミュレーターではなく、プレイできるタイトルもあれば、メニューまでで止まるもの、描画できないものもあります。
 > 掲載画像はすべてLunariaが実際に描画したものです。
 
 <p align="center">
@@ -37,12 +39,12 @@ TVer（本編再生）、WhatsApp、LINE、ツムツム、APKPureなどのJava�
   &nbsp;
   <img src="shots/cross-worlds-portal.png" width="23%" alt="二ノ国：Cross Worlds、黄金の広間で青く光るポータルと使い魔">
   &nbsp;
-  <img src="shots/shironeko-first-stage.png" width="23%" alt="白猫プロジェクト：縦画面の最初のステージ。HUDとチュートリアル">
+  <img src="shots/maple-story-m-sia-download.png" width="23%" alt="メイプルストーリーM：11GBのバックグラウンドダウンロード中のシア">
   &nbsp;
   <img src="shots/madoka-exedra-battle.png" width="23%" alt="Magia Exedra：盾を差し出すほむらのスキルカットインと、ターン表示・スキルボタン">
 </p>
 
-<p align="center"><sub>原神 7.2.0 · 二ノ国：Cross Worlds · 白猫プロジェクト · Magia Exedra 3.24.5</sub></p>
+<p align="center"><sub>原神 7.2.0 · 二ノ国：Cross Worlds · メイプルストーリーM 2.460.5325 · Magia Exedra 3.24.5 — すべてLunariaの描画</sub></p>
 
 ## インストール
 
@@ -150,7 +152,7 @@ make dist-mac    # Lunaria.app + .tar.gz（Darwinのみ）
 
 ```bash
 lunaria                        # グラフィカルランチャー（ウィンドウへパッケージをドロップ）
-lunaria path/to/app.apk        # .apkm / .xapk / .apks / .aab も同様
+lunaria path/to/app.apk        # .apkm / .xapk / .apks / .aab / .ipa も同様
 LUNARIA_ARCH=arm64-v8a lunaria app.apk   # 複数ABIを含む場合は明示指定
 ```
 
@@ -189,10 +191,11 @@ LUNARIA_ARCH=arm64-v8a lunaria app.apk   # 複数ABIを含む場合は明示指�
 
 | 特徴 | できること |
 |---|---|
-| **Androidイメージ不要** | VMなしで`.apk`、`.apkm`、`.xapk`、`.apks`、`.aab`を起動。 |
+| **システムイメージ不要** | Androidの`.apk`、`.apkm`、`.xapk`、`.apks`、`.aab`とiOSの`.ipa`を、ゲストOSを起動せずに実行。 |
 | **ARM32＋ARM64** | dynarmicのJITでARMv7／AArch64を実行。`LUNARIA_A64_ENGINES`で並列化も可能。 |
-| **ホストGPU描画** | EGL／OpenGL ES 3をホストGPUへ。利用可能ならVulkanも公開。 |
+| **ホストGPU描画** | EGL／OpenGL ES 3をホストGPUへ。iOSはOpenGL ES 1。利用可能ならVulkanも公開。 |
 | **Androidサービス** | JNI、AssetManager、OBB、pthread、OpenSL ES、各種Android APIの互換実装。 |
+| **iOSレイヤー** | Mach-OローダーとObjective-C／Foundation、UIKit、OpenGL ES 1、音声で対応IPAを実行。 |
 | **JavaとUI** | `classes*.dex`をDalvikインタプリタで実行。ビュー、テキスト、レイアウトはホスト側で描画。 |
 | **動画・音声・WebView** | H.264はOpenH264、AACはlibavcodec。WebViewはChrome／Chromiumまたはluna-browser。 |
 | **入力** | キーボード・マウスをタッチへ割り当て。マクロや録画・再生にも対応。 |
@@ -214,23 +217,68 @@ Lunariaはアプリに対してPixel風の端末を見せ、パッケージ台�
 
 ## ギャラリー
 
+### iOS IPA
+
+<p align="center">
+  <img src="shots/ms-pac-man-title.png" width="46%" alt="Ms. PAC-MANのタイトル画面。青いスターバーストの上に黄色いロゴ">
+  &nbsp;
+  <img src="shots/ms-pac-man-stage-1.png" width="46%" alt="Ms. PAC-MANのステージ1。オレンジの迷路を進み、ゴーストが追いかける。スコアは190">
+</p>
+
+<p align="center"><sub>Ms. PAC-MAN 4.1.2 · タイトルとステージ1</sub></p>
+
+無改変の**Ms. PAC-MAN 4.1.2** IPAを実行します。スワイプで迷路を進み、ドットを集められます。
+ARMv7のMach-O実行ファイル、UIKit、OpenGL ES 1を使うIPAを、iOSのシステムイメージなしで読み込みます。iOS対応は初期段階で、確認済みのタイトルはMs. PAC-MANのみです。
+
+### メイプルストーリーM 2.460.5325
+
+NexonのAndroid MMORPGです。無改変のXAPKからNEXONのスプラッシュ、キャラクター紹介画面、バックグラウンドのデータダウンロードまで到達します。11,179MBのダウンロードは撮影時点で進行中で、ゲームプレイはまだ確認していません。
+
+<p align="center">
+  <img src="shots/maple-story-m-sia-download.png" width="48%" alt="メイプルストーリーM：星の守護者シア。新しいデータを29MB／11,179MBダウンロード中">
+  &nbsp;
+  <img src="shots/maple-story-m-lynn-download.png" width="48%" alt="メイプルストーリーM：守護神と共にある森の子リン。新しいデータを269MB／11,179MBダウンロード中">
+</p>
+
+<p align="center"><sub>シア · リン · バックグラウンドダウンロード中</sub></p>
+
 ### Javaアプリ：TVerで動画再生
 
-Lunariaはアプリのdexバイトコードを実行し、Androidのビュー、レイアウト、テキスト、リソース、ライフサイクルをホスト側で実装します。**TVer 6.40.0**は、無改変のXAPKからウェルカム画面、ホームフィード（動画タイル付き）、エピソード詳細、広告、本編再生まで到達します。起動は重く、一部の画面にレイアウトの崩れが残ります。
+Lunariaはアプリのdexバイトコードを実行し、Androidのビュー、レイアウト、テキスト、リソース、ライフサイクルをホスト側で実装します。**TVer**は、無改変のXAPKからウェルカム画面、ホームフィード（動画タイル付き）、エピソード詳細、広告、本編再生まで到達します。画像は6.40.0のものです。現在のテスト対象は7.4.1で、その再生計測からCompose CanvasとRenderNode再生の最適化を進めています。起動は重く、一部の画面にレイアウトの崩れが残ります。
 
 <p align="center">
   <img src="shots/tver-playback.png" width="30%" alt="TVer：薬屋のひとりごとを再生中。動画の下にタイトル、放送日、あとで見る・お気に入りボタン">
   &nbsp;
   <img src="shots/tver-playback-portrait.png" width="30%" alt="TVer：薬屋のひとりごと第54話を縦画面で再生。引き戸から覗く猫猫">
   &nbsp;
-  <img src="shots/tver-series-portrait.png" width="26%" alt="TVer：縦画面のシリーズページ。再生中の動画、いいね・ピン・共有、お気に入りボタン、エピソード一覧">
+  <img src="shots/tver-series-portrait-playing-ep1.png" width="26%" alt="TVer：第1話を再生中の縦画面シリーズページ。動画、シリーズカード、エピソード一覧">
   &nbsp;
   <img src="shots/tver-welcome.png" width="12%" alt="TVerの縦画面ウェルカム画面。番組アートワークと同意ボタン">
 </p>
 
-<p align="center"><sub>TVer 6.40.0 · 横画面と縦画面での再生 · シリーズページ · ウェルカム画面</sub></p>
+<p align="center"><sub>TVer · 横画面と縦画面での再生 · 第1話再生中のシリーズページ · ウェルカム画面</sub></p>
 
 APKPureもストア、アプリ詳細、ダウンロードマネージャーを表示できます（ダウンロードの進行は確認済み、インストール完了は未検証）。
+
+### ブルーアーカイブ
+
+ブルーアーカイブのストーリー表示を、無改変のXAPKからUnityランタイムで描画します。キャラクター紹介、街中と教室の場面、ゲーム自身のAUTO／MENU付きの会話まで確認できます。ゲームプレイはまだ確認していません。
+
+<p align="center">
+  <img src="shots/blue-archive-character-intro.png" width="32%" alt="ブルーアーカイブのキャラクター紹介。白いワンピースと黒い手袋の青髪の少女、数式の並ぶ青い背景">
+  &nbsp;
+  <img src="shots/blue-archive-street-scene.png" width="32%" alt="ブルーアーカイブのストーリー場面。街中で話す二人の生徒">
+  &nbsp;
+  <img src="shots/blue-archive-classroom-scene.png" width="32%" alt="ブルーアーカイブの教室場面。窓際の席に座る生徒">
+</p>
+
+<p align="center">
+  <img src="shots/blue-archive-classroom-blue-hair.png" width="48%" alt="ブルーアーカイブの教室場面。青髪の生徒">
+  &nbsp;
+  <img src="shots/blue-archive-arona-dialogue.png" width="48%" alt="ブルーアーカイブのアロナとの会話。AUTOとMENUの操作、日本語の「くすん」">
+</p>
+
+<p align="center"><sub>キャラクター紹介 · 街中 · 教室 · アロナとの会話</sub></p>
 
 ### 原神 7.2.0
 
@@ -467,8 +515,12 @@ NetEaseのオープンワールドで、独自の**Messiahエンジン**（`Mess
 
 以下は特定のビルド・環境で**実際に確認できた範囲**であり、動作の保証ではありません。詳細な検証記録と起動方法は[PROGRESS.md](PROGRESS.md)にあります。
 
+**iOS IPA：** Ms. PAC-MAN 4.1.2（OpenGL ES 1 · ARMv7 IPA）はステージ1を描画し、スワイプで操作できます。ドットを取るとスコアが増えます。
+
 | タイトル | エンジン / ABI | 現在の状況 |
 |---|---|---|
+| **MapleStory M 2.460.5325** | Unity IL2CPP · AArch64 XAPK | 無改変のXAPKからNEXONのスプラッシュ、キャラクター紹介、バックグラウンドのデータダウンロードまで描画。11,179MBのダウンロードは進行中。ゲームプレイは未到達。 |
+| **Blue Archive 1.75** | Unity · AArch64 XAPK | キャラクター紹介、街中・教室のストーリー場面、AUTO／MENU付きのアロナとの会話を描画。ゲームプレイは未検証。 |
 | **Ni no Kuni: Cross Worlds** | Unreal Engine 4 · AArch64 XAPK | Linux：ログイン、サーバー・キャラクター選択、村、会話、音声付きムービー、フィールド操作を確認。SharedPreferencesも保持。Apple Silicon：5.04.12でオープニング動画、3Dイントロ、利用規約画面まで。以降は未検証。 |
 | **Shironeko Project 5.62.0** | Unity 2022.3 IL2CPP · ARM32 XAPK | タイトル、データダウンロード、START、プロローグ、最初の3Dステージ。タップ可。GMSなしのためFirebaseは利用不可。 |
 | **TumuTumu 12.11.0** | Cocos2dx + LIAPP v5 · AArch64 XAPK | パックされたApplicationとネイティブライブラリが起動。タイトル、規約WebView、LINEログインページを描画。最初のタップ後に停止し、プレイ不可。 |
@@ -491,7 +543,7 @@ NetEaseのオープンワールドで、独自の**Messiahエンジン**（`Mess
 | **Disney Magic Kingdoms 12.1.1c** | Unity · ARMv7 XAPK | コンテンツ確認画面を描画。サーバーへ更新を問い合わせる段階で停止。 |
 | **Layton Brothers: Mystery Room** | Java / dex Android UI（2013） | タイトルと会話シーンをAndroidビュー層で描画。 |
 | **Kingdoms & Lords** | Gameloft製の村作りゲーム | 島の村、資源カウンター、会話枠を描画（2026-11-09）。その先は未検証。 |
-| **TVer 6.40.0** | Java / dex Android UI | ウェルカム画面、動画タイル付きホーム、エピソード詳細、本編再生。起動は重く、一部レイアウトに崩れ。 |
+| **TVer 6.40.0 / 7.4.1** | Java / dex Android UI | ウェルカム画面、動画タイル付きホーム、エピソード詳細、本編再生。7.4.1が現在のテスト対象で、再生計測からCompose CanvasとRenderNode再生を最適化。起動は重く、一部レイアウトに崩れ。 |
 | **LINE 15.15.1** | Java / dex Android UI | ウェルカム、電話番号登録、国選択（CollapsingToolbar + RecyclerView）。スクロール、戻る、端からのスワイプ可。ニュースフィードと公式アカウントのメッセージを描画。登録より先の認証は未到達。 |
 | **APKPure 3.20.8002** | Java / dex Android UI | ストア、おすすめ、詳細、ダウンロードマネージャーを描画。ダウンロードの進行は確認、インストール完了は未検証。 |
 | **Another Eden** | Native · ARMv7 XAPK | 既存アカウントの読み込み画面。ゲームの読み込み中に異常終了。 |
@@ -591,6 +643,7 @@ LUNARIA_DUMP_DIR=/tmp/lunaria-shots LUNARIA_SCREENSHOT_EVERY=60 ./lunaria game.x
 - **音声：** OpenSL ES、AAudio、`AudioTrack`は共通のミキサーを通してALSAへ出力します。ブロッキング書き込みで描画ループは止まりません。
 - **WebView：** DevToolsパイプ経由でホストのブラウザーと通信し、ページを画像としてビュー内に表示します。`LUNARIA_WEB_ENGINE`は`auto`（Chrome／Chromium、なければluna-browser）、`chrome`、`luna`、`off`。`LUNARIA_WEB_BROWSER`でバイナリを直接指定でき、フォールバックは`make luna-browser`でビルドします。
 - **Vulkan：** ゲストの`vk*`呼び出しはホストのローダーへ渡り、Android surfaceとswapchainはエミュレートされます。Vulkanを使わないタイトルは、上記のデモで使われているGLES経路のままです。
+- **iOS：** IPAは別経路です。Mach-OローダーがアプリのARMv7／ARM64実行ファイルをマップし、ホスト側のユーザースペース層がObjective-C／Foundation、UIKit、OpenGL ES 1、音声を提供します。iOSパッケージはAndroidのサービスブリッジを使いません。
 
 ## 実行時設定
 
@@ -640,6 +693,7 @@ LUNARIA_DUMP_DIR=/tmp/lunaria-shots LUNARIA_SCREENSHOT_EVERY=60 ./lunaria game.x
 | パス | 役割 |
 |---|---|
 | `src/arm_exec.cpp`、`src/arm.c` / `.h` | dynarmicエンジン、SVC dispatch、JNI、EGL/GLES、スレッド処理、共通ARM実行ロック |
+| `src/ios_macho.c` | Mach-OローダーとiOSユーザースペース層（Objective-C／Foundation、UIKit、GLES1、音声） |
 | `src/dvm/` | APKの`classes*.dex`を実行するDalvikインタプリタ（`dvm_media.c`にメディアキュー、`apk_signers.c`に署名ブロック解析） |
 | `src/loader.c` | Application・ContentProvider・Activityの起動とフレームループ |
 | `src/apk.c` | パッケージ展開、マニフェスト解析、キャッシュ、起動処理 |

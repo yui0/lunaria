@@ -8459,6 +8459,9 @@ static const struct rt_method rt_xml_parser[] = {
   M("nextTag", "()I", xml_parser_nextTag),
   M("isEmptyElementTag", "()Z", xml_parser_false),
   M("next", "()I", xml_parser_next), M("getEventType", "()I", xml_parser_event),
+  /* A compiled-XML parser has no comments or CDATA to report separately, so
+   * its token stream is its event stream. */
+  M("nextToken", "()I", xml_parser_next),
   M("getName", "()Ljava/lang/String;", xml_parser_name),
   M("getText", "()Ljava/lang/String;", xml_parser_text),
   M("getDepth", "()I", xml_parser_depth),
@@ -9249,6 +9252,8 @@ struct svc_bind {
   dvm_ref intent;        /* what onBind() was given; onUnbind() gets it too */
   dvm_ref binder;
   int count;             /* connections bound through this intent */
+  bool rebind;           /* IntentBindRecord.doRebind: onUnbind() returned true, so the
+                          * next bind of this Intent is onRebind(), not onBind() */
 };
 #define SVC_MAX_BINDS 32
 struct svc_rec {
@@ -9433,15 +9438,32 @@ static void svc_bring_down_if_needed(struct dvm *vm, struct svc_rec *r)
  * NULL when the table is full or onBind() raised. */
 static struct svc_bind *svc_bind_entry(struct dvm *vm, struct svc_rec *r, dvm_ref intent)
 {
-  for (int i = 0; i < r->nbinds; ++i)
-    if (intent_filter_same(vm, r->binds[i].intent, intent)) return &r->binds[i];
+  for (int i = 0; i < r->nbinds; ++i) {
+    struct svc_bind *known = &r->binds[i];
+    if (!intent_filter_same(vm, known->intent, intent)) continue;
+    if (known->rebind) {
+      /* The service said at onUnbind() that it wants to hear of the next
+       * connection: onRebind() with the Intent of that new bind, the binder
+       * it already answered with staying as it was. */
+      known->rebind = false;
+      union dvm_value again = { .l = intent };
+      svc_call_void(vm, r->obj, "onRebind", "(Landroid/content/Intent;)V", &again, 1, NULL);
+    }
+    return known;
+  }
   if (r->nbinds >= SVC_MAX_BINDS) return NULL;
   union dvm_value a = { .l = intent }, ret = { 0 };
+  if (getenv("LUNARIA_TRACE_SVC_BIND"))
+    fprintf(stderr, "[svc-bind] %s onBind intent=v%u nbinds=%d\n", r->cls->name, (unsigned)intent, r->nbinds);
   svc_call_void(vm, r->obj, "onBind", "(Landroid/content/Intent;)Landroid/os/IBinder;", &a, 1, &ret);
+  if (getenv("LUNARIA_TRACE_SVC_BIND"))
+    fprintf(stderr, "[svc-bind] %s onBind returned binder=v%u exception=%d nbinds=%d\n", r->cls->name,
+            (unsigned)ret.l, dvm_exception(vm) != NULL, r->nbinds);
   struct svc_bind *e = &r->binds[r->nbinds++];
   e->binder = ret.l;
   e->intent = intent;
   e->count = 0;
+  e->rebind = false;
   if (e->binder) dvm_pin(vm, e->binder);
   if (intent) dvm_pin(vm, intent);
   return e;
@@ -9455,8 +9477,14 @@ static void svc_unbind_entry(struct dvm *vm, struct svc_rec *r, dvm_ref intent)
     struct svc_bind *e = &r->binds[i];
     if (!intent_filter_same(vm, e->intent, intent)) continue;
     if (--e->count > 0) return;
-    union dvm_value a = { .l = e->intent };
-    svc_call_void(vm, r->obj, "onUnbind", "(Landroid/content/Intent;)Z", &a, 1, NULL);
+    union dvm_value a = { .l = e->intent }, wants_rebind = { 0 };
+    svc_call_void(vm, r->obj, "onUnbind", "(Landroid/content/Intent;)Z", &a, 1, &wants_rebind);
+    if (wants_rebind.i && !dvm_exception(vm)) {
+      /* onUnbind() returned true: the record stays, with its binder, until the
+       * next bind of this Intent calls onRebind(). */
+      e->rebind = true;
+      return;
+    }
     if (e->binder) dvm_unpin(vm, e->binder);
     if (e->intent) dvm_unpin(vm, e->intent);
     *e = r->binds[--r->nbinds];
@@ -9928,6 +9956,7 @@ static const struct rt_method rt_service[] = {
   M("onStartCommand", "(Landroid/content/Intent;II)I", ret_true),
   M("onBind", "(Landroid/content/Intent;)Landroid/os/IBinder;", ret_zero),
   M("onUnbind", "(Landroid/content/Intent;)Z", ret_false),
+  M("onRebind", "(Landroid/content/Intent;)V", nop_void),
   M("stopSelf", "()V", svc_stopSelf),
   M("stopSelf", "(I)V", svc_stopSelf),
   M("stopSelfResult", "(I)Z", svc_stopSelf),
@@ -11351,6 +11380,34 @@ static bool fm_execute(struct dvm *vm, dvm_ref self,
         return false;
       }
       if (!list_add(vm, added, &fragment, 1, &ignored)) return false;
+      /* The fragment joins the activity, and runs through its lifecycle up to
+       * the state the activity is in: the application's overrides (and, through
+       * their super calls, DialogFragment's own) do the rest. */
+      union dvm_value activity = { .l = g_nacts ? g_acts[g_nacts - 1].activity : 0 };
+      union dvm_value yes = { .i = 1 }, bundle = { 0 };
+      (void)(dvm_set_field)(vm, fragment.l, "mActivity", "Landroid/app/Activity;", activity);
+      (void)(dvm_set_field)(vm, fragment.l, "mAdded", "Z", yes);
+      act_call(vm, fragment.l, "onAttach", "(Landroid/app/Activity;)V", &activity, 1);
+      act_call(vm, fragment.l, "onCreate", "(Landroid/os/Bundle;)V", &bundle, 1);
+      /* A fragment with no container (added with a tag only) still gets to
+       * build its view; a DialogFragment that shows a dialog answers null. */
+      union dvm_value view = { 0 }, inflater = { 0 };
+      struct dvm_class *fc0 = dvm_object_class(vm, fragment.l);
+      struct dvm_method *gi = fc0 ? dvm_find_method(vm, fc0, "onGetLayoutInflater",
+        "(Landroid/os/Bundle;)Landroid/view/LayoutInflater;") : NULL;
+      if (gi && !dvm_call(vm, gi, fragment.l, &bundle, 1, &inflater)) inflater.l = 0;
+      union dvm_value create[3] = { inflater, { 0 }, { 0 } };
+      struct dvm_class *fc = dvm_object_class(vm, fragment.l);
+      struct dvm_method *cv = fc ? dvm_find_method(vm, fc, "onCreateView",
+        "(Landroid/view/LayoutInflater;Landroid/view/ViewGroup;Landroid/os/Bundle;)Landroid/view/View;") : NULL;
+      if (cv && dvm_call(vm, cv, fragment.l, create, 3, &view) && view.l) {
+        (void)(dvm_set_field)(vm, fragment.l, "mView", "Landroid/view/View;", view);
+        union dvm_value created[2] = { view, bundle };
+        act_call(vm, fragment.l, "onViewCreated", "(Landroid/view/View;Landroid/os/Bundle;)V", created, 2);
+      }
+      act_call(vm, fragment.l, "onActivityCreated", "(Landroid/os/Bundle;)V", &bundle, 1);
+      act_call(vm, fragment.l, "onStart", "()V", NULL, 0);
+      act_call(vm, fragment.l, "onResume", "()V", NULL, 0);
     }
     union dvm_value back= {0};
     (void)(dvm_get_field)(vm,queue->items[i],"addToBackStack","Z",&back);
@@ -14127,6 +14184,11 @@ static void ax_apply_attribute(struct dvm *vm, dvm_ref view, const char *name,
     ax_set_int(vm, view, "alignTop", (int32_t)data);
     return;
   }
+  if (!strcmp(name, "layout_alignBaseline"))
+  {
+    ax_set_int(vm, view, "alignBaseline", (int32_t)data);
+    return;
+  }
   if (!strcmp(name, "layout_alignBottom"))
   {
     ax_set_int(vm, view, "alignBottom", (int32_t)data);
@@ -16409,6 +16471,7 @@ static void ui_read_lp(struct dvm *vm, dvm_ref view, struct ui_lp *lp)
     { "alignTop", RL_ALIGN_TOP, false },
     { "alignRight", RL_ALIGN_RIGHT, false },
     { "alignBottom", RL_ALIGN_BOTTOM, false },
+    { "alignBaseline", RL_ALIGN_BASELINE, false },
     { "ruleLeftOf", RL_LEFT_OF, false },
     { "ruleRightOf", RL_RIGHT_OF, false },
     { "ruleAbove", RL_ABOVE, false },
@@ -17213,7 +17276,13 @@ static int32_t ui_rl_spec_size(int32_t start, int32_t end, int32_t dim,
 static int32_t ui_view_baseline(struct dvm *vm, dvm_ref view, int32_t box_height)
 {
   if (!ui_is_a(vm, view, "android/widget/TextView")) return -1;
-  const struct textview_layout *layout = layout_data(vm, view);
+  /* An empty text has a layout of one line, as in TextView.getBaseline(), so build it if the view
+   * has only been measured, not drawn. */
+  const struct textview_layout *layout = textview_layout_get(vm, view, INT_MAX);
+  if (dvm__env("LUNARIA_UI_LAYOUT_TRACE"))
+    fprintf(stderr, "[ui-baseline] v%u layout=%p lines=%zu exception=%d\n", (unsigned)view,
+            (const void *)layout, layout ? layout->count : 0, dvm_exception(vm) != 0);
+  if (dvm_exception(vm)) dvm_clear_exception(vm);
   if (!layout || !layout->count) return -1;
   int32_t pad[4];
   ui_pad(vm, view, pad);
