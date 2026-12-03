@@ -1,3 +1,11 @@
+/*
+ * Copyright © 2026 Yuichiro Nakada / Project Lunaria
+ *
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+
 /* Guest-callable libc++ and libc++abi entry points (Darwin ARM64). */
 const void *shared_weak_count_get_deleter(const void *, const void *)
     __asm__("__ZNKSt3__119__shared_weak_count13__get_deleterERKSt9type_info");
@@ -151,22 +159,23 @@ static void release_message(struct message_exception *self)
 }
 
 #define MESSAGE_DESTRUCTOR(name, symbol) \
-    void name(struct message_exception *) __asm__(symbol); \
-    void name(struct message_exception *self) { release_message(self); }
+    void *name(struct message_exception *) __asm__(symbol); \
+    void *name(struct message_exception *self) { release_message(self); return self; }
 
 MESSAGE_DESTRUCTOR(length_error_d1,"__ZNSt12length_errorD1Ev")
 MESSAGE_DESTRUCTOR(out_of_range_d1,"__ZNSt12out_of_rangeD1Ev")
 MESSAGE_DESTRUCTOR(invalid_argument_d1,"__ZNSt16invalid_argumentD1Ev")
 
-/* libc++'s original little-endian string layout on Darwin ARM64. */
+/* Apple ARM64 uses libc++'s alternate string layout. */
 struct long_string {
-    size_t capacity_and_tag, size;
     char *data;
+    size_t size, capacity_and_tag;
 };
-void string_d1(struct long_string *) __asm__("__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEED1Ev");
-void string_d1(struct long_string *self)
+void *string_d1(struct long_string *) __asm__("__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEED1Ev");
+void *string_d1(struct long_string *self)
 {
-    if (*(const unsigned char *)self & 1) operator_delete(self->data);
+    if (((const unsigned char *)self)[23] & 0x80) operator_delete(self->data);
+    return self;
 }
 
 struct streambuf;
@@ -265,4 +274,102 @@ long buf_write(struct streambuf *self,const char *src,long count)
         }
     }
     return done;
+}
+
+/* Both libc++ control blocks count owners beyond the first. */
+struct shared_count;
+struct shared_vtable {
+    void (*destroy[2])(struct shared_count *);
+    void (*last_owner)(struct shared_count *);
+    const void *(*get_deleter)(const struct shared_count *,const void *);
+    void (*last_weak_owner)(struct shared_count *);
+};
+struct shared_count {
+    const struct shared_vtable *vtable;
+    _Atomic long owners;
+};
+struct shared_weak_count {
+    struct shared_count shared;
+    _Atomic long weak_owners;
+};
+
+_Bool release_shared(struct shared_count *) __asm__("__ZNSt3__114__shared_count16__release_sharedEv");
+_Bool release_shared(struct shared_count *self)
+{
+    if (atomic_fetch_sub_explicit(&self->owners,1,memory_order_acq_rel) != 0) return 0;
+    self->vtable->last_owner(self);
+    return 1;
+}
+
+void release_weak(struct shared_weak_count *) __asm__("__ZNSt3__119__shared_weak_count14__release_weakEv");
+void release_weak(struct shared_weak_count *self)
+{
+    if (atomic_fetch_sub_explicit(&self->weak_owners,1,memory_order_acq_rel) == 0)
+        self->shared.vtable->last_weak_owner(&self->shared);
+}
+
+void release_owner(struct shared_weak_count *) __asm__("__ZNSt3__119__shared_weak_count16__release_sharedEv");
+void release_owner(struct shared_weak_count *self)
+{
+    if (release_shared(&self->shared)) release_weak(self);
+}
+
+struct locale {
+    struct shared_count *impl;
+};
+
+void retain_shared(struct shared_count *) __asm__("__ZNSt3__114__shared_count12__add_sharedEv");
+void retain_shared(struct shared_count *self)
+{
+    atomic_fetch_add_explicit(&self->owners,1,memory_order_relaxed);
+}
+
+struct locale *locale_copy(struct locale *, const struct locale *) __asm__("__ZNSt3__16localeC1ERKS0_");
+struct locale *locale_copy(struct locale *self, const struct locale *other)
+{
+    self->impl = other->impl;
+    retain_shared(self->impl);
+    return self;
+}
+
+struct locale *locale_assign(struct locale *, const struct locale *) __asm__("__ZNSt3__16localeaSERKS0_");
+struct locale *locale_assign(struct locale *self, const struct locale *other)
+{
+    struct shared_count *next = other->impl;
+    retain_shared(next);
+    release_shared(self->impl);
+    self->impl = next;
+    return self;
+}
+
+struct locale *locale_destroy(struct locale *) __asm__("__ZNSt3__16localeD1Ev");
+struct locale *locale_destroy(struct locale *self)
+{
+    release_shared(self->impl);
+    return self;
+}
+
+struct ios_base;
+typedef void (*ios_callback)(int, struct ios_base *, int);
+struct ios_base {
+    const void *vtable;
+    unsigned fmtflags;
+    long precision, width;
+    unsigned state, exceptions;
+    void *buf;
+    struct locale locale;
+    ios_callback *callbacks;
+    int *indices;
+    size_t callback_count, callback_capacity;
+    long *iwords;
+    size_t iword_count, iword_capacity;
+    void **pwords;
+    size_t pword_count, pword_capacity;
+};
+
+void ios_callbacks(struct ios_base *,int) __asm__("__ZNSt3__18ios_base16__call_callbacksENS0_5eventE");
+void ios_callbacks(struct ios_base *self, int event)
+{
+    for (size_t i = self->callback_count; i > 0; i--)
+        self->callbacks[i-1](event,self,self->indices[i-1]);
 }

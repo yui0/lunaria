@@ -489,6 +489,7 @@ inline void a64_vma_trace(const char *what, GuestVA lo, GuestVA hi, uint32_t pro
   if (sscanf(spec, "%llx-%llx", &a, &b) != 2 || hi <= a || lo >= b) return;
   fprintf(stderr, "[vma] %s 0x%llx-0x%llx prot=%u\n", what, (unsigned long long)lo, (unsigned long long)hi, prot);
 }
+inline void a64_map_coalesce(GuestVA lo, GuestVA hi);
 inline void a64_map_insert(GuestVA lo, GuestVA hi, uint32_t prot, bool owned,
                            bool file_backed = false, bool shared = false,
                            unsigned backing_handle = 0, uint64_t backing_offset = 0) {
@@ -499,6 +500,7 @@ inline void a64_map_insert(GuestVA lo, GuestVA hi, uint32_t prot, bool owned,
     return m.lo < v;
   });
   g_a64_maps.insert(it, A64Mapping{lo, hi, prot, owned, file_backed, shared, backing_handle, backing_offset});
+  a64_map_coalesce(lo, hi);
   a64_maps_bump();
 }
 
@@ -578,6 +580,29 @@ inline A64Mapping a64_mapping_slice(A64Mapping mapping, GuestVA lo, GuestVA hi) 
 inline size_t a64_first_ending_above(GuestVA lo) {
   return (size_t)(std::partition_point(g_a64_maps.begin(), g_a64_maps.end(),
                                        [lo](const A64Mapping &m) { return m.hi <= lo; }) - g_a64_maps.begin());
+}
+
+/* The kernel merges a mapping with its neighbour when nothing but the address tells them apart (same
+ * protection, anonymous, same name), so a process that mmaps and mprotects ten thousand 64 KiB blocks
+ * shows a few hundred lines in /proc/self/maps, not ten thousand.  Keeping the table the same shape keeps
+ * every lookup, split and /proc render proportional to what the process really has mapped.
+ * Merges the entries that touch [lo,hi) with their neighbours.  Caller holds g_a64_maps_mu. */
+inline bool a64_mapping_mergeable(const A64Mapping &a, const A64Mapping &b) {
+  return a.hi == b.lo && a.prot == b.prot && a.owned == b.owned && a.shared == b.shared &&
+         !a.file_backed && !b.file_backed && !a.backing_handle && !b.backing_handle &&
+         a.name_id == b.name_id;
+}
+inline void a64_map_coalesce(GuestVA lo, GuestVA hi) {
+  size_t i = a64_first_ending_above(lo);
+  if (i) --i;
+  while (i + 1 < g_a64_maps.size() && g_a64_maps[i].lo <= hi) {
+    if (a64_mapping_mergeable(g_a64_maps[i], g_a64_maps[i + 1])) {
+      g_a64_maps[i].hi = g_a64_maps[i + 1].hi;
+      g_a64_maps.erase(g_a64_maps.begin() + (long)i + 1);
+    } else {
+      ++i;
+    }
+  }
 }
 
 // Drop [lo,hi) from the table, splitting/trimming entries as needed.
@@ -686,6 +711,7 @@ inline int a64_map_set_prot(GuestVA lo, GuestVA hi, uint32_t prot, bool *code_ch
       ++i;
     }
   }
+  a64_map_coalesce(lo, hi);
   a64_maps_bump();
   return 0;
 }
@@ -741,6 +767,7 @@ inline int a64_map_set_name(GuestVA lo, GuestVA hi, uint32_t name_id) {
       ++i;
     }
   }
+  a64_map_coalesce(lo, hi);
   a64_maps_bump();
   return 0;
 }

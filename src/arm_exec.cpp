@@ -8230,20 +8230,11 @@ static void guest_maps_perm(uint32_t prot, char perm[5])
   if (!(prot & (LUNA_PROT_READ | LUNA_PROT_WRITE | LUNA_PROT_EXEC))) perm[0] = '-';
 }
 
-/* Page totals of the mappings the last render of synth_guest_maps() listed, with the
- * guest_maps_key() it was made for: /proc/<pid>/stat, status and statm read these instead of
- * parsing the text back. */
-static std::mutex g_maps_pages_mu;
-static uint64_t g_maps_pages_key = 0;
-static bool g_maps_pages_valid = false;
-static unsigned long long g_maps_vpages = 0, g_maps_rpages = 0;
-
-/* totals_only: refresh the page totals for guest_maps_key() and stop; no text, no file. */
 /* The installed package's APKs as ART holds them: each mapped read-only and shared at an
  * address of its own, a 2 MiB-aligned slot after the previous one (guest path, host file,
  * [lo,hi)).  /proc/self/maps lists exactly these and arm64_exec_map_package_apks() makes them
  * real, so a reader that follows a maps line to its address finds the file's bytes. */
-struct PackageApkMap { std::string guest, host; GuestVA lo, hi; };
+struct PackageApkMap { std::string guest, host; GuestVA lo, hi, file_size; };
 static constexpr GuestVA PACKAGE_APK_BASE = 0x700100000000ull;   /* above the heap and mmap arenas */
 static const std::vector<PackageApkMap> &package_apk_maps(void)
 {
@@ -8267,7 +8258,7 @@ static const std::vector<PackageApkMap> &package_apk_maps(void)
       struct stat st;
       if (luna_file_stat_follow(a.host.c_str(), &st) != 0 || st.st_size <= 0) continue;
       const GuestVA size = ((GuestVA)st.st_size + 0xfffull) & ~0xfffull;
-      out.push_back({a.guest, a.host, at, at + size});
+      out.push_back({a.guest, a.host, at, at + size, (GuestVA)st.st_size});
       at += (size + 0x1fffffull) & ~0x1fffffull;
     }
     return out;
@@ -8275,7 +8266,7 @@ static const std::vector<PackageApkMap> &package_apk_maps(void)
   return maps;
 }
 
-static const char *synth_guest_maps_render(bool totals_only) {
+static const char *synth_guest_maps(void) {
   /* One backing file per reader.  A single process-wide name let one guest
    * thread unlink the file another had just been handed but not yet opened,
    * which procfs cannot do to a reader. */
@@ -8284,16 +8275,13 @@ static const char *synth_guest_maps_render(bool totals_only) {
    * thread already holds is the answer. */
   static thread_local uint64_t cached_key = 0;
   const uint64_t key = guest_maps_key();
-  if (!totals_only && file[0] && key == cached_key)
+  if (file[0] && key == cached_key)
     return file;
   char buf[SYNTH_TMP_PATH];
-  int fd = -1;
-  if (!totals_only) {
-    strcpy(buf, "/tmp/lunaria-maps-XXXXXX");
-    fd = luna_temp_mkstemp(buf, sizeof buf);
-    if (fd < 0) return file[0] ? file : nullptr;
-    cached_key = key;
-  }
+  strcpy(buf, "/tmp/lunaria-maps-XXXXXX");
+  const int fd = luna_temp_mkstemp(buf, sizeof buf);
+  if (fd < 0) return file[0] ? file : nullptr;
+  cached_key = key;
   /* Linux lists mappings in address order, each address once.  Entries are collected
    * whole and written after clipping: the emulator tracks some regions twice (a stack
    * pool and the stacks inside it, the heap arena and the mmap area that contains it),
@@ -8310,7 +8298,7 @@ static const char *synth_guest_maps_render(bool totals_only) {
                       uint64_t off, unsigned maj, unsigned min,
   unsigned long long ino, const char *name) {
     if (hi <= lo) return;
-    MapEnt e = { lo, hi, off, ino, maj, min, true, name && *name, {}, totals_only || !name ? std::string() : std::string(name) };
+    MapEnt e = { lo, hi, off, ino, maj, min, true, name && *name, {}, !name ? std::string() : std::string(name) };
     snprintf(e.perm, sizeof e.perm, "%s", perm);
     ents.push_back(e);
   };
@@ -8318,7 +8306,7 @@ static const char *synth_guest_maps_render(bool totals_only) {
                       uint64_t off, unsigned maj, unsigned min,
   unsigned long long ino, const char *name) {
     if (hi <= lo) return;
-    MapEnt e = { lo, hi, off, ino, maj, min, false, name && *name, {}, totals_only || !name ? std::string() : std::string(name) };
+    MapEnt e = { lo, hi, off, ino, maj, min, false, name && *name, {}, !name ? std::string() : std::string(name) };
     snprintf(e.perm, sizeof e.perm, "%s", perm);
     ents.push_back(e);
   };
@@ -8586,20 +8574,6 @@ static const char *synth_guest_maps_render(bool totals_only) {
     kept.insert(kept.end(), named.begin(), named.end());
   }
   std::stable_sort(kept.begin(), kept.end(), [](const MapEnt &x, const MapEnt &y) { return x.lo < y.lo; });
-  {
-    unsigned long long v = 0, r = 0;
-    for (const MapEnt &e : kept) {
-      const unsigned long long pages = (e.hi - e.lo + 4095) / 4096;
-      v += pages;
-      if (e.perm[0] != '-' || e.perm[1] != '-' || e.perm[2] != '-') r += pages;
-    }
-    std::lock_guard<std::mutex> lk(g_maps_pages_mu);
-    g_maps_pages_key = key;
-    g_maps_vpages = v;
-    g_maps_rpages = r;
-    g_maps_pages_valid = true;
-  }
-  if (totals_only) return nullptr;
   std::string out;
   char line[512];
   for (const MapEnt &e : kept) {
@@ -8628,7 +8602,6 @@ static const char *synth_guest_maps_render(bool totals_only) {
   return file;
 }
 
-static const char *synth_guest_maps(void) { return synth_guest_maps_render(false); }
 
 /* /proc/<pid>/smaps: the same mappings as maps, each followed by the accounting block a Linux
  * 5.10 kernel (Android 12's) prints.  An app may read its own smaps, and code that checks
@@ -9127,6 +9100,42 @@ static unsigned guest_live_threads(void) {
  * the task list, openat(2) naming a file) still get the on-disk copy.
  * Returns NULL when `path` is not one of these files, and the caller falls
  * through to its existing handling. */
+/* Every number synth_guest_task_emit() builds a file from, folded into one.  Same inputs, same bytes. */
+struct SynthTaskText {
+  uint64_t digest = 0;
+  std::string text;
+};
+static std::unordered_map<uint64_t, SynthTaskText> g_synth_task_cache;
+static std::mutex g_synth_task_cache_mu;
+
+static uint64_t synth_task_digest(uint32_t pid, uint32_t sched_tid, unsigned live,
+                                  enum SynthTaskFile which) {
+  uint64_t h = 1469598103934665603ull;
+  auto mix = [&h](uint64_t v) { h ^= v; h *= 1099511628211ull; };
+  const ArmThread *self = thread_slot_by_tid(sched_tid);
+  mix(pid);
+  mix(live);
+  mix(self ? 1u : 0u);
+  if (self) {
+    mix(self->cpu_ns / 10000000ull);            /* utime ticks */
+    mix(guest_thread_is_parked(*self) ? 1u : 0u);
+    mix(self->vol_switches);
+    mix(self->nonvol_switches);
+    mix(self->process_ppid);
+  } else if (sched_tid && sched_tid < 4096) {
+    mix(g_dvm_native_stacks[sched_tid].state);
+  }
+  mix(thread_name_is_set(sched_tid) ? 1u : 0u);
+  for (const char *c = thread_name_of(sched_tid); *c; ++c) mix((unsigned char)*c);
+  for (const char *c = guest_process_comm(pid); *c; ++c) mix((unsigned char)*c);
+  if (which != SYNTH_TASK_COMM) {
+    mix(signal_mask_load(sched_tid));
+    mix(g_a64_maps_gen.load(std::memory_order_acquire));   /* Vm* totals */
+    mix(g_loaded_regions.size());                           /* VmExe / VmLib */
+  }
+  return h;
+}
+
 /* Takes the GUEST path ("/proc/..."), never a mapped /tmp path: call it before map_guest_path(). */
 static bool synth_guest_task_bytes(const char *path, char **out_buf,
                                    size_t *out_len) {
@@ -9177,17 +9186,41 @@ static bool synth_guest_task_bytes(const char *path, char **out_buf,
   const uint32_t sched_tid = sched_of_linux_tid(tid);
   if (!guest_task_visible(pid, sched_tid)) return false;
 
+  /* procfs formats these per read, but what it formats changes only when the thread's state
+   * does.  The security module reads each thread's status thousands of times a second, so the
+   * text is kept and re-rendered only when one of the numbers it is built from has moved. */
+  const unsigned live = synth_guest_task_live(pid);
+  const uint64_t digest = synth_task_digest(pid, sched_tid, live, which);
+  const uint64_t slot = ((uint64_t)pid << 34) ^ ((uint64_t)tid << 2) ^ (uint64_t)which;
+  {
+    std::lock_guard<std::mutex> lk(g_synth_task_cache_mu);
+    auto it = g_synth_task_cache.find(slot);
+    if (it != g_synth_task_cache.end() && it->second.digest == digest) {
+      char *copy = (char *)malloc(it->second.text.size() + 1);
+      if (!copy) return false;
+      memcpy(copy, it->second.text.data(), it->second.text.size());
+      copy[it->second.text.size()] = '\0';
+      *out_buf = copy;
+      *out_len = it->second.text.size();
+      return true;
+    }
+  }
   char *buf = nullptr;
   size_t len = 0;
   luna_file_memstream writer;
   FILE *mem = luna_file_memstream_begin(&writer);
   if (!mem) return false;
-  const bool ok = synth_guest_task_emit(mem, pid, sched_tid,
-                                        synth_guest_task_live(pid), which);
+  const bool ok = synth_guest_task_emit(mem, pid, sched_tid, live, which);
   const bool finished = luna_file_memstream_finish(&writer, &buf, &len) == 0;
   if (!ok || !finished || !buf) {
     free(buf);
     return false;
+  }
+  {
+    std::lock_guard<std::mutex> lk(g_synth_task_cache_mu);
+    SynthTaskText &e = g_synth_task_cache[slot];
+    e.digest = digest;
+    e.text.assign(buf, len);
   }
 
   *out_buf = buf;
@@ -9268,23 +9301,28 @@ static unsigned long long guest_starttime_ticks(void) {
  * committed mappings; host process RSS must never appear in guest procfs. */
 static void guest_vm_pages(unsigned long long *vsize_pages,
                            unsigned long long *rss_pages) {
-  /* The totals come from the render of /proc/self/maps, which is redone only when the
-   * mappings changed (guest_maps_key()); reading them costs a lock. */
-  const uint64_t key = guest_maps_key();
-  for (int attempt = 0; attempt < 2; ++attempt) {
+  /* The process's address space is the mapping table (the image window is declared in it too), so
+   * the totals are its sum: no text is rendered and nothing is allocated.  Recomputed only when the
+   * table changed. */
+  static std::atomic<uint64_t> cached_gen{0};
+  static std::atomic<unsigned long long> cached_v{0}, cached_r{0};
+  const uint64_t gen = g_a64_maps_gen.load(std::memory_order_acquire);
+  if (cached_gen.load(std::memory_order_acquire) != gen) {
+    unsigned long long v = 0, r = 0;
     {
-      std::lock_guard<std::mutex> lk(g_maps_pages_mu);
-      if (g_maps_pages_valid && g_maps_pages_key == key) {
-        *vsize_pages = g_maps_vpages;
-        *rss_pages = g_maps_rpages;
-        return;
+      std::shared_lock<std::shared_mutex> lk(g_a64_maps_mu);
+      for (const A64Mapping &m : g_a64_maps) {
+        const unsigned long long pages = (m.hi - m.lo + 4095ull) / 4096ull;
+        v += pages;
+        if (m.prot & (LUNA_PROT_READ | LUNA_PROT_WRITE | LUNA_PROT_EXEC)) r += pages;
       }
     }
-    synth_guest_maps_render(true);
+    cached_v.store(v, std::memory_order_relaxed);
+    cached_r.store(r, std::memory_order_relaxed);
+    cached_gen.store(gen, std::memory_order_release);
   }
-  std::lock_guard<std::mutex> lk(g_maps_pages_mu);
-  *vsize_pages = g_maps_vpages;
-  *rss_pages = g_maps_rpages;
+  *vsize_pages = cached_v.load(std::memory_order_relaxed);
+  *rss_pages = cached_r.load(std::memory_order_relaxed);
 }
 
 static const char *synth_guest_statm(void)
@@ -69776,32 +69814,6 @@ extern "C" uint64_t arm_exec_a64_image_allocate(uint64_t hint, uint64_t size,
   return address;
 }
 
-/* Keep MAP_FIXED confined to a reservation in the guest address space. */
-extern "C" uint64_t arm_exec_a64_image_mmap_file(uint64_t hint, uint64_t size, unsigned prot,
-    int shared, int fixed, int fd, uint64_t offset) {
-  uint64_t base = hint;
-  bool reserved = false;
-  if (fixed) {
-    if (!a64_va_usable((void *)base, size) || base + size < base) return 0;
-    std::shared_lock<std::shared_mutex> lock(g_a64_maps_mu);
-    for (GuestVA cursor = base; cursor < base + size;) {
-      const A64Mapping *mapping = a64_find_locked(cursor);
-      if (!mapping || !mapping->owned) break;
-      cursor = std::min(mapping->hi, base + size);
-      if (cursor == base + size) reserved = true;
-    }
-  } else {
-    base = arm_exec_a64_image_allocate(hint, size, 16383, 0, 1);
-    if (!base) return 0;
-    reserved = true;
-  }
-  const int flags = (shared ? LUNA_MAP_SHARED : LUNA_MAP_PRIVATE) |
-                    (reserved ? LUNA_MAP_FIXED : LUNA_MAP_NOREPLACE);
-  GuestVA result = a64_va_mmap_file(base, size, prot, flags, fd, offset);
-  if (!result && !fixed) a64_map_remove(base, base + size, true);
-  return result;
-}
-
 extern "C" int arm_exec_a64_image_file(uint64_t address, uint64_t size, unsigned prot,
     int fd, uint64_t offset) {
   if (!size || ((address | size | offset) & 4095u) || (prot & ~7u) ||
@@ -75490,7 +75502,8 @@ thread_local Arm64Callbacks *Arm64Callbacks::running = nullptr;
  * process loader. System calls follow that loader's ABI. */
 extern "C" void *arm_exec_a64_image_pointer(uint64_t address, size_t size, unsigned prot) {
   if (address < A64_GUEST_SIZE || a64_is_guest_va(address) || !size ||
-      address + size < address || a64_mapped_span(address) < size) return nullptr;
+      size > UINT64_MAX - address ||
+      (address < A64_GUEST_BASE && address + size > A64_GUEST_BASE)) return nullptr;
   GuestVA fault;
   if (a64_access_fault_for_prot(address, size, prot, &fault)) return nullptr;
   return (void *)(uintptr_t)address;
@@ -75503,6 +75516,58 @@ extern "C" int arm_exec_a64_image_protect(uint64_t address, uint64_t length, uns
   return 0;
 }
 
+/* Before MAP_FIXED, reserve every gap without replacing host mappings. On
+ * failure only those fresh reservations may be released. */
+extern "C" uint64_t arm_exec_a64_image_mmap(uint64_t hint, uint64_t size, unsigned prot,
+    int shared, int fixed, int fd, uint64_t offset) {
+  if (!size || size > UINT64_MAX-16383 || (size & 16383)) return 0;
+  uint64_t base = hint;
+  bool executable = false;
+  struct Gap { uint64_t lo, hi; };
+  std::vector<Gap> gaps;
+  if (fixed) {
+    if (base + size < base || !a64_va_usable((void *)base, size)) return 0;
+    std::shared_lock<std::shared_mutex> lock(g_a64_maps_mu);
+    uint64_t cursor = base, end = base+size;
+    auto it = std::lower_bound(g_a64_maps.begin(), g_a64_maps.end(), base,
+        [](const A64Mapping &m, uint64_t addr) { return m.hi <= addr; });
+    for (; it != g_a64_maps.end() && it->lo < end; ++it) {
+      if (!it->owned) return 0;
+      if (it->lo > cursor) gaps.push_back({cursor, it->lo});
+      executable |= (it->prot & 4) != 0;
+      cursor = std::min(it->hi, end);
+    }
+    if (cursor < end) gaps.push_back({cursor, end});
+  } else {
+    base = arm_exec_a64_image_allocate(hint, size, 16383, 0, 1);
+    if (!base) return 0;
+  }
+  size_t reserved = 0;
+  for (; reserved < gaps.size(); ++reserved) {
+    const Gap &gap = gaps[reserved];
+    uint64_t got = a64_va_map(gap.lo, gap.hi-gap.lo, 0);
+    if (got != gap.lo) {
+      if (got) a64_map_remove(got, got+gap.hi-gap.lo, true);
+      break;
+    }
+  }
+  uint64_t result = 0;
+  if (reserved == gaps.size()) {
+    if (fd < 0) result = a64_va_map(base, size, prot, true, shared);
+    else result = a64_va_mmap_file(base, size, prot,
+        LUNA_MAP_FIXED | (shared ? LUNA_MAP_SHARED : LUNA_MAP_PRIVATE), fd, offset);
+  }
+  if (!result) {
+    while (reserved) {
+      const Gap &gap = gaps[--reserved];
+      a64_map_remove(gap.lo, gap.hi, true);
+    }
+    if (!fixed) a64_map_remove(base, base+size, true);
+  } else if (executable && Arm64Callbacks::running)
+    Arm64Callbacks::running->jit64->InvalidateCacheRange(base, size);
+  return result;
+}
+
 struct ImageThread64 {
   std::array<uint64_t, 31> regs{};
   std::array<Dynarmic::A64::Vector, 32> vectors{};
@@ -75510,7 +75575,7 @@ struct ImageThread64 {
   uint32_t pstate{}, fpcr{}, fpsr{}, wait_port{};
   bool exited{}, parked{};
   uint32_t suspend_count{};
-  bool yielded{};
+  bool report_run_queue{};
   bool runnable() const { return !exited && !parked && !wait_port && !suspend_count; }
 };
 static std::vector<ImageThread64> image_threads64;
@@ -75526,9 +75591,9 @@ static bool image_other_runnable64() {
   return false;
 }
 
-extern "C" void arm_exec_a64_image_yield(void) {
+extern "C" void arm_exec_a64_image_yield(int report_run_queue) {
   if (!image_other_runnable64()) return;
-  image_threads64[image_current64].yielded = true;
+  image_threads64[image_current64].report_run_queue = report_run_queue != 0;
   Arm64Callbacks::running->jit64->HaltExecution();
 }
 
@@ -75759,7 +75824,9 @@ static void a64_image_fastmem(Dynarmic::A64::UserConfig &cfg) {
   cfg.fastmem_pointer = 0;
   cfg.fastmem_address_space_bits = 64;
   cfg.silently_mirror_fastmem = false;
-  cfg.recompile_on_fastmem_failure = false;
+  // The Darwin commpage is outside host userspace. Let Dynarmic retire a
+  // faulting fastmem instruction and use its memory callback on later runs.
+  cfg.recompile_on_fastmem_failure = true;
   const char *xe = lunaria_env("LUNARIA_A64_FASTMEM_EXCLUSIVE");
   cfg.fastmem_exclusive_access = !(xe && (xe[0] == '0' || xe[0] == 'n'));
   cfg.recompile_on_exclusive_fastmem_failure = true;
@@ -75819,7 +75886,7 @@ extern "C" int arm_exec_a64_image_start(uint64_t entry, uint64_t sp, ImageTrap64
      * Save its old context before a new workqueue upcall can replace it. */
     auto &out = image_threads64[image_current64];
     out = {jit.GetRegisters(), jit.GetVectors(), jit.GetPC(), jit.GetSP(),
-           callbacks.thread_pointer, jit.GetPstate(), jit.GetFpcr(), jit.GetFpsr(), out.wait_port, out.exited, out.parked, out.suspend_count, out.yielded};
+           callbacks.thread_pointer, jit.GetPstate(), jit.GetFpcr(), jit.GetFpsr(), out.wait_port, out.exited, out.parked, out.suspend_count, out.report_run_queue};
     if (poll_events(0) < 0) break;
     if (image_threads64.size() > 1 || !image_threads64[image_current64].runnable()) {
       size_t prev = image_current64;
@@ -75841,9 +75908,9 @@ extern "C" int arm_exec_a64_image_start(uint64_t entry, uint64_t sp, ImageTrap64
         break;
       }
       auto &in = image_threads64[image_current64];
-      if (in.yielded) {
+      if (in.report_run_queue) {
         in.regs[0] = image_other_runnable64();
-        in.yielded = false;
+        in.report_run_queue = false;
       }
       jit.SetRegisters(in.regs);
       jit.SetVectors(in.vectors);
@@ -76594,6 +76661,16 @@ static void slice_report(void) {
   if (g_ctx && g_ctx->jvm)
   {
     fprintf(stderr, "[slice]   JNI objects live: %zu\n", jvm_live_objects(g_ctx->jvm, NULL));
+    if (g_lh.ctl) {
+      const struct lh_ctl *hc = g_lh.ctl;
+      size_t nmaps; { std::shared_lock<std::shared_mutex> lk(g_a64_maps_mu); nmaps = g_a64_maps.size(); }
+      size_t nthr = 0; for (const auto &t : g_threads) if (!t.finished) ++nthr;
+      fprintf(stderr, "[slice]   health: heap top=%u high=%u free_blocks=%llu malloc=%llu free=%llu; "
+                      "a64 maps=%zu; file slots=%u; threads=%zu/%zu\n",
+              hc->ptr, hc->high_water, (unsigned long long)hc->free_blocks,
+              (unsigned long long)hc->malloc_calls, (unsigned long long)hc->free_calls,
+              nmaps, g_file_capacity, nthr, g_threads.size());
+    }
     if (lunaria_env("LUNARIA_TRACE_JNI_LIVE")) jvm_report_live_classes(g_ctx->jvm);
   }
   {
@@ -81500,14 +81577,17 @@ extern "C" int arm_exec_system_load(const char *path) {
 static void arm64_map_package_apks(void)
 {
   for (const PackageApkMap &a : package_apk_maps()) {
-    const int fd = open(a.host.c_str(), O_RDONLY | O_CLOEXEC);
+    const int fd = luna_file_open(a.host.c_str(), O_RDONLY | LUNA_FILE_CLOEXEC, 0);
     if (fd < 0) continue;
-    void *p = mmap((void *)a.lo, (size_t)(a.hi - a.lo), PROT_READ, MAP_PRIVATE | MAP_FIXED_NOREPLACE, fd, 0);
-    close(fd);
-    if (p == MAP_FAILED || (GuestVA)(uintptr_t)p != a.lo) {
-      if (p != MAP_FAILED) munmap(p, (size_t)(a.hi - a.lo));
+    const size_t length = (size_t)a.file_size;
+    void *p = luna_os_map_file_flags((void *)a.lo, length, LUNA_PROT_READ,
+                                     LUNA_MAP_PRIVATE | LUNA_MAP_NOREPLACE, fd, 0);
+    const int error = errno;
+    luna_fd_close(fd);
+    if ((GuestVA)(uintptr_t)p != a.lo) {
+      if (p) luna_os_release(p, length);
       fprintf(stderr, "[mem] cannot map %s at 0x%llx: %s\n", a.guest.c_str(),
-              (unsigned long long)a.lo, strerror(errno));
+              (unsigned long long)a.lo, strerror(p ? EEXIST : error));
       continue;
     }
     a64_map_insert(a.lo, a.hi, 1u /* R */, false, true, true);

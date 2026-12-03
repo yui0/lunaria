@@ -50,6 +50,9 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#ifdef _WIN32
+#include <direct.h>
+#endif
 
 #include "jvm.h"
 #include "lunaria_os.h"
@@ -172,15 +175,24 @@ static const char *guest_root(void)
  * its siblings are root's read-only partitions as the guest sees them, so the
  * guest-credential mkdir (luna_file_mkdir) would refuse here exactly as it
  * refuses the app.  This is the device being provisioned, which is host work. */
+static void mkdir_host_directory(const char *path)
+{
+#ifdef _WIN32
+  (void)_mkdir(path);
+#else
+  (void)mkdir(path, 0755);
+#endif
+}
+
 static void mkdir_p(char *path)
 {
   for (char *p = path + 1; *p; ++p) {
     if (*p != '/') continue;
     *p = '\0';
-    (void)mkdir(path, 0755);
+    mkdir_host_directory(path);
     *p = '/';
   }
-  (void)mkdir(path, 0755);
+  mkdir_host_directory(path);
 }
 
 /* The device's system image is shared by every app of this data folder:

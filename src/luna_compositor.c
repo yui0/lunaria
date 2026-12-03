@@ -57,6 +57,7 @@ static EGLSync  g_ready_fence[SLOTS];  /* the copy into the slot is done */
 static EGLSync  g_release_fence[SLOTS];/* the compositor is done reading it */
 static int      g_queued = -1, g_shown = -1;
 static int      g_frame_w[SLOTS], g_frame_h[SLOTS];
+static bool     g_top_first[SLOTS];
 static bool     g_wake;
 
 /* Guest side: per guest share group (keyed by the presenting context), the
@@ -155,12 +156,12 @@ static struct comp_source *source_for(EGLContext ctx, int w, int h)
   return src;
 }
 
-void luna_comp_submit(int w, int h, int swap_interval)
+bool luna_comp_submit_framebuffer(int w, int h, int swap_interval, unsigned int framebuffer, bool top_first)
 {
   if (!atomic_load_explicit(&g_active, memory_order_acquire) || w <= 0 || h <= 0)
-    return;
+    return false;
   EGLContext ctx = eglGetCurrentContext();
-  if (ctx == EGL_NO_CONTEXT) return;
+  if (ctx == EGL_NO_CONTEXT) return false;
 
   pthread_mutex_lock(&g_mu);
   /* A device's BufferQueue: with vsync on, a frame that is still queued
@@ -204,10 +205,10 @@ void luna_comp_submit(int w, int h, int swap_interval)
   struct comp_source *src = source_for(ctx, w, h);
   EGLSync ready = EGL_NO_SYNC;
   if (src) {
-    /* Default framebuffer -> slot.  glCopyTexSubImage2D needs no
+    /* Source framebuffer -> slot.  glCopyTexSubImage2D needs no
      * framebuffer object (those are per context) and, unlike a blit, is
      * not clipped by the guest's scissor. */
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, framebuffer);
     glBindTexture(GL_TEXTURE_2D, src->tex[slot]);
     glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, w, h);
     ready = eglCreateSync(g_dpy, EGL_SYNC_FENCE, NULL);
@@ -215,16 +216,23 @@ void luna_comp_submit(int w, int h, int swap_interval)
   }
   glBindTexture(GL_TEXTURE_2D, (GLuint)prev_tex);
   glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)prev_read);
-  if (!src) return;
+  if (!src) return false;
 
   pthread_mutex_lock(&g_mu);
   g_ready_fence[slot] = ready;
   g_slot_img[slot] = src->img[slot];
+  g_top_first[slot] = top_first;
   g_frame_w[slot] = w;
   g_frame_h[slot] = h;
   g_queued = slot;
   pthread_cond_signal(&g_cv_comp);
   pthread_mutex_unlock(&g_mu);
+  return true;
+}
+
+void luna_comp_submit(int w, int h, int swap_interval)
+{
+  luna_comp_submit_framebuffer(w, h, swap_interval, 0, false);
 }
 
 static void submit_pixels(int w, int h, const void *pixels, int stride,
@@ -315,7 +323,7 @@ unsigned long long luna_comp_frames(void)
 /* ---- compositor thread ---------------------------------------------------- */
 
 static GLuint g_prog, g_vbo, g_vao;
-static GLint  g_u_tex;
+static GLint  g_u_tex, g_u_y_scale;
 static GLuint g_comp_tex[SLOTS];      /* the compositor's view of each slot */
 static GLuint g_px_tex;               /* the last frame submitted as pixels */
 static int g_px_tex_w, g_px_tex_h;
@@ -341,8 +349,9 @@ static bool gl_setup(void)
 {
   static const char vs[] =
     "attribute vec2 p;\n"
+    "uniform float y_scale;\n"
     "varying vec2 uv;\n"
-    "void main(){ uv = p * 0.5 + 0.5; gl_Position = vec4(p, 0.0, 1.0); }\n";
+    "void main(){ uv = p * vec2(0.5, 0.5 * y_scale) + 0.5; gl_Position = vec4(p, 0.0, 1.0); }\n";
   static const char fs[] =
     "precision mediump float;\n"
     "varying vec2 uv;\n"
@@ -356,6 +365,7 @@ static bool gl_setup(void)
   GLint ok = 0;
   glGetProgramiv(g_prog, GL_LINK_STATUS, &ok);
   if (!ok) return false;
+  g_u_y_scale = glGetUniformLocation(g_prog, "y_scale");
   g_u_tex = glGetUniformLocation(g_prog, "t");
   static const float quad[] = { -1, -1, 1, -1, -1, 1, 1, 1 };
   glGenTextures(SLOTS, g_comp_tex);
@@ -378,7 +388,7 @@ static bool gl_setup(void)
   return true;
 }
 
-static void draw_texture(GLuint tex, int fw, int fh, int win_w, int win_h)
+static void draw_texture(GLuint tex, int fw, int fh, int win_w, int win_h, bool top_first)
 {
   /* Letterboxed to the frame's aspect ratio: a window resized by the user
    * shows the guest's picture undistorted. */
@@ -397,6 +407,7 @@ static void draw_texture(GLuint tex, int fw, int fh, int win_w, int win_h)
   glActiveTexture(GL_TEXTURE0);
   glBindTexture(GL_TEXTURE_2D, tex);
   glUniform1i(g_u_tex, 0);
+  glUniform1f(g_u_y_scale, top_first ? -1.f : 1.f);
   glBindVertexArray(g_vao);
   glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
   glBindVertexArray(0);
@@ -713,9 +724,9 @@ static void *comp_main(void *arg)
     glClearColor(0.f, 0.f, 0.f, 1.f);
     glClear(GL_COLOR_BUFFER_BIT);
     if (have_frame && g_px_shown)
-      draw_texture(g_px_tex, g_px_tex_w, g_px_tex_h, w, h);
+      draw_texture(g_px_tex, g_px_tex_w, g_px_tex_h, w, h, false);
     else if (have_frame && shown >= 0)
-      draw_texture(g_comp_tex[shown], g_frame_w[shown], g_frame_h[shown], w, h);
+      draw_texture(g_comp_tex[shown], g_frame_w[shown], g_frame_h[shown], w, h, g_top_first[shown]);
 
     const bool draw_boot=luna_boot_active() && !have_frame && !luna_overlay_guest_window_up();
     if (!luna_overlay_present_checked(w,h,draw_boot)) {

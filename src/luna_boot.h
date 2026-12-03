@@ -544,6 +544,7 @@ bool luna_png_write_rgba(const char *path, int w, int h, const uint8_t *rgba, bo
  * Copies it into a free slot and queues it.  `swap_interval` is the guest's
  * eglSwapInterval. */
 void luna_comp_submit(int w, int h, int swap_interval);
+bool luna_comp_submit_framebuffer(int w, int h, int swap_interval, unsigned int framebuffer, bool top_first);
 
 /* A frame that is already in host memory: `w` x `h` pixels of four bytes,
  * rows `stride` bytes apart, top row first (Vulkan's order).  `bgra` says the

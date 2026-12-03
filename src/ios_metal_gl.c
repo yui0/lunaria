@@ -56,6 +56,7 @@ extern bool luna_comp_active(void);
 extern int arm_exec_touch_poll(int *action, float *x, float *y);
 extern void luna_touch_test_tick(int frame_count);
 extern void arm_exec_pause_poll(void);
+extern bool luna_comp_submit_framebuffer(int w, int h, int swap_interval, unsigned int framebuffer, bool top_first);
 extern void luna_comp_submit_pixels(int w, int h, const void *pixels, int stride, bool bgra, int swap_interval);
 
 static int trace_enabled;
@@ -230,6 +231,10 @@ static int pixel_format_describe(unsigned format, struct texture *t)
     case 162: case 163: case 166: case 167:
         t->internal = (format & 1) ? GL_SRGB8_ALPHA8 : GL_RGBA8; t->pixel_format = GL_RGBA; t->pixel_type = GL_UNSIGNED_BYTE;
         t->bytes_per_pixel = 4; t->block_bytes = 8; break;
+    case 178: case 179: /* EAC_RGBA8, EAC_RGBA8_sRGB */
+        t->internal = format == 178 ? GL_COMPRESSED_RGBA8_ETC2_EAC : GL_COMPRESSED_SRGB8_ALPHA8_ETC2_EAC;
+        t->block_bytes = 16;
+        break;
     default: return -1;
     }
     return 0;
@@ -460,11 +465,43 @@ static GLenum face_target(struct texture *t, unsigned long slice)
     return t->target == GL_TEXTURE_CUBE_MAP ? GL_TEXTURE_CUBE_MAP_POSITIVE_X + (GLenum)slice : t->target;
 }
 
+/* ES accepts tightly packed ETC2/EAC blocks. Preserve Metal's source row
+ * and image strides, submitting a whole slice when its rows are contiguous. */
+static int upload_etc2(struct texture *t, const struct io_args *a)
+{
+    if (!a->w || !a->h || a->w > t->width || a->h > t->height) return -1;
+    size_t row = ((a->w + 3) / 4) * t->block_bytes, rows = (a->h + 3) / 4;
+    size_t stride = a->row ? a->row : row;
+    if (stride < row || rows > SIZE_MAX / stride || row > INT32_MAX / rows) return -1;
+    size_t image = a->image ? a->image : rows * stride;
+    size_t depth = t->target == GL_TEXTURE_3D ? a->d : 1;
+    if (!depth || image < (rows-1)*stride + row || depth > SIZE_MAX/image) return -1;
+    GLenum target = face_target(t, a->slice);
+    glBindTexture(t->target, t->gl);
+    for (size_t z = 0; z < depth; z++) {
+        size_t step = stride == row ? rows : 1;
+        for (size_t r = 0; r < rows; r += step) {
+            size_t h = a->h - r*4;
+            if (h > step*4) h = step*4;
+            const void *data = a->data + z*image + r*stride;
+            if (t->target == GL_TEXTURE_2D || t->target == GL_TEXTURE_CUBE_MAP)
+                glCompressedTexSubImage2D(target, a->level, a->x, a->y+r*4, a->w, h,
+                                          t->internal, row*step, data);
+            else
+                glCompressedTexSubImage3D(target, a->level, a->x, a->y+r*4,
+                                          t->target == GL_TEXTURE_3D ? a->z+z : a->slice,
+                                          a->w, h, 1, t->internal, row*step, data);
+        }
+    }
+    return 0;
+}
+
 static int job_texture_upload(void *p)
 {
     struct io_args *a = p;
     struct texture *t = texture_of(a->id);
     if (!t) return -1;
+    if (t->block_bytes && !t->bytes_per_pixel) return upload_etc2(t, a);
     size_t pixels = (size_t)a->w * a->h * (a->d ? a->d : 1);
     uint8_t *swapped = NULL;
     const uint8_t *data = a->data;
@@ -817,6 +854,7 @@ static void pass_end(void)
         attach_texture(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, src, (unsigned)c->level, (unsigned)c->slice);
         attach_texture(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, dst, 0, 0);
         glReadBuffer(GL_COLOR_ATTACHMENT0);
+        glDisable(GL_SCISSOR_TEST);
         glBlitFramebuffer(0, 0, src->width, src->height, 0, 0, dst->width, dst->height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
     }
 }
@@ -1033,6 +1071,14 @@ static void exec_blit_texture(const uint64_t *w)
 {
     struct texture *src = texture_of(w[0]), *dst = texture_of(w[9]);
     if (!src || !dst) return;
+    if (src->block_bytes && !src->bytes_per_pixel && dst->block_bytes && !dst->bytes_per_pixel) {
+        glCopyImageSubData(src->gl, src->target, w[1], w[3], w[4],
+                           src->target == GL_TEXTURE_3D ? w[5] : w[2],
+                           dst->gl, dst->target, w[10], w[12], w[13],
+                           dst->target == GL_TEXTURE_3D ? w[14] : w[11],
+                           w[6], w[7], w[8]);
+        return;
+    }
     glBindFramebuffer(GL_READ_FRAMEBUFFER, resolve_fbo_read);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, resolve_fbo_draw);
     attach_texture(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, src, (unsigned)w[1], (unsigned)w[2]);
@@ -1139,25 +1185,37 @@ static int job_submit(void *p)
         struct texture *t = texture_of(a->present);
         if (t) {
             size_t bytes = (size_t)t->width * t->height * 4;
-            uint8_t *pixels = malloc(bytes);
-            if (pixels) {
-                glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
+            static uint8_t *pixels;
+            static size_t capacity;
+            if (bytes) {
+                static int frames;
+                static long every = -1;
+                if (every < 0) {
+                    const char *e = getenv("LUNARIA_SCREENSHOT_EVERY");
+                    every = e ? atol(e) : 0;
+                }
+                bool snapshot = every > 0 && frames % every == 0;
+                glBindFramebuffer(GL_READ_FRAMEBUFFER, resolve_fbo_read);
                 attach_texture(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, t, 0, 0);
                 glReadBuffer(GL_COLOR_ATTACHMENT0);
-                glPixelStorei(GL_PACK_ALIGNMENT, 1);
-                glReadPixels(0, 0, t->width, t->height, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
-                /* Rows are stored top first, which is what the compositor takes. */
-                if (trace_enabled) {
-                    size_t lit = 0;
-                    for (size_t k = 0; k < bytes; k += 4) lit += pixels[k] | pixels[k+1] | pixels[k+2];
-                    fprintf(stderr, "[metal-gl] present %ux%u, pixel sum %zu, compositor %d\n", t->width, t->height, lit, (int)luna_comp_active());
-                }
-                luna_comp_submit_pixels((int)t->width, (int)t->height, pixels, (int)t->width * 4, false, 1);
-                static int frames;
-                { /* LUNARIA_SCREENSHOT_EVERY=<frames>: the guest's frame as PPM in $LUNARIA_DUMP_DIR (default /tmp), as on Android. */
-                    static long every = -1;
-                    if (every < 0) { const char *e = getenv("LUNARIA_SCREENSHOT_EVERY"); every = e ? atol(e) : 0; }
-                    if (every > 0 && frames % every == 0) {
+                bool shared = luna_comp_submit_framebuffer(t->width, t->height, 1, resolve_fbo_read, true);
+                if (!shared || trace_enabled || snapshot) {
+                    if (bytes > capacity) {
+                        uint8_t *next = realloc(pixels, bytes);
+                        if (!next) return -1;
+                        pixels = next;
+                        capacity = bytes;
+                    }
+                    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+                    glReadPixels(0, 0, t->width, t->height, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+                    if (!shared)
+                        luna_comp_submit_pixels(t->width, t->height, pixels, t->width * 4, false, 1);
+                    if (trace_enabled) {
+                        size_t lit = 0;
+                        for (size_t k = 0; k < bytes; k += 4) lit += pixels[k] | pixels[k+1] | pixels[k+2];
+                        fprintf(stderr, "[metal-gl] present %ux%u, pixel sum %zu, compositor %d\n", t->width, t->height, lit, (int)luna_comp_active());
+                    }
+                    if (snapshot) {
                         const char *dir = getenv("LUNARIA_DUMP_DIR");
                         char path[1024];
                         snprintf(path, sizeof path, "%s/ios_%06d.ppm", dir && *dir ? dir : "/tmp", frames);
@@ -1179,7 +1237,6 @@ static int job_submit(void *p)
                     report = now_ts;
                 }
                 luna_touch_test_tick(++frames); /* LUNARIA_TOUCH_TEST / _FRAME / _HOLD / _GAP, shared with Android */
-                free(pixels);
             }
         }
     } else glFlush();

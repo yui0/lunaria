@@ -191,7 +191,7 @@ int ios_macho_map_main(const uint8_t *file, size_t size, ios_map_segment map,
 #include <stdlib.h>
 #include <limits.h>
 #include <plist/plist.h>
-static plist_t ios_main_manifest;
+static plist_t ios_main_manifest, ios_shared_preference_writes;
 #include <dirent.h>
 #include <openssl/evp.h>
 #include "lunaria_os.h"
@@ -509,7 +509,7 @@ done:
 }
 
 extern uint64_t arm_exec_a64_image_allocate(uint64_t, uint64_t, uint64_t, uint32_t, int);
-extern uint64_t arm_exec_a64_image_mmap_file(uint64_t, uint64_t, unsigned, int, int, int, uint64_t);
+extern uint64_t arm_exec_a64_image_mmap(uint64_t, uint64_t, unsigned, int, int, int, uint64_t);
 extern int arm_exec_a64_image_file(uint64_t, uint64_t, unsigned, int, uint64_t);
 extern int arm_exec_a64_image_segment(uint64_t, uint64_t, uint32_t, const uint8_t *, size_t);
 extern void arm_exec_a64_image_unmap(uint64_t, uint64_t);
@@ -671,7 +671,7 @@ static int ios_cache_open(struct ios_cache *cache, const char *path, int wide)
     return status;
 }
 
-enum ios_port_kind { IOS_TASK, IOS_TASK_NAME, IOS_THREAD, IOS_HOST, IOS_REPLY, IOS_SYSTEM_CLOCK, IOS_CALENDAR_CLOCK, IOS_BOOTSTRAP, IOS_SEMAPHORE, IOS_DEFAULT_BANK_VOUCHER, IOS_DATA_VOUCHER, IOS_RECEIVE, IOS_SERVICE, IOS_PORT_SET, IOS_MEMORY_ENTRY, IOS_IO_MASTER, IOS_REGISTRY_ENTRY, IOS_DEAD_NAME, IOS_IO_ITERATOR, IOS_FRAMEBUFFER, IOS_FRAMEBUFFER_CLIENT, IOS_HID_CLIENT, IOS_RENDER_CLIENT, IOS_RENDER_FENCE, IOS_ACCELERATOR, IOS_ACCELERATOR_CLIENT, IOS_ACCELERATOR_SHARED_CLIENT, IOS_SURFACE_ROOT, IOS_SURFACE_CLIENT, IOS_KEYSTORE, IOS_KEYSTORE_CLIENT, IOS_PORT_UNUSED };
+enum ios_port_kind { IOS_TASK, IOS_TASK_NAME, IOS_THREAD, IOS_HOST, IOS_REPLY, IOS_SYSTEM_CLOCK, IOS_CALENDAR_CLOCK, IOS_BOOTSTRAP, IOS_SEMAPHORE, IOS_DEFAULT_BANK_VOUCHER, IOS_DATA_VOUCHER, IOS_RECEIVE, IOS_SERVICE, IOS_PORT_SET, IOS_MEMORY_ENTRY, IOS_IO_MASTER, IOS_REGISTRY_ENTRY, IOS_DEAD_NAME, IOS_IO_ITERATOR, IOS_FRAMEBUFFER, IOS_FRAMEBUFFER_CLIENT, IOS_HID_CLIENT, IOS_RENDER_CLIENT, IOS_RENDER_FENCE, IOS_ACCELERATOR, IOS_ACCELERATOR_CLIENT, IOS_ACCELERATOR_SHARED_CLIENT, IOS_SURFACE_ROOT, IOS_SURFACE_CLIENT, IOS_KEYSTORE, IOS_KEYSTORE_CLIENT, IOS_FILEPORT, IOS_PORT_UNUSED };
 struct ios_port_member {
     uint32_t name;
     struct ios_port_member *next;
@@ -679,6 +679,7 @@ struct ios_port_member {
 struct ios_queued_message {
     struct ios_queued_message *next;
     uint32_t size, received_right, sender_pid, sender_uid, sender_gid;
+    uint32_t local_rights;
     uint8_t bytes[];
 };
 struct ios_qos_override {
@@ -719,8 +720,8 @@ struct ios_port {
     char *ui_app_bundle_path;
     const char *service_executable;
     struct ios_service_link *link;
-    uint32_t link_name;
-    _Bool remote_receiver, remote_sender;
+    uint32_t link_name, export_token;
+    _Bool remote_receiver, remote_sender, host_receiver;
     uint32_t no_senders_notify, dead_name_notify;
     uint32_t hid_event_port, hid_client_type, hid_queue_entry, hid_queue_notify;
     uint32_t render_ports[3], render_flags;
@@ -728,7 +729,8 @@ struct ios_port {
     char *render_scene;
     double render_level;
     int64_t render_alignment;
-    int memory_fd_plus_one;
+    int backing_fd_plus_one;
+    _Bool file_data_volume;
     _Bool hid_queue_started;
     _Bool reapable;        /* its receiver is the absent logd: it ends with its last send right */
     plist_t hid_attributes, hid_properties, hid_matches;
@@ -752,7 +754,7 @@ struct ios_port {
     _Bool rw_writer;
     uint64_t cv_address;
     uint32_t cv_sequence;
-    uint64_t ulock_address, ulock_deadline;
+    uint64_t ulock_address, ulock_deadline, ofd_deadline;
     uint32_t recv_wait; /* port of a timed mach_msg receive */
     uint8_t ulock_opcode;
     _Bool ulock_woken, ulock_timed_out;
@@ -786,15 +788,42 @@ static const uint64_t ios_a7_memory_size = UINT64_C(1) << 30;
 /* Slots of ports that no longer exist, reused before the table grows. */
 static uint32_t *ios_port_free_list, ios_port_free_count, ios_port_free_capacity;
 
+#ifdef __linux__
+/* Each MAKE_SEND_ONCE creates a distinct right, even when different peers
+ * reply to the same receive port. Keep it until its one delivery or teardown. */
+struct ios_reply_route {
+    struct ios_reply_route *next;
+    struct ios_service_link *link;
+    uint32_t token, name;
+};
+static struct ios_reply_route *ios_reply_routes;
+static uint32_t ios_reply_serial;
+
+static void ios_discard_routes(struct ios_service_link *link, uint32_t name)
+{
+    struct ios_reply_route **slot = &ios_reply_routes;
+    while (*slot) {
+        struct ios_reply_route *r = *slot;
+        if (link ? r->link == link : r->name == name) {
+            *slot = r->next;
+            free(r);
+        } else slot = &r->next;
+    }
+}
+#endif
+
 static void ios_port_retire(struct ios_port *port)
 {
     uint32_t index = (uint32_t)(port - ios_ports);
+#ifdef __linux__
+    if (port->kind == IOS_REPLY || port->kind == IOS_RECEIVE) ios_discard_routes(NULL,((index+1)<<8)|3);
+#endif
     while (port->first) {
         struct ios_queued_message *old = port->first;
         port->first = old->next;
         free(old);
     }
-    if (port->memory_fd_plus_one) close(port->memory_fd_plus_one-1);
+    if (port->backing_fd_plus_one) close(port->backing_fd_plus_one-1);
     *port = (struct ios_port){.kind = IOS_PORT_UNUSED};
     if (ios_port_free_count == ios_port_free_capacity) {
         uint32_t capacity = ios_port_free_capacity ? ios_port_free_capacity * 2 : 256;
@@ -810,14 +839,14 @@ static void ios_port_retire(struct ios_port *port)
 static void ios_port_reap(struct ios_port *port)
 {
     if (port->send_refs) return;
-    if (port->kind == IOS_MEMORY_ENTRY ||
+    if (port->kind == IOS_MEMORY_ENTRY || port->kind == IOS_FILEPORT ||
         ((port->kind == IOS_RECEIVE || port->kind == IOS_REPLY) && port->reapable && port->receive_transferred))
         ios_port_retire(port);
 }
 
 static uint32_t ios_port_acquire(enum ios_port_kind kind)
 {
-    if (kind != IOS_KEYSTORE_CLIENT && kind != IOS_SURFACE_CLIENT && kind != IOS_ACCELERATOR_CLIENT && kind != IOS_ACCELERATOR_SHARED_CLIENT && kind != IOS_RENDER_FENCE && kind != IOS_RENDER_CLIENT && kind != IOS_HID_CLIENT && kind != IOS_FRAMEBUFFER_CLIENT && kind != IOS_IO_ITERATOR && kind != IOS_REGISTRY_ENTRY && kind != IOS_DATA_VOUCHER && kind != IOS_MEMORY_ENTRY && kind != IOS_PORT_SET && kind != IOS_THREAD && kind != IOS_SERVICE && kind != IOS_RECEIVE && kind != IOS_REPLY && kind != IOS_SEMAPHORE) {
+    if (kind != IOS_FILEPORT && kind != IOS_KEYSTORE_CLIENT && kind != IOS_SURFACE_CLIENT && kind != IOS_ACCELERATOR_CLIENT && kind != IOS_ACCELERATOR_SHARED_CLIENT && kind != IOS_RENDER_FENCE && kind != IOS_RENDER_CLIENT && kind != IOS_HID_CLIENT && kind != IOS_FRAMEBUFFER_CLIENT && kind != IOS_IO_ITERATOR && kind != IOS_REGISTRY_ENTRY && kind != IOS_DATA_VOUCHER && kind != IOS_MEMORY_ENTRY && kind != IOS_PORT_SET && kind != IOS_THREAD && kind != IOS_SERVICE && kind != IOS_RECEIVE && kind != IOS_REPLY && kind != IOS_SEMAPHORE) {
         for (uint32_t i = 0; i < ios_port_count; i++) {
             if (ios_ports[i].kind != kind || !ios_ports[i].send_refs) continue;
             if (ios_ports[i].send_refs < 65535) ios_ports[i].send_refs++;
@@ -1005,6 +1034,11 @@ static void ios_wake_receivers(uint32_t name)
 }
 
 
+static void ios_mach_knote_vanish(uint32_t name);
+#ifdef __linux__
+static void ios_link_revoke(struct ios_port *port);
+#endif
+
 static uint32_t ios_drop_receive(uint32_t name, int timer_only)
 {
     if ((name & 255) != 3 || !(name >> 8) || (name >> 8) > ios_port_count) return 15;
@@ -1023,6 +1057,7 @@ static uint32_t ios_drop_receive(uint32_t name, int timer_only)
         m->sender_pid = (uint32_t)getpid();
         m->sender_uid = ios_uid;
         m->sender_gid = ios_gid;
+        m->local_rights = 0;
         m->received_right = name;
         memcpy(m->bytes, words, sizeof words);
         struct ios_port *destination = &ios_ports[(backup >> 8)-1];
@@ -1043,7 +1078,11 @@ static uint32_t ios_drop_receive(uint32_t name, int timer_only)
             free(old);
         }
     }
+    ios_mach_knote_vanish(name);
     if (port->receive_transferred) return 0;
+#ifdef __linux__
+    ios_link_revoke(port);
+#endif
     while (port->first) {
         struct ios_queued_message *old = port->first;
         port->first = old->next;
@@ -1610,20 +1649,60 @@ static int ios_data_volume(const char *path)
 }
 
 #ifdef __linux__
+static int ios_fd_guest_path64(int fd, char path[1024]);
+
+/* System-volume symlinks can lead onto the writable volume. Resolve the
+ * existing vnode, or its parent when creating a new entry, inside the image. */
+static int ios_resolve_volume_path(const char *path, int flags, char resolved[1024])
+{
+    int fd = ios_root_open(path,O_PATH | (flags & O_NOFOLLOW));
+    const char *leaf = NULL;
+    if (fd < 0 && errno == ENOENT) {
+        leaf = strrchr(path,'/');
+        if (!leaf || leaf == path || !leaf[1]) return -1;
+        size_t len = (size_t)(leaf-path);
+        if (len >= 1024) { errno = ENAMETOOLONG; return -1; }
+        memcpy(resolved,path,len);
+        resolved[len] = 0;
+        fd = ios_root_open(resolved,O_PATH | O_DIRECTORY);
+    }
+    if (fd < 0) return -1;
+    int error = ios_fd_guest_path64(fd,resolved);
+    close(fd);
+    if (error) { errno = error == -63 ? ENAMETOOLONG : ENOENT; return -1; }
+    if (leaf) {
+        size_t len = strlen(resolved), tail = strlen(leaf);
+        if (len+tail >= 1024) { errno = ENAMETOOLONG; return -1; }
+        memcpy(resolved+len,leaf,tail+1);
+    }
+    return 0;
+}
+
 static int ios_open_data64(const char *path, int flags, mode_t mode)
 {
-    if (!strncmp(path, "/private/var/", 13)) path += 8;
+    char resolved[1024];
+    if (!ios_data_volume(path)) {
+        if (ios_resolve_volume_path(path,flags,resolved)) return -1;
+        path = resolved;
+    }
+    if (!strncmp(path, "/private/", 9) && ios_data_volume(path)) path += 8;
     const char *mount = ios_host_data_virtual();
     size_t len = strlen(mount);
     if (strncmp(path, mount, len) || (path[len] && path[len] != '/')) {
         if (!ios_data_volume(path)) { errno = EROFS; return -1; }
         /* A system daemon is not sandboxed: it writes the data volume (/var) of the device image. */
-        if (!ios_main_member || !strncmp(ios_main_member, "/var/containers/Bundle/", 23)) { errno = EACCES; return -1; }
-        struct open_how volume = { .flags = (unsigned)flags | O_CLOEXEC, .mode = mode,
-                                   .resolve = RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS };
-        const char *relative = path;
+        if (!ios_main_member || ios_main_member[0] != '/' || ios_main_manifest) { errno = EACCES; return -1; }
+        int root = ios_root_open("/private/var",O_DIRECTORY | O_PATH);
+        if (root < 0) return -1;
+        const char *relative = path+4;
         while (*relative == '/') relative++;
-        return syscall(SYS_openat2, ios_root_fd, *relative ? relative : ".", &volume, sizeof volume);
+        struct open_how volume = { .flags = (unsigned)flags | O_CLOEXEC, .mode = mode,
+                                   .resolve = RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS };
+        int fd = syscall(SYS_openat2,root,*relative ? relative : ".",&volume,sizeof volume);
+        int error = errno;
+        close(root);
+        errno = error == EXDEV ? EACCES : error;
+        return fd;
     }
     char host[PATH_MAX];
     ios_host_path(mount, host, sizeof host);
@@ -1641,7 +1720,7 @@ static int ios_open_data64(const char *path, int flags, mode_t mode)
 }
 #endif
 
-static int ios_open_file(const char *path, uint32_t flags, int wide, mode_t create_mode)
+static int ios_open_file(const char *path, uint32_t flags, int wide, mode_t create_mode, unsigned protection)
 {
     /* O_EVTONLY affects vnode reference accounting, not the access mode. */
     uint32_t allowed = 3u | 4u | 0x8000u | 0x100u | 0x100000u | 0x1000000u;
@@ -1658,15 +1737,51 @@ static int ios_open_file(const char *path, uint32_t flags, int wide, mode_t crea
         !strcmp(path, "/dev/null") || !strcmp(path, "/dev/zero"))
         fd = open(path, mode, create_mode & 0777);
 #ifdef __linux__
-    else if (wide && ((flags & 3) || (mode & (O_CREAT | O_TRUNC))))
-        fd = ios_open_data64(path, mode, (mode & O_CREAT) ? create_mode & 0777 : 0);
+    else if (wide && ((flags & 3) || (mode & (O_CREAT | O_TRUNC)))) {
+        if ((mode & O_CREAT) && protection != UINT32_MAX) {
+            /* The vnode creation attributes apply only to a newly created file. */
+            if (!protection || protection > 6) return -22;
+            fd = ios_open_data64(path, mode | O_EXCL, create_mode & 0777);
+            if (fd >= 0) {
+                if (fsetxattr(fd, "user.lunaria.protection-class",
+                                                &protection, sizeof protection, 0)) {
+                    int error = errno;
+                    close(fd);
+                    return -error;
+                }
+            } else if (errno == EEXIST && !(mode & O_EXCL))
+                fd = ios_open_data64(path, mode & ~O_CREAT, 0);
+        } else fd = ios_open_data64(path, mode, (mode & O_CREAT) ? create_mode & 0777 : 0);
+    }
 #endif
     else if ((flags & 3) != 0) return -30;
     else fd = wide ? ios_open_path64(path, mode) : ios_root_open(path, mode);
     if (fd < 0) return errno == ELOOP ? -62 : -errno;
     int slot = ios_install_fd(fd, flags & 0x1000000u);
-    if (slot >= 0) ios_fd_data_volume[slot] = ios_data_volume(path);
+    if (slot >= 0) {
+        ios_fd_data_volume[slot] = ios_data_volume(path);
+#ifdef __linux__
+        if (wide && !ios_fd_data_volume[slot]) {
+            char resolved[1024];
+            if (!ios_fd_guest_path64(fd,resolved))
+                ios_fd_data_volume[slot] = ios_data_volume(resolved);
+        }
+#endif
+    }
     return slot;
+}
+
+/* The extracted mobile home and the application data mount are owned by
+ * the host account running Lunaria. Expose that owner as the mobile user. */
+static void ios_mobile_owner(const char *path, struct stat *st)
+{
+    if (!strncmp(path,"/private/var/",13)) path += 8;
+    const char *data = ios_host_data_virtual();
+    size_t n = strlen(data);
+    if (!((!strncmp(path,data,n) && (!path[n] || path[n] == '/')) ||
+          !strncmp(path,"/var/mobile/Library/",20) || !strcmp(path,"/var/mobile/Library"))) return;
+    if (st->st_uid == geteuid()) st->st_uid = 501;
+    if (st->st_gid == getegid()) st->st_gid = 501;
 }
 
 static int ios_file_access(const char *path, uint32_t mode, int wide)
@@ -1683,6 +1798,8 @@ static int ios_file_access(const char *path, uint32_t mode, int wide)
     int error = fstat(fd, &st) ? -errno : 0;
     close(fd);
     if (error) return error;
+    if (wide) ios_mobile_owner(path,&st);
+    if (!ios_uid) return !(mode & X_OK) || S_ISDIR(st.st_mode) || (st.st_mode & 0111) ? 0 : -13;
     unsigned shift = st.st_uid == ios_uid ? 6 : st.st_gid == ios_gid ? 3 : 0;
     return (mode & (st.st_mode >> shift)) == mode ? 0 : -13;
 }
@@ -1705,7 +1822,7 @@ static int ios_device_open(uint32_t address, uint32_t flags)
 {
     char path[1024];
     int error = ios_guest_path(address, path);
-    return error ? error : ios_open_file(path, flags, 0, 0);
+    return error ? error : ios_open_file(path, flags, 0, 0, UINT32_MAX);
 }
 
 #ifdef __linux__
@@ -2228,6 +2345,7 @@ static void *ios_dnssd_thread(void *arg)
 {
     int fd = (int)(intptr_t)arg;
     int trace = getenv("LUNARIA_TRACE_NET") != NULL;
+    _Bool shared = 0;
     for (;;) {
         uint32_t h[7];
         int error_fd = -1;
@@ -2246,9 +2364,10 @@ static void *ios_dnssd_thread(void *arg)
         if (op == 15) { /* addrinfo_request: flags, interface, protocol, host name */
             /* Without a reply socket of its own the client expects the error code on this one first. */
             uint32_t error = 0;
-            /* The request starts with the path of the client's error socket ("" when it passes a descriptor). */
-            size_t skip = strnlen((const char *)data, length) + 1;
-            if (skip + 13 > length) error = htonl((uint32_t)-65540);
+            /* Only subordinate requests on a shared connection carry an error socket path. */
+            size_t skip = shared ? strnlen((const char *)data, length) + 1 : 0;
+            if (skip + 13 > length || !memchr(data + skip + 12, 0, length - skip - 12))
+                error = htonl((uint32_t)-65540);
             if (error_fd >= 0) { ios_write_full(error_fd, &error, 4); close(error_fd); error_fd = -1; }
             else if (!(flags & 1)) ios_write_full(fd, &error, 4);
             if (!error) {
@@ -2265,52 +2384,49 @@ static void *ios_dnssd_thread(void *arg)
                     if (!rc && list && list->ai_family == AF_INET) inet_ntop(AF_INET, &((struct sockaddr_in *)list->ai_addr)->sin_addr, text, sizeof text);
                     fprintf(stderr, "[net] getaddrinfo %s -> %d %s\n", name, rc, text);
                 }
-                int sent = 0, total = 0;
-                for (a = rc ? NULL : list; a; a = a->ai_next)
-                    if (a->ai_family == AF_INET || a->ai_family == AF_INET6) total++;
+                /* A and AAAA are independent questions. A missing family still
+                 * gets a negative answer so a dual-stack client can finish. */
+                unsigned wanted = protocol ? protocol & 3u : 3u;
+                unsigned found = 0, remaining = 0;
                 for (a = rc ? NULL : list; a; a = a->ai_next) {
                     if (a->ai_family != AF_INET && a->ai_family != AF_INET6) continue;
-                    uint8_t body[512];
-                    size_t n = 0, name_len = strlen(name)+1;
-                    if (name_len > 255) continue;
-                    /* kDNSServiceFlagsAdd, and MoreComing on every answer but the last: the client waits for one without. */
-                    uint32_t word = htonl(2 | (sent + 1 < total ? 1 : 0));
-                    memcpy(body+n, &word, 4); n += 4;
-                    word = htonl(1); memcpy(body+n, &word, 4); n += 4;      /* interface */
-                    word = 0; memcpy(body+n, &word, 4); n += 4;            /* error */
-                    memcpy(body+n, name, name_len); n += name_len;
-                    uint16_t type = htons(a->ai_family == AF_INET ? 1 : 28), cls = htons(1);
-                    uint16_t rdlen = htons(a->ai_family == AF_INET ? 4 : 16);
-                    memcpy(body+n, &type, 2); n += 2;
-                    memcpy(body+n, &cls, 2); n += 2;
-                    memcpy(body+n, &rdlen, 2); n += 2;
-                    if (a->ai_family == AF_INET) { memcpy(body+n, &((struct sockaddr_in *)a->ai_addr)->sin_addr, 4); n += 4; }
-                    else { memcpy(body+n, &((struct sockaddr_in6 *)a->ai_addr)->sin6_addr, 16); n += 16; }
-                    word = htonl(60); memcpy(body+n, &word, 4); n += 4;   /* ttl */
-                    ios_dnssd_reply(fd, context, 72, body, (uint32_t)n);
-                    sent++;
+                    found |= a->ai_family == AF_INET ? 1u : 2u;
+                    remaining++;
                 }
-                if (!sent) {
-                    uint8_t body[300];
-                    size_t n = 0, name_len = strlen(name)+1;
-                    uint32_t word = htonl(2);
-                    memcpy(body+n, &word, 4); n += 4;
-                    word = htonl(1); memcpy(body+n, &word, 4); n += 4;
-                    word = htonl((uint32_t)-65554); memcpy(body+n, &word, 4); n += 4; /* kDNSServiceErr_NoSuchRecord */
-                    if (name_len < 256) { memcpy(body+n, name, name_len); n += name_len; }
-                    uint16_t zero[3] = {htons(1), htons(1), 0}; memcpy(body+n, zero, 6); n += 6;
-                    word = 0; memcpy(body+n, &word, 4); n += 4;
-                    ios_dnssd_reply(fd, context, 72, body, (uint32_t)n);
-                } else {
-                    /* The last answer says nothing more is coming. */
-                    uint8_t body[2] = {0};
-                    (void)body;
+                unsigned missing = wanted & ~found;
+                remaining += !!(missing & 1) + !!(missing & 2);
+                a = rc ? NULL : list;
+                while (remaining) {
+                    while (a && a->ai_family != AF_INET && a->ai_family != AF_INET6) a = a->ai_next;
+                    int ipv4 = a ? a->ai_family == AF_INET : (missing & 1u) != 0;
+                    size_t name_len = strlen(name) + 1;
+                    if (name_len > 256) break;
+                    uint8_t body[304];
+                    uint32_t fields[] = {htonl(2u | (--remaining != 0)), htonl(1),
+                                         htonl(a ? 0u : (uint32_t)-65554)};
+                    uint16_t rdlen = a ? (ipv4 ? 4 : 16) : 0;
+                    uint16_t rr[] = {htons(ipv4 ? 1 : 28), htons(1), htons(rdlen)};
+                    memcpy(body, fields, sizeof fields);
+                    memcpy(body + sizeof fields, name, name_len);
+                    size_t n = sizeof fields + name_len;
+                    memcpy(body+n, rr, sizeof rr);
+                    n += sizeof rr;
+                    if (a) {
+                        if (ipv4) memcpy(body+n, &((struct sockaddr_in *)a->ai_addr)->sin_addr, rdlen);
+                        else memcpy(body+n, &((struct sockaddr_in6 *)a->ai_addr)->sin6_addr, rdlen);
+                        n += rdlen;
+                        a = a->ai_next;
+                    } else missing &= ~(ipv4 ? 1u : 2u);
+                    uint32_t ttl = htonl(rdlen ? 60 : 0);
+                    memcpy(body+n, &ttl, sizeof ttl);
+                    ios_dnssd_reply(fd, context, 72, body, n + sizeof ttl);
                 }
                 if (list) freeaddrinfo(list);
             }
         } else if (op == 63 || op == 18) {
             /* cancel and release carry no reply */
         } else if (op == 1) {
+            shared = 1;
             uint32_t error = 0; /* a shared connection: the request succeeded, later requests ride on it */
             if (error_fd >= 0) { ios_write_full(error_fd, &error, 4); close(error_fd); error_fd = -1; }
             else if (!(flags & 1)) ios_write_full(fd, &error, 4);
@@ -2612,20 +2728,7 @@ static struct ios_bootstrap_message *ios_domain_images;
 static int ios_domain_active;
 
 /* Index system MachServices once, including names that differ from the job label. */
-static plist_t ios_services, ios_daemon_paths, ios_daemon_ordinals;
-/* Daemons of the device that this system image has no code for, and that nothing here emulates: their names
- * are unknown to launchd, so SystemConfiguration reports "no store server" as it does without configd. */
-static int ios_service_absent(const char *service)
-{
-    return !strcmp(service,"com.apple.SystemConfiguration.configd");
-}
-
-static int ios_host_serves(const char *service)
-{
-    return !strcmp(service,"com.apple.lsd.mapdb") || !strcmp(service,"com.apple.lsd.advertisingidentifiers");
-}
-
-
+static plist_t ios_services, ios_daemon_paths, ios_daemon_ordinals, ios_jobs, ios_job_events;
 static int ios_job_credentials(plist_t config)
 {
     const char *user = plist_get_string_ptr(plist_dict_get_item(config,"UserName"),NULL);
@@ -2655,6 +2758,8 @@ static int ios_job_credentials(plist_t config)
     ios_gid = gid;
     return 0;
 }
+
+static uint32_t *ios_host_service_port(const char *name);
 
 static int ios_load_services(const char *launch_path)
 {
@@ -2691,8 +2796,17 @@ static int ios_load_services(const char *launch_path)
                         if (!ios_daemon_ordinals) ios_daemon_ordinals = plist_new_dict();
                     } else program = NULL;
                 } else program = NULL;
-                if (program && launch_path && !strcmp(program,launch_path))
+                const char *label = plist_get_string_ptr(plist_dict_get_item(config,"Label"),NULL);
+                if (program && label) {
+                    if (!ios_jobs) ios_jobs = plist_new_dict();
+                    plist_dict_set_item(ios_jobs,label,plist_new_string(program));
+                }
+                if (program && launch_path && !strcmp(program,launch_path)) {
                     registered = !ios_job_credentials(config);
+                    plist_t events = plist_dict_get_item(config,"LaunchEvents");
+                    if (registered && plist_get_node_type(events) == PLIST_DICT)
+                        ios_job_events = plist_copy(events);
+                }
                 if (plist_get_node_type(services) == PLIST_DICT) {
                     plist_dict_iter iter = NULL;
                     plist_dict_new_iter(services, &iter);
@@ -2703,7 +2817,7 @@ static int ios_load_services(const char *launch_path)
                         plist_t value = NULL;
                         plist_dict_next_item(services, iter, &name, &value);
                         if (!name) break;
-                        plist_dict_set_item(index, name, plist_new_uint(0));
+                        if (program || ios_host_service_port(name)) plist_dict_set_item(index, name, plist_new_uint(0));
                         if (program) {
                             plist_dict_set_item(ios_daemon_paths,name,plist_new_string(program));
                             plist_dict_set_item(ios_daemon_ordinals,name,plist_new_uint(ordinal++));
@@ -2728,10 +2842,20 @@ struct ios_knote {
     uint64_t ident, deadline, interval;
     uint8_t event[72];
     uint32_t fflags;
-    int active, disabled, deferred_delete;
+    int active, disabled, deferred_delete, request_vanish, vanished;
     struct ios_knote *next;
 };
 static struct ios_knote *ios_workq_events;
+
+static void ios_mach_knote_vanish(uint32_t name)
+{
+    for (struct ios_knote *k = ios_workq_events; k; k = k->next) {
+        if (k->ident == name && (int16_t)read_le32(k->event+8) == -8 && k->request_vanish) {
+            k->vanished = 1;
+            ios_mach_work_pending = 1;
+        }
+    }
+}
 
 static void ios_necp_close(unsigned slot)
 {
@@ -2831,16 +2955,16 @@ static int ios_necp_action(const uint64_t *r)
         ios_necp_readiness(slot);
         return 0;
     }
-    /* The guest currently exposes local sockets only. Its IP route table
-     * and application policy table are empty, so XNU emits just these TLVs. */
-    uint8_t result[48] = {1,16};
+    /* XNU includes the routed interface's generation and index in addition
+     * to the scalar interface index in the network policy result. */
+    uint8_t result[] = {
+        1,16,0,0,0, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+        2,4,0,0,0, 0,0,0,0,       /* policy result: none */
+        5,4,0,0,0, 1,0,0,0,       /* routed interface */
+        7,4,0,0,0, 14,0,0,0,      /* direct, IPv4 and IPv6 */
+        8,8,0,0,0, 1,0,0,0, 1,0,0,0
+    };
     memcpy(result+5,c->id,16);
-    result[21] = 2;  /* NECP_CLIENT_RESULT_POLICY_RESULT: NECP_KERNEL_POLICY_RESULT_PASS */
-    result[22] = 4;
-    result[26] = 0; /* no policy applies: NECP_KERNEL_POLICY_RESULT_NONE */
-    /* The path leaves by en0: NECP_CLIENT_RESULT_INTERFACE_INDEX, then _FLAGS (direct, has IPv4 and IPv6). */
-    result[30] = 5; result[31] = 4; result[35] = 1;
-    result[39] = 7; result[40] = 4; result[44] = 2 | 4 | 8;
     size_t length = action == 3 ? c->size : sizeof result;
     if (size < length) return -22;
     void *out = arm_exec_a64_image_pointer(r[4],length,2);
@@ -2907,14 +3031,14 @@ static int ios_workq_kevent(const uint64_t *r, uint32_t options, int wide, int *
         if (getenv("LUNARIA_TRACE_SVC"))
             fprintf(stderr, "[ios] workq kevent ident=%#llx filter=%d flags=%#x fflags=%#x qos=%#x\n",
                     (unsigned long long)ident, filter, flags, input, read_le32(event+12));
+        if ((flags & 0x200) && (flags & 0x181) != 0x181) { *result = -22; return 0; }
         if (filter == -1 || filter == -2) { /* EVFILT_READ, EVFILT_WRITE */
             if (ident >= ios_nofile_default || !ios_fds[ident]) { *result = -9; return 0; }
             if (filter == -2 && ios_necp_fd[ident]) return -1;
         } else if (filter == -4) { /* EVFILT_VNODE: files here are not changed behind the guest's back, so it never fires */
             if (ident >= ios_nofile_default || !ios_fds[ident]) { *result = -9; return 0; }
         } else if (filter == -8) { /* EVFILT_MACHPORT */
-            if (ident > UINT32_MAX || !ios_port_is((uint32_t)ident, IOS_RECEIVE))
-                return -1;
+            if (ident > UINT32_MAX) { *result = -22; return 0; }
         } else if (filter == -5) { /* EVFILT_PROC: process exit subscription */
             if (input & ~0x80000000u) return -1;
             if (ident != (uint32_t)getpid() && ident != ios_notify_pid() && ident != 1) {
@@ -2946,9 +3070,11 @@ static int ios_workq_kevent(const uint64_t *r, uint32_t options, int wide, int *
         struct ios_knote *note = *slot;
         if (!note) {
             if (!(flags & 1) || (flags & 2)) { *result = -2; return 0; }
+            if (filter == -8 && !ios_port_is((uint32_t)ident, IOS_RECEIVE)) { *result = -2; return 0; }
             note = calloc(1, sizeof *note);
             if (!note) { *result = -12; return 0; }
             note->ident = ident;
+            note->request_vanish = !!(flags & 0x200);
             *slot = note;
         }
         if (filter == -7 && note->deadline == ios_next_timer) ios_next_timer = 0;
@@ -2962,7 +3088,12 @@ static int ios_workq_kevent(const uint64_t *r, uint32_t options, int wide, int *
             free(note);
             continue;
         }
-        if (flags & 1) memcpy(note->event, event, sizeof event);
+        if (flags & 1) {
+            /* EV_VANISHED on EV_ADD requests a future notification of revocation. */
+            uint32_t stored = read_le32(event+8) & ~(0x200u << 16);
+            memcpy(event+8,&stored,4);
+            memcpy(note->event, event, sizeof event);
+        }
         if (flags & 4) note->disabled = 0;
         if (flags & 8) note->disabled = 1;
         if (filter == -7 && (flags & 1)) {
@@ -3069,6 +3200,11 @@ static unsigned ios_xpc_domain_routine(const uint8_t *p, size_t len, const char 
         } else return 0;
         p += 12;
     }
+    if (p == end && subsystem == 4 && routine == 400) return 400;
+    if (p == end && subsystem == 2 && routine == 712) return 712;
+    if (p == end && subsystem == 2 && routine == 710 && domain == 5 &&
+        handle == (uint32_t)getpid() && service && *service) return 710;
+    if (p == end && subsystem == 7 && routine == 100 && domain == 7 && !handle) return 100;
     if (p == end && !handle && service && *service &&
         ((subsystem == 3 && domain == 6 && routine == 805) ||
          (subsystem == 5 && domain == 7 && (routine == 206 || routine == 207)) ||
@@ -3224,7 +3360,7 @@ static struct ios_service_link *ios_start_service(const char *path)
     return NULL;
 }
 #endif
-static uint32_t ios_service_listener;
+static plist_t ios_service_listeners;
 
 static plist_t ios_read_root_plist(const char *path)
 {
@@ -3296,11 +3432,9 @@ static void ios_index_image_services(const uint8_t *payload)
     }
 }
 
-static uint32_t ios_listener_port(const char *service)
+static uint32_t ios_listener_port(const char *service, int checkin)
 {
-    uint32_t port = ios_port_acquire(IOS_RECEIVE);
-    if (!port) return 0;
-    ios_ports[(port>>8)-1].send_refs = 0;
+    uint32_t port = 0;
 #ifdef __linux__
     static struct ios_service_link *listener_link;
     if (ios_service_socket >= 0) {
@@ -3311,15 +3445,61 @@ static uint32_t ios_listener_port(const char *service)
         ios_links = listener_link;
         ios_service_socket = -1;
     }
+    uint64_t ordinal = 0;
+    plist_get_uint_val(plist_dict_get_item(ios_daemon_ordinals,service),&ordinal);
     if (listener_link) {
-        uint64_t ordinal = 0;
-        plist_get_uint_val(plist_dict_get_item(ios_daemon_ordinals,service),&ordinal);
-        ios_ports[(port>>8)-1].link = listener_link;
-        ios_ports[(port>>8)-1].link_name = ordinal;
+        for (uint32_t i = 0; i < ios_port_count; i++)
+            if (ios_ports[i].link == listener_link && ios_ports[i].link_name == ordinal &&
+                ios_ports[i].kind == IOS_RECEIVE) { port = ((i+1)<<8)|3; break; }
     }
 #endif
-    ios_service_listener = port;
+    if (!port) {
+        port = ios_port_acquire(IOS_RECEIVE);
+        if (!port) return 0;
+        ios_ports[(port>>8)-1].send_refs = 0;
+#ifdef __linux__
+        if (listener_link) {
+            ios_ports[(port>>8)-1].link = listener_link;
+            ios_ports[(port>>8)-1].link_name = ordinal;
+        }
+#endif
+    }
+    if (checkin) {
+        if (!ios_service_listeners) ios_service_listeners = plist_new_dict();
+        plist_dict_set_item(ios_service_listeners,service,plist_new_uint(port));
+    }
     return port;
+}
+
+/* Only advertise a service when the image supplies its executable, a process
+ * has checked in, or a host receiver handles messages for the name. */
+static uint32_t *ios_host_service_port(const char *name)
+{
+    static const struct { const char *name; uint32_t *port; } services[] = {
+        {"com.apple.frontboard.systemappservices", &ios_systemapp_service},
+        {"com.apple.PowerManagement.control", &ios_power_service},
+        {"com.apple.frontboard.workspace", &ios_workspace_service},
+        {"com.apple.assertiond.processinfoservice", &ios_processinfo_service},
+        {"com.apple.backboard.hid.services", &ios_backboard_hid_service},
+        {"com.apple.iohideventsystem", &ios_hid_service},
+        {"com.apple.mobilegestalt.xpc", &ios_gestalt_service},
+        {"com.apple.cfprefsd.daemon", &ios_preferences_service},
+        {"com.apple.usernotifications.usernotificationservice", &ios_usernotify_service},
+        {"com.apple.lsd.advertisingidentifiers", &ios_identifier_service},
+        {"com.apple.lsd.mapdb", &ios_mapdb_service},
+        {"com.apple.logd", &ios_logd_service},
+        {"com.apple.CARenderServer", &ios_render_service},
+        {"com.apple.UIKit.statusbarserver", &ios_statusbar_service},
+        {"com.apple.backboard.display.services", &ios_display_service},
+        {"com.apple.system.notification_center", &ios_notify_service},
+        {"com.apple.audio.AudioSession", &ios_audio_service},
+        {"com.apple.commcenter.xpc", &ios_commcenter_service},
+        {"com.apple.managedconfiguration.profiled.public", &ios_profiled_service},
+        {"com.apple.containermanagerd", &ios_containermanager_service},
+    };
+    for (size_t i = 0; i < sizeof services / sizeof *services; ++i)
+        if (!strcmp(name, services[i].name)) return services[i].port;
+    return NULL;
 }
 
 static int ios_bootstrap_reply(const uint8_t *payload, size_t length, uint32_t reply_port,
@@ -3343,6 +3523,9 @@ static int ios_bootstrap_reply(const uint8_t *payload, size_t length, uint32_t r
         m->next = ios_domain_images;
         ios_domain_images = m;
     }
+    /* launchd resolves the target job before accepting connection bootstrap data.
+     * A name absent from the process domain returns XPC_ERROR_NO_SUCH_SERVICE (113). */
+    if (routine == 710 && !plist_dict_get_item(ios_process_services,service)) checkin_error = 113;
     if (routine == 805) {
         plist_t config = NULL;
         int matches = 0;
@@ -3358,9 +3541,9 @@ static int ios_bootstrap_reply(const uint8_t *payload, size_t length, uint32_t r
             matches = ident && !strcmp(ident,service);
         }
         if (!matches) checkin_error = 1102;
-        else if (ios_service_listener) checkin_error = 1103;
+        else if (plist_dict_get_item(ios_service_listeners,service)) checkin_error = 1103;
         else {
-            service_port = ios_listener_port(service);
+            service_port = ios_listener_port(service,1);
             if (!service_port) { plist_free(config); return -1; }
         }
         plist_free(config);
@@ -3369,14 +3552,15 @@ static int ios_bootstrap_reply(const uint8_t *payload, size_t length, uint32_t r
         plist_t item = plist_dict_get_item(ios_services, service);
         uint64_t previous = 0;
         if (item) plist_get_uint_val(item, &previous);
-        if (previous && ios_ports[(previous >> 8)-1].kind != IOS_PORT_UNUSED) {
+        const char *program = plist_get_string_ptr(plist_dict_get_item(ios_daemon_paths,service),NULL);
+        int own = program && ios_main_member && !strcmp(program,ios_main_member);
+        if (own ? plist_dict_get_item(ios_service_listeners,service) != NULL :
+            previous && ios_ports[(previous >> 8)-1].kind != IOS_PORT_UNUSED) {
             checkin_error = 1103; /* BOOTSTRAP_SERVICE_ACTIVE */
         } else {
-            const char *program = plist_get_string_ptr(plist_dict_get_item(ios_daemon_paths,service),NULL);
-            service_port = program && ios_main_member && !strcmp(program,ios_main_member) ?
-                           ios_listener_port(service) : ios_port_acquire(IOS_RECEIVE);
+            service_port = own ? ios_listener_port(service,1) : ios_port_acquire(IOS_RECEIVE);
             if (!service_port) return -1;
-            ios_ports[(service_port >> 8)-1].send_refs = 0;
+            if (!own) ios_ports[(service_port >> 8)-1].send_refs = 0;
             plist_dict_set_item(ios_services, service, plist_new_uint(service_port));
         }
     }
@@ -3392,53 +3576,60 @@ static int ios_bootstrap_reply(const uint8_t *payload, size_t length, uint32_t r
             if (!plist_dict_get_item(item,key)) plist_dict_set_item(item,key,plist_new_uint(0));
             item = plist_dict_get_item(item,key);
         }
-        if (item && !process_lookup && ios_service_absent(service)) item = NULL;
+        uint32_t *host_port = process_lookup ? NULL : ios_host_service_port(service);
+        const char *program = plist_get_string_ptr(plist_dict_get_item(
+            process_lookup ? ios_service_paths : ios_daemon_paths, service), NULL);
+        if (program && host_port == &ios_mapdb_service) host_port = NULL;
         if (item) {
             uint64_t port = 0;
             plist_get_uint_val(item, &port);
             if (!port) {
-                port = ios_port_acquire(IOS_SERVICE);
+                if (program && !process_lookup && ios_main_member && !strcmp(program,ios_main_member)) {
+                    port = ios_listener_port(service,0);
+                    if (port) ios_ports[(port >> 8)-1].send_refs++;
+                } else port = ios_port_acquire(IOS_SERVICE);
                 plist_set_uint_val(item, port);
             } else if (ios_ports[(port >> 8)-1].send_refs < 65535) {
                 ios_ports[(port >> 8)-1].send_refs++;
             }
             service_port = port;
             /* Services answered by the host stay in-process: no guest daemon is started for them. */
-            if (port && ios_port_is(port,IOS_SERVICE) && !ios_host_serves(service))
-                ios_ports[(port>>8)-1].service_executable =
-                    plist_get_string_ptr(plist_dict_get_item(process_lookup ? ios_service_paths : ios_daemon_paths,service),NULL);
+            if (port && ios_port_is(port,IOS_SERVICE) && !host_port)
+                ios_ports[(port>>8)-1].service_executable = program;
             if (port && !process_lookup && ios_ports[(port>>8)-1].service_executable) {
                 uint64_t ordinal = 0;
                 plist_get_uint_val(plist_dict_get_item(ios_daemon_ordinals,service),&ordinal);
                 ios_ports[(port>>8)-1].link_name = ordinal;
             }
-            if (!strcmp(service, "com.apple.frontboard.systemappservices")) ios_systemapp_service = port;
-            if (!strcmp(service, "com.apple.PowerManagement.control")) ios_power_service = port;
-            if (!strcmp(service, "com.apple.frontboard.workspace")) ios_workspace_service = port;
-            if (!strcmp(service, "com.apple.assertiond.processinfoservice")) ios_processinfo_service = port;
-            if (!strcmp(service, "com.apple.backboard.hid.services")) ios_backboard_hid_service = port;
-            if (!strcmp(service, "com.apple.iohideventsystem")) ios_hid_service = port;
-            if (!strcmp(service, "com.apple.mobilegestalt.xpc")) ios_gestalt_service = port;
-            if (!strcmp(service, "com.apple.cfprefsd.daemon")) ios_preferences_service = port;
-            if (!strcmp(service, "com.apple.usernotifications.usernotificationservice")) ios_usernotify_service = port;
-            if (!strcmp(service, "com.apple.lsd.advertisingidentifiers")) ios_identifier_service = port;
-            if (!strcmp(service, "com.apple.lsd.mapdb")) ios_mapdb_service = port;
-            if (!strcmp(service, "com.apple.logd")) ios_logd_service = port;
-            if (!strcmp(service, "com.apple.CARenderServer")) ios_render_service = port;
-            if (!strcmp(service, "com.apple.UIKit.statusbarserver")) ios_statusbar_service = port;
-            if (!strcmp(service, "com.apple.backboard.display.services")) ios_display_service = port;
-            if (!strcmp(service, "com.apple.system.notification_center")) ios_notify_service = port;
-            if (!strcmp(service, "com.apple.audio.AudioSession")) ios_audio_service = port;
-            if (!strcmp(service, "com.apple.commcenter.xpc")) ios_commcenter_service = port;
-            if (!strcmp(service, "com.apple.managedconfiguration.profiled.public")) ios_profiled_service = port;
-            if (!strcmp(service, "com.apple.containermanagerd")) ios_containermanager_service = port;
+            if (host_port && port) {
+                *host_port = port;
+                ios_ports[(port>>8)-1].host_receiver = 1;
+            }
         }
     }
     if ((routine == 207 || routine == 804) && getenv("LUNARIA_TRACE_SVC"))
         fprintf(stderr, "[ios] bootstrap lookup %s port=%#x\n", service, service_port);
     /* launchd answers a lookup of an unregistered name with BOOTSTRAP_UNKNOWN_SERVICE. */
     if (!checkin_error && !service_port && (routine == 207 || routine == 804)) checkin_error = 1102;
-    if (!checkin_error && !service_port && routine != 800 && routine != 803) return -1;
+    if (routine == 400) {
+        const uint8_t *stream = ios_xpc_field(payload+8,"stream");
+        const uint8_t *flags = ios_xpc_field(payload+8,"flags");
+        if (!stream || read_le32(stream) != 0x9000 || !service || !flags ||
+            read_le32(flags) != 0x4000 || read_le64(flags+4)) return -1;
+        const char *key = (const char *)stream+8;
+        const uint8_t *descriptor = ios_xpc_field(payload+8,"descriptor");
+        plist_t events = plist_dict_get_item(ios_job_events,key);
+        if (descriptor) {
+            if (read_le32(descriptor) != 0xf000) return -1;
+            if (!ios_job_events) ios_job_events = plist_new_dict();
+            if (!events) {
+                events = plist_new_dict();
+                plist_dict_set_item(ios_job_events,key,events);
+            }
+            plist_dict_set_item(events,service,plist_new_data((const char *)descriptor,
+                                (uint64_t)read_le32(descriptor+4)+8));
+        } else if (plist_dict_get_item(events,service)) plist_dict_remove_item(events,service);
+    } else if (!checkin_error && !service_port && routine != 800 && routine != 803) return -1;
     if (routine == 800) {
         struct ios_bootstrap_message *m = malloc(sizeof *m + length);
         if (!m) return -1;
@@ -3532,6 +3723,7 @@ static int ios_send_possible(uint32_t name)
         m->sender_pid = (uint32_t)getpid();
         m->sender_uid = ios_uid;
         m->sender_gid = ios_gid;
+        m->local_rights = 0;
         m->received_right = 0;
         memcpy(m->bytes, words, sizeof words);
         struct ios_port *dest = &ios_ports[(notify >> 8)-1];
@@ -3556,7 +3748,8 @@ static int ios_service_send(uint32_t *r, const uint8_t *wide_message)
     uint32_t dest = read_le32(msg+8), bits = read_le32(msg);
     uint32_t voucher = read_le32(msg+16);
     unsigned voucher_right = (bits >> 16) & 255;
-    if (!ios_service_destination(dest) || (bits & ~0x80ff0000u) != 19 || read_le32(msg+12) ||
+    int local = wide_message && ios_port_is(dest, IOS_RECEIVE) && ios_ports[(dest>>8)-1].send_refs;
+    if ((!local && !ios_service_destination(dest)) || (bits & ~0x80ff0000u) != 19 || read_le32(msg+12) ||
         (voucher ? (!ios_is_voucher(voucher) || (voucher_right != 17 && voucher_right != 19)) :
                    voucher_right != 0)) return -1;
     struct ios_port *service = &ios_ports[(dest >> 8)-1];
@@ -3577,6 +3770,7 @@ static int ios_service_send(uint32_t *r, const uint8_t *wide_message)
     m->sender_pid = (uint32_t)getpid();
     m->sender_uid = ios_uid;
     m->sender_gid = ios_gid;
+    m->local_rights = 0;
     m->received_right = 0;
     m->size = size;
     m->next = NULL;
@@ -3655,16 +3849,24 @@ static int ios_service_send(uint32_t *r, const uint8_t *wide_message)
                     client->xpc_peer = read_le32(peer);
             }
         }
-        if (dest == ios_commcenter_service || dest == ios_identifier_service || dest == ios_usernotify_service || dest == ios_mapdb_service || dest == ios_preferences_service || dest == ios_processinfo_service || dest == ios_workspace_service || dest == ios_systemapp_service) {
+        if (service->host_receiver) {
             free(m);
             r[0] = 0;
             return 0;
         }
     }
+    if (local) {
+        /* Port descriptors carry rights in transit until the receiver copies them out. */
+        uint32_t head[] = {(bits & 0x80000000) | (17u<<8) | (voucher ? 17u<<16 : 0),
+                           size,0,dest,voucher};
+        memcpy(m->bytes,head,sizeof head);
+        m->local_rights = 1;
+    }
     if (service->last) service->last->next = m;
     else service->first = m;
     service->last = m;
     service->queued++;
+    if (local) ios_wake_receivers(dest);
     r[0] = 0;
     return 0;
 }
@@ -4925,7 +5127,7 @@ static int ios_host_unpack(struct zip *archive, const char *identifier)
 
 extern int arm_exec_a64_image_protect(uint64_t, uint64_t, unsigned);
 extern uint32_t arm_exec_a64_image_tid(void);
-extern void arm_exec_a64_image_yield(void);
+extern void arm_exec_a64_image_yield(int report_run_queue);
 extern int arm_exec_a64_image_suspend(uint32_t tid, int resume);
 extern int arm_exec_a64_image_registers(uint32_t, uint64_t *, uint64_t *, uint64_t *, uint32_t *);
 extern void arm_exec_a64_image_restart(uint32_t, uint64_t, uint64_t, const uint64_t *, uint64_t);
@@ -5001,41 +5203,72 @@ static uint32_t ios_keystore_method(uint32_t sel, const uint64_t *sin, unsigned 
     return unsupported;
 }
 
-/* The entitlement blob of another guest process: its host command line names the executable it
- * runs, and the blob is in that executable's code signature. Returns a malloc'd copy, or NULL. */
+/* A service's argv names its guest executable. The app's virtual path and PID
+ * are inherited by all services launched for that installation. */
+static int ios_process_path(pid_t pid, char *out, size_t cap)
+{
+    if (pid <= 0) return -3;
+    const char *path = NULL;
+    char command[PATH_MAX+64];
+    if (pid == getpid() && ios_main_member && ios_main_member[0] == '/') {
+        path = ios_main_member;
+    } else {
+        char target[64];
+        struct stat self, peer;
+        snprintf(target,sizeof target,"/proc/%d/exe",(int)pid);
+        if (stat("/proc/self/exe",&self) || stat(target,&peer) ||
+            self.st_dev != peer.st_dev || self.st_ino != peer.st_ino) return -3;
+        char number[24];
+        snprintf(number,sizeof number,"%d",(int)pid);
+        const char *app_pid = getenv("LUNARIA_IOS_APP_PID");
+        if (app_pid && !strcmp(app_pid,number)) path = getenv("LUNARIA_IOS_APP_EXEC");
+        else {
+            snprintf(target,sizeof target,"/proc/%d/cmdline",(int)pid);
+            int fd = open(target,O_RDONLY | O_CLOEXEC);
+            if (fd < 0) return -3;
+            ssize_t n = read(fd,command,sizeof command);
+            close(fd);
+            if (n <= 0 || command[n-1]) return -3;
+            const char *arg = command+strlen(command)+1;
+            if (arg < command+n && !strcmp(arg,"--ios-xpc-service")) {
+                arg += sizeof "--ios-xpc-service";
+                if (arg < command+n && *arg == '/') path = arg;
+            }
+        }
+    }
+    if (!path) return -3;
+    size_t n = strlen(path)+1;
+    if (n > cap) return -36;
+    memcpy(out,path,n);
+    return 0;
+}
+
+static const uint8_t *ios_arm64_slice(const uint8_t *, size_t, size_t *);
+
 static uint8_t *ios_peer_entitlements(pid_t pid)
 {
-    char name[48], cmdline[PATH_MAX+64];
-    snprintf(name, sizeof name, "/proc/%d/cmdline", (int)pid);
-    int fd = open(name, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return NULL;
-    ssize_t n = read(fd, cmdline, sizeof cmdline-1);
-    close(fd);
-    if (n <= 0) return NULL;
-    cmdline[n] = 0;
-    const char *path = NULL;
-    for (const char *a = cmdline; a < cmdline+n; a += strlen(a)+1)
-        if (!strcmp(a, "--ios-xpc-service") && a+strlen(a)+1 < cmdline+n) { path = a+strlen(a)+1; break; }
-    if (!path) path = getenv("LUNARIA_IOS_APP_EXEC");
-    if (!path) return NULL;
-    fd = ios_root_open(path, O_RDONLY);
+    char path[PATH_MAX];
+    if (ios_process_path(pid,path,sizeof path)) return NULL;
+    int fd = ios_open_path64(path,O_RDONLY);
     if (fd < 0) return NULL;
     struct stat st;
     uint8_t *blob_copy = NULL;
     if (!fstat(fd, &st) && st.st_size > 32) {
-        const uint8_t *file = mmap(NULL, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
-        if (file != MAP_FAILED) {
-            uint32_t ncmds = read_le32(file+16);
+        const uint8_t *mapping = mmap(NULL, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+        if (mapping != MAP_FAILED) {
+            size_t length = 0;
+            const uint8_t *file = ios_arm64_slice(mapping,st.st_size,&length);
+            uint32_t ncmds = file ? read_le32(file+16) : 0;
             size_t pos = 32;
-            for (uint32_t i = 0; i < ncmds && pos+8 <= (size_t)st.st_size; i++) {
+            for (uint32_t i = 0; !blob_copy && i < ncmds && pos+8 <= length; i++) {
                 uint32_t type = read_le32(file+pos), len = read_le32(file+pos+4);
-                if (len < 8 || pos+len > (size_t)st.st_size) break;
+                if (len < 8 || pos+len > length) break;
                 if (type == 0x1d && len == 16) {
                     uint32_t off = read_le32(file+pos+8), bytes = read_le32(file+pos+12);
-                    if ((uint64_t)off+bytes <= (uint64_t)st.st_size && bytes >= 12 &&
+                    if ((uint64_t)off+bytes <= length && bytes >= 12 &&
                         read_be32(file+off) == 0xfade0cc0) {
                         uint32_t count = read_be32(file+off+8);
-                        for (uint32_t j = 0; j < count && 12+8*(j+1) <= bytes; j++) {
+                        for (uint32_t j = 0; !blob_copy && j < count && j < (bytes-12)/8; j++) {
                             const uint8_t *slot = file+off+12+8*j;
                             uint32_t start = read_be32(slot+4);
                             if (read_be32(slot) != 5 || (uint64_t)start+8 > bytes) continue;
@@ -5050,7 +5283,7 @@ static uint8_t *ios_peer_entitlements(pid_t pid)
                 }
                 pos += len;
             }
-            munmap((void *)file, st.st_size);
+            munmap((void *)mapping, st.st_size);
         }
     }
     close(fd);
@@ -5117,11 +5350,11 @@ static int ios_region_path64(const uint64_t *r)
     return reply_size;
 }
 
-static int ios_path64(uint64_t addr, char path[1024])
+static int ios_string64(uint64_t addr, char *path, unsigned capacity)
 {
-    for (unsigned i = 0; i < 1024;) {
+    for (unsigned i = 0; i < capacity;) {
         unsigned len = 4096 - ((addr+i) & 4095);
-        if (len > 1024-i) len = 1024-i;
+        if (len > capacity-i) len = capacity-i;
         const char *src = arm_exec_a64_image_pointer(addr+i, len, 1);
         if (!src) return -14;
         const char *nul = memchr(src, 0, len);
@@ -5131,6 +5364,11 @@ static int ios_path64(uint64_t addr, char path[1024])
         i += len;
     }
     return -63;
+}
+
+static int ios_path64(uint64_t addr, char path[1024])
+{
+    return ios_string64(addr, path, 1024);
 }
 
 static int ios_open_path64(const char *path, int flags)
@@ -5200,25 +5438,40 @@ static int ios_at_path64(int slot, char path[1024])
 
 /* Resolve the parent within the writable mount. mkdirat and unlinkat must
  * operate on the final directory entry itself, including dangling symlinks. */
+static int ios_entry_parent64(int slot, char path[1024], char **leaf)
+{
+    int result = ios_at_path64(slot,path);
+    if (result) return result;
+    if (!strncmp(path,"/private/var/",13)) path += 8;
+    size_t end = strlen(path);
+    while (end && path[end-1] == '/') end--;
+    if (!end) return -16;
+    char *name = path+end;
+    while (name > path && name[-1] != '/') name--;
+    const char *mount = ios_host_data_virtual();
+    if ((end == strlen(mount) && !strncmp(path,mount,end)) ||
+        (end == 4 && !strncmp(path,"/var",4))) return -16;
+    if (name <= path+1) return -30;
+    name[-1] = 0;
+    int dir = ios_open_data64(path,O_DIRECTORY | O_PATH,0);
+    if (dir < 0) return -ios_errno(errno);
+    *leaf = name;
+    return dir;
+}
+
 static int ios_data_entry64(int slot, char path[1024], uint32_t call, mode_t mode)
 {
-    int result = ios_at_path64(slot, path);
-    if (result) return result;
-    if (!strncmp(path, "/private/var/", 13)) path += 8;
-    const char *mount = ios_host_data_virtual();
-    size_t mount_len = strlen(mount);
-    if (strncmp(path, mount, mount_len) || (path[mount_len] && path[mount_len] != '/'))
-        return ios_data_volume(path) ? -13 : -30;
-    char *target = path+mount_len;
-    size_t end = strlen(target);
-    while (end && target[end-1] == '/') end--;
-    if (!end) return call == 136 ? -17 : -16;
-    /* Keep any trailing slash on the leaf: unlink("file/") must fail. */
-    char *name = target+end;
-    while (name > target && name[-1] != '/') name--;
-    name[-1] = 0;
-    int dir = ios_open_data64(path, O_DIRECTORY | O_PATH, 0);
-    if (dir < 0) return -ios_errno(errno);
+    if (call == 136) {
+        int error = ios_at_path64(slot,path);
+        if (error) return error;
+        /* XNU reports EEXIST for an existing entry before authorizing creation. */
+        int existing = ios_open_path64(path,O_PATH | O_NOFOLLOW);
+        if (existing >= 0) { close(existing); return -17; }
+        if (errno != ENOENT) return -ios_errno(errno);
+    }
+    char *name;
+    int dir = ios_entry_parent64(slot,path,&name);
+    if (dir < 0) return dir == -16 && call == 136 ? -17 : dir;
     int rc = call == 136 ? mkdirat(dir,name,mode & 0777) :
                            unlinkat(dir,name,call == 137 ? AT_REMOVEDIR : 0);
     int error = rc ? ios_errno(errno) : 0;
@@ -5413,15 +5666,34 @@ static int ios_change_fdguard64(const uint64_t *r)
     return 0;
 }
 
+/* Darwin sysctl reports the bytes copied and ENOMEM for a short buffer. */
+static int ios_sysctl_read64(const uint64_t *regs, const void *data, size_t size)
+{
+    if (regs[4] || regs[5]) return -1;
+    uint8_t *lenp = arm_exec_a64_image_pointer(regs[3], 8, 3);
+    if (!lenp) return -14;
+    uint64_t len = size;
+    if (regs[2]) {
+        if (len > read_le64(lenp)) len = read_le64(lenp);
+        if (len) {
+            void *out = arm_exec_a64_image_pointer(regs[2], len, 2);
+            if (!out) return -14;
+            memcpy(out, data, len);
+        }
+    }
+    memcpy(lenp, &len, sizeof len);
+    return len == size ? 0 : -12;
+}
+
 static int ios_file_stat64(const uint64_t *regs, int call)
 {
     int fd;
+    char path[1024] = "";
     int at = call == 470;
     if (call == 339) {
         if (regs[0] >= ios_nofile_default || !ios_fds[regs[0]]) return -9;
         fd = ios_fds[regs[0]]-1;
     } else {
-        char path[1024];
         int error = ios_path64(regs[at], path);
 #ifdef __linux__
         if (!error && at) error = ios_at_path64((int32_t)regs[0], path);
@@ -5433,6 +5705,10 @@ static int ios_file_stat64(const uint64_t *regs, int call)
     }
     struct stat st;
     int err = fstat(fd, &st) < 0 ? -errno : 0;
+#ifdef __linux__
+    if (!err && call == 339 && ios_fd_data_volume[regs[0]]) ios_fd_guest_path64(fd,path);
+#endif
+    if (!err && *path) ios_mobile_owner(path,&st);
     if (call != 339) close(fd);
     if (err) return err;
     uint32_t values[36] = {
@@ -5450,6 +5726,81 @@ static int ios_file_stat64(const uint64_t *regs, int call)
     return 0;
 }
 
+/* A Mach purgeable object keeps its state across partial unmaps. Track its
+ * remaining 16 KiB pages so that reusing an address cannot purge a new mapping. */
+struct ios_purgeable {
+    struct ios_purgeable *next;
+    uint64_t base, end;
+    unsigned state, debug_empty;
+    unsigned char mapped[];
+};
+static struct ios_purgeable *ios_purgeables;
+
+static void ios_forget_purgeable(uint64_t start, uint64_t size)
+{
+    for (struct ios_purgeable **slot = &ios_purgeables; *slot;) {
+        struct ios_purgeable *obj = *slot;
+        uint64_t lo = start > obj->base ? start : obj->base;
+        uint64_t hi = start+size < obj->end ? start+size : obj->end;
+        if (lo < hi) {
+            size_t pages = (obj->end-obj->base) >> 14;
+            memset(obj->mapped + ((lo-obj->base) >> 14), 0, (hi-lo) >> 14);
+            if (!memchr(obj->mapped, 1, pages)) {
+                *slot = obj->next;
+                free(obj);
+                continue;
+            }
+        }
+        slot = &obj->next;
+    }
+}
+
+static void ios_vm_unmap64(uint64_t address, uint64_t size)
+{
+    ios_forget_purgeable(address, size);
+    arm_exec_a64_image_unmap(address, size);
+}
+
+static void ios_purge_pages(struct ios_purgeable *obj)
+{
+    size_t pages = (obj->end-obj->base) >> 14;
+    for (size_t i = 0; i < pages;) {
+        if (!obj->mapped[i]) { ++i; continue; }
+        size_t start = i++;
+        while (i < pages && obj->mapped[i]) ++i;
+        madvise((void *)(uintptr_t)(obj->base + (start << 14)), (i-start) << 14, MADV_DONTNEED);
+    }
+    obj->state = 2; /* VM_PURGABLE_EMPTY */
+}
+
+static uint32_t ios_vm_purgable_control(uint64_t address, unsigned control, uint32_t *state)
+{
+    if (control == 2) {
+        for (struct ios_purgeable *obj = ios_purgeables; obj; obj = obj->next)
+            if (obj->state == 1) ios_purge_pages(obj);
+        return 0;
+    }
+    if (control > 1 || (!control && (*state & ~0x13773u))) return 4;
+    if (!arm_exec_a64_image_pointer(address, 1, 0)) return 1;
+    if (!arm_exec_a64_image_pointer(address, 1, 2)) return 2;
+    for (struct ios_purgeable *obj = ios_purgeables; obj; obj = obj->next) {
+        if (address < obj->base || address >= obj->end ||
+            !obj->mapped[(address-obj->base) >> 14]) continue;
+        unsigned old = obj->state;
+        if (old == 3) break;
+        if (!control) {
+            unsigned next = *state & 3;
+            obj->debug_empty |= *state & 0x1000;
+            if (next == 1 && (old == 2 || obj->debug_empty)) next = 2;
+            if (next == 2) ios_purge_pages(obj);
+            else obj->state = next;
+        }
+        *state = old;
+        return 0;
+    }
+    return 4;
+}
+
 static uint32_t ios_vm_allocate64(uint64_t *address, uint64_t size, uint64_t mask,
                                   uint32_t options, uint32_t prot)
 {
@@ -5461,6 +5812,19 @@ static uint32_t ios_vm_allocate64(uint64_t *address, uint64_t size, uint64_t mas
     uint64_t addr = size ? arm_exec_a64_image_allocate(hint, (size+16383) & ~UINT64_C(16383),
                                                        mask, prot, options & 1) : 0;
     if (size && !addr) return 3;
+    if (addr && (options & 2)) {
+        size_t pages = (size+16383) >> 14;
+        struct ios_purgeable *obj = calloc(1, sizeof *obj + pages);
+        if (!obj) {
+            ios_vm_unmap64(addr, (uint64_t)pages << 14);
+            return 3;
+        }
+        obj->base = addr;
+        obj->end = addr + ((uint64_t)pages << 14);
+        memset(obj->mapped, 1, pages);
+        obj->next = ios_purgeables;
+        ios_purgeables = obj;
+    }
     *address = addr;
     return 0;
 }
@@ -5551,7 +5915,7 @@ static void ios_release_surface(struct ios_surface **slot)
 {
     struct ios_surface *s = *slot;
     *slot = s->next;
-    arm_exec_a64_image_unmap(s->info.base,s->mapped);
+    ios_vm_unmap64(s->info.base,s->mapped);
     free(s);
 }
 
@@ -5623,7 +5987,7 @@ static void ios_release_gpu_buffer(struct ios_gpu_buffer **slot)
     *slot = buffer->next;
     while (buffer && !--buffer->references) {
         struct ios_gpu_buffer *parent = buffer->parent;
-        arm_exec_a64_image_unmap(buffer->base,buffer->length);
+        ios_vm_unmap64(buffer->base,buffer->length);
         free(buffer);
         buffer = parent;
     }
@@ -5660,7 +6024,7 @@ static uint32_t ios_vm_copy_remap64(uint64_t *target, uint64_t size, uint64_t ma
     void *to = arm_exec_a64_image_pointer(*target,size,2);
     if (to) memcpy(to,from,size);
     if (!to || arm_exec_a64_image_protect(*target,size,*cur)) {
-        arm_exec_a64_image_unmap(*target,size);
+        ios_vm_unmap64(*target,size);
         return 3;
     }
     *target += offset;
@@ -5787,6 +6151,44 @@ static int ios_gestalt_question(const uint8_t *msg, size_t size, char *question,
     return method && argument == 3 ? 0 : -1;
 }
 
+/* Shared system preference domains readable by the 14G60 container profile.
+ * These domains permit writes only with the shared-preference.read-write
+ * entitlement. The app's own container is a separate preferences store. */
+static int ios_public_preference(const char *domain)
+{
+    static const char *const names[] = {
+        "AOSNotification.public.notbackedup", "Accessibility", "AdLib", "ConfigServer",
+        "CoreMotion", "EmojiPreferences", "GEO", "InputModePreferences", "LaunchServices",
+        "MapKit.internal", "Metal", "MobileAddressBook", "MobileAsset", "NanoRegistry",
+        "Preferences", "Sharing", "SpeakSelection", "TTY", "UIKit", "VoiceMemos",
+        "VoiceOverTouch", "WebFoundation", "WebUI", "XCTest", "adtracking", "aggregated",
+        "appleaccount", "apsd", "assistant.backedup", "assistant.support", "atc",
+        "avfoundation", "camera", "carrier", "celestial", "certui", "compass", "coreanimation",
+        "coreaudio", "coremedia", "corevideo", "da", "dataaccess.dataaccessd", "demo-settings",
+        "gamed", "gamekit", "iapd", "imagent", "imdsmsrecordstore", "imessage",
+        "iokit.IOMobileGraphicsFamily", "iqagent", "itdbprep.server", "keyboard", "logging",
+        "lookup.shared", "madrid", "managedconfiguration.janitor", "marco",
+        "mediaaccessibility", "mediaremote", "messagesbadgecontroller", "mmcs", "mms_override",
+        "mobile.SyncMigrator", "mobileme.fmf.assistant", "mobilenotes", "mobileslideshow",
+        "mobilestoresettings", "mobiletimer", "mobilevpn", "mt", "nanoprefsyncd",
+        "network.eapclient.tls.TrustExceptions", "nike", "opengl", "pairedsync",
+        "persistentconnection", "persistentconnection-mcc", "preferences-sounds",
+        "preferences.datetime", "preferences.network", "preferences.sounds",
+        "softwareupdateservicesd", "telephonyutilities.dialassist", "ubd", "videos",
+        "voicemail", "voiceservices", "youtubeframework"
+    };
+    if (strncmp(domain, "com.apple.", 10)) return 0;
+    size_t lo = 0, hi = sizeof names / sizeof *names;
+    while (lo < hi) {
+        size_t mid = lo + (hi-lo)/2;
+        int order = strcmp(domain+10, names[mid]);
+        if (!order) return 1;
+        if (order < 0) hi = mid;
+        else lo = mid+1;
+    }
+    return 0;
+}
+
 static int ios_pref_read(FILE *out, const uint8_t *request)
 {
     const uint8_t *op = ios_xpc_field(request, "CFPreferencesOperation");
@@ -5851,6 +6253,7 @@ static int ios_enqueue_message64(uint32_t reply, const void *bytes, size_t lengt
     m->sender_pid = (uint32_t)getpid();
     m->sender_uid = ios_uid;
     m->sender_gid = ios_gid;
+    m->local_rights = 0;
     m->received_right = 0;
     memcpy(m->bytes,bytes,length);
     struct ios_port *port = &ios_ports[(reply >> 8)-1];
@@ -5867,7 +6270,9 @@ static int ios_last_sender(struct ios_port *p)
 #ifdef __linux__
     if (p->remote_receiver && p->link && p->link_name) {
         uint32_t token = p->link_name;
-        return send(p->link->fd,&token,sizeof token,MSG_NOSIGNAL) != sizeof token;
+        if (send(p->link->fd,&token,sizeof token,MSG_NOSIGNAL) != sizeof token) return -1;
+        if ((token & 0x80000006u) == 0x80000004u) ios_port_retire(p);
+        return 0;
     }
 #endif
     if (!p->no_senders_notify || p->remote_sender || p->send_refs) return 0;
@@ -5882,6 +6287,31 @@ static int ios_last_sender(struct ios_port *p)
 /* One sequenced packet carries one Mach message and its voucher attributes.
  * Names are scoped to this connection. The low bit identifies the exporting task. */
 struct ios_wire_info { uint32_t pid, bank, priority, voucher_size, uid, gid; };
+
+static int ios_memory_entry_fd(struct ios_port *entry)
+{
+    if (entry->backing_fd_plus_one) return entry->backing_fd_plus_one-1;
+    uint64_t base = entry->memory_base, size = entry->memory_size;
+    const void *src = base ? arm_exec_a64_image_pointer(base,size,1) : NULL;
+    if (!src) return -1;
+    int fd = memfd_create("MachMemoryEntry",MFD_CLOEXEC);
+    if (fd < 0) return -1;
+    int writable = arm_exec_a64_image_pointer(base,size,2) != NULL;
+    unsigned prot = 1 | (writable ? 2 : 0) | (arm_exec_a64_image_pointer(base,size,4) ? 4 : 0);
+    if (pwrite(fd,src,size,0) != (ssize_t)size ||
+        (writable && !arm_exec_a64_image_mmap(base,size,prot,1,1,fd,0))) {
+        close(fd);
+        return -1;
+    }
+    entry->backing_fd_plus_one = fd+1;
+    return fd;
+}
+
+/* Linux accepts at most 253 SCM_RIGHTS descriptors per packet. */
+union ios_rights_control {
+    struct cmsghdr align;
+    unsigned char bytes[CMSG_SPACE(253*sizeof(int))];
+};
 
 static int ios_link_right(struct ios_service_link *link, uint32_t *word, unsigned disp, int commit)
 {
@@ -5900,7 +6330,14 @@ static int ios_link_right(struct ios_service_link *link, uint32_t *word, unsigne
         break;
     default: return -1;
     }
-    uint32_t token = p->link ? p->link_name : ((name & ~1u) | !!link->child);
+    /* Guest names are recycled. A packet already in flight must never name a
+     * new port at the same guest index after its predecessor was revoked. */
+    static uint32_t serial;
+    if (!p->link && !p->export_token) {
+        if (serial == 0x0fffffffu) return -1;
+        p->export_token = 0x40000002u | (++serial << 2);
+    }
+    uint32_t token = p->link ? p->link_name : (p->export_token | !!link->child);
     if (commit) {
         p->link_name = token;
         p->link = link;
@@ -5943,13 +6380,46 @@ static int ios_link_send(uint8_t *msg, uint32_t size, uint32_t dest)
     }
     struct iovec iov[] = {{&info,sizeof info},{copy,size},{v ? v->voucher_data : NULL,info.voucher_size}};
     struct msghdr packet = {.msg_iov=iov,.msg_iovlen=3};
+    union ios_rights_control control;
+    int fds[253];
+    unsigned nfds = 0;
+    struct ios_reply_route *route = NULL;
+    if (local == 21) {
+        if (!ios_port_is(reply,IOS_RECEIVE) && !ios_port_is(reply,IOS_REPLY)) goto fail;
+        route = malloc(sizeof *route);
+        if (!route) goto fail;
+        route->link = link;
+        route->name = reply;
+        route->token = ((++ios_reply_serial << 3) | 0x80000004u | !!link->child);
+    }
     for (int commit=0; commit<2; commit++) {
         uint32_t token = reply;
-        if (ios_link_right(link,&token,local,commit)) goto fail;
+        if (route) token = route->token;
+        else if (ios_link_right(link,&token,local,commit)) goto fail;
         memcpy(copy+12,&token,4);
         for (uint32_t i=0; i<count; i++) {
             size_t off = 28+12*(size_t)i;
             token = read_le32(msg+off);
+            if (!msg[off+11] && (ios_port_is(token,IOS_MEMORY_ENTRY) || ios_port_is(token,IOS_FILEPORT))) {
+                struct ios_port *entry = &ios_ports[(token>>8)-1];
+                unsigned disp = msg[off+10];
+                if (disp != 17 && disp != 19) goto fail;
+                if (!commit) {
+                    int file = entry->kind == IOS_FILEPORT;
+                    if (nfds == 253) goto fail;
+                    fds[nfds] = file ? entry->backing_fd_plus_one-1 : ios_memory_entry_fd(entry);
+                    if (fds[nfds] < 0) goto fail;
+                    uint32_t index = nfds++;
+                    uint32_t attr = file ? 0x40000000u | entry->file_data_volume :
+                                           0x80000000u | entry->memory_protection;
+                    memcpy(copy+off,&index,4);
+                    memcpy(copy+off+4,&attr,4);
+                } else if (disp == 17) {
+                    entry->send_refs--;
+                    ios_port_reap(entry);
+                }
+                continue;
+            }
             if (msg[off+10] == 16 && (token>>8) && (token>>8) <= ios_port_count) {
                 uint32_t senders = !!ios_ports[(token>>8)-1].send_refs;
                 memcpy(copy+off+4,&senders,4);
@@ -5958,13 +6428,31 @@ static int ios_link_send(uint8_t *msg, uint32_t size, uint32_t dest)
             memcpy(copy+off,&token,4);
         }
         memcpy(copy+8,&p->link_name,4);
-        if (!commit && sendmsg(link->fd,&packet,MSG_NOSIGNAL) < 0) goto fail;
+        if (!commit) {
+            if (nfds) {
+                packet.msg_control = control.bytes;
+                packet.msg_controllen = CMSG_SPACE(nfds*sizeof(int));
+                struct cmsghdr *c = CMSG_FIRSTHDR(&packet);
+                c->cmsg_level = SOL_SOCKET;
+                c->cmsg_type = SCM_RIGHTS;
+                c->cmsg_len = CMSG_LEN(nfds*sizeof(int));
+                memcpy(CMSG_DATA(c),fds,nfds*sizeof(int));
+            }
+            if (sendmsg(link->fd,&packet,MSG_NOSIGNAL) < 0) goto fail;
+        }
+    }
+    if (route) {
+        route->next = ios_reply_routes;
+        ios_reply_routes = route;
     }
     if (remote != 19) p->send_refs--;
+    if (remote == 18 && !p->send_refs && (p->link_name & 0x80000006u) == 0x80000004u)
+        ios_port_retire(p);
     if (vr == 17) v->send_refs--;
     free(copy);
     return 0;
 fail:
+    free(route);
     free(copy);
     return -1;
 }
@@ -6028,43 +6516,137 @@ static void ios_link_closed(struct ios_service_link *link)
     }
     for (struct ios_service_link **l=&ios_links; *l; l=&(*l)->next)
         if (*l == link) { *l = link->next; break; }
+    ios_discard_routes(link,0);
     close(link->fd);
     waitpid(link->child,NULL,WNOHANG);
     free(link->path);
     free(link);
 }
 
+/* A two-word control packet revokes send rights when the peer destroys
+ * the receive right. The one-word form releases the last remote sender. */
+static void ios_link_revoke(struct ios_port *port)
+{
+    if (!port->link || port->remote_receiver) return;
+    uint32_t revoke[] = {port->link_name,72};
+    ssize_t sent;
+    do sent = send(port->link->fd,revoke,sizeof revoke,MSG_NOSIGNAL);
+    while (sent < 0 && errno == EINTR);
+}
+
 static int ios_link_receive(struct ios_service_link *link)
 {
-    ssize_t length = recv(link->fd,NULL,0,MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT);
-    if (!length && link->child) { ios_link_closed(link); return 0; }
+    ssize_t length;
+    do length = recv(link->fd,NULL,0,MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT);
+    while (length < 0 && errno == EINTR);
+    if ((length == 0 || (length < 0 && errno == ECONNRESET)) && link->child) { ios_link_closed(link); return 0; }
+    if (length == 8) {
+        uint32_t revoke[2];
+        if (recv(link->fd,revoke,sizeof revoke,0) != sizeof revoke || revoke[1] != 72) return -1;
+        for (uint32_t i=0; i<ios_port_count; i++) {
+            struct ios_port *p = &ios_ports[i];
+            if (p->link != link || p->link_name != revoke[0] || !p->remote_receiver) continue;
+            if (p->service_executable) break;
+            p->link = NULL;
+            p->remote_receiver = p->receive_transferred = p->remote_sender = 0;
+            if (!p->send_refs) ios_port_retire(p);
+            else {
+                p->kind = IOS_DEAD_NAME;
+                ios_notify_dead_name(((i+1)<<8)|3);
+            }
+            break;
+        }
+        return 0;
+    }
     if (length == 4) {
         uint32_t token;
         if (recv(link->fd,&token,4,0) != 4) return -1;
+        if ((token & 0x80000006u) == 0x80000004u) {
+            /* Dropping an unused send-once right notifies its receive right. */
+            struct ios_reply_route **slot = &ios_reply_routes;
+            while (*slot && ((*slot)->link != link || (*slot)->token != token))
+                slot = &(*slot)->next;
+            if (!*slot) return 0; /* receive right already destroyed */
+            struct ios_reply_route *route = *slot;
+            uint32_t notification[] = {18u<<8,24,0,route->name,0,71};
+            *slot = route->next;
+            free(route);
+            return ios_enqueue_message64(notification[3],notification,sizeof notification);
+        }
         for (uint32_t i=0; i<ios_port_count; i++) {
             struct ios_port *p = &ios_ports[i];
             if (p->link != link || p->link_name != token) continue;
             p->remote_sender = 0;
             return p->remote_receiver ? 0 : ios_last_sender(p);
         }
-        return -1;
+        return 0; /* the receive right may already have been destroyed */
     }
     if (length < (ssize_t)(sizeof(struct ios_wire_info)+24)) return -1;
     void *buffer = malloc(length);
     if (!buffer) return -1;
     int result = -1;
-    if (recv(link->fd,buffer,length,0) != length) goto done;
+    union ios_rights_control control;
+    struct iovec iov = {buffer,length};
+    struct msghdr packet = {.msg_iov=&iov,.msg_iovlen=1,.msg_control=control.bytes,.msg_controllen=sizeof control};
+    int *fds = NULL;
+    unsigned nfds = 0;
+    ssize_t received = recvmsg(link->fd,&packet,MSG_CMSG_CLOEXEC);
+    if (received < 0) goto done;
+    struct cmsghdr *c = CMSG_FIRSTHDR(&packet);
+    if (c && c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS) {
+        nfds = (c->cmsg_len-CMSG_LEN(0))/sizeof(int);
+        fds = (int *)CMSG_DATA(c);
+    }
+    if (received != length || (packet.msg_flags & MSG_CTRUNC)) goto done;
     struct ios_wire_info *info = buffer;
     uint8_t *msg = (uint8_t *)(info+1);
     uint32_t size = read_le32(msg+4), bits = read_le32(msg), token = read_le32(msg+8);
     if (size < 24 || sizeof *info+(uint64_t)size+info->voucher_size != (uint64_t)length) goto done;
     uint32_t dest = 0;
-    for (uint32_t i=0; i<ios_port_count; i++)
+    if ((token & 0x80000006u) == 0x80000004u && (bits & 255) == 18) {
+        struct ios_reply_route **slot = &ios_reply_routes;
+        while (*slot && ((*slot)->link != link || (*slot)->token != token)) slot = &(*slot)->next;
+        if (!*slot) goto done;
+        struct ios_reply_route *route = *slot;
+        dest = route->name;
+        *slot = route->next;
+        free(route);
+    }
+    for (uint32_t i=0; !dest && i<ios_port_count; i++)
         if (ios_ports[i].link == link && ios_ports[i].link_name == token && !ios_ports[i].remote_receiver) {
             dest = ((i+1)<<8)|3;
             break;
         }
-    if (!dest) goto done;
+    /* launchd owns each declared receive right until its job checks in.
+     * Messages sent during startup are already queued on that same port. */
+    if (!dest && !link->child && ios_main_member && ios_daemon_ordinals) {
+        plist_dict_iter iter = NULL;
+        plist_dict_new_iter(ios_daemon_ordinals,&iter);
+        char *name;
+        plist_t value;
+        while (plist_dict_next_item(ios_daemon_ordinals,iter,&name,&value), name) {
+            uint64_t ordinal = 0;
+            plist_get_uint_val(value,&ordinal);
+            const char *program = plist_get_string_ptr(plist_dict_get_item(ios_daemon_paths,name),NULL);
+            plist_mem_free(name);
+            if (ordinal != token || !program || strcmp(program,ios_main_member)) continue;
+            dest = ios_port_acquire(IOS_RECEIVE);
+            if (dest) {
+                struct ios_port *listener = &ios_ports[(dest>>8)-1];
+                listener->send_refs = 0;
+                listener->link = link;
+                listener->link_name = token;
+            }
+            break;
+        }
+        plist_mem_free(iter);
+    }
+    if (!dest) {
+        /* A queued send can cross the receive-right revocation in flight.
+         * A message without transferred rights has no remaining owners. */
+        if (!(bits & 0x8000ff00u) && !nfds) result = 0;
+        goto done;
+    }
     unsigned local = (bits>>8)&255;
     uint32_t reply = ios_link_import(link,read_le32(msg+12),ios_received_right(local));
     if (local && !reply) goto done;
@@ -6074,7 +6656,29 @@ static int ios_link_receive(struct ios_service_link *link)
             uint8_t *d = msg+28+12*(size_t)i;
             if (d[11]) goto done;
             unsigned disp = ios_received_right(d[10]);
-            uint32_t name = ios_link_import(link,read_le32(d),disp);
+            uint32_t name, attr = read_le32(d+4);
+            if (attr & 0x80000000u) {
+                uint32_t index = read_le32(d);
+                struct stat st;
+                if (index >= nfds || fds[index] < 0 || disp != 17 || (attr & 0x7ffffff8u) ||
+                    fstat(fds[index],&st) || !S_ISREG(st.st_mode)) goto done;
+                name = ios_port_acquire(IOS_MEMORY_ENTRY);
+                if (!name) goto done;
+                struct ios_port *entry = &ios_ports[(name>>8)-1];
+                entry->backing_fd_plus_one = fds[index]+1;
+                entry->memory_size = st.st_size;
+                entry->memory_protection = attr & 7;
+                fds[index] = -1;
+            } else if ((attr & ~1u) == 0x40000000u) {
+                uint32_t index = read_le32(d);
+                if (index >= nfds || fds[index] < 0 || disp != 17) goto done;
+                name = ios_port_acquire(IOS_FILEPORT);
+                if (!name) goto done;
+                struct ios_port *entry = &ios_ports[(name>>8)-1];
+                entry->backing_fd_plus_one = fds[index]+1;
+                entry->file_data_volume = attr & 1;
+                fds[index] = -1;
+            } else name = ios_link_import(link,read_le32(d),disp);
             if (!name) goto done;
             if (disp == 16) ios_ports[(name>>8)-1].remote_sender = !!read_le32(d+4);
             memset(d+4,0,4);
@@ -6110,6 +6714,12 @@ static int ios_link_receive(struct ios_service_link *link)
         m->sender_gid = info->gid;
     }
 done:
+    if (result && received >= (ssize_t)(sizeof(struct ios_wire_info)+24)) {
+        const uint8_t *header = (const uint8_t *)buffer + sizeof(struct ios_wire_info);
+        fprintf(stderr,"[ios] rejected Mach packet id=%u token=%#x bits=%#x size=%u fds=%u\n",
+                read_le32(header+20),read_le32(header+8),read_le32(header),read_le32(header+4),nfds);
+    }
+    for (unsigned i=0; i<nfds; i++) if (fds[i] >= 0) close(fds[i]);
     free(buffer);
     return result;
 }
@@ -6130,6 +6740,71 @@ static uint32_t *ios_xpc_put_string(uint32_t *out, const char *key, const char *
     *out++ = 0x9000;
     *out++ = strlen(value)+1;
     return ios_xpc_put_text(out,value);
+}
+
+/* launch_msg(GetJobs) returns a dictionary keyed by launchd job label. */
+static int ios_get_jobs(uint32_t port)
+{
+    if (!ios_services && ios_load_services(NULL)) return -1;
+    size_t words = 17;
+    plist_dict_iter it = NULL;
+    plist_dict_new_iter(ios_jobs,&it);
+    char *label;
+    plist_t value;
+    for (;;) {
+        plist_dict_next_item(ios_jobs,it,&label,&value);
+        if (!label) break;
+        const char *path = plist_get_string_ptr(value,NULL);
+        words += 20 + 2*((strlen(label)+4)/4) + (strlen(path)+4)/4;
+        plist_mem_free(label);
+    }
+    plist_mem_free(it);
+    if (words > UINT32_MAX/4) return -1;
+    uint32_t *m = calloc(words,sizeof *m);
+    if (!m) return -1;
+    uint32_t header[] = {18u<<8,0,0,port,0,0x20000000,0x58504321,5,0xf000,0,1};
+    memcpy(m,header,sizeof header);
+    uint32_t *jobs = ios_xpc_put_text(m+11,"response");
+    jobs[0] = 0xf000;
+    jobs[2] = plist_dict_get_size(ios_jobs);
+    uint32_t *w = jobs+3;
+    plist_dict_new_iter(ios_jobs,&it);
+    for (;;) {
+        plist_dict_next_item(ios_jobs,it,&label,&value);
+        if (!label) break;
+        const char *path = plist_get_string_ptr(value,NULL);
+        uint32_t *job = ios_xpc_put_text(w,label);
+        job[0] = 0xf000;
+        job[2] = 2;
+        w = ios_xpc_put_string(job+3,"Label",label);
+        w = ios_xpc_put_string(w,"Program",path);
+        pid_t pid = ios_main_member && !strcmp(path,ios_main_member) ? getpid() : 0;
+#ifdef __linux__
+        for (struct ios_service_link *l=ios_links; !pid && l; l=l->next)
+            if (l->path && !strcmp(l->path,path)) pid = l->child;
+#endif
+        if (pid) {
+            w = ios_xpc_put_text(w,"PID");
+            *w++ = 0x3000;
+            *w++ = pid;
+            *w++ = 0;
+            job[2]++;
+        }
+        job[1] = (w-job-2)*4;
+        plist_mem_free(label);
+    }
+    plist_mem_free(it);
+    jobs[1] = (w-jobs-2)*4;
+    m[9] = (w-m-10)*4;
+    m[1] = (w-m)*4;
+    int result = ios_enqueue_message64(port,m,m[1]);
+    free(m);
+    if (!result) {
+        struct ios_queued_message *reply = ios_ports[(port>>8)-1].last;
+        reply->sender_pid = 1;
+        reply->sender_uid = reply->sender_gid = 0;
+    }
+    return result;
 }
 
 /* BSSettings encodes a property-list entry as [setting, value, true]. */
@@ -6867,53 +7542,60 @@ static int ios_gestalt_request(const uint8_t *msg, size_t size)
     return ios_invocation_reply(port,sequence,bytes,length);
 }
 
+/* A search list may itself contain search lists. Replies preserve their
+ * nesting and the null slots that CoreFoundation uses to index its sources. */
+static int ios_pref_reply(FILE *out, const uint8_t *request, unsigned depth)
+{
+    if (read_le32(request) == 0x1000)
+        return fwrite(request, 4, 1, out) == 1 ? 0 : -1;
+    if (read_le32(request) != 0xf000 || depth >= 64) return -1;
+    const uint8_t *op = ios_xpc_field(request, "CFPreferencesOperation");
+    if (!op || read_le32(op) != 0x3000) return -1;
+    if (read_le64(op+4) == 1) return ios_pref_read(out, request);
+    if (read_le64(op+4) != 5) return -1;
+    const uint8_t *array = ios_xpc_field(request, "CFPreferencesMessages");
+    if (!array || read_le32(array) != 0xe000 || read_le32(array+4) < 4) return -1;
+
+    uint32_t count = read_le32(array+8);
+    long start = ftell(out);
+    const uint32_t dict[] = {0xf000, 0, 1}, list[] = {0xe000, 0, count};
+    const char key[24] = "CFPreferencesMessages";
+    fwrite(dict, sizeof dict, 1, out);
+    fwrite(key, sizeof key, 1, out);
+    long list_start = ftell(out);
+    fwrite(list, sizeof list, 1, out);
+    const uint8_t *p = array+12, *end = array+8+read_le32(array+4);
+    for (uint32_t i = 0; i < count; ++i) {
+        size_t n = ios_xpc_extent(p, end-p);
+        if (!n || ios_pref_reply(out, p, depth+1)) return -1;
+        p += n;
+    }
+    long finish = ftell(out);
+    if (p != end || start < 0 || list_start < start || finish < list_start+12 ||
+        (unsigned long)finish > UINT32_MAX || fseek(out, start+4, SEEK_SET)) return -1;
+    uint32_t size = (uint32_t)(finish-start-8);
+    fwrite(&size, sizeof size, 1, out);
+    if (fseek(out, list_start+4, SEEK_SET)) return -1;
+    size = (uint32_t)(finish-list_start-8);
+    fwrite(&size, sizeof size, 1, out);
+    return ferror(out) || fseek(out, finish, SEEK_SET) ? -1 : 0;
+}
+
 static int ios_preferences_request(const uint8_t *msg, size_t size)
 {
     uint32_t reply = read_le32(msg+12);
     if (size < 44 || !ios_port_is(reply, IOS_REPLY) ||
         read_le32(msg+24) != 0x58504321 || read_le32(msg+28) != 5 ||
         read_le32(msg+32) != 0xf000 || ios_xpc_extent(msg+32,size-32) != size-32) return -1;
-    const uint8_t *op = ios_xpc_field(msg+32, "CFPreferencesOperation");
-    const uint8_t *array = ios_xpc_field(msg+32, "CFPreferencesMessages");
-    if (!op || read_le32(op) != 0x3000) return -1;
-    uint64_t operation = read_le64(op+4);
-    if (operation != 1 && operation != 5) return -1;
-    if (operation == 5 && (!array || read_le32(array) != 0xe000 || read_le32(array+4) < 4))
-        return -1;
     char *bytes = NULL;
     size_t length = 0;
     FILE *out = open_memstream(&bytes, &length);
     if (!out) return -1;
     uint32_t header[] = {18u<<8,0,0,reply,0,0x20000000,0x58504321,5};
     fwrite(header,sizeof header,1,out);
-    int error = 0;
-    if (operation == 1) {
-        error = ios_pref_read(out,msg+32);
-    } else {
-        uint32_t count = read_le32(array+8);
-        uint32_t dict_header[] = {0xf000,0,1};
-        const char key[24] = "CFPreferencesMessages";
-        uint32_t array_header[] = {0xe000,0,count};
-        fwrite(dict_header,sizeof dict_header,1,out);
-        fwrite(key,sizeof key,1,out);
-        fwrite(array_header,sizeof array_header,1,out);
-        const uint8_t *p = array+12, *end = array+8+read_le32(array+4);
-        for (uint32_t i = 0; i < count && !error; i++) {
-            size_t n = ios_xpc_extent(p,end-p);
-            if (!n) { error = 1; break; }
-            if (read_le32(p) == 0x1000) fwrite(p,4,1,out);
-            else if (read_le32(p) != 0xf000 || ios_pref_read(out,p)) error = 1;
-            p += n;
-        }
-        if (p != end) error = 1;
-    }
+    int error = ios_pref_reply(out, msg+32, 0);
     if (fclose(out) || error || length > UINT32_MAX) { free(bytes); return -1; }
-    uint32_t *words = (uint32_t *)bytes;
-    words[1] = length;
-    if (operation == 5) {
-        words[9] = length-40;
-        words[18] = length-76;
-    }
+    ((uint32_t *)bytes)[1] = (uint32_t)length;
     int result = ios_enqueue_message64(reply, bytes, length);
     free(bytes);
     return result;
@@ -6992,6 +7674,22 @@ static int ios_port_receive64(uint64_t *r)
         else {
             if (m->received_right)
                 ios_ports[(m->received_right >> 8)-1].receive_transferred = 0;
+            if (m->local_rights) {
+                if (read_le32(m->bytes+16)) ios_ports[(read_le32(m->bytes+16)>>8)-1].send_refs++;
+                unsigned count = read_le32(m->bytes)>>31 ? read_le32(m->bytes+24) : 0;
+                for (unsigned i=0; i<count; i++) {
+                    uint8_t *d = m->bytes+28+12*i;
+                    uint32_t n = read_le32(d);
+                    if (!n || n == UINT32_MAX) continue;
+                    struct ios_port *right = &ios_ports[(n>>8)-1];
+                    if (d[10] == 16) right->receive_transferred = 0;
+                    else {
+                        if (d[10] == 20) right->make_send_count++;
+                        right->send_refs++;
+                        d[10] = 17;
+                    }
+                }
+            }
             memcpy(out, m->bytes, m->size);
             memset(out+m->size, 0, aligned-m->size);
             memcpy(out+aligned, trailer, trailer[1]);
@@ -7045,9 +7743,9 @@ static int ios_workq_worker(uint32_t priority, int manager, struct ios_knote *ma
         batch[count++] = note;
         event += 72;
     }
-    if (mach && mach->deferred_delete) {
+    if (mach && (mach->deferred_delete || mach->vanished)) {
         memcpy(event, mach->event, 24);
-        uint32_t flags = (0x192u << 16) | (uint16_t)-8;
+        uint32_t flags = ((mach->deferred_delete ? 0x192u : 0x390u) << 16) | (uint16_t)-8;
         memcpy(event+8,&flags,4);
         memset(event+24,0,48);
         batch[count++] = mach;
@@ -7115,7 +7813,7 @@ static int ios_workq_worker(uint32_t priority, int manager, struct ios_knote *ma
     }
     for (unsigned j = 0; j < count; j++) {
         unsigned flags = read_le32(batch[j]->event+8) >> 16;
-        if ((flags & 0x190) == 0x190 && !batch[j]->deferred_delete) {
+        if (((flags & 0x190) == 0x190 || batch[j]->vanished) && !batch[j]->deferred_delete) {
             batch[j]->deferred_delete = batch[j]->disabled = 1;
             continue;
         }
@@ -7138,7 +7836,7 @@ static int ios_workq_worker(uint32_t priority, int manager, struct ios_knote *ma
     }
     return 0;
 fail:
-    if (!reuse) arm_exec_a64_image_unmap(base, extent);
+    if (!reuse) ios_vm_unmap64(base, extent);
     return -12;
 }
 
@@ -7317,80 +8015,8 @@ static int ios_poll_events(int wait)
     return result;
 }
 
-static int ios_poll_events_inner(int wait)
+static int ios_expire_timers(uint64_t now)
 {
-    if (ios_mach_work_pending && ios_pthread.kevent_delivery) {
-        ios_mach_work_pending = 0;
-        for (struct ios_knote *n = ios_workq_events; n; n = n->next) {
-            if ((int16_t)read_le32(n->event+8) != -8 || n->disabled ||
-                (!n->deferred_delete && !ios_ports[(n->ident >> 8)-1].first)) continue;
-            ios_mach_work_pending = 1;
-            return ios_workq_worker(read_le32(n->event+12), 0, n) < 0 ? -1 : 1;
-        }
-    }
-    uint64_t deadline = ios_next_timer < ios_next_ulock ? ios_next_timer : ios_next_ulock;
-#ifdef __linux__
-    {
-        /* Daemon links and descriptors with a read or write knote are waited on together; the wait also ends at the
-         * next timer. */
-        size_t nlinks = 0, nnotes = 0;
-        for (struct ios_service_link *l=ios_links; l; l=l->next) nlinks++;
-        struct ios_knote *notes[64];
-        for (struct ios_knote *k = ios_workq_events; k && nnotes < 64; k = k->next) {
-            int16_t kind = (int16_t)read_le32(k->event+8);
-            if (k->disabled || k->ident >= ios_nofile_default || !ios_fds[k->ident]) continue;
-            if (kind == -2 || (kind == -1 && !ios_necp_fd[k->ident])) notes[nnotes++] = k;
-        }
-        /* Looking without waiting is a system call: once every half millisecond is enough. */
-        static uint64_t last_look;
-        uint64_t look = ios_clock_ns(CLOCK_MONOTONIC);
-        if (!wait && look - last_look < 500000) nlinks = nnotes = 0;
-        else if (!wait) last_look = look;
-        if (nlinks + nnotes) {
-            struct pollfd local[72];
-            struct pollfd *fds = nlinks + nnotes <= 72 ? local : malloc((nlinks+nnotes)*sizeof *fds);
-            if (!fds) return -1;
-            size_t i = 0;
-            for (struct ios_service_link *l=ios_links; l; l=l->next) fds[i++] = (struct pollfd){l->fd,POLLIN,0};
-            for (size_t k = 0; k < nnotes; k++)
-                fds[i++] = (struct pollfd){ios_fds[notes[k]->ident]-1, (int16_t)read_le32(notes[k]->event+8) == -1 ? POLLIN : POLLOUT, 0};
-            int timeout = wait ? -1 : 0;
-            if (wait && deadline != UINT64_MAX) {
-                uint64_t now = ios_clock_ns(CLOCK_MONOTONIC);
-                uint64_t ms = deadline > now ? (deadline-now+999999)/1000000 : 0;
-                timeout = ms > INT_MAX ? INT_MAX : (int)ms;
-            }
-            int n;
-            do n = poll(fds,nlinks+nnotes,timeout); while (n < 0 && errno == EINTR);
-            i = 0;
-            for (struct ios_service_link *l=ios_links, *next; n>0 && l && i < nlinks; l=next,i++) {
-                next = l->next;
-                if (fds[i].revents && ios_link_receive(l)) { n = -1; break; }
-            }
-            int ready = 0;
-            if (n > 0) for (size_t k = 0; k < nnotes; k++) {
-                if (!fds[nlinks+k].revents) continue;
-                ios_fd_refresh(notes[k]);
-                ready |= notes[k]->active;
-            }
-            if (fds != local) free(fds);
-            for (size_t k = 0; k < nnotes && ready; k++)
-                if (notes[k]->active) return ios_workq_worker(ios_pthread.manager_priority, 0, notes[k]) < 0 ? -1 : 1;
-            if (n) return n < 0 ? -1 : 1;
-        }
-    }
-#endif
-    if (deadline == UINT64_MAX) return 0;
-    uint64_t now = ios_clock_ns(CLOCK_MONOTONIC);
-    if (now < deadline) {
-        if (!wait) return 0;
-        struct timespec when = {deadline / 1000000000, deadline % 1000000000};
-        int error;
-        do error = clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &when, NULL);
-        while (error == EINTR);
-        if (error) return -1;
-        now = ios_clock_ns(CLOCK_MONOTONIC);
-    }
     if (now >= ios_next_ulock) {
         ios_next_ulock = UINT64_MAX;
         for (uint32_t i = 0; i < ios_port_count; i++) {
@@ -7439,6 +8065,88 @@ static int ios_poll_events_inner(int wait)
         if (n->deadline < ios_next_timer) ios_next_timer = n->deadline;
     }
     return ios_workq_worker(ios_pthread.manager_priority, 1, NULL) < 0 ? -1 : 1;
+}
+
+static int ios_poll_events_inner(int wait)
+{
+    uint64_t deadline = ios_next_timer < ios_next_ulock ? ios_next_timer : ios_next_ulock;
+    uint64_t now = ios_clock_ns(CLOCK_MONOTONIC);
+    if (now >= deadline) return ios_expire_timers(now);
+    if (ios_mach_work_pending && ios_pthread.kevent_delivery) {
+        ios_mach_work_pending = 0;
+        for (struct ios_knote *n = ios_workq_events; n; n = n->next) {
+            if ((int16_t)read_le32(n->event+8) != -8 || n->disabled ||
+                (!n->vanished && !n->deferred_delete && !ios_ports[(n->ident >> 8)-1].first)) continue;
+            ios_mach_work_pending = 1;
+            return ios_workq_worker(read_le32(n->event+12), 0, n) < 0 ? -1 : 1;
+        }
+    }
+#ifdef __linux__
+    static uint64_t last_look;
+    uint64_t look = now;
+    if (wait || look - last_look >= 500000) {
+        last_look = look;
+        /* Daemon links and descriptors with a read or write knote are waited on together; the wait also ends at the
+         * next timer. */
+        size_t nlinks = 0, nnotes = 0;
+        for (struct ios_service_link *l=ios_links; l; l=l->next) nlinks++;
+        struct ios_knote *notes[64];
+        for (struct ios_knote *k = ios_workq_events; k && nnotes < 64; k = k->next) {
+            int16_t kind = (int16_t)read_le32(k->event+8);
+            if (k->disabled || k->ident >= ios_nofile_default || !ios_fds[k->ident]) continue;
+            if (kind == -2 || (kind == -1 && !ios_necp_fd[k->ident])) notes[nnotes++] = k;
+        }
+        if (nlinks + nnotes) {
+            struct pollfd local[72];
+            struct pollfd *fds = nlinks + nnotes <= 72 ? local : malloc((nlinks+nnotes)*sizeof *fds);
+            if (!fds) return -1;
+            size_t i = 0;
+            for (struct ios_service_link *l=ios_links; l; l=l->next) fds[i++] = (struct pollfd){l->fd,POLLIN,0};
+            for (size_t k = 0; k < nnotes; k++)
+                fds[i++] = (struct pollfd){ios_fds[notes[k]->ident]-1, (int16_t)read_le32(notes[k]->event+8) == -1 ? POLLIN : POLLOUT, 0};
+            int timeout = wait ? -1 : 0;
+            if (wait && deadline != UINT64_MAX) {
+                uint64_t now = ios_clock_ns(CLOCK_MONOTONIC);
+                uint64_t ms = deadline > now ? (deadline-now+999999)/1000000 : 0;
+                timeout = ms > INT_MAX ? INT_MAX : (int)ms;
+            }
+            int n;
+            do n = poll(fds,nlinks+nnotes,timeout); while (n < 0 && errno == EINTR);
+            i = 0;
+            for (struct ios_service_link *l=ios_links, *next; n>0 && l && i < nlinks; l=next,i++) {
+                next = l->next;
+                if (fds[i].revents && ios_link_receive(l)) {
+                    fprintf(stderr, "[ios] %s: cannot receive Mach IPC from %s (poll events %#x)\n",
+                            ios_proc_comm, l->path ? l->path : "parent", (unsigned)fds[i].revents);
+                    n = -1;
+                    break;
+                }
+            }
+            int ready = 0;
+            if (n > 0) for (size_t k = 0; k < nnotes; k++) {
+                if (!fds[nlinks+k].revents) continue;
+                ios_fd_refresh(notes[k]);
+                ready |= notes[k]->active;
+            }
+            if (fds != local) free(fds);
+            for (size_t k = 0; k < nnotes && ready; k++)
+                if (notes[k]->active) return ios_workq_worker(ios_pthread.manager_priority, 0, notes[k]) < 0 ? -1 : 1;
+            if (n) return n < 0 ? -1 : 1;
+        }
+    }
+#endif
+    if (deadline == UINT64_MAX) return 0;
+    now = ios_clock_ns(CLOCK_MONOTONIC);
+    if (now < deadline) {
+        if (!wait) return 0;
+        struct timespec when = {deadline / 1000000000, deadline % 1000000000};
+        int error;
+        do error = clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &when, NULL);
+        while (error == EINTR);
+        if (error) return -1;
+        now = ios_clock_ns(CLOCK_MONOTONIC);
+    }
+    return ios_expire_timers(now);
 }
 
 static uint32_t ios_semaphore_destroy(uint32_t name)
@@ -7655,6 +8363,15 @@ static int ios_svc64(unsigned immediate, uint64_t *regs, uint32_t *flags, uint64
             regs[0] = name ? 0 : 5;
             return 0;
         }
+        case -11: { /* mach_vm_purgable_control */
+            uint8_t *out = arm_exec_a64_image_pointer(regs[3], 4, 3);
+            if (!ios_port_is(regs[0], IOS_TASK)) { regs[0] = 4; return 0; }
+            if (!out) { regs[0] = 1; return 0; }
+            uint32_t state = read_le32(out);
+            regs[0] = ios_vm_purgable_control(regs[1], regs[2], &state);
+            if (!regs[0]) memcpy(out, &state, sizeof state);
+            return 0;
+        }
         case -12: { /* mach_vm_deallocate */
             if (!ios_port_is(regs[0], IOS_TASK)) { regs[0] = 4; return 0; }
             uint64_t addr = regs[1], size = regs[2];
@@ -7677,7 +8394,7 @@ static int ios_svc64(unsigned immediate, uint64_t *regs, uint32_t *flags, uint64
                 }
                 uint64_t first = addr & ~UINT64_C(16383);
                 uint64_t end = (addr+size+16383) & ~UINT64_C(16383);
-                arm_exec_a64_image_unmap(first, end-first);
+                ios_vm_unmap64(first, end-first);
             }
             regs[0] = 0;
             return 0;
@@ -7716,7 +8433,12 @@ static int ios_svc64(unsigned immediate, uint64_t *regs, uint32_t *flags, uint64
             if (trace) fprintf(stderr, "[ios] %.8s mach_msg id=%u dest=%#x reply=%#x bits=%#x voucher=%#x\n", ios_proc_comm,
                                id, read_le32(msg+8), port, read_le32(msg), read_le32(msg+16));
             uint32_t dest = read_le32(msg+8), bits = read_le32(msg);
-            if (!dest && (regs[1] & 1)) { regs[0] = 0x10000003; return 0; } /* MACH_SEND_INVALID_DEST */
+            if ((regs[1] & 1) && (!dest || dest == UINT32_MAX ||
+                ((dest & 255) == 3 && (dest >> 8) && (dest >> 8) <= ios_port_count &&
+                 ios_ports[(dest >> 8)-1].kind == IOS_DEAD_NAME))) {
+                regs[0] = 0x10000003; /* MACH_SEND_INVALID_DEST */
+                return 0;
+            }
             if ((regs[1] & 3) == 1 && regs[2] >= 24 && ((bits & 0xffff) == 0x14 || (bits & 0xffff) == 0x15) &&
                 !(bits >> 31) && !port && !read_le32(msg+16) && ios_port_is(dest, IOS_RECEIVE)) {
                 /* A process sending to a port it receives on, through a send(-once) right made on the spot:
@@ -7763,6 +8485,11 @@ static int ios_svc64(unsigned immediate, uint64_t *regs, uint32_t *flags, uint64
             if (trace && id == 3603 && regs[2] == 40)
                 fprintf(stderr, "[ios] thread_get_state flavor=%u count=%u\n",
                         read_le32(msg+32), read_le32(msg+36));
+            if ((regs[1] & 3) == 1 && !port && (bits >> 31) &&
+                ios_port_is(dest,IOS_RECEIVE) && ios_ports[(dest>>8)-1].send_refs) {
+                uint32_t args[] = {0, regs[1], regs[2], 0, 0, regs[5]};
+                if (!ios_service_send(args,msg)) { regs[0] = args[0]; return 0; }
+            }
             if ((regs[1] & 3) == 1 && !port &&
                 (bits == 17 || bits == 19 || bits == 20) &&
                 (ios_port_is(dest, IOS_REPLY) || ios_port_is(dest, IOS_RECEIVE))) {
@@ -7780,6 +8507,7 @@ static int ios_svc64(unsigned immediate, uint64_t *regs, uint32_t *flags, uint64
                 m->sender_pid = (uint32_t)getpid();
                 m->sender_uid = ios_uid;
                 m->sender_gid = ios_gid;
+                m->local_rights = 0;
                 m->received_right = 0;
                 m->size = size;
                 m->next = NULL;
@@ -7922,6 +8650,39 @@ static int ios_svc64(unsigned immediate, uint64_t *regs, uint32_t *flags, uint64
                 read_le32(msg+4) == regs[2] && read_le32(msg) == 0x131513 &&
                 ios_port_is(read_le32(msg+8), IOS_BOOTSTRAP) &&
                 port == regs[4] && ios_port_is(port, IOS_REPLY)) {
+                unsigned routine = ios_xpc_domain_routine(msg+24,regs[2]-24,NULL,NULL);
+                if (routine == 712) { /* libxpc connection attributes by peer pid */
+                    const uint8_t *pid = ios_xpc_field(msg+32,"pid");
+                    const char *app_pid = getenv("LUNARIA_IOS_APP_PID");
+                    const char *bundle = getenv("LUNARIA_IOS_APP_BUNDLE_ID");
+                    if (!pid || read_le32(pid) != 0x3000 || !app_pid || !bundle ||
+                        read_le64(pid+4) != strtoull(app_pid,NULL,10)) break;
+                    size_t words = 21 + (strlen(bundle)+4)/4;
+                    uint32_t *m = calloc(words,sizeof *m);
+                    if (!m) break;
+                    uint32_t header[] = {18u<<8,0,0,port,0,0x20000000,0x58504321,5,0xf000,0,1};
+                    memcpy(m,header,sizeof header);
+                    uint32_t *attrs = ios_xpc_put_text(m+11,"attrs");
+                    attrs[0] = 0xf000;
+                    attrs[2] = 1;
+                    uint32_t *end = ios_xpc_put_string(attrs+3,"bundle-id",bundle);
+                    attrs[1] = (end-attrs-2)*4;
+                    m[9] = (end-m-10)*4;
+                    m[1] = (end-m)*4;
+                    int error = ios_enqueue_message64(port,m,m[1]);
+                    free(m);
+                    if (error) break;
+                    struct ios_queued_message *reply = ios_ports[(port>>8)-1].last;
+                    reply->sender_pid = 1;
+                    reply->sender_uid = reply->sender_gid = 0;
+                    return ios_port_receive64(regs);
+                }
+                if (routine == 100) {
+                    const uint8_t *request = ios_xpc_field(msg+32,"request");
+                    if (!request || read_le32(request) != 0x9000 || strcmp((const char *)request+8,"GetJobs")) break;
+                    if (ios_get_jobs(port)) break;
+                    return ios_port_receive64(regs);
+                }
                 uint32_t reply[32];
                 int bytes = ios_bootstrap_reply(msg+24, regs[2]-24, port, regs[1], reply);
                 if (bytes < 0) {
@@ -8040,34 +8801,39 @@ static int ios_svc64(unsigned immediate, uint64_t *regs, uint32_t *flags, uint64
                     for (uint32_t i = 32; i < regs[2]; i++) fputc(msg[i] >= 32 && msg[i] < 127 ? msg[i] : '.', stderr);
                     fputc('\n', stderr);
                 }
+                /* ios_host_unpack installs one bundle under <cache>/lunaria/ios/<identifier>.
+                 * The service processes inherit the same installation directory. */
+                const char *base = getenv("LUNARIA_IOS_BUNDLE_BASE");
+                const char *app_id = base ? strrchr(base,'/') : NULL;
+                if (app_id) ++app_id;
                 if (!group && !ident && command && read_le32(command) == 0x4000) {
                     /* A query over all containers (e.g. command 20): this device has none yet, so the
                      * reply carries no error and empty identifier and UUID arrays. */
                     uint32_t w[128] = {18u<<8, 0, 0, port, 0, 0x20000000, 0x58504321, 5, 0xf000};
                     uint32_t n = 9, length_at = n++, count_at = n++;
-                    memcpy(w+n, "ReplyError", 12); n += 3;
+                    memcpy(w+n, "ReplyError", sizeof "ReplyError"); n += 3;
                     w[n++] = 0x4000; w[n++] = 1; w[n++] = 0; /* ReplyError is the status: 1 means success */
                     /* The only bundle container of this device is the installed app. */
                     const uint8_t *klass = ios_xpc_field(msg+32, "ContainerClass");
-                    int apps = klass && read_le32(klass) == 0x4000 && read_le64(klass+4) == 1;
-                    static const char app_id[] = "com.sega.sonicdash";
+                    int apps = app_id && *app_id && klass && read_le32(klass) == 0x4000 && read_le64(klass+4) == 1;
                     static const uint8_t app_uuid[16] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1};
-                    memcpy(w+n, "ReplyIdsArray", 16); n += 4;
+                    memcpy(w+n, "ReplyIdsArray", sizeof "ReplyIdsArray"); n += 4;
                     w[n++] = 0xe000;
                     if (apps) {
-                        uint32_t plen = sizeof app_id;
+                        size_t plen = strlen(app_id)+1;
+                        if ((plen+3)/4 > sizeof w/sizeof *w - n - 32) break;
                         w[n++] = 4 + 8 + ((plen+3)&~3u); w[n++] = 1;
                         w[n++] = 0x9000; w[n++] = plen;
                         memcpy(w+n, app_id, plen); n += (plen+3)/4;
                     } else { w[n++] = 4; w[n++] = 0; }
-                    memcpy(w+n, "ReplyUUIDsArray", 16); n += 4;
+                    memcpy(w+n, "ReplyUUIDsArray", sizeof "ReplyUUIDsArray"); n += 4;
                     w[n++] = 0xe000;
                     if (apps) {
                         w[n++] = 4 + 20; w[n++] = 1;
                         w[n++] = 0xa000;
                         memcpy(w+n, app_uuid, 16); n += 4;
                     } else { w[n++] = 4; w[n++] = 0; }
-                    memcpy(w+n, "ReplyGroupIdentifiersArray", 28); n += 7;
+                    memcpy(w+n, "ReplyGroupIdentifiersArray", sizeof "ReplyGroupIdentifiersArray"); n += 7;
                     w[n++] = 0xe000; w[n++] = 4; w[n++] = 0;
                     w[count_at] = 4;
                     w[length_at] = (n - count_at) * 4;
@@ -8087,7 +8853,7 @@ static int ios_svc64(unsigned immediate, uint64_t *regs, uint32_t *flags, uint64
                 const uint8_t *klass = ios_xpc_field(msg+32, "ContainerClass");
                 unsigned container_class = klass && read_le32(klass) == 0x4000 ? (unsigned)read_le64(klass+4) : 0;
                 int app_container = !group && (container_class == 1 || container_class == 2) &&
-                                    !strcmp((const char *)named+8, "com.sega.sonicdash");
+                                    app_id && !strcmp((const char *)named+8, app_id);
                 if (app_container)
                     snprintf(path, sizeof path, container_class == 1 ?
                              "/private/var/containers/Bundle/Application/00000000-0000-0000-0000-000000000001" :
@@ -8099,21 +8865,22 @@ static int ios_svc64(unsigned immediate, uint64_t *regs, uint32_t *flags, uint64
                 w[n++] = 18u<<8; w[n++] = 0; w[n++] = 0; w[n++] = port; w[n++] = 0; w[n++] = 0x20000000;
                 w[n++] = 0x58504321; w[n++] = 5; w[n++] = 0xf000;
                 uint32_t length_at = n++, count_at = n++;
-                memcpy(w+n, "ReplyPath", 12); n += 3;          /* key + NUL, padded to 12 */
+                memcpy(w+n, "ReplyPath", sizeof "ReplyPath"); n += 3;          /* key + NUL, padded to 12 */
                 uint32_t plen = (uint32_t)strlen(path)+1;
                 if (n + 40 + (plen+3)/4 > 96) break;
                 w[n++] = 0x9000; w[n++] = plen;
                 memcpy(w+n, path, plen); n += (plen + 3) / 4;
-                memcpy(w+n, "ReplyError", 12); n += 3;
+                memcpy(w+n, "ReplyError", sizeof "ReplyError"); n += 3;
                 w[n++] = 0x4000; w[n++] = 1; w[n++] = 0; /* ReplyError is the status: 1 means success */
                 w[count_at] = 2;
                 if (app_container) {
                     /* The container's identity: its identifier and UUID. */
                     uint32_t ilen = (uint32_t)strlen((const char *)named+8)+1;
-                    memcpy(w+n, "ReplyIdentifier", 16); n += 4;
+                    if (n + 14 + (ilen+3u)/4 > sizeof w/sizeof *w) break;
+                    memcpy(w+n, "ReplyIdentifier", sizeof "ReplyIdentifier"); n += 4;
                     w[n++] = 0x9000; w[n++] = ilen;
                     memcpy(w+n, (const char *)named+8, ilen); n += (ilen+3)/4;
-                    memcpy(w+n, "ReplyUUID", 12); n += 3;
+                    memcpy(w+n, "ReplyUUID", sizeof "ReplyUUID"); n += 3;
                     w[n++] = 0xa000;
                     uint8_t uuid[16] = {0}; uuid[15] = container_class == 1 ? 1 : 2;
                     memcpy(w+n, uuid, 16); n += 4;
@@ -8360,7 +9127,7 @@ static int ios_svc64(unsigned immediate, uint64_t *regs, uint32_t *flags, uint64
                         reply[7] = ios_port_acquire(IOS_MEMORY_ENTRY);
                     if (reply[7]) {
                         struct ios_port *entry = &ios_ports[(reply[7]>>8)-1];
-                        entry->memory_fd_plus_one = fd+1;
+                        entry->backing_fd_plus_one = fd+1;
                         entry->memory_size = extent;
                         entry->memory_protection = 3;
                     } else if (fd >= 0) close(fd);
@@ -8464,7 +9231,7 @@ static int ios_svc64(unsigned immediate, uint64_t *regs, uint32_t *flags, uint64
                 if (!out) { regs[0] = 0x10004008; return 0; }
                 struct ios_port *client = &ios_ports[(dest >> 8)-1];
                 if (client->kind == IOS_ACCELERATOR_CLIENT && client->memory_base) {
-                    arm_exec_a64_image_unmap(client->memory_base, 16384);
+                    ios_vm_unmap64(client->memory_base, 16384);
                     client->memory_base = 0;
                 }
                 while (client->surfaces) ios_release_surface(&client->surfaces);
@@ -9371,7 +10138,7 @@ static int ios_svc64(unsigned immediate, uint64_t *regs, uint32_t *flags, uint64
                 } else code = 4;
                 if (!code && capacity < count) code = 5; /* KERN_NO_SPACE */
                 uint32_t size = code ? 36 : 40+4*count;
-                uint32_t reply[20] = {18u<<8,size,0,port,0,id+100,0,1,code,count};
+                uint32_t reply[12 + sizeof info / sizeof info[0]] = {18u<<8,size,0,port,0,id+100,0,1,code,count};
                 memcpy(reply+10, info, 4*count);
                 reply[size/4] = 0;
                 reply[size/4+1] = 8;
@@ -9454,7 +10221,7 @@ static int ios_svc64(unsigned immediate, uint64_t *regs, uint32_t *flags, uint64
                 uint32_t bytes = reply[1]+8;
                 void *out = regs[3] >= bytes ? arm_exec_a64_image_pointer(regs[0],bytes,2) : NULL;
                 if (!out) {
-                    if (list) arm_exec_a64_image_unmap(list, ((uint64_t)count*4+16383) & ~UINT64_C(16383));
+                    if (list) ios_vm_unmap64(list, ((uint64_t)count*4+16383) & ~UINT64_C(16383));
                     regs[0] = regs[3] < bytes ? 0x10004004 : 0x10004008;
                     return 0;
                 }
@@ -9498,26 +10265,45 @@ static int ios_svc64(unsigned immediate, uint64_t *regs, uint32_t *flags, uint64
                 uint64_t addr = read_le64(msg+56), size = read_le64(msg+48);
                 uint64_t base = addr & ~UINT64_C(16383);
                 uint32_t permission = read_le32(msg+64), code = 0, name = 0;
-                if (permission & ~0x00400007u) break;
+                int copy = !!(permission & 0x200000); /* MAP_MEM_VM_COPY */
+                if (permission & ~0x00600047u) break;
+                unsigned prot = permission & 7;
                 if (!size || addr > UINT64_MAX-size || addr+size > UINT64_MAX-16383) code = 1;
                 else {
                     size = ((addr+size+16383) & ~UINT64_C(16383)) - base;
-                    if (!arm_exec_a64_image_pointer(base, size, 0)) code = 1;
-                    else if (!arm_exec_a64_image_pointer(base, size, permission & 7)) code = 2;
+                    if (!arm_exec_a64_image_pointer(base,size,0)) code = 1;
+                    else if (permission & 0x40) { /* VM_PROT_IS_MASK */
+                        for (unsigned bit = 1; bit <= 4; bit <<= 1)
+                            if ((prot & bit) && !arm_exec_a64_image_pointer(base,size,bit)) prot &= ~bit;
+                        if (!prot) code = 2;
+                    } else if (!arm_exec_a64_image_pointer(base,size,prot)) code = 2;
                 }
                 unsigned bytes = code ? 44 : 64;
                 if (regs[3] < bytes) { regs[0] = 0x10004004; return 0; }
                 msg = arm_exec_a64_image_pointer(regs[0], bytes, 2);
                 if (!msg) { regs[0] = 0x10004008; return 0; }
+                int fd = -1;
+                if (!code && copy) {
+                    /* A copied entry keeps the bytes from creation time, independently
+                     * of later writes and deallocations in the exporting task. */
+                    const void *src = arm_exec_a64_image_pointer(base,size,1);
+                    if (!src) code = 2;
+                    else {
+                        fd = memfd_create("MachMemoryCopy",MFD_CLOEXEC);
+                        if (fd < 0 || pwrite(fd,src,size,0) != (ssize_t)size) code = 6;
+                    }
+                }
                 if (!code && !(name = ios_port_acquire(IOS_MEMORY_ENTRY))) code = 6;
+                if (code && fd >= 0) close(fd);
                 if (code) {
                     uint32_t reply[] = {18u<<8,36,0,port,0,id+100,0,1,code,0,8};
                     memcpy(msg, reply, sizeof reply);
                 } else {
                     struct ios_port *entry = &ios_ports[(name >> 8)-1];
-                    entry->memory_base = base;
+                    entry->memory_base = copy ? 0 : base;
+                    entry->backing_fd_plus_one = fd+1;
                     entry->memory_size = size;
-                    entry->memory_protection = permission & 7;
+                    entry->memory_protection = prot;
                     uint32_t reply[] = {0x80001200,56,0,port,0,id+100,1,name,0,17u<<16,
                                         0,1,size,size>>32,0,8};
                     memcpy(msg, reply, sizeof reply);
@@ -9541,22 +10327,7 @@ static int ios_svc64(unsigned immediate, uint64_t *regs, uint32_t *flags, uint64
                         struct ios_port *entry = &ios_ports[(object>>8)-1];
                         uint64_t length = read_le64(msg+56), offset = read_le64(msg+76);
                         uint32_t flags = read_le32(msg+72);
-                        if (!entry->memory_fd_plus_one && entry->memory_base) {
-                            /* An entry over live guest memory is backed by a memfd. Writable memory moves
-                             * into it so the source range and every new mapping alias the same pages;
-                             * read-only memory (code) keeps its mapping and the entry holds a snapshot. */
-                            uint64_t base = entry->memory_base, extent = entry->memory_size;
-                            const void *src = arm_exec_a64_image_pointer(base,extent,1);
-                            int writable = src && arm_exec_a64_image_pointer(base,extent,2) != NULL;
-                            int fd = src ? memfd_create("MachMemoryEntry",MFD_CLOEXEC) : -1;
-                            if (fd >= 0 && (ftruncate(fd,extent) || pwrite(fd,src,extent,0) != (ssize_t)extent ||
-                                (writable && !arm_exec_a64_image_mmap_file(base,extent,3,1,1,fd,0)))) {
-                                close(fd);
-                                fd = -1;
-                            }
-                            if (fd >= 0) entry->memory_fd_plus_one = fd+1;
-                        }
-                        if (!entry->memory_fd_plus_one) break;
+                        if (ios_memory_entry_fd(entry) < 0) break;
                         if ((offset & 16383) || offset >= entry->memory_size ||
                             length > entry->memory_size-offset) code = 4;
                         else if (max & ~entry->memory_protection) code = 2;
@@ -9564,9 +10335,9 @@ static int ios_svc64(unsigned immediate, uint64_t *regs, uint32_t *flags, uint64
                             if (!length) length = entry->memory_size-offset;
                             length = (length+16383) & ~UINT64_C(16383);
                             code = ios_vm_allocate64(&addr,length,read_le64(msg+64),flags,0);
-                            if (!code && !arm_exec_a64_image_mmap_file(addr,length,prot,
-                                    !read_le32(msg+84),1,entry->memory_fd_plus_one-1,offset)) {
-                                arm_exec_a64_image_unmap(addr,length);
+                            if (!code && !arm_exec_a64_image_mmap(addr,length,prot,
+                                    !read_le32(msg+84),1,entry->backing_fd_plus_one-1,offset)) {
+                                ios_vm_unmap64(addr,length);
                                 code = 3;
                             }
                         }
@@ -9771,11 +10542,6 @@ static int ios_svc64(unsigned immediate, uint64_t *regs, uint32_t *flags, uint64
             regs[0] = (uint64_t)now.tv_sec * 1000000000 + now.tv_nsec;
             return 0;
         }
-        case 169: /* csops: no signing authority or debug flags on a host-loaded image */
-            if (regs[0] && regs[0] != (uint32_t)getpid()) return ios_bsd_result64(regs, flags, -3);
-            if (regs[1] == 7) return ios_bsd_result64(regs, flags, -22);
-            if (regs[1] != 0) break;
-            return ios_csops_status64(regs, flags);
         case 58: case 220: {
             char path[1024];
             int error = ios_path64(regs[0], path);
@@ -9836,8 +10602,12 @@ static int ios_svc64(unsigned immediate, uint64_t *regs, uint32_t *flags, uint64
             }
             int64_t result;
             if (op == 3) {
-                size_t size = regs[2] ? regs[3] : 0;
+                size_t size = regs[1] ? regs[2] : 0;
                 char *out = size ? arm_exec_a64_image_pointer(regs[1], size, 2) : NULL;
+                if (size && !out) {
+                    if (target >= 0) close(target);
+                    return ios_bsd_result64(regs, flags, -14);
+                }
                 char *host = malloc(65536);
                 ssize_t n = host ? listxattr(proc, host, 65536) : -1;
                 result = n < 0 ? -errno : 0;
@@ -9854,20 +10624,20 @@ static int ios_svc64(unsigned immediate, uint64_t *regs, uint32_t *flags, uint64
                 }
                 free(host);
             } else {
-                const char *guest_name = arm_exec_a64_image_pointer(regs[1], 1, 1);
-                size_t length = 0;
-                while (guest_name && length < 200 && ((const char *)arm_exec_a64_image_pointer(regs[1]+length, 1, 1))[0]) length++;
-                if (!guest_name || length >= 200) result = -14;
-                else {
-                    memcpy(name+5, guest_name, length);
-                    name[5+length] = 0;
+                result = ios_string64(regs[1], name+5, sizeof name-5);
+                if (!result) {
                     if (op == 2) result = removexattr(proc, name) ? -errno : 0;
                     else {
                         size_t size = regs[3];
                         void *value = regs[2] && size ? arm_exec_a64_image_pointer(regs[2], size, op == 0 ? 2 : 1) : NULL;
                         if (regs[2] && size && !value) result = -14;
                         else if (op == 0) { ssize_t n = getxattr(proc, name, value, value ? size : 0); result = n < 0 ? -errno : n; }
-                        else result = setxattr(proc, name, value ? value : "", value ? size : 0, (int)regs[5] & 3) ? -errno : 0;
+                        else if (size && !value) result = -14;
+                        else {
+                            int options = (regs[5] & 2 ? XATTR_CREATE : 0) |
+                                          (regs[5] & 4 ? XATTR_REPLACE : 0);
+                            result = setxattr(proc, name, value ? value : "", size, options) ? -errno : 0;
+                        }
                     }
                 }
             }
@@ -10005,6 +10775,20 @@ static int ios_svc64(unsigned immediate, uint64_t *regs, uint32_t *flags, uint64
                 memcpy(out,info,sizeof info);
                 return ios_bsd_result64(regs,flags,sizeof info);
             }
+            if (regs[0] == 2 && regs[2] == 11) { /* PROC_PIDPATHINFO */
+                int32_t size = (int32_t)regs[5];
+                if (size < 1024) return ios_bsd_result64(regs,flags,-12);
+                if (size > 4096) return ios_bsd_result64(regs,flags,-84);
+                char path[4096];
+                int error = ios_process_path((pid_t)regs[1],path,size);
+                if (error) return ios_bsd_result64(regs,flags,error);
+                char *out = arm_exec_a64_image_pointer(regs[4],size,2);
+                if (!out) return ios_bsd_result64(regs,flags,-14);
+                size_t used = strlen(path)+1;
+                memcpy(out,path,used);
+                memset(out+used,0,size-used);
+                return ios_bsd_result64(regs,flags,0);
+            }
             if (regs[0] == 2 && regs[2] == 13) {
                 uint32_t fields[16];
                 int result = ios_short_bsdinfo(regs[1], regs[5], fields, 1);
@@ -10038,7 +10822,7 @@ static int ios_svc64(unsigned immediate, uint64_t *regs, uint32_t *flags, uint64
                     size = (size-1) & ~UINT64_C(16383);
                     if (size && arm_exec_a64_image_protect(first, size, 0))
                         return ios_bsd_result64(regs, flags, -22);
-                } else arm_exec_a64_image_unmap(first, ((base+size+16383) & ~UINT64_C(16383))-first);
+                } else ios_vm_unmap64(first, ((base+size+16383) & ~UINT64_C(16383))-first);
             }
             if (regs[3]) {
                 if (!ios_port_is(regs[3], IOS_SEMAPHORE)) return ios_bsd_result64(regs, flags, -22);
@@ -10061,7 +10845,7 @@ static int ios_svc64(unsigned immediate, uint64_t *regs, uint32_t *flags, uint64
                 base = arm_exec_a64_image_allocate(0, extent, 16383, 3, 1);
                 if (!base) return ios_bsd_result64(regs, flags, -12);
                 if (arm_exec_a64_image_protect(base, 16384, 0)) {
-                    arm_exec_a64_image_unmap(base, extent);
+                    ios_vm_unmap64(base, extent);
                     return ios_bsd_result64(regs, flags, -12);
                 }
                 sp = self = base + 16384 + stack;
@@ -10073,7 +10857,7 @@ static int ios_svc64(unsigned immediate, uint64_t *regs, uint32_t *flags, uint64
             int tid = port ? arm_exec_a64_image_thread(ios_pthread.start, sp & ~UINT64_C(15), args, tls) : -1;
             if (tid < 0) {
                 if (port) ios_ports[(port >> 8)-1].send_refs = 0;
-                if (base) arm_exec_a64_image_unmap(base, extent);
+                if (base) ios_vm_unmap64(base, extent);
                 return ios_bsd_result64(regs, flags, -35);
             }
             ios_ports[(port >> 8)-1].thread_id = tid;
@@ -10455,7 +11239,7 @@ static int ios_svc64(unsigned immediate, uint64_t *regs, uint32_t *flags, uint64
                 const uint8_t *args = arm_exec_a64_image_pointer(regs[2], 40, 1);
                 if (!args) return ios_bsd_result64(regs, flags, -14);
                 char klass[256], target[1024], token[1400];
-                error = ios_path64(read_le64(args), klass);
+                error = ios_string64(read_le64(args), klass, sizeof klass);
                 if (!error) error = ios_path64(read_le64(args+16), target);
                 if (error) return ios_bsd_result64(regs, flags, error);
                 int length = snprintf(token, sizeof token, "%016llx;00000000;00000000;00000000;00000000;%s;%s",
@@ -10470,9 +11254,9 @@ static int ios_svc64(unsigned immediate, uint64_t *regs, uint32_t *flags, uint64
                 if (!check) return ios_bsd_result64(regs, flags, -14);
                 if (trace) {
                     char op[256] = "";
-                    if (read_le64(check+16)) ios_path64(read_le64(check+16), op);
+                    if (read_le64(check+16)) ios_string64(read_le64(check+16), op, sizeof op - 1);
                     char what[256] = "";
-                    if (read_le64(check+32)) ios_path64(read_le64(check+32), what);
+                    if (read_le64(check+32)) ios_string64(read_le64(check+32), what, sizeof what - 1);
                     fprintf(stderr, "[ios] sandbox query op=%s filter=%llu name=%s\n",
                             op, (unsigned long long)read_le64(check+24), what);
                 }
@@ -10501,11 +11285,21 @@ static int ios_svc64(unsigned immediate, uint64_t *regs, uint32_t *flags, uint64
                     /* The application container cannot read the hardware link address. */
                     denied = 1;
                 } else if (filter == 28) {
-                    if (strcmp(operation,"user-preference-read") ||
-                        strcmp(service,"com.apple.Accessibility")) break;
+                    if (ios_main_manifest && ios_public_preference(service)) {
+                        if (!strcmp(operation,"user-preference-write")) {
+                            denied = 1;
+                            for (uint32_t i=0; i<plist_array_get_size(ios_shared_preference_writes); i++) {
+                                plist_t item = plist_array_get_item(ios_shared_preference_writes,i);
+                                const char *name = plist_get_string_ptr(item,NULL);
+                                if (name && !strcmp(name,service)) { denied = 0; break; }
+                            }
+                        } else if (strcmp(operation,"user-preference-read")) break;
+                    } else if (strcmp(operation,"user-preference-read") ||
+                               strcmp(service,"com.apple.Accessibility")) break;
                 } else if (strcmp(operation,"mach-lookup") ||
                            (strcmp(service,"com.apple.cfprefsd.daemon") &&
                             strcmp(service,"com.apple.cfprefsd.agent") &&
+                            strcmp(service,"com.apple.lsd.mapdb") &&
                             strcmp(service,"com.apple.logd") &&
                             strcmp(service,"com.apple.system.logger"))) break;
                 void *out = arm_exec_a64_image_pointer(read_le64(check), 8, 2);
@@ -10613,11 +11407,11 @@ static int ios_svc64(unsigned immediate, uint64_t *regs, uint32_t *flags, uint64
         }
         case -61: /* thread_switch(thread, option, time): the options only shape priority and timing */
             if (regs[1] > 3) { regs[0] = 4; return 0; } /* KERN_INVALID_ARGUMENT */
-            arm_exec_a64_image_yield();
+            arm_exec_a64_image_yield(0);
             regs[0] = 0;
             return 0;
         case -59: case -60: /* swtch_pri and swtch return run-queue availability on resume */
-            arm_exec_a64_image_yield();
+            arm_exec_a64_image_yield(1);
             regs[0] = 0;
             return 0;
         case -43: { /* mach_generate_activity_id */
@@ -10803,10 +11597,11 @@ static int ios_svc64(unsigned immediate, uint64_t *regs, uint32_t *flags, uint64
         }
         case 230: case 417: return ios_bsd_result64(regs, flags, ios_net_poll(regs[0], (uint32_t)regs[1], (int)regs[2]));
 #endif
-        case 92: case 406: { /* fcntl and fcntl_nocancel */
-            uint64_t fd = regs[0];
+        case 92: case 406: { /* fcntl and fcntl_nocancel take int fd and int cmd. */
+            uint32_t fd = (uint32_t)regs[0];
+            uint32_t cmd = (uint32_t)regs[1];
             if (fd >= ios_nofile_default || !ios_fds[fd]) return ios_bsd_result64(regs, flags, -9);
-            switch (regs[1]) {
+            switch (cmd) {
             case 1: return ios_bsd_result64(regs, flags, ios_fd_cloexec[fd]);
             case 2:
                 if (ios_fd_guards[fd].id && !(regs[2] & 1)) return ios_fd_guard_violation(fd, "clear cloexec");
@@ -10836,8 +11631,8 @@ static int ios_svc64(unsigned immediate, uint64_t *regs, uint32_t *flags, uint64
                 mode = (mode & ~(O_NONBLOCK | O_APPEND)) | (regs[2] & 4 ? O_NONBLOCK : 0) | (regs[2] & 8 ? O_APPEND : 0);
                 return ios_bsd_result64(regs, flags, fcntl(host, F_SETFL, mode) ? -ios_errno(errno) : 0);
             }
-            case 90: case 91: case 92: { /* F_OFD_SETLK, F_OFD_SETLKW, F_OFD_GETLK: open-file-description locks */
-                uint8_t *lock = arm_exec_a64_image_pointer(regs[2], 24, regs[1] == 92 ? 3 : 1);
+            case 90: case 91: case 92: case 93: { /* Darwin open-file-description locks */
+                uint8_t *lock = arm_exec_a64_image_pointer(regs[2], cmd == 93 ? 40 : 24, cmd == 92 ? 3 : 1);
                 if (!lock) return ios_bsd_result64(regs, flags, -14);
                 static const short to_host[4] = {-1, F_RDLCK, F_UNLCK, F_WRLCK};
                 uint16_t type = read_le32(lock+20) & 0xffff, whence = read_le32(lock+20) >> 16;
@@ -10847,9 +11642,40 @@ static int ios_svc64(unsigned immediate, uint64_t *regs, uint32_t *flags, uint64
                 host.l_whence = whence;
                 memcpy(&host.l_start, lock, 8);
                 memcpy(&host.l_len, lock+8, 8);
-                int command = regs[1] == 90 ? F_OFD_SETLK : regs[1] == 91 ? F_OFD_SETLKW : F_OFD_GETLK;
-                if (fcntl(ios_fds[fd]-1, command, &host)) return ios_bsd_result64(regs, flags, errno == EAGAIN ? -35 : -ios_errno(errno));
-                if (regs[1] == 92) {
+                if (cmd == 93) {
+                    uint64_t sec = read_le64(lock+24), ns = read_le64(lock+32);
+                    if ((int64_t)sec < 0 || ns >= 1000000000) return ios_bsd_result64(regs,flags,-22);
+                    uint32_t thread = ios_current_thread_port(arm_exec_a64_image_tid(),0);
+                    if (!thread) return ios_bsd_result64(regs,flags,-12);
+                    struct ios_port *t = &ios_ports[(thread>>8)-1];
+                    int rc = fcntl(ios_fds[fd]-1,F_OFD_SETLK,&host);
+                    int error = rc ? ios_errno(errno) : 0;
+                    if (error && trace) fprintf(stderr,"[ios] timed OFD lock fd=%u type=%u start=%lld failed: %d\n",
+                                                (unsigned)fd,type,(long long)host.l_start,error);
+                    uint64_t now = ios_clock_ns(CLOCK_MONOTONIC);
+                    if (error == 35 || error == 13) {
+                        if (!t->ofd_deadline) t->ofd_deadline = sec > (UINT64_MAX-now-ns)/1000000000 ?
+                            UINT64_MAX : now + sec*1000000000 + ns;
+                        if (now < t->ofd_deadline) {
+                            t->ulock_deadline = now + (t->ofd_deadline-now < 1000000 ? t->ofd_deadline-now : 1000000);
+                            if (t->ulock_deadline < ios_next_ulock) ios_next_ulock = t->ulock_deadline;
+                            arm_exec_a64_image_wait_port(thread ^ 1u);
+                            return 0;
+                        }
+                        error = 35;
+                    }
+                    t->ofd_deadline = t->ulock_deadline = 0;
+                    t->ulock_woken = t->ulock_timed_out = 0;
+                    return ios_bsd_result64(regs,flags,-error);
+                }
+                int command = cmd == 90 ? F_OFD_SETLK : cmd == 91 ? F_OFD_SETLKW : F_OFD_GETLK;
+                if (fcntl(ios_fds[fd]-1, command, &host)) {
+                    int error = ios_errno(errno);
+                    if (trace) fprintf(stderr,"[ios] OFD lock cmd=%u fd=%u type=%u start=%lld failed: %d\n",
+                                       (unsigned)cmd,(unsigned)fd,type,(long long)host.l_start,error);
+                    return ios_bsd_result64(regs,flags,-error);
+                }
+                if (cmd == 92) {
                     type = host.l_type == F_RDLCK ? 1 : host.l_type == F_WRLCK ? 3 : 2;
                     memcpy(lock, &host.l_start, 8);
                     memcpy(lock+8, &host.l_len, 8);
@@ -10858,9 +11684,25 @@ static int ios_svc64(unsigned immediate, uint64_t *regs, uint32_t *flags, uint64
                 }
                 return ios_bsd_result64(regs, flags, 0);
             }
-            case 63: /* F_GETPROTECTIONCLASS: files default to complete-until-first-authentication */
-                return ios_bsd_result64(regs, flags, 3);
-            case 64: /* F_SETPROTECTIONCLASS: data protection has no host counterpart */
+#ifdef __linux__
+            case 63: { /* F_GETPROTECTIONCLASS */
+                uint32_t value;
+                ssize_t n = fgetxattr(ios_fds[fd]-1, "user.lunaria.protection-class", &value, sizeof value);
+                if (n < 0 && (errno == ENODATA || errno == ENOTSUP)) return ios_bsd_result64(regs, flags, 3);
+                if (n != sizeof value) return ios_bsd_result64(regs, flags, n < 0 ? -ios_errno(errno) : -5);
+                return ios_bsd_result64(regs, flags, value);
+            }
+            case 64: { /* F_SETPROTECTIONCLASS */
+                uint32_t value = regs[2];
+                if (!value || value > 6) return ios_bsd_result64(regs, flags, -22);
+                if (!ios_fd_data_volume[fd]) return ios_bsd_result64(regs, flags, -30);
+                int rc = fsetxattr(ios_fds[fd]-1, "user.lunaria.protection-class", &value, sizeof value, 0);
+                return ios_bsd_result64(regs, flags, rc ? -ios_errno(errno) : 0);
+            }
+#else
+            case 63: return ios_bsd_result64(regs, flags, 3);
+            case 64: return ios_bsd_result64(regs, flags, 0);
+#endif
             case 95: /* F_SETCONFINED */
             case 44: /* F_RDADVISE: a read-ahead hint */
             case 45: /* F_RDAHEAD */
@@ -10952,11 +11794,27 @@ static int ios_svc64(unsigned immediate, uint64_t *regs, uint32_t *flags, uint64
                     {"hw.machine",6,1}, {"hw.model",6,2}, {"hw.pagesize",6,7},
                     {"hw.ncpu",6,3}, {"hw.memsize",6,24}, {"kern.osversion",1,65},
                     {"kern.usrstack64",1,59}, {"kern.boottime",1,21},
-                    {"kern.ostype",1,1}, {"kern.hostname",1,10}
+                    {"hw.physmem",6,5}, {"kern.maxfilesperproc",1,29},
+                    {"kern.ostype",1,1}, {"kern.osrelease",1,2}, {"kern.version",1,4}, {"kern.hostname",1,10}
                 };
                 if (!regs[1] || regs[1] >= 1024) return ios_bsd_result64(regs, flags, -22);
                 const char *name = arm_exec_a64_image_pointer(regs[0], regs[1], 1);
                 if (!name) return ios_bsd_result64(regs, flags, -14);
+#ifdef __linux__
+                static const char sentinel_name[] = "security.mac.sandbox.sentinel";
+                if (regs[1] == sizeof sentinel_name-1 && !memcmp(name, sentinel_name, sizeof sentinel_name-1)) {
+                    /* _amkrtemp appends the boot-wide sentinel to the target path.
+                     * All guest processes must see the same eight-character suffix. */
+                    char sentinel[] = ".sb-XXXXXXXX";
+                    int fd = open("/proc/sys/kernel/random/boot_id", O_RDONLY | O_CLOEXEC);
+                    if (fd < 0) return ios_bsd_result64(regs, flags, -ios_errno(errno));
+                    ssize_t n;
+                    do n = read(fd, sentinel+4, 8); while (n < 0 && errno == EINTR);
+                    close(fd);
+                    return ios_bsd_result64(regs, flags, n == 8 ?
+                        ios_sysctl_read64(regs, sentinel, sizeof sentinel) : -5);
+                }
+#endif
                 size_t index = 0;
                 while (index < sizeof names/sizeof *names &&
                        (strlen(names[index].name) != regs[1] || memcmp(names[index].name,name,regs[1])))
@@ -10979,9 +11837,6 @@ static int ios_svc64(unsigned immediate, uint64_t *regs, uint32_t *flags, uint64
             int iflist = mib_count == 6 && read_le32(mib) == 4 && read_le32(mib+4) == 17 &&
                          !read_le32(mib+8) && !read_le32(mib+12) && read_le32(mib+16) == 3;
             if (!proc_pid && !iflist && mib_count != 2) break;
-            if (regs[4] || regs[5]) return ios_bsd_result64(regs, flags, -1);
-            uint8_t *lenp = arm_exec_a64_image_pointer(regs[3], 8, 3);
-            if (!lenp) return ios_bsd_result64(regs, flags, -14);
             uint64_t value, boot_timeval[2];
             const void *data = &value;
             plist_t doc = NULL;
@@ -11035,12 +11890,21 @@ static int ios_svc64(unsigned immediate, uint64_t *regs, uint32_t *flags, uint64
                 data = "N51AP"; size = sizeof "N51AP";
             } else if (read_le32(mib) == 6 && read_le32(mib+4) == 3) {
                 value = 2; size = 4;
+            } else if (read_le32(mib) == 1 && read_le32(mib+4) == 29) {
+                value = ios_nofile_default; size = 4;
+            } else if (read_le32(mib) == 6 && read_le32(mib+4) == 5) {
+                value = ios_a7_memory_size; size = 4;
             } else if (read_le32(mib) == 6 && read_le32(mib+4) == 24) {
                 value = ios_a7_memory_size; size = 8;
             } else if (read_le32(mib) == 6 && read_le32(mib+4) == 7) {
                 value = 16384; size = 4; /* HW_PAGESIZE */
             } else if (read_le32(mib) == 1 && read_le32(mib+4) == 1) {
                 data = "Darwin"; size = sizeof "Darwin";
+            } else if (read_le32(mib) == 1 && read_le32(mib+4) == 2) {
+                data = "16.7.0"; size = sizeof "16.7.0";
+            } else if (read_le32(mib) == 1 && read_le32(mib+4) == 4) {
+                static const char version[] = "Darwin Kernel Version 16.7.0: Thu Jun 15 18:33:35 PDT 2017; root:xnu-3789.70.16~4/RELEASE_ARM64_S5L8960X";
+                data = version; size = sizeof version;
             } else if (read_le32(mib) == 1 && read_le32(mib+4) == 10) {
                 data = "iPhone"; size = sizeof "iPhone";
             } else if (read_le32(mib) == 1 && read_le32(mib+4) == 21) {
@@ -11062,17 +11926,13 @@ static int ios_svc64(unsigned immediate, uint64_t *regs, uint32_t *flags, uint64
                 if (!data) { plist_free(doc); return ios_bsd_result64(regs, flags, -2); }
                 size = strlen(data)+1;
             } else break;
-            uint64_t len = size;
-            if (regs[2]) {
-                if (len > read_le64(lenp)) len = read_le64(lenp);
-                void *out = arm_exec_a64_image_pointer(regs[2], len, 2);
-                if (!out && len) { plist_free(doc); return ios_bsd_result64(regs, flags, -14); }
-                if (len) memcpy(out, data, len);
-            }
+            int error = ios_sysctl_read64(regs, data, size);
             plist_free(doc);
-            memcpy(lenp, &len, sizeof len);
-            return ios_bsd_result64(regs, flags, len == size ? 0 : -12);
+            return ios_bsd_result64(regs, flags, error);
         }
+        case 494: /* persona: these processes have no adopted persona. */
+            if ((uint32_t)regs[0] == 3) return ios_bsd_result64(regs, flags, -ESRCH); /* PERSONA_OP_GET */
+            break;
         case 489: /* mremap_encrypted, zero cryptid needs no pager */
             if (regs[0] & 16383) return ios_bsd_result64(regs, flags, -22);
             if (!regs[2]) return ios_bsd_result64(regs, flags, 0);
@@ -11135,19 +11995,27 @@ static int ios_svc64(unsigned immediate, uint64_t *regs, uint32_t *flags, uint64
                 (prot & ~7u) || ((options & 0x10) && (regs[0] & 16383)))
                 return ios_bsd_result64(regs, flags, -22);
             /* Anonymous pages have no file data in the vnode cache. */
-            if ((options & ~0x0400u) == 0x1002) { /* MAP_PRIVATE | MAP_ANON, optional MAP_NOCACHE */
+            if ((options & ~0x0413u) == 0x1000 && ((options & 3) == 2 || (options & 3) == 1)) {
                 uint32_t vm_flags = (uint32_t)slot;
                 if (vm_flags == UINT32_MAX) vm_flags = 0;
                 if (vm_flags & 0xffffffu) return ios_bsd_result64(regs, flags, -22);
                 uint64_t address = regs[0];
+                if (options & (0x10 | 1)) {
+                    size = (size+16383) & ~UINT64_C(16383);
+                    address = arm_exec_a64_image_mmap(address, size, prot, options & 1,
+                                                           options & 0x10, -1, 0);
+                    if (address && (options & 0x10)) ios_forget_purgeable(address, size);
+                    return ios_bsd_result64(regs, flags, address ? (int64_t)address : -12);
+                }
                 uint32_t result = ios_vm_allocate64(&address, size, 0, vm_flags | 1u, prot);
                 return ios_bsd_result64(regs, flags, result ? -12 : (int64_t)address);
             }
             if ((options & ~0x13u) || ((options & 3) != 1 && (options & 3) != 2)) break;
             if (slot >= ios_nofile_default || !ios_fds[slot]) return ios_bsd_result64(regs, flags, -9);
             size = (size+16383) & ~UINT64_C(16383);
-            uint64_t addr = arm_exec_a64_image_mmap_file(regs[0], size, prot, options & 1,
+            uint64_t addr = arm_exec_a64_image_mmap(regs[0], size, prot, options & 1,
                                                        options & 0x10, ios_fds[slot]-1, off);
+            if (addr && (options & 0x10)) ios_forget_purgeable(addr, size);
             return ios_bsd_result64(regs, flags, addr ? (int64_t)addr : -(errno ? errno : 12));
         }
         case 73: { /* munmap */
@@ -11155,7 +12023,7 @@ static int ios_svc64(unsigned immediate, uint64_t *regs, uint32_t *flags, uint64
             if ((addr & 16383) || !size || size > UINT64_MAX-16383 ||
                 addr > UINT64_MAX - ((size+16383) & ~UINT64_C(16383)))
                 return ios_bsd_result64(regs, flags, -22);
-            arm_exec_a64_image_unmap(addr, (size+16383) & ~UINT64_C(16383));
+            ios_vm_unmap64(addr, (size+16383) & ~UINT64_C(16383));
             return ios_bsd_result64(regs, flags, 0);
         }
         case 194: {
@@ -11166,7 +12034,7 @@ static int ios_svc64(unsigned immediate, uint64_t *regs, uint32_t *flags, uint64
             memcpy(out, limit, sizeof limit);
             return ios_bsd_result64(regs, flags, 0);
         }
-        case 5: case 398: case 463: case 464: {
+        case 5: case 216: case 398: case 463: case 464: {
             unsigned at = regs[16] == 463 || regs[16] == 464;
             char path[1024];
             int error = ios_path64(regs[at], path);
@@ -11178,7 +12046,11 @@ static int ios_svc64(unsigned immediate, uint64_t *regs, uint32_t *flags, uint64
                 if (error) return ios_bsd_result64(regs, flags, error);
             }
 #endif
-            int opened = ios_open_file(path, regs[at+1], 1, regs[at+2]);
+            int protected_open = regs[16] == 216;
+            if (protected_open && (regs[3] & 3))
+                return ios_bsd_result64(regs, flags, (regs[1] & 3) ? -22 : -45);
+            int opened = ios_open_file(path, regs[at+1], 1, regs[protected_open ? 4 : at+2],
+                                       protected_open ? (unsigned)regs[2] : UINT32_MAX);
             if (trace && opened < 0) fprintf(stderr, "[ios] open %s failed: %d\n", path, opened);
             return ios_bsd_result64(regs, flags, opened);
         }
@@ -11193,6 +12065,23 @@ static int ios_svc64(unsigned immediate, uint64_t *regs, uint32_t *flags, uint64
             if (!error) error = ios_at_path64(-2, path);
             if (!error) error = ios_chmod64(path, regs[1]);
             return ios_bsd_result64(regs, flags, error);
+        }
+        case 128: case 465: { /* rename, renameat */
+            int at = regs[16] == 465;
+            char from[1024], to[1024], *source, *target;
+            int error = ios_path64(regs[at],from);
+            if (!error) error = ios_path64(regs[at ? 3 : 1],to);
+            if (error) return ios_bsd_result64(regs,flags,error);
+            int src = ios_entry_parent64(at ? (int32_t)regs[0] : -2,from,&source);
+            if (src < 0) return ios_bsd_result64(regs,flags,src);
+            int dst = ios_entry_parent64(at ? (int32_t)regs[2] : -2,to,&target);
+            if (dst < 0) error = dst;
+            else {
+                if (renameat(src,source,dst,target)) error = -ios_errno(errno);
+                close(dst);
+            }
+            close(src);
+            return ios_bsd_result64(regs,flags,error);
         }
         case 10: case 137: case 472: case 136: case 475: {
             uint32_t call = regs[16];
@@ -11212,51 +12101,38 @@ static int ios_svc64(unsigned immediate, uint64_t *regs, uint32_t *flags, uint64
         case 502:
             if (regs[1] >= 1 && regs[1] <= 4) return ios_bsd_result64(regs, flags, ios_necp_action(regs));
             if (regs[1] == 9) { /* COPY_INTERFACE: the device has one interface, en0 (Wi-Fi); indices above it end the table */
-                const uint8_t *wanted = regs[2] && regs[3] == 4 ? arm_exec_a64_image_pointer(regs[2], 4, 1) : NULL;
-                if (!wanted) return ios_bsd_result64(regs, flags, -22);
+                struct {
+                    char name[24];
+                    uint32_t index, generation, functional_type, delegate_index, flags, mtu;
+                    uint8_t ipv4_signature[20], ipv6_signature[20];
+                } details = {0};
+                if (!regs[2] || regs[3] != 4 || !regs[4] || regs[5] < sizeof details)
+                    return ios_bsd_result64(regs, flags, -22);
+                const uint8_t *wanted = arm_exec_a64_image_pointer(regs[2], 4, 1);
+                if (!wanted) return ios_bsd_result64(regs, flags, -14);
                 uint32_t index = read_le32(wanted);
-                if (getenv("LUNARIA_TRACE_NET")) {
-                    fprintf(stderr, "[net] necp copy interface %u buffer %llu frames:", index, (unsigned long long)regs[5]);
-                    for (uint64_t fp = regs[29], n = 0; n < 10; n++) {
-                        const uint8_t *frame = arm_exec_a64_image_pointer(fp, 16, 1);
-                        if (!frame) break;
-                        fprintf(stderr, " %#llx", (unsigned long long)read_le64(frame+8));
-                        if (read_le64(frame) <= fp) break;
-                        fp = read_le64(frame);
-                    }
-                    fputc('\n', stderr);
+                if (!index) return ios_bsd_result64(regs, flags, -2);
+                if (index == 1) {
+                    memcpy(details.name, "en0", 4);
+                    details.index = index;
+                    details.generation = 1;
+                    details.functional_type = 3; /* IFRTYPE_FUNCTIONAL_WIFI_INFRA */
+                    details.mtu = 1500;
                 }
-                if (index != 1) return ios_bsd_result64(regs, flags, -2);
-                uint8_t details[84] = {0}; /* name[24], index, generation, functional type, delegate index, two signatures */
-                memcpy(details, "en0", 4);
-                uint32_t fields[4] = {1, 1, 3 /* IFRTYPE_FUNCTIONAL_WIFI_INFRA */, 0};
-                memcpy(details+24, fields, sizeof fields);
-                if (regs[5] < sizeof details) return ios_bsd_result64(regs, flags, -22);
                 void *out = arm_exec_a64_image_pointer(regs[4], sizeof details, 2);
                 if (!out) return ios_bsd_result64(regs, flags, -14);
-                memcpy(out, details, sizeof details);
-                return ios_bsd_result64(regs, flags, sizeof details);
+                memcpy(out, &details, sizeof details);
+                return ios_bsd_result64(regs, flags, 0);
             }
             break;
-        case 170: { /* csops_audittoken */
+        case 169: case 170: { /* csops, csops_audittoken */
             if (regs[1] == 0) return ios_csops_status64(regs, flags);
             if (regs[1] == 11) { /* CS_OPS_IDENTITY: an 8-byte header, then the signing identifier */
-                const char *exec = (uint32_t)regs[0] == (uint32_t)getpid() || !regs[0] ? ios_main_member : NULL;
-                char name[96];
-                if (!exec) {
-                    char cmd[48], line[PATH_MAX+64];
-                    snprintf(cmd, sizeof cmd, "/proc/%d/cmdline", (int)regs[0]);
-                    int cf = open(cmd, O_RDONLY | O_CLOEXEC);
-                    ssize_t n = cf >= 0 ? read(cf, line, sizeof line-1) : -1;
-                    if (cf >= 0) close(cf);
-                    if (n <= 0) return ios_bsd_result64(regs,flags,-3);
-                    line[n] = 0;
-                    for (const char *a = line; a < line+n; a += strlen(a)+1)
-                        if (!strcmp(a, "--ios-xpc-service") && a+strlen(a)+1 < line+n) { exec = a+strlen(a)+1; break; }
-                    if (!exec) exec = getenv("LUNARIA_IOS_APP_EXEC");
-                }
-                const char *slash = exec ? strrchr(exec, '/') : NULL;
-                snprintf(name, sizeof name, "%s", slash ? slash+1 : "unknown");
+                char path[PATH_MAX], name[96];
+                int error = ios_process_path(regs[0] ? (pid_t)regs[0] : getpid(),path,sizeof path);
+                if (error) return ios_bsd_result64(regs,flags,error);
+                const char *slash = strrchr(path,'/');
+                snprintf(name,sizeof name,"%s",slash ? slash+1 : path);
                 uint32_t id_length = (uint32_t)strlen(name)+1, total = 8+id_length;
                 uint8_t blob[8+96] = {0xfa,0xde,0x0c,0x02};
                 blob[4] = total>>24; blob[5] = total>>16; blob[6] = total>>8; blob[7] = total;
@@ -11281,7 +12157,7 @@ static int ios_svc64(unsigned immediate, uint64_t *regs, uint32_t *flags, uint64
             uint32_t length = entitlements ? read_be32(data+4) : sizeof header;
             int result = 0;
             if (regs[3] < length) {
-                memcpy(header+4,data+4,4);
+                memcpy(header,data,sizeof header);
                 data = header;
                 length = sizeof header;
                 result = -34;
@@ -11420,6 +12296,37 @@ static int ios_svc64(unsigned immediate, uint64_t *regs, uint32_t *flags, uint64
             if (slot >= ios_nofile_default || !ios_fds[slot]) return ios_bsd_result64(regs, flags, -9);
             return ios_bsd_result64(regs, flags, ftruncate(ios_fds[slot]-1, (off_t)regs[1]) ? -errno : 0);
         }
+        case 430: { /* fileport_makeport */
+            unsigned slot = regs[0];
+            int fd = ios_host_fd(slot);
+            if (fd < 0) return ios_bsd_result64(regs,flags,-9);
+            struct stat st;
+            if (fstat(fd,&st)) return ios_bsd_result64(regs,flags,-ios_errno(errno));
+            if (!(st.st_mode & S_IFMT) || ios_necp_fd[slot])
+                return ios_bsd_result64(regs,flags,-22);
+            if (ios_fd_guards[slot].attrs & 8) return ios_fd_guard_violation(slot,"fileport");
+            void *out = arm_exec_a64_image_pointer(regs[1],4,2);
+            if (!out) return ios_bsd_result64(regs,flags,-14);
+            int copy = fcntl(fd,F_DUPFD_CLOEXEC,0);
+            if (copy < 0) return ios_bsd_result64(regs,flags,-35);
+            uint32_t name = ios_port_acquire(IOS_FILEPORT);
+            if (!name) { close(copy); return ios_bsd_result64(regs,flags,-35); }
+            struct ios_port *entry = &ios_ports[(name>>8)-1];
+            entry->backing_fd_plus_one = copy+1;
+            entry->file_data_volume = ios_fd_data_volume[slot];
+            memcpy(out,&name,4);
+            return ios_bsd_result64(regs,flags,0);
+        }
+        case 431: { /* fileport_makefd */
+            uint32_t name = regs[0];
+            if (!ios_port_is(name,IOS_FILEPORT)) return ios_bsd_result64(regs,flags,-22);
+            struct ios_port *entry = &ios_ports[(name>>8)-1];
+            int fd = fcntl(entry->backing_fd_plus_one-1,F_DUPFD_CLOEXEC,0);
+            if (fd < 0) return ios_bsd_result64(regs,flags,-ios_errno(errno));
+            int slot = ios_install_fd(fd,1);
+            if (slot >= 0) ios_fd_data_volume[slot] = entry->file_data_volume;
+            return ios_bsd_result64(regs,flags,slot);
+        }
         case 444:
             return ios_bsd_result64(regs, flags, ios_change_fdguard64(regs));
         case 41: { /* dup: share the open file description and clear FD_CLOEXEC in the guest. */
@@ -11433,7 +12340,12 @@ static int ios_svc64(unsigned immediate, uint64_t *regs, uint32_t *flags, uint64
             if (slot >= 0) ios_fd_data_volume[slot] = ios_fd_data_volume[source];
             return ios_bsd_result64(regs,flags,slot);
         }
-        case 3: case 396: case 4: case 397: case 6: case 399: case 153: case 414: case 442: {
+        case 95: case 408: { /* fsync / fsync_nocancel */
+            uint64_t slot = regs[0];
+            if (slot >= ios_nofile_default || !ios_fds[slot]) return ios_bsd_result64(regs,flags,-9);
+            return ios_bsd_result64(regs,flags,fsync(ios_fds[slot]-1) ? -ios_errno(errno) : 0);
+        }
+        case 3: case 396: case 4: case 397: case 6: case 399: case 153: case 414: case 154: case 415: case 442: {
             uint64_t slot = regs[0];
             if (slot >= ios_nofile_default || !ios_fds[slot]) return ios_bsd_result64(regs, flags, -9);
             int fd = ios_fds[slot]-1;
@@ -11452,13 +12364,15 @@ static int ios_svc64(unsigned immediate, uint64_t *regs, uint32_t *flags, uint64
             }
             if (ios_necp_fd[slot]) return ios_bsd_result64(regs, flags, -6);
             if (regs[2] > INT_MAX) return ios_bsd_result64(regs, flags, -22);
-            int writing = regs[16] == 4 || regs[16] == 397;
+            int positional_write = regs[16] == 154 || regs[16] == 415;
+            int writing = regs[16] == 4 || regs[16] == 397 || positional_write;
             if (writing && (ios_fd_guards[slot].attrs & 16)) return ios_fd_guard_violation(slot, "write");
             void *buf = arm_exec_a64_image_pointer(regs[1], regs[2], writing ? 1 : 2);
             if (!buf && regs[2]) return ios_bsd_result64(regs, flags, -14);
-            ssize_t n = regs[16] == 153 || regs[16] == 414
-                        ? pread(fd, buf, regs[2], (off_t)regs[3]) :
-                          writing ? write(fd, buf, regs[2]) : read(fd, buf, regs[2]);
+            ssize_t n;
+            if (positional_write) n = pwrite(fd, buf, regs[2], (off_t)regs[3]);
+            else if (regs[16] == 153 || regs[16] == 414) n = pread(fd, buf, regs[2], (off_t)regs[3]);
+            else n = writing ? write(fd, buf, regs[2]) : read(fd, buf, regs[2]);
             return ios_bsd_result64(regs, flags, n < 0 ? -ios_errno(errno) : n);
         }
         case 286: /* gettid: mobile threads inherit credentials without a per-thread override. */
@@ -11582,6 +12496,13 @@ static int ios_svc64(unsigned immediate, uint64_t *regs, uint32_t *flags, uint64
 
 static uint64_t ios_initial_stack64(uint64_t stack, size_t size, uint64_t header, const char *path)
 {
+    if (ios_main_manifest) {
+        char pid[24];
+        snprintf(pid,sizeof pid,"%d",(int)getpid());
+        const char *bundle = plist_get_string_ptr(plist_dict_get_item(ios_main_manifest,"CFBundleIdentifier"),NULL);
+        if (bundle && setenv("LUNARIA_IOS_APP_BUNDLE_ID",bundle,1)) return 0;
+        if (setenv("LUNARIA_IOS_APP_PID",pid,1) || setenv("LUNARIA_IOS_APP_EXEC",path,1)) return 0;
+    }
     unsigned long long entropy[3];
     if (getentropy(entropy, sizeof entropy)) return 0;
     char guard[40], malloc_entropy[80], stack_info[112], executable[PATH_MAX+32];
@@ -11596,24 +12517,28 @@ static uint64_t ios_initial_stack64(uint64_t stack, size_t size, uint64_t header
      * LUNARIA_IOS_GUEST_ENV adds one more variable for debugging, e.g. DYLD_PRINT_LIBRARIES=1. */
     static const char insert[] = "DYLD_INSERT_LIBRARIES=/usr/lib/libMetalHost.dylib";
     const char *environment[8];
-    char policy[64];
     unsigned nenv = 0;
     /* This device runs no logd: unified logging is switched off, as it is for a process run without one. */
     environment[nenv++] = "OS_ACTIVITY_MODE=disable";
     /* LUNARIA_IOS_ENV="NAME=value": one more variable for the guest's environment (diagnostics, tuning). */
     if (getenv("LUNARIA_IOS_ENV")) environment[nenv++] = getenv("LUNARIA_IOS_ENV");
-    /* The guest library carries host Metal (the app) and the installer's signing policy (installd). */
     int is_app = !strncmp(path, "/var/containers/Bundle/Application/", 34);
-    if (!getenv("LUNARIA_IOS_NO_HOST_METAL") && (is_app || !strcmp(path, "/usr/libexec/installd"))) {
+    char home[PATH_MAX], temporary[PATH_MAX], cf_home[PATH_MAX];
+    if (is_app) {
+        const char *container = ios_host_data_virtual();
+        snprintf(home, sizeof home, "HOME=%s", container);
+        snprintf(cf_home, sizeof cf_home, "CFFIXED_USER_HOME=%s", container);
+        snprintf(temporary, sizeof temporary, "TMPDIR=%s/tmp/", container);
+        environment[nenv++] = home;
+        environment[nenv++] = cf_home;
+        environment[nenv++] = temporary;
+    }
+    if (!getenv("LUNARIA_IOS_NO_HOST_METAL") && is_app) {
         int fd = ios_root_open("/usr/lib/libMetalHost.dylib", O_RDONLY);
         if (fd >= 0) { close(fd); environment[nenv++] = insert; }
     }
-    if (!strcmp(path, "/usr/libexec/installd") && getenv("LUNARIA_CODESIGN")) {
-        snprintf(policy, sizeof policy, "LUNARIA_CODESIGN=%s", getenv("LUNARIA_CODESIGN"));
-        environment[nenv++] = policy;
-    }
     if (is_app && getenv("LUNARIA_IOS_GUEST_ENV")) environment[nenv++] = getenv("LUNARIA_IOS_GUEST_ENV");
-    uint64_t words[16] = {header, 1};
+    uint64_t words[6 + sizeof environment / sizeof *environment + sizeof strings / sizeof *strings] = {header, 1};
     uint64_t sp = stack+size;
     for (unsigned i = 0; i < nenv; i++) {
         size_t n = strlen(environment[i])+1;
@@ -11719,9 +12644,9 @@ static int ios_start_main64(const uint8_t *image, uint64_t header, uint64_t entr
         uint64_t sp = ios_initial_stack64(stack,extent,header,path);
         if (sp) result = arm_exec_a64_image_start(start,sp,ios_svc64,ios_poll_events,
             UINT64_C(0xfffffff0001fc000),ios_commpage64,sizeof ios_commpage64);
-        arm_exec_a64_image_unmap(stack,extent);
+        ios_vm_unmap64(stack,extent);
     }
-    arm_exec_a64_image_unmap(start,code_size);
+    ios_vm_unmap64(start,code_size);
     return result;
 }
 
@@ -11782,12 +12707,12 @@ static int ios_start_dyld64(const char *loader, uint64_t main_header, const char
                         UINT64_C(0xfffffff0001fc000), ios_commpage64, sizeof ios_commpage64);
             ios_images64[1].header = NULL;
         }
-        arm_exec_a64_image_unmap(stack, stack_size);
+        ios_vm_unmap64(stack, stack_size);
     }
     for (size_t at = 32; at < pos; at += read_le32(image+at+4)) {
         const uint8_t *cmd = image+at;
         if (read_le32(cmd) == 0x19 && read_le64(cmd+32))
-            arm_exec_a64_image_unmap(load+(read_le64(cmd+24)-base), read_le64(cmd+32));
+            ios_vm_unmap64(load+(read_le64(cmd+24)-base), read_le64(cmd+32));
     }
 done:
     munmap(file, file_size);
@@ -11871,7 +12796,7 @@ static int ios_run_standalone64(const uint8_t *image,uint64_t text,uint64_t entr
 done:
     while (count) {
         cmd = segments[--count];
-        arm_exec_a64_image_unmap(slide+read_le64(cmd+24),read_le64(cmd+32));
+        ios_vm_unmap64(slide+read_le64(cmd+24),read_le64(cmd+32));
     }
     return result;
 }
@@ -11936,6 +12861,15 @@ static int ios_launch_arm64(const uint8_t *image, size_t size, const char *membe
                 if (read_be32(blob) != 0xfade7171 || read_be32(blob+4) < 8 ||
                     read_be32(blob+4) > extent-start) return EXIT_FAILURE;
                 ios_entitlements = blob;
+                if (ios_main_manifest) {
+                    plist_t entitlements = NULL;
+                    plist_from_memory((const char *)blob+8, read_be32(blob+4)-8, &entitlements, NULL);
+                    plist_t writes = plist_dict_get_item(entitlements,
+                        "com.apple.security.exception.shared-preference.read-write");
+                    plist_free(ios_shared_preference_writes);
+                    ios_shared_preference_writes = writes ? plist_copy(writes) : NULL;
+                    plist_free(entitlements);
+                }
             }
         } else if (type == 0x1b) {
             if (len != 24) return EXIT_FAILURE;
@@ -12016,7 +12950,7 @@ static int ios_launch_arm64(const uint8_t *image, size_t size, const char *membe
         if (cache.bytes) {
             for (unsigned i = 0; i < cache.wide_mappings; i++) {
                 const uint8_t *m = cache.bytes + read_le32(cache.bytes+16) + (size_t)i*32;
-                arm_exec_a64_image_unmap(read_le64(m), read_le64(m+8));
+                ios_vm_unmap64(read_le64(m), read_le64(m+8));
             }
             munmap(cache.bytes, cache.size);
         }
@@ -12025,7 +12959,7 @@ static int ios_launch_arm64(const uint8_t *image, size_t size, const char *membe
     for (size_t at = 32; at < pos; at += read_le32(image + at + 4)) {
         const uint8_t *cmd = image + at;
         if (read_le32(cmd) == 0x19 && read_le64(cmd + 24) && read_le64(cmd + 32))
-            arm_exec_a64_image_unmap(read_le64(cmd + 24), read_le64(cmd + 32));
+            ios_vm_unmap64(read_le64(cmd + 24), read_le64(cmd + 32));
     }
     return result;
 }
@@ -12078,7 +13012,6 @@ int luna_ios_launch_service(const char *path, int connected)
             if (image) {
                 ios_init_standard_fds();
                 ios_main_member = path;
-                setenv("LUNARIA_IOS_APP_EXEC", path, 0); /* guest daemons look the app's signature up here */
                 snprintf(ios_proc_comm,sizeof ios_proc_comm,"%s",slash+1);
                 result = ios_launch_arm64(image,size,path);
                 ios_main_member = NULL;
@@ -12143,6 +13076,8 @@ int luna_ios_launch(const char *path)
                 ios_main_manifest = doc;
                 ios_main_member = member;
                 result = ios_launch_arm64(wide, wide_size, member);
+                plist_free(ios_shared_preference_writes);
+                ios_shared_preference_writes = NULL;
                 ios_main_member = NULL;
                 ios_main_manifest = NULL;
                 ios_entitlements = NULL;
@@ -12181,7 +13116,7 @@ int luna_ios_launch(const char *path)
         }
     }
     for (uint32_t i = 0; i < ios_port_count; i++) {
-        if (ios_ports[i].memory_fd_plus_one) close(ios_ports[i].memory_fd_plus_one-1);
+        if (ios_ports[i].backing_fd_plus_one) close(ios_ports[i].backing_fd_plus_one-1);
         while (ios_ports[i].surfaces) {
             struct ios_surface *surface = ios_ports[i].surfaces;
             ios_ports[i].surfaces = surface->next;
@@ -12239,6 +13174,7 @@ int luna_ios_launch(const char *path)
     memset(ios_task_actions,0,sizeof ios_task_actions);
     free(ios_ports);
     ios_ports = NULL;
+    ios_forget_purgeable(0, UINT64_MAX);
     ios_last_surface_id = 0;
     ios_accelerator_trace_page = 0;
     ios_port_count = ios_port_capacity = ios_debug_control_port = 0;
@@ -12285,6 +13221,8 @@ int luna_ios_launch(const char *path)
     while (ios_links) {
         struct ios_service_link *link = ios_links;
         ios_links = link->next;
+        ios_discard_routes(link,0);
+        free(link->path);
         close(link->fd);
         if (link->child) {
             kill(link->child,SIGTERM);
@@ -12293,15 +13231,20 @@ int luna_ios_launch(const char *path)
         free(link);
     }
 #endif
+    plist_free(ios_jobs);
+    ios_jobs = NULL;
     plist_free(ios_daemon_paths);
     ios_daemon_paths = NULL;
+    plist_free(ios_job_events);
+    ios_job_events = NULL;
     plist_free(ios_daemon_ordinals);
     ios_daemon_ordinals = NULL;
     plist_free(ios_service_paths);
     ios_service_paths = NULL;
     plist_free(ios_process_services);
     ios_process_services = NULL;
-    ios_service_listener = 0;
+    plist_free(ios_service_listeners);
+    ios_service_listeners = NULL;
     plist_free(ios_services);
     ios_services = NULL;
     plist_free(doc);

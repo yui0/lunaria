@@ -222,6 +222,16 @@ See `lunaria.conf.sample` for the full set of package and service-host options.
 
 ### iOS IPAs
 
+**Temple Run 2** opens on a stone idol with a glowing Play button. The first run takes the player out of the temple and onto a narrow bridge above the clouds. Both frames below come from the ARM64 iOS game running in Lunaria.
+
+<p align="center">
+  <img src="shots/temple-run-2-menu.png" width="31%" alt="Temple Run 2 title screen with the golden idol and blue Play button">
+  &nbsp;
+  <img src="shots/temple-run-2-run.png" width="31%" alt="The runner approaches a stone bridge above the clouds, with the pause button in the lower right">
+</p>
+
+[Temple Run 2 verification notes](docs/temple-run-2.md)
+
 <p align="center">
   <img src="shots/ms-pac-man-title.png" width="46%" alt="Ms. PAC-MAN title screen with the yellow arcade logo on a blue starburst">
   &nbsp;
