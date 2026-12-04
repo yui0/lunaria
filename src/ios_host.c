@@ -25,6 +25,7 @@
 #include <math.h>
 #include <time.h>
 #include <errno.h>
+#include <dirent.h>
 #include <sys/time.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -167,7 +168,9 @@ static void h_strlen(uint32_t *r) { r[0] = (uint32_t)strlen(gp(r[0])); }
 static void h_strcmp(uint32_t *r) { r[0] = (uint32_t)strcmp(gp(r[0]), gp(r[1])); }
 static void h_strncmp(uint32_t *r) { r[0] = (uint32_t)strncmp(gp(r[0]), gp(r[1]), r[2]); }
 static void h_strcpy(uint32_t *r) { uint32_t d = r[0]; strcpy(gp(r[0]), gp(r[1])); r[0] = d; }
+static void h_strncat(uint32_t *r) { strncat(gp(r[0]), gp(r[1]), r[2]); }
 static void h_strcat(uint32_t *r) { uint32_t d = r[0]; strcat(gp(r[0]), gp(r[1])); r[0] = d; }
+static void h_abs(uint32_t *r) { if ((int32_t)r[0] < 0) r[0] = 0u - r[0]; }
 static void h_atoi(uint32_t *r) { r[0] = (uint32_t)atoi(gp(r[0])); }
 static void h_atof(uint32_t *r) { ret_dbl(r, atof(gp(r[0]))); }
 static int stop_requested;
@@ -193,7 +196,7 @@ static void h_abort(uint32_t *r)
 #define D1(n, fn) static void h_##n(uint32_t *r) { ret_dbl(r, fn(dbl(r, 0))); }
 #define D2(n, fn) static void h_##n(uint32_t *r) { ret_dbl(r, fn(dbl(r, 0), dbl(r, 2))); }
 F1(cosf, cosf) F1(sinf, sinf) F1(tanf, tanf) F1(acosf, acosf) F1(asinf, asinf)
-F1(atanf, atanf) F1(sqrtf, sqrtf) F1(floorf, floorf) F1(ceilf, ceilf)
+F1(atanf, atanf) F1(sqrtf, sqrtf) F1(floorf, floorf) F1(roundf, roundf) F1(ceilf, ceilf)
 F1(log10f, log10f) F1(expf, expf) F1(logf, logf) F1(fabsf, fabsf)
 F2(atan2f, atan2f) F2(powf, powf) F2(fmodf, fmodf)
 D1(cos, cos) D1(sin, sin) D1(tan, tan) D1(acos, acos) D1(asin, asin) D1(atan, atan)
@@ -239,11 +242,42 @@ static void h_umoddi3(uint32_t *r)
     uint64_t a = (uint64_t)r[1] << 32 | r[0], b = (uint64_t)r[3] << 32 | r[2];
     ret64(r, b ? a % b : 0);
 }
+static void h_moddi3(uint32_t *r)
+{
+    int64_t a = (int64_t)((uint64_t)r[1] << 32 | r[0]);
+    int64_t b = (int64_t)((uint64_t)r[3] << 32 | r[2]);
+    ret64(r, b && b != -1 ? (uint64_t)(a % b) : 0);
+}
 static void h_divdi3(uint32_t *r)
 {
     int64_t a = (int64_t)((uint64_t)r[1] << 32 | r[0]), b = (int64_t)((uint64_t)r[3] << 32 | r[2]);
     ret64(r, b ? (uint64_t)(a / b) : 0);
 }
+static void h_addsf3(uint32_t *r) { ret_flt(r, flt(r[0]) + flt(r[1])); }
+static void h_subsf3(uint32_t *r) { ret_flt(r, flt(r[0]) - flt(r[1])); }
+static void h_mulsf3(uint32_t *r) { ret_flt(r, flt(r[0]) * flt(r[1])); }
+static void h_divsf3(uint32_t *r) { ret_flt(r, flt(r[0]) / flt(r[1])); }
+static void h_lesf2(uint32_t *r) { double a = flt(r[0]), b = flt(r[1]); r[0] = isunordered(a, b) ? 1 : (a > b) - (a < b); }
+static void h_gesf2(uint32_t *r) { double a = flt(r[0]), b = flt(r[1]); r[0] = isunordered(a, b) ? -1 : (a > b) - (a < b); }
+static void h_unordsf2(uint32_t *r) { r[0] = isunordered(flt(r[0]), flt(r[1])) != 0; }
+static void h_adddf3(uint32_t *r) { ret_dbl(r, dbl(r, 0) + dbl(r, 2)); }
+static void h_subdf3(uint32_t *r) { ret_dbl(r, dbl(r, 0) - dbl(r, 2)); }
+static void h_muldf3(uint32_t *r) { ret_dbl(r, dbl(r, 0) * dbl(r, 2)); }
+static void h_divdf3(uint32_t *r) { ret_dbl(r, dbl(r, 0) / dbl(r, 2)); }
+static void h_ledf2(uint32_t *r) { double a = dbl(r, 0), b = dbl(r, 2); r[0] = isunordered(a, b) ? 1 : (a > b) - (a < b); }
+static void h_gedf2(uint32_t *r) { double a = dbl(r, 0), b = dbl(r, 2); r[0] = isunordered(a, b) ? -1 : (a > b) - (a < b); }
+static void h_unorddf2(uint32_t *r) { r[0] = isunordered(dbl(r, 0), dbl(r, 2)) != 0; }
+static void h_extendsfdf2(uint32_t *r) { ret_dbl(r, flt(r[0])); }
+static void h_truncdfsf2(uint32_t *r) { ret_flt(r, (float)dbl(r, 0)); }
+static void h_floatdidf(uint32_t *r) { ret_dbl(r, (double)(int64_t)(((uint64_t)r[1] << 32) | r[0])); }
+static void h_floatunsidf(uint32_t *r) { ret_dbl(r, (double)r[0]); }
+static void h_floatunsisf(uint32_t *r) { ret_flt(r, (float)r[0]); }
+static void h_floatsidf(uint32_t *r) { ret_dbl(r, (double)(int32_t)r[0]); }
+static void h_floatsisf(uint32_t *r) { ret_flt(r, (float)(int32_t)r[0]); }
+static void h_fixsfsi(uint32_t *r) { double v = flt(r[0]); r[0] = isnan(v) ? 0 : v >= 0x1p31 ? INT32_MAX : v <= -0x1p31 ? (uint32_t)INT32_MIN : (uint32_t)(int32_t)v; }
+static void h_fixdfsi(uint32_t *r) { double v = dbl(r, 0); r[0] = isnan(v) ? 0 : v >= 0x1p31 ? INT32_MAX : v <= -0x1p31 ? (uint32_t)INT32_MIN : (uint32_t)(int32_t)v; }
+static void h_fixunsdfsi(uint32_t *r) { double v = dbl(r, 0); r[0] = !(v > 0) ? 0 : v >= 0x1p32 ? UINT32_MAX : (uint32_t)v; }
+static void h_fixunsdfdi(uint32_t *r) { double v = dbl(r, 0); ret64(r, !(v > 0) ? 0 : v >= 0x1p64 ? UINT64_MAX : (uint64_t)v); }
 static void h_fixdfdi(uint32_t *r) { ret64(r, (uint64_t)(int64_t)dbl(r, 0)); }
 static void h_fixsfdi(uint32_t *r) { ret64(r, (uint64_t)(int64_t)flt(r[0])); }
 static void h_fixunssfdi(uint32_t *r) { ret64(r, (uint64_t)flt(r[0])); }
@@ -257,6 +291,68 @@ static void h_stack_chk_fail(uint32_t *r)
 
 /* ---- time ---------------------------------------------------------------- */
 
+/* Darwin armv7 uses 32-bit time_t, long and pointers in struct tm. */
+struct ios_tm {
+    int32_t sec, min, hour, mday, mon, year, wday, yday, isdst, gmtoff;
+    uint32_t zone;
+};
+static uint32_t tz_cell, shared_tm;
+
+/* tm_zone pointers returned to the guest must remain valid across calls. */
+static uint32_t zone_string(const char *name)
+{
+    struct zone_entry { struct zone_entry *next; uint32_t address; };
+    static struct zone_entry *zones;
+    for (struct zone_entry *e = zones; e; e = e->next)
+        if (!strcmp(gp(e->address), name)) return e->address;
+    struct zone_entry *e = malloc(sizeof *e);
+    if (!e) return 0;
+    size_t size = strlen(name) + 1;
+    e->address = arm_exec_malloc(size);
+    if (!e->address) { free(e); return 0; }
+    memcpy(gp(e->address), name, size);
+    e->next = zones;
+    zones = e;
+    return e->address;
+}
+
+static void publish_zone(void)
+{
+    tzset();
+    for (int i = 0; i < 2; i++) {
+        if (tz_cell) arm_exec_write32(tz_cell + 4 * i, zone_string(tzname[i]));
+    }
+}
+static void h_tzset(uint32_t *r) { (void)r; publish_zone(); }
+
+static void h_localtime_r(uint32_t *r)
+{
+    time_t seconds = (int32_t)arm_exec_read32(r[0]);
+    struct tm t;
+    publish_zone();
+    if (!localtime_r(&seconds, &t)) { r[0] = 0; return; }
+    struct ios_tm result = { t.tm_sec, t.tm_min, t.tm_hour, t.tm_mday, t.tm_mon,
+        t.tm_year, t.tm_wday, t.tm_yday, t.tm_isdst, t.tm_gmtoff, t.tm_zone ? zone_string(t.tm_zone) : 0 };
+    memcpy(gp(r[1]), &result, sizeof result);
+    r[0] = r[1];
+}
+static void h_localtime(uint32_t *r)
+{
+    if (!shared_tm) shared_tm = arm_exec_malloc(sizeof(struct ios_tm));
+    if (!shared_tm) { r[0] = 0; return; }
+    r[1] = shared_tm;
+    h_localtime_r(r);
+}
+static void h_strftime(uint32_t *r)
+{
+    struct ios_tm v;
+    memcpy(&v, gp(r[3]), sizeof v);
+    struct tm t = { .tm_sec=v.sec, .tm_min=v.min, .tm_hour=v.hour, .tm_mday=v.mday,
+        .tm_mon=v.mon, .tm_year=v.year, .tm_wday=v.wday, .tm_yday=v.yday,
+        .tm_isdst=v.isdst, .tm_gmtoff=v.gmtoff, .tm_zone=v.zone ? gp(v.zone) : NULL };
+    r[0] = strftime(gp(r[0]), r[1], gp(r[2]), &t);
+}
+
 static void h_gettimeofday(uint32_t *r)
 {
     struct timeval tv;
@@ -266,6 +362,39 @@ static void h_gettimeofday(uint32_t *r)
         arm_exec_write32(r[0] + 4, (uint32_t)tv.tv_usec);
     }
     r[0] = 0;
+}
+/* The Darwin signal table belongs to the guest process. */
+struct signal_action32 { uint32_t handler, mask, flags; };
+static struct signal_action32 signal_actions[32];
+static uint32_t signal_actions_set;
+static int valid_signal(uint32_t sig)
+{
+    return sig > 0 && sig < 32 && sig != 9 && sig != 17;
+}
+static void signal_error(uint32_t *r);
+static void h_sigaction(uint32_t *r)
+{
+    uint32_t sig = r[0];
+    if (!valid_signal(sig)) { signal_error(r); return; }
+    struct signal_action32 next, old = signal_actions[sig];
+    if (!(signal_actions_set & (1u << sig))) old.flags = 2;
+    if (r[1]) memcpy(&next, gp(r[1]), sizeof next);
+    if (r[2]) memcpy(gp(r[2]), &old, sizeof old);
+    if (r[1]) {
+        next.mask &= ~((1u << 8) | (1u << 16));
+        signal_actions[sig] = next;
+        signal_actions_set |= 1u << sig;
+    }
+    r[0] = 0;
+}
+static void h_signal(uint32_t *r)
+{
+    uint32_t sig = r[0];
+    if (!valid_signal(sig)) { signal_error(r); return; }
+    uint32_t prior = signal_actions[sig].handler;
+    signal_actions[sig] = (struct signal_action32){r[1], 0, 2}; /* SA_RESTART */
+    signal_actions_set |= 1u << sig;
+    r[0] = prior;
 }
 static void h_clock(uint32_t *r) { r[0] = (uint32_t)clock(); }
 static void h_mach_absolute_time(uint32_t *r)
@@ -283,6 +412,19 @@ static void h_error(uint32_t *r)
     if (!errno_cell) errno_cell = arm_exec_calloc(4);
     r[0] = errno_cell;
 }
+void ios_host_set_errno(int value)
+{
+    uint32_t r[1];
+    h_error(r);
+    arm_exec_write32(r[0], value);
+}
+static void signal_error(uint32_t *r)
+{
+    h_error(r);
+    arm_exec_write32(r[0], 22);
+    r[0] = UINT32_MAX;
+}
+
 
 /* ---- printf family ---------------------------------------------------------
  * Arguments come from the call registers and stack (variadic call) or from an
@@ -571,7 +713,7 @@ static void h_mach_timebase_info(uint32_t *r)
  * The app sees the paths of a real install; they map onto host directories. */
 #define BUNDLE_VIRT "/var/containers/Bundle/Application/00000000-0000-0000-0000-000000000001"
 #define DATA_VIRT "/var/mobile/Containers/Data/Application/00000000-0000-0000-0000-000000000002"
-static char bundle_dir[1024], data_dir[1024];
+static char bundle_dir[1024], data_dir[1024], guest_cwd[1024] = "/";
 
 void ios_host_set_dirs(const char *bundle, const char *data)
 {
@@ -585,19 +727,147 @@ void ios_host_set_dirs(const char *bundle, const char *data)
 const char *ios_host_bundle_virtual(void) { return BUNDLE_VIRT; }
 const char *ios_host_data_virtual(void) { return DATA_VIRT; }
 
-/* Translate a guest path to a host path; returns out. */
+/* Resolve relative names in the guest process, without changing host cwd. */
+int ios_host_absolute(const char *name, char path[1024])
+{
+    if (!*name) { errno = ENOENT; return -1; }
+    size_t n = *name == '/' ? 1 : strlen(guest_cwd);
+    memcpy(path, *name == '/' ? "/" : guest_cwd, n);
+    while (*name) {
+        while (*name == '/') name++;
+        size_t k = strcspn(name, "/");
+        if (!k) break;
+        if (k == 2 && !strncmp(name, "..", 2)) {
+            while (n > 1 && path[n - 1] != '/') n--;
+            if (n > 1) n--;
+        } else if (!(k == 1 && *name == '.')) {
+            if (n + k + (n > 1) >= 1024) { errno = ENAMETOOLONG; return -1; }
+            if (n > 1) path[n++] = '/';
+            memcpy(path + n, name, k);
+            n += k;
+        }
+        name += k;
+    }
+    path[n] = 0;
+    return 0;
+}
+
 const char *ios_host_path(const char *guest, char *out, size_t cap)
 {
+    char absolute[1024];
+    if (ios_host_absolute(guest, absolute)) return "";
     if (!bundle_dir[0] && getenv("LUNARIA_IOS_BUNDLE_BASE"))
         ios_host_set_dirs(getenv("LUNARIA_IOS_BUNDLE_BASE"), getenv("LUNARIA_IOS_DATA_BASE"));
-    if (!strncmp(guest, BUNDLE_VIRT, sizeof BUNDLE_VIRT - 1))
-        snprintf(out, cap, "%s/Payload%s", bundle_dir, guest + sizeof BUNDLE_VIRT - 1);
-    else if (!strncmp(guest, DATA_VIRT, sizeof DATA_VIRT - 1))
-        snprintf(out, cap, "%s%s", data_dir, guest + sizeof DATA_VIRT - 1);
-    else snprintf(out, cap, "%s", guest);
+    const char *root = "", *suffix = absolute, *payload = "";
+    size_t bundle_len = sizeof BUNDLE_VIRT - 1, data_len = sizeof DATA_VIRT - 1;
+    if (!strncmp(absolute, BUNDLE_VIRT, bundle_len) && (!absolute[bundle_len] || absolute[bundle_len] == '/')) {
+        root = bundle_dir; payload = "/Payload"; suffix += bundle_len;
+    } else if (!strncmp(absolute, DATA_VIRT, data_len) && (!absolute[data_len] || absolute[data_len] == '/')) {
+        root = data_dir; suffix += data_len;
+    }
+    if (snprintf(out, cap, "%s%s%s", root, payload, suffix) >= (int)cap) {
+        errno = ENAMETOOLONG;
+        return "";
+    }
     return out;
 }
 
+static void h_chdir(uint32_t *r)
+{
+    char absolute[1024], host[2048];
+    struct stat st;
+    int error = 0;
+    if (!r[0]) error = EFAULT;
+    else if (ios_host_absolute(gp(r[0]), absolute) || stat(ios_host_path(absolute, host, sizeof host), &st))
+        error = errno;
+    else if (!S_ISDIR(st.st_mode)) error = ENOTDIR;
+    else if (access(host, X_OK)) error = errno;
+    if (!error) strcpy(guest_cwd, absolute);
+    else {
+        h_error(r);
+        arm_exec_write32(r[0], error == ENAMETOOLONG ? 63 : error);
+    }
+    r[0] = error ? UINT32_MAX : 0;
+}
+
+static void h_access(uint32_t *r)
+{
+    char host[2048];
+    int error = 0;
+    if (!r[0]) error = EFAULT;
+    else if (r[1] & ~7u) error = EINVAL;
+    else {
+        const char *path = ios_host_path(gp(r[0]), host, sizeof host);
+        if (!*path || access(path, (int)r[1])) error = errno;
+    }
+    if (error) {
+        h_error(r);
+        arm_exec_write32(r[0], error == ENAMETOOLONG ? 63 : error == ELOOP ? 62 : error);
+    }
+    r[0] = error ? UINT32_MAX : 0;
+}
+
+struct guest_dir_stream {
+    struct guest_dir_stream *next;
+    DIR *dir;
+    uint32_t cell;
+};
+static struct guest_dir_stream *dir_streams;
+
+static void directory_error(uint32_t *r, int error, uint32_t result)
+{
+    h_error(r);
+    arm_exec_write32(r[0], error == ENAMETOOLONG ? 63 : error == ELOOP ? 62 : error);
+    r[0] = result;
+}
+static void h_opendir(uint32_t *r)
+{
+    char host[2048];
+    const char *path = ios_host_path(gstr(r[0]), host, sizeof host);
+    DIR *dir = *path ? opendir(path) : NULL;
+    if (!dir) { directory_error(r, errno, 0); return; }
+    struct guest_dir_stream *s = malloc(sizeof *s);
+    uint32_t cell = s ? arm_exec_malloc(4 + 24 + 1024) : 0;
+    if (!cell) { free(s); closedir(dir); directory_error(r, ENOMEM, 0); return; }
+    s->cell = cell; s->dir = dir; s->next = dir_streams;
+    dir_streams = s;
+    r[0] = cell;
+}
+static void h_readdir(uint32_t *r)
+{
+    struct guest_dir_stream *s = dir_streams;
+    while (s && s->cell != r[0]) s = s->next;
+    if (!s) { directory_error(r, EBADF, 0); return; }
+    errno = 0;
+    struct dirent *entry = readdir(s->dir);
+    if (!entry) {
+        if (errno) directory_error(r, errno, 0);
+        else r[0] = 0;
+        return;
+    }
+    size_t len = strlen(entry->d_name);
+    if (len >= 1024) { directory_error(r, ENAMETOOLONG, 0); return; }
+    uint16_t n = len, record = (21 + len + 1 + 3) & ~3u;
+    uint64_t ino = entry->d_ino, offset = telldir(s->dir);
+    uint8_t *out = gp(s->cell + 4);
+    memcpy(out, &ino, 8); memcpy(out + 8, &offset, 8);
+    memcpy(out + 16, &record, 2); memcpy(out + 18, &n, 2);
+    out[20] = entry->d_type;
+    memcpy(out + 21, entry->d_name, len + 1);
+    r[0] = s->cell + 4;
+}
+static void h_closedir(uint32_t *r)
+{
+    struct guest_dir_stream **link = &dir_streams;
+    while (*link && (*link)->cell != r[0]) link = &(*link)->next;
+    if (!*link) { directory_error(r, EBADF, UINT32_MAX); return; }
+    struct guest_dir_stream *s = *link;
+    *link = s->next;
+    int error = closedir(s->dir) ? errno : 0;
+    arm_exec_free(s->cell); free(s);
+    if (error) directory_error(r, error, UINT32_MAX);
+    else r[0] = 0;
+}
 #define MAX_FILES 256
 static FILE *files[MAX_FILES];
 static uint32_t file_cells[MAX_FILES];
@@ -695,25 +965,38 @@ static void h_longjmp(uint32_t *r)
 
 extern uint32_t arm_exec_a32_call(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
                                   const uint32_t *, int);
-/* A block's invoke pointer sits at offset 12. */
-static void call_block(uint32_t block) { arm_exec_a32_call(arm_exec_read32(block + 12), block, 0, 0, 0, NULL, 0); }
-static void h_dispatch_once(uint32_t *r)
+static void retry(void);
+static void dispatch_once32(uint32_t *r, uint32_t function)
 {
-    if (arm_exec_read32(r[0]) == ~0u) return;
-    arm_exec_write32(r[0], ~0u);
-    call_block(r[1]);
+    uint32_t state=arm_exec_read32(r[0]);
+    if (state==UINT32_MAX) return;
+    if (state) { retry(); return; }
+    /* Run on the caller's guest stack so a blocked initializer can yield.
+     * Publish completion only after the client function returns. */
+    static uint32_t entry;
+    if (!entry) {
+        static const uint32_t code[] = {
+            0xe92d4001, /* push {r0, lr} */
+            0xe1a00001, /* mov r0, r1 */
+            0xe12fff32, /* blx r2 */
+            0xe8bd4002, /* pop {r1, lr} */
+            0xe3e02000, /* mvn r2, #0 */
+            0xe5812000, /* str r2, [r1] */
+            0xe12fff1e  /* bx lr */
+        };
+        entry=ios_host_data_alloc(sizeof code);
+        memcpy(gp(entry),code,sizeof code);
+    }
+    arm_exec_write32(r[0],1);
+    r[2]=function;
+    ios_host_jump(entry);
 }
-static void h_dispatch_once_f(uint32_t *r)
-{
-    if (arm_exec_read32(r[0]) == ~0u) return;
-    arm_exec_write32(r[0], ~0u);
-    arm_exec_a32_call(r[2], r[1], 0, 0, 0, NULL, 0);
-}
-static void h_dispatch_async(uint32_t *r) { call_block(r[1]); }   /* runs inline for now */
-static void h_dispatch_queue(uint32_t *r) { static uint32_t q; if (!q) q = ios_host_data_alloc(16); r[0] = q; }
+static void h_dispatch_once(uint32_t *r) { dispatch_once32(r,arm_exec_read32(r[1]+12)); }
+static void h_dispatch_once_f(uint32_t *r) { dispatch_once32(r,r[2]); }
 
 /* ---- environment ------------------------------------------------------------------- */
 
+static void h_arc4random(uint32_t *r) { r[0]=arc4random(); }
 static void h_getenv(uint32_t *r) { r[0] = 0; }
 static void h_sysctlbyname(uint32_t *r)  /* (name, old, oldlenp, new, newlen) */
 {
@@ -1223,6 +1506,195 @@ int ios_host_runner_thread(ios_host_fn next)
     return arm_exec_a32_image_thread(ios_host_runner_code(next), stack + size - 16, args, tls);
 }
 
+enum { BLOCK_HEAP = 1u<<24, BLOCK_HELPERS = 1u<<25, BLOCK_GLOBAL = 1u<<28 };
+static uint32_t block_copy32(uint32_t b)
+{
+    if (!b) return 0;
+    uint32_t flags = arm_exec_read32(b+4), desc = arm_exec_read32(b+16);
+    if (flags & BLOCK_GLOBAL) return b;
+    if (flags & BLOCK_HEAP) {
+        if ((flags & 0xffff) != 0xffff) arm_exec_write32(b+4, flags+1);
+        return b;
+    }
+    uint32_t size = arm_exec_read32(desc+4), dst = arm_exec_malloc(size);
+    if (!dst) return 0;
+    memcpy(gp(dst), gp(b), size);
+    arm_exec_write32(dst, ios_objc_class("__NSMallocBlock__"));
+    arm_exec_write32(dst+4, (flags & ~0xffffu) | BLOCK_HEAP | 1);
+    if (flags & BLOCK_HELPERS) arm_exec_a32_call(arm_exec_read32(desc+8), dst,b,0,0,NULL,0);
+    return dst;
+}
+static void block_release32(uint32_t b)
+{
+    if (!b) return;
+    uint32_t flags = arm_exec_read32(b+4);
+    if (!(flags & BLOCK_HEAP) || (flags & 0xffff)==0xffff) return;
+    arm_exec_write32(b+4, --flags);
+    if (flags & 0xffff) return;
+    if (flags & BLOCK_HELPERS)
+        arm_exec_a32_call(arm_exec_read32(arm_exec_read32(b+16)+12),b,0,0,0,NULL,0);
+    arm_exec_free(b);
+}
+static void h_block_assign(uint32_t *r)
+{
+    uint32_t dst=r[0], src=r[1], field=r[2];
+    if (src && !(field & 128)) {
+        if (field & 8) {
+            uint32_t cell=arm_exec_read32(src+4), flags=arm_exec_read32(cell+8);
+            if (!(flags & BLOCK_HEAP)) {
+                uint32_t size=arm_exec_read32(cell+12), heap=arm_exec_malloc(size);
+                if (!heap) { stop_requested=1; return; }
+                memcpy(gp(heap),gp(cell),size);
+                arm_exec_write32(heap+8,flags|BLOCK_HEAP|2);
+                arm_exec_write32(cell+4,heap);
+                arm_exec_write32(heap+4,heap);
+                if (flags & BLOCK_HELPERS) arm_exec_a32_call(arm_exec_read32(cell+16),heap,cell,0,0,NULL,0);
+                cell=heap;
+            } else if ((flags & 0xffff)!=0xffff) arm_exec_write32(cell+8,flags+1);
+            src=cell;
+        } else if ((field & 7)==7) src=block_copy32(src);
+        else if ((field & 7)==3 && !(field & 16)) ios_objc_retain(src);
+    }
+    arm_exec_write32(dst,src);
+}
+static void h_block_dispose(uint32_t *r)
+{
+    uint32_t src=r[0], field=r[1];
+    if (!src || (field & 128)) return;
+    if (field & 8) {
+        uint32_t cell=arm_exec_read32(src+4), flags=arm_exec_read32(cell+8);
+        if (!(flags & BLOCK_HEAP) || (flags & 0xffff)==0xffff) return;
+        arm_exec_write32(cell+8,--flags);
+        if (flags & 0xffff) return;
+        if (flags & BLOCK_HELPERS) arm_exec_a32_call(arm_exec_read32(cell+20),cell,0,0,0,NULL,0);
+        arm_exec_free(cell);
+    } else if ((field & 7)==7) block_release32(src);
+    else if ((field & 7)==3 && !(field & 16)) ios_objc_release(r,src);
+}
+struct dispatch_q {
+    uint32_t refs, context, finalizer, busy, concurrent, immortal;
+    char label[];
+};
+struct dispatch_job {
+    struct dispatch_job *next;
+    uint32_t q, block;
+    uint64_t when;
+    int sync, done;
+};
+struct dispatch_worker { struct dispatch_job *active; uint32_t descriptor; };
+static struct dispatch_job *jobs, **jobs_tail = &jobs, *sync_jobs[MAX_TID];
+static struct dispatch_worker workers[MAX_TID];
+static uint32_t main_queue;
+static unsigned worker_count;
+static uint32_t queue_new(const char *label, int concurrent, int immortal)
+{
+    uint32_t q = arm_exec_calloc(sizeof(struct dispatch_q) + strlen(label) + 1);
+    if (q) {
+        struct dispatch_q *p = gp(q);
+        p->refs = 1; p->concurrent = concurrent; p->immortal = immortal;
+        strcpy(p->label, label);
+    }
+    return q;
+}
+static void h_queue_create(uint32_t *r)
+{
+    r[0] = queue_new(r[0] ? gp(r[0]) : "", r[1] != 0, 0);
+}
+static void h_dispatch_queue(uint32_t *r)
+{
+    static uint32_t queues[4];
+    unsigned i;
+    switch ((int32_t)r[0]) {
+    case 2: i=0; break; case 0: i=1; break; case -2: i=2; break;
+    case INT16_MIN: i=3; break; default: r[0]=0; return;
+    }
+    if (r[1]) { r[0]=0; return; }
+    if (!queues[i]) queues[i]=queue_new("com.apple.root",1,1);
+    r[0]=queues[i];
+}
+static void queue_drop(uint32_t q)
+{
+    struct dispatch_q *p=gp(q);
+    if (p->immortal || --p->refs) return;
+    uint32_t fn=p->finalizer, context=p->context;
+    arm_exec_free(q);
+    if (fn && context) arm_exec_a32_call(fn,context,0,0,0,NULL,0);
+}
+static void h_dispatch_release(uint32_t *r)
+{
+    /* Semaphore cells allocated in the static import arena live until exit. */
+    if (r[0] && !(r[0]>=DATA_BASE && r[0]<DATA_BASE+DATA_SIZE)) queue_drop(r[0]);
+}
+static void h_queue_context(uint32_t *r) { ((struct dispatch_q *)gp(r[0]))->context=r[1]; }
+static void h_queue_finalizer(uint32_t *r) { ((struct dispatch_q *)gp(r[0]))->finalizer=r[1]; }
+
+uint32_t ios_dispatch_next(void)
+{
+    unsigned tid=arm_exec_a32_image_tid();
+    if (tid>=MAX_TID) return 0;
+    struct dispatch_worker *w=&workers[tid];
+    if (w->active) {
+        struct dispatch_job *j=w->active;
+        w->active=NULL;
+        ((struct dispatch_q *)gp(j->q))->busy--;
+        if (!j->sync) block_release32(j->block);
+        queue_drop(j->q);
+        if (j->sync) j->done=1; else free(j);
+    }
+    uint64_t now=now_ns();
+    for (struct dispatch_job **link=&jobs; *link; link=&(*link)->next) {
+        struct dispatch_job *j=*link;
+        struct dispatch_q *q=gp(j->q);
+        if ((j->q==main_queue)!=(tid==0) || j->when>now || (!q->concurrent && q->busy)) continue;
+        *link=j->next;
+        if (!*link) jobs_tail=link;
+        w->active=j;
+        q->busy++;
+        if (!w->descriptor) w->descriptor=ios_host_data_alloc(36);
+        arm_exec_write32(w->descriptor,arm_exec_read32(j->block+12));
+        arm_exec_write32(w->descriptor+4,j->block);
+        return w->descriptor;
+    }
+    return 0;
+}
+static void dispatch_worker_next(uint32_t *r)
+{
+    r[0]=ios_dispatch_next();
+    if (!r[0]) arm_exec_a32_image_yield();
+}
+static void submit_block(uint32_t q, uint32_t b, int sync, uint64_t when)
+{
+    unsigned tid=arm_exec_a32_image_tid();
+    if (sync && sync_jobs[tid]) {
+        struct dispatch_job *j=sync_jobs[tid];
+        if (!j->done) { retry(); return; }
+        free(j); sync_jobs[tid]=NULL; return;
+    }
+    struct dispatch_job *j=calloc(1,sizeof *j);
+    if (!j) { stop_requested=1; return; }
+    j->q=q; j->block=sync ? b : block_copy32(b); j->when=when; j->sync=sync;
+    struct dispatch_q *p=gp(q);
+    if (!p->immortal) p->refs++;
+    *jobs_tail=j; jobs_tail=&j->next;
+    if (q!=main_queue && worker_count<2 && ios_host_runner_thread(dispatch_worker_next)>=0) worker_count++;
+    if (sync) { sync_jobs[tid]=j; retry(); }
+}
+static void h_dispatch_async(uint32_t *r) { submit_block(r[0],r[1],0,0); }
+static void h_dispatch_sync(uint32_t *r) { submit_block(r[0],r[1],1,0); }
+static void h_dispatch_after(uint32_t *r) { submit_block(r[2],r[3],0,((uint64_t)r[1]<<32)|r[0]); }
+static void h_dispatch_time(uint32_t *r)
+{
+    uint64_t t=((uint64_t)r[1]<<32)|r[0];
+    int64_t delta=(int64_t)(((uint64_t)r[3]<<32)|r[2]);
+    if (!t) t=now_ns();
+    if (t!=UINT64_MAX) {
+        if (delta<0 && (0-(uint64_t)delta)>=t) t=1;
+        else if (delta>0 && UINT64_MAX-t<(uint64_t)delta) t=UINT64_MAX;
+        else t+=(uint64_t)delta;
+    }
+    r[0]=t; r[1]=t>>32;
+}
+
 /* qsort: sort a host copy, comparing through the guest comparator on scratch copies of the two elements. */
 struct sort_ctx { uint32_t cmp, a, b, size; };
 static int sort_compare(const void *x, const void *y, void *arg)
@@ -1259,11 +1731,11 @@ static void h_dlsym(uint32_t *r);
 static const struct host_symbol table[] = {
     H(malloc), H(calloc), H(free), H(realloc),
     { "__Znwm", h_new }, { "__Znam", h_new }, { "__ZdlPv", h_delete }, { "__ZdaPv", h_delete },
-    H(memset), H(bzero), H(strlen), H(strcmp), H(strncmp), H(strcpy), H(strcat),
+    H(memset), H(bzero), H(strlen), H(strcmp), H(strncmp), H(strcpy), H(strcat), H(strncat),
     { "_memcpy", h_memcpy }, { "_memmove", h_memcpy },
     { "___memcpy_chk", h_memcpy }, { "___memset_chk", h_memset },
     H(atoi), { "_atol", h_atoi }, H(atof), H(abort),
-    H(cosf), H(sinf), H(tanf), H(acosf), H(asinf), H(atanf), H(sqrtf), H(floorf),
+    H(cosf), H(sinf), H(tanf), H(acosf), H(asinf), H(atanf), H(sqrtf), H(floorf), H(roundf), H(abs),
     H(ceilf), H(log10f), H(expf), H(logf), H(fabsf), H(atan2f), H(powf), H(fmodf),
     H(cos), H(sin), H(tan), H(acos), H(asin), H(atan), H(sqrt), H(floor), H(ceil),
     H(log), H(log10), H(exp), H(exp2), H(fabs), H(atan2), H(pow), H(fmod),
@@ -1271,7 +1743,40 @@ static const struct host_symbol table[] = {
     { "___sincosf_stret", h_sincosf_stret }, { "___sincos_stret", h_sincos_stret },
     { "___divsi3", h_divsi3 }, { "___udivsi3", h_udivsi3 }, { "___modsi3", h_modsi3 },
     { "___umodsi3", h_umodsi3 }, { "___udivdi3", h_udivdi3 }, { "___umoddi3", h_umoddi3 },
-    { "___divdi3", h_divdi3 }, { "___fixdfdi", h_fixdfdi }, { "___fixsfdi", h_fixsfdi },
+    { "___addsf3", h_addsf3 },
+    { "___subsf3", h_subsf3 },
+    { "___mulsf3", h_mulsf3 },
+    { "___divsf3", h_divsf3 },
+    { "___lesf2", h_lesf2 },
+    { "___gesf2", h_gesf2 },
+    { "___unordsf2", h_unordsf2 },
+    { "___adddf3", h_adddf3 },
+    { "___subdf3", h_subdf3 },
+    { "___muldf3", h_muldf3 },
+    { "___divdf3", h_divdf3 },
+    { "___ledf2", h_ledf2 },
+    { "___gedf2", h_gedf2 },
+    { "___unorddf2", h_unorddf2 },
+    { "___extendsfdf2", h_extendsfdf2 },
+    { "___truncdfsf2", h_truncdfsf2 },
+    { "___floatdidf", h_floatdidf },
+    { "___floatunsidf", h_floatunsidf },
+    { "___floatunsisf", h_floatunsisf },
+    { "___floatsidf", h_floatsidf },
+    { "___floatsisf", h_floatsisf },
+    { "___fixsfsi", h_fixsfsi },
+    { "___fixdfsi", h_fixdfsi },
+    { "___fixunsdfsi", h_fixunsdfsi },
+    { "___fixunsdfdi", h_fixunsdfdi },
+    { "___gtdf2", h_gedf2 },
+    { "___ltdf2", h_ledf2 },
+    { "___eqdf2", h_ledf2 },
+    { "___nedf2", h_ledf2 },
+    { "___gtsf2", h_gesf2 },
+    { "___ltsf2", h_lesf2 },
+    { "___eqsf2", h_lesf2 },
+    { "___nesf2", h_lesf2 },
+    { "___moddi3", h_moddi3 }, { "___divdi3", h_divdi3 }, { "___fixdfdi", h_fixdfdi }, { "___fixsfdi", h_fixsfdi },
     { "___fixunssfdi", h_fixunssfdi }, { "___floatdisf", h_floatdisf },
     { "___floatundidf", h_floatundidf }, { "___stack_chk_fail", h_stack_chk_fail },
     { "__Unwind_SjLj_Register", h_sjlj_register }, { "__Unwind_SjLj_Unregister", h_sjlj_unregister },
@@ -1280,19 +1785,23 @@ static const struct host_symbol table[] = {
     H(memchr), H(memcmp), H(memset_pattern16), H(strncpy), H(strcasecmp), H(strcspn),
     H(strchr), H(strrchr), H(strstr), H(strdup), H(strerror), H(strtod), H(strtol),
     H(strtoll), H(strtoull), H(rand), { "_random", h_rand }, H(srand), { "_srandom", h_srand },
-    H(time), H(rintf), H(mach_timebase_info),
+    H(time), H(tzset), H(localtime), H(localtime_r), H(strftime), H(rintf), H(mach_timebase_info),
     { "_reallocf", h_realloc },
     H(fopen), H(fclose), H(fread), H(fwrite), H(fseek), H(ftell), H(rewind), H(feof), H(ferror),
     H(fputs), H(fputc), H(fprintf), { "___cxa_atexit", h_cxa_atexit },
     { "___cxa_guard_acquire", h_guard_acquire }, { "___cxa_guard_release", h_guard_release },
     { "___cxa_guard_abort", h_nothing }, { "___cxa_pure_virtual", h_pure_virtual },
     { "_setjmp", h_setjmp }, { "__setjmp", h_setjmp }, { "_longjmp", h_longjmp },
-    { "_dispatch_once", h_dispatch_once }, { "_dispatch_once_f", h_dispatch_once_f },
+    { "_arc4random", h_arc4random }, { "_dispatch_once", h_dispatch_once }, { "_dispatch_once_f", h_dispatch_once_f },
+    { "__Block_object_assign", h_block_assign }, { "__Block_object_dispose", h_block_dispose },
+    { "_dispatch_queue_create", h_queue_create }, { "_dispatch_set_context", h_queue_context },
+    { "_dispatch_set_finalizer_f", h_queue_finalizer }, { "_dispatch_release", h_dispatch_release },
+    { "_dispatch_sync", h_dispatch_sync }, { "_dispatch_time", h_dispatch_time }, { "_dispatch_after", h_dispatch_after },
     { "_dispatch_async", h_dispatch_async }, { "_dispatch_get_global_queue", h_dispatch_queue },
     H(getenv), H(sysctlbyname), H(stat), { "_lstat", h_stat }, { "_socket", h_fail }, { "_connect", h_fail },
     { "_bind", h_fail }, { "_listen", h_fail }, { "_accept", h_fail }, { "_send", h_fail },
     { "_recv", h_fail }, { "_select", h_fail }, { "_setsockopt", h_fail }, { "_fcntl", h_fail },
-    { "_close", h_fail }, { "_uname", h_fail }, { "_getifaddrs", h_fail },
+    { "_uname", h_fail }, { "_getifaddrs", h_fail },
     { "_freeifaddrs", h_nothing }, { "_gethostbyname", h_zero },
     { "_inflateInit_", h_inflateInit }, { "_inflateInit2_", h_inflateInit2 }, H(inflate), H(inflateEnd),
     H(inflateReset), H(crc32),
@@ -1323,7 +1832,7 @@ static const struct host_symbol table[] = {
     { "_semaphore_create", h_mach_sem_create }, { "_semaphore_wait", h_mach_sem_wait },
     { "_semaphore_signal", h_mach_sem_signal }, { "_semaphore_destroy", h_zero },
     { "_dlsym", h_dlsym },
-    H(gettimeofday), H(clock), H(mach_absolute_time), { "___error", h_error },
+    H(signal), H(sigaction), H(opendir), H(readdir), H(closedir), H(access), H(chdir), H(gettimeofday), H(clock), H(mach_absolute_time), { "___error", h_error },
 };
 
 /* ---- binding ------------------------------------------------------------- */
@@ -1354,7 +1863,7 @@ static int is_data_symbol(const char *s)
     static const char *const prefix[] = {
         "_OBJC_", "__OBJC_", "__objc_empty", "__NSConcrete", "___CFConstant", "__ZTV",
         "__ZTI", "___stdinp", "___stderrp", "___stdoutp", "___stack_chk_guard",
-        "__DefaultRuneLocale", "_CGRectZero", "_CGPointZero", "_CGSizeZero", "_NSFoundationVersionNumber",
+        "_NSFileSystem", "_NSHTTPCookie", "_AVAudioSessionCategory", "__DefaultRuneLocale", "_CGRectZero", "_CGPointZero", "_CGSizeZero", "_NSFoundationVersionNumber",
     };
     static const char *const suffix[] = {
         "Notification", "Key", "Mode", "Domain", "Name", "Type", "Option", "Options",
@@ -1454,6 +1963,34 @@ int ios_host_resolve(const char *name, uint32_t *address)
             return 1;
         }
     }
+    if (!strcmp(name, "__dispatch_main_q")) {
+        if (!main_queue) main_queue=queue_new("com.apple.main-thread",0,1);
+        slots[n].data=1;
+        *address=slots[n].address=main_queue;
+        return 1;
+    }
+    if (!strcmp(name, "_mach_task_self_")) {
+        slots[n].data=1;
+        slots[n].address=ios_host_data_alloc(4);
+        arm_exec_write32(slots[n].address,ios_task_self_port());
+        *address=slots[n].address;
+        return 1;
+    }
+    if (!strcmp(name, "_tzname")) {
+        slots[n].data = 1;
+        slots[n].address = tz_cell = data_top;
+        data_top += 8;
+        publish_zone();
+        *address = tz_cell;
+        return 1;
+    }
+    if (!strcmp(name, "__ZNSs4_Rep20_S_empty_rep_storageE") ||
+        !strcmp(name, "__ZNSs4_Rep11_S_terminalE")) {
+        slots[n].data = 1;
+        slots[n].address = ios_host_data_alloc(16);
+        *address = slots[n].address;
+        return *address != 0;
+    }
     if (!slots[n].fn && is_data_symbol(name)) {
         slots[n].data = 1;
         slots[n].address = data_top;
@@ -1461,7 +1998,17 @@ int ios_host_resolve(const char *name, uint32_t *address)
         /* Named string constants (notification names, dictionary keys, run loop modes). */
         if (string_maker && strncmp(name, "_OBJC_", 6) && strncmp(name, "__", 2) && strncmp(name, "___", 3) &&
             strncmp(name, "_CG", 3) && strncmp(name, "_NSFoundation", 13))
-            arm_exec_write32(slots[n].address, string_maker(name + 1));
+        {
+            const char *value = name + 1;
+            if (!strncmp(name, "_NSHTTPCookie", 13)) value = name + 13;
+            if (!strncmp(name, "_kCAGravity", 11) || !strncmp(name, "_kCAFilter", 10)) {
+                value += !strncmp(name, "_kCAGravity", 11) ? 10 : 9;
+                char literal[64];
+                snprintf(literal, sizeof literal, "%s", value);
+                if (literal[0] >= 'A' && literal[0] <= 'Z') literal[0] += 'a' - 'A';
+                arm_exec_write32(slots[n].address, string_maker(literal));
+            } else arm_exec_write32(slots[n].address, string_maker(value));
+        }
         if (!strcmp(name, "_NSFoundationVersionNumber")) {
             double v = 1349.0;
             uint64_t bits;

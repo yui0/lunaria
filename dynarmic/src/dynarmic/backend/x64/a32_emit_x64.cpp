@@ -111,6 +111,12 @@ A32EmitX64::BlockDescriptor A32EmitX64::Emit(IR::Block& block) {
         if (conf.fastmem_pointer) {
             gprs.erase(std::find(gprs.begin(), gprs.end(), HostLoc::R13));
         }
+        if (conf.enable_cycle_counting) {
+            // R12 holds the cycles remaining: a counter in memory is a
+            // read-modify-write chain through store forwarding that every
+            // block pays, a register is one cycle.
+            gprs.erase(std::find(gprs.begin(), gprs.end(), HostLoc::R12));
+        }
         return gprs;
     }();
 
@@ -241,7 +247,7 @@ void A32EmitX64::GenTerminalHandlers() {
         code.cmp(dword[r15 + offsetof(A32JitState, halt_reason)], 0);
         code.jne(code.GetForceReturnFromRunCodeAddress());
         if (conf.enable_cycle_counting) {
-            code.cmp(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_remaining)], 0);
+            code.cmp(r12, 0);
             code.jng(code.GetForceReturnFromRunCodeAddress());
         }
     };
@@ -272,13 +278,13 @@ void A32EmitX64::GenTerminalHandlers() {
         exit_if_run_is_over();
         calculate_location_descriptor();
         code.L(rsb_cache_miss);
-        code.mov(r12, reinterpret_cast<u64>(fast_dispatch_table.data()));
+        code.mov(r11, reinterpret_cast<u64>(fast_dispatch_table.data()));
         code.mov(rbp, rbx);
         if (code.HasHostFeature(HostFeature::SSE42)) {
-            code.crc32(rbp, r12);
+            code.crc32(rbp, r11);
         }
         code.and_(ebp, fast_dispatch_table_mask);
-        code.lea(rbp, ptr[r12 + rbp]);
+        code.lea(rbp, ptr[r11 + rbp]);
         code.cmp(rbx, qword[rbp + offsetof(FastDispatchEntry, location_descriptor)]);
         code.jne(fast_dispatch_cache_miss);
         code.jmp(ptr[rbp + offsetof(FastDispatchEntry, code_ptr)]);
@@ -768,7 +774,7 @@ void A32EmitX64::EmitA32CallSupervisor(A32EmitContext& ctx, IR::Inst* inst) {
     if (conf.enable_cycle_counting) {
         ctx.reg_alloc.HostCall(nullptr);
         code.mov(code.ABI_PARAM2, qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_to_run)]);
-        code.sub(code.ABI_PARAM2, qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_remaining)]);
+        code.sub(code.ABI_PARAM2, r12);
         Devirtualize<&A32::UserCallbacks::AddTicks>(conf.callbacks).EmitCall(code);
         ctx.reg_alloc.EndOfAllocScope();
     }
@@ -780,7 +786,7 @@ void A32EmitX64::EmitA32CallSupervisor(A32EmitContext& ctx, IR::Inst* inst) {
     if (conf.enable_cycle_counting) {
         Devirtualize<&A32::UserCallbacks::GetTicksRemaining>(conf.callbacks).EmitCall(code);
         code.mov(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_to_run)], code.ABI_RETURN);
-        code.mov(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_remaining)], code.ABI_RETURN);
+        code.mov(r12, code.ABI_RETURN);
         code.SwitchMxcsrOnEntry();
     }
 }
@@ -791,7 +797,7 @@ void A32EmitX64::EmitA32ExceptionRaised(A32EmitContext& ctx, IR::Inst* inst) {
     ctx.reg_alloc.HostCall(nullptr);
     if (conf.enable_cycle_counting) {
         code.mov(code.ABI_PARAM2, qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_to_run)]);
-        code.sub(code.ABI_PARAM2, qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_remaining)]);
+        code.sub(code.ABI_PARAM2, r12);
         Devirtualize<&A32::UserCallbacks::AddTicks>(conf.callbacks).EmitCall(code);
     }
     ctx.reg_alloc.EndOfAllocScope();
@@ -808,7 +814,7 @@ void A32EmitX64::EmitA32ExceptionRaised(A32EmitContext& ctx, IR::Inst* inst) {
     if (conf.enable_cycle_counting) {
         Devirtualize<&A32::UserCallbacks::GetTicksRemaining>(conf.callbacks).EmitCall(code);
         code.mov(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_to_run)], code.ABI_RETURN);
-        code.mov(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_remaining)], code.ABI_RETURN);
+        code.mov(r12, code.ABI_RETURN);
         code.SwitchMxcsrOnEntry();
     }
 }
@@ -1190,7 +1196,7 @@ void A32EmitX64::EmitTerminalImpl(IR::Term::LinkBlock terminal, IR::LocationDesc
     }
 
     if (conf.enable_cycle_counting) {
-        code.cmp(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_remaining)], 0);
+        code.cmp(r12, 0);
 
         patch_information[terminal.next].jg.push_back(code.getCurr());
         if (const auto next_bb = GetBasicBlock(terminal.next)) {

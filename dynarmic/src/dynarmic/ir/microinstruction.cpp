@@ -129,6 +129,16 @@ bool Inst::IsExclusiveMemoryWrite() const {
     case Opcode::A64ExclusiveWriteMemory32:
     case Opcode::A64ExclusiveWriteMemory64:
     case Opcode::A64ExclusiveWriteMemory128:
+    // An atomic read-modify-write is a write as far as ordering and side
+    // effects go: nothing may drop it for want of a use of its result.
+    case Opcode::A64AtomicRMW8:
+    case Opcode::A64AtomicRMW16:
+    case Opcode::A64AtomicRMW32:
+    case Opcode::A64AtomicRMW64:
+    case Opcode::A64AtomicCAS8:
+    case Opcode::A64AtomicCAS16:
+    case Opcode::A64AtomicCAS32:
+    case Opcode::A64AtomicCAS64:
         return true;
 
     default:
@@ -556,6 +566,8 @@ bool Inst::MayHaveSideEffects() const {
         || WritesToFPCR()
         || WritesToFPSR()
         || AltersExclusiveState()
+        || op == Opcode::A64ExitIfCond
+        || op == Opcode::A64ExitIfBit
         || IsMemoryWrite()
         || IsCoprocessorInstruction();
 }

@@ -31,6 +31,8 @@
 #include "ios_host.h"
 #include "ios_objc.h"
 #include "ios_foundation.h"
+#include <plist/plist.h>
+#include <glib.h>
 void ios_audio_init(void);
 void ios_audio_pump(void);
 
@@ -41,8 +43,10 @@ extern void *arm_exec_a32_host_ptr(uint32_t);
 static inline const char *gstr(uint32_t va) { return va ? (const char *)arm_exec_a32_host_ptr(va) : ""; }
 static inline void *gp(uint32_t va) { return arm_exec_a32_host_ptr(va); }
 
-#define SCREEN_W 288.0f
-#define SCREEN_H 512.0f
+static uint32_t interface_orientation = 1;
+uint32_t ios_uikit_orientation(void) { return interface_orientation; }
+#define SCREEN_W (interface_orientation >= 3 ? 512.0f : 288.0f)
+#define SCREEN_H (interface_orientation >= 3 ? 288.0f : 512.0f)
 #define SCREEN_SCALE 2.0f
 #define VIEW_SIZE 64
 
@@ -72,7 +76,7 @@ static uint32_t singleton(uint32_t *slot, const char *cls)
 /* ---- calls into the app run on the main guest thread --------------------------------------------------------------
  * Host code queues them; the main thread's runner executes them natively, so a callback that blocks lets every
  * other guest thread run. */
-struct pending { uint32_t fn, a0, a1, a2, a3; };
+struct pending { uint32_t fn, a0, a1, a2, a3, ticket; };
 static struct pending *calls;
 static uint32_t call_head, call_tail, call_cap, call_desc;
 
@@ -82,7 +86,7 @@ static void defer_call(uint32_t fn, uint32_t a0, uint32_t a1, uint32_t a2, uint3
         if (call_head) { memmove(calls, calls + call_head, (call_tail - call_head) * sizeof *calls); call_tail -= call_head; call_head = 0; }
         if (call_tail == call_cap) { call_cap = call_cap ? call_cap * 2 : 64; calls = realloc(calls, call_cap * sizeof *calls); }
     }
-    calls[call_tail++] = (struct pending){ fn, a0, a1, a2, a3 };
+    calls[call_tail++] = (struct pending){ fn, a0, a1, a2, a3, 0 };
 }
 /* Send a message: a guest method is queued for the main thread, a host method runs now. */
 static void defer_send_sel(uint32_t obj, uint32_t sel, uint32_t a, uint32_t b)
@@ -96,16 +100,97 @@ static void defer_send(uint32_t obj, const char *name, uint32_t a, uint32_t b)
     defer_send_sel(obj, ios_objc_sel(name), a, b);
 }
 
+extern uint32_t arm_exec_a32_image_tid(void);
+static void thread_is_main(uint32_t *r) { r[0] = arm_exec_a32_image_tid() == 0; }
+extern void arm_exec_a32_image_yield(void);
+static uint32_t next_ticket, completed_ticket, wait_stub;
+static struct pending active_selector;
+
+static void wait_for_selector(uint32_t *r)
+{
+    if ((int32_t)(completed_ticket - r[0]) < 0) {
+        ios_host_jump(wait_stub);
+        arm_exec_a32_image_yield();
+    }
+}
+static void perform_on_main(uint32_t *r)
+{
+    static uint32_t msg_send;
+    if (!msg_send) ios_host_resolve("_objc_msgSend", &msg_send);
+    int wait = (int8_t)arm_exec_read32(r[13]) != 0;
+    if (!arm_exec_a32_image_tid() && wait) {
+        r[1] = r[2];
+        r[2] = r[3];
+        ios_host_jump(msg_send);
+        return;
+    }
+    defer_call(msg_send, ios_objc_retain(r[0]), r[2], ios_objc_retain(r[3]), 0);
+    if (!++next_ticket) ++next_ticket;
+    calls[call_tail - 1].ticket = next_ticket;
+    if (wait) {
+        if (!wait_stub) wait_stub = ios_host_make_stub(wait_for_selector);
+        r[0] = next_ticket;
+        wait_for_selector(r);
+    }
+}
+
 /* ---- UIApplication --------------------------------------------------------------- */
 
 static uint32_t the_app, the_delegate, the_window;
 static int quit_requested;
+static int application_state = 1, activation_index;
+static void app_state(uint32_t *r) { r[0] = application_state; }
+static int supports_shake_to_edit = 1;
+static void app_set_shake_to_edit(uint32_t *r) { supports_shake_to_edit = (int8_t)r[2] != 0; }
+static void app_shake_to_edit(uint32_t *r) { r[0] = supports_shake_to_edit; }
 
 static void app_shared(uint32_t *r) { r[0] = singleton(&the_app, "UIApplication"); }
 static void app_setDelegate(uint32_t *r) { the_delegate = r[2]; }
 static void app_delegate(uint32_t *r) { r[0] = the_delegate; }
 static void app_keyWindow(uint32_t *r) { r[0] = the_window; }
-static void app_orientation(uint32_t *r) { r[0] = 1; }   /* UIInterfaceOrientationPortrait */
+static uint32_t bar_style, bar_hidden;
+static void app_set_bar_style(uint32_t *r) { bar_style = r[2]; }
+static void app_bar_style(uint32_t *r) { r[0] = bar_style; }
+static void app_set_bar_hidden(uint32_t *r) { bar_hidden = (int8_t)r[2] != 0; }
+static void app_bar_hidden(uint32_t *r) { r[0] = bar_hidden; }
+static void app_orientation(uint32_t *r) { r[0] = interface_orientation; }
+extern void lunaria_activity_apply_orientation(int);
+static int host_orientation(void)
+{
+    static const int rotation[] = { 1, 1, 9, 0, 8 };
+    return rotation[interface_orientation];
+}
+static void app_set_orientation(uint32_t *r)
+{
+    if (r[2] < 1 || r[2] > 4) return;
+    interface_orientation = r[2];
+    lunaria_activity_apply_orientation(host_orientation());
+}
+
+/* StoreKit's default payment queue has no pending transactions offline. */
+static uint32_t payment_queue;
+static uint32_t *payment_observers;
+static size_t payment_observer_count;
+static void payment_default(uint32_t *r) { r[0] = singleton(&payment_queue, "SKPaymentQueue"); }
+static void payment_transactions(uint32_t *r) { r[0] = ns_array(); }
+static void payment_add_observer(uint32_t *r)
+{
+    for (size_t i = 0; i < payment_observer_count; i++)
+        if (payment_observers[i] == r[2]) return;
+    uint32_t *list = realloc(payment_observers, (payment_observer_count + 1) * sizeof *list);
+    if (!list) return;
+    payment_observers = list;
+    payment_observers[payment_observer_count++] = r[2];
+}
+static void payment_remove_observer(uint32_t *r)
+{
+    for (size_t i = 0; i < payment_observer_count; i++) {
+        if (payment_observers[i] == r[2]) {
+            payment_observers[i] = payment_observers[--payment_observer_count];
+            return;
+        }
+    }
+}
 
 /* ---- UIScreen, UIDevice, UILocale ---------------------------------------------------- */
 
@@ -116,11 +201,28 @@ static void screen_main(uint32_t *r)
 }
 static void screen_bounds(uint32_t *r) { put_rect(r[12], 0, 0, SCREEN_W, SCREEN_H); }
 static void screen_scale(uint32_t *r) { ret_float(r, SCREEN_SCALE); }
+/* Core Motion exposes the sampling period as a double, even on armv7. */
+static void motion_set_accel_interval(uint32_t *r)
+{
+    arm_exec_write32(r[0] + 4, r[2]);
+    arm_exec_write32(r[0] + 8, r[3]);
+}
+static void motion_accel_interval(uint32_t *r)
+{
+    uint32_t obj = r[0];
+    r[0] = arm_exec_read32(obj + 4);
+    r[1] = arm_exec_read32(obj + 8);
+}
 static void device_current(uint32_t *r)
 {
     static uint32_t device;
     r[0] = singleton(&device, "UIDevice");
 }
+static int battery_monitoring;
+static void device_set_battery_monitoring(uint32_t *r) { battery_monitoring = (int8_t)r[2] != 0; }
+static void device_battery_monitoring(uint32_t *r) { r[0] = battery_monitoring; }
+/* No battery sensor is attached to the virtual device. */
+static void device_battery_level(uint32_t *r) { ret_float(r, -1.0f); }
 static void device_systemVersion(uint32_t *r) { r[0] = ns_string("10.3.3"); }
 static void device_model(uint32_t *r) { r[0] = ns_string("iPhone"); }
 static void device_idiom(uint32_t *r) { r[0] = 0; }      /* UIUserInterfaceIdiomPhone */
@@ -145,6 +247,8 @@ static void view_alloc(uint32_t *r)
 {
     r[0] = ios_objc_new_object(r[0], 0);
     arm_exec_write32(r[0] + 28, fbits(1.0f));
+    arm_exec_write32(r[0] + 36, 1);
+    arm_exec_write32(r[0] + 40, 1);
 }
 static void view_initWithFrame(uint32_t *r)         /* (self, _cmd, CGRect = 4 floats) */
 {
@@ -162,23 +266,97 @@ static void view_bounds(uint32_t *r)
     arm_exec_write32(r[12] + 8, arm_exec_read32(r[0] + 12));
     arm_exec_write32(r[12] + 12, arm_exec_read32(r[0] + 16));
 }
+static void convert_origin(uint32_t view, float sign, float *x, float *y)
+{
+    while (view && !ios_objc_is_kind_of(view,"UIWindow")) {
+        *x += sign*fval(arm_exec_read32(view+4));
+        *y += sign*fval(arm_exec_read32(view+8));
+        view = arm_exec_read32(view+20);
+    }
+}
+static void view_convertRect(uint32_t *r)
+{
+    float x=fval(r[2]), y=fval(r[3]);
+    float sign = r[1] == ios_objc_sel("convertRect:toView:") ? 1 : -1;
+    convert_origin(r[0],sign,&x,&y);
+    convert_origin(arm_exec_read32(r[13]+8),-sign,&x,&y);
+    put_rect(r[12],x,y,fval(arm_exec_read32(r[13])),fval(arm_exec_read32(r[13]+4)));
+}
+static void resize_axis(float old, float size, uint32_t mask, float *pos, float *extent)
+{
+    float delta = size - old;
+    if (!mask || !delta) return;
+    float lengths[3] = { *pos, *extent, old - *pos - *extent };
+    float total = 0;
+    int count = 0;
+    for (int i = 0; i < 3; i++) {
+        if (mask & (1u << i)) { total += lengths[i]; count++; }
+    }
+    if (mask & 1) *pos += delta * (total ? lengths[0] / total : 1.0f / count);
+    if (mask & 2) *extent += delta * (total ? lengths[1] / total : 1.0f / count);
+}
+static void queue_layout(uint32_t view);
+
+static void resize_frame(uint32_t view, float x, float y, float w, float h)
+{
+    float old_w = fval(arm_exec_read32(view + 12)), old_h = fval(arm_exec_read32(view + 16));
+    put_rect(view + 4, x, y, w, h);
+    if (old_w == w && old_h == h) return;
+    queue_layout(view);
+    if (!arm_exec_read32(view + 40)) return;
+    uint32_t subs = arm_exec_read32(view + 32);
+    for (uint32_t i = 0, n = subs ? ns_array_count(subs) : 0; i < n; i++) {
+        uint32_t sub = ns_array_at(subs, i), mask = arm_exec_read32(sub + 44);
+        if (!mask) continue;
+        float sx = fval(arm_exec_read32(sub + 4)), sy = fval(arm_exec_read32(sub + 8));
+        float sw = fval(arm_exec_read32(sub + 12)), sh = fval(arm_exec_read32(sub + 16));
+        resize_axis(old_w, w, mask & 7, &sx, &sw);
+        resize_axis(old_h, h, (mask >> 3) & 7, &sy, &sh);
+        resize_frame(sub, sx, sy, sw, sh);
+    }
+}
 static void view_setFrame(uint32_t *r)
 {
-    put_rect(r[0] + 4, fval(r[2]), fval(r[3]), fval(arm_exec_read32(r[13])), fval(arm_exec_read32(r[13] + 4)));
+    resize_frame(r[0], fval(r[2]), fval(r[3]), fval(arm_exec_read32(r[13])), fval(arm_exec_read32(r[13] + 4)));
 }
+static void view_autoresizes(uint32_t *r) { r[0] = arm_exec_read32(r[0] + 40); }
+static void view_setAutoresizes(uint32_t *r) { arm_exec_write32(r[0] + 40, (int8_t)r[2] != 0); }
+static void view_autoresizingMask(uint32_t *r) { r[0] = arm_exec_read32(r[0] + 44); }
+static void view_setAutoresizingMask(uint32_t *r) { arm_exec_write32(r[0] + 44, r[2]); }
 static void queue_tree(uint32_t view);
 static int attached_to_window(uint32_t view);
+static void view_detach(uint32_t view)
+{
+    uint32_t parent = arm_exec_read32(view + 20);
+    if (!parent) return;
+    uint32_t subs = arm_exec_read32(parent + 32);
+    arm_exec_write32(view + 20, 0);
+    for (uint32_t i = 0, count = ns_array_count(subs); i < count; i++) {
+        if (ns_array_at(subs,i) == view) {
+            ios_objc_send(subs,"removeObjectAtIndex:",i,0,0);
+            queue_layout(parent);
+            break;
+        }
+    }
+}
 static void view_addSubview(uint32_t *r)
 {
+    if (!r[2] || r[0] == r[2]) return;
     uint32_t subs = arm_exec_read32(r[0] + 32);
     if (!subs) {
         subs = ns_array();
         ios_objc_retain(subs);
         arm_exec_write32(r[0] + 32, subs);
     }
+    ios_objc_retain(r[2]);
+    view_detach(r[2]);
     ns_array_add(subs, r[2]);
+    ios_objc_release(NULL,r[2]);
     arm_exec_write32(r[2] + 20, r[0]);
-    if (attached_to_window(r[0])) queue_tree(r[2]);
+    if (attached_to_window(r[0])) {
+        queue_layout(r[0]);
+        queue_tree(r[2]);
+    }
 }
 static void view_subviews(uint32_t *r)
 {
@@ -186,21 +364,211 @@ static void view_subviews(uint32_t *r)
     r[0] = subs ? subs : ns_array();
 }
 static void view_superview(uint32_t *r) { r[0] = arm_exec_read32(r[0] + 20); }
-static void view_removeFromSuperview(uint32_t *r) { arm_exec_write32(r[0] + 20, 0); }
+static void view_removeFromSuperview(uint32_t *r) { view_detach(r[0]); }
 static void view_layer(uint32_t *r)
 {
     uint32_t layer = arm_exec_read32(r[0] + 24);
     if (!layer) {
         uint32_t cls = ios_objc_send(ios_objc_isa(r[0]), "layerClass", 0, 0, 0);
         fprintf(stderr, "[ui] layer of %s -> class %s\n", ios_objc_class_name(ios_objc_isa(r[0])), cls ? ios_objc_class_name(cls) : "(none)");
-        layer = ios_objc_new_object(cls ? cls : ios_objc_class("CALayer"), 0);
+        layer = ios_objc_send(cls ? cls : ios_objc_class("CALayer"), "layer", 0, 0, 0);
+        ios_objc_retain(layer);
         arm_exec_write32(r[0] + 24, layer);
+        ios_objc_send(layer, "setDelegate:", r[0], 0, 0);
     }
     r[0] = layer;
+}
+/* Geometry is stored as bounds, position and anchorPoint in layer space. */
+struct layer_state {
+    uint32_t isa, delegate;
+    float bx, by, w, h, px, py, ax, ay, scale;
+    uint32_t opaque, gravity, min_filter, mag_filter;
+    uint32_t redraw_bounds, needs_display, next_dirty, parent, children, contents;
+};
+static void layer_init(uint32_t *r)
+{
+    struct layer_state *s = gp(r[0]);
+    s->ax = s->ay = 0.5f;
+    s->scale = 1.0f;
+}
+static uint32_t dirty_layers;
+static void layer_set_needs_display(uint32_t *r)
+{
+    struct layer_state *s = gp(r[0]);
+    if (s->needs_display) return;
+    s->needs_display = 1;
+    s->next_dirty = dirty_layers;
+    dirty_layers = ios_objc_retain(r[0]);
+}
+static void layer_needs_display(uint32_t *r) { r[0] = ((struct layer_state *)gp(r[0]))->needs_display; }
+static void layer_set_redraw_bounds(uint32_t *r) { ((struct layer_state *)gp(r[0]))->redraw_bounds = (int8_t)r[2] != 0; }
+static void layer_redraw_bounds(uint32_t *r) { r[0] = ((struct layer_state *)gp(r[0]))->redraw_bounds; }
+static void layers_flush_display(void)
+{
+    uint32_t layer = dirty_layers;
+    dirty_layers = 0;
+    while (layer) {
+        struct layer_state *s = gp(layer);
+        uint32_t next = s->next_dirty;
+        s->next_dirty = s->needs_display = 0;
+        ios_objc_send(layer, "display", 0, 0, 0);
+        ios_objc_release(NULL, layer);
+        layer = next;
+    }
+}
+/* UIKit lays out a view when its backing layer's sublayer list changes. */
+static void layout_backing_view(uint32_t layer)
+{
+    uint32_t view = ((struct layer_state *)gp(layer))->delegate;
+    if (view && ios_objc_is_kind_of(view, "UIView") && arm_exec_read32(view + 24) == layer)
+        queue_layout(view);
+}
+static void layer_detach(uint32_t child)
+{
+    struct layer_state *s = gp(child);
+    if (!s->parent) return;
+    layout_backing_view(s->parent);
+    uint32_t list = ((struct layer_state *)gp(s->parent))->children;
+    s->parent = 0;
+    for (uint32_t i = 0, n = ns_array_count(list); i < n; i++) {
+        if (ns_array_at(list, i) == child) {
+            ios_objc_send(list, "removeObjectAtIndex:", i, 0, 0);
+            return;
+        }
+    }
+}
+static void layer_add(uint32_t *r)
+{
+    uint32_t child = r[2];
+    if (!child) return;
+    struct layer_state *s = gp(r[0]);
+    for (uint32_t p = r[0]; p; p = ((struct layer_state *)gp(p))->parent)
+        if (p == child) return;
+    if (!s->children) s->children = ios_objc_retain(ns_array());
+    ios_objc_retain(child);
+    layer_detach(child);
+    ns_array_add(s->children, child);
+    ((struct layer_state *)gp(child))->parent = r[0];
+    layout_backing_view(r[0]);
+    ios_objc_release(NULL, child);
+}
+static void layer_remove(uint32_t *r) { layer_detach(r[0]); }
+static void layer_parent(uint32_t *r) { r[0] = ((struct layer_state *)gp(r[0]))->parent; }
+static void layer_children(uint32_t *r)
+{
+    uint32_t list = ((struct layer_state *)gp(r[0]))->children;
+    r[0] = ns_array_count(list) ? ios_objc_autorelease(ios_objc_send(list, "copy", 0, 0, 0)) : 0;
+}
+static void layer_set_contents(uint32_t *r)
+{
+    struct layer_state *s = gp(r[0]);
+    uint32_t old = s->contents;
+    s->contents = ios_objc_retain(r[2]);
+    ios_objc_release(NULL, old);
+}
+static void layer_contents(uint32_t *r) { r[0] = ((struct layer_state *)gp(r[0]))->contents; }
+static void layer_set_frame(uint32_t *r)
+{
+    struct layer_state *s = gp(r[0]);
+    float w = fval(arm_exec_read32(r[13])), h = fval(arm_exec_read32(r[13] + 4));
+    if (w != s->w || h != s->h) {
+        layout_backing_view(r[0]);
+        if (s->redraw_bounds) layer_set_needs_display(r);
+    }
+    s->w = w; s->h = h;
+    s->px = fval(r[2]) + s->ax * s->w;
+    s->py = fval(r[3]) + s->ay * s->h;
+}
+static void layer_frame(uint32_t *r)
+{
+    struct layer_state *s = gp(r[0]);
+    put_rect(r[12], s->px - s->ax * s->w, s->py - s->ay * s->h, s->w, s->h);
+}
+static void layer_bounds(uint32_t *r)
+{
+    struct layer_state *s = gp(r[0]);
+    put_rect(r[12], s->bx, s->by, s->w, s->h);
+}
+static void layer_set_bounds(uint32_t *r)
+{
+    struct layer_state *s = gp(r[0]);
+    float x = fval(r[2]), y = fval(r[3]);
+    float w = fval(arm_exec_read32(r[13])), h = fval(arm_exec_read32(r[13] + 4));
+    if (x != s->bx || y != s->by || w != s->w || h != s->h) {
+        layout_backing_view(r[0]);
+        if (s->redraw_bounds) layer_set_needs_display(r);
+    }
+    s->bx = x; s->by = y; s->w = w; s->h = h;
+}
+static void layer_set_position(uint32_t *r)
+{
+    struct layer_state *s = gp(r[0]);
+    s->px = fval(r[2]); s->py = fval(r[3]);
+}
+static void layer_set_anchor(uint32_t *r)
+{
+    struct layer_state *s = gp(r[0]);
+    s->ax = fval(r[2]); s->ay = fval(r[3]);
+}
+static void layer_set_scale(uint32_t *r) { ((struct layer_state *)gp(r[0]))->scale = fval(r[2]); }
+static void layer_scale(uint32_t *r) { ret_float(r, ((struct layer_state *)gp(r[0]))->scale); }
+static void layer_set_opaque(uint32_t *r) { ((struct layer_state *)gp(r[0]))->opaque = (int8_t)r[2] != 0; }
+static void layer_opaque(uint32_t *r) { r[0] = ((struct layer_state *)gp(r[0]))->opaque; }
+static void layer_copy_property(uint32_t *slot, uint32_t value)
+{
+    if (*slot == value) return;
+    uint32_t old = *slot;
+    *slot = ios_objc_send(value, "copy", 0, 0, 0);
+    ios_objc_release(NULL, old);
+}
+static void layer_set_gravity(uint32_t *r) { layer_copy_property(&((struct layer_state *)gp(r[0]))->gravity, r[2]); }
+static void layer_set_min_filter(uint32_t *r) { layer_copy_property(&((struct layer_state *)gp(r[0]))->min_filter, r[2]); }
+static void layer_set_mag_filter(uint32_t *r) { layer_copy_property(&((struct layer_state *)gp(r[0]))->mag_filter, r[2]); }
+static void layer_gravity(uint32_t *r) {
+    uint32_t value = ((struct layer_state *)gp(r[0]))->gravity;
+    r[0] = value ? value : ns_string("resize");
+}
+static void layer_min_filter(uint32_t *r) {
+    uint32_t value = ((struct layer_state *)gp(r[0]))->min_filter;
+    r[0] = value ? value : ns_string("linear");
+}
+static void layer_mag_filter(uint32_t *r) {
+    uint32_t value = ((struct layer_state *)gp(r[0]))->mag_filter;
+    r[0] = value ? value : ns_string("linear");
+}
+static void layer_new(uint32_t *r)
+{
+    uint32_t obj = ios_objc_send(r[0], "alloc", 0, 0, 0);
+    r[0] = ios_objc_autorelease(ios_objc_send(obj, "init", 0, 0, 0));
+}
+/* CALayer's delegate is non-owning. displayLayer: supplies backing contents. */
+static void layer_set_delegate(uint32_t *r) { arm_exec_write32(r[0] + 4, r[2]); }
+static void layer_delegate(uint32_t *r) { r[0] = arm_exec_read32(r[0] + 4); }
+static void layer_display(uint32_t *r)
+{
+    uint32_t delegate = arm_exec_read32(r[0] + 4);
+    uint32_t sel = ios_objc_sel("displayLayer:");
+    if (delegate && ios_objc_responds(ios_objc_isa(delegate), sel))
+        ios_objc_send_sel(delegate, sel, r[0], 0);
 }
 static void view_layerClass(uint32_t *r) { r[0] = ios_objc_class("CALayer"); }
 static void view_scale(uint32_t *r) { r[0] = arm_exec_read32(r[0] + 28); }
 static void view_setScale(uint32_t *r) { arm_exec_write32(r[0] + 28, r[2]); }
+static void view_flag(uint32_t *r, unsigned mask)
+{
+    uint32_t flags = arm_exec_read32(r[0] + 36);
+    arm_exec_write32(r[0] + 36, (int8_t)r[2] ? flags | mask : flags & ~mask);
+}
+static void view_interaction(uint32_t *r) { r[0] = !(arm_exec_read32(r[0]+36) & 4); }
+static void view_setInteraction(uint32_t *r)
+{
+    uint32_t flags = arm_exec_read32(r[0]+36);
+    arm_exec_write32(r[0]+36, (int8_t)r[2] ? flags & ~4u : flags | 4u);
+}
+static void view_hidden(uint32_t *r) { r[0] = (arm_exec_read32(r[0] + 36) & 2) != 0; }
+static void view_setHidden(uint32_t *r) { view_flag(r, 2); }
+static void view_clearsContext(uint32_t *r) { r[0] = arm_exec_read32(r[0] + 36) & 1; }
+static void view_setClearsContext(uint32_t *r) { view_flag(r, 1); }
 static uint32_t the_root;
 static void window_makeKey(uint32_t *r);
 static void layer_class_eagl(uint32_t *r) { r[0] = ios_objc_class("CAEAGLLayer"); }
@@ -303,7 +671,88 @@ static const char *bundle_app_name(void)
     return name;
 }
 static char app_dir_name[256];
-void ios_uikit_set_app_name(const char *name) { snprintf(app_dir_name, sizeof app_dir_name, "%s", name); }
+static plist_t bundle_manifest;
+void ios_uikit_set_bundle(const char *name, plist_t manifest)
+{
+    snprintf(app_dir_name, sizeof app_dir_name, "%s", name);
+    bundle_manifest = manifest;
+    const char *orient = plist_get_string_ptr(plist_dict_get_item(manifest, "UIInterfaceOrientation"), NULL);
+    if (!orient) {
+        plist_t supported = plist_dict_get_item(manifest, "UISupportedInterfaceOrientations~iphone");
+        if (!supported) supported = plist_dict_get_item(manifest, "UISupportedInterfaceOrientations");
+        orient = plist_get_string_ptr(plist_array_get_item(supported, 0), NULL);
+    }
+    static const char *const names[] = { "Portrait", "PortraitUpsideDown", "LandscapeLeft", "LandscapeRight" };
+    interface_orientation = 1;
+    if (orient && !strncmp(orient, "UIInterfaceOrientation", 22))
+        for (unsigned i = 0; i < 4; i++)
+            if (!strcmp(orient + 22, names[i])) interface_orientation = i + 1;
+    char rotation[8];
+    snprintf(rotation, sizeof rotation, "%d", host_orientation());
+    setenv("ANDROID_SCREEN_ORIENTATION", rotation, 1);
+}
+
+extern plist_t ns_property_list(uint32_t);
+extern uint32_t ns_date(double);
+static uint32_t bundle_value(plist_t value)
+{
+    switch (plist_get_node_type(value)) {
+    case PLIST_STRING: return ns_string(plist_get_string_ptr(value, NULL));
+    case PLIST_BOOLEAN: {
+        uint8_t b; plist_get_bool_val(value, &b);
+        return ns_number_int(b);
+    }
+    case PLIST_UINT: {
+        uint64_t n; plist_get_uint_val(value, &n);
+        return ns_number_int(n);
+    }
+    case PLIST_DATE: {
+#ifdef LUNARIA_LEGACY_PLIST_DATE
+        int32_t sec, usec;
+        plist_get_date_val(value,&sec,&usec);
+        return ns_date((double)sec + 978307200.0 + usec / 1000000.0);
+#else
+        int64_t sec;
+        plist_get_unix_date_val(value,&sec);
+        return ns_date((double)sec);
+#endif
+    }
+    case PLIST_REAL: {
+        double number;
+        plist_get_real_val(value, &number);
+        uint32_t bits[2]; memcpy(bits, &number, sizeof bits);
+        return ios_objc_send(ios_objc_class("NSNumber"), "numberWithDouble:", bits[0], bits[1], 0);
+    }
+    case PLIST_DATA: {
+        uint64_t length;
+        const char *p = plist_get_data_ptr(value, &length);
+        return length <= UINT32_MAX ? ns_data(p, length) : 0;
+    }
+    case PLIST_ARRAY: {
+        uint32_t arr = ns_array();
+        for (uint32_t i = 0; i < plist_array_get_size(value); i++) {
+            uint32_t obj = bundle_value(plist_array_get_item(value, i));
+            if (obj) ns_array_add(arr, obj);
+        }
+        return arr;
+    }
+    case PLIST_DICT: {
+        uint32_t dict = ns_dict();
+        plist_dict_iter it = NULL;
+        plist_dict_new_iter(value, &it);
+        for (;;) {
+            char *key = NULL; plist_t v = NULL;
+            plist_dict_next_item(value, it, &key, &v);
+            if (!v) break;
+            ns_dict_set(dict, ns_string(key), bundle_value(v));
+            free(key);
+        }
+        free(it);
+        return dict;
+    }
+    default: return 0;
+    }
+}
 
 static void bundle_main(uint32_t *r)
 {
@@ -316,10 +765,17 @@ static void bundle_path(uint32_t *r)
     snprintf(path, sizeof path, "%s/%s", ios_host_bundle_virtual(), app_dir_name);
     r[0] = ns_string(path);
 }
+static void bundle_executable_path(uint32_t *r)
+{
+    const char *exe=plist_get_string_ptr(plist_dict_get_item(bundle_manifest,"CFBundleExecutable"),NULL);
+    char path[2048];
+    r[0]=exe && snprintf(path,sizeof path,"%s/%s/%s",ios_host_bundle_virtual(),app_dir_name,exe)<(int)sizeof path
+         ? ns_string(path) : 0;
+}
 static void bundle_infoDictionary(uint32_t *r)
 {
     static uint32_t info;
-    if (!info) { info = ns_dict(); ios_objc_retain(info); }
+    if (!info && bundle_manifest) info = ios_objc_retain(bundle_value(bundle_manifest));
     r[0] = info;
 }
 static void bundle_localizedString(uint32_t *r)         /* (key, value, table): fall back to value or key */
@@ -329,22 +785,74 @@ static void bundle_localizedString(uint32_t *r)         /* (key, value, table): 
 
 /* ---- NSUserDefaults ----------------------------------------------------------------------------------- */
 
-static uint32_t defaults_dict(void)
+static plist_t defaults;
+static char defaults_file[2048];
+static int defaults_dirty;
+static int defaults_save(void);
+static void defaults_at_exit(void) { defaults_save(); }
+static void defaults_load(void)
 {
-    static uint32_t dict;
-    if (!dict) { dict = ns_dict(); ios_objc_retain(dict); }
-    return dict;
+    if (defaults) return;
+    atexit(defaults_at_exit);
+    const char *identifier=plist_get_string_ptr(plist_dict_get_item(bundle_manifest,"CFBundleIdentifier"),NULL);
+    if (identifier && !strchr(identifier,'/')) {
+        char path[1200], dir[2048];
+        snprintf(path,sizeof path,"%s/Library/Preferences",ios_host_data_virtual());
+        if (*ios_host_path(path,dir,sizeof dir) && !g_mkdir_with_parents(dir,0700) &&
+            snprintf(defaults_file,sizeof defaults_file,"%s/%s.plist",dir,identifier)<(int)sizeof defaults_file)
+            plist_read_from_file(defaults_file,&defaults,NULL);
+    }
+    if (!defaults || plist_get_node_type(defaults)!=PLIST_DICT) {
+        plist_free(defaults); defaults=plist_new_dict();
+    }
+}
+static int defaults_save(void)
+{
+    if (!defaults_dirty) return 1;
+    char *bytes=NULL; uint32_t n=0;
+    int ok=defaults_file[0] && plist_to_bin(defaults,&bytes,&n)==PLIST_ERR_SUCCESS &&
+           g_file_set_contents(defaults_file,bytes,n,NULL);
+    plist_mem_free(bytes);
+    if (ok) defaults_dirty=0;
+    return ok;
 }
 static void defaults_standard(uint32_t *r)
 {
     static uint32_t d;
-    r[0] = singleton(&d, "NSUserDefaults");
+    defaults_load();
+    r[0]=singleton(&d,"NSUserDefaults");
 }
-static void defaults_objectForKey(uint32_t *r) { r[0] = ns_dict_get(defaults_dict(), r[2]); }
-static void defaults_setObject(uint32_t *r) { ns_dict_set(defaults_dict(), r[3], r[2]); }
-static void defaults_remove(uint32_t *r) { (void)r; }
-static void defaults_integerForKey(uint32_t *r) { r[0] = ios_objc_send(ns_dict_get(defaults_dict(), r[2]), "intValue", 0, 0, 0); }
-
+static void defaults_objectForKey(uint32_t *r)
+{
+    char *key=ns_utf8(r[2]);
+    r[0]=bundle_value(plist_dict_get_item(defaults,key));
+    free(key);
+}
+static void defaults_remove(uint32_t *r)
+{
+    char *key=ns_utf8(r[2]);
+    if (plist_dict_get_item(defaults,key)) {
+        plist_dict_remove_item(defaults,key);
+        defaults_dirty=1;
+    }
+    free(key);
+}
+static void defaults_setObject(uint32_t *r)
+{
+    if (!r[2]) { r[2]=r[3]; defaults_remove(r); return; }
+    plist_t value=ns_property_list(r[2]);
+    if (!value) return;
+    char *key=ns_utf8(r[3]);
+    plist_dict_set_item(defaults,key,value);
+    defaults_dirty=1;
+    free(key);
+}
+static void defaults_sync(uint32_t *r) { r[0]=defaults_save(); }
+static void defaults_integerForKey(uint32_t *r)
+{
+    defaults_objectForKey(r);
+    r[0]=ios_objc_send(r[0],"intValue",0,0,0);
+}
 
 static void tz_local(uint32_t *r) { static uint32_t z; r[0] = singleton(&z, "NSTimeZone"); }
 static void tz_seconds(uint32_t *r)
@@ -362,6 +870,97 @@ static void center_default(uint32_t *r)
 {
     static uint32_t c;
     r[0] = singleton(&c, "NSNotificationCenter");
+}
+extern void arm_exec_free(uint32_t);
+struct observer {
+    uint32_t center, receiver, selector, sender;
+    char *name;
+};
+static struct observer *observers;
+static size_t observer_count, observer_capacity;
+static void center_add(uint32_t *r)
+{
+    if (!r[2] || !r[3]) return;
+    if (observer_count == observer_capacity) {
+        size_t capacity = observer_capacity ? 2*observer_capacity : 16;
+        void *next = realloc(observers,capacity*sizeof *observers);
+        if (!next) return;
+        observers = next; observer_capacity = capacity;
+    }
+    uint32_t name = arm_exec_read32(r[13]);
+    observers[observer_count++] = (struct observer){r[0],r[2],r[3],arm_exec_read32(r[13]+4),
+                                                    name ? ns_utf8(name) : NULL};
+}
+static void center_remove(uint32_t *r)
+{
+    int filtered = r[1] == ios_objc_sel("removeObserver:name:object:");
+    char *name = filtered && r[3] ? ns_utf8(r[3]) : NULL;
+    uint32_t sender = filtered ? arm_exec_read32(r[13]) : 0;
+    for (size_t i=observer_count; i--;) {
+        struct observer *o = observers+i;
+        if (o->center != r[0] || o->receiver != r[2] || (sender && sender != o->sender) ||
+            (name && (!o->name || strcmp(name,o->name)))) continue;
+        free(o->name);
+        observers[i] = observers[--observer_count];
+    }
+    free(name);
+}
+static void center_deliver(uint32_t center, uint32_t name, uint32_t sender, uint32_t info)
+{
+    char *str = ns_utf8(name);
+    struct recipient { uint32_t obj, sel; };
+    struct recipient *list = calloc(observer_count,sizeof *list);
+    size_t count = 0;
+    if (list) for (size_t i=0; i<observer_count; i++) {
+        struct observer *o = observers+i;
+        if (o->center == center && (!o->sender || o->sender == sender) && (!o->name || !strcmp(o->name,str)))
+            list[count++] = (struct recipient){ios_objc_retain(o->receiver),o->selector};
+    }
+    free(str);
+    if (count) {
+        uint32_t note = ios_objc_new_object(ios_objc_class("NSNotification"),0);
+        arm_exec_write32(note+4,ios_objc_retain(name));
+        arm_exec_write32(note+8,ios_objc_retain(sender));
+        arm_exec_write32(note+12,ios_objc_retain(info));
+        for (size_t i=0; i<count; i++) {
+            ios_objc_send_sel(list[i].obj,list[i].sel,note,0);
+            ios_objc_release(NULL,list[i].obj);
+        }
+        ios_objc_release(NULL,note);
+    }
+    free(list);
+}
+static void center_post(uint32_t *r)
+{
+    uint32_t info = r[1] == ios_objc_sel("postNotificationName:object:userInfo:") ? arm_exec_read32(r[13]) : 0;
+    center_deliver(r[0],r[2],r[3],info);
+}
+static void note_dealloc(uint32_t *r)
+{
+    for (unsigned off=4; off<=12; off+=4) ios_objc_release(NULL,arm_exec_read32(r[0]+off));
+    arm_exec_free(r[0]-8);
+}
+static void note_name(uint32_t *r) { r[0]=arm_exec_read32(r[0]+4); }
+static void note_sender(uint32_t *r) { r[0]=arm_exec_read32(r[0]+8); }
+static void note_info(uint32_t *r) { r[0]=arm_exec_read32(r[0]+12); }
+static unsigned orientation_clients;
+static uint32_t orientation_device, physical_orientation;
+static void device_begin_orientation(uint32_t *r)
+{
+    if (!orientation_clients++) orientation_device = r[0];
+}
+static void device_end_orientation(uint32_t *r)
+{
+    if (orientation_clients && !--orientation_clients) physical_orientation = 0;
+}
+static void device_orientation(uint32_t *r) { r[0] = physical_orientation; }
+static void device_orientation_pump(void)
+{
+    if (!orientation_clients || physical_orientation) return;
+    physical_orientation = interface_orientation < 3 ? interface_orientation : 7-interface_orientation;
+    uint32_t center[4]={0};
+    center_default(center);
+    center_deliver(center[0],ns_string("UIDeviceOrientationDidChangeNotification"),orientation_device,0);
 }
 static void locale_preferredLanguages_empty(uint32_t *r) { r[0] = ns_array(); }
 static void locale_preferredLanguages(uint32_t *r)
@@ -608,11 +1207,23 @@ static void perform_afterDelay(uint32_t *r)
     struct timer t = { .target = r[0], .sel = r[2], .arg = r[3], .next = now() + d, .kind = T_PERFORM };
     timer_add(&t, NULL);
 }
-static void runloop_current(uint32_t *r)
+static uint32_t *runloops;
+static size_t runloop_count;
+static uint32_t runloop_for_thread(uint32_t tid)
 {
-    static uint32_t rl;
-    r[0] = singleton(&rl, "NSRunLoop");
+    if (tid >= runloop_count) {
+        size_t n = (size_t)tid + 1;
+        uint32_t *slots = realloc(runloops, n * sizeof *slots);
+        if (!slots) return 0;
+        memset(slots + runloop_count, 0, (n-runloop_count)*sizeof *slots);
+        runloops = slots;
+        runloop_count = n;
+    }
+    return singleton(&runloops[tid], "NSRunLoop");
 }
+static void runloop_current(uint32_t *r) { r[0] = runloop_for_thread(arm_exec_a32_image_tid()); }
+static void runloop_main(uint32_t *r) { r[0] = runloop_for_thread(0); }
+static void connection_pump(uint32_t loop, const char *mode);
 
 /* Run due timers; returns the time until the next one. */
 static double fire_due(void)
@@ -642,19 +1253,26 @@ extern uint32_t ios_gles1_drawable_storage(uint32_t target, int width, int heigh
 extern void ios_gles1_present_blit(uint32_t host_fbo, int w, int h);
 static uint32_t win_host_fbo;
 static int egl_ready;
+extern uintptr_t ios_gles1_create_context(void);
+extern int ios_gles1_select_context(uintptr_t);
 
 static void eagl_alloc(uint32_t *r) { r[0] = ios_objc_new_object(r[0], 0); }
 static void eagl_initWithAPI(uint32_t *r)
 {
     if (!egl_ready) egl_ready = arm_exec_host_egl_init();
     if (!egl_ready) fprintf(stderr, "[ios] no host GL context\n");
+    if (!egl_ready) { r[0] = 0; return; }
+    uintptr_t context = r[2] == 1 ? ios_gles1_create_context() : 0;
+    memcpy(gp(r[0] + 8), &context, sizeof context);
     arm_exec_write32(r[0] + 4, r[2]);
 }
 static uint32_t current_context;
 static void eagl_setCurrent(uint32_t *r)
 {
+    uintptr_t context = 0;
+    if (r[2]) memcpy(&context, gp(r[2] + 8), sizeof context);
+    if (!ios_gles1_select_context(context)) { r[0] = 0; return; }
     current_context = r[2];
-    if (r[2] && !egl_ready) egl_ready = arm_exec_host_egl_init();
     r[0] = 1;
 }
 static void eagl_current(uint32_t *r) { r[0] = current_context; }
@@ -699,6 +1317,191 @@ static void eagl_present(uint32_t *r)
     r[0] = 1;
 }
 
+
+/* CF-style references share the Objective-C retain count. The provider's
+ * release callback owns the bytes until the final image reference is gone. */
+struct cg_provider { uint32_t isa, info, data, size, release; };
+struct cg_image {
+    uint32_t isa, w, h, component_bits, pixel_bits, stride, colorspace, bitmap, provider, decoded, interpolate, intent;
+};
+extern void arm_exec_free(uint32_t);
+extern uint32_t arm_exec_a32_call(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, const uint32_t *, int);
+static void cg_provider_create(uint32_t *r)
+{
+    uint32_t obj = ios_objc_new_object(ios_objc_class("CGDataProvider"), 0);
+    if (obj) {
+        struct cg_provider *p = gp(obj);
+        p->info = r[0]; p->data = r[1]; p->size = r[2]; p->release = r[3];
+    }
+    r[0] = obj;
+}
+static void cg_provider_dealloc(uint32_t *r)
+{
+    struct cg_provider *p = gp(r[0]);
+    if (p->release) arm_exec_a32_call(p->release, p->info, p->data, p->size, 0, NULL, 0);
+    arm_exec_free(r[0] - 8);
+}
+static void cg_device_rgb(uint32_t *r) { r[0] = ios_objc_new_object(ios_objc_class("CGColorSpace"), 0); }
+static void cg_image_create(uint32_t *r)
+{
+    uint32_t *args = gp(r[13]);
+    uint32_t stride = args[0], space = args[1], bitmap = args[2], provider = args[3];
+    if (!provider || !r[0] || !r[1] || !r[2] || !r[3] ||
+        (uint64_t)r[0] * r[3] > (uint64_t)stride * 8 ||
+        (uint64_t)r[1] * stride > ((struct cg_provider *)gp(provider))->size) {
+        r[0] = 0; return;
+    }
+    if (getenv("LUNARIA_TRACE_IOS_DRAW"))
+        fprintf(stderr, "[cg] image %ux%u, component %u pixel %u stride %u bitmap %#x\n",
+                r[0], r[1], r[2], r[3], stride, bitmap);
+    uint32_t obj = ios_objc_new_object(ios_objc_class("CGImage"), 0);
+    if (obj) {
+        struct cg_image *img = gp(obj);
+        img->w = r[0]; img->h = r[1]; img->component_bits = r[2]; img->pixel_bits = r[3];
+        img->stride = stride; img->bitmap = bitmap;
+        img->colorspace = ios_objc_retain(space); img->provider = ios_objc_retain(provider);
+    }
+    r[0] = obj;
+}
+extern unsigned char *luna_overlay_image_decode(const void *, size_t, int *, int *);
+extern void luna_overlay_image_free(unsigned char *);
+extern uint32_t arm_exec_malloc(uint32_t);
+static void cg_image_from_jpeg(uint32_t *r)
+{
+    struct cg_provider *p = r[0] ? gp(r[0]) : NULL;
+    const unsigned char *src = p && p->data ? gp(p->data) : NULL;
+    uint32_t provider = r[0];
+    r[0] = 0;
+    if (!src || p->size < 2 || src[0] != 0xff || src[1] != 0xd8) return;
+    int w, h;
+    unsigned char *rgba = luna_overlay_image_decode(src, p->size, &w, &h);
+    if (!rgba) return;
+    uint64_t size = (uint64_t)w * h * 4;
+    uint32_t data = size <= UINT32_MAX ? arm_exec_malloc((uint32_t)size) : 0;
+    if (data) {
+        if (r[1]) {
+            const float *range = gp(r[1]);
+            for (size_t i = 0; i < size; i += 4)
+                for (unsigned c = 0; c < 3; ++c) {
+                    float lo = range[2*c], hi = range[2*c+1];
+                    rgba[i+c] = (unsigned char)lrintf(fmaxf(0, fminf(255, 255*lo + rgba[i+c]*(hi-lo))));
+                }
+        }
+        memcpy(gp(data), rgba, size);
+        r[0] = ios_objc_new_object(ios_objc_class("CGImage"), 0);
+        if (r[0]) {
+            struct cg_image *img = gp(r[0]);
+            img->decoded = data;
+            img->w = w; img->h = h; img->stride = w * 4;
+            img->pixel_bits = 32; img->component_bits = 8; img->bitmap = 5;
+            img->provider = ios_objc_retain(provider);
+            img->colorspace = ios_objc_new_object(ios_objc_class("CGColorSpace"), 0);
+            img->interpolate = r[2]; img->intent = r[3];
+        } else arm_exec_free(data);
+    }
+    luna_overlay_image_free(rgba);
+}
+struct cg_bitmap { uint32_t isa, data, w, h, stride, format, space, owned; };
+static void cg_bitmap_create(uint32_t *r)
+{
+    uint32_t *stack = gp(r[13]);
+    uint32_t data = r[0], w = r[1], h = r[2], stride = stack[0], format = stack[2];
+    r[0] = 0;
+    unsigned alpha = format & 31;
+    if (!w || !h || r[3] != 8 || !stack[1] || w > UINT32_MAX/4 ||
+        !(alpha == 1 || alpha == 2 || alpha == 5 || alpha == 6)) return;
+    if (!stride && !data) stride = 4*w;
+    if (stride < 4*w || h > UINT32_MAX/stride) return;
+    uint32_t obj = ios_objc_new_object(ios_objc_class("CGContext"), 0);
+    if (!obj) return;
+    struct cg_bitmap *ctx = gp(obj);
+    if (!data) {
+        data = arm_exec_malloc(h*stride);
+        if (!data) { ios_objc_release(NULL, obj); return; }
+        memset(gp(data), 0, h*stride);
+        ctx->owned = 1;
+    }
+    ctx->data = data; ctx->w = w; ctx->h = h; ctx->stride = stride;
+    ctx->format = format; ctx->space = ios_objc_retain(stack[1]);
+    r[0] = obj;
+}
+static void cg_bitmap_dealloc(uint32_t *r)
+{
+    struct cg_bitmap *ctx = gp(r[0]);
+    if (ctx->owned) arm_exec_free(ctx->data);
+    ios_objc_release(NULL, ctx->space);
+    arm_exec_free(r[0]-8);
+}
+/* Canonical component order is RGBA. The byte-order flag applies to
+ * the entire 32-bit pixel after positioning its alpha component. */
+static unsigned cg_channel(unsigned format, unsigned c)
+{
+    unsigned a = format & 31;
+    if (a == 2 || a == 4 || a == 6) c = (c+1)&3;
+    return (format & 0x7000) == 0x2000 ? 3-c : c;
+}
+static void cg_draw_image(uint32_t *r)
+{
+    uint32_t *stack = gp(r[13]);
+    if (!r[0] || !stack[1]) return;
+    struct cg_bitmap *ctx = gp(r[0]);
+    struct cg_image *img = gp(stack[1]);
+    float x = fval(r[1]), y = fval(r[2]), w = fval(r[3]), h = fval(stack[0]);
+    if (!(w > 0 && h > 0) || img->pixel_bits != 32 || img->component_bits != 8) return;
+    const unsigned char *src = gp(img->decoded ? img->decoded : ((struct cg_provider *)gp(img->provider))->data);
+    unsigned char *dst = gp(ctx->data);
+    unsigned sc[4], dc[4];
+    for (unsigned i=0; i<4; i++) { sc[i]=cg_channel(img->bitmap,i); dc[i]=cg_channel(ctx->format,i); }
+    float top = ctx->h-y-h;
+    unsigned left = fminf(ctx->w,fmaxf(0,ceilf(x-0.5f)));
+    unsigned right = fminf(ctx->w,fmaxf(0,ceilf(x+w-0.5f)));
+    unsigned first = fminf(ctx->h,fmaxf(0,ceilf(top-0.5f)));
+    unsigned end = fminf(ctx->h,fmaxf(0,ceilf(top+h-0.5f)));
+    if (left >= right || first >= end) return;
+    /* The JPEG decoder emits opaque RGBA. An unscaled draw into the same
+     * component order has no blending or sampling work. */
+    if (img->decoded && w == img->w && h == img->h && x == floorf(x) &&
+        top == floorf(top) && !memcmp(sc, dc, sizeof sc)) {
+        size_t span = (size_t)(right-left)*4;
+        const unsigned char *from = src + (size_t)(first-top)*img->stride + (size_t)(left-x)*4;
+        unsigned char *to = dst + (size_t)first*ctx->stride + (size_t)left*4;
+        for (unsigned row=first; row<end; row++) {
+            memcpy(to, from, span);
+            to += ctx->stride;
+            from += img->stride;
+        }
+        return;
+    }
+    unsigned sa = img->bitmap & 31, da = ctx->format & 31;
+    for (unsigned row=first; row<end; row++) {
+        unsigned sy = fminf(img->h-1,(row+0.5f-top)*img->h/h);
+        for (unsigned col=left; col<right; col++) {
+            unsigned sx = fminf(img->w-1,(col+0.5f-x)*img->w/w);
+            const unsigned char *s = src + sy*img->stride + sx*4;
+            unsigned char *d = dst + row*ctx->stride + col*4;
+            unsigned alpha = sa >= 1 && sa <= 4 ? s[sc[3]] : 255;
+            for (unsigned i=0; i<3; i++) {
+                unsigned v = s[sc[i]];
+                if (sa==3 || sa==4) v = (v*alpha+127)/255;
+                unsigned out = v + (d[dc[i]]*(255-alpha)+127)/255;
+                d[dc[i]] = out > 255 ? 255 : out;
+            }
+            d[dc[3]] = da>=5 ? 255 : alpha+(d[dc[3]]*(255-alpha)+127)/255;
+        }
+    }
+}
+
+static void cg_image_dealloc(uint32_t *r)
+{
+    struct cg_image *img = gp(r[0]);
+    if (img->decoded) arm_exec_free(img->decoded);
+    ios_objc_release(NULL, img->colorspace);
+    ios_objc_release(NULL, img->provider);
+    arm_exec_free(r[0] - 8);
+}
+static void cg_image_width(uint32_t *r) { r[0] = r[0] ? ((struct cg_image *)gp(r[0]))->w : 0; }
+static void cg_image_height(uint32_t *r) { r[0] = r[0] ? ((struct cg_image *)gp(r[0]))->h : 0; }
+static void cg_release(uint32_t *r) { ios_objc_release(r, r[0]); }
 
 /* ---- system services with no device behind them: reachability, keychain, audio session ------------------- */
 
@@ -778,16 +1581,16 @@ static uint32_t the_touch, the_event, last_tap_ms_x, tap_count;
 static double last_down_time;
 static float last_down_x, last_down_y;
 
-static void touch_location(uint32_t *r)             /* locationInView: -> CGPoint via r12 */
+static void touch_point(uint32_t *r, unsigned offset)
 {
-    arm_exec_write32(r[12], arm_exec_read32(r[0] + 4));
-    arm_exec_write32(r[12] + 4, arm_exec_read32(r[0] + 8));
+    float x = fval(arm_exec_read32(r[0]+offset)), y = fval(arm_exec_read32(r[0]+offset+4));
+    for (uint32_t view = r[2]; view && view != the_window; view = arm_exec_read32(view+20)) {
+        x -= fval(arm_exec_read32(view+4)); y -= fval(arm_exec_read32(view+8));
+    }
+    arm_exec_write32(r[12],fbits(x)); arm_exec_write32(r[12]+4,fbits(y));
 }
-static void touch_previous(uint32_t *r)
-{
-    arm_exec_write32(r[12], arm_exec_read32(r[0] + 12));
-    arm_exec_write32(r[12] + 4, arm_exec_read32(r[0] + 16));
-}
+static void touch_location(uint32_t *r) { touch_point(r,4); }
+static void touch_previous(uint32_t *r) { touch_point(r,12); }
 static void touch_phase(uint32_t *r) { r[0] = arm_exec_read32(r[0] + 20); }
 static void touch_tapCount(uint32_t *r) { r[0] = arm_exec_read32(r[0] + 24); }
 static void touch_view(uint32_t *r) { r[0] = arm_exec_read32(r[0] + 28); }
@@ -798,14 +1601,25 @@ static void touch_timestamp(uint32_t *r)
 }
 static void event_allTouches(uint32_t *r) { r[0] = arm_exec_read32(r[0] + 4); }
 
-static uint32_t find_touch_view(uint32_t view, uint32_t sel)
+static void view_pointInside(uint32_t *r)
 {
-    uint32_t subs = arm_exec_read32(view + 32);
-    for (uint32_t n = subs ? ns_array_count(subs) : 0; n; n--) {        /* topmost first */
-        uint32_t found = find_touch_view(ns_array_at(subs, n - 1), sel);
-        if (found) return found;
+    float x=fval(r[2]), y=fval(r[3]);
+    r[0] = x>=0 && y>=0 && x<fval(arm_exec_read32(r[0]+12)) && y<fval(arm_exec_read32(r[0]+16));
+}
+static void view_hitTest(uint32_t *r)
+{
+    uint32_t view=r[0], event=arm_exec_read32(r[13]);
+    if ((arm_exec_read32(view+36)&6) ||
+        !ios_objc_send(view,"pointInside:withEvent:",r[2],r[3],event)) { r[0]=0; return; }
+    uint32_t subs=arm_exec_read32(view+32);
+    float x=fval(r[2]), y=fval(r[3]);
+    for (uint32_t n=ns_array_count(subs); n; n--) {
+        uint32_t sub=ns_array_at(subs,n-1);
+        float sx=x-fval(arm_exec_read32(sub+4)), sy=y-fval(arm_exec_read32(sub+8));
+        uint32_t hit=ios_objc_send(sub,"hitTest:withEvent:",fbits(sx),fbits(sy),event);
+        if (hit) { r[0]=hit; return; }
     }
-    return ios_objc_imp(view, sel) ? view : 0;
+    r[0]=view;
 }
 
 /* LUNARIA_IOS_TAPS="seconds:x:y;..." (surface pixels): scripted taps for unattended runs. */
@@ -876,6 +1690,7 @@ static void dispatch_pointers(void)
     float x, y;
     int fw = 0, fh = 0;
     while (arm_exec_touch_poll(&action, &x, &y) || scripted_pointer(&action, &x, &y)) {
+        if (getenv("LUNARIA_TRACE_IOS_TOUCH")) fprintf(stderr,"[touch] action=%d x=%g y=%g window=%#x\n",action,x,y,the_window);
         if (!the_window) continue;
         arm_exec_host_fb_size(&fw, &fh);
         float px = fw ? x * SCREEN_W / (float)fw : x, py = fh ? y * SCREEN_H / (float)fh : y;
@@ -913,9 +1728,14 @@ static void dispatch_pointers(void)
         arm_exec_write32(the_touch + 32, (uint32_t)bits);
         arm_exec_write32(the_touch + 36, (uint32_t)(bits >> 32));
         uint32_t sel = ios_objc_sel(name);
-        uint32_t view = find_touch_view(the_window, sel);
-        arm_exec_write32(the_touch + 28, view);
-        if (view) defer_send_sel(view, sel, arm_exec_read32(the_event + 4), the_event);
+        uint32_t view = action == 0 ? ios_objc_send(the_window,"hitTest:withEvent:",fbits(px),fbits(py),the_event) : arm_exec_read32(the_touch+28);
+        arm_exec_write32(the_touch+28,view);
+        while (view && !ios_objc_imp(view,sel)) view = arm_exec_read32(view+20);
+        if (getenv("LUNARIA_TRACE_IOS_TOUCH")) fprintf(stderr,"[touch] %s to %s\n",name,view ? ios_objc_class_name(ios_objc_isa(view)) : "(none)");
+        if (view) {
+            defer_send_sel(view, sel, arm_exec_read32(the_event + 4), the_event);
+            return; /* Deliver this phase before updating the UITouch for the next event. */
+        }
     }
 }
 
@@ -924,10 +1744,18 @@ extern void arm_exec_a32_image_yield(void);
 static double quit_at;
 static void ui_next(uint32_t *r)
 {
+    if (active_selector.ticket) {
+        completed_ticket = active_selector.ticket;
+        ios_objc_release(NULL, active_selector.a0);
+        ios_objc_release(NULL, active_selector.a2);
+        active_selector.ticket = 0;
+    }
     if (!call_desc) call_desc = ios_host_data_alloc(48);
     for (;;) {
+        if (application_state == 1 && call_head == activation_index) application_state = 0;
         if (call_head < call_tail) {
             struct pending *c = &calls[call_head++];
+            if (c->ticket) active_selector = *c;
             uint32_t *d = (uint32_t *)arm_exec_a32_host_ptr(call_desc);
             d[0] = c->fn; d[1] = c->a0; d[2] = c->a1; d[3] = c->a2; d[4] = c->a3; d[5] = d[6] = 0;
             r[0] = call_desc;
@@ -939,8 +1767,14 @@ static void ui_next(uint32_t *r)
             r[0] = 0;
             return;
         }
+        r[0] = ios_dispatch_next();
+        if (r[0]) return;
+        defaults_save();
+        connection_pump(runloop_for_thread(0), "NSDefaultRunLoopMode");
+        device_orientation_pump();
         dispatch_pointers();
         run_layout();
+        layers_flush_display();
         double wait = fire_due();
         ios_audio_pump();
         if (call_head < call_tail) continue;
@@ -967,6 +1801,7 @@ static void f_UIApplicationMain(uint32_t *r)         /* (argc, argv, principalCl
             defer_send(the_delegate, "application:didFinishLaunchingWithOptions:", app, ns_dict());
         else if (ios_objc_responds(cls, ios_objc_sel("applicationDidFinishLaunching:")))
             defer_send(the_delegate, "applicationDidFinishLaunching:", app, 0);
+        activation_index = call_tail;
         if (ios_objc_responds(cls, ios_objc_sel("applicationDidBecomeActive:")))
             defer_send(the_delegate, "applicationDidBecomeActive:", app, 0);
     }
@@ -977,6 +1812,224 @@ static void f_UIApplicationMain(uint32_t *r)         /* (argc, argv, principalCl
     ios_host_jump(ios_host_runner_code(ui_next));
 }
 
+/* URL loading shares the offline network state exposed by reachability. */
+struct url_connection { uint32_t isa, request, delegate, state; };
+struct url_error { uint32_t isa, domain, code; };
+static void connection_complete(uint32_t *r)
+{
+    uint32_t obj=r[0];
+    struct url_connection *c=gp(obj);
+    if (c->state==3) {
+        c->state=2;
+        const char *sel="connection:didFailWithError:";
+        if (ios_objc_responds(ios_objc_isa(c->delegate),ios_objc_sel(sel))) {
+            uint32_t error=ios_objc_new_object(ios_objc_class("NSError"),0);
+            struct url_error *e=gp(error);
+            e->domain=ios_objc_retain(ns_string("NSURLErrorDomain")); e->code=(uint32_t)-1009;
+            ios_objc_send(c->delegate,sel,obj,error,0);
+            ios_objc_release(NULL,error);
+        }
+    }
+    ios_objc_release(NULL,c->delegate); c->delegate=0;
+    ios_objc_release(NULL,obj);
+}
+struct connection_source {
+    struct connection_source *next;
+    uint32_t connection, loop;
+    char mode[];
+};
+static struct connection_source *connection_sources;
+static void connection_schedule(uint32_t *r)
+{
+    if (!r[2] || !r[3]) return;
+    char *mode=ns_utf8(r[3]);
+    for (struct connection_source *s=connection_sources; s; s=s->next)
+        if (s->connection==r[0] && s->loop==r[2] && !strcmp(s->mode,mode)) { free(mode); return; }
+    struct connection_source *s=malloc(sizeof *s+strlen(mode)+1);
+    if (s) {
+        s->next=connection_sources; connection_sources=s;
+        s->connection=r[0]; s->loop=ios_objc_retain(r[2]);
+        strcpy(s->mode,mode);
+    }
+    free(mode);
+}
+static void connection_remove(uint32_t obj, uint32_t loop, const char *mode)
+{
+    struct connection_source **link=&connection_sources;
+    while (*link) {
+        struct connection_source *s=*link;
+        if (s->connection!=obj || (loop && (loop!=s->loop || strcmp(mode,s->mode)))) {
+            link=&s->next; continue;
+        }
+        *link=s->next;
+        ios_objc_release(NULL,s->loop); free(s);
+    }
+}
+static void connection_unschedule(uint32_t *r)
+{
+    char *mode=ns_utf8(r[3]);
+    connection_remove(r[0],r[2],mode);
+    free(mode);
+}
+static void connection_pump(uint32_t loop, const char *mode)
+{
+    for (struct connection_source *s=connection_sources; s; s=s->next) {
+        struct url_connection *c=gp(s->connection);
+        if (c->state!=1 || s->loop!=loop ||
+            (strcmp(s->mode,mode) && strcmp(s->mode,"NSRunLoopCommonModes"))) continue;
+        c->state=3;
+        defer_call(ios_host_make_stub(connection_complete),s->connection,0,0,0);
+    }
+}
+static void connection_start(uint32_t *r)
+{
+    struct url_connection *c=gp(r[0]);
+    if (c->state) return;
+    c->state=1;
+    ios_objc_retain(r[0]);
+    for (struct connection_source *s=connection_sources; s; s=s->next)
+        if (s->connection==r[0]) return;
+    uint32_t args[]={r[0],0,runloop_for_thread(arm_exec_a32_image_tid()),ns_string("NSDefaultRunLoopMode")};
+    connection_schedule(args);
+}
+static void connection_init(uint32_t *r)
+{
+    struct url_connection *c=gp(r[0]);
+    c->request=ios_objc_retain(r[2]); c->delegate=ios_objc_retain(r[3]);
+    if ((uint8_t)arm_exec_read32(r[13])) connection_start(r);
+}
+static void connection_cancel(uint32_t *r)
+{
+    struct url_connection *c=gp(r[0]);
+    uint32_t old=c->state;
+    c->state=2;
+    connection_remove(r[0],0,NULL);
+    if (old==1) ios_objc_release(NULL,r[0]);
+}
+static void connection_dealloc(uint32_t *r)
+{
+    struct url_connection *c=gp(r[0]);
+    connection_remove(r[0],0,NULL);
+    ios_objc_release(NULL,c->request); ios_objc_release(NULL,c->delegate);
+    arm_exec_free(r[0]-8);
+}
+static void fm_volume(uint32_t *r)
+{
+    static const char *const keys[]={"NSFileSystemSize","NSFileSystemFreeSize","NSFileSystemNumber",
+                                     "NSFileSystemNodes","NSFileSystemFreeNodes"};
+    char *path=ns_utf8(r[2]);
+    uint64_t values[5];
+    int result=ios_volume_attributes(path,values);
+    free(path);
+    if (result) {
+        if (r[3]) {
+            uint32_t obj=ios_objc_new_object(ios_objc_class("NSError"),0);
+            struct url_error *e=gp(obj);
+            e->domain=ios_objc_retain(ns_string("NSCocoaErrorDomain"));
+            e->code=result==-2 ? 260 : result==-13 ? 257 : 256;
+            arm_exec_write32(r[3],ios_objc_autorelease(obj));
+        }
+        r[0]=0;
+        return;
+    }
+    uint32_t dict=ns_dict();
+    for (size_t i=0;i<sizeof keys/sizeof *keys;i++) ns_dict_set(dict,ns_string(keys[i]),ns_number_int(values[i]));
+    r[0]=dict;
+}
+static void fm_remove(uint32_t *r)
+{
+    char *path=ns_utf8(r[2]);
+    int result=ios_remove_item(path);
+    free(path);
+    if (result && r[3]) {
+        uint32_t error=ios_objc_new_object(ios_objc_class("NSError"),0);
+        struct url_error *e=gp(error);
+        e->domain=ios_objc_retain(ns_string("NSCocoaErrorDomain"));
+        switch (-result) {
+        case 2: e->code=4; break;
+        case 1: case 13: e->code=513; break;
+        case 30: e->code=642; break;
+        default: e->code=512; break;
+        }
+        arm_exec_write32(r[3],ios_objc_autorelease(error));
+    }
+    r[0]=result==0;
+}
+static void error_code(uint32_t *r) { r[0]=((struct url_error *)gp(r[0]))->code; }
+static void error_domain(uint32_t *r) { r[0]=((struct url_error *)gp(r[0]))->domain; }
+static void error_dealloc(uint32_t *r)
+{
+    ios_objc_release(NULL,((struct url_error *)gp(r[0]))->domain);
+    arm_exec_free(r[0]-8);
+}
+struct pasteboard {
+    struct pasteboard *next;
+    uint32_t obj;
+    char *name, *file;
+    plist_t values;
+};
+static struct pasteboard *boards;
+static struct pasteboard *pasteboard_find(uint32_t obj)
+{
+    for (struct pasteboard *b=boards; b; b=b->next) if (b->obj==obj) return b;
+    return NULL;
+}
+static uint32_t pasteboard_named(const char *name,int create)
+{
+    for (struct pasteboard *b=boards; b; b=b->next)
+        if (!strcmp(b->name,name)) return b->obj;
+    char *dir=g_build_filename(g_get_user_cache_dir(),"lunaria","ios","pasteboards",NULL);
+    char *key=g_compute_checksum_for_string(G_CHECKSUM_SHA256,name,-1);
+    char *file=g_build_filename(dir,key,NULL);
+    g_free(key);
+    if (create) g_mkdir_with_parents(dir,0700);
+    g_free(dir);
+    plist_t values=NULL;
+    if (plist_read_from_file(file,&values,NULL)!=PLIST_ERR_SUCCESS ||
+        plist_get_node_type(values)!=PLIST_DICT) {
+        plist_free(values);
+        if (!create) { g_free(file); return 0; }
+        values=plist_new_dict();
+    }
+    struct pasteboard *b=calloc(1,sizeof *b);
+    b->file=file; b->name=strdup(name); b->values=values;
+    b->obj=ios_objc_new_object(ios_objc_class("UIPasteboard"),0);
+    b->next=boards; boards=b;
+    return b->obj;
+}
+static void board_named(uint32_t *r)
+{
+    if (!r[2]) { r[0]=0; return; }
+    char *name=ns_utf8(r[2]);
+    r[0]=pasteboard_named(name,(uint8_t)r[3]!=0);
+    free(name);
+}
+static void board_general(uint32_t *r) { r[0]=pasteboard_named("com.apple.UIKit.pboard.general",1); }
+static void board_data(uint32_t *r)
+{
+    struct pasteboard *b=pasteboard_find(r[0]);
+    char *type=ns_utf8(r[2]);
+    plist_t value=b ? plist_dict_get_item(b->values,type) : NULL;
+    uint64_t n=0;
+    const char *p=value ? plist_get_data_ptr(value,&n) : NULL;
+    r[0]=p && n<=UINT32_MAX ? ns_data(p,n) : 0;
+    free(type);
+}
+static void board_set_data(uint32_t *r)
+{
+    struct pasteboard *b=pasteboard_find(r[0]);
+    if (!b || !r[3]) return;
+    char *type=ns_utf8(r[3]);
+    uint32_t n=0;
+    const uint8_t *bytes=ns_data_bytes(r[2],&n);
+    if (r[2]) plist_dict_set_item(b->values,type,plist_new_data((const char *)bytes,n));
+    else plist_dict_remove_item(b->values,type);
+    free(type);
+    char *buf=NULL;
+    if (plist_to_bin(b->values,&buf,&n)==PLIST_ERR_SUCCESS)
+        g_file_set_contents(b->file,buf,n,NULL);
+    plist_mem_free(buf);
+}
 /* ---- tables -------------------------------------------------------------------------------------------------------- */
 
 static const struct ios_method methods[] = {
@@ -990,25 +2043,69 @@ static const struct ios_method methods[] = {
     { "UITouch", "-view", touch_view },
     { "UITouch", "-timestamp", touch_timestamp },
     { "UIEvent", "-allTouches", event_allTouches },
+    { "NSObject", "-performSelectorOnMainThread:withObject:waitUntilDone:", perform_on_main },
+    { "SKPaymentQueue", "+defaultQueue", payment_default },
+    { "SKPaymentQueue", "+canMakePayments", ret_zero },
+    { "SKPaymentQueue", "-transactions", payment_transactions },
+    { "SKPaymentQueue", "-addTransactionObserver:", payment_add_observer },
+    { "SKPaymentQueue", "-removeTransactionObserver:", payment_remove_observer },
+    { "UIPasteboard", "+pasteboardWithName:create:", board_named },
+    { "UIPasteboard", "+generalPasteboard", board_general },
+    { "UIPasteboard", "-setPersistent:", nop }, /* deprecated and ignored since iOS 10 */
+    { "UIPasteboard", "-dataForPasteboardType:", board_data },
+    { "UIPasteboard", "-setData:forPasteboardType:", board_set_data },
+    { "NSURLConnection", "-initWithRequest:delegate:startImmediately:", connection_init },
+    { "NSURLConnection", "-scheduleInRunLoop:forMode:", connection_schedule },
+    { "NSURLConnection", "-unscheduleFromRunLoop:forMode:", connection_unschedule },
+    { "NSURLConnection", "-start", connection_start },
+    { "NSURLConnection", "-cancel", connection_cancel },
+    { "NSURLConnection", "-dealloc", connection_dealloc },
+    { "NSError", "-code", error_code },
+    { "NSError", "-domain", error_domain },
+    { "NSError", "-dealloc", error_dealloc },
+    { "NSThread", "+isMainThread", thread_is_main },
     { "UIApplication", "+sharedApplication", app_shared },
+    { "UIApplication", "-setApplicationSupportsShakeToEdit:", app_set_shake_to_edit },
+    { "UIApplication", "-applicationSupportsShakeToEdit", app_shake_to_edit },
     { "UIApplication", "-setDelegate:", app_setDelegate },
+    { "UIApplication", "-applicationState", app_state },
     { "UIApplication", "-delegate", app_delegate },
     { "UIApplication", "-keyWindow", app_keyWindow },
     { "UIApplication", "-statusBarOrientation", app_orientation },
-    { "UIApplication", "-setStatusBarHidden:", nop },
+    { "UIApplication", "-setStatusBarHidden:", app_set_bar_hidden },
+    { "UIApplication", "-setStatusBarHidden:withAnimation:", app_set_bar_hidden },
+    { "UIApplication", "-setStatusBarHidden:animated:", app_set_bar_hidden },
+    { "UIApplication", "-isStatusBarHidden", app_bar_hidden },
+    { "UIApplication", "-setStatusBarStyle:animated:", app_set_bar_style },
+    { "UIApplication", "-setStatusBarStyle:", app_set_bar_style },
+    { "UIApplication", "-statusBarStyle", app_bar_style },
     { "UIApplication", "-setIdleTimerDisabled:", nop },
-    { "UIApplication", "-setStatusBarOrientation:", nop },
+    { "UIApplication", "-setStatusBarOrientation:", app_set_orientation },
+    { "UIApplication", "-setStatusBarOrientation:animated:", app_set_orientation },
     { "UIApplication", "-registerForRemoteNotificationTypes:", nop },
     { "UIApplication", "-openURL:", ret_zero },
     { "UIScreen", "+mainScreen", screen_main },
     { "UIScreen", "-bounds", screen_bounds },
     { "UIScreen", "-applicationFrame", screen_bounds },
     { "UIScreen", "-scale", screen_scale },
+    { "UIScreen", "-nativeScale", screen_scale },
+    { "CMMotionManager", "-setAccelerometerUpdateInterval:", motion_set_accel_interval },
+    { "CMMotionManager", "-accelerometerUpdateInterval", motion_accel_interval },
     { "UIDevice", "+currentDevice", device_current },
     { "UIDevice", "-systemVersion", device_systemVersion },
+    { "UIDevice", "-setBatteryMonitoringEnabled:", device_set_battery_monitoring },
+    { "UIDevice", "-isBatteryMonitoringEnabled", device_battery_monitoring },
+    { "UIDevice", "-batteryLevel", device_battery_level },
+    { "UIDevice", "-batteryState", ret_zero },
+    /* A device without a proximity sensor always reports monitoring disabled. */
+    { "UIDevice", "-setProximityMonitoringEnabled:", nop },
+    { "UIDevice", "-isProximityMonitoringEnabled", ret_zero },
+    { "UIDevice", "-proximityState", ret_zero },
     { "UIDevice", "-model", device_model },
     { "UIDevice", "-userInterfaceIdiom", device_idiom },
-    { "UIDevice", "-beginGeneratingDeviceOrientationNotifications", nop },
+    { "UIDevice", "-beginGeneratingDeviceOrientationNotifications", device_begin_orientation },
+    { "UIDevice", "-endGeneratingDeviceOrientationNotifications", device_end_orientation },
+    { "UIDevice", "-orientation", device_orientation },
     { "NSString", "-compare:options:", str_compare_options },
 
     { "UIView", "+alloc", view_alloc },
@@ -1016,8 +2113,16 @@ static const struct ios_method methods[] = {
     { "UIView", "-init", view_init },
     { "UIView", "-initWithFrame:", view_initWithFrame },
     { "UIView", "-frame", view_frame },
+    { "UIView", "-convertRect:toView:", view_convertRect },
+    { "UIView", "-convertRect:fromView:", view_convertRect },
+    { "UIView", "-hitTest:withEvent:", view_hitTest },
+    { "UIView", "-pointInside:withEvent:", view_pointInside },
     { "UIView", "-bounds", view_bounds },
     { "UIView", "-setFrame:", view_setFrame },
+    { "UIView", "-autoresizesSubviews", view_autoresizes },
+    { "UIView", "-setAutoresizesSubviews:", view_setAutoresizes },
+    { "UIView", "-autoresizingMask", view_autoresizingMask },
+    { "UIView", "-setAutoresizingMask:", view_setAutoresizingMask },
     { "UIView", "-addSubview:", view_addSubview },
     { "UIView", "-subviews", view_subviews },
     { "UIView", "-superview", view_superview },
@@ -1025,8 +2130,11 @@ static const struct ios_method methods[] = {
     { "UIView", "-layer", view_layer },
     { "UIView", "-contentScaleFactor", view_scale },
     { "UIView", "-setContentScaleFactor:", view_setScale },
+    { "UIView", "-clearsContextBeforeDrawing", view_clearsContext },
+    { "UIView", "-setClearsContextBeforeDrawing:", view_setClearsContext },
     { "UIView", "-setOpaque:", nop },
-    { "UIView", "-setHidden:", nop },
+    { "UIView", "-setHidden:", view_setHidden },
+    { "UIView", "-isHidden", view_hidden },
     { "UIView", "-setAlpha:", nop },
     { "UIView", "-setBackgroundColor:", nop },
     { "UIView", "-setMultipleTouchEnabled:", nop },
@@ -1040,7 +2148,8 @@ static const struct ios_method methods[] = {
     { "UIView", "-setAutocapitalizationType:", nop },
     { "UIView", "-setAutocorrectionType:", nop },
     { "UIView", "-setKeyboardType:", nop },
-    { "UIView", "-setUserInteractionEnabled:", nop },
+    { "UIView", "-setUserInteractionEnabled:", view_setInteraction },
+    { "UIView", "-isUserInteractionEnabled", view_interaction },
     { "UIImageView", "-setImage:", nop },
     { "UIImageView", "-initWithImage:", view_init },
     { "UIImage", "+imageNamed:", color_any },
@@ -1052,6 +2161,7 @@ static const struct ios_method methods[] = {
     { "EAGLContext", "-presentRenderbuffer:", eagl_present },
     { "UIWindow", "-makeKeyAndVisible", window_makeKey },
     { "UIWindow", "-setRootViewController:", window_setRoot },
+    { "UIViewController", "-interfaceOrientation", app_orientation },
     { "UIViewController", "-viewDidLoad", nop },
     { "UIViewController", "-viewWillAppear:", nop },
     { "UIViewController", "-viewDidAppear:", nop },
@@ -1066,13 +2176,47 @@ static const struct ios_method methods[] = {
     { "UIViewController", "-setView:", vc_setView },
     { "UIViewController", "-view", vc_view },
     { "UIViewController", "-initWithNibName:bundle:", ret_self },
-    { "CALayer", "-setOpaque:", nop },
+    { "CGContext", "-dealloc", cg_bitmap_dealloc },
+    { "CGImage", "-dealloc", cg_image_dealloc },
+    { "CGDataProvider", "-dealloc", cg_provider_dealloc },
+    { "CALayer", "+layer", layer_new },
+    { "CALayer", "-setDelegate:", layer_set_delegate },
+    { "CALayer", "-delegate", layer_delegate },
+    { "CALayer", "-display", layer_display },
+    { "CALayer", "-setNeedsDisplay", layer_set_needs_display },
+    { "CALayer", "-needsDisplay", layer_needs_display },
+    { "CALayer", "-setNeedsDisplayOnBoundsChange:", layer_set_redraw_bounds },
+    { "CALayer", "-needsDisplayOnBoundsChange", layer_redraw_bounds },
+    { "CALayer", "-init", layer_init },
+    { "CALayer", "-addSublayer:", layer_add },
+    { "CALayer", "-removeFromSuperlayer", layer_remove },
+    { "CALayer", "-superlayer", layer_parent },
+    { "CALayer", "-sublayers", layer_children },
+    { "CALayer", "-contents", layer_contents },
+    { "CALayer", "-setContents:", layer_set_contents },
+    { "CALayer", "-frame", layer_frame },
+    { "CALayer", "-setFrame:", layer_set_frame },
+    { "CALayer", "-bounds", layer_bounds },
+    { "CALayer", "-setBounds:", layer_set_bounds },
+    { "CALayer", "-setPosition:", layer_set_position },
+    { "CALayer", "-setAnchorPoint:", layer_set_anchor },
+    { "CALayer", "-setContentsGravity:", layer_set_gravity },
+    { "CALayer", "-contentsGravity", layer_gravity },
+    { "CALayer", "-setMinificationFilter:", layer_set_min_filter },
+    { "CALayer", "-minificationFilter", layer_min_filter },
+    { "CALayer", "-setMagnificationFilter:", layer_set_mag_filter },
+    { "CALayer", "-magnificationFilter", layer_mag_filter },
+    { "CALayer", "-setContentsScale:", layer_set_scale },
+    { "CALayer", "-contentsScale", layer_scale },
+    { "CALayer", "-setOpaque:", layer_set_opaque },
+    { "CALayer", "-isOpaque", layer_opaque },
     { "CAEAGLLayer", "-setDrawableProperties:", nop },
     { "UIColor", "+whiteColor", color_any },
     { "UIColor", "+blackColor", color_any },
     { "UIColor", "+clearColor", color_any },
 
     { "NSBundle", "+mainBundle", bundle_main },
+    { "NSBundle", "-executablePath", bundle_executable_path },
     { "NSBundle", "-bundlePath", bundle_path },
     { "NSBundle", "-infoDictionary", bundle_infoDictionary },
     { "NSBundle", "-objectForInfoDictionaryKey:", ret_zero },
@@ -1082,20 +2226,29 @@ static const struct ios_method methods[] = {
     { "NSUserDefaults", "-integerForKey:", defaults_integerForKey },
     { "NSUserDefaults", "-setObject:forKey:", defaults_setObject },
     { "NSUserDefaults", "-removeObjectForKey:", defaults_remove },
-    { "NSUserDefaults", "-synchronize", ret_one },
+    { "NSUserDefaults", "-synchronize", defaults_sync },
+    { "NSNotification", "-dealloc", note_dealloc },
+    { "NSNotification", "-name", note_name },
+    { "NSNotification", "-object", note_sender },
+    { "NSNotification", "-userInfo", note_info },
+    { "NSNotificationCenter", "-removeObserver:", center_remove },
+    { "NSNotificationCenter", "-postNotificationName:object:userInfo:", center_post },
     { "NSNotificationCenter", "+defaultCenter", center_default },
-    { "NSNotificationCenter", "-addObserver:selector:name:object:", nop },
-    { "NSNotificationCenter", "-removeObserver:name:object:", nop },
-    { "NSNotificationCenter", "-postNotificationName:object:", nop },
+    { "NSNotificationCenter", "-addObserver:selector:name:object:", center_add },
+    { "NSNotificationCenter", "-removeObserver:name:object:", center_remove },
+    { "NSNotificationCenter", "-postNotificationName:object:", center_post },
     { "NSTimeZone", "+localTimeZone", tz_local },
     { "NSTimeZone", "+systemTimeZone", tz_local },
     { "NSTimeZone", "-secondsFromGMT", tz_seconds },
     { "NSTimeZone", "-name", tz_name },
     { "NSLocale", "+preferredLanguages", locale_preferredLanguages },
+    { "NSLocale", "+currentLocale", locale_current },
     { "NSLocale", "+autoupdatingCurrentLocale", locale_current },
     { "NSFileManager", "+defaultManager", fm_default },
     { "NSFileManager", "-fileExistsAtPath:", fm_fileExists },
     { "NSFileManager", "-createFileAtPath:contents:attributes:", fm_createFile },
+    { "NSFileManager", "-attributesOfFileSystemForPath:error:", fm_volume },
+    { "NSFileManager", "-removeItemAtPath:error:", fm_remove },
     { "NSFileManager", "-createDirectoryAtPath:withIntermediateDirectories:attributes:error:", fm_createDirectory },
     { "NSFileHandle", "+fileHandleForReadingAtPath:", fh_reading },
     { "NSFileHandle", "+fileHandleForUpdatingAtPath:", fh_updating },
@@ -1119,7 +2272,7 @@ static const struct ios_method methods[] = {
     { "CADisplayLink", "-addToRunLoop:forMode:", nop },
     { "CADisplayLink", "-invalidate", timer_invalidate },
     { "NSRunLoop", "+currentRunLoop", runloop_current },
-    { "NSRunLoop", "+mainRunLoop", runloop_current },
+    { "NSRunLoop", "+mainRunLoop", runloop_main },
     { "NSObject", "-performSelector:withObject:afterDelay:", perform_afterDelay },
 };
 
@@ -1127,13 +2280,32 @@ void ios_uikit_init(void)
 {
     (void)layer_class_eagl; (void)main_bundle_path; (void)bundle_app_name; (void)ret_self;
     ios_objc_add_methods(methods, sizeof methods / sizeof *methods);
+    ios_objc_set_instance_size("CGDataProvider", sizeof(struct cg_provider));
+    ios_objc_set_instance_size("CGContext", sizeof(struct cg_bitmap));
+    ios_objc_set_instance_size("CGImage", sizeof(struct cg_image));
+    ios_objc_set_instance_size("CGColorSpace", 4);
+    ios_objc_set_instance_size("CALayer", sizeof(struct layer_state));
     ios_objc_set_instance_size("UIView", VIEW_SIZE);
     ios_objc_set_instance_size("UIViewController", 16);
+    ios_objc_set_instance_size("NSURLConnection",sizeof(struct url_connection));
+    ios_objc_set_instance_size("NSError",sizeof(struct url_error));
     ios_objc_set_instance_size("UIApplication", 16);
+    ios_objc_set_instance_size("NSNotification",16);
     ios_objc_set_instance_size("EAGLContext", 16);
+    ios_objc_set_instance_size("CMMotionManager", 12);
     ios_objc_set_instance_size("UITouch", 48);
     ios_objc_set_instance_size("UIEvent", 16);
     ios_objc_set_instance_size("NSFileHandle", 8);
+    static const char *const cg_names[] = {
+        "_CGDataProviderCreateWithData", "_CGDataProviderRelease", "_CGColorSpaceCreateDeviceRGB",
+        "_CGColorSpaceRelease", "_CGImageCreate", "_CGImageRelease", "_CGImageGetWidth", "_CGImageGetHeight", "_CGImageCreateWithJPEGDataProvider",
+        "_CGBitmapContextCreate", "_CGContextDrawImage", "_CGContextRelease"
+    };
+    static const ios_host_fn_t cg_fns[] = {
+        cg_provider_create, cg_release, cg_device_rgb, cg_release, cg_image_create, cg_release, cg_image_width, cg_image_height, cg_image_from_jpeg,
+        cg_bitmap_create, cg_draw_image, cg_release
+    };
+    ios_host_add_functions(cg_names, cg_fns, sizeof cg_names / sizeof *cg_names);
     static const char *const sys_names[] = { "_SCNetworkReachabilityCreateWithAddress", "_SCNetworkReachabilityCreateWithName",
         "_SCNetworkReachabilityGetFlags", "_SCNetworkReachabilityScheduleWithRunLoop", "_SCNetworkReachabilityUnscheduleFromRunLoop",
         "_SCNetworkReachabilitySetCallback", "_SecItemCopyMatching", "_SecItemAdd", "_SecItemDelete",

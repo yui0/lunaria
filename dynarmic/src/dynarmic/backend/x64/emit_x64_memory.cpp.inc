@@ -373,6 +373,7 @@ void AxxEmitX64::EmitExclusiveReadMemoryInline(AxxEmitContext& ctx, IR::Inst* in
     const auto wrapped_fn = read_fallbacks[ordered][FastmemFallbackSizeIndex(bitsize)][vaddr.getIdx()][value_idx];
 
     EmitExclusiveLock(code, conf, tmp, tmp2.cvt32(), vaddr);
+    EmitExclusiveRecordGeneration<AxxUserConfig, AxxJitState>(code, conf, tmp, tmp2.cvt32());
 
     code.mov(code.byte[r15 + offsetof(AxxJitState, exclusive_state)], u8(1));
     code.mov(tmp, mcl::bit_cast<u64>(GetExclusiveMonitorAddressPointer(conf.global_monitor, conf.processor_id)));
@@ -460,14 +461,27 @@ void AxxEmitX64::EmitExclusiveWriteMemoryInline(AxxEmitContext& ctx, IR::Inst* i
 
     SharedLabel end = GenSharedLabel();
 
-    code.mov(tmp, mcl::bit_cast<u64>(GetExclusiveMonitorAddressPointer(conf.global_monitor, conf.processor_id)));
     code.mov(status, u32(1));
     code.cmp(code.byte[r15 + offsetof(AxxJitState, exclusive_state)], u8(0));
     code.je(*end, code.T_NEAR);
-    code.cmp(qword[tmp], vaddr);
-    code.jne(*end, code.T_NEAR);
-
-    EmitExclusiveTestAndClear(code, conf, vaddr, tmp, rax);
+    if (conf.HasOptimization(OptimizationFlag::Unsafe_IgnoreGlobalMonitor)) {
+        // `tmp` still holds the stripe (EmitExclusiveLock left it there).
+        // The reservation stands if this processor recorded this address and
+        // no store-exclusive to the stripe has run since; letting this one
+        // proceed ends every other reservation of the stripe in one store.
+        code.mov(rax, mcl::bit_cast<u64>(GetExclusiveMonitorAddressPointer(conf.global_monitor, conf.processor_id)));
+        code.cmp(qword[rax], vaddr);
+        code.jne(*end, code.T_NEAR);
+        code.mov(eax, dword[tmp + offsetof(ExclusiveStripe, gen)]);
+        code.cmp(eax, dword[r15 + offsetof(AxxJitState, exclusive_gen)]);
+        code.jne(*end, code.T_NEAR);
+        code.inc(dword[tmp + offsetof(ExclusiveStripe, gen)]);
+    } else {
+        code.mov(tmp, mcl::bit_cast<u64>(GetExclusiveMonitorAddressPointer(conf.global_monitor, conf.processor_id)));
+        code.cmp(qword[tmp], vaddr);
+        code.jne(*end, code.T_NEAR);
+        EmitExclusiveTestAndClear(code, conf, vaddr, tmp, rax);
+    }
 
     code.mov(code.byte[r15 + offsetof(AxxJitState, exclusive_state)], u8(0));
     code.mov(tmp, mcl::bit_cast<u64>(GetExclusiveMonitorValuePointer(conf.global_monitor, conf.processor_id)));

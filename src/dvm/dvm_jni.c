@@ -219,13 +219,11 @@ static void remember_wrapper(uint32_t host, dvm_ref ref)
 }
 
 /* Does `host` still name `ref`?  A released handle slot is recycled for the
- * next object, and a wrapper left behind would then answer for it.  An object
- * bound without a wrapper has nothing to compare and is taken as current. */
+ * next object. Only the recorded object and generation establish identity. */
 static bool wrapper_current(JNIEnv *env, uint32_t host, dvm_ref ref)
 {
   struct dvm_wrapper *slot = wrapper_slot(g_wrappers, g_wrapper_cap, host);
-  if (!slot || slot->host != host) return true;
-  return slot->ref == ref &&
+  return slot && slot->host == host && slot->ref == ref &&
          slot->epoch == jvm_handle_epoch(jnienv_get_jvm(env), (jobject)(uintptr_t)host);
 }
 
@@ -597,6 +595,7 @@ static dvm_ref host_array_to_dvm(struct dvm *vm, JNIEnv *env, jobject o)
     if (ao) {
       /* The identity-bound VM array outlives the native return local. */
       ao->host_handle = (uint32_t)(uintptr_t)(*env)->NewGlobalRef(env,o);
+      remember_wrapper(ao->host_handle, r);
     }
     return r;
   }
@@ -1946,6 +1945,10 @@ static bool hook_call_native(void *user, struct dvm *vm, const char *class_name,
   if (!g_guest_native || !current_env()) return false;
 
   JNIEnv *env = current_env();
+  /* Receiver and argument conversion creates JNI locals before the guest
+   * native frame opens. Release those locals when this invocation returns,
+   * including NewLocalRef for objects that already have a host binding. */
+  if ((*env)->PushLocalFrame(env, nargs + 1) != JNI_OK) return false;
   struct bridge_frame frame = { .prev = g_bridge_frame };
   g_bridge_frame = &frame;
 
@@ -1986,6 +1989,13 @@ static bool hook_call_native(void *user, struct dvm *vm, const char *class_name,
     const char *fn = args[1].l ? dvm_string_utf8(vm, args[1].l) : "?";
     fprintf(stderr, "[unity-msg] %s.%s(%u bytes): %.*s\n", go ? go : "?", fn ? fn : "?",
             blen, blen > 120 ? 120 : (int)blen, bytes ? (const char *)bytes : "");
+    /* Who sent it: the Java call chain of the sending thread, innermost first. */
+    const struct dvm_call_frame *f = vm->invoke_frame;
+    for (int shown = 0; f && shown < 12; f = f->previous, ++shown) {
+      const struct dvm_method *fm = f->method;
+      if (fm) fprintf(stderr, "[unity-msg]     #%d %s.%s%s\n", shown,
+                      fm->cls ? fm->cls->name : "?", fm->name, fm->sig ? fm->sig : "");
+    }
   }
   if (dvm__env("LUNARIA_TOUCH_DIAG") && !strcmp(method, "nativeInjectEvent") && nargs) {
     lunaria_touch_event event = {0};
@@ -2006,6 +2016,7 @@ static bool hook_call_native(void *user, struct dvm *vm, const char *class_name,
     for (int i = 0; i < LUNARIA_JNI_MAX_ARGS; ++i)
       if (array_roots[i]) (*env)->DeleteGlobalRef(env, array_roots[i]);
     bridge_end(vm, env, &frame);
+    (*env)->PopLocalFrame(env, NULL);
     return false;
   }
   if (dvm__env("LUNARIA_TOUCH_DIAG") && !strcmp(method, "nativeInjectEvent"))
@@ -2068,6 +2079,7 @@ static bool hook_call_native(void *user, struct dvm *vm, const char *class_name,
     break;
   }
   bridge_end(vm, env, &frame);
+  (*env)->PopLocalFrame(env, NULL);
   return true;
 }
 

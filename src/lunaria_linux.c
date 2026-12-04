@@ -376,6 +376,15 @@ int luna_os_executable_path(char *buf, size_t bufsz)
   return 0;
 }
 
+int luna_os_resource_dir(char *buf, size_t bufsz)
+{
+  if (luna_os_executable_path(buf, bufsz)) return -1;
+  char *slash = strrchr(buf, '/');
+  if (!slash) { errno = ENOENT; return -1; }
+  *slash = '\0';
+  return 0;
+}
+
 int luna_os_symbol_is_function(void *address)
 {
   Dl_info info;
@@ -488,6 +497,17 @@ void luna_os_tune_allocator(void)
   mallopt(M_TRIM_THRESHOLD, 256 << 20);
   mallopt(M_TOP_PAD, 16 << 20);
 #endif
+}
+
+int luna_os_current_cpu(void)
+{
+  return sched_getcpu();
+}
+
+int luna_os_sync_all(void)
+{
+  sync();
+  return 0;
 }
 
 int luna_os_cpu_count(void)

@@ -1488,32 +1488,77 @@ void EmitX64::EmitSignExtendWordToLong(EmitContext& ctx, IR::Inst* inst) {
     ctx.reg_alloc.DefineValue(inst, result);
 }
 
-void EmitX64::EmitZeroExtendByteToWord(EmitContext& ctx, IR::Inst* inst) {
+/* Whether `value` is already zero-extended to at least 32 bits, with nothing
+ * set above the `bits` its type carries.  A load narrower than 32 bits is
+ * emitted as MOVZX and a 32-bit one as MOV r32, which zeroes the upper half;
+ * a zero-extension produces the same.  Extending such a value again is a
+ * register-to-register move on every load a guest makes of a byte, a halfword
+ * or a word -- one of the most common shapes there is. */
+bool IsZeroExtendedBelow(const IR::Value& value, size_t bits) {
+    if (value.IsImmediate()) {
+        return false;
+    }
+    switch (value.GetInst()->GetOpcode()) {
+    case IR::Opcode::A32ReadMemory8:
+    case IR::Opcode::A64ReadMemory8:
+    case IR::Opcode::A64ExclusiveReadMemory8:
+    case IR::Opcode::ZeroExtendByteToWord:
+    case IR::Opcode::ZeroExtendByteToLong:
+        return true;
+    case IR::Opcode::A32ReadMemory16:
+    case IR::Opcode::A64ReadMemory16:
+    case IR::Opcode::A64ExclusiveReadMemory16:
+    case IR::Opcode::ZeroExtendHalfToWord:
+    case IR::Opcode::ZeroExtendHalfToLong:
+        return bits >= 16;
+    case IR::Opcode::A32ReadMemory32:
+    case IR::Opcode::A64ReadMemory32:
+    case IR::Opcode::A64ExclusiveReadMemory32:
+        return bits >= 32;
+    default:
+        return false;
+    }
+}
+
+static void EmitZeroExtendNarrow(EmitContext& ctx, IR::Inst* inst, size_t bits, BlockOfCode& code) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    if (IsZeroExtendedBelow(inst->GetArg(0), bits)) {
+        ctx.reg_alloc.DefineValue(inst, args[0]);
+        return;
+    }
     const Xbyak::Reg64 result = ctx.reg_alloc.UseScratchGpr(args[0]);
-    code.movzx(result.cvt32(), result.cvt8());
+    if (bits == 8) {
+        code.movzx(result.cvt32(), result.cvt8());
+    } else {
+        code.movzx(result.cvt32(), result.cvt16());
+    }
     ctx.reg_alloc.DefineValue(inst, result);
 }
 
+void EmitX64::EmitZeroExtendByteToWord(EmitContext& ctx, IR::Inst* inst) {
+    EmitZeroExtendNarrow(ctx, inst, 8, code);
+}
+
 void EmitX64::EmitZeroExtendHalfToWord(EmitContext& ctx, IR::Inst* inst) {
-    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
-    const Xbyak::Reg64 result = ctx.reg_alloc.UseScratchGpr(args[0]);
-    code.movzx(result.cvt32(), result.cvt16());
-    ctx.reg_alloc.DefineValue(inst, result);
+    EmitZeroExtendNarrow(ctx, inst, 16, code);
 }
 
 void EmitX64::EmitZeroExtendByteToLong(EmitContext& ctx, IR::Inst* inst) {
     // x64 zeros upper 32 bits on a 32-bit move
-    EmitZeroExtendByteToWord(ctx, inst);
+    EmitZeroExtendNarrow(ctx, inst, 8, code);
 }
 
 void EmitX64::EmitZeroExtendHalfToLong(EmitContext& ctx, IR::Inst* inst) {
     // x64 zeros upper 32 bits on a 32-bit move
-    EmitZeroExtendHalfToWord(ctx, inst);
+    EmitZeroExtendNarrow(ctx, inst, 16, code);
 }
 
 void EmitX64::EmitZeroExtendWordToLong(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    if (IsZeroExtendedBelow(inst->GetArg(0), 32)) {
+        ctx.reg_alloc.DefineValue(inst, args[0]);
+        return;
+    }
     const Xbyak::Reg64 result = ctx.reg_alloc.UseScratchGpr(args[0]);
     code.mov(result.cvt32(), result.cvt32());  // x64 zeros upper 32 bits on a 32-bit move
     ctx.reg_alloc.DefineValue(inst, result);

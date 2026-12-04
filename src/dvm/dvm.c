@@ -6562,6 +6562,17 @@ void dvm_gil_release(struct dvm *vm)
     const unsigned long long held = gil_ns_since(&g_gil_held_since, &now);
     atomic_fetch_add_explicit(&g_gil_held_ns, held, memory_order_relaxed);
     gil_prof_account(vm, held);
+    /* A hold this long starves every other Java thread and every guest JNI call.
+     * Name what was running so the cause is in the log, not a guess. */
+    if (held > 300000000ull && vm->ncallstack > 0 && vm->ncallstack <= 128) {
+      const struct dvm_method *top = vm->callstack[vm->ncallstack - 1];
+      const struct dvm_method *root = vm->callstack[0];
+      fprintf(stderr, "[gil] thread %u (%s) held the interpreter lock for %.0f ms; "
+              "stack depth %d, root %s.%s, top %s.%s\n", g_gil_owner_id,
+              g_gil_owner_what ? g_gil_owner_what : "?", (double)held / 1e6, vm->ncallstack,
+              root && root->cls ? root->cls->name : "?", root && root->name ? root->name : "?",
+              top && top->cls ? top->cls->name : "?", top && top->name ? top->name : "?");
+    }
   }
   struct dvm_gil_waiter *w = g_gil_head;
   if (w) {

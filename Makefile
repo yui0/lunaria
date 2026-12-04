@@ -313,7 +313,7 @@ endif
 # The guest's libm/libc must be the real AArch64 ones: with the emulator's trap
 # stubs every pow/sincosf leaves the JIT.  A file target, so it costs nothing
 # once fetched.
-host-all: $(bins) $(OPENH264_SO) syslib-core
+host-all: $(bins) $(OPENH264_SO) $(FRAMEWORK_RES) syslib-core
 
 # Preserve the documented target when the Windows linker writes an .exe.
 ifeq ($(LUNARIA_BIN),lunaria.exe)
@@ -467,6 +467,10 @@ GUEST_CPPFLAGS ?=
 GUEST_LDFLAGS ?=
 SYSLIB_GUEST := $(SYSLIB_DIR)/liblunaria_guest.so
 guestlib: $(SYSLIB_GUEST)
+# liblunaria_guest.so (guest malloc, condition variables, pthread helpers) is
+# built from src/lib/guest.c.  A plain `make` has to rebuild it when that file
+# changes, or the emulator keeps running the previous allocator.
+host-all: $(SYSLIB_GUEST)
 $(SYSLIB_GUEST): src/lib/guest.c Makefile
 	@mkdir -p $(SYSLIB_DIR)
 	@set -e; \
@@ -875,12 +879,14 @@ symlink-file-test: test/symlink_file_test.c src/lunaria_file.c src/lunaria_file.
 
 $(BUILD_DIR)/arm_exec.o: src/lunaria_file.h src/lib/inc/log_assert.h
 
+LD64_LLD ?= ld64.lld
+
 ifeq ($(LUNA_OS_NAME),Linux)
 IOS_OBJ = $(BUILD_DIR)/ios_macho.o $(BUILD_DIR)/ios_host.o $(BUILD_DIR)/ios_objc.o $(BUILD_DIR)/ios_foundation.o $(BUILD_DIR)/ios_cxx.o $(BUILD_DIR)/ios_uikit.o $(BUILD_DIR)/ios_gles1.o $(BUILD_DIR)/ios_audio.o $(BUILD_DIR)/ios_metal_gl.o
-IOS_LIBS = $(shell pkg-config --libs libplist-2.0)
+IOS_LIBS = $(shell pkg-config --libs libplist-2.0 icu-uc glib-2.0) -l:libmpg123.so.0
 $(BUILD_DIR)/ios_libcpp64.inc: src/ios_libcpp64.c | $(BUILD_DIR)
 	clang --target=arm64-apple-ios10.0 -std=c11 -ffreestanding -O2 -c $< -o $(BUILD_DIR)/ios_libcpp64.o
-	ld64.lld -arch arm64 -platform_version ios 10.0 10.0 -dylib -install_name /usr/lib/libc++.1.dylib $(BUILD_DIR)/ios_libcpp64.o -o $(BUILD_DIR)/ios_libcpp64.dylib
+	$(LD64_LLD) -arch arm64 -platform_version ios 10.0 10.0 -dylib -install_name /usr/lib/libc++.1.dylib $(BUILD_DIR)/ios_libcpp64.o -o $(BUILD_DIR)/ios_libcpp64.dylib
 	od -An -v -tu1 $(BUILD_DIR)/ios_libcpp64.dylib | awk '{for (i=1; i<=NF; i++) printf "%s,", $$i; print ""}' > $@.tmp
 	mv $@.tmp $@
 $(BUILD_DIR)/ios_macho.o: CPPFLAGS += -I$(BUILD_DIR)
@@ -890,14 +896,17 @@ $(BUILD_DIR)/ios_host.o: src/ios_host.c src/ios_host.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(CPPFLAGS) -c $< -o $@
 $(BUILD_DIR)/ios_objc.o: src/ios_objc.c src/ios_objc.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(CPPFLAGS) -c $< -o $@
+# Probe the target headers, including when pkg-config uses a cross sysroot.
+IOS_PLIST_DATE_FLAGS = $(shell printf '%s\n' '#include <plist/plist.h>' 'void probe(void) { (void)plist_new_unix_date; (void)plist_get_unix_date_val; }' | $(CC) $(CFLAGS) $(CPPFLAGS) $(shell pkg-config --cflags libplist-2.0) -x c -fsyntax-only - >/dev/null 2>&1 || echo -DLUNARIA_LEGACY_PLIST_DATE)
+
 $(BUILD_DIR)/ios_foundation.o: src/ios_foundation.c src/ios_objc.h | $(BUILD_DIR)
-	$(CC) $(CFLAGS) $(CPPFLAGS) -c $< -o $@
+	$(CC) $(CFLAGS) $(CPPFLAGS) $(IOS_PLIST_DATE_FLAGS) $(shell pkg-config --cflags icu-uc libplist-2.0 glib-2.0) -c $< -o $@
 $(BUILD_DIR)/ios_audio.o: src/ios_audio.c src/ios_host.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(CPPFLAGS) -c $< -o $@
 $(BUILD_DIR)/ios_gles1.o: src/ios_gles1.c src/ios_host.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(CPPFLAGS) -c $< -o $@
 $(BUILD_DIR)/ios_uikit.o: src/ios_uikit.c src/ios_host.h src/ios_objc.h src/ios_foundation.h | $(BUILD_DIR)
-	$(CC) $(CFLAGS) $(CPPFLAGS) -c $< -o $@
+	$(CC) $(CFLAGS) $(CPPFLAGS) $(IOS_PLIST_DATE_FLAGS) $(shell pkg-config --cflags libplist-2.0 glib-2.0) -c $< -o $@
 $(BUILD_DIR)/ios_cxx.o: src/ios_cxx.c src/ios_host.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(CPPFLAGS) -c $< -o $@
 $(BUILD_DIR)/ios_metal_gl.o: src/ios_metal_gl.c src/ios_metal.h | $(BUILD_DIR)
@@ -914,7 +923,7 @@ $(IOS_METAL): src/ios_metal.c src/ios_metal.h | $(BUILD_DIR)
 	-@mkdir -p $(dir $@)
 	-clang --target=arm64-apple-ios10.0 -ffreestanding -nostdinc -isystem $$(clang -print-resource-dir)/include -O2 -Wall -Wextra -c $< -o $(BUILD_DIR)/ios_metal_guest.o
 	-printf -- '--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64-ios ]\ninstall-name: /System/Library/Frameworks/Metal.framework/Metal\ncurrent-version: 1\nexports:\n  - targets: [ arm64-ios ]\n    symbols: [ _MTLCreateSystemDefaultDevice ]\n...\n' > $(BUILD_DIR)/Metal.tbd
-	-ld64.lld -arch arm64 -platform_version ios 10.0 10.0 -dylib -undefined dynamic_lookup -install_name /usr/lib/libMetalHost.dylib $(BUILD_DIR)/ios_metal_guest.o $(BUILD_DIR)/Metal.tbd -o $@
+	-$(LD64_LLD) -arch arm64 -platform_version ios 10.0 10.0 -dylib -undefined dynamic_lookup -install_name /usr/lib/libMetalHost.dylib $(BUILD_DIR)/ios_metal_guest.o $(BUILD_DIR)/Metal.tbd -o $@
 host-all: $(IOS_METAL)
 endif
 LUNARIA_OBJECTS = $(IOS_OBJ) $(BUILD_DIR)/apk.o $(BUILD_DIR)/loader.o $(BUILD_DIR)/arm_exec.o $(BUILD_DIR)/luna_vulkan.o $(BUILD_DIR)/luna_media_codec.o $(BUILD_DIR)/luna_qfkey.o $(BUILD_DIR)/binary128.o $(BUILD_DIR)/linker64.o $(BUILD_DIR)/arm.o $(BUILD_DIR)/stb_vorbis.o $(BUILD_DIR)/luna_host.o $(LUNA_OS_OBJ) $(LUNA_FNM_OBJ)
@@ -1468,6 +1477,24 @@ posix-test: lunaria test/libposixtest.so
 test/libjitspeed.so: test/jit_speed_test.c
 	clang -target aarch64-linux-gnu -fPIC -shared -nostdlib -O1 -fuse-ld=lld \
 	    -Wl,--unresolved-symbols=ignore-all -Wl,-soname,libjitspeed.so -o $@ $<
+
+test/libllsc.so: test/llsc_test.c
+	clang -target aarch64-linux-gnu -fPIC -shared -nostdlib -O1 -fuse-ld=lld \
+	    -Wl,--unresolved-symbols=ignore-all -Wl,-soname,libllsc.so -o $@ $<
+
+test/liblibc.so: test/libc_test.c
+	clang -target aarch64-linux-gnu -fPIC -shared -nostdlib -O1 -fuse-ld=lld \
+	    -Wl,--unresolved-symbols=ignore-all -Wl,-soname,liblibc.so -o $@ $<
+
+libc-test: lunaria test/liblibc.so
+	@LD_LIBRARY_PATH="$(PWD):$(PWD)/runtime" ./lunaria test/liblibc.so 2>&1 \
+	    | tee .libc.out | grep -E 'libc'; \
+	grep -q 'RESULT PASS' .libc.out; rc=$$?; rm -f .libc.out; exit $$rc
+
+llsc-test: lunaria test/libllsc.so
+	@LD_LIBRARY_PATH="$(PWD):$(PWD)/runtime" ./lunaria test/libllsc.so 2>&1 \
+	    | tee .llsc.out | grep -E 'llsc'; \
+	grep -q 'RESULT PASS' .llsc.out; rc=$$?; rm -f .llsc.out; exit $$rc
 
 jit-speed: lunaria test/libjitspeed.so
 	@LD_LIBRARY_PATH="$(PWD):$(PWD)/runtime" ./lunaria test/libjitspeed.so 2>&1 \
@@ -3573,8 +3600,25 @@ $(OPENH264_SO):
 	bunzip2 -c $@.bz2 > $@
 	$(RM) $@.bz2
 
+# Android framework resources (SDK Platform 31, unmodified): layouts of Java UI
+# such as a WebView dialog resolve their ?android:attr/ and @android: references
+# against them, so a build or package without them lacks those dialogs.  The
+# archive is SHA1-checked by install-framework.py.
+FRAMEWORK_RES = runtime/framework-res/resources.arsc
+FRAMEWORK_ZIP ?= $(or $(XDG_CACHE_HOME),$(HOME)/.cache)/lunaria/platform-31_r01.zip
+
+.PHONY: fetch-framework
+fetch-framework: $(FRAMEWORK_RES)
+
+$(FRAMEWORK_RES):
+	mkdir -p "$(dir $(FRAMEWORK_ZIP))"
+	@if [ ! -s "$(FRAMEWORK_ZIP)" ]; then \
+	  curl -L --fail --retry 3 https://dl.google.com/android/repository/platform-31_r01.zip -o "$(FRAMEWORK_ZIP).part" \
+	  && mv "$(FRAMEWORK_ZIP).part" "$(FRAMEWORK_ZIP)"; fi
+	python3 scripts/install-framework.py "$(FRAMEWORK_ZIP)"
+
 # Aggregate: download all sample APKs used for development / regression.
-fetch: fetch-libunity fetch-btw fetch-blade-soul fetch-openh264
+fetch: fetch-libunity fetch-btw fetch-blade-soul fetch-openh264 fetch-framework
 
 # --- packaging ------------------------------------------------------------
 .PHONY: dist-cross-win
@@ -3631,7 +3675,7 @@ ifeq ($(LUNA_OS_NAME),Darwin)
 dist-stage: macos-deps
 endif
 
-dist-stage: $(OPENH264_SO)
+dist-stage: $(OPENH264_SO) $(FRAMEWORK_RES)
 	$(MAKE) -B dist-stage-build \
 	    BUILD_DIR="$(DIST_BUILD_DIR)" \
 	    DYNARMIC_BUILD="$(DIST_DYNARMIC_BUILD)" \
@@ -3744,12 +3788,12 @@ dist-clean:
 	$(RM) -r "$(BUILD_DIR)/dist"
 	$(RM) lunaria-*.tar.gz lunaria-*.dmg lunaria-*.zip
 
-.PHONY: primary-mutex-test gl-map-test luna-browser luna-browser-test vulkan-test dist dist-stage dist-stage-build dist-mac dist-clean all pixels-test dl-test jit-speed syslib syslib-core artlib syslib-for-dist guestlib syslib-clean host-all macos-deps x86 x86_64 armeabi armeabi-v7a armeabi-v7a-neon arm64-v8a \
+.PHONY: llsc-test libc-test primary-mutex-test gl-map-test luna-browser luna-browser-test vulkan-test dist dist-stage dist-stage-build dist-mac dist-clean all pixels-test dl-test jit-speed syslib syslib-core artlib syslib-for-dist guestlib syslib-clean host-all macos-deps x86 x86_64 armeabi armeabi-v7a armeabi-v7a-neon arm64-v8a \
 	        clean install install-bin install-lib test net-test dvm-test http-chunked-test regex-test charset-test abi-test \
 	        posix-test boot-card-test surface-window-test binary128-test fd-callback-test \
 	        thread-start-test mutex-test heap-test heap-core-test icache-sync-test guestmem-test lock-test \
         gil-test \
-        fetch fetch-libunity fetch-btw fetch-blade-soul fetch-openh264 \
+        fetch fetch-libunity fetch-btw fetch-blade-soul fetch-openh264 fetch-framework \
         dynarmic-build
 
 .PHONY: binder-io-test

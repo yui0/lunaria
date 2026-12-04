@@ -156,6 +156,142 @@ static void h_throw(uint32_t *r)
     ios_host_jump(0xffffffffu);
 }
 
+/* GNU libstdc++ armv7 string ABI. The sole object field points just past
+ * {length, capacity, owners_minus_one}. A negative count denotes a leaked
+ * reference (mutable iterators exist), so copying requires a fresh buffer. */
+static uint32_t cow_empty(void)
+{
+    static uint32_t rep;
+    if (!rep) ios_host_resolve("__ZNSs4_Rep20_S_empty_rep_storageE", &rep);
+    return rep + 12;
+}
+static uint32_t cow_new(uint32_t len, uint32_t cap)
+{
+    if (!cap) return cow_empty();
+    if (cap > UINT32_MAX - 13) return 0;
+    uint32_t rep = arm_exec_malloc(13 + cap);
+    if (!rep) return 0;
+    arm_exec_write32(rep, len);
+    arm_exec_write32(rep + 4, cap);
+    arm_exec_write32(rep + 8, 0);
+    ((char *)gp(rep + 12))[len] = 0;
+    return rep + 12;
+}
+static void cow_drop(uint32_t data)
+{
+    if (data == cow_empty()) return;
+    int32_t refs = (int32_t)arm_exec_read32(data - 4);
+    if (refs <= 0) arm_exec_free(data - 12);
+    else arm_exec_write32(data - 4, refs - 1);
+}
+static uint32_t cow_copy(uint32_t data)
+{
+    if (data == cow_empty()) return data;
+    int32_t refs = (int32_t)arm_exec_read32(data - 4);
+    if (refs >= 0) {
+        arm_exec_write32(data - 4, (uint32_t)refs + 1);
+        return data;
+    }
+    uint32_t len = arm_exec_read32(data - 12), copy = cow_new(len, len);
+    if (copy && len) memcpy(gp(copy), gp(data), len);
+    return copy;
+}
+static void cow_ctor(uint32_t *r)
+{
+    uint32_t len = strlen(gp(r[1])), data = cow_new(len, len);
+    if (!data) { h_throw(r); return; }
+    if (len) memcpy(gp(data), gp(r[1]), len);
+    arm_exec_write32(r[0], data);
+}
+static void cow_copy_ctor(uint32_t *r)
+{
+    uint32_t copy = cow_copy(arm_exec_read32(r[1]));
+    if (!copy) { h_throw(r); return; }
+    arm_exec_write32(r[0], copy);
+}
+static void cow_assign(uint32_t *r)
+{
+    uint32_t old = arm_exec_read32(r[0]), src = arm_exec_read32(r[1]);
+    if (old == src) return;
+    uint32_t copy = cow_copy(src);
+    if (!copy) { h_throw(r); return; }
+    cow_drop(old);
+    arm_exec_write32(r[0], copy);
+}
+static void cow_assign_bytes(uint32_t *r)
+{
+    uint32_t old = arm_exec_read32(r[0]), n = r[2];
+    if (old != cow_empty() && (int32_t)arm_exec_read32(old - 4) <= 0 && n <= arm_exec_read32(old - 8)) {
+        if (n) memmove(gp(old), gp(r[1]), n);
+        ((char *)gp(old))[n] = 0;
+        arm_exec_write32(old - 12, n);
+        arm_exec_write32(old - 4, 0);
+        return;
+    }
+    uint32_t data = cow_new(n, n);
+    if (!data) { h_throw(r); return; }
+    if (n) memcpy(gp(data), gp(r[1]), n);
+    arm_exec_write32(r[0], data);
+    cow_drop(old);
+}
+static void cow_destroy(uint32_t *r) { if (r[0] + 12 != cow_empty()) arm_exec_free(r[0]); }
+static void cow_compare(uint32_t *r)
+{
+    uint32_t data = arm_exec_read32(r[0]), n = arm_exec_read32(data - 12);
+    const char *other = gp(r[1]);
+    size_t len = strlen(other);
+    int cmp = memcmp(gp(data), other, len < n ? len : n);
+    r[0] = cmp ? cmp : (n > len) - (n < len);
+}
+static void cow_reserve(uint32_t *r)
+{
+    uint32_t old = arm_exec_read32(r[0]), len = arm_exec_read32(old - 12);
+    uint32_t size = r[1] < len ? len : r[1];
+    if (size == arm_exec_read32(old - 8) && (int32_t)arm_exec_read32(old - 4) <= 0) return;
+    uint32_t data = cow_new(len, size);
+    if (!data) { h_throw(r); return; }
+    if (len) memcpy(gp(data), gp(old), len);
+    cow_drop(old);
+    arm_exec_write32(r[0], data);
+}
+static void cow_mutate(uint32_t *r)
+{
+    uint32_t old = arm_exec_read32(r[0]), len = arm_exec_read32(old - 12);
+    uint32_t pos = r[1], del = r[2], add = r[3];
+    if (pos > len || del > len - pos || add > UINT32_MAX - (len - del)) { h_throw(r); return; }
+    uint32_t size = len - del + add, tail = len - pos - del, cap = arm_exec_read32(old - 8);
+    uint32_t data = old;
+    if (size > cap || old == cow_empty() || (int32_t)arm_exec_read32(old - 4) > 0) {
+        uint32_t grow = size > cap && cap <= (UINT32_MAX - 13) / 2 ? cap * 2 : size;
+        data = cow_new(size, size > grow ? size : grow);
+        if (!data) { h_throw(r); return; }
+        if (pos) memcpy(gp(data), gp(old), pos);
+        arm_exec_write32(r[0], data);
+    }
+    if (tail) memmove(gp(data + pos + add), gp(old + pos + del), tail);
+    if (data != old) cow_drop(old);
+    if (data != cow_empty()) {
+        arm_exec_write32(data - 12, size);
+        arm_exec_write32(data - 4, 0);
+        ((char *)gp(data))[size] = 0;
+    }
+}
+
+/* GNU list nodes are a circular pair of guest next/prev pointers. */
+static void list_hook(uint32_t *r)
+{
+    uint32_t node = r[0], pos = r[1], prev = arm_exec_read32(pos + 4);
+    arm_exec_write32(node, pos);
+    arm_exec_write32(node + 4, prev);
+    arm_exec_write32(prev, node);
+    arm_exec_write32(pos + 4, node);
+}
+static void list_unhook(uint32_t *r)
+{
+    uint32_t next = arm_exec_read32(r[0]), prev = arm_exec_read32(r[0] + 4);
+    arm_exec_write32(prev, next);
+    arm_exec_write32(next + 4, prev);
+}
 void ios_cxx_init(void)
 {
 #define S "__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE"
@@ -166,11 +302,14 @@ void ios_cxx_init(void)
         CS "4findEcm", CS "7compareEPKc", CS "7compareEmmPKcm",
         "__ZNKSt3__120__vector_base_commonILb1EE20__throw_length_errorEv",
         "__ZNKSt3__121__basic_string_commonILb1EE20__throw_length_errorEv",
-        "__ZSt9terminatev",
+        "__ZNSt15_List_node_base4hookEPS_", "__ZNSt15_List_node_base6unhookEv", "__ZSt9terminatev",
+        "__ZNSsC1EPKcRKSaIcE", "__ZNSsC1ERKSs", "__ZNSs6assignERKSs", "__ZNSs6assignEPKcm",
+        "__ZNSs4_Rep10_M_destroyERKSaIcE", "__ZNKSs7compareEPKc", "__ZNSs7reserveEm", "__ZNSs9_M_mutateEmmm",
     };
     static const ios_host_fn_t fns[] = {
         h_assign, h_append, h_append_n, h_insert, h_insert_n, h_erase, h_resize, h_dtor,
-        h_assign_str, h_find_char, h_compare, h_compare_range, h_throw, h_throw, h_throw,
+        h_assign_str, h_find_char, h_compare, h_compare_range, h_throw, h_throw, list_hook, list_unhook, h_throw,
+        cow_ctor, cow_copy_ctor, cow_assign, cow_assign_bytes, cow_destroy, cow_compare, cow_reserve, cow_mutate,
     };
     ios_host_add_functions(names, fns, sizeof names / sizeof *names);
 }

@@ -51,6 +51,7 @@ void luna_boot_finish(const char *why);
 int luna_launcher_begin(const char *path);
 void luna_launcher_progress(const char *stage, const char *file, uint64_t bytes, uint64_t total);
 int luna_launcher_cancelled(void);
+void luna_launcher_archive_error(const char *detail);
 int luna_launcher_choose(const char *package, const char *const *profiles, const char *const *labels,
                          size_t count, char *choice, size_t capacity);
 /* One setting the launcher screen offers next to the application: a key of

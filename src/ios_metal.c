@@ -1,4 +1,12 @@
 /*
+ * Copyright © 2026 Yuichiro Nakada / Project Lunaria
+ *
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+
+/*
  * Host Metal for the ARM64 iOS guest.
  *
  * This file is built for the guest (arm64-apple-ios, see the Makefile) and inserted by dyld through
@@ -405,10 +413,29 @@ static id device_new_sampler(id self, SEL cmd, id descriptor)
 }
 
 /* MTLLibrary and MTLFunction: the host keeps the MSL source; pipelines compile it. */
-struct library { unsigned long id; };
-struct function { unsigned long library; id library_object; id name; };
+struct library { unsigned long id; id entries; };
+struct function { unsigned long library; id library_object; id name; unsigned long type; struct ios_metal_air air; };
 static Class library_class, function_class;
-DEFINE_RELEASE(library, MTL_KIND_LIBRARY)
+static void library_dealloc(id self, SEL cmd)
+{
+    (void)cmd;
+    ask_id(((struct library *)state(self))->entries, "release");
+    release_resource(MTL_KIND_LIBRARY, resource_id(self));
+    struct objc_super sup = {self, class_getSuperclass(object_getClass(self))};
+    objc_msgSendSuper(&sup, sel_registerName("dealloc"));
+}
+
+static id library_names(id self, SEL cmd)
+{
+    (void)cmd;
+    return ask_id(((struct library *)state(self))->entries, "allKeys");
+}
+
+static unsigned long function_type(id self, SEL cmd)
+{
+    (void)cmd;
+    return ((struct function *)state(self))->type;
+}
 
 static id function_name(id self, SEL cmd) { (void)cmd; return ((struct function *)state(self))->name; }
 
@@ -423,11 +450,23 @@ static void function_dealloc(id self, SEL cmd)
     objc_msgSendSuper(&sup, sel_registerName("dealloc"));
 }
 
+/* Darwin ARM64 passes variadic arguments on the stack. Message sends must use
+ * the method's fixed signature so its arguments occupy the expected registers. */
+typedef id (*metal_object_arg)(id, SEL, id);
+typedef id (*metal_object_pair)(id, SEL, id, id);
+typedef id (*metal_data_arg)(id, SEL, const void *, unsigned long);
+struct metal_function_info { struct ios_metal_air air; unsigned long type; };
+typedef void (*metal_set_pair)(id, SEL, id, id);
+
 static id library_new_function(id self, SEL cmd, id name)
 {
     (void)cmd;
+    id entries = ((struct library *)state(self))->entries;
+    id stage = entries ? ((metal_object_arg)objc_msgSend)(entries, SEL_("objectForKey:"), name) : 0;
+    if (entries && !stage) return 0;
     if (!function_class) {
         function_class = define_class("LunaMTLFunction", "MTLFunction");
+        METHOD(function_class, "functionType", function_type, "Q16@0:8");
         METHOD(function_class, "name", function_name, "@16@0:8");
         METHOD(function_class, "setLabel:", answer_void, "v24@0:8@16");
         METHOD(function_class, "dealloc", function_dealloc, "v16@0:8");
@@ -435,9 +474,38 @@ static id library_new_function(id self, SEL cmd, id name)
     }
     id object = make_object(function_class, sizeof(struct function));
     struct function *f = state(object);
+    if (stage) {
+        struct metal_function_info info;
+        memcpy(&info, ask_id(stage, "bytes"), sizeof info);
+        f->type = info.type;
+        f->air = info.air;
+    }
     f->library = resource_id(self);
     f->library_object = retain(self);
     f->name = retain_name(name);
+    return object;
+}
+
+static id make_library(const void *bytes, size_t size, id entries)
+{
+    if (!bytes || !size) return 0;
+    if (!library_class) {
+        library_class = define_class("LunaMTLLibrary", "MTLLibrary");
+        METHOD(library_class, "functionNames", library_names, "@16@0:8");
+        METHOD(library_class, "newFunctionWithName:", library_new_function, "@24@0:8@16");
+        METHOD(library_class, "setLabel:", answer_void, "v24@0:8@16");
+        METHOD(library_class, "dealloc", library_dealloc, "v16@0:8");
+        objc_registerClassPair(library_class);
+    }
+    id object = make_object(library_class, sizeof(struct library));
+    struct library *l = state(object);
+    l->id = new_id();
+    l->entries = retain(entries);
+    unsigned long args[3] = {l->id, (unsigned long)bytes, size};
+    if (host(MTL_LIBRARY_CREATE, args)) {
+        ask_id(object, "release");
+        return 0;
+    }
     return object;
 }
 
@@ -445,21 +513,89 @@ static id device_new_library_with_source(id self, SEL cmd, id source, id options
 {
     (void)self; (void)cmd; (void)options;
     if (error) *error = 0;
-    if (!library_class) {
-        library_class = define_class("LunaMTLLibrary", "MTLLibrary");
-        METHOD(library_class, "newFunctionWithName:", library_new_function, "@24@0:8@16");
-        METHOD(library_class, "setLabel:", answer_void, "v24@0:8@16");
-        METHOD(library_class, "dealloc", library_dealloc, "v16@0:8");
-        objc_registerClassPair(library_class);
+    const char *text = ask_id(source, "UTF8String");
+    return make_library(text, text ? strlen(text) : 0, 0);
+}
+
+extern int memcmp(const void *, const void *, size_t);
+
+struct ios_metal_entry { const char *name; unsigned type; struct ios_metal_air air; };
+
+static uint64_t ios_metal_le(const uint8_t *p, unsigned n)
+{
+    uint64_t v = 0;
+    for (unsigned i = 0; i < n; i++) v |= (uint64_t)p[i] << (i * 8);
+    return v;
+}
+
+static int ios_metal_entry_read(const uint8_t **cursor, const uint8_t *end,
+                                       const uint8_t *bytes, size_t size, struct ios_metal_entry *out)
+{
+    const uint8_t *p = *cursor;
+    if (size < 88 || end - p < 8) return -1;
+    uint64_t base = ios_metal_le(bytes + 72, 8), section_size = ios_metal_le(bytes + 80, 8);
+    if (base > size || section_size > size - base) return -1;
+    uint32_t span = (uint32_t)ios_metal_le(p, 4);
+    if (span < 8 || span > (size_t)(end - p)) return -1;
+    const uint8_t *last = p + span - 4;
+    if (memcmp(last, "ENDT", 4)) return -1;
+    uint64_t offset = UINT64_MAX, module_size = 0;
+    out->name = NULL;
+    out->type = 0;
+    for (p += 4; p < last;) {
+        if (last - p < 6) return -1;
+        size_t n = ios_metal_le(p + 4, 2);
+        const uint8_t *value = p + 6;
+        if (n > (size_t)(last - value)) return -1;
+        if (!memcmp(p, "NAME", 4) && n && !value[n-1]) out->name = (const char *)value;
+        if (!memcmp(p, "TYPE", 4) && n == 1) out->type = value[0] + 1u;
+        if (!memcmp(p, "OFFT", 4) && n == 24) offset = ios_metal_le(value + 16, 8);
+        if (!memcmp(p, "MDSZ", 4) && n == 8) module_size = ios_metal_le(value, 8);
+        p = value + n;
     }
-    typedef const char *(*utf8_fn)(id, SEL);
-    id object = make_object(library_class, sizeof(struct library));
-    struct library *l = state(object);
-    l->id = new_id();
-    const char *text = ((utf8_fn)objc_msgSend)(source, sel_registerName("UTF8String"));
-    unsigned long args[3] = {l->id, (unsigned long)text, text ? strlen(text) : 0};
-    host(MTL_LIBRARY_CREATE, args);
-    return object;
+    if (!out->name || !out->type || offset > section_size || module_size < 20 ||
+        module_size > section_size - offset) return -1;
+    const uint8_t *wrapper = bytes + base + offset;
+    if (ios_metal_le(wrapper, 4) != 0x0b17c0de) return -1;
+    uint32_t start = (uint32_t)ios_metal_le(wrapper + 8, 4), length = (uint32_t)ios_metal_le(wrapper + 12, 4);
+    if (start < 20 || start > module_size || length < 4 || length > module_size - start ||
+        ios_metal_le(wrapper + start, 4) != 0xdec04342) return -1;
+    out->air.offset = base + offset + start;
+    out->air.size = length;
+    *cursor = last + 4;
+    return 0;
+}
+
+static id device_new_default_library(id self, SEL cmd)
+{
+    (void)self; (void)cmd;
+    id bundle = ask_id(objc_getClass("NSBundle"), "mainBundle");
+    id path = ((metal_object_pair)objc_msgSend)(bundle, SEL_("pathForResource:ofType:"), make_string("default"), make_string("metallib"));
+    if (!path) return 0;
+    id data = ((metal_object_arg)objc_msgSend)(objc_getClass("NSData"), SEL_("dataWithContentsOfFile:"), path);
+    size_t size = ask_ulong(data, "length");
+    const uint8_t *bytes = ask_id(data, "bytes");
+    if (size < 88 || memcmp(bytes, "MTLB", 4)) return 0;
+    uint64_t offset, length;
+    memcpy(&offset, bytes + 24, 8);
+    memcpy(&length, bytes + 32, 8);
+    if (offset > size - 4 || length > size - offset - 4) return 0;
+    const uint8_t *p = bytes + offset;
+    uint32_t count;
+    memcpy(&count, p, 4);
+    p += 4;
+    const uint8_t *end = p + length;
+    id entries = ask_id(objc_getClass("NSMutableDictionary"), "dictionary");
+    for (uint32_t i = 0; i < count; i++) {
+        struct ios_metal_entry entry;
+        if (ios_metal_entry_read(&p, end, bytes, size, &entry)) return 0;
+        struct metal_function_info info = {entry.air, entry.type};
+        id record = ((metal_data_arg)objc_msgSend)(objc_getClass("NSData"), SEL_("dataWithBytes:length:"), &info, sizeof info);
+        id name = make_string(entry.name);
+        if (!name || !record) return 0;
+        ((metal_set_pair)objc_msgSend)(entries, SEL_("setObject:forKey:"), record, name);
+    }
+    return make_library(bytes, size, entries);
 }
 
 /* MTLRenderPipelineState and MTLDepthStencilState. */
@@ -468,7 +604,7 @@ static Class pipeline_class, depthstencil_class;
 DEFINE_RELEASE(pipeline, MTL_KIND_PIPELINE)
 DEFINE_RELEASE(depthstencil, MTL_KIND_DEPTHSTENCIL)
 
-static void copy_function(id function, unsigned long *library, char *name)
+static void copy_function(id function, unsigned long *library, char *name, struct ios_metal_air *air)
 {
     if (!function) { *library = 0; name[0] = 0; return; }
     struct function *f = state(function);
@@ -477,6 +613,7 @@ static void copy_function(id function, unsigned long *library, char *name)
     unsigned long n = text ? strlen(text) : 0;
     if (n > 63) n = 63;
     *library = f->library;
+    *air = f->air;
     memcpy(name, text, n);
     name[n] = 0;
 }
@@ -493,8 +630,8 @@ static id device_new_pipeline(id self, SEL cmd, id descriptor, ...)
     struct ios_metal_pipeline *p = calloc(1, sizeof *p);
     if (!p) return 0;
     unsigned long vertex_library, fragment_library;
-    copy_function(ask_id(descriptor, "vertexFunction"), &vertex_library, p->vertex_name);
-    copy_function(ask_id(descriptor, "fragmentFunction"), &fragment_library, p->fragment_name);
+    copy_function(ask_id(descriptor, "vertexFunction"), &vertex_library, p->vertex_name, &p->vertex_air);
+    copy_function(ask_id(descriptor, "fragmentFunction"), &fragment_library, p->fragment_name, &p->fragment_air);
     p->vertex_library = vertex_library;
     p->fragment_library = fragment_library;
     id colors = ask_id(descriptor, "colorAttachments");
@@ -1110,11 +1247,11 @@ extern double CACurrentMediaTime(void);
 typedef void *IOHIDEventRef;
 extern IOHIDEventRef IOHIDEventCreateDigitizerEvent(void *allocator, unsigned long timestamp, unsigned type, unsigned index,
     unsigned identity, unsigned mask, unsigned buttons, double x, double y, double z, double pressure,
-    double barrel, BOOL range, BOOL touch, unsigned options);
+    double barrel, unsigned range, unsigned touch, unsigned options);
 extern IOHIDEventRef IOHIDEventCreateDigitizerFingerEvent(void *allocator, unsigned long timestamp, unsigned index,
-    unsigned identity, unsigned mask, double x, double y, double z, double pressure, double twist, BOOL range,
-    BOOL touch, unsigned options);
-extern void IOHIDEventAppendEvent(IOHIDEventRef parent, IOHIDEventRef child);
+    unsigned identity, unsigned mask, double x, double y, double z, double pressure, double twist, unsigned range,
+    unsigned touch, unsigned options);
+extern void IOHIDEventAppendEvent(IOHIDEventRef parent, IOHIDEventRef child, unsigned options);
 extern void IOHIDEventSetIntegerValue(IOHIDEventRef event, unsigned field, long value);
 extern void IOHIDEventSetSenderID(IOHIDEventRef event, unsigned long sender);
 extern void BKSHIDEventSetDigitizerInfo(IOHIDEventRef event, unsigned context, unsigned char possible,
@@ -1128,13 +1265,14 @@ static void inject_touch(int action, double x, double y)
     if (!app) return;
     unsigned long now = mach_absolute_time();
     BOOL touching = action != 1 && action != 3;
-    /* kIOHIDDigitizerEventRange 1, Touch 2, Position 4 */
+    /* Range and touch change together on contact transitions. */
     unsigned mask = action == 2 ? 4 : 3;
+    if (action == 3) mask |= 1u << 7; /* kIOHIDDigitizerEventCancel */
     IOHIDEventRef hand = IOHIDEventCreateDigitizerEvent(0, now, 3, 0, 0, mask, 0, x, y, 0, 0, 0, touching, touching, 0);
     IOHIDEventSetIntegerValue(hand, 0xb0019, 1); /* kIOHIDEventFieldDigitizerIsDisplayIntegrated */
     IOHIDEventSetSenderID(hand, 0x8000000817319372ul);
     IOHIDEventRef finger = IOHIDEventCreateDigitizerFingerEvent(0, now, 1, 2, mask, x, y, 0, 0, 0, touching, touching, 0);
-    IOHIDEventAppendEvent(hand, finger);
+    IOHIDEventAppendEvent(hand, finger, 0);
     CFRelease(finger);
     /* backboardd tags the event with the render context of the window under the finger. */
     id window = ask_id(app, "keyWindow");
@@ -1149,16 +1287,12 @@ static void inject_touch(int action, double x, double y)
 static void deliver_pointer_events(void)
 {
     struct ios_metal_touch t;
-    double scale = 0;
     /* One event per frame: Unity samples touches once per frame, so a press and its release must not
      * arrive together. */
     if (host(MTL_INPUT_POLL, &t) == 1) {
-        if (!scale) {
-            typedef double (*scale_fn)(id, SEL);
-            id screen = ask_id(objc_getClass("UIScreen"), "mainScreen");
-            scale = screen ? ((scale_fn)objc_msgSend)(screen, sel_registerName("scale")) : 0;
-            if (scale < 1) scale = 1;
-        }
+        id screen = ask_id(objc_getClass("UIScreen"), "mainScreen");
+        double scale = screen ? ask_double(screen, "scale") : 1;
+        if (scale < 1) scale = 1;
         inject_touch(t.action, t.x / scale, t.y / scale);
     }
 }
@@ -1305,6 +1439,16 @@ static id layer_next_drawable(id layer, SEL cmd)
     typedef struct { double width, height; } size_t_;
     typedef size_t_ (*size_fn)(id, SEL);
     size_t_ size = ((size_fn)objc_msgSend)(layer, sel_registerName("drawableSize"));
+    /* An unset drawableSize leaves sizing to the layer. Its backing extent
+     * follows the current bounds in points and contentsScale on each acquire. */
+    if (size.width == 0 && size.height == 0) {
+        typedef struct { double x, y, width, height; } layer_rect;
+        typedef layer_rect (*bounds_fn)(id, SEL);
+        layer_rect bounds = ((bounds_fn)objc_msgSend)(layer, sel_registerName("bounds"));
+        double scale = ask_double(layer, "contentsScale");
+        size.width = bounds.width * scale;
+        size.height = bounds.height * scale;
+    }
     unsigned long format = ask_ulong(layer, "pixelFormat");
     if (!format) format = 80;
     if (size.width < 1 || size.height < 1) return 0;
@@ -1351,7 +1495,7 @@ static id device_object;
 
 static id host_default_device(void)
 {
-    if (device_object) return device_object;
+    if (device_object) return retain(device_object);
     Class cls = define_class("LunaMTLDevice", "MTLDevice");
     METHOD(cls, "name", device_name, "@16@0:8");
     METHOD(cls, "supportsFeatureSet:", device_supports_feature_set, "B24@0:8q16");
@@ -1364,6 +1508,7 @@ static id host_default_device(void)
     METHOD(cls, "newTextureWithDescriptor:", device_new_texture, "@24@0:8@16");
     METHOD(cls, "newTextureWithDescriptor:iosurface:plane:", device_new_texture_iosurface, "@40@0:8@16^{__IOSurface=}24Q32");
     METHOD(cls, "newSamplerStateWithDescriptor:", device_new_sampler, "@24@0:8@16");
+    METHOD(cls, "newDefaultLibrary", device_new_default_library, "@16@0:8");
     METHOD(cls, "newLibraryWithSource:options:error:", device_new_library_with_source, "@40@0:8@16@24^@32");
     METHOD(cls, "newRenderPipelineStateWithDescriptor:error:", device_new_pipeline, "@32@0:8@16^@24");
     METHOD(cls, "newRenderPipelineStateWithDescriptor:options:reflection:error:", device_new_pipeline, "@48@0:8@16Q24^@32^@40");
@@ -1373,7 +1518,7 @@ static id host_default_device(void)
     install_layer();
     install_display_link();
     say("device created", 0);
-    return device_object;
+    return retain(device_object);
 }
 
 extern id MTLCreateSystemDefaultDevice(void);

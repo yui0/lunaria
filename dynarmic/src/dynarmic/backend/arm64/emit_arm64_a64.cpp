@@ -164,6 +164,39 @@ void EmitA64ConditionFailedTerminal(oaknut::CodeGenerator& code, EmitContext& ct
     EmitA64Terminal(code, ctx, IR::Term::LinkBlock{ctx.block.ConditionFailedLocation()}, location.SetSingleStepping(false), location.SingleStepping());
 }
 
+static void EmitTraceExit(oaknut::CodeGenerator& code, EmitContext& ctx, const Argument& target, const Argument& cycles) {
+    const A64::LocationDescriptor location{ctx.block.Location()};
+    EmitAddCycles(code, ctx, cycles.GetImmediateU32());
+    EmitA64Terminal(code, ctx, IR::Term::LinkBlock{IR::LocationDescriptor{target.GetImmediateU64()}},
+                    location.SetSingleStepping(false), location.SingleStepping());
+}
+
+template<>
+void EmitIR<IR::Opcode::A64ExitIfCond>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
+    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    ctx.fpsr.Spill();
+    ctx.reg_alloc.SpillFlags();
+    const auto inverse = static_cast<IR::Cond>(static_cast<unsigned>(args[0].GetImmediateCond()) ^ 1);
+    auto resume = EmitA64Cond(code, ctx, inverse);
+    EmitTraceExit(code, ctx, args[1], args[2]);
+    code.l(resume);
+}
+
+template<>
+void EmitIR<IR::Opcode::A64ExitIfBit>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
+    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    ctx.fpsr.Spill();
+    auto bit = ctx.reg_alloc.ReadW(args[0]);
+    RegAlloc::Realize(bit);
+    oaknut::Label resume;
+    if (args[3].GetImmediateU1())
+        code.TBZ(bit, 0, resume);
+    else
+        code.TBNZ(bit, 0, resume);
+    EmitTraceExit(code, ctx, args[1], args[2]);
+    code.l(resume);
+}
+
 void EmitA64CheckMemoryAbort(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst, oaknut::Label& end) {
     if (!ctx.conf.check_halt_on_memory_access) {
         return;

@@ -35,6 +35,9 @@ struct TranslationOptions {
     /// If this is false, YIELD becomes a host processor hint; other hints are NOPs.
     /// If this is true, we emit an ExceptionRaised instruction.
     bool hook_hint_instructions = true;
+
+    /// See UserConfig::enable_traces.
+    bool enable_traces = false;
 };
 
 /**
@@ -45,6 +48,14 @@ struct TranslationOptions {
  * @return A translated basic block in the intermediate representation.
  */
 IR::Block Translate(LocationDescriptor descriptor, MemoryReadCodeFuncType memory_read_code, TranslationOptions options);
+
+/**
+ * A debugging aid for counting how often a guest address is entered.  When g_entry_match is set it is asked
+ * about every instruction translated; for an address it names (and gives an index for), the block calls
+ * g_entry_count(index, x30, d0 bits) on every execution of that instruction.  Both null by default: no cost.
+ */
+extern bool (*g_entry_match)(u64 pc, u64* index);
+extern void (*g_entry_count)(u64 index, u64, u64);
 
 /**
  * This function translates a single provided instruction into our intermediate representation.

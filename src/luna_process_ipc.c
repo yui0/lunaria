@@ -27,6 +27,7 @@
 #include <io.h>
 #include <wchar.h>
 #else
+#include <poll.h>
 #include <signal.h>
 #include <spawn.h>
 #include <sys/socket.h>
@@ -1238,6 +1239,39 @@ int luna_process_pool_tick(struct luna_process_pool *pool,luna_process_reply_fn 
   }
   return replies.error ? -replies.error : error ? -error : count;
 }
+/* Sleeps until a message may be waiting on one of the channels, or the timeout
+ * (milliseconds) ends: the wait a pump needs instead of polling on a timer.
+ * A pool contributes the channel of every child; a NULL pool or channel is
+ * skipped.  Nothing is read here: the caller ticks afterwards.  A short
+ * outgoing queue is flushed by the tick, so a writable fd is not waited for. */
+int luna_process_wait(struct luna_process_pool *const *pools,size_t npools,
+                      struct luna_process_channel *const *channels,size_t nchannels,int timeout_ms)
+{
+#ifdef _WIN32
+  /* The pipes are not waitable handles here: keep the pump responsive. */
+  (void)pools;(void)npools;(void)channels;(void)nchannels;
+  Sleep((DWORD)(timeout_ms > 1 ? 1 : timeout_ms > 0 ? timeout_ms : 0));
+  return 0;
+#else
+  struct pollfd fds[64];
+  nfds_t n=0;
+  for(size_t i=0; i<nchannels && n<64; ++i)
+    if(channels[i] && channels[i]->fd>=0)fds[n++]=(struct pollfd) {.fd=channels[i]->fd,.events=POLLIN};
+  for(size_t i=0; i<npools; ++i) {
+    if(!pools[i])continue;
+    pthread_mutex_lock(&pools[i]->lock);
+    for(struct child *c=pools[i]->children; c && n<64; c=c->next)
+      if(c->channel && c->channel->fd>=0)fds[n++]=(struct pollfd) {.fd=c->channel->fd,.events=POLLIN};
+    pthread_mutex_unlock(&pools[i]->lock);
+  }
+  if(!n) {
+    if(timeout_ms>0)usleep((useconds_t)(timeout_ms>1 ? 1000u : (unsigned)timeout_ms*1000u));
+    return 0;
+  }
+  int rc=poll(fds,n,timeout_ms);
+  return rc<0 ? 0 : rc;
+#endif
+}
 int luna_process_pool_next_exit_host(struct luna_process_pool *pool,char *name,size_t capacity,uint32_t *pid,uint32_t *host,int *status)
 {
   if(!pool || !name || !capacity)return -EINVAL;
@@ -1396,6 +1430,11 @@ int luna_process_channel_tick(struct luna_process_channel *c,luna_process_messag
   (void)f;
   (void)u;
   return -ENOSYS;
+}
+int luna_process_wait(struct luna_process_pool *const *p,size_t np,struct luna_process_channel *const *c,size_t nc,int timeout_ms)
+{
+  (void)p;(void)np;(void)c;(void)nc;(void)timeout_ms;
+  return 0;
 }
 void luna_process_channel_close(struct luna_process_channel *c) {
   (void)c;

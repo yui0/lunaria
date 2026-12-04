@@ -71,6 +71,10 @@ inline SharedLabel GenSharedLabel() {
     return std::make_shared<Xbyak::Label>();
 }
 
+/// Whether `value` is known to sit in its register zero-extended: nothing is
+/// set above the `bits` it carries and the register's upper half is zero.
+bool IsZeroExtendedBelow(const IR::Value& value, size_t bits);
+
 class EmitX64 {
 public:
     struct BlockDescriptor {
@@ -103,7 +107,7 @@ protected:
     // Helpers
     virtual std::string LocationDescriptorToFriendlyName(const IR::LocationDescriptor&) const = 0;
     void EmitAddCycles(size_t cycles);
-    Xbyak::Label EmitCond(IR::Cond cond);
+    Xbyak::Label EmitCond(IR::Cond cond, bool near_jump = false);
     BlockDescriptor RegisterBlock(const IR::LocationDescriptor& location_descriptor, CodePtr entrypoint, size_t size);
     void PushRSBHelper(Xbyak::Reg64 loc_desc_reg, Xbyak::Reg64 index_reg, IR::LocationDescriptor target);
 
@@ -130,6 +134,11 @@ protected:
     };
     void Patch(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr);
     virtual void Unpatch(const IR::LocationDescriptor& target_desc);
+    /// The host register (index) that still holds the guest NZCV in x64 format
+    /// from the store the block's last instruction made, or -1.  EmitCond uses
+    /// it once in place of reloading the value it has just written.
+    int nzcv_in_reg = -1;
+
     virtual void EmitPatchJg(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr = nullptr) = 0;
     virtual void EmitPatchJz(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr = nullptr) = 0;
     virtual void EmitPatchJmp(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr = nullptr) = 0;

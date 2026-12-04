@@ -1699,6 +1699,11 @@ int luna_os_fd_path(int fd, char *buf, size_t bufsz);
  * a launcher or Finder is free to choose. */
 int luna_os_executable_path(char *buf, size_t bufsz);
 
+/* Directory holding the distribution's bundled files (runtime/, skins, drivers).
+ * Beside the executable, except in a macOS .app, where the executable is in
+ * Contents/MacOS and the files are in Contents/Resources. */
+int luna_os_resource_dir(char *buf, size_t bufsz);
+
 /* True when a dynamic-loader address belongs to executable code.  Guest
  * calls need an ABI bridge; host data symbols must never receive one. */
 int luna_os_symbol_is_function(void *address);
@@ -1799,6 +1804,13 @@ int luna_os_signal_fd(int fd, const void *mask, size_t mask_size, int flags);
  * How many CPUs the *host* has, which is what sizes the engine pool.  What
  * the guest is told it has is a separate number the emulator decides. */
 int luna_os_cpu_count(void);
+
+/* The CPU the calling thread is running on right now, or -1 where the host cannot say. */
+int luna_os_current_cpu(void);
+
+/* Ask the host to write all its file system buffers to disk (sync(2)); a host without
+ * such a call has nothing to do and returns 0. */
+int luna_os_sync_all(void);
 
 /* Keep the allocator from handing large blocks straight back to the kernel.
  * A rebuilt screen allocates and frees bitmaps and path masks of hundreds of
@@ -2453,6 +2465,11 @@ uint32_t luna_process_message_host_pid(void);
 /* Returns a message count or negative errno; -EPIPE means peer shutdown. */
 int luna_process_channel_tick(struct luna_process_channel *,luna_process_message_fn,void *);
 void luna_process_channel_close(struct luna_process_channel *);
+/* Blocks until a message may be waiting on any channel (or on a child of any
+ * pool), or timeout_ms passes.  Returns the number of ready channels (0 on
+ * timeout or where waiting is not supported).  Reads nothing: tick afterwards. */
+int luna_process_wait(struct luna_process_pool *const *pools,size_t npools,
+                      struct luna_process_channel *const *channels,size_t nchannels,int timeout_ms);
 /* Each process is exec'd as executable mode 3, with only stdin/stdout/stderr
  * and control fd 3 inherited. One VM is reused per Android process name.
  * Guest PID ranges are disjoint, each reserving 4096 thread IDs. */

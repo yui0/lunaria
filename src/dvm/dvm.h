@@ -374,6 +374,12 @@ bool dvm_gil_held(struct dvm *vm);
  * the two, this thread must not touch the VM at all. */
 unsigned dvm_gil_unlock_all(struct dvm *vm);
 void dvm_gil_relock(struct dvm *vm, unsigned depth);
+/* Run host-only work (reading and parsing an APK, say) with the interpreter
+ * lock released, as a Java thread's blocking call does: it touches no VM
+ * state, and holding the lock across a cold read of tens of megabytes stalls
+ * every other Java thread, including the one that starts the game. */
+#define DVM_WITHOUT_GIL(vm, stmt) \
+  do { unsigned dvm_gil_saved_ = dvm_gil_unlock_all(vm); stmt; dvm_gil_relock(vm, dvm_gil_saved_); } while (0)
 
 /* Hands the lock to a thread that is waiting for it, if there is one, and
  * takes it back.  This is what makes the lock fair: a thread interpreting a
@@ -475,7 +481,9 @@ void dvm_content_providers_startup(struct dvm *,bool);
 bool dvm_content_providers_wait(struct dvm *);
 void dvm_binder_set_transport(int (*send)(void *,const char *,const void *,size_t),void *user);
 void dvm_binder_set_fd_transport(int (*send)(void *,const char *,const void *,size_t,const int *,size_t),void *user);
-void dvm_binder_set_pump(void (*pump)(void));
+/* `pump` delivers whatever answers have arrived; `wait(ms)` sleeps until more may
+ * have (it may return early or late, so callers re-check), or NULL to poll. */
+void dvm_binder_set_pump(void (*pump)(void),void (*wait)(unsigned ms));
 void dvm_binder_set_provider_server(int (*serve)(struct dvm *,uint32_t,uint32_t,const uint8_t *,size_t));
 int dvm_binder_request(struct dvm *,const char *package,const char *magic,const void *body,size_t body_size,
                        int32_t *status,uint8_t **payload,size_t *payload_size);

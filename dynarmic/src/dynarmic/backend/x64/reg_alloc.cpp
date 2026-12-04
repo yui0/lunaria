@@ -420,6 +420,19 @@ HostLoc RegAlloc::UseScratchImpl(IR::Value use_value, const std::vector<HostLoc>
     const bool can_use_current_location = std::find(desired_locations.begin(), desired_locations.end(), current_location) != desired_locations.end();
     if (can_use_current_location && !LocInfo(current_location).IsLocked()) {
         if (!LocInfo(current_location).IsLastUse()) {
+            // The value is needed again after this instruction, so the
+            // instruction must work on a copy.  Giving the copy a free
+            // register is a move; taking this register for the scratch use
+            // instead spills the value to the stack and reloads it for its
+            // next use -- a store-forwarding round trip in the middle of a
+            // dependency chain.  Do that only when nothing is free.
+            for (const HostLoc& loc : desired_locations) {
+                if (loc != current_location && !LocInfo(loc).IsLocked() && LocInfo(loc).IsEmpty()) {
+                    CopyToScratch(bit_width, loc, current_location);
+                    LocInfo(loc).WriteLock();
+                    return loc;
+                }
+            }
             MoveOutOfTheWay(current_location);
         } else {
             LocInfo(current_location).SetLastUse();
@@ -539,23 +552,26 @@ void RegAlloc::EmitVerboseDebuggingOutput() {
 }
 
 HostLoc RegAlloc::SelectARegister(const std::vector<HostLoc>& desired_locations) const {
-    std::vector<HostLoc> candidates = desired_locations;
-
-    // Find all locations that have not been allocated..
-    const auto allocated_locs = std::partition(candidates.begin(), candidates.end(), [this](auto loc) {
-        return !this->LocInfo(loc).IsLocked();
-    });
-    candidates.erase(allocated_locs, candidates.end());
-    ASSERT_MSG(!candidates.empty(), "All candidate registers have already been allocated");
-
-    // Selects the best location out of the available locations.
-    // TODO: Actually do LRU or something. Currently we just try to pick something without a value if possible.
-
-    std::partition(candidates.begin(), candidates.end(), [this](auto loc) {
-        return this->LocInfo(loc).IsEmpty();
-    });
-
-    return candidates.front();
+    // The first location, in the caller's order, that is free and holds no
+    // value; failing that the first that is free.  The order is the caller's
+    // preference (see any_gpr): std::partition used here before does not keep
+    // it, and handed out the register the order puts last -- RDX, which the
+    // very next shift or multiply needs -- before any other.
+    const HostLoc* first_free = nullptr;
+    for (const HostLoc& loc : desired_locations) {
+        const auto& info = this->LocInfo(loc);
+        if (info.IsLocked()) {
+            continue;
+        }
+        if (info.IsEmpty()) {
+            return loc;
+        }
+        if (!first_free) {
+            first_free = &loc;
+        }
+    }
+    ASSERT_MSG(first_free, "All candidate registers have already been allocated");
+    return *first_free;
 }
 
 std::optional<HostLoc> RegAlloc::ValueLocation(const IR::Inst* value) const {

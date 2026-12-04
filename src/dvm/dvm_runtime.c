@@ -6373,8 +6373,8 @@ static bool pending_reserve(struct dvm *vm)
   return true;
 }
 
-static bool queue_runnable_for(struct dvm *vm, dvm_ref r, bool as_thread,
-                               int64_t delay_ms, dvm_ref looper,
+static bool queue_runnable_when(struct dvm *vm, dvm_ref r, bool as_thread,
+                               uint64_t when, dvm_ref looper,
                                dvm_ref owner, dvm_ref token)
 {
   dvm_ref target_looper = as_thread ? 0 : looper ? looper : looper_main(vm);
@@ -6395,26 +6395,36 @@ static bool queue_runnable_for(struct dvm *vm, dvm_ref r, bool as_thread,
     return false;
   }
   dvm_pin(vm, r);
-  vm->pending_is_thread[vm->npending] = as_thread;
-  vm->pending_due_ms[vm->npending] =
-    delay_ms > 0 ? dvm__now_ms() + (uint64_t)delay_ms : 0;
-  /* Thread.start has no Looper; Handler.post carries the one it was built
-   * against.  Main-looper posts are stored as 0 so the existing main drain
-   * keeps picking them without comparing against the main Looper every time. */
-  vm->pending_looper[vm->npending] = as_thread ? 0 : looper;
-  /* Who posted it and under which token — Handler.removeCallbacksAndMessages
-   * is defined in terms of exactly these two. */
-  vm->pending_owner[vm->npending] = as_thread ? 0 : owner;
-  vm->pending_token[vm->npending] = as_thread ? 0 : token;
-  vm->pending_threads[vm->npending++] = r;
+  /* Android orders messages by uptime. A zero timestamp prepends even
+   * ahead of other front-of-queue messages. Equal ordinary times are FIFO. */
+  int pos = vm->npending;
+  while (pos && (!when || vm->pending_due_ms[pos - 1] > when)) --pos;
+  if (pos < vm->npending) {
+    size_t n = (size_t)(vm->npending - pos);
+#define SHIFT_PENDING(member) memmove(vm->member + pos + 1, vm->member + pos, n * sizeof *vm->member)
+    SHIFT_PENDING(pending_threads);
+    SHIFT_PENDING(pending_is_thread);
+    SHIFT_PENDING(pending_due_ms);
+    SHIFT_PENDING(pending_looper);
+    SHIFT_PENDING(pending_owner);
+    SHIFT_PENDING(pending_token);
+#undef SHIFT_PENDING
+  }
+  vm->pending_is_thread[pos] = as_thread;
+  vm->pending_due_ms[pos] = when;
+  vm->pending_looper[pos] = as_thread ? 0 : looper;
+  vm->pending_owner[pos] = as_thread ? 0 : owner;
+  vm->pending_token[pos] = as_thread ? 0 : token;
+  vm->pending_threads[pos] = r;
+  ++vm->npending;
   if (target_looper) dvm_gil_notify_for(target_looper);
   if (vm->trace)
-    fprintf(stderr, "[dvm] queue runnable=@%x thread=%d delay=%lld pending=%d\n",
-            r, as_thread ? 1 : 0, (long long)delay_ms, vm->npending);
+    fprintf(stderr, "[dvm] queue runnable=@%x thread=%d when=%lld pending=%d\n",
+            r, as_thread ? 1 : 0, (long long)when, vm->npending);
   else if (dvm__sched_trace_for(c ? c->name : NULL)) {
-    fprintf(stderr, "[sched] queue %s thread=%d delay=%lld pending=%d looper=%u owner=%u\n",
+    fprintf(stderr, "[sched] queue %s thread=%d when=%lld pending=%d looper=%u owner=%u\n",
             c && c->name ? c->name : "?", as_thread ? 1 : 0,
-            (long long)delay_ms, vm->npending, looper, owner);
+            (long long)when, vm->npending, looper, owner);
     for (int i = vm->ncallstack - 1, shown = 0;
          i >= 0 && shown < 6; --i, ++shown) {
       const struct dvm_method *f = vm->callstack[i];
@@ -6424,6 +6434,14 @@ static bool queue_runnable_for(struct dvm *vm, dvm_ref r, bool as_thread,
     }
   }
   return true;
+}
+
+static bool queue_runnable_for(struct dvm *vm, dvm_ref r, bool as_thread,
+                               int64_t delay_ms, dvm_ref looper,
+                               dvm_ref owner, dvm_ref token)
+{
+  uint64_t when = dvm__now_ms() + (delay_ms > 0 ? (uint64_t)delay_ms : 0);
+  return queue_runnable_when(vm, r, as_thread, when, looper, owner, token);
 }
 
 static bool queue_runnable_at(struct dvm *vm, dvm_ref r, bool as_thread,
@@ -6501,19 +6519,36 @@ static void *bytecode_thread_main(void *p)
   dvm_ref self = a->self;
 
   dvm__mark_bytecode_thread();
-  dvm_gil_acquire(vm);
-  /* The process-wide order is DVM GIL outside
-  if (g_live_bytecode_threads > 20 && dvm__env("LUNARIA_TRACE_THREADS")) {
-     struct dvm_class *tc = dvm_object_class(vm, self);
-     fprintf(stderr, "[threads] live=%d starting %s\n", (int)g_live_bytecode_threads, tc && tc->name ? tc->name : "?");
-  }, ARM execution lock inside.
-   * Attaching publishes the Android thread identity under the latter. */
+  /* Attach waits for the ARM execution lock, which a library load holds for as
+   * long as its constructors and JNI_OnLoad run (seconds).  Waiting for it with
+   * the interpreter lock held would stop every Java thread for that long, so
+   * the identity is published first and the interpreter lock taken after. */
   arm_exec_dvm_thread_attach();
+  dvm_gil_acquire(vm);
+  /* The process-wide order is DVM GIL outside, ARM execution lock inside; the
+   * attach above takes only the latter and has returned by now. */
+  if (g_live_bytecode_threads > 20 && dvm__env("LUNARIA_TRACE_THREADS")) {
+    struct dvm_class *tc = dvm_object_class(vm, self);
+    fprintf(stderr, "[threads] live=%d starting %s\n", (int)g_live_bytecode_threads, tc && tc->name ? tc->name : "?");
+  }
   dvm__tstate_reset(vm);
   vm->cur_thread = self;
   a->native_token = arm_exec_jni_thread_token();
   thread_ensure_identity(vm, self);
-  thread_native_publish(vm, self, 1, true);
+  {
+    /* Publishing the name takes the ARM execution lock; do not wait for it with the
+     * interpreter lock held (see arm_exec_dvm_thread_update). */
+    char *name = NULL;
+    union dvm_value value = thread_base_get(vm, self, "name", "Ljava/lang/String;");
+    if (value.l) {
+      const char *utf8 = dvm_string_utf8(vm, value.l);
+      if (utf8) name = strdup(utf8);
+    }
+    const unsigned gil = dvm_gil_unlock_all(vm);
+    arm_exec_dvm_thread_update(a->native_token, name, 1);
+    dvm_gil_relock(vm, gil);
+    free(name);
+  }
   thread_base_set(vm,self,"hostThread","J",(union dvm_value) {
     .ju=luna_os_thread_token()
   });
@@ -7003,6 +7038,103 @@ unsigned lunaria_cpu_count(void)
   return count;
 }
 
+/* A fixed guest clock per cluster. Limits are from Google's GS101 B0
+ * device tree (gs101-cpu.dtsi and gs101-b0.dts). Linux normalizes CPU
+ * capacity by throughput per MHz times the maximum clock frequency. */
+const char *lunaria_cpu_sysfs_path(unsigned cpu, const char *attribute)
+{
+  enum { ONLINE, CAPACITY, MIN_FREQ, MAX_FREQ, CUR_FREQ, ATTR_COUNT };
+  static const char *const names[ATTR_COUNT] = {
+    "", "cpu_capacity", "cpufreq/cpuinfo_min_freq",
+    "cpufreq/cpuinfo_max_freq", "cpufreq/scaling_cur_freq"
+  };
+  static const struct { unsigned min, max, clock, dmips; } clusters[] = {
+    {300000, 1803000, 1197000, 250}, {400000, 2253000, 1491000, 620},
+    {500000, 2802000, 1826000, 1024}, {1800000, 1800000, 1800000, 1024}
+  };
+  static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+  static char paths[4][ATTR_COUNT][PATH_MAX];
+  unsigned attr;
+  for (attr = 0; attr < ATTR_COUNT; ++attr)
+    if (!strcmp(attribute, names[attr])) break;
+  if (attr == ATTR_COUNT) return NULL;
+  const char *platform = lunaria_android_property("ro.board.platform");
+  unsigned group = 3;
+  if (attr != ONLINE && platform && !strcmp(platform, "gs101"))
+    group = cpu < 4 ? 0 : cpu < 6 ? 1 : 2;
+  char *cached = paths[group][attr];
+  pthread_mutex_lock(&lock);
+  if (!cached[0]) {
+    char name[32], path[PATH_MAX], line[32];
+    if (attr == ONLINE) snprintf(line, sizeof line, "0-%u\n", lunaria_cpu_count() - 1);
+    else {
+      unsigned value = clusters[group].clock;
+      if (attr == MIN_FREQ) value = clusters[group].min;
+      if (attr == MAX_FREQ) value = clusters[group].max;
+      if (attr == CAPACITY) value = group == 3 ? 1024 :
+          (unsigned)((uint64_t)clusters[group].dmips * clusters[group].max / clusters[2].max);
+      snprintf(line, sizeof line, "%u\n", value);
+    }
+    snprintf(name, sizeof name, "syscpu-%u-%u", group, attr);
+    if (luna_temp_path(path, sizeof path, name)) goto failed;
+    FILE *f = luna_file_fopen(path, "w");
+    if (!f) goto failed;
+    int error = fputs(line, f) < 0;
+    if (fclose(f) || error) goto failed;
+    memcpy(cached, path, strlen(path) + 1);
+  }
+  pthread_mutex_unlock(&lock);
+  return cached;
+failed:
+  pthread_mutex_unlock(&lock);
+  return NULL;
+}
+
+/* Both ABIs run on the configured SoC. Linux prints the features of the
+ * calling task's execution mode and the MIDR part of each physical CPU. */
+const char *lunaria_cpuinfo_path(int arm64)
+{
+  static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+  static char paths[2][PATH_MAX];
+  char *cached = paths[arm64 != 0];
+  pthread_mutex_lock(&lock);
+  if (!cached[0]) {
+    char path[PATH_MAX];
+    const char *name = arm64 ? "proc-cpuinfo64" : "proc-cpuinfo";
+    if (luna_temp_path(path, sizeof path, name)) goto failed;
+    FILE *f = luna_file_fopen(path, "w");
+    if (!f) goto failed;
+    const char *platform = lunaria_android_property("ro.board.platform");
+    unsigned count = lunaria_cpu_count();
+    for (unsigned i = 0; i < count; ++i) {
+      unsigned part = 0xd0b; /* Cortex-A76 fallback */
+      if (platform && !strcmp(platform, "gs101"))
+        part = i < 4 ? 0xd05 : (i < 6 ? 0xd0b : 0xd44);
+      else if (platform && !strcmp(platform, "gs201"))
+        part = i < 4 ? 0xd05 : (i < 6 ? 0xd41 : 0xd44);
+      else if (platform && !strcmp(platform, "exynos2100"))
+        part = i < 4 ? 0xd05 : (i < 7 ? 0xd41 : 0xd44);
+      fprintf(f, "processor\t: %u\n", i);
+      if (!arm64) fputs("model name\t: ARMv8 Processor rev 0 (v8l)\n", f);
+      fprintf(f, "BogoMIPS\t: 38.40\nFeatures\t: %s\n"
+                 "CPU implementer\t: 0x41\nCPU architecture: 8\n"
+                 "CPU variant\t: 0x3\nCPU part\t: 0x%03x\nCPU revision\t: 0\n\n",
+              arm64 ? "fp asimd evtstrm aes pmull sha1 sha2 crc32"
+                    : "swp half thumb fastmult vfp edsp neon vfpv3 tls vfpv4 idiva idivt lpae",
+              part);
+    }
+    int error = ferror(f);
+    if (fclose(f) || error) goto failed;
+    memcpy(cached, path, strlen(path) + 1);
+  }
+  pthread_mutex_unlock(&lock);
+  return cached;
+failed:
+  pthread_mutex_unlock(&lock);
+  return NULL;
+}
+
+
 static bool runtime_availableProcessors(struct dvm *vm, dvm_ref self,
                                         const union dvm_value *args, int nargs,
                                         union dvm_value *out)
@@ -7093,56 +7225,46 @@ static dvm_ref looper_main(struct dvm *vm);
  * dropped the Runnable, so anything that delivered its result through the main
  * looper — Volley's ExecutorDelivery, every SDK callback built on it — was
  * silently never delivered. */
-static bool h_post_token(struct dvm *vm, dvm_ref self,
-                         const union dvm_value *args, int nargs,
-                         dvm_ref token, union dvm_value *out)
+static bool h_post_when(struct dvm *vm, dvm_ref handler, dvm_ref runnable,
+                        dvm_ref token, uint64_t when, union dvm_value *out)
 {
-  dvm_ref r = ARG(0).l;
-  if (!r) RETI(0);
-  /* postDelayed(r, ms) — the delay is the whole point of the call: it is how
-   * a caller says "unless something cancels me first".  Running it straight
-   * away made every such timeout beat the work it was guarding. */
-  int64_t delay = (nargs > 1) ? ARG(1).j : 0;
-  dvm_ref looper = 0;
-  if (self) {
-    union dvm_value lv = { 0 };
-    (void)(dvm_get_field)(vm, self, "looper", "Landroid/os/Looper;", &lv);
-    looper = lv.l;
-  }
-  /* Main-looper posts stay on the main drain (tag 0).  Anything else is only
-   * visible to that Looper's loop(). */
-  if (looper && looper == looper_main(vm))
-    looper = 0;
-  RETI(queue_runnable_for(vm, r, false, delay, looper, self, token));
+  if (!runnable) RETI(0);
+  union dvm_value lv = { 0 };
+  (void)(dvm_get_field)(vm, handler, "looper", "Landroid/os/Looper;", &lv);
+  dvm_ref looper = lv.l == looper_main(vm) ? 0 : lv.l;
+  RETI(queue_runnable_when(vm, runnable, false, when, looper, handler, token));
 }
 
 static bool h_post(struct dvm *vm, dvm_ref self, const union dvm_value *args,
                    int nargs, union dvm_value *out)
 {
-  return h_post_token(vm, self, args, nargs, 0, out);
+  int64_t delay = nargs > 1 ? ARG(1).j : 0;
+  return h_post_when(vm, self, ARG(0).l, 0,
+                     dvm__now_ms() + (delay > 0 ? (uint64_t)delay : 0), out);
+}
+
+static bool h_postFront(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                        int nargs, union dvm_value *out)
+{
+  return h_post_when(vm, self, ARG(0).l, 0, 0, out);
 }
 
 static bool h_postAtTime(struct dvm *vm, dvm_ref self,
                          const union dvm_value *args, int nargs,
                          union dvm_value *out)
 {
-  /* Handler deadlines use the same monotonic clock as uptimeMillis. */
   int64_t when = ARG(nargs > 2 ? 2 : 1).j;
-  uint64_t now = dvm__now_ms();
-  union dvm_value two[2] = { ARG(0), { .j = 0 } };
-  if (when > 0 && (uint64_t)when > now)
-    two[1].j = (int64_t)((uint64_t)when - now);
-  return h_post_token(vm, self, two, 2, nargs > 2 ? ARG(1).l : 0, out);
+  return h_post_when(vm, self, ARG(0).l, nargs > 2 ? ARG(1).l : 0,
+                     when > 0 ? (uint64_t)when : 0, out);
 }
 
-/* postDelayed(r, token, ms). */
 static bool h_postDelayedToken(struct dvm *vm, dvm_ref self,
                                const union dvm_value *args, int nargs,
                                union dvm_value *out)
 {
-  (void)nargs;
-  union dvm_value two[2] = { ARG(0), ARG(2) };
-  return h_post_token(vm, self, two, 2, ARG(1).l, out);
+  int64_t delay = ARG(2).j;
+  return h_post_when(vm, self, ARG(0).l, ARG(1).l,
+                     dvm__now_ms() + (delay > 0 ? (uint64_t)delay : 0), out);
 }
 
 static bool h_hasCallbacks(struct dvm *vm, dvm_ref self,
@@ -33693,8 +33815,9 @@ static bool h_sendMessage(struct dvm *vm, dvm_ref self,
   const bool absolute = method && (strcmp(method->name, "sendMessageAtTime") == 0 ||
                                    strcmp(method->name, "sendEmptyMessageAtTime") == 0);
   if (!absolute && delay < 0) delay = 0;
-  union dvm_value when = { .j = absolute ? delay : now + delay };
-  if (absolute) delay = when.j > now ? when.j - now : 0;
+  bool front = method && !strcmp(method->name, "sendMessageAtFrontOfQueue");
+  union dvm_value when = { .j = front ? 0 : absolute ? delay :
+                           delay > INT64_MAX - now ? INT64_MAX : now + delay };
   (void)(dvm_set_field)(vm, msg, "when", "J", when);
   union dvm_value obj = { 0 };
   (void)(dvm_get_field)(vm, msg, "obj", "Ljava/lang/Object;", &obj);
@@ -33705,7 +33828,7 @@ static bool h_sendMessage(struct dvm *vm, dvm_ref self,
   union dvm_value lv = { 0 };
   (void)(dvm_get_field)(vm, self, "looper", "Landroid/os/Looper;", &lv);
   dvm_ref looper = lv.l == looper_main(vm) ? 0 : lv.l;
-  if (!queue_runnable_for(vm, msg, false, delay, looper, self, obj.l))
+  if (!queue_runnable_when(vm, msg, false, when.j > 0 ? (uint64_t)when.j : 0, looper, self, obj.l))
     RETI(0);
   flags.i |= 1;
   (void)(dvm_set_field)(vm, msg, "flags", "I", flags);
@@ -33871,7 +33994,7 @@ static const struct rt_method rt_handler[] = {
   M("<init>", "(Landroid/os/Looper;Landroid/os/Handler$Callback;)V", h_init),
   M("getLooper", "()Landroid/os/Looper;", h_getLooper),
   M("post", "(Ljava/lang/Runnable;)Z", h_post),
-  M("postAtFrontOfQueue", "(Ljava/lang/Runnable;)Z", h_post),
+  M("postAtFrontOfQueue", "(Ljava/lang/Runnable;)Z", h_postFront),
   M("postDelayed", "(Ljava/lang/Runnable;J)Z", h_post),
   M("postDelayed", "(Ljava/lang/Runnable;Ljava/lang/Object;J)Z",
   h_postDelayedToken),
@@ -43337,8 +43460,9 @@ static const struct rt_method rt_crypto_info[]= {
  * the GIL; dispatch grants the lease on the requested callback Looper. */
 enum { MC_EVENT_INPUT=1,MC_EVENT_OUTPUT,MC_EVENT_FORMAT,MC_EVENT_ERROR,MC_EVENT_RENDERED };
 
-static bool codec_post_event(struct dvm *vm,struct rt_codec *codec,int what,int index,dvm_ref payload)
+static bool codec_post_event(struct dvm *vm,struct rt_codec *codec,int what,int index,dvm_ref payload, dvm_ref *posted_event)
 {
+  if (posted_event) *posted_event = 0;
   union dvm_value looper= {0};
   (void)(dvm_get_field)(vm,codec->self,what==MC_EVENT_RENDERED ? "frameLooper" : "callbackLooper","Landroid/os/Looper;",&looper);
   union dvm_value quit= {0};
@@ -43361,7 +43485,9 @@ static bool codec_post_event(struct dvm *vm,struct rt_codec *codec,int what,int 
   (void)(dvm_set_field)(vm,event,"posted","J",(union dvm_value) {
     .j=(int64_t)dvm__now_ms()
   });
-  return queue_runnable_for(vm,event,false,0,looper.l==looper_main(vm) ? 0 : looper.l,codec->self,0);
+  if (!queue_runnable_for(vm,event,false,0,looper.l==looper_main(vm) ? 0 : looper.l,codec->self,0)) return false;
+  if (posted_event) *posted_event = event;
+  return true;
 }
 
 static bool codec_pending_rendered(struct dvm *vm,int index,void *arg)
@@ -43522,10 +43648,9 @@ static void codec_pump_active(struct dvm *vm)
     next=codec->next;
     int64_t rendered_pts=0,rendered_ns=0;
     while(lm_codec_dequeue_rendered(codec->backend,&rendered_pts,&rendered_ns)) {
-      int before=vm->npending;
-      if(!codec_post_event(vm,codec,MC_EVENT_RENDERED,0,0)) return;
-      if(vm->npending>before) {
-        dvm_ref event=vm->pending_threads[vm->npending-1];
+      dvm_ref event;
+      if(!codec_post_event(vm,codec,MC_EVENT_RENDERED,0,0,&event)) return;
+      if(event) {
         (void)(dvm_set_field)(vm,event,"presentationTimeUs","J",(union dvm_value) {
           .j=rendered_pts
         });
@@ -43553,7 +43678,7 @@ static void codec_pump_active(struct dvm *vm)
       (void)(dvm_set_field)(vm,exception,"detailMessage","Ljava/lang/String;",(union dvm_value) {
         .l=dvm_new_string(vm,"native decoder failed")
       });
-      if(!codec_post_event(vm,codec,MC_EVENT_ERROR,0,exception)) return;
+      if(!codec_post_event(vm,codec,MC_EVENT_ERROR,0,exception,NULL)) return;
       continue;
     }
     /* Bound each pass by the finite buffer pools; callbacks never run here. */
@@ -43564,7 +43689,7 @@ static void codec_pump_active(struct dvm *vm)
       if(index==LM_INFO_TRY_AGAIN_LATER) break;
       if(index==LM_INFO_OUTPUT_FORMAT_CHANGED) {
         union dvm_value format= {0};
-        if(!mc_getOutputFormat(vm,codec->self,NULL,0,&format) || !codec_post_event(vm,codec,MC_EVENT_FORMAT,0,format.l)) return;
+        if(!mc_getOutputFormat(vm,codec->self,NULL,0,&format) || !codec_post_event(vm,codec,MC_EVENT_FORMAT,0,format.l,NULL)) return;
       } else if(index>=0) {
         dvm_ref info=dvm_new_object(vm,dvm_find_class(vm,"android/media/MediaCodec$BufferInfo"));
         rt_set_int(vm,info,"size",size);
@@ -43572,13 +43697,13 @@ static void codec_pump_active(struct dvm *vm)
         (void)(dvm_set_field)(vm,info,"presentationTimeUs","J",(union dvm_value) {
           .j=pts
         });
-        if(!codec_post_event(vm,codec,MC_EVENT_OUTPUT,index,info)) return;
+        if(!codec_post_event(vm,codec,MC_EVENT_OUTPUT,index,info,NULL)) return;
       }
     }
     for(int i=0; !codec->input_eos && i<MEDIA_IN_BUFS; ++i) {
       int index=lm_codec_dequeue_input(codec->backend);
       if(index<0) break;
-      if(!codec_post_event(vm,codec,MC_EVENT_INPUT,index,0)) return;
+      if(!codec_post_event(vm,codec,MC_EVENT_INPUT,index,0,NULL)) return;
     }
   }
 }
@@ -58446,7 +58571,9 @@ static bool pm_resolveProvider(struct dvm *vm,dvm_ref self,
         !lunaria_android_package_visible(&record)) continue;
     char path[4096], *rows=NULL;
     const char *apk=arm_exec_map_guest_path(record.source_dir,path,sizeof path);
-    if (!apk || luna_apk_provider_manifest(apk,record.name,&rows)) continue;
+    int parsed=-1;
+    if (apk) DVM_WITHOUT_GIL(vm, parsed=luna_apk_provider_manifest(apk,record.name,&rows));
+    if (parsed) continue;
     result=pm_find_provider(vm,rows,record.name,authority,flags);
     free(rows);
     if (result) break;
@@ -79618,7 +79745,7 @@ struct choreographer_state {
   dvm_ref owner,looper,dispatcher;
   struct choreographer_record *queues[5];
   uint64_t scheduled_due;
-  int64_t interval,frame_time,last_frame;
+  int64_t interval,frame_time;
   bool scheduled,in_frame,callbacks_running;
 };
 static _Thread_local int64_t choreographer_animation_frame,choreographer_animation_last;
@@ -79676,6 +79803,7 @@ static struct choreographer_state *choreographer_state(struct dvm *vm,dvm_ref se
   (dvm_set_field)(vm,s->dispatcher,"owner","Landroid/view/Choreographer;",(union dvm_value) {
     .l=self
   });
+  (dvm_set_field)(vm,self,"mLastFrameTimeNanos","J",(union dvm_value){.j=INT64_MIN});
   (dvm_set_field)(vm,self,"looper","Landroid/os/Looper;",looper);
   (dvm_set_field)(vm,self,"dispatcher","Ljava/lang/Runnable;",(union dvm_value) {
     .l=s->dispatcher
@@ -79838,7 +79966,7 @@ static bool choreographer_frame_run(struct dvm *vm,dvm_ref self,const union dvm_
   JCH_TRACE("frame_run: enter");
   int64_t now=choreographer_now_ns();
   s->frame_time=now-now%s->interval;
-  s->last_frame=s->frame_time;
+  (dvm_set_field)(vm,owner.l,"mLastFrameTimeNanos","J",(union dvm_value){.j=s->frame_time});
   bool old_locked=choreographer_animation_locked;
   int64_t old_time=choreographer_animation_frame;
   choreographer_animation_locked=true;
@@ -79858,7 +79986,7 @@ static bool choreographer_frame_run(struct dvm *vm,dvm_ref self,const union dvm_
       int64_t jitter=choreographer_now_ns()-s->frame_time;
       if(jitter>=2*s->interval) {
         s->frame_time+=((jitter/s->interval)-1)*s->interval;
-        s->last_frame=s->frame_time;
+        (dvm_set_field)(vm,owner.l,"mLastFrameTimeNanos","J",(union dvm_value){.j=s->frame_time});
       }
     }
     s->callbacks_running=true;
@@ -80008,7 +80136,7 @@ static bool ui_traversal_run(struct dvm *vm,dvm_ref self,const union dvm_value *
 }
 static const struct rt_method rt_view_traversal[]= {M("run","()V",ui_traversal_run),M_END};
 
-static const struct rt_field rt_choreographer_fields[]= {{"looper","Landroid/os/Looper;"},{"dispatcher","Ljava/lang/Runnable;"},F_END};
+static const struct rt_field rt_choreographer_fields[]= {{"mLastFrameTimeNanos","J"},{"looper","Landroid/os/Looper;"},{"dispatcher","Ljava/lang/Runnable;"},F_END};
 static const struct rt_field rt_choreographer_frame_fields[]= {{"owner","Landroid/view/Choreographer;"},F_END};
 static const struct rt_method rt_choreographer_frame[]= {M("run","()V",choreographer_frame_run),M_END};
 static const struct rt_method rt_choreographer[]= {
@@ -83477,79 +83605,51 @@ static const struct rt_method rt_point[] = {
 /* android.os.StatFs: free space on a real filesystem.  Titles gate their
  * content download on it, and a zeroed answer reads as "disk full". */
 static const struct rt_field rt_statfs_fields[] = {
-  { "path", "Ljava/lang/String;" }, F_END
+  { "mStat", "Landroid/system/StructStatVfs;" }, F_END
 };
 
-/* The stored path is the name the app used, which is an Android path.  It has
- * to go through the guest namespace before it names a filesystem on this
- * machine, exactly as file_host_path() does for java.io.File: luna_os_statfs() of an
- * unmapped "/storage/emulated/0/..." answers about a directory that does not
- * exist here, and the title reads the resulting zeroes as a full disk. */
-static bool statfs_stat(struct dvm *vm, dvm_ref self, struct luna_os_fs_info *st)
-{
-  union dvm_value v = { 0 };
-  if (!(dvm_get_field)(vm, self, "path", "Ljava/lang/String;", &v) || !v.l)
-    return false;
-  const char *path = dvm_string_utf8(vm, v.l);
-  if (!path || !*path) return false;
-  char host[DVM_PATH_MAX];
-  const char *hp = arm_exec_map_guest_path(path, host, sizeof host);
-  bool ok = hp && luna_os_statfs(hp, st) == 0;
-  if (dvm__env("LUNARIA_TRACE_FS"))
-    fprintf(stderr, "[statfs] %s -> %s: %s avail=%lluMB total=%lluMB\n",
-            path, hp ? hp : "(null)", ok ? "ok" : strerror(errno),
-            ok ? (unsigned long long)((uint64_t)st->f_bavail * st->f_frsize >> 20) : 0ULL,
-            ok ? (unsigned long long)((uint64_t)st->f_blocks * st->f_frsize >> 20) : 0ULL);
-  return ok;
-}
-
+static dvm_ref statvfs_snapshot(struct dvm *vm, const char *path, const char *exception);
 static bool statfs_init(struct dvm *vm, dvm_ref self,
                         const union dvm_value *args, int nargs,
                         union dvm_value *out)
 {
-  (void)out;
-  dvm_ref a = nargs > 0 ? ARG(0).l : 0;
-  const char *p = NULL;
-  if (a)
-    p = object_is_a(vm, a, "Ljava/io/File;") ? file_host_path(vm, a)
-        : dvm_string_utf8(vm, a);
-  union dvm_value v = { .l = dvm_new_string(vm, p && *p ? p : "/") };
-  (void)(dvm_set_field)(vm, self, "path", "Ljava/lang/String;", v);
-  struct luna_os_fs_info st;
-  if (!statfs_stat(vm, self, &st)) {
-    /* Android throws rather than reporting a zero-sized filesystem. */
-    dvm__throw(vm, "java/lang/IllegalArgumentException",
-               "StatFs: %s: %s", p ? p : "(null)", strerror(errno));
+  if (!nargs || !ARG(0).l) {
+    dvm__throw(vm, "java/lang/NullPointerException", "path");
     return false;
   }
-  RETV();
+  const char *path = dvm_string_utf8(vm, ARG(0).l);
+  dvm_ref stat = statvfs_snapshot(vm, path, "java/lang/IllegalArgumentException");
+  if (!stat) return false;
+  return (dvm_set_field)(vm, self, "mStat", "Landroid/system/StructStatVfs;",
+                         (union dvm_value){ .l = stat });
 }
 
-#define STATFS_GET(name, expr, ret)                                          \
-   static bool name(struct dvm *vm, dvm_ref self,                            \
-                    const union dvm_value *args, int nargs,                  \
-                    union dvm_value *out)                                    \
-   {                                                                         \
-      (void)args; (void)nargs;                                               \
-      struct luna_os_fs_info st;                                                     \
-      if (!statfs_stat(vm, self, &st)) ret(0);                               \
-      if (dvm__env("LUNARIA_TRACE_FS"))                                        \
-         fprintf(stderr, "[statfs] %s = %lld\n", #name,                      \
-                 (long long)(expr));                                         \
-      ret(expr);                                                             \
-   }
+#define STATFS_GET(name, field, bytes, ret)                                     \
+  static bool name(struct dvm *vm, dvm_ref self, const union dvm_value *args,   \
+                   int nargs, union dvm_value *out)                             \
+  {                                                                             \
+    (void)args; (void)nargs;                                                    \
+    union dvm_value stat, value, size;                                          \
+    if (!(dvm_get_field)(vm, self, "mStat", "Landroid/system/StructStatVfs;",   \
+                         &stat) || !(dvm_get_field)(vm, stat.l, field, "J", &value)) return false; \
+    if (bytes) {                                                                \
+      if (!(dvm_get_field)(vm, stat.l, "f_frsize", "J", &size)) return false;  \
+      value.j = (int64_t)((uint64_t)value.j * (uint64_t)size.j);                 \
+    }                                                                           \
+    ret(value.j);                                                               \
+  }
 
-STATFS_GET(statfs_block_size,   st.f_frsize,  RETI)
-STATFS_GET(statfs_block_count,  st.f_blocks,  RETI)
-STATFS_GET(statfs_avail_blocks, st.f_bavail,  RETI)
-STATFS_GET(statfs_free_blocks,  st.f_bfree,   RETI)
-STATFS_GET(statfs_block_size_l, st.f_frsize,  RETJ)
-STATFS_GET(statfs_block_count_l, st.f_blocks, RETJ)
-STATFS_GET(statfs_avail_blocks_l, st.f_bavail, RETJ)
-STATFS_GET(statfs_free_blocks_l, st.f_bfree,  RETJ)
-STATFS_GET(statfs_total_bytes, (int64_t)st.f_blocks * (int64_t)st.f_frsize, RETJ)
-STATFS_GET(statfs_avail_bytes, (int64_t)st.f_bavail * (int64_t)st.f_frsize, RETJ)
-STATFS_GET(statfs_free_bytes,  (int64_t)st.f_bfree  * (int64_t)st.f_frsize, RETJ)
+STATFS_GET(statfs_block_size, "f_frsize", false, RETI)
+STATFS_GET(statfs_block_count, "f_blocks", false, RETI)
+STATFS_GET(statfs_avail_blocks, "f_bavail", false, RETI)
+STATFS_GET(statfs_free_blocks, "f_bfree", false, RETI)
+STATFS_GET(statfs_block_size_l, "f_frsize", false, RETJ)
+STATFS_GET(statfs_block_count_l, "f_blocks", false, RETJ)
+STATFS_GET(statfs_avail_blocks_l, "f_bavail", false, RETJ)
+STATFS_GET(statfs_free_blocks_l, "f_bfree", false, RETJ)
+STATFS_GET(statfs_total_bytes, "f_blocks", true, RETJ)
+STATFS_GET(statfs_avail_bytes, "f_bavail", true, RETJ)
+STATFS_GET(statfs_free_bytes, "f_bfree", true, RETJ)
 #undef STATFS_GET
 
 static const struct rt_method rt_statfs[] = {
@@ -90123,7 +90223,7 @@ static bool x509_getPublicKey(struct dvm *vm, dvm_ref self,
                     : id == EVP_PKEY_ED25519 ? "Ed25519" : "RSA";
   X509_free(x);
   if (enc) dvm_pin(vm, enc);
-  dvm_ref key = key_make(vm, "Ljava/security/PublicKey;", enc, alg, 2);
+  dvm_ref key = key_make(vm, kf_key_class(alg, 2), enc, alg, 2);
   if (enc) dvm_unpin(vm, enc);
   RETL(key);
 }

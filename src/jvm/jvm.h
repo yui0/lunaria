@@ -184,6 +184,8 @@ const char *lunaria_android_property_name(size_t index);
 
 /* Shared guest topology for Java, libc, procfs, sysfs and affinity masks. */
 unsigned lunaria_cpu_count(void);
+const char *lunaria_cpuinfo_path(int arm64);
+const char *lunaria_cpu_sysfs_path(unsigned cpu, const char *attribute);
 
 /* Android settings shared by native JNI and dex. NULL means unset. */
 const char *lunaria_android_setting(const char *table, const char *name);

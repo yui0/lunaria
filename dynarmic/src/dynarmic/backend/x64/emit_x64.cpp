@@ -277,58 +277,63 @@ void EmitX64::EmitNZCVFromPackedFlags(EmitContext& ctx, IR::Inst* inst) {
 
 void EmitX64::EmitAddCycles(size_t cycles) {
     ASSERT(cycles < std::numeric_limits<s32>::max());
-    code.sub(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_remaining)], static_cast<u32>(cycles));
+    code.sub(r12, static_cast<u32>(cycles));
 }
 
-Xbyak::Label EmitX64::EmitCond(IR::Cond cond) {
+Xbyak::Label EmitX64::EmitCond(IR::Cond cond, bool near_jump) {
     Xbyak::Label pass;
 
-    code.mov(eax, dword[r15 + code.GetJitStateInfo().offsetof_cpsr_nzcv]);
+    if (nzcv_in_reg < 0) {
+        code.mov(eax, dword[r15 + code.GetJitStateInfo().offsetof_cpsr_nzcv]);
+    } else if (nzcv_in_reg != Xbyak::Operand::EAX) {
+        code.mov(eax, Xbyak::Reg32{nzcv_in_reg});
+    }
+    nzcv_in_reg = -1;
 
     code.LoadRequiredFlagsForCondFromRax(cond);
 
     switch (cond) {
     case IR::Cond::EQ:
-        code.jz(pass);
+        code.jz(pass, near_jump ? code.T_NEAR : code.T_AUTO);
         break;
     case IR::Cond::NE:
-        code.jnz(pass);
+        code.jnz(pass, near_jump ? code.T_NEAR : code.T_AUTO);
         break;
     case IR::Cond::CS:
-        code.jc(pass);
+        code.jc(pass, near_jump ? code.T_NEAR : code.T_AUTO);
         break;
     case IR::Cond::CC:
-        code.jnc(pass);
+        code.jnc(pass, near_jump ? code.T_NEAR : code.T_AUTO);
         break;
     case IR::Cond::MI:
-        code.js(pass);
+        code.js(pass, near_jump ? code.T_NEAR : code.T_AUTO);
         break;
     case IR::Cond::PL:
-        code.jns(pass);
+        code.jns(pass, near_jump ? code.T_NEAR : code.T_AUTO);
         break;
     case IR::Cond::VS:
-        code.jo(pass);
+        code.jo(pass, near_jump ? code.T_NEAR : code.T_AUTO);
         break;
     case IR::Cond::VC:
-        code.jno(pass);
+        code.jno(pass, near_jump ? code.T_NEAR : code.T_AUTO);
         break;
     case IR::Cond::HI:
-        code.ja(pass);
+        code.ja(pass, near_jump ? code.T_NEAR : code.T_AUTO);
         break;
     case IR::Cond::LS:
-        code.jna(pass);
+        code.jna(pass, near_jump ? code.T_NEAR : code.T_AUTO);
         break;
     case IR::Cond::GE:
-        code.jge(pass);
+        code.jge(pass, near_jump ? code.T_NEAR : code.T_AUTO);
         break;
     case IR::Cond::LT:
-        code.jl(pass);
+        code.jl(pass, near_jump ? code.T_NEAR : code.T_AUTO);
         break;
     case IR::Cond::GT:
-        code.jg(pass);
+        code.jg(pass, near_jump ? code.T_NEAR : code.T_AUTO);
         break;
     case IR::Cond::LE:
-        code.jle(pass);
+        code.jle(pass, near_jump ? code.T_NEAR : code.T_AUTO);
         break;
     default:
         ASSERT_MSG(false, "Unknown cond {}", static_cast<size_t>(cond));

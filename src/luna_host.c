@@ -146,8 +146,12 @@ int luna_fd_monitor_update(const struct pollfd *fds, size_t count, int64_t due) 
   free(watched);
   watched = next;
   watched_count = n;
+  /* epoll_ctl already wakes epoll_wait when a descriptor is ready.
+   * An earlier deadline must interrupt the old timeout. A later one is
+   * checked against the current deadline when the old timeout expires. */
+  int earlier = due < deadline;
   deadline = due;
-  notify();
+  if (earlier) notify();
   pthread_mutex_unlock(&lock);
   return failed ? -1 : 0;
 }

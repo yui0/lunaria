@@ -19,6 +19,11 @@
 #define IOS_METAL_H
 
 #include <stdint.h>
+#include <stddef.h>
+
+/* MTLB function records reference wrapped LLVM bitcode in a separate section.
+ * Parse once at library creation; a pipeline needs only each function's slice. */
+struct ios_metal_air { uint64_t offset, size; };
 
 /* BSD system call number of the host Metal entry: x0 = operation, x1 = argument block. */
 #define IOS_METAL_SYSCALL 900
@@ -61,6 +66,7 @@ struct ios_metal_vertex_layout { uint32_t stride, step_function, step_rate; };
 struct ios_metal_pipeline {
     uint64_t vertex_library, fragment_library;
     char vertex_name[64], fragment_name[64];
+    struct ios_metal_air vertex_air, fragment_air;
     struct ios_metal_attachment_blend color[8];
     uint32_t depth_format, stencil_format, sample_count, rasterization;
     struct ios_metal_vertex_attribute attribute[31];

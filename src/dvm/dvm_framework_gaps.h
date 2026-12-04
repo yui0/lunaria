@@ -2111,38 +2111,19 @@ static const struct rt_field rt_statvfs_fields[] = {
   { "f_files", "J" }, { "f_ffree", "J" }, { "f_favail", "J" }, { "f_fsid", "J" }, { "f_flag", "J" },
   { "f_namemax", "J" }, F_END,
 };
-static bool x_os_statvfs(struct dvm *vm, dvm_ref self, const union dvm_value *args, int nargs,
-                         union dvm_value *out)
+static dvm_ref statvfs_snapshot(struct dvm *vm, const char *path, const char *exception)
 {
-  (void)self;
-  (void)nargs;
-  const char *path = ARG(0).l ? dvm_string_utf8(vm, ARG(0).l) : NULL;
-  if (!path) {
-    dvm__throw(vm, "java/lang/NullPointerException", "path");
-    return false;
-  }
   char mapped[PATH_MAX];
-  const char *host = arm_exec_map_guest_path(path, mapped, sizeof mapped);
-#ifdef _WIN32
-  /* The volume's free space as the Windows API reports it, in 4 KiB blocks. */
-  ULARGE_INTEGER avail, total, freeb;
-  struct {
-    uint64_t f_bsize, f_frsize, f_blocks, f_bfree, f_bavail, f_files, f_ffree, f_favail, f_fsid, f_flag, f_namemax;
-  } sv = { 4096, 4096, 0, 0, 0, 0, 0, 0, 0, 0, 255 };
-  if (!host || !GetDiskFreeSpaceExA(host, &avail, &total, &freeb)) {
-    dvm__throw(vm, "android/system/ErrnoException", "statvfs failed: %s", strerror(ENOENT));
-    return false;
+  const char *host = path && *path ? arm_exec_map_guest_path(path, mapped, sizeof mapped) : NULL;
+  struct luna_os_fs_info sv;
+  if (!host || luna_os_statfs(host, &sv) != 0) {
+    dvm__throw(vm, exception, "statvfs(%s): %s", path ? path : "", strerror(host ? errno : ENOENT));
+    return 0;
   }
-  sv.f_blocks = total.QuadPart / 4096;
-  sv.f_bfree = freeb.QuadPart / 4096;
-  sv.f_bavail = avail.QuadPart / 4096;
-#else
-  struct statvfs sv;
-  if (!host || statvfs(host, &sv) != 0) {
-    dvm__throw(vm, "android/system/ErrnoException", "statvfs failed: %s", strerror(host ? errno : ENOENT));
-    return false;
-  }
-#endif
+  if (dvm__env("LUNARIA_TRACE_FS"))
+    fprintf(stderr, "[statfs] %s -> %s: avail=%lluMB total=%lluMB\n", path, host,
+            (unsigned long long)(sv.f_frsize * sv.f_bavail >> 20),
+            (unsigned long long)(sv.f_frsize * sv.f_blocks >> 20));
   dvm_ref o = dvm_new_object(vm, dvm__class_by_desc(vm, "Landroid/system/StructStatVfs;"));
   if (!o) return false;
   const struct {
@@ -2157,7 +2138,20 @@ static bool x_os_statvfs(struct dvm *vm, dvm_ref self, const union dvm_value *ar
     (void)(dvm_set_field)(vm, o, rows[i].f, "J", (union dvm_value) {
     .j = (int64_t)rows[i].v
   });
-  RETL(o);
+  return o;
+}
+
+static bool x_os_statvfs(struct dvm *vm, dvm_ref self, const union dvm_value *args, int nargs,
+                         union dvm_value *out)
+{
+  (void)self;
+  if (!nargs || !ARG(0).l) {
+    dvm__throw(vm, "java/lang/NullPointerException", "path");
+    return false;
+  }
+  dvm_ref stat = statvfs_snapshot(vm, dvm_string_utf8(vm, ARG(0).l), "android/system/ErrnoException");
+  if (!stat) return false;
+  RETL(stat);
 }
 static const struct rt_method rt_gap_os2[] = {
   SM("statvfs", "(Ljava/lang/String;)Landroid/system/StructStatVfs;", x_os_statvfs), M_END,

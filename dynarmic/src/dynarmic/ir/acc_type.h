@@ -26,4 +26,17 @@ enum class AccType {
     SWAP,  // TODO: Remove
 };
 
+// The operation of an A64 atomic read-modify-write (LSE LD<op>, SWP).
+enum class AtomicOp : unsigned char {
+    Add,
+    Clr,   // memory & ~operand
+    Eor,
+    Set,   // memory | operand
+    Swap,
+    Smax,
+    Smin,
+    Umax,
+    Umin,
+};
+
 }  // namespace Dynarmic::IR

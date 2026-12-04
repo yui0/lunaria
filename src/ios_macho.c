@@ -201,9 +201,12 @@ extern int64_t ios_metal_call(uint64_t op, uint64_t args);
 #include "ios_objc.h"
 extern void ios_foundation_init(void);
 extern void ios_uikit_init(void);
+static void ios_mach_imports(void);
+static void ios_file_imports(void);
 extern void ios_gles1_init(void);
 extern void ios_audio_register(void);
-extern void ios_uikit_set_app_name(const char *);
+extern uint32_t ios_uikit_orientation(void);
+extern void ios_uikit_set_bundle(const char *, plist_t);
 
 struct zip;
 extern struct zip *luna_archive_open(const char *);
@@ -365,7 +368,7 @@ static int ios_bind_image(const uint8_t *image, const struct ios_exports *depend
     unsigned wide = read_le32(image) == 0xfeedfacf;
     unsigned width = wide ? 8 : 4;
     static int host_ready;
-    if (!wide && !dependencies && !host_ready) { host_ready = 1; ios_foundation_init(); ios_uikit_init(); ios_gles1_init(); ios_audio_register(); ios_cxx_init(); }
+    if (!wide && !dependencies && !host_ready) { host_ready = 1; ios_foundation_init(); ios_uikit_init(); ios_gles1_init(); ios_audio_register(); ios_cxx_init(); ios_mach_imports(); ios_file_imports(); }
     const uint8_t *segments[16] = {0}, *info = NULL;
     const uint8_t *cmd = image + (wide ? 32 : 28);
     uint32_t count = read_le32(image + 16), libraries = 0, segment_count = 0;
@@ -799,13 +802,20 @@ struct ios_reply_route {
 static struct ios_reply_route *ios_reply_routes;
 static uint32_t ios_reply_serial;
 
-static void ios_discard_routes(struct ios_service_link *link, uint32_t name)
+static int ios_enqueue_message64(uint32_t reply, const void *bytes, size_t length);
+
+static void ios_discard_routes(struct ios_service_link *link, uint32_t name, int notify)
 {
     struct ios_reply_route **slot = &ios_reply_routes;
     while (*slot) {
         struct ios_reply_route *r = *slot;
         if (link ? r->link == link : r->name == name) {
             *slot = r->next;
+            if (notify) {
+                /* The exiting task destroys every unused send-once right it held. */
+                uint32_t msg[] = {18u<<8,24,0,r->name,0,71};
+                ios_enqueue_message64(r->name,msg,sizeof msg);
+            }
             free(r);
         } else slot = &r->next;
     }
@@ -816,7 +826,7 @@ static void ios_port_retire(struct ios_port *port)
 {
     uint32_t index = (uint32_t)(port - ios_ports);
 #ifdef __linux__
-    if (port->kind == IOS_REPLY || port->kind == IOS_RECEIVE) ios_discard_routes(NULL,((index+1)<<8)|3);
+    if (port->kind == IOS_REPLY || port->kind == IOS_RECEIVE) ios_discard_routes(NULL,((index+1)<<8)|3,0);
 #endif
     while (port->first) {
         struct ios_queued_message *old = port->first;
@@ -1200,6 +1210,163 @@ static size_t ios_priority_reply(uint32_t words[20], uint32_t port, uint32_t cap
     words[size/4] = 0;
     words[size/4+1] = 8;
     return size+8;
+}
+
+uint32_t ios_task_self_port(void) { return ios_port_acquire(IOS_TASK); }
+static void mach_host_port(uint32_t *r) { r[0] = ios_port_acquire(IOS_HOST); }
+static void mach_host_page_size(uint32_t *r)
+{
+    if (!ios_port_is(r[0], IOS_HOST) || !r[1]) { r[0] = 4; return; }
+    arm_exec_write32(r[1], 4096);
+    r[0] = 0;
+}
+extern void *arm_exec_a32_host_ptr(uint32_t address);
+extern uint64_t arm_exec_a32_image_virtual_size(void);
+static int64_t resident_bytes32(void)
+{
+    /* The guest's 4 GiB virtual arena is demand paged by the host. */
+    long page = sysconf(_SC_PAGESIZE);
+    if (page <= 0) return -1;
+    unsigned char resident[8192];
+    uint64_t used = 0, extent = UINT64_C(1) << 32;
+    for (uint64_t at = 0; at < extent;) {
+        size_t bytes = sizeof resident * (size_t)page;
+        if (bytes > extent - at) bytes = extent - at;
+        if (luna_os_residency(arm_exec_a32_host_ptr((uint32_t)at), bytes, resident)) {
+            return -1;
+        }
+        for (size_t i = 0; i < bytes / page; i++) used += resident[i] & 1;
+        at += bytes;
+    }
+    return used * page;
+}
+static void mach_task_info(uint32_t *r)
+{
+    if (!ios_port_is(r[0],IOS_TASK)) { r[0]=4; return; }
+    if (r[1]!=4 || !r[2] || !r[3] || arm_exec_read32(r[3])<8) { r[0]=4; return; }
+    int64_t resident=resident_bytes32();
+    if (resident<0) { r[0]=5; return; }
+    uint32_t basic[8]={0};
+    basic[1]=(uint32_t)arm_exec_a32_image_virtual_size();
+    basic[2]=(uint32_t)resident;
+    basic[7]=1; /* POLICY_TIMESHARE */
+    memcpy(arm_exec_a32_host_ptr(r[2]),basic,sizeof basic);
+    arm_exec_write32(r[3],8);
+    r[0]=0;
+}
+static void mach_host_statistics(uint32_t *r)
+{
+    if (!ios_port_is(r[0], IOS_HOST)) { r[0] = 22; return; }
+    if (r[1] != 2 || !r[2] || !r[3]) { r[0] = 4; return; }
+    uint32_t count = arm_exec_read32(r[3]);
+    if (count < 12) { r[0] = 5; return; }
+    count = count >= 15 ? 15 : count >= 14 ? 14 : 12;
+    uint32_t words[15] = {0};
+    int64_t resident=resident_bytes32();
+    if (resident<0) { r[0]=5; return; }
+    uint32_t total = ios_a7_memory_size / 4096;
+    uint32_t active = (uint32_t)(resident / 4096);
+    words[1] = active > total ? total : active;
+    words[0] = total - words[1];
+    for (uint32_t i = 0; i < count; i++) arm_exec_write32(r[2] + 4*i, words[i]);
+    arm_exec_write32(r[3], count);
+    r[0] = 0;
+}
+extern uint32_t arm_exec_a32_image_threads(uint32_t *, uint32_t);
+extern int arm_exec_a32_image_thread_usage(uint32_t, uint64_t *, int *);
+static uint32_t ios_current_thread_port(uint32_t, int);
+extern void arm_exec_a32_image_deallocate(uint32_t, uint64_t);
+static uint32_t mach_deallocate32(uint32_t task,uint64_t address,uint64_t size)
+{
+    if (!ios_port_is(task,IOS_TASK)) return 4;
+    if (address>UINT32_MAX || size>(UINT64_C(1)<<32)-address) return 1;
+    if (size) arm_exec_a32_image_deallocate((uint32_t)address & ~4095u,
+                                            (address+size+4095)&~UINT64_C(4095));
+    return 0;
+}
+static void mach_vm_deallocate32(uint32_t *r) { r[0]=mach_deallocate32(r[0],r[1],r[2]); }
+static void mach_port_deallocate32(uint32_t *r) { r[0]=ios_port_send_refs(r[0],r[1],-1,1); }
+static void mach_task_threads(uint32_t *r)
+{
+    if (!ios_port_is(r[0],IOS_TASK) || !r[1] || !r[2]) { r[0]=4; return; }
+    uint32_t count=arm_exec_a32_image_threads(NULL,0), address=0;
+    uint32_t size=(count*4+4095)&~4095u;
+    if (arm_exec_a32_image_map(&address,size,4095,1,3)) { r[0]=3; return; }
+    uint32_t *list=arm_exec_a32_host_ptr(address);
+    arm_exec_a32_image_threads(list,count);
+    for (uint32_t i=0; i<count; i++) list[i]=ios_current_thread_port(list[i],1);
+    arm_exec_write32(r[1],address);
+    arm_exec_write32(r[2],count);
+    r[0]=0;
+}
+static void mach_thread_info(uint32_t *r)
+{
+    if (!ios_port_is(r[0],IOS_THREAD) || r[1]!=3 || !r[2] || !r[3] ||
+        arm_exec_read32(r[3])<10) { r[0]=4; return; }
+    uint64_t cpu;
+    int waiting;
+    if (!arm_exec_a32_image_thread_usage(ios_ports[(r[0]>>8)-1].thread_id,&cpu,&waiting)) { r[0]=37; return; }
+    uint32_t basic[10]={0};
+    basic[0]=cpu/1000000000; basic[1]=(cpu/1000)%1000000;
+    basic[5]=1; basic[6]=waiting ? 3 : 1;
+    memcpy(arm_exec_a32_host_ptr(r[2]),basic,sizeof basic);
+    arm_exec_write32(r[3],10);
+    r[0]=0;
+}
+static const uint8_t *main_image32;
+static size_t main_length32;
+static uint32_t main_path32;
+
+static void mach_dladdr(uint32_t *r)
+{
+    const uint8_t *image = main_image32, *symbols = NULL;
+    uint32_t symbol_count = 0, string_offset = 0, string_size = 0;
+    uint32_t address = r[0], output = r[1], header = 0, strings = 0;
+    int contains = 0;
+    r[0] = 0;
+    if (!image || !output) return;
+    const uint8_t *cmd = image + 28;
+    for (uint32_t i = 0; i < read_le32(image + 16); i++, cmd += read_le32(cmd + 4)) {
+        if (read_le32(cmd) == 2 && read_le32(cmd+4) >= 24) {
+            uint32_t off = read_le32(cmd+8);
+            symbol_count = read_le32(cmd+12);
+            string_offset = read_le32(cmd+16);
+            string_size = read_le32(cmd+20);
+            if (cache_range(main_length32, off, (uint64_t)symbol_count * 12) &&
+                cache_range(main_length32, string_offset, string_size)) symbols = image + off;
+        }
+    }
+    cmd = image + 28;
+    for (uint32_t i = 0; i < read_le32(image+16); i++, cmd += read_le32(cmd+4)) {
+        if (read_le32(cmd) != 1 || !read_le32(cmd+44)) continue;
+        uint32_t va = read_le32(cmd+24), off = read_le32(cmd+32), len = read_le32(cmd+36);
+        if (!off && len) header = va;
+        if (address >= va && address - va < read_le32(cmd+28)) contains = 1;
+        if (string_offset >= off && cache_range(len, string_offset-off, string_size))
+            strings = va + string_offset-off;
+    }
+    if (!contains) return;
+    uint32_t best = 0, name = 0;
+    for (uint32_t i = 0; symbols && strings && i < symbol_count; i++) {
+        const uint8_t *n = symbols + 12 * (size_t)i;
+        if ((n[4] & 0xee) != 0xe) continue; /* defined section symbol, excluding STAB */
+        uint32_t value = read_le32(n+8), index = read_le32(n);
+        if (value <= address && value >= best && index < string_size &&
+            memchr(image + string_offset + index, 0, string_size-index)) {
+            best = value;
+            name = strings + index + (image[string_offset+index] == '_');
+        }
+    }
+    arm_exec_write32(output, main_path32); arm_exec_write32(output+4, header);
+    arm_exec_write32(output+8, name); arm_exec_write32(output+12, best);
+    r[0] = 1;
+}
+static void mach_sysctl32(uint32_t *);
+static void ios_mach_imports(void)
+{
+    static const char *const names[] = { "_mach_host_self", "_host_page_size", "_host_statistics", "_dladdr", "_task_info", "_task_threads", "_thread_info", "_vm_deallocate", "_mach_port_deallocate", "_sysctl" };
+    static const ios_host_fn_t functions[] = { mach_host_port, mach_host_page_size, mach_host_statistics, mach_dladdr, mach_task_info, mach_task_threads, mach_thread_info, mach_vm_deallocate32, mach_port_deallocate32, mach_sysctl32 };
+    ios_host_add_functions(names, functions, sizeof names / sizeof *names);
 }
 
 /* Synchronous Mach RPC to the kernel host port. */
@@ -1771,6 +1938,82 @@ static int ios_open_file(const char *path, uint32_t flags, int wide, mode_t crea
     return slot;
 }
 
+static int ios_errno(int);
+static void file_result32(uint32_t *r, int64_t result)
+{
+    if (result < 0) { ios_host_set_errno((int)-result); result = -1; }
+    r[0] = (uint32_t)result;
+}
+static void file_open32(uint32_t *r)
+{
+    char path[1024];
+    if (!r[0]) { file_result32(r, -14); return; }
+    if (ios_host_absolute(arm_exec_a32_host_ptr(r[0]), path))
+        file_result32(r, -ios_errno(errno));
+    else file_result32(r, ios_open_file(path, r[1], 1, r[2], UINT32_MAX));
+}
+static int file_fd32(uint32_t fd)
+{
+    return fd < ios_nofile_default ? ios_fds[fd] - 1 : -1;
+}
+static void file_close32(uint32_t *r)
+{
+    int fd = file_fd32(r[0]);
+    if (fd < 0) { file_result32(r, -9); return; }
+    ios_fds[r[0]] = 0;
+    file_result32(r, close(fd) ? -ios_errno(errno) : 0);
+}
+static void file_read32(uint32_t *r)
+{
+    ssize_t n = read(file_fd32(r[0]), arm_exec_a32_host_ptr(r[1]), r[2]);
+    file_result32(r, n < 0 ? -ios_errno(errno) : n);
+}
+static void file_write32(uint32_t *r)
+{
+    ssize_t n = write(file_fd32(r[0]), arm_exec_a32_host_ptr(r[1]), r[2]);
+    file_result32(r, n < 0 ? -ios_errno(errno) : n);
+}
+static void file_lseek32(uint32_t *r)
+{
+    int64_t pos = (int64_t)((uint64_t)r[2] << 32 | r[1]);
+    off_t offset = lseek(file_fd32(r[0]), pos, (int)r[3]);
+    if (offset < 0) ios_host_set_errno(ios_errno(errno));
+    r[0] = (uint32_t)offset; r[1] = (uint64_t)offset >> 32;
+}
+static void file_setxattr32(uint32_t *r)
+{
+#ifdef __linux__
+    char path[1024], name[256], proc[64];
+    const uint32_t *stack = arm_exec_a32_host_ptr(r[13]);
+    unsigned options = stack[1];
+    if (!r[0] || !r[1] || (!r[2] && r[3])) { file_result32(r, -14); return; }
+    if (stack[0] || (options & ~7u)) { file_result32(r, -22); return; }
+    if (snprintf(name, sizeof name, "user.%s", (char *)arm_exec_a32_host_ptr(r[1])) >= (int)sizeof name) {
+        file_result32(r, -63); return;
+    }
+    if (ios_host_absolute(arm_exec_a32_host_ptr(r[0]), path)) {
+        file_result32(r, -ios_errno(errno)); return;
+    }
+    if (!ios_data_volume(path)) { file_result32(r, -30); return; }
+    int fd = ios_open_path64(path, O_PATH | O_CLOEXEC | ((options & 1) ? O_NOFOLLOW : 0));
+    if (fd < 0) { file_result32(r, -ios_errno(errno)); return; }
+    snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
+    int flags = (options & 2 ? XATTR_CREATE : 0) | (options & 4 ? XATTR_REPLACE : 0);
+    int rc = setxattr(proc, name, r[2] ? arm_exec_a32_host_ptr(r[2]) : "", r[3], flags);
+    int result = rc ? (errno == ENODATA ? -93 : -ios_errno(errno)) : 0;
+    close(fd);
+    file_result32(r, result);
+#else
+    file_result32(r, -45);
+#endif
+}
+static void ios_file_imports(void)
+{
+    static const char *const names[] = { "_open", "_close", "_read", "_write", "_lseek", "_setxattr" };
+    static const ios_host_fn_t funcs[] = { file_open32, file_close32, file_read32, file_write32, file_lseek32, file_setxattr32 };
+    ios_host_add_functions(names, funcs, sizeof names / sizeof *names);
+}
+
 /* The extracted mobile home and the application data mount are owned by
  * the host account running Lunaria. Expose that owner as the mobile user. */
 static void ios_mobile_owner(const char *path, struct stat *st)
@@ -2020,6 +2263,73 @@ static int ios_inet_socket(uint32_t domain, uint32_t type, int protocol)
     if (type != 1 && type != 2) return -43;
     int fd = socket(domain == 2 ? AF_INET : AF_INET6, type | SOCK_CLOEXEC, protocol);
     return fd >= 0 ? ios_install_fd(fd, 0) : -ios_errno(errno);
+}
+
+/* LP64 Darwin sa_endpoints embeds pointers, not sockaddr records. */
+static int ios_inet_endpoint64(uint64_t addr, uint32_t size,
+                               struct sockaddr_storage *host, socklen_t *len)
+{
+    if (size < 2 || size > 255) return -22;
+    const uint8_t *guest = arm_exec_a64_image_pointer(addr, size, 1);
+    return guest ? ios_sockaddr_host(guest, size, host, len) : -14;
+}
+
+static int ios_connectx64(const uint64_t *r)
+{
+    int fd = ios_host_fd(r[0]), type;
+    socklen_t type_len = sizeof type;
+    if (fd < 0) return -9;
+    if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &type_len)) return -ios_errno(errno);
+    if (!r[1]) return -22;
+    const uint8_t *ep = arm_exec_a64_image_pointer(r[1], 40, 1);
+    if (!ep) return -14;
+    if (!read_le64(ep+24)) return -22;
+    if (read_le32(ep) > 1) return -6; /* en0 is the sole emulated interface */
+    if (r[3]) return -45; /* deferred connects and TCP Fast Open */
+    struct sockaddr_storage dst, src;
+    socklen_t dstlen, srclen;
+    int error = ios_inet_endpoint64(read_le64(ep+24), read_le32(ep+32), &dst, &dstlen);
+    if (!error && read_le64(ep+8))
+        error = ios_inet_endpoint64(read_le64(ep+8), read_le32(ep+16), &src, &srclen);
+    if (error) return error;
+    unsigned count = r[4] ? (uint32_t)r[5] : 0;
+    if (r[4] && (!count || count > 1024 || !r[6])) return -22;
+    struct iovec vec[count ? count : 1];
+    uint64_t total = 0;
+    if (count) {
+        const uint8_t *iov = arm_exec_a64_image_pointer(r[4], count*16, 1);
+        if (!iov) return -14;
+        for (unsigned i = 0; i < count; i++, iov += 16) {
+            uint64_t size = read_le64(iov+8);
+            if (size > INT64_MAX-total) return -22;
+            total += size;
+            vec[i].iov_base = size ? arm_exec_a64_image_pointer(read_le64(iov), size, 1) : NULL;
+            if (size && !vec[i].iov_base) return -14;
+            vec[i].iov_len = size;
+        }
+    }
+    if (read_le64(ep+8) && bind(fd, (struct sockaddr *)&src, srclen)) error = -ios_errno(errno);
+    if (!error && connect(fd, (struct sockaddr *)&dst, dstlen)) error = -ios_errno(errno);
+    uint64_t written = 0;
+    if (!error && count) {
+        struct msghdr message = {.msg_iov = vec, .msg_iovlen = count};
+        ssize_t n = sendmsg(fd, &message, MSG_NOSIGNAL);
+        if (n >= 0) written = n;
+        else if (errno == EAGAIN) error = type == SOCK_DGRAM ? 0 : -36;
+        else error = -ios_errno(errno);
+    }
+    uint32_t cid = !error || error == -36;
+    if (r[6]) {
+        void *out = arm_exec_a64_image_pointer(r[6], sizeof written, 2);
+        if (out) memcpy(out, &written, sizeof written);
+        else if (!error) error = -14;
+    }
+    if (r[7]) {
+        void *out = arm_exec_a64_image_pointer(r[7], sizeof cid, 2);
+        if (out) memcpy(out, &cid, sizeof cid);
+        else if (!error) error = -14;
+    }
+    return error;
 }
 
 static int ios_msg_flags(int f)
@@ -2493,9 +2803,24 @@ static plist_t ios_system_version(void)
     return doc;
 }
 
+static uint32_t sysctl_copy32(const uint32_t *r,const void *value,size_t size)
+{
+    uint32_t out=r[2],lenp=r[3];
+    if (!lenp || lenp>UINT32_MAX-3) return 14;
+    uint32_t len = arm_exec_read32(lenp);
+    size_t copied = out && len < size ? len : size;
+    uint32_t error = 0;
+    if (out && copied && copied - 1 > UINT32_MAX - out) error = 14;
+    else {
+        if (out) ios_copyout(out, value, copied);
+        arm_exec_write32(lenp, copied);
+        if (copied < size) error = 12;
+    }
+    return error;
+}
 static uint32_t ios_sysctl_kernel(uint32_t *r, uint32_t mib)
 {
-    uint32_t out = r[2], lenp = r[3];
+    uint32_t lenp = r[3];
     if (r[4] || r[5]) return 1;
     if (!lenp || lenp > UINT32_MAX - 3) return 14;
     uint32_t top = arm_exec_a32_stack_top();
@@ -2526,18 +2851,45 @@ static uint32_t ios_sysctl_kernel(uint32_t *r, uint32_t mib)
         if (!value) { plist_free(doc); return 2; }
         size = strlen((const char *)value) + 1;
     }
-    uint32_t len = arm_exec_read32(lenp);
-    size_t copied = out && len < size ? len : size;
-    uint32_t error = 0;
-    if (out && copied && copied - 1 > UINT32_MAX - out) error = 14;
-    else {
-        if (out) ios_copyout(out, value, copied);
-        arm_exec_write32(lenp, copied);
-        if (copied < size) error = 12;
-    }
+    uint32_t error=sysctl_copy32(r,value,size);
     plist_free(doc);
     return error;
 }
+static uint32_t sysctl32(uint32_t *r)
+{
+    if (r[1]<2 || r[1]>12) return 22;
+    if (!r[0] || r[0]>UINT32_MAX-4*r[1]) return 14;
+    uint32_t group=arm_exec_read32(r[0]), key=arm_exec_read32(r[0]+4);
+    if (r[4] || r[5]) return 1;
+    if (getenv("LUNARIA_TRACE_IOS_CALLS"))
+        fprintf(stderr,"[ios] sysctl %u.%u\n",group,key);
+    if (group==1 && ((r[1]==2 && (key==35 || key==65)) ||
+        (r[1]==4 && key==14 && arm_exec_read32(r[0]+8)==1)))
+        return ios_sysctl_kernel(r,key);
+    if (group!=6 || r[1]!=2) return 2;
+    uint64_t value=0;
+    size_t size=4;
+    switch (key) {
+    case 1: return sysctl_copy32(r,"iPhone5,2",sizeof "iPhone5,2");
+    case 2: return sysctl_copy32(r,"N42AP",sizeof "N42AP");
+    case 3: case 25: value=2; break;
+    case 4: value=1234; break;
+    case 5: value=ios_a7_memory_size; break;
+    case 7: value=4096; break;
+    case 15: value=1300000000; break;
+    case 24: value=ios_a7_memory_size; size=8; break;
+    default: return 2;
+    }
+    return sysctl_copy32(r,&value,size);
+}
+static void mach_sysctl32(uint32_t *r)
+{
+    uint32_t args[]={r[0],r[1],r[2],r[3],arm_exec_read32(r[13]),arm_exec_read32(r[13]+4)};
+    uint32_t error=sysctl32(args);
+    if (error) ios_host_set_errno(error);
+    r[0]=error ? UINT32_MAX : 0;
+}
+
 
 
 #ifdef __linux__
@@ -3239,6 +3591,14 @@ extern int arm_exec_fb_width(void);
 extern int arm_exec_fb_height(void);
 extern unsigned long long luna_comp_frames(void);
 
+struct ios_panel_extent { int width, height; };
+
+static struct ios_panel_extent ios_panel_pixels(void)
+{
+    int w = arm_exec_fb_width(), h = arm_exec_fb_height();
+    return (struct ios_panel_extent){w < h ? w : h, w < h ? h : w};
+}
+
 static void ios_render_displays(char **bytes, uint32_t *length)
 {
     plist_t displays = plist_new_array();
@@ -3289,9 +3649,10 @@ static unsigned ios_display_reply(uint32_t id, uint32_t port, uint32_t reply[15]
     reply[5] = id+100; reply[7] = 1;
     if (id == 6001000) reply[9] = alive;
     else if (alive) {
-        /* GraphicsServices takes physical pixels, Retina scale and the
-         * rotation in radians. The host framebuffer is already oriented. */
-        float geometry[] = {(float)arm_exec_fb_width(), (float)arm_exec_fb_height(), 2, 0};
+        /* The built-in iPhone panel has portrait-native coordinates.
+         * UIKit applies the interface orientation to that fixed display. */
+        struct ios_panel_extent panel = ios_panel_pixels();
+        float geometry[] = {panel.width, panel.height, 2, 0};
         memcpy(reply+9, geometry, sizeof geometry);
     } else {
         size = 36;
@@ -3579,7 +3940,7 @@ static int ios_bootstrap_reply(const uint8_t *payload, size_t length, uint32_t r
         uint32_t *host_port = process_lookup ? NULL : ios_host_service_port(service);
         const char *program = plist_get_string_ptr(plist_dict_get_item(
             process_lookup ? ios_service_paths : ios_daemon_paths, service), NULL);
-        if (program && host_port == &ios_mapdb_service) host_port = NULL;
+        int guest_mapdb = program && host_port == &ios_mapdb_service;
         if (item) {
             uint64_t port = 0;
             plist_get_uint_val(item, &port);
@@ -3594,7 +3955,7 @@ static int ios_bootstrap_reply(const uint8_t *payload, size_t length, uint32_t r
             }
             service_port = port;
             /* Services answered by the host stay in-process: no guest daemon is started for them. */
-            if (port && ios_port_is(port,IOS_SERVICE) && !host_port)
+            if (port && ios_port_is(port,IOS_SERVICE) && (!host_port || guest_mapdb))
                 ios_ports[(port>>8)-1].service_executable = program;
             if (port && !process_lookup && ios_ports[(port>>8)-1].service_executable) {
                 uint64_t ordinal = 0;
@@ -3603,7 +3964,7 @@ static int ios_bootstrap_reply(const uint8_t *payload, size_t length, uint32_t r
             }
             if (host_port && port) {
                 *host_port = port;
-                ios_ports[(port>>8)-1].host_receiver = 1;
+                ios_ports[(port>>8)-1].host_receiver = !guest_mapdb;
             }
         }
     }
@@ -4656,12 +5017,7 @@ static int ios_svc(uint32_t immediate, uint32_t *regs, uint32_t *cpsr)
             return 0;
         }
         case 202:
-            if (regs[0] > UINT32_MAX-15 || arm_exec_read32(regs[0]) != 1) break;
-            if (regs[1] == 4) {
-                if (arm_exec_read32(regs[0]+4) != 14 || arm_exec_read32(regs[0]+8) != 1) break;
-            } else if (regs[1] != 2 || (arm_exec_read32(regs[0]+4) != 35 &&
-                                         arm_exec_read32(regs[0]+4) != 65)) break;
-            regs[0] = ios_sysctl_kernel(regs, arm_exec_read32(regs[0]+4));
+            regs[0]=sysctl32(regs);
             *cpsr = (*cpsr & ~(1u << 29)) | ((uint32_t)(regs[0] != 0) << 29);
             return 0;
         case -31:
@@ -4720,13 +5076,7 @@ static int ios_svc(uint32_t immediate, uint32_t *regs, uint32_t *cpsr)
             return 0;
         case -12: { /* mach_vm_deallocate */
             uint64_t size = regs[3] | ((uint64_t)regs[4] << 32);
-            if (!ios_port_is(regs[0], IOS_TASK)) regs[0] = 4;
-            else if (regs[2] || size > (UINT64_C(1) << 32) - regs[1]) regs[0] = 1;
-            else {
-                if (size) arm_exec_a32_image_deallocate(regs[1] & ~4095u,
-                    (regs[1] + size + 4095) & ~UINT64_C(4095));
-                regs[0] = 0;
-            }
+            regs[0]=mach_deallocate32(regs[0],regs[1]|((uint64_t)regs[2]<<32),size);
             return 0;
         }
         case -10: /* mach_vm_allocate, initially read/write */
@@ -5459,6 +5809,89 @@ static int ios_entry_parent64(int slot, char path[1024], char **leaf)
     return dir;
 }
 
+static int remove_data_entry(int parent,const char *name)
+{
+    if (!unlinkat(parent,name,0)) return 0;
+    if (errno!=EISDIR && errno!=EPERM) return -ios_errno(errno);
+    int fd=openat(parent,name,O_DIRECTORY|O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
+    if (fd<0) return -ios_errno(errno);
+    DIR *dir=fdopendir(fd);
+    if (!dir) { int error=ios_errno(errno); close(fd); return -error; }
+    int result=0;
+    while (!result) {
+        errno=0;
+        struct dirent *entry=readdir(dir);
+        if (!entry) { result=-ios_errno(errno); break; }
+        if (strcmp(entry->d_name,".") && strcmp(entry->d_name,".."))
+            result=remove_data_entry(fd,entry->d_name);
+    }
+    closedir(dir);
+    if (!result && unlinkat(parent,name,AT_REMOVEDIR)) result=-ios_errno(errno);
+    return result;
+}
+int ios_write_file(const char *path,const void *bytes,size_t size,int atomic)
+{
+    char absolute[1024], temp[32], *leaf=NULL;
+    if (ios_host_absolute(path,absolute)) return -ios_errno(errno);
+    int dir=-1, fd;
+    if (atomic) {
+        dir=ios_entry_parent64(-2,absolute,&leaf);
+        if (dir<0) return dir;
+        do {
+            snprintf(temp,sizeof temp,".luna-%08x%08x",arc4random(),arc4random());
+            fd=openat(dir,temp,O_WRONLY|O_CLOEXEC|O_CREAT|O_EXCL,0666);
+        } while (fd<0 && errno==EEXIST);
+    } else fd=ios_open_data64(absolute,O_WRONLY|O_CLOEXEC|O_CREAT|O_TRUNC,0666);
+    int error=fd<0 ? ios_errno(errno) : 0;
+    if (fd>=0) {
+        const unsigned char *p=bytes;
+        while (size) {
+            ssize_t n=write(fd,p,size);
+            if (n<0 && errno==EINTR) continue;
+            if (n<=0) { error=n ? ios_errno(errno) : 5; break; }
+            p+=n; size-=(size_t)n;
+        }
+        if (close(fd) && !error) error=ios_errno(errno);
+        if (atomic) {
+            if (!error && renameat(dir,temp,dir,leaf)) error=ios_errno(errno);
+            if (error) unlinkat(dir,temp,0);
+        }
+    }
+    if (dir>=0) close(dir);
+    return -error;
+}
+
+int ios_volume_attributes(const char *path, uint64_t values[5])
+{
+    char absolute[1024];
+    if (ios_host_absolute(path,absolute)) return -ios_errno(errno);
+    int fd=ios_open_path64(absolute,O_PATH|O_CLOEXEC);
+    if (fd<0) return -ios_errno(errno);
+    struct statvfs v;
+    struct stat st;
+    int error=fstatvfs(fd,&v) || fstat(fd,&st) ? -ios_errno(errno) : 0;
+    close(fd);
+    if (!error) {
+        values[0]=(uint64_t)v.f_frsize*v.f_blocks;
+        values[1]=(uint64_t)v.f_frsize*v.f_bavail;
+        values[2]=st.st_dev;
+        values[3]=v.f_files;
+        values[4]=v.f_ffree;
+    }
+    return error;
+}
+
+int ios_remove_item(const char *path)
+{
+    char absolute[1024], *name;
+    if (ios_host_absolute(path,absolute)) return -ios_errno(errno);
+    int dir=ios_entry_parent64(-2,absolute,&name);
+    if (dir<0) return dir;
+    int error=remove_data_entry(dir,name);
+    close(dir);
+    return error;
+}
+
 static int ios_data_entry64(int slot, char path[1024], uint32_t call, mode_t mode)
 {
     if (call == 136) {
@@ -5683,6 +6116,80 @@ static int ios_sysctl_read64(const uint64_t *regs, const void *data, size_t size
     }
     memcpy(lenp, &len, sizeof len);
     return len == size ? 0 : -12;
+}
+
+/* The iOS 10 kernel stores its named profiles in one read-only collection.
+ * Directory offsets are in 8-byte units. Each profile has two header words
+ * and one decision-node index for each of the 137 sandbox operations. */
+static struct {
+    const uint8_t *data, *operations;
+    size_t size;
+} ios_sandbox;
+
+static int ios_sandbox_named_profile(const char *name, int install)
+{
+    int fd=openat(ios_root_fd,"SandboxProfiles",O_RDONLY | O_CLOEXEC);
+    if (fd<0) return -errno;
+    struct stat st;
+    int error=-22;
+    if (!fstat(fd,&st) && st.st_size>=12 && st.st_size<=UINT32_MAX) {
+        size_t size=(size_t)st.st_size;
+        const uint8_t *data=mmap(NULL,size,PROT_READ,MAP_PRIVATE,fd,0);
+        if (data!=MAP_FAILED) {
+            unsigned count=data[10] | (unsigned)data[11]<<8;
+            const size_t stride=2*(2+137);
+            if (data[0]==0 && data[1]==0x80 && count<=(size-12)/stride) {
+                size_t length=strlen(name)+1;
+                error=-2;
+                for (unsigned i=0;i<count;i++) {
+                    const uint8_t *entry=data+12+i*stride;
+                    size_t off=8u*(entry[0] | (unsigned)entry[1]<<8);
+                    if (off>size-4) { error=-22; break; }
+                    uint32_t n=read_le32(data+off);
+                    if (!n || n>size-off-4 || data[off+3+n]) { error=-22; break; }
+                    if (n!=length || memcmp(data+off+4,name,n)) continue;
+                    if (install) {
+                        if (ios_sandbox.data) { error=-1; break; }
+                        ios_sandbox.data=data;
+                        ios_sandbox.operations=entry+4;
+                        ios_sandbox.size=size;
+                    }
+                    error=0;
+                    break;
+                }
+            }
+            if (data!=ios_sandbox.data) munmap((void *)data,size);
+        } else error=-errno;
+    }
+    close(fd);
+    return error;
+}
+
+/* Follow decision nodes in the installed iOS 10 profile for an operation
+ * with a literal string filter. Unknown predicate encodings need evaluation
+ * by their own filter and cannot be treated as a negative match. */
+static int ios_sandbox_decision(unsigned op, unsigned filter, const char *value)
+{
+    const uint8_t *entry=ios_sandbox.operations+2*op;
+    size_t length=strlen(value);
+    for (size_t steps=0; steps<ios_sandbox.size/8; steps++) {
+        size_t offset=8u*(entry[0] | (unsigned)entry[1]<<8);
+        if (offset>ios_sandbox.size-8) return -22;
+        const uint8_t *node=ios_sandbox.data+offset;
+        if (node[0]==1) return node[2]&1;
+        if (node[0] || node[1]!=filter) return -45;
+        offset=8u*(node[2] | (unsigned)node[3]<<8);
+        if (offset>ios_sandbox.size-4) return -22;
+        const uint8_t *str=ios_sandbox.data+offset+4;
+        unsigned bytes=read_le32(str-4);
+        if (!bytes || bytes>ios_sandbox.size-offset-4) return -22;
+        if (*str<0x40 || *str>=0x80) return -45;
+        unsigned n=*str-0x3f;
+        if (bytes!=n+5 || memcmp(str+1+n,"\x0f\x00\x0f\x0a",4)) return -45;
+        int match=n==length && !memcmp(str+1,value,n);
+        entry=node+(match?4:6);
+    }
+    return -22;
 }
 
 static int ios_file_stat64(const uint64_t *regs, int call)
@@ -6350,6 +6857,8 @@ static int ios_link_right(struct ios_service_link *link, uint32_t *word, unsigne
     return 0;
 }
 
+static int ios_mapdb_request(const uint8_t *, size_t);
+
 static int ios_link_send(uint8_t *msg, uint32_t size, uint32_t dest)
 {
     struct ios_port *p = &ios_ports[(dest>>8)-1];
@@ -6367,6 +6876,14 @@ static int ios_link_send(uint8_t *msg, uint32_t size, uint32_t dest)
     uint32_t count = 0;
     if (bits >> 31) {
         if (size < 28 || (count = read_le32(msg+24)) > (size-28)/12) return -1;
+    }
+    /* The host installer owns the current IPA's registration. Supply that
+     * record to its process; forward all other queries to the guest lsd. */
+    if (ios_main_manifest && p->xpc_service && p->xpc_service == ios_mapdb_service &&
+        remote == 19 && local == 21 && !count && read_le32(msg+20) == 0x10000000 &&
+        !ios_mapdb_request(msg,size)) {
+        if (vr == 17) ios_ports[(voucher>>8)-1].send_refs--;
+        return 0;
     }
     uint8_t *copy = malloc(size);
     if (!copy) return -1;
@@ -6441,6 +6958,14 @@ static int ios_link_send(uint8_t *msg, uint32_t size, uint32_t dest)
             if (sendmsg(link->fd,&packet,MSG_NOSIGNAL) < 0) goto fail;
         }
     }
+    if (dest == ios_mapdb_service && read_le32(msg+20) == 0x77303074 && count == 2 && size == 52) {
+        for (unsigned i = 0; i < count; i++) {
+            const uint8_t *d = msg+28+12*i;
+            uint32_t name = read_le32(d);
+            if (!d[11] && d[10] == 16 && name>>8 && (name>>8) <= ios_port_count)
+                ios_ports[(name>>8)-1].xpc_service = dest;
+        }
+    }
     if (route) {
         route->next = ios_reply_routes;
         ios_reply_routes = route;
@@ -6505,6 +7030,7 @@ static void ios_link_closed(struct ios_service_link *link)
         struct ios_port *p = &ios_ports[i];
         if (p->link != link) continue;
         p->link = NULL;
+        int lost_sender = p->remote_sender;
         p->remote_sender = 0;
         if (p->kind == IOS_SERVICE && p->service_executable) continue;
         if (p->remote_receiver || p->receive_transferred) {
@@ -6512,11 +7038,11 @@ static void ios_link_closed(struct ios_service_link *link)
             p->remote_receiver = p->receive_transferred = 0;
             ios_wake_receivers(((i+1)<<8)|3);
             if (p->kind == IOS_DEAD_NAME) ios_notify_dead_name(((i+1)<<8)|3);
-        }
+        } else if (lost_sender) ios_last_sender(p);
     }
     for (struct ios_service_link **l=&ios_links; *l; l=&(*l)->next)
         if (*l == link) { *l = link->next; break; }
-    ios_discard_routes(link,0);
+    ios_discard_routes(link,0,1);
     close(link->fd);
     waitpid(link->child,NULL,WNOHANG);
     free(link->path);
@@ -6808,17 +7334,10 @@ static int ios_get_jobs(uint32_t port)
 }
 
 /* BSSettings encodes a property-list entry as [setting, value, true]. */
-static uint32_t *ios_scene_setting(uint32_t *p, const char *key, uint32_t number,
-                                   const char *text, int64_t integer)
+static uint32_t *ios_scene_entry(uint32_t *entry, uint32_t number, const char *text, int64_t integer)
 {
-    uint32_t *settings = ios_xpc_put_text(p,key);
-    settings[0] = 0xf000; settings[2] = 2;
-    p = ios_xpc_put_string(settings+3,"bs_encodedObjectClassName","BSSettings");
-    uint32_t *objects = ios_xpc_put_text(p,"objects");
-    objects[0] = 0xe000; objects[2] = 1;
-    uint32_t *entry = objects+3;
     entry[0] = 0xe000; entry[2] = 3;
-    p = entry+3;
+    uint32_t *p = entry+3;
     *p++ = 0x4000; *p++ = number; *p++ = 0;
     if (text) {
         *p++ = 0x9000;
@@ -6831,6 +7350,64 @@ static uint32_t *ios_scene_setting(uint32_t *p, const char *key, uint32_t number
     }
     *p++ = 0x2000; *p++ = 1;
     entry[1] = (p-entry-2)*4;
+    return p;
+}
+
+/* FBSSceneSettings archives its frame as an NSValue (CGRect). */
+static uint32_t *ios_scene_frame(uint32_t *entry)
+{
+    struct ios_panel_extent panel = ios_panel_pixels();
+    char rect[96];
+    snprintf(rect, sizeof rect, "{{0, 0}, {%g, %g}}", panel.width / 2.0, panel.height / 2.0);
+    plist_t archive = plist_new_dict(), objects = plist_new_array(), value = plist_new_dict();
+    plist_t cls = plist_new_dict(), classes = plist_new_array(), top = plist_new_dict();
+    plist_dict_set_item(archive, "$version", plist_new_uint(100000));
+    plist_dict_set_item(archive, "$archiver", plist_new_string("NSKeyedArchiver"));
+    plist_dict_set_item(archive, "$top", top);
+    plist_dict_set_item(top, "root", plist_new_uid(1));
+    plist_dict_set_item(archive, "$objects", objects);
+    plist_array_append_item(objects, plist_new_string("$null"));
+    plist_array_append_item(objects, value);
+    plist_dict_set_item(value, "NS.rectval", plist_new_uid(2));
+    plist_dict_set_item(value, "$class", plist_new_uid(3));
+    plist_dict_set_item(value, "NS.special", plist_new_uint(3));
+    plist_array_append_item(objects, plist_new_string(rect));
+    plist_array_append_item(objects, cls);
+    plist_dict_set_item(cls, "$classname", plist_new_string("NSValue"));
+    plist_dict_set_item(cls, "$classes", classes);
+    plist_array_append_item(classes, plist_new_string("NSValue"));
+    plist_array_append_item(classes, plist_new_string("NSObject"));
+    char *bytes = NULL;
+    uint32_t length = 0;
+    plist_to_bin(archive, &bytes, &length);
+    plist_free(archive);
+    if (!bytes) return entry;
+    entry[0] = 0xe000; entry[2] = 3;
+    entry[3] = 0x4000; entry[4] = 2; entry[5] = 0;
+    entry[6] = 0x8000; entry[7] = length;
+    memcpy(entry+8, bytes, length);
+    plist_mem_free(bytes);
+    uint32_t *p = entry+8+(length+3)/4;
+    *p++ = 0x2000; *p++ = 0;
+    entry[1] = (p-entry-2)*4;
+    return p;
+}
+
+static uint32_t *ios_scene_setting(uint32_t *p, const char *key, uint32_t number,
+                                   const char *text, int64_t integer, unsigned orientation)
+{
+    uint32_t *settings = ios_xpc_put_text(p,key);
+    settings[0] = 0xf000; settings[2] = 2;
+    p = ios_xpc_put_string(settings+3,"bs_encodedObjectClassName","BSSettings");
+    uint32_t *objects = ios_xpc_put_text(p,"objects");
+    objects[0] = 0xe000; objects[2] = orientation ? 2 : 1;
+    p = ios_scene_entry(objects+3,number,text,integer);
+    if (orientation) {
+        p = ios_scene_entry(p,4,NULL,orientation);
+        uint32_t *end = ios_scene_frame(p);
+        if (end != p) objects[2]++;
+        p = end;
+    }
     objects[1] = (p-objects-2)*4;
     settings[1] = (p-settings-2)*4;
     return p;
@@ -6851,7 +7428,7 @@ static int ios_frontboard_create_scene(uint32_t peer, const uint8_t *handle)
     if (!ios_port_is(peer, IOS_RECEIVE) || !bundle || read_le32(bundle) != 0x9000) return -1;
     size_t length = read_le32(bundle+4);
     if (!length || memchr(bundle+8,0,length) != bundle+8+length-1) return -1;
-    uint32_t *words = calloc(1,1536+length);
+    uint32_t *words = calloc(1,2048+length);
     if (!words) return -1;
     uint32_t *p = words+11;
     words[0] = (17u<<8) | 18;
@@ -6880,13 +7457,13 @@ static int ios_frontboard_create_scene(uint32_t peer, const uint8_t *handle)
         diff[2] = 3;
         p = ios_xpc_put_string(diff+3,"bs_encodedObjectClassName",diffs[i]);
         p = ios_xpc_put_string(p,"settingsClass",classes[i]);
-        p = ios_scene_setting(p,"changes",1,classes[i],0);
+        p = ios_scene_setting(p,"changes",1,classes[i],0,i ? 0 : ios_uikit_orientation());
         diff[1] = (p-diff-2)*4;
     }
     uint32_t *transition = ios_xpc_put_text(p,"transitionContext");
     transition[0] = 0xf000; transition[2] = 2;
     p = ios_xpc_put_string(transition+3,"bs_encodedObjectClassName","UIApplicationSceneTransitionContext");
-    p = ios_scene_setting(p,"otherSettings",6,NULL,1);
+    p = ios_scene_setting(p,"otherSettings",6,NULL,1,0);
     transition[1] = (p-transition-2)*4;
     uint32_t *display = ios_xpc_put_text(p,"display");
     display[0] = 0xf000;
@@ -6901,7 +7478,10 @@ static int ios_frontboard_create_scene(uint32_t peer, const uint8_t *handle)
     memcpy(p,&scale,8); p += 2;
     p = ios_xpc_put_text(p,"refBounds");
     *p++ = 0xe000; *p++ = 52; *p++ = 4;
-    double bounds[] = {0,0,arm_exec_fb_width()/scale,arm_exec_fb_height()/scale};
+    /* FBSDisplay reference bounds use the panel's fixed coordinate space.
+     * UIKit rotates this rectangle for the interface orientation. */
+    struct ios_panel_extent panel = ios_panel_pixels();
+    double bounds[] = {0,0,panel.width/scale,panel.height/scale};
     for (unsigned i = 0; i < 4; i++) {
         *p++ = 0x5000;
         memcpy(p,&bounds[i],8);
@@ -7364,7 +7944,7 @@ static int ios_usernotify_request(const uint8_t *msg, size_t size)
 static int ios_mapdb_request(const uint8_t *msg, size_t size)
 {
     uint32_t port = read_le32(msg+12);
-    if (!ios_main_manifest || !ios_port_is(port,IOS_REPLY) || size < 44 ||
+    if (!ios_main_manifest || (!ios_port_is(port,IOS_REPLY) && !ios_port_is(port,IOS_RECEIVE)) || size < 44 ||
         read_le32(msg+24) != 0x58504321 || read_le32(msg+28) != 5 ||
         read_le32(msg+32) != 0xf000 || ios_xpc_extent(msg+32,size-32) != size-32) return -1;
     const uint8_t *root = ios_xpc_field(msg+32,"root"), *seq = ios_xpc_field(msg+32,"sequence");
@@ -7375,7 +7955,8 @@ static int ios_mapdb_request(const uint8_t *msg, size_t size)
     {
         /* -getServerStoreWithCompletionHandler: carries no store here: nil store, nil URL, nil error. */
         struct ios_archive_cursor p = c, po, pi;
-        if (!ios_archive_container(&p,&po,0xd0) && !ios_archive_expect(&po,"inv") &&
+        if (ios_ports[(ios_mapdb_service>>8)-1].host_receiver &&
+            !ios_archive_container(&p,&po,0xd0) && !ios_archive_expect(&po,"inv") &&
             !ios_archive_container(&po,&pi,0xd0) && !ios_archive_expect(&pi,"$class") &&
             !ios_archive_expect(&pi,"NSInvocation") && !ios_archive_expect(&pi,"ty") &&
             !ios_archive_expect(&pi,"v@:@?") && !ios_archive_expect(&pi,"se") &&
@@ -7620,7 +8201,10 @@ static int ios_port_receive64(uint64_t *r)
             name = member->name;
             break;
         }
-    } else if (!ios_port_is(name, IOS_RECEIVE) && !ios_port_is(name, IOS_REPLY)) return -1;
+    } else if (!ios_port_is(name, IOS_RECEIVE) && !ios_port_is(name, IOS_REPLY)) {
+        r[0] = 0x10004002; /* MACH_RCV_INVALID_NAME */
+        return 0;
+    }
     struct ios_port *port = &ios_ports[(name >> 8)-1];
     struct ios_queued_message *m = port->first;
     uint32_t self = options & 0x100 ? ios_current_thread_port(arm_exec_a64_image_tid(),0) : 0;
@@ -9564,8 +10148,9 @@ static int ios_svc64(unsigned immediate, uint64_t *regs, uint32_t *flags, uint64
                 unsigned count;
                 if (selector == 8) { /* IOMobileFramebufferGetDisplaySize */
                     count = 2;
-                    reply[11] = arm_exec_fb_width();
-                    reply[13] = arm_exec_fb_height();
+                    struct ios_panel_extent panel = ios_panel_pixels();
+                    reply[11] = panel.width;
+                    reply[13] = panel.height;
                 } else if (selector == 18) { /* IOMobileFramebufferIsMainDisplay */
                     count = 1;
                     reply[11] = 1;
@@ -9920,6 +10505,17 @@ static int ios_svc64(unsigned immediate, uint64_t *regs, uint32_t *flags, uint64
                 regs[0] = 0;
                 return 0;
             }
+            if (dest && dest == ios_audio_service && id == 54009 && regs[2] == 36 && bits == 0x131513) {
+                /* ASClient_AudioSessionGetServerPID returns both a server PID and an OSStatus.
+                 * Use the same host process identity as AudioSessionLookUpServerPID. */
+                uint32_t reply[] = {18u<<8,44,0,port,0,54109,0,1,0,(uint32_t)getpid(),0,0,8};
+                if (regs[3] < sizeof reply) { regs[0] = 0x10004004; return 0; }
+                void *out = arm_exec_a64_image_pointer(regs[0],sizeof reply,2);
+                if (!out) { regs[0] = 0x10004008; return 0; }
+                memcpy(out,reply,sizeof reply);
+                regs[0] = 0;
+                return 0;
+            }
             if (dest && dest == ios_audio_service && id == 54011 && regs[2] == 24) {
                 /* AudioSession lookup: the host answers for the audio server, which has its own PID. */
                 uint32_t reply[] = {18u<<8,40,0,port,0,54111,0,1,0,(uint32_t)getpid(),0,8};
@@ -9980,8 +10576,9 @@ static int ios_svc64(unsigned immediate, uint64_t *regs, uint32_t *flags, uint64
                     reply[21] = sizeof native_mode;
                     memcpy(reply+22, &native_mode, 8); /* current and preferred mode */
                     memcpy(reply+24, &native_mode, 8);
-                    reply[28] = reply[32] = arm_exec_fb_width();
-                    reply[29] = reply[33] = arm_exec_fb_height();
+                    struct ios_panel_extent panel = ios_panel_pixels();
+                    reply[28] = reply[32] = panel.width;
+                    reply[29] = reply[33] = panel.height;
                     double period = 1.0 / 60.0;
                     memcpy(reply+40, &period, 8);
                     memcpy(reply+42, &period, 8);
@@ -11233,6 +11830,18 @@ static int ios_svc64(unsigned immediate, uint64_t *regs, uint32_t *flags, uint64
             if (error) return ios_bsd_result64(regs, flags, error);
             if (trace) fprintf(stderr, "[ios] mac_syscall policy=%s call=%u\n",
                                policy, (unsigned)regs[1]);
+            if (!strcmp(policy,"Sandbox") && (regs[1]==1 || regs[1]==22)) {
+                /* sandbox_apply's named form has a name and optional parameter blob. */
+                int install=regs[1]==1;
+                if (install && ios_main_manifest) return ios_bsd_result64(regs,flags,-1);
+                const uint8_t *args=arm_exec_a64_image_pointer(regs[2],install?32:8,1);
+                if (install && args && (read_le64(args+8) || read_le64(args+16) || read_le64(args+24)))
+                    break;
+                char name[1024];
+                error=args ? ios_string64(read_le64(args),name,sizeof name) : -14;
+                if (!error) error=ios_sandbox_named_profile(name,install);
+                return ios_bsd_result64(regs,flags,error);
+            }
             if (!strcmp(policy, "Sandbox") && regs[1] == 5) {
                 /* sandbox_extension_issue_file(class, path, flags): the token is written to the
                  * caller's buffer. The application owns its container, so the grant is the token. */
@@ -11265,7 +11874,7 @@ static int ios_svc64(unsigned immediate, uint64_t *regs, uint32_t *flags, uint64
                     /* A null operation queries whether the process has a profile. */
                     void *out = arm_exec_a64_image_pointer(read_le64(check),8,2);
                     if (!out) return ios_bsd_result64(regs,flags,-14);
-                    uint64_t sandboxed = 1;
+                    uint64_t sandboxed = ios_main_manifest || ios_sandbox.data;
                     memcpy(out,&sandboxed,sizeof sandboxed);
                     return ios_bsd_result64(regs,flags,0);
                 }
@@ -11280,7 +11889,17 @@ static int ios_svc64(unsigned immediate, uint64_t *regs, uint32_t *flags, uint64
                 if (error) return ios_bsd_result64(regs, flags, error);
                 /* Literal allow rules from the iOS 10 container profile. */
                 uint64_t denied = 0;
-                if (filter == 34) {
+                if (ios_sandbox.data) {
+                    unsigned op;
+                    if (filter==6 && !strcmp(operation,"mach-lookup")) op=77;
+                    else if (filter==34 && !strcmp(operation,"system-info")) op=122;
+                    else if (filter==28 && !strcmp(operation,"user-preference-read")) op=93;
+                    else if (filter==28 && !strcmp(operation,"user-preference-write")) op=94;
+                    else break;
+                    int decision=ios_sandbox_decision(op,filter,service);
+                    if (decision<0) return ios_bsd_result64(regs,flags,decision);
+                    denied=decision;
+                } else if (filter == 34) {
                     if (strcmp(operation,"system-info") || strcmp(service,"net.link.addr")) break;
                     /* The application container cannot read the hardware link address. */
                     denied = 1;
@@ -11508,6 +12127,7 @@ static int ios_svc64(unsigned immediate, uint64_t *regs, uint32_t *flags, uint64
             if (regs[0] != 1) break;
             return ios_bsd_result64(regs, flags, ios_local_socket(regs[1], regs[2]));
 #ifdef __linux__
+        case 447: return ios_bsd_result64(regs, flags, ios_connectx64(regs));
         case 98: case 409: { /* connect, connect_nocancel */
             if (regs[2] < 3 || regs[2] > 106) return ios_bsd_result64(regs, flags, -22);
             const uint8_t *address = arm_exec_a64_image_pointer(regs[1], regs[2], 1);
@@ -11731,7 +12351,7 @@ static int ios_svc64(unsigned immediate, uint64_t *regs, uint32_t *flags, uint64
         }
         case 75: {
             static const int advice[] = {MADV_NORMAL, MADV_RANDOM, MADV_SEQUENTIAL,
-                                         MADV_WILLNEED, MADV_DONTNEED, MADV_FREE};
+                                         MADV_WILLNEED, MADV_COLD, MADV_FREE};
             if (regs[2] >= sizeof advice / sizeof *advice && regs[2] != 7 && regs[2] != 8) break;
             if ((regs[0] & 16383) || regs[1] > UINT64_MAX-16383)
                 return ios_bsd_result64(regs, flags, -22);
@@ -11739,6 +12359,8 @@ static int ios_svc64(unsigned immediate, uint64_t *regs, uint32_t *flags, uint64
             if (!n) return ios_bsd_result64(regs, flags, 0);
             void *pages = arm_exec_a64_image_pointer(regs[0], n, 0);
             if (!pages) return ios_bsd_result64(regs, flags, -12);
+            /* Darwin DONTNEED deactivates pages without discarding their contents.
+             * Linux MADV_DONTNEED would destroy private dirty or anonymous pages. */
             /* Reclaim reusable pages immediately so reuse has no pending lazy discard. */
             if (regs[2] == 8) return ios_bsd_result64(regs, flags, 0);
             int hint = regs[2] == 7 ? MADV_DONTNEED : advice[regs[2]];
@@ -13014,6 +13636,10 @@ int luna_ios_launch_service(const char *path, int connected)
                 ios_main_member = path;
                 snprintf(ios_proc_comm,sizeof ios_proc_comm,"%s",slash+1);
                 result = ios_launch_arm64(image,size,path);
+                if (ios_sandbox.data) {
+                    munmap((void *)ios_sandbox.data,ios_sandbox.size);
+                    memset(&ios_sandbox,0,sizeof ios_sandbox);
+                }
                 ios_main_member = NULL;
             }
             munmap(map,st.st_size);
@@ -13054,7 +13680,7 @@ int luna_ios_launch(const char *path)
         const char *slash = strchr(app, '/');
         char dir[256];
         snprintf(dir, sizeof dir, "%.*s", slash ? (int)(slash - app) : 0, app);
-        ios_uikit_set_app_name(dir);
+        ios_uikit_set_bundle(dir, doc);
     }
     if (!name || !*name || strchr((const char *)name, '/')) {
         fprintf(stderr, "[ios] cannot resolve CFBundleExecutable\n");
@@ -13092,6 +13718,11 @@ int luna_ios_launch(const char *path)
                     if (read_le32(image+pos) == 0x1b)
                         memcpy(ios_main_uuid, image+pos+8, sizeof ios_main_uuid);
                 }
+                main_image32 = image;
+                main_length32 = length;
+                size_t path_len = strlen(ios_host_bundle_virtual()) + strlen(member + 7) + 1;
+                main_path32 = ios_host_data_alloc(path_len);
+                snprintf(arm_exec_a32_host_ptr(main_path32), path_len, "%s%s", ios_host_bundle_virtual(), member + 7);
                 ios_process_uniqueid++;
                 fprintf(stderr, "[ios] mapped %s, entry %#x\n", member, entry);
                 struct ios_cache cache = {0};
@@ -13221,7 +13852,7 @@ int luna_ios_launch(const char *path)
     while (ios_links) {
         struct ios_service_link *link = ios_links;
         ios_links = link->next;
-        ios_discard_routes(link,0);
+        ios_discard_routes(link,0,0);
         free(link->path);
         close(link->fd);
         if (link->child) {

@@ -44,6 +44,7 @@ struct A32JitState {
 
     // Exclusive state
     u32 exclusive_state = 0;
+    u32 exclusive_gen = 0;  // the reservation stripe's generation when the load-exclusive ran
 
     static constexpr size_t RSBSize = 8;  // MUST be a power of 2.
     static constexpr size_t RSBPtrMask = RSBSize - 1;

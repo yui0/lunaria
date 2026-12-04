@@ -269,21 +269,30 @@ static void a64_preload_platform_libs(void)
   char libpath[PATH_MAX];
   struct stat stbuf;
 
-  if (!sys) return;
+  /* The emulator's own libc (guest malloc, string and time functions) needs no
+   * platform images, only the file the build leaves in syslib-arm64.  With
+   * LUNARIA_SYSLIB_DIR unset that directory beside the binary is used, so an
+   * ELF started straight from the command line binds the same library as an
+   * app does and names only it provides (strlcat, ...) resolve. */
+  const char *guest_dir = sys;
+  if (!guest_dir && stat("syslib-arm64", &stbuf) == 0 && S_ISDIR(stbuf.st_mode))
+    guest_dir = "syslib-arm64";
 
   /* Publish guest ABI entry points before libc pulls in libdl, whose
    * relocations need the linker entry points at load time. */
-  {
+  if (guest_dir) {
     const char *off = getenv("LUNARIA_GUEST_LIBC");
     if (!(off && !strcmp(off, "0")) &&
         (size_t)snprintf(libpath, sizeof libpath,
-                         "%s/liblunaria_guest.so", sys) < sizeof libpath &&
+                         "%s/liblunaria_guest.so", guest_dir) < sizeof libpath &&
         stat(libpath, &stbuf) == 0 && arm64_elf_is_arm64(libpath)) {
       printf("preloading arm64 guest libc: %s\n", libpath);
       if (arm64_exec_load_library(libpath, 0) < 0)
         warnx("failed to load guest libc %s", libpath);
     }
   }
+
+  if (!sys) return;
 
   /* libc as a pure-code provider only — see the comment at the ELF-path
    * call site.  Full ctor/TLS bootstrap is still the emulator's job. */
@@ -1719,6 +1728,16 @@ static void component_pool_tick(void)
     fprintf(stderr,"[service-broker] %s pid=%u exited status=%d\n",name,pid,status);
   }
 }
+/* What the pump's thread does between ticks while it waits for an answer: sleep
+ * until some child of any pool has written, instead of ticking again on a timer. */
+static void component_pool_wait(unsigned ms)
+{
+  struct luna_process_pool *pools[PACKAGE_POOL_MAX+1];
+  size_t n=0;
+  for(int i=0; i<PACKAGE_POOL_MAX; ++i)if(g_package_pools[i].pool)pools[n++]=g_package_pools[i].pool;
+  if(g_component_pool)pools[n++]=g_component_pool;
+  (void)luna_process_wait(pools,n,NULL,0,(int)ms);
+}
 static void component_pool_install(struct dvm *vm,int is_a64)
 {
   if(!vm)return;
@@ -1734,7 +1753,7 @@ static void component_pool_install(struct dvm *vm,int is_a64)
   dvm_service_set_submit(vm,component_submit,g_component_pool);
   dvm_binder_set_transport(binder_transport_send,NULL);
   dvm_binder_set_fd_transport(binder_transport_send_fds,NULL);
-  dvm_binder_set_pump(component_pool_tick);
+  dvm_binder_set_pump(component_pool_tick,component_pool_wait);
 }
 
 static bool process_exit_status(int *status)
@@ -1810,6 +1829,7 @@ pump_run_frame(void (*run_threads)(void))
    * Never less than 2 ms, so the guest still runs when the Java half alone
    * is over budget. */
   static uint64_t java_us;
+  static uint64_t acc_guest, acc_java, acc_wait, acc_n;
   const uint64_t guest_us = budget_us > java_us + 2000ull ? budget_us - java_us : 2000ull;
   const uint64_t deadline = pump_now_us() + guest_us;
   for (;;) {
@@ -1834,6 +1854,18 @@ pump_run_frame(void (*run_threads)(void))
   const uint64_t java_start = pump_now_us();
   pump_java_frame();
   java_us = pump_now_us() - java_start;
+  /* Where a pump frame's time goes.  A thread that owns GL runs only here, so the guest's share of the
+   * frame is exactly what the Java half leaves; the numbers below say how much that is. */
+  {
+    acc_guest += java_start - (deadline - guest_us);
+    acc_java += java_us;
+    if (++acc_n % 300u == 0) {
+      fprintf(stderr, "[pump] per frame over %llu frames: guest %llu us, java %llu us, idle wait %llu us\n",
+              (unsigned long long)acc_n, (unsigned long long)(acc_guest / acc_n),
+              (unsigned long long)(acc_java / acc_n), (unsigned long long)(acc_wait / acc_n));
+      acc_guest = acc_java = acc_wait = acc_n = 0;
+    }
+  }
   /* The window shows 60 pictures a second.  A Java half that finishes early and
    * starts the next turn at once (it has work due) runs the main Looper a
    * hundred times a second, and every turn holds the interpreter lock the
@@ -1841,7 +1873,10 @@ pump_run_frame(void (*run_threads)(void))
    * drops frames.  Leave the lock alone for the rest of the period. */
   static const uint64_t period_us = 16000;
   const uint64_t used = pump_now_us() - (deadline - guest_us);
-  if (used < period_us) (void)dvm_pump_wait_us((unsigned)(period_us - used));
+  if (used < period_us) {
+    acc_wait += period_us - used;
+    (void)dvm_pump_wait_us((unsigned)(period_us - used));
+  }
 }
 
 /* Calls one no-argument (or single-null-argument) lifecycle method through the
@@ -2423,7 +2458,7 @@ static int run_service_process(struct jvm *jvm,int is_a64,int control_fd)
   g_service_channel=process.channel;
   dvm_binder_set_transport(binder_transport_send,NULL);
   dvm_binder_set_fd_transport(binder_transport_send_fds,NULL);
-  dvm_binder_set_pump(NULL);
+  dvm_binder_set_pump(NULL,NULL);
   io_error=pthread_create(&process.io_thread,NULL,service_process_io,&process);
   if(io_error) {
     g_service_channel=NULL;
@@ -2868,6 +2903,7 @@ raw_start(void *entry, int argc, const char *argv[])
 #endif
 }
 
+void luna_archive_show_failure(void);
 int luna_apk_prepare(int *argc, const char ***argv);
 
 #ifndef _WIN32
@@ -2956,6 +2992,7 @@ main(int argc, const char *argv[])
   }
 #endif
   int launch = luna_apk_prepare(&argc, &argv);
+  if (launch < 0 && argc == 2 && argv[1][0] != '-') luna_archive_show_failure();
   if (launch) return launch < 0 ? EXIT_FAILURE : EXIT_SUCCESS;
 
 #ifdef LUNARIA_IOS
@@ -2963,7 +3000,9 @@ main(int argc, const char *argv[])
     const char *extension = strrchr(argv[1], '.');
     if (extension && !strcasecmp(extension, ".ipa")) {
       extern int luna_ios_launch(const char *);
-      return luna_ios_launch(argv[1]);
+      int result = luna_ios_launch(argv[1]);
+      if (result) luna_archive_show_failure();
+      return result;
     }
   }
 #endif

@@ -23,7 +23,7 @@ profiles are handled for you. WebView content uses Chrome/Chromium or the bundle
 
 <a id="compatibility"></a>
 
-The [compatibility list](COMPATIBILITY.md) records the stages reached and known limits for each tested Android and iOS title. Verified highlights include Genshin Impact 7.2.0 in the open world, Ni no Kuni: Cross Worlds in the field, Magia Exedra 3.24.5 in battle, TVer video playback, Blue Archive story scenes, MapleStory M's character and download flow, and Ms. PAC-MAN 4.1.2 from an unmodified iOS IPA.
+On iOS, the unmodified **Sonic the Hedgehog 4: Episode I** IPA reaches Splash Hill Zone. On Android, Genshin Impact 7.2.0 reaches the open world and Magia Exedra 3.24.5 reaches battle. See the [gallery](#gallery) for captured frames and the [compatibility list](COMPATIBILITY.md) for per-title results.
 
 > [!IMPORTANT]
 > **Experimental software.** Lunaria is a compatibility layer, not a complete emulator.
@@ -34,7 +34,7 @@ The [compatibility list](COMPATIBILITY.md) records the stages reached and known 
 </p>
 
 <p align="center">
-  <img src="shots/genshin-glide-coast.png" width="23%" alt="Genshin Impact: Lumine gliding over turquoise water toward a green coast at sunset">
+  <a href="#ios-ipas"><img src="shots/sonic-4-splash-hill.png" width="23%" alt="Sonic in Splash Hill Zone on iOS"></a>
   &nbsp;
   <img src="shots/cross-worlds-portal.png" width="23%" alt="Ni no Kuni: Cross Worlds, a glowing blue portal in a golden hall with characters and a familiar">
   &nbsp;
@@ -43,7 +43,7 @@ The [compatibility list](COMPATIBILITY.md) records the stages reached and known 
   <img src="shots/madoka-exedra-battle.png" width="23%" alt="Magia Exedra: Homura holds out her shield in a battle skill cut-in, with the turn order and skill buttons around her">
 </p>
 
-<p align="center"><sub>Genshin Impact 7.2.0 · Ni no Kuni: Cross Worlds · MapleStory M 2.460.5325 · Magia Exedra 3.24.5 — all rendered by Lunaria</sub></p>
+<p align="center"><sub>Sonic 4: Episode I · Ni no Kuni: Cross Worlds · MapleStory M · Magia Exedra</sub></p>
 
 ## Install
 
@@ -152,6 +152,7 @@ make dist-mac    # Lunaria.app + .tar.gz (Darwin only)
 ```bash
 lunaria                        # graphical launcher (drop a package on the window)
 lunaria path/to/app.apk        # or .apkm / .xapk / .apks / .aab / .ipa
+lunaria "Sonic The Hedgehog 4 Episode I 1.5.4.ipa"
 LUNARIA_ARCH=arm64-v8a lunaria app.apk   # pick an ABI when a package has several
 ```
 
@@ -222,6 +223,14 @@ See `lunaria.conf.sample` for the full set of package and service-host options.
 
 ### iOS IPAs
 
+**Sonic the Hedgehog 4: Episode I (1.5.4)** runs from the original IPA on Linux. Tap the title screen and choose **New Game** to enter **Splash Hill Zone, Act 1**. Tap the button at the lower right to jump.
+
+<p align="center">
+  <a href="shots/sonic-4-title.png"><img src="shots/sonic-4-title.png" width="31%" alt="Sonic gives a thumbs-up above the Episode I logo on the title screen"></a>
+  <a href="shots/sonic-4-act-1.png"><img src="shots/sonic-4-act-1.png" width="31%" alt="The Splash Hill Zone Act 1 stage card"></a>
+  <a href="shots/sonic-4-splash-hill.png"><img src="shots/sonic-4-splash-hill.png" width="31%" alt="Sonic in Splash Hill Zone with the timer, ring counter and touch controls visible"></a>
+</p>
+
 **Temple Run 2** opens on a stone idol with a glowing Play button. The first run takes the player out of the temple and onto a narrow bridge above the clouds. Both frames below come from the ARM64 iOS game running in Lunaria.
 
 <p align="center">
@@ -241,7 +250,7 @@ See `lunaria.conf.sample` for the full set of package and service-host options.
 <p align="center"><sub>Ms. PAC-MAN 4.1.2 · title and stage 1</sub></p>
 
 Lunaria runs the unmodified **Ms. PAC-MAN 4.1.2** IPA. Swipe to steer through the maze and collect dots.
-The IPA uses an ARMv7 Mach-O executable, UIKit and OpenGL ES 1; the host-side iOS layer loads it without an iOS system image. iOS support is early: Ms. PAC-MAN is the verified title so far.
+The IPA uses an ARMv7 Mach-O executable, UIKit and OpenGL ES 1; the host-side iOS layer loads it without an iOS system image.
 
 ### MapleStory M 2.460.5325 (メイプルストーリーM)
 
@@ -604,7 +613,7 @@ LUNARIA_DUMP_DIR=/tmp/lunaria-shots LUNARIA_DUMP_FRAME=0,60,120 ./lunaria game.a
 LUNARIA_DUMP_DIR=/tmp/lunaria-shots LUNARIA_SCREENSHOT_EVERY=60 ./lunaria game.xapk  # every N swaps
 ```
 
-Frames are saved as `lunaria_0000.png`. Creating `$LUNARIA_SHOT_TRIGGER` (default `/tmp/lunaria-shot`) requests one more capture.
+Frames are saved as `lunaria_0000.png`. Creating `/tmp/lunaria-shot.<pid>` (that instance only), or `$LUNARIA_SHOT_TRIGGER` (default `/tmp/lunaria-shot`, taken by whichever instance sees it first), requests one more capture.
 
 ## How it works
 

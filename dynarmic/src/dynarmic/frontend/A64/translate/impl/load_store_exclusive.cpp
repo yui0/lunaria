@@ -206,4 +206,86 @@ bool TranslatorVisitor::LDAR(Imm<2> sz, Reg Rn, Reg Rt) {
     return OrderedSharedDecodeAndOperation(*this, size, L, o0, Rn, Rt);
 }
 
+// ARMv8.1 LSE atomics.  Acquire/release bits need no code of their own: the
+// host's locked instructions order everything.
+
+static bool AtomicMemoryOp(TranslatorVisitor& v, size_t elsize, IR::AtomicOp op, Reg Rs, Reg Rn, Reg Rt) {
+    const size_t regsize = elsize == 64 ? 64 : 32;
+    IR::U64 address;
+    if (Rn == Reg::SP) {
+        address = v.SP(64);
+    } else {
+        address = v.X(64, Rn);
+    }
+    const IR::U32U64 value = v.X(regsize, Rs);
+
+    IR::UAny old;
+    switch (elsize) {
+    case 8:
+        old = v.ir.AtomicRMW8(address, v.ir.LeastSignificantByte(value), op);
+        break;
+    case 16:
+        old = v.ir.AtomicRMW16(address, v.ir.LeastSignificantHalf(value), op);
+        break;
+    case 32:
+        old = v.ir.AtomicRMW32(address, IR::U32{value}, op);
+        break;
+    default:
+        old = v.ir.AtomicRMW64(address, IR::U64{value}, op);
+        break;
+    }
+    v.X(regsize, Rt, v.ZeroExtend(old, regsize));
+    return true;
+}
+
+static bool CompareAndSwap(TranslatorVisitor& v, size_t elsize, Reg Rs, Reg Rn, Reg Rt) {
+    const size_t regsize = elsize == 64 ? 64 : 32;
+    IR::U64 address;
+    if (Rn == Reg::SP) {
+        address = v.SP(64);
+    } else {
+        address = v.X(64, Rn);
+    }
+    const IR::U32U64 expected = v.X(regsize, Rs);
+    const IR::U32U64 desired = v.X(regsize, Rt);
+
+    IR::UAny old;
+    switch (elsize) {
+    case 8:
+        old = v.ir.AtomicCAS8(address, v.ir.LeastSignificantByte(expected), v.ir.LeastSignificantByte(desired));
+        break;
+    case 16:
+        old = v.ir.AtomicCAS16(address, v.ir.LeastSignificantHalf(expected), v.ir.LeastSignificantHalf(desired));
+        break;
+    case 32:
+        old = v.ir.AtomicCAS32(address, IR::U32{expected}, IR::U32{desired});
+        break;
+    default:
+        old = v.ir.AtomicCAS64(address, IR::U64{expected}, IR::U64{desired});
+        break;
+    }
+    v.X(regsize, Rs, v.ZeroExtend(old, regsize));
+    return true;
+}
+
+bool TranslatorVisitor::CASB(bool, Reg Rs, bool, Reg Rn, Reg Rt) { return CompareAndSwap(*this, 8, Rs, Rn, Rt); }
+bool TranslatorVisitor::CASH(bool, Reg Rs, bool, Reg Rn, Reg Rt) { return CompareAndSwap(*this, 16, Rs, Rn, Rt); }
+bool TranslatorVisitor::CAS(bool sz, bool, Reg Rs, bool, Reg Rn, Reg Rt) { return CompareAndSwap(*this, sz ? 64 : 32, Rs, Rn, Rt); }
+
+#define LSE_OP(NAME, OP)                                                                          \
+    bool TranslatorVisitor::NAME##B(bool, bool, Reg Rs, Reg Rn, Reg Rt) { return AtomicMemoryOp(*this, 8, IR::AtomicOp::OP, Rs, Rn, Rt); }  \
+    bool TranslatorVisitor::NAME##H(bool, bool, Reg Rs, Reg Rn, Reg Rt) { return AtomicMemoryOp(*this, 16, IR::AtomicOp::OP, Rs, Rn, Rt); } \
+    bool TranslatorVisitor::NAME(bool sz, bool, bool, Reg Rs, Reg Rn, Reg Rt) { return AtomicMemoryOp(*this, sz ? 64 : 32, IR::AtomicOp::OP, Rs, Rn, Rt); }
+
+LSE_OP(LDADD, Add)
+LSE_OP(LDCLR, Clr)
+LSE_OP(LDEOR, Eor)
+LSE_OP(LDSET, Set)
+LSE_OP(LDSMAX, Smax)
+LSE_OP(LDSMIN, Smin)
+LSE_OP(LDUMAX, Umax)
+LSE_OP(LDUMIN, Umin)
+LSE_OP(SWP, Swap)
+#undef LSE_OP
+
 }  // namespace Dynarmic::A64

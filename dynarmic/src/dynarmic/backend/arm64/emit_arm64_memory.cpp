@@ -17,6 +17,7 @@
 #include "dynarmic/backend/arm64/fastmem.h"
 #include "dynarmic/backend/arm64/fpsr_manager.h"
 #include "dynarmic/backend/arm64/reg_alloc.h"
+#include "dynarmic/backend/arm64/stack_layout.h"
 #include "dynarmic/ir/acc_type.h"
 #include "dynarmic/ir/basic_block.h"
 #include "dynarmic/ir/microinstruction.h"
@@ -635,7 +636,86 @@ void FastmemEmitWriteMemory(oaknut::CodeGenerator& code, EmitContext& ctx, IR::I
     code.l(*end);
 }
 
+// Use the same global monitor and address callbacks as guest LDXR/STXR.
+template<size_t bits, bool compare_exchange>
+void EmitAtomic(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
+    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    if constexpr (compare_exchange) {
+        ctx.reg_alloc.PrepareForCall({}, args[1], args[2], args[3]);
+        code.STR(X3, SP, offsetof(StackLayout, atomic_desired));
+    } else {
+        ctx.reg_alloc.PrepareForCall({}, args[1], args[2]);
+    }
+    code.STR(X1, SP, offsetof(StackLayout, atomic_address));
+    if constexpr (bits < 64) code.UBFX(X2, X2, 0, bits);
+    code.STR(X2, SP, offsetof(StackLayout, atomic_operand));
+    code.STRB(WZR, Xstate, ctx.conf.state_exclusive_state_offset);
+    code.DMB(oaknut::BarrierOp::ISH);
+
+    oaknut::Label retry, read_ok, write_ok, done;
+    code.l(retry);
+    code.LDR(X1, SP, offsetof(StackLayout, atomic_address));
+    EmitRelocation(code, ctx, ExclusiveReadMemoryLinkTarget(bits));
+    ctx.conf.emit_check_memory_abort(code, ctx, inst, read_ok);
+    code.l(read_ok);
+    if constexpr (bits < 64) code.UBFX(X0, X0, 0, bits);
+    code.STR(X0, SP, offsetof(StackLayout, atomic_old));
+    code.LDR(X2, SP, offsetof(StackLayout, atomic_operand));
+    if constexpr (compare_exchange) {
+        code.CMP(X0, X2);
+        code.B(NE, done);
+        code.LDR(X2, SP, offsetof(StackLayout, atomic_desired));
+    } else {
+        const auto op = static_cast<IR::AtomicOp>(args[3].GetImmediateU8());
+        switch (op) {
+        case IR::AtomicOp::Add: code.ADD(X2, X0, X2); break;
+        case IR::AtomicOp::Clr: code.BIC(X2, X0, X2); break;
+        case IR::AtomicOp::Eor: code.EOR(X2, X0, X2); break;
+        case IR::AtomicOp::Set: code.ORR(X2, X0, X2); break;
+        case IR::AtomicOp::Swap: break;
+        case IR::AtomicOp::Smax:
+        case IR::AtomicOp::Smin:
+            if constexpr (bits < 64) {
+                code.SBFX(X0, X0, 0, bits);
+                code.SBFX(X2, X2, 0, bits);
+            }
+            code.CMP(X0, X2);
+            code.CSEL(X2, X0, X2, op == IR::AtomicOp::Smax ? GE : LE);
+            break;
+        case IR::AtomicOp::Umax:
+        case IR::AtomicOp::Umin:
+            code.CMP(X0, X2);
+            code.CSEL(X2, X0, X2, op == IR::AtomicOp::Umax ? HS : LS);
+            break;
+        }
+    }
+    code.LDR(X1, SP, offsetof(StackLayout, atomic_address));
+    EmitRelocation(code, ctx, ExclusiveWriteMemoryLinkTarget(bits));
+    ctx.conf.emit_check_memory_abort(code, ctx, inst, write_ok);
+    code.l(write_ok);
+    code.CBNZ(W0, retry);
+
+    code.l(done);
+    code.DMB(oaknut::BarrierOp::ISH);
+    code.LDR(X0, SP, offsetof(StackLayout, atomic_old));
+    ctx.reg_alloc.DefineAsRegister(inst, X0);
+}
+
 }  // namespace
+
+#define EMIT_ATOMIC(name, bits, cas) \
+    template<> void EmitIR<IR::Opcode::A64Atomic##name##bits>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) { \
+        EmitAtomic<bits, cas>(code, ctx, inst); \
+    }
+EMIT_ATOMIC(RMW, 8, false)
+EMIT_ATOMIC(RMW, 16, false)
+EMIT_ATOMIC(RMW, 32, false)
+EMIT_ATOMIC(RMW, 64, false)
+EMIT_ATOMIC(CAS, 8, true)
+EMIT_ATOMIC(CAS, 16, true)
+EMIT_ATOMIC(CAS, 32, true)
+EMIT_ATOMIC(CAS, 64, true)
+#undef EMIT_ATOMIC
 
 template<size_t bitsize>
 void EmitReadMemory(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {

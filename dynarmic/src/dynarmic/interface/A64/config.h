@@ -189,6 +189,12 @@ struct UserConfig {
     /// instruction is executed.
     bool hook_hint_instructions = false;
 
+    /// Translate across conditional branches: the direction a branch is
+    /// predicted to go (backward taken, forward not) is followed inside the
+    /// same block, and the other leaves it through a side exit.  A hot path is
+    /// then one block, not one block per branch.
+    bool enable_traces = false;
+
     /// Counter-timer frequency register. The value of the register is not interpreted by
     /// dynarmic.
     std::uint32_t cntfrq_el0 = 600000000;

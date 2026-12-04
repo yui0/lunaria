@@ -920,6 +920,31 @@ fail:
   return 0;
 }
 
+static void archive_error_close(LunaElement *element)
+{
+  (void)element;
+  cancelled = 1;
+}
+
+void luna_launcher_archive_error(const char *detail)
+{
+  const char *pb = getenv("LUNARIA_PBUFFER");
+  if ((pb && *pb && *pb != '0') || !launcher_window_open(0, 0)) return;
+  choosing = 1;
+  luna_reset_document();
+  luna_reset_css();
+  luna_parse_css("body{background:#f4f5f7;color:#202532;padding:32px;} h1{font-size:24px;} p{font-size:18px;} button{padding:12px;}");
+  luna_parse_html("<body><h1>Cannot open damaged archive</h1><p id='archive-item'></p><button id='dismiss'>Close</button></body>");
+  luna_set_text(luna_get_element_by_id("archive-item"), detail);
+  luna_set_on_click(luna_get_element_by_id("dismiss"), archive_error_close);
+  while (!cancelled) {
+    frame(1);
+    if (!cancelled) glfwWaitEventsTimeout((double)launcher_wait_ms / 1000.0);
+  }
+  choosing = 0;
+  luna_launcher_end(0);
+}
+
 int luna_launcher_begin(const char *path)
 {
   const char *pb = getenv("LUNARIA_PBUFFER");

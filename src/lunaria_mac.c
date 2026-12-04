@@ -613,6 +613,22 @@ int luna_os_fd_path(int fd, char *buf, size_t bufsz)
   return 0;
 }
 
+int luna_os_resource_dir(char *buf, size_t bufsz)
+{
+  static const char bundle[] = "/Contents/MacOS";
+  if (luna_os_executable_path(buf, bufsz)) return -1;
+  char *slash = strrchr(buf, '/');
+  if (!slash) { errno = ENOENT; return -1; }
+  *slash = '\0';
+  size_t len = (size_t)(slash - buf), tail = sizeof bundle - 1;
+  if (len > tail && !strcmp(buf + len - tail, bundle)) {
+    static const char resources[] = "/Contents/Resources";
+    if (len - tail + sizeof resources > bufsz) { errno = ENAMETOOLONG; return -1; }
+    memcpy(buf + len - tail, resources, sizeof resources);
+  }
+  return 0;
+}
+
 int luna_os_executable_path(char *buf, size_t bufsz)
 {
   if (!buf || bufsz < 2) {
@@ -1122,6 +1138,17 @@ int luna_os_signal_fd(int fd, const void *mask, size_t mask_size, int flags)
 void luna_os_tune_allocator(void)
 {
   /* The system allocator already keeps freed blocks for reuse. */
+}
+
+int luna_os_current_cpu(void)
+{
+  return -1;   /* macOS does not expose the CPU a thread is on */
+}
+
+int luna_os_sync_all(void)
+{
+  sync();
+  return 0;
 }
 
 int luna_os_cpu_count(void)

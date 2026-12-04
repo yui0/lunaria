@@ -586,9 +586,12 @@ uint32_t ios_objc_send(uint32_t obj, const char *sel, uint32_t a, uint32_t b, ui
     uint32_t selp = ios_objc_sel(sel);
     if (m->imp) return arm_exec_a32_call(m->imp, obj, selp, a, b, (uint32_t[]){c}, 1);
     uint32_t regs[16] = { obj, selp, a, b };
-    uint32_t stack[1] = { c };
-    (void)stack;
+    uint32_t stack = arm_exec_calloc(4);
+    if (!stack) return 0;
+    arm_exec_write32(stack,c);
+    regs[13] = stack;
     m->fn(regs);
+    arm_exec_free(stack);
     return regs[0];
 }
 

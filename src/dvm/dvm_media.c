@@ -295,24 +295,20 @@ static void *openh264_dlopen(void)
   if (env && *env) return luna_os_library_open_local(env);
 
   char self[PATH_MAX];
-  if (luna_os_executable_path(self, sizeof self) == 0) {
-    char *slash = strrchr(self, '/');
-    if (slash) {
-      char path[PATH_MAX];
-      *slash = '\0';
-      if ((size_t)snprintf(path, sizeof path, "%s/runtime/%s",
-                           self,
+  if (luna_os_resource_dir(self, sizeof self) == 0) {
+    char path[PATH_MAX];
+    if ((size_t)snprintf(path, sizeof path, "%s/runtime/%s",
+                         self,
 #ifdef _WIN32
-                           "openh264.dll"
+                         "openh264.dll"
 #elif defined(__APPLE__)
-                           "libopenh264.dylib"
+                         "libopenh264.dylib"
 #else
-                           "libopenh264.so"
+                         "libopenh264.so"
 #endif
-                          ) < sizeof path) {
-        void *h = luna_os_library_open_local(path);
-        if (h) return h;
-      }
+                        ) < sizeof path) {
+      void *h = luna_os_library_open_local(path);
+      if (h) return h;
     }
   }
 

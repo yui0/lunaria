@@ -40,7 +40,10 @@ void OpenFile() {
         return;
     }
 
-    std::setvbuf(file, nullptr, _IONBF, 0);
+    /* Block-sized buffering: one write() per translated block made profiling
+     * a guest's start-up heavier than the guest.  perf reads the map after the
+     * run, so a short tail lost on SIGKILL is harmless. */
+    std::setvbuf(file, nullptr, _IOFBF, 1u << 18);
 }
 }  // anonymous namespace
 

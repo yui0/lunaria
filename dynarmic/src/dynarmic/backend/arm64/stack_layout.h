@@ -38,6 +38,12 @@ struct alignas(16) StackLayout {
     u32 save_host_fpcr;
 
     bool check_bit;
+
+    // Live across the exclusive memory callbacks in an LSE operation.
+    u64 atomic_address;
+    u64 atomic_operand;
+    u64 atomic_desired;
+    u64 atomic_old;
 };
 
 #ifdef _MSC_VER

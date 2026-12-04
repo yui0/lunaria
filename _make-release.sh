@@ -254,7 +254,7 @@ ensure_sysroot_glvnd() {
 # Ubuntu apt の mingw-w64 (GCC 13) は -mcrtdll=ucrt 非対応なので使わず、後段で llvm-mingw を入れる。
 if [[ "$HOST_OS" == "Linux" ]] && command -v apt-get &>/dev/null; then
   APT_PKGS=(
-    build-essential nasm cmake ninja-build clang libclang-dev pkg-config
+    build-essential nasm cmake ninja-build clang lld libclang-dev pkg-config
     libboost-dev libssl-dev libglfw3-dev libgles2-mesa-dev libegl1-mesa-dev
     libasound2-dev libbsd-dev libunwind-dev zlib1g-dev libvulkan-dev libplist-dev
     libxcb1-dev libxcb-shm0-dev libxcb-randr0-dev
@@ -407,6 +407,48 @@ check_cmd make
 check_cmd git
 check_cmd cmake
 check_cmd python3
+# iOS ゲスト用 dylib (ios_libcpp64 / MetalHost) のリンクに必要 (Linux ホストの apt: lld)
+if [[ "$HOST_OS" == "Linux" ]]; then
+  check_cmd clang
+  find_ld64_lld() {
+    local linker
+    for linker in ld64.lld $(compgen -c 'ld64.lld-' | sort -Vu -r) /usr/lib/llvm-*/bin/ld64.lld; do
+      if "$linker" --version &>/dev/null; then
+        LD64_LLD="$linker"
+        return 0
+      fi
+    done
+    lld -flavor darwin --version &>/dev/null || return 1
+    LD64_LLD="lld -flavor darwin"
+  }
+
+  if [[ -n "${LD64_LLD:-}" ]]; then
+    $LD64_LLD --version &>/dev/null || die "LD64_LLD で指定されたリンカーを実行できません: $LD64_LLD"
+  elif ! find_ld64_lld; then
+    elevate=()
+    if (( EUID != 0 )); then elevate=(sudo); fi
+    info "iOS ゲスト用リンカーをインストール中: lld"
+    if command -v dnf &>/dev/null; then
+      if rpm -q lld &>/dev/null; then
+        "${elevate[@]}" dnf reinstall -y lld
+      else
+        "${elevate[@]}" dnf install -y lld
+      fi
+    elif command -v apt-get &>/dev/null; then
+      "${elevate[@]}" apt-get update -qq
+      "${elevate[@]}" apt-get install -y --reinstall --no-install-recommends lld
+      if ! find_ld64_lld; then
+        # Debian/Ubuntu の lld は実体をバージョン付きパッケージに置く。
+        versioned_lld=$(apt-cache depends lld | awk '$2 ~ /^lld-[0-9]+$/ {print $2; exit}')
+        [[ -z "$versioned_lld" ]] || "${elevate[@]}" apt-get install -y --reinstall "$versioned_lld"
+      fi
+    else
+      die "lld の自動導入には dnf または apt-get が必要です。LD64_LLD でも指定できます。"
+    fi
+    find_ld64_lld || die "lld のインストール後も Mach-O 用リンカーを実行できません。"
+  fi
+  export LD64_LLD
+fi
 if [[ "$UPLOAD" == "true" ]]; then check_cmd curl; check_cmd jq; fi
 if [[ "$HOST_OS" == "Linux" && "$LINUX_CROSS" == "true" ]]; then
   for c in "$CROSS_TRIPLE-gcc" "$CROSS_TRIPLE-g++" "$CROSS_TRIPLE-objdump"; do check_cmd "$c"; done

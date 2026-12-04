@@ -13,15 +13,27 @@
 
 namespace Dynarmic::A64 {
 
+bool (*g_entry_match)(u64 pc, u64* index) = nullptr;
+void (*g_entry_count)(u64 index, u64, u64) = nullptr;
+
 IR::Block Translate(LocationDescriptor descriptor, MemoryReadCodeFuncType memory_read_code, TranslationOptions options) {
     const bool single_step = descriptor.SingleStepping();
 
     IR::Block block{descriptor};
     TranslatorVisitor visitor{block, descriptor, std::move(options)};
 
+    visitor.trace.segment_begin = descriptor.PC();
+
     bool should_continue = true;
     do {
         const u64 pc = visitor.ir.current_location->PC();
+
+        if (g_entry_match && g_entry_count) {
+            u64 index = 0;
+            if (g_entry_match(pc, &index)) {
+                visitor.ir.CallHostFunction(g_entry_count, visitor.ir.Imm64(index), visitor.ir.GetX(Reg::R30), IR::U64{visitor.ir.VectorGetElement(64, visitor.ir.GetD(Vec::V0), 0)});
+            }
+        }
 
         if (const auto instruction = memory_read_code(pc)) {
             if (auto decoder = Decode<TranslatorVisitor>(*instruction)) {
@@ -33,8 +45,17 @@ IR::Block Translate(LocationDescriptor descriptor, MemoryReadCodeFuncType memory
             should_continue = visitor.RaiseException(Exception::NoExecuteFault);
         }
 
-        visitor.ir.current_location = visitor.ir.current_location->AdvancePC(4);
         block.CycleCount()++;
+        if (should_continue && visitor.trace.redirect) {
+            // A branch the block continues through: what was translated so far
+            // is one range, the target starts the next.
+            visitor.trace.closed_ranges.emplace_back(visitor.trace.segment_begin, pc + 4);
+            visitor.trace.segment_begin = *visitor.trace.redirect;
+            visitor.ir.current_location = visitor.ir.current_location->SetPC(*visitor.trace.redirect);
+            visitor.trace.redirect.reset();
+        } else {
+            visitor.ir.current_location = visitor.ir.current_location->AdvancePC(4);
+        }
     } while (should_continue && !single_step);
 
     if (single_step && should_continue) {
@@ -44,6 +65,11 @@ IR::Block Translate(LocationDescriptor descriptor, MemoryReadCodeFuncType memory
     ASSERT_MSG(block.HasTerminal(), "Terminal has not been set");
 
     block.SetEndLocation(*visitor.ir.current_location);
+
+    if (!visitor.trace.closed_ranges.empty()) {
+        block.GuestRanges() = std::move(visitor.trace.closed_ranges);
+        block.GuestRanges().emplace_back(visitor.trace.segment_begin, visitor.ir.current_location->PC());
+    }
 
     return block;
 }

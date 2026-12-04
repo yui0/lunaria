@@ -9,6 +9,8 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include <mcl/container/intrusive_list.hpp>
 #include <mcl/stdint.hpp>
@@ -98,6 +100,12 @@ public:
 
     /// Gets the starting location for this basic block.
     LocationDescriptor Location() const;
+    /// The guest address ranges [begin, end) a block translated across
+    /// branches covers, in translation order.  Empty for a block that is one
+    /// straight run from Location() to EndLocation().
+    std::vector<std::pair<u64, u64>>& GuestRanges() { return guest_ranges; }
+    const std::vector<std::pair<u64, u64>>& GuestRanges() const { return guest_ranges; }
+
     /// Gets the end location for this basic block.
     LocationDescriptor EndLocation() const;
     /// Sets the end location for this basic block.
@@ -160,6 +168,8 @@ private:
 
     /// Number of cycles this block takes to execute.
     size_t cycle_count = 0;
+
+    std::vector<std::pair<u64, u64>> guest_ranges;
 };
 
 /// Returns a string representation of the contents of block. Intended for debugging.

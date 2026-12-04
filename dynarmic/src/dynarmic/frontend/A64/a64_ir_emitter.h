@@ -35,6 +35,13 @@ public:
     u64 AlignPC(size_t alignment) const;
 
     void SetCheckBit(const IR::U1& value);
+
+    /// Side exits of a trace: leave the block for `target` when the condition
+    /// (flags) holds / when `bit` equals `exit_when`.  `cycles` is what the
+    /// block has executed so far.
+    void ExitIfCond(IR::Cond cond, const LocationDescriptor& target, size_t cycles);
+    void ExitIfBit(const IR::U1& bit, const LocationDescriptor& target, size_t cycles, bool exit_when);
+    size_t CyclesSoFar() const { return block.CycleCount(); }
     IR::U1 GetCFlag();
     IR::U32 GetNZCVRaw();
     void SetNZCVRaw(IR::U32 value);
@@ -83,6 +90,17 @@ public:
     IR::U32 ExclusiveReadMemory32(const IR::U64& vaddr, IR::AccType acc_type);
     IR::U64 ExclusiveReadMemory64(const IR::U64& vaddr, IR::AccType acc_type);
     IR::U128 ExclusiveReadMemory128(const IR::U64& vaddr, IR::AccType acc_type);
+
+    // LSE atomics (ARMv8.1).  The operation is one of IR::AtomicOp; the result is
+    // the value the location held before.
+    IR::U8 AtomicRMW8(const IR::U64& vaddr, const IR::U8& operand, IR::AtomicOp op);
+    IR::U16 AtomicRMW16(const IR::U64& vaddr, const IR::U16& operand, IR::AtomicOp op);
+    IR::U32 AtomicRMW32(const IR::U64& vaddr, const IR::U32& operand, IR::AtomicOp op);
+    IR::U64 AtomicRMW64(const IR::U64& vaddr, const IR::U64& operand, IR::AtomicOp op);
+    IR::U8 AtomicCAS8(const IR::U64& vaddr, const IR::U8& expected, const IR::U8& desired);
+    IR::U16 AtomicCAS16(const IR::U64& vaddr, const IR::U16& expected, const IR::U16& desired);
+    IR::U32 AtomicCAS32(const IR::U64& vaddr, const IR::U32& expected, const IR::U32& desired);
+    IR::U64 AtomicCAS64(const IR::U64& vaddr, const IR::U64& expected, const IR::U64& desired);
     void WriteMemory8(const IR::U64& vaddr, const IR::U8& value, IR::AccType acc_type);
     void WriteMemory16(const IR::U64& vaddr, const IR::U16& value, IR::AccType acc_type);
     void WriteMemory32(const IR::U64& vaddr, const IR::U32& value, IR::AccType acc_type);

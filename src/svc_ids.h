@@ -2117,6 +2117,23 @@ enum SvcId : uint32_t {
   SVC_INOTIFY_ADD_WATCH,
   SVC_INOTIFY_RM_WATCH,
   SVC_SETBUF,
+  SVC_EXIT_GROUP,
+  /* sched_getcpu answered 0 for every thread, so per-CPU sharding in a guest
+   * allocator or job system put all threads on one shard. perror() wrote nothing
+   * (the message never reached the log). syslog/openlog/closelog are the device's
+   * log socket, which an app has no use for but must not report as an error;
+   * sync() flushes the host file system the guest's /data lives on. */
+  SVC_SCHED_GETCPU,
+  SVC_SYNC,
+  SVC_PERROR,
+  SVC_SYSLOG_NOP,
+  SVC_SYSLOG,
+  /* lunaria_gl_call(svc, a0..a5): run one SVC now, with the guest's arguments
+   * shifted down a slot -- the guest's queued GL calls (lib/gl_batch.h) use it
+   * for the call they cannot queue.  lunaria_gl_flush(): nothing but the replay
+   * every SVC begins with. */
+  SVC_LUNA_GL_CALL,
+  SVC_LUNA_GL_FLUSH,
   SVC_TRAMP_TOTAL,
 };
 

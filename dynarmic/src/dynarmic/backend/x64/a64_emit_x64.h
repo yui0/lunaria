@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <functional>
 #include <array>
 #include <map>
 #include <optional>
@@ -52,6 +53,16 @@ public:
     void InvalidateCacheRanges(const boost::icl::interval_set<u64>& ranges);
 
 protected:
+    // Cold exits of the block being emitted, placed after its code.
+    std::vector<std::function<void()>> link_stubs;
+    const void* nzcv_store_end = nullptr;
+    int nzcv_store_reg = -1;
+    /// The same for SetPC: where the guest pc was stored from, so a dispatch
+    /// terminal right behind it does not read it back from memory.
+    const void* pc_store_end = nullptr;
+    int pc_store_reg = -1;
+    int pc_in_reg = -1;
+
     const A64::UserConfig conf;
     A64::Jit* jit_interface;
     BlockRangeInformation<u64> block_ranges;
@@ -136,6 +147,9 @@ protected:
 
     // Patching
     void Unpatch(const IR::LocationDescriptor& target_desc) override;
+    void EmitJgRel32(CodePtr target);
+    void EmitDispatchSite(const void* handler);
+    void EmitSideExitStub(SharedLabel stub, IR::LocationDescriptor target, u32 cycles);
     void EmitPatchJg(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr = nullptr) override;
     void EmitPatchJz(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr = nullptr) override;
     void EmitPatchJmp(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr = nullptr) override;

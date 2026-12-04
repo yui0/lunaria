@@ -49,6 +49,7 @@ struct A64JitState {
     // Exclusive state
     static constexpr u64 RESERVATION_GRANULE_MASK = 0xFFFF'FFFF'FFFF'FFF0ull;
     u8 exclusive_state = 0;
+    u32 exclusive_gen = 0;  // the reservation stripe's generation when the load-exclusive ran
 
     static constexpr size_t RSBSize = 8;  // MUST be a power of 2.
     static constexpr size_t RSBPtrMask = RSBSize - 1;
@@ -63,6 +64,9 @@ struct A64JitState {
     u32 fpsr_exc = 0;
     u32 fpsr_qc = 0;
     u32 fpcr = 0;
+    /// The FPCR bits of the location descriptor, already in place, ready to OR into a pc:
+    /// dispatch handlers use it (SetFpcr keeps it in step with fpcr).
+    u64 fpcr_location_bits = 0;
     u32 GetFpcr() const;
     u32 GetFpsr() const;
     void SetFpcr(u32 value);

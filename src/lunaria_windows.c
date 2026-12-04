@@ -796,6 +796,15 @@ int luna_os_executable_path(char *buf, size_t bufsz)
   return 0;
 }
 
+int luna_os_resource_dir(char *buf, size_t bufsz)
+{
+  if (luna_os_executable_path(buf, bufsz)) return -1;
+  char *slash = strrchr(buf, '/');
+  if (!slash) { errno = ENOENT; return -1; }
+  *slash = '\0';
+  return 0;
+}
+
 int luna_os_symbol_is_function(void *address)
 {
   MEMORY_BASIC_INFORMATION mi;
@@ -847,6 +856,16 @@ int luna_os_signal_fd(int fd, const void *mask, size_t mask_size, int flags)
 void luna_os_tune_allocator(void)
 {
   /* The process heap already keeps freed blocks for reuse. */
+}
+
+int luna_os_current_cpu(void)
+{
+  return (int)GetCurrentProcessorNumber();
+}
+
+int luna_os_sync_all(void)
+{
+  return 0;   /* there is no whole-system flush to ask for */
 }
 
 int luna_os_cpu_count(void)

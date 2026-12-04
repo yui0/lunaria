@@ -1559,6 +1559,8 @@ struct binder_pending {
   struct binder_pending *next;
 };
 static pthread_mutex_t g_binder_lock = PTHREAD_MUTEX_INITIALIZER;
+/* Signalled, with g_binder_lock held, whenever a pending call completes. */
+static pthread_cond_t g_binder_done = PTHREAD_COND_INITIALIZER;
 static struct binder_pending *g_binder_pending;
 static uint32_t g_binder_seq;
 
@@ -1659,8 +1661,10 @@ static dvm_ref binder_parcel_from(struct dvm *vm, const uint8_t *bytes, size_t s
  * for an answer: the answer is delivered by that pump, so waiting without
  * running it would never end.  Installed by the launcher. */
 static void (*g_binder_pump)(void);
-void dvm_binder_set_pump(void (*pump)(void)) {
+static void (*g_binder_pump_wait)(unsigned ms);
+void dvm_binder_set_pump(void (*pump)(void),void (*wait)(unsigned ms)) {
   g_binder_pump = pump;
+  g_binder_pump_wait = wait;
 }
 
 /* Any thread that waits for an answer drives the pump, one at a time: the main
@@ -1671,11 +1675,68 @@ static pthread_mutex_t g_binder_pump_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_
 #else
 static pthread_mutex_t g_binder_pump_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER;
 #endif
-static void binder_pump_once(void)
+/* One pump turn, if no other thread is running it.  With `wait` set, a turn
+ * that left `wait->done` unset also sleeps up to wait_ms for the next message.
+ * Returns whether this thread took the pump. */
+static bool binder_pump_once(struct binder_pending *wait, unsigned wait_ms)
 {
-  if (!g_binder_pump || pthread_mutex_trylock(&g_binder_pump_lock)) return;
+  if (!g_binder_pump || pthread_mutex_trylock(&g_binder_pump_lock)) return false;
   g_binder_pump();
+  if (wait) {
+    pthread_mutex_lock(&g_binder_lock);
+    const bool done = wait->done;
+    pthread_mutex_unlock(&g_binder_lock);
+    if (!done && g_binder_pump_wait) g_binder_pump_wait(wait_ms);
+  }
   pthread_mutex_unlock(&g_binder_pump_lock);
+  return true;
+}
+
+/* Waits for `wait` to complete, up to BINDER_WAIT_MS, with the interpreter lock
+ * released.  Whoever waits drives the pump, one thread at a time: that thread
+ * sleeps in the pump's own wait (a poll on the channels) and wakes when a
+ * message arrives.  The others sleep on the completion signal, so an answer
+ * read by any thread wakes its waiter at once.  Neither polls on a timer; the
+ * slice below only bounds how long a wake-up that nobody signalled can wait. */
+static bool binder_wait(struct dvm *vm, struct binder_pending *wait)
+{
+  enum { SLICE_MS = 20 };
+  const unsigned depth = dvm_gil_unlock_all(vm);
+  struct timespec limit;
+  clock_gettime(CLOCK_MONOTONIC, &limit);
+  limit.tv_sec += BINDER_WAIT_MS / 1000;
+  bool done = false;
+  for (;;) {
+    pthread_mutex_lock(&g_binder_lock);
+    done = wait->done;
+    pthread_mutex_unlock(&g_binder_lock);
+    if (done) break;
+    if (!binder_pump_once(wait, SLICE_MS)) {
+      struct timespec until;
+      clock_gettime(CLOCK_REALTIME, &until);
+      until.tv_nsec += (long)SLICE_MS * 1000000L;
+      until.tv_sec += until.tv_nsec / 1000000000L;
+      until.tv_nsec %= 1000000000L;
+      pthread_mutex_lock(&g_binder_lock);
+      if (!wait->done) (void)pthread_cond_timedwait(&g_binder_done, &g_binder_lock, &until);
+      pthread_mutex_unlock(&g_binder_lock);
+    }
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    if (now.tv_sec > limit.tv_sec || (now.tv_sec == limit.tv_sec && now.tv_nsec >= limit.tv_nsec)) {
+      pthread_mutex_lock(&g_binder_lock);
+      done = wait->done;
+      pthread_mutex_unlock(&g_binder_lock);
+      break;
+    }
+  }
+  /* Leaving may free the pump: let a sleeping waiter take it over now rather
+   * than at the end of its slice. */
+  pthread_mutex_lock(&g_binder_lock);
+  pthread_cond_broadcast(&g_binder_done);
+  pthread_mutex_unlock(&g_binder_lock);
+  dvm_gil_relock(vm, depth);
+  return done;
 }
 
 /* The transaction half of a BinderProxy: build LBT1 and, unless one-way, wait. */
@@ -1718,17 +1779,7 @@ bool dvm_binder_proxy_transact(struct dvm *vm, dvm_ref proxy, int32_t code, dvm_
     *result = true;
     return true;
   }
-  const unsigned depth = dvm_gil_unlock_all(vm);
-  bool done = false;
-  for (int waited = 0; waited < BINDER_WAIT_MS && !done; ++waited) {
-    binder_pump_once();
-    pthread_mutex_lock(&g_binder_lock);
-    done = wait->done;
-    pthread_mutex_unlock(&g_binder_lock);
-    if (!done) usleep(1000);
-  }
-  dvm_gil_relock(vm, depth);
-  if (!done) {
+  if (!binder_wait(vm, wait)) {
     binder_pending_drop(wait);
     dvm__throw(vm, "android/os/DeadObjectException", "Binder transaction timed out");
     return false;
@@ -1816,21 +1867,7 @@ int dvm_binder_request(struct dvm *vm, const char *package, const char *magic,
     binder_pending_drop(wait);
     return rc;
   }
-  const unsigned depth = dvm_gil_unlock_all(vm);
-  bool done = false;
-  for (int waited = 0; waited < BINDER_WAIT_MS && !done; ++waited) {
-    pthread_mutex_lock(&g_binder_lock);
-    done=wait->done;
-    pthread_mutex_unlock(&g_binder_lock);
-    if(done)break;
-    binder_pump_once();
-    pthread_mutex_lock(&g_binder_lock);
-    done = wait->done;
-    pthread_mutex_unlock(&g_binder_lock);
-    if (!done) usleep(1000);
-  }
-  dvm_gil_relock(vm, depth);
-  if (!done) {
+  if (!binder_wait(vm, wait)) {
     binder_pending_drop(wait);
     return -ETIMEDOUT;
   }
@@ -2947,6 +2984,7 @@ static int binder_receive(struct dvm *vm, const char *name, const void *bytes, s
     e->payload_size = copy ? n : 0;
     e->descriptors=descriptors;
     e->done = true;
+    pthread_cond_broadcast(&g_binder_done);
     pthread_mutex_unlock(&g_binder_lock);
     return 1;
   }

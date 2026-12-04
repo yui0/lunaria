@@ -44,6 +44,8 @@ A32OPC(SetFpscrNZCV,                                        Void,           NZCV
 
 // A64 Context getters/setters
 A64OPC(SetCheckBit,                                         Void,           U1                                                              )
+A64OPC(ExitIfCond,                                          Void,           Cond,           U64,            U32                             )
+A64OPC(ExitIfBit,                                           Void,           U1,             U64,            U32,            U1              )
 A64OPC(GetCFlag,                                            U1,                                                                             )
 A64OPC(GetNZCVRaw,                                          U32,                                                                            )
 A64OPC(SetNZCVRaw,                                          Void,           U32                                                             )
@@ -760,6 +762,14 @@ A64OPC(ExclusiveWriteMemory16,                              U32,            U64,
 A64OPC(ExclusiveWriteMemory32,                              U32,            U64,            U64,            U32,            AccType         )
 A64OPC(ExclusiveWriteMemory64,                              U32,            U64,            U64,            U64,            AccType         )
 A64OPC(ExclusiveWriteMemory128,                             U32,            U64,            U64,            U128,           AccType         )
+A64OPC(AtomicRMW8,                                          U8,             U64,            U64,            U8,             U8              )
+A64OPC(AtomicRMW16,                                         U16,            U64,            U64,            U16,            U8              )
+A64OPC(AtomicRMW32,                                         U32,            U64,            U64,            U32,            U8              )
+A64OPC(AtomicRMW64,                                         U64,            U64,            U64,            U64,            U8              )
+A64OPC(AtomicCAS8,                                          U8,             U64,            U64,            U8,             U8              )
+A64OPC(AtomicCAS16,                                         U16,            U64,            U64,            U16,            U16             )
+A64OPC(AtomicCAS32,                                         U32,            U64,            U64,            U32,            U32             )
+A64OPC(AtomicCAS64,                                         U64,            U64,            U64,            U64,            U64             )
 
 // Coprocessor
 A32OPC(CoprocInternalOperation,                             Void,           CoprocInfo                                                      )

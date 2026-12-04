@@ -22,6 +22,14 @@ u64 IREmitter::AlignPC(size_t alignment) const {
     return static_cast<u64>(pc - pc % alignment);
 }
 
+void IREmitter::ExitIfCond(IR::Cond cond, const LocationDescriptor& target, size_t cycles) {
+    Inst(Opcode::A64ExitIfCond, IR::Value{cond}, Imm64(IR::LocationDescriptor{target}.Value()), Imm32(static_cast<u32>(cycles)));
+}
+
+void IREmitter::ExitIfBit(const IR::U1& bit, const LocationDescriptor& target, size_t cycles, bool exit_when) {
+    Inst(Opcode::A64ExitIfBit, bit, Imm64(IR::LocationDescriptor{target}.Value()), Imm32(static_cast<u32>(cycles)), Imm1(exit_when));
+}
+
 void IREmitter::SetCheckBit(const IR::U1& value) {
     Inst(Opcode::A64SetCheckBit, value);
 }
@@ -145,6 +153,38 @@ IR::U64 IREmitter::ExclusiveReadMemory64(const IR::U64& vaddr, IR::AccType acc_t
 
 IR::U128 IREmitter::ExclusiveReadMemory128(const IR::U64& vaddr, IR::AccType acc_type) {
     return Inst<IR::U128>(Opcode::A64ExclusiveReadMemory128, ImmCurrentLocationDescriptor(), vaddr, IR::Value{acc_type});
+}
+
+IR::U8 IREmitter::AtomicRMW8(const IR::U64& vaddr, const IR::U8& operand, IR::AtomicOp op) {
+    return Inst<IR::U8>(Opcode::A64AtomicRMW8, ImmCurrentLocationDescriptor(), vaddr, operand, IR::Value{static_cast<u8>(op)});
+}
+
+IR::U16 IREmitter::AtomicRMW16(const IR::U64& vaddr, const IR::U16& operand, IR::AtomicOp op) {
+    return Inst<IR::U16>(Opcode::A64AtomicRMW16, ImmCurrentLocationDescriptor(), vaddr, operand, IR::Value{static_cast<u8>(op)});
+}
+
+IR::U32 IREmitter::AtomicRMW32(const IR::U64& vaddr, const IR::U32& operand, IR::AtomicOp op) {
+    return Inst<IR::U32>(Opcode::A64AtomicRMW32, ImmCurrentLocationDescriptor(), vaddr, operand, IR::Value{static_cast<u8>(op)});
+}
+
+IR::U64 IREmitter::AtomicRMW64(const IR::U64& vaddr, const IR::U64& operand, IR::AtomicOp op) {
+    return Inst<IR::U64>(Opcode::A64AtomicRMW64, ImmCurrentLocationDescriptor(), vaddr, operand, IR::Value{static_cast<u8>(op)});
+}
+
+IR::U8 IREmitter::AtomicCAS8(const IR::U64& vaddr, const IR::U8& expected, const IR::U8& desired) {
+    return Inst<IR::U8>(Opcode::A64AtomicCAS8, ImmCurrentLocationDescriptor(), vaddr, expected, desired);
+}
+
+IR::U16 IREmitter::AtomicCAS16(const IR::U64& vaddr, const IR::U16& expected, const IR::U16& desired) {
+    return Inst<IR::U16>(Opcode::A64AtomicCAS16, ImmCurrentLocationDescriptor(), vaddr, expected, desired);
+}
+
+IR::U32 IREmitter::AtomicCAS32(const IR::U64& vaddr, const IR::U32& expected, const IR::U32& desired) {
+    return Inst<IR::U32>(Opcode::A64AtomicCAS32, ImmCurrentLocationDescriptor(), vaddr, expected, desired);
+}
+
+IR::U64 IREmitter::AtomicCAS64(const IR::U64& vaddr, const IR::U64& expected, const IR::U64& desired) {
+    return Inst<IR::U64>(Opcode::A64AtomicCAS64, ImmCurrentLocationDescriptor(), vaddr, expected, desired);
 }
 
 void IREmitter::WriteMemory8(const IR::U64& vaddr, const IR::U8& value, IR::AccType acc_type) {

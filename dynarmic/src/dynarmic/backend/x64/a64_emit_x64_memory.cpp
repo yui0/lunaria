@@ -329,6 +329,207 @@ void A64EmitX64::EmitA64WriteMemory128(A64EmitContext& ctx, IR::Inst* inst) {
     EmitMemoryWrite<128, &A64::UserCallbacks::MemoryWrite64>(ctx, inst);
 }
 
+// ARMv8.1 LSE atomics.  The guest address is a host address plus the fastmem
+// base, as for the inline exclusive path, so the operation is a single
+// LOCK-prefixed read-modify-write on the host.  The operations x86 has no
+// instruction for (clear, or, exclusive-or, min, max) retry a compare-exchange
+// until the value it was computed from is still the one in memory.
+
+template<size_t bitsize>
+static void EmitAtomicRMW(bool fastmem, BlockOfCode& code, A64EmitContext& ctx, IR::Inst* inst) {
+    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    const auto op = static_cast<IR::AtomicOp>(args[3].GetImmediateU8());
+    ASSERT(fastmem);
+
+    const auto sized = [](Xbyak::Reg64 r) -> Xbyak::Reg {
+        if constexpr (bitsize == 8) return r.cvt8();
+        else if constexpr (bitsize == 16) return r.cvt16();
+        else if constexpr (bitsize == 32) return r.cvt32();
+        else return r;
+    };
+    const auto mem = [&](Xbyak::RegExp addr) -> Xbyak::Address {
+        if constexpr (bitsize == 8) return code.byte[addr];
+        else if constexpr (bitsize == 16) return word[addr];
+        else if constexpr (bitsize == 32) return dword[addr];
+        else return qword[addr];
+    };
+    bool require_abort_handling = false;
+    Xbyak::Label unused;
+
+    if (op == IR::AtomicOp::Add || op == IR::AtomicOp::Swap) {
+        const Xbyak::Reg64 operand = ctx.reg_alloc.UseScratchGpr(args[2]);
+        const Xbyak::Reg64 vaddr = ctx.reg_alloc.UseGpr(args[1]);
+        const auto addr = EmitFastmemVAddr(code, ctx, unused, vaddr, require_abort_handling);
+        ASSERT(!require_abort_handling);
+        if (op == IR::AtomicOp::Add) {
+            code.lock();
+            code.xadd(mem(addr), sized(operand));
+        } else {
+            code.xchg(mem(addr), sized(operand));
+        }
+        if constexpr (bitsize == 8) code.movzx(operand.cvt32(), operand.cvt8());
+        else if constexpr (bitsize == 16) code.movzx(operand.cvt32(), operand.cvt16());
+        ctx.reg_alloc.DefineValue(inst, operand);
+        return;
+    }
+
+    ctx.reg_alloc.ScratchGpr(HostLoc::RAX);
+    const Xbyak::Reg64 operand = ctx.reg_alloc.UseGpr(args[2]);
+    const Xbyak::Reg64 vaddr = ctx.reg_alloc.UseGpr(args[1]);
+    const Xbyak::Reg64 tmp = ctx.reg_alloc.ScratchGpr();
+    const Xbyak::Reg64 tmp2 = ctx.reg_alloc.ScratchGpr();
+    const auto addr = EmitFastmemVAddr(code, ctx, unused, vaddr, require_abort_handling, tmp);
+    ASSERT(!require_abort_handling);
+
+    const bool is_signed = op == IR::AtomicOp::Smax || op == IR::AtomicOp::Smin;
+    const bool is_minmax = is_signed || op == IR::AtomicOp::Umax || op == IR::AtomicOp::Umin;
+
+    if constexpr (bitsize == 8) code.movzx(eax, code.byte[addr]);
+    else if constexpr (bitsize == 16) code.movzx(eax, word[addr]);
+    else if constexpr (bitsize == 32) code.mov(eax, dword[addr]);
+    else code.mov(rax, qword[addr]);
+
+    Xbyak::Label retry;
+    code.L(retry);
+    switch (op) {
+    case IR::AtomicOp::Clr:
+        code.mov(tmp, operand);
+        code.not_(tmp);
+        code.and_(tmp, rax);
+        break;
+    case IR::AtomicOp::Eor:
+        code.mov(tmp, rax);
+        code.xor_(tmp, operand);
+        break;
+    case IR::AtomicOp::Set:
+        code.mov(tmp, rax);
+        code.or_(tmp, operand);
+        break;
+    default: {
+        // Compare at 32 bits for the narrow sizes, after extending both
+        // sides the way the comparison reads them.
+        if constexpr (bitsize == 64) {
+            code.mov(tmp, rax);
+            code.mov(tmp2, operand);
+            code.cmp(tmp, tmp2);
+        } else {
+            if (is_signed) {
+                if constexpr (bitsize == 8) {
+                    code.movsx(tmp.cvt32(), al);
+                    code.movsx(tmp2.cvt32(), operand.cvt8());
+                } else if constexpr (bitsize == 16) {
+                    code.movsx(tmp.cvt32(), ax);
+                    code.movsx(tmp2.cvt32(), operand.cvt16());
+                } else {
+                    code.mov(tmp.cvt32(), eax);
+                    code.mov(tmp2.cvt32(), operand.cvt32());
+                }
+            } else {
+                code.mov(tmp.cvt32(), eax);
+                if constexpr (bitsize == 8) code.movzx(tmp2.cvt32(), operand.cvt8());
+                else if constexpr (bitsize == 16) code.movzx(tmp2.cvt32(), operand.cvt16());
+                else code.mov(tmp2.cvt32(), operand.cvt32());
+            }
+            code.cmp(tmp.cvt32(), tmp2.cvt32());
+        }
+        // tmp holds the old value, tmp2 the operand: keep the one asked for.
+        switch (op) {
+        case IR::AtomicOp::Smax: code.cmovl(tmp, tmp2); break;
+        case IR::AtomicOp::Smin: code.cmovg(tmp, tmp2); break;
+        case IR::AtomicOp::Umax: code.cmovb(tmp, tmp2); break;
+        default: code.cmova(tmp, tmp2); break;
+        }
+        break;
+    }
+    }
+    (void)is_minmax;
+    code.lock();
+    code.cmpxchg(mem(addr), sized(tmp));
+    code.jne(retry);
+    ctx.reg_alloc.DefineValue(inst, rax);
+}
+
+template<size_t bitsize>
+static void EmitAtomicCAS(bool fastmem, BlockOfCode& code, A64EmitContext& ctx, IR::Inst* inst) {
+    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    ASSERT(fastmem);
+
+    ctx.reg_alloc.UseScratch(args[2], HostLoc::RAX);
+    const Xbyak::Reg64 desired = ctx.reg_alloc.UseGpr(args[3]);
+    const Xbyak::Reg64 vaddr = ctx.reg_alloc.UseGpr(args[1]);
+    bool require_abort_handling = false;
+    Xbyak::Label unused;
+    const auto addr = EmitFastmemVAddr(code, ctx, unused, vaddr, require_abort_handling);
+    ASSERT(!require_abort_handling);
+
+    code.lock();
+    if constexpr (bitsize == 8) {
+        code.cmpxchg(code.byte[addr], desired.cvt8());
+        code.movzx(eax, al);
+    } else if constexpr (bitsize == 16) {
+        code.cmpxchg(word[addr], desired.cvt16());
+        code.movzx(eax, ax);
+    } else if constexpr (bitsize == 32) {
+        code.cmpxchg(dword[addr], desired.cvt32());
+        code.mov(eax, eax);
+    } else {
+        code.cmpxchg(qword[addr], desired);
+    }
+    ctx.reg_alloc.DefineValue(inst, rax);
+}
+
+void A64EmitX64::EmitA64AtomicRMW8(A64EmitContext& ctx, IR::Inst* inst) { EmitAtomicRMW<8>(exception_handler.SupportsFastmem(), code, ctx, inst); }
+void A64EmitX64::EmitA64AtomicRMW16(A64EmitContext& ctx, IR::Inst* inst) { EmitAtomicRMW<16>(exception_handler.SupportsFastmem(), code, ctx, inst); }
+void A64EmitX64::EmitA64AtomicRMW32(A64EmitContext& ctx, IR::Inst* inst) { EmitAtomicRMW<32>(exception_handler.SupportsFastmem(), code, ctx, inst); }
+void A64EmitX64::EmitA64AtomicRMW64(A64EmitContext& ctx, IR::Inst* inst) { EmitAtomicRMW<64>(exception_handler.SupportsFastmem(), code, ctx, inst); }
+void A64EmitX64::EmitA64AtomicCAS8(A64EmitContext& ctx, IR::Inst* inst) { EmitAtomicCAS<8>(exception_handler.SupportsFastmem(), code, ctx, inst); }
+void A64EmitX64::EmitA64AtomicCAS16(A64EmitContext& ctx, IR::Inst* inst) { EmitAtomicCAS<16>(exception_handler.SupportsFastmem(), code, ctx, inst); }
+void A64EmitX64::EmitA64AtomicCAS32(A64EmitContext& ctx, IR::Inst* inst) { EmitAtomicCAS<32>(exception_handler.SupportsFastmem(), code, ctx, inst); }
+void A64EmitX64::EmitA64AtomicCAS64(A64EmitContext& ctx, IR::Inst* inst) { EmitAtomicCAS<64>(exception_handler.SupportsFastmem(), code, ctx, inst); }
+
+/* A trace's side exits.  The test is a conditional jump to a stub at the end
+ * of the block, which charges the cycles the trace has used so far and links
+ * to the target as any block exit does; the state it leaves behind is what is
+ * in memory, which the get/set elimination pass keeps complete before every
+ * exit. */
+void A64EmitX64::EmitA64ExitIfCond(A64EmitContext& ctx, IR::Inst* inst) {
+    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    const IR::Cond cond = args[0].GetImmediateCond();
+    const IR::LocationDescriptor target{args[1].GetImmediateU64()};
+    const u32 cycles = args[2].GetImmediateU32();
+
+    ctx.reg_alloc.ScratchGpr(HostLoc::RAX);   // EmitCond reads the flags through it
+    const auto stub = std::make_shared<Xbyak::Label>(EmitCond(cond, true));
+    EmitSideExitStub(stub, target, cycles);
+}
+
+void A64EmitX64::EmitA64ExitIfBit(A64EmitContext& ctx, IR::Inst* inst) {
+    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    const IR::LocationDescriptor target{args[1].GetImmediateU64()};
+    const u32 cycles = args[2].GetImmediateU32();
+    const bool exit_when = args[3].GetImmediateU1();
+
+    const Xbyak::Reg8 bit = ctx.reg_alloc.UseGpr(args[0]).cvt8();
+    const SharedLabel stub = GenSharedLabel();
+    code.test(bit, bit);
+    if (exit_when) {
+        code.jnz(*stub, code.T_NEAR);
+    } else {
+        code.jz(*stub, code.T_NEAR);
+    }
+    EmitSideExitStub(stub, target, cycles);
+}
+
+void A64EmitX64::EmitSideExitStub(SharedLabel stub, IR::LocationDescriptor target, u32 cycles) {
+    link_stubs.emplace_back([this, stub, target, cycles] {
+        code.L(*stub);
+        if (conf.enable_cycle_counting) {
+            EmitAddCycles(cycles);
+        }
+        EmitTerminalImpl(IR::Term::LinkBlock{target}, target, false);
+    });
+}
+
 void A64EmitX64::EmitA64ClearExclusive(A64EmitContext&, IR::Inst*) {
     code.mov(code.byte[r15 + offsetof(A64JitState, exclusive_state)], u8(0));
 }

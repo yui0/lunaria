@@ -56,6 +56,19 @@ static int apk_error(const char *format, ...)
   va_end(ap);
   return -1;
 }
+static _Thread_local char corrupt_member[APK_PATH];
+
+static int archive_corrupt(const char *detail)
+{
+  snprintf(corrupt_member, sizeof corrupt_member, "%s", detail);
+  return apk_error("corrupt ZIP: %s", detail);
+}
+
+void luna_archive_show_failure(void)
+{
+  if (*corrupt_member) luna_launcher_archive_error(corrupt_member);
+  corrupt_member[0] = 0;
+}
 static int path_join(char *out, size_t cap, const char *first, const char *second)
 {
   int n = snprintf(out, cap, "%s%s%s", first, *first && first[strlen(first) -1] != '/' ? "/" : "", second);
@@ -270,16 +283,17 @@ static int zip_index(struct zip *z, const char *path)
   return 0;
 fail:
   zip_close(z);
-  return apk_error("invalid or truncated ZIP: %s", path);
+  return archive_corrupt(path);
 }
 static int zip_open_range(struct zip *z, const char *path,
                           uint64_t origin, uint64_t size)
 {
   memset(z, 0, sizeof *z);
   luna_file_info st;
-  if (luna_file_infoat(LUNA_AT_FDCWD, path, &st, 0) || st.size < 22 ||
+  if (luna_file_infoat(LUNA_AT_FDCWD, path, &st, 0)) return apk_error("cannot inspect %s", path);
+  if (st.size < 22 ||
       origin > (uint64_t)st.size || size > (uint64_t)st.size - origin)
-    return apk_error("not a ZIP: %s", path);
+    return archive_corrupt(path);
   z->origin = origin;
   z->size = size ? size : (uint64_t)st.size - origin;
   z->f = open_file(path, "rb");
@@ -418,10 +432,10 @@ static int zip_read(struct zip *z, const struct zip_entry *e, FILE *out, unsigne
     return apk_error("unsupported ZIP entry: %s", e->name);
   unsigned char h[30];
   if (zip_seek(z, e->offset) || fread(h, 1, 30, z->f) != 30 || le32(h) != 0x04034b50)
-    return -1;
+    return archive_corrupt(e->name);
   uint64_t at = e->offset + 30 + le16(h + 26) + le16(h + 28);
   if (at > z->size || e->compressed > z->size - at || zip_seek(z, at))
-    return -1;
+    return archive_corrupt(e->name);
   if (memory && e->size > capacity)
     return -1;
   unsigned char in[65536], decoded[65536];
@@ -473,8 +487,8 @@ static int zip_read(struct zip *z, const struct zip_entry *e, FILE *out, unsigne
       }
       crc = crc32(crc, data, (uInt)got);
       if (out && fwrite(data, 1, got, out) != got) {
-        status = -1;
-        break;
+        if (e->method == 8) inflateEnd(&stream);
+        return apk_error("cannot write %s: %s", e->name, strerror(errno));
       }
       if (memory)
         memcpy(memory + (size_t)total, data, got);
@@ -494,7 +508,7 @@ static int zip_read(struct zip *z, const struct zip_entry *e, FILE *out, unsigne
   }
   if (!ended || total != e->size || crc != e->crc)
     status = -1;
-  return status ? apk_error("corrupt ZIP entry: %s", e->name) : 0;
+  return status ? archive_corrupt(e->name) : 0;
 }
 static unsigned char *zip_memory_limit(struct zip *z, const char *name, size_t *size, size_t limit)
 {
@@ -2630,6 +2644,45 @@ static int google_sign_in_enter(const char *root, const char *profile)
   return 0;
 }
 
+/* A device has one Play services; each launcher here runs its own, and the stores it opens
+ * (LevelDB's LOCK, SQLite, DataStore) admit a single opener, so two apps sharing a Google
+ * environment collided ("lock .../app_hk_db/LOCK: already held").  A launcher therefore claims
+ * a Google environment for as long as it or any process it spawned lives: the claim is an open
+ * file lock that survives exec and is inherited by the component hosts.  The configured
+ * environment is taken when free; otherwise the first idle one, otherwise a new one. */
+static int google_claim_try(const char *dir, const char *name)
+{
+  char path[APK_PATH], file[96];
+  snprintf(file, sizeof file, "%s.lock", name);
+  if (path_join(path, sizeof path, dir, file)) return -1;
+  int fd = luna_file_open(path, O_RDWR | O_CREAT, 0600);   /* no CLOEXEC: the claim outlives exec */
+  if (fd < 0) return -1;
+  if (luna_file_lock(fd, 0, 1, 0, 1, 0)) {
+    luna_fd_close(fd);
+    return -1;
+  }
+  return fd;
+}
+static int google_environment_claim(const char *root)
+{
+  if (getenv("LUNARIA_GMS_CLAIM")) return 0;   /* re-entered after exec: still held */
+  char dir[APK_PATH], names[64][65], chosen[65];
+  const char *want = luna_google_profile_current();
+  if (path_join(dir, sizeof dir, root, "system/gms-claims") || mkdirs(dir)) return -1;
+  int fd = google_claim_try(dir, want);
+  if (fd >= 0) return copy_text(chosen, sizeof chosen, want) ? -1 : env_set("LUNARIA_GMS_CLAIM", chosen, true);
+  int count = luna_apk_google_profile_list(names, 64);
+  for (int i = 0; i < count && fd < 0; ++i)
+    if (strcmp(names[i], want) && (fd = google_claim_try(dir, names[i])) >= 0)
+      copy_text(chosen, sizeof chosen, names[i]);
+  if (fd < 0) {
+    if (luna_apk_google_profile_create(chosen, sizeof chosen) || (fd = google_claim_try(dir, chosen)) < 0)
+      return apk_error("cannot claim a Google services environment");
+  }
+  fprintf(stderr, "[gms] environment %s is in use by another launcher; using %s\n", want, chosen);
+  return env_set("LUNARIA_GMS_PROFILE", chosen, true) || env_set("LUNARIA_GMS_CLAIM", chosen, true);
+}
+
 static bool profile_valid(const char *s)
 {
   size_t n = strlen(s);
@@ -3695,7 +3748,7 @@ static int apk_prepare_inner(int *argc, const char ***argv)
       }
       if (copy_text(profile, sizeof profile, selected)) goto done;
     } else if (env_set("LUNARIA_GMS_PROFILE", profile, true)) goto done;
-  }
+  } else if (!prepare && !install && !system_install && google_environment_claim(root)) goto done;
   if (profile_storage(root, m->package, profile))
     goto done;
   if (prepare) {

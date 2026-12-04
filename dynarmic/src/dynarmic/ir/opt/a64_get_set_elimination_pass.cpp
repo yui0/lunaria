@@ -81,6 +81,18 @@ void A64GetSetElimination(IR::Block& block, bool precise_memory_abort) {
             nzcv_info = {};
         }
         switch (inst->GetOpcode()) {
+        case IR::Opcode::A64ExitIfCond:
+        case IR::Opcode::A64ExitIfBit: {
+            /* A side exit leaves with whatever is in memory, so every store
+             * before it has to stay.  Values already known can still stand in
+             * for the loads that follow it, which is why this does not reset
+             * the tracking the way the memory-abort case above does. */
+            for (auto& info : reg_info) info.set_instruction_present = false;
+            for (auto& info : vec_info) info.set_instruction_present = false;
+            sp_info.set_instruction_present = false;
+            nzcv_info.set_instruction_present = false;
+            break;
+        }
         case IR::Opcode::A64GetW: {
             const size_t index = A64::RegNumber(inst->GetArg(0).GetA64RegRef());
             do_get(reg_info.at(index), inst, TrackingType::W);

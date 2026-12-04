@@ -105,11 +105,13 @@ using HostLocList = std::initializer_list<HostLoc>;
 
 // RSP is preserved for function calls
 // R15 contains the JitState pointer
+// The order is the order the allocator hands registers out in.  RAX, RCX and
+// RDX come last: LAHF/SETO (every flag-setting operation), shifts, MUL/DIV and
+// CMPXCHG want them as fixed operands, and a value that was given one of them
+// first has to be spilled and reloaded when the instruction asks for it --
+// a store-forwarding round trip in the middle of a dependency chain.
 const HostLocList any_gpr = {
-    HostLoc::RAX,
     HostLoc::RBX,
-    HostLoc::RCX,
-    HostLoc::RDX,
     HostLoc::RSI,
     HostLoc::RDI,
     HostLoc::RBP,
@@ -120,6 +122,9 @@ const HostLocList any_gpr = {
     HostLoc::R12,
     HostLoc::R13,
     HostLoc::R14,
+    HostLoc::RAX,
+    HostLoc::RCX,
+    HostLoc::RDX,
 };
 
 // XMM0 is reserved for use by instructions that implicitly use it as an argument

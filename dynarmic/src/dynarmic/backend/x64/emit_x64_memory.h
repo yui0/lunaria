@@ -355,6 +355,15 @@ const void* EmitWriteMemoryMov(BlockOfCode& code, const Xbyak::RegExp& addr, int
 // head popped by LL/SC) lost updates.
 struct ExclusiveStripe {
     alignas(64) volatile int lock;
+    // Bumped, under the lock, by every store-exclusive that is allowed to
+    // proceed.  A load-exclusive records the value it saw; the store-exclusive
+    // that follows is refused if the number has moved, which is how another
+    // store-exclusive to the same granule ends this reservation.  That is one
+    // compare, where ending every other processor's reservation by address
+    // was a loop over all of them.  Two granules that hash to the same stripe
+    // end each other's reservations too, which an exclusive store may do (it
+    // is allowed to fail spuriously) and which costs a retry.
+    volatile unsigned gen;
 };
 inline ExclusiveStripe g_exclusive_stripes[256];
 
@@ -391,6 +400,17 @@ void EmitExclusiveUnlock(BlockOfCode& code, const UserConfig& conf, Xbyak::Reg64
 
     code.mov(pointer, mcl::bit_cast<u64>(GetExclusiveMonitorLockPointer(conf.global_monitor)));
     EmitSpinLockUnlock(code, pointer, tmp);
+}
+
+// With the stripe lock held and `pointer` still holding the stripe's address
+// (EmitExclusiveLock leaves it there): remember the generation in the jit state.
+template<typename UserConfig, typename JitState>
+void EmitExclusiveRecordGeneration(BlockOfCode& code, const UserConfig& conf, Xbyak::Reg64 pointer, Xbyak::Reg32 tmp) {
+    if (!conf.HasOptimization(OptimizationFlag::Unsafe_IgnoreGlobalMonitor)) {
+        return;
+    }
+    code.mov(tmp, dword[pointer + offsetof(ExclusiveStripe, gen)]);
+    code.mov(dword[r15 + offsetof(JitState, exclusive_gen)], tmp);
 }
 
 template<typename UserConfig>

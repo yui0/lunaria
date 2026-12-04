@@ -1222,7 +1222,9 @@ static bool pm_query_activities(struct dvm *vm, dvm_ref intent, int flags,
         (!system && !lunaria_android_package_visible(&record))) continue;
     char host[4096], *activities=NULL, *filters=NULL;
     const char *archive=record.source_dir ? arm_exec_map_guest_path(record.source_dir,host,sizeof host) : NULL;
-    if (!archive || luna_apk_activity_manifest(archive,record.name,&activities,&filters)) continue;
+    int parsed=-1;
+    if (archive) DVM_WITHOUT_GIL(vm, parsed=luna_apk_activity_manifest(archive,record.name,&activities,&filters));
+    if (parsed) continue;
     bool ok=pm_activity_candidates(vm,intent,flags,list,record.name,name,activities,filters,false);
     free(activities); free(filters);
     if (!ok) return false;
