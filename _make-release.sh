@@ -129,7 +129,7 @@ fi
 
 # クロスアーキ用の -dev パッケージ (Makefile が -lglfw -lEGL -lGLESv2 -lasound -lbsd -lunwind -lssl -lz を使う)
 CROSS_DEV_PKGS=(libglfw3-dev libegl-dev libgles-dev libasound2-dev libbsd-dev
-                libunwind-dev libssl-dev zlib1g-dev)
+                libunwind-dev libssl-dev zlib1g-dev libplist-dev libglib2.0-dev)
 # libEGL/libGLESv2 の DT_NEEDED。-dev 依存の再帰取得が欠けることがあるので明示する。
 CROSS_RUNTIME_PKGS=(libglvnd0 libegl1 libgles2)
 # panfork 等のカスタム Mesa がある board では Multi-Arch:same の Mesa が
@@ -152,6 +152,14 @@ cross_lib_path() {
     done
   done
   return 1
+}
+
+# iOS ホストコードのリンクとコンパイルには対向アーキの開発ファイルが必要。
+cross_ios_deps_ready() {
+  local root="${1:-}" libdir="${1:-}/usr/lib/$CROSS_TRIPLE"
+  [[ -e "$libdir/libplist-2.0.so" && -e "$libdir/libglib-2.0.so" \
+     && -f "$libdir/glib-2.0/include/glibconfig.h" \
+     && -f "$root/usr/include/plist/plist.h" && -f "$root/usr/include/glib-2.0/glib.h" ]]
 }
 
 # クロスリンク時、共有ライブラリの DT_NEEDED (libGLdispatch 等) を解決する -L / -rpath-link
@@ -221,6 +229,8 @@ setup_cross_sysroot() {
     cross_lib_path "$name" >/dev/null \
       || die "sysroot に lib${name}.so がありません ($sysroot)。--native-only でクロスを省略できます"
   done
+  cross_ios_deps_ready "$sysroot" \
+    || die "sysroot に libplist-dev または libglib2.0-dev の対向アーキ用ファイルがありません ($sysroot)"
   CROSS_LIB_FLAGS="$(cross_link_flags)"
   success "クロス用 sysroot: $sysroot"
 }
@@ -256,7 +266,7 @@ if [[ "$HOST_OS" == "Linux" ]] && command -v apt-get &>/dev/null; then
   APT_PKGS=(
     build-essential nasm cmake ninja-build clang lld libclang-dev pkg-config
     libboost-dev libssl-dev libglfw3-dev libgles2-mesa-dev libegl1-mesa-dev
-    libasound2-dev libbsd-dev libunwind-dev zlib1g-dev libvulkan-dev libplist-dev
+    libasound2-dev libbsd-dev libunwind-dev zlib1g-dev libvulkan-dev libplist-dev libglib2.0-dev
     libxcb1-dev libxcb-shm0-dev libxcb-randr0-dev
     python3 curl jq zip unzip bzip2 xz-utils zstd git
   )
@@ -320,7 +330,7 @@ if [[ "$HOST_OS" == "Linux" ]] && command -v apt-get &>/dev/null; then
 
   # 対向アーキの -dev ライブラリ (multiarch)
   if [[ "$LINUX_CROSS" == "true" ]]; then
-    if ! dpkg -s "libglfw3-dev:$APT_CROSS_ARCH" &>/dev/null || ! dpkg -s "libunwind-dev:$APT_CROSS_ARCH" &>/dev/null; then
+    if ! dpkg -s "libglfw3-dev:$APT_CROSS_ARCH" &>/dev/null || ! dpkg -s "libunwind-dev:$APT_CROSS_ARCH" &>/dev/null || ! cross_ios_deps_ready; then
       info "対向アーキ ($APT_CROSS_ARCH) の開発ライブラリをインストール中..."
       NATIVE_DPKG_ARCH="$(dpkg --print-architecture)"
       sudo dpkg --add-architecture "$APT_CROSS_ARCH" 2>/dev/null || true
@@ -382,17 +392,18 @@ APT_EOF
       done
     fi
     # multiarch で GLFW/EGL が入らない場合 (panfork Mesa 等) は sysroot へフォールバック
-    if ! cross_lib_path glfw >/dev/null || ! cross_lib_path EGL >/dev/null || ! cross_lib_path GLESv2 >/dev/null; then
+    if ! cross_lib_path glfw >/dev/null || ! cross_lib_path EGL >/dev/null || ! cross_lib_path GLESv2 >/dev/null || ! cross_ios_deps_ready; then
       _EXISTING_SYSROOT="$SCRIPT_DIR/.cross-sysroot-$APT_CROSS_ARCH"
       if [[ -e "$_EXISTING_SYSROOT/usr/lib/$CROSS_TRIPLE/libglfw.so" \
          && -e "$_EXISTING_SYSROOT/usr/lib/$CROSS_TRIPLE/libEGL.so" \
-         && -e "$_EXISTING_SYSROOT/usr/lib/$CROSS_TRIPLE/libGLESv2.so" ]]; then
+         && -e "$_EXISTING_SYSROOT/usr/lib/$CROSS_TRIPLE/libGLESv2.so" ]] \
+         && cross_ios_deps_ready "$_EXISTING_SYSROOT"; then
         CROSS_SYSROOT="$_EXISTING_SYSROOT"
         ensure_sysroot_glvnd "$APT_CROSS_ARCH" "$CROSS_SYSROOT"
         CROSS_LIB_FLAGS="$(cross_link_flags)"
         info "既存のクロス用 sysroot を再利用: $CROSS_SYSROOT"
       else
-        warn "対向アーキの GLFW/EGL/GLES が multiarch で入りません (カスタム Mesa PPA との衝突が典型です)"
+        warn "対向アーキの開発ファイルが不足しているため sysroot を準備します"
         setup_cross_sysroot "$APT_CROSS_ARCH"
       fi
     else
@@ -547,7 +558,7 @@ case "$HOST_OS" in
     info "ビルド中: $NAME.tar.gz (ネイティブ) ..."
     build_syslib
     reset_tree
-    build_package "$NAME" make -j"$JOBS" dist DIST_NAME="$NAME" OPENH264_ARCH="$NATIVE_OPENH264"
+    build_package "$NAME" make -j"$JOBS" dist DIST_NAME="$NAME" OPENH264_ARCH="$NATIVE_OPENH264" LB_ICU=0
     collect "$NAME.tar.gz"
     ;;
   Darwin)
@@ -556,7 +567,7 @@ case "$HOST_OS" in
       info "ビルド中: $NAME.tar.gz ..."
       make macos-deps
       build_syslib
-      build_package "$NAME" make -j"$JOBS" dist DIST_NAME="$NAME"
+      build_package "$NAME" make -j"$JOBS" dist DIST_NAME="$NAME" LB_ICU=0
       collect "$NAME.tar.gz"
     else
       warn "macOS ホストですが --macos が無いため macOS ビルドをスキップします。"
@@ -583,12 +594,16 @@ if [[ "$HOST_OS" == "Linux" && "$LINUX_CROSS" == "true" ]]; then
   fi
   reset_tree
   [[ -z "$CROSS_LIB_FLAGS" ]] && CROSS_LIB_FLAGS="$(cross_link_flags)"
+  _IOS_INCLUDE="$CROSS_SYSROOT/usr/include"
+  _IOS_LIBDIR="$CROSS_SYSROOT/usr/lib/$CROSS_TRIPLE"
   _MAKE_CROSS_ARGS=(
     dist
     "DIST_NAME=$NAME" "DIST_ARCH=$CROSS_ARCH" "OPENH264_ARCH=$CROSS_OPENH264"
     "CC=$CROSS_TRIPLE-gcc" "CXX=$CROSS_TRIPLE-g++"
     # ICU は任意依存。ホストの pkg-config でクロス用 ICU の有無を判定できない。
     "LB_ICU=0"
+    "IOS_CPPFLAGS=-I$_IOS_INCLUDE -I$_IOS_INCLUDE/glib-2.0 -I$_IOS_LIBDIR/glib-2.0/include"
+    "IOS_LIBS=-lplist-2.0 -lglib-2.0"
     "HOST_CPPFLAGS="
     "HOST_GL_LIBS=$CROSS_LIB_FLAGS -lEGL -lGLESv2"
     "HOST_WINDOW_LIBS=$CROSS_LIB_FLAGS -lglfw"

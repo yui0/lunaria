@@ -27,6 +27,8 @@ jobs:
           - { arch: x86_64,  runner: ubuntu-22.04 }
           - { arch: aarch64, runner: ubuntu-22.04-arm }
     runs-on: ${{ matrix.runner }}
+    env:
+      LB_ICU: "0"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -40,7 +42,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y build-essential nasm cmake clang libclang-dev lld \
             pkg-config libssl-dev libglfw3-dev libgles2-mesa-dev libegl1-mesa-dev \
-            libasound2-dev libbsd-dev libunwind-dev zlib1g-dev libboost-dev \
+            libasound2-dev libbsd-dev libunwind-dev zlib1g-dev libboost-dev libvulkan-dev \
+            libplist-dev libglib2.0-dev \
             libxcb1-dev libxcb-shm0-dev libxcb-randr0-dev
 
       - name: Build dynarmic
@@ -73,6 +76,8 @@ jobs:
           # other assets, so the release job runs even if this one fails.
           - { arch: x86_64, runner: macos-15-intel, experimental: true }
     runs-on: ${{ matrix.runner }}
+    env:
+      LB_ICU: "0"
     continue-on-error: ${{ matrix.experimental == true }}
     steps:
       - uses: actions/checkout@v4

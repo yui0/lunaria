@@ -25,6 +25,10 @@
 #include <sys/wait.h>
 #define __x86_64__ 1
 #endif
+/* SDK headers call __has_feature in #if expressions, even on older GCC. */
+#ifndef __has_feature
+#define __has_feature(x) 0
+#endif
 #define __kernel_ptr_semantics
 #define __DARWIN_ALIGN32(x)
 #define __DARWIN_ALIGN(x)

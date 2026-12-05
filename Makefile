@@ -883,7 +883,8 @@ LD64_LLD ?= ld64.lld
 
 ifeq ($(LUNA_OS_NAME),Linux)
 IOS_OBJ = $(BUILD_DIR)/ios_macho.o $(BUILD_DIR)/ios_host.o $(BUILD_DIR)/ios_objc.o $(BUILD_DIR)/ios_foundation.o $(BUILD_DIR)/ios_cxx.o $(BUILD_DIR)/ios_uikit.o $(BUILD_DIR)/ios_gles1.o $(BUILD_DIR)/ios_audio.o $(BUILD_DIR)/ios_metal_gl.o
-IOS_LIBS = $(shell pkg-config --libs libplist-2.0 icu-uc glib-2.0) -l:libmpg123.so.0
+IOS_LIBS ?= $(shell pkg-config --libs libplist-2.0 glib-2.0)
+IOS_CPPFLAGS ?= $(shell pkg-config --cflags libplist-2.0 glib-2.0)
 $(BUILD_DIR)/ios_libcpp64.inc: src/ios_libcpp64.c | $(BUILD_DIR)
 	clang --target=arm64-apple-ios10.0 -std=c11 -ffreestanding -O2 -c $< -o $(BUILD_DIR)/ios_libcpp64.o
 	$(LD64_LLD) -arch arm64 -platform_version ios 10.0 10.0 -dylib -install_name /usr/lib/libc++.1.dylib $(BUILD_DIR)/ios_libcpp64.o -o $(BUILD_DIR)/ios_libcpp64.dylib
@@ -891,22 +892,22 @@ $(BUILD_DIR)/ios_libcpp64.inc: src/ios_libcpp64.c | $(BUILD_DIR)
 	mv $@.tmp $@
 $(BUILD_DIR)/ios_macho.o: CPPFLAGS += -I$(BUILD_DIR)
 $(BUILD_DIR)/ios_macho.o: src/ios_macho.c $(BUILD_DIR)/ios_libcpp64.inc | $(BUILD_DIR)
-	$(CC) $(CFLAGS) $(CPPFLAGS) $(shell pkg-config --cflags libplist-2.0) -c $< -o $@
+	$(CC) $(CFLAGS) $(CPPFLAGS) $(IOS_CPPFLAGS) -c $< -o $@
 $(BUILD_DIR)/ios_host.o: src/ios_host.c src/ios_host.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(CPPFLAGS) -c $< -o $@
 $(BUILD_DIR)/ios_objc.o: src/ios_objc.c src/ios_objc.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(CPPFLAGS) -c $< -o $@
 # Probe the target headers, including when pkg-config uses a cross sysroot.
-IOS_PLIST_DATE_FLAGS = $(shell printf '%s\n' '#include <plist/plist.h>' 'void probe(void) { (void)plist_new_unix_date; (void)plist_get_unix_date_val; }' | $(CC) $(CFLAGS) $(CPPFLAGS) $(shell pkg-config --cflags libplist-2.0) -x c -fsyntax-only - >/dev/null 2>&1 || echo -DLUNARIA_LEGACY_PLIST_DATE)
+IOS_PLIST_DATE_FLAGS = $(shell printf '%s\n' '#include <plist/plist.h>' 'void probe(void) { (void)plist_new_unix_date; (void)plist_get_unix_date_val; }' | $(CC) $(CFLAGS) $(CPPFLAGS) $(IOS_CPPFLAGS) -x c -fsyntax-only - >/dev/null 2>&1 || echo -DLUNARIA_LEGACY_PLIST_DATE)
 
 $(BUILD_DIR)/ios_foundation.o: src/ios_foundation.c src/ios_objc.h | $(BUILD_DIR)
-	$(CC) $(CFLAGS) $(CPPFLAGS) $(IOS_PLIST_DATE_FLAGS) $(shell pkg-config --cflags icu-uc libplist-2.0 glib-2.0) -c $< -o $@
-$(BUILD_DIR)/ios_audio.o: src/ios_audio.c src/ios_host.h | $(BUILD_DIR)
+	$(CC) $(CFLAGS) $(CPPFLAGS) $(IOS_PLIST_DATE_FLAGS) $(IOS_CPPFLAGS) -c $< -o $@
+$(BUILD_DIR)/ios_audio.o: src/ios_audio.c src/ios_host.h src/thirdparty/dr_mp3.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(CPPFLAGS) -c $< -o $@
 $(BUILD_DIR)/ios_gles1.o: src/ios_gles1.c src/ios_host.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(CPPFLAGS) -c $< -o $@
 $(BUILD_DIR)/ios_uikit.o: src/ios_uikit.c src/ios_host.h src/ios_objc.h src/ios_foundation.h | $(BUILD_DIR)
-	$(CC) $(CFLAGS) $(CPPFLAGS) $(IOS_PLIST_DATE_FLAGS) $(shell pkg-config --cflags libplist-2.0 glib-2.0) -c $< -o $@
+	$(CC) $(CFLAGS) $(CPPFLAGS) $(IOS_PLIST_DATE_FLAGS) $(IOS_CPPFLAGS) -c $< -o $@
 $(BUILD_DIR)/ios_cxx.o: src/ios_cxx.c src/ios_host.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(CPPFLAGS) -c $< -o $@
 $(BUILD_DIR)/ios_metal_gl.o: src/ios_metal_gl.c src/ios_metal.h | $(BUILD_DIR)

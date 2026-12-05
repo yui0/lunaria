@@ -184,6 +184,15 @@
 # LUNARIA_KEYMAP=keymaps/genshin.conf
 # LUNARIA_PROFILE_PROMPT=1
 
+# Sleep-mode notices (Cross Worlds): while the game's power-save screen is up its
+# world UI is off screen, so the on-screen notices (experience gained, about one a
+# second) never tick or finish and pile up; the game then rebuilds all of them every
+# tick and slows down hour by hour.  1 makes AddSystemMessage return at once while
+# the game's own sleep mode is active; the notices are not shown on the power-save
+# screen anyway.  Off by default; the Cross Worlds package (com.netmarble.enn) turns
+# it on by itself.  Set 0 under [com.netmarble.enn] to turn it off there.
+#LUNARIA_SLEEP_DROP_NOTICES=0
+
 # Guest graphics API: Vulkan is enabled by default when the host bridge is available.
 # Set 0 to expose OpenGL ES only. The right-click Graphics API menu saves
 # this choice per app; restart the app to apply. GLES-only apps still use GLES.

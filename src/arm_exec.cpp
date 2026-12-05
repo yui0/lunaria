@@ -32239,7 +32239,8 @@ static bool svc_lockfree_compute(uint32_t no) {
      * waited). */
     for (uint32_t n : {SVC_UE_STRICMP, SVC_UE_STRNICMP, SVC_UE_FINDCHAR,
                        SVC_UE_REPLACE_INLINE, SVC_UE_UTF8_TO_TCHAR,
-                       SVC_UXCSV_FETCHROW,
+                       SVC_UXCSV_FETCHROW, SVC_UE_REWARD_ARRAY_FIND,
+                       SVC_UE_SLEEP_MGR_CAPTURE, SVC_UE_SYSMSG_SLEEP_DROP,
                        /* The plate reverb's LFO is the same class: it
                         * reads two words of `this` and writes two float
                         * arrays the guest owns.  It runs once per audio
@@ -32459,7 +32460,8 @@ static void svc_info_build(void)
    * there must be listed here, or it is never reached. */
   for (uint32_t no : {
          SVC_FAES_DECRYPT, SVC_FSHA1_HASHBUFFER,
-         SVC_UE_STRICMP, SVC_UE_STRNICMP, SVC_UXCSV_FETCHROW,
+         SVC_UE_STRICMP, SVC_UE_STRNICMP, SVC_UXCSV_FETCHROW, SVC_UE_REWARD_ARRAY_FIND,
+         SVC_UE_SLEEP_MGR_CAPTURE, SVC_UE_SYSMSG_SLEEP_DROP,
          SVC_UE_UTF8_TO_TCHAR, SVC_UE_REPLACE_INLINE,
          SVC_UE_FINDCHAR, SVC_DES_NCBC, SVC_DES_EDE3_CBC,
          SVC_CITYHASH64, SVC_CITYHASH32, SVC_UE_PLATE_LFO,
@@ -72008,7 +72010,32 @@ struct CodeHookDef {
   uint32_t handler;
   uint8_t width1, width2; /* Stricmp overload metadata; zero otherwise. */
   bool long_work;         /* Worth a JIT exit even for a short invocation. */
+  /* A hook inside a function rather than at its entry: `offset` bytes in, and
+   * only if the `n_expect` words there are exactly `expect`.  A build whose
+   * code differs is left on the guest's own. */
+  uint32_t offset;
+  const uint32_t *expect;
+  uint32_t n_expect;
 };
+
+/* FNkShopManager::ParseTargetRewardGroupRewards, the loop that asks "is this
+ * (ERewardType, FString) already in the array?" by walking the array and
+ * calling FGenericPlatformStricmp::Stricmp on every element of the right type
+ * (TArray::AddUnique spelled out).  Each call scans the whole array, the array
+ * grows by one per distinct reward, and the function runs 15,000 times while
+ * the game's tables load: 62 million Stricmp calls, most of the post-title
+ * wait.  The words are the loop from its first instruction to the branch to
+ * the "found" tail, as built in this title's libUE4.so. */
+static const uint32_t kRewardFindWords[] = {
+  0x8b080508, 0xf94002e9, 0xd37df118, 0x91002139, 0x14000004, 0xf1006318,
+  0x91006339, 0x54000220, 0x385f8328, 0x394043e9, 0x6b09011f, 0x54ffff41,
+  0xb9400b28, 0x34000068, 0xf9400320, 0x14000002, 0xaa1a03e0, 0xb94023e8,
+  0xf9400fe9, 0x7100011f, 0x9a890341, 0x9520a2d1, 0x35fffde0, 0x14000026,
+};
+/* Where the loop goes on, as bytes from the loop's first instruction. */
+static constexpr uint32_t kRewardFoundAt    = 0xf4u;   /* 0xd6e676c */
+static constexpr uint32_t kRewardNotFoundAt = 0x60u;   /* 0xd6e66d8 */
+static uint8_t g_reward_fold[256];
 
 /* The handler numbers are the emulator's own index into the host
  * implementations in CallSVC below; they are not an instruction the guest
@@ -72040,6 +72067,14 @@ static const CodeHookDef kCodeHookSyms[] = {
     SVC_UE_STRNICMP, 2, 2, false
   },
   { "_ZN5UxCsv8FetchRowEv", SVC_UXCSV_FETCHROW, 0, 0, true },
+  { "_ZN14FNkShopManager29ParseTargetRewardGroupRewardsE9EShopTypeRK7FString",
+    SVC_UE_REWARD_ARRAY_FIND, 0, 0, true,
+    0x1ecu, kRewardFindWords, sizeof kRewardFindWords / sizeof kRewardFindWords[0]
+  },
+  /* Opt-in (LUNARIA_SLEEP_DROP_NOTICES): see the handlers. */
+  { "_ZN19FNkSleepModeManager4TickEf", SVC_UE_SLEEP_MGR_CAPTURE, 0, 0, true },
+  { "_ZN23FNkSystemMessageManager16AddSystemMessageERK7FStringi",
+    SVC_UE_SYSMSG_SLEEP_DROP, 0, 0, true },
   { "_ZN17TStringConversionI20FUTF8ToTCHAR_ConvertLi128EE4InitEPKciN21ENullTerminatedString4TypeE",
     SVC_UE_UTF8_TO_TCHAR, 0, 0, true
   },
@@ -72301,12 +72336,28 @@ static void a64_install_code_hook_at(ArmExecCtx &ctx, uint32_t canon, uint32_t h
  * module publishes its exports, and idempotent: a symbol already installed is
  * not installed twice, and the first module to define one wins, which is the
  * scope order the linker itself used. */
+/* LUNARIA_SLEEP_DROP_NOTICES=1: while the game's sleep mode (power-save screen)
+ * is up, the world UI that owns the on-screen notices is out of the viewport,
+ * so they never tick, never finish and pile up (about 1.2 per second), and each
+ * game tick rebuilds the Slate of every one of them.  The game's own
+ * FNkSleepModeManager says when it sleeps (byte at +0xa: set by _BeginSleepMode,
+ * cleared by _ExitSleepMode); AddSystemMessage then returns without queueing.
+ * Off unless set; apk.c turns it on for Cross Worlds. */
+static std::atomic<uint64_t> g_sleep_mgr_va{0};
+
+
 static void a64_install_code_hooks(ArmExecCtx &ctx) {
   static bool disabled = [] {
     const char *e = lunaria_env("LUNARIA_CODE_HOOKS");
     return e && !strcmp(e, "0");
   }();
   if (disabled) return;
+  /* Read when the first module installs, not at program start: the launcher
+   * sets the per-package default after the process begins. */
+  static const bool g_sleep_drop_notices = [] {
+    const char *e = lunaria_env("LUNARIA_SLEEP_DROP_NOTICES");
+    return e && *e && strcmp(e, "0");
+  }();
   /* Short hooks are opt-in. Taking an SVC used to cost more than running the
    * guest's own comparison or scan (141 s against 110 s on Cross Worlds'
    * post-title load); the three that fit "three registers in, one out" are now
@@ -72328,6 +72379,8 @@ static void a64_install_code_hooks(ArmExecCtx &ctx) {
   const char *skip = lunaria_env("LUNARIA_CODE_HOOKS_SKIP");
   for (const CodeHookDef &d : kCodeHookSyms) {
     if (!d.long_work && !short_hooks) continue;
+    if ((d.handler == SVC_UE_SLEEP_MGR_CAPTURE || d.handler == SVC_UE_SYSMSG_SLEEP_DROP) &&
+        !g_sleep_drop_notices) continue;
     auto it = g_exported_syms64.find(d.sym);
     if (it == g_exported_syms64.end()) continue;
     if (skip && *skip) {
@@ -72349,8 +72402,45 @@ static void a64_install_code_hooks(ArmExecCtx &ctx) {
       }
       if (skipped) continue;
     }
-    const uint32_t canon = a64_canon_va(it->second);
+    const uint32_t canon = a64_canon_va(it->second + d.offset);
     if (!canon || g_code_hook_n >= CODE_HOOK_MAX) continue;
+    if (d.n_expect) {
+      bool same = true;
+      for (uint32_t k = 0; same && k < d.n_expect; ++k)
+        same = ctx.mem.read32(canon + 4u * k) == d.expect[k];
+      if (!same) {
+        static bool said = false;
+        if (!said) {
+          said = true;
+          fprintf(stderr, "[hook] %s+0x%x: the code is not the build this hook "
+                          "was written for - leaving the guest's own\n",
+                  d.sym, d.offset);
+        }
+        continue;
+      }
+    }
+    if (d.handler == SVC_UE_REWARD_ARRAY_FIND) {
+      /* Its Stricmp is the case-fold table's owner: the host answer is the
+       * same comparison, so it needs the same table. */
+      auto st = g_exported_syms64.find("_ZN23FGenericPlatformStricmp7StricmpEPKDsS1_");
+      if (st == g_exported_syms64.end()) continue;
+      const uint32_t sc = a64_canon_va(st->second);
+      uint32_t pair = 0;
+      for (uint32_t k = 0; k < 3 && !pair; ++k) {
+        const uint32_t a = ctx.mem.read32(sc + k * 4u), b = ctx.mem.read32(sc + k * 4u + 4u);
+        if ((a & 0x9f000000u) == 0x90000000u && (b & 0xffc00000u) == 0x91000000u &&
+            (a & 31u) == (b & 31u) && (a & 31u) == ((b >> 5) & 31u)) pair = sc + k * 4u;
+      }
+      if (!pair) continue;
+      const uint32_t a = ctx.mem.read32(pair), b = ctx.mem.read32(pair + 4u);
+      int64_t page = (int64_t)(((a >> 5) & 0x7ffffu) << 2) | (int64_t)((a >> 29) & 3u);
+      if (page & (1ll << 20)) page -= 1ll << 21;
+      const uint64_t table = (uint64_t)(((uint64_t)pair & ~0xfffull) + (uint64_t)(page * 4096ll)) +
+                             ((uint64_t)((b >> 10) & 0xfffu) << (((b >> 22) & 1u) ? 12 : 0));
+      const uint8_t *fold = ctx.mem.ptr((GuestVA)table);
+      if (!fold) continue;
+      std::memcpy(g_reward_fold, fold, sizeof g_reward_fold);
+    }
     bool have = false;
     for (unsigned i = 0; i < g_code_hook_n; ++i)
       if (g_code_hook_va[i] == canon) {
@@ -72429,6 +72519,9 @@ static void a64_install_code_hooks(ArmExecCtx &ctx) {
     }
     if (d.handler == SVC_UE_REPLACE_INLINE ||
         d.handler == SVC_UXCSV_FETCHROW ||
+        d.handler == SVC_UE_REWARD_ARRAY_FIND ||
+        d.handler == SVC_UE_SLEEP_MGR_CAPTURE ||
+        d.handler == SVC_UE_SYSMSG_SLEEP_DROP ||
         d.handler == SVC_UE_UTF8_TO_TCHAR ||
         d.handler == SVC_STB_VORBIS_INFO ||
         d.handler == SVC_STB_VORBIS_READ ||
@@ -74234,6 +74327,105 @@ public:
      * the alternate layout: short size*2 in byte0, long cap|1,size,data.
      * Long buffers are FMemory (_Znwm/_ZdlPv), so grow/shrink through
      * those guest entry points — never arm_malloc. */
+    /* The "already in the array?" scan of ParseTargetRewardGroupRewards, on the
+     * host: x23 is the TArray<TTuple<ERewardType, FString>> (data, Num, Max),
+     * the key is on the guest's stack (type byte at sp+0x10, FString data at
+     * sp+0x18, its Num at sp+0x20), and x26 is the address of the empty string
+     * the guest substitutes for an FString with no characters.  An element is
+     * the key when the types are equal and Stricmp says 0; the guest then
+     * continues at the "found" tail, otherwise at the "append" tail.  Anything
+     * the host cannot read goes back to the guest's own loop. */
+    if (svc_no == SVC_UE_SLEEP_MGR_CAPTURE || svc_no == SVC_UE_SYSMSG_SLEEP_DROP) {
+      const uint32_t site = g_code_hook_site;
+      auto rs = g_ue_replace_resume.find(site);
+      if (rs == g_ue_replace_resume.end()) { jit64->SetRegister(0, 0); return; }
+      bool drop = false;
+      if (svc_no == SVC_UE_SLEEP_MGR_CAPTURE) {
+        g_sleep_mgr_va.store(jit64->GetRegister(0), std::memory_order_relaxed);
+      } else if (const GuestVA mgr = g_sleep_mgr_va.load(std::memory_order_relaxed)) {
+        const uint8_t *m = ctx->mem.ptr(mgr + 0xau);
+        drop = m && *m;
+      }
+      /* Dropped: return to the caller (void function); otherwise run the
+       * displaced instructions and continue in the guest. */
+      jit64->SetPC(drop ? jit64->GetRegister(30) : a64_guest_va(rs->second));
+      g_code_hook_guest_resume = true;
+      return;
+    }
+    if (svc_no == SVC_UE_REWARD_ARRAY_FIND) {
+      const uint32_t site = g_code_hook_site;
+      auto resume_guest = [&]() {
+        auto rs = g_ue_replace_resume.find(site);
+        if (rs != g_ue_replace_resume.end()) {
+          jit64->SetPC(a64_guest_va(rs->second));
+          g_code_hook_guest_resume = true;
+          return;
+        }
+        jit64->SetRegister(0, 0);
+      };
+      ArmMemory &mem = ctx->mem;
+      const GuestVA arr = jit64->GetRegister(23), empty = jit64->GetRegister(26);
+      const GuestVA sp = jit64->GetSP();
+      const uint8_t *ap = arr ? mem.ptr(arr) : nullptr;
+      const uint8_t *kp = mem.ptr(sp + 0x10u);
+      const uint8_t *e0 = empty ? mem.ptr(empty) : nullptr;
+      if (!site || !ap || !kp || !e0) { resume_guest(); return; }
+      uint64_t data_va, key_va;
+      int32_t num, key_num;
+      std::memcpy(&data_va, ap, 8);
+      std::memcpy(&num, ap + 8, 4);
+      const uint8_t key_type = kp[0];
+      std::memcpy(&key_va, kp + 8, 8);
+      std::memcpy(&key_num, kp + 16, 4);
+      const uint8_t *elems = data_va ? mem.ptr((GuestVA)data_va) : nullptr;
+      const uint8_t *ks = key_num > 0 ? mem.ptr((GuestVA)key_va) : e0;
+      if (num <= 0 || !elems || !ks || key_num < 0 ||
+          !mem.ptr((GuestVA)(data_va + (uint64_t)num * 24u - 1u))) { resume_guest(); return; }
+      /* The key never changes during the scan: lower it once. */
+      const uint32_t kn = key_num > 0 ? (uint32_t)key_num : 1u;
+      uint16_t kbuf[256];
+      bool key_wide = key_num > 255;
+      if (!key_wide) {
+        for (uint32_t k = 0; k < kn; ++k) {
+          uint16_t c;
+          std::memcpy(&c, ks + 2u * k, 2);
+          kbuf[k] = c;
+        }
+      }
+      if (key_wide) { resume_guest(); return; }
+      bool found = false;
+      for (int32_t i = 0; i < num && !found; ++i) {
+        const uint8_t *el = elems + (size_t)i * 24u;
+        if (el[0] != key_type) continue;
+        uint64_t sv;
+        int32_t sn;
+        std::memcpy(&sv, el + 8, 8);
+        std::memcpy(&sn, el + 16, 4);
+        const uint8_t *es = sn > 0 ? mem.ptr((GuestVA)sv) : e0;
+        if (sn < 0 || !es) { resume_guest(); return; }
+        /* Stricmp's walk: equal characters go on until a NUL, a difference
+         * decides unless both sides are ASCII and fold to the same byte. */
+        const uint32_t en = sn > 0 ? (uint32_t)sn : 1u;
+        const uint32_t lim = en < kn ? en : kn;
+        bool equal = false, decided = false;
+        for (uint32_t k = 0; k < lim; ++k) {
+          uint16_t c1;
+          std::memcpy(&c1, es + 2u * k, 2);
+          const uint16_t c2 = kbuf[k];
+          if (c1 == c2) {
+            if (!c1) { equal = true; decided = true; break; }
+            continue;
+          }
+          if ((c1 | c2) > 0x7fu || g_reward_fold[c1] != g_reward_fold[c2]) { decided = true; break; }
+        }
+        if (!decided) { resume_guest(); return; }   /* ran off an unterminated string */
+        found = equal;
+      }
+      jit64->SetPC(a64_guest_va(site + (found ? kRewardFoundAt : kRewardNotFoundAt)));
+      g_code_hook_guest_resume = true;
+      return;
+    }
+
     if (svc_no == SVC_UXCSV_FETCHROW) {
       const uint32_t site = g_code_hook_site
                             ? g_code_hook_site

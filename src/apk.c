@@ -3880,6 +3880,11 @@ static int apk_prepare_inner(int *argc, const char ***argv)
     goto done;
   if (env_default("LUNARIA_DEX_START", "1") || env_default("LUNARIA_JIT_UI", "1") || env_default("LUNARIA_A64_SELF_SCHED", "1"))
     goto done;
+  /* Cross Worlds queues about one on-screen notice a second while its power-save
+   * screen is up and nothing ever removes them; see LUNARIA_SLEEP_DROP_NOTICES.
+   * Anything set in the environment or lunaria.conf (0 included) wins. */
+  if (!strcmp(m->package, "com.netmarble.enn") && env_default("LUNARIA_SLEEP_DROP_NOTICES", "1"))
+    goto done;
   /* An Android process starts at the launcher Activity in the dex; the app
    * loads its own engine library from there. */
   static const char *main_module;

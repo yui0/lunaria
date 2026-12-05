@@ -2134,6 +2134,15 @@ enum SvcId : uint32_t {
    * every SVC begins with. */
   SVC_LUNA_GL_CALL,
   SVC_LUNA_GL_FLUSH,
+  /* FNkShopManager::ParseTargetRewardGroupRewards's "is this (type, string)
+   * already in the array" scan, run on the host.  The guest runs it one
+   * Stricmp call per element, thousands of elements per call, 15,000 calls
+   * while the game's tables load. */
+  SVC_UE_REWARD_ARRAY_FIND,
+  /* LUNARIA_SLEEP_DROP_NOTICES: FNkSleepModeManager::Tick records the manager,
+   * FNkSystemMessageManager::AddSystemMessage returns at once while it sleeps. */
+  SVC_UE_SLEEP_MGR_CAPTURE,
+  SVC_UE_SYSMSG_SLEEP_DROP,
   SVC_TRAMP_TOTAL,
 };
 

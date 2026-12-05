@@ -27,8 +27,6 @@
 #include <plist/plist.h>
 #include <unistd.h>
 #include <sys/stat.h>
-#include <unicode/unorm2.h>
-#include <unicode/ustring.h>
 #include <sys/time.h>
 
 #include "ios_host.h"
@@ -453,23 +451,56 @@ static void s_UTF8String(uint32_t *r)
 static void s_length(uint32_t *r) { r[0] = str_length(r[0]); }
 static void s_characterAtIndex(uint32_t *r) { r[0] = str_char(r[0], r[2]); }
 static void s_isEqualToString(uint32_t *r) { r[0] = str_equal(r[0], r[2]); }
-static const UChar *str_utf16(uint32_t obj, int32_t len, UChar **storage)
+static const uint16_t *str_utf16(uint32_t obj, uint32_t len, uint16_t **storage)
 {
     if (arm_exec_read32(obj + 4) & STR_UTF16) return gp(arm_exec_read32(obj + 8));
-    *storage = malloc(((size_t)len + 1) * sizeof **storage);
+    *storage = g_try_new(uint16_t, len ? len : 1);
     if (*storage)
-        for (int32_t i = 0; i < len; i++) (*storage)[i] = str_char(obj, i);
+        for (uint32_t i = 0; i < len; i++) (*storage)[i] = str_char(obj, i);
     return *storage;
 }
+
+static char *fold_utf16_segment(const uint16_t *s, uint32_t len)
+{
+    char *utf8 = g_utf16_to_utf8(s, len, NULL, NULL, NULL);
+    if (!utf8) return NULL;
+    char *decomposed = g_utf8_normalize(utf8, -1, G_NORMALIZE_NFD);
+    g_free(utf8);
+    if (!decomposed) return NULL;
+    char *folded = g_utf8_casefold(decomposed, -1);
+    g_free(decomposed);
+    char *key = g_utf8_normalize(folded, -1, G_NORMALIZE_NFD);
+    g_free(folded);
+    return key;
+}
+
 static void s_caseInsensitiveCompare(uint32_t *r)
 {
-    int32_t na = str_length(r[0]), nb = str_length(r[2]);
-    UChar *ta = NULL, *tb = NULL;
-    const UChar *a = str_utf16(r[0], na, &ta), *b = str_utf16(r[2], nb, &tb);
-    UErrorCode status = U_ZERO_ERROR;
-    int32_t cmp = unorm_compare(a, na, b, nb, U_COMPARE_IGNORE_CASE, &status);
-    free(ta); free(tb);
-    if (U_FAILURE(status)) { ios_host_jump(UINT32_MAX); return; }
+    uint32_t na = str_length(r[0]), nb = str_length(r[2]);
+    uint16_t *ta = NULL, *tb = NULL;
+    const uint16_t *a = str_utf16(r[0], na, &ta), *b = str_utf16(r[2], nb, &tb);
+    int cmp = 0;
+    int failed = !a || !b;
+    /* GLib's string operations stop at NUL, which NSString can store. */
+    while (!failed) {
+        uint32_t la = 0, lb = 0;
+        while (la < na && a[la]) la++;
+        while (lb < nb && b[lb]) lb++;
+        char *ka = la ? fold_utf16_segment(a, la) : g_strdup("");
+        char *kb = lb ? fold_utf16_segment(b, lb) : g_strdup("");
+        failed = !ka || !kb;
+        if (!failed) cmp = strcmp(ka, kb);
+        g_free(ka); g_free(kb);
+        if (failed || cmp) break;
+        if (la == na || lb == nb) {
+            cmp = (lb == nb) - (la == na);
+            break;
+        }
+        a += la + 1; na -= la + 1;
+        b += lb + 1; nb -= lb + 1;
+    }
+    g_free(ta); g_free(tb);
+    if (failed) { ios_host_jump(UINT32_MAX); return; }
     r[0] = (cmp > 0) - (cmp < 0);
 }
 static void s_hasPrefix(uint32_t *r)
@@ -600,11 +631,21 @@ static uint32_t string_find(uint32_t haystack,uint32_t needle)
 {
     uint32_t haylen=str_length(haystack), n=str_length(needle);
     if (!n || n>haylen) return INT32_MAX;
-    UChar *a=NULL, *b=NULL;
-    const UChar *hay=str_utf16(haystack,haylen,&a), *sub=str_utf16(needle,n,&b);
-    const UChar *found=u_strFindFirst(hay,haylen,sub,n);
-    uint32_t pos=found ? (uint32_t)(found-hay) : INT32_MAX;
-    free(a); free(b);
+    uint16_t *a = NULL, *b = NULL;
+    const uint16_t *hay = str_utf16(haystack, haylen, &a), *sub = str_utf16(needle, n, &b);
+    uint32_t pos = INT32_MAX;
+    if (hay && sub) {
+        for (uint32_t i = 0; i <= haylen - n; i++) {
+            if (memcmp(hay + i, sub, n * sizeof *sub)) continue;
+            /* A match cannot begin or end inside a surrogate pair. */
+            if (i && (hay[i] & 0xfc00) == 0xdc00 && (hay[i-1] & 0xfc00) == 0xd800) continue;
+            uint32_t end = i + n;
+            if (end < haylen && (hay[end] & 0xfc00) == 0xdc00 && (hay[end-1] & 0xfc00) == 0xd800) continue;
+            pos = i;
+            break;
+        }
+    }
+    g_free(a); g_free(b);
     return pos;
 }
 static void s_contains(uint32_t *r) { r[0]=string_find(r[0],r[2])!=INT32_MAX; }

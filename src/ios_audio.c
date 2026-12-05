@@ -33,6 +33,11 @@
 #include "ios_objc.h"
 #include "ios_foundation.h"
 
+#define DR_MP3_IMPLEMENTATION
+#define DR_MP3_ONLY_MP3
+#define DRMP3_API static __attribute__((unused))
+#include "thirdparty/dr_mp3.h"
+
 extern uint32_t arm_exec_read32(uint32_t);
 extern void arm_exec_write32(uint32_t, uint32_t);
 extern void *arm_exec_a32_host_ptr(uint32_t);
@@ -275,28 +280,38 @@ static void file_destroy(struct audio_file *f)
     free(f->offset);
     free(f);
 }
-static int file_index_mp3(struct audio_file *f)
+static unsigned mp3_packet_size(const uint8_t *h, unsigned *rate, unsigned *frames)
 {
     static const unsigned rates[] = {44100, 48000, 32000};
     static const unsigned kbps[2][15] = {
         {0,8,16,24,32,40,48,56,64,80,96,112,128,144,160},
         {0,32,40,48,56,64,80,96,112,128,160,192,224,256,320}
     };
+    unsigned version = (h[1] >> 3) & 3, br = h[2] >> 4, sr = (h[2] >> 2) & 3;
+    if (h[0] != 255 || (h[1] & 0xe6) != 0xe2 || version == 1 || !br || br == 15 || sr == 3)
+        return 0;
+    *rate = rates[sr] >> (version == 3 ? 0 : version == 2 ? 1 : 2);
+    *frames = version == 3 ? 1152 : 576;
+    return (*frames / 8) * kbps[version == 3][br] * 1000 / *rate + ((h[2] >> 1) & 1);
+}
+static size_t mp3_tag_size(const uint8_t *header)
+{
+    size_t size = 10;
+    for (unsigned i = 6; i < 10; i++)
+        size += (size_t)(header[i] & 127) << (7 * (9-i));
+    if (header[3] == 4 && (header[5] & 16)) size += 10;
+    return size;
+}
+static int file_index_mp3(struct audio_file *f)
+{
     size_t pos = 0, cap = 0;
-    if (f->size >= 10 && !memcmp(f->data, "ID3", 3)) {
-        pos = 10;
-        for (unsigned i = 6; i < 10; i++)
-            pos += (size_t)(f->data[i] & 127) << (7 * (9-i));
-        if (f->data[3] == 4 && (f->data[5] & 16)) pos += 10;
-    }
+    if (f->size >= 10 && !memcmp(f->data, "ID3", 3))
+        pos = mp3_tag_size(f->data);
     while (pos+4 <= f->size) {
         const uint8_t *h = f->data + pos;
-        unsigned version = (h[1]>>3)&3, br = h[2]>>4, sr = (h[2]>>2)&3;
-        if (h[0] != 255 || (h[1]&0xe6) != 0xe2 || version == 1 || !br || br == 15 || sr == 3) break;
-        unsigned rate = rates[sr] >> (version == 3 ? 0 : version == 2 ? 1 : 2);
-        unsigned frames = version == 3 ? 1152 : 576;
-        unsigned length = (frames/8)*kbps[version==3][br]*1000/rate + ((h[2]>>1)&1);
-        if (length > f->size-pos) break;
+        unsigned rate, frames;
+        unsigned length = mp3_packet_size(h, &rate, &frames);
+        if (!length || length > f->size-pos) break;
         if (!f->count) {
             f->rate = rate; f->frames = frames; f->channels = (h[3]>>6)==3 ? 1 : 2;
         }
@@ -413,31 +428,14 @@ static void file_packets(uint32_t *r, int bounded)
 static void file_read(uint32_t *r) { file_packets(r,0); }
 static void file_read_data(uint32_t *r) { file_packets(r,1); }
 
-/* mpg123's feed interface preserves the bit reservoir across queue buffers. */
-struct mpg123_handle;
-extern int mpg123_init(void);
-extern struct mpg123_handle *mpg123_new(const char *, int *);
-extern int mpg123_open_feed(struct mpg123_handle *);
-extern int mpg123_close(struct mpg123_handle *);
-extern int mpg123_format_none(struct mpg123_handle *);
-extern int mpg123_format(struct mpg123_handle *, long, int, int);
-extern int mpg123_decode(struct mpg123_handle *, const unsigned char *, size_t, unsigned char *, size_t, size_t *);
-extern void mpg123_delete(struct mpg123_handle *);
+/* One maximum-sized MPEG Layer III packet, including padding. */
+#define MP3_PACKET_MAX 1441
+struct mp3_feed {
+    drmp3dec decoder;
+    size_t pending, tag_remaining;
+    uint8_t tail[MP3_PACKET_MAX];
+};
 
-static struct mpg123_handle *mp3_open(long rate, int channels)
-{
-    static int initialized;
-    if (!initialized) {
-        if (mpg123_init()) return NULL;
-        initialized = 1;
-    }
-    struct mpg123_handle *decoder = mpg123_new(NULL,NULL);
-    if (decoder && (mpg123_format_none(decoder) || mpg123_format(decoder,rate,channels,0xd0) ||
-                    mpg123_open_feed(decoder))) {
-        mpg123_delete(decoder); return NULL;
-    }
-    return decoder;
-}
 struct aq_buffer {
     struct aq_buffer *owned, *next;
     uint32_t ref, offset, length;
@@ -458,7 +456,7 @@ struct output_queue {
     uint32_t ref, callback, user, stride, channels;
     double rate, deadline;
     float volume;
-    struct mpg123_handle *decoder;
+    struct mp3_feed *decoder;
     snd_pcm_format_t format;
     uint8_t *scratch;
     size_t capacity;
@@ -617,8 +615,13 @@ static void queue_new(uint32_t *r)
     }
     struct output_queue *q = calloc(1, sizeof *q);
     if (!q || !(q->ref = arm_exec_calloc(4))) { free(q); r[0] = -108; return; }
-    if (compressed && !(q->decoder = mp3_open((long)rate,(int)channels))) {
-        arm_exec_free(q->ref); free(q); r[0] = 0x666d743f; return;
+    if (compressed) {
+        if (channels > 2 || rate > UINT32_MAX) {
+            arm_exec_free(q->ref); free(q); r[0] = 0x666d743f; return;
+        }
+        q->decoder = calloc(1, sizeof *q->decoder);
+        if (!q->decoder) { arm_exec_free(q->ref); free(q); r[0] = -108; return; }
+        drmp3dec_init(&q->decoder->decoder);
     }
     q->volume = 1; q->format = format;
     q->callback = r[1]; q->user = r[2]; q->rate = rate; q->stride = stride; q->channels = channels;
@@ -643,6 +646,62 @@ static void queue_alloc(uint32_t *r)
     arm_exec_write32(r[2], b->ref);
     r[0] = 0;
 }
+static uint32_t queue_decode_mp3(struct output_queue *q, struct aq_buffer *b,
+                                 const uint8_t *input, size_t size)
+{
+    /* Commit stream state only after this buffer has been accepted. */
+    struct mp3_feed feed = *q->decoder;
+    size_t used = 0;
+    while (size) {
+        size_t copy = sizeof feed.tail - feed.pending;
+        if (copy > size) copy = size;
+        memcpy(feed.tail + feed.pending, input, copy);
+        feed.pending += copy;
+        input += copy;
+        size -= copy;
+
+        size_t pos = 0;
+        while (feed.pending - pos >= 4) {
+            const uint8_t *packet = feed.tail + pos;
+            size_t available = feed.pending - pos;
+            if (!feed.tag_remaining && !memcmp(packet, "ID3", 3)) {
+                if (available < 10) break;
+                feed.tag_remaining = mp3_tag_size(packet);
+            }
+            if (feed.tag_remaining) {
+                size_t skip = feed.tag_remaining < available ? feed.tag_remaining : available;
+                feed.tag_remaining -= skip;
+                pos += skip;
+                continue;
+            }
+            unsigned rate, frames;
+            unsigned bytes = mp3_packet_size(packet, &rate, &frames);
+            if (!bytes) { pos++; continue; }
+            if (bytes > feed.pending - pos) break;
+            if (rate != (unsigned)q->rate || ((packet[3] >> 6) == 3 ? 1u : 2u) != q->channels)
+                return 0x64617461;
+            size_t needed = frames * q->stride;
+            if (needed > UINT32_MAX - used) return -108;
+            if (b->capacity - used < needed) {
+                size_t capacity = b->capacity <= UINT32_MAX / 2 ? b->capacity * 2 : UINT32_MAX;
+                if (capacity < used + needed) capacity = used + needed;
+                void *data = realloc(b->decoded, capacity);
+                if (!data) return -108;
+                b->decoded = data; b->capacity = capacity;
+            }
+            drmp3dec_frame_info info = {0};
+            int decoded = drmp3dec_decode_frame(&feed.decoder, packet, bytes, b->decoded + used, &info);
+            used += decoded * q->stride;
+            pos += bytes;
+        }
+        feed.pending -= pos;
+        memmove(feed.tail, feed.tail + pos, feed.pending);
+    }
+    *q->decoder = feed;
+    b->length = (uint32_t)used;
+    return 0;
+}
+
 static void queue_enqueue(uint32_t *r)
 {
     struct output_queue *q = queue_for(r[0]);
@@ -653,22 +712,8 @@ static void queue_enqueue(uint32_t *r)
     if (!bytes || bytes > arm_exec_read32(b->ref) || (!q->decoder && bytes % q->stride)) { r[0] = -50; return; }
     b->length = bytes;
     if (q->decoder) {
-        const uint8_t *input = gp(b->ref+28);
-        size_t input_size = bytes, used = 0;
-        for (;;) {
-            if (b->capacity - used < 8192) {
-                size_t cap = b->capacity ? b->capacity*2 : 8192;
-                void *data = cap <= UINT32_MAX ? realloc(b->decoded,cap) : NULL;
-                if (!data) { r[0] = -108; return; }
-                b->decoded = data; b->capacity = cap;
-            }
-            size_t done = 0;
-            int rc = mpg123_decode(q->decoder,input,input_size,b->decoded+used,b->capacity-used,&done);
-            used += done; input = NULL; input_size = 0;
-            if (rc == -10 || rc == -12) break; /* NEED_MORE, DONE */
-            if (rc != 0 && rc != -11) { r[0] = 0x64617461; return; }
-        }
-        b->length = (uint32_t)used;
+        uint32_t status = queue_decode_mp3(q, b, gp(b->ref+28), bytes);
+        if (status) { r[0] = status; return; }
     }
     b->queued = 1; b->offset = 0; b->next = NULL;
     if (q->tail) q->tail->next = b;
@@ -706,7 +751,10 @@ static void queue_clear(struct output_queue *q)
     for (struct aq_buffer *b = q->head; b; b = b->next) b->queued = 0;
     q->submitted = 0;
     q->head = q->tail = NULL;
-    if (q->decoder) { mpg123_close(q->decoder); mpg123_open_feed(q->decoder); }
+    if (q->decoder) {
+        drmp3dec_init(&q->decoder->decoder);
+        q->decoder->pending = q->decoder->tag_remaining = 0;
+    }
     if (q->device) { snd_pcm_drop(q->device); snd_pcm_prepare(q->device); }
 }
 static void queue_stop(uint32_t *r)
@@ -736,7 +784,7 @@ static void queue_dispose(uint32_t *r)
     if (!*link) { r[0] = -50; return; }
     struct output_queue *q = *link;
     *link = q->next;
-    if (q->decoder) mpg123_delete(q->decoder);
+    free(q->decoder);
     if (q->device) snd_pcm_close(q->device);
     while (q->listeners) {
         struct aq_listener *next = q->listeners->next; free(q->listeners); q->listeners = next;
@@ -747,17 +795,12 @@ static void queue_dispose(uint32_t *r)
     }
     arm_exec_free(q->ref); free(q->scratch); free(q); r[0] = 0;
 }
-extern int mpg123_open(struct mpg123_handle *, const char *);
-extern int mpg123_getformat(struct mpg123_handle *, long *, int *, int *);
-extern off_t mpg123_length(struct mpg123_handle *);
-extern off_t mpg123_tell(struct mpg123_handle *);
-extern off_t mpg123_seek(struct mpg123_handle *, off_t, int);
-extern int mpg123_read(struct mpg123_handle *, unsigned char *, size_t, size_t *);
-
 struct player {
     struct player *next;
     uint32_t object, delegate, url;
-    struct mpg123_handle *decoder;
+    drmp3 decoder;
+    uint64_t duration_frames;
+    int duration_known;
     snd_pcm_t *pcm;
     long rate;
     int channels, playing, loops, remaining, prepared;
@@ -778,13 +821,11 @@ static void player_init(uint32_t *r)
     uint32_t path = ios_objc_send(r[2], "path", 0, 0, 0);
     char host[2048], *name = path ? ns_utf8(path) : NULL;
     struct player *p = calloc(1, sizeof *p);
-    int encoding;
-    if (!p || !name || mpg123_init() || !(p->decoder = mpg123_new(NULL,NULL)) ||
-        mpg123_open(p->decoder,ios_host_path(name,host,sizeof host)) ||
-        mpg123_getformat(p->decoder,&p->rate,&p->channels,&encoding) || encoding != 0xd0) {
-        if (p && p->decoder) mpg123_delete(p->decoder);
+    if (!p || !name || !drmp3_init_file(&p->decoder, ios_host_path(name, host, sizeof host), NULL)) {
         free(p); free(name); r[0] = 0; return;
     }
+    p->rate = p->decoder.sampleRate;
+    p->channels = p->decoder.channels;
     free(name);
     p->object = r[0]; p->url = ios_objc_retain(r[2]); p->volume = 1;
     p->next = players; players = p;
@@ -828,7 +869,7 @@ static void player_dealloc(uint32_t *r)
         struct player *p = *link;
         *link = p->next;
         if (p->pcm) snd_pcm_close(p->pcm);
-        mpg123_delete(p->decoder); ios_objc_release(NULL,p->url); free(p);
+        drmp3_uninit(&p->decoder); ios_objc_release(NULL,p->url); free(p);
     }
     arm_exec_free(r[0]-8);
 }
@@ -837,9 +878,18 @@ static void player_time(uint32_t *r)
     struct player *p = player_get(r[0]);
     double t = 0;
     if (p) {
-        off_t frame = r[1] == ios_objc_sel("duration") ? mpg123_length(p->decoder) :
-                      mpg123_tell(p->decoder) - (off_t)((p->count-p->offset)/p->channels);
-        if (frame > 0) t = (double)frame/p->rate;
+        uint64_t frame;
+        if (r[1] == ios_objc_sel("duration")) {
+            if (!p->duration_known) {
+                p->duration_frames = drmp3_get_pcm_frame_count(&p->decoder);
+                p->duration_known = 1;
+            }
+            frame = p->duration_frames;
+        } else {
+            uint64_t skipped = p->decoder.delayInPCMFrames + (p->count - p->offset) / p->channels;
+            frame = p->decoder.currentPCMFrame > skipped ? p->decoder.currentPCMFrame - skipped : 0;
+        }
+        t = (double)frame / p->rate;
     }
     memcpy(r,&t,8);
 }
@@ -848,7 +898,10 @@ static void player_seek(uint32_t *r)
     struct player *p = player_get(r[0]);
     double t;
     memcpy(&t,r+2,8);
-    if (p && isfinite(t) && mpg123_seek(p->decoder,(off_t)(fmax(0,t)*p->rate),SEEK_SET) >= 0) {
+    double target = p ? fmax(0, t) * p->rate : 0;
+    if (p && isfinite(t) && target < 0x1p64 && drmp3_seek_to_pcm_frame(&p->decoder, 0)) {
+        /* Read past encoder delay in the same way as normal playback. */
+        drmp3_read_pcm_frames_s16(&p->decoder, (uint64_t)target, NULL);
         p->count = p->offset = 0; p->deadline = now_s();
         if (p->pcm) { snd_pcm_drop(p->pcm); snd_pcm_prepare(p->pcm); }
     }
@@ -873,20 +926,21 @@ void ios_audio_pump(void)
     for (struct player *p = players; p; p = p->next) {
         if (!p->playing || (!p->pcm && now < p->deadline)) continue;
         if (p->offset == p->count) {
-            size_t bytes = 0;
-            int rc = mpg123_read(p->decoder,(unsigned char *)p->samples,sizeof p->samples,&bytes);
-            p->count = bytes/2; p->offset = 0;
-            if (!bytes) {
-                if (!rc || rc == -11) continue;
-                if (rc == -12 && p->remaining && mpg123_seek(p->decoder,0,SEEK_SET) >= 0) {
+            size_t frames = drmp3_read_pcm_frames_s16(&p->decoder,
+                sizeof p->samples / sizeof *p->samples / p->channels, p->samples);
+            p->count = frames * p->channels; p->offset = 0;
+            if (!frames) {
+                int finished = p->decoder.atEnd ||
+                    p->decoder.currentPCMFrame >= p->decoder.totalPCMFrameCount - p->decoder.paddingInPCMFrames;
+                int rewound = drmp3_seek_to_pcm_frame(&p->decoder, 0);
+                if (finished && rewound && p->remaining) {
                     if (p->remaining > 0) p->remaining--;
                     continue;
                 }
                 p->playing = 0;
-                mpg123_seek(p->decoder,0,SEEK_SET);
                 uint32_t sel = ios_objc_sel("audioPlayerDidFinishPlaying:successfully:");
                 if (p->delegate && ios_objc_responds(ios_objc_isa(p->delegate),sel))
-                    ios_objc_send_sel(p->delegate,sel,p->object,rc == -12);
+                    ios_objc_send_sel(p->delegate,sel,p->object,finished);
                 return;
             }
             if (p->volume != 1)
