@@ -161,15 +161,15 @@ static void mul4(float *out, const float *a, const float *b)   /* column-major a
 
 /* ---- matrix calls ------------------------------------------------------------------------ */
 
-static void f_MatrixMode(uint32_t *r)
+static void f_MatrixMode(ios_reg *r)
 {
     init_state();
     S.mode = r[0] == GL_PROJECTION ? 1 : r[0] == GL_TEXTURE ? 2 : 0;
 }
-static void f_LoadIdentity(uint32_t *r) { (void)r; init_state(); memcpy(current_matrix(), identity, sizeof identity); }
-static void f_LoadMatrixf(uint32_t *r) { init_state(); memcpy(current_matrix(), gp(r[0]), 64); }
-static void f_MultMatrixf(uint32_t *r) { init_state(); float *m = current_matrix(); mul4(m, m, gp(r[0])); }
-static void f_PushMatrix(uint32_t *r)
+static void f_LoadIdentity(ios_reg *r) { (void)r; init_state(); memcpy(current_matrix(), identity, sizeof identity); }
+static void f_LoadMatrixf(ios_reg *r) { init_state(); memcpy(current_matrix(), gp(r[0]), 64); }
+static void f_MultMatrixf(ios_reg *r) { init_state(); float *m = current_matrix(); mul4(m, m, gp(r[0])); }
+static void f_PushMatrix(ios_reg *r)
 {
     (void)r;
     init_state();
@@ -177,8 +177,8 @@ static void f_PushMatrix(uint32_t *r)
     memcpy(S.m[S.mode][S.depth[S.mode] + 1], S.m[S.mode][S.depth[S.mode]], 64);
     S.depth[S.mode]++;
 }
-static void f_PopMatrix(uint32_t *r) { (void)r; init_state(); if (S.mode != 2 && S.depth[S.mode] > 0) S.depth[S.mode]--; }
-static void f_Translatef(uint32_t *r)
+static void f_PopMatrix(ios_reg *r) { (void)r; init_state(); if (S.mode != 2 && S.depth[S.mode] > 0) S.depth[S.mode]--; }
+static void f_Translatef(ios_reg *r)
 {
     init_state();
     float t[16];
@@ -187,7 +187,7 @@ static void f_Translatef(uint32_t *r)
     float *m = current_matrix();
     mul4(m, m, t);
 }
-static void f_Scalef(uint32_t *r)
+static void f_Scalef(ios_reg *r)
 {
     init_state();
     float t[16];
@@ -196,7 +196,7 @@ static void f_Scalef(uint32_t *r)
     float *m = current_matrix();
     mul4(m, m, t);
 }
-static void f_Rotatef(uint32_t *r)
+static void f_Rotatef(ios_reg *r)
 {
     init_state();
     float a = flt(r[0]) * (float)M_PI / 180.0f, x = flt(r[1]), y = flt(r[2]), z = flt(r[3]);
@@ -211,7 +211,7 @@ static void f_Rotatef(uint32_t *r)
     float *m = current_matrix();
     mul4(m, m, t);
 }
-static void f_Orthof(uint32_t *r)         /* (l, r, b, t) then n, f on the stack */
+static void f_Orthof(ios_reg *r)         /* (l, r, b, t) then n, f on the stack */
 {
     init_state();
     float l = flt(r[0]), rr = flt(r[1]), b = flt(r[2]), t = flt(r[3]);
@@ -222,7 +222,7 @@ static void f_Orthof(uint32_t *r)         /* (l, r, b, t) then n, f on the stack
     float *m = current_matrix();
     mul4(m, m, o);
 }
-static void f_Frustumf(uint32_t *r)
+static void f_Frustumf(ios_reg *r)
 {
     init_state();
     float l = flt(r[0]), rr = flt(r[1]), b = flt(r[2]), t = flt(r[3]);
@@ -247,9 +247,9 @@ static struct array *array_for(uint32_t cap)
     default: return NULL;
     }
 }
-static void f_EnableClientState(uint32_t *r) { init_state(); struct array *a = array_for(r[0]); if (a) a->enabled = 1; }
-static void f_DisableClientState(uint32_t *r) { init_state(); struct array *a = array_for(r[0]); if (a) a->enabled = 0; }
-static void f_ClientActiveTexture(uint32_t *r) { init_state(); S.client_unit = (int)((r[0] - 0x84c0) & 7); }
+static void f_EnableClientState(ios_reg *r) { init_state(); struct array *a = array_for(r[0]); if (a) a->enabled = 1; }
+static void f_DisableClientState(ios_reg *r) { init_state(); struct array *a = array_for(r[0]); if (a) a->enabled = 0; }
+static void f_ClientActiveTexture(ios_reg *r) { init_state(); S.client_unit = (int)((r[0] - 0x84c0) & 7); }
 
 static void set_pointer(struct array *a, uint32_t size, uint32_t type, uint32_t stride, uint32_t ptr)
 {
@@ -257,10 +257,10 @@ static void set_pointer(struct array *a, uint32_t size, uint32_t type, uint32_t 
     glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &buffer);
     a->size = (int)size; a->type = (int)type; a->stride = (int)stride; a->pointer = ptr; a->buffer = (uint32_t)buffer;
 }
-static void f_VertexPointer(uint32_t *r) { init_state(); set_pointer(&S.vertex, r[0], r[1], r[2], r[3]); }
-static void f_ColorPointer(uint32_t *r) { init_state(); set_pointer(&S.colour, r[0], r[1], r[2], r[3]); }
-static void f_NormalPointer(uint32_t *r) { init_state(); set_pointer(&S.normal, 3, r[0], r[1], r[2]); }
-static void f_MultiTexCoord4f(uint32_t *r)
+static void f_VertexPointer(ios_reg *r) { init_state(); set_pointer(&S.vertex, r[0], r[1], r[2], r[3]); }
+static void f_ColorPointer(ios_reg *r) { init_state(); set_pointer(&S.colour, r[0], r[1], r[2], r[3]); }
+static void f_NormalPointer(ios_reg *r) { init_state(); set_pointer(&S.normal, 3, r[0], r[1], r[2]); }
+static void f_MultiTexCoord4f(ios_reg *r)
 {
     unsigned unit = r[0] - GL_TEXTURE0;
     init_state();
@@ -271,14 +271,14 @@ static void f_MultiTexCoord4f(uint32_t *r)
     coord[2] = flt(r[3]);
     coord[3] = flt(arm_exec_read32(r[13]));
 }
-static void f_TexCoordPointer(uint32_t *r) { init_state(); set_pointer(&S.texcoord[S.client_unit], r[0], r[1], r[2], r[3]); }
+static void f_TexCoordPointer(ios_reg *r) { init_state(); set_pointer(&S.texcoord[S.client_unit], r[0], r[1], r[2], r[3]); }
 
-static void f_Color4f(uint32_t *r) { init_state(); for (int i = 0; i < 4; i++) S.color[i] = flt(r[i]); }
-static void f_Color4ub(uint32_t *r) { init_state(); for (int i = 0; i < 4; i++) S.color[i] = (r[i] & 255) / 255.0f; }
-static void f_Color4x(uint32_t *r) { init_state(); for (int i = 0; i < 4; i++) S.color[i] = (int32_t)r[i] / 65536.0f; }
-static void f_PointSize(uint32_t *r) { init_state(); S.point_size = flt(r[0]); }
-static void f_AlphaFunc(uint32_t *r) { init_state(); S.alpha_func = (int)r[0]; S.alpha_ref = flt(r[1]); }
-static void f_TexEnv(uint32_t *r)         /* (target, pname, param): f -> float bits in r[2], i -> int */
+static void f_Color4f(ios_reg *r) { init_state(); for (int i = 0; i < 4; i++) S.color[i] = flt(r[i]); }
+static void f_Color4ub(ios_reg *r) { init_state(); for (int i = 0; i < 4; i++) S.color[i] = (r[i] & 255) / 255.0f; }
+static void f_Color4x(ios_reg *r) { init_state(); for (int i = 0; i < 4; i++) S.color[i] = (int32_t)r[i] / 65536.0f; }
+static void f_PointSize(ios_reg *r) { init_state(); S.point_size = flt(r[0]); }
+static void f_AlphaFunc(ios_reg *r) { init_state(); S.alpha_func = (int)r[0]; S.alpha_ref = flt(r[1]); }
+static void f_TexEnv(ios_reg *r)         /* (target, pname, param): f -> float bits in r[2], i -> int */
 {
     init_state();
     if (r[0] == GL_TEXTURE_ENV && r[1] == GL_TEXTURE_ENV_MODE) {
@@ -287,12 +287,12 @@ static void f_TexEnv(uint32_t *r)         /* (target, pname, param): f -> float 
         S.env_mode[S.active_unit] = (int)v;
     }
 }
-static void f_TexEnvf(uint32_t *r)
+static void f_TexEnvf(ios_reg *r)
 {
     init_state();
     if (r[0] == GL_TEXTURE_ENV && r[1] == GL_TEXTURE_ENV_MODE) S.env_mode[S.active_unit] = (int)flt(r[2]);
 }
-static void f_TexEnvfv(uint32_t *r)
+static void f_TexEnvfv(ios_reg *r)
 {
     init_state();
     if (r[0] != GL_TEXTURE_ENV) return;
@@ -305,7 +305,7 @@ static void f_TexEnvfv(uint32_t *r)
         S.env_mode[S.active_unit] = (int)flt(arm_exec_read32(r[2]));
     }
 }
-static void light_parameter(uint32_t *r, int vector, int fixed, int query)
+static void light_parameter(ios_reg *r, int vector, int fixed, int query)
 {
     unsigned unit = r[0] - GL_LIGHT0;
     init_state();
@@ -356,13 +356,13 @@ static void light_parameter(uint32_t *r, int vector, int fixed, int query)
             field[i] = (cofactor[i]*values[0] + cofactor[3+i]*values[1] + cofactor[6+i]*values[2]) / det;
     } else memcpy(field, values, count * sizeof(float));
 }
-static void f_Lightf(uint32_t *r) { light_parameter(r, 0, 0, 0); }
-static void f_Lightfv(uint32_t *r) { light_parameter(r, 1, 0, 0); }
-static void f_Lightx(uint32_t *r) { light_parameter(r, 0, 1, 0); }
-static void f_Lightxv(uint32_t *r) { light_parameter(r, 1, 1, 0); }
-static void f_GetLightfv(uint32_t *r) { light_parameter(r, 1, 0, 1); }
-static void f_GetLightxv(uint32_t *r) { light_parameter(r, 1, 1, 1); }
-static void lighting_model(uint32_t *r, int vector, int fixed)
+static void f_Lightf(ios_reg *r) { light_parameter(r, 0, 0, 0); }
+static void f_Lightfv(ios_reg *r) { light_parameter(r, 1, 0, 0); }
+static void f_Lightx(ios_reg *r) { light_parameter(r, 0, 1, 0); }
+static void f_Lightxv(ios_reg *r) { light_parameter(r, 1, 1, 0); }
+static void f_GetLightfv(ios_reg *r) { light_parameter(r, 1, 0, 1); }
+static void f_GetLightxv(ios_reg *r) { light_parameter(r, 1, 1, 1); }
+static void lighting_model(ios_reg *r, int vector, int fixed)
 {
     init_state();
     if (r[0] == GL_LIGHT_MODEL_TWO_SIDE) {
@@ -375,7 +375,7 @@ static void lighting_model(uint32_t *r, int vector, int fixed)
         }
     }
 }
-static void material(uint32_t *r, int vector, int fixed, int query)
+static void material(ios_reg *r, int vector, int fixed, int query)
 {
     init_state();
     if (r[0] != (query ? GL_FRONT : GL_FRONT_AND_BACK)) return;
@@ -405,19 +405,19 @@ static void material(uint32_t *r, int vector, int fixed, int query)
         }
     }
 }
-static void f_Normal3f(uint32_t *r) { init_state(); for (unsigned i=0; i<3; i++) S.current_normal[i]=flt(r[i]); }
-static void f_Normal3x(uint32_t *r) { init_state(); for (unsigned i=0; i<3; i++) S.current_normal[i]=(int32_t)r[i]/65536.0f; }
-static void f_GetMaterialxv(uint32_t *r) { material(r, 1, 1, 1); }
-static void f_GetMaterialfv(uint32_t *r) { material(r, 1, 0, 1); }
-static void f_Materialxv(uint32_t *r) { material(r, 1, 1, 0); }
-static void f_Materialx(uint32_t *r) { material(r, 0, 1, 0); }
-static void f_Materialfv(uint32_t *r) { material(r, 1, 0, 0); }
-static void f_Materialf(uint32_t *r) { material(r, 0, 0, 0); }
-static void f_LightModelxv(uint32_t *r) { lighting_model(r, 1, 1); }
-static void f_LightModelx(uint32_t *r) { lighting_model(r, 0, 1); }
-static void f_LightModelfv(uint32_t *r) { lighting_model(r, 1, 0); }
-static void f_LightModelf(uint32_t *r) { lighting_model(r, 0, 0); }
-static void clip_plane(uint32_t *r, int fixed, int query)
+static void f_Normal3f(ios_reg *r) { init_state(); for (unsigned i=0; i<3; i++) S.current_normal[i]=flt(r[i]); }
+static void f_Normal3x(ios_reg *r) { init_state(); for (unsigned i=0; i<3; i++) S.current_normal[i]=(int32_t)r[i]/65536.0f; }
+static void f_GetMaterialxv(ios_reg *r) { material(r, 1, 1, 1); }
+static void f_GetMaterialfv(ios_reg *r) { material(r, 1, 0, 1); }
+static void f_Materialxv(ios_reg *r) { material(r, 1, 1, 0); }
+static void f_Materialx(ios_reg *r) { material(r, 0, 1, 0); }
+static void f_Materialfv(ios_reg *r) { material(r, 1, 0, 0); }
+static void f_Materialf(ios_reg *r) { material(r, 0, 0, 0); }
+static void f_LightModelxv(ios_reg *r) { lighting_model(r, 1, 1); }
+static void f_LightModelx(ios_reg *r) { lighting_model(r, 0, 1); }
+static void f_LightModelfv(ios_reg *r) { lighting_model(r, 1, 0); }
+static void f_LightModelf(ios_reg *r) { lighting_model(r, 0, 0); }
+static void clip_plane(ios_reg *r, int fixed, int query)
 {
     init_state();
     unsigned plane = r[0] - GL_CLIP_PLANE0;
@@ -459,11 +459,11 @@ static void clip_plane(uint32_t *r, int fixed, int query)
     }
     for (unsigned i = 0; i < 4; i++) equation[i] = rows[i][4];
 }
-static void f_ClipPlanef(uint32_t *r) { clip_plane(r, 0, 0); }
-static void f_ClipPlanex(uint32_t *r) { clip_plane(r, 1, 0); }
-static void f_GetClipPlanef(uint32_t *r) { clip_plane(r, 0, 1); }
-static void f_GetClipPlanex(uint32_t *r) { clip_plane(r, 1, 1); }
-static void fog_parameter(uint32_t *r, int vector, int fixed)
+static void f_ClipPlanef(ios_reg *r) { clip_plane(r, 0, 0); }
+static void f_ClipPlanex(ios_reg *r) { clip_plane(r, 1, 0); }
+static void f_GetClipPlanef(ios_reg *r) { clip_plane(r, 0, 1); }
+static void f_GetClipPlanex(ios_reg *r) { clip_plane(r, 1, 1); }
+static void fog_parameter(ios_reg *r, int vector, int fixed)
 {
     init_state();
     unsigned count = r[0] == GL_FOG_COLOR ? 4 : 1;
@@ -483,11 +483,11 @@ static void fog_parameter(uint32_t *r, int vector, int fixed)
         break;
     }
 }
-static void f_Fogf(uint32_t *r) { fog_parameter(r, 0, 0); }
-static void f_Fogfv(uint32_t *r) { fog_parameter(r, 1, 0); }
-static void f_Fogx(uint32_t *r) { fog_parameter(r, 0, 1); }
-static void f_Fogxv(uint32_t *r) { fog_parameter(r, 1, 1); }
-static void f_ActiveTexture(uint32_t *r)
+static void f_Fogf(ios_reg *r) { fog_parameter(r, 0, 0); }
+static void f_Fogfv(ios_reg *r) { fog_parameter(r, 1, 0); }
+static void f_Fogx(ios_reg *r) { fog_parameter(r, 0, 1); }
+static void f_Fogxv(ios_reg *r) { fog_parameter(r, 1, 1); }
+static void f_ActiveTexture(ios_reg *r)
 {
     init_state();
     S.active_unit = (int)((r[0] - 0x84c0) & 7);
@@ -495,7 +495,7 @@ static void f_ActiveTexture(uint32_t *r)
     ios_host_jump(ios_host_native_stub("glActiveTexture"));
 }
 
-static void f_Enable_common(uint32_t *r, int on)
+static void f_Enable_common(ios_reg *r, int on)
 {
     init_state();
     unsigned plane = r[0] - GL_CLIP_PLANE0;
@@ -513,9 +513,9 @@ static void f_Enable_common(uint32_t *r, int on)
     }
     ios_host_jump(ios_host_native_stub(on ? "glEnable" : "glDisable"));
 }
-static void f_Enable(uint32_t *r) { f_Enable_common(r, 1); }
-static void f_Disable(uint32_t *r) { f_Enable_common(r, 0); }
-static void f_Hint(uint32_t *r)
+static void f_Enable(ios_reg *r) { f_Enable_common(r, 1); }
+static void f_Disable(ios_reg *r) { f_Enable_common(r, 0); }
+static void f_Hint(ios_reg *r)
 {
     if (r[0] == 0x0C50 /* PERSPECTIVE_CORRECTION_HINT */ || r[0] == 0x0C52 || r[0] == 0x0C53 || r[0] == 0x0C54 ||
         r[0] == 0x8192 /* GENERATE_MIPMAP_HINT: ES 1 only */) return;
@@ -528,7 +528,7 @@ extern uint32_t arm_exec_a32_call(uint32_t, uint32_t, uint32_t, uint32_t, uint32
 static uint8_t auto_mipmap[MAX_TEX / 8];
 static uint32_t bound_tex[8];
 static int auto_mipmap_on(uint32_t id) { return id < MAX_TEX && (auto_mipmap[id >> 3] >> (id & 7) & 1); }
-static void f_BindTexture(uint32_t *r)
+static void f_BindTexture(ios_reg *r)
 {
     init_state();
     if (r[0] == GL_TEXTURE_2D) bound_tex[S.active_unit] = r[1];
@@ -540,12 +540,12 @@ static void set_auto_mipmap(uint32_t value)
     if (id >= MAX_TEX) return;
     if (value) auto_mipmap[id >> 3] |= (uint8_t)(1u << (id & 7)); else auto_mipmap[id >> 3] &= (uint8_t)~(1u << (id & 7));
 }
-static void f_TexParameter(uint32_t *r)
+static void f_TexParameter(ios_reg *r)
 {
     if (r[1] == GL_GENERATE_MIPMAP_PARAM) { init_state(); set_auto_mipmap(r[2]); return; }
     ios_host_jump(ios_host_native_stub("glTexParameteri"));
 }
-static void f_TexParameterf(uint32_t *r)
+static void f_TexParameterf(ios_reg *r)
 {
     if (r[1] == GL_GENERATE_MIPMAP_PARAM) { init_state(); set_auto_mipmap(flt(r[2]) != 0); return; }
     ios_host_jump(ios_host_native_stub("glTexParameterf"));
@@ -554,7 +554,7 @@ static void f_TexParameterf(uint32_t *r)
  * by glGenerateMipmap on the next draw that samples it (the flag is rare: the nested-call alternative cost
  * correctness for every upload). */
 static uint8_t mipmap_pending[MAX_TEX / 8];
-static void upload(uint32_t *r, const char *symbol)
+static void upload(ios_reg *r, const char *symbol)
 {
     init_state();
     uint32_t id = bound_tex[S.active_unit];
@@ -562,9 +562,9 @@ static void upload(uint32_t *r, const char *symbol)
         mipmap_pending[id >> 3] |= (uint8_t)(1u << (id & 7));
     ios_host_jump(ios_host_native_stub(symbol));
 }
-static void f_TexImage2D(uint32_t *r) { upload(r, "glTexImage2D"); }
-static void f_TexSubImage2D(uint32_t *r) { upload(r, "glTexSubImage2D"); }
-static void f_CompressedTexImage2D(uint32_t *r) { upload(r, "glCompressedTexImage2D"); }
+static void f_TexImage2D(ios_reg *r) { upload(r, "glTexImage2D"); }
+static void f_TexSubImage2D(ios_reg *r) { upload(r, "glTexSubImage2D"); }
+static void f_CompressedTexImage2D(ios_reg *r) { upload(r, "glCompressedTexImage2D"); }
 
 /* ---- shader generation -------------------------------------------------------------------------- */
 
@@ -834,19 +834,19 @@ static void draw(GLenum mode, uint32_t first, uint32_t count, GLenum index_type,
 /* A draw goes through the emulation only when the app uses the ES 1 vertex array state. */
 static int fixed_function_draw(void) { return S.ready && S.vertex.enabled; }
 
-static void f_DrawArrays(uint32_t *r)
+static void f_DrawArrays(ios_reg *r)
 {
     if (!fixed_function_draw()) { ios_host_jump(ios_host_native_stub("glDrawArrays")); return; }
     draw(r[0], r[1], r[2], 0, 0, 0);
 }
-static void f_DrawElements(uint32_t *r)
+static void f_DrawElements(ios_reg *r)
 {
     if (!fixed_function_draw()) { ios_host_jump(ios_host_native_stub("glDrawElements")); return; }
     draw(r[0], 0, r[1], r[2], r[3], 1);
 }
 
 /* State queries whose answer is the ES 1 fixed-function state kept here (the host context has none). */
-static void f_GetIntegerv(uint32_t *r)               /* (pname, int *) */
+static void f_GetIntegerv(ios_reg *r)               /* (pname, int *) */
 {
     init_state();
     uint32_t value = 0;
@@ -860,11 +860,11 @@ static void f_GetIntegerv(uint32_t *r)               /* (pname, int *) */
     case 0x84E0: value = 0x84C0 + (uint32_t)S.active_unit; break;   /* ACTIVE_TEXTURE is valid in ES 2 too */
     default: handled = 0; break;
     }
-    if (getenv("LUNARIA_TRACE_GLES1")) fprintf(stderr, "[gles1] glGetIntegerv(%#x)%s\n", r[0], handled ? "" : " -> host");
+    if (getenv("LUNARIA_TRACE_GLES1")) fprintf(stderr, "[gles1] glGetIntegerv(%#x)%s\n", (unsigned)r[0], handled ? "" : " -> host");
     if (!handled) { ios_host_jump(ios_host_native_stub("glGetIntegerv")); return; }
     arm_exec_write32(r[1], value);
 }
-static void f_GetFloatv(uint32_t *r)                 /* matrices */
+static void f_GetFloatv(ios_reg *r)                 /* matrices */
 {
     init_state();
     if (r[0] == 0x0BA6 || r[0] == 0x0BA7 || r[0] == 0x0BA8) {      /* MODELVIEW/PROJECTION/TEXTURE_MATRIX */
@@ -874,7 +874,7 @@ static void f_GetFloatv(uint32_t *r)                 /* matrices */
     }
     ios_host_jump(ios_host_native_stub("glGetFloatv"));
 }
-static void f_IsEnabled(uint32_t *r)
+static void f_IsEnabled(ios_reg *r)
 {
     init_state();
     if (r[0] == GL_TEXTURE_2D_CAP) { r[0] = (uint32_t)S.tex_enabled[S.active_unit]; return; }
@@ -885,11 +885,11 @@ static void f_IsEnabled(uint32_t *r)
     ios_host_jump(ios_host_native_stub("glIsEnabled"));
 }
 
-static void f_GetError(uint32_t *r)
+static void f_GetError(ios_reg *r)
 {
     uint32_t stub = ios_host_native_stub("glGetError");
     uint32_t e = stub ? arm_exec_a32_call(stub, 0, 0, 0, 0, NULL, 0) : 0;
-    if (getenv("LUNARIA_TRACE_GLERR") && e) fprintf(stderr, "[gles1] glGetError -> %#x (lr=%#x)\n", e, r[14]);
+    if (getenv("LUNARIA_TRACE_GLERR") && e) fprintf(stderr, "[gles1] glGetError -> %#x (lr=%#x)\n", e, (unsigned)r[14]);
     r[0] = e;
 }
 
@@ -962,7 +962,7 @@ static uint32_t guest_gl_string(GLenum name, const GLubyte *str)
 
 /* The AAPCS passes the first four words in registers and the rest on the stack. */
 #define ES1_CALL(name, fallback, type, params, result, args) \
-static void guest_##name(uint32_t *r) \
+static void guest_##name(ios_reg *r) \
 { \
     if (!selected_context) { fallback; return; } \
     if (!use_context(selected_context)) return; \
@@ -1025,13 +1025,13 @@ ES1_CALL(glColor4ub, f_Color4ub(r), void, (GLubyte red, GLubyte green, GLubyte b
 ES1_CALL(glColor4x, f_Color4x(r), void, (GLfixed red, GLfixed green, GLfixed blue, GLfixed alpha), , (r[0], r[1], r[2], r[3]))
 ES1_CALL(glColorMask, ios_host_jump(ios_host_native_stub("glColorMask")), void, (GLboolean red, GLboolean green, GLboolean blue, GLboolean alpha), , (r[0], r[1], r[2], r[3]))
 ES1_CALL(glColorPointer, f_ColorPointer(r), void, (GLint size, GLenum type, GLsizei stride, const void *pointer), , (r[0], r[1], r[2], buffer_pointer(r[3], GL_ARRAY_BUFFER_BINDING)))
-static void guest_glCompressedTexImage2D(uint32_t *r)
+static void guest_glCompressedTexImage2D(ios_reg *r)
 {
     if (!selected_context) { f_CompressedTexImage2D(r); return; }
     if (!use_context(selected_context)) return;
     uint32_t *args = gp(r[13]);
     if (getenv("LUNARIA_TRACE_GLES1"))
-        fprintf(stderr,"[gles1] compressed texture %#x %ux%u level %u bytes %u\n",r[2],r[3],args[0],r[1],args[2]);
+        fprintf(stderr,"[gles1] compressed texture %#x %ux%u level %u bytes %u\n",(unsigned)r[2],(unsigned)r[3],args[0],(unsigned)r[1],args[2]);
     unsigned format = r[2], w = r[3], h = args[0];
     if (software_pvrtc && format >= GL_COMPRESSED_RGB_PVRTC_4BPPV1_IMG &&
         format <= GL_COMPRESSED_RGBA_PVRTC_2BPPV1_IMG && w && h && !(w & (w-1)) && !(h & (h-1))) {
@@ -1082,15 +1082,15 @@ ES1_CALL(glGetBufferParameteriv, ios_host_jump(ios_host_native_stub("glGetBuffer
 ES1_CALL(glGetClipPlanex, f_GetClipPlanex(r), void, (GLenum plane, GLfixed *equation), , (r[0], (r[1] ? gp(r[1]) : NULL)))
 ES1_CALL(glGenBuffers, ios_host_jump(ios_host_native_stub("glGenBuffers")), void, (GLsizei n, GLuint *buffers), , (r[0], (r[1] ? gp(r[1]) : NULL)))
 ES1_CALL(glGenTextures, ios_host_jump(ios_host_native_stub("glGenTextures")), void, (GLsizei n, GLuint *textures), , (r[0], (r[1] ? gp(r[1]) : NULL)))
-static void guest_glGetError(uint32_t *r)
+static void guest_glGetError(ios_reg *r)
 {
     if (!selected_context) { f_GetError(r); return; }
     if (!use_context(selected_context)) return;
     r[0]=glGetError();
-    if (r[0] && getenv("LUNARIA_TRACE_GLES1")) fprintf(stderr,"[gles1] error %#x\n",r[0]);
+    if (r[0] && getenv("LUNARIA_TRACE_GLES1")) fprintf(stderr,"[gles1] error %#x\n",(unsigned)r[0]);
 }
 ES1_CALL(glGetFixedv, ios_host_jump(ios_host_native_stub("glGetFixedv")), void, (GLenum pname, GLfixed *params), , (r[0], (r[1] ? gp(r[1]) : NULL)))
-static void guest_glGetIntegerv(uint32_t *r)
+static void guest_glGetIntegerv(ios_reg *r)
 {
     if (!selected_context) { f_GetIntegerv(r); return; }
     if (!use_context(selected_context) || !r[1]) return;
@@ -1105,7 +1105,7 @@ static void guest_glGetIntegerv(uint32_t *r)
 }
 ES1_CALL(glGetLightxv, f_GetLightxv(r), void, (GLenum light, GLenum pname, GLfixed *params), , (r[0], r[1], (r[2] ? gp(r[2]) : NULL)))
 ES1_CALL(glGetMaterialxv, f_GetMaterialxv(r), void, (GLenum face, GLenum pname, GLfixed *params), , (r[0], r[1], (r[2] ? gp(r[2]) : NULL)))
-static void guest_glGetString(uint32_t *r)
+static void guest_glGetString(ios_reg *r)
 {
     if (!selected_context) { ios_host_jump(ios_host_native_stub("glGetString")); return; }
     if (use_context(selected_context)) r[0] = guest_gl_string(r[0], glGetString(r[0]));
@@ -1156,7 +1156,7 @@ ES1_CALL(glTexEnvi, f_TexEnv(r), void, (GLenum target, GLenum pname, GLint param
 ES1_CALL(glTexEnvx, ios_host_jump(ios_host_native_stub("glTexEnvx")), void, (GLenum target, GLenum pname, GLfixed param), , (r[0], r[1], r[2]))
 ES1_CALL(glTexEnviv, ios_host_jump(ios_host_native_stub("glTexEnviv")), void, (GLenum target, GLenum pname, const GLint *params), , (r[0], r[1], (r[2] ? gp(r[2]) : NULL)))
 ES1_CALL(glTexEnvxv, ios_host_jump(ios_host_native_stub("glTexEnvxv")), void, (GLenum target, GLenum pname, const GLfixed *params), , (r[0], r[1], (r[2] ? gp(r[2]) : NULL)))
-static void guest_glTexImage2D(uint32_t *r)
+static void guest_glTexImage2D(ios_reg *r)
 {
     if (!selected_context) { f_TexImage2D(r); return; }
     if (!use_context(selected_context)) return;

@@ -4,7 +4,12 @@
 #include <stdint.h>
 #include <stddef.h>
 
-typedef void (*ios_host_fn)(uint32_t *r);
+#ifndef IOS_REG_DEFINED
+#define IOS_REG_DEFINED
+typedef uint64_t ios_reg;
+#endif
+
+typedef void (*ios_host_fn)(ios_reg *r);
 
 /* A host-implemented method: cls "NSObject", sel "+alloc" (class) or "init" (instance).
  * The handler gets r[0]=self, r[1]=_cmd, r[2..3] and the stack as for a C call;
@@ -27,7 +32,7 @@ int ios_objc_load(uint32_t classlist, uint32_t classes, uint32_t catlist, uint32
 uint32_t ios_objc_class(const char *name);                 /* guest class address, 0 if unknown */
 uint32_t ios_objc_new_object(uint32_t cls, uint32_t extra);/* zeroed, retain count 1 */
 uint32_t ios_objc_retain(uint32_t obj);
-void ios_objc_release(uint32_t *r, uint32_t obj);           /* may tail-call a guest dealloc */
+void ios_objc_release(ios_reg *r, uint32_t obj);           /* may tail-call a guest dealloc */
 uint32_t ios_objc_autorelease(uint32_t obj);
 uint32_t ios_objc_sel(const char *name);                   /* guest address of a selector string */
 const char *ios_objc_class_name(uint32_t cls);

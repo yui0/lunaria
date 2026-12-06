@@ -524,7 +524,9 @@ build_package() {
     status=$?
   fi
   warn "ビルド失敗 ($name, 終了コード $status)"
-  if ! grep -inEm1 -B3 -A6 '(^|[[:space:]])(fatal error:|error:|CMake Error|curl:|Killed|undefined reference|No rule to make target|cannot find -l|No space left on device)' "$log" >&2; then
+  if grep -q "is not able to compile a simple test program" "$log"; then
+    sed -n '/is not able to compile a simple test program/,/CMake will not be able to correctly generate/p' "$log" >&2
+  elif ! grep -inEm1 -B3 -A6 '(^|[[:space:]])(fatal error:|error:|CMake Error|curl:|Killed|undefined reference|No rule to make target|cannot find -l|No space left on device)' "$log" >&2; then
     tail -n 20 "$log" >&2
   fi
   warn "全ログ: $log"

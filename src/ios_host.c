@@ -55,7 +55,7 @@ extern uint32_t arm_exec_usable_size(uint32_t);
 #define MAX_SYMBOLS (STUB_SIZE / 8)
 #define IOS_NATIVE_SVC 0x200000u
 
-typedef void (*host_fn)(uint32_t *r);
+typedef void (*host_fn)(ios_reg *r);
 
 struct host_symbol {
     const char *name;
@@ -79,7 +79,7 @@ static int mapped;
 static inline void *gp(uint32_t va) { return arm_exec_a32_host_ptr(va); }
 static inline const char *gstr(uint32_t va) { return va ? gp(va) : "(null)"; }
 
-static inline double dbl(const uint32_t *r, int i)
+static inline double dbl(const ios_reg *r, int i)
 {
     uint64_t bits = (uint64_t)r[i + 1] << 32 | r[i];
     double d;
@@ -94,7 +94,7 @@ static inline float flt(uint32_t v)
     return f;
 }
 
-static inline void ret_dbl(uint32_t *r, double d)
+static inline void ret_dbl(ios_reg *r, double d)
 {
     uint64_t bits;
     memcpy(&bits, &d, 8);
@@ -102,9 +102,9 @@ static inline void ret_dbl(uint32_t *r, double d)
     r[1] = (uint32_t)(bits >> 32);
 }
 
-static inline void ret_flt(uint32_t *r, float f) { memcpy(&r[0], &f, 4); }
+static inline void ret_flt(ios_reg *r, float f) { memcpy(&r[0], &f, 4); }
 
-static inline uint32_t stack_arg(const uint32_t *r, unsigned i)
+static inline uint32_t stack_arg(const ios_reg *r, unsigned i)
 {
     return arm_exec_read32(r[13] + 4 * i);
 }
@@ -122,20 +122,20 @@ static uint32_t alloc_zeroed_if_large(uint32_t size)
     if (p && size >= LARGE_ALLOC && !off) memset(gp(p), 0, size);
     return p;
 }
-static void h_malloc(uint32_t *r) { r[0] = alloc_zeroed_if_large(r[0]); }
-static void h_calloc(uint32_t *r)
+static void h_malloc(ios_reg *r) { r[0] = alloc_zeroed_if_large(r[0]); }
+static void h_calloc(ios_reg *r)
 {
     uint64_t n = (uint64_t)r[0] * r[1];
     r[0] = n > UINT32_MAX ? 0 : arm_exec_calloc(n ? (uint32_t)n : 1);
 }
-static void h_free(uint32_t *r) { arm_exec_free(r[0]); }
-static void h_realloc(uint32_t *r)
+static void h_free(ios_reg *r) { arm_exec_free(r[0]); }
+static void h_realloc(ios_reg *r)
 {
     if (!r[0]) r[0] = arm_exec_malloc(r[1] ? r[1] : 1);
     else r[0] = arm_exec_realloc(r[0], r[1] ? r[1] : 1);
 }
-static void h_new(uint32_t *r) { r[0] = alloc_zeroed_if_large(r[0]); }
-static void h_delete(uint32_t *r) { arm_exec_free(r[0]); }
+static void h_new(ios_reg *r) { r[0] = alloc_zeroed_if_large(r[0]); }
+static void h_delete(ios_reg *r) { arm_exec_free(r[0]); }
 
 /* LUNARIA_TRACE_IOS_RANGE=lo:hi (hex): log host-side writes into that guest range. */
 static void trace_range(const char *what, uint32_t dst, uint32_t src, uint32_t n, uint32_t lr)
@@ -149,30 +149,30 @@ static void trace_range(const char *what, uint32_t dst, uint32_t src, uint32_t n
     }
     if (hi && dst < hi && dst + n > lo) fprintf(stderr, "[range] %s dst=%#x src=%#x n=%u lr=%#x\n", what, dst, src, n, lr);
 }
-static void h_memcpy(uint32_t *r)
+static void h_memcpy(ios_reg *r)
 {
     trace_range("memcpy", r[0], r[1], r[2], r[14]);
     uint32_t dst = r[0];
     if (r[2]) memmove(gp(r[0]), gp(r[1]), r[2]);
     r[0] = dst;
 }
-static void h_memset(uint32_t *r)
+static void h_memset(ios_reg *r)
 {
     trace_range("memset", r[0], r[1], r[2], r[14]);
     uint32_t dst = r[0];
     if (r[2]) memset(gp(r[0]), (int)r[1], r[2]);
     r[0] = dst;
 }
-static void h_bzero(uint32_t *r) { if (r[1]) memset(gp(r[0]), 0, r[1]); }
-static void h_strlen(uint32_t *r) { r[0] = (uint32_t)strlen(gp(r[0])); }
-static void h_strcmp(uint32_t *r) { r[0] = (uint32_t)strcmp(gp(r[0]), gp(r[1])); }
-static void h_strncmp(uint32_t *r) { r[0] = (uint32_t)strncmp(gp(r[0]), gp(r[1]), r[2]); }
-static void h_strcpy(uint32_t *r) { uint32_t d = r[0]; strcpy(gp(r[0]), gp(r[1])); r[0] = d; }
-static void h_strncat(uint32_t *r) { strncat(gp(r[0]), gp(r[1]), r[2]); }
-static void h_strcat(uint32_t *r) { uint32_t d = r[0]; strcat(gp(r[0]), gp(r[1])); r[0] = d; }
-static void h_abs(uint32_t *r) { if ((int32_t)r[0] < 0) r[0] = 0u - r[0]; }
-static void h_atoi(uint32_t *r) { r[0] = (uint32_t)atoi(gp(r[0])); }
-static void h_atof(uint32_t *r) { ret_dbl(r, atof(gp(r[0]))); }
+static void h_bzero(ios_reg *r) { if (r[1]) memset(gp(r[0]), 0, r[1]); }
+static void h_strlen(ios_reg *r) { r[0] = (uint32_t)strlen(gp(r[0])); }
+static void h_strcmp(ios_reg *r) { r[0] = (uint32_t)strcmp(gp(r[0]), gp(r[1])); }
+static void h_strncmp(ios_reg *r) { r[0] = (uint32_t)strncmp(gp(r[0]), gp(r[1]), r[2]); }
+static void h_strcpy(ios_reg *r) { uint32_t d = r[0]; strcpy(gp(r[0]), gp(r[1])); r[0] = d; }
+static void h_strncat(ios_reg *r) { strncat(gp(r[0]), gp(r[1]), r[2]); }
+static void h_strcat(ios_reg *r) { uint32_t d = r[0]; strcat(gp(r[0]), gp(r[1])); r[0] = d; }
+static void h_abs(ios_reg *r) { if ((int32_t)r[0] < 0) r[0] = 0u - r[0]; }
+static void h_atoi(ios_reg *r) { r[0] = (uint32_t)atoi(gp(r[0])); }
+static void h_atof(ios_reg *r) { ret_dbl(r, atof(gp(r[0]))); }
 static int stop_requested;
 static uint32_t jump_target;
 void ios_host_jump(uint32_t pc) { jump_target = pc; }
@@ -183,18 +183,18 @@ uint32_t ios_host_data_alloc(uint32_t size)
     data_top += (size + 15) & ~15u;
     return at;
 }
-static void h_abort(uint32_t *r)
+static void h_abort(ios_reg *r)
 {
-    fprintf(stderr, "[ios] abort() called from lr=%#x\n", r[14]);
+    fprintf(stderr, "[ios] abort() called from lr=%#x\n", (unsigned)r[14]);
     stop_requested = 1;
 }
 
 /* ---- math (softfp: floats in r0.., doubles in aligned pairs) ------------- */
 
-#define F1(n, fn) static void h_##n(uint32_t *r) { ret_flt(r, fn(flt(r[0]))); }
-#define F2(n, fn) static void h_##n(uint32_t *r) { ret_flt(r, fn(flt(r[0]), flt(r[1]))); }
-#define D1(n, fn) static void h_##n(uint32_t *r) { ret_dbl(r, fn(dbl(r, 0))); }
-#define D2(n, fn) static void h_##n(uint32_t *r) { ret_dbl(r, fn(dbl(r, 0), dbl(r, 2))); }
+#define F1(n, fn) static void h_##n(ios_reg *r) { ret_flt(r, fn(flt(r[0]))); }
+#define F2(n, fn) static void h_##n(ios_reg *r) { ret_flt(r, fn(flt(r[0]), flt(r[1]))); }
+#define D1(n, fn) static void h_##n(ios_reg *r) { ret_dbl(r, fn(dbl(r, 0))); }
+#define D2(n, fn) static void h_##n(ios_reg *r) { ret_dbl(r, fn(dbl(r, 0), dbl(r, 2))); }
 F1(cosf, cosf) F1(sinf, sinf) F1(tanf, tanf) F1(acosf, acosf) F1(asinf, asinf)
 F1(atanf, atanf) F1(sqrtf, sqrtf) F1(floorf, floorf) F1(roundf, roundf) F1(ceilf, ceilf)
 F1(log10f, log10f) F1(expf, expf) F1(logf, logf) F1(fabsf, fabsf)
@@ -203,19 +203,19 @@ D1(cos, cos) D1(sin, sin) D1(tan, tan) D1(acos, acos) D1(asin, asin) D1(atan, at
 D1(sqrt, sqrt) D1(floor, floor) D1(ceil, ceil) D1(log, log) D1(log10, log10)
 D1(exp, exp) D1(exp2, exp2) D1(fabs, fabs)
 D2(atan2, atan2) D2(pow, pow) D2(fmod, fmod)
-static void h_ldexp(uint32_t *r) { ret_dbl(r, ldexp(dbl(r, 0), (int)r[2])); }
-static void h_lrintf(uint32_t *r) { r[0] = (uint32_t)lrintf(flt(r[0])); }
-static void h_lround(uint32_t *r) { r[0] = (uint32_t)lround(dbl(r, 0)); }
-static void h_exp10(uint32_t *r) { ret_dbl(r, pow(10.0, dbl(r, 0))); }
+static void h_ldexp(ios_reg *r) { ret_dbl(r, ldexp(dbl(r, 0), (int)r[2])); }
+static void h_lrintf(ios_reg *r) { r[0] = (uint32_t)lrintf(flt(r[0])); }
+static void h_lround(ios_reg *r) { r[0] = (uint32_t)lround(dbl(r, 0)); }
+static void h_exp10(ios_reg *r) { ret_dbl(r, pow(10.0, dbl(r, 0))); }
 /* __sincosf_stret returns {sin, cos} in r0,r1 (floats), the double form in r0-r3. */
-static void h_sincosf_stret(uint32_t *r)
+static void h_sincosf_stret(ios_reg *r)
 {
     float a = flt(r[0]);
     ret_flt(r, sinf(a));
     float c = cosf(a);
     memcpy(&r[1], &c, 4);
 }
-static void h_sincos_stret(uint32_t *r)
+static void h_sincos_stret(ios_reg *r)
 {
     double a = dbl(r, 0), s = sin(a), c = cos(a);
     uint64_t sb, cb;
@@ -227,65 +227,65 @@ static void h_sincos_stret(uint32_t *r)
 
 /* ---- compiler runtime ---------------------------------------------------- */
 
-static void h_divsi3(uint32_t *r) { r[0] = r[1] ? (uint32_t)((int32_t)r[0] / (int32_t)r[1]) : 0; }
-static void h_udivsi3(uint32_t *r) { r[0] = r[1] ? r[0] / r[1] : 0; }
-static void h_modsi3(uint32_t *r) { r[0] = r[1] ? (uint32_t)((int32_t)r[0] % (int32_t)r[1]) : 0; }
-static void h_umodsi3(uint32_t *r) { r[0] = r[1] ? r[0] % r[1] : 0; }
-static void ret64(uint32_t *r, uint64_t v) { r[0] = (uint32_t)v; r[1] = (uint32_t)(v >> 32); }
-static void h_udivdi3(uint32_t *r)
+static void h_divsi3(ios_reg *r) { r[0] = r[1] ? (uint32_t)((int32_t)r[0] / (int32_t)r[1]) : 0; }
+static void h_udivsi3(ios_reg *r) { r[0] = r[1] ? r[0] / r[1] : 0; }
+static void h_modsi3(ios_reg *r) { r[0] = r[1] ? (uint32_t)((int32_t)r[0] % (int32_t)r[1]) : 0; }
+static void h_umodsi3(ios_reg *r) { r[0] = r[1] ? r[0] % r[1] : 0; }
+static void ret64(ios_reg *r, uint64_t v) { r[0] = (uint32_t)v; r[1] = (uint32_t)(v >> 32); }
+static void h_udivdi3(ios_reg *r)
 {
     uint64_t a = (uint64_t)r[1] << 32 | r[0], b = (uint64_t)r[3] << 32 | r[2];
     ret64(r, b ? a / b : 0);
 }
-static void h_umoddi3(uint32_t *r)
+static void h_umoddi3(ios_reg *r)
 {
     uint64_t a = (uint64_t)r[1] << 32 | r[0], b = (uint64_t)r[3] << 32 | r[2];
     ret64(r, b ? a % b : 0);
 }
-static void h_moddi3(uint32_t *r)
+static void h_moddi3(ios_reg *r)
 {
     int64_t a = (int64_t)((uint64_t)r[1] << 32 | r[0]);
     int64_t b = (int64_t)((uint64_t)r[3] << 32 | r[2]);
     ret64(r, b && b != -1 ? (uint64_t)(a % b) : 0);
 }
-static void h_divdi3(uint32_t *r)
+static void h_divdi3(ios_reg *r)
 {
     int64_t a = (int64_t)((uint64_t)r[1] << 32 | r[0]), b = (int64_t)((uint64_t)r[3] << 32 | r[2]);
     ret64(r, b ? (uint64_t)(a / b) : 0);
 }
-static void h_addsf3(uint32_t *r) { ret_flt(r, flt(r[0]) + flt(r[1])); }
-static void h_subsf3(uint32_t *r) { ret_flt(r, flt(r[0]) - flt(r[1])); }
-static void h_mulsf3(uint32_t *r) { ret_flt(r, flt(r[0]) * flt(r[1])); }
-static void h_divsf3(uint32_t *r) { ret_flt(r, flt(r[0]) / flt(r[1])); }
-static void h_lesf2(uint32_t *r) { double a = flt(r[0]), b = flt(r[1]); r[0] = isunordered(a, b) ? 1 : (a > b) - (a < b); }
-static void h_gesf2(uint32_t *r) { double a = flt(r[0]), b = flt(r[1]); r[0] = isunordered(a, b) ? -1 : (a > b) - (a < b); }
-static void h_unordsf2(uint32_t *r) { r[0] = isunordered(flt(r[0]), flt(r[1])) != 0; }
-static void h_adddf3(uint32_t *r) { ret_dbl(r, dbl(r, 0) + dbl(r, 2)); }
-static void h_subdf3(uint32_t *r) { ret_dbl(r, dbl(r, 0) - dbl(r, 2)); }
-static void h_muldf3(uint32_t *r) { ret_dbl(r, dbl(r, 0) * dbl(r, 2)); }
-static void h_divdf3(uint32_t *r) { ret_dbl(r, dbl(r, 0) / dbl(r, 2)); }
-static void h_ledf2(uint32_t *r) { double a = dbl(r, 0), b = dbl(r, 2); r[0] = isunordered(a, b) ? 1 : (a > b) - (a < b); }
-static void h_gedf2(uint32_t *r) { double a = dbl(r, 0), b = dbl(r, 2); r[0] = isunordered(a, b) ? -1 : (a > b) - (a < b); }
-static void h_unorddf2(uint32_t *r) { r[0] = isunordered(dbl(r, 0), dbl(r, 2)) != 0; }
-static void h_extendsfdf2(uint32_t *r) { ret_dbl(r, flt(r[0])); }
-static void h_truncdfsf2(uint32_t *r) { ret_flt(r, (float)dbl(r, 0)); }
-static void h_floatdidf(uint32_t *r) { ret_dbl(r, (double)(int64_t)(((uint64_t)r[1] << 32) | r[0])); }
-static void h_floatunsidf(uint32_t *r) { ret_dbl(r, (double)r[0]); }
-static void h_floatunsisf(uint32_t *r) { ret_flt(r, (float)r[0]); }
-static void h_floatsidf(uint32_t *r) { ret_dbl(r, (double)(int32_t)r[0]); }
-static void h_floatsisf(uint32_t *r) { ret_flt(r, (float)(int32_t)r[0]); }
-static void h_fixsfsi(uint32_t *r) { double v = flt(r[0]); r[0] = isnan(v) ? 0 : v >= 0x1p31 ? INT32_MAX : v <= -0x1p31 ? (uint32_t)INT32_MIN : (uint32_t)(int32_t)v; }
-static void h_fixdfsi(uint32_t *r) { double v = dbl(r, 0); r[0] = isnan(v) ? 0 : v >= 0x1p31 ? INT32_MAX : v <= -0x1p31 ? (uint32_t)INT32_MIN : (uint32_t)(int32_t)v; }
-static void h_fixunsdfsi(uint32_t *r) { double v = dbl(r, 0); r[0] = !(v > 0) ? 0 : v >= 0x1p32 ? UINT32_MAX : (uint32_t)v; }
-static void h_fixunsdfdi(uint32_t *r) { double v = dbl(r, 0); ret64(r, !(v > 0) ? 0 : v >= 0x1p64 ? UINT64_MAX : (uint64_t)v); }
-static void h_fixdfdi(uint32_t *r) { ret64(r, (uint64_t)(int64_t)dbl(r, 0)); }
-static void h_fixsfdi(uint32_t *r) { ret64(r, (uint64_t)(int64_t)flt(r[0])); }
-static void h_fixunssfdi(uint32_t *r) { ret64(r, (uint64_t)flt(r[0])); }
-static void h_floatdisf(uint32_t *r) { ret_flt(r, (float)(int64_t)((uint64_t)r[1] << 32 | r[0])); }
-static void h_floatundidf(uint32_t *r) { ret_dbl(r, (double)((uint64_t)r[1] << 32 | r[0])); }
-static void h_stack_chk_fail(uint32_t *r)
+static void h_addsf3(ios_reg *r) { ret_flt(r, flt(r[0]) + flt(r[1])); }
+static void h_subsf3(ios_reg *r) { ret_flt(r, flt(r[0]) - flt(r[1])); }
+static void h_mulsf3(ios_reg *r) { ret_flt(r, flt(r[0]) * flt(r[1])); }
+static void h_divsf3(ios_reg *r) { ret_flt(r, flt(r[0]) / flt(r[1])); }
+static void h_lesf2(ios_reg *r) { double a = flt(r[0]), b = flt(r[1]); r[0] = isunordered(a, b) ? 1 : (a > b) - (a < b); }
+static void h_gesf2(ios_reg *r) { double a = flt(r[0]), b = flt(r[1]); r[0] = isunordered(a, b) ? -1 : (a > b) - (a < b); }
+static void h_unordsf2(ios_reg *r) { r[0] = isunordered(flt(r[0]), flt(r[1])) != 0; }
+static void h_adddf3(ios_reg *r) { ret_dbl(r, dbl(r, 0) + dbl(r, 2)); }
+static void h_subdf3(ios_reg *r) { ret_dbl(r, dbl(r, 0) - dbl(r, 2)); }
+static void h_muldf3(ios_reg *r) { ret_dbl(r, dbl(r, 0) * dbl(r, 2)); }
+static void h_divdf3(ios_reg *r) { ret_dbl(r, dbl(r, 0) / dbl(r, 2)); }
+static void h_ledf2(ios_reg *r) { double a = dbl(r, 0), b = dbl(r, 2); r[0] = isunordered(a, b) ? 1 : (a > b) - (a < b); }
+static void h_gedf2(ios_reg *r) { double a = dbl(r, 0), b = dbl(r, 2); r[0] = isunordered(a, b) ? -1 : (a > b) - (a < b); }
+static void h_unorddf2(ios_reg *r) { r[0] = isunordered(dbl(r, 0), dbl(r, 2)) != 0; }
+static void h_extendsfdf2(ios_reg *r) { ret_dbl(r, flt(r[0])); }
+static void h_truncdfsf2(ios_reg *r) { ret_flt(r, (float)dbl(r, 0)); }
+static void h_floatdidf(ios_reg *r) { ret_dbl(r, (double)(int64_t)(((uint64_t)r[1] << 32) | r[0])); }
+static void h_floatunsidf(ios_reg *r) { ret_dbl(r, (double)r[0]); }
+static void h_floatunsisf(ios_reg *r) { ret_flt(r, (float)r[0]); }
+static void h_floatsidf(ios_reg *r) { ret_dbl(r, (double)(int32_t)r[0]); }
+static void h_floatsisf(ios_reg *r) { ret_flt(r, (float)(int32_t)r[0]); }
+static void h_fixsfsi(ios_reg *r) { double v = flt(r[0]); r[0] = isnan(v) ? 0 : v >= 0x1p31 ? INT32_MAX : v <= -0x1p31 ? (uint32_t)INT32_MIN : (uint32_t)(int32_t)v; }
+static void h_fixdfsi(ios_reg *r) { double v = dbl(r, 0); r[0] = isnan(v) ? 0 : v >= 0x1p31 ? INT32_MAX : v <= -0x1p31 ? (uint32_t)INT32_MIN : (uint32_t)(int32_t)v; }
+static void h_fixunsdfsi(ios_reg *r) { double v = dbl(r, 0); r[0] = !(v > 0) ? 0 : v >= 0x1p32 ? UINT32_MAX : (uint32_t)v; }
+static void h_fixunsdfdi(ios_reg *r) { double v = dbl(r, 0); ret64(r, !(v > 0) ? 0 : v >= 0x1p64 ? UINT64_MAX : (uint64_t)v); }
+static void h_fixdfdi(ios_reg *r) { ret64(r, (uint64_t)(int64_t)dbl(r, 0)); }
+static void h_fixsfdi(ios_reg *r) { ret64(r, (uint64_t)(int64_t)flt(r[0])); }
+static void h_fixunssfdi(ios_reg *r) { ret64(r, (uint64_t)flt(r[0])); }
+static void h_floatdisf(ios_reg *r) { ret_flt(r, (float)(int64_t)((uint64_t)r[1] << 32 | r[0])); }
+static void h_floatundidf(ios_reg *r) { ret_dbl(r, (double)((uint64_t)r[1] << 32 | r[0])); }
+static void h_stack_chk_fail(ios_reg *r)
 {
-    fprintf(stderr, "[ios] stack smashing detected, lr=%#x\n", r[14]);
+    fprintf(stderr, "[ios] stack smashing detected, lr=%#x\n", (unsigned)r[14]);
     stop_requested = 1;
 }
 
@@ -323,9 +323,9 @@ static void publish_zone(void)
         if (tz_cell) arm_exec_write32(tz_cell + 4 * i, zone_string(tzname[i]));
     }
 }
-static void h_tzset(uint32_t *r) { (void)r; publish_zone(); }
+static void h_tzset(ios_reg *r) { (void)r; publish_zone(); }
 
-static void h_localtime_r(uint32_t *r)
+static void h_localtime_r(ios_reg *r)
 {
     time_t seconds = (int32_t)arm_exec_read32(r[0]);
     struct tm t;
@@ -336,14 +336,14 @@ static void h_localtime_r(uint32_t *r)
     memcpy(gp(r[1]), &result, sizeof result);
     r[0] = r[1];
 }
-static void h_localtime(uint32_t *r)
+static void h_localtime(ios_reg *r)
 {
     if (!shared_tm) shared_tm = arm_exec_malloc(sizeof(struct ios_tm));
     if (!shared_tm) { r[0] = 0; return; }
     r[1] = shared_tm;
     h_localtime_r(r);
 }
-static void h_strftime(uint32_t *r)
+static void h_strftime(ios_reg *r)
 {
     struct ios_tm v;
     memcpy(&v, gp(r[3]), sizeof v);
@@ -353,7 +353,7 @@ static void h_strftime(uint32_t *r)
     r[0] = strftime(gp(r[0]), r[1], gp(r[2]), &t);
 }
 
-static void h_gettimeofday(uint32_t *r)
+static void h_gettimeofday(ios_reg *r)
 {
     struct timeval tv;
     gettimeofday(&tv, NULL);
@@ -371,8 +371,8 @@ static int valid_signal(uint32_t sig)
 {
     return sig > 0 && sig < 32 && sig != 9 && sig != 17;
 }
-static void signal_error(uint32_t *r);
-static void h_sigaction(uint32_t *r)
+static void signal_error(ios_reg *r);
+static void h_sigaction(ios_reg *r)
 {
     uint32_t sig = r[0];
     if (!valid_signal(sig)) { signal_error(r); return; }
@@ -387,7 +387,7 @@ static void h_sigaction(uint32_t *r)
     }
     r[0] = 0;
 }
-static void h_signal(uint32_t *r)
+static void h_signal(ios_reg *r)
 {
     uint32_t sig = r[0];
     if (!valid_signal(sig)) { signal_error(r); return; }
@@ -396,8 +396,8 @@ static void h_signal(uint32_t *r)
     signal_actions_set |= 1u << sig;
     r[0] = prior;
 }
-static void h_clock(uint32_t *r) { r[0] = (uint32_t)clock(); }
-static void h_mach_absolute_time(uint32_t *r)
+static void h_clock(ios_reg *r) { r[0] = (uint32_t)clock(); }
+static void h_mach_absolute_time(ios_reg *r)
 {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
@@ -407,18 +407,18 @@ static void h_mach_absolute_time(uint32_t *r)
 /* ---- error / stdio streams ---------------------------------------------- */
 
 static uint32_t errno_cell;
-static void h_error(uint32_t *r)
+static void h_error(ios_reg *r)
 {
     if (!errno_cell) errno_cell = arm_exec_calloc(4);
     r[0] = errno_cell;
 }
 void ios_host_set_errno(int value)
 {
-    uint32_t r[1];
+    ios_reg r[1];
     h_error(r);
     arm_exec_write32(r[0], value);
 }
-static void signal_error(uint32_t *r)
+static void signal_error(ios_reg *r)
 {
     h_error(r);
     arm_exec_write32(r[0], 22);
@@ -430,7 +430,7 @@ static void signal_error(uint32_t *r)
  * Arguments come from the call registers and stack (variadic call) or from an
  * ARM va_list, which is one pointer to the next argument word. */
 struct va {
-    const uint32_t *r;   /* variadic call: registers, else NULL */
+    const ios_reg *r;   /* variadic call: registers, else NULL */
     uint32_t sp;         /* stack words after r3 */
     uint32_t idx;        /* word index counted from r0 */
     uint32_t ptr;        /* va_list cursor */
@@ -550,49 +550,49 @@ static int format_to_guest(uint32_t dst, uint32_t cap, const char *fmt, struct v
     return n;
 }
 
-static void sprintf_common(uint32_t *r, uint32_t dst, uint32_t cap, uint32_t fmt, struct va a)
+static void sprintf_common(ios_reg *r, uint32_t dst, uint32_t cap, uint32_t fmt, struct va a)
 {
     int n = format_to_guest(dst, cap, gp(fmt), &a);
     if (n < 0) n = 0;
     if (getenv("LUNARIA_TRACE_IOS_FORMAT")) fprintf(stderr, "[format] \"%s\" -> \"%s\"\n", (char *)gp(fmt), (char *)gp(dst));
     r[0] = (uint32_t)n;
 }
-static void h_snprintf(uint32_t *r)
+static void h_snprintf(ios_reg *r)
 {
     struct va a = { r, r[13], 3, 0 };
     sprintf_common(r, r[0], r[1], r[2], a);
 }
-static void h_sprintf(uint32_t *r)
+static void h_sprintf(ios_reg *r)
 {
     struct va a = { r, r[13], 2, 0 };
     sprintf_common(r, r[0], 0x7fffffff, r[1], a);
 }
-static void h_snprintf_chk(uint32_t *r) /* (dst, len, flag, slen, fmt, ...) */
+static void h_snprintf_chk(ios_reg *r) /* (dst, len, flag, slen, fmt, ...) */
 {
     struct va a = { r, r[13], 5, 0 };
     sprintf_common(r, r[0], r[1], stack_arg(r, 0) /* fmt is arg 4 */, a);
 }
-static void h_sprintf_chk(uint32_t *r) /* (dst, flag, slen, fmt, ...) */
+static void h_sprintf_chk(ios_reg *r) /* (dst, flag, slen, fmt, ...) */
 {
     struct va a = { r, r[13], 4, 0 };
     sprintf_common(r, r[0], 0x7fffffff, r[3], a);
 }
-static void h_vsnprintf(uint32_t *r)
+static void h_vsnprintf(ios_reg *r)
 {
     struct va a = { NULL, 0, 0, r[3] };
     sprintf_common(r, r[0], r[1], r[2], a);
 }
-static void h_vsprintf(uint32_t *r)
+static void h_vsprintf(ios_reg *r)
 {
     struct va a = { NULL, 0, 0, r[2] };
     sprintf_common(r, r[0], 0x7fffffff, r[1], a);
 }
-static void h_vsnprintf_chk(uint32_t *r) /* (dst, len, flag, slen, fmt, ap) */
+static void h_vsnprintf_chk(ios_reg *r) /* (dst, len, flag, slen, fmt, ap) */
 {
     struct va a = { NULL, 0, 0, stack_arg(r, 1) };
     sprintf_common(r, r[0], r[1], stack_arg(r, 0), a);
 }
-static void h_printf(uint32_t *r)
+static void h_printf(ios_reg *r)
 {
     char buf[4096];
     struct va a = { r, r[13], 1, 0 };
@@ -600,10 +600,10 @@ static void h_printf(uint32_t *r)
     fwrite(buf, 1, (size_t)(n < (int)sizeof buf ? n : (int)sizeof buf - 1), stdout);
     r[0] = (uint32_t)n;
 }
-static void h_puts(uint32_t *r) { puts(gp(r[0])); r[0] = 1; }
+static void h_puts(ios_reg *r) { puts(gp(r[0])); r[0] = 1; }
 
 /* Format with a variadic argument list that starts at register r[first] (stack after r3). */
-int ios_host_format(char *out, size_t cap, const char *fmt, const uint32_t *r, uint32_t first)
+int ios_host_format(char *out, size_t cap, const char *fmt, const ios_reg *r, uint32_t first)
 {
     struct va a = { r, r[13], first, 0 };
     return guest_format(out, cap, fmt, &a);
@@ -617,44 +617,44 @@ int ios_host_vformat(char *out, size_t cap, const char *fmt, uint32_t ap)
 
 /* ---- more libc ---------------------------------------------------------- */
 
-static void h_memchr(uint32_t *r)
+static void h_memchr(ios_reg *r)
 {
     const char *p = memchr(gp(r[0]), (int)r[1], r[2]);
     r[0] = p ? r[0] + (uint32_t)(p - (const char *)gp(r[0])) : 0;
 }
-static void h_memcmp(uint32_t *r) { r[0] = (uint32_t)memcmp(gp(r[0]), gp(r[1]), r[2]); }
-static void h_memset_pattern16(uint32_t *r)
+static void h_memcmp(ios_reg *r) { r[0] = (uint32_t)memcmp(gp(r[0]), gp(r[1]), r[2]); }
+static void h_memset_pattern16(ios_reg *r)
 {
     uint8_t *d = gp(r[0]);
     const uint8_t *p = gp(r[1]);
     for (uint32_t i = 0; i < r[2]; i++) d[i] = p[i & 15];
 }
-static void h_strncpy(uint32_t *r) { uint32_t d = r[0]; strncpy(gp(r[0]), gp(r[1]), r[2]); r[0] = d; }
-static void h_strcasecmp(uint32_t *r) { r[0] = (uint32_t)strcasecmp(gp(r[0]), gp(r[1])); }
-static void h_strcspn(uint32_t *r) { r[0] = (uint32_t)strcspn(gp(r[0]), gp(r[1])); }
-static void h_strchr(uint32_t *r)
+static void h_strncpy(ios_reg *r) { uint32_t d = r[0]; strncpy(gp(r[0]), gp(r[1]), r[2]); r[0] = d; }
+static void h_strcasecmp(ios_reg *r) { r[0] = (uint32_t)strcasecmp(gp(r[0]), gp(r[1])); }
+static void h_strcspn(ios_reg *r) { r[0] = (uint32_t)strcspn(gp(r[0]), gp(r[1])); }
+static void h_strchr(ios_reg *r)
 {
     const char *p = strchr(gp(r[0]), (int)r[1]);
     r[0] = p ? r[0] + (uint32_t)(p - (const char *)gp(r[0])) : 0;
 }
-static void h_strrchr(uint32_t *r)
+static void h_strrchr(ios_reg *r)
 {
     const char *p = strrchr(gp(r[0]), (int)r[1]);
     r[0] = p ? r[0] + (uint32_t)(p - (const char *)gp(r[0])) : 0;
 }
-static void h_strstr(uint32_t *r)
+static void h_strstr(ios_reg *r)
 {
     const char *p = strstr(gp(r[0]), gp(r[1]));
     r[0] = p ? r[0] + (uint32_t)(p - (const char *)gp(r[0])) : 0;
 }
-static void h_strdup(uint32_t *r)
+static void h_strdup(ios_reg *r)
 {
     size_t n = strlen(gp(r[0])) + 1;
     uint32_t d = arm_exec_malloc((uint32_t)n);
     if (d) memcpy(gp(d), gp(r[0]), n);
     r[0] = d;
 }
-static void h_strerror(uint32_t *r)
+static void h_strerror(ios_reg *r)
 {
     static uint32_t cell;
     if (!cell) cell = arm_exec_malloc(128);
@@ -663,46 +663,46 @@ static void h_strerror(uint32_t *r)
 }
 /* strtod/strtol/...: the end pointer is translated back to a guest address. */
 
-static void h_strtod(uint32_t *r)
+static void h_strtod(ios_reg *r)
 {
     char *end;
     double v = strtod(gp(r[0]), &end);
     if (r[1]) arm_exec_write32(r[1], r[0] + (uint32_t)(end - (char *)gp(r[0])));
     ret_dbl(r, v);
 }
-static void h_strtol(uint32_t *r)
+static void h_strtol(ios_reg *r)
 {
     char *end;
     long v = strtol(gp(r[0]), &end, (int)r[2]);
     if (r[1]) arm_exec_write32(r[1], r[0] + (uint32_t)(end - (char *)gp(r[0])));
     r[0] = (uint32_t)v;
 }
-static void h_strtoll(uint32_t *r)
+static void h_strtoll(ios_reg *r)
 {
     char *end;
     long long v = strtoll(gp(r[0]), &end, (int)r[2]);
     if (r[1]) arm_exec_write32(r[1], r[0] + (uint32_t)(end - (char *)gp(r[0])));
     ret64(r, (uint64_t)v);
 }
-static void h_strtoull(uint32_t *r)
+static void h_strtoull(ios_reg *r)
 {
     char *end;
     unsigned long long v = strtoull(gp(r[0]), &end, (int)r[2]);
     if (r[1]) arm_exec_write32(r[1], r[0] + (uint32_t)(end - (char *)gp(r[0])));
     ret64(r, v);
 }
-static void h_rand(uint32_t *r) { r[0] = (uint32_t)rand(); }
-static void h_srand(uint32_t *r) { srand(r[0]); }
-static void h_time(uint32_t *r)
+static void h_rand(ios_reg *r) { r[0] = (uint32_t)rand(); }
+static void h_srand(ios_reg *r) { srand(r[0]); }
+static void h_time(ios_reg *r)
 {
     uint32_t t = (uint32_t)time(NULL);
     if (r[0]) arm_exec_write32(r[0], t);
     r[0] = t;
 }
-static void h_rintf(uint32_t *r) { ret_flt(r, rintf(flt(r[0]))); }
-static void h_zero(uint32_t *r) { r[0] = 0; }
-static void h_one(uint32_t *r) { r[0] = 1; }
-static void h_mach_timebase_info(uint32_t *r)
+static void h_rintf(ios_reg *r) { ret_flt(r, rintf(flt(r[0]))); }
+static void h_zero(ios_reg *r) { r[0] = 0; }
+static void h_one(ios_reg *r) { r[0] = 1; }
+static void h_mach_timebase_info(ios_reg *r)
 {
     arm_exec_write32(r[0], 1);
     arm_exec_write32(r[0] + 4, 1);
@@ -772,7 +772,7 @@ const char *ios_host_path(const char *guest, char *out, size_t cap)
     return out;
 }
 
-static void h_chdir(uint32_t *r)
+static void h_chdir(ios_reg *r)
 {
     char absolute[1024], host[2048];
     struct stat st;
@@ -790,7 +790,7 @@ static void h_chdir(uint32_t *r)
     r[0] = error ? UINT32_MAX : 0;
 }
 
-static void h_access(uint32_t *r)
+static void h_access(ios_reg *r)
 {
     char host[2048];
     int error = 0;
@@ -814,13 +814,13 @@ struct guest_dir_stream {
 };
 static struct guest_dir_stream *dir_streams;
 
-static void directory_error(uint32_t *r, int error, uint32_t result)
+static void directory_error(ios_reg *r, int error, uint32_t result)
 {
     h_error(r);
     arm_exec_write32(r[0], error == ENAMETOOLONG ? 63 : error == ELOOP ? 62 : error);
     r[0] = result;
 }
-static void h_opendir(uint32_t *r)
+static void h_opendir(ios_reg *r)
 {
     char host[2048];
     const char *path = ios_host_path(gstr(r[0]), host, sizeof host);
@@ -833,7 +833,7 @@ static void h_opendir(uint32_t *r)
     dir_streams = s;
     r[0] = cell;
 }
-static void h_readdir(uint32_t *r)
+static void h_readdir(ios_reg *r)
 {
     struct guest_dir_stream *s = dir_streams;
     while (s && s->cell != r[0]) s = s->next;
@@ -856,7 +856,7 @@ static void h_readdir(uint32_t *r)
     memcpy(out + 21, entry->d_name, len + 1);
     r[0] = s->cell + 4;
 }
-static void h_closedir(uint32_t *r)
+static void h_closedir(ios_reg *r)
 {
     struct guest_dir_stream **link = &dir_streams;
     while (*link && (*link)->cell != r[0]) link = &(*link)->next;
@@ -889,7 +889,7 @@ static FILE *file_of(uint32_t cell)
     if (i == 2) return stderr;
     return files[i];
 }
-static void h_fopen(uint32_t *r)
+static void h_fopen(ios_reg *r)
 {
     char path[2048];
     FILE *f = fopen(ios_host_path(gp(r[0]), path, sizeof path), gp(r[1]));
@@ -900,31 +900,31 @@ static void h_fopen(uint32_t *r)
     fclose(f);
     r[0] = 0;
 }
-static void h_fclose(uint32_t *r)
+static void h_fclose(ios_reg *r)
 {
     FILE *f = file_of(r[0]);
     uint32_t i = arm_exec_read32(r[0]);
     r[0] = f && i >= 3 ? (uint32_t)fclose(f) : 0;
     if (i >= 3 && i < MAX_FILES) files[i] = NULL;
 }
-static void h_fread(uint32_t *r)
+static void h_fread(ios_reg *r)
 {
     FILE *f = file_of(r[3]);
     r[0] = f && r[1] && r[2] ? (uint32_t)fread(gp(r[0]), r[1], r[2], f) : 0;
 }
-static void h_fwrite(uint32_t *r)
+static void h_fwrite(ios_reg *r)
 {
     FILE *f = file_of(r[3]);
     r[0] = f && r[1] && r[2] ? (uint32_t)fwrite(gp(r[0]), r[1], r[2], f) : 0;
 }
-static void h_fseek(uint32_t *r) { FILE *f = file_of(r[0]); r[0] = f ? (uint32_t)fseek(f, (int32_t)r[1], (int)r[2]) : (uint32_t)-1; }
-static void h_ftell(uint32_t *r) { FILE *f = file_of(r[0]); r[0] = f ? (uint32_t)ftell(f) : (uint32_t)-1; }
-static void h_rewind(uint32_t *r) { FILE *f = file_of(r[0]); if (f) rewind(f); }
-static void h_feof(uint32_t *r) { FILE *f = file_of(r[0]); r[0] = f ? (uint32_t)feof(f) : 1; }
-static void h_ferror(uint32_t *r) { FILE *f = file_of(r[0]); r[0] = f ? (uint32_t)ferror(f) : 1; }
-static void h_fputs(uint32_t *r) { FILE *f = file_of(r[1]); r[0] = f ? (uint32_t)fputs(gp(r[0]), f) : (uint32_t)-1; }
-static void h_fputc(uint32_t *r) { FILE *f = file_of(r[1]); r[0] = f ? (uint32_t)fputc((int)r[0], f) : (uint32_t)-1; }
-static void h_fprintf(uint32_t *r)
+static void h_fseek(ios_reg *r) { FILE *f = file_of(r[0]); r[0] = f ? (uint32_t)fseek(f, (int32_t)r[1], (int)r[2]) : (uint32_t)-1; }
+static void h_ftell(ios_reg *r) { FILE *f = file_of(r[0]); r[0] = f ? (uint32_t)ftell(f) : (uint32_t)-1; }
+static void h_rewind(ios_reg *r) { FILE *f = file_of(r[0]); if (f) rewind(f); }
+static void h_feof(ios_reg *r) { FILE *f = file_of(r[0]); r[0] = f ? (uint32_t)feof(f) : 1; }
+static void h_ferror(ios_reg *r) { FILE *f = file_of(r[0]); r[0] = f ? (uint32_t)ferror(f) : 1; }
+static void h_fputs(ios_reg *r) { FILE *f = file_of(r[1]); r[0] = f ? (uint32_t)fputs(gp(r[0]), f) : (uint32_t)-1; }
+static void h_fputc(ios_reg *r) { FILE *f = file_of(r[1]); r[0] = f ? (uint32_t)fputc((int)r[0], f) : (uint32_t)-1; }
+static void h_fprintf(ios_reg *r)
 {
     FILE *f = file_of(r[0]);
     char *buf = malloc(65536);
@@ -936,25 +936,25 @@ static void h_fprintf(uint32_t *r)
 
 /* ---- C++ ABI, setjmp, dispatch --------------------------------------------------- */
 
-static void h_cxa_atexit(uint32_t *r) { r[0] = 0; }
-static void h_guard_acquire(uint32_t *r) { r[0] = *(uint8_t *)gp(r[0]) == 0; }
-static void h_guard_release(uint32_t *r) { *(uint8_t *)gp(r[0]) = 1; }
-static void h_nothing(uint32_t *r) { (void)r; }
-static void h_pure_virtual(uint32_t *r)
+static void h_cxa_atexit(ios_reg *r) { r[0] = 0; }
+static void h_guard_acquire(ios_reg *r) { r[0] = *(uint8_t *)gp(r[0]) == 0; }
+static void h_guard_release(ios_reg *r) { *(uint8_t *)gp(r[0]) = 1; }
+static void h_nothing(ios_reg *r) { (void)r; }
+static void h_pure_virtual(ios_reg *r)
 {
-    fprintf(stderr, "[ios] pure virtual function called, lr=%#x\n", r[14]);
+    fprintf(stderr, "[ios] pure virtual function called, lr=%#x\n", (unsigned)r[14]);
     stop_requested = 1;
 }
 
 /* jmp_buf is ours alone: r4-r11, sp, lr. */
-static void h_setjmp(uint32_t *r)
+static void h_setjmp(ios_reg *r)
 {
     for (int i = 0; i < 8; i++) arm_exec_write32(r[0] + 4 * i, r[4 + i]);
     arm_exec_write32(r[0] + 32, r[13]);
     arm_exec_write32(r[0] + 36, r[14]);
     r[0] = 0;
 }
-static void h_longjmp(uint32_t *r)
+static void h_longjmp(ios_reg *r)
 {
     uint32_t buf = r[0], val = r[1] ? r[1] : 1;
     for (int i = 0; i < 8; i++) r[4 + i] = arm_exec_read32(buf + 4 * i);
@@ -966,7 +966,7 @@ static void h_longjmp(uint32_t *r)
 extern uint32_t arm_exec_a32_call(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
                                   const uint32_t *, int);
 static void retry(void);
-static void dispatch_once32(uint32_t *r, uint32_t function)
+static void dispatch_once32(ios_reg *r, uint32_t function)
 {
     uint32_t state=arm_exec_read32(r[0]);
     if (state==UINT32_MAX) return;
@@ -991,14 +991,14 @@ static void dispatch_once32(uint32_t *r, uint32_t function)
     r[2]=function;
     ios_host_jump(entry);
 }
-static void h_dispatch_once(uint32_t *r) { dispatch_once32(r,arm_exec_read32(r[1]+12)); }
-static void h_dispatch_once_f(uint32_t *r) { dispatch_once32(r,r[2]); }
+static void h_dispatch_once(ios_reg *r) { dispatch_once32(r,arm_exec_read32(r[1]+12)); }
+static void h_dispatch_once_f(ios_reg *r) { dispatch_once32(r,r[2]); }
 
 /* ---- environment ------------------------------------------------------------------- */
 
-static void h_arc4random(uint32_t *r) { r[0]=arc4random(); }
-static void h_getenv(uint32_t *r) { r[0] = 0; }
-static void h_sysctlbyname(uint32_t *r)  /* (name, old, oldlenp, new, newlen) */
+static void h_arc4random(ios_reg *r) { r[0]=arc4random(); }
+static void h_getenv(ios_reg *r) { r[0] = 0; }
+static void h_sysctlbyname(ios_reg *r)  /* (name, old, oldlenp, new, newlen) */
 {
     const char *name = gp(r[0]);
     const char *text = !strcmp(name, "hw.machine") ? "iPhone5,2" :
@@ -1018,7 +1018,7 @@ static void h_sysctlbyname(uint32_t *r)  /* (name, old, oldlenp, new, newlen) */
         r[0] = 0;
     } else r[0] = (uint32_t)-1;
 }
-static void h_fail(uint32_t *r) { r[0] = (uint32_t)-1; }
+static void h_fail(ios_reg *r) { r[0] = (uint32_t)-1; }
 /* Darwin 32-bit struct stat (64-bit inode): dev 0, mode 4 (u16), nlink 6 (u16), ino 8, uid 16, gid 20,
  * rdev 24, atime 28, mtime 36, ctime 44, birthtime 52, size 60, blocks 68, blksize 76 (108 bytes). */
 static void put_stat(uint32_t at, const struct stat *st)
@@ -1040,7 +1040,7 @@ static void put_stat(uint32_t at, const struct stat *st)
     uint64_t blocks = (uint64_t)st->st_blocks; memcpy(d + 68, &blocks, 8);
     v = (uint32_t)st->st_blksize; memcpy(d + 76, &v, 4);
 }
-static void h_stat(uint32_t *r)
+static void h_stat(ios_reg *r)
 {
     char path[2048];
     struct stat st;
@@ -1090,9 +1090,9 @@ static int z_start(uint32_t g, int window)
     arm_exec_write32(g + 28, id);
     return Z_OK;
 }
-static void h_inflateInit(uint32_t *r) { r[0] = (uint32_t)z_start(r[0], 15); }
-static void h_inflateInit2(uint32_t *r) { r[0] = (uint32_t)z_start(r[0], (int)r[1]); }
-static void h_inflate(uint32_t *r)
+static void h_inflateInit(ios_reg *r) { r[0] = (uint32_t)z_start(r[0], 15); }
+static void h_inflateInit2(ios_reg *r) { r[0] = (uint32_t)z_start(r[0], (int)r[1]); }
+static void h_inflate(ios_reg *r)
 {
     z_stream *z = z_of(r[0]);
     if (!z) { r[0] = (uint32_t)Z_STREAM_ERROR; return; }
@@ -1101,7 +1101,7 @@ static void h_inflate(uint32_t *r)
     z_out(r[0], z);
     r[0] = (uint32_t)rc;
 }
-static void h_inflateEnd(uint32_t *r)
+static void h_inflateEnd(ios_reg *r)
 {
     z_stream *z = z_of(r[0]);
     if (!z) { r[0] = (uint32_t)Z_STREAM_ERROR; return; }
@@ -1111,12 +1111,12 @@ static void h_inflateEnd(uint32_t *r)
     arm_exec_write32(r[0] + 28, 0);
     r[0] = Z_OK;
 }
-static void h_inflateReset(uint32_t *r)
+static void h_inflateReset(ios_reg *r)
 {
     z_stream *z = z_of(r[0]);
     r[0] = z ? (uint32_t)inflateReset(z) : (uint32_t)Z_STREAM_ERROR;
 }
-static void h_crc32(uint32_t *r) { r[0] = (uint32_t)crc32(r[0], r[1] ? gp(r[1]) : NULL, r[2]); }
+static void h_crc32(ios_reg *r) { r[0] = (uint32_t)crc32(r[0], r[1] ? gp(r[1]) : NULL, r[2]); }
 
 /* ---- <ctype.h>: the macros index __DefaultRuneLocale in the guest, so it must be a real table ---- */
 #include <ctype.h>
@@ -1148,12 +1148,12 @@ static void fill_rune_locale(uint32_t at)
         arm_exec_write32(at + 52 + 2048 + 4 * c, (uint32_t)(c < 128 ? toupper(c) : c));
     }
 }
-static void h_tolower(uint32_t *r) { r[0] = r[0] < 128 ? (uint32_t)tolower((int)r[0]) : r[0]; }
-static void h_toupper(uint32_t *r) { r[0] = r[0] < 128 ? (uint32_t)toupper((int)r[0]) : r[0]; }
-static void h_maskrune(uint32_t *r) { r[0] = (rune_type((int)r[0]) & r[1]) != 0; }
+static void h_tolower(ios_reg *r) { r[0] = r[0] < 128 ? (uint32_t)tolower((int)r[0]) : r[0]; }
+static void h_toupper(ios_reg *r) { r[0] = r[0] < 128 ? (uint32_t)toupper((int)r[0]) : r[0]; }
+static void h_maskrune(ios_reg *r) { r[0] = (rune_type((int)r[0]) & r[1]) != 0; }
 
 /* ---- sscanf: each conversion runs on the host, results are stored through guest pointers ---------- */
-static int guest_sscanf(const char *s, const char *fmt, const uint32_t *r, uint32_t first)
+static int guest_sscanf(const char *s, const char *fmt, const ios_reg *r, uint32_t first)
 {
     struct va a = { r, r[13], first, 0 };
     int assigned = 0;
@@ -1238,7 +1238,7 @@ static int guest_sscanf(const char *s, const char *fmt, const uint32_t *r, uint3
     }
     return assigned;
 }
-static void h_sscanf(uint32_t *r) { r[0] = (uint32_t)guest_sscanf(gp(r[0]), gp(r[1]), r, 2); }
+static void h_sscanf(ios_reg *r) { r[0] = (uint32_t)guest_sscanf(gp(r[0]), gp(r[1]), r, 2); }
 
 /* ---- threads and synchronisation ------------------------------------------------------------------------------
  * Guest threads are scheduled on one host thread, so a blocked call cannot wait on the host: it re-arms its own stub
@@ -1271,49 +1271,49 @@ static struct mutex *mutex_of(uint32_t addr)
     return &mutexes[0];
 }
 static uint32_t me(void) { return arm_exec_a32_image_tid() + 1; }
-static void h_mutex_init(uint32_t *r)
+static void h_mutex_init(ios_reg *r)
 {
     struct mutex *m = mutex_of(r[0]);
     m->owner = m->count = 0;
     m->type = r[1] ? arm_exec_read32(r[1] + 4) : 0;
     r[0] = 0;
 }
-static void h_mutex_destroy(uint32_t *r) { struct mutex *m = mutex_of(r[0]); memset(m, 0, sizeof *m); r[0] = 0; }
+static void h_mutex_destroy(ios_reg *r) { struct mutex *m = mutex_of(r[0]); memset(m, 0, sizeof *m); r[0] = 0; }
 static int mutex_take(struct mutex *m)
 {
     if (!m->owner) { m->owner = me(); m->count = 1; return 1; }
     if (m->owner == me() && m->type == 2) { m->count++; return 1; }
     return 0;
 }
-static void h_mutex_lock(uint32_t *r)
+static void h_mutex_lock(ios_reg *r)
 {
     struct mutex *m = mutex_of(r[0]);
     if (m->owner == me() && m->type != 2) { r[0] = 35; return; }     /* EDEADLK */
     if (mutex_take(m)) { r[0] = 0; return; }
     retry();
 }
-static void h_mutex_trylock(uint32_t *r) { r[0] = mutex_take(mutex_of(r[0])) ? 0 : 16; }   /* EBUSY */
-static void h_mutex_unlock(uint32_t *r)
+static void h_mutex_trylock(ios_reg *r) { r[0] = mutex_take(mutex_of(r[0])) ? 0 : 16; }   /* EBUSY */
+static void h_mutex_unlock(ios_reg *r)
 {
     struct mutex *m = mutex_of(r[0]);
     if (m->owner == me() && --m->count == 0) m->owner = 0;
     r[0] = 0;
 }
 /* @synchronized(obj): a recursive lock per object. */
-static void h_sync_enter(uint32_t *r)
+static void h_sync_enter(ios_reg *r)
 {
     struct mutex *m = mutex_of(r[0]);
     m->type = 2;
     if (mutex_take(m)) { r[0] = 0; return; }
     retry();
 }
-static void h_sync_exit(uint32_t *r)
+static void h_sync_exit(ios_reg *r)
 {
     struct mutex *m = mutex_of(r[0]);
     if (m->owner == me() && --m->count == 0) m->owner = 0;
     r[0] = 0;
 }
-static void h_mutexattr_settype(uint32_t *r) { arm_exec_write32(r[0] + 4, r[1]); r[0] = 0; }
+static void h_mutexattr_settype(ios_reg *r) { arm_exec_write32(r[0] + 4, r[1]); r[0] = 0; }
 
 /* condition variables: a sequence number per cond; each waiter remembers the one it saw */
 struct waiter { uint32_t cond, seq, phase; uint64_t deadline; };
@@ -1325,7 +1325,7 @@ static uint32_t *cond_of(uint32_t addr)
     for (unsigned i = 0; i < 64; i++) if (!cond_addr[i]) { cond_addr[i] = addr; return &cond_seq[i]; }
     return &cond_seq[0];
 }
-static void cond_wait(uint32_t *r, int timed)
+static void cond_wait(ios_reg *r, int timed)
 {
     struct waiter *w = &waiters[me() % MAX_TID];
     struct mutex *m = mutex_of(r[1]);
@@ -1351,14 +1351,14 @@ static void cond_wait(uint32_t *r, int timed)
     r[0] = w->phase == 3 ? 60 : 0;                   /* ETIMEDOUT */
     w->phase = 0;
 }
-static void h_cond_wait(uint32_t *r) { cond_wait(r, 0); }
-static void h_cond_timedwait(uint32_t *r) { cond_wait(r, 1); }
-static void h_cond_signal(uint32_t *r) { (*cond_of(r[0]))++; r[0] = 0; }
+static void h_cond_wait(ios_reg *r) { cond_wait(r, 0); }
+static void h_cond_timedwait(ios_reg *r) { cond_wait(r, 1); }
+static void h_cond_signal(ios_reg *r) { (*cond_of(r[0]))++; r[0] = 0; }
 
 /* sleeping */
 struct sleeper { uint64_t deadline; int armed; };
 static struct sleeper sleepers[MAX_TID];
-static void sleep_for(uint32_t *r, uint64_t ns)
+static void sleep_for(ios_reg *r, uint64_t ns)
 {
     struct sleeper *s = &sleepers[me() % MAX_TID];
     if (!s->armed) { s->armed = 1; s->deadline = now_ns() + ns; }
@@ -1366,19 +1366,19 @@ static void sleep_for(uint32_t *r, uint64_t ns)
     s->armed = 0;
     r[0] = 0;
 }
-static void h_usleep(uint32_t *r) { sleep_for(r, (uint64_t)r[0] * 1000u); }
-static void h_sleep(uint32_t *r) { sleep_for(r, (uint64_t)r[0] * 1000000000u); }
-static void h_nanosleep(uint32_t *r) { sleep_for(r, (uint64_t)arm_exec_read32(r[0]) * 1000000000u + arm_exec_read32(r[0] + 4)); }
-static void h_sched_yield(uint32_t *r) { arm_exec_a32_image_yield(); r[0] = 0; }
+static void h_usleep(ios_reg *r) { sleep_for(r, (uint64_t)r[0] * 1000u); }
+static void h_sleep(ios_reg *r) { sleep_for(r, (uint64_t)r[0] * 1000000000u); }
+static void h_nanosleep(ios_reg *r) { sleep_for(r, (uint64_t)arm_exec_read32(r[0]) * 1000000000u + arm_exec_read32(r[0] + 4)); }
+static void h_sched_yield(ios_reg *r) { arm_exec_a32_image_yield(); r[0] = 0; }
 
 /* semaphores: dispatch_semaphore_t, semaphore_t (mach) and sem_t share one guest cell {count} */
-static void h_sem_create(uint32_t *r)               /* dispatch_semaphore_create(value) */
+static void h_sem_create(ios_reg *r)               /* dispatch_semaphore_create(value) */
 {
     uint32_t cell = ios_host_data_alloc(16);
     arm_exec_write32(cell, r[0]);
     r[0] = cell;
 }
-static void h_mach_sem_create(uint32_t *r)          /* semaphore_create(task, semaphore_t *, policy, value) */
+static void h_mach_sem_create(ios_reg *r)          /* semaphore_create(task, semaphore_t *, policy, value) */
 {
     uint32_t cell = ios_host_data_alloc(16);
     arm_exec_write32(cell, r[3]);
@@ -1397,7 +1397,7 @@ static int sem_wait_common(uint32_t cell, uint64_t timeout_ns, int forever)
     if (now_ns() >= w->deadline) { w->armed = 0; return 2; }
     return 1;
 }
-static void h_dispatch_sem_wait(uint32_t *r)         /* (sem, dispatch_time_t as 64-bit: r1:r2) */
+static void h_dispatch_sem_wait(ios_reg *r)         /* (sem, dispatch_time_t as 64-bit: r1:r2) */
 {
     uint64_t when = (uint64_t)r[2] << 32 | r[1];
     int forever = when == ~0ull;
@@ -1406,19 +1406,19 @@ static void h_dispatch_sem_wait(uint32_t *r)         /* (sem, dispatch_time_t as
     if (rc == 1 && when != 0) { retry(); return; }
     r[0] = rc == 0 ? 0 : 49;                         /* timeout */
 }
-static void h_dispatch_sem_signal(uint32_t *r) { arm_exec_write32(r[0], arm_exec_read32(r[0]) + 1); r[0] = 0; }
-static void h_mach_sem_wait(uint32_t *r)
+static void h_dispatch_sem_signal(ios_reg *r) { arm_exec_write32(r[0], arm_exec_read32(r[0]) + 1); r[0] = 0; }
+static void h_mach_sem_wait(ios_reg *r)
 {
     int rc = sem_wait_common(r[0], 0, 1);
     if (rc == 1) { retry(); return; }
     r[0] = 0;
 }
-static void h_mach_sem_signal(uint32_t *r) { arm_exec_write32(r[0], arm_exec_read32(r[0]) + 1); r[0] = 0; }
+static void h_mach_sem_signal(ios_reg *r) { arm_exec_write32(r[0], arm_exec_read32(r[0]) + 1); r[0] = 0; }
 
 /* thread creation: a guest start routine that calls fn(arg), stores the result and marks the record done */
 static uint32_t thread_stub;
 static uint32_t thread_records[MAX_TID];
-static void h_thread_done(uint32_t *r) { arm_exec_write32(r[0], 1); }
+static void h_thread_done(ios_reg *r) { arm_exec_write32(r[0], 1); }
 static uint32_t record_for_tid(uint32_t tid)
 {
     if (!thread_records[tid % MAX_TID]) {
@@ -1428,7 +1428,7 @@ static uint32_t record_for_tid(uint32_t tid)
     return thread_records[tid % MAX_TID];
 }
 static void dump_slots(void);
-static void h_pthread_create(uint32_t *r)           /* (thread*, attr, fn, arg) */
+static void h_pthread_create(ios_reg *r)           /* (thread*, attr, fn, arg) */
 {
     if (getenv("LUNARIA_TRACE_IOS_SLOTS")) dump_slots();
     if (!thread_stub) {
@@ -1453,28 +1453,28 @@ static void h_pthread_create(uint32_t *r)           /* (thread*, attr, fn, arg) 
     if (r[0]) arm_exec_write32(r[0], rec);
     r[0] = 0;
 }
-static void h_pthread_join(uint32_t *r)
+static void h_pthread_join(ios_reg *r)
 {
     if (!arm_exec_read32(r[0])) { retry(); return; }
     if (r[1]) arm_exec_write32(r[1], arm_exec_read32(r[0] + 4));
     r[0] = 0;
 }
-static void h_pthread_self(uint32_t *r) { r[0] = record_for_tid(me()); }
-static void h_pthread_main_np(uint32_t *r) { r[0] = me() == 1; }
-static void h_pthread_threadid_np(uint32_t *r)
+static void h_pthread_self(ios_reg *r) { r[0] = record_for_tid(me()); }
+static void h_pthread_main_np(ios_reg *r) { r[0] = me() == 1; }
+static void h_pthread_threadid_np(ios_reg *r)
 {
     if (r[1]) { arm_exec_write32(r[1], me()); arm_exec_write32(r[1] + 4, 0); }
     r[0] = 0;
 }
-static void h_pthread_equal(uint32_t *r) { r[0] = r[0] == r[1]; }
+static void h_pthread_equal(ios_reg *r) { r[0] = r[0] == r[1]; }
 
 /* thread-specific data */
 static uint32_t tsd[64][MAX_TID];
 static uint32_t tsd_next = 1;
-static void h_key_create(uint32_t *r) { if (tsd_next >= 64) { r[0] = 12; return; } arm_exec_write32(r[0], tsd_next++); r[0] = 0; }
-static void h_getspecific(uint32_t *r) { r[0] = r[0] < 64 ? tsd[r[0]][me() % MAX_TID] : 0; }
-static void h_setspecific(uint32_t *r) { if (r[0] < 64) tsd[r[0]][me() % MAX_TID] = r[1]; r[0] = 0; }
-static void h_pthread_once(uint32_t *r)             /* (once {sig, state}, fn) */
+static void h_key_create(ios_reg *r) { if (tsd_next >= 64) { r[0] = 12; return; } arm_exec_write32(r[0], tsd_next++); r[0] = 0; }
+static void h_getspecific(ios_reg *r) { r[0] = r[0] < 64 ? tsd[r[0]][me() % MAX_TID] : 0; }
+static void h_setspecific(ios_reg *r) { if (r[0] < 64) tsd[r[0]][me() % MAX_TID] = r[1]; r[0] = 0; }
+static void h_pthread_once(ios_reg *r)             /* (once {sig, state}, fn) */
 {
     if (arm_exec_read32(r[0] + 4)) { r[0] = 0; return; }
     arm_exec_write32(r[0] + 4, 1);
@@ -1535,7 +1535,7 @@ static void block_release32(uint32_t b)
         arm_exec_a32_call(arm_exec_read32(arm_exec_read32(b+16)+12),b,0,0,0,NULL,0);
     arm_exec_free(b);
 }
-static void h_block_assign(uint32_t *r)
+static void h_block_assign(ios_reg *r)
 {
     uint32_t dst=r[0], src=r[1], field=r[2];
     if (src && !(field & 128)) {
@@ -1557,7 +1557,7 @@ static void h_block_assign(uint32_t *r)
     }
     arm_exec_write32(dst,src);
 }
-static void h_block_dispose(uint32_t *r)
+static void h_block_dispose(ios_reg *r)
 {
     uint32_t src=r[0], field=r[1];
     if (!src || (field & 128)) return;
@@ -1596,11 +1596,11 @@ static uint32_t queue_new(const char *label, int concurrent, int immortal)
     }
     return q;
 }
-static void h_queue_create(uint32_t *r)
+static void h_queue_create(ios_reg *r)
 {
     r[0] = queue_new(r[0] ? gp(r[0]) : "", r[1] != 0, 0);
 }
-static void h_dispatch_queue(uint32_t *r)
+static void h_dispatch_queue(ios_reg *r)
 {
     static uint32_t queues[4];
     unsigned i;
@@ -1620,13 +1620,13 @@ static void queue_drop(uint32_t q)
     arm_exec_free(q);
     if (fn && context) arm_exec_a32_call(fn,context,0,0,0,NULL,0);
 }
-static void h_dispatch_release(uint32_t *r)
+static void h_dispatch_release(ios_reg *r)
 {
     /* Semaphore cells allocated in the static import arena live until exit. */
     if (r[0] && !(r[0]>=DATA_BASE && r[0]<DATA_BASE+DATA_SIZE)) queue_drop(r[0]);
 }
-static void h_queue_context(uint32_t *r) { ((struct dispatch_q *)gp(r[0]))->context=r[1]; }
-static void h_queue_finalizer(uint32_t *r) { ((struct dispatch_q *)gp(r[0]))->finalizer=r[1]; }
+static void h_queue_context(ios_reg *r) { ((struct dispatch_q *)gp(r[0]))->context=r[1]; }
+static void h_queue_finalizer(ios_reg *r) { ((struct dispatch_q *)gp(r[0]))->finalizer=r[1]; }
 
 uint32_t ios_dispatch_next(void)
 {
@@ -1657,7 +1657,7 @@ uint32_t ios_dispatch_next(void)
     }
     return 0;
 }
-static void dispatch_worker_next(uint32_t *r)
+static void dispatch_worker_next(ios_reg *r)
 {
     r[0]=ios_dispatch_next();
     if (!r[0]) arm_exec_a32_image_yield();
@@ -1679,10 +1679,10 @@ static void submit_block(uint32_t q, uint32_t b, int sync, uint64_t when)
     if (q!=main_queue && worker_count<2 && ios_host_runner_thread(dispatch_worker_next)>=0) worker_count++;
     if (sync) { sync_jobs[tid]=j; retry(); }
 }
-static void h_dispatch_async(uint32_t *r) { submit_block(r[0],r[1],0,0); }
-static void h_dispatch_sync(uint32_t *r) { submit_block(r[0],r[1],1,0); }
-static void h_dispatch_after(uint32_t *r) { submit_block(r[2],r[3],0,((uint64_t)r[1]<<32)|r[0]); }
-static void h_dispatch_time(uint32_t *r)
+static void h_dispatch_async(ios_reg *r) { submit_block(r[0],r[1],0,0); }
+static void h_dispatch_sync(ios_reg *r) { submit_block(r[0],r[1],1,0); }
+static void h_dispatch_after(ios_reg *r) { submit_block(r[2],r[3],0,((uint64_t)r[1]<<32)|r[0]); }
+static void h_dispatch_time(ios_reg *r)
 {
     uint64_t t=((uint64_t)r[1]<<32)|r[0];
     int64_t delta=(int64_t)(((uint64_t)r[3]<<32)|r[2]);
@@ -1704,7 +1704,7 @@ static int sort_compare(const void *x, const void *y, void *arg)
     memcpy(gp(c->b), y, c->size);
     return (int32_t)arm_exec_a32_call(c->cmp, c->a, c->b, 0, 0, NULL, 0);
 }
-static void h_qsort(uint32_t *r)                    /* (base, n, size, cmp) */
+static void h_qsort(ios_reg *r)                    /* (base, n, size, cmp) */
 {
     if (r[1] < 2 || !r[2]) return;
     struct sort_ctx c = { r[3], arm_exec_malloc(r[2]), arm_exec_malloc(r[2]), r[2] };
@@ -1721,12 +1721,12 @@ static void h_qsort(uint32_t *r)                    /* (base, n, size, cmp) */
  * Each function with cleanups links an on-stack context {prev, call_site,
  * data[4], personality, lsda, jbuf[5]} into a chain; a throw walks it. */
 static uint32_t sjlj_head;
-static void h_sjlj_register(uint32_t *r) { arm_exec_write32(r[0], sjlj_head); sjlj_head = r[0]; }
-static void h_sjlj_unregister(uint32_t *r) { sjlj_head = arm_exec_read32(r[0]); }
+static void h_sjlj_register(ios_reg *r) { arm_exec_write32(r[0], sjlj_head); sjlj_head = r[0]; }
+static void h_sjlj_unregister(ios_reg *r) { sjlj_head = arm_exec_read32(r[0]); }
 
 /* ---- table --------------------------------------------------------------- */
 
-static void h_dlsym(uint32_t *r);
+static void h_dlsym(ios_reg *r);
 #define H(n) { "_" #n, h_##n }
 static const struct host_symbol table[] = {
     H(malloc), H(calloc), H(free), H(realloc),
@@ -1900,7 +1900,7 @@ static int has_handler(const char *name)
     for (size_t i = 0; i < extra_count; i++) if (!strcmp(extra[i].name, name)) return 1;
     return ios_objc_function(name) != NULL || !strncmp(name, "_gl", 3);
 }
-static void h_dlsym(uint32_t *r)
+static void h_dlsym(ios_reg *r)
 {
     char name[256];
     snprintf(name, sizeof name, "_%s", (char *)gp(r[1]));
@@ -2048,8 +2048,11 @@ uint32_t ios_host_make_stub(host_fn fn)
 
 int ios_host_stopped(void) { return stop_requested; }
 
-int ios_host_svc(uint32_t immediate, uint32_t *regs)
+int ios_host_svc(uint32_t immediate, uint32_t *guest)
 {
+    /* Handlers take registers as ios_reg, which is wider than an ARMv7 register. */
+    ios_reg regs[16];
+    for (unsigned i = 0; i < 16; i++) regs[i] = guest[i];
     unsigned n = immediate - IOS_HOST_SVC;
     if (n >= slot_count || slots[n].data) return -1;
     if (!slots[n].fn) {
@@ -2059,12 +2062,12 @@ int ios_host_svc(uint32_t immediate, uint32_t *regs)
     }
     static int trace = -1;
     if (trace < 0) trace = getenv("LUNARIA_TRACE_IOS_CALLS") != NULL;
-    if (trace) fprintf(stderr, "[call] t%u %s(%#x, %#x, %#x, %#x) lr=%#x\n", arm_exec_a32_image_tid(), slots[n].name, regs[0], regs[1], regs[2], regs[3], regs[14]);
+    if (trace) fprintf(stderr, "[call] t%u %s(%#x, %#x, %#x, %#x) lr=%#x\n", arm_exec_a32_image_tid(), slots[n].name, (unsigned)regs[0], (unsigned)regs[1], (unsigned)regs[2], (unsigned)regs[3], (unsigned)regs[14]);
     static uint32_t watch = 1, last;
     if (watch == 1) { const char *w = getenv("LUNARIA_TRACE_IOS_WATCH"); watch = w ? (uint32_t)strtoul(w, NULL, 16) : 0; }
     if (watch) {
         uint32_t now_value = arm_exec_read32(watch);
-        if (now_value != last) fprintf(stderr, "[watch] %#x: %#x -> %#x before %s lr=%#x\n", watch, last, now_value, slots[n].name, regs[14]);
+        if (now_value != last) fprintf(stderr, "[watch] %#x: %#x -> %#x before %s lr=%#x\n", watch, last, now_value, slots[n].name, (unsigned)regs[14]);
         last = now_value;
     }
     /* Handlers may run guest code (nested calls) that enters this function again: keep this call's own
@@ -2073,16 +2076,17 @@ int ios_host_svc(uint32_t immediate, uint32_t *regs)
     jump_target = 0;
     current_stub = slots[n].address;
     slots[n].fn(regs);
+    for (unsigned i = 0; i < 16; i++) guest[i] = (uint32_t)regs[i];
     uint32_t mine = jump_target;
     jump_target = outer_jump;
     current_stub = outer_stub;
     if (watch && arm_exec_read32(watch) != last) {
-        fprintf(stderr, "[watch] %#x: %#x -> %#x BY %s(%#x,%#x,%#x) lr=%#x\n", watch, last, arm_exec_read32(watch), slots[n].name, regs[0], regs[1], regs[2], regs[14]);
+        fprintf(stderr, "[watch] %#x: %#x -> %#x BY %s(%#x,%#x,%#x) lr=%#x\n", watch, last, arm_exec_read32(watch), slots[n].name, (unsigned)regs[0], (unsigned)regs[1], (unsigned)regs[2], (unsigned)regs[14]);
         last = arm_exec_read32(watch);
     }
     if (mine == 0xffffffffu) stop_requested = 1;
     if (stop_requested) return -1;
-    regs[12] = mine ? mine : regs[14];
+    guest[12] = mine ? mine : (uint32_t)regs[14];
     return 0;
 }
 

@@ -1534,3 +1534,245 @@ static void host_install_display_link(void)
 {
     install_display_link();
 }
+
+/*
+ * Runtime entry points that iOS 11 to 15 added to libobjc and libSystem. The system image is iOS 10, while
+ * an app built for iOS 15 calls them directly (compilers emit objc_alloc_init for [[C alloc] init], and so
+ * on). The loader binds the app's calls to them with a flat lookup when the system library lacks them.
+ * Each does exactly what the newer runtime's does through the message sends the iOS 10 runtime has.
+ */
+typedef struct { long sec, nsec; } compat_timespec;
+typedef struct { long sec; int usec; } compat_timeval;
+extern int *__error(void);
+extern int futimes(int, const compat_timeval *);
+extern int utimes(const char *, const compat_timeval *);
+extern int gettimeofday(compat_timeval *, void *);
+
+typedef id (*compat_send0)(id, SEL);
+typedef id (*compat_send1)(id, SEL, id);
+typedef BOOL (*compat_send1b)(id, SEL, id);
+
+id objc_alloc(id cls) { return ((compat_send0)objc_msgSend)(cls, sel_registerName("alloc")); }
+id objc_alloc_init(id cls)
+{
+    return ((compat_send0)objc_msgSend)(objc_alloc(cls), sel_registerName("init"));
+}
+id objc_opt_new(id cls) { return cls ? ((compat_send0)objc_msgSend)(cls, sel_registerName("new")) : 0; }
+id objc_opt_class(id object) { return object ? ((compat_send0)objc_msgSend)(object, sel_registerName("class")) : 0; }
+id objc_opt_self(id object) { return object ? ((compat_send0)objc_msgSend)(object, sel_registerName("self")) : 0; }
+BOOL objc_opt_isKindOfClass(id object, id cls)
+{
+    return object ? ((compat_send1b)objc_msgSend)(object, sel_registerName("isKindOfClass:"), cls) : 0;
+}
+BOOL objc_opt_respondsToSelector(id object, SEL selector)
+{
+    return object ? ((compat_send1b)objc_msgSend)(object, sel_registerName("respondsToSelector:"), (id)selector) : 0;
+}
+
+/* The stack is mapped whole: there are no guard pages to probe. */
+__asm__(".globl ___chkstk_darwin\n___chkstk_darwin:\n\tret\n");
+
+static int compat_times(const compat_timespec *times, compat_timeval out[2])
+{
+    compat_timeval now;
+    gettimeofday(&now, 0);
+    for (int i = 0; i < 2; i++) {
+        if (!times || times[i].nsec == -1 /* UTIME_NOW */) out[i] = now;
+        else if (times[i].nsec == -2 /* UTIME_OMIT */) return -1;
+        else out[i] = (compat_timeval){times[i].sec, (int)(times[i].nsec/1000)};
+    }
+    return 0;
+}
+
+int futimens(int fd, const compat_timespec *times)
+{
+    compat_timeval tv[2];
+    return compat_times(times, tv) ? (*__error() = 22, -1) : futimes(fd, tv);
+}
+
+int utimensat(int dirfd, const char *path, const compat_timespec *times, int flags)
+{
+    compat_timeval tv[2];
+    (void)flags;
+    if (dirfd != -2 /* AT_FDCWD */ && path[0] != '/') return *__error() = 38, -1;
+    return compat_times(times, tv) ? (*__error() = 22, -1) : utimes(path, tv);
+}
+
+/*
+ * Constant objects that compilers for iOS 14 and later emit in the app's own data (@[...], @{...}, @42 with
+ * constant elements) and the framework constants such code names. They are classes and data of the newer
+ * Foundation, CoreFoundation, UIKit and Security. The layouts are the compiler's:
+ *   NSConstantArray         { isa, count, id *objects }
+ *   NSConstantDictionary    { isa, flags, count, id *keys, id *objects }   (no slot is empty)
+ *   NSConstantIntegerNumber { isa, const char *encoding, int64 value }
+ */
+struct compat_class { void *isa, *superclass, *cache, *vtable; uintptr_t bits; };
+struct compat_ro {
+    uint32_t flags, start, size, reserved;
+    const void *ivar_layout; const char *name; const void *methods, *protocols, *ivars, *weak_layout, *properties;
+};
+struct compat_method { const char *name, *types; IMP imp; };
+struct compat_methods { uint32_t entsize, count; struct compat_method method[24]; };
+extern Class objc_readClassPair(Class, const void *);
+extern id objc_autoreleaseReturnValue(id);
+extern int printf(const char *, ...);
+
+#define COMPAT_WORD(self, n) (((uintptr_t *)(self))[n])
+
+static id compat_raise(const char *reason)
+{
+    typedef id (*raise_fn)(id, SEL, id, id);
+    ((raise_fn)objc_msgSend)(objc_getClass("NSException"), sel_registerName("raise:format:"),
+                             make_string("NSRangeException"), make_string(reason));
+    return 0;
+}
+
+static uintptr_t array_count(id self, SEL cmd) { (void)cmd; return COMPAT_WORD(self, 1); }
+static id array_object(id self, SEL cmd, uintptr_t index)
+{
+    (void)cmd;
+    return index < COMPAT_WORD(self, 1) ? ((id *)COMPAT_WORD(self, 2))[index] : compat_raise("index beyond bounds");
+}
+
+static uintptr_t dict_count(id self, SEL cmd) { (void)cmd; return COMPAT_WORD(self, 2); }
+static id dict_object(id self, SEL cmd, id key)
+{
+    (void)cmd;
+    if (!key) return 0;
+    id *keys = (id *)COMPAT_WORD(self, 3), *objects = (id *)COMPAT_WORD(self, 4);
+    for (uintptr_t i = 0; i < COMPAT_WORD(self, 2); i++)
+        if (keys[i] == key || ((compat_send1b)objc_msgSend)(key, sel_registerName("isEqual:"), keys[i])) return objects[i];
+    return 0;
+}
+static id dict_keys(id self, SEL cmd)
+{
+    typedef id (*make_fn)(id, SEL, const id *, uintptr_t);
+    (void)cmd;
+    id keys = ((make_fn)objc_msgSend)(objc_getClass("NSArray"), sel_registerName("arrayWithObjects:count:"),
+                                      (const id *)COMPAT_WORD(self, 3), COMPAT_WORD(self, 2));
+    return ((compat_send0)objc_msgSend)(keys, sel_registerName("objectEnumerator"));
+}
+
+static int64_t number_value(id self) { return (int64_t)COMPAT_WORD(self, 2); }
+static const char *number_type(id self, SEL cmd) { (void)cmd; return (const char *)COMPAT_WORD(self, 1); }
+static int64_t number_long(id self, SEL cmd) { (void)cmd; return number_value(self); }
+static int32_t number_int(id self, SEL cmd) { (void)cmd; return (int32_t)number_value(self); }
+static double number_double(id self, SEL cmd) { (void)cmd; return (double)number_value(self); }
+static float number_float(id self, SEL cmd) { (void)cmd; return (float)number_value(self); }
+static BOOL number_bool(id self, SEL cmd) { (void)cmd; return number_value(self) != 0; }
+static void number_get(id self, SEL cmd, void *out)
+{
+    (void)cmd;
+    int64_t v = number_value(self);
+    switch (number_type(self, 0)[0]) {
+    case 'c': case 'C': case 'B': *(int8_t *)out = (int8_t)v; break;
+    case 's': case 'S': *(int16_t *)out = (int16_t)v; break;
+    case 'i': case 'I': *(int32_t *)out = (int32_t)v; break;
+    default: *(int64_t *)out = v;
+    }
+}
+static uintptr_t number_hash(id self, SEL cmd) { (void)cmd; return (uintptr_t)number_value(self); }
+static BOOL number_equal(id self, SEL cmd, id other)
+{
+    (void)cmd;
+    if (!other || !((compat_send1b)objc_msgSend)(other, sel_registerName("isKindOfClass:"), objc_getClass("NSNumber")))
+        return 0;
+    typedef int64_t (*value_fn)(id, SEL);
+    return ((value_fn)objc_msgSend)(other, sel_registerName("longLongValue")) == number_value(self);
+}
+static long number_compare(id self, SEL cmd, id other)
+{
+    (void)cmd;
+    typedef int64_t (*value_fn)(id, SEL);
+    int64_t a = number_value(self), b = ((value_fn)objc_msgSend)(other, sel_registerName("longLongValue"));
+    return a < b ? -1 : a > b;
+}
+static id number_description(id self, SEL cmd)
+{
+    char text[24];
+    (void)cmd;
+    int64_t v = number_value(self);
+    unsigned n = 0, i = 0;
+    uint64_t u = v < 0 ? -(uint64_t)v : (uint64_t)v;
+    char digits[24];
+    do { digits[i++] = '0'+(char)(u % 10); u /= 10; } while (u);
+    if (v < 0) text[n++] = '-';
+    while (i) text[n++] = digits[--i];
+    text[n] = 0;
+    return make_string(text);
+}
+
+#define METHOD(sel, types, imp) {sel, types, (IMP)(imp)}
+static const struct compat_methods array_methods = {24, 2, {
+    METHOD("count", "Q16@0:8", array_count), METHOD("objectAtIndex:", "@24@0:8Q16", array_object)}};
+static const struct compat_methods dict_methods = {24, 3, {
+    METHOD("count", "Q16@0:8", dict_count), METHOD("objectForKey:", "@24@0:8@16", dict_object),
+    METHOD("keyEnumerator", "@16@0:8", dict_keys)}};
+static const struct compat_methods number_methods = {24, 20, {
+    METHOD("objCType", "r*16@0:8", number_type), METHOD("getValue:", "v24@0:8^v16", number_get),
+    METHOD("longLongValue", "q16@0:8", number_long), METHOD("unsignedLongLongValue", "Q16@0:8", number_long),
+    METHOD("longValue", "q16@0:8", number_long), METHOD("unsignedLongValue", "Q16@0:8", number_long),
+    METHOD("integerValue", "q16@0:8", number_long), METHOD("unsignedIntegerValue", "Q16@0:8", number_long),
+    METHOD("intValue", "i16@0:8", number_int), METHOD("unsignedIntValue", "I16@0:8", number_int),
+    METHOD("shortValue", "s16@0:8", number_int), METHOD("unsignedShortValue", "S16@0:8", number_int),
+    METHOD("charValue", "c16@0:8", number_int), METHOD("unsignedCharValue", "C16@0:8", number_int),
+    METHOD("boolValue", "B16@0:8", number_bool), METHOD("doubleValue", "d16@0:8", number_double),
+    METHOD("floatValue", "f16@0:8", number_float), METHOD("hash", "Q16@0:8", number_hash),
+    METHOD("isEqual:", "B24@0:8@16", number_equal), METHOD("compare:", "q24@0:8@16", number_compare)}};
+/* NSNumber's description is its own: a number prints as its decimal value. */
+static const struct compat_methods number_text_methods = {24, 1, {METHOD("description", "@16@0:8", number_description)}};
+
+extern struct compat_class compat_array_class __asm__("_OBJC_CLASS_$_NSConstantArray");
+extern struct compat_class compat_array_meta __asm__("_OBJC_METACLASS_$_NSConstantArray");
+extern struct compat_class compat_dict_class __asm__("_OBJC_CLASS_$_NSConstantDictionary");
+extern struct compat_class compat_dict_meta __asm__("_OBJC_METACLASS_$_NSConstantDictionary");
+extern struct compat_class compat_number_class __asm__("_OBJC_CLASS_$_NSConstantIntegerNumber");
+extern struct compat_class compat_number_meta __asm__("_OBJC_METACLASS_$_NSConstantIntegerNumber");
+extern struct compat_class compat_nsarray __asm__("_OBJC_CLASS_$_NSArray");
+extern struct compat_class compat_nsarray_meta __asm__("_OBJC_METACLASS_$_NSArray");
+extern struct compat_class compat_nsdict __asm__("_OBJC_CLASS_$_NSDictionary");
+extern struct compat_class compat_nsdict_meta __asm__("_OBJC_METACLASS_$_NSDictionary");
+extern struct compat_class compat_nsnumber __asm__("_OBJC_CLASS_$_NSNumber");
+extern struct compat_class compat_nsnumber_meta __asm__("_OBJC_METACLASS_$_NSNumber");
+extern struct compat_class compat_nsobject_meta __asm__("_OBJC_METACLASS_$_NSObject");
+
+#define CONSTANT_CLASS(id_, name, size, methods, super, supermeta)                                      \
+    static const struct compat_ro id_##_meta_ro = {1, 40, 40, 0, 0, name, 0, 0, 0, 0, 0};                     \
+    static const struct compat_ro id_##_ro = {0, 8, size, 0, 0, name, methods, 0, 0, 0, 0};                   \
+    struct compat_class compat_##id_##_class = {&compat_##id_##_meta, &super, 0, 0, (uintptr_t)&id_##_ro};     \
+    struct compat_class compat_##id_##_meta = {&compat_nsobject_meta, &supermeta, 0, 0, (uintptr_t)&id_##_meta_ro}
+
+CONSTANT_CLASS(array, "NSConstantArray", 24, &array_methods, compat_nsarray, compat_nsarray_meta);
+CONSTANT_CLASS(dict, "NSConstantDictionary", 40, &dict_methods, compat_nsdict, compat_nsdict_meta);
+CONSTANT_CLASS(number, "NSConstantIntegerNumber", 24, &number_methods, compat_nsnumber, compat_nsnumber_meta);
+
+/* CoreFoundation's own constants (the objects themselves, not pointers to them) and the framework strings. */
+uint8_t compat_cf_true[32] __asm__("___kCFBooleanTrue");
+uint8_t compat_cf_false[32] __asm__("___kCFBooleanFalse");
+uint8_t compat_array0[64] __asm__("___NSArray0__struct");
+uint8_t compat_dict0[64] __asm__("___NSDictionary0__struct");
+id compat_scene_background __asm__("_UISceneWillDeactivateNotification");
+id compat_scene_foreground __asm__("_UISceneWillEnterForegroundNotification");
+id compat_keychain __asm__("_kSecUseDataProtectionKeychain");
+id compat_radio_nr __asm__("_CTRadioAccessTechnologyNR");
+id compat_radio_nsa __asm__("_CTRadioAccessTechnologyNRNSA");
+extern const void *kCFBooleanTrue, *kCFBooleanFalse;
+
+__attribute__((constructor))
+static void compat_install_constants(void)
+{
+    objc_readClassPair((Class)&compat_array_class, 0);
+    objc_readClassPair((Class)&compat_dict_class, 0);
+    objc_readClassPair((Class)&compat_number_class, 0);
+    id empty_array = ((compat_send0)objc_msgSend)(objc_getClass("NSArray"), sel_registerName("array"));
+    id empty_dict = ((compat_send0)objc_msgSend)(objc_getClass("NSDictionary"), sel_registerName("dictionary"));
+    memcpy(compat_array0, empty_array, sizeof compat_array0);
+    memcpy(compat_dict0, empty_dict, sizeof compat_dict0);
+    memcpy(compat_cf_true, kCFBooleanTrue, sizeof compat_cf_true);
+    memcpy(compat_cf_false, kCFBooleanFalse, sizeof compat_cf_false);
+    compat_scene_background = make_string("UISceneWillDeactivateNotification");
+    compat_scene_foreground = make_string("UISceneWillEnterForegroundNotification");
+    compat_keychain = make_string("kSecUseDataProtectionKeychain");
+    compat_radio_nr = make_string("CTRadioAccessTechnologyNR");
+    compat_radio_nsa = make_string("CTRadioAccessTechnologyNRNSA");
+}

@@ -399,6 +399,9 @@ void A64AddressSpace::EmitPrelude() {
     prelude_info.add_ticks = EmitCallTrampoline<&A64::UserCallbacks::AddTicks>(code, conf.callbacks);
     prelude_info.get_ticks_remaining = EmitCallTrampoline<&A64::UserCallbacks::GetTicksRemaining>(code, conf.callbacks);
 
+    fast_dispatch = std::make_unique<FastDispatchEntry[]>(FastDispatchSize);
+    FastDispatchReset();
+
     oaknut::Label return_from_run_code, l_return_to_dispatcher;
 
     prelude_info.run_code = code.xptr<PreludeInfo::RunCodeFuncType>();
@@ -483,7 +486,7 @@ void A64AddressSpace::EmitPrelude() {
 
     prelude_info.return_to_dispatcher = code.xptr<void*>();
     {
-        oaknut::Label l_this, l_addr;
+        oaknut::Label l_this, l_addr, l_table;
 
         code.LDAR(Wscratch0, Xhalt);
         code.CBNZ(Wscratch0, return_from_run_code);
@@ -493,6 +496,30 @@ void A64AddressSpace::EmitPrelude() {
             code.B(LE, return_from_run_code);
         }
 
+        /* Inline probe of the direct-mapped dispatch table (see
+         * AddressSpace::fast_dispatch): descriptor in X0, slot index from the
+         * pc.  Everything the guest owns was written back to the state at the
+         * end of the block, so X0-X3 are free here. */
+        oaknut::Label slow;
+        code.MOV(Wscratch0, A64::LocationDescriptor::fpcr_mask);
+        code.LDR(W0, Xstate, offsetof(A64JitState, fpcr));
+        code.LDR(X1, Xstate, offsetof(A64JitState, pc));
+        code.AND(W0, W0, Wscratch0);
+        code.AND(X1, X1, A64::LocationDescriptor::pc_mask);
+        code.LSL(X0, X0, A64::LocationDescriptor::fpcr_shift);
+        code.ORR(X0, X0, X1);
+        code.LSR(X2, X1, 2);
+        code.LSR(X3, X2, 16);
+        code.EOR(X2, X2, X3);
+        code.AND(X2, X2, FastDispatchSize - 1);
+        code.LDR(Xscratch0, l_table);
+        code.ADD(Xscratch0, Xscratch0, X2, LSL, 4);
+        code.LDP(Xscratch1, X2, Xscratch0, 0);
+        code.CMP(X0, Xscratch1);
+        code.B(NE, slow);
+        code.BR(X2);
+        code.l(slow);
+
         code.LDR(X0, l_this);
         code.MOV(X1, Xstate);
         code.LDR(Xscratch0, l_addr);
@@ -500,10 +527,15 @@ void A64AddressSpace::EmitPrelude() {
         code.BR(X0);
 
         const auto fn = [](A64AddressSpace& self, A64JitState& context) -> CodePtr {
-            return self.GetOrEmit(context.GetLocationDescriptor());
+            const IR::LocationDescriptor descriptor = context.GetLocationDescriptor();
+            const CodePtr entry = self.GetOrEmit(descriptor);
+            self.FastDispatchInsert(descriptor, entry);
+            return entry;
         };
 
         code.align(8);
+        code.l(l_table);
+        code.dx(mcl::bit_cast<u64>(fast_dispatch.get()));
         code.l(l_this);
         code.dx(mcl::bit_cast<u64>(this));
         code.l(l_addr);

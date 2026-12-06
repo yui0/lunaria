@@ -834,6 +834,7 @@ void arm_exec_request_quit(void);
 void arm_exec_request_screenshot(const char *path);
 void arm_exec_toggle_fullscreen(void);
 int  arm_exec_is_fullscreen(void);
+unsigned arm_exec_engine_count(void); /* engines in use; resolves "automatic" */
 /* An Android key press (down then up), as a hardware key would send it. */
 void arm_exec_android_key(int keycode);
 

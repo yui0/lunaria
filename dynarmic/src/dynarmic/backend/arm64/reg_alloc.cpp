@@ -227,6 +227,12 @@ void RegAlloc::UpdateAllUses() {
 }
 
 void RegAlloc::AssertAllUnlocked() const {
+#ifndef DYNARMIC_REGALLOC_CHECKS
+    /* A consistency check over every host location, run after every IR
+     * instruction: it never fires in a working backend and was 2% of the time
+     * the JIT spent compiling.  Build with DYNARMIC_REGALLOC_CHECKS to get it. */
+    return;
+#endif
     const auto is_unlocked = [](const auto& i) { return !i.locked && !i.realized; };
     ASSERT(std::all_of(gprs.begin(), gprs.end(), is_unlocked));
     ASSERT(std::all_of(fprs.begin(), fprs.end(), is_unlocked));

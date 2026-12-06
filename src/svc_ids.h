@@ -2139,10 +2139,23 @@ enum SvcId : uint32_t {
    * Stricmp call per element, thousands of elements per call, 15,000 calls
    * while the game's tables load. */
   SVC_UE_REWARD_ARRAY_FIND,
+  /* The descent of a std::map<FString, T> insertion (FNkRewardInfo and
+   * FNkRewardInfoGroup in the game's info tables): one Stricmp call per tree
+   * level, run on the host as a single walk. */
+  SVC_UE_TREE_FSTRING_FIND,
   /* LUNARIA_SLEEP_DROP_NOTICES: FNkSleepModeManager::Tick records the manager,
    * FNkSystemMessageManager::AddSystemMessage returns at once while it sleeps. */
   SVC_UE_SLEEP_MGR_CAPTURE,
   SVC_UE_SYSMSG_SLEEP_DROP,
+  /* FPackageName::InternalFilenameToLongPackageName's walk over the mount
+   * roots ("does the file name start with this root", case-insensitive),
+   * run on the host: it runs once per file of every pak the game mounts. */
+  SVC_UE_MOUNT_ROOT_SCAN,
+  /* FLinkerLoad::OnNewFileAdded, which the pak mount runs once per file
+   * (~700,000), and FCoreRedirects::AddKnownMissing, which it consults:
+   * see ue_newfile_may_matter(). */
+  SVC_UE_NEWFILE_SKIP,
+  SVC_UE_KNOWNMISSING_NOTE,
   SVC_TRAMP_TOTAL,
 };
 

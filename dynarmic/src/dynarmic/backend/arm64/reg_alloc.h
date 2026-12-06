@@ -158,7 +158,7 @@ public:
     using ArgumentInfo = std::array<Argument, IR::max_arg_count>;
 
     explicit RegAlloc(oaknut::CodeGenerator& code, FpsrManager& fpsr_manager, std::vector<int> gpr_order, std::vector<int> fpr_order)
-            : code{code}, fpsr_manager{fpsr_manager}, gpr_order{gpr_order}, fpr_order{fpr_order}, rand_gen{std::random_device{}()} {}
+            : code{code}, fpsr_manager{fpsr_manager}, gpr_order{gpr_order}, fpr_order{fpr_order}, rand_gen{ThreadRandom()} {}
 
     ArgumentInfo GetArgumentInfo(IR::Inst* inst);
     bool WasValueDefined(IR::Inst* inst) const;
@@ -333,7 +333,15 @@ private:
     HostLocInfo flags;
     std::array<HostLocInfo, SpillCount> spills;
 
-    mutable std::mt19937 rand_gen;
+    /* The register chooser needs a random stream, not a fresh seed per block:
+     * seeding a Mersenne twister (624 words, from std::random_device) cost
+     * more than choosing a register for the whole block.  One generator per
+     * host thread, seeded once, is enough for the choice to stay unpredictable. */
+    static std::mt19937& ThreadRandom() {
+        thread_local std::mt19937 seeded{std::random_device{}()};
+        return seeded;
+    }
+    std::mt19937& rand_gen;
 
     tsl::robin_set<const IR::Inst*> defined_insts;
 };

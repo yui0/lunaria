@@ -2419,6 +2419,7 @@ static dvm_ref const_string(struct dvm *vm, struct dvm_dex *dd, uint32_t idx)
               dex_index(vm, dd));
   }
   dvm_ref r = dvm__intern(vm, s ? s : "");
+  if (!r) fprintf(stderr, "[dbg-cs] intern failed idx=%u s=%s exc=%d\n", idx, s ? s : "(null)", (int)vm->exception);
   if (dd->string_cache && idx < dd->file.string_ids_size)
     dd->string_cache[idx] = r;
   return r;
@@ -3121,6 +3122,7 @@ L_25: { /* filled-new-array[/range] */
         int n = gather_args(insns, nins, pc, range, r, nregs, slots);
         const char *ed = (t && t->desc[0] == '[') ? t->desc + 1 : "I";
         char kind = dvm__kind_of(ed);
+        for (int i = 0; i < n; ++i) if (!slots[i]) fprintf(stderr, "[dbg-fna] n=%d null at %d range=%d pc=%u nregs=%d desc=%s\n", n, i, (int)range, pc, (int)nregs, t ? t->desc : "?");
         dvm_ref arr = dvm_new_array(vm, kind, ed, (uint32_t)n);
         struct dvm_object *ao = dvm__obj(vm, arr);
         if (ao) {
@@ -5076,6 +5078,13 @@ static bool invoke(struct dvm *vm, struct dvm_method *m, dvm_ref self,
                    const uint32_t *slots, int nslots, union dvm_value *out)
 {
   call_histogram(m);
+  /* A class is initialised by the caller's first static call or construction, before the
+   * callee has a frame: a stack trace taken inside <clinit> shows the caller beneath it,
+   * not the method whose call triggered the initialisation (code that inspects its own
+   * call chain reads exactly this). */
+  if (m && m->cls && m->cls->init_state != 2 &&
+      ((m->access & DEX_ACC_STATIC) || (m->name && !strcmp(m->name, "<init>"))) &&
+      !dvm_init_class(vm, m->cls)) return false;
   struct dvm_call_frame frame = {
     .method=m, .previous=vm->invoke_frame, .self=self,
     .arguments=slots, .argument_count=nslots>0 ? (uint32_t)nslots : 0,

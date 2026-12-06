@@ -1140,6 +1140,9 @@ static struct {
 static struct luna_process_pool *package_pool(const char *package)
 {
   if(g_service_channel)return NULL;   /* only the owner of the pools starts hosts */
+  if(!luna_google_services_enabled() &&
+     (!strcmp(package,"com.google.android.gms") || !strcmp(package,"com.android.vending") ||
+      !strcmp(package,"com.google.android.gsf")))return NULL;
   for(int i=0; i<PACKAGE_POOL_MAX; ++i)
     if(g_package_pools[i].package && !strcmp(g_package_pools[i].package,package))return g_package_pools[i].pool;
   int slot=-1;

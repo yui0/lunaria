@@ -425,7 +425,7 @@ uint32_t ios_objc_retain(uint32_t obj)
 
 static uint32_t sel_dealloc;
 
-void ios_objc_release(uint32_t *r, uint32_t obj)
+void ios_objc_release(ios_reg *r, uint32_t obj)
 {
     if (!is_heap_object(obj)) return;
     uint32_t n = arm_exec_read32(obj - 8);
@@ -438,7 +438,7 @@ void ios_objc_release(uint32_t *r, uint32_t obj)
         r[1] = ios_objc_sel("dealloc");
         ios_host_jump(m->imp);
     } else if (m && m->fn) {
-        uint32_t regs[16] = { obj, ios_objc_sel("dealloc") };
+        ios_reg regs[16] = { obj, ios_objc_sel("dealloc") };
         m->fn(regs);
     }
 }
@@ -466,7 +466,7 @@ uint32_t ios_objc_send_sel(uint32_t obj, uint32_t sel, uint32_t a, uint32_t b)
         return 0;
     }
     if (m->imp) return arm_exec_a32_call(m->imp, obj, sel, a, b, NULL, 0);
-    uint32_t regs[16] = { obj, sel, a, b };
+    ios_reg regs[16] = { obj, sel, a, b };
     m->fn(regs);
     return regs[0];
 }
@@ -511,7 +511,7 @@ static void pool_pop(uint32_t mark)
 static int fatal;
 int ios_objc_failed(void) { return fatal; }
 
-static void unrecognized(uint32_t *r, struct cls *c, const char *how)
+static void unrecognized(ios_reg *r, struct cls *c, const char *how)
 {
     fatal = 1;
     fprintf(stderr, "[objc] %s: -[%s %s] not implemented (self=%#x lr=%#x)\n", how,
@@ -519,7 +519,7 @@ static void unrecognized(uint32_t *r, struct cls *c, const char *how)
     ios_host_jump(0xffffffffu);        /* host stops the process */
 }
 
-static void h_msgSend(uint32_t *r)
+static void h_msgSend(ios_reg *r)
 {
     uint32_t self = r[0];
     if (!self) { r[0] = r[1] = 0; return; }
@@ -527,24 +527,24 @@ static void h_msgSend(uint32_t *r)
     struct method *m = lookup(c, sel_of(r[1]));
     static int trace = -1;
     if (trace < 0) trace = getenv("LUNARIA_TRACE_IOS_CALLS") != NULL;
-    if (trace) fprintf(stderr, "[send] %c[%s %s] self=%#x a=%#x,%#x lr=%#x %s\n", c && c->meta ? '+' : '-', c ? c->name : "?", gstr(r[1]), self, r[2], r[3], r[14], m ? (m->imp ? "guest" : "host") : "MISSING");
+    if (trace) fprintf(stderr, "[send] %c[%s %s] self=%#x a=%#x,%#x lr=%#x %s\n", c && c->meta ? '+' : '-', c ? c->name : "?", gstr(r[1]), self, (unsigned)r[2], (unsigned)r[3], (unsigned)r[14], m ? (m->imp ? "guest" : "host") : "MISSING");
     if (!m) { unrecognized(r, c, "objc_msgSend"); return; }
     if (m->imp) ios_host_jump(m->imp);
     else m->fn(r);
 }
 
 /* Struct return: r0 = result pointer, r1 = self, r2 = _cmd. */
-static void h_msgSend_stret(uint32_t *r)
+static void h_msgSend_stret(ios_reg *r)
 {
     uint32_t self = r[1];
     if (!self) return;
     struct cls *c = cls_find(arm_exec_read32(self));
     struct method *m = lookup(c, sel_of(r[2]));
-    if (getenv("LUNARIA_TRACE_IOS_CALLS")) fprintf(stderr, "[send] stret %c[%s %s] self=%#x lr=%#x %s\n", c && c->meta ? '+' : '-', c ? c->name : "?", gstr(r[2]), self, r[14], m ? (m->imp ? "guest" : "host") : "MISSING");
-    if (!m) { uint32_t s[16]; memcpy(s, r, sizeof s); s[0] = s[1]; s[1] = s[2];
+    if (getenv("LUNARIA_TRACE_IOS_CALLS")) fprintf(stderr, "[send] stret %c[%s %s] self=%#x lr=%#x %s\n", c && c->meta ? '+' : '-', c ? c->name : "?", gstr(r[2]), self, (unsigned)r[14], m ? (m->imp ? "guest" : "host") : "MISSING");
+    if (!m) { ios_reg s[16]; memcpy(s, r, sizeof s); s[0] = s[1]; s[1] = s[2];
               unrecognized(s, c, "objc_msgSend_stret"); return; }
     if (m->imp) { ios_host_jump(m->imp); return; }
-    uint32_t s[16];
+    ios_reg s[16];
     memcpy(s, r, sizeof s);
     s[12] = r[0];
     s[0] = r[1]; s[1] = r[2]; s[2] = r[3];
@@ -554,7 +554,7 @@ static void h_msgSend_stret(uint32_t *r)
 }
 
 /* objc_super {receiver, class}; Super2 starts at the superclass of that class. */
-static void h_msgSendSuper2(uint32_t *r)
+static void h_msgSendSuper2(ios_reg *r)
 {
     uint32_t sup = r[0];
     struct cls *start = cls_find(arm_exec_read32(sup + 4));
@@ -585,7 +585,7 @@ uint32_t ios_objc_send(uint32_t obj, const char *sel, uint32_t a, uint32_t b, ui
     }
     uint32_t selp = ios_objc_sel(sel);
     if (m->imp) return arm_exec_a32_call(m->imp, obj, selp, a, b, (uint32_t[]){c}, 1);
-    uint32_t regs[16] = { obj, selp, a, b };
+    ios_reg regs[16] = { obj, selp, a, b };
     uint32_t stack = arm_exec_calloc(4);
     if (!stack) return 0;
     arm_exec_write32(stack,c);
@@ -597,50 +597,50 @@ uint32_t ios_objc_send(uint32_t obj, const char *sel, uint32_t a, uint32_t b, ui
 
 /* ---- C API ---------------------------------------------------------------- */
 
-static void h_retain(uint32_t *r) { ios_objc_retain(r[0]); }
-static void h_release(uint32_t *r) { ios_objc_release(r, r[0]); }
-static void h_autorelease(uint32_t *r) { ios_objc_autorelease(r[0]); }
-static void h_pool_push(uint32_t *r) { r[0] = pool_push(); }
-static void h_pool_pop(uint32_t *r) { pool_pop(r[0]); }
-static void h_store_strong(uint32_t *r)   /* (id *slot, id value) */
+static void h_retain(ios_reg *r) { ios_objc_retain(r[0]); }
+static void h_release(ios_reg *r) { ios_objc_release(r, r[0]); }
+static void h_autorelease(ios_reg *r) { ios_objc_autorelease(r[0]); }
+static void h_pool_push(ios_reg *r) { r[0] = pool_push(); }
+static void h_pool_pop(ios_reg *r) { pool_pop(r[0]); }
+static void h_store_strong(ios_reg *r)   /* (id *slot, id value) */
 {
     uint32_t old = arm_exec_read32(r[0]);
     ios_objc_retain(r[1]);
     arm_exec_write32(r[0], r[1]);
     ios_objc_release(r, old);
 }
-static void h_sel_getUid(uint32_t *r) { r[0] = ios_objc_sel(gstr(r[0])); }
-static void h_zero(uint32_t *r) { r[0] = 0; }
-static void h_getClass(uint32_t *r) { r[0] = ios_objc_class(gstr(r[0])); }
-static void h_getMetaClass(uint32_t *r)
+static void h_sel_getUid(ios_reg *r) { r[0] = ios_objc_sel(gstr(r[0])); }
+static void h_zero(ios_reg *r) { r[0] = 0; }
+static void h_getClass(ios_reg *r) { r[0] = ios_objc_class(gstr(r[0])); }
+static void h_getMetaClass(ios_reg *r)
 {
     struct name_entry *e = name_find(gstr(r[0]));
     r[0] = e ? e->meta->addr : 0;
 }
-static void h_object_getClass(uint32_t *r) { r[0] = r[0] ? arm_exec_read32(r[0]) : 0; }
-static void h_class_getName(uint32_t *r)
+static void h_object_getClass(ios_reg *r) { r[0] = r[0] ? arm_exec_read32(r[0]) : 0; }
+static void h_class_getName(ios_reg *r)
 {
     struct cls *c = cls_find(r[0]);
     r[0] = c ? arm_exec_strdup(c->name) : 0;
 }
-static void h_class_getSuperclass(uint32_t *r)
+static void h_class_getSuperclass(ios_reg *r)
 {
     struct cls *c = cls_find(r[0]);
     r[0] = c && c->super ? c->super->addr : 0;
 }
-static void h_class_respondsToSelector(uint32_t *r)
+static void h_class_respondsToSelector(ios_reg *r)
 {
     r[0] = lookup(cls_find(r[0]), sel_of(r[1])) != NULL;
 }
 /* Property accessors synthesised by the compiler: (self, _cmd, offset, atomic[, ...]). */
-static void h_getProperty(uint32_t *r)
+static void h_getProperty(ios_reg *r)
 {
     uint32_t v = arm_exec_read32(r[0] + r[2]);
     ios_objc_retain(v);
     ios_objc_autorelease(v);
     r[0] = v;
 }
-static void set_property(uint32_t *r, int copy)
+static void set_property(ios_reg *r, int copy)
 {
     uint32_t slot = r[0] + r[2], old = arm_exec_read32(slot), value = r[3];
     if (copy) value = ios_objc_send(value, "copy", 0, 0, 0);
@@ -649,14 +649,14 @@ static void set_property(uint32_t *r, int copy)
     ios_objc_release(r, old);
 }
 /* (self, _cmd, offset, new, atomic, shouldCopy) */
-static void h_setProperty(uint32_t *r) { set_property(r, arm_exec_read32(r[13]) != 0); }
-static void h_setProperty_copy(uint32_t *r) { set_property(r, 1); }
-static void h_setProperty_plain(uint32_t *r) { set_property(r, 0); }
+static void h_setProperty(ios_reg *r) { set_property(r, arm_exec_read32(r[13]) != 0); }
+static void h_setProperty_copy(ios_reg *r) { set_property(r, 1); }
+static void h_setProperty_plain(ios_reg *r) { set_property(r, 0); }
 
 
 /* ---- reflection ------------------------------------------------------------------- */
 
-static void h_class_getInstanceSize(uint32_t *r)
+static void h_class_getInstanceSize(ios_reg *r)
 {
     struct cls *c = cls_find(r[0]);
     r[0] = c ? c->instance_size : 0;
@@ -675,21 +675,21 @@ static uint32_t find_ivar(struct cls *c, const char *name)
     }
     return 0;
 }
-static void h_class_getInstanceVariable(uint32_t *r) { r[0] = find_ivar(cls_find(r[0]), gstr(r[1])); }
-static void h_ivar_getName(uint32_t *r) { r[0] = arm_exec_read32(r[0] + 4); }
-static void h_ivar_getOffset(uint32_t *r) { r[0] = arm_exec_read32(arm_exec_read32(r[0])); }
-static void h_object_getIvar(uint32_t *r) { r[0] = arm_exec_read32(r[0] + arm_exec_read32(arm_exec_read32(r[1]))); }
-static void h_object_setIvar(uint32_t *r) { arm_exec_write32(r[0] + arm_exec_read32(arm_exec_read32(r[1])), r[2]); }
-static void h_object_setClass(uint32_t *r)
+static void h_class_getInstanceVariable(ios_reg *r) { r[0] = find_ivar(cls_find(r[0]), gstr(r[1])); }
+static void h_ivar_getName(ios_reg *r) { r[0] = arm_exec_read32(r[0] + 4); }
+static void h_ivar_getOffset(ios_reg *r) { r[0] = arm_exec_read32(arm_exec_read32(r[0])); }
+static void h_object_getIvar(ios_reg *r) { r[0] = arm_exec_read32(r[0] + arm_exec_read32(arm_exec_read32(r[1]))); }
+static void h_object_setIvar(ios_reg *r) { arm_exec_write32(r[0] + arm_exec_read32(arm_exec_read32(r[1])), r[2]); }
+static void h_object_setClass(ios_reg *r)
 {
     uint32_t old = arm_exec_read32(r[0]);
     arm_exec_write32(r[0], r[1]);
     r[0] = old;
 }
-static void h_class_isMetaClass(uint32_t *r) { struct cls *c = cls_find(r[0]); r[0] = c && c->meta; }
+static void h_class_isMetaClass(ios_reg *r) { struct cls *c = cls_find(r[0]); r[0] = c && c->meta; }
 
 /* Method handles handed to the app: {sel, types, imp, class}. */
-static void h_class_getInstanceMethod(uint32_t *r)
+static void h_class_getInstanceMethod(ios_reg *r)
 {
     struct cls *c = cls_find(r[0]);
     uint32_t id = sel_of(r[1]);
@@ -703,21 +703,21 @@ static void h_class_getInstanceMethod(uint32_t *r)
     arm_exec_write32(cell + 12, c->addr);
     r[0] = cell;
 }
-static void h_method_setImplementation(uint32_t *r)
+static void h_method_setImplementation(ios_reg *r)
 {
     uint32_t old = arm_exec_read32(r[0] + 8);
     arm_exec_write32(r[0] + 8, r[1]);
     method_put(arm_exec_read32(r[0] + 12), sel_of(arm_exec_read32(r[0])), r[1], NULL);
     r[0] = old;
 }
-static void h_class_addMethod(uint32_t *r)      /* (cls, sel, imp, types) */
+static void h_class_addMethod(ios_reg *r)      /* (cls, sel, imp, types) */
 {
     uint32_t id = sel_of(r[1]);
     if (method_find(r[0], id)) { r[0] = 0; return; }
     method_put(r[0], id, r[2], NULL);
     r[0] = 1;
 }
-static void h_class_replaceMethod(uint32_t *r)
+static void h_class_replaceMethod(ios_reg *r)
 {
     uint32_t id = sel_of(r[1]);
     struct method *m = method_find(r[0], id);
@@ -725,15 +725,15 @@ static void h_class_replaceMethod(uint32_t *r)
     method_put(r[0], id, r[2], NULL);
     r[0] = old;
 }
-static void h_one(uint32_t *r) { r[0] = 1; }
+static void h_one(ios_reg *r) { r[0] = 1; }
 /* methodForSelector: / instanceMethodForSelector: give an IMP the app can call. */
 static uint32_t imp_for(struct cls *c, uint32_t sel)
 {
     struct method *m = lookup(c, sel_of(sel));
     return !m ? 0 : m->imp ? m->imp : ios_host_make_stub(m->fn);
 }
-static void m_methodForSelector(uint32_t *r) { r[0] = imp_for(cls_find(arm_exec_read32(r[0])), r[2]); }
-static void m_instanceMethodForSelector(uint32_t *r) { r[0] = imp_for(cls_find(r[0]), r[2]); }
+static void m_methodForSelector(ios_reg *r) { r[0] = imp_for(cls_find(arm_exec_read32(r[0])), r[2]); }
+static void m_instanceMethodForSelector(ios_reg *r) { r[0] = imp_for(cls_find(r[0]), r[2]); }
 
 static const struct { const char *name; ios_host_fn fn; } functions[] = {
     { "_objc_msgSend", h_msgSend },

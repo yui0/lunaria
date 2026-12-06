@@ -1665,6 +1665,10 @@ size_t luna_os_page_size(void);
 /* One low-bit residency result per host page in [addr, addr + len).
  * addr must be host-page aligned; an unmapped page fails with ENOMEM. */
 int luna_os_residency(void *addr, size_t len, unsigned char *vector);
+/* Bytes of [addr, addr + len) that are resident.  Unlike luna_os_residency this
+ * does not produce a per-page vector, so its cost does not grow with the length
+ * of the range: a procfs reader may ask for a 4 GiB window many times a second. */
+size_t luna_os_resident_bytes(void *addr, size_t len);
 /* Lock committed pages, or unlock them when unlock is nonzero. */
 int luna_os_memory_lock(void *addr, size_t len, int unlock);
 /* Advice uses Android/Linux MADV_* values, regardless of host constants. */

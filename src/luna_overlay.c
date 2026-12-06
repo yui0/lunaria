@@ -39,6 +39,7 @@
 #include "lunaria_os.h"
 #include "dvm/dvm.h"
 #include "arm_exec.h"
+#include "jvm/jvm.h"
 
 #include <math.h>
 #include <pthread.h>
@@ -2810,7 +2811,7 @@ static void settings_load(void)
     struct menu_setting *v = &g_settings[i];
     if (!g_settings_loaded) {
       const char *env = getenv(v->key);
-      v->initial = env ? atoi(env) : i == 0 ? 6144 : i == 1 ? 4 : 0;
+      v->initial = env ? atoi(env) : i == 0 ? 6144 : i == 1 ? (int)lunaria_cpu_count() : 0;
     }
     v->value = v->initial;
   }
@@ -3113,7 +3114,8 @@ static int menu_sub_rows(struct menu_buf *b)
       char label[32];
       snprintf(id, sizeof id, "dpi-%zu", i);
       snprintf(label, sizeof label, "%d DPI", dpi_choices[i]);
-      y += menu_item(b, id, dpi_choices[i] ? label : "Automatic (device default)",
+      if (!dpi_choices[i]) snprintf(label, sizeof label, "Automatic (now %d DPI)", lunaria_screen()->density);
+      y += menu_item(b, id, label,
                      dpi == dpi_choices[i], NULL);
     }
     y += menu_item(b, NULL, "Applies on restart", false, NULL);
@@ -3145,7 +3147,7 @@ static int menu_sub_rows(struct menu_buf *b)
       char label[32];
       snprintf(id, sizeof id, "ae-%d", counts[i]);
       if (counts[i]) snprintf(label, sizeof label, "%d", counts[i]);
-      else snprintf(label, sizeof label, "Automatic (by core count)");
+      else snprintf(label, sizeof label, "Automatic (now %u)", arm_exec_engine_count());
       y += menu_item(b, id, label, cur == counts[i], NULL);
     }
     y += menu_sep(b);
@@ -3212,6 +3214,7 @@ static int menu_sub_rows(struct menu_buf *b)
     y += menu_item(b, NULL, installed ? "Play services installed" : "Play services not installed", false, NULL);
     y += menu_item(b, NULL, luna_apk_google_package_installed("com.android.vending") ? "Play Store installed" : "Play Store missing", false, NULL);
     y += menu_item(b, NULL, luna_apk_google_package_installed("com.google.android.gsf") ? "Services Framework installed" : "Services Framework missing", false, NULL);
+    y += menu_item(b, "google-off", "Do not use Google services", !luna_google_services_enabled(), NULL);
     y += menu_item(b, busy ? NULL : "google-install", "Install Google APK / XAPK...", false, NULL);
     y += menu_item(b, installed && !busy ? "google-new" : NULL, "Sign in to a new environment...", false, NULL);
     y += menu_item(b, installed && !busy ? "google-signin" : NULL, "Sign in to selected environment...", false, NULL);
@@ -3272,7 +3275,12 @@ static void menu_publish_locked(void)
       char id[32], value[32];
       snprintf(id, sizeof id, "setting-%zu", i);
       snprintf(value, sizeof value, "%d", g_settings[i].value);
-      menu_item(&doc, id, g_settings[i].label, false, g_settings[i].value ? value : "Automatic");
+      if (!g_settings[i].value) {
+        if (!strcmp(g_settings[i].key, "LUNARIA_A64_ENGINES")) snprintf(value, sizeof value, "Auto (%u)", arm_exec_engine_count());
+        else if (!strcmp(g_settings[i].key, "LUNARIA_DPI")) snprintf(value, sizeof value, "Auto (%d)", lunaria_screen()->density);
+        else snprintf(value, sizeof value, "Automatic");
+      }
+      menu_item(&doc, id, g_settings[i].label, false, value);
     }
     char resolution[32];
     int rw = g_menu_w, rh = g_menu_h;
@@ -3929,6 +3937,14 @@ static void menu_clicked(const char *id)
       menu_notice_locked(vulkan ? "Vulkan selected: restart the app"
                          : "OpenGL ES selected: restart the app");
     } else menu_notice_locked("Cannot save graphics settings");
+    keep_open = true;
+  } else if (!strcmp(id, "google-off")) {
+    const bool off = luna_google_services_enabled();   /* toggle */
+    if (menu_conf_write("LUNARIA_GOOGLE_SERVICES", off ? "0" : "1", false)) {
+      luna_os_setenv("LUNARIA_GOOGLE_SERVICES", off ? "0" : "1", 1);
+      menu_notice_locked(off ? "Google services off: restart the app"
+                         : "Google services on: restart the app");
+    } else menu_notice_locked("Cannot save Google services setting");
     keep_open = true;
   } else if (!strcmp(id, "glid-device") || !strcmp(id, "glid-host")) {
     const int host = !strcmp(id, "glid-host");

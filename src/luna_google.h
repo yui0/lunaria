@@ -25,6 +25,14 @@ static inline bool luna_google_profile_valid(const char *name)
   }
   return true;
 }
+/* LUNARIA_GOOGLE_SERVICES=0 runs the app as on a device without Google Mobile Services:
+ * no Play services / Play Store / Services Framework package is visible and no host
+ * process is ever started for them. */
+static inline bool luna_google_services_enabled(void)
+{
+  const char *v = getenv("LUNARIA_GOOGLE_SERVICES");
+  return !(v && (!strcmp(v, "0") || !strcmp(v, "off") || !strcmp(v, "false") || !strcmp(v, "no")));
+}
 static inline const char *luna_google_profile_current(void)
 {
   const char *profile = getenv("LUNARIA_GMS_PROFILE");

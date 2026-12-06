@@ -267,7 +267,7 @@ struct verdict {
   uint64_t hash, expires, generation;
   char path[SYM_PATH];
 };
-static struct verdict verdicts[2][VERDICT_SLOTS];
+static struct verdict verdicts[3][VERDICT_SLOTS];
 static void verdicts_changed(void) {
   ++verdict_generation;
   verdict_dirty=1;
@@ -451,6 +451,41 @@ static int sym_text(const char *metadata,char *target,size_t cap)
   target[have]=0;
   return 1;
 }
+/* 1 when the directory holding path has no link metadata in it at all, so a
+ * name missing from it cannot be a link either and its ".sym.<name>" file need
+ * not be looked for.  A game probing hundreds of names that do not exist (every
+ * alternative location of a file it is about to load) otherwise costs a stat
+ * and a failed open apiece on the slowest filesystem the data may live on.
+ * Kept like the other verdicts: thrown away by anything here that creates or
+ * removes a link, and by the time limit for a change made behind our back. */
+static int sym_dir_has_no_links(const char *path)
+{
+  const char *slash=strrchr(path,'/');
+  if (!slash || slash==path || (size_t)(slash-path)>=SYM_PATH) return 0;
+  char dirpath[SYM_PATH];
+  memcpy(dirpath,path,(size_t)(slash-path));
+  dirpath[slash-path]=0;
+  if (verdict_known(2,dirpath)) return 1;
+  luna_directory *dir=luna_directory_open(dirpath);
+  if (!dir) return 0;
+  int complete=1,found=0;
+  unsigned seen=0;
+  luna_directory_entry *entry;
+  while ((entry=luna_directory_read(dir))) {
+    if (++seen>16384u) {
+      complete=0;
+      break;
+    }
+    if (!strncmp(entry->d_name,".sym.",5) || !strncmp(entry->d_name,".sym-stage-",11)) {
+      found=1;
+      break;
+    }
+  }
+  luna_directory_close(dir);
+  if (!complete || found) return 0;
+  verdict_remember(2,dirpath);
+  return 1;
+}
 static int sym_probe(const char *path,char *metadata,char *target)
 {
   luna_file_info info;
@@ -463,6 +498,10 @@ static int sym_probe(const char *path,char *metadata,char *target)
     return 0;
   }
   if (errno!=ENOENT && errno!=ENOTDIR) return -1;
+  if (errno==ENOENT && sym_dir_has_no_links(path)) {
+    (void)sym_name(path,metadata,SYM_PATH);
+    return 0;
+  }
   if (sym_name(path,metadata,SYM_PATH)) return 0;
   int link=sym_text(metadata,target,SYM_PATH);
   if (link==0) verdict_remember(1,path);

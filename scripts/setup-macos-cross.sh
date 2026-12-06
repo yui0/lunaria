@@ -35,11 +35,57 @@ if ! command -v "${MAC_CC:-oa64-clang}" >/dev/null && [[ -z ${MAC_CC:-} ]]; then
         install_host_packages "clang lld llvm" "clang lld llvm"
         break
     done
+    # The first clang on PATH may be llvm-mingw's (no ld64.lld next to it), so
+    # search every place Debian/Ubuntu/Fedora put the Mach-O linker.
+    mac_linker=""
+    no_lto=""
+    clang_path=$(realpath "$(command -v clang)")
+    clang_dir=$(dirname "$clang_path")
+    clang_major=$("$clang_path" --version | sed -n 's/.*clang version \([0-9]*\)\..*/\1/p;q')
+    if [[ -n ${LD64_LLD:-} && -x $(command -v "${LD64_LLD%% *}" 2>/dev/null || true) ]]; then
+        mac_linker=$(command -v "${LD64_LLD%% *}")
+    fi
+    if [[ -z $mac_linker ]]; then
+        # -flto makes clang emit its own LLVM's bitcode, and an older lld cannot
+        # read it ("Unknown attribute kind ... Reader: LLVM 18"). Pick an lld whose
+        # major version equals clang's.
+        lld_major() { "$1" --version 2>/dev/null | sed -n 's/^.*LLD \([0-9]*\)\..*/\1/p;q'; }
+        fallback=""
+        # Pin the compiler: the wrapper must not re-resolve clang via PATH later
+        # (llvm-mingw's clang is prepended for Windows builds).
+        for driver in clang clang++; do
+            [[ -x $clang_dir/$driver ]] || fail "$clang_dir/$driver not found"
+        done
+        for cand in "$clang_dir/ld64.lld" "$(command -v "ld64.lld-$clang_major" 2>/dev/null || true)" \
+            "/usr/lib/llvm-$clang_major/bin/ld64.lld" "/usr/lib64/llvm$clang_major/bin/ld64.lld" \
+            "$(command -v ld64.lld 2>/dev/null || true)" \
+            $(compgen -c 'ld64.lld-' | sort -Vu -r) /usr/lib/llvm-*/bin/ld64.lld \
+            /usr/lib64/llvm*/bin/ld64.lld /usr/bin/ld64.lld; do
+            [[ -n $cand ]] || continue
+            cand=$(command -v "$cand" 2>/dev/null || true)
+            [[ -n $cand ]] && "$cand" --version >/dev/null 2>&1 || continue
+            if [[ -z $clang_major || $(lld_major "$cand") == "$clang_major" ]]; then mac_linker=$cand; break; fi
+            [[ -n $fallback ]] || fallback=$cand
+        done
+        # lld is one multi-call binary: next to clang, "lld" can act as ld64.lld.
+        if [[ -z $mac_linker && -x $clang_dir/lld && $(lld_major "$clang_dir/lld") == "$clang_major" ]]; then
+            ln -sfn "$clang_dir/lld" "$host_bin/ld64.lld"
+            mac_linker=$host_bin/ld64.lld
+        fi
+        if [[ -z $mac_linker && -n $fallback ]]; then
+            echo "warning: no ld64.lld matching clang $clang_major; using $fallback (LTO links will fail; install lld-$clang_major or set LD64_LLD)" >&2
+            mac_linker=$fallback
+            # Mismatched lld cannot read this clang's LTO bitcode: emit native
+            # objects instead (-fno-lto after "$@" overrides the Makefile's -flto).
+            no_lto=-fno-lto
+        fi
+    fi
+    [[ -n $mac_linker ]] || fail "missing macOS linker ld64.lld (checked PATH, /usr/lib/llvm-*/bin, versioned ld64.lld-N)"
     for driver in clang clang++; do
         wrapper="$host_bin/arm64-macos-$driver"
         cat >"$tmp/compiler" <<WRAPPER
 #!/bin/sh
-exec $driver --target=arm64-apple-darwin -isysroot "\$SDKROOT" -mmacosx-version-min=13.0 -fuse-ld=lld -Wno-unused-command-line-argument "\$@"
+exec "$clang_dir/$driver" --target=arm64-apple-darwin -isysroot "\$SDKROOT" -mmacosx-version-min=13.0 -fuse-ld=lld --ld-path="$mac_linker" -Wno-unused-command-line-argument "\$@" ${no_lto:-}
 WRAPPER
         chmod +x "$tmp/compiler"
         mv "$tmp/compiler" "$wrapper"

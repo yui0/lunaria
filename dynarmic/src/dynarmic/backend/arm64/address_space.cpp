@@ -6,6 +6,8 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
+#include <mutex>
 
 #include <mcl/bit_cast.hpp>
 
@@ -130,13 +132,43 @@ void AddressSpace::InvalidateBasicBlocks(const tsl::robin_set<IR::LocationDescri
         // and the currently executing block may have references to itself which need to be unlinked.
         RelinkForDescriptor(descriptor, nullptr);
 
+        FastDispatchErase(descriptor);
         block_entries.erase(iter);
     }
 
     ProtectCodeMemory();
 }
 
+void AddressSpace::FastDispatchReset() {
+    if (!fast_dispatch) {
+        return;
+    }
+    for (size_t i = 0; i < FastDispatchSize; i++) {
+        fast_dispatch[i] = {~u64(0), 0};
+    }
+}
+
+void AddressSpace::FastDispatchInsert(IR::LocationDescriptor descriptor, CodePtr entry) {
+    if (!fast_dispatch) {
+        return;
+    }
+    const u64 value = descriptor.Value();
+    fast_dispatch[FastDispatchIndex(value & A64::LocationDescriptor::pc_mask)] = {value, mcl::bit_cast<u64>(entry)};
+}
+
+void AddressSpace::FastDispatchErase(IR::LocationDescriptor descriptor) {
+    if (!fast_dispatch) {
+        return;
+    }
+    const u64 value = descriptor.Value();
+    FastDispatchEntry& slot = fast_dispatch[FastDispatchIndex(value & A64::LocationDescriptor::pc_mask)];
+    if (slot.descriptor == value) {
+        slot = {~u64(0), 0};
+    }
+}
+
 void AddressSpace::ClearCache() {
+    FastDispatchReset();
     block_entries.clear();
     reverse_block_entries.clear();
     block_infos.clear();
@@ -153,6 +185,31 @@ void AddressSpace::DumpDisassembly() const {
 size_t AddressSpace::GetRemainingSize() {
     return code_cache_size - static_cast<size_t>(code.offset());
 }
+
+namespace {
+/* LUNARIA_JIT_MAP=<file>: one line per emitted block, "<host address> <size> <location>",
+ * all hex.  A sampling profiler sees only host addresses inside the code cache; this is the
+ * table that turns them back into guest locations (the PC is the low 56 bits of an A64
+ * location).  Off unless asked for. */
+void LunariaJitMapNote(const void* host, size_t size, u64 location) {
+    static std::mutex lock;
+    static FILE* map = [] {
+        const char* path = std::getenv("LUNARIA_JIT_MAP");
+        return path && *path ? std::fopen(path, "w") : nullptr;
+    }();
+    if (!map) {
+        return;
+    }
+    std::lock_guard<std::mutex> guard(lock);
+    static unsigned pending = 0;
+    std::fprintf(map, "%llx %zx %llx\n", static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(host)),
+                 size, static_cast<unsigned long long>(location));
+    if (++pending >= 64) {
+        pending = 0;
+        std::fflush(map);
+    }
+}
+}  // namespace
 
 EmittedBlockInfo AddressSpace::Emit(IR::Block block) {
     if (GetRemainingSize() < 1024 * 1024) {
@@ -173,6 +230,7 @@ EmittedBlockInfo AddressSpace::Emit(IR::Block block) {
     mem.invalidate(reinterpret_cast<u32*>(block_info.entry_point), block_info.size);
     ProtectCodeMemory();
 
+    LunariaJitMapNote(block_info.entry_point, block_info.size, block.Location().Value());
     RegisterNewBasicBlock(block, block_info);
 
     return block_info;

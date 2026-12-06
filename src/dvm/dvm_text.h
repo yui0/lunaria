@@ -14,6 +14,169 @@
 #include <locale.h>
 #include <fenv.h>
 
+/* Boundary offsets use the CharacterIterator's UTF-16 index space, including
+ * its nonzero begin index. Compute boundaries once when the text changes. */
+struct rt_break_cursor {
+  int begin, end, position;
+  unsigned mask;
+  unsigned char *boundaries;
+};
+
+static void break_cursor_destroy(void *data)
+{
+  struct rt_break_cursor *cursor=data;
+  free(cursor->boundaries);
+  free(cursor);
+}
+
+static const struct rt_field rt_break_fields[]={{"localeTag","Ljava/lang/String;"},F_END};
+
+static bool break_clone(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
+{
+  if(!o_clone(vm,self,args,nargs,out) || !out->l) return false;
+  struct rt_break_cursor *src=dvm__obj(vm,self)->data;
+  if(!src) return true;
+  struct rt_break_cursor *copy=malloc(sizeof *copy);
+  if(copy) {
+    *copy=*src;
+    if(src->boundaries) {
+      size_t size=(size_t)(src->end-src->begin)+1;
+      copy->boundaries=malloc(size);
+      if(!copy->boundaries) { free(copy); copy=NULL; }
+      else memcpy(copy->boundaries,src->boundaries,size);
+    }
+  }
+  if(!copy) {
+    dvm__throw(vm,"java/lang/OutOfMemoryError","BreakIterator clone");
+    return false;
+  }
+  struct dvm_object *obj=dvm__obj(vm,out->l);
+  obj->data=copy;
+  obj->data_destroy=break_cursor_destroy;
+  return true;
+}
+
+static bool break_factory(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
+{
+  (void)self;
+  union dvm_value locale=ARG(0),tag={0};
+  if(!nargs && !loc_getDefault(vm,0,NULL,0,&locale)) return false;
+  if(!locale.l) {
+    dvm__throw(vm,"java/lang/NullPointerException","locale");
+    return false;
+  }
+  if(!loc_toLanguageTag(vm,locale.l,NULL,0,&tag)) return false;
+  dvm_ref ref=dvm_new_object(vm,dvm_find_class(vm,"java/text/BreakIterator"));
+  if(!ref || !dvm_set_field(vm,ref,"localeTag","Ljava/lang/String;",tag)) return false;
+  struct rt_break_cursor *cursor=calloc(1,sizeof *cursor);
+  if(!cursor) {
+    dvm__throw(vm,"java/lang/OutOfMemoryError","BreakIterator");
+    return false;
+  }
+  cursor->mask=!strcmp(builtin_name(),"getCharacterInstance") ? 2 : 1;
+  struct dvm_object *obj=dvm__obj(vm,ref);
+  obj->data=cursor;
+  obj->data_destroy=break_cursor_destroy;
+  RETL(ref);
+}
+
+static bool break_set_text(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
+{
+  dvm_ref text=ARG(0).l;
+  struct rt_text_units units={0};
+  int begin=0;
+  if(!text) {
+    dvm__throw(vm,"java/lang/NullPointerException","text");
+    return false;
+  }
+  if(!strcmp(builtin_sig(),"(Ljava/lang/String;)V")) {
+    if(!text_read_units(vm,text,false,"java/lang/NullPointerException",&units)) return false;
+  } else {
+    union dvm_value first={0},end={0},ch={0};
+    if(!virtual_call(vm,text,"getBeginIndex","()I",&first) ||
+       !virtual_call(vm,text,"getEndIndex","()I",&end)) return false;
+    begin=first.i;
+    if(begin<0 || end.i<begin) {
+      dvm__throw(vm,"java/lang/IllegalArgumentException","CharacterIterator range");
+      return false;
+    }
+    units.length=(size_t)(end.i-begin);
+    units.data=units.owned=calloc(units.length+1,sizeof *units.owned);
+    if(!units.data) goto oom;
+    struct dvm_method *next=dvm_find_method(vm,dvm_object_class(vm,text),"next","()C");
+    if(!next || !virtual_call(vm,text,"first","()C",&ch)) goto fail;
+    for(size_t i=0;i<units.length;++i) {
+      units.owned[i]=(uint16_t)ch.i;
+      if(!dvm_call(vm,next,text,NULL,0,&ch)) goto fail;
+    }
+    if(!virtual_call(vm,text,"first","()C",&ch)) goto fail;
+  }
+  union dvm_value tag={0};
+  if(!dvm_get_field(vm,self,"localeTag","Ljava/lang/String;",&tag)) goto fail;
+  unsigned char *boundaries=malloc(units.length+1);
+  if(!boundaries) goto oom;
+  if(!luna_overlay_text_breaks(units.data,units.length,dvm_string_utf8(vm,tag.l),boundaries)) {
+    free(boundaries);
+    goto oom;
+  }
+  struct rt_break_cursor *cursor=dvm__obj(vm,self)->data;
+  free(cursor->boundaries);
+  cursor->boundaries=boundaries;
+  cursor->position=cursor->begin=begin;
+  cursor->end=begin+(int)units.length;
+  free(units.owned);
+  RETV();
+oom:
+  dvm__throw(vm,"java/lang/OutOfMemoryError","text boundaries");
+fail:
+  free(units.owned);
+  return false;
+}
+
+static bool break_move(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
+{
+  struct rt_break_cursor *c=dvm__obj(vm,self)->data;
+  const char *name=builtin_name();
+  if(!strcmp(name,"first")) RETI(c->position=c->begin);
+  if(!strcmp(name,"last")) RETI(c->position=c->end);
+  if(!strcmp(name,"current")) RETI(c->position);
+  bool boundary=!strcmp(name,"isBoundary");
+  bool offset=boundary || !strcmp(name,"following") || !strcmp(name,"preceding");
+  int steps=!strcmp(name,"previous") || !strcmp(name,"preceding") ? -1 : 1;
+  if(offset) {
+    int at=ARG(0).i;
+    if(at<c->begin || at>c->end) {
+      dvm__throw(vm,"java/lang/IllegalArgumentException","offset %d",at);
+      return false;
+    }
+    c->position=at;
+    if(boundary && (at==c->begin || at==c->end || (c->boundaries[at-c->begin]&c->mask))) RETI(1);
+  } else if(nargs) steps=ARG(0).i;
+  while(steps) {
+    int dir=steps<0 ? -1 : 1;
+    if(c->position==(dir<0 ? c->begin : c->end)) RETI(-1);
+    do {
+      c->position+=dir;
+    } while(c->position!=c->begin && c->position!=c->end &&
+            !(c->boundaries[c->position-c->begin]&c->mask));
+    steps-=dir;
+  }
+  RETI(boundary ? 0 : c->position);
+}
+
+static const struct rt_method rt_break_methods[]={
+  M("clone","()Ljava/lang/Object;",break_clone),
+  SM("getLineInstance","()Ljava/text/BreakIterator;",break_factory),
+  SM("getLineInstance","(Ljava/util/Locale;)Ljava/text/BreakIterator;",break_factory),
+  SM("getCharacterInstance","()Ljava/text/BreakIterator;",break_factory),
+  SM("getCharacterInstance","(Ljava/util/Locale;)Ljava/text/BreakIterator;",break_factory),
+  M("setText","(Ljava/lang/String;)V",break_set_text),
+  M("setText","(Ljava/text/CharacterIterator;)V",break_set_text),
+  M("first","()I",break_move),M("last","()I",break_move),M("current","()I",break_move),
+  M("next","()I",break_move),M("next","(I)I",break_move),M("previous","()I",break_move),
+  M("following","(I)I",break_move),M("preceding","(I)I",break_move),M("isBoundary","(I)Z",break_move),M_END
+};
+
 static const char *const decsym_interfaces[]= {"Ljava/lang/Cloneable;","Ljava/io/Serializable;",NULL};
 
 /* Number formatting uses instance-local symbols, never the host LC_NUMERIC.

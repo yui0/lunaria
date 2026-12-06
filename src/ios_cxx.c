@@ -76,34 +76,34 @@ static void replace_range(uint32_t s, uint32_t pos, uint32_t del, const void *sr
     set_size(s, size - del + n);
 }
 
-static void h_assign(uint32_t *r)          /* assign(const char *) */
+static void h_assign(ios_reg *r)          /* assign(const char *) */
 {
     const char *p = gp(r[1]);
     replace_range(r[0], 0, str_size(r[0]), p, (uint32_t)strlen(p));
 }
-static void h_append(uint32_t *r)          /* append(const char *) */
+static void h_append(ios_reg *r)          /* append(const char *) */
 {
     const char *p = gp(r[1]);
     replace_range(r[0], str_size(r[0]), 0, p, (uint32_t)strlen(p));
 }
-static void h_append_n(uint32_t *r)        /* append(const char *, size_t) */
+static void h_append_n(ios_reg *r)        /* append(const char *, size_t) */
 {
     replace_range(r[0], str_size(r[0]), 0, gp(r[1]), r[2]);
 }
-static void h_insert(uint32_t *r)          /* insert(pos, const char *) */
+static void h_insert(ios_reg *r)          /* insert(pos, const char *) */
 {
     const char *p = gp(r[2]);
     replace_range(r[0], r[1], 0, p, (uint32_t)strlen(p));
 }
-static void h_insert_n(uint32_t *r)        /* insert(pos, const char *, n) */
+static void h_insert_n(ios_reg *r)        /* insert(pos, const char *, n) */
 {
     replace_range(r[0], r[1], 0, gp(r[2]), r[3]);
 }
-static void h_erase(uint32_t *r)           /* erase(pos, n) */
+static void h_erase(ios_reg *r)           /* erase(pos, n) */
 {
     replace_range(r[0], r[1], r[2], "", 0);
 }
-static void h_resize(uint32_t *r)          /* resize(n, char) */
+static void h_resize(ios_reg *r)          /* resize(n, char) */
 {
     uint32_t s = r[0], n = r[1], size = str_size(s);
     if (n > size) {
@@ -113,16 +113,16 @@ static void h_resize(uint32_t *r)          /* resize(n, char) */
         free(fill);
     } else set_size(s, n);
 }
-static void h_dtor(uint32_t *r)
+static void h_dtor(ios_reg *r)
 {
     if (is_long(r[0])) arm_exec_free(arm_exec_read32(r[0] + 8));
 }
-static void h_assign_str(uint32_t *r)      /* operator=(const string &) */
+static void h_assign_str(ios_reg *r)      /* operator=(const string &) */
 {
     uint32_t dst = r[0], src = r[1];
     if (dst != src) replace_range(dst, 0, str_size(dst), gp(str_data(src)), str_size(src));
 }
-static void h_find_char(uint32_t *r)       /* find(char, pos) */
+static void h_find_char(ios_reg *r)       /* find(char, pos) */
 {
     uint32_t s = r[0], pos = r[2], n = str_size(s);
     const char *d = gp(str_data(s));
@@ -130,7 +130,7 @@ static void h_find_char(uint32_t *r)       /* find(char, pos) */
     while (i < n && d[i] != (char)r[1]) i++;
     r[0] = i < n ? i : 0xffffffffu;
 }
-static void h_compare(uint32_t *r)         /* compare(const char *) */
+static void h_compare(ios_reg *r)         /* compare(const char *) */
 {
     uint32_t s = r[0];
     const char *p = gp(r[1]);
@@ -139,7 +139,7 @@ static void h_compare(uint32_t *r)         /* compare(const char *) */
     if (!c) c = strlen(p) > n ? -1 : 0;
     r[0] = (uint32_t)(c < 0 ? -1 : c > 0);
 }
-static void h_compare_range(uint32_t *r)   /* compare(pos, n, const char *, n2) */
+static void h_compare_range(ios_reg *r)   /* compare(pos, n, const char *, n2) */
 {
     uint32_t s = r[0], pos = r[1], n = r[2], size = str_size(s);
     if (pos > size) pos = size;
@@ -150,9 +150,9 @@ static void h_compare_range(uint32_t *r)   /* compare(pos, n, const char *, n2) 
     if (!c) c = n < n2 ? -1 : n > n2;
     r[0] = (uint32_t)(c < 0 ? -1 : c > 0);
 }
-static void h_throw(uint32_t *r)
+static void h_throw(ios_reg *r)
 {
-    fprintf(stderr, "[ios] std::length_error thrown from lr=%#x\n", r[14]);
+    fprintf(stderr, "[ios] std::length_error thrown from lr=%#x\n", (unsigned)r[14]);
     ios_host_jump(0xffffffffu);
 }
 
@@ -196,20 +196,20 @@ static uint32_t cow_copy(uint32_t data)
     if (copy && len) memcpy(gp(copy), gp(data), len);
     return copy;
 }
-static void cow_ctor(uint32_t *r)
+static void cow_ctor(ios_reg *r)
 {
     uint32_t len = strlen(gp(r[1])), data = cow_new(len, len);
     if (!data) { h_throw(r); return; }
     if (len) memcpy(gp(data), gp(r[1]), len);
     arm_exec_write32(r[0], data);
 }
-static void cow_copy_ctor(uint32_t *r)
+static void cow_copy_ctor(ios_reg *r)
 {
     uint32_t copy = cow_copy(arm_exec_read32(r[1]));
     if (!copy) { h_throw(r); return; }
     arm_exec_write32(r[0], copy);
 }
-static void cow_assign(uint32_t *r)
+static void cow_assign(ios_reg *r)
 {
     uint32_t old = arm_exec_read32(r[0]), src = arm_exec_read32(r[1]);
     if (old == src) return;
@@ -218,7 +218,7 @@ static void cow_assign(uint32_t *r)
     cow_drop(old);
     arm_exec_write32(r[0], copy);
 }
-static void cow_assign_bytes(uint32_t *r)
+static void cow_assign_bytes(ios_reg *r)
 {
     uint32_t old = arm_exec_read32(r[0]), n = r[2];
     if (old != cow_empty() && (int32_t)arm_exec_read32(old - 4) <= 0 && n <= arm_exec_read32(old - 8)) {
@@ -234,8 +234,8 @@ static void cow_assign_bytes(uint32_t *r)
     arm_exec_write32(r[0], data);
     cow_drop(old);
 }
-static void cow_destroy(uint32_t *r) { if (r[0] + 12 != cow_empty()) arm_exec_free(r[0]); }
-static void cow_compare(uint32_t *r)
+static void cow_destroy(ios_reg *r) { if (r[0] + 12 != cow_empty()) arm_exec_free(r[0]); }
+static void cow_compare(ios_reg *r)
 {
     uint32_t data = arm_exec_read32(r[0]), n = arm_exec_read32(data - 12);
     const char *other = gp(r[1]);
@@ -243,7 +243,7 @@ static void cow_compare(uint32_t *r)
     int cmp = memcmp(gp(data), other, len < n ? len : n);
     r[0] = cmp ? cmp : (n > len) - (n < len);
 }
-static void cow_reserve(uint32_t *r)
+static void cow_reserve(ios_reg *r)
 {
     uint32_t old = arm_exec_read32(r[0]), len = arm_exec_read32(old - 12);
     uint32_t size = r[1] < len ? len : r[1];
@@ -254,7 +254,7 @@ static void cow_reserve(uint32_t *r)
     cow_drop(old);
     arm_exec_write32(r[0], data);
 }
-static void cow_mutate(uint32_t *r)
+static void cow_mutate(ios_reg *r)
 {
     uint32_t old = arm_exec_read32(r[0]), len = arm_exec_read32(old - 12);
     uint32_t pos = r[1], del = r[2], add = r[3];
@@ -278,7 +278,7 @@ static void cow_mutate(uint32_t *r)
 }
 
 /* GNU list nodes are a circular pair of guest next/prev pointers. */
-static void list_hook(uint32_t *r)
+static void list_hook(ios_reg *r)
 {
     uint32_t node = r[0], pos = r[1], prev = arm_exec_read32(pos + 4);
     arm_exec_write32(node, pos);
@@ -286,7 +286,7 @@ static void list_hook(uint32_t *r)
     arm_exec_write32(prev, node);
     arm_exec_write32(pos + 4, node);
 }
-static void list_unhook(uint32_t *r)
+static void list_unhook(ios_reg *r)
 {
     uint32_t next = arm_exec_read32(r[0]), prev = arm_exec_read32(r[0] + 4);
     arm_exec_write32(prev, next);

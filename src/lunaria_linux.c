@@ -237,6 +237,15 @@ void *luna_os_map_anon(void *want, size_t len, int replace, int shared)
   }
   int flags = (shared ? MAP_SHARED : MAP_PRIVATE) | MAP_ANONYMOUS | MAP_NORESERVE;
   if (replace) flags |= MAP_FIXED;
+#ifdef MAP_FIXED_NOREPLACE
+  /* The guest VM already chose a gap. Linux may round a large anonymous
+   * hint up for huge pages, miss that gap, and return a host-side address. */
+  if (want && !replace) {
+    void *p = mmap(want, len, PROT_READ | PROT_WRITE,
+                   flags | MAP_FIXED_NOREPLACE, -1, 0);
+    if (p != MAP_FAILED) return p;
+  }
+#endif
   void *p = mmap(want, len, PROT_READ | PROT_WRITE, flags, -1, 0);
   return p == MAP_FAILED ? NULL : p;
 }
@@ -328,6 +337,20 @@ int luna_os_memory_lock(void *addr, size_t len, int unlock)
 int luna_os_residency(void *addr, size_t len, unsigned char *vector)
 {
   return mincore(addr, len, vector);
+}
+
+size_t luna_os_resident_bytes(void *addr, size_t len)
+{
+  const size_t page = luna_os_page_size();
+  const size_t chunk = (size_t)64 << 20;
+  unsigned char vec[(64u << 20) / 4096u];
+  size_t pages = 0;
+  for (size_t at = 0; at < len; at += chunk) {
+    const size_t n = len - at < chunk ? len - at : chunk;
+    if (mincore((char *)addr + at, n, vec) != 0) continue;
+    for (size_t i = 0; i < (n + page - 1) / page; ++i) pages += vec[i] & 1u;
+  }
+  return pages * page;
 }
 
 /* ---- anonymous shared memory ------------------------------------------- */

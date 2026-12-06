@@ -198,6 +198,15 @@ static plist_t ios_main_manifest, ios_shared_preference_writes;
 #include "ios_metal.h"
 extern int64_t ios_metal_call(uint64_t op, uint64_t args);
 #include "ios_host.h"
+
+/* Handlers written against ARMv7 registers, offered to the host-function table (which passes ios_reg). */
+#define IOS_NARROW(name) static void name##_wide(ios_reg *r) \
+{ \
+    uint32_t narrow[16]; \
+    for (unsigned i = 0; i < 16; i++) narrow[i] = (uint32_t)r[i]; \
+    name(narrow); \
+    for (unsigned i = 0; i < 16; i++) r[i] = narrow[i]; \
+}
 #include "ios_objc.h"
 extern void ios_foundation_init(void);
 extern void ios_uikit_init(void);
@@ -1362,10 +1371,13 @@ static void mach_dladdr(uint32_t *r)
     r[0] = 1;
 }
 static void mach_sysctl32(uint32_t *);
+IOS_NARROW(mach_host_port) IOS_NARROW(mach_host_page_size) IOS_NARROW(mach_host_statistics) IOS_NARROW(mach_dladdr)
+IOS_NARROW(mach_task_info) IOS_NARROW(mach_task_threads) IOS_NARROW(mach_thread_info)
+IOS_NARROW(mach_vm_deallocate32) IOS_NARROW(mach_port_deallocate32) IOS_NARROW(mach_sysctl32)
 static void ios_mach_imports(void)
 {
     static const char *const names[] = { "_mach_host_self", "_host_page_size", "_host_statistics", "_dladdr", "_task_info", "_task_threads", "_thread_info", "_vm_deallocate", "_mach_port_deallocate", "_sysctl" };
-    static const ios_host_fn_t functions[] = { mach_host_port, mach_host_page_size, mach_host_statistics, mach_dladdr, mach_task_info, mach_task_threads, mach_thread_info, mach_vm_deallocate32, mach_port_deallocate32, mach_sysctl32 };
+    static const ios_host_fn_t functions[] = { mach_host_port_wide, mach_host_page_size_wide, mach_host_statistics_wide, mach_dladdr_wide, mach_task_info_wide, mach_task_threads_wide, mach_thread_info_wide, mach_vm_deallocate32_wide, mach_port_deallocate32_wide, mach_sysctl32_wide };
     ios_host_add_functions(names, functions, sizeof names / sizeof *names);
 }
 
@@ -2007,10 +2019,12 @@ static void file_setxattr32(uint32_t *r)
     file_result32(r, -45);
 #endif
 }
+IOS_NARROW(file_open32) IOS_NARROW(file_close32) IOS_NARROW(file_read32) IOS_NARROW(file_write32)
+IOS_NARROW(file_lseek32) IOS_NARROW(file_setxattr32)
 static void ios_file_imports(void)
 {
     static const char *const names[] = { "_open", "_close", "_read", "_write", "_lseek", "_setxattr" };
-    static const ios_host_fn_t funcs[] = { file_open32, file_close32, file_read32, file_write32, file_lseek32, file_setxattr32 };
+    static const ios_host_fn_t funcs[] = { file_open32_wide, file_close32_wide, file_read32_wide, file_write32_wide, file_lseek32_wide, file_setxattr32_wide };
     ios_host_add_functions(names, funcs, sizeof names / sizeof *names);
 }
 
@@ -5355,6 +5369,668 @@ static int ios_map_commpage(void)
                                       sizeof page, 1, page, sizeof page, 0);
 }
 
+/* Apps linked for iOS 15+ carry LC_DYLD_CHAINED_FIXUPS, which the iOS 10/11
+ * dyld in the shared-cache root cannot read.  Rewrite such an arm64 image into
+ * the equivalent LC_DYLD_INFO_ONLY form: chain slots become plain rebased
+ * pointers and the rebase/bind opcodes are appended to __LINKEDIT.  Returns the
+ * (possibly reallocated) image, or NULL on a malformed one. */
+struct ios_buf { uint8_t *p; size_t n, cap; };
+
+static int ios_buf_put(struct ios_buf *b, const void *d, size_t n)
+{
+    if (b->n+n > b->cap) {
+        size_t cap = b->cap ? b->cap*2 : 4096;
+        while (cap < b->n+n) cap *= 2;
+        uint8_t *p = realloc(b->p, cap);
+        if (!p) return -1;
+        b->p = p; b->cap = cap;
+    }
+    memcpy(b->p+b->n, d, n);
+    b->n += n;
+    return 0;
+}
+static int ios_buf_u8(struct ios_buf *b, unsigned v) { uint8_t c = v; return ios_buf_put(b,&c,1); }
+static int ios_buf_uleb(struct ios_buf *b, uint64_t v)
+{
+    do { unsigned c = v & 127; v >>= 7; if (ios_buf_u8(b, c | (v ? 128 : 0))) return -1; } while (v);
+    return 0;
+}
+static int ios_buf_sleb(struct ios_buf *b, int64_t v)
+{
+    for (;;) {
+        unsigned c = v & 127;
+        v >>= 7;
+        int done = (!v && !(c & 64)) || (v == -1 && (c & 64));
+        if (ios_buf_u8(b, c | (done ? 0 : 128))) return -1;
+        if (done) return 0;
+    }
+}
+/* Names the guest's runtime-supplement dylib exports (libMetalHost.dylib, see the end of ios_metal.c).
+ * Chained-fixup imports of such a name are bound by flat lookup: the system library an iOS 15 app expects
+ * to hold it (libobjc, libSystem) is the older one of this image and does not. */
+static const char *ios_system_file64(const char *, const char *, char[PATH_MAX]);
+static const uint8_t *ios_arm64_slice(const uint8_t *, size_t, size_t *);
+static const uint8_t *ios_compat_trie;
+static size_t ios_compat_trie_size;
+
+static void ios_compat_load(void)
+{
+    static int loaded;
+    if (loaded++) return;
+    char path[PATH_MAX];
+    const char *root = ios_system_file64("LUNARIA_IOS_ROOT", "usr/lib/libMetalHost.dylib", path);
+    if (!root || !strstr(root, "libMetalHost.dylib")) return;
+    int fd = open(root, O_RDONLY | O_CLOEXEC);
+    struct stat st;
+    if (fd < 0) return;
+    uint8_t *map = !fstat(fd, &st) && st.st_size > 32 ? mmap(NULL, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0) : MAP_FAILED;
+    close(fd);
+    if (map == MAP_FAILED) return;
+    size_t size = st.st_size;
+    const uint8_t *image = ios_arm64_slice(map, size, &size);
+    if (image && size > 32 && read_le32(image) == 0xfeedfacf) {
+        const uint8_t *cmd = image+32;
+        for (uint32_t i = 0; i < read_le32(image+16) && cmd+8 <= image+size; i++, cmd += read_le32(cmd+4)) {
+            if (read_le32(cmd) == 0x22 || read_le32(cmd) == 0x80000022) {
+                uint64_t off = read_le32(cmd+40), len = read_le32(cmd+44);
+                if (off+len <= size) { ios_compat_trie = image+off; ios_compat_trie_size = len; }
+                break;
+            }
+            if (!read_le32(cmd+4)) break;
+        }
+    }
+}
+
+static int ios_trie_uleb(const uint8_t **p, const uint8_t *end, uint64_t *v)
+{
+    *v = 0;
+    for (unsigned shift = 0; *p < end && shift < 64; shift += 7) {
+        uint8_t c = *(*p)++;
+        *v |= (uint64_t)(c & 127) << shift;
+        if (!(c & 128)) return 0;
+    }
+    return -1;
+}
+
+static int ios_compat_has(const char *name)
+{
+    const uint8_t *t = ios_compat_trie, *end = t+ios_compat_trie_size;
+    uint64_t node = 0;
+    while (t && node < ios_compat_trie_size) {
+        const uint8_t *p = t+node;
+        uint64_t size;
+        if (ios_trie_uleb(&p, end, &size) || size > (uint64_t)(end-p)) return 0;
+        if (!*name) return size != 0;
+        p += size;
+        if (p >= end) return 0;
+        unsigned count = *p++;
+        int next = 0;
+        for (unsigned i = 0; i < count && p < end; i++) {
+            const char *label = (const char *)p;
+            size_t length = strnlen(label, end-p);
+            if (length == (size_t)(end-p)) return 0;
+            p += length+1;
+            uint64_t child;
+            if (ios_trie_uleb(&p, end, &child)) return 0;
+            if (!strncmp(name, label, length)) { name += length; node = child; next = 1; break; }
+        }
+        if (!next) return 0;
+    }
+    return 0;
+}
+
+/* System libraries the app links but the shared cache of this iOS image lacks (it is older than the
+ * app's deployment target: CoreServices, the Swift runtime, SwiftUI).  The symbols the app binds from
+ * them are served by a generated dylib whose entry points report the missing symbol and stop. */
+#define IOS_STUB_SVC 0x7fe0
+static struct ios_stub_lib {
+    char *path;
+    char **sym;
+    size_t n, cap;
+    int fd;
+    char alias[256];
+} ios_stub_libs[64];
+static unsigned ios_stub_count;
+
+static void ios_stub_note(const char *path, const char *symbol)
+{
+    if (!symbol) symbol = "";
+    unsigned i = 0;
+    while (i < ios_stub_count && strcmp(ios_stub_libs[i].path, path)) i++;
+    if (i == ios_stub_count) {
+        if (i == sizeof ios_stub_libs / sizeof *ios_stub_libs) return;
+        ios_stub_libs[i] = (struct ios_stub_lib){.path = strdup(path), .fd = -1};
+        if (!ios_stub_libs[i].path) return;
+        ios_stub_count++;
+    }
+    struct ios_stub_lib *lib = ios_stub_libs+i;
+    if (lib->n == lib->cap) {
+        size_t cap = lib->cap ? lib->cap*2 : 64;
+        char **sym = realloc(lib->sym, cap*sizeof *sym);
+        if (!sym) return;
+        lib->sym = sym; lib->cap = cap;
+    }
+    char *copy = symbol[0] ? strdup(symbol) : NULL;
+    if (copy) lib->sym[lib->n++] = copy;
+}
+
+static int ios_str_cmp(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
+
+/* Export trie of the sorted, unique names sym[lo..hi): the node for the names sharing their first
+ * `depth` bytes.  Names are symbols of a generated dylib, so name i sits at 16384+16*i. */
+static int ios_trie_emit(struct ios_buf *b, char **sym, size_t lo, size_t hi, size_t depth)
+{
+    struct ios_buf info = {0};
+    if (!sym[lo][depth]) {
+        if (ios_buf_u8(&info, 0) || ios_buf_uleb(&info, 16384+16*(uint64_t)lo)) { free(info.p); return -1; }
+        lo++;
+    }
+    int bad = ios_buf_uleb(b, info.n) || (info.n && ios_buf_put(b, info.p, info.n));
+    free(info.p);
+    if (bad) return -1;
+    size_t groups = 0, ends[256], starts[256];
+    for (size_t i = lo; i < hi; groups++) {
+        size_t j = i+1;
+        while (j < hi && sym[j][depth] == sym[i][depth]) j++;
+        if (groups == 256) return -1;
+        starts[groups] = i; ends[groups] = j; i = j;
+    }
+    if (ios_buf_u8(b, (unsigned)groups)) return -1;
+    size_t patch[256], prefix[256];
+    for (size_t g = 0; g < groups; g++) {
+        size_t common = depth+1;
+        while (sym[starts[g]][common] && sym[starts[g]][common] == sym[ends[g]-1][common]) common++;
+        prefix[g] = common;
+        if (ios_buf_put(b, sym[starts[g]]+depth, common-depth) || ios_buf_u8(b, 0)) return -1;
+        patch[g] = b->n;
+        if (ios_buf_put(b, "\200\200\0", 3)) return -1;
+    }
+    for (size_t g = 0; g < groups; g++) {
+        size_t at = b->n;
+        b->p[patch[g]] = 0x80 | (at & 127); b->p[patch[g]+1] = 0x80 | ((at >> 7) & 127); b->p[patch[g]+2] = (at >> 14) & 127;
+        if (at >> 21 || ios_trie_emit(b, sym, starts[g], ends[g], prefix[g])) return -1;
+    }
+    return 0;
+}
+
+/* Build the dylib image for one library: __TEXT holds a 16-byte trap per symbol, __LINKEDIT the export trie. */
+static int ios_stub_build(struct ios_stub_lib *lib, size_t first_index)
+{
+    qsort(lib->sym, lib->n, sizeof *lib->sym, ios_str_cmp);
+    size_t n = 0;
+    for (size_t i = 0; i < lib->n; i++)
+        if (!n || strcmp(lib->sym[n-1], lib->sym[i])) lib->sym[n++] = lib->sym[i]; else free(lib->sym[i]);
+    lib->n = n;
+    struct ios_buf trie = {0};
+    uint64_t text_size = 16384+((n*16+16383) & ~(size_t)16383);
+    if (n ? ios_trie_emit(&trie, lib->sym, 0, n, 0) : ios_buf_put(&trie, "\0\0", 2)) { free(trie.p); return -1; }
+    size_t name_len = strlen(lib->path)+1, id_size = (24+name_len+7) & ~(size_t)7;
+    size_t alias_len = lib->alias[0] ? strlen(lib->alias)+1 : 0, alias_size = alias_len ? (24+alias_len+7) & ~(size_t)7 : 0;
+    size_t cmds_size = 72+72+id_size+alias_size+48+24+80, trie_size = (trie.n+7) & ~(size_t)7;
+    if (32+cmds_size > 16384) { free(trie.p); return -1; }
+    size_t link_size = trie_size+8+8; /* trie, empty symtab, 8 bytes of strings */
+    size_t total = text_size+link_size;
+    uint8_t *img = calloc(1, total);
+    if (!img) { free(trie.p); return -1; }
+    uint32_t hdr[8] = {0xfeedfacf, 0x0100000c, 0, 6 /* MH_DYLIB */, alias_len ? 7u : 6u, (uint32_t)cmds_size, 0x00100085, 0};
+    memcpy(img, hdr, 32);
+    uint8_t *c = img+32;
+    #define PUT32(v) do { uint32_t x_ = (v); memcpy(c, &x_, 4); c += 4; } while (0)
+    #define PUT64(v) do { uint64_t x_ = (v); memcpy(c, &x_, 8); c += 8; } while (0)
+    PUT32(0x19); PUT32(72); memcpy(c, "__TEXT", 6); c += 16; PUT64(0); PUT64(text_size); PUT64(0); PUT64(text_size);
+    PUT32(5); PUT32(5); PUT32(0); PUT32(0);
+    PUT32(0x19); PUT32(72); memcpy(c, "__LINKEDIT", 10); c += 16; PUT64(text_size); PUT64((link_size+16383) & ~(size_t)16383);
+    PUT64(text_size); PUT64(link_size); PUT32(1); PUT32(1); PUT32(0); PUT32(0);
+    PUT32(0xd); PUT32(id_size); PUT32(24); PUT32(2); PUT32(0x10000); PUT32(0x10000);
+    memcpy(c, lib->path, name_len); c += id_size-24;
+    if (alias_len) {
+        PUT32(0x8000001f); PUT32(alias_size); PUT32(24); PUT32(2); PUT32(0x10000); PUT32(0x10000);
+        memcpy(c, lib->alias, alias_len); c += alias_size-24;
+    }
+    PUT32(0x80000022); PUT32(48); PUT32(0); PUT32(0); PUT32(0); PUT32(0); PUT32(0); PUT32(0); PUT32(0); PUT32(0);
+    PUT32((uint32_t)text_size); PUT32((uint32_t)trie.n);
+    PUT32(2); PUT32(24); PUT32((uint32_t)(text_size+trie_size)); PUT32(0); PUT32((uint32_t)(text_size+trie_size)); PUT32(8);
+    PUT32(0xb); PUT32(80);
+    #undef PUT32
+    #undef PUT64
+    memcpy(img+text_size, trie.p, trie.n);
+    free(trie.p);
+    for (size_t i = 0; i < n; i++) {
+        uint32_t code[4] = {0xd2800011 | ((uint32_t)((first_index+i) & 0xffff) << 5),   /* movz x17, #index */
+                            0xf2a00011 | ((uint32_t)(((first_index+i) >> 16) & 0xffff) << 5), /* movk x17, #hi, lsl 16 */
+                            0xd2800010 | (IOS_STUB_SVC << 5), 0xd4001001};              /* movz x16, #svc; svc #0x80 */
+        memcpy(img+16384+16*i, code, sizeof code);
+    }
+#ifdef __linux__
+    int fd = memfd_create("lunaria-stub", MFD_CLOEXEC);
+#else
+    int fd = -1;
+#endif
+    if (fd < 0 || write(fd, img, total) != (ssize_t)total) { if (fd >= 0) close(fd); free(img); return -1; }
+    free(img);
+    lib->fd = fd;
+    return 0;
+}
+
+static const char *ios_stub_name(uint64_t index)
+{
+    for (unsigned i = 0; i < ios_stub_count; i++) {
+        if (index < ios_stub_libs[i].n) return ios_stub_libs[i].sym[index];
+        index -= ios_stub_libs[i].n;
+    }
+    return NULL;
+}
+
+static int ios_cache_has(const struct ios_cache *cache, const char *path)
+{
+    const uint8_t *d = cache->bytes;
+    uint32_t images = read_le32(d+24), count = read_le32(d+28);
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t name = read_le32(d+images+32*(size_t)i+24);
+        if (name < cache->size && !strncmp((const char *)d+name, path, cache->size-name)) return 1;
+    }
+    return 0;
+}
+
+static void ios_stub_install(const struct ios_cache *cache)
+{
+    size_t index = 0;
+    for (unsigned i = 0; i < ios_stub_count; i++) {
+        struct ios_stub_lib *lib = ios_stub_libs+i;
+        static const char frameworks[] = "/System/Library/Frameworks/";
+        if (ios_cache_has(cache, lib->path)) goto skip;
+        /* a framework made public by a later iOS lived under PrivateFrameworks in this one */
+        if (!strncmp(lib->path, frameworks, sizeof frameworks-1)) {
+            char alias[256];
+            snprintf(alias, sizeof alias, "/System/Library/PrivateFrameworks/%s", lib->path+sizeof frameworks-1);
+            if (ios_cache_has(cache, alias)) {
+                snprintf(lib->alias, sizeof lib->alias, "%s", alias);
+                lib->n = 0;
+            }
+        }
+        if (!lib->alias[0] && !lib->n) goto skip;
+        if (ios_stub_build(lib, index)) {
+skip:
+            for (size_t j = 0; j < lib->n; j++) free(lib->sym[j]);
+            lib->n = 0;
+            continue;
+        }
+        fprintf(stderr, "[ios] %s is not in the system image: %s%s\n", lib->path,
+                lib->alias[0] ? "re-exporting " : "generated dylib for its imports", lib->alias);
+        index += lib->n;
+    }
+}
+
+struct ios_fix { uint32_t import; int seg; uint64_t off; int64_t addend; };
+static int ios_fix_cmp(const void *a, const void *b)
+{
+    const struct ios_fix *x = a, *y = b;
+    if (x->import != y->import) return x->import < y->import ? -1 : 1;
+    if (x->addend != y->addend) return x->addend < y->addend ? -1 : 1;
+    if (x->seg != y->seg) return x->seg - y->seg;
+    return x->off < y->off ? -1 : x->off > y->off;
+}
+
+struct ios_segmap { unsigned n; uint64_t vm[32], off[32], size[32]; };
+/* File offset of the len bytes at vm address `vm`, if one segment's file data holds them. */
+static int ios_segmap_off(const struct ios_segmap *map, uint64_t vm, uint64_t len, uint64_t *out)
+{
+    for (unsigned i = 0; i < map->n; i++)
+        if (vm >= map->vm[i] && vm-map->vm[i] <= map->size[i] && len <= map->size[i]-(vm-map->vm[i])) {
+            *out = map->off[i]+(vm-map->vm[i]);
+            return 1;
+        }
+    return 0;
+}
+
+static uint8_t *ios_unchain64(uint8_t *file, size_t *size)
+{
+    size_t n = *size;
+    if (n < 32 || read_le32(file) != 0xfeedfacf || read_le32(file+4) != 0x0100000c) return file;
+    uint32_t ncmds = read_le32(file+16), sizeofcmds = read_le32(file+20);
+    if (sizeofcmds > n-32) return file;
+    uint8_t *cmds = file+32, *end = cmds+sizeofcmds, *chained = NULL, *trie = NULL;
+    uint64_t base = UINT64_MAX, first_data = UINT64_MAX;
+    unsigned segs = 0, dylibs = 0;
+    uint64_t seg_vm[32], seg_off[32], seg_size[32];
+    const uint8_t *seg_cmd[32];
+    int has_linkedit = 0, classic = 0;
+    const char *dylib_name[256] = {0};
+    uint8_t dylib_weak[256] = {0};
+    uint8_t *cmd = cmds;
+    for (uint32_t i = 0; i < ncmds; i++) {
+        if (end-cmd < 8 || read_le32(cmd+4) < 8 || read_le32(cmd+4) > (size_t)(end-cmd)) return NULL;
+        uint32_t type = read_le32(cmd), len = read_le32(cmd+4);
+        if (type == 0x80000034) chained = cmd;
+        else if (type == 0x80000033) trie = cmd;
+        else if (type == 0x22 || type == 0x80000022) classic = 1;
+        else if (type == 0x19) {
+            if (len < 72 || segs == 32) return NULL;
+            if (!read_le64(cmd+40) && read_le64(cmd+48)) base = read_le64(cmd+24);
+            if (!strncmp((const char *)cmd+8, "__LINKEDIT", 16)) has_linkedit = 1;
+            seg_cmd[segs] = cmd;
+            seg_vm[segs] = read_le64(cmd+24); seg_off[segs] = read_le64(cmd+40); seg_size[segs] = read_le64(cmd+48);
+            segs++;
+            for (uint32_t j = 0; j < read_le32(cmd+64); j++) {
+                const uint8_t *s = cmd+72+80*j;
+                uint32_t off = read_le32(s+48);
+                if (off && read_le32(s+64) != 1 && off < first_data) first_data = off;
+            }
+        } else if (type == 0xc || type == 0x80000018 || type == 0x8000001f || type == 0x20 || type == 0x80000023) {
+            if (dylibs < 256 && len > 24 && read_le32(cmd+8) < len) {
+                dylib_name[dylibs] = (const char *)cmd+read_le32(cmd+8);
+                dylib_weak[dylibs] = type == 0x80000018;
+            }
+            dylibs++;
+        }
+        cmd += len;
+    }
+    for (unsigned i = 0; i < dylibs && i < 256; i++)
+        if (dylib_name[i] && dylib_name[i][0] == '/' && !dylib_weak[i]) ios_stub_note(dylib_name[i], NULL);
+    if (!chained || classic) return file;
+    ios_compat_load();
+    if (!has_linkedit || base == UINT64_MAX || read_le32(chained+4) != 16) return NULL;
+    uint64_t cf_off = read_le32(chained+8), cf_size = read_le32(chained+12);
+    if (cf_off > n || cf_size > n-cf_off || cf_size < 28) return NULL;
+    const uint8_t *cf = file+cf_off;
+    uint32_t starts = read_le32(cf+4), imports = read_le32(cf+8), symbols = read_le32(cf+12),
+             count = read_le32(cf+16), format = read_le32(cf+20);
+    if (starts > cf_size-4 || imports > cf_size || symbols > cf_size || (format != 1 && format != 2) ||
+        count > (cf_size-imports)/(format == 1 ? 4 : 8)) return NULL;
+    /* the load command area must fit one 48-byte command in place of 16 (+16 if the trie is moved) */
+    uint32_t remove_bytes = 16 + (trie ? 16 : 0);
+    if (32u+sizeofcmds-remove_bytes+48+72 > first_data) return NULL;
+
+    struct ios_fix *fix = NULL;
+    size_t nfix = 0, capfix = 0;
+    struct ios_buf rebase = {0}, bind = {0};
+    uint32_t nseg = read_le32(cf+starts);
+    int fail = 0;
+    /* pass 1: collect rebases (in place rewrite) and binds */
+    size_t rb_cap = 0, rb_n = 0;
+    struct { int seg; uint64_t off; } *rb = NULL;
+    for (uint32_t s = 0; s < nseg && !fail; s++) {
+        uint32_t so = read_le32(cf+starts+4+4*s);
+        if (!so) continue;
+        if (s >= segs || starts+so > cf_size-22) { fail = 1; break; }
+        const uint8_t *si = cf+starts+so;
+        uint32_t page_size = si[4] | si[5]<<8, pformat = si[6] | si[7]<<8, pages = si[20] | si[21]<<8;
+        uint64_t soff = read_le64(si+8);
+        if ((pformat != 2 && pformat != 6) || !page_size ||
+            starts+so+22+2u*pages > cf_size) { fail = 1; break; }
+        for (uint32_t pg = 0; pg < pages && !fail; pg++) {
+            uint32_t ps = si[22+2*pg] | si[23+2*pg]<<8;
+            if (ps == 0xffff) continue;
+            if (ps & 0x8000) { fail = 1; break; }
+            uint64_t at = soff + (uint64_t)pg*page_size + ps; /* offset within the image (file == vm layout of segment) */
+            for (;;) {
+                uint64_t foff = at - (seg_vm[s]-base) + seg_off[s];
+                if (at < seg_vm[s]-base || at-(seg_vm[s]-base) >= seg_size[s] || foff+8 > n) { fail = 1; break; }
+                uint64_t v = read_le64(file+foff);
+                uint32_t next = (v >> 51) & 0xfff;
+                if (v >> 63) {
+                    uint32_t ord = v & 0xffffff;
+                    if (ord >= count) { fail = 1; break; }
+                    int64_t addend = (v >> 24) & 0xff;
+                    if (format == 2) addend = (int32_t)read_le32(file+cf_off+imports+8*ord+4);
+                    if (nfix == capfix) {
+                        capfix = capfix ? capfix*2 : 1024;
+                        struct ios_fix *f = realloc(fix, capfix*sizeof *fix);
+                        if (!f) { fail = 1; break; }
+                        fix = f;
+                    }
+                    fix[nfix++] = (struct ios_fix){ord, (int)s, foff-seg_off[s], addend};
+                    memset(file+foff, 0, 8);
+                } else {
+                    uint64_t target = v & 0xfffffffffull, high8 = (v >> 36) & 0xff;
+                    uint64_t ptr = (pformat == 6 ? base+target : target) | (high8 << 56);
+                    memcpy(file+foff, &ptr, 8);
+                    if (rb_n == rb_cap) {
+                        rb_cap = rb_cap ? rb_cap*2 : 65536;
+                        void *p = realloc(rb, rb_cap*sizeof *rb);
+                        if (!p) { fail = 1; break; }
+                        rb = p;
+                    }
+                    rb[rb_n].seg = s; rb[rb_n].off = foff-seg_off[s]; rb_n++;
+                }
+                if (!next) break;
+                at += (uint64_t)next*4;
+            }
+        }
+    }
+    /* iOS 14 emits method lists as 12-byte entries of self-relative offsets, which this image's libobjc cannot
+     * read.  Rewrite each into the 24-byte pointer form, in a new writable segment after __LINKEDIT. */
+    struct ios_buf lists = {0};
+    uint64_t linkedit_vm = 0, linkedit_off = 0;
+    unsigned link_index = 0;
+    for (unsigned i = 0; i < segs; i++)
+        if (!strncmp((const char *)seg_cmd[i]+8, "__LINKEDIT", 16)) { linkedit_vm = seg_vm[i]; linkedit_off = seg_off[i]; link_index = i; }
+    if (link_index != segs-1) fail = 1;
+    struct ios_segmap map = {segs, {0}, {0}, {0}};
+    memcpy(map.vm, seg_vm, sizeof seg_vm); memcpy(map.off, seg_off, sizeof seg_off); memcpy(map.size, seg_size, sizeof seg_size);
+    struct { uint64_t slot_off; size_t at; uint32_t count; } *moves = NULL;
+    size_t nmoves = 0, capmoves = 0;
+    /* pointers inside the new lists are not known until the segment's address is: remember the slots */
+    for (unsigned si = 0; si < segs && !fail; si++) {
+        const uint8_t *sc = seg_cmd[si];
+        for (uint32_t j = 0; j < read_le32(sc+64) && !fail; j++) {
+            const uint8_t *sect = sc+72+80*j;
+            const char *name = (const char *)sect+0;
+            int kind = !strncmp(name, "__objc_classlist", 16) || !strncmp(name, "__objc_nlclslist", 16) ? 1 :
+                       !strncmp(name, "__objc_catlist", 16) || !strncmp(name, "__objc_nlcatlist", 16) ? 2 : 0;
+            if (!kind) continue;
+            uint64_t count_ = read_le64(sect+40)/8, first = read_le32(sect+48);
+            if (first+8*count_ > n) { fail = 1; break; }
+            for (uint64_t e = 0; e < count_ && !fail; e++) {
+                uint64_t item = read_le64(file+first+8*e), at;
+                uint64_t slots[4]; unsigned nslots = 0;
+                if (!ios_segmap_off(&map, item, 64, &at)) continue;
+                if (kind == 1) {
+                    uint64_t bits = read_le64(file+at+32) & 0x7ffffffffff8ull, ro_at;
+                    if (ios_segmap_off(&map, bits, 48, &ro_at)) slots[nslots++] = ro_at+32;
+                    uint64_t meta = read_le64(file+at), meta_at, meta_ro_at;
+                    if (ios_segmap_off(&map, meta, 48, &meta_at)) {
+                        bits = read_le64(file+meta_at+32) & 0x7ffffffffff8ull;
+                        if (ios_segmap_off(&map, bits, 48, &meta_ro_at)) slots[nslots++] = meta_ro_at+32;
+                    }
+                } else {
+                    slots[nslots++] = at+16; slots[nslots++] = at+24;
+                }
+                for (unsigned k = 0; k < nslots && !fail; k++) {
+                    uint64_t list = read_le64(file+slots[k]), list_at;
+                    if (!list || !ios_segmap_off(&map, list, 8, &list_at)) continue;
+                    uint32_t flags = read_le32(file+list_at), cnt = read_le32(file+list_at+4);
+                    if (!(flags & 0x80000000u)) continue;
+                    if (!ios_segmap_off(&map, list, 8+12*(uint64_t)cnt, &list_at)) { fail = 1; break; }
+                    size_t mark = (lists.n+7) & ~(size_t)7;
+                    uint32_t head[2] = {24, cnt};
+                    uint8_t zero[8] = {0};
+                    while (lists.n < mark) fail |= ios_buf_u8(&lists, 0);
+                    fail |= ios_buf_put(&lists, head, 8);
+                    for (uint32_t m = 0; m < cnt && !fail; m++) {
+                        uint64_t field = list+8+12*(uint64_t)m, ptrs[3], target, target_at;
+                        for (unsigned f = 0; f < 3; f++) {
+                            int32_t rel = (int32_t)read_le32(file+list_at+8+12*(uint64_t)m+4*f);
+                            target = field+4*f+(int64_t)rel;
+                            /* the name is the address of a selector reference; the other two are the data itself */
+                            if (f == 0) {
+                                if (!ios_segmap_off(&map, target, 8, &target_at)) { fail = 1; break; }
+                                target = read_le64(file+target_at);
+                            }
+                            ptrs[f] = target;
+                        }
+                        if (!fail) fail |= ios_buf_put(&lists, ptrs, 24);
+                        (void)zero;
+                    }
+                    if (nmoves == capmoves) {
+                        capmoves = capmoves ? capmoves*2 : 256;
+                        void *np = realloc(moves, capmoves*sizeof *moves);
+                        if (!np) { fail = 1; break; }
+                        moves = np;
+                    }
+                    moves[nmoves].slot_off = slots[k]; moves[nmoves].at = mark; moves[nmoves].count = cnt; nmoves++;
+                }
+            }
+        }
+    }
+    /* the new lists' pointers need rebasing like any other */
+    for (size_t i = 0; i < nmoves && !fail; i++)
+        for (uint32_t q = 0; q < 3*moves[i].count; q++) {
+            if (rb_n == rb_cap) {
+                rb_cap = rb_cap ? rb_cap*2 : 65536;
+                void *np = realloc(rb, rb_cap*sizeof *rb);
+                if (!np) { fail = 1; break; }
+                rb = np;
+            }
+            rb[rb_n].seg = (int)link_index; rb[rb_n].off = moves[i].at+8+8*(uint64_t)q; rb_n++;
+        }
+    /* rebase opcodes: positions arrive in increasing order per segment */
+    if (!fail) {
+        fail |= ios_buf_u8(&rebase, 0x11);
+        for (size_t i = 0; i < rb_n && !fail; ) {
+            size_t j = i+1;
+            while (j < rb_n && rb[j].seg == rb[i].seg && rb[j].off == rb[j-1].off+8) j++;
+            fail |= ios_buf_u8(&rebase, 0x20 | rb[i].seg);
+            fail |= ios_buf_uleb(&rebase, rb[i].off);
+            fail |= ios_buf_u8(&rebase, 0x60);
+            fail |= ios_buf_uleb(&rebase, j-i);
+            i = j;
+        }
+        fail |= ios_buf_u8(&rebase, 0);
+    }
+    /* bind opcodes grouped by import and addend */
+    if (!fail) {
+        qsort(fix, nfix, sizeof *fix, ios_fix_cmp);
+        uint32_t cur = UINT32_MAX; int64_t cur_addend = 0; int have_addend = 0;
+        fail |= ios_buf_u8(&bind, 0x51);
+        for (size_t i = 0; i < nfix && !fail; i++) {
+            if (fix[i].import != cur) {
+                uint32_t imp = fix[i].import;
+                uint32_t lib, name_off, weak;
+                if (format == 1) {
+                    uint32_t w = read_le32(file+cf_off+imports+4*imp);
+                    lib = w & 0xff; weak = (w >> 8) & 1; name_off = w >> 9;
+                } else {
+                    uint32_t w = read_le32(file+cf_off+imports+8*imp);
+                    lib = w & 0xff; weak = (w >> 8) & 1; name_off = w >> 9;
+                }
+                if (symbols+name_off >= cf_size) { fail = 1; break; }
+                const char *name = (const char *)cf+symbols+name_off;
+                if (!memchr(name, 0, cf_size-symbols-name_off)) { fail = 1; break; }
+                if (lib == 0xfd) lib = 0xfe; /* weak lookup (iOS 13+) is a flat lookup to this dyld */
+                if (lib > 0 && lib != 0xfe && ios_compat_has(name)) lib = 0xfe; /* flat lookup */
+                int8_t slib = (int8_t)lib;
+                if (slib <= 0) fail |= ios_buf_u8(&bind, 0x30 | (slib & 15));
+                else if (lib <= 15) fail |= ios_buf_u8(&bind, 0x10 | lib);
+                else { fail |= ios_buf_u8(&bind, 0x20); fail |= ios_buf_uleb(&bind, lib); }
+                if (lib > dylibs && slib > 0) { fail = 1; break; }
+                if (slib > 0 && lib <= 256 && dylib_name[lib-1] && dylib_name[lib-1][0] == '/' &&
+                    !dylib_weak[lib-1] && !weak) ios_stub_note(dylib_name[lib-1], name);
+                fail |= ios_buf_u8(&bind, 0x40 | (weak ? 1 : 0));
+                fail |= ios_buf_put(&bind, name, strlen(name)+1);
+                cur = imp; have_addend = 0;
+            }
+            if (!have_addend || cur_addend != fix[i].addend) {
+                fail |= ios_buf_u8(&bind, 0x60);
+                fail |= ios_buf_sleb(&bind, fix[i].addend);
+                cur_addend = fix[i].addend; have_addend = 1;
+            }
+            fail |= ios_buf_u8(&bind, 0x70 | fix[i].seg);
+            fail |= ios_buf_uleb(&bind, fix[i].off);
+            fail |= ios_buf_u8(&bind, 0x90);
+        }
+        fail |= ios_buf_u8(&bind, 0);
+    }
+    free(rb); free(fix);
+    if (fail) { free(rebase.p); free(bind.p); free(lists.p); free(moves); return NULL; }
+
+    /* The lists' segment sits in the file just before __LINKEDIT (which dyld wants last, in the file as in
+     * memory), so __LINKEDIT and everything that points into it moves up by the segment's size. */
+    size_t list_size = nmoves ? (lists.n+16383) & ~(size_t)16383 : 0, delta = list_size;
+    uint32_t trie_off = trie ? read_le32(trie+8) : 0, trie_len = trie ? read_le32(trie+12) : 0;
+    if (trie_off > n || trie_len > n-trie_off || linkedit_off > n) { free(rebase.p); free(bind.p); free(lists.p); free(moves); return NULL; }
+    size_t at = (n+delta+7) & ~(size_t)7, rebase_at = at, bind_at = (at+rebase.n+7) & ~(size_t)7;
+    size_t trie_at = (bind_at+bind.n+7) & ~(size_t)7;     /* dyld expects rebase, bind, weak, lazy, export in order */
+    size_t total = trie_at+trie_len;
+    size_t link_vsize = (total-(linkedit_off+delta)+16383) & ~(size_t)16383;
+    uint64_t list_vm = linkedit_vm;
+    uint8_t *grown = realloc(file, total);
+    if (!grown) { free(rebase.p); free(bind.p); free(lists.p); free(moves); return NULL; }
+    file = grown;
+    cmds = file+32; end = cmds+sizeofcmds;
+    memmove(file+linkedit_off+delta, file+linkedit_off, n-linkedit_off);
+    memset(file+linkedit_off, 0, delta);
+    memset(file+n+delta, 0, total-(n+delta));
+    if (lists.n) memcpy(file+linkedit_off, lists.p, lists.n);
+    for (size_t i = 0; i < nmoves; i++) {
+        uint64_t vm = list_vm+moves[i].at;
+        memcpy(file+moves[i].slot_off, &vm, 8);
+    }
+    free(lists.p); free(moves);
+    memcpy(file+rebase_at, rebase.p, rebase.n);
+    memcpy(file+bind_at, bind.p, bind.n);
+    memmove(file+trie_at, file+trie_off+delta, trie_len);
+    uint32_t export_off = trie_len ? (uint32_t)trie_at : 0, export_size = trie_len;
+    size_t list_off = linkedit_off;
+    /* rewalk commands against the reallocated buffer */
+    uint8_t *old_cmds = malloc(sizeofcmds ? sizeofcmds : 1);
+    if (!old_cmds) { free(rebase.p); free(bind.p); free(file); return NULL; }
+    memcpy(old_cmds, cmds, sizeofcmds); /* the rebuilt list can outgrow the old one: read from a copy */
+    uint8_t *w = old_cmds, *out = cmds;
+    uint32_t kept = 0;
+    for (uint32_t i = 0; i < ncmds; i++) {
+        uint32_t type = read_le32(w), len = read_le32(w+4);
+        if (type == 0x80000034) { w += len; continue; }
+        if (type == 0x80000033) { w += len; continue; }
+        uint8_t held[8192];
+        if (len > sizeof held) { free(old_cmds); free(rebase.p); free(bind.p); free(file); return NULL; }
+        memcpy(held, w, len);
+        /* offsets into __LINKEDIT follow it */
+        static const struct { uint32_t type; unsigned fields[6]; } relocated[] = {
+            {0x2, {8, 16}}, {0xb, {32, 40, 48, 56, 64, 72}}, {0x1d, {8}}, {0x1e, {8}}, {0x26, {8}}, {0x29, {8}}, {0x2b, {8}}, {0x2e, {8}}};
+        for (unsigned r = 0; r < sizeof relocated/sizeof *relocated; r++) {
+            if (type != relocated[r].type) continue;
+            for (unsigned f = 0; f < 6 && relocated[r].fields[f]; f++) {
+                uint32_t off = read_le32(held+relocated[r].fields[f]);
+                if (off) { off += (uint32_t)delta; memcpy(held+relocated[r].fields[f], &off, 4); }
+            }
+        }
+        if (type == 0x19 && !strncmp((const char *)w+8, "__LINKEDIT", 16)) {
+            uint64_t fsize = total - (read_le64(w+40)+delta), vsize = (fsize+16383) & ~UINT64_C(16383);
+            uint64_t vm = read_le64(w+24)+delta, off = read_le64(w+40)+delta;
+            memcpy(held+24, &vm, 8);
+            memcpy(held+32, &vsize, 8);
+            memcpy(held+40, &off, 8);
+            memcpy(held+48, &fsize, 8);
+            if (nmoves) { /* the lists' segment goes before __LINKEDIT, which must stay last */
+                uint32_t head[2] = {0x19, 72};
+                uint64_t fields[4] = {list_vm, list_size, list_off, list_size};
+                uint32_t prot[4] = {3, 3, 0, 0};
+                memset(out, 0, 72);
+                memcpy(out, head, 8);
+                memcpy(out+8, "__LUNA_OBJC", 11);
+                memcpy(out+24, fields, 32);
+                memcpy(out+56, prot, 16);
+                out += 72; kept++;
+            }
+        }
+        memcpy(out, held, len);
+        out += len; w += len; kept++;
+    }
+    uint32_t info[12] = {0x80000022, 48, (uint32_t)rebase_at, (uint32_t)rebase.n, (uint32_t)bind_at, (uint32_t)bind.n,
+                         (uint32_t)(bind_at+bind.n), 0, (uint32_t)(bind_at+bind.n), 0, export_off, export_size};
+    memcpy(out, info, sizeof info);
+    out += sizeof info; kept++;
+    free(old_cmds);
+    uint32_t new_size = out-cmds;
+    memset(out, 0, end-out > 0 ? end-out : 0);
+    memcpy(file+16, &kept, 4);
+    memcpy(file+20, &new_size, 4);
+    free(rebase.p); free(bind.p);
+    *size = total;
+    return file;
+}
+
 /* Host mode: unpack the IPA once into a per-app directory and publish the
  * bundle and data container directories to the host file layer. */
 /* Each installed app holds a link to its vendor UUID. Removing the last
@@ -5451,6 +6127,8 @@ static int ios_host_unpack(struct zip *archive, const char *identifier)
             if (name[strlen(name) - 1] == '/') continue;
             size_t size;
             unsigned char *data = luna_archive_read(archive, name, &size);
+            if (!data) return -1;
+            data = ios_unchain64(data, &size);
             if (!data) return -1;
             FILE *f = fopen(path, "wb");
             int failed = !f || fwrite(data, 1, size, f) != size;
@@ -5723,6 +6401,12 @@ static int ios_path64(uint64_t addr, char path[1024])
 
 static int ios_open_path64(const char *path, int flags)
 {
+    for (unsigned i = 0; i < ios_stub_count; i++) {
+        if (ios_stub_libs[i].fd < 0 || strcmp(path, ios_stub_libs[i].path)) continue;
+        char self[64];
+        snprintf(self, sizeof self, "/proc/self/fd/%d", ios_stub_libs[i].fd);
+        return open(self, (flags & ~O_ACCMODE) | O_RDONLY);
+    }
     const char *mounts[] = {ios_host_bundle_virtual(), ios_host_data_virtual()};
     for (unsigned i = 0; i < 2; i++) {
         const char *guest = !strncmp(path, "/private/var/", 13) ? path+8 : path;
@@ -8812,6 +9496,12 @@ static int ios_svc64(unsigned immediate, uint64_t *regs, uint32_t *flags, uint64
 {
     static int trace = -1;
     if (trace < 0) trace = getenv("LUNARIA_TRACE_SVC") != NULL;
+    if (immediate == 128 && regs[16] == IOS_STUB_SVC) {
+        const char *name = ios_stub_name(regs[17] & 0xffffffffu);
+        fprintf(stderr, "[ios] %s: call into %s, which the system image lacks, from %#llx\n", ios_proc_comm,
+                name ? name : "?", (unsigned long long)regs[30]);
+        return -1;
+    }
     if (trace) fprintf(stderr, "[ios] %.8s svc %d lr=%#llx args=%#llx,%#llx,%#llx,%#llx\n",
                        ios_proc_comm, (int32_t)regs[16], (unsigned long long)regs[30], (unsigned long long)regs[0],
                        (unsigned long long)regs[1], (unsigned long long)regs[2], (unsigned long long)regs[3]);
@@ -12107,6 +12797,13 @@ static int ios_svc64(unsigned immediate, uint64_t *regs, uint32_t *flags, uint64
         }
         case -29: regs[0] = ios_port_acquire(IOS_HOST); return 0;
         case 1: return 1; /* exit */
+        case 520: case 521: { /* terminate_with_payload, abort_with_payload: the process ends, with the reason */
+            const uint8_t *text = regs[16] == 521 && regs[4] ? arm_exec_a64_image_pointer(regs[4], 1, 1) : NULL;
+            fprintf(stderr, "[ios] %s: %s namespace=%llu code=%#llx%s%.200s\n", ios_proc_comm,
+                    regs[16] == 521 ? "abort" : "terminate", (unsigned long long)regs[0],
+                    (unsigned long long)regs[1], text ? " reason: " : "", text ? (const char *)text : "");
+            return 1;
+        }
         case 33: {
             char path[1024];
             int error = ios_path64(regs[0], path);
@@ -13562,6 +14259,7 @@ static int ios_launch_arm64(const uint8_t *image, size_t size, const char *membe
                     image, 0, executable, ios_host_path(executable, host, sizeof host)
                 };
                 ios_cache64 = &cache;
+                ios_stub_install(&cache);
                 result = ios_start_dyld64(dyld, text, executable);
                 ios_cache64 = NULL;
                 ios_images64[0].header = NULL;
@@ -13691,6 +14389,7 @@ int luna_ios_launch(const char *path)
             memcpy(member, manifest, prefix);
             strcpy(member + prefix, (const char *)name);
             data = luna_archive_read(archive, member, &size);
+            if (data) data = ios_unchain64(data, &size);
             snprintf(ios_proc_comm, sizeof ios_proc_comm, "%s", name);
             uint32_t entry;
             size_t wide_size = 0;

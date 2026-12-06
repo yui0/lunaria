@@ -732,6 +732,23 @@ int luna_os_residency(void *addr, size_t len, unsigned char *vector)
   return 0;
 }
 
+size_t luna_os_resident_bytes(void *addr, size_t len)
+{
+  /* Committed bytes, walked region by region: asking the working set about a
+   * multi-gigabyte window page by page costs a system call per 256 pages. */
+  uintptr_t at = (uintptr_t)addr;
+  const uintptr_t end = at + len;
+  size_t bytes = 0;
+  while (at < end) {
+    MEMORY_BASIC_INFORMATION mapping;
+    if (!VirtualQuery((void *)at, &mapping, sizeof mapping) || !mapping.RegionSize) break;
+    const uintptr_t next = (uintptr_t)mapping.BaseAddress + mapping.RegionSize;
+    if (mapping.State == MEM_COMMIT) bytes += (size_t)((next < end ? next : end) - at);
+    at = next;
+  }
+  return bytes;
+}
+
 /* ---- anonymous shared memory ------------------------------------------- */
 
 int luna_os_shm_create(const char *name, size_t size)

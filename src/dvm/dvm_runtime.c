@@ -5272,7 +5272,9 @@ static dvm_ref classpath_resource_url(struct dvm *vm, const char *path)
   if (!data) return 0;
   free(data);
 
-  const char *apk = lunaria_apk_mount_path();
+  /* The path the process sees its package at: the same one getApplicationInfo().sourceDir
+   * and /proc/self/maps name, not where the host keeps the file. */
+  const char *apk = lunaria_android_apk_path();
   if (!apk) apk = "";
   const size_t need = strlen(apk) + strlen(path) + sizeof "jar:file:!/";
   char *spec = malloc(need);
@@ -5510,6 +5512,15 @@ static const struct platform_frame pf_looper_tail[] = {
   PF("android/app/servertransaction/TransactionExecutor", "executeLifecycleState", "TransactionExecutor.java"), \
   PF_EXEC, PF_H
 
+/* Instrumentation.newApplication() builds the Application reflectively, so its class
+ * initializer and constructor run beneath Class.newInstance(). */
+static const struct platform_frame pf_application_new[] = {
+  PF_NATIVE("java/lang/Class", "newInstance", "Class.java"),
+  PF("android/app/AppComponentFactory", "instantiateApplication", "AppComponentFactory.java"),
+  PF("android/app/Instrumentation", "newApplication", "Instrumentation.java"),
+  PF("android/app/LoadedApk", "makeApplication", "LoadedApk.java"),
+  PF_BIND,
+};
 static const struct platform_frame pf_application_attach[] = {
   PF("android/app/Application", "attach", "Application.java"),
   PF("android/app/Instrumentation", "newApplication", "Instrumentation.java"),
@@ -5573,6 +5584,7 @@ struct platform_stack {
 };
 #define PS(n, a, l) { n, a, sizeof a / sizeof a[0], l }
 static const struct platform_stack platform_stacks[] = {
+  PS("application.new", pf_application_new, true),
   PS("application.attach", pf_application_attach, true),
   PS("application.onCreate", pf_application_create, true),
   PS("provider.attach", pf_provider_attach, true),
@@ -5601,7 +5613,7 @@ void dvm_platform_stack(const char *entry)
 static const struct platform_stack *platform_stack_current(void)
 {
   if (g_platform_stack) return g_platform_stack;
-  return &platform_stacks[dvm_on_main_thread() ? 8 : 9];
+  return &platform_stacks[dvm_on_main_thread() ? 9 : 10];
 }
 static unsigned platform_frame_count(const struct platform_stack *s)
 {
@@ -5660,7 +5672,7 @@ void dvm__throwable_capture(struct dvm *vm,dvm_ref throwable)
       strcpy(names,method_name);
       names+=strlen(names)+1;
       trace->frames[i].file=NULL;
-      trace->frames[i].native=false;
+      trace->frames[i].native=(method->access&0x0100u)!=0;   /* ACC_NATIVE: ART prints "(Native Method)" */
       ++i;
     }
   for (unsigned k=0; k<nplatform; ++k,++i) {
@@ -100334,6 +100346,7 @@ static const struct rt_class rt_classes[] = {
   { "Ljava/text/FieldPosition;", "Ljava/lang/Object;", rt_field_position,
     rt_field_position_fields, NULL
   },
+  { "Ljava/text/BreakIterator;", "Ljava/lang/Object;", rt_break_methods, rt_break_fields, NULL },
   { "Ljava/text/Normalizer;", "Ljava/lang/Object;", rt_normalizer, NULL, NULL },
   { "Ljava/util/Vector;", "Ljava/util/AbstractList;", rt_vector,
     rt_vector_fields, rt_vector_ifaces

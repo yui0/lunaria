@@ -6,6 +6,7 @@
 #pragma once
 
 #include <map>
+#include <memory>
 #include <optional>
 
 #include <mcl/stdint.hpp>
@@ -79,6 +80,28 @@ protected:
     std::map<CodePtr, IR::LocationDescriptor> reverse_block_entries;
     tsl::robin_map<CodePtr, EmittedBlockInfo> block_infos;
     tsl::robin_map<IR::LocationDescriptor, tsl::robin_set<CodePtr>> block_references;
+
+    /* Direct-mapped cache in front of block_entries for the dispatcher.  A block
+     * that ends in an indirect branch (a virtual call, a return the return stack
+     * buffer missed, a function pointer) leaves through the dispatcher, and
+     * without this every such exit called out to C++ for a hash lookup.  The
+     * prelude probes the table inline and jumps straight to the block on a hit.
+     * An entry is the location descriptor and its code pointer; a descriptor of
+     * all ones never names a block.  Only the A64 prelude reads it, and only the
+     * owning host thread writes it, as with block_entries. */
+    struct FastDispatchEntry {
+        u64 descriptor;
+        u64 code;
+    };
+    static constexpr size_t FastDispatchSize = size_t(1) << 16;
+    static size_t FastDispatchIndex(u64 pc) {
+        const u64 x = pc >> 2;
+        return static_cast<size_t>((x ^ (x >> 16)) & (FastDispatchSize - 1));
+    }
+    std::unique_ptr<FastDispatchEntry[]> fast_dispatch;
+    void FastDispatchReset();
+    void FastDispatchInsert(IR::LocationDescriptor descriptor, CodePtr entry);
+    void FastDispatchErase(IR::LocationDescriptor descriptor);
 
     ExceptionHandler exception_handler;
     FastmemManager fastmem_manager;

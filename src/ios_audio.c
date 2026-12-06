@@ -63,7 +63,7 @@ static int thread_started, waiting_result;
 
 static uint32_t audio_session, category, category_options;
 static int session_active;
-static void session_shared(uint32_t *r)
+static void session_shared(ios_reg *r)
 {
     if (!audio_session) {
         audio_session = ios_objc_new_object(r[0], 0);
@@ -71,9 +71,9 @@ static void session_shared(uint32_t *r)
     }
     r[0] = audio_session;
 }
-static void session_category(uint32_t *r) { r[0] = category; }
-static void session_options(uint32_t *r) { r[0] = category_options; }
-static void session_set_category(uint32_t *r)
+static void session_category(ios_reg *r) { r[0] = category; }
+static void session_options(ios_reg *r) { r[0] = category_options; }
+static void session_set_category(ios_reg *r)
 {
     if (!r[2]) { r[0] = 0; return; }
     uint32_t next = ios_objc_send(r[2], "copy", 0, 0, 0);
@@ -82,13 +82,13 @@ static void session_set_category(uint32_t *r)
     category_options = r[1] == ios_objc_sel("setCategory:withOptions:error:") ? r[3] : 0;
     r[0] = 1;
 }
-static void session_set_active(uint32_t *r)
+static void session_set_active(ios_reg *r)
 {
     session_active = (int8_t)r[2] != 0;
     if (!session_active && pcm_ready == 1) { snd_pcm_drop(pcm); snd_pcm_prepare(pcm); }
     r[0] = 1;
 }
-static void session_volume(uint32_t *r)
+static void session_volume(ios_reg *r)
 {
     /* PCM is submitted at unity gain to the system mixer. */
     float gain = 1.0f;
@@ -116,7 +116,7 @@ static void open_pcm(double rate)
 
 /* ---- the runner ------------------------------------------------------------------------------------------------ */
 
-static void audio_next(uint32_t *r)
+static void audio_next(ios_reg *r)
 {
     struct unit *u = &units[active_unit];
     if (waiting_result) {                                /* the callback returned: play what it wrote */
@@ -171,14 +171,14 @@ void ios_audio_init(void)
 
 /* ---- AudioUnit ------------------------------------------------------------------------------------------------------ */
 
-static void au_find_next(uint32_t *r)               /* AudioComponentFindNext(component, desc*): one RemoteIO */
+static void au_find_next(ios_reg *r)               /* AudioComponentFindNext(component, desc*): one RemoteIO */
 {
     static uint32_t component;
     if (r[0]) { r[0] = 0; return; }
     if (!component) component = ios_host_data_alloc(16);
     r[0] = component;
 }
-static void au_new(uint32_t *r)                      /* AudioComponentInstanceNew(component, AudioUnit *) */
+static void au_new(ios_reg *r)                      /* AudioComponentInstanceNew(component, AudioUnit *) */
 {
     for (uint32_t i = 1; i < MAX_UNITS; i++)
         if (!units[i].used) {
@@ -194,7 +194,7 @@ static void au_new(uint32_t *r)                      /* AudioComponentInstanceNe
     r[0] = (uint32_t)-50;
 }
 static struct unit *unit_of(uint32_t handle) { return handle && handle < MAX_UNITS && units[handle].used ? &units[handle] : NULL; }
-static void au_set_property(uint32_t *r)             /* (unit, property, scope, element, data, size) */
+static void au_set_property(ios_reg *r)             /* (unit, property, scope, element, data, size) */
 {
     struct unit *u = unit_of(r[0]);
     uint32_t data = arm_exec_read32(r[13]);
@@ -214,7 +214,7 @@ static void au_set_property(uint32_t *r)             /* (unit, property, scope, 
     }
     r[0] = 0;
 }
-static void au_get_property(uint32_t *r)             /* (unit, property, scope, element, data*, size*) */
+static void au_get_property(ios_reg *r)             /* (unit, property, scope, element, data*, size*) */
 {
     uint32_t data = arm_exec_read32(r[13]), size = arm_exec_read32(r[13] + 4);
     if (r[1] == 8 && data) {                         /* stream format: 44.1 kHz, 16-bit interleaved stereo */
@@ -233,8 +233,8 @@ static void au_get_property(uint32_t *r)             /* (unit, property, scope, 
     }
     r[0] = 0;
 }
-static void au_initialize(uint32_t *r) { struct unit *u = unit_of(r[0]); if (u) u->initialized = 1; r[0] = 0; }
-static void au_start(uint32_t *r)
+static void au_initialize(ios_reg *r) { struct unit *u = unit_of(r[0]); if (u) u->initialized = 1; r[0] = 0; }
+static void au_start(ios_reg *r)
 {
     struct unit *u = unit_of(r[0]);
     if (u) {
@@ -248,11 +248,11 @@ static void au_start(uint32_t *r)
     }
     r[0] = 0;
 }
-static void au_stop(uint32_t *r) { struct unit *u = unit_of(r[0]); if (u) u->running = 0; r[0] = 0; }
-static void au_dispose(uint32_t *r) { struct unit *u = unit_of(r[0]); if (u) u->used = 0; r[0] = 0; }
-static void au_noerr(uint32_t *r) { r[0] = 0; }
-static void au_fail(uint32_t *r) { r[0] = (uint32_t)-50; }
-static void al_zero(uint32_t *r) { r[0] = 0; }
+static void au_stop(ios_reg *r) { struct unit *u = unit_of(r[0]); if (u) u->running = 0; r[0] = 0; }
+static void au_dispose(ios_reg *r) { struct unit *u = unit_of(r[0]); if (u) u->used = 0; r[0] = 0; }
+static void au_noerr(ios_reg *r) { r[0] = 0; }
+static void au_fail(ios_reg *r) { r[0] = (uint32_t)-50; }
+static void al_zero(ios_reg *r) { r[0] = 0; }
 
 /* Output queues own their buffers until playback returns them to the client. */
 extern uint32_t arm_exec_calloc(uint32_t);
@@ -329,7 +329,7 @@ static int file_index_mp3(struct audio_file *f)
     f->offset[f->count] = (uint32_t)pos;
     return 1;
 }
-static void file_open_url(uint32_t *r)
+static void file_open_url(ios_reg *r)
 {
     if (!r[0] || !r[3]) { r[0] = -50; return; }
     arm_exec_write32(r[3], 0);
@@ -359,7 +359,7 @@ static void file_open_url(uint32_t *r)
     arm_exec_write32(r[3], f->ref);
     r[0] = 0;
 }
-static void file_close(uint32_t *r)
+static void file_close(ios_reg *r)
 {
     struct audio_file **link = &files;
     while (*link && (*link)->ref != r[0]) link = &(*link)->next;
@@ -367,7 +367,7 @@ static void file_close(uint32_t *r)
     struct audio_file *f = *link;
     *link = f->next; file_destroy(f); r[0] = 0;
 }
-static void file_property(uint32_t *r, int info)
+static void file_property(ios_reg *r, int info)
 {
     struct audio_file *f = file_for(r[0]);
     if (!f) { r[0] = -38; return; }
@@ -376,7 +376,7 @@ static void file_property(uint32_t *r, int info)
     uint64_t packets = f->count;
     double rate = f->rate, duration = (double)packets*f->frames/rate;
     if (getenv("LUNARIA_TRACE_IOS_AUDIO"))
-        fprintf(stderr, "[audio] AudioFile property %#x info=%d\n", r[1], info);
+        fprintf(stderr, "[audio] AudioFile property %#x info=%d\n", (unsigned)r[1], info);
     switch (r[1]) {
     case 0x64666d74: /* dfmt */
         size = 40; memcpy(value,&rate,8); value[2] = 0x2e6d7033;
@@ -399,9 +399,9 @@ static void file_property(uint32_t *r, int info)
     if (r[2]) arm_exec_write32(r[2],size);
     r[0] = 0;
 }
-static void file_get(uint32_t *r) { file_property(r,0); }
-static void file_info(uint32_t *r) { file_property(r,1); }
-static void file_packets(uint32_t *r, int bounded)
+static void file_get(ios_reg *r) { file_property(r,0); }
+static void file_info(ios_reg *r) { file_property(r,1); }
+static void file_packets(ios_reg *r, int bounded)
 {
     struct audio_file *f = file_for(r[0]);
     uint32_t *stack = gp(r[13]);
@@ -425,8 +425,8 @@ static void file_packets(uint32_t *r, int bounded)
     if (r[2]) arm_exec_write32(r[2],bytes);
     r[0] = !n && count && (stack[1] || start >= f->count) ? (uint32_t)-39 : 0;
 }
-static void file_read(uint32_t *r) { file_packets(r,0); }
-static void file_read_data(uint32_t *r) { file_packets(r,1); }
+static void file_read(ios_reg *r) { file_packets(r,0); }
+static void file_read_data(ios_reg *r) { file_packets(r,1); }
 
 /* One maximum-sized MPEG Layer III packet, including padding. */
 #define MP3_PACKET_MAX 1441
@@ -473,7 +473,7 @@ static struct output_queue *queue_for(uint32_t ref)
         if (q->ref == ref) return q;
     return NULL;
 }
-static void queue_listener(uint32_t *r)
+static void queue_listener(ios_reg *r)
 {
     struct output_queue *q = queue_for(r[0]);
     if (!q || !r[2]) { r[0] = -50; return; }
@@ -483,7 +483,7 @@ static void queue_listener(uint32_t *r)
     l->callback = r[2]; l->user = r[3]; l->last_running = q->running;
     l->next = q->listeners; q->listeners = l; r[0] = 0;
 }
-static void queue_get_property(uint32_t *r)
+static void queue_get_property(ios_reg *r)
 {
     struct output_queue *q = queue_for(r[0]);
     if (!q || !r[2] || !r[3]) { r[0] = -50; return; }
@@ -491,7 +491,7 @@ static void queue_get_property(uint32_t *r)
     if (arm_exec_read32(r[3]) < 4) { r[0] = -66683; return; }
     arm_exec_write32(r[2],q->running); arm_exec_write32(r[3],4); r[0] = 0;
 }
-static void queue_current_time(uint32_t *r)
+static void queue_current_time(ios_reg *r)
 {
     struct output_queue *q = queue_for(r[0]);
     if (!q || !r[2]) { r[0] = -50; return; }
@@ -539,7 +539,7 @@ static const void *queue_samples(struct output_queue *q, const uint8_t *src, siz
     }
     return q->scratch;
 }
-static void queue_parameter(uint32_t *r)
+static void queue_parameter(ios_reg *r)
 {
     struct output_queue *q = queue_for(r[0]);
     if (!q || r[1] != 1) { r[0] = -66684; return; }
@@ -548,7 +548,7 @@ static void queue_parameter(uint32_t *r)
     q->volume = fminf(1, fmaxf(0, value));
     r[0] = 0;
 }
-static void queue_next(uint32_t *r)
+static void queue_next(ios_reg *r)
 {
     double now = now_s();
     for (struct output_queue *q = queues; q; q = q->next) {
@@ -596,7 +596,7 @@ static void queue_next(uint32_t *r)
     arm_exec_a32_image_yield();
     r[0] = 0;
 }
-static void queue_new(uint32_t *r)
+static void queue_new(ios_reg *r)
 {
     uint32_t out = arm_exec_read32(r[13]+8);
     if (!r[0] || !r[1] || !out) { r[0] = -50; return; }
@@ -634,7 +634,7 @@ static void queue_new(uint32_t *r)
     arm_exec_write32(out, q->ref);
     r[0] = 0;
 }
-static void queue_alloc(uint32_t *r)
+static void queue_alloc(ios_reg *r)
 {
     struct output_queue *q = queue_for(r[0]);
     if (!q || !r[2] || !r[1] || r[1] > UINT32_MAX - 28) { r[0] = -50; return; }
@@ -702,7 +702,7 @@ static uint32_t queue_decode_mp3(struct output_queue *q, struct aq_buffer *b,
     return 0;
 }
 
-static void queue_enqueue(uint32_t *r)
+static void queue_enqueue(ios_reg *r)
 {
     struct output_queue *q = queue_for(r[0]);
     struct aq_buffer *b = q ? q->buffers : NULL;
@@ -721,7 +721,7 @@ static void queue_enqueue(uint32_t *r)
     q->tail = b;
     r[0] = 0;
 }
-static void queue_prime(uint32_t *r)
+static void queue_prime(ios_reg *r)
 {
     struct output_queue *q = queue_for(r[0]);
     if (!q) { r[0] = -50; return; }
@@ -733,7 +733,7 @@ static void queue_prime(uint32_t *r)
     if (r[2]) arm_exec_write32(r[2], frames > UINT32_MAX ? UINT32_MAX : (uint32_t)frames);
     r[0] = 0;
 }
-static void queue_start(uint32_t *r)
+static void queue_start(ios_reg *r)
 {
     struct output_queue *q = queue_for(r[0]);
     if (!q) { r[0] = -50; return; }
@@ -757,7 +757,7 @@ static void queue_clear(struct output_queue *q)
     }
     if (q->device) { snd_pcm_drop(q->device); snd_pcm_prepare(q->device); }
 }
-static void queue_stop(uint32_t *r)
+static void queue_stop(ios_reg *r)
 {
     struct output_queue *q = queue_for(r[0]);
     if (!q) { r[0] = -50; return; }
@@ -765,19 +765,19 @@ static void queue_stop(uint32_t *r)
     else { q->running = q->draining = 0; queue_clear(q); }
     r[0] = 0;
 }
-static void queue_pause(uint32_t *r)
+static void queue_pause(ios_reg *r)
 {
     struct output_queue *q = queue_for(r[0]);
     if (!q) { r[0] = -50; return; }
     q->running = 0; r[0] = 0;
 }
-static void queue_reset(uint32_t *r)
+static void queue_reset(ios_reg *r)
 {
     struct output_queue *q = queue_for(r[0]);
     if (!q) { r[0] = -50; return; }
     queue_clear(q); r[0] = 0;
 }
-static void queue_dispose(uint32_t *r)
+static void queue_dispose(ios_reg *r)
 {
     struct output_queue **link = &queues;
     while (*link && (*link)->ref != r[0]) link = &(*link)->next;
@@ -816,7 +816,7 @@ static struct player *player_get(uint32_t object)
         if (p->object == object) return p;
     return NULL;
 }
-static void player_init(uint32_t *r)
+static void player_init(ios_reg *r)
 {
     uint32_t path = ios_objc_send(r[2], "path", 0, 0, 0);
     char host[2048], *name = path ? ns_utf8(path) : NULL;
@@ -830,7 +830,7 @@ static void player_init(uint32_t *r)
     p->object = r[0]; p->url = ios_objc_retain(r[2]); p->volume = 1;
     p->next = players; players = p;
 }
-static void player_prepare(uint32_t *r)
+static void player_prepare(ios_reg *r)
 {
     struct player *p = player_get(r[0]);
     if (!p) { r[0] = 0; return; }
@@ -842,26 +842,26 @@ static void player_prepare(uint32_t *r)
     }
     p->prepared = 1; r[0] = 1;
 }
-static void player_play(uint32_t *r)
+static void player_play(ios_reg *r)
 {
     struct player *p = player_get(r[0]);
     player_prepare(r);
     if (!p || p->playing) return;
     p->playing = 1; p->remaining = p->loops; p->deadline = now_s();
 }
-static void player_pause(uint32_t *r)
+static void player_pause(ios_reg *r)
 {
     struct player *p = player_get(r[0]);
     if (p) p->playing = 0;
 }
-static void player_stop(uint32_t *r)
+static void player_stop(ios_reg *r)
 {
     struct player *p = player_get(r[0]);
     if (!p) return;
     p->playing = p->prepared = 0;
     if (p->pcm) { snd_pcm_close(p->pcm); p->pcm = NULL; }
 }
-static void player_dealloc(uint32_t *r)
+static void player_dealloc(ios_reg *r)
 {
     struct player **link = &players;
     while (*link && (*link)->object != r[0]) link = &(*link)->next;
@@ -873,7 +873,7 @@ static void player_dealloc(uint32_t *r)
     }
     arm_exec_free(r[0]-8);
 }
-static void player_time(uint32_t *r)
+static void player_time(ios_reg *r)
 {
     struct player *p = player_get(r[0]);
     double t = 0;
@@ -891,9 +891,9 @@ static void player_time(uint32_t *r)
         }
         t = (double)frame / p->rate;
     }
-    memcpy(r,&t,8);
+    ios_ret_double(r,t);
 }
-static void player_seek(uint32_t *r)
+static void player_seek(ios_reg *r)
 {
     struct player *p = player_get(r[0]);
     double t;
@@ -906,7 +906,7 @@ static void player_seek(uint32_t *r)
         if (p->pcm) { snd_pcm_drop(p->pcm); snd_pcm_prepare(p->pcm); }
     }
 }
-static void player_property(uint32_t *r)
+static void player_property(ios_reg *r)
 {
     struct player *p = player_get(r[0]);
     if (!p) { r[0] = 0; return; }

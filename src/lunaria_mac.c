@@ -566,6 +566,29 @@ int luna_os_residency(void *addr, size_t len, unsigned char *vector)
   return result;
 }
 
+size_t luna_os_resident_bytes(void *addr, size_t len)
+{
+  /* The VM map is a list of regions, each with its resident count, so this
+   * walks a few hundred entries instead of paging through a million. */
+  mach_vm_address_t at = (mach_vm_address_t)(uintptr_t)addr;
+  const mach_vm_address_t end = at + len;
+  uint64_t pages = 0;
+  while (at < end) {
+    mach_vm_address_t region = at;
+    mach_vm_size_t size = 0;
+    vm_region_top_info_data_t info;
+    mach_msg_type_number_t count = VM_REGION_TOP_INFO_COUNT;
+    mach_port_t object = MACH_PORT_NULL;
+    if (mach_vm_region(mach_task_self(), &region, &size, VM_REGION_TOP_INFO,
+                       (vm_region_info_t)&info, &count, &object) != KERN_SUCCESS)
+      break;
+    if (region >= end || !size) break;
+    pages += (uint64_t)info.private_pages_resident + info.shared_pages_resident;
+    at = region + size;
+  }
+  return (size_t)(pages * (uint64_t)vm_page_size);
+}
+
 /* ---- anonymous shared memory ------------------------------------------- */
 
 int luna_os_shm_create(const char *name, size_t size)

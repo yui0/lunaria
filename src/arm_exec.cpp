@@ -2736,7 +2736,7 @@ static const char *platform_symbol_owner(const char *dsym) {
 static bool svc_prefers_guest_export(const char *name, uint32_t svc) {
 #ifdef LUNARIA_TRACE_STRING_LOOKUPS
   if ((svc == SVC_STRCMP || svc == SVC_STRNCMP || svc == SVC_STRSTR) &&
-      lunaria_env("LUNARIA_TRACE_STRING_MATCH")) return false;
+      LUNARIA_ENV("LUNARIA_TRACE_STRING_MATCH")) return false;
 #endif
 
   /* Android's libc owns pthread state as one ABI.  Mixing its
@@ -3034,7 +3034,7 @@ static uint32_t lookup_direct_va_static(const char *name)
  * built once and still sees stubs emitted later. */
 using DirectVaFn = uint32_t (*)();
 static uint32_t fast64_slow_mutex(void) {
-  return lunaria_env("LUNARIA_SLOW_MUTEX") != nullptr;
+  return LUNARIA_ENV("LUNARIA_SLOW_MUTEX") != nullptr;
 }
 static const std::unordered_map<std::string_view, DirectVaFn> &fast64_direct_va_map()
 {
@@ -3190,7 +3190,7 @@ static bool usable_dynamic_definition(const char *name, const ln64_sym &symbol) 
       return false;
     }
   }
-  const char *dir = lunaria_env("LUNARIA_SYSLIB_DIR");
+  const char *dir = LUNARIA_ENV("LUNARIA_SYSLIB_DIR");
   const size_t len = dir ? std::strlen(dir) : 0;
   const bool pure = base && (!std::strcmp(base, "libc-pure.so") ||
                              (len && !std::strcmp(base, "libc.so") &&
@@ -3517,7 +3517,7 @@ static const char *svc_symbol_name(uint32_t svc) {
  * actually runs. */
 static void warn_stub_binding(const char *name, uint32_t svc) {
   if (svc != SVC_RET0 && svc != SVC_RETM1) return;
-  static bool quiet = lunaria_env("LUNARIA_QUIET_STUBS") != nullptr;
+  static bool quiet = LUNARIA_ENV("LUNARIA_QUIET_STUBS") != nullptr;
   if (quiet) return;
   static std::set<std::string> seen;
   if (!seen.insert(name).second) return;
@@ -3755,8 +3755,7 @@ public:
       a64_check_narrowed((uint32_t)va);
       return host + (BackingOffset)va;
     }
-    if (!a64_mapped(va)) return nullptr;
-    if (a64_mapped_span(va) < len) return nullptr;
+    if (!a64_mapped_len(va, len)) return nullptr;
     return (uint8_t *)(uintptr_t)va;
   }
   // Scratch page for unmapped accesses (also used as the miss target so callers never dereference a null pointer).
@@ -3980,9 +3979,26 @@ static ssize_t a64_guest_read(ArmMemory &mem, GuestVA dst, size_t total, int fd)
   }
   return (ssize_t)got;
 }
+/* What guest pread(2) costs the calling thread, summed per slice report: a
+ * game that reads its paks through many small preads is latency-bound on the
+ * medium, and nothing else in the report says so. */
+static std::atomic<uint64_t> g_pread_n{0}, g_pread_ns{0}, g_pread_bytes{0}, g_pread_max_ns{0};
 static ssize_t a64_guest_pread(ArmMemory &mem, GuestVA dst, size_t total,
                                int fd, off_t off) {
   size_t got = 0;
+  struct timespec t0;
+  clock_gettime(CLOCK_MONOTONIC, &t0);
+  struct PreadStat {
+    size_t &got; const struct timespec &t0;
+    ~PreadStat() {
+      struct timespec t1;
+      clock_gettime(CLOCK_MONOTONIC, &t1);
+      const uint64_t dt = (uint64_t)(t1.tv_sec - t0.tv_sec) * 1000000000ull + (uint64_t)(t1.tv_nsec - t0.tv_nsec);
+      g_pread_n++; g_pread_ns += dt; g_pread_bytes += got;
+      uint64_t m = g_pread_max_ns.load(std::memory_order_relaxed);
+      while (dt > m && !g_pread_max_ns.compare_exchange_weak(m, dt)) {}
+    }
+  } stat{got, t0};
   while (got < total) {
     size_t chunk = a64_guest_span(dst + got);
     if (chunk > total - got) chunk = total - got;
@@ -4062,7 +4078,7 @@ static GuestVA a64_guest_mmap(GuestVA hint, uint64_t len, uint32_t prot,
                 : a64_va_mmap_file(hint, len, prot, (int)(gflags & (LUNA_MAP_SHARED | LUNA_MAP_PRIVATE | LUNA_MAP_FIXED | LUNA_MAP_NOREPLACE | LUNA_MAP_NORESERVE | LUNA_MAP_POPULATE | LUNA_MAP_STACK)), fd, off);
   const uint64_t dt = host_mono_ns() - t0;
   if (!anon && (len >= (1u << 20) || dt >= 1'000'000ull ||
-                lunaria_env("LUNARIA_TRACE_MMAP"))) {
+                LUNARIA_ENV("LUNARIA_TRACE_MMAP"))) {
     char path[160] = "";
     char pf[64];
     if (luna_os_fd_path(fd, path, sizeof path) != 0) path[0] = 0;
@@ -4073,7 +4089,7 @@ static GuestVA a64_guest_mmap(GuestVA hint, uint64_t len, uint32_t prot,
             (unsigned long long)(dt / 1000),
             got ? "" : " FAIL",
             path[0] ? " " : "", path);
-  } else if (lunaria_env("LUNARIA_TRACE_MMAP")) {
+  } else if (LUNARIA_ENV("LUNARIA_TRACE_MMAP")) {
     fprintf(stderr, "[mmap] %s hint=0x%llx len=%llu prot=%u flags=%#llx "
             "fd=%d off=%lld -> 0x%llx (%llu us)\n",
             anon ? "anon" : "file", (unsigned long long)hint,
@@ -4201,7 +4217,7 @@ static size_t guest_strlen_mapped(const ArmExecCtx &ctx, GuestVA va) {
 static void trace_string_lookup(const char *operation, const char *left,
                                 size_t left_span, const char *right, size_t right_span)
 {
-  const char *filter = lunaria_env("LUNARIA_TRACE_STRING_MATCH");
+  const char *filter = LUNARIA_ENV("LUNARIA_TRACE_STRING_MATCH");
   if (!filter || !left || !right) return;
   char a[513], b[513];
   size_t na = strnlen(left, left_span < 512 ? left_span : 512);
@@ -4284,7 +4300,7 @@ static void arm64_apply_tls_config(ArmExecCtx &ctx, Dynarmic::A64::UserConfig &c
 // Translated-code cache per A64 JIT.
 static size_t a64_code_cache_size(void) {
   long mb = 128;
-  if (const char *e = lunaria_env("LUNARIA_A64_CODE_CACHE_MB")) {
+  if (const char *e = LUNARIA_ENV("LUNARIA_A64_CODE_CACHE_MB")) {
     long v = strtol(e, nullptr, 0);
     if (v >= 16 && v <= 2048) mb = v;
   }
@@ -4306,14 +4322,22 @@ static unsigned a64_engine_count(void) {
   if (g_a64_engines_forced) return g_a64_engines_forced;
   if (n) return n;
   const unsigned host_n = std::thread::hardware_concurrency();
-  n = host_n >= 4 ? 4u : (host_n >= 2 ? 2u : 1u);
-  if (const char *e = lunaria_env("LUNARIA_A64_ENGINES")) {
+  /* One engine by default: the game thread is alone and CPU-bound (4.8 s of every 5 s while loading), all
+   * other guest threads together use under one core, and measured guest speed is the same with 1, 2 or 4
+   * engines.  Every engine holds its own 128 MB translated-code cache plus the metadata of what it
+   * translated, so each extra one costs ~0.45 GB of footprint (6.4 GB with 4, 5.1 GB with 1 on an 8 GB
+   * host) and lunaria is meant to run several instances.  LUNARIA_A64_ENGINES=<n> raises it. */
+  n = 1u;
+  if (const char *e = LUNARIA_ENV("LUNARIA_A64_ENGINES")) {
     long v = strtol(e, nullptr, 0);
     if (v >= 1 && v <= 8) n = (unsigned)v;
   }
   arm_set_parallel_engines(n > 1);
   return n;
 }
+
+/* The engine count the scheduler really runs with (what "automatic" resolves to). */
+extern "C" unsigned arm_exec_engine_count(void) { return a64_engine_count(); }
 
 static uint64_t a64_host_hook_call(uint32_t id, uint64_t a0, uint64_t a1,
                                    uint64_t a2);
@@ -4340,7 +4364,7 @@ static uint64_t a64_host_hook_call(uint32_t id, uint64_t a0, uint64_t a1,
  * On by default; LUNARIA_A64_UNSAFE_EXCL=0 restores the global monitor lock. */
 static bool a64_unsafe_excl(void) {
   static const bool on = [] {
-    const char *e = lunaria_env("LUNARIA_A64_UNSAFE_EXCL");
+    const char *e = LUNARIA_ENV("LUNARIA_A64_UNSAFE_EXCL");
     const bool want = !(e && *e == '0');
     if (want)
       fprintf(stderr, "[mem] a64 exclusive monitor uses per-address locks "
@@ -4362,7 +4386,7 @@ static bool a64_unsafe_excl(void) {
  * LUNARIA_FMA=exact; LUNARIA_FMA=fast forces the quick form on any host. */
 static bool a64_unfuse_fma(void) {
   static const bool on = [] {
-    const char *e = lunaria_env("LUNARIA_FMA");
+    const char *e = LUNARIA_ENV("LUNARIA_FMA");
     if (e && !strcmp(e, "exact")) return false;
     bool want = e && !strcmp(e, "fast");
 #if defined(__x86_64__) || defined(__i386__)
@@ -4379,7 +4403,7 @@ static bool a64_unfuse_fma(void) {
 /* LUNARIA_A64_TRACES=0 turns off translating across conditional branches
  * (dynarmic's A64 UserConfig::enable_traces), for bisecting and comparison. */
 static bool a64_traces_enabled(void) {
-  static const char *const e = lunaria_env("LUNARIA_A64_TRACES");
+  static const char *const e = LUNARIA_ENV("LUNARIA_A64_TRACES");
   return !(e && e[0] == '0');
 }
 
@@ -4410,7 +4434,7 @@ static void a64_apply_optimizations(Cfg &cfg) {
 }
 
 static bool a64_strict_segv_enabled(void) {
-  static const char *const e = lunaria_env("LUNARIA_A64_SEGV");
+  static const char *const e = LUNARIA_ENV("LUNARIA_A64_SEGV");
   return e && e[0] && e[0] != '0';
 }
 
@@ -4433,7 +4457,7 @@ static void arm64_apply_mem_config(Dynarmic::A64::UserConfig &cfg) {
   if (!g_a64_arena_identity) return;
   /* Identity fastmem cannot enforce independent 4 KiB guest permissions
    * inside a larger host page. Use the software MMU on such hosts. */
-  if (const char *w = lunaria_env("LUNARIA_A64_WATCH")) {
+  if (const char *w = LUNARIA_ENV("LUNARIA_A64_WATCH")) {
     const uint64_t va = strtoull(w, nullptr, 0);
     g_a64_watch_va.store(va, std::memory_order_relaxed);
     if (va)
@@ -4448,15 +4472,15 @@ static void arm64_apply_mem_config(Dynarmic::A64::UserConfig &cfg) {
    * a host page with accessible ones.  LUNARIA_SOFT_MMU=1 trades the speed
    * (every access through a callback, ~30x slower) for exact 4 KiB rights. */
   if (a64_host_page_size() > 4096u) {
-    const char *soft = lunaria_env("LUNARIA_SOFT_MMU");
+    const char *soft = LUNARIA_ENV("LUNARIA_SOFT_MMU");
     if (soft && *soft && *soft != '0') {
       fprintf(stderr, "[mem] 4 KiB guest MMU (%zu-byte host pages)\n",
               a64_host_page_size());
       return;
     }
   }
-  const char *e = lunaria_env("LUNARIA_A64_FASTMEM");
-  if ((e && (e[0] == '0' || e[0] == 'n')) || lunaria_env("LUNARIA_WATCH")) {
+  const char *e = LUNARIA_ENV("LUNARIA_A64_FASTMEM");
+  if ((e && (e[0] == '0' || e[0] == 'n')) || LUNARIA_ENV("LUNARIA_WATCH")) {
     fprintf(stderr, "[mem] a64 fastmem disabled\n");
     return;
   }
@@ -4478,9 +4502,10 @@ static void arm64_apply_mem_config(Dynarmic::A64::UserConfig &cfg) {
    * on the host word. What it removes is the trip out of the JIT; left off,
    * every LDXR and STXR is a host call (STXR also walks the whole processor
    * table), which is UE4's refcount inner loop. */
-  const char *xe = lunaria_env("LUNARIA_A64_FASTMEM_EXCLUSIVE");
+  const char *xe = LUNARIA_ENV("LUNARIA_A64_FASTMEM_EXCLUSIVE");
   cfg.fastmem_exclusive_access = !(xe && (xe[0] == '0' || xe[0] == 'n'));
-  cfg.recompile_on_exclusive_fastmem_failure = true;
+  { const char *xr = LUNARIA_ENV("LUNARIA_A64_EXCL_RECOMPILE");
+    cfg.recompile_on_exclusive_fastmem_failure = !(xr && (xr[0] == '0' || xr[0] == 'n')); }
   fprintf(stderr, "[mem] a64 fastmem enabled (identity VA, base=0x%llx, "
                   "exclusive=%s)\n", (unsigned long long)A64_GUEST_BASE,
           cfg.fastmem_exclusive_access ? "inline" : "callback");
@@ -4549,7 +4574,7 @@ static thread_local unsigned g_guest_timezone_depth;
 
 extern "C" const char *arm_exec_device_timezone(void)
 {
-  const char *zone = lunaria_env("LUNARIA_TIMEZONE");
+  const char *zone = LUNARIA_ENV("LUNARIA_TIMEZONE");
   return zone && *zone ? zone : "Asia/Tokyo";
 }
 /* The device has one timezone for the life of the process, so install it
@@ -4578,7 +4603,7 @@ static void arm_exec_timezone_install(void)
  * emulator's own implementations again, for comparing the two. */
 static bool guest_libc_c_ified_off(const char *name)
 {
-  static const char *const e = lunaria_env("LUNARIA_GUEST_LIBC_PLAIN");
+  static const char *const e = LUNARIA_ENV("LUNARIA_GUEST_LIBC_PLAIN");
   if (!e || !e[0] || e[0] == '0') return false;
   static const char *const moved[] = {
     "atof", "localtime_r", "gmtime_r", "random", "rand", "srand", "srandom",
@@ -4783,7 +4808,7 @@ static uint64_t arm64_tls_for_tid(ArmExecCtx &ctx, uint32_t tid, bool fatal = tr
     abort();
   }
   g_tls_page_used[page] = true;
-  if (lunaria_env("LUNARIA_TRACE_THREADS")) {
+  if (LUNARIA_ENV("LUNARIA_TRACE_THREADS")) {
     size_t used = 0;
     for (bool u : g_tls_page_used) used += u;
     fprintf(stderr, "[tls] alloc tid=%u page=%zu used=%zu (tpidr map %zu)\n", key, page, used, ctx.tpidr_by_tid.size());
@@ -4811,7 +4836,7 @@ static void arm64_tls_release(ArmExecCtx &ctx, uint32_t tid) {
   if (tls < TLS_WINDOW_BASE || tls >= TLS_WINDOW_END) return;
   size_t page = (tls - TLS_WINDOW_BASE) / 0x1000u;
   if (page < g_tls_page_used.size()) g_tls_page_used[page] = false;
-  if (lunaria_env("LUNARIA_TRACE_THREADS")) fprintf(stderr, "[tls] release tid=%u page=%zu\n", key, page);
+  if (LUNARIA_ENV("LUNARIA_TRACE_THREADS")) fprintf(stderr, "[tls] release tid=%u page=%zu\n", key, page);
 }
 static void arm64_setup_tls(ArmExecCtx &ctx) {
   if (g_tpidr_el0_val) return;
@@ -4984,7 +5009,7 @@ enum { ALLOC_WATCH_MAX = 16 };
 static unsigned alloc_watch_targets(uint64_t *out) {
   static uint64_t want[ALLOC_WATCH_MAX];
   static const unsigned count = []() -> unsigned {
-    const char *e = lunaria_env("LUNARIA_TRACE_ALLOC_VA");
+    const char *e = LUNARIA_ENV("LUNARIA_TRACE_ALLOC_VA");
     unsigned n = 0;
     while (e && *e && n < ALLOC_WATCH_MAX) {
       char *end = nullptr;
@@ -5016,7 +5041,7 @@ static HeapEvent *g_heap_history;
 static std::atomic<uint32_t> g_heap_history_pos{0};
 static bool heap_history_on() {
   static const bool on = []() {
-    const char *e = lunaria_env("LUNARIA_HEAP_HISTORY");
+    const char *e = LUNARIA_ENV("LUNARIA_HEAP_HISTORY");
     if (!e) return false;
     const unsigned n = (unsigned)strtoul(e, nullptr, 10);
     if (n >= 16 && n <= 26) g_heap_history_log2 = n;
@@ -5032,7 +5057,7 @@ static bool heap_history_on() {
 static bool heap_lr_traced(uint32_t lr) {
   static uint32_t lo = 0, hi = 0;
   static const bool on = []() {
-    const char *e = lunaria_env("LUNARIA_TRACE_HEAP_LR");
+    const char *e = LUNARIA_ENV("LUNARIA_TRACE_HEAP_LR");
     char *end = nullptr;
     if (!e) return false;
     lo = (uint32_t)strtoul(e, &end, 0);
@@ -5144,7 +5169,7 @@ struct HeapQuarantine {
   uint32_t head = 0, count = 0;
   uint64_t bytes = 0, capacity;
   HeapQuarantine() {
-    const char *e = lunaria_env("LUNARIA_HEAP_QUARANTINE_KB");
+    const char *e = LUNARIA_ENV("LUNARIA_HEAP_QUARANTINE_KB");
     capacity = (e ? strtoull(e, nullptr, 0) : 1024ull) << 10;
   }
 };
@@ -5409,7 +5434,7 @@ static constexpr unsigned BP_MAX_PATTERNS = 8;
 static uint32_t g_bp_pat[BP_MAX_PATTERNS][2];
 static unsigned g_bp_npat;
 static const bool g_bp_have = [] {
-  const char *e = lunaria_env("LUNARIA_A64_BP");
+  const char *e = LUNARIA_ENV("LUNARIA_A64_BP");
   while (e && *e && g_bp_npat < BP_MAX_PATTERNS) {
     int adv = 0;
     if (sscanf(e, "%x,%x%n", &g_bp_pat[g_bp_npat][0], &g_bp_pat[g_bp_npat][1], &adv) != 2) break;
@@ -5434,7 +5459,7 @@ static Dynarmic::HaltReason a64_run_or_step(Jit &j) {
   } else {
   /* LUNARIA_A64_BP_LOG=1: a breakpoint that stays: run the one instruction it replaced by single step, then
    * put it back, so every pass through the address is reported, not the first after each host call. */
-  if (g_bp_have && g_bp_skip.load(std::memory_order_relaxed) && lunaria_env("LUNARIA_A64_BP_LOG")) {
+  if (g_bp_have && g_bp_skip.load(std::memory_order_relaxed) && LUNARIA_ENV("LUNARIA_A64_BP_LOG")) {
     const uint64_t at = g_bp_skip.load(std::memory_order_relaxed);
     if (j.GetPC() == at) {
       const Dynarmic::HaltReason sr = j.Step();
@@ -5450,7 +5475,7 @@ static Dynarmic::HaltReason a64_run_or_step(Jit &j) {
   fprintf(stderr, "[a64-step] stepping from pc=0x%llx tid=%u\n", (unsigned long long)j.GetPC(), g_current_tid);
   /* LUNARIA_A64_STEP_MAX=<n>: stop tracing after n steps in all, so a check that runs soon after the trigger
    * is traced without following the long computation behind it. */
-  static const unsigned long long step_max = [] { const char *e = lunaria_env("LUNARIA_A64_STEP_MAX"); return e ? strtoull(e, nullptr, 0) : 0ull; }();
+  static const unsigned long long step_max = [] { const char *e = LUNARIA_ENV("LUNARIA_A64_STEP_MAX"); return e ? strtoull(e, nullptr, 0) : 0ull; }();
   static unsigned long long steps_total;
   for (unsigned n = 0; n < 200000u && g_a64_step_on; ++n) {
     if (step_max && ++steps_total > step_max) {
@@ -5461,10 +5486,25 @@ static Dynarmic::HaltReason a64_run_or_step(Jit &j) {
     const uint64_t from = j.GetPC();
     hr = j.Step();
     const uint64_t to = j.GetPC();
+    /* LUNARIA_A64_STEP_WATCH=<hex VA>: report the pc of every instruction after which the 8 bytes
+     * at that address differ from before (who writes it, to what), while stepping. */
+    {
+      static const uint64_t watch = [] { const char *e = LUNARIA_ENV("LUNARIA_A64_STEP_WATCH"); return e ? strtoull(e, nullptr, 16) : 0ull; }();
+      static uint64_t prev; static bool have;
+      if (watch) {
+        uint64_t now = 0;
+        memcpy(&now, g_ctx->mem.ptr((GuestVA)watch), 8);
+        if (!have || now != prev) {
+          fprintf(stderr, "[step-watch] 0x%llx = %016llx after pc=0x%llx (next 0x%llx)\n",
+                  (unsigned long long)watch, (unsigned long long)now, (unsigned long long)from, (unsigned long long)to);
+          prev = now; have = true;
+        }
+      }
+    }
     /* LUNARIA_A64_STEP_RING=<n>: keep only the last n branches in memory, and write them out (and stop
      * stepping) when execution reaches a pc whose low 16 bits are LUNARIA_A64_STEP_STOP_LOW. */
-    static const size_t ring_n = [] { const char *e = lunaria_env("LUNARIA_A64_STEP_RING"); return e ? (size_t)strtoull(e, nullptr, 0) : 0u; }();
-    static const uint64_t stop_low = [] { const char *e = lunaria_env("LUNARIA_A64_STEP_STOP_LOW"); return e ? strtoull(e, nullptr, 16) : ~0ull; }();
+    static const size_t ring_n = [] { const char *e = LUNARIA_ENV("LUNARIA_A64_STEP_RING"); return e ? (size_t)strtoull(e, nullptr, 0) : 0u; }();
+    static const uint64_t stop_low = [] { const char *e = LUNARIA_ENV("LUNARIA_A64_STEP_STOP_LOW"); return e ? strtoull(e, nullptr, 16) : ~0ull; }();
     static std::vector<uint64_t> ring;
     static size_t ring_at;
     if (to != from + 4u) {
@@ -5476,7 +5516,7 @@ static Dynarmic::HaltReason a64_run_or_step(Jit &j) {
         fwrite(rec, sizeof rec, 1, g_a64_step_f);
       }
     }
-    static const unsigned stop_nth = [] { const char *e = lunaria_env("LUNARIA_A64_STEP_STOP_NTH"); return e ? (unsigned)strtoul(e, nullptr, 0) : 1u; }();
+    static const unsigned stop_nth = [] { const char *e = LUNARIA_ENV("LUNARIA_A64_STEP_STOP_NTH"); return e ? (unsigned)strtoul(e, nullptr, 0) : 1u; }();
     static unsigned stop_seen;
     if (ring_n && ((g_a64_step_stop_pc && to == g_a64_step_stop_pc) || (!g_a64_step_stop_pc && (to & 0xffffull) == stop_low && ++stop_seen >= stop_nth))) {
       for (size_t k = 0; k < ring.size(); k += 2) {
@@ -5495,13 +5535,13 @@ static Dynarmic::HaltReason a64_run_or_step(Jit &j) {
     {
       static std::vector<uint32_t> pcs = [] {
         std::vector<uint32_t> v;
-        if (lunaria_env("LUNARIA_A64_REGS_AT_PATTERN")) v.push_back(0);
-        if (const char *e = lunaria_env("LUNARIA_A64_REGS_AT"))
+        if (LUNARIA_ENV("LUNARIA_A64_REGS_AT_PATTERN")) v.push_back(0);
+        if (const char *e = LUNARIA_ENV("LUNARIA_A64_REGS_AT"))
           for (const char *q = e; *q;) { v.push_back((uint32_t)strtoul(q, (char **)&q, 0)); if (*q == ',') ++q; else break; }
         return v;
       }();
       static unsigned shown;
-      if ((!pcs.empty() || lunaria_env("LUNARIA_A64_REGS_AT_PATTERN")) && shown < 80) {
+      if ((!pcs.empty() || LUNARIA_ENV("LUNARIA_A64_REGS_AT_PATTERN")) && shown < 80) {
         /* The values are offsets from the start of the mapping that holds pc (a protector's stage
          * lands at a different address every run, at the same offsets). */
         uint64_t map_lo = 0;
@@ -5509,12 +5549,12 @@ static Dynarmic::HaltReason a64_run_or_step(Jit &j) {
           std::shared_lock<std::shared_mutex> lk(g_a64_maps_mu);
           if (const A64Mapping *m = a64_find_locked((GuestVA)to)) map_lo = m->lo;
         }
-        if (lunaria_env("LUNARIA_A64_REGS_AT_DEBUG") && (to & 0xfffull) == (pcs[0] & 0xfffull))
+        if (LUNARIA_ENV("LUNARIA_A64_REGS_AT_DEBUG") && (to & 0xfffull) == (pcs[0] & 0xfffull))
           fprintf(stderr, "[regs-at-debug] pc=0x%llx map_lo=0x%llx off=0x%llx\n", (unsigned long long)to,
                   (unsigned long long)map_lo, (unsigned long long)(to - map_lo));
         /* LUNARIA_A64_REGS_AT_PATTERN=<w-8>,<w-4>: instead, the pc whose two preceding instruction words are these. */
         static uint32_t pat[2]; static bool have_pat = [] {
-          const char *e = lunaria_env("LUNARIA_A64_REGS_AT_PATTERN");
+          const char *e = LUNARIA_ENV("LUNARIA_A64_REGS_AT_PATTERN");
           return e && sscanf(e, "%x,%x", &pat[0], &pat[1]) == 2; }();
         const bool pat_hit = have_pat && g_ctx->mem.read32((GuestVA)to - 8) == pat[0] &&
                              g_ctx->mem.read32((GuestVA)to - 4) == pat[1];
@@ -5536,7 +5576,7 @@ static Dynarmic::HaltReason a64_run_or_step(Jit &j) {
     /* LUNARIA_A64_ARGS_AT=<low 12 bits of an entry>: at each transfer to an address with those
      * low bits, the first three argument registers and the text they point at. */
     {
-      static const long lowbits = [] { const char *e = lunaria_env("LUNARIA_A64_ARGS_AT"); return e ? (long)strtoul(e, nullptr, 0) : -1l; }();
+      static const long lowbits = [] { const char *e = LUNARIA_ENV("LUNARIA_A64_ARGS_AT"); return e ? (long)strtoul(e, nullptr, 0) : -1l; }();
       if (lowbits >= 0 && to != from + 4u && (to & 0xfffull) == (uint64_t)lowbits && g_ctx) {
         uint64_t rec[2 + 3 + 3 * 6] = { ~8ull, to };
         for (int r = 0; r < 3; ++r) {
@@ -5552,7 +5592,7 @@ static Dynarmic::HaltReason a64_run_or_step(Jit &j) {
     /* LUNARIA_A64_RET_STR=<low 12 bits>: for a function entered at an address with those low bits,
      * the string it returns in x0 -- a protector's string-decrypt routine hands back cleartext. */
     {
-      static const long lowbits = [] { const char *e = lunaria_env("LUNARIA_A64_RET_STR"); return e ? (long)strtoul(e, nullptr, 0) : -1l; }();
+      static const long lowbits = [] { const char *e = LUNARIA_ENV("LUNARIA_A64_RET_STR"); return e ? (long)strtoul(e, nullptr, 0) : -1l; }();
       static std::vector<std::pair<uint64_t, uint64_t>> pend;   /* return address, entry */
       if (lowbits >= 0 && g_ctx) {
         /* lowbits 0xfff: every call (a branch that set the link register) */
@@ -5577,7 +5617,7 @@ static Dynarmic::HaltReason a64_run_or_step(Jit &j) {
     }
     /* LUNARIA_A64_WATCH_ADDR=<hex>: the instruction after which the 32-bit word there changed. */
     {
-      static const uint64_t waddr = [] { const char *e = lunaria_env("LUNARIA_A64_WATCH_ADDR"); return e ? strtoull(e, nullptr, 16) : 0ull; }();
+      static const uint64_t waddr = [] { const char *e = LUNARIA_ENV("LUNARIA_A64_WATCH_ADDR"); return e ? strtoull(e, nullptr, 16) : 0ull; }();
       static uint32_t wlast;
       if (waddr && g_ctx) {
         const uint32_t v = g_ctx->mem.read32((GuestVA)waddr);
@@ -5586,7 +5626,7 @@ static Dynarmic::HaltReason a64_run_or_step(Jit &j) {
           fwrite(rec, sizeof rec, 1, g_a64_step_f);
           wlast = v;
           /* LUNARIA_A64_WATCH_STOP_AT=<value>: report the instruction that makes the word that value, and stop. */
-          static const long long stop_at = [] { const char *e = lunaria_env("LUNARIA_A64_WATCH_STOP_AT"); return e ? (long long)strtoull(e, nullptr, 0) : -1ll; }();
+          static const long long stop_at = [] { const char *e = LUNARIA_ENV("LUNARIA_A64_WATCH_STOP_AT"); return e ? (long long)strtoull(e, nullptr, 0) : -1ll; }();
           if (stop_at >= 0 && v == (uint32_t)stop_at) {
             fprintf(stderr, "[watch-stop] word at 0x%llx became 0x%x after pc=0x%llx (next pc=0x%llx) lr=0x%llx x0=%llx x1=%llx x2=%llx x19=%llx x20=%llx x21=%llx x22=%llx tid=%u\n",
                     (unsigned long long)waddr, v, (unsigned long long)from, (unsigned long long)j.GetPC(),
@@ -5601,7 +5641,7 @@ static Dynarmic::HaltReason a64_run_or_step(Jit &j) {
     }
     /* LUNARIA_A64_WATCH_VALUE=<n>: note each instruction after which x0 or x1 newly holds n. */
     {
-      static const uint64_t want = [] { const char *e = lunaria_env("LUNARIA_A64_WATCH_VALUE"); return e ? strtoull(e, nullptr, 0) : ~0ull; }();
+      static const uint64_t want = [] { const char *e = LUNARIA_ENV("LUNARIA_A64_WATCH_VALUE"); return e ? strtoull(e, nullptr, 0) : ~0ull; }();
       static uint64_t last0 = ~0ull, last1 = ~0ull;
       if (want != ~0ull) {
         const uint64_t r0 = j.GetRegister(0) & 0xffffffffull, r1 = j.GetRegister(1) & 0xffffffffull;
@@ -6102,7 +6142,7 @@ static uint64_t   g_fopen_prof_next_ns = 0;
 
 static void fopen_prof_note(const char *path, uint32_t lr,
                             uint64_t map_ns, uint64_t open_ns) {
-  const char *every = lunaria_env("LUNARIA_FOPEN_PROF");
+  const char *every = LUNARIA_ENV("LUNARIA_FOPEN_PROF");
   if (!every) return;
   const double period = atof(every);
   if (period <= 0.0) return;
@@ -6307,8 +6347,8 @@ static inline uint32_t guest_ppid(void) {
 }
 
 static const char *guest_process_name(void) {
-  const char *name = lunaria_env("ANDROID_PROCESS_NAME");
-  if (!name || !*name) name = lunaria_env("ANDROID_PACKAGE_NAME");
+  const char *name = LUNARIA_ENV("ANDROID_PROCESS_NAME");
+  if (!name || !*name) name = LUNARIA_ENV("ANDROID_PACKAGE_NAME");
   return name && *name ? name : "com.lunaria.app";
 }
 
@@ -6694,7 +6734,7 @@ static const char *synthetic_proc_path(const char *path)
   /* LUNARIA_DUMP_PROC=<dir>: what the guest is shown for every synthetic /proc and
    * /sys file it opens, as <dir>/<n>_<path with '/' as '_'>, to compare with a device. */
   if (host && path) {
-    if (const char *dir = lunaria_env("LUNARIA_DUMP_PROC")) {
+    if (const char *dir = LUNARIA_ENV("LUNARIA_DUMP_PROC")) {
       static std::atomic<unsigned> seq;
       char name[PATH_MAX];
       snprintf(name, sizeof name, "%s/%03u_", dir, seq++);
@@ -6713,7 +6753,7 @@ static const char *synthetic_proc_path(const char *path)
 }
 static const char *synthetic_proc_path_raw(const char *path) {
   if (path) {
-    if (lunaria_env("LUNARIA_TRACE_PROC") &&
+    if (LUNARIA_ENV("LUNARIA_TRACE_PROC") &&
         (!strncmp(path, "/proc/", 6) || !strncmp(path, "/sys/", 5))) {
       static unsigned shown;
       if (shown++ < 512)
@@ -6805,6 +6845,36 @@ static const char *synthetic_proc_path_raw(const char *path) {
                   guest_process_of_tid((uint32_t)n) == guest_pid());
         }
         if (live) return synth_guest_fd_dir(guest_pid());
+      }
+    }
+    /* /proc/<self|live pid>/map_files: the directory opens, but listing it needs
+     * CAP_CHECKPOINT_RESTORE, which an app never has, so a reader finds nothing in it.
+     * (Absent, it would say the kernel has no such interface: ENOENT.) */
+    if (!strncmp(path, "/proc/", 6)) {
+      const char *sl = strchr(path + 6, '/');
+      if (sl && !strncmp(sl, "/map_files", 10) &&
+          (sl[10] == '\0' || (sl[10] == '/' && sl[11] == '\0'))) {
+        const size_t sl_len = (size_t)(sl - (path + 6));
+        bool live = sl_len == 4 && !memcmp(path + 6, "self", 4);
+        if (!live) {
+          char *end = nullptr;
+          unsigned long n = strtoul(path + 6, &end, 10);
+          live = end == sl && n <= UINT32_MAX &&
+                 ((uint32_t)n == guest_pid() ||
+                  guest_process_of_tid((uint32_t)n) == guest_pid());
+        }
+        if (live) {
+          static std::once_flag once;
+          static char empty_dir[SYNTH_TMP_PATH];
+          std::call_once(once, [] {
+            char directory[4096], tmpl[4096];
+            if (luna_file_temp_directory(directory, sizeof directory) == 0 &&
+                (size_t)snprintf(tmpl, sizeof tmpl, "%s/lunaria-proc-map_files-XXXXXX", directory) < sizeof tmpl &&
+                luna_temp_mkdtemp(tmpl, sizeof tmpl))
+              snprintf(empty_dir, sizeof empty_dir, "%s", tmpl);
+          });
+          return empty_dir[0] ? empty_dir : nullptr;
+        }
       }
     }
     /* /proc/<pid>/task[/<tid>/...] — the thread list and its per-thread
@@ -8421,9 +8491,9 @@ static const std::vector<PackageApkMap> &package_apk_maps(void)
     std::vector<PackageApkMap> out;
     struct apk_map { std::string guest, host; };
     std::vector<apk_map> apks;
-    if (const char *base = lunaria_env("ANDROID_APK_FILE"))
+    if (const char *base = LUNARIA_ENV("ANDROID_APK_FILE"))
       apks.push_back({lunaria_android_apk_path(), base});
-    const char *list = lunaria_env("ANDROID_SPLIT_APKS");   /* "<name>|<host path>;..." */
+    const char *list = LUNARIA_ENV("ANDROID_SPLIT_APKS");   /* "<name>|<host path>;..." */
     for (const char *e = list; e && *e;) {
       const char *bar = strchr(e, '|'), *sep = strchr(e, ';');
       if (!sep) sep = e + strlen(e);
@@ -8815,7 +8885,7 @@ static const char *synth_guest_maps(void) {
                (unsigned long long)e.off, e.maj, e.min, (unsigned long long)e.ino, e.name.c_str());
     out += line;
   }
-  if (lunaria_env("LUNARIA_TRACE_MAPS"))
+  if (LUNARIA_ENV("LUNARIA_TRACE_MAPS"))
     fprintf(stderr, "[maps] tid=%u rendered:\n%s", g_current_tid, out.c_str());
   if (luna_fd_write(fd, out.data(), out.size()) < 0) { /* best effort */ }
   luna_fd_close(fd);
@@ -9326,8 +9396,21 @@ static unsigned guest_live_threads(void) {
 /* Every number synth_guest_task_emit() builds a file from, folded into one.  Same inputs, same bytes. */
 struct SynthTaskText {
   uint64_t digest = 0;
+  uint64_t stamp_ns = 0;   /* when digest was last confirmed against the live thread */
   std::string text;
 };
+/* How long a rendered /proc/<tid> file is served without even re-deriving
+ * its digest (default 50 ms).  The security module opens each thread's
+ * status thousands of times a second and only looks for a thread that is
+ * gone or wedged, which shows over seconds; the utime it reports advances in
+ * 10 ms ticks, so a reading this fresh is indistinguishable from procfs's. LUNARIA_PROC_TTL_US=0 turns it off. */
+static uint64_t synth_task_ttl_ns(void) {
+  static const uint64_t ttl = [] {
+    const char *e = LUNARIA_ENV("LUNARIA_PROC_TTL_US");
+    return (e && *e ? (uint64_t)strtoull(e, nullptr, 10) : 50000ull) * 1000ull;
+  }();
+  return ttl;
+}
 static std::unordered_map<uint64_t, SynthTaskText> g_synth_task_cache;
 static std::mutex g_synth_task_cache_mu;
 
@@ -9412,13 +9495,30 @@ static bool synth_guest_task_bytes(const char *path, char **out_buf,
   /* procfs formats these per read, but what it formats changes only when the thread's state
    * does.  The security module reads each thread's status thousands of times a second, so the
    * text is kept and re-rendered only when one of the numbers it is built from has moved. */
+  const uint64_t slot = ((uint64_t)pid << 34) ^ ((uint64_t)tid << 2) ^ (uint64_t)which;
+  const uint64_t ttl = synth_task_ttl_ns();
+  const uint64_t now_ns = ttl ? host_mono_ns() : 0;
+  if (ttl) {
+    std::lock_guard<std::mutex> lk(g_synth_task_cache_mu);
+    auto it = g_synth_task_cache.find(slot);
+    if (it != g_synth_task_cache.end() && it->second.stamp_ns &&
+        now_ns - it->second.stamp_ns < ttl) {
+      char *copy = (char *)malloc(it->second.text.size() + 1);
+      if (!copy) return false;
+      memcpy(copy, it->second.text.data(), it->second.text.size());
+      copy[it->second.text.size()] = '\0';
+      *out_buf = copy;
+      *out_len = it->second.text.size();
+      return true;
+    }
+  }
   const unsigned live = synth_guest_task_live(pid);
   const uint64_t digest = synth_task_digest(pid, sched_tid, live, which);
-  const uint64_t slot = ((uint64_t)pid << 34) ^ ((uint64_t)tid << 2) ^ (uint64_t)which;
   {
     std::lock_guard<std::mutex> lk(g_synth_task_cache_mu);
     auto it = g_synth_task_cache.find(slot);
     if (it != g_synth_task_cache.end() && it->second.digest == digest) {
+      it->second.stamp_ns = now_ns;
       char *copy = (char *)malloc(it->second.text.size() + 1);
       if (!copy) return false;
       memcpy(copy, it->second.text.data(), it->second.text.size());
@@ -9443,6 +9543,7 @@ static bool synth_guest_task_bytes(const char *path, char **out_buf,
     std::lock_guard<std::mutex> lk(g_synth_task_cache_mu);
     SynthTaskText &e = g_synth_task_cache[slot];
     e.digest = digest;
+    e.stamp_ns = now_ns;
     e.text.assign(buf, len);
   }
 
@@ -9654,7 +9755,7 @@ static void write_guest_status(FILE *fp, uint32_t tgid, uint32_t tid,
                                uint64_t vol, uint64_t nonvol,
                                uint64_t sigblk)
 {
-  if (lunaria_env("LUNARIA_TRACE_PROC") && sigblk) {
+  if (LUNARIA_ENV("LUNARIA_TRACE_PROC") && sigblk) {
     fprintf(stderr, "[proc-status] tgid=%u tid=%u SigBlk=%016llx\n",
             tgid, tid, (unsigned long long)sigblk);
   }
@@ -9665,27 +9766,10 @@ static void write_guest_status(FILE *fp, uint32_t tgid, uint32_t tid,
    * of the guest window are in memory (a mapped-but-untouched page is not resident). */
   unsigned long long rss_kb = rpages * 4ull;
   if (g_ctx && g_ctx->mem.host) {
-    /* Walking the 4 GiB window costs a kernel page-table walk plus a million-entry scan,
-     * growing with what the guest has touched, and an anti-cheat poller reads this file for
-     * every thread many times a second (it was a third of two engine threads' time).  The
-     * kernel's own VmRSS is a counter that lags the truth by a batch; a count at most 100 ms
-     * old says no less. */
-    static std::atomic<uint64_t> scan_ns{0}, scan_kb{0};
-    const uint64_t now = host_mono_ns();
-    if (scan_ns.load(std::memory_order_acquire) &&
-        now - scan_ns.load(std::memory_order_relaxed) < 100000000ull) {
-      rss_kb = scan_kb.load(std::memory_order_relaxed);
-    } else {
-      const size_t arena = 0x100000000ull, npages = arena >> 12;
-      std::vector<unsigned char> vec(npages);
-      if (luna_os_residency(g_ctx->mem.host, arena, vec.data()) == 0) {
-        unsigned long long n = 0;
-        for (size_t i = 0; i < npages; ++i) n += vec[i] & 1u;
-        rss_kb = n * 4ull;
-      }
-      scan_kb.store(rss_kb, std::memory_order_relaxed);
-      scan_ns.store(now, std::memory_order_release);
-    }
+    /* The VM map's own per-region resident counts: a few hundred entries, however much of
+     * the 4 GiB window the guest has touched.  An anti-cheat poller reads this file for
+     * every thread many times a second, under the execution lock. */
+    rss_kb = (unsigned long long)luna_os_resident_bytes(g_ctx->mem.host, 0x100000000ull) / 1024ull;
   }
   /* Peaks never fall. */
   static std::atomic<unsigned long long> peak_v{0}, peak_r{0};
@@ -10096,8 +10180,8 @@ static void wrange_log(uint32_t va, uint32_t val, uint32_t bytes,
   if (g_wrange_hi == 0 || va >= g_wrange_hi || va + bytes <= g_wrange_lo) return;
   /* Optional value filtering keeps a heap-wide diagnostic bounded to the
    * stores of interest; an unset filter preserves the existing trace. */
-  static const char *value_env = lunaria_env("LUNARIA_WRANGE_VALUE");
-  static const char *mask_env = lunaria_env("LUNARIA_WRANGE_MASK");
+  static const char *value_env = LUNARIA_ENV("LUNARIA_WRANGE_VALUE");
+  static const char *mask_env = LUNARIA_ENV("LUNARIA_WRANGE_MASK");
   static const uint32_t value = value_env ? (uint32_t)strtoul(value_env, NULL, 16) : 0;
   static const uint32_t mask = mask_env ? (uint32_t)strtoul(mask_env, NULL, 16) : UINT32_MAX;
   if (value_env && (val & mask) != (value & mask)) return;
@@ -10111,7 +10195,7 @@ static void wrange_log(uint32_t va, uint32_t val, uint32_t bytes,
     if (previous != g_wrange_old_word) return;
   }
   static int n = 0;
-  static const int cap = lunaria_env("LUNARIA_WRANGE_CAP") ? atoi(lunaria_env("LUNARIA_WRANGE_CAP")) : 60;
+  static const int cap = LUNARIA_ENV("LUNARIA_WRANGE_CAP") ? atoi(LUNARIA_ENV("LUNARIA_WRANGE_CAP")) : 60;
   if (n++ < cap)
     fprintf(stderr, "[wrange] %s va=0x%08x val=0x%08x bytes=%u pc~0x%08x "
                     "lr=0x%08x tid=%u\n", src, va, val, bytes, pc, lr, g_current_tid);
@@ -10129,7 +10213,7 @@ static void thread_stack_release(ArmThread &t)
 {
   if (g_ctx && t.finished) guest_pthread_refresh(*g_ctx, t.id);
   if (!t.stack_base || !t.stack_size) return;
-  if (lunaria_env("LUNARIA_TRACE_STACKS"))
+  if (LUNARIA_ENV("LUNARIA_TRACE_STACKS"))
     fprintf(stderr, "[stack] release tid=%u lo=0x%llx size=0x%x user=%d "
                     "finished=%d running=%d\n", t.id,
             (unsigned long long)t.stack_base, (unsigned)t.stack_size,
@@ -10548,7 +10632,7 @@ static void a64_fill_signal_frame(ArmExecCtx &ctx, int sig, uint32_t target_tid,
   }
   {
     static int n = 0;
-    if (n++ < 16 || lunaria_env("LUNARIA_TRACE_SIG"))
+    if (n++ < 16 || LUNARIA_ENV("LUNARIA_TRACE_SIG"))
       fprintf(stderr, "[sigframe] tid=%u sig=%d si=0x%llx uc=0x%llx "
                       "sp=0x%llx pc=0x%llx got=%d\n",
               target_tid, sig,
@@ -10855,7 +10939,7 @@ static bool thread_has_sync_wait(const ArmThread &t);
 static bool thread_needs_poll(const ArmThread &t);
 static void futex_check_start(void);
 static void state_sampler_start(void) {
-  static const char *want = lunaria_env("LUNARIA_STATE_SAMPLE");
+  static const char *want = LUNARIA_ENV("LUNARIA_STATE_SAMPLE");
   static std::once_flag once;
   if (!want || !*want) return;
   std::call_once(once, [] {
@@ -10868,7 +10952,8 @@ static void state_sampler_start(void) {
           ArmLockGuard g;
           for (auto &t : g_threads) {
             if (t.finished || !t.id) continue;
-            if (!strcmp(want, "frame") ? t.id != g_frame_poster_tid.load(std::memory_order_relaxed)
+            if (!strncmp(want, "tid=", 4) ? t.id != (uint32_t)atoi(want + 4)
+                : !strcmp(want, "frame") ? t.id != g_frame_poster_tid.load(std::memory_order_relaxed)
                                        : !strstr(thread_name_of(t.id), want)) continue;
             const char *st = t.running ? "on an engine"
               : g_in_ready[t.id] ? "queued for an engine"
@@ -10964,7 +11049,7 @@ static void thread_sched_update(ArmThread &t)
   if (thread_has_sync_wait(t)) {
     thread_mark_blocked(t.id);
     const uint64_t due = thread_deadline_ns(t);
-    if (t.waiting_sem && lunaria_env("LUNARIA_TRACE_SEM"))
+    if (t.waiting_sem && LUNARIA_ENV("LUNARIA_TRACE_SEM"))
       fprintf(stderr, "[sem] park tid=%u sem=0x%llx timed=%d due=%llu "
                       "in=%.3fms\n", t.id, (unsigned long long)t.waiting_sem,
               (int)t.sem_timed, (unsigned long long)due,
@@ -11408,7 +11493,7 @@ static bool a64_deliver_pending_signal(ArmExecCtx &ctx, ArmThread &t) {
    * underneath the caller. The line is only a trace, and it must not be
    * written while the execution lock is held: this title delivers a kick
    * signal to every parked worker. */
-  if (lunaria_env("LUNARIA_TRACE_SIG")) {
+  if (LUNARIA_ENV("LUNARIA_TRACE_SIG")) {
     fprintf(stderr, "[signal] interrupted tid=%u wait: sleep=%d fds=%d sem=%d "
                     "futex=%d cond=%d mutex=%d rwlock=%d join=%d egl=%d\n", t.id,
             frame.wait.sleep_until_ns != 0, (int)frame.wait.waiting_fds,
@@ -11492,7 +11577,7 @@ static bool a64_rt_sigreturn(ArmExecCtx &ctx, uint32_t tid) {
   --*depth;
   if (!t) ++g_main_signal_returns;
   g_svc_context_restored = true;
-  if (lunaria_env("LUNARIA_TRACE_SIG"))
+  if (LUNARIA_ENV("LUNARIA_TRACE_SIG"))
     fprintf(stderr, "[signal] return tid=%u depth=%u\n",
             tid, (unsigned)*depth);
   return true;
@@ -11718,12 +11803,12 @@ static std::map<GuestVA, uint32_t> g_futex_wake_tokens;
 // futex word (uaddr-filtered so it stays quiet).
 static bool ftrace_addr(GuestVA uaddr) {
   static GuestVA a = [] {
-    const char *e = lunaria_env("LUNARIA_TRACE_FUTEX_ADDR");
+    const char *e = LUNARIA_ENV("LUNARIA_TRACE_FUTEX_ADDR");
     return e ? (GuestVA)strtoull(e, nullptr, 16) : (GuestVA)0;
   }();
   /* LUNARIA_TRACE_FUTEX_THREAD=<thread name>: every futex word that thread has waited on (a heap object's address
    * moves from run to run, the thread's name does not), traced for all threads. */
-  static const char *tname = lunaria_env("LUNARIA_TRACE_FUTEX_THREAD");
+  static const char *tname = LUNARIA_ENV("LUNARIA_TRACE_FUTEX_THREAD");
   if (tname) {
     static std::set<GuestVA> words;
     if (g_current_tid && !strcmp(thread_name_of(g_current_tid), tname)) words.insert(uaddr);
@@ -11734,13 +11819,13 @@ static bool ftrace_addr(GuestVA uaddr) {
 // LUNARIA_TRACE_MUTEX_ADDR=hexaddr — every lock/unlock/park/grant on one pthread_mutex.
 static bool mtrace_addr(GuestVA va) {
   static GuestVA a = [] {
-    const char *e = lunaria_env("LUNARIA_TRACE_MUTEX_ADDR");
+    const char *e = LUNARIA_ENV("LUNARIA_TRACE_MUTEX_ADDR");
     return e ? (GuestVA)strtoull(e, nullptr, 16) : (GuestVA)0;
   }();
   /* LUNARIA_TRACE_MUTEX_LOW=<hex>: any mutex whose address ends in these 20 bits (the heap's addresses move from
    * one run to the next, an object's offset within its block does not). */
   static const GuestVA low = [] {
-    const char *e = lunaria_env("LUNARIA_TRACE_MUTEX_LOW");
+    const char *e = LUNARIA_ENV("LUNARIA_TRACE_MUTEX_LOW");
     return e ? (GuestVA)strtoull(e, nullptr, 16) : (GuestVA)0;
   }();
   return (a && a == va) || (low && (va & 0xfffffull) == low);
@@ -11755,13 +11840,13 @@ static uint32_t g_mutex_history_pos;
 static void mutex_history(char op, GuestVA mva, uint32_t before, uint32_t after,
                           uint32_t lr)
 {
-  if (!lunaria_env("LUNARIA_SLOW_MUTEX")) return;
+  if (!LUNARIA_ENV("LUNARIA_SLOW_MUTEX")) return;
   g_mutex_history[g_mutex_history_pos++ & (g_mutex_history.size() - 1u)] =
   {mva, g_current_tid, lr, before, after, op};
 }
 static void mutex_history_dump(GuestVA mva)
 {
-  if (!lunaria_env("LUNARIA_SLOW_MUTEX")) return;
+  if (!LUNARIA_ENV("LUNARIA_SLOW_MUTEX")) return;
   fprintf(stderr, "[mutex-history] mutex=0x%llx newest last:\n",
           (unsigned long long)mva);
   const uint32_t begin = g_mutex_history_pos > g_mutex_history.size()
@@ -11832,7 +11917,7 @@ static void futex_wait_addr_remove(GuestVA uaddr, uint32_t count = 1u)
  * counter reads zero (the guest's lock-free wakers would then skip the wake: a lost wakeup). */
 static void futex_check_start(void) {
   static std::once_flag once;
-  if (!lunaria_env("LUNARIA_FUTEX_CHECK")) return;
+  if (!LUNARIA_ENV("LUNARIA_FUTEX_CHECK")) return;
   std::call_once(once, [] {
     std::thread([] {
       for (;;) {
@@ -11850,7 +11935,7 @@ static void futex_check_start(void) {
         for (const auto &t : g_threads) {
           if (t.finished || !t.id) continue;
           const uint64_t pend = t.pending_signals;
-          if (pend || t.signal_depth || lunaria_env("LUNARIA_FUTEX_CHECK_ALL"))
+          if (pend || t.signal_depth || LUNARIA_ENV("LUNARIA_FUTEX_CHECK_ALL"))
 
             fprintf(stderr, "[sig-check] tid=%u (%s) has pending signals 0x%llx mask=0x%llx running=%d depth=%d "
                             "futex=0x%llx mutex=0x%llx cond=0x%llx sem=%d join=%d fds=%d pc=0x%llx\n",
@@ -12032,7 +12117,7 @@ static uint32_t futex_wake_parked(GuestVA uaddr, uint32_t max_wake)
      * live register file once the engine stops.  Skipping a running slot
      * consumed its wake-list entry and left it parked forever. */
     thread_mark_ready(tid);
-    if (static const char *want = lunaria_env("LUNARIA_TRACE_FUTEX_WAKE"); want) {
+    if (static const char *want = LUNARIA_ENV("LUNARIA_TRACE_FUTEX_WAKE"); want) {
       /* LUNARIA_TRACE_FUTEX_WAKE=<thread name>: who wakes that thread, on which
        * word, and how long since the last time anyone did. */
       static uint64_t last_ns = 0;
@@ -12243,7 +12328,7 @@ static void sem_wake_parked(GuestVA sva, uint32_t max_wake)
     thread_mark_ready(tid);
     if (g_current_tid && strstr(thread_name_of(tid), "UnityGfxDeviceW"))
       g_frame_poster_tid.store(g_current_tid, std::memory_order_relaxed);
-    if (static const char *want = lunaria_env("LUNARIA_TRACE_SEM_WAKE"); want) {
+    if (static const char *want = LUNARIA_ENV("LUNARIA_TRACE_SEM_WAKE"); want) {
       /* LUNARIA_TRACE_SEM_WAKE=<thread name>: who posts the semaphore that guest thread
        * waits on, and how long it waited since the last time it was woken --
        * the cadence of whatever feeds it. */
@@ -12437,7 +12522,7 @@ static std::atomic<uint64_t> g_raw_calls_by_nr[RAW_NR_MAX];
  * counted separately.  "pre=3.3us" is most of an in-game slice's overhead and
  * there is no way to tell from it which part to attack.  A few more clock
  * reads per slice, so it is opt-in. */
-static const bool g_slice_detail = lunaria_env("LUNARIA_SLICE_DETAIL") != nullptr;
+static const bool g_slice_detail = LUNARIA_ENV("LUNARIA_SLICE_DETAIL") != nullptr;
 static std::atomic<uint64_t> g_slice_eng_ns{0}, g_slice_regs_ns{0},
        g_slice_tid_ns{0}, g_slice_egl_ns{0};
 
@@ -13179,7 +13264,7 @@ static void alarm_check(ArmExecCtx &ctx) {
       std::memory_order_relaxed))
     return;
   constexpr int GUEST_SIGALRM = 14;   /* Linux/ARM signal number */
-  if (lunaria_env("LUNARIA_TRACE_SIG"))
+  if (LUNARIA_ENV("LUNARIA_TRACE_SIG"))
     fprintf(stderr, "[alarm] expired: SIGALRM to tid=%u\n", g_alarm_tid);
   guest_raise_signal(ctx, g_alarm_tid, GUEST_SIGALRM);
 }
@@ -13324,7 +13409,7 @@ static void guest_fatal_signal(int sig)
 static int trace_open_cap(void)
 {
   static const int cap = [] {
-    const char *s = lunaria_env("LUNARIA_TRACE_OPEN");
+    const char *s = LUNARIA_ENV("LUNARIA_TRACE_OPEN");
     const long n = s ? strtol(s, nullptr, 10) : 0;
     return n > 1 ? (int)n : 4000;
   }();
@@ -13336,7 +13421,7 @@ static int trace_open_cap(void)
  * processes are outside that credential domain. Called with the guest lock. */
 static int guest_kill_process(ArmExecCtx &ctx, int32_t selector, int sig)
 {
-  if(lunaria_env("LUNARIA_TRACE_PROCESS")) {
+  if(LUNARIA_ENV("LUNARIA_TRACE_PROCESS")) {
     const uint64_t caller=ctx.is_arm64 && g_svc_jit64 ? g_svc_jit64->GetRegister(30)
                           : g_svc_jit32 ? g_svc_jit32->Regs()[14] : 0;
     fprintf(stderr,"[process] pid=%u tid=%u kill selector=%d signal=%d lr=0x%llx\n",
@@ -13372,7 +13457,7 @@ static int guest_kill_process(ArmExecCtx &ctx, int32_t selector, int sig)
       fprintf(stderr, "[kill] SIGKILL to guest pid=%u from tid=%u\n", pid, g_current_tid);
       /* What the killer did just before, and what the whole process did. */
       svc_ring_dump_tid(g_current_tid);
-      if (lunaria_env("LUNARIA_TRACE_PROCESS")) svc_ring_dump();
+      if (LUNARIA_ENV("LUNARIA_TRACE_PROCESS")) svc_ring_dump();
       guest_fatal_signal(sig);
       continue;
     }
@@ -13385,7 +13470,7 @@ static int guest_kill_process(ArmExecCtx &ctx, int32_t selector, int sig)
           break;
         }
     }
-    if (lunaria_env("LUNARIA_TRACE_SIG"))
+    if (LUNARIA_ENV("LUNARIA_TRACE_SIG"))
       fprintf(stderr, "[sig] kill sig=%d -> pid=%u delivered to sched tid=%u (leader mask=0x%llx, target mask=0x%llx)\n",
               sig, pid, target, (unsigned long long)signal_mask_load(leader ? leader->id : 0),
               (unsigned long long)signal_mask_load(target));
@@ -13481,8 +13566,12 @@ static void alooper_wake_set(uint32_t tid) {
  * ALOOPER_POLL_WAKE at once and none of them ever blocks again (`ended by:
  * quantum 100%`, with the frame pump starved out entirely). */
 static std::atomic<bool> g_alooper_wake_unnamed{false};
+static bool alooper_wake_one_parked(void);
 static void alooper_wake_unnamed(uint64_t handle, uint32_t caller_tid) {
-  g_alooper_wake_unnamed.store(true, std::memory_order_release);
+  /* One wake wakes one Looper: a parked one when there is one (its wake
+   * descriptor is what the monitor waits on), otherwise the first to look. */
+  if (!alooper_wake_one_parked())
+    g_alooper_wake_unnamed.store(true, std::memory_order_release);
   /* ALooper_forThread()/ALooper_prepare() only ever hand out handles in
    * [ARM_ALOOPER_BASE, +ALOOPER_TID_BITS), so a legitimate handle never
    * reaches here.  Every hit is therefore either a NULL/garbage argument
@@ -13951,7 +14040,7 @@ static void zstream_import_totals(ArmExecCtx &ctx, GuestVA address,
                       : ctx.mem.read32(address + 8);
   const uLong output = ctx.is_arm64 ? ctx.mem.read64(address + 40)
                        : ctx.mem.read32(address + 20);
-  if (lunaria_env("LUNARIA_TRACE_READ") &&
+  if (LUNARIA_ENV("LUNARIA_TRACE_READ") &&
       (input != stream->total_in || output != stream->total_out)) {
     static unsigned reports = 0;
     if (reports++ < 16)
@@ -14145,7 +14234,7 @@ extern "C" void arm_exec_device_locale(char *lang2, char *country2)
   static char lang[3] = "";
   static char country[3] = "";
   if (!lang[0]) {
-    const char *spec = lunaria_env("LUNARIA_LOCALE");
+    const char *spec = LUNARIA_ENV("LUNARIA_LOCALE");
     const char *source = "LUNARIA_LOCALE";
     /* C/POSIX is a formatting locale, not a device language. Build and launcher
      * environments commonly set LC_ALL=C.UTF-8 while preserving the user's
@@ -14286,7 +14375,7 @@ static void egl_ensure_window_surface_current(void);
 /* The next default screenshot name: $LUNARIA_DUMP_DIR (default /tmp), numbered. */
 static void shot_default_path(char *out, size_t cap) {
   static uint32_t shot_n = 0;
-  const char *dir = lunaria_env("LUNARIA_DUMP_DIR");
+  const char *dir = LUNARIA_ENV("LUNARIA_DUMP_DIR");
   if (!dir || !dir[0]) dir = "/tmp";
   snprintf(out, cap, "%s/lunaria_%04u.png", dir, shot_n++);
 }
@@ -14374,13 +14463,13 @@ static void maybe_dump_screenshot(uint64_t swap_index, bool from_swap) {
    * or Shift+F12 takes the guest frame instead, which is what the frame-list
    * and every-N triggers always take: they are tied to the guest's swaps. */
   bool manual = false, guest_only = false;
-  if (const char *src = lunaria_env("LUNARIA_SHOT_SOURCE")) guest_only = !strcmp(src, "guest");
+  if (const char *src = LUNARIA_ENV("LUNARIA_SHOT_SOURCE")) guest_only = !strcmp(src, "guest");
 
   if (from_swap) {
     // Explicit frame list: LUNARIA_DUMP_FRAME=0,1,5
     static const std::vector<uint64_t> dump_frames = [] {
       std::vector<uint64_t> v;
-      if (const char *e = lunaria_env("LUNARIA_DUMP_FRAME")) {
+      if (const char *e = LUNARIA_ENV("LUNARIA_DUMP_FRAME")) {
         char *dup = strdup(e);
         for (char *tok = strtok(dup, ","); tok; tok = strtok(nullptr, ","))
           v.push_back(strtoull(tok, nullptr, 0));
@@ -14390,7 +14479,7 @@ static void maybe_dump_screenshot(uint64_t swap_index, bool from_swap) {
     }();
     for (uint64_t want_i : dump_frames) {
       if (swap_index == want_i) {
-        const char *dir = lunaria_env("LUNARIA_DUMP_DIR") ?: "/tmp";
+        const char *dir = LUNARIA_ENV("LUNARIA_DUMP_DIR") ?: "/tmp";
         snprintf(forced, sizeof forced, "%s/frame%llu.ppm", dir,
                  (unsigned long long)swap_index);
         want = true;
@@ -14399,7 +14488,7 @@ static void maybe_dump_screenshot(uint64_t swap_index, bool from_swap) {
     }
     // Every N swaps: LUNARIA_SCREENSHOT_EVERY=30
     if (!want) {
-      if (const char *e = lunaria_env("LUNARIA_SCREENSHOT_EVERY")) {
+      if (const char *e = LUNARIA_ENV("LUNARIA_SCREENSHOT_EVERY")) {
         uint64_t every = strtoull(e, nullptr, 0);
         if (every > 0 && (swap_index % every) == 0)
           want = true;
@@ -14413,7 +14502,7 @@ static void maybe_dump_screenshot(uint64_t swap_index, bool from_swap) {
   if (!want) {
     static char own[64];
     if (!own[0]) snprintf(own, sizeof own, "/tmp/lunaria-shot.%ld", (long)getpid());
-    const char *env = lunaria_env("LUNARIA_SHOT_TRIGGER");
+    const char *env = LUNARIA_ENV("LUNARIA_SHOT_TRIGGER");
     const char *trigs[3] = {own, (env && env[0]) ? env : "/tmp/lunaria-shot", nullptr};
     /* Looking for the file walks the path through the confinement checks,
      * a handful of syscalls per swap; a person touching a file does not
@@ -14497,6 +14586,22 @@ static constexpr uint32_t ARM_EGL_CTXTAB_BASE = 0x100u;
 static std::vector<EGLContext> g_egl_ctx_tab;
 // eglMakeCurrent binds per *thread* on real EGL.
 static std::map<uint32_t, uint32_t> g_egl_tid_ctx;  /* guest tid -> guest handle */
+/* eglGetCurrentContext is asked thousands of times a second by the render
+ * thread and the map above is only safe under the execution lock, so the
+ * answer is also kept per tid in a plain atomic that the lock-free leaf reads.
+ * Every change to the map goes through these two functions. */
+enum { EGL_CTX_MIRROR_N = 4096 };
+static std::atomic<uint32_t> g_egl_tid_ctx_mirror[EGL_CTX_MIRROR_N];
+static void egl_tid_ctx_set(uint32_t tid, uint32_t handle) {
+  g_egl_tid_ctx[tid] = handle;
+  if (tid < EGL_CTX_MIRROR_N)
+    g_egl_tid_ctx_mirror[tid].store(handle, std::memory_order_release);
+}
+static void egl_tid_ctx_erase(uint32_t tid) {
+  g_egl_tid_ctx.erase(tid);
+  if (tid < EGL_CTX_MIRROR_N)
+    g_egl_tid_ctx_mirror[tid].store(0, std::memory_order_release);
+}
 static std::map<uint32_t, uint32_t> g_egl_tid_surf; /* guest tid -> guest surface handle */
 static std::map<uint32_t, uint32_t> g_egl_tid_read_surf;
 
@@ -14536,7 +14641,7 @@ static bool join_try_complete(ArmExecCtx &ctx, ArmThread &joiner,
   }
   for (auto it = g_tls.begin(); it != g_tls.end();)
     it = (it->first.first == joined) ? g_tls.erase(it) : std::next(it);
-  g_egl_tid_ctx.erase(joined);
+  egl_tid_ctx_erase(joined);
   g_egl_tid_surf.erase(joined);
   g_egl_tid_read_surf.erase(joined);
   const bool process_wait = joiner.join_is_waitpid || joiner.join_is_system;
@@ -14743,7 +14848,7 @@ static EGLSurface egl_host_surf(uint32_t handle) {
 
 static const char *egl_diag_host_role(void);
 static void egl_note_bound(uint32_t handle, EGLSurface surf, EGLSurface read) {
-  if (handle != g_egl_bound_handle && lunaria_env("LUNARIA_TRACE_EGL")) {
+  if (handle != g_egl_bound_handle && LUNARIA_ENV("LUNARIA_TRACE_EGL")) {
     static int n = 0;
     if (n++ < 64)
       fprintf(stderr, "[egl] host binding 0x%x -> 0x%x (tid=%u)\n",
@@ -15659,7 +15764,7 @@ static void guest_tls_destructors_run(ArmExecCtx &ctx, uint32_t tid)
             ctx.mem.write32(page + TLS32_KEYS_OFF + key * 4u, 0);
       }
       any = true;
-      if (lunaria_env("LUNARIA_TRACE_TLS"))
+      if (LUNARIA_ENV("LUNARIA_TRACE_TLS"))
         fprintf(stderr, "[tls] destroy key=%u val=0x%llx tid=%u round=%d fn=0x%llx\n",
                 key, (unsigned long long)value, tid, round,
                 (unsigned long long)fn);
@@ -15761,7 +15866,7 @@ static bool audio_sink_ready(uint32_t rate, uint32_t channels) {
   static uint64_t retry_ns = 0;
   if (state > 0) return true;
   if (state < 0) return false;
-  if (const char *e = lunaria_env("LUNARIA_AUDIO"))
+  if (const char *e = LUNARIA_ENV("LUNARIA_AUDIO"))
     if (e[0] == '0') {
       state = -1;
       return false;
@@ -15925,7 +16030,7 @@ static uint64_t a64_cntvct_now(void)
 static uint32_t a64_cntfrq_hz(void)
 {
   static const uint32_t hz = [] {
-    const char *e = lunaria_env("LUNARIA_A64_CNTVCT");
+    const char *e = LUNARIA_ENV("LUNARIA_A64_CNTVCT");
     return (e && (e[0] == 't' || e[0] == '0')) ? 600000000u : A64_CNTFRQ_HZ;
   }();
   return hz;
@@ -15998,7 +16103,7 @@ static void post_choreographer_callback(GuestVA fn_va, GuestVA data_va,
   c.tid = (it != g_choreo_owner_tid.end()) ? it->second : g_current_tid;
   { /* Per-poster counters: a chatty poster must not hide a rare one. */
     static std::unordered_map<uint32_t, uint64_t> n;
-    static const bool verbose = lunaria_env("LUNARIA_TRACE_CHOREO") != nullptr;
+    static const bool verbose = LUNARIA_ENV("LUNARIA_TRACE_CHOREO") != nullptr;
     uint64_t &k = n[g_current_tid];
     if (verbose || k < 4 || (k % 600) == 0)
       fprintf(stderr, "[achoreo] queued cb=0x%llx from tid=%u -> deliver on tid=%u "
@@ -16068,7 +16173,7 @@ static void drop_refresh_rate_callback(GuestVA fn_va, GuestVA data_va) {
  * alone. Opt-in: LUNARIA_TRACE_CHOREO_GAP=1. */
 static bool choreo_gap_trace_on(void) {
   static const bool on = [] {
-    const char *e = lunaria_env("LUNARIA_TRACE_CHOREO_GAP");
+    const char *e = LUNARIA_ENV("LUNARIA_TRACE_CHOREO_GAP");
     return e && *e && *e != '0';
   }();
   return on;
@@ -16139,8 +16244,17 @@ static uint64_t ndk_choreo_next_due_for(uint32_t tid)
 /* Deliver queued NDK choreographer callbacks — called from the Looper poll
  * (and the other pump/idle sites) on the thread that registered them. */
 static bool pc_histo_on(void);
-static void pc_histo_add(uint64_t pc, uint64_t lr, uint32_t tid);
+static void pc_histo_add(uint64_t pc, uint64_t lr, uint32_t tid, uint64_t fp = 0);
 static void schedule_threads(uint64_t slice);
+/* LUNARIA_SVC_PROF=1: host time spent inside each SVC (including time the guest waits in it). */
+#define SVC_PROF_N 4096
+static const bool g_svc_prof_on = [] { const char *e = LUNARIA_ENV("LUNARIA_SVC_PROF"); return e && *e && *e != '0'; }();
+static const uint32_t g_svc_prof_tid = [] { const char *e = LUNARIA_ENV("LUNARIA_SVC_PROF"); return e ? (uint32_t)(atoi(e) > 1 ? atoi(e) : 0) : 0u; }();
+static std::atomic<uint64_t> g_svc_prof_ns[SVC_PROF_N], g_svc_prof_n[SVC_PROF_N];
+static inline uint64_t svc_prof_now() {
+  struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
 static void slice_report(void);
 static void drive_ndk_choreographer(ArmExecCtx &ctx) {
   if (g_in_cb() || g_ndk_choreo_q.empty()) return;
@@ -16168,7 +16282,7 @@ static void drive_ndk_choreographer(ArmExecCtx &ctx) {
     const uint64_t delivered_frame = frame_time;
     static std::unordered_map<uint32_t, uint64_t> fired;
     uint64_t &fn_n = fired[g_current_tid];
-    static const bool verbose = lunaria_env("LUNARIA_TRACE_CHOREO") != nullptr;
+    static const bool verbose = LUNARIA_ENV("LUNARIA_TRACE_CHOREO") != nullptr;
     const bool log = (verbose || fn_n < 4 || (fn_n % 600) == 0);
     if (log)
       fprintf(stderr, "[achoreo] firing 1 callback on tid=%u (#%llu)\n",
@@ -16536,7 +16650,7 @@ static void arm_exec_run_runnable(uint32_t runnable_h)
       if (!run_va) run_va = rn.fn_va;
     }
   }
-  if (lunaria_env("LUNARIA_TRACE_JNI"))
+  if (LUNARIA_ENV("LUNARIA_TRACE_JNI"))
     fprintf(stderr, "[runnable] h=0x%x class=%s run_va=0x%x\n",
             runnable_h, cname ? cname : "(null)", run_va);
   if (run_va) {
@@ -16554,7 +16668,7 @@ static void arm_exec_run_runnable(uint32_t runnable_h)
     fprintf(stderr, "[arm_jni] Runnable.run(): no run()V native for class=%s\n", cname);
   } else {
     static int warned = 0;
-    if (warned++ < 3 || lunaria_env("LUNARIA_TRACE_JNI"))
+    if (warned++ < 3 || LUNARIA_ENV("LUNARIA_TRACE_JNI"))
       fprintf(stderr, "[arm_jni] Runnable.run(): skipping Java-side Runnable "
                       "(class=java.lang.Object, run() is dex bytecode) — benign\n");
   }
@@ -16578,7 +16692,7 @@ extern "C" void arm_exec_drain_gl_thread_jobs(void)
     arm_exec_run_runnable(h);
     ++drained;
   }
-  if (drained && lunaria_env("LUNARIA_TRACE_GL"))
+  if (drained && LUNARIA_ENV("LUNARIA_TRACE_GL"))
     fprintf(stderr, "[gl] executeGLThreadJobs: ran %d queued Runnable(s)\n", drained);
   arm_exec_run_pending_threads();
 }
@@ -16857,7 +16971,7 @@ if (!pfn_##name) pfn_##name = (decltype(pfn_##name))eglGetProcAddress(#name); \
 static bool egl_strict(void)
 {
   static const bool on = [] {
-    const char *e = lunaria_env("LUNARIA_STRICT_EGL");
+    const char *e = LUNARIA_ENV("LUNARIA_STRICT_EGL");
     return e && e[0] && e[0] != '0';
   }();
   return on;
@@ -16934,7 +17048,7 @@ static bool guest_gl_version_integer(GLenum name, GLint *value)
 
 static const char *guest_gl_identity_string(GLenum name) {
   static char version[64], glsl[64];
-  const char *mode = lunaria_env("LUNARIA_GL_IDENTITY");
+  const char *mode = LUNARIA_ENV("LUNARIA_GL_IDENTITY");
   const int host_identity = mode && strcmp(mode, "host") == 0;
   switch (name) {
   case 0x1F00 /* GL_VENDOR */:
@@ -17449,9 +17563,9 @@ static bool gldraw_traced() {
   static uint64_t lo = 0, hi = 0;
   if (mode < 0) {
     mode = 0;
-    if (lunaria_env("LUNARIA_TRACE_GL") || lunaria_env("LUNARIA_TRACE_GLDRAW"))
+    if (LUNARIA_ENV("LUNARIA_TRACE_GL") || LUNARIA_ENV("LUNARIA_TRACE_GLDRAW"))
       mode = 1;
-    if (const char *e = lunaria_env("LUNARIA_GLDRAW_RANGE")) {
+    if (const char *e = LUNARIA_ENV("LUNARIA_GLDRAW_RANGE")) {
       unsigned long long a = 0, b = 0;
       if (sscanf(e, "%llu:%llu", &a, &b) == 2) {
         lo = a;
@@ -17475,7 +17589,7 @@ static void gldraw_trace_texture(const char *what) {
    * size is usually the only stable way to name the texture of interest. */
   static long want = -2, want_w = 0, want_h = 0;
   if (want == -2) {
-    const char *e = lunaria_env("LUNARIA_TRACE_TEXDRAW");
+    const char *e = LUNARIA_ENV("LUNARIA_TRACE_TEXDRAW");
     want = -1;
     if (e && *e) {
       long a = 0, b = 0;
@@ -17797,7 +17911,7 @@ static void gl_sample_fbos_at_present(void) {
 static void gl_trace_upload(const char *what, uint32_t tgt, uint32_t lvl,
                             int w, int h, int x, int y, uint32_t fmt,
                             uint32_t typ, const void *px, size_t bytes) {
-  if (!lunaria_env("LUNARIA_TRACE_TEX")) return;
+  if (!LUNARIA_ENV("LUNARIA_TRACE_TEX")) return;
   static int nt = 0;
   if (nt++ >= 2000) return;
   GLuint bound_tex = 0;
@@ -17836,7 +17950,7 @@ static void gl_trace_upload(const char *what, uint32_t tgt, uint32_t lvl,
  * samples the wrong thing".  Sizes come from the TexStorage/TexImage bookkeeping
  * in g_gl_tex_size, so a texture the guest never sized is skipped. */
 static void gl_dump_textures(uint64_t swap_index) {
-  const char *want = lunaria_env("LUNARIA_TEX_DUMP");
+  const char *want = LUNARIA_ENV("LUNARIA_TEX_DUMP");
   if (!want || !want[0]) return;
   static bool done = false;
   /* First swap at or past the requested index: how many frames a title gets
@@ -17848,7 +17962,7 @@ static void gl_dump_textures(uint64_t swap_index) {
       !pfn_glReadPixels || !pfn_glGetIntegerv || !pfn_glDeleteFramebuffers)
     return;
   done = true;
-  const char *dir = lunaria_env("LUNARIA_DUMP_DIR");
+  const char *dir = LUNARIA_ENV("LUNARIA_DUMP_DIR");
   if (!dir || !dir[0]) dir = "/tmp";
   GLint prev_read = 0, prev_draw = 0;
   pfn_glGetIntegerv(0x8CAA /* READ_FRAMEBUFFER_BINDING */, &prev_read);
@@ -17975,7 +18089,7 @@ static bool gl_trace_draw_window(GLint *fbo_out) {
       const char *value = lunaria_env(options[i]);
       if (value && *value) enabled = true;
     }
-    const char *e = lunaria_env("LUNARIA_TRACE_FBO");
+    const char *e = LUNARIA_ENV("LUNARIA_TRACE_FBO");
     if (e && *e) {
       long a = 0, b = 0;
       if (sscanf(e, "%ldx%ld", &a, &b) == 2) {
@@ -17985,9 +18099,9 @@ static bool gl_trace_draw_window(GLint *fbo_out) {
       }
       else want_fbo = (GLint)strtol(e, nullptr, 0);
     }
-    e = lunaria_env("LUNARIA_TRACE_SWAP_LO");
+    e = LUNARIA_ENV("LUNARIA_TRACE_SWAP_LO");
     lo = e ? strtoull(e, nullptr, 0) : 0;
-    e = lunaria_env("LUNARIA_TRACE_SWAP_HI");
+    e = LUNARIA_ENV("LUNARIA_TRACE_SWAP_HI");
     hi = e ? strtoull(e, nullptr, 0) : 3;
   }
   if (!enabled || g_guest_egl_swap_count < lo || g_guest_egl_swap_count > hi) return false;
@@ -18011,7 +18125,7 @@ static bool gl_trace_draw_window(GLint *fbo_out) {
 static int gl_trace_draw_cap(void) {
   static int cap = 0;
   if (!cap) {
-    const char *e = lunaria_env("LUNARIA_TRACE_DRAWS");
+    const char *e = LUNARIA_ENV("LUNARIA_TRACE_DRAWS");
     cap = e ? atoi(e) : 24;
     if (cap <= 0) cap = 24;
   }
@@ -18029,7 +18143,7 @@ static void gl_draw_census(const char *what, GLenum mode, GLsizei count) {
   static bool init = false;
   if (!init) {
     init = true;
-    const char *e = lunaria_env("LUNARIA_DRAW_CENSUS");
+    const char *e = LUNARIA_ENV("LUNARIA_DRAW_CENSUS");
     if (e && *e) {
       unsigned long long a = 0, b = 0;
       if (sscanf(e, "%llu:%llu", &a, &b) == 2) {
@@ -18065,7 +18179,7 @@ static void gl_draw_census(const char *what, GLenum mode, GLsizei count) {
   /* LUNARIA_DRAW_PIXELS=1: what is in the bound framebuffer *before* this
    * draw (so consecutive lines give each draw's contribution).  Answers "is
    * the frame black because nothing drew, or because what drew is black". */
-  static const bool px_stats = lunaria_env("LUNARIA_DRAW_PIXELS") != nullptr;
+  static const bool px_stats = LUNARIA_ENV("LUNARIA_DRAW_PIXELS") != nullptr;
   if (px_stats && pfn_glReadPixels && vp[2] > 0 && vp[3] > 0 && vp[2] * vp[3] <= 4096 * 4096) {
     std::vector<uint8_t> buf((size_t)vp[2] * (size_t)vp[3] * 4);
     pfn_glReadPixels(vp[0], vp[1], vp[2], vp[3], 0x1908 /* RGBA */, 0x1401 /* UBYTE */,
@@ -18499,7 +18613,7 @@ static GLuint gl_mapping_buffer(GLenum target) {
 
 static bool g_dbg_vid_started;
 static void dbg_vid_uniforms(void) {
-  static const bool on = lunaria_env("LUNARIA_DBG_VID") != nullptr;
+  static const bool on = LUNARIA_ENV("LUNARIA_DBG_VID") != nullptr;
   if (!on || !g_dbg_vid_started) return;
   static std::set<GLint> seen; static int calls;
   GLint prog=0; pfn_glGetIntegerv(0x8B8D,&prog);
@@ -18510,7 +18624,7 @@ static void dbg_vid_uniforms(void) {
   for (GLint i=0;i<n;i++){ char nm[96]; GLsizei l=0; GLint sz=0; GLenum ty=0; act(prog,i,sizeof nm,&l,&sz,&ty,nm); if (ty==0x8B52||ty==0x8B51) { GLint lc=loc(prog,nm); GLfloat v[4]={0,0,0,0}; if (lc>=0) gf(prog,lc,v); fprintf(stderr,"[viddbg]   %s = %g %g %g %g\n",nm,v[0],v[1],v[2],v[3]); } else if (ty==0x8B5E||ty==0x8D66) fprintf(stderr,"[viddbg]   sampler %s\n",nm); }
 }
 static void dbg_vid_dump_after(const char *kind) {
-  static const bool on = lunaria_env("LUNARIA_DBG_VID") != nullptr;
+  static const bool on = LUNARIA_ENV("LUNARIA_DBG_VID") != nullptr;
   if (!on || !g_dbg_vid_started) return;
   static uint64_t target; if (!target) target = g_guest_egl_swap_count + 200;
   if (g_guest_egl_swap_count != target) return;
@@ -18530,7 +18644,7 @@ static void dbg_vid_dump_after(const char *kind) {
       if (FILE*fp=fopen("/tmp/vidsrc_p13.ppm","wb")) { fprintf(fp,"P6 %d %d 255\n",tw,th); for(int i=0;i<tw*th;i++) fwrite(&q[(size_t)i*4],1,3,fp); fclose(fp);} fprintf(stderr,"[viddbg] source tex %d (%dx%d) dumped\n",t,tw,th); } }
 }
 static void dbg_vid_frame(const char *kind, long count) {
-  static const bool on = lunaria_env("LUNARIA_DBG_VID") != nullptr;
+  static const bool on = LUNARIA_ENV("LUNARIA_DBG_VID") != nullptr;
   if (!on || !g_dbg_vid_started) return;
   static uint64_t first_swap; if (!first_swap) first_swap = g_guest_egl_swap_count + 200;
   if (g_guest_egl_swap_count != first_swap) return;
@@ -18539,7 +18653,7 @@ static void dbg_vid_frame(const char *kind, long count) {
   fprintf(stderr,"[viddbg] FRAME %lu %s n=%ld prog=%d fb=%d vp=%dx%d tex2d=%d\n",(unsigned long)g_guest_egl_swap_count,kind,count,prog,fb,vp[2],vp[3],t0);
 }
 static void dbg_vid_p13(const char *kind, long count) {
-  static const bool on = lunaria_env("LUNARIA_DBG_VID") != nullptr;
+  static const bool on = LUNARIA_ENV("LUNARIA_DBG_VID") != nullptr;
   static int n;
   if (!on || !g_dbg_vid_started || n >= 6) return;
   GLint prog=0, fb=0, vp[4]; pfn_glGetIntegerv(0x8B8D,&prog); pfn_glGetIntegerv(0x8CA6,&fb); pfn_glGetIntegerv(0x0BA2,vp);
@@ -18561,7 +18675,7 @@ static void dbg_vid_p13(const char *kind, long count) {
   for (const auto &u : g_gl_texture_bindings) for (const auto &t : u.second) if (t.second) { auto sz=g_gl_tex_size.find(t.second); fprintf(stderr,"[viddbg]   unit 0x%x target 0x%x tex %u size %dx%d\n",u.first,t.first,t.second, sz!=g_gl_tex_size.end()?(int)sz->second.first:-1, sz!=g_gl_tex_size.end()?(int)sz->second.second:-1); }
 }
 static void dbg_vid_draw(const char *kind, long count) {
-  static const bool on = lunaria_env("LUNARIA_DBG_VID") != nullptr;
+  static const bool on = LUNARIA_ENV("LUNARIA_DBG_VID") != nullptr;
   static int n;
   if (!on || !g_dbg_vid_started || n >= 12 || !pfn_glGetVertexAttribiv) return;
   bool hit = false; GLuint unit_hit = 0;
@@ -18592,7 +18706,7 @@ static void gl_restore_texture_units() {
    * sampler bindings the composite pass needs (FB0 draws saw tex0=0 while
    * offscreen FBOs 4/7/8 still held colour).  Unity titles that needed
    * this can opt back in with LUNARIA_GL_RESTORE_TEX=1. */
-  if (!lunaria_env("LUNARIA_GL_RESTORE_TEX")) return;
+  if (!LUNARIA_ENV("LUNARIA_GL_RESTORE_TEX")) return;
   if (!pfn_glActiveTexture || !pfn_glBindTexture) return;
   for (const auto &[unit, targets] : g_gl_texture_bindings) {
     pfn_glActiveTexture(unit);
@@ -18737,11 +18851,11 @@ static bool edge_back_pointer(int overlay_action, float x, float y) {
 static void touch_contact(int id, int action, float x, float y) {
   TouchEvent ev;
   if (!luna_touch_update(&g_touch_state, id, action, x, y, touch_now_ms(), &ev)) {
-    if (lunaria_env("LUNARIA_TRACE_TOUCH"))
+    if (LUNARIA_ENV("LUNARIA_TRACE_TOUCH"))
       fprintf(stderr, "[touch] contact %d action %d at %.0f,%.0f rejected (%d points down)\n", id, action, x, y, g_touch_state.count);
     return;
   }
-  if (lunaria_env("LUNARIA_TRACE_TOUCH"))
+  if (LUNARIA_ENV("LUNARIA_TRACE_TOUCH"))
     fprintf(stderr, "[touch] contact %d action %d at %.0f,%.0f queued (%zu waiting)\n", id, action, x, y, g_touch_queue.size());
   { /* recorded as fractions of the view, so a replay fits any size */
     float vw, vh;
@@ -18794,7 +18908,7 @@ extern "C" uint32_t arm_exec_input_queue_handle(void) {
  * every one of those cases a tap landed somewhere other than where it was
  * aimed, so convert instead of assuming. */
 static bool host_window_scales() {
-  const char *mode = lunaria_env("LUNARIA_RESIZE_MODE");
+  const char *mode = LUNARIA_ENV("LUNARIA_RESIZE_MODE");
   return luna_comp_active() && mode && !strcmp(mode, "scale");
 }
 
@@ -19442,7 +19556,7 @@ static bool ensure_glfw_window() {
   /* NativeWindow acquisition also comes here after EGL initialization.
    * Keep a pbuffer display headless for its whole lifetime: creating a
    * window later cannot add window configs to a surfaceless EGL display. */
-  const char *pbuffer = lunaria_env("LUNARIA_PBUFFER");
+  const char *pbuffer = LUNARIA_ENV("LUNARIA_PBUFFER");
   if (pbuffer && pbuffer[0] != '0') return false;
   if (g_egl_dpy != EGL_NO_DISPLAY) return false;
   init_fb_size_from_env();
@@ -20243,7 +20357,7 @@ static bool init_host_egl() {
   /* A component host has no application window. EGL capability queries
    * still need a real context, but must not create a host UI window. */
   bool component_host = getenv("ANDROID_SERVICE_HOST") != NULL && !g_activity_host_window;
-  bool requested_pbuffer = lunaria_env("LUNARIA_PBUFFER") && lunaria_env("LUNARIA_PBUFFER")[0] != '0';
+  bool requested_pbuffer = LUNARIA_ENV("LUNARIA_PBUFFER") && LUNARIA_ENV("LUNARIA_PBUFFER")[0] != '0';
   bool force_pbuffer = component_host || requested_pbuffer;
   bool has_window = force_pbuffer ? false : ensure_glfw_window();
   if (component_host)
@@ -20280,7 +20394,7 @@ static bool init_host_egl() {
                 name, major, minor, eglQueryString(g_egl_dpy, EGL_VENDOR));
         return true;
       };
-      const char *backend = lunaria_env("LUNARIA_ANGLE_BACKEND");
+      const char *backend = LUNARIA_ENV("LUNARIA_ANGLE_BACKEND");
 #ifdef _WIN32
       if (backend && !strcmp(backend, "vulkan")) {
         if (!initialize_angle(EGL_PLATFORM_ANGLE_TYPE_VULKAN_ANGLE, "Vulkan"))
@@ -20411,7 +20525,7 @@ static bool init_host_egl() {
   if (has_window && g_glfw) {
     EGLNativeWindowType native_win =
       (EGLNativeWindowType)luna_os_native_window(g_glfw);
-    const char *ce = lunaria_env("LUNARIA_COMPOSITOR");
+    const char *ce = LUNARIA_ENV("LUNARIA_COMPOSITOR");
     comp_wanted = !(ce && ce[0] == '0');
     if (comp_wanted) {
       comp_win = native_win;
@@ -21031,10 +21145,10 @@ static int egl_host_make_current(uint32_t draw_h, uint32_t read_h,
                                      EGL_NO_CONTEXT)
                     : EGL_FALSE;
     if (!ok) return EGL_FALSE;
-    if (lunaria_env("LUNARIA_TRACE_EGL"))
+    if (LUNARIA_ENV("LUNARIA_TRACE_EGL"))
       fprintf(stderr, "[egl] release ctx=0x%x tid=%u lr=0x%08x\n",
               old_ctx_h, g_current_tid, lr);
-    g_egl_tid_ctx.erase(g_current_tid);
+    egl_tid_ctx_erase(g_current_tid);
     g_egl_tid_surf.erase(g_current_tid);
     g_egl_tid_read_surf.erase(g_current_tid);
     gl_tid_unmark(g_current_tid);
@@ -21061,7 +21175,7 @@ static int egl_host_make_current(uint32_t draw_h, uint32_t read_h,
   EGLBoolean ok = (g_egl_dpy != EGL_NO_DISPLAY)
                   ? eglMakeCurrent(g_egl_dpy, draw, read_s, ectx) : EGL_FALSE;
   if (ok) {
-    g_egl_tid_ctx[g_current_tid] = ctx_h;
+    egl_tid_ctx_set(g_current_tid, ctx_h);
     g_egl_tid_surf[g_current_tid] = draw_h;
     g_egl_tid_read_surf[g_current_tid] = read_h;
     if (ArmThread *thread = thread_slot_by_tid(g_current_tid)) {
@@ -21084,7 +21198,7 @@ static int egl_host_make_current(uint32_t draw_h, uint32_t read_h,
   }
   {
     static int n = 0;
-    if (n++ < 32 || lunaria_env("LUNARIA_TRACE_EGL"))
+    if (n++ < 32 || LUNARIA_ENV("LUNARIA_TRACE_EGL"))
       fprintf(stderr, "[egl] makeCurrent ctx=0x%x(%p) draw=%s ok=%d "
                       "err=0x%x tid=%u lr=0x%08x host=%lu role=%s depth=%d\n",
               ctx_h, ectx, draw == EGL_NO_SURFACE ? "NO_SURFACE" : "window",
@@ -21113,6 +21227,8 @@ static int egl_host_destroy_context(uint32_t h) {
       continue;
     }
     gl_tid_unmark(it->first);
+    if (it->first < EGL_CTX_MIRROR_N)
+      g_egl_tid_ctx_mirror[it->first].store(0, std::memory_order_release);
     it = g_egl_tid_ctx.erase(it);
   }
   for (auto it = g_egl_tid_surf.begin(); it != g_egl_tid_surf.end();) {
@@ -21167,7 +21283,7 @@ static const char *egl_host_query_string(int name) {
   /* EGL names the same driver GL does.  GL answers as the device's (see
    * guest_gl_identity_string()); EGL passed the host's Mesa strings through, so
    * one process saw an ARM Mali renderer behind "Mesa Project". */
-  const char *mode = lunaria_env("LUNARIA_GL_IDENTITY");
+  const char *mode = LUNARIA_ENV("LUNARIA_GL_IDENTITY");
   if (!(mode && strcmp(mode, "host") == 0)) {
     if (name == EGL_VENDOR) return "Android";
     if (name == EGL_VERSION) return "1.5 Android META-EGL";
@@ -21350,7 +21466,7 @@ extern "C" int arm_exec_egl_present_surface(uint32_t handle) {
   /* Same screenshot triggers as the NativeActivity swap: the Java GLSurfaceView
    * presents through here, and a frame it draws must be capturable too. */
   maybe_dump_screenshot(g_guest_egl_swap_count - 1, true);
-  if (lunaria_env("LUNARIA_TRACE_PRESENT"))
+  if (LUNARIA_ENV("LUNARIA_TRACE_PRESENT"))
     fprintf(stderr, "[present] #%llu %dx%d t=%.3f\n", (unsigned long long)g_guest_egl_swap_count,
             (int)width, (int)height, (double)host_mono_ns() / 1e9);
   if (luna_comp_active()) {
@@ -21365,7 +21481,7 @@ extern "C" int arm_exec_egl_present_surface(uint32_t handle) {
       pfn_glPixelStorei(GL_PACK_ALIGNMENT, 4);
       pfn_glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
       pfn_glPixelStorei(GL_PACK_ALIGNMENT, alignment);
-      if (lunaria_env("LUNARIA_TRACE_EGL")) {
+      if (LUNARIA_ENV("LUNARIA_TRACE_EGL")) {
         static unsigned n;
         if ((n++ % 120u) == 0u) {
           size_t nz = 0;
@@ -21629,7 +21745,7 @@ extern "C" void arm_exec_upload_texture_rgba(int tex, const uint8_t *rgba,
 {
   if (tex <= 0 || !rgba || w <= 0 || h <= 0) return;
   g_dbg_vid_started = (w==1560);
-  { static int dbg=0; if (lunaria_env("LUNARIA_DBG_VID") && w==1560 && dbg<2 && ++dbg) { char n[64]; snprintf(n,sizeof n,"/tmp/vid%d.ppm",dbg); FILE*f=fopen(n,"wb"); if(f){fprintf(f,"P6 %d %d 255\n",w,h); for(int i=0;i<w*h;i++) fwrite(rgba+i*4,1,3,f); fclose(f);} fprintf(stderr,"[viddbg] tex=%d %dx%d\n",tex,w,h);} }
+  { static int dbg=0; if (LUNARIA_ENV("LUNARIA_DBG_VID") && w==1560 && dbg<2 && ++dbg) { char n[64]; snprintf(n,sizeof n,"/tmp/vid%d.ppm",dbg); FILE*f=fopen(n,"wb"); if(f){fprintf(f,"P6 %d %d 255\n",w,h); for(int i=0;i<w*h;i++) fwrite(rgba+i*4,1,3,f); fclose(f);} fprintf(stderr,"[viddbg] tex=%d %dx%d\n",tex,w,h);} }
   if (!pfn_glBindTexture || !pfn_glTexImage2D) return;
   if (g_egl_dpy == EGL_NO_DISPLAY || g_egl_ctx == EGL_NO_CONTEXT) return;
   egl_ensure_window_surface_current();
@@ -21689,7 +21805,7 @@ extern "C" void arm_exec_upload_texture_rgba(int tex, const uint8_t *rgba,
       g_gl_media_owned_tex.insert((GLuint)tex);
     }
   }
-  if (lunaria_env("LUNARIA_DBG_VID") && w == 1560) {
+  if (LUNARIA_ENV("LUNARIA_DBG_VID") && w == 1560) {
     static int rb; if (rb++ == 5) {
       typedef void (*PFg)(GLsizei, GLuint*); typedef void (*PFb)(GLenum, GLuint); typedef void (*PFt)(GLenum, GLenum, GLenum, GLuint, GLint); typedef void (*PFr)(GLint,GLint,GLsizei,GLsizei,GLenum,GLenum,void*);
       auto gen=(PFg)eglGetProcAddress("glGenFramebuffers"); auto bind=(PFb)eglGetProcAddress("glBindFramebuffer"); auto att=(PFt)eglGetProcAddress("glFramebufferTexture2D"); auto rd=(PFr)eglGetProcAddress("glReadPixels");
@@ -22149,7 +22265,7 @@ static void arsc_read_pool(const uint8_t *p, size_t len,
 static char g_framework_res_root[PATH_MAX];
 static void arsc_load_framework(struct arsc_source **tail)
 {
-  const char *configured=lunaria_env("LUNARIA_FRAMEWORK_RES");
+  const char *configured=LUNARIA_ENV("LUNARIA_FRAMEWORK_RES");
   if(configured && *configured) {
     if(strlen(configured)>=sizeof g_framework_res_root) return;
     memcpy(g_framework_res_root,configured,strlen(configured)+1);
@@ -22202,7 +22318,7 @@ static void arsc_load_framework(struct arsc_source **tail)
 static void arsc_ensure_loaded() {
   if (g_arsc_tried) return;
   g_arsc_tried = true;
-  const char *dir = lunaria_env("ANDROID_PACKAGE_CODE_PATH");
+  const char *dir = LUNARIA_ENV("ANDROID_PACKAGE_CODE_PATH");
   if (dir && *dir) {
     char path[PATH_MAX];
     snprintf(path, sizeof path, "%s/resources.arsc", dir);
@@ -22223,7 +22339,7 @@ static void arsc_ensure_loaded() {
    * directory is only a cache and may omit this entry; a missing cache file
    * must not make every Resources.getIdentifier() return zero. */
   if (g_arsc.empty()) {
-    const char *apk = lunaria_env("ANDROID_APK_FILE");
+    const char *apk = LUNARIA_ENV("ANDROID_APK_FILE");
     size_t len = 0;
     unsigned char *data = apk ? arm_exec_zip_read(apk, "resources.arsc", &len)
                           : nullptr;
@@ -22240,7 +22356,7 @@ static void arsc_ensure_loaded() {
       arsc_read_pool(g_arsc.data() + hs, g_arsc.size() - hs, g_arsc_strings);
   }
   arsc_index_build(g_arsc.data(), g_arsc.size(), &g_arsc_index);
-  const char *splits = lunaria_env("ANDROID_SPLIT_APKS");
+  const char *splits = LUNARIA_ENV("ANDROID_SPLIT_APKS");
   struct arsc_source **tail = &g_arsc_splits;
   for (const char *p = splits; p && *p;) {
     const char *end = strchr(p, ';');
@@ -23115,7 +23231,7 @@ static std::string apk_component_class(const std::vector<uint8_t> &buf,
       name = strings[dval];
   }
   if (name.empty()) return name;
-  const char *pkg = lunaria_env("ANDROID_PACKAGE_NAME");
+  const char *pkg = LUNARIA_ENV("ANDROID_PACKAGE_NAME");
   if (name[0] == '.')
     return std::string(pkg ? pkg : "") + name;
   if (name.find('.') == std::string::npos && pkg && *pkg)
@@ -23126,8 +23242,8 @@ static std::string apk_component_class(const std::vector<uint8_t> &buf,
 static void apk_meta_ensure_loaded() {
   if (g_apk_meta_tried) return;
   g_apk_meta_tried = true;
-  const char *dir = lunaria_env("ANDROID_PACKAGE_CODE_PATH");
-  const char *apk = lunaria_env("ANDROID_APK_FILE");
+  const char *dir = LUNARIA_ENV("ANDROID_PACKAGE_CODE_PATH");
+  const char *apk = LUNARIA_ENV("ANDROID_APK_FILE");
   std::vector<uint8_t> buf;
   auto try_file = [&](const char *path) -> bool {
     if (!path || !*path) return false;
@@ -23330,7 +23446,7 @@ static void apk_meta_ensure_loaded() {
         }
         if (!name.empty() && (theme || have_orientation)) {
           if (name[0] == '.') {
-            const char *pkg = lunaria_env("ANDROID_PACKAGE_NAME");
+            const char *pkg = LUNARIA_ENV("ANDROID_PACKAGE_NAME");
             name = std::string(pkg ? pkg : "") + name;
           }
           if (theme) g_apk_activity_theme[name] = theme;
@@ -23437,7 +23553,7 @@ static void window_take_app_identity(GLFWwindow *win)
   const std::string path = arsc_best_bitmap_path(g_apk_app_icon);
   if (path.empty()) return;
   std::vector<uint8_t> file;
-  if (const char *dir = lunaria_env("ANDROID_PACKAGE_CODE_PATH")) {
+  if (const char *dir = LUNARIA_ENV("ANDROID_PACKAGE_CODE_PATH")) {
     std::string p = std::string(dir) + "/" + path;
     if (FILE *fp = luna_file_fopen(p.c_str(), "rb")) {
       uint8_t chunk[65536];
@@ -23449,7 +23565,7 @@ static void window_take_app_identity(GLFWwindow *win)
   }
   if (file.empty()) {
     size_t len = 0;
-    const char *apk = lunaria_env("ANDROID_APK_FILE");
+    const char *apk = LUNARIA_ENV("ANDROID_APK_FILE");
     if (unsigned char *d = apk ? arm_exec_zip_read(apk, path.c_str(), &len)
                            : nullptr) {
       file.assign(d, d + len);
@@ -23671,7 +23787,7 @@ static bool apk_pread(void *dst, size_t n, uint64_t off) {
 static bool apk_open() {
   if (g_tried) return g_fp != nullptr || !g_apk_dir.empty();
   g_tried = true;
-  const char *path = lunaria_env("ANDROID_PACKAGE_CODE_PATH");
+  const char *path = LUNARIA_ENV("ANDROID_PACKAGE_CODE_PATH");
   if (!path) {
     fprintf(stderr, "[asset] ANDROID_PACKAGE_CODE_PATH unset\n");
     return false;
@@ -23682,7 +23798,7 @@ static bool apk_open() {
     g_apk_dir = path;
     fprintf(stderr, "[asset] APK code path is a directory: %s (disk mode)\n", path);
     // The launcher intentionally extracts only startup-critical files.
-    const char *apk = lunaria_env("ANDROID_APK_FILE");
+    const char *apk = LUNARIA_ENV("ANDROID_APK_FILE");
     if (!apk || !*apk) return true;
     path = apk;
   }
@@ -23756,7 +23872,7 @@ static bool apk_entry_stored_span(const std::string &name, std::string &path,
   if (!apk_pread(lh, 30, e.lho)) return false;
   if (!(lh[0]==0x50 && lh[1]==0x4b && lh[2]==0x03 && lh[3]==0x04)) return false;
   const uint16_t nlen = lh[26] | (lh[27]<<8), elen = lh[28] | (lh[29]<<8);
-  const char *pkg = lunaria_env("ANDROID_PACKAGE_CODE_PATH");
+  const char *pkg = LUNARIA_ENV("ANDROID_PACKAGE_CODE_PATH");
   if (!pkg || !*pkg) return false;
   path = pkg;
   offset = (int64_t)e.lho + 30 + nlen + elen;
@@ -23842,7 +23958,7 @@ static bool apk_read_or_splits(const std::string &name, std::vector<uint8_t> &ou
     out.insert(out.end(), chunk.begin(), chunk.end());
   }
   if (out.empty()) return false;
-  if (lunaria_env("LUNARIA_TRACE_ASSET"))
+  if (LUNARIA_ENV("LUNARIA_TRACE_ASSET"))
     fprintf(stderr, "[asset] read %s via %d+ splits (%zu bytes)\n",
             name.c_str(), /* approximate */ 1, out.size());
   return true;
@@ -24002,7 +24118,7 @@ static bool zip_read_entry(FILE *fp, const ZipEntry &e, const std::string &name,
 static bool obb_open() {
   if (g_obb_tried) return g_obb_fp != nullptr;
   g_obb_tried = true;
-  const char *path = lunaria_env("ANDROID_OBB_MAIN");
+  const char *path = LUNARIA_ENV("ANDROID_OBB_MAIN");
   if (!path || !*path) return false;
   if (!(g_obb_fp = luna_file_fopen(path, "rb"))) {
     fprintf(stderr, "[asset] cannot open OBB %s\n", path);
@@ -24062,7 +24178,7 @@ static std::once_flag g_files_once;
 static void files_roots_scan(void)
 {
   std::call_once(g_files_once, [] {
-    const char *ext = lunaria_env("ANDROID_EXTERNAL_FILES_DIR");
+    const char *ext = LUNARIA_ENV("ANDROID_EXTERNAL_FILES_DIR");
     if (!ext || !*ext) return;
     for (int r = 0; kUeFilesRoots[r] && g_files_nroots < 8; ++r) {
       char ue[PATH_MAX];
@@ -24092,7 +24208,7 @@ static void files_roots_scan(void)
 
 static bool files_tree_resolve(const std::string &rel, std::string &host_out,
                                uint64_t &len_out) {
-  const char *ext = lunaria_env("ANDROID_EXTERNAL_FILES_DIR");
+  const char *ext = LUNARIA_ENV("ANDROID_EXTERNAL_FILES_DIR");
   if (!ext || !*ext || rel.empty()) return false;
   std::string p = std::string(ext) + "/" + rel;
   if (host_regular_stat(p, len_out)) {
@@ -24237,11 +24353,11 @@ static uint32_t g_lconv_va          = 0u;
 // Match guest paths rooted at the APK mount path (ANDROID_APK_FILE).
 static bool apk_path_inner(const char *path, const char **inner_out) {
   if (!path || !inner_out) return false;
-  const char *mount = lunaria_env("ANDROID_APK_FILE");
+  const char *mount = LUNARIA_ENV("ANDROID_APK_FILE");
   const char *roots[3];
   int nroots = 0;
   if (mount && *mount) roots[nroots++] = mount;
-  if (const char *ext = lunaria_env("ANDROID_PACKAGE_CODE_PATH")) {
+  if (const char *ext = LUNARIA_ENV("ANDROID_PACKAGE_CODE_PATH")) {
     if (!mount || strcmp(ext, mount) != 0)
       roots[nroots++] = ext;
   }
@@ -24379,7 +24495,7 @@ static bool apk_concat_splits_to_cache(const std::string &base_inner,
       luna_file_unlink(out);
       return false;
     }
-    if (lunaria_env("LUNARIA_TRACE_ASSET"))
+    if (LUNARIA_ENV("LUNARIA_TRACE_ASSET"))
       fprintf(stderr, "[asset] concatenated %zu splits -> %s (%llu bytes)\n",
               parts.size(), out, (unsigned long long)total);
     return true;
@@ -24445,7 +24561,7 @@ static bool apk_extract_to_cache(const char *path, char *out, size_t outsz) {
     luna_file_unlink(out);
     return false;
   }
-  if (lunaria_env("LUNARIA_TRACE_ASSET"))
+  if (LUNARIA_ENV("LUNARIA_TRACE_ASSET"))
     fprintf(stderr, "[asset] extracted %s (%zu bytes) -> %s\n", inner, data.size(), out);
   return true;
 }
@@ -24582,7 +24698,7 @@ static bool path_under(const char *path, const char *prefix, size_t n) {
  * before applications run; absent system-image contents remain absent. */
 static const char *guest_root_dir() {
   static const char *root = [] {
-    const char *r = lunaria_env("LUNARIA_GUEST_ROOT");
+    const char *r = LUNARIA_ENV("LUNARIA_GUEST_ROOT");
     if (!r || !*r) r = "/tmp/lunaria-guest-root";
     if (luna_file_mkdir(r,0755) && errno!=EEXIST)
       fprintf(stderr,"[fs] cannot create device root %s: %s\n",r,strerror(errno));
@@ -24600,7 +24716,7 @@ static const char *guest_app_data_dir() {
   static bool ready = false;
   if (!ready) {
     ready = true;
-    const char *files = lunaria_env("ANDROID_FILES_DIR");
+    const char *files = LUNARIA_ENV("ANDROID_FILES_DIR");
     if (files && *files) {
       snprintf(dir, sizeof dir, "%s", files);
       char *sl = strrchr(dir, '/');
@@ -24836,7 +24952,7 @@ static const char *map_guest_path_raw(const char *path, char *buf, size_t bufsz)
    * must resolve to a directory here too -- the parent of the staged
    * code path stands for both. */
   {
-    const char *code = lunaria_env("ANDROID_PACKAGE_CODE_PATH");
+    const char *code = LUNARIA_ENV("ANDROID_PACKAGE_CODE_PATH");
     size_t n = strlen(path);
     while (n > 1 && path[n - 1] == '/') --n;
     const bool installer = n > 14 && !strncmp(path, "/data/app/~~", 12) &&
@@ -24871,13 +24987,13 @@ static const char *map_guest_path_raw(const char *path, char *buf, size_t bufsz)
          * A file alias without its installed directory makes a valid
          * APK fail FileStream's existence check with ENOENT. */
         if (!*fname) {
-          const char *code = lunaria_env("ANDROID_PACKAGE_CODE_PATH");
+          const char *code = LUNARIA_ENV("ANDROID_PACKAGE_CODE_PATH");
           if (code && *code && (size_t)snprintf(buf, bufsz, "%s", code) < bufsz)
             return buf;
         }
         if (strcmp(fname, "base.apk") == 0) {
-          const char *apk = lunaria_env("ANDROID_APK_FILE");
-          if (!apk || !*apk) apk = lunaria_env("ANDROID_PACKAGE_CODE_PATH");
+          const char *apk = LUNARIA_ENV("ANDROID_APK_FILE");
+          if (!apk || !*apk) apk = LUNARIA_ENV("ANDROID_PACKAGE_CODE_PATH");
           if (apk && *apk && (size_t)snprintf(buf, bufsz, "%s", apk) < bufsz)
             return buf;
         }
@@ -24890,7 +25006,7 @@ static const char *map_guest_path_raw(const char *path, char *buf, size_t bufsz)
           const char *want = fname + 6;
           size_t wlen = strlen(want);
           if (wlen > 4 && !strcmp(want + wlen - 4, ".apk")) wlen -= 4;
-          const char *list = lunaria_env("ANDROID_SPLIT_APKS");
+          const char *list = LUNARIA_ENV("ANDROID_SPLIT_APKS");
           for (const char *e = list; e && *e; ) {
             const char *bar = strchr(e, '|');
             const char *sep = strchr(e, ';');
@@ -24912,7 +25028,7 @@ static const char *map_guest_path_raw(const char *path, char *buf, size_t bufsz)
          * and it is the spelling the module list already reports for them (see
          * a64_device_path). ApplicationInfo.nativeLibraryDir hands the guest the
          * same one, so it has to open: resolve it to the staged lib directory. */
-        const char *libdir = lunaria_env("ANDROID_NATIVE_LIB_DIR");
+        const char *libdir = LUNARIA_ENV("ANDROID_NATIVE_LIB_DIR");
         if (libdir && *libdir) {
           if (!strcmp(fname, "lib") || !strcmp(fname, "lib/")) {
             const char *abi = strrchr(libdir, '/');
@@ -24987,7 +25103,7 @@ static const char *map_guest_path_raw(const char *path, char *buf, size_t bufsz)
   };
   for (const char *a : data_alias) {
     if (!path_under(path, a, strlen(a))) continue;
-    const char *package = lunaria_env("ANDROID_PACKAGE_NAME");
+    const char *package = LUNARIA_ENV("ANDROID_PACKAGE_NAME");
     const char *rest = path + strlen(a);
     /* Only the running package is backed by its staged data tree.
      * Other packages retain their names in the confined guest root. */
@@ -25019,7 +25135,7 @@ static const char *map_guest_path_raw(const char *path, char *buf, size_t bufsz)
   static const char *const ext_alias[]= {"/sdcard","/storage/emulated/0","/storage/self/primary","/mnt/sdcard","/storage/sdcard0"};
   for(const char *alias:ext_alias) {
     if(!path_under(path,alias,strlen(alias)))continue;
-    const char *tail=path+strlen(alias),*pkg=lunaria_env("ANDROID_PACKAGE_NAME");
+    const char *tail=path+strlen(alias),*pkg=LUNARIA_ENV("ANDROID_PACKAGE_NAME");
     if(pkg && *pkg) {
       const char *patterns[]= {"/Android/data/%s/files","/Android/data/%s/cache","/Android/obb/%s"};
       const char *variables[]= {"ANDROID_EXTERNAL_FILES_DIR","ANDROID_EXTERNAL_CACHE_DIR","ANDROID_EXTERNAL_OBB_DIR"};
@@ -25038,7 +25154,7 @@ static const char *map_guest_path_raw(const char *path, char *buf, size_t bufsz)
         }
       }
     }
-    const char *mount=lunaria_env("ANDROID_EXTERNAL_STORAGE_DIR");
+    const char *mount=LUNARIA_ENV("ANDROID_EXTERNAL_STORAGE_DIR");
     if(mount && *mount) {
       int n=snprintf(buf,bufsz,"%s%s",mount,tail);
       if(n<0 || (size_t)n>=bufsz) {
@@ -25120,7 +25236,7 @@ static const char *map_guest_path_raw(const char *path, char *buf, size_t bufsz)
    * explicit filesystem operation or to platform-image setup. */
   static int warned = 0;
   static const int cap = [] {
-    const char *s = lunaria_env("LUNARIA_TRACE_FS");
+    const char *s = LUNARIA_ENV("LUNARIA_TRACE_FS");
     return (s && *s && strcmp(s, "0")) ? INT_MAX : 16;
   }();
   if (warned < cap) {
@@ -25179,10 +25295,10 @@ static const char *unmap_guest_package_file(const char *path,char *buf,size_t ca
     return other && *other && !stat(other,&o) && o.st_dev==st.st_dev && o.st_ino==st.st_ino;
   };
   int n=-1;
-  if (same(lunaria_env("ANDROID_APK_FILE")))
+  if (same(LUNARIA_ENV("ANDROID_APK_FILE")))
     n=snprintf(buf,capacity,"%s/base.apk",lunaria_android_apk_dir());
   /* ANDROID_SPLIT_APKS is "<name>|<host path>;..." (see map_guest_path). */
-  const char *list=lunaria_env("ANDROID_SPLIT_APKS");
+  const char *list=LUNARIA_ENV("ANDROID_SPLIT_APKS");
   for (const char *e=list; n<0 && e && *e; ) {
     const char *bar=strchr(e,'|');
     const char *sep=strchr(e,';');
@@ -25199,7 +25315,7 @@ static const char *unmap_guest_package_file(const char *path,char *buf,size_t ca
     }
     e=(*sep==';') ? sep+1 : sep;
   }
-  const char *libdir=lunaria_env("ANDROID_NATIVE_LIB_DIR");
+  const char *libdir=LUNARIA_ENV("ANDROID_NATIVE_LIB_DIR");
   if (n<0 && libdir && *libdir) {
     char canonical[PATH_MAX];
     const char *root=libdir;
@@ -25219,13 +25335,13 @@ static const char *unmap_guest_package_file(const char *path,char *buf,size_t ca
 static const char *unmap_guest_file(const char *path,char *buf,size_t capacity)
 {
   if (const char *package=unmap_guest_package_file(path,buf,capacity)) return package;
-  const char *pkg=lunaria_env("ANDROID_PACKAGE_NAME");
+  const char *pkg=LUNARIA_ENV("ANDROID_PACKAGE_NAME");
   if (!pkg || !*pkg) pkg="com.lunaria.app";
-  const char *external=lunaria_env("ANDROID_EXTERNAL_FILES_DIR");
-  const char *extcache=lunaria_env("ANDROID_EXTERNAL_CACHE_DIR");
-  const char *obb=lunaria_env("ANDROID_EXTERNAL_OBB_DIR");
+  const char *external=LUNARIA_ENV("ANDROID_EXTERNAL_FILES_DIR");
+  const char *extcache=LUNARIA_ENV("ANDROID_EXTERNAL_CACHE_DIR");
+  const char *obb=LUNARIA_ENV("ANDROID_EXTERNAL_OBB_DIR");
   const char *app=guest_app_data_dir();
-  const char *roots[]= {external,extcache,obb,app,guest_root_dir(),lunaria_env("ANDROID_EXTERNAL_STORAGE_DIR")};
+  const char *roots[]= {external,extcache,obb,app,guest_root_dir(),LUNARIA_ENV("ANDROID_EXTERNAL_STORAGE_DIR")};
   int selected=-1;
   size_t selected_length=0;
   for (unsigned i=0; i<6; ++i) {
@@ -25434,7 +25550,7 @@ static const char *synth_guest_fd_dir(uint32_t pid)
     if (n < 0) continue;
     text[n] = '\0';
     snprintf(entry, sizeof entry, "%s/%d", root.c_str(), fd);
-    if (lunaria_env("LUNARIA_TRACE_PROC"))
+    if (LUNARIA_ENV("LUNARIA_TRACE_PROC"))
       fprintf(stderr, "[proc] fd/%d -> %s\n", fd, text);
     (void)luna_file_symlink(text, entry);
   }
@@ -25457,6 +25573,9 @@ static int guest_file_inode(const char *host,luna_file_info *info)
       path_under(proc_name,"/proc",5)) {
     luna_android_mount_device("/proc",info);
     info->uid=info->gid=(unsigned)arm_exec_guest_uid();
+    /* procfs files have no size to stat: maps, status, cmdline all report 0 (the bytes
+     * come only from read), where here the file behind them has its rendered length. */
+    if ((info->mode&0170000)==0100000) { info->size=0; info->blocks=0; }
     return 1;
   }
   const char *root=guest_root_dir();
@@ -25554,7 +25673,7 @@ static int guest_mac_check(const char *host,int)
  * listing the directory sees what a repackaged or cloned install looks like instead. */
 static bool guest_is_install_dir(const char *host_dir)
 {
-  const char *apk=lunaria_env("ANDROID_APK_FILE");
+  const char *apk=LUNARIA_ENV("ANDROID_APK_FILE");
   if (!apk || !host_dir) return false;
   const char *slash=strrchr(apk,'/');
   return slash && strlen(host_dir)==(size_t)(slash-apk) && !strncmp(host_dir,apk,(size_t)(slash-apk));
@@ -25563,7 +25682,7 @@ static bool guest_is_install_dir(const char *host_dir)
  * process's ABI (lib/arm64). */
 static bool guest_is_install_lib_dir(const char *host_dir)
 {
-  const char *apk=lunaria_env("ANDROID_APK_FILE");
+  const char *apk=LUNARIA_ENV("ANDROID_APK_FILE");
   if (!apk || !host_dir) return false;
   const char *slash=strrchr(apk,'/');
   if (!slash) return false;
@@ -25588,7 +25707,7 @@ static const char *guest_dir_extra(const char *host_dir,unsigned index,unsigned 
   }
   if (!guest_is_install_dir(host_dir)) return nullptr;
   *type=8; /* DT_REG */
-  const char *list=lunaria_env("ANDROID_SPLIT_APKS");   /* "<name>|<host path>;..." */
+  const char *list=LUNARIA_ENV("ANDROID_SPLIT_APKS");   /* "<name>|<host path>;..." */
   unsigned at=0;
   for (const char *e=list; e && *e;) {
     const char *bar=strchr(e,'|'),*sep=strchr(e,';');
@@ -25609,7 +25728,7 @@ static const char *guest_dir_extra(const char *host_dir,unsigned index,unsigned 
  * entry of the install directory carries it, not a number of its own. */
 static uint64_t guest_dir_extra_inode(unsigned index,uint64_t fallback)
 {
-  const char *list=lunaria_env("ANDROID_SPLIT_APKS");   /* "<name>|<host path>;..." */
+  const char *list=LUNARIA_ENV("ANDROID_SPLIT_APKS");   /* "<name>|<host path>;..." */
   unsigned at=0;
   for (const char *e=list; e && *e;) {
     const char *bar=strchr(e,'|'),*sep=strchr(e,';');
@@ -26497,7 +26616,7 @@ static int guest_open_path(const char *path, int flags, mode_t mode) {
   }
   if (path && strstr(path, "Managed") && (strstr(path, ".dll") || strstr(path, ".config")))
     fprintf(stderr, "[guest_open] %s flags=%#x -> fd=%d\n", path, flags, fd);
-  else if (lunaria_env("LUNARIA_TRACE_OPEN")) {
+  else if (LUNARIA_ENV("LUNARIA_TRACE_OPEN")) {
     /* Bounded: see the stat trace. */
     static int open_trace_n = 0;
     if (open_trace_n++ < trace_open_cap())
@@ -26520,13 +26639,13 @@ static int guest_openat_path(int dirfd, const char *path, int flags, mode_t mode
    * syscall.  An obfuscated module does not use libc, so the libc-level
    * file trace never sees what it reads — and what it reads is the whole
    * question when it decides the environment is not a device. */
-  if (lunaria_env("LUNARIA_TRACE_OPEN")) {
+  if (LUNARIA_ENV("LUNARIA_TRACE_OPEN")) {
     static int n_open = 0;
     if (n_open++ < trace_open_cap())
       fprintf(stderr, "[open] %s (dirfd=%d flags=0x%x) tid=%u\n",
               path, dirfd, (unsigned)flags, g_current_tid);
   }
-  const bool trace_result = lunaria_env("LUNARIA_TRACE_OPEN") != nullptr;
+  const bool trace_result = LUNARIA_ENV("LUNARIA_TRACE_OPEN") != nullptr;
   const int fd = (dirfd == LUNA_AT_FDCWD || path[0] == '/' || strncmp(path, "file://", 7) == 0)
                    ? guest_open_path(path, flags, mode)
                    : luna_file_openat(dirfd, path, host_open_flags(flags), mode);
@@ -26642,7 +26761,7 @@ static bool aasset_load_bytes(const char *fname, std::vector<uint8_t> &data,
      * literal under ANDROID_EXTERNAL_FILES_DIR that already missed must
      * not readdir that tree again — title->world AAsset-probes thousands
      * of missing Version_*.pak names this way. */
-    const char *ext = lunaria_env("ANDROID_EXTERNAL_FILES_DIR");
+    const char *ext = LUNARIA_ENV("ANDROID_EXTERNAL_FILES_DIR");
     if (ext && *ext) {
       size_t el = strlen(ext);
       const char *path = p ? p : fname;
@@ -26706,7 +26825,7 @@ static bool aasset_resolve_host(const char *fname, std::string &host_out,
       via("fs");
       return true;
     }
-    const char *ext = lunaria_env("ANDROID_EXTERNAL_FILES_DIR");
+    const char *ext = LUNARIA_ENV("ANDROID_EXTERNAL_FILES_DIR");
     if (ext && *ext) {
       size_t el = strlen(ext);
       if (strncmp(path, ext, el) == 0 && path[el] == '/') {
@@ -26990,8 +27109,8 @@ extern "C" unsigned char *arm_exec_zip_read(const char *archive,
     const char *name, size_t *len) {
   if (!archive || !*archive || !name || !*name) return nullptr;
   std::vector<uint8_t> data;
-  const char *apk = lunaria_env("ANDROID_APK_FILE");
-  const char *code = lunaria_env("ANDROID_PACKAGE_CODE_PATH");
+  const char *apk = LUNARIA_ENV("ANDROID_APK_FILE");
+  const char *code = LUNARIA_ENV("ANDROID_PACKAGE_CODE_PATH");
   if ((apk && strcmp(archive, apk) == 0) ||
       (code && strcmp(archive, code) == 0)) {
     if (!asset_bridge::apk_read_or_splits(name, data)) return nullptr;
@@ -27594,7 +27713,7 @@ static bool try_asset_jni(ArmExecCtx &ctx, uint32_t svc, std::array<uint64_t,16>
       ok = aasset_load_bytes(namebuf, data, &via);
     }
     if (!ok) {
-      if (lunaria_env("LUNARIA_TRACE_ASSET"))
+      if (LUNARIA_ENV("LUNARIA_TRACE_ASSET"))
         fprintf(stderr, "[asset] open MISS %s\n", namebuf);
       regs[0] = 0;
       return true;
@@ -27604,7 +27723,7 @@ static bool try_asset_jni(ArmExecCtx &ctx, uint32_t svc, std::array<uint64_t,16>
     size_t sz = data.size();
     g_streams[h] = Stream{ std::move(data), 0 };
     g_last_stream = h;
-    if (lunaria_env("LUNARIA_TRACE_ASSET"))
+    if (LUNARIA_ENV("LUNARIA_TRACE_ASSET"))
       fprintf(stderr, "[asset] open %s via %s -> stream 0x%x (%zu bytes)\n",
               namebuf, via ? via : "?", h, sz);
     regs[0] = h;
@@ -27977,7 +28096,7 @@ static void arm_append_format(std::string &out, const char *fmt, ...)
     if ((size_t)length < sizeof small) {
       out.append(small, (size_t)length);
     } else {
-      if (lunaria_env("LUNARIA_TRACE_SPRINTF_LONG"))
+      if (LUNARIA_ENV("LUNARIA_TRACE_SPRINTF_LONG"))
         fprintf(stderr, "[sprintf-long tid=%u] conversion %s: %d bytes\n",
                 g_current_tid, fmt, length);
       std::vector<char> full((size_t)length + 1u);
@@ -28126,13 +28245,13 @@ static std::string arm_vformat(ArmExecCtx &ctx, const char *fmt, ArmVarArgs &ap)
 // LUNARIA_TRACE_SPRINTF=1 — echo everything the guest formats into a buffer.
 static uint32_t arm_format_to(ArmExecCtx &ctx, GuestVA buf_va, uint32_t size,
                               const std::string &s) {
-  static const bool trace = lunaria_env("LUNARIA_TRACE_SPRINTF") != nullptr;
-  static const char *filter = lunaria_env("LUNARIA_TRACE_SPRINTF_FILTER");
+  static const bool trace = LUNARIA_ENV("LUNARIA_TRACE_SPRINTF") != nullptr;
+  static const char *filter = LUNARIA_ENV("LUNARIA_TRACE_SPRINTF_FILTER");
   if (!s.empty() && (trace || (filter && s.find(filter) != std::string::npos)))
     fprintf(stderr, "[sprintf tid=%u] %s\n", g_current_tid, s.c_str());
   /* LUNARIA_TRACE_SPRINTF_FIRST=<text>: report the first formatted line after which <text> is
    * in the guest heap, to put a bound on where in a scan some value was produced. */
-  if (const char *needle = lunaria_env("LUNARIA_TRACE_SPRINTF_FIRST")) {
+  if (const char *needle = LUNARIA_ENV("LUNARIA_TRACE_SPRINTF_FIRST")) {
     static bool found = false;
     if (!found && !strncmp(s.c_str(), "raphael::", 9)) {
       const size_t nl = strlen(needle);
@@ -28151,8 +28270,8 @@ static uint32_t arm_format_to(ArmExecCtx &ctx, GuestVA buf_va, uint32_t size,
                       m ? m[0] : 0, m ? m[1] : 0, m ? m[2] : 0, m ? m[3] : 0);
             }
             {
-              static const unsigned span = lunaria_env("LUNARIA_TRACE_SPRINTF_SPAN")
-                                           ? (unsigned)strtoul(lunaria_env("LUNARIA_TRACE_SPRINTF_SPAN"), nullptr, 0) : 512u;
+              static const unsigned span = LUNARIA_ENV("LUNARIA_TRACE_SPRINTF_SPAN")
+                                           ? (unsigned)strtoul(LUNARIA_ENV("LUNARIA_TRACE_SPRINTF_SPAN"), nullptr, 0) : 512u;
               const uint8_t *ctxp = ctx.mem.try_ptr(at + (i > 192 ? i - 192 : 0), span);
               if (ctxp) {
                 fprintf(stderr, "[sprintf-first]   around:");
@@ -28168,7 +28287,7 @@ static uint32_t arm_format_to(ArmExecCtx &ctx, GuestVA buf_va, uint32_t size,
   }
   /* LUNARIA_DUMP_MEM=<dir>:<lo>-<hi>[,<lo>-<hi>...] writes those guest ranges to <dir>/<lo>.bin
    * when the module logs "raphael:: ms b", to compare loaded code with its file. */
-  if (const char *spec = lunaria_env("LUNARIA_DUMP_MEM")) {
+  if (const char *spec = LUNARIA_ENV("LUNARIA_DUMP_MEM")) {
     static bool done = false;
     if (!done && !strcmp(s.c_str(), "raphael:: ms b 0 1")) {
       done = true;
@@ -28189,11 +28308,11 @@ static uint32_t arm_format_to(ArmExecCtx &ctx, GuestVA buf_va, uint32_t size,
       }
     }
   }
-  if (lunaria_env("LUNARIA_FIND_ON_SVC0") && !strcmp(s.c_str(), "raphael:: ms b 0 1"))
+  if (LUNARIA_ENV("LUNARIA_FIND_ON_SVC0") && !strcmp(s.c_str(), "raphael:: ms b 0 1"))
     g_find_tid.store(g_current_tid + 1u, std::memory_order_relaxed);
   /* LUNARIA_FIND_ALL=<text>: at the module's "scan job b", every place the heap holds <text>
    * with the 96 bytes before it. */
-  if (const char *needle = lunaria_env("LUNARIA_FIND_ALL")) {
+  if (const char *needle = LUNARIA_ENV("LUNARIA_FIND_ALL")) {
     static bool done = false;
     if (!done && !strcmp(s.c_str(), "raphael:: scan job b 1 1 1")) {
       const size_t nl = strlen(needle);
@@ -28217,12 +28336,12 @@ static uint32_t arm_format_to(ArmExecCtx &ctx, GuestVA buf_va, uint32_t size,
   }
   /* LUNARIA_TRACE_SPRINTF_BT=<prefix>: where in the guest a string beginning with <prefix>
    * was formatted (link register and the x29 chain). */
-  if (const char *bt = lunaria_env("LUNARIA_TRACE_SPRINTF_BT")) {
+  if (const char *bt = LUNARIA_ENV("LUNARIA_TRACE_SPRINTF_BT")) {
     if (!strncmp(s.c_str(), bt, strlen(bt)) && ctx.is_arm64 && g_svc_jit64) {
       fprintf(stderr, "[sprintf-bt] x30=0x%llx\n",
               (unsigned long long)g_svc_jit64->GetRegister(30));
       const uint64_t sp = g_svc_jit64->GetSP();
-      if (const char *needle = lunaria_env("LUNARIA_TRACE_SPRINTF_FIND")) {
+      if (const char *needle = LUNARIA_ENV("LUNARIA_TRACE_SPRINTF_FIND")) {
         /* Where the guest holds <needle>: the stack page and the first heap megabytes. */
         const size_t nl = strlen(needle);
         const GuestVA ranges[][2] = { { sp, sp + 0x4000 }, { 0x7050000000ull, 0x7058000000ull } };
@@ -28570,7 +28689,7 @@ static const std::string &guest_env_initial_block(void) {
 static void guest_env_init_once(void) {
   if (!g_guest_env.empty()) return;
   for (const auto &kv : guest_env_initial()) g_guest_env[kv.first] = kv.second;
-  if (const char *pkg = lunaria_env("ANDROID_PACKAGE_NAME"))
+  if (const char *pkg = LUNARIA_ENV("ANDROID_PACKAGE_NAME"))
     if (*pkg) g_guest_env["ANDROID_PACKAGE_NAME"] = pkg;
 }
 
@@ -28872,7 +28991,7 @@ static void read_guest_tm_format(ArmExecCtx &ctx, GuestVA va, struct tm &t) {
 // Session 10 (LUNARIA_TRACE_WAPI): when mono logs a WAPI handle-store warning ("Attempting to ref/unref unused handle".
 static void wapi_trace_caller(ArmExecCtx &ctx, std::array<uint64_t,16> &regs,
                               const char *msg) {
-  static const bool on = lunaria_env("LUNARIA_TRACE_WAPI") != nullptr;
+  static const bool on = LUNARIA_ENV("LUNARIA_TRACE_WAPI") != nullptr;
   if (!on || !msg) return;
   if (!strstr(msg, "unused handle") && !strstr(msg, "looking up thread handle") &&
       !strstr(msg, "thread handle"))
@@ -29036,7 +29155,7 @@ static long connect_ms() {
 }
 static bool trace() {
   static int t = -1;
-  if (t < 0) t = lunaria_env("LUNARIA_TRACE_NET") ? 1 : 0;
+  if (t < 0) t = LUNARIA_ENV("LUNARIA_TRACE_NET") ? 1 : 0;
   return t != 0;
 }
 
@@ -29138,7 +29257,7 @@ static void map_unix_socket_path(struct sockaddr_storage &ss, socklen_t &alen) {
    * root, which child processes (the broker's service processes) inherit in
    * the environment, so an app and its own services still meet. */
   if (un.sun_path[0] == '\0')
-    if (const char *key = lunaria_env("LUNARIA_DATA_ROOT"))
+    if (const char *key = LUNARIA_ENV("LUNARIA_DATA_ROOT"))
       for (const char *c = key; *c; ++c) {
         h ^= (unsigned char)*c;
         h *= 1099511628211ull;
@@ -29214,7 +29333,7 @@ static void map_unix_socket_path(struct sockaddr_storage &ss, socklen_t &length)
     guest_path_normalize(full);
     name = full;
   }
-  const char *root = lunaria_env("LUNARIA_DATA_ROOT");
+  const char *root = LUNARIA_ENV("LUNARIA_DATA_ROOT");
   if (root) { name += '\0'; name += root; }
   uint64_t hash = UINT64_C(14695981039346656037);
   for (unsigned char ch : name) hash = (hash ^ ch) * UINT64_C(1099511628211);
@@ -29611,7 +29730,7 @@ static int64_t now_ms();
 static void net_trace_80(int fd, bool rx, const void *buf, ssize_t n) {
   static int on = -1;
   if (on < 0) {
-    const char *e = lunaria_env("LUNARIA_TRACE_HTTP80");
+    const char *e = LUNARIA_ENV("LUNARIA_TRACE_HTTP80");
     on = (e && *e && strcmp(e, "0")) ? 1 : 0;
   }
   if (on != 1 || n <= 0 || !buf) return;
@@ -30175,6 +30294,17 @@ static int fd_wait_alooper_ready(void *vp) {
 
 static std::map<uint32_t, GuestFdWait> g_fd_waits;
 
+}  // namespace guest_net
+static bool alooper_wake_one_parked(void) {
+  for (const auto &kv : guest_net::g_fd_waits) {
+    if (kv.second.ready != guest_net::fd_wait_alooper_ready) continue;
+    alooper_wake_set(kv.first);
+    return true;
+  }
+  return false;
+}
+namespace guest_net {
+
 /* True when the caller can be descheduled: a guest worker running inside the
  * cooperative scheduler.  The main thread drives the host frame pump from its
  * own Run(), so it keeps the old in-handler wait (where wait_slice() does run
@@ -30187,7 +30317,7 @@ static std::map<uint32_t, GuestFdWait> g_fd_waits;
 static bool fd_park_enabled(void) {
   static int on = -1;
   if (on < 0) {
-    const char *e = lunaria_env("LUNARIA_FD_PARK");
+    const char *e = LUNARIA_ENV("LUNARIA_FD_PARK");
     on = (e && (e[0] == '0' || e[0] == 'n' || e[0] == 'N')) ? 0 : 1;
   }
   return on != 0;
@@ -30198,7 +30328,7 @@ static bool fd_park_enabled(void) {
 static bool fd_park_disabled(void) {
   static int off = -1;
   if (off < 0) {
-    const char *e = lunaria_env("LUNARIA_FD_PARK");
+    const char *e = LUNARIA_ENV("LUNARIA_FD_PARK");
     off = (e && (e[0] == '0' || e[0] == 'n')) ? 1 : 0;
   }
   return off != 0;
@@ -30433,6 +30563,27 @@ static void fd_deadline_republish(void)
     } else if (w.ready == guest_net::fd_wait_select_ready) {
       const guest_net::FdWaitSelectCtx *c = (const guest_net::FdWaitSelectCtx *)w.ctx;
       if (!fd_monitor_append(&fds, &count, &capacity, c->fds, c->count)) collected = false;
+    } else if (w.ready == guest_net::fd_wait_alooper_ready) {
+      /* A Looper wait ends on a registered descriptor, on a wake (every wake
+       * also signals the thread's wake descriptor), on its deadline (which
+       * already carries the next frame callback's due time), or never.  Each
+       * of those is something the monitor can wait for, so the scheduler does
+       * not have to ask. */
+      const guest_net::FdWaitALooperCtx *c = (const guest_net::FdWaitALooperCtx *)w.ctx;
+      const uint32_t my_looper = ARM_ALOOPER_BASE + c->self_tid;
+      const int wake_fd = alooper_wake_fd(c->self_tid);
+      if (wake_fd < 0) {
+        w.monitored = false;
+        ++polled;
+        continue;
+      }
+      struct pollfd wp = luna_pollfd_make(wake_fd, POLLIN);
+      if (!fd_monitor_append(&fds, &count, &capacity, &wp, 1)) collected = false;
+      for (const ALooperFd &e : g_alooper_fds) {
+        if (e.fd < 0 || (e.looper && e.looper != my_looper)) continue;
+        struct pollfd p = luna_pollfd_make(e.fd, (short)(e.events & 0xffffu));
+        if (!fd_monitor_append(&fds, &count, &capacity, &p, 1)) collected = false;
+      }
     } else {
       w.monitored = false;  /* virtual Looper events still use their deadline checks */
       ++polled;
@@ -31218,6 +31369,7 @@ static bool guest_ptrace_traceme_start(uint32_t pid)
  * and register access is not offered (EIO).  Returns 0 or -errno. */
 #define GUEST_PTRACE_TRACEE_MAX 16u
 static uint32_t g_guest_ptrace_tracees[GUEST_PTRACE_TRACEE_MAX];
+static bool     g_guest_ptrace_stop_seen[GUEST_PTRACE_TRACEE_MAX]; /* the tracee's stop was reported to wait4 */
 static unsigned g_guest_ptrace_tracee_count;
 
 static bool guest_ptrace_is_tracee(uint32_t pid)
@@ -31236,10 +31388,68 @@ static pid_t guest_ptrace_host_pid(uint32_t pid)
   return 0;
 }
 
-static int64_t guest_ptrace(int64_t request, int64_t pid, uint64_t data)
+/* wait4() on a tracee that is not this process's child (the host parent a fork child attached to).
+ * The kernel lets a tracer wait for its tracee's stops and its death; the host will not, so read the
+ * state the host process is in.  Returns 1 and a wait status when there is an event, 0 when there is
+ * none yet. */
+static int guest_ptrace_wait_event(uint32_t pid, pid_t host, int *linux_status)
 {
-  enum { T_TRACEME = 0, T_CONT = 7, T_ATTACH = 16, T_DETACH = 17, T_SEIZE = 0x4206 };
-  (void)data;
+#ifdef _WIN32
+  (void)pid; (void)host; (void)linux_status;
+  return 0;
+#else
+  char path[64], line[512];
+  snprintf(path, sizeof path, "/proc/%d/stat", (int)host);
+  FILE *f = fopen(path, "r");
+  char state = 0;
+  if (f) {
+    if (fgets(line, sizeof line, f)) {
+      const char *close = strrchr(line, ')');
+      if (close && close[1] == ' ') state = close[2];
+    }
+    fclose(f);
+  }
+  unsigned i;
+  for (i = 0; i < g_guest_ptrace_tracee_count; ++i)
+    if (g_guest_ptrace_tracees[i] == pid) break;
+  if (i == g_guest_ptrace_tracee_count) return 0;
+  if (!state || state == 'Z' || state == 'X') {       /* gone: the tracee exited */
+    *linux_status = 0;
+    return 1;
+  }
+  if ((state == 'T' || state == 't') && !g_guest_ptrace_stop_seen[i]) {
+    g_guest_ptrace_stop_seen[i] = true;
+    *linux_status = (SIGSTOP << 8) | 0x7f;
+    return 1;
+  }
+  return 0;
+#endif
+}
+
+/* One word of the tracee's memory, through the host's /proc/<pid>/mem: the tracee is a real host
+ * process and the guest's addresses are its host addresses.  0 or -errno. */
+static int guest_ptrace_word(pid_t host, uint64_t addr, uint64_t *word, bool write)
+{
+#ifdef _WIN32
+  (void)host; (void)addr; (void)word; (void)write;
+  return -EIO;
+#else
+  char path[64];
+  snprintf(path, sizeof path, "/proc/%d/mem", (int)host);
+  const int fd = open(path, write ? O_WRONLY : O_RDONLY);
+  if (fd < 0) return -EIO;
+  const ssize_t n = write ? pwrite(fd, word, sizeof *word, (off_t)addr)
+                          : pread(fd, word, sizeof *word, (off_t)addr);
+  close(fd);
+  return n == (ssize_t)sizeof *word ? 0 : -EIO;
+#endif
+}
+
+/* `peek` receives the word of a PEEK request; the caller delivers it the way its ABI does. */
+static int64_t guest_ptrace(int64_t request, int64_t pid, uint64_t addr, uint64_t data, uint64_t *peek)
+{
+  enum { T_TRACEME = 0, T_PEEKTEXT = 1, T_PEEKDATA = 2, T_POKETEXT = 4, T_POKEDATA = 5,
+         T_CONT = 7, T_ATTACH = 16, T_DETACH = 17, T_SEIZE = 0x4206 };
   if (request == T_TRACEME) return guest_ptrace_traceme_start(guest_pid()) ? 0 : -EPERM;
   if (pid <= 0) return -ESRCH;
   if ((uint32_t)pid == guest_pid()) return -EPERM;
@@ -31251,19 +31461,29 @@ static int64_t guest_ptrace(int64_t request, int64_t pid, uint64_t data)
     if (!host) return -ESRCH;
     if (guest_ptrace_is_tracee((uint32_t)pid) || g_guest_ptrace_tracee_count >= GUEST_PTRACE_TRACEE_MAX)
       return -EPERM;
+    g_guest_ptrace_stop_seen[g_guest_ptrace_tracee_count] = false;
     g_guest_ptrace_tracees[g_guest_ptrace_tracee_count++] = (uint32_t)pid;
     if (request == T_ATTACH && kill(host, SIGSTOP)) return -errno;
     return 0;
   }
   if (!host || !guest_ptrace_is_tracee((uint32_t)pid)) return -ESRCH;
+  if (request == T_PEEKTEXT || request == T_PEEKDATA) return guest_ptrace_word(host, addr, peek, false);
+  if (request == T_POKETEXT || request == T_POKEDATA) {
+    uint64_t word = data;
+    return guest_ptrace_word(host, addr, &word, true);
+  }
   if (request == T_CONT || request == T_DETACH) {
     if (request == T_DETACH) {
       unsigned i;
       for (i = 0; i < g_guest_ptrace_tracee_count; ++i)
         if (g_guest_ptrace_tracees[i] == (uint32_t)pid) {
           g_guest_ptrace_tracees[i] = g_guest_ptrace_tracees[--g_guest_ptrace_tracee_count];
+          g_guest_ptrace_stop_seen[i] = g_guest_ptrace_stop_seen[g_guest_ptrace_tracee_count];
           break;
         }
+    } else {
+      for (unsigned i = 0; i < g_guest_ptrace_tracee_count; ++i)
+        if (g_guest_ptrace_tracees[i] == (uint32_t)pid) g_guest_ptrace_stop_seen[i] = false;
     }
     return kill(host, SIGCONT) ? -errno : 0;
   }
@@ -31480,7 +31700,7 @@ static void sleep_totals_print(const char *when)
 }
 static struct SleepTotalsAtExit {
   ~SleepTotalsAtExit() {
-    if (lunaria_env("LUNARIA_TRACE_PROCESS")) sleep_totals_print("at exit");
+    if (LUNARIA_ENV("LUNARIA_TRACE_PROCESS")) sleep_totals_print("at exit");
   }
 } g_sleep_totals_at_exit;
 
@@ -31529,7 +31749,7 @@ static void sleep_heap_wake_due(void)
     }
     if (tp->waiting_sem && tp->sem_timed) {
       const GuestVA sva = tp->waiting_sem;
-      if (lunaria_env("LUNARIA_TRACE_SEM"))
+      if (LUNARIA_ENV("LUNARIA_TRACE_SEM"))
         fprintf(stderr, "[sem] timeout tid=%u sem=0x%llx\n",
                 e.tid, (unsigned long long)sva);
       sem_waiter_remove(e.tid, sva);
@@ -31583,7 +31803,7 @@ static void sleep_heap_wake_due(void)
       g_sleep_late_ns.fetch_add(late, std::memory_order_relaxed);
       g_sleep_wakes.fetch_add(1, std::memory_order_relaxed);
       g_sleep_total_wakes.fetch_add(1, std::memory_order_relaxed);
-      if (lunaria_env("LUNARIA_TRACE_PROCESS")) {
+      if (LUNARIA_ENV("LUNARIA_TRACE_PROCESS")) {
         static std::atomic<uint64_t> last_report_ns{0};
         const uint64_t t = host_mono_ns();
         uint64_t prev = last_report_ns.load(std::memory_order_relaxed);
@@ -31615,7 +31835,7 @@ static void sleep_heap_wake_due(void)
 
 void guest_sleep_ns(uint64_t req_ns)
 {
-  if (static const char *want = lunaria_env("LUNARIA_TRACE_SLEEP_NAME"); want) {
+  if (static const char *want = LUNARIA_ENV("LUNARIA_TRACE_SLEEP_NAME"); want) {
     /* The sleeps a named guest thread asks for, with the guest return address:
      * a frame loop that sleeps is paced by the sleep, not by how fast it runs. */
     if (g_current_tid && strstr(thread_name_of(g_current_tid), want)) {
@@ -31813,7 +32033,7 @@ static std::map<uint32_t, uint8_t> g_ue_findchar_sites;
 /* LUNARIA_JNI_TIME: per-Java-method wall time inside the JNI SVCs, so a
  * Call*Method that averages a millisecond can be named.  Written only from
  * JNI handlers, which hold the ARM execution lock. */
-static const bool g_jni_time = lunaria_env("LUNARIA_JNI_TIME") != nullptr;
+static const bool g_jni_time = LUNARIA_ENV("LUNARIA_JNI_TIME") != nullptr;
 /* Calls, time, and the guest call sites that made them.
  *
  * "getCurrentPosition, six million calls" says a guest loop is spinning on a
@@ -32239,8 +32459,9 @@ static bool svc_lockfree_compute(uint32_t no) {
      * waited). */
     for (uint32_t n : {SVC_UE_STRICMP, SVC_UE_STRNICMP, SVC_UE_FINDCHAR,
                        SVC_UE_REPLACE_INLINE, SVC_UE_UTF8_TO_TCHAR,
-                       SVC_UXCSV_FETCHROW, SVC_UE_REWARD_ARRAY_FIND,
+                       SVC_UXCSV_FETCHROW, SVC_UE_REWARD_ARRAY_FIND, SVC_UE_TREE_FSTRING_FIND,
                        SVC_UE_SLEEP_MGR_CAPTURE, SVC_UE_SYSMSG_SLEEP_DROP,
+                       SVC_UE_MOUNT_ROOT_SCAN, SVC_UE_NEWFILE_SKIP, SVC_UE_KNOWNMISSING_NOTE,
                        /* The plate reverb's LFO is the same class: it
                         * reads two words of `this` and writes two float
                         * arrays the guest owns.  It runs once per audio
@@ -32259,6 +32480,7 @@ static bool svc_lockfree_compute(uint32_t no) {
 
     /* checksums over a guest buffer */
     set(SVC_Z_CRC32);
+    set(SVC_EGL_GETCURCTX);
     set(SVC_Z_ADLER32);
 
     /* The UE crypto and hash hooks are the same class as the checksums above:
@@ -32420,6 +32642,24 @@ static bool svc_leaf_free(ArmExecCtx *ctx, const uint64_t a[3], uint64_t *ret);
 static bool svc_leaf_calloc(ArmExecCtx *ctx, const uint64_t a[3], uint64_t *ret);
 static bool svc_leaf_realloc(ArmExecCtx *ctx, const uint64_t a[3], uint64_t *ret);
 
+/* zlib crc32(crc, buf, len): a pure function of guest memory, so it needs
+ * neither the dispatcher nor its argument array. */
+static bool svc_leaf_crc32(ArmExecCtx *ctx, const uint64_t a[3], uint64_t *ret)
+{
+  const uint8_t *buf = a[1] ? ctx->mem.ptr((GuestVA)a[1]) : nullptr;
+  *ret = (uint32_t)crc32((uLong)(uint32_t)a[0], buf, (uInt)a[2]);
+  return true;
+}
+
+/* eglGetCurrentContext: the calling thread's context handle, from the atomic
+ * mirror kept beside g_egl_tid_ctx.  A tid outside the mirror takes the full path. */
+static bool svc_leaf_egl_getcurctx(ArmExecCtx *, const uint64_t[3], uint64_t *ret)
+{
+  if (g_current_tid >= EGL_CTX_MIRROR_N) return false;
+  *ret = g_egl_tid_ctx_mirror[g_current_tid].load(std::memory_order_acquire);
+  return true;
+}
+
 struct SvcInfo {
   SvcLeafFn leaf;
   uint8_t flags;
@@ -32450,6 +32690,8 @@ static void svc_info_build(void)
     { SVC_MEMCPY, svc_leaf_memmove }, { SVC_MEMMOVE, svc_leaf_memmove },
     { SVC_MALLOC, svc_leaf_malloc }, { SVC_FREE, svc_leaf_free },
     { SVC_CALLOC, svc_leaf_calloc }, { SVC_REALLOC, svc_leaf_realloc },
+    { SVC_Z_CRC32, svc_leaf_crc32 },
+    { SVC_EGL_GETCURCTX, svc_leaf_egl_getcurctx },
   };
   for (size_t i = 0; i < sizeof leaves / sizeof leaves[0]; ++i) {
     SvcInfo *info = &g_svc_info[leaves[i].no];
@@ -32460,8 +32702,9 @@ static void svc_info_build(void)
    * there must be listed here, or it is never reached. */
   for (uint32_t no : {
          SVC_FAES_DECRYPT, SVC_FSHA1_HASHBUFFER,
-         SVC_UE_STRICMP, SVC_UE_STRNICMP, SVC_UXCSV_FETCHROW, SVC_UE_REWARD_ARRAY_FIND,
-         SVC_UE_SLEEP_MGR_CAPTURE, SVC_UE_SYSMSG_SLEEP_DROP,
+         SVC_UE_STRICMP, SVC_UE_STRNICMP, SVC_UXCSV_FETCHROW, SVC_UE_REWARD_ARRAY_FIND, SVC_UE_TREE_FSTRING_FIND,
+         SVC_UE_SLEEP_MGR_CAPTURE, SVC_UE_SYSMSG_SLEEP_DROP, SVC_UE_MOUNT_ROOT_SCAN,
+         SVC_UE_NEWFILE_SKIP, SVC_UE_KNOWNMISSING_NOTE,
          SVC_UE_UTF8_TO_TCHAR, SVC_UE_REPLACE_INLINE,
          SVC_UE_FINDCHAR, SVC_DES_NCBC, SVC_DES_EDE3_CBC,
          SVC_CITYHASH64, SVC_CITYHASH32, SVC_UE_PLATE_LFO,
@@ -32896,7 +33139,7 @@ static void host_fork_child_enter(uint32_t parent_guest_pid, pid_t parent_host_p
   const uint32_t old_pid = GUEST_TID_BASE;
   g_host_fork_child = true;
   /* LUNARIA_FORK_CHILD_LOG=<prefix>: the child's diagnostics go to <prefix>.<pid>, not into the parent's. */
-  if (const char *prefix = lunaria_env("LUNARIA_FORK_CHILD_LOG")) {
+  if (const char *prefix = LUNARIA_ENV("LUNARIA_FORK_CHILD_LOG")) {
     char path[PATH_MAX];
     snprintf(path, sizeof path, "%s.%d", prefix, (int)getpid());
     if (!freopen(path, "w", stderr)) { }
@@ -32952,7 +33195,7 @@ static int a64_guest_munmap(ArmExecCtx *ctx, GuestVA address, uint64_t length)
       cb_invalidate_all(piece.first, size);
     }
   }
-  if (lunaria_env("LUNARIA_TRACE_MMAP"))
+  if (LUNARIA_ENV("LUNARIA_TRACE_MMAP"))
     fprintf(stderr, "[munmap] 0x%llx+%llu\n",
             (unsigned long long)lo, (unsigned long long)(hi - lo));
   return 0;
@@ -32976,7 +33219,7 @@ static int a64_guest_mprotect(ArmExecCtx *ctx, GuestVA address,
     a64_invalidate_engines(va, (size_t)length);
     cb_invalidate_all(va, (size_t)length);
   }
-  if (lunaria_env("LUNARIA_TRACE_MMAP"))
+  if (LUNARIA_ENV("LUNARIA_TRACE_MMAP"))
     fprintf(stderr, "[mprotect] 0x%llx+%llu prot=%u\n",
             (unsigned long long)address, (unsigned long long)length, prot);
   return 0;
@@ -33085,7 +33328,7 @@ static int a32_guest_mprotect(ArmExecCtx &ctx, uint32_t address,
       if (jit) jit->InvalidateCacheRange((uint32_t)lo, (size_t)(hi - lo));
     cb_invalidate_all((uint32_t)lo, (size_t)(hi - lo));
   }
-  if (lunaria_env("LUNARIA_TRACE_MMAP"))
+  if (LUNARIA_ENV("LUNARIA_TRACE_MMAP"))
     fprintf(stderr, "[mprotect] 0x%08x+%llu prot=%u (a32)\n",
             address, (unsigned long long)(hi - lo), prot);
   return 0;
@@ -33136,7 +33379,7 @@ static int a32_guest_munmap(ArmExecCtx &ctx, uint32_t address, uint32_t length)
     const uint64_t released = (uint64_t)old_hi - address;
     g_mmap_prot_none_bytes = released < g_mmap_prot_none_bytes
                              ? g_mmap_prot_none_bytes - released : 0;
-    if (lunaria_env("LUNARIA_TRACE_MMAP"))
+    if (LUNARIA_ENV("LUNARIA_TRACE_MMAP"))
       fprintf(stderr, "[munmap] reclaimed tail [%08x,%08x), next=%08x\n",
               address, old_hi, *next);
     return 0;
@@ -33152,10 +33395,10 @@ static int a32_guest_munmap(ArmExecCtx &ctx, uint32_t address, uint32_t length)
     for (auto it = g_mmap_slabs.begin(); it != g_mmap_slabs.end();)
       it = (it->lo >= lo && it->hi <= hi) ? g_mmap_slabs.erase(it)
            : std::next(it);
-    if (lunaria_env("LUNARIA_TRACE_MMAP"))
+    if (LUNARIA_ENV("LUNARIA_TRACE_MMAP"))
       fprintf(stderr, "[munmap] freed [%08x,%08x) -> %zu free ranges\n",
               lo, hi, g_mmap_freelist.size());
-  } else if (lunaria_env("LUNARIA_TRACE_MMAP")) {
+  } else if (LUNARIA_ENV("LUNARIA_TRACE_MMAP")) {
     fprintf(stderr, "[munmap] accepted non-arena addr=%08x len=%u\n", address, length);
   }
   return 0;
@@ -33288,7 +33531,7 @@ static int guest_pthread_create(ArmExecCtx &ctx,GuestVA out,GuestVA attr,GuestVA
   if (r2 && (new_stack_lo || supplied_stack)) {
     if (!supplied_stack)
       thread_stack_map(ctx, new_stack_lo, new_stack_sz);
-    if (lunaria_env("LUNARIA_TRACE_STACKS"))
+    if (LUNARIA_ENV("LUNARIA_TRACE_STACKS"))
       fprintf(stderr, "[stack] alloc lo=0x%x size=0x%x supplied=%d "
                       "from tid=%u\n", new_stack_lo, new_stack_sz,
               (int)supplied_stack, g_current_tid);
@@ -33390,7 +33633,7 @@ static int guest_pthread_create(ArmExecCtx &ctx,GuestVA out,GuestVA attr,GuestVA
             g_current_tid, lr);
     /* LUNARIA_DUMP_AT_THREAD_CREATE=<dir>: the code around the body of each new (distinct) thread function, for
      * a protector whose worker code is mapped for a moment and gone before anything else can look at it. */
-    if (const char *dir = lunaria_env("LUNARIA_DUMP_AT_THREAD_CREATE")) {
+    if (const char *dir = LUNARIA_ENV("LUNARIA_DUMP_AT_THREAD_CREATE")) {
       static std::set<uint64_t> done;
       const uint64_t fn = t.entry_pc;
       if (t.is_arm64 && fn > 0x100000000ull && done.insert(fn & ~0xfffffull).second) {
@@ -33422,7 +33665,7 @@ static int guest_pthread_create(ArmExecCtx &ctx,GuestVA out,GuestVA attr,GuestVA
      * reports, its caller is long gone.  Offsets, not addresses:
      * an image the app wrote at runtime lands at a different base
      * every run. */
-    if (const char *sp_want = lunaria_env("LUNARIA_THREAD_SPAWN_TRACE")) {
+    if (const char *sp_want = LUNARIA_ENV("LUNARIA_THREAD_SPAWN_TRACE")) {
       const uint64_t off_want = strtoull(sp_want, nullptr, 16);
       const uint64_t base = a64_module_base_for(t.entry_pc);
       if (off_want && base && t.entry_pc - base == off_want) {
@@ -33483,7 +33726,7 @@ static int guest_pthread_create(ArmExecCtx &ctx,GuestVA out,GuestVA attr,GuestVA
         }
       }
     }
-    if (const char *want = lunaria_env("LUNARIA_THREAD_ARG_DUMP")) {
+    if (const char *want = LUNARIA_ENV("LUNARIA_THREAD_ARG_DUMP")) {
       const uint64_t fn_want = strtoull(want, nullptr, 16);
       const uint64_t fn_got = t.is_arm64 ? t.entry_pc : t.entry_pc;
       if (fn_want && (fn_got == fn_want ||
@@ -33563,7 +33806,7 @@ static int guest_pthread_create(ArmExecCtx &ctx,GuestVA out,GuestVA attr,GuestVA
         }
       }
     }
-    if (lunaria_env("LUNARIA_TRACE_JOBS") && r3 >= 0x1000u) {
+    if (LUNARIA_ENV("LUNARIA_TRACE_JOBS") && r3 >= 0x1000u) {
       // dump the thread-arg object: Baselib job-worker layout has.
       fprintf(stderr, "  [arg dump] +0x48=0x%08x +0x88=0x%08x +0xc8=0x%08x "
                       "+0x108=0x%08x +0x148=0x%08x +0x14c=0x%08x +0x150=0x%08x\n",
@@ -33849,7 +34092,7 @@ static bool svc_leaf_memmove(ArmExecCtx *ctx, const uint64_t a[3], uint64_t *ret
  * path's retptr promotion makes it. */
 static bool heap_leaf_declined()
 {
-  static const bool declined = heap_history_on() || lunaria_env("LUNARIA_TRACE_HEAP_LR");
+  static const bool declined = heap_history_on() || LUNARIA_ENV("LUNARIA_TRACE_HEAP_LR");
   return declined;
 }
 static inline uint64_t heap_leaf_result(const ArmExecCtx *ctx, uint32_t va)
@@ -34211,7 +34454,7 @@ static int64_t guest_execve_words(ArmExecCtx &ctx, const char *path,
             path, g_current_tid, (long long)est.st_size,
             is_elf ? "ELF" : "non-ELF file", eh[4], etype, emach,
             (unsigned long long)entry);
-    if (const char *dump = lunaria_env("LUNARIA_DUMP_DIR")) {
+    if (const char *dump = LUNARIA_ENV("LUNARIA_DUMP_DIR")) {
       char save[PATH_MAX];
       const char *leaf = strrchr(host, '/');
       snprintf(save, sizeof save, "%s/lunaria-exec-%s", dump,
@@ -34337,12 +34580,12 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
 
   /* LUNARIA_SVC_TIME=1: wall time spent inside each SVC handler (host side,
    * blocking included), top offenders every 10 s. */
-  static const bool svc_time_on = lunaria_env("LUNARIA_SVC_TIME") != nullptr ||
-                                  lunaria_env("LUNARIA_TRACE_SLOW_SVC") != nullptr;
+  static const bool svc_time_on = LUNARIA_ENV("LUNARIA_SVC_TIME") != nullptr ||
+                                  LUNARIA_ENV("LUNARIA_TRACE_SLOW_SVC") != nullptr;
   /* LUNARIA_TRACE_SLOW_SVC=<ms>: every single SVC that took at least that long,
    * with its name and the thread: the host calls that hold an engine. */
   static const double slow_svc_ms = [] {
-    const char *e = lunaria_env("LUNARIA_TRACE_SLOW_SVC");
+    const char *e = LUNARIA_ENV("LUNARIA_TRACE_SLOW_SVC");
     return e ? atof(e) : 0.0;
   }();
   struct SvcTimer {
@@ -34384,7 +34627,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
     }
   } svc_timer(svc_no, svc_time_on);
   // LUNARIA_SVC_HISTO: count SVCs by number; dump the top offenders every N.
-  static const bool svc_histo = lunaria_env("LUNARIA_SVC_HISTO") != nullptr;
+  static const bool svc_histo = LUNARIA_ENV("LUNARIA_SVC_HISTO") != nullptr;
   if (svc_histo) {
     static uint64_t histo[1024] = {}, total = 0;
     if (svc_no < 1024) ++histo[svc_no];
@@ -34413,7 +34656,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
 
   // LUNARIA_WATCH64=<hex guest VA>: report every change of the 32 bytes at that address.
   if (ctx.is_arm64) {
-    static const char *w = lunaria_env("LUNARIA_WATCH64");
+    static const char *w = LUNARIA_ENV("LUNARIA_WATCH64");
     static GuestVA watch_env = w ? (GuestVA)strtoull(w, nullptr, 0) : 0;
     GuestVA watch = g_watch64_va ? g_watch64_va : watch_env;
     if (watch && a64_mapped(watch)) {
@@ -34757,7 +35000,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
   auto ret64 = [&](uint64_t v)  {
     g_svc_ret64 = true;
     regs[0] = v;
-    if (svc_no == 0 && lunaria_env("LUNARIA_TRACE_SVC0"))
+    if (svc_no == 0 && LUNARIA_ENV("LUNARIA_TRACE_SVC0"))
       fprintf(stderr, "[svc0]   -> %lld\n", (long long)v);
     /* Linux svc #0 returns one word in r0/x0. An ARM EABI caller keeps
      * its argument in r1 across that instruction; only a C/JNI 64-bit
@@ -34800,7 +35043,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
   };
 
   // LUNARIA_TRACE_BADRET: a per-symbol SVC trampoline ends in `bx lr`.
-  if (lunaria_env("LUNARIA_TRACE_BADRET") && (lr & ~1u) < 0x1000u) {
+  if (LUNARIA_ENV("LUNARIA_TRACE_BADRET") && (lr & ~1u) < 0x1000u) {
     static int nbr = 0;
     if (nbr++ < 24) {
       uint32_t sp = regs[13];
@@ -34820,7 +35063,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
     const char *nm = (n < NUM_DETOURS && g_detour_names[n]) ? g_detour_names[n] : "?";
     uint64_t h = g_detour_hits[n]++; /* n < NUM_DETOURS, checked above */
     static const uint64_t max_hits = []() -> uint64_t {
-      const char *e = lunaria_env("LUNARIA_DETOUR_MAX");
+      const char *e = LUNARIA_ENV("LUNARIA_DETOUR_MAX");
       return e ? strtoull(e, nullptr, 0) : 30ull;
     }();
     bool verbose = h < max_hits;  /* rate-limit (LUNARIA_DETOUR_MAX) */
@@ -34828,7 +35071,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
       fprintf(stderr, "[detour] >>> %s #%llu r0=%08" PRIx64 " r1=%08" PRIx64 " r2=%08" PRIx64 " r3=%08" PRIx64 " lr=%08x tid=%u\n",
               nm, (unsigned long long)h, r0, r1, r2, r3, lr, g_current_tid);
     // LUNARIA_DETOUR_REGS=1: full register file plus a short dump behind every register that looks like a guest pointer.
-    if (verbose && lunaria_env("LUNARIA_DETOUR_REGS")) {
+    if (verbose && LUNARIA_ENV("LUNARIA_DETOUR_REGS")) {
       fprintf(stderr, "[detour]   regs:");
       for (int i = 0; i < 16; ++i)
         fprintf(stderr, " r%d=%08x", i, (uint32_t)regs[i]);
@@ -35197,7 +35440,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
 
     if (strstr(nm, "jit_cfg_watch")) {
       static bool s_jit_armed = false;
-      if (!s_jit_armed && lunaria_env("LUNARIA_WATCH_EXC_TYPE")) {
+      if (!s_jit_armed && LUNARIA_ENV("LUNARIA_WATCH_EXC_TYPE")) {
         uint32_t cfg = ctx.mem.read32(regs[11] - 0xa8u);
         if (cfg >= 0x10000u && !(cfg & 3u)) {
           g_watch_lo = cfg + 0x1a8u;
@@ -35271,7 +35514,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
       static bool s_ci_watch_armed = false;
       if (!s_ci_watch_armed && etype8 == 0 && kls > 0x10000u &&
           nn2 && strstr(nn2, "OutOfMemoryException") &&
-          (lunaria_env("LUNARIA_WATCH") || lunaria_env("LUNARIA_WATCH_EXC_TYPE"))) {
+          (LUNARIA_ENV("LUNARIA_WATCH") || LUNARIA_ENV("LUNARIA_WATCH_EXC_TYPE"))) {
         g_watch_lo = kls + 0x1a8u;
         g_watch_hi = kls + 0x1acu;
         g_step_capture_done = false;
@@ -35301,7 +35544,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
       static bool s_exc_watch_armed = false;
       if (!s_exc_watch_armed && etype8 == 0 && kls > 0x10000u &&
           nn && strstr(nn, "OutOfMemoryException") &&
-          (lunaria_env("LUNARIA_WATCH") || lunaria_env("LUNARIA_WATCH_EXC_TYPE"))) {
+          (LUNARIA_ENV("LUNARIA_WATCH") || LUNARIA_ENV("LUNARIA_WATCH_EXC_TYPE"))) {
         g_watch_lo = kls + 0x1a8u;
         g_watch_hi = kls + 0x1acu;
         g_step_capture_done = false;
@@ -35462,7 +35705,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
       (svc_no >= SVC_GL_BASE && svc_no <= SVC_GL_VertexAttrib3fv)) {
     static uint64_t egl_gl_count = 0;
     static const uint64_t egl_gl_limit = [] {
-      const char *e = lunaria_env("LUNARIA_TRACE_GL_MAX");
+      const char *e = LUNARIA_ENV("LUNARIA_TRACE_GL_MAX");
       return e ? strtoull(e, nullptr, 0) : 200ull;
     }();
     if (egl_gl_count < egl_gl_limit)
@@ -35857,7 +36100,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
     }
     /* LUNARIA_DUMP_EXEC_ON_PATH=<substring>: the first kernel call whose path contains it
      * dumps the executable mappings (see a64_dump_exec_mappings) and names its caller. */
-    if (const char *want = lunaria_env("LUNARIA_DUMP_EXEC_ON_PATH")) {
+    if (const char *want = LUNARIA_ENV("LUNARIA_DUMP_EXEC_ON_PATH")) {
       static bool done;
       const char *p = (nr == 56 || nr == 48 || nr == 79 || nr == 78) ? ctx.mem.cstr(g_svc_args64[1]) : nullptr;
       if (!done && p && strstr(p, want)) {
@@ -35877,7 +36120,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
         a64_dump_exec_mappings();
         /* and the 2 MiB around the caller, the way a fault dump takes it */
         const uint64_t lr = g_svc_jit64 ? g_svc_jit64->GetRegister(30) : 0;
-        const char *dir = lunaria_env("LUNARIA_FAULT_EXEC_DIR");
+        const char *dir = LUNARIA_ENV("LUNARIA_FAULT_EXEC_DIR");
         if (lr && dir) {
           char name[PATH_MAX];
           const uint64_t lo = (lr & ~0xfffull) - 0x100000u;
@@ -35900,7 +36143,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
     }
     /* LUNARIA_FIND_ON_SVC0=<text>: after "ms b", on every kernel call of that thread, look for
      * <text> in the heap and report the call before which it first exists. */
-    if (const char *needle = lunaria_env("LUNARIA_FIND_ON_SVC0")) {
+    if (const char *needle = LUNARIA_ENV("LUNARIA_FIND_ON_SVC0")) {
       static bool found = false;
       if (!found && g_find_tid.load(std::memory_order_relaxed) == g_current_tid + 1u) {
         const size_t nl = strlen(needle);
@@ -35920,7 +36163,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
         }
       }
     }
-    if (lunaria_env("LUNARIA_TRACE_SVC0")) {
+    if (LUNARIA_ENV("LUNARIA_TRACE_SVC0")) {
       /* One line per kernel call: number, the first arguments, and the path when
        * the call takes one (openat 56, readlinkat 78, newfstatat 79, faccessat 48). */
       const char *p = (nr == 56 || nr == 48 || nr == 79 || nr == 78 || nr == 322) ? ctx.mem.cstr(g_svc_args64[1]) : nullptr;
@@ -36297,7 +36540,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
       if (rc < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) &&
           guest_net::is_guest_socket(fd) && guest_blocking)
         errno = EINTR;
-      if (lunaria_env("LUNARIA_TRACE_READ")) {
+      if (LUNARIA_ENV("LUNARIA_TRACE_READ")) {
         char path[96] = {0};
         if (luna_os_fd_path(fd, path, sizeof path) != 0) path[0] = '\0';
         const guest_net::SockState *ss = guest_net::state(fd);
@@ -36403,7 +36646,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
         errno = EFAULT;
         rc = -1;
       }
-      if (lunaria_env("LUNARIA_TRACE_SVC0"))
+      if (LUNARIA_ENV("LUNARIA_TRACE_SVC0"))
         fprintf(stderr, "[svc0]   newfstatat(\"%s\") -> %d dev=%llx ino=%llu size=%llu (host %s)\n", guest_path,
                 (int)(rc < 0 ? -guest_syscall_errno(errno) : 0), (unsigned long long)st.device,
                 (unsigned long long)st.inode, (unsigned long long)st.size, path ? path : "?");
@@ -36432,6 +36675,10 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
       break;
     case 113: /* __NR_clock_gettime */
       raw_via_libc(SVC_CLOCK_GETTIME);
+      break;
+    case 260: /* AArch64 __NR_wait4(pid, status, options, rusage) */
+      if (canon) raw_via_libc(SVC_WAITPID);
+      else ret32((uint32_t)-ENOSYS);
       break;
     case 232: /* __NR_mincore */
       if (canon) raw_via_libc(SVC_MINCORE);
@@ -36558,7 +36805,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
         }
         ctx.mem.write64(old, previous);
       }
-      if (lunaria_env("LUNARIA_TRACE_PROC")) {
+      if (LUNARIA_ENV("LUNARIA_TRACE_PROC")) {
         fprintf(stderr,
                 "[sigmask] raw-rt tid=%u how=%d set=0x%llx oldp=0x%llx size=%zu new=%016llx\n",
                 g_current_tid, how, (unsigned long long)set,
@@ -37052,7 +37299,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
       }
       const int fd = (int)(int64_t)g_svc_args64[0];
       const int guest_level = (int)g_svc_args64[1];
-      if(lunaria_env("LUNARIA_TRACE_SOCKOPT"))
+      if(LUNARIA_ENV("LUNARIA_TRACE_SOCKOPT"))
         fprintf(stderr,"[sockopt] pid=%u tid=%u raw %s fd=%d level=%d option=%d lr=0x%llx\n",
                 guest_pid(),guest_tid_of(g_current_tid),nr==208 ? "set" : "get",fd,
                 guest_level,(int)g_svc_args64[2],(unsigned long long)lr);
@@ -37688,13 +37935,13 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
       }
       if ((int32_t)fd_raw >= 0 && !(r3 & 0x20u)) { /* file-backed */
         if (luna_file_pread((int)fd_raw, ctx.mem.ptr(addr), r1, (off_t)(int64_t)(uint64_t)off) < 0) {
-          if (lunaria_env("LUNARIA_TRACE_MMAP"))
+          if (LUNARIA_ENV("LUNARIA_TRACE_MMAP"))
             fprintf(stderr, "[mmap0] pread failed: fd=%d off=0x%llx errno=%d\n",
                     (int32_t)fd_raw, (unsigned long long)off, errno);
         }
       }
       a32_guest_mmap_commit(ctx, addr, (uint32_t)r1, (uint32_t)r2, (uint32_t)r3, (int32_t)fd_raw);
-      if (lunaria_env("LUNARIA_TRACE_MMAP"))
+      if (LUNARIA_ENV("LUNARIA_TRACE_MMAP"))
         fprintf(stderr, "[mmap0] nr=%u r1=%" PRIu64 " prot=%" PRIu64 " flags=%#" PRIx64 " fd=%d off=%u -> %#x\n",
                 nr, r1, r2, r3, (int32_t)fd_raw, off, addr);
       ret32(addr);
@@ -37777,7 +38024,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
         if (ctx.is_arm64) ret64((uint64_t)rv);
         else              ret32((uint32_t)rv);
       }
-      if (lunaria_env("LUNARIA_TRACE_OPEN"))
+      if (LUNARIA_ENV("LUNARIA_TRACE_OPEN"))
         fprintf(stderr,
                 "[raw-openat] nr=%u dfd=%lld path=%s flags=%#x "
                 "-> fd=%d errno=%d tid=%u lr=0x%x\n",
@@ -37941,12 +38188,29 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
       break;
     }
     case 117: /* AArch64 __NR_ptrace(request, pid, addr, data) */
-      ret64((uint64_t)guest_ptrace((int64_t)g_svc_args64[0], (int64_t)g_svc_args64[1], g_svc_args64[3]));
+      { /* The kernel ABI: a PEEK stores its word at `data`. */
+        uint64_t word = 0;
+        const int64_t r = guest_ptrace((int64_t)g_svc_args64[0], (int64_t)g_svc_args64[1],
+                                       g_svc_args64[2], g_svc_args64[3], &word);
+        if (r == 0 && (g_svc_args64[0] == 1 || g_svc_args64[0] == 2) && g_svc_args64[3])
+          ctx.mem.write64(g_svc_args64[3], word);
+        ret64((uint64_t)r); }
       break;
     case 93: { /* AArch64 __NR_exit: terminate only the calling thread */
       if (!ctx.is_arm64 && !canon) {
         ret32((uint32_t)-(int32_t)ENOSYS);
         break;
+      }
+      /* The last thread of a fork child's process leaving ends the process; its parent
+       * reads the status from wait4(). */
+      if (g_host_fork_child) {
+        bool other_live = false;
+        for (const auto &th : g_threads)
+          if (th.id != g_current_tid && !th.finished) { other_live = true; break; }
+        if (!other_live) {
+          fflush(NULL);
+          _exit((int)(g_svc_args64[0] & 0xffu));
+        }
       }
       ArmThread *t = thread_slot_by_tid(g_current_tid);
       if (!t) {
@@ -38074,7 +38338,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
         break;
       }
       const uint32_t cmd = r1 & 0x7fu; /* strip FUTEX_PRIVATE_FLAG */
-      if (static const bool fstat = lunaria_env("LUNARIA_FUTEX_STATS") != nullptr; fstat) {
+      if (static const bool fstat = LUNARIA_ENV("LUNARIA_FUTEX_STATS") != nullptr; fstat) {
         static std::atomic<uint64_t> n_wake{0}, n_wait{0}, n_other{0}, total{0};
         (cmd == 1u || cmd == 10u ? n_wake : cmd == 0u || cmd == 9u ? n_wait : n_other)
           .fetch_add(1, std::memory_order_relaxed);
@@ -38089,7 +38353,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
        * with a wake makes the guest believe something happened that did not.
        * ENOSYS is what an unimplemented operation is, and it is visible in a log. */
       if (!futex_op_implemented(cmd)) {
-        if (lunaria_env("LUNARIA_TRACE_FUTEX"))
+        if (LUNARIA_ENV("LUNARIA_TRACE_FUTEX"))
           fprintf(stderr, "[futex/raw] unimplemented op %u "
                           "uaddr=0x%llx tid=%u lr=0x%08x — ENOSYS\n", cmd,
                   (unsigned long long)fu_uaddr, g_current_tid, lr);
@@ -38126,7 +38390,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
         const uint32_t nwake = (uint32_t)std::min<GuestVA>(r2, UINT32_MAX);
         const uint32_t woke = futex_publish_wake(fu_uaddr, nwake);
         const uint32_t tokens = futex_token_count(fu_uaddr);
-        if (static const bool fstat2 = lunaria_env("LUNARIA_FUTEX_STATS") != nullptr; fstat2) {
+        if (static const bool fstat2 = LUNARIA_ENV("LUNARIA_FUTEX_STATS") != nullptr; fstat2) {
           static std::atomic<uint64_t> none{0}, any{0};
           static std::mutex mx;
           static std::map<uint64_t, uint64_t> by_lr;
@@ -38149,7 +38413,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
                           "tokens=%u tid=%u lr=0x%08x\n", (unsigned long long)fu_uaddr,
                   ctx.mem.read32(fu_uaddr),
                   nwake, tokens, g_current_tid, lr);
-        if (lunaria_env("LUNARIA_TRACE_FUTEX")) {
+        if (LUNARIA_ENV("LUNARIA_TRACE_FUTEX")) {
           static uint64_t wkr = 0;
           if (wkr < 256)
             fprintf(stderr, "[futex/raw] WAKE cmd=%u uaddr=0x%llx word=0x%x nwake=%u tid=%u tokens=%u\n",
@@ -38196,7 +38460,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
         }
         const uint64_t now = host_mono_ns();
         futex_deadline = rel > UINT64_MAX - now ? UINT64_MAX : now + rel;
-        if (static const char *want = lunaria_env("LUNARIA_TRACE_FUTEX_WAIT"); want)
+        if (static const char *want = LUNARIA_ENV("LUNARIA_TRACE_FUTEX_WAIT"); want)
           if (g_current_tid && strstr(thread_name_of(g_current_tid), want))
             fprintf(stderr, "[futexwait] tid=%u (%s) waits %.3f ms on 0x%llx (cmd=%u)\n",
                     g_current_tid, thread_name_of(g_current_tid), (double)rel / 1e6,
@@ -38250,7 +38514,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
                           "expected=0x%08" PRIx64 " word=0x%08x tid=%u lr=0x%08x\n",
                   (unsigned long long)fu_uaddr, r2,
                   ctx.mem.read32(fu_uaddr), g_current_tid, lr);
-        if (lunaria_env("LUNARIA_TRACE_MAINWAIT")) {
+        if (LUNARIA_ENV("LUNARIA_TRACE_MAINWAIT")) {
           /* Each distinct futex a host-driven (JNI) guest thread waits on, once. */
           static std::set<GuestVA> seen;
           static int shown = 0;
@@ -38626,13 +38890,13 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
                1, 3
              }) {
           jstring js = (jstring)ctor_args[ai].l;
-          if (lunaria_env("LUNARIA_HTTP_DIAG") && !js)
+          if (LUNARIA_ENV("LUNARIA_HTTP_DIAG") && !js)
             fprintf(stderr, "[http-diag] UnityWebRequest arg%d=null\n", ai);
           if (!js) continue;
           const char *s =
             jvm->native.GetStringUTFChars(env, js, nullptr);
           if (!s) {
-            if (lunaria_env("LUNARIA_HTTP_DIAG")) {
+            if (LUNARIA_ENV("LUNARIA_HTTP_DIAG")) {
               jclass object_class = jvm->native.GetObjectClass(env, js);
               const char *class_name = object_class
                                        ? jvm_described_class_name(jvm, object_class) : nullptr;
@@ -38646,7 +38910,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
           if (!strncmp(s, "http://", 7) || !strncmp(s, "https://", 8))
             fprintf(stderr, "[http] UnityWebRequest arg%d=%s\n",
                     ai, s);
-          else if (lunaria_env("LUNARIA_HTTP_DIAG")) {
+          else if (LUNARIA_ENV("LUNARIA_HTTP_DIAG")) {
             const char *sep = strstr(s, "://");
             const size_t scheme_len = sep ? (size_t)(sep - s) : 0;
             fprintf(stderr,
@@ -38879,7 +39143,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
                   (uint32_t)(uintptr_t)cls);
         } else {
           cls = jvm->native.FindClass(env, jni_name);
-          if (!cls || lunaria_env("LUNARIA_TRACE_JNI"))
+          if (!cls || LUNARIA_ENV("LUNARIA_TRACE_JNI"))
             fprintf(stderr, "[arm_jni] %s(\"%s\") -> 0x%x\n",
                     mname, utf, (uint32_t)(uintptr_t)cls);
         }
@@ -38908,7 +39172,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
         fprintf(stderr, "[arm_jni] CallObjectMethodA: %s returned broken handle "
                         "0x%x (mid=0x%x obj=0x%" PRIx64 ")\n", mname, res,
                 (unsigned)(uintptr_t)mid, r1);
-      else if (lunaria_env("LUNARIA_TRACE_JNI")) {
+      else if (LUNARIA_ENV("LUNARIA_TRACE_JNI")) {
         /* A handle number says nothing about whether the answer was
          * the one Android would have given.  When the call returns a
          * String, show the text: an identity API that answers with an
@@ -38939,7 +39203,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
       }
       ret32(res);
     } else {
-      if (lunaria_env("LUNARIA_TRACE_JNI"))
+      if (LUNARIA_ENV("LUNARIA_TRACE_JNI"))
         fprintf(stderr, "[arm_jni] CallObjectMethod: null mid/obj for %s, returning 0\n", mname);
       ret32(0);
     }
@@ -38983,7 +39247,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
                             ? jvm_get_class_name(jvm, qcls) : nullptr;
         if (qname && (strstr(qname, "Queue") || strstr(qname, "Linked"))) {
           arm_exec_gl_job_enqueue(elem_h);
-          if (lunaria_env("LUNARIA_TRACE_GL"))
+          if (LUNARIA_ENV("LUNARIA_TRACE_GL"))
             fprintf(stderr, "[gl] %s: queued Runnable 0x%x on %s\n",
                     mname, elem_h, qname);
           ret32(1);
@@ -39129,8 +39393,17 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
     if (r1 && r2) {
       jvalue la[LUNARIA_JNI_MAX_ARGS];
       int ln = jni_call_args(ctx, regs, (int)svc_no - 52, AS_MID(r2), la, LUNARIA_JNI_MAX_ARGS);
-      ret64((uint64_t)jvm->native.CallLongMethodA(env, AS_OBJ(r1), AS_MID(r2),
-            ln > 0 ? la : nullptr));
+      const jlong lv = jvm->native.CallLongMethodA(env, AS_OBJ(r1), AS_MID(r2),
+            ln > 0 ? la : nullptr);
+      if (LUNARIA_ENV("LUNARIA_TRACE_JNI")) {
+        const uintptr_t mi = (uintptr_t)AS_MID(r2);
+        const char *mn = nullptr;
+        if (mi > 0 && mi <= 65536 && jvm->objects[mi - 1].type == jvm_object::JVM_OBJECT_METHOD)
+          mn = jvm->objects[mi - 1].method.name.data;
+        fprintf(stderr, "[arm_jni] CallLongMethod %s obj=0x%x -> 0x%llx\n", mn ? mn : "?",
+                (unsigned)r1, (unsigned long long)lv);
+      }
+      ret64((uint64_t)lv);
       break;
     }
     ret64(0);
@@ -39156,7 +39429,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
             mname = mo.method.name.data;
         }
         static int fn = 0;
-        if (fn++ < 8 || lunaria_env("LUNARIA_TRACE_JNI"))
+        if (fn++ < 8 || LUNARIA_ENV("LUNARIA_TRACE_JNI"))
           fprintf(stderr, "[arm_jni] CallFloatMethod %s obj=0x%" PRIx64 " -> %f\n",
                   mname ? mname : "?", r1, (double)v);
       }
@@ -39199,7 +39472,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
     }
 
     if (mname && !strcmp(mname, "executeGLThreadJobs")) {
-      if (lunaria_env("LUNARIA_TRACE_GL"))
+      if (LUNARIA_ENV("LUNARIA_TRACE_GL"))
         fprintf(stderr, "[gl] executeGLThreadJobs (JNI svc %u)\n", svc_no);
       arm_exec_drain_gl_thread_jobs();
       break;
@@ -39276,7 +39549,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
     }
     /* NGS-X (Nexon) reports init/run results through on*Callback(...). Log the
      * arguments so the verdict the module reached is visible. */
-    if (mname && lunaria_env("LUNARIA_TRACE_NGSX") &&
+    if (mname && LUNARIA_ENV("LUNARIA_TRACE_NGSX") &&
         (!strcmp(mname, "onInitCallback") || !strcmp(mname, "onRunCallback") ||
          !strcmp(mname, "onSwitchCallback") || !strcmp(mname, "onDetectCallback"))) {
       const int variant = (int)svc_no - 61;
@@ -39742,7 +40015,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
     /* Same reason as the CallObjectMethodA trace: an identity field that
      * reads back empty is invisible in a handle number, and native SDKs
      * take their view of the install from these fields. */
-    if (lunaria_env("LUNARIA_TRACE_JNI")) {
+    if (LUNARIA_ENV("LUNARIA_TRACE_JNI")) {
       const char *fname = nullptr, *fsig = nullptr;
       uintptr_t fidx = (uintptr_t)AS_FID(r2);
       if (fidx > 0 && fidx <= 65536) {
@@ -39877,7 +40150,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
   // 113: GetStaticMethodID
   case 113: {
     jmethodID mid = jvm->native.GetStaticMethodID(env, AS_CLASS(r1), ARM_STR(r2), ARM_STR(r3));
-    if (lunaria_env("LUNARIA_TRACE_JNI"))
+    if (LUNARIA_ENV("LUNARIA_TRACE_JNI"))
       fprintf(stderr, "[arm_jni] GetStaticMethodID(%s %s) cls=0x%x -> 0x%x\n", ARM_STR(r2), ARM_STR(r3),
               (unsigned)r1, (unsigned)(uintptr_t)mid);
     ret32(jni_guest_method_id(mid));
@@ -39974,7 +40247,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
       uint32_t str_h = jni_arg_word(ctx, regs, (int)svc_no - 114, 0);
       const char *utf = jvm->native.GetStringUTFChars(env, (jstring)(uintptr_t)str_h, nullptr);
       if (utf && *utf) {
-        if (lunaria_env("LUNARIA_TRACE_JNI"))
+        if (LUNARIA_ENV("LUNARIA_TRACE_JNI"))
           fprintf(stderr, "[forName] Class.forName(\"%s\")\n", utf);
         /* forName takes the dotted binary name; FindClass takes the internal one.
          * Passing the caller's string straight through would make every
@@ -40281,7 +40554,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
       fprintf(stderr, "[arm_jni] NewStringUTF: %s -> handle=0x%x\n",
               ns ? ns : "(null)", (uint32_t)(uintptr_t)ret_str);
     if (ns && strstr(ns, "\"game_code\"") &&
-        lunaria_env("LUNARIA_TRACE_HTTP")) {
+        LUNARIA_ENV("LUNARIA_TRACE_HTTP")) {
       const uint64_t lr = g_svc_jit64 ? g_svc_jit64->GetRegister(30) : 0;
       const uint64_t fp = g_svc_jit64 ? g_svc_jit64->GetRegister(29) : 0;
       fprintf(stderr, "[http] JSON constructed at lr=0x%llx tid=%u: %s\n",
@@ -40302,7 +40575,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
   case 169: {
     jboolean isCopy = JNI_FALSE;
     const char *s = jvm->native.GetStringUTFChars(env, AS_STR(r1), &isCopy);
-    if (lunaria_env("LUNARIA_TRACE_JNI"))
+    if (LUNARIA_ENV("LUNARIA_TRACE_JNI"))
       fprintf(stderr, "[arm_jni] GetStringUTFChars: handle=0x%" PRIx64 " -> \"%s\"\n",
               r1, s ? s : "(null)");
     if (s) {
@@ -40356,7 +40629,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
   // 171: GetArrayLength
   case 171: {
     const jsize length = jvm->native.GetArrayLength(env, AS_ARR(r1));
-    if (lunaria_env("LUNARIA_TRACE_JNI"))
+    if (LUNARIA_ENV("LUNARIA_TRACE_JNI"))
       fprintf(stderr, "[arm_jni] GetArrayLength: handle=0x%x -> %d\n", (unsigned)r1, (int)length);
     ret32((uint32_t)length);
     break;
@@ -40484,7 +40757,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
           break;
         }
         if (auto *p = ctx.mem.ptr(addr)) memcpy(p, host, bytes);
-        if (t == 6 && alen == 16 && lunaria_env("LUNARIA_DBG_VID")) { const float *fv=(const float*)host; fprintf(stderr,"[viddbg] GetFloatArrayElements 16: %g %g %g %g | %g %g %g %g | %g %g %g %g | %g %g %g %g\n",fv[0],fv[1],fv[2],fv[3],fv[4],fv[5],fv[6],fv[7],fv[8],fv[9],fv[10],fv[11],fv[12],fv[13],fv[14],fv[15]); }
+        if (t == 6 && alen == 16 && LUNARIA_ENV("LUNARIA_DBG_VID")) { const float *fv=(const float*)host; fprintf(stderr,"[viddbg] GetFloatArrayElements 16: %g %g %g %g | %g %g %g %g | %g %g %g %g | %g %g %g %g\n",fv[0],fv[1],fv[2],fv[3],fv[4],fv[5],fv[6],fv[7],fv[8],fv[9],fv[10],fv[11],fv[12],fv[13],fv[14],fv[15]); }
         GuestVA is_copy = ctx.is_arm64 ? g_svc_args64[2] : (GuestVA)r2;
         if (is_copy)
           if (auto *q = ctx.mem.ptr(is_copy)) *q = 1;  /* JNI_TRUE */
@@ -40509,7 +40782,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
 
     /* Get/Set<Type>ArrayRegion(env, array, start, len, buf) */
     uint32_t start = r2, count = r3;
-    if (t == 6 && lunaria_env("LUNARIA_DBG_VID")) { static int n; if (n++<40) fprintf(stderr,"[viddbg] %s alen=%u start=%u count=%u\n",kElemName(group,t),alen,start,count); }
+    if (t == 6 && LUNARIA_ENV("LUNARIA_DBG_VID")) { static int n; if (n++<40) fprintf(stderr,"[viddbg] %s alen=%u start=%u count=%u\n",kElemName(group,t),alen,start,count); }
     GuestVA buf = ctx.is_arm64 ? g_svc_args64[4] : (GuestVA)arg32(4);
     if ((int32_t)start < 0 || (int32_t)count < 0 ||
         (uint64_t)start + count > alen) {
@@ -40529,7 +40802,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
     }
     uint8_t *p = ctx.mem.ptr(buf);
     if (p) {
-      if (group == 3 && t == 6 && count == 16 && lunaria_env("LUNARIA_DBG_VID")) { const float *fv=(const float*)(host+(size_t)start*width); static int n; if (n++<6) fprintf(stderr,"[viddbg] GetFloatArrayRegion 16: %g %g %g %g | %g %g %g %g | %g %g %g %g | %g %g %g %g\n",fv[0],fv[1],fv[2],fv[3],fv[4],fv[5],fv[6],fv[7],fv[8],fv[9],fv[10],fv[11],fv[12],fv[13],fv[14],fv[15]); }
+      if (group == 3 && t == 6 && count == 16 && LUNARIA_ENV("LUNARIA_DBG_VID")) { const float *fv=(const float*)(host+(size_t)start*width); static int n; if (n++<6) fprintf(stderr,"[viddbg] GetFloatArrayRegion 16: %g %g %g %g | %g %g %g %g | %g %g %g %g | %g %g %g %g\n",fv[0],fv[1],fv[2],fv[3],fv[4],fv[5],fv[6],fv[7],fv[8],fv[9],fv[10],fv[11],fv[12],fv[13],fv[14],fv[15]); }
       if (group == 3) memcpy(p, host + (size_t)start * width, (size_t)count * width);
       else            memcpy(host + (size_t)start * width, p, (size_t)count * width);
     }
@@ -40629,7 +40902,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
       break;
     }
     if (auto *p = ctx.mem.ptr(addr)) memcpy(p, host, bytes);
-    if (bytes == 64 && lunaria_env("LUNARIA_DBG_VID")) { const float *fv=(const float*)host; static int n; if (n++<6) fprintf(stderr,"[viddbg] GetPrimCritical 64B: %g %g %g %g | %g %g %g %g | %g %g %g %g | %g %g %g %g\n",fv[0],fv[1],fv[2],fv[3],fv[4],fv[5],fv[6],fv[7],fv[8],fv[9],fv[10],fv[11],fv[12],fv[13],fv[14],fv[15]); }
+    if (bytes == 64 && LUNARIA_ENV("LUNARIA_DBG_VID")) { const float *fv=(const float*)host; static int n; if (n++<6) fprintf(stderr,"[viddbg] GetPrimCritical 64B: %g %g %g %g | %g %g %g %g | %g %g %g %g | %g %g %g %g\n",fv[0],fv[1],fv[2],fv[3],fv[4],fv[5],fv[6],fv[7],fv[8],fv[9],fv[10],fv[11],fv[12],fv[13],fv[14],fv[15]); }
     GuestVA is_copy = ctx.is_arm64 ? g_svc_args64[2] : (GuestVA)r2;
     if (is_copy)
       if (auto *q = ctx.mem.ptr(is_copy)) *q = 1;   /* JNI_TRUE */
@@ -40716,7 +40989,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
     std::lock_guard<std::mutex> lk(g_direct_bb_mx);
     auto it = g_direct_buffers.find((uint32_t)(uintptr_t)AS_OBJ(r1));
     const GuestVA address = it == g_direct_buffers.end() ? 0 : it->second.first;
-    if (lunaria_env("LUNARIA_TRACE_JNI")) {
+    if (LUNARIA_ENV("LUNARIA_TRACE_JNI")) {
       static std::set<std::pair<uint32_t, GuestVA>> logged;
       if (logged.size() < 128 && logged.emplace(lr, address).second)
         fprintf(stderr, "[arm_jni] GetDirectBufferAddress ref=0x%llx -> 0x%llx lr=0x%x tid=%u\n",
@@ -40750,7 +41023,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
 
   // 230: JVM::AttachCurrentThread
   case SVC_JVM_ATTACH:
-    if (lunaria_env("LUNARIA_TRACE_JNI"))
+    if (LUNARIA_ENV("LUNARIA_TRACE_JNI"))
       fprintf(stderr, "[jni] AttachCurrentThread tid=%u live=%zu\n", g_current_tid, jvm_live_objects(jvm, NULL));
     write_guest_ptr(ctx, r1, ctx.is_arm64 ? ENV_SLOT64_BASE : ENV_SLOT_BASE);
     ret32(0);
@@ -40761,7 +41034,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
   // down — but the caller is entitled to JNI_OK, and the thread routine that
   // ends with this call is entitled to keep running afterwards.
   case SVC_JVM_DETACH:
-    if (lunaria_env("LUNARIA_TRACE_JNI"))
+    if (LUNARIA_ENV("LUNARIA_TRACE_JNI"))
       fprintf(stderr, "[jni] DetachCurrentThread tid=%u live=%zu\n", g_current_tid, jvm_live_objects(jvm, NULL));
     ret32(0);
     break;
@@ -41010,9 +41283,9 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
         break;
       }
       if (!allow_host) {
-        if (lunaria_env("LUNARIA_TRACE_DLSYM_DIAG") && opened && opened->path[0])
+        if (LUNARIA_ENV("LUNARIA_TRACE_DLSYM_DIAG") && opened && opened->path[0])
           ln64_diagnose(ln64_module_by_path(opened->path), dsym);
-        if (lunaria_env("LUNARIA_TRACE_DLSYM"))
+        if (LUNARIA_ENV("LUNARIA_TRACE_DLSYM"))
           fprintf(stderr, "[arm_exec] dlsym: %s undefined in %s (lr=0x%08x)\n",
                   dsym, opened && opened->path[0] ? opened->path : "RTLD_NEXT",
                   lr);
@@ -41024,7 +41297,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
     if (dsym) {
       // dlsym: log each distinct symbol once (Unity re-resolves ~every frame).
       static std::map<std::string, char> seen_dlsym;
-      bool trace = seen_dlsym.emplace(dsym, 0).second || lunaria_env("LUNARIA_TRACE_DLSYM");
+      bool trace = seen_dlsym.emplace(dsym, 0).second || LUNARIA_ENV("LUNARIA_TRACE_DLSYM");
       struct ln64_sym guest_symbol;
       if ((!opened || !opened->path[0]) && handle != next_handle &&
           ln64_lookup_global(dsym, &guest_symbol) &&
@@ -41081,7 +41354,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
         else ret32(va);
         break;
       }
-      if (opened && opened->path[0] && lunaria_env("LUNARIA_TRACE_DLSYM_DIAG") &&
+      if (opened && opened->path[0] && LUNARIA_ENV("LUNARIA_TRACE_DLSYM_DIAG") &&
           !strncmp(dsym, "il2cpp_init", 11))
         ln64_diagnose(ln64_module_by_path(opened->path), dsym);
       if (trace)
@@ -41112,7 +41385,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
   case SVC_MEMCPY:
   case SVC_MEMMOVE: {
     // dump top callers every 2^20 hits (find spin/copy hotspots)
-    static const bool trace_mm = lunaria_env("LUNARIA_TRACE_MEMMOVE") != nullptr;
+    static const bool trace_mm = LUNARIA_ENV("LUNARIA_TRACE_MEMMOVE") != nullptr;
     if (trace_mm) {
       static std::map<uint32_t, std::pair<uint64_t, uint64_t>> by_lr;
       static uint64_t calls = 0;
@@ -41152,7 +41425,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
         if (n && dst && src)
           a64_guest_memmove(ctx.mem, dst, src, n);
         /* LUNARIA_TRACE_COPY_FIND=<text>: who copies a string containing <text>. */
-        if (const char *needle = lunaria_env("LUNARIA_TRACE_COPY_FIND")) {
+        if (const char *needle = LUNARIA_ENV("LUNARIA_TRACE_COPY_FIND")) {
           const size_t nl = strlen(needle);
           if (n >= nl && n <= 256) {
             const uint8_t *d = ctx.mem.try_ptr(dst, n);
@@ -41241,10 +41514,10 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
       if (dst && src) {
         const char *s = (const char *)ctx.mem.ptr(src);
         size_t n = guest_strlen_mapped(ctx, src);
-        if (lunaria_env("LUNARIA_TRACE_STRCPY"))
+        if (LUNARIA_ENV("LUNARIA_TRACE_STRCPY"))
           fprintf(stderr, "[strcpy] dst=0x%llx src=0x%llx n=%zu \"%.80s\"\n",
                   (unsigned long long)dst, (unsigned long long)src, n, s);
-        if (const char *pat = lunaria_env("LUNARIA_WATCH64_STR"))
+        if (const char *pat = LUNARIA_ENV("LUNARIA_WATCH64_STR"))
           if (!g_watch64_va && strstr(s, pat)) {
             g_watch64_va = dst;
             fprintf(stderr, "[watch64] armed at 0x%llx (\"%.60s\")\n",
@@ -41305,7 +41578,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
      * emulator schedules it in the same host address space.  This trace
      * exposes which procfs field that process actually parses; it is
      * diagnostic only and never changes the comparison. */
-    if (lunaria_env("LUNARIA_TRACE_PROC") &&
+    if (LUNARIA_ENV("LUNARIA_TRACE_PROC") &&
         guest_pid() != GUEST_TID_BASE) {
       static unsigned helper_strncmp_logs = 0;
       if (helper_strncmp_logs++ < 512u)
@@ -41431,7 +41704,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
               (unsigned long long)g_svc_jit64->GetRegister(30),
               (unsigned long long)g_svc_jit64->GetPC());
       a64_dump_guest_backtrace("abort", g_current_tid, fp);
-      if (lunaria_env("LUNARIA_TRACE_ABORT_STACK")) {
+      if (LUNARIA_ENV("LUNARIA_TRACE_ABORT_STACK")) {
         /* the frames below sp are where the callers' return addresses were left */
         const uint64_t lo = sp - 0x800u;
         fprintf(stderr, "[abort] words from sp-0x800:");
@@ -41500,7 +41773,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
       for (unsigned i=0; i<16; i+=4)
         fprintf(stderr,"[arm_exec] r%u..r%u=%08" PRIx64 " %08" PRIx64 " %08" PRIx64 " %08" PRIx64 "\n",
                 i,i+3,regs[i],regs[i+1],regs[i+2],regs[i+3]);
-      if (lunaria_env("LUNARIA_TRACE_SIG"))
+      if (LUNARIA_ENV("LUNARIA_TRACE_SIG"))
         for (uint32_t off=0; off<0x800; off+=16)
           fprintf(stderr,"[arm_exec] sp+%03x: %08x %08x %08x %08x\n",off,
                   ctx.mem.read32(regs[13]+off),ctx.mem.read32(regs[13]+off+4),
@@ -41558,7 +41831,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
   }
   case SVC_PTHREAD_KEY:
     // mutex/cond/sem family: succeed immediately, but periodically give worker threads time.
-    if (lunaria_env("LUNARIA_TRACE_PTHREAD"))
+    if (LUNARIA_ENV("LUNARIA_TRACE_PTHREAD"))
       fprintf(stderr, "[arm_exec] SVC_PTHREAD_KEY svc=%u lr=0x%08x r0=0x%08" PRIx64 " r1=0x%08" PRIx64 "\n",
               svc_no, lr, r0, r1);
     maybe_schedule_on_wait();
@@ -41587,7 +41860,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
     ++g_sems[sva];
     sem_wake_parked(sva, 1u);
     sched_pass_notify();
-    if (lunaria_env("LUNARIA_TRACE_SEM")) {
+    if (LUNARIA_ENV("LUNARIA_TRACE_SEM")) {
       static int pn = 0;
       if (pn++ < 200)
         fprintf(stderr, "[sem] post sem=0x%llx val=%d tid=%u lr=0x%08x\n",
@@ -41629,7 +41902,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
       const uint64_t now = host_mono_ns();
       sem_until_ns = rel > UINT64_MAX - now ? UINT64_MAX : now + rel;
     }
-    if (timed && lunaria_env("LUNARIA_TRACE_SEM_SITES")) {
+    if (timed && LUNARIA_ENV("LUNARIA_TRACE_SEM_SITES")) {
       /* Who sleeps where: one line per (thread, call site) as its count
        * passes a power of two, with the requested timeout. */
       static std::unordered_map<uint64_t, unsigned> sites;
@@ -41639,7 +41912,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
                 g_current_tid, lr, n,
                 (double)(sem_until_ns - host_mono_ns()) / 1e6);
     }
-    if (lunaria_env("LUNARIA_TRACE_SEM")) {
+    if (LUNARIA_ENV("LUNARIA_TRACE_SEM")) {
       static int en = 0;
       if (en++ < 200)
         fprintf(stderr, "[sem] %s sem=0x%llx val=%d tid=%u lr=0x%08x"
@@ -41715,7 +41988,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
       ret32(0);
       break;
     }
-    if (lunaria_env("LUNARIA_TRACE_SEM")) {
+    if (LUNARIA_ENV("LUNARIA_TRACE_SEM")) {
       static int wn = 0;
       if (wn++ < 200)
         fprintf(stderr, "[sem] wait-fail sem=0x%llx tid=%u lr=0x%08x threads=%zu\n",
@@ -41769,7 +42042,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
     bool have_gl = g_glfw || g_egl_ctx != EGL_NO_CONTEXT || init_host_egl();
     uint32_t anw = have_gl ? ensure_fake_anative_window(ctx) : 0u;
     static int anw_count = 0;
-    if (lunaria_env("LUNARIA_TRACE_EGL") && anw_count < 10)
+    if (LUNARIA_ENV("LUNARIA_TRACE_EGL") && anw_count < 10)
       fprintf(stderr, "[egl] ANativeWindow_fromSurface -> %#x (have_gl=%d)\n",
               anw, have_gl);
     ++anw_count;
@@ -41785,7 +42058,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
       ret32(0);
       break;
     }
-    if (lunaria_env("LUNARIA_TRACE_EGL")) {
+    if (LUNARIA_ENV("LUNARIA_TRACE_EGL")) {
       fprintf(stderr, "[egl] ANativeWindow %s window=%#" PRIx64 " tid=%u lr=0x%08x\n",
               svc_no == SVC_ANW_ACQUIRE ? "acquire" : "release",
               r0, g_current_tid, lr);
@@ -41815,7 +42088,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
       if (surf)
         s_java_surface = jvm->native.NewGlobalRef(env, surf);
     }
-    if (lunaria_env("LUNARIA_TRACE_EGL"))
+    if (LUNARIA_ENV("LUNARIA_TRACE_EGL"))
       fprintf(stderr, "[egl] ANativeWindow_toSurface -> %p tid=%u\n",
               (void *)s_java_surface, g_current_tid);
     ret32(s_java_surface ? (uint32_t)(uintptr_t)s_java_surface : 0u);
@@ -41879,7 +42152,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
       ret32(0);
       break;
     }
-    if (lunaria_env("LUNARIA_TRACE_EGL"))
+    if (LUNARIA_ENV("LUNARIA_TRACE_EGL"))
       fprintf(stderr, "[egl] ANativeWindow_setBuffersGeometry "
                       "window=%#llx %dx%d format=%d tid=%u\n",
               (unsigned long long)win, want_w, want_h, want_f,
@@ -41928,7 +42201,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
     g_anw_frame_rate = rate;
     g_anw_frame_rate_compat = (int8_t)compat;
     g_anw_frame_rate_strategy = (int8_t)strategy;
-    if (lunaria_env("LUNARIA_TRACE_EGL"))
+    if (LUNARIA_ENV("LUNARIA_TRACE_EGL"))
       fprintf(stderr, "[egl] ANativeWindow frame-rate %.3f compat=%d strategy=%d\n",
               rate, compat, strategy);
     ret32(0);
@@ -41982,7 +42255,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
       break;
     }
     ctx.mem.write32(qout, value);
-    if (lunaria_env("LUNARIA_TRACE_EGL")) {
+    if (LUNARIA_ENV("LUNARIA_TRACE_EGL")) {
       static uint32_t anw_query_log_count = 0;
       if (anw_query_log_count++ < 64u)
         fprintf(stderr, "[egl] ANativeWindow_query window=%#llx "
@@ -42788,7 +43061,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
     if (r0 >= ARM_ALOOPER_BASE &&
         r0 - ARM_ALOOPER_BASE < (uint32_t)ALOOPER_TID_BITS) {
       const uint32_t wake_tid = (uint32_t)(r0 - ARM_ALOOPER_BASE);
-      if (lunaria_env("LUNARIA_TRACE_CHOREO"))
+      if (LUNARIA_ENV("LUNARIA_TRACE_CHOREO"))
         fprintf(stderr, "[alooper] wake tid=%u from tid=%u\n", wake_tid, g_current_tid);
       alooper_wake_set(wake_tid);
       /* The waiter parked on a deadline (see SVC_ALOOPER_POLLONCE); this
@@ -43015,6 +43288,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
                     "callback=0x%llx data=0x%llx (n=%zu)\n",
             fd, ident, events, (unsigned long long)callback,
             (unsigned long long)data, g_alooper_fds.size());
+    fd_deadline_republish();
     ret32(1u);
     break;
   }
@@ -43032,6 +43306,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
     const bool removed = g_alooper_fds.size() != before;
     fprintf(stderr, "[alooper] removeFd fd=%d -> %d (n=%zu)\n",
             fd, removed ? 1 : 0, g_alooper_fds.size());
+    fd_deadline_republish();
     ret32(removed ? 1u : 0u);
     break;
   }
@@ -43591,7 +43866,7 @@ aaudio_write_retry:
                      : (GuestVA)(regs[13] ? ctx.mem.read32(regs[13]) : 0u);
     uint32_t cfg_size = r3;
     auto attrs = read_egl_attribs(ctx, argp(1));
-    if (lunaria_env("LUNARIA_TRACE_EGL")) {
+    if (LUNARIA_ENV("LUNARIA_TRACE_EGL")) {
       /* What the guest asked for is half of every config-selection
        * failure; without it the returned config's attributes cannot be
        * told apart from "the host ignored the request". */
@@ -43655,7 +43930,7 @@ aaudio_write_retry:
      * is decided in luna_boot: the first swap is often blank while JIT is
      * still busy. */
     luna_boot_guest_presented();
-    if (lunaria_env("LUNARIA_TRACE_EGL")) {
+    if (LUNARIA_ENV("LUNARIA_TRACE_EGL")) {
       static uint64_t n = 0;
       if (n < 20 || (n % 500) == 0)
         fprintf(stderr, "[egl] guest eglSwapBuffers%s #%llu tid=%u egl_ready=%d\n",
@@ -43729,7 +44004,7 @@ aaudio_write_retry:
       in_swap_ns += swap_t1 - swap_t0;
       if (last_swap_end) period_ns += swap_t1 - last_swap_end;
       last_swap_end = swap_t1;
-      if (lunaria_env("LUNARIA_TRACE_SWAP") && sn && (sn % 50) == 0) {
+      if (LUNARIA_ENV("LUNARIA_TRACE_SWAP") && sn && (sn % 50) == 0) {
         fprintf(stderr, "[swap-time] tid=%u: %.2f ms in the present call, "
                         "%.2f ms between swaps (avg of 50)\n", g_current_tid,
                 (double)in_swap_ns / 50e6, (double)period_ns / 50e6);
@@ -43873,7 +44148,7 @@ aaudio_write_retry:
   }
   case SVC_EGL_GETERROR: {
     const uint32_t error = (uint32_t)arm_exec_egl_get_error();
-    if (lunaria_env("LUNARIA_TRACE_EGL")) {
+    if (LUNARIA_ENV("LUNARIA_TRACE_EGL")) {
       static uint32_t egl_error_log_count = 0;
       if (error != EGL_SUCCESS || egl_error_log_count++ < 64u)
         fprintf(stderr, "[egl] GetError -> 0x%04x tid=%u\n",
@@ -43919,7 +44194,7 @@ aaudio_write_retry:
     arm_exec_egl_get_config_attrib(r1, (int)r2, &val);
     if ((EGLint)r2 == EGL_CONFIG_ID)
       g_trace_egl_config_id_pending = true;
-    if (lunaria_env("LUNARIA_TRACE_EGL")) {
+    if (LUNARIA_ENV("LUNARIA_TRACE_EGL")) {
       static int cfg_log = 0;
       if (cfg_log++ < 64)
         fprintf(stderr, "[egl] GetConfigAttrib(cfg=%#" PRIx64 " attr=0x%" PRIx64 ") -> %d\n",
@@ -43932,7 +44207,7 @@ aaudio_write_retry:
   case SVC_EGL_QUERYSTR: {
     // eglQueryString(dpy, name)
     const char *s = egl_host_query_string((int)r1);
-    if (lunaria_env("LUNARIA_TRACE_EGL"))
+    if (LUNARIA_ENV("LUNARIA_TRACE_EGL"))
       fprintf(stderr, "[egl] QueryString(0x%04" PRIx64 ") -> %s\n", r1,
               s ? s : "(null)");
     if (s) {
@@ -43981,7 +44256,7 @@ aaudio_write_retry:
   }
   case SVC_EGL_GETCURCTX: {
     uint32_t cur = egl_host_current_context();
-    if (lunaria_env("LUNARIA_TRACE_EGL")) {
+    if (LUNARIA_ENV("LUNARIA_TRACE_EGL")) {
       static int n = 0;
       if (n++ < 40)
         fprintf(stderr, "[egl] getCurrentContext -> 0x%x tid=%u lr=0x%08x\n",
@@ -44249,9 +44524,9 @@ aaudio_write_retry:
                   r0, g_current_tid);
       }
     }
-    if (lunaria_env("LUNARIA_TRACE_EGL") || lunaria_env("LUNARIA_TRACE_GL")) {
+    if (LUNARIA_ENV("LUNARIA_TRACE_EGL") || LUNARIA_ENV("LUNARIA_TRACE_GL")) {
       static int n = 0;
-      if (n < 20 || lunaria_env("LUNARIA_TRACE_EGL"))
+      if (n < 20 || LUNARIA_ENV("LUNARIA_TRACE_EGL"))
         fprintf(stderr, "[gl] glClear(0x%" PRIx64 ") tid=%u #%d\n", r0, g_current_tid, n);
       ++n;
     }
@@ -44354,7 +44629,7 @@ aaudio_write_retry:
        * state, unsupported contexts preserve the driver's INVALID_ENUM.
        * https://registry.khronos.org/OpenGL/extensions/EXT/EXT_sRGB_write_control.txt */
       if (r0 == 0x0BE2u /* GL_BLEND */ &&
-          lunaria_env("LUNARIA_TRACE_BLEND")) {
+          LUNARIA_ENV("LUNARIA_TRACE_BLEND")) {
         static int n = 0;
         if (n++ < 20000)
           fprintf(stderr, "[gl] glEnable(BLEND) lr=0x%08x tid=%u "
@@ -44376,7 +44651,7 @@ aaudio_write_retry:
     }
     break;
   case SVC_GL_Disable:
-    if (r0 == 0x0BE2u /* GL_BLEND */ && lunaria_env("LUNARIA_TRACE_BLEND")) {
+    if (r0 == 0x0BE2u /* GL_BLEND */ && LUNARIA_ENV("LUNARIA_TRACE_BLEND")) {
       static int n = 0;
       if (n++ < 20000)
         fprintf(stderr, "[gl] glDisable(BLEND) lr=0x%08x tid=%u "
@@ -44476,7 +44751,7 @@ aaudio_write_retry:
       /* The engine decides what it may render from these numbers; a
        * zero here shows up much later as "device does not match the
        * hardware requirements", with nothing in between to say why. */
-      if (lunaria_env("LUNARIA_TRACE_GL")) {
+      if (LUNARIA_ENV("LUNARIA_TRACE_GL")) {
         static int n = 0;
         if (n++ < 512)
           fprintf(stderr, "[gl] GetIntegerv(0x%04" PRIx64 ") -> %d (tid=%u "
@@ -44697,7 +44972,7 @@ aaudio_write_retry:
     break;
   case SVC_GL_TexParameteri:
     // LUNARIA_TRACE_GLCALLER: record the guest return address (caller) of the texture-parameter loop that immediately.
-    if (lunaria_env("LUNARIA_TRACE_GLCALLER")) {
+    if (LUNARIA_ENV("LUNARIA_TRACE_GLCALLER")) {
       static int ng = 0;
       if (ng++ < 5000)
         fprintf(stderr, "[glcaller] glTexParameteri #%d lr=0x%08x r0=%08" PRIx64 " r1=%08" PRIx64 " r2=%08" PRIx64 " tid=%u\n",
@@ -44706,7 +44981,7 @@ aaudio_write_retry:
     /* The channel swizzles decide what a one-channel texture reads as: an
      * A8 atlas is an R8 texture with SWIZZLE_A = RED behind it, and a
      * dropped swizzle turns every glyph into full coverage. */
-    if (lunaria_env("LUNARIA_TRACE_TEX") && r1 >= 0x8E42u && r1 <= 0x8E45u) {
+    if (LUNARIA_ENV("LUNARIA_TRACE_TEX") && r1 >= 0x8E42u && r1 <= 0x8E45u) {
       GLuint bound_tex = 0;
       auto it = g_gl_texture_bindings[g_gl_active_texture].find((GLenum)r0);
       if (it != g_gl_texture_bindings[g_gl_active_texture].end())
@@ -44969,7 +45244,7 @@ aaudio_write_retry:
         if (bound_tex)
           g_gl_tex_size[bound_tex] = {(GLsizei)r3, h};
       }
-      if (lunaria_env("LUNARIA_TRACE_TEX"))
+      if (LUNARIA_ENV("LUNARIA_TRACE_TEX"))
         fprintf(stderr, "[gl] TexImage2D tgt=0x%" PRIx64 " lv=%" PRIu64 " ifmt=0x%" PRIx64
                         " %" PRIu64 "x%d fmt=0x%x type=0x%x data=%s\n",
                 r0, r1, r2, r3, (int)h, (unsigned)fmt, (unsigned)typ, pva ? "yes" : "null");
@@ -45225,7 +45500,7 @@ aaudio_write_retry:
   case SVC_GL_CreateShader: {
     // LUNARIA_TRACE_GLSHADER=1 traces the whole create/attach/link chain.
     uint32_t sh = pfn_glCreateShader ? (uint32_t)pfn_glCreateShader((GLenum)r0) : 0u;
-    if (lunaria_env("LUNARIA_TRACE_GLSHADER"))
+    if (LUNARIA_ENV("LUNARIA_TRACE_GLSHADER"))
       fprintf(stderr, "[glsh] CreateShader(type=0x%" PRIx64 ") -> %u tid=%u guest=0x%x bound=0x%x context=%p\n",
               r0, sh, g_current_tid, egl_ctx_for_tid(g_current_tid),
               g_egl_bound_handle, (void *)eglGetCurrentContext());
@@ -45262,7 +45537,7 @@ aaudio_write_retry:
         else
           src.append(strs[(size_t)i]);
       }
-      if (lunaria_env("LUNARIA_TRACE_GLSHADER")) {
+      if (LUNARIA_ENV("LUNARIA_TRACE_GLSHADER")) {
         static int n = 0;
         if (n++ < 8)
           fprintf(stderr, "[glsh] ShaderSource id=%" PRIu64 " cnt=%d len=%zu "
@@ -45275,7 +45550,7 @@ aaudio_write_retry:
          * never in the first 60 bytes.  Dumping at ShaderSource time
          * also works when the program is later linked from a binary
          * cache, where glGetShaderSource has nothing to give back. */
-        const char *dir = lunaria_env("LUNARIA_DUMP_DIR");
+        const char *dir = LUNARIA_ENV("LUNARIA_DUMP_DIR");
         if (!dir || !dir[0]) dir = "/tmp";
         char path[512];
         snprintf(path, sizeof path, "%s/lunaria_sh%" PRIu64 ".glsl", dir, r0);
@@ -45294,7 +45569,7 @@ aaudio_write_retry:
       {
         static const char *kExternal = "samplerExternalOES";
         bool rewrote = false;
-        if (lunaria_env("LUNARIA_DBG_VID") && src.find("textureCoord")!=std::string::npos) fprintf(stderr,"[viddbg] SHADER>>>\n%s\n<<<\n",src.c_str());
+        if (LUNARIA_ENV("LUNARIA_DBG_VID") && src.find("textureCoord")!=std::string::npos) fprintf(stderr,"[viddbg] SHADER>>>\n%s\n<<<\n",src.c_str());
         for (size_t at = src.find(kExternal); at != std::string::npos;
              at = src.find(kExternal, at)) {
           src.replace(at, strlen(kExternal), "sampler2D");
@@ -45347,7 +45622,7 @@ aaudio_write_retry:
      * pump thread, so no other guest thread can enter this context while
      * it runs; the other engines must be allowed to continue. */
     if (pfn_glCompileShader) {
-      if (lunaria_env("LUNARIA_TRACE_GLSHADER"))
+      if (LUNARIA_ENV("LUNARIA_TRACE_GLSHADER"))
         fprintf(stderr, "[glsh] CompileShader(%u) tid=%u context=%p\n",
                 (unsigned)r0, g_current_tid, (void *)eglGetCurrentContext());
       ArmLockDropped gl_unlocked; /* see SVC_GL_Flush */
@@ -45355,7 +45630,7 @@ aaudio_write_retry:
     }
     break;
   case SVC_GL_DeleteShader:
-    if (lunaria_env("LUNARIA_TRACE_GLSHADER"))
+    if (LUNARIA_ENV("LUNARIA_TRACE_GLSHADER"))
       fprintf(stderr, "[glsh] DeleteShader(%" PRIu64 ")\n", r0);
     if (pfn_glDeleteShader) pfn_glDeleteShader((GLuint)r0);
     break;
@@ -45365,7 +45640,7 @@ aaudio_write_retry:
       GLint *value = (GLint*)ctx.mem.ptr(r2);
       ArmLockDropped gl_unlocked;
       pfn_glGetShaderiv((GLuint)r0, (GLenum)r1, value);
-      if (lunaria_env("LUNARIA_TRACE_GLSHADER") && value)
+      if (LUNARIA_ENV("LUNARIA_TRACE_GLSHADER") && value)
         fprintf(stderr, "[glsh] GetShaderiv(%u,0x%x)=%d tid=%u context=%p\n",
                 (unsigned)r0, (unsigned)r1, (int)*value,
                 g_current_tid, (void *)eglGetCurrentContext());
@@ -45402,13 +45677,13 @@ aaudio_write_retry:
 
   case SVC_GL_CreateProgram: {
     uint32_t pr = pfn_glCreateProgram ? (uint32_t)pfn_glCreateProgram() : 0u;
-    if (lunaria_env("LUNARIA_TRACE_GLSHADER"))
+    if (LUNARIA_ENV("LUNARIA_TRACE_GLSHADER"))
       fprintf(stderr, "[glsh] CreateProgram() -> %u\n", pr);
     ret32(pr);
     break;
   }
   case SVC_GL_AttachShader:
-    if (lunaria_env("LUNARIA_TRACE_GLSHADER"))
+    if (LUNARIA_ENV("LUNARIA_TRACE_GLSHADER"))
       fprintf(stderr, "[glsh] AttachShader(prog=%" PRIu64 ", shader=%" PRIu64 ")\n", r0, r1);
     if (pfn_glAttachShader) pfn_glAttachShader((GLuint)r0,(GLuint)r1);
     break;
@@ -45424,7 +45699,7 @@ aaudio_write_retry:
      * time it is used (not gated on swap_count — some programs are used
      * only around the first present).  Which program draws a given thing is
      * not knowable in advance, so this cannot be a fixed id list. */
-    if (lunaria_env("LUNARIA_DUMP_SHADERS") &&
+    if (LUNARIA_ENV("LUNARIA_DUMP_SHADERS") &&
         pfn_glGetProgramiv && pfn_glGetShaderiv && pfn_glGetShaderSource) {
       static std::set<uint32_t> dumped;
       if (dumped.insert((uint32_t)r0).second) {
@@ -45573,7 +45848,7 @@ aaudio_write_retry:
   case SVC_GL_Uniform4fv: {
     const GLfloat *uv = (r2 && pfn_glUniform4fv)
                         ? (const GLfloat*)ctx.mem.ptr(r2) : nullptr;
-    if (uv && r1==1 && lunaria_env("LUNARIA_DBG_VID")) { static std::set<std::string> seen; GLint prog=0; if (pfn_glGetIntegerv) pfn_glGetIntegerv(0x8B8D,&prog); char k[160]; snprintf(k,sizeof k,"p%d l%d %g %g %g %g",prog,(int)r0,uv[0],uv[1],uv[2],uv[3]); if (seen.size()<400 && seen.insert(k).second && (uv[1]!=1.f||uv[0]!=1.f)) fprintf(stderr,"[viddbg] U4 %s lr=0x%08x\n",k,(unsigned)lr); if (prog==4 && uv[0]==1.f && uv[1]==0.f) { static int bt; if (bt++<2) { uint64_t fp=regs[29]; for (int i=0;i<10 && fp;i++){ uint64_t l=ctx.mem.read64(fp+8); fprintf(stderr,"[viddbg]   bt%d lr=0x%llx (off in libunity 0x%llx)\n",i,(unsigned long long)l,(unsigned long long)(l-0x118a0000ull)); fp=ctx.mem.read64(fp);} } } }
+    if (uv && r1==1 && LUNARIA_ENV("LUNARIA_DBG_VID")) { static std::set<std::string> seen; GLint prog=0; if (pfn_glGetIntegerv) pfn_glGetIntegerv(0x8B8D,&prog); char k[160]; snprintf(k,sizeof k,"p%d l%d %g %g %g %g",prog,(int)r0,uv[0],uv[1],uv[2],uv[3]); if (seen.size()<400 && seen.insert(k).second && (uv[1]!=1.f||uv[0]!=1.f)) fprintf(stderr,"[viddbg] U4 %s lr=0x%08x\n",k,(unsigned)lr); if (prog==4 && uv[0]==1.f && uv[1]==0.f) { static int bt; if (bt++<2) { uint64_t fp=regs[29]; for (int i=0;i<10 && fp;i++){ uint64_t l=ctx.mem.read64(fp+8); fprintf(stderr,"[viddbg]   bt%d lr=0x%llx (off in libunity 0x%llx)\n",i,(unsigned long long)l,(unsigned long long)(l-0x118a0000ull)); fp=ctx.mem.read64(fp);} } } }
     if (g_guest_egl_swap_count <= 2 && uv) {
       static int u4n = 0;
       if (u4n++ < 48) {
@@ -45605,11 +45880,11 @@ aaudio_write_retry:
   case SVC_GL_UniformMatrix4fv: {
     if (pfn_glUniformMatrix4fv && r3) {
       const GLfloat *m = (const GLfloat*)ctx.mem.ptr(r3);
-      if (lunaria_env("LUNARIA_DBG_VID") && m[5]==-1.f && m[13]==1.f) { static int n; if (n++<5) fprintf(stderr,"[viddbg] UniformMatrix4fv loc=%d cnt=%d transpose=%d\n",(int)r0,(int)r1,(int)r2); }
+      if (LUNARIA_ENV("LUNARIA_DBG_VID") && m[5]==-1.f && m[13]==1.f) { static int n; if (n++<5) fprintf(stderr,"[viddbg] UniformMatrix4fv loc=%d cnt=%d transpose=%d\n",(int)r0,(int)r1,(int)r2); }
       static int mm4log = 0;
-      static const char *const trace_matrix = lunaria_env("LUNARIA_TRACE_MATRIX");
-      static const bool trace_cam = lunaria_env("LUNARIA_TRACE_CAM") != nullptr;
-      static const bool trace_gldraw = lunaria_env("LUNARIA_TRACE_GLDRAW") != nullptr;
+      static const char *const trace_matrix = LUNARIA_ENV("LUNARIA_TRACE_MATRIX");
+      static const bool trace_cam = LUNARIA_ENV("LUNARIA_TRACE_CAM") != nullptr;
+      static const bool trace_gldraw = LUNARIA_ENV("LUNARIA_TRACE_GLDRAW") != nullptr;
       const int mm4lim = trace_matrix ? atoi(trace_matrix) : 16;
       // Track camera-like VPs (fy≈1.05) and floor-UI MVPs (m11≈0, m21≠0).
       if (trace_cam && (int)r0 == 0) {
@@ -45776,7 +46051,7 @@ aaudio_write_retry:
        * their sizes.  "the movie is decoded but not on screen" comes
        * down to which texture the movie quad reads, and there is no
        * other way to find that out from this side. */
-      if (lunaria_env("LUNARIA_TRACE_MEDIA_DRAW")) {
+      if (LUNARIA_ENV("LUNARIA_TRACE_MEDIA_DRAW")) {
         static int nmd = 0;
         if (nmd++ < 200) {
           GLint fb = 0;
@@ -45837,7 +46112,7 @@ aaudio_write_retry:
                              idx);
         }
         dbg_vid_dump_after("DE");
-        if (g_dbg_vid_started && lunaria_env("LUNARIA_DBG_VID")) { GLint pg=0; pfn_glGetIntegerv(0x8B8D,&pg); GLint vp[4]; pfn_glGetIntegerv(0x0BA2,vp); static int rbn; if (pg==13 && vp[2]==2340 && rbn++==3) { int w=2340,h=1080; std::vector<uint8_t> px((size_t)w*h*4); pfn_glFinish(); typedef void (*PFr)(GLint,GLint,GLsizei,GLsizei,GLenum,GLenum,void*); ((PFr)eglGetProcAddress("glReadPixels"))(0,0,w,h,0x1908,0x1401,px.data()); FILE*fp=fopen("/tmp/vidrt13.ppm","wb"); if(fp){fprintf(fp,"P6 %d %d 255\n",w,h); for(int i=0;i<w*h;i++) fwrite(&px[i*4],1,3,fp); fclose(fp);} fprintf(stderr,"[viddbg] RT readback written\n"); } }
+        if (g_dbg_vid_started && LUNARIA_ENV("LUNARIA_DBG_VID")) { GLint pg=0; pfn_glGetIntegerv(0x8B8D,&pg); GLint vp[4]; pfn_glGetIntegerv(0x0BA2,vp); static int rbn; if (pg==13 && vp[2]==2340 && rbn++==3) { int w=2340,h=1080; std::vector<uint8_t> px((size_t)w*h*4); pfn_glFinish(); typedef void (*PFr)(GLint,GLint,GLsizei,GLsizei,GLenum,GLenum,void*); ((PFr)eglGetProcAddress("glReadPixels"))(0,0,w,h,0x1908,0x1401,px.data()); FILE*fp=fopen("/tmp/vidrt13.ppm","wb"); if(fp){fprintf(fp,"P6 %d %d 255\n",w,h); for(int i=0;i<w*h;i++) fwrite(&px[i*4],1,3,fp); fclose(fp);} fprintf(stderr,"[viddbg] RT readback written\n"); } }
       }
       if (g_guest_egl_swap_count <= 3) {
         GLenum e = pfn_glGetError ? pfn_glGetError() : 0;
@@ -46071,7 +46346,7 @@ aaudio_write_retry:
   case SVC_GL_Uniform4f: {
     // (loc, v0,v1,v2,v3) — A64: x4 holds bits of 5th float; A32: [sp]
     uint32_t v3 = ctx.is_arm64 ? regs[4] : ctx.mem.read32(regs[13]);
-    if (g_dbg_vid_started && lunaria_env("LUNARIA_DBG_VID")) { static int n; if (n++<20) { GLint prog=0; pfn_glGetIntegerv(0x8B8D,&prog); fprintf(stderr,"[viddbg] Uniform4f prog=%d loc=%d %g %g %g %g (raw %08x %08x %08x %08x)\n",prog,(int)r0,rf(r1),rf(r2),rf(r3),rf(v3),(unsigned)r1,(unsigned)r2,(unsigned)r3,v3);} }
+    if (g_dbg_vid_started && LUNARIA_ENV("LUNARIA_DBG_VID")) { static int n; if (n++<20) { GLint prog=0; pfn_glGetIntegerv(0x8B8D,&prog); fprintf(stderr,"[viddbg] Uniform4f prog=%d loc=%d %g %g %g %g (raw %08x %08x %08x %08x)\n",prog,(int)r0,rf(r1),rf(r2),rf(r3),rf(v3),(unsigned)r1,(unsigned)r2,(unsigned)r3,v3);} }
     if (pfn_glUniform4f) pfn_glUniform4f((GLint)r0, rf(r1), rf(r2), rf(r3), rf(v3));
     break;
   }
@@ -46515,7 +46790,7 @@ aaudio_write_retry:
         ctx.mem.write32(eva, guest_errno_word(e));
       errno = e;
     }
-    if (lunaria_env("LUNARIA_TRACE_OPEN"))
+    if (LUNARIA_ENV("LUNARIA_TRACE_OPEN"))
       fprintf(stderr, "[open] %s -> fd=%d\n", path ? path : "(null)", fd);
     ret32((uint32_t)fd);
     break;
@@ -46531,7 +46806,7 @@ aaudio_write_retry:
       if (uint32_t eva = errno_va(ctx, g_current_tid))
         ctx.mem.write32(eva, guest_errno_word(e));
     }
-    if (lunaria_env("LUNARIA_TRACE_OPEN"))
+    if (LUNARIA_ENV("LUNARIA_TRACE_OPEN"))
       fprintf(stderr, "[openat] dfd=%d %s flags=%#x -> fd=%d errno=%d\n",
               dirfd, path ? path : "(null)", flags, fd, fd < 0 ? errno : 0);
     ret32((uint32_t)fd);
@@ -46600,6 +46875,7 @@ aaudio_write_retry:
         return e.fd == (int)r0;
       }),
       g_alooper_fds.end());
+      fd_deadline_republish();
       guest_net::forget((int)r0);
       guest_pipe_forget((int)r0);
       ret32((uint32_t)luna_fd_close((int)r0));
@@ -47188,7 +47464,7 @@ aaudio_write_retry:
         const int64_t gap = s->last_recv_call_ms
                             ? t - s->last_recv_call_ms : 0;
         s->last_recv_call_ms = t;
-        const char *timing = lunaria_env("LUNARIA_NET_TIMING");
+        const char *timing = LUNARIA_ENV("LUNARIA_NET_TIMING");
         if (timing && *timing && strcmp(timing, "0") && gap >= 250) {
           int queued = -1;
           (void)luna_socket_available(fd, &queued);
@@ -47473,7 +47749,7 @@ aaudio_write_retry:
     case SVC_NET_GETSOCKOPT: {
       const int guest_level = (int)r1;
       int fd = (int)r0;
-      if(lunaria_env("LUNARIA_TRACE_SOCKOPT"))
+      if(LUNARIA_ENV("LUNARIA_TRACE_SOCKOPT"))
         fprintf(stderr,"[sockopt] pid=%u tid=%u libc %s fd=%d level=%d option=%d lr=0x%llx\n",
                 guest_pid(),guest_tid_of(g_current_tid),svc_no==SVC_NET_SETSOCKOPT ? "set" : "get",
                 fd,guest_level,(int)r2,(unsigned long long)lr);
@@ -47978,7 +48254,7 @@ aaudio_write_retry:
       {
         static int forced = -2;
         if (forced == -2) {
-          const char *e = lunaria_env("LUNARIA_NET_FAMILY");
+          const char *e = LUNARIA_ENV("LUNARIA_NET_FAMILY");
           forced = -1;
           if (e && (!strcmp(e, "inet") || !strcmp(e, "4")))
             forced = AF_INET;
@@ -48017,7 +48293,7 @@ aaudio_write_retry:
        * fallback.  LUNARIA_NET_PREFER=v6 keeps the resolver's order. */
       if (rc == 0 && res) {
         static const bool keep_order = [] {
-          const char *e = lunaria_env("LUNARIA_NET_PREFER");
+          const char *e = LUNARIA_ENV("LUNARIA_NET_PREFER");
           return e && (!strcmp(e, "v6") || !strcmp(e, "6"));
         }();
         if (!keep_order) {
@@ -48463,7 +48739,7 @@ aaudio_write_retry:
        * idle message pipe, so this fires forever on a healthy run and
        * drowns the log.  It only means something next to the other
        * file tracing, so it lives behind the same switch. */
-      if (poll0 == 0 && lunaria_env("LUNARIA_TRACE_FILE"))
+      if (poll0 == 0 && LUNARIA_ENV("LUNARIA_TRACE_FILE"))
         fprintf(stderr, "[read-block] fd=%d len=%zu tid=%u lr=0x%08x\n",
                 fd, len, g_current_tid, lr);
       if (poll0 == 0) {
@@ -48563,14 +48839,14 @@ aaudio_write_retry:
                 fd, len, nr, nr < 0 ? errno : 0,
                 guest_net::guest_nonblock(fd) ? 1 : 0, g_current_tid);
     }
-    if (lunaria_env("LUNARIA_TRACE_FILE")) {
+    if (LUNARIA_ENV("LUNARIA_TRACE_FILE")) {
       char lp[96] = {0}, proc[64];
       if (luna_os_fd_path(fd, lp, sizeof lp) != 0) lp[0] = '\0';
       fprintf(stderr, "[read] fd=%d len=%zu -> %zd errno=%d tid=%u path=%s "
                       "lr=0x%08x\n", fd, len, nr, nr < 0 ? errno : 0,
               g_current_tid, lp, lr);
     }
-    if (lunaria_env("LUNARIA_TRACE_READ")) {
+    if (LUNARIA_ENV("LUNARIA_TRACE_READ")) {
       static uint64_t rc = 0;
       char lp[64] = {0};
       if (rc < 2000) {
@@ -48649,7 +48925,7 @@ aaudio_write_retry:
     off_t off = ctx.is_arm64 ? (off_t)(int64_t)g_svc_args64[1]
                 : (off_t)(int32_t)r1;
     off_t res = lseek((int)r0, off, (int)r2);
-    if (lunaria_env("LUNARIA_TRACE_LSEEK")) {
+    if (LUNARIA_ENV("LUNARIA_TRACE_LSEEK")) {
       char lp[64] = {0};
       char proc[64];
       if (luna_os_fd_path((int)r0, lp, sizeof lp) != 0) lp[0] = '\0';
@@ -48676,7 +48952,7 @@ aaudio_write_retry:
     uint32_t whence = ctx.is_arm64 ? (uint32_t)g_svc_args64[2]
                       : (regs[13] ? ctx.mem.read32(regs[13]) : 0u);
     off_t res = lseek((int)r0, (off_t)off, (int)whence);
-    if (lunaria_env("LUNARIA_TRACE_LSEEK")) {
+    if (LUNARIA_ENV("LUNARIA_TRACE_LSEEK")) {
       char lp[64] = {0};
       char proc[64];
       if (luna_os_fd_path((int)r0, lp, sizeof lp) != 0) lp[0] = '\0';
@@ -48744,7 +49020,7 @@ aaudio_write_retry:
         if (sl) path = sl;
       }
     }
-    if (lunaria_env("LUNARIA_TRACE_OPEN"))
+    if (LUNARIA_ENV("LUNARIA_TRACE_OPEN"))
       fprintf(stderr, "[fopen] %s mode=%s\n", path ? path : "(null)", mode ? mode : "(null)");
     /* (/proc task files were already served from memory above, before mapping.) */
     if (const char *subst = synthetic_proc_path(path)) path = subst;
@@ -48869,7 +49145,7 @@ aaudio_write_retry:
       ctx.mem.write32(fh + GFILE_R, 0);
     }
     FILE *f = fh ? file_table_detach(idx, gen, stamped) : nullptr;
-    if (lunaria_env("LUNARIA_TRACE_OPEN") && fh)
+    if (LUNARIA_ENV("LUNARIA_TRACE_OPEN") && fh)
       fprintf(stderr, "[fclose] r0=%#llx idx=%u tab=%p lr=%#x\n",
               (unsigned long long)fh, idx, (void*)f, lr);
     int result=f ? 0 : EOF,error=f ? 0 : EBADF;
@@ -49026,7 +49302,7 @@ aaudio_write_retry:
       break;
     }
     FILE *f = resolve_file(ctx, fh);
-    long pos = (f && lunaria_env("LUNARIA_TRACE_READ")) ? ftell(f) : -1;
+    long pos = (f && LUNARIA_ENV("LUNARIA_TRACE_READ")) ? ftell(f) : -1;
     if (buf && f) {
       size_t total = sz * nm;
       int error = 0;
@@ -49038,7 +49314,7 @@ aaudio_write_retry:
       }
       if (error) arm_set_errno(ctx, error);
     }
-    if (lunaria_env("LUNARIA_TRACE_READ")) {
+    if (LUNARIA_ENV("LUNARIA_TRACE_READ")) {
       static uint64_t frc = 0;
       if (frc++ < 4000)
         fprintf(stderr, "[fread] file=%#llx pos=%ld sz=%zu n=%zu -> %zu fd=%d lr=0x%08x\n",
@@ -49122,7 +49398,7 @@ aaudio_write_retry:
       errno = e;
       if (rc != 0) arm_set_errno(ctx, e);
     }
-    if (lunaria_env("LUNARIA_TRACE_READ")) {
+    if (LUNARIA_ENV("LUNARIA_TRACE_READ")) {
       static uint64_t fsc = 0;
       if (fsc++ < 4000)
         fprintf(stderr, "[fseek] file=%#llx off=%" PRId64 " whence=%d -> %d fd=%d lr=0x%08x\n",
@@ -49290,7 +49566,7 @@ aaudio_write_retry:
      * formatting the run's bottleneck, a diagnostic that changes the thing it
      * measures. */
     static uint64_t stat_trace_n = 0;
-    const bool trace_stat_enabled = lunaria_env("LUNARIA_TRACE_OPEN") != nullptr;
+    const bool trace_stat_enabled = LUNARIA_ENV("LUNARIA_TRACE_OPEN") != nullptr;
     const bool trace_stat = trace_stat_enabled &&
                             (++stat_trace_n <= 4000 || (stat_trace_n % 65536u) == 0);
     if (trace_stat) {
@@ -49457,7 +49733,7 @@ aaudio_write_retry:
   }
   case SVC_LIBC_FSTAT: {
     luna_file_info st;
-    if (lunaria_env("LUNARIA_TRACE_OPEN"))
+    if (LUNARIA_ENV("LUNARIA_TRACE_OPEN"))
       fprintf(stderr, "[fstat] fd=%d\n", (int)r0);
     if (host_file_fd_info_unlocked((int)r0, &st) != 0) {
       arm_set_errno(ctx, errno ? errno : EBADF);
@@ -49509,7 +49785,7 @@ aaudio_write_retry:
         rc = -1;
       }
     }
-    if (lunaria_env("LUNARIA_TRACE_FS"))
+    if (LUNARIA_ENV("LUNARIA_TRACE_FS"))
       fprintf(stderr, "[statfs] %s%s -> rc=%d bsize=%ld blocks=%llu "
                       "bavail=%llu\n",
               svc_no == SVC_FSTATFS ? "fd=" : "",
@@ -49587,7 +49863,7 @@ aaudio_write_retry:
         rc = -1;
       }
     }
-    if (lunaria_env("LUNARIA_TRACE_FS"))
+    if (LUNARIA_ENV("LUNARIA_TRACE_FS"))
       fprintf(stderr, "[statvfs] %s -> rc=%d frsize=%lu blocks=%llu "
                       "bavail=%llu\n", path ? path : "(fd)", rc,
               rc == 0 ? (unsigned long)st.f_frsize : 0ul,
@@ -49671,7 +49947,7 @@ aaudio_write_retry:
     g_alarm_deadline_ms.store(secs ? now + (int64_t)secs * 1000 : 0,
                               std::memory_order_relaxed);
     if (secs) g_alarm_tid = g_current_tid ? g_current_tid : 1u;
-    if (lunaria_env("LUNARIA_TRACE_SIG"))
+    if (LUNARIA_ENV("LUNARIA_TRACE_SIG"))
       fprintf(stderr, "[alarm] %u s (was %u s left) tid=%u\n",
               secs, prev, g_current_tid);
     ret32(prev);
@@ -49829,11 +50105,11 @@ aaudio_write_retry:
       }
     }
     if (svc_no == SVC_LIBC_MMAP2) off <<= 12;
-    if (lunaria_env("LUNARIA_TRACE_MMAP"))
+    if (LUNARIA_ENV("LUNARIA_TRACE_MMAP"))
       fprintf(stderr, "[mmap] addr=%#" PRIx64 " len=%" PRIu64 " prot=%" PRIu64 " flags=%#" PRIx64 " fd=%d off=%llu svc=%u lr=%#x sp=%#" PRIx64 "\n",
               r0, r1, r2, r3, (int32_t)fd, (unsigned long long)off,
               svc_no, lr, regs[13]);
-    if (!ctx.is_arm64 && lunaria_env("LUNARIA_TRACE_MMAP") && regs[13]) {
+    if (!ctx.is_arm64 && LUNARIA_ENV("LUNARIA_TRACE_MMAP") && regs[13]) {
       fprintf(stderr, "[mmap-args] stack:");
       for (unsigned index = 0; index < 4; ++index)
         fprintf(stderr, " %08x", ctx.mem.read32(regs[13] + index * 4));
@@ -49949,7 +50225,7 @@ aaudio_write_retry:
       }
       addr = mmap_bump_exact(r1, &got);
       if (addr == ~0u) {
-        if (lunaria_env("LUNARIA_TRACE_MMAP"))
+        if (LUNARIA_ENV("LUNARIA_TRACE_MMAP"))
           fprintf(stderr, "[mmap] -> MAP_FAILED (cap/OOM)\n");
         ret32(~0u);
         break;
@@ -49978,7 +50254,7 @@ aaudio_write_retry:
       }
     }
     a32_guest_mmap_commit(ctx, addr, (uint32_t)r1, (uint32_t)r2, (uint32_t)r3, (int32_t)fd);
-    if (lunaria_env("LUNARIA_TRACE_MMAP"))
+    if (LUNARIA_ENV("LUNARIA_TRACE_MMAP"))
       fprintf(stderr, "[mmap] -> %#x\n", addr);
     ret32(addr);
     break;
@@ -50074,7 +50350,7 @@ aaudio_write_retry:
   case SVC_CLOCK_GETTIME: {
     /* LUNARIA_CHAIN_TID=<tid>|main: a sampling profiler for one thread -- every 50th clock_gettime it makes logs its
      * guest call chain.  Symbolise with the il2cpp dump (/tmp/lunaria-il2cpp-syms.<pid>). */
-    if (static const char *ct = lunaria_env("LUNARIA_CHAIN_TID"); ct && (g_current_tid == (uint32_t)strtoul(ct, nullptr, 10) ||
+    if (static const char *ct = LUNARIA_ENV("LUNARIA_CHAIN_TID"); ct && (g_current_tid == (uint32_t)strtoul(ct, nullptr, 10) ||
                                                                           (*ct == 'm' && g_current_tid >= 200 && g_current_tid <= 202 &&
                                                                            !strcmp(thread_name_of(g_current_tid), "UnityMain")))) {
       static unsigned n;
@@ -50296,7 +50572,7 @@ aaudio_write_retry:
   case SVC_GETENV: {
     const char *name = ctx.mem.cstr(r0);
     const GuestVA va = guest_env_value_va(ctx, name);
-    if (lunaria_env("LUNARIA_TRACE_GETENV"))
+    if (LUNARIA_ENV("LUNARIA_TRACE_GETENV"))
       fprintf(stderr, "[getenv] %s -> %s\n", name ? name : "(null)",
               va ? (const char *)ctx.mem.ptr(va) : "(null)");
     if (va) {
@@ -50687,7 +50963,7 @@ aaudio_write_retry:
     }
 #endif
     if (luna_os_memory_advise(p, len, advice) != 0) {
-      if (lunaria_env("LUNARIA_TRACE_MMAP"))
+      if (LUNARIA_ENV("LUNARIA_TRACE_MMAP"))
         fprintf(stderr, "[madvise] FAILED 0x%08llx+%zu advice=%d errno=%d\n",
                 (unsigned long long)a, len, advice, errno);
       arm_set_errno(ctx, errno);
@@ -50697,7 +50973,7 @@ aaudio_write_retry:
         const uint32_t lo = (uint32_t)a & ~4095u;
         const uint64_t hi = ((uint64_t)a + len + 4095u) & ~4095ull;
         a32_dontneed_refill(lo, (uint32_t)std::min<uint64_t>(hi, 0xfffff000u), ctx);
-        if (lunaria_env("LUNARIA_TRACE_MMAP"))
+        if (LUNARIA_ENV("LUNARIA_TRACE_MMAP"))
           fprintf(stderr, "[madvise] DONTNEED 0x%08x+%zu\n", lo, len);
       }
       ret32(0);
@@ -50843,7 +51119,7 @@ aaudio_write_retry:
       next &= ~(1ull << (9 - 1));
       next &= ~(1ull << (19 - 1));
     }
-    if (lunaria_env("LUNARIA_TRACE_PROC")) {
+    if (LUNARIA_ENV("LUNARIA_TRACE_PROC")) {
       fprintf(stderr,
               "[sigmask] pthread tid=%u how=%d set=0x%llx old=%016llx new=%016llx\n",
               g_current_tid, how, (unsigned long long)set,
@@ -51040,7 +51316,7 @@ sigmask_done:
   }
   case SVC_SCHED_YIELD: {
     // Diagnostic: count sched_yield calls by LR range to find spin loops
-    if (lunaria_env("LUNARIA_TRACE_YIELD")) {
+    if (LUNARIA_ENV("LUNARIA_TRACE_YIELD")) {
       /* This handler runs without the execution lock (svc_lockfree), so
        * the counter has to hold its own. */
       static std::atomic<uint64_t> ycount{0};
@@ -51107,7 +51383,7 @@ sigmask_done:
      * on every throw, so the frame chain at this call names the code that
      * threw.  One unwind iterates many times; print each distinct chain
      * once. */
-    if (ctx.is_arm64 && g_svc_jit64 && lunaria_env("LUNARIA_TRACE_THROWSITE")) {
+    if (ctx.is_arm64 && g_svc_jit64 && LUNARIA_ENV("LUNARIA_TRACE_THROWSITE")) {
       static std::set<uint64_t> seen;
       static int printed;
       uint64_t fp = g_svc_jit64->GetRegister(29), h = 1469598103934665603ull;
@@ -51126,7 +51402,7 @@ sigmask_done:
                                  g_svc_jit64->GetRegister(29));
       }
     }
-    const bool trace_unwind = lunaria_env("LUNARIA_TRACE_UNWIND") != nullptr;
+    const bool trace_unwind = LUNARIA_ENV("LUNARIA_TRACE_UNWIND") != nullptr;
     int32_t callback_rc = 0;
     if (!cb) {
       ret32(0);
@@ -51197,7 +51473,7 @@ sigmask_done:
         }
       }
     }
-    if (lunaria_env("LUNARIA_TRACE_PHDR")) {
+    if (LUNARIA_ENV("LUNARIA_TRACE_PHDR")) {
       fprintf(stderr, "[phdr] tid=%u iterating %zu modules (adds=%llu):\n", g_current_tid, g_module_phdrs.size(),
               (unsigned long long)adds);
       for (const auto &m : g_module_phdrs)
@@ -51247,7 +51523,7 @@ sigmask_done:
       if (callback_rc != 0) break; /* POSIX/bionic early-stop contract */
     }
     arm_free(ctx, info_backing);
-    if (lunaria_env("LUNARIA_TRACE_PHDR"))
+    if (LUNARIA_ENV("LUNARIA_TRACE_PHDR"))
       fprintf(stderr, "[phdr] tid=%u walk took %.3f ms\n", g_current_tid, (double)(host_mono_ns() - phdr_t0) / 1e6);
     ret32((uint32_t)callback_rc);
     break;
@@ -51457,7 +51733,7 @@ sigmask_done:
       if (callback_wait)__atomic_sub_fetch(&g_callback_waiters,1u,__ATOMIC_RELEASE);
       for (auto it=g_tls.begin(); it!=g_tls.end();)
         it=it->first.first==worker ? g_tls.erase(it) : std::next(it);
-      g_egl_tid_ctx.erase(worker);
+      egl_tid_ctx_erase(worker);
       thread_retire(worker);
     }
     ret32(0);
@@ -52196,7 +52472,7 @@ sigmask_done:
   case SVC_SYSLOG: {
     /* syslog(priority, fmt, ...): silent unless LUNARIA_SYSLOG=1 (debugging).
      * The format string is printed as written; the varargs are not expanded. */
-    static const bool on = lunaria_env("LUNARIA_SYSLOG") != nullptr;
+    static const bool on = LUNARIA_ENV("LUNARIA_SYSLOG") != nullptr;
     if (on) {
       const char *fmt = argp(1) ? (const char *)ctx.mem.try_ptr(argp(1), 1) : nullptr;
       ArmLockDropped unlocked;
@@ -53004,7 +53280,7 @@ fputws_done:
       if (!q.itf) q.itf = self;
       /* LUNARIA_TRACE_SLENQ: size, timing and zero content of every enqueued
        * buffer, to tell "the guest enqueued silence" from "we read it early". */
-      if (lunaria_env("LUNARIA_TRACE_SLENQ")) {
+      if (LUNARIA_ENV("LUNARIA_TRACE_SLENQ")) {
         static uint64_t last_ns = 0, n = 0;
         const uint64_t nowns = host_mono_ns();
         const uint8_t *d = ctx.mem.ptr(argp(1));
@@ -53891,7 +54167,7 @@ fputws_done:
     if (bound_tex)
       g_gl_tex_size[bound_tex] = {(GLsizei)r3, (GLsizei)h};
     static int n_texstorage = 0;
-    if (n_texstorage++ < 48 || lunaria_env("LUNARIA_TRACE_TEX"))
+    if (n_texstorage++ < 48 || LUNARIA_ENV("LUNARIA_TRACE_TEX"))
       fprintf(stderr, "[gl] TexStorage2D tex=%u tgt=0x%" PRIx64 " lv=%" PRIu64 " ifmt=0x%" PRIx64 " "
                       "%" PRIu64 "x%u\n", bound_tex, r0, r1, r2, r3, h);
     if (pfn_glTexStorage2D) {
@@ -53957,7 +54233,7 @@ fputws_done:
       GLsizei length = (GLsizei)arg32(3);
       ArmLockDropped gl_unlocked;
       pfn_glProgramBinary((GLuint)r0, (GLenum)r1, binary, length);
-      if (lunaria_env("LUNARIA_TRACE_GLSHADER") && pfn_glGetProgramiv) {
+      if (LUNARIA_ENV("LUNARIA_TRACE_GLSHADER") && pfn_glGetProgramiv) {
         GLint linked=0,uniforms=0;
         pfn_glGetProgramiv((GLuint)r0,0x8B82u,&linked);
         pfn_glGetProgramiv((GLuint)r0,0x8B86u,&uniforms);
@@ -54130,7 +54406,7 @@ fputws_done:
   case SVC_GL3_DrawBuffers: {
     GLsizei n = (GLsizei)r0;
     const GLenum *bufs = n > 0 ? (const GLenum*)ARM_CPTR(r1) : nullptr;
-    if (lunaria_env("LUNARIA_TRACE_GL") && bufs) {
+    if (LUNARIA_ENV("LUNARIA_TRACE_GL") && bufs) {
       /* Log glDrawBuffers so we can see colour-buffer suppression. */
       char dbuf[128];
       int dpos = 0;
@@ -55404,7 +55680,7 @@ fputws_done:
     static pfn_t fe = (pfn_t)host_gl_proc({"glEnablei", "glEnableiEXT"});
     static pfn_t fd = (pfn_t)host_gl_proc({"glDisablei", "glDisableiEXT"});
     pfn_t f = (svc_no == SVC_GLX_Enablei) ? fe : fd;
-    if (r0 == 0x0BE2u /* GL_BLEND */ && lunaria_env("LUNARIA_TRACE_BLEND")) {
+    if (r0 == 0x0BE2u /* GL_BLEND */ && LUNARIA_ENV("LUNARIA_TRACE_BLEND")) {
       static int n = 0;
       if (n++ < 20000)
         fprintf(stderr, "[gl] gl%sablei(BLEND, %" PRIu64 ") lr=0x%08x tid=%u "
@@ -55414,7 +55690,7 @@ fputws_done:
                 f ? "" : " — NO HOST ENTRY POINT");
     }
     if (f) f((GLenum)r0, (GLuint)r1);
-    if (r0 == 0x0BE2u && lunaria_env("LUNARIA_TRACE_BLEND") && pfn_glGetError) {
+    if (r0 == 0x0BE2u && LUNARIA_ENV("LUNARIA_TRACE_BLEND") && pfn_glGetError) {
       /* Read it back with the *indexed* query: glIsEnabled(BLEND) answers
        * for a separate non-indexed enable that glEnablei never sets, so it
        * reports 0 on a driver that has draw buffer 0 blending happily. */
@@ -55574,7 +55850,7 @@ fputws_done:
       old &= ~(1ull << (19 - 1));
       signal_mask_store(g_current_tid, old);
     }
-    if (lunaria_env("LUNARIA_TRACE_PROC")) {
+    if (LUNARIA_ENV("LUNARIA_TRACE_PROC")) {
       fprintf(stderr,
               "[sigmask] libc tid=%u how=%d set=0x%llx new=%016llx\n",
               g_current_tid, how, (unsigned long long)set_va,
@@ -55739,10 +56015,13 @@ fputws_done:
               request, (long long)(int64_t)argp(1),
               (unsigned long long)argp(2), (unsigned long long)argp(3),
               g_current_tid);
-    const int64_t pr = guest_ptrace(request, (int64_t)argp(1), argp(3));
+    uint64_t word = 0;
+    const int64_t pr = guest_ptrace(request, (int64_t)argp(1), argp(2), argp(3), &word);
     if (pr < 0) {
       arm_set_errno(ctx, (int)-pr);
       ret32((uint32_t)-1);
+    } else if (request == 1 || request == 2) {
+      ret64(word);                    /* libc's PEEK returns the word */
     } else {
       ret32(0);
     }
@@ -55844,7 +56123,7 @@ fputws_done:
     if (target_tid == UINT32_MAX) { ret32(ESRCH); break; }
     int      sig        = (int)r1;
     static int pkill_log = 0;
-    if (pkill_log++ < 20 || lunaria_env("LUNARIA_TRACE_SIG"))
+    if (pkill_log++ < 20 || LUNARIA_ENV("LUNARIA_TRACE_SIG"))
       fprintf(stderr, "[pthread_kill] target=0x%08x sig=%d lr=0x%08x sender=%u\n",
               target_tid, sig, lr, g_current_tid);
 
@@ -55858,7 +56137,7 @@ fputws_done:
         break;
       }
       ArmThread *target = thread_slot_by_tid(target_tid);
-      if (lunaria_env("LUNARIA_TRACE_SIG"))
+      if (LUNARIA_ENV("LUNARIA_TRACE_SIG"))
         fprintf(stderr, "[pthread_kill] route target=%u slot=%d finished=%d running=%d dvm_attached=%d dvm_tid=%u\n",
                 target_tid, target ? 1 : 0, target ? (int)target->finished : -1, target ? (int)target->running : -1,
                 target_tid < 4096 ? (int)g_dvm_native_stacks[target_tid].attached : -1, (unsigned)g_dvm_guest_tid);
@@ -55927,7 +56206,8 @@ fputws_done:
      * action/mask here use the kernel structure, not libc's sigaction. */
     if ((ctx.is_arm64 && (nr==19u || nr==20u || nr==21u || nr==22u ||
                           (nr>=26u && nr<=28u) || nr==47u || nr==50u || nr==55u || nr==129u || nr==63u || nr==64u || nr==57u || nr==90u ||
-                          nr==131u || nr==134u || nr==135u || nr==232u || nr==233u || nr==34u || nr==38u)) ||
+                          nr==131u || nr==134u || nr==135u || nr==232u || nr==233u || nr==34u || nr==38u ||
+                          nr==93u || nr==117u || nr==167u || nr==260u)) ||
         (!ctx.is_arm64 && (nr==352u || nr==95u || nr==133u || nr==207u || nr==3u || nr==4u || nr==6u || nr==184u ||
                            nr==90u || nr==91u || nr==125u || nr==192u || nr==219u || nr==220u || nr==323u || nr==329u ||
                            nr==37u || nr==174u || nr==175u || nr==268u ||
@@ -55972,6 +56252,12 @@ fputws_done:
       else if (nr == 101u) nr = 162u; /* nanosleep */
       else if (nr == 115u) nr = 265u; /* clock_nanosleep */
       else if (nr == 124u) nr = 158u; /* sched_yield */
+      else if (nr == 220u && !(g_svc_args64[1] & 0x100ull /* CLONE_VM */)) {
+        /* clone() without CLONE_VM is fork(): a new process, not a thread.  The
+         * flags' low byte is the exit signal (SIGCHLD for fork(2)). */
+        dispatch_svc_general(ctx, SVC_FORK, regs);
+        break;
+      }
       else if (nr == 220u) {
         if (uint32_t eva = errno_va(ctx, g_current_tid))
           ctx.mem.write32(eva, guest_errno_word(ENOSYS));
@@ -56096,7 +56382,7 @@ fputws_done:
       /* Named operations only; see the raw svc#0 path above for why an
        * unimplemented one must not be answered with a wake. */
       if (!futex_op_implemented(cmd)) {
-        if (lunaria_env("LUNARIA_TRACE_FUTEX"))
+        if (LUNARIA_ENV("LUNARIA_TRACE_FUTEX"))
           fprintf(stderr, "[futex] unimplemented op %u uaddr=0x%llx "
                           "tid=%u lr=0x%08x — ENOSYS\n", cmd,
                   (unsigned long long)fu_uaddr, g_current_tid, lr);
@@ -56135,7 +56421,7 @@ fputws_done:
                           "tokens=%u tid=%u lr=0x%08x\n", (unsigned long long)fu_uaddr,
                   ctx.mem.read32(fu_uaddr),
                   nwake, tokens, g_current_tid, lr);
-        if (lunaria_env("LUNARIA_TRACE_FUTEX")) {
+        if (LUNARIA_ENV("LUNARIA_TRACE_FUTEX")) {
           static uint64_t wk = 0;
           if (wk < 256)
             fprintf(stderr, "[futex] WAKE cmd=%u uaddr=0x%llx word=0x%x nwake=%u tid=%u tokens=%u (#%llu)\n",
@@ -56222,7 +56508,7 @@ fputws_done:
         futex_wait_addr_remove(fu_uaddr);
       } else if (ctx_innermost_is_cb()) {
         /* See the raw svc#0 path: a callback parks in its own record. */
-        if (lunaria_env("LUNARIA_TRACE_MAINWAIT")) {
+        if (LUNARIA_ENV("LUNARIA_TRACE_MAINWAIT")) {
           static std::set<GuestVA> seen;
           static int shown = 0;
           if (shown < 300 && seen.insert(fu_uaddr).second) {
@@ -56271,7 +56557,7 @@ fputws_done:
       }
       if (changed) {
         static uint64_t woken = 0;
-        if (lunaria_env("LUNARIA_TRACE_FUTEX") && woken < 64)
+        if (LUNARIA_ENV("LUNARIA_TRACE_FUTEX") && woken < 64)
           fprintf(stderr, "[futex] WAIT woken uaddr=0x%llx (#%llu)\n",
                   (unsigned long long)fu_uaddr, (unsigned long long)woken);
         ++woken;
@@ -56279,7 +56565,7 @@ fputws_done:
         break;
       }
       static uint64_t timed = 0;
-      if (lunaria_env("LUNARIA_TRACE_FUTEX") && timed < 256)
+      if (LUNARIA_ENV("LUNARIA_TRACE_FUTEX") && timed < 256)
         fprintf(stderr, "[futex] WAIT timeout uaddr=0x%llx val=%" PRIu64 " tid=%u (#%llu)\n",
                 (unsigned long long)fu_uaddr, r3, g_current_tid,
                 (unsigned long long)timed);
@@ -56415,7 +56701,7 @@ fputws_done:
     GuestVA handle = sysprop_exists(ctx, name)
                      ? sysprop_find_or_create(ctx, name)
                      : 0;
-    if (lunaria_env("LUNARIA_TRACE_PROP"))
+    if (LUNARIA_ENV("LUNARIA_TRACE_PROP"))
       fprintf(stderr, "[prop] find %s -> %s\n", name ? name : "(null)", handle ? "found" : "absent");
     if (ctx.is_arm64) ret64(handle);
     else ret32((uint32_t)handle);
@@ -56537,7 +56823,7 @@ fputws_done:
     const GuestVA dtor = ctx.is_arm64 ? g_svc_args64[1] : (GuestVA)r1;
     if (dtor) g_tls_dtor[key] = dtor;
     else      g_tls_dtor.erase(key);
-    if (lunaria_env("LUNARIA_TRACE_TLS")) {
+    if (LUNARIA_ENV("LUNARIA_TRACE_TLS")) {
       fprintf(stderr, "[tls] create key=%u tid=%u lr=0x%08x\n",
               key, g_current_tid, lr);
       GuestVA fp = ctx.is_arm64 ? g_svc_fp64 : 0;
@@ -56559,7 +56845,7 @@ fputws_done:
       ret32(22u /* EINVAL */);
       break;
     }
-    if (lunaria_env("LUNARIA_TRACE_TLS"))
+    if (LUNARIA_ENV("LUNARIA_TRACE_TLS"))
       fprintf(stderr, "[tls] delete key=%" PRIu64 " tid=%u lr=0x%08x\n",
               r0, g_current_tid, lr);
     g_tls_key_used[key] = false;
@@ -56589,7 +56875,7 @@ fputws_done:
     // The main TLS storage retains its reserved internal key 1.
     uint32_t tid = g_current_tid ? g_current_tid : 1u;
     GuestVA val = ctx.is_arm64 ? g_svc_args64[1] : (GuestVA)r1;
-    if (lunaria_env("LUNARIA_TRACE_TLS"))
+    if (LUNARIA_ENV("LUNARIA_TRACE_TLS"))
       fprintf(stderr, "[tls] set key=%" PRIu64 " val=0x%llx tid=%u (cur=%u) lr=0x%08x\n",
               r0, (unsigned long long)val, tid, g_current_tid, lr);
     g_tls[ {tid, key}] = val;
@@ -56622,7 +56908,7 @@ fputws_done:
     if (it == g_tls.end() && tid == 1u)
       it = g_tls.find({0u, key});
     GuestVA val = it != g_tls.end() ? it->second : 0u;
-    if (!val && lunaria_env("LUNARIA_TRACE_TLS"))
+    if (!val && LUNARIA_ENV("LUNARIA_TRACE_TLS"))
       fprintf(stderr, "[tls] get MISS key=%" PRIu64 " tid=%u (cur=%u) lr=0x%08x\n",
               r0, tid, g_current_tid, lr);
     if (ctx.is_arm64) ret64(val);
@@ -56675,7 +56961,7 @@ fputws_done:
     }
     uint32_t consumed = avail_in  - zs->avail_in;
     uint32_t produced = avail_out - zs->avail_out;
-    if (lunaria_env("LUNARIA_TRACE_READ")) {
+    if (LUNARIA_ENV("LUNARIA_TRACE_READ")) {
       static unsigned reports = 0;
       if (reports++ < 256)
         fprintf(stderr, "[inflate] stream=%llx out=%llx input=%u used=%u "
@@ -57337,7 +57623,7 @@ fputws_done:
   case SVC_LOG_VPRINT: {
     const char *tag = ctx.is_arm64 ? ctx.mem.cstr(g_svc_args64[1]) : ctx.mem.cstr(r1);
     const char *fmt = ctx.is_arm64 ? ctx.mem.cstr(g_svc_args64[2]) : ctx.mem.cstr(r2);
-    if (lunaria_env("LUNARIA_TRACE_LOG")) {
+    if (LUNARIA_ENV("LUNARIA_TRACE_LOG")) {
       fprintf(stderr, "[log_vprint] prio=%" PRIu64 " tag=%#" PRIx64 " fmt=%#" PRIx64 " va=%#" PRIx64 " lr=%#x fmt_str=%s\n",
               r0, r1, r2, r3, lr, fmt ? fmt : "(null)");
     }
@@ -57463,7 +57749,7 @@ fputws_done:
         if (sl) path = sl;      /* "file://host/path" -> "/path" */
       }
     }
-    if (lunaria_env("LUNARIA_TRACE_OPEN"))
+    if (LUNARIA_ENV("LUNARIA_TRACE_OPEN"))
       fprintf(stderr, "[access] %s mode=%d -> %d\n", path ? path : "(null)", (int)r1,
               path ? luna_file_access(path, (int)r1) : -1);
     if (path && strstr(path, "Managed") && strstr(path, ".dll"))
@@ -57544,7 +57830,7 @@ fputws_done:
       arm_lock_relock(depth);
       errno = e;
     }
-    if (lunaria_env("LUNARIA_TRACE_FILE")) {
+    if (LUNARIA_ENV("LUNARIA_TRACE_FILE")) {
       char lp[96] = {0}, proc[64];
       if (luna_os_fd_path((int)r0, lp, sizeof lp) != 0) lp[0] = '\0';
       fprintf(stderr, "[pread] fd=%d cnt=%zu off=%lld -> %zd errno=%d tid=%u "
@@ -57596,7 +57882,7 @@ fputws_done:
       arm_lock_relock(depth);
       errno = e;
     }
-    if (lunaria_env("LUNARIA_TRACE_FILE")) {
+    if (LUNARIA_ENV("LUNARIA_TRACE_FILE")) {
       char lp[96] = {0}, proc[64];
       if (luna_os_fd_path((int)r0, lp, sizeof lp) != 0) lp[0] = '\0';
       fprintf(stderr, "[pread64] fd=%d buf=0x%llx cnt=%zu off=%llu -> %zd "
@@ -57685,7 +57971,7 @@ fputws_done:
         ArmLockDropped unlocked;
         p = fgets(dst, lim, f);
       }
-      if (p && lunaria_env("LUNARIA_TRACE_PROC") &&
+      if (p && LUNARIA_ENV("LUNARIA_TRACE_PROC") &&
           guest_pid() != GUEST_TID_BASE) {
         static unsigned helper_fgets_logs = 0;
         if (helper_fgets_logs++ < 768u)
@@ -57763,7 +58049,7 @@ fputws_done:
       const char *subst = synthetic_proc_path(path);
       if (!subst) {
         static int blocked = 0;
-        if (blocked++ < 16 || lunaria_env("LUNARIA_TRACE_DIR"))
+        if (blocked++ < 16 || LUNARIA_ENV("LUNARIA_TRACE_DIR"))
           fprintf(stderr, "[opendir] no synthetic /proc for %s\n",
                   path);
         if (uint32_t eva = errno_va(ctx, g_current_tid))
@@ -57777,7 +58063,7 @@ fputws_done:
     if (d) {
       uint32_t idx = g_dir_next++;
       g_dir_tab[idx] = {d, arm_malloc(ctx, 19 + 256), {}, 0};
-      if (lunaria_env("LUNARIA_TRACE_DIR"))
+      if (LUNARIA_ENV("LUNARIA_TRACE_DIR"))
         fprintf(stderr, "[opendir] %s -> host dir\n", path);
       ret32(idx);
       break;
@@ -57786,14 +58072,14 @@ fputws_done:
     std::vector<std::pair<std::string,bool>> entries;
     if (path && apk_path_list_dir(path, entries)) {
       uint32_t idx = g_dir_next++;
-      if (lunaria_env("LUNARIA_TRACE_DIR"))
+      if (LUNARIA_ENV("LUNARIA_TRACE_DIR"))
         fprintf(stderr, "[opendir] %s -> apk (%zu entries)\n",
                 path, entries.size());
       g_dir_tab[idx] = {nullptr, arm_malloc(ctx, 19 + 256), std::move(entries), 0};
       ret32(idx);
       break;
     }
-    if (lunaria_env("LUNARIA_TRACE_DIR"))
+    if (LUNARIA_ENV("LUNARIA_TRACE_DIR"))
       fprintf(stderr, "[opendir] %s -> FAILED (errno=%d)\n",
               path ? path : "(null)", errno);
     ret32(0);
@@ -57811,7 +58097,7 @@ fputws_done:
     }
     uint32_t idx = g_dir_next++;
     g_dir_tab[idx] = {d, arm_malloc(ctx, 19 + 256), {}, 0};
-    if (lunaria_env("LUNARIA_TRACE_DIR"))
+    if (LUNARIA_ENV("LUNARIA_TRACE_DIR"))
       fprintf(stderr, "[fdopendir] fd=%d -> dir=%u\n", fd, idx);
     ret32(idx);
     break;
@@ -57830,14 +58116,21 @@ fputws_done:
         ret32(0);
         break;
       }
-      memset(ctx.mem.ptr(va), 0, 19 + 256);
-      uint64_t ino = (uint64_t)e->d_ino;
-      std::memcpy(ctx.mem.ptr(va), &ino, 8);
-      uint16_t reclen = (uint16_t)(19u + strlen(e->d_name) + 1u);
-      std::memcpy(ctx.mem.ptr(va + 16), &reclen, 2);
-      *ctx.mem.ptr(va + 18) = e->d_type;
-      strncpy((char*)ctx.mem.ptr(va + 19), e->d_name, 255);
-      if (lunaria_env("LUNARIA_TRACE_DIR"))
+      /* Write exactly what the reader looks at: ino, off, reclen, type and the
+       * NUL-terminated name.  Zeroing the whole 275-byte record and padding the
+       * name out to 255 bytes cost more than the directory read itself. */
+      const size_t nlen = strnlen(e->d_name, 255);
+      uint8_t *dp = ctx.mem.ptr(va);
+      const uint64_t ino = (uint64_t)e->d_ino;
+      const uint64_t off = 0;
+      const uint16_t reclen = (uint16_t)(19u + nlen + 1u);
+      std::memcpy(dp, &ino, 8);
+      std::memcpy(dp + 8, &off, 8);
+      std::memcpy(dp + 16, &reclen, 2);
+      dp[18] = e->d_type;
+      std::memcpy(dp + 19, e->d_name, nlen);
+      dp[19 + nlen] = 0;
+      if (LUNARIA_ENV("LUNARIA_TRACE_DIR"))
         fprintf(stderr, "[readdir] host \"%s\" va=0x%08x\n", e->d_name, va);
       retptr(va);
       break;
@@ -57858,7 +58151,7 @@ fputws_done:
     }
     *ctx.mem.ptr(va + 18) = ent.second ? (uint8_t)LUNA_DT_DIR : (uint8_t)LUNA_DT_REG;
     strncpy((char*)ctx.mem.ptr(va + 19), ent.first.c_str(), 255);
-    if (lunaria_env("LUNARIA_TRACE_DIR"))
+    if (LUNARIA_ENV("LUNARIA_TRACE_DIR"))
       fprintf(stderr, "[readdir] apk #%zu \"%s\" type=%s va=0x%08x tid=%u\n",
               it->second.apk_idx, ent.first.c_str(),
               ent.second ? "dir" : "reg", va, g_current_tid);
@@ -57917,7 +58210,7 @@ fputws_done:
       for (int i = 0; i < 8; ++i)    /* d8..d15 */
         ctx.mem.write64(env + 128u + (GuestVA)i * 8u,
                         j->GetVector((size_t)(8 + i))[0]);
-      if (lunaria_env("LUNARIA_TRACE_LONGJMP"))
+      if (LUNARIA_ENV("LUNARIA_TRACE_LONGJMP"))
         fprintf(stderr, "[setjmp] env=0x%llx lr=0x%llx sp=0x%llx "
                         "mask=%d tid=%u\n", (unsigned long long)env,
                 (unsigned long long)j->GetRegister(30),
@@ -57969,7 +58262,7 @@ fputws_done:
       j->SetRegister(30, ret_pc);
       j->SetRegister(0, val);
       j->SetPC(ret_pc);
-      if (lunaria_env("LUNARIA_TRACE_LONGJMP"))
+      if (LUNARIA_ENV("LUNARIA_TRACE_LONGJMP"))
         fprintf(stderr, "[longjmp] env=0x%llx val=%llu -> pc=0x%llx "
                         "sp=0x%llx tid=%u\n", (unsigned long long)env,
                 (unsigned long long)val, (unsigned long long)ret_pc,
@@ -57987,7 +58280,7 @@ fputws_done:
       regs[14] = ctx.mem.read32(r0 + 40);
       if (ctx.mem.read32(r0 + 44))
         signal_mask_store(g_current_tid, ctx.mem.read32(r0 + 48));
-      if (lunaria_env("LUNARIA_TRACE_LONGJMP"))
+      if (LUNARIA_ENV("LUNARIA_TRACE_LONGJMP"))
         fprintf(stderr, "[longjmp] env=0x%08" PRIx64 " val=%" PRIu64 " -> restored lr=0x%08x sp=0x%08" PRIx64 " "
                         "(called from lr=0x%08x)\n",
                 r0, r1?r1:1u, lr, regs[13], caller_lr);
@@ -58077,7 +58370,7 @@ fputws_done:
     }
     /* LUNARIA_MUTEX_PROF: which mutexes reach the handler (the inline stub
      * answers the uncontended ones), by address, word and caller. */
-    if (static const bool prof = lunaria_env("LUNARIA_MUTEX_PROF") != nullptr; prof) {
+    if (static const bool prof = LUNARIA_ENV("LUNARIA_MUTEX_PROF") != nullptr; prof) {
       static std::map<std::tuple<GuestVA,uint32_t,uint32_t>, uint64_t> hist;
       static uint64_t total;
       ++hist[{mva, guest_mutex_load(ctx.mem, mva) >> 24, (uint32_t)lr}];
@@ -58181,7 +58474,7 @@ fputws_done:
             if (mtrace_addr(mva))
               fprintf(stderr, "[mtrace] park   mutex=0x%llx tid=%u\n",
                       (unsigned long long)mva, g_current_tid);
-            if (lunaria_env("LUNARIA_TRACE_PARK")) {
+            if (LUNARIA_ENV("LUNARIA_TRACE_PARK")) {
               static std::set<std::pair<GuestVA, uint32_t>> seen;
               if (seen.size() < 200 && seen.insert({mva, g_current_tid}).second) {
                 const uint32_t ow = (w & 0xffu) ? ((w & 0xffu) - 1u) : 0u;
@@ -58514,7 +58807,7 @@ fputws_done:
       cs->last_sig_lr  = lr;
       cs->last_sig_ns  = host_mono_ns();
     }
-    if (lunaria_env("LUNARIA_TRACE_COND"))
+    if (LUNARIA_ENV("LUNARIA_TRACE_COND"))
       fprintf(stderr, "[cond] %s cond=0x%llx state=0x%08x waiters=%u "
                       "tid=%u lr=0x%08x\n", all ? "broadcast" : "signal",
               (unsigned long long)cva, cond_state_load(ctx.mem, cva),
@@ -58785,7 +59078,7 @@ fputws_done:
     if (t->finished) {
       for (auto it = g_tls.begin(); it != g_tls.end();)
         it = (it->first.first == tid) ? g_tls.erase(it) : std::next(it);
-      g_egl_tid_ctx.erase(tid);
+      egl_tid_ctx_erase(tid);
       thread_retire(tid);
     }
     ret32(0);
@@ -58850,7 +59143,7 @@ fputws_done:
     }
     /* The value the thread produced, which pthread_join hands back. */
     const uint64_t value = target ? target->exit_value : 0;
-    if (lunaria_env("LUNARIA_TRACE_JOIN"))
+    if (LUNARIA_ENV("LUNARIA_TRACE_JOIN"))
       fprintf(stderr, "[join] tid=%u joins tid=%u handle=0x%llx retval_ptr=0x%llx -> value=0x%llx "
                       "(slot %s, finished=%d running=%d detached=%d)\n",
               g_current_tid, target_tid, (unsigned long long)argp(0), (unsigned long long)retval_ptr,
@@ -58864,7 +59157,7 @@ fputws_done:
       // The id becomes available again, so drop everything keyed by it.
       for (auto it = g_tls.begin(); it != g_tls.end();)
         it = (it->first.first == target_tid) ? g_tls.erase(it) : std::next(it);
-      g_egl_tid_ctx.erase(target_tid);
+      egl_tid_ctx_erase(target_tid);
       thread_retire(target_tid);
     }
     ret32(0);
@@ -58998,7 +59291,7 @@ fputws_done:
       until_ns = host_mono_ns() + (uint64_t)delta_ns;
     }
 
-    if (lunaria_env("LUNARIA_TRACE_COND"))
+    if (LUNARIA_ENV("LUNARIA_TRACE_COND"))
       fprintf(stderr, "[cond] wait cond=0x%llx mutex=0x%llx seq=0x%08x "
                       "waiters=%u tid=%u lr=0x%08x%s\n",
               (unsigned long long)cond, (unsigned long long)mutex, seq,
@@ -59602,7 +59895,7 @@ fputws_done:
       fprintf(stderr, "[mkdir] FAILED %s mode=0%" PRIo64 " errno=%d (%s)\n",
               path ? path : "(null)", r1, path ? errno : 0,
               path ? strerror(errno) : "bad path");
-    else if (rc == 0 && lunaria_env("LUNARIA_TRACE_DIR"))
+    else if (rc == 0 && LUNARIA_ENV("LUNARIA_TRACE_DIR"))
       fprintf(stderr, "[mkdir] %s tid=%u\n", path, g_current_tid);
     if (rc<0) arm_set_errno(ctx,errno);
     ret32((uint32_t)rc);
@@ -59718,7 +60011,7 @@ fputws_done:
         break;
       }
       const ptrdiff_t answered = synth_proc_readlink(path, buffer, capacity);
-      if (lunaria_env("LUNARIA_TRACE_PROC"))
+      if (LUNARIA_ENV("LUNARIA_TRACE_PROC"))
         fprintf(stderr, "[proc] readlink %s -> %.*s%s (%td, errno=%d)\n", path,
                 answered > 0 ? (int)answered : 0, answered > 0 ? buffer : "",
                 answered < 0 ? "<error>" : "", answered, answered < 0 ? errno : 0);
@@ -60119,7 +60412,7 @@ fputws_done:
     g_regex_tab[preg] = rx;
     if (ctx.is_arm64) ctx.mem.write64(preg + 8, (uint64_t)rx->re_nsub);
     else              ctx.mem.write32((uint32_t)preg + 4, (uint32_t)rx->re_nsub);
-    if (lunaria_env("LUNARIA_TRACE_REGEX"))
+    if (LUNARIA_ENV("LUNARIA_TRACE_REGEX"))
       fprintf(stderr, "[regex] compile \"%s\" cflags=0x%x nsub=%zu\n",
               pat, cflags, rx->re_nsub);
     ret32(0);
@@ -60184,7 +60477,7 @@ fputws_done:
       }
     }
     rc = regex_guest_error(rc);
-    if (lunaria_env("LUNARIA_TRACE_REGEX"))
+    if (LUNARIA_ENV("LUNARIA_TRACE_REGEX"))
       fprintf(stderr, "[regex] exec \"%.80s\" -> %d\n", str, rc);
     ret32((uint32_t)rc);
     break;
@@ -60315,7 +60608,7 @@ fputws_done:
     for (size_t i = 0; i < kept.size(); ++i)
       guest_net::put_ptr(ctx, arr + (uint32_t)i * W, guest_net::guest_ptr(ctx, kept[i]));
     store_ptr(namelist, guest_net::guest_ptr(ctx, arr));
-    if (lunaria_env("LUNARIA_TRACE_DIR"))
+    if (LUNARIA_ENV("LUNARIA_TRACE_DIR"))
       fprintf(stderr, "[scandir] %s -> %zu entries\n", path, kept.size());
     ret32((uint32_t)kept.size());
     break;
@@ -61190,7 +61483,7 @@ pv_done:
 
 #ifndef _WIN32
     /* The process's first thread forks a process of its own (see HostChild). */
-    if (ctx.is_arm64 && g_svc_jit64 && g_current_tid == 0 && !lunaria_env("LUNARIA_FORK_THREAD")) {
+    if (ctx.is_arm64 && g_svc_jit64 && g_current_tid == 0 && !LUNARIA_ENV("LUNARIA_FORK_THREAD")) {
       const uint32_t parent_guest = GUEST_TID_BASE;
       const pid_t parent_host = getpid();
       fflush(NULL);
@@ -61413,6 +61706,20 @@ pv_done:
     const uint32_t parent_pid = guest_pid();
 
 #ifndef _WIN32
+    /* The host parent of a fork child, traced by it: a tracer waits on its tracee's stops. */
+    if (g_host_fork_child && pid > 0 && (uint32_t)pid == GUEST_PPID && guest_ptrace_is_tracee((uint32_t)pid)) {
+      int st = 0;
+      for (;;) {
+        if (guest_ptrace_wait_event((uint32_t)pid, g_host_parent_pid, &st)) {
+          if (status_va) ctx.mem.write32(status_va, (uint32_t)st);
+          ret32((uint32_t)pid);
+          break;
+        }
+        if (options & GUEST_WNOHANG) { ret32(0); break; }
+        if (!guest_svc_retry_after_ns(10'000'000)) break;   /* parked: the SVC runs again */
+      }
+      break;
+    }
     /* A child made by the host's fork(): its status is the host's. */
     {
       HostChild *hc = nullptr;
@@ -63391,40 +63698,32 @@ mbsrtowcs_done:
     std::string host;
     uint64_t host_len = 0;
     const char *via = nullptr;
-    bool have_host = false;
+    bool have_host;
+    bool opened;
+    GuestAsset asset;
     {
       ArmLockDropped unlock_for_asset;
       have_host = aasset_resolve_host(namebuf, host, host_len, &via);
+      /* Absolute names have no archive entries. A failed filesystem lookup
+       * already checked every candidate for that name. */
+      opened = have_host || (namebuf[0] != '/' &&
+                             aasset_load_bytes(namebuf, asset.data, &via));
     }
 
-    GuestAsset asset;
+    if (!opened) {
+      if (LUNARIA_ENV("LUNARIA_TRACE_ASSET"))
+        fprintf(stderr, "[AAsset] open MISS %s\n", namebuf);
+      ret32(0);
+      break;
+    }
     if (have_host) {
       asset.host_path = std::move(host);
       asset.length = host_len;
       asset.pos = 0;
       asset.buf_va = 0;
     } else {
-      std::vector<uint8_t> data;
-      bool ok;
-      {
-        ArmLockDropped unlock_for_asset;
-        if (have_host) {
-          ok = asset_bridge::read_host_regular(host, data);
-          if (ok && !via) via = "fs";
-        } else {
-          ok = aasset_load_bytes(namebuf, data, &via);
-        }
-      }
-      if (!ok) {
-        if (lunaria_env("LUNARIA_TRACE_ASSET"))
-          fprintf(stderr, "[AAsset] open MISS %s\n", namebuf);
-        ret32(0);
-        break;
-      }
-      asset.data = std::move(data);
       asset.length = asset.data.size();
       asset.pos = 0;
-      asset.host_path = have_host ? std::move(host) : std::string();
     }
 
     /* Record the package span when there is one, so
@@ -63445,7 +63744,7 @@ mbsrtowcs_done:
     const size_t reported = (size_t)asset.length;
     const char *how = asset.data.empty() ? "fd-defer" : "buffered";
     g_assets[handle] = std::move(asset);
-    if (lunaria_env("LUNARIA_TRACE_ASSET"))
+    if (LUNARIA_ENV("LUNARIA_TRACE_ASSET"))
       fprintf(stderr, "[AAsset] open %s via %s -> handle 0x%x (%zu bytes, %s)\n",
               namebuf, via ? via : "?", handle, reported, how);
     ret32(handle);
@@ -63619,7 +63918,7 @@ mbsrtowcs_done:
     auto it = g_assets.find(r0);
     if (it != g_assets.end()) {
       const GuestAsset &a = it->second;
-      if (a.n_reads && lunaria_env("LUNARIA_TRACE_ASSET"))
+      if (a.n_reads && LUNARIA_ENV("LUNARIA_TRACE_ASSET"))
         fprintf(stderr, "[asset-prof] %s reads=%llu bytes=%.1fMB "
                         "avg=%.1fKB max=%.1fKB read_ms=%.1f\n",
                 a.name.empty() ? "?" : a.name.c_str(),
@@ -64470,7 +64769,7 @@ mbsrtowcs_done:
     uint32_t addr = arm_malloc(ctx, (uint32_t)(uri.size() + 1));
     if (addr) {
       memcpy(ctx.mem.ptr(addr), uri.c_str(), uri.size() + 1);
-      if (lunaria_env("LUNARIA_TRACE_OPEN"))
+      if (LUNARIA_ENV("LUNARIA_TRACE_OPEN"))
         fprintf(stderr, "[mono_escape_uri] %s -> %s\n", inp, uri.c_str());
       ret32(addr);
     } else {
@@ -64499,7 +64798,7 @@ mbsrtowcs_done:
     uint32_t addr = arm_malloc(ctx, (uint32_t)(strlen(fpath) + 1));
     if (addr) {
       memcpy(ctx.mem.ptr(addr), fpath, strlen(fpath) + 1);
-      if (lunaria_env("LUNARIA_TRACE_OPEN"))
+      if (LUNARIA_ENV("LUNARIA_TRACE_OPEN"))
         fprintf(stderr, "[g_filename_from_uri] %s -> %s\n", uri, fpath);
       ret32(addr);
     } else {
@@ -64541,7 +64840,7 @@ mbsrtowcs_done:
       uint32_t addr = arm_malloc(ctx, (uint32_t)(uri.size() + 1));
       if (addr) {
         memcpy(ctx.mem.ptr(addr), uri.c_str(), uri.size() + 1);
-        if (lunaria_env("LUNARIA_TRACE_OPEN"))
+        if (LUNARIA_ENV("LUNARIA_TRACE_OPEN"))
           fprintf(stderr, "[mono_path_norm] %s -> %s\n", inp ? inp : "(null)", uri.c_str());
         ret32(addr);
         break;
@@ -64708,7 +65007,7 @@ mbsrtowcs_done:
     }
     if (ret_handle) {
       ctx.mem.write32(ret_handle, addr);
-      if (lunaria_env("LUNARIA_TRACE_OPEN") && map_log <= 8)
+      if (LUNARIA_ENV("LUNARIA_TRACE_OPEN") && map_log <= 8)
         fprintf(stderr, "[mono_file_map] *handle@%#x = %#x ret=%#x\n",
                 ret_handle, addr, addr);
     }
@@ -64731,7 +65030,7 @@ mbsrtowcs_done:
     uint32_t fn = r1;
     if (!name) break;
 
-    const bool trace = lunaria_env("LUNARIA_TRACE_ICALL") != nullptr;
+    const bool trace = LUNARIA_ENV("LUNARIA_TRACE_ICALL") != nullptr;
 
     if (trace) {
       static int nlog = 0;
@@ -64950,7 +65249,7 @@ mbsrtowcs_done:
       a64_guest_memmove(ctx.mem, got, old_addr, (size_t)old_len);
       if (!a64_is_guest_va(old_addr))
         a64_map_remove(old_addr, old_addr + old_len, /*release=*/true);
-      if (lunaria_env("LUNARIA_TRACE_MMAP"))
+      if (LUNARIA_ENV("LUNARIA_TRACE_MMAP"))
         fprintf(stderr, "[mremap] 0x%llx+%llu -> 0x%llx+%llu\n",
                 (unsigned long long)old_addr, (unsigned long long)old_len,
                 (unsigned long long)got, (unsigned long long)new_len);
@@ -65449,7 +65748,7 @@ mbsrtowcs_done:
       float a = rf(r0);
       float v = kMathF1[svc_no - SVC_MATH_F1_BASE].second(a);
       // Trace sinf/cosf from Unity EulerToQuat (0x20728308..) — root-cause cam.
-      if (lunaria_env("LUNARIA_TRACE_MATH")) {
+      if (LUNARIA_ENV("LUNARIA_TRACE_MATH")) {
         static int nmath = 0;
 
         bool euler_lr = (lr >= 0x20728300u && lr < 0x20728800u);
@@ -65608,9 +65907,10 @@ static void a32_apply_fastmem(Dynarmic::A32::UserConfig &cfg, ArmExecCtx &ctx)
 {
   cfg.fastmem_pointer = (uintptr_t)ctx.mem.host;
   cfg.recompile_on_fastmem_failure = true;
-  const char *xe = lunaria_env("LUNARIA_A32_FASTMEM_EXCLUSIVE");
+  const char *xe = LUNARIA_ENV("LUNARIA_A32_FASTMEM_EXCLUSIVE");
   cfg.fastmem_exclusive_access = !(xe && (xe[0] == '0' || xe[0] == 'n'));
-  cfg.recompile_on_exclusive_fastmem_failure = true;
+  { const char *xr = LUNARIA_ENV("LUNARIA_A64_EXCL_RECOMPILE");
+    cfg.recompile_on_exclusive_fastmem_failure = !(xr && (xr[0] == '0' || xr[0] == 'n')); }
 }
 
 /* A trace at an executed guest PC, not merely a code-cache miss. Packing
@@ -65625,7 +65925,7 @@ static void trace_guest_entry(uint64_t pc_r0, uint64_t r1_r2, uint64_t sp_lr)
           (uint32_t)sp_lr, (uint32_t)(sp_lr >> 32), g_current_tid);
   /* LUNARIA_TRACE_PC_DUMP=<sp offset hex>:<words>: dump guest memory at sp+offset, and
    * one level down when the first word is a pointer (a vector's begin). */
-  if (const char *e = lunaria_env("LUNARIA_TRACE_PC_DUMP")) {
+  if (const char *e = LUNARIA_ENV("LUNARIA_TRACE_PC_DUMP")) {
     unsigned off = 0, words = 8;
     sscanf(e, "%x:%u", &off, &words);
     const uint32_t at = (uint32_t)sp_lr + off;
@@ -65748,7 +66048,7 @@ static void count64_hit(uint64_t index, uint64_t lr, uint64_t d0)
 }
 static void count64_install(void)
 {
-  const char *e = lunaria_env("LUNARIA_COUNT_PC64");
+  const char *e = LUNARIA_ENV("LUNARIA_COUNT_PC64");
   if (!e || !*e) return;
   for (const char *q = e; *q && g_count64_n < COUNT_PC_MAX;) {
     g_count64_addr[g_count64_n++] = strtoull(q, (char **)&q, 16);
@@ -65773,7 +66073,7 @@ public:
   void PreCodeTranslationHook(bool, uint32_t pc, Dynarmic::A32::IREmitter &ir) override {
     static const std::set<uint32_t> trace_pcs = [] {
       std::set<uint32_t> pcs;
-      if (const char *e = lunaria_env("LUNARIA_TRACE_PC")) {
+      if (const char *e = LUNARIA_ENV("LUNARIA_TRACE_PC")) {
         char *dup = strdup(e);
         if (dup) {
           char *save = nullptr;
@@ -65785,7 +66085,7 @@ public:
       return pcs;
     }();
     static const bool counting = [] {
-      const char *e = lunaria_env("LUNARIA_COUNT_PC");
+      const char *e = LUNARIA_ENV("LUNARIA_COUNT_PC");
       if (!e) return false;
       char *dup = strdup(e);
       char *save = nullptr;
@@ -65820,7 +66120,7 @@ public:
       static bool ccov_init = false;
       if (!ccov_init) {
         ccov_init = true;
-        if (const char *e = lunaria_env("LUNARIA_TRACE_CCOV")) {
+        if (const char *e = LUNARIA_ENV("LUNARIA_TRACE_CCOV")) {
           sscanf(e, "%x:%x", &ccov_lo, &ccov_hi);
           ccov_left = 2000;
         }
@@ -65856,7 +66156,7 @@ public:
         fprintf(stderr, "[arm_exec]   r3=0x%08x r4=0x%08x r5=0x%08x r6=0x%08x "
                         "r7=0x%08x r8=0x%08x r9=0x%08x r10=0x%08x r11=0x%08x r12=0x%08x\n",
                 r[3], r[4], r[5], r[6], r[7], r[8], r[9], r[10], r[11], r[12]);
-        if (lunaria_env("LUNARIA_TRACE_PROCESS")) {
+        if (LUNARIA_ENV("LUNARIA_TRACE_PROCESS")) {
           /* The caller's handler-table walk: object r4 holds the object
            * array at +164 and a table owner at +176 whose +52 is the
            * handler table, indexed by the cursor at +60. */
@@ -65968,7 +66268,7 @@ public:
     // LUNARIA_WATCH_EXEC: comma-separated guest VAs — log when the JIT first compiles the instruction at that address (i.
     static const std::vector<uint32_t> exec_watch = [] {
       std::vector<uint32_t> w;
-      if (const char *e = lunaria_env("LUNARIA_WATCH_EXEC")) {
+      if (const char *e = LUNARIA_ENV("LUNARIA_WATCH_EXEC")) {
         char *dup = strdup(e);
         for (char *tok = strtok(dup, ","); tok; tok = strtok(nullptr, ","))
           w.push_back((uint32_t)strtoul(tok, nullptr, 0));
@@ -65985,7 +66285,7 @@ public:
                 va, (uint32_t)r[14], (uint32_t)r[0], (uint32_t)r[1],
                 (uint32_t)r[2], (uint32_t)r[3], (uint32_t)r[4],
                 (uint32_t)r[11], (uint32_t)r[13]);
-        if (lunaria_env("LUNARIA_WATCH_EXEC_MEM")) {
+        if (LUNARIA_ENV("LUNARIA_WATCH_EXEC_MEM")) {
           const unsigned slots[] = {0u, 4u, 13u};
           for (unsigned index = 0; index < 3; ++index) {
             const unsigned slot = slots[index];
@@ -66300,7 +66600,7 @@ public:
       if (jit) jit->HaltExecution();
     }
   }
-  bool trace_svcs = (lunaria_env("LUNARIA_TRACE_SVC") != nullptr);
+  bool trace_svcs = (LUNARIA_ENV("LUNARIA_TRACE_SVC") != nullptr);
   int  trace_svc_count = 0;
 
   void InterpreterFallback(uint32_t pc, size_t n) override {
@@ -66386,7 +66686,7 @@ public:
           fprintf(stderr, "\n");
         }
         // libunity texture upload: +0x4b7c94 bx r12 with r12 from [r6+0x184/0x194].
-        if (lunaria_env("LUNARIA_TRACE_TEXCB") && jit) {
+        if (LUNARIA_ENV("LUNARIA_TRACE_TEXCB") && jit) {
           uint32_t lr = jit->Regs()[14] & ~1u;
           if (lr >= 0x20865080u && lr <= 0x20865094u) {
             auto &r = jit->Regs();
@@ -66514,7 +66814,7 @@ public:
       pc_ring[pc_ring_pos++ & 63] = p;
       if ((p & ~1u) < TRAMP_BASE) code_ring[code_ring_pos++ & 63] = p;
       // LUNARIA_CATCH_NULL_BLK: when a block's successor is 0 (branch to null), the block that just ran is the culprit.
-      if ((p & ~1u) < 0x1000u && lunaria_env("LUNARIA_CATCH_NULL_BLK")) {
+      if ((p & ~1u) < 0x1000u && LUNARIA_ENV("LUNARIA_CATCH_NULL_BLK")) {
         static int cnb = 0;
         if (cnb++ < 4) {
           fprintf(stderr, "[catchnull] successor=0x%08x  culprit-block-entry=0x%08x\n",
@@ -66538,7 +66838,7 @@ public:
       static int enter_n = -1, enter_hits = 0;
       if (enter_n < 0) {
         enter_n = 0;
-        if (const char *e = lunaria_env("LUNARIA_TRACE_ENTER")) {
+        if (const char *e = LUNARIA_ENV("LUNARIA_TRACE_ENTER")) {
           char tmp[256];
           snprintf(tmp, sizeof tmp, "%s", e);
           for (char *t = strtok(tmp, ","); t && enter_n < 8; t = strtok(nullptr, ","))
@@ -66563,7 +66863,7 @@ public:
       static int re_n = 0, re_init = 0;
       if (!re_init) {
         re_init = 1;
-        if (const char *e = lunaria_env("LUNARIA_TRACE_RANGE_ENTER"))
+        if (const char *e = LUNARIA_ENV("LUNARIA_TRACE_RANGE_ENTER"))
           sscanf(e, "%x:%x", &re_lo, &re_hi);
       }
       if (re_hi) {
@@ -66586,7 +66886,7 @@ public:
       }
     }
 
-    static const bool trace_jitinit = lunaria_env("LUNARIA_TRACE_JITINIT") != nullptr;
+    static const bool trace_jitinit = LUNARIA_ENV("LUNARIA_TRACE_JITINIT") != nullptr;
     if (trace_jitinit && jit) {
       uint32_t pc15 = jit->Regs()[15] & ~1u;
       if (pc15 == 0x2013407cu) { /* mono_jit_init_version entry */
@@ -66597,7 +66897,7 @@ public:
       }
     }
     // LUNARIA_TRACE_EXC self-test: mono_jit_init_version (a libmono export) is watched here via AddTicks PC sampling.
-    static const bool trace_exc = lunaria_env("LUNARIA_TRACE_EXC") != nullptr;
+    static const bool trace_exc = LUNARIA_ENV("LUNARIA_TRACE_EXC") != nullptr;
     if (trace_exc && jit) {
       static uint32_t va_mjiv = ~0u;
       if (va_mjiv == ~0u) {
@@ -66613,7 +66913,7 @@ public:
       }
     }
     // LUNARIA_TRACE_IL2CPP: log each real entry to il2cpp_init (guest 0x008c2864) to confirm whether the engine re-enters.
-    static const bool trace_il2cpp = lunaria_env("LUNARIA_TRACE_IL2CPP") != nullptr;
+    static const bool trace_il2cpp = LUNARIA_ENV("LUNARIA_TRACE_IL2CPP") != nullptr;
     if (trace_il2cpp && jit) {
       uint32_t pc15 = jit->Regs()[15] & ~1u;
       if (pc15 == 0x008c2864u) {
@@ -66624,7 +66924,7 @@ public:
       }
     }
     // LUNARIA_TRACE_MUTEX: log entry to il2cpp os::FastMutex::Lock (guest 0x8bcd7c) with caller lr and the mutex pointer (r1).
-    static const bool trace_mutex = lunaria_env("LUNARIA_TRACE_MUTEX") != nullptr;
+    static const bool trace_mutex = LUNARIA_ENV("LUNARIA_TRACE_MUTEX") != nullptr;
     if (trace_mutex && jit) {
       uint32_t pc15 = jit->Regs()[15] & ~1u;
       // Catch the block right after the entry pushes regs + calls the tid helper (0x8bcd90).
@@ -66656,7 +66956,7 @@ public:
       static bool pcr_init = false;
       if (!pcr_init) {
         pcr_init = true;
-        if (const char *e = lunaria_env("LUNARIA_TRACE_PCRANGE")) {
+        if (const char *e = LUNARIA_ENV("LUNARIA_TRACE_PCRANGE")) {
           sscanf(e, "%x:%x", &pcr_lo, &pcr_hi);
           pcr_left = 1200; /* cap output */
         }
@@ -67186,7 +67486,7 @@ static void schedule_threads(uint64_t slice) {
       g_sched_ticks_total += cb.ticks;
       tw.total_ns    += slice_elapsed_ns;
       ++tw.slices;
-      if (lunaria_env("LUNARIA_SLICE_DETAIL")) slice_report();
+      if (LUNARIA_ENV("LUNARIA_SLICE_DETAIL")) slice_report();
       /* A slice that ran out its quantum stopped at an arbitrary instruction:
        * a uniform time sample of guest execution (see pc_histo_add()). */
       if (pc_histo_on() && thr == Dynarmic::HaltReason{})
@@ -67407,7 +67707,7 @@ static void schedule_threads(uint64_t slice) {
 
   {
     static const uint32_t dump_every =
-      (uint32_t)strtoul(lunaria_env("LUNARIA_SCHED_DUMP") ? lunaria_env("LUNARIA_SCHED_DUMP") : "0",
+      (uint32_t)strtoul(LUNARIA_ENV("LUNARIA_SCHED_DUMP") ? LUNARIA_ENV("LUNARIA_SCHED_DUMP") : "0",
                         nullptr, 10);
     static uint32_t pass = 0;
     if (dump_every && (++pass % dump_every) == 0) {
@@ -67448,7 +67748,7 @@ static void schedule_threads(uint64_t slice) {
          * parked in a three-instruction loop is described entirely by
          * the registers that loop reads — pc alone cannot say whether
          * the loop is waiting for something or can never end. */
-        if (t.is_arm64 && lunaria_env("LUNARIA_SCHED_DUMP_REGS")) {
+        if (t.is_arm64 && LUNARIA_ENV("LUNARIA_SCHED_DUMP_REGS")) {
           for (int r = 0; r < 31; r += 4) {
             fprintf(stderr, "[sched]     ");
             for (int k = r; k < r + 4 && k < 31; ++k)
@@ -67458,7 +67758,7 @@ static void schedule_threads(uint64_t slice) {
           }
         }
         // Return-address scan of the parked stack: pc/lr alone only name the blocking primitive.
-        if (!lunaria_env("LUNARIA_SCHED_DUMP_STACK")) continue;
+        if (!LUNARIA_ENV("LUNARIA_SCHED_DUMP_STACK")) continue;
         fprintf(stderr, "[sched]     stack:");
         unsigned shown = 0;
         if (t.is_arm64) {
@@ -67843,7 +68143,7 @@ struct AudioCbIdentity {
      * current — the comparison point when the audio callback's identity
      * is the suspect. */
     static const bool own_identity = [] {
-      const char *e = lunaria_env("LUNARIA_AUDIO_CB_TID");
+      const char *e = LUNARIA_ENV("LUNARIA_AUDIO_CB_TID");
       return !e || strcmp(e, "0") != 0;
     }();
     if (!own_identity) return;
@@ -67917,7 +68217,7 @@ extern "C" void arm_exec_dvm_thread_attach(void)
   if (!tid) return;
   thread_name_set(tid, "DvmThread");
   g_dvm_guest_tid = tid;
-  if (lunaria_env("LUNARIA_TRACE_THREADS")) {
+  if (LUNARIA_ENV("LUNARIA_TRACE_THREADS")) {
     static std::atomic<int> attached{0};
     fprintf(stderr, "[tls] dvm attach tid=%u live=%d\n", tid, ++attached);
   }
@@ -67961,7 +68261,7 @@ extern "C" void arm_exec_dvm_thread_detach(void)
   if (!g_ctx || !g_dvm_guest_tid) return;
   ArmLockGuard locked;
   const uint32_t tid = g_dvm_guest_tid;
-  if (lunaria_env("LUNARIA_TRACE_THREADS")) fprintf(stderr, "[tls] dvm detach tid=%u\n", tid);
+  if (LUNARIA_ENV("LUNARIA_TRACE_THREADS")) fprintf(stderr, "[tls] dvm detach tid=%u\n", tid);
   /* Java-created threads are host pthreads too. Native libraries use their
    * pthread-key destructors to unregister from GC and release TLS state.
    * Run them on the exiting thread while its identity and stack are live. */
@@ -68042,7 +68342,7 @@ static void drive_opensles_callbacks(ArmExecCtx &ctx) {
     const uint64_t queued = sink ? luna_os_audio_queued_frames() :
                             silent_end - silent_played;
     static uint64_t t_calls, t_pass, t_full, t_dry, t_refused, t_queued, t_last;
-    const bool trace_audio = lunaria_env("LUNARIA_TRACE_AUDIO_CLOCK") != nullptr;
+    const bool trace_audio = LUNARIA_ENV("LUNARIA_TRACE_AUDIO_CLOCK") != nullptr;
     if (trace_audio) {
       ++t_pass;
       t_queued += queued;
@@ -68066,7 +68366,7 @@ static void drive_opensles_callbacks(ArmExecCtx &ctx) {
     int16_t pcm[256 * 2];
     /* LUNARIA_AUDIO_SKIP=aaudio,opensl,at: leave a source out of the mix (it
      * still advances, so the guest keeps running) to hear or measure each one. */
-    static const char *skip_env = lunaria_env("LUNARIA_AUDIO_SKIP");
+    static const char *skip_env = LUNARIA_ENV("LUNARIA_AUDIO_SKIP");
     const bool skip_at = skip_env && strstr(skip_env, "at");
     const bool skip_sl = skip_env && strstr(skip_env, "opensl");
     const bool skip_aa = skip_env && strstr(skip_env, "aaudio");
@@ -68105,7 +68405,7 @@ static void drive_opensles_callbacks(ArmExecCtx &ctx) {
     if (sl_short > 0 && sl_short < produced) produced = sl_short;
     /* LUNARIA_TRACE_SLGAP: frames mixed while a playing OpenSL queue is empty
      * (its contribution is silence the other sources then paper over). */
-    if (lunaria_env("LUNARIA_TRACE_SLGAP") && produced) {
+    if (LUNARIA_ENV("LUNARIA_TRACE_SLGAP") && produced) {
       static uint64_t gap_frames = 0, gap_nonotify = 0, gap_notified = 0, gap_waiting = 0,
                       total = 0, last = 0, events = 0;
       total += produced;
@@ -68165,7 +68465,7 @@ static void drive_opensles_callbacks(ArmExecCtx &ctx) {
      * every 5 s one line saying how much of it clipped and who was playing. */
     {
       static FILE *dump = [] {
-        const char *p = lunaria_env("LUNARIA_AUDIO_DUMP");
+        const char *p = LUNARIA_ENV("LUNARIA_AUDIO_DUMP");
         return (p && *p) ? fopen(p, "wb") : nullptr;
       }();
       if (dump) {
@@ -68299,8 +68599,8 @@ static void build_fast_libc_stubs32(ArmExecCtx &ctx) {
                 "a32_fast_code encodes these SVC numbers");
   static_assert(FAST_LIBC32_OFF + sizeof a32_fast_code <= 0x1000u,
                 "stubs must fit the fast stub page");
-  if (lunaria_env("LUNARIA_A32_FASTSTUBS") &&
-      lunaria_env("LUNARIA_A32_FASTSTUBS")[0] == '0') return;
+  if (LUNARIA_ENV("LUNARIA_A32_FASTSTUBS") &&
+      LUNARIA_ENV("LUNARIA_A32_FASTSTUBS")[0] == '0') return;
   const uint32_t base = FAST_MUTEX_PAGE + FAST_LIBC32_OFF;
   for (size_t i = 0; i < sizeof a32_fast_code / sizeof a32_fast_code[0]; ++i)
     ctx.mem.write32(base + (uint32_t)(i * 4), a32_fast_code[i]);
@@ -68709,7 +69009,7 @@ static void build_jni_tables(ArmExecCtx &ctx) {
 
 // Some Unity Mono builds register internal calls before mono_init creates icall_hash.
 static void ensure_mono_icall_hashes(ArmExecCtx &ctx) {
-  if (lunaria_env("LUNARIA_ICALL_HASH_INIT") && strcmp(lunaria_env("LUNARIA_ICALL_HASH_INIT"), "0") == 0)
+  if (LUNARIA_ENV("LUNARIA_ICALL_HASH_INIT") && strcmp(LUNARIA_ENV("LUNARIA_ICALL_HASH_INIT"), "0") == 0)
     return;
 
   const uint32_t add_icall = mono_sym_va("mono_add_internal_call");
@@ -69035,7 +69335,7 @@ static void a64_dump_guest_backtrace(const char *what, uint32_t tid, uint64_t fp
 
 static void a64_detour_log(ArmExecCtx &ctx, Dynarmic::A64::Jit &jit, uint32_t n) {
   static const uint64_t max_hits = []() -> uint64_t {
-    const char *e = lunaria_env("LUNARIA_DETOUR_MAX");
+    const char *e = LUNARIA_ENV("LUNARIA_DETOUR_MAX");
     return e ? strtoull(e, nullptr, 0) : 30ull;
   }();
   /* LUNARIA_DETOUR_EVERY=N: after the first LUNARIA_DETOUR_MAX hits, keep
@@ -69044,7 +69344,7 @@ static void a64_detour_log(ArmExecCtx &ctx, Dynarmic::A64::Jit &jit, uint32_t n)
    * run being investigated, and raising DETOUR_MAX enough to reach there
    * buries the log in the first second. */
   static const uint64_t every = []() -> uint64_t {
-    const char *e = lunaria_env("LUNARIA_DETOUR_EVERY");
+    const char *e = LUNARIA_ENV("LUNARIA_DETOUR_EVERY");
     return e ? strtoull(e, nullptr, 0) : 0ull;
   }();
   uint64_t h = g_detour_hits[n]++;
@@ -69055,7 +69355,7 @@ static void a64_detour_log(ArmExecCtx &ctx, Dynarmic::A64::Jit &jit, uint32_t n)
    * rate like this, and the argument registers the line above prints are
    * the wrong ones for a detour placed inside a function rather than at
    * its entry. */
-  if (const char *xr = lunaria_env("LUNARIA_DETOUR_XREGS")) {
+  if (const char *xr = LUNARIA_ENV("LUNARIA_DETOUR_XREGS")) {
     fprintf(stderr, "[detour64] %s #%llu tid=%u", nm,
             (unsigned long long)h, g_current_tid);
     for (const char *p = xr; *p; ) {
@@ -69072,7 +69372,7 @@ static void a64_detour_log(ArmExecCtx &ctx, Dynarmic::A64::Jit &jit, uint32_t n)
      * appear in x0-x7 at all, so a detour on a function that takes one
      * (a resolution fraction, a gain, a time) has nothing to print
      * without this. */
-    if (const char *vr = lunaria_env("LUNARIA_DETOUR_VREGS")) {
+    if (const char *vr = LUNARIA_ENV("LUNARIA_DETOUR_VREGS")) {
       for (const char *p2 = vr; *p2; ) {
         char *end2 = nullptr;
         unsigned long i = strtoul(p2, &end2, 10);
@@ -69102,9 +69402,9 @@ static void a64_detour_log(ArmExecCtx &ctx, Dynarmic::A64::Jit &jit, uint32_t n)
    * prints, but a delegate or a virtual call says nothing about who asked
    * for the work.  The x29 chain does, and at a function's first instruction
    * x29 still belongs to the caller. */
-  if (lunaria_env("LUNARIA_DETOUR_BT"))
+  if (LUNARIA_ENV("LUNARIA_DETOUR_BT"))
     a64_dump_guest_backtrace(nm, g_current_tid, jit.GetRegister(29));
-  if (!lunaria_env("LUNARIA_DETOUR_REGS")) return;
+  if (!LUNARIA_ENV("LUNARIA_DETOUR_REGS")) return;
   fprintf(stderr, "[detour64]   regs:");
   for (int i = 0; i < 31; ++i)
     fprintf(stderr, " x%d=%llx", i, (unsigned long long)jit.GetRegister((size_t)i));
@@ -69462,10 +69762,10 @@ static bool load_elf(ArmExecCtx &ctx, const char *path,
         const uint32_t guest_symbol = ln64_lookup(lnmod, sym, si, &definition)
                                       ? definition.value : 0;
         // mono_jit_init_version: redirect to the idempotency wrapper that caches the first non-NULL domain so per-frame re-init.
-        const char *mjiv_env = lunaria_env("LUNARIA_MJIV_WRAP");
+        const char *mjiv_env = LUNARIA_ENV("LUNARIA_MJIV_WRAP");
         bool mjiv_wrap = !mjiv_env || strcmp(mjiv_env, "0") != 0;
         // LUNARIA_TRACE_EXC — redirect the two libmono exception.
-        static const bool trace_exc = lunaria_env("LUNARIA_TRACE_EXC") != nullptr;
+        static const bool trace_exc = LUNARIA_ENV("LUNARIA_TRACE_EXC") != nullptr;
         if(trace_exc && guest_symbol != 0 &&
             strcmp(sym,"mono_exception_from_name_msg")==0) {
           if(!g_exc_stub_from_name)
@@ -69497,7 +69797,7 @@ static bool load_elf(ArmExecCtx &ctx, const char *path,
           tv = build_mjiv_stub(ctx, guest_symbol, mdg);
         } else if(guest_symbol != 0) {
           tv = guest_symbol;
-          if (lunaria_env("LUNARIA_TRACE_XLIB"))
+          if (LUNARIA_ENV("LUNARIA_TRACE_XLIB"))
             fprintf(stderr,"[arm_exec] xlib: %s -> 0x%08x\n", sym, tv);
         } else if(uint32_t dva = lookup_symbol_direct_va(sym)) {
           tv = dva;
@@ -69547,7 +69847,7 @@ static bool load_elf(ArmExecCtx &ctx, const char *path,
       }
     }
   }
-  if (lunaria_env("LUNARIA_TRACE_MUTEX") && base_addr == 0xa0000u)
+  if (LUNARIA_ENV("LUNARIA_TRACE_MUTEX") && base_addr == 0xa0000u)
     fprintf(stderr, "[litprobe] after-reloc  mem[0x914524]=0x%08x\n",
             ctx.mem.read32(0x914524u));
   // This ELF's exports are published now — retry every earlier import that had nothing to bind to.
@@ -69577,7 +69877,7 @@ static bool load_elf(ArmExecCtx &ctx, const char *path,
     };
     ln64_module *module = ln64_module_by_path(path);
     if (module && !ln64_call_init(module, run_ctor, &call)) return false;
-    if (strstr(path, "libunity.so") && lunaria_env("LUNARIA_DUMP_GFX")) {
+    if (strstr(path, "libunity.so") && LUNARIA_ENV("LUNARIA_DUMP_GFX")) {
       uint32_t reg = unity_probe_fmt_registry(ctx);
       fprintf(stderr, "[gfx] fmt registry=0x%08x\n", reg);
       if (reg && ctx.mem.ptr(reg + 0x24u)) {
@@ -69637,7 +69937,7 @@ static bool load_elf(ArmExecCtx &ctx, const char *path,
      * PC-relative branch into a trampoline jumps into unmapped memory. */
     ensure_mono_icall_hashes(ctx);
     /* Wrap mono_add_internal_call only for TRACE_ICALL diagnostics. */
-    if (lunaria_env("LUNARIA_TRACE_ICALL")) {
+    if (LUNARIA_ENV("LUNARIA_TRACE_ICALL")) {
       if (auto it = g_exported_syms.find("mono_add_internal_call");
           it != g_exported_syms.end()) {
         const uint32_t exp_va = it->second & ~1u;
@@ -69649,7 +69949,7 @@ static bool load_elf(ArmExecCtx &ctx, const char *path,
       }
     }
 
-    if (lunaria_env("LUNARIA_TRACE_MONO")) {
+    if (LUNARIA_ENV("LUNARIA_TRACE_MONO")) {
       install_inline_detour(ctx, base_addr + 0x13c890u, "mono_assembly_open_full");
       install_inline_detour(ctx, base_addr + 0x13d3a8u, "mono_assembly_load_from_full");
       install_inline_detour(ctx, base_addr + 0x177158u, "mono_get_corlib");
@@ -69658,7 +69958,7 @@ static bool load_elf(ArmExecCtx &ctx, const char *path,
       install_inline_detour(ctx, base_addr + 0x19b428u, "mono_image_open_a");
       install_inline_detour(ctx, base_addr + 0x19b288u, "mono_image_init");
     }
-    if (lunaria_env("LUNARIA_TRACE_GHASH")) {
+    if (LUNARIA_ENV("LUNARIA_TRACE_GHASH")) {
       install_inline_detour(ctx, base_addr + 0x29b620u, "g_hash_new(hash,equal)");
       install_inline_detour(ctx, base_addr + 0x29b9d8u, "g_hash_lookup(table,key)");
       install_inline_detour(ctx, base_addr + 0x29c370u, "g_hash_insert_rep(table,key,val)");
@@ -69669,7 +69969,7 @@ static bool load_elf(ArmExecCtx &ctx, const char *path,
     }
   }
   // Generic diagnostic detours: LUNARIA_DETOUR=hexva[:label][,hexva[:label]...]
-  if (const char *dl = lunaria_env("LUNARIA_DETOUR")) {
+  if (const char *dl = LUNARIA_ENV("LUNARIA_DETOUR")) {
     /* One demangled C++ symbol easily runs past 100 characters, so a fixed
      * buffer cuts the list mid-label: the truncated entry lands on the
      * wrong name and everything after it is dropped without a word. */
@@ -69686,7 +69986,7 @@ static bool load_elf(ArmExecCtx &ctx, const char *path,
         install_inline_detour(ctx, va, strdup(label));
     }
   }
-  if (const char *dm = lunaria_env("LUNARIA_DUMPMEM")) {
+  if (const char *dm = LUNARIA_ENV("LUNARIA_DUMPMEM")) {
     uint32_t va = (uint32_t)strtoul(dm, nullptr, 16);
     if (va >= lib_lo && va < lib_hi) {
       fprintf(stderr, "[dumpmem] 0x%08x:", va);
@@ -69719,7 +70019,7 @@ static bool load_elf(ArmExecCtx &ctx, const char *path,
  * The name is always a string literal at these call sites, so cache on its
  * address exactly as lunaria_env() does, and cache the parsed number beside
  * it: the answer is a load, and the environment is consulted once per
- * literal per generation. A caller that passes a non-literal still gets the
+ * literal. A caller that passes a non-literal still gets the
  * right answer -- a different address is simply a different slot. */
 static bool env_ticks_parse(const char *name, uint64_t *out);
 
@@ -69735,7 +70035,6 @@ static uint64_t env_ticks(const char *name, uint64_t def) {
   static std::atomic<uint64_t>      val[SLOTS];
   static std::atomic<unsigned char> have[SLOTS];
   static std::atomic<unsigned>      gen[SLOTS];
-  const unsigned g = g_env_generation.load(std::memory_order_relaxed);
   unsigned h = (unsigned)(((uintptr_t)name >> 4) * 2654435761u);
   for (unsigned probe = 0; probe < SLOTS; ++probe) {
     const unsigned i = (h + probe) & (SLOTS - 1u);
@@ -69749,12 +70048,12 @@ static uint64_t env_ticks(const char *name, uint64_t def) {
           expect != (const void *)name)
         continue;
     }
-    if (gen[i].load(std::memory_order_acquire) != g) {
+    if (!gen[i].load(std::memory_order_acquire)) {
       uint64_t v = 0;
       const bool set = env_ticks_parse(name, &v);
       val[i].store(v, std::memory_order_relaxed);
       have[i].store(set ? 1u : 0u, std::memory_order_relaxed);
-      gen[i].store(g, std::memory_order_release);
+      gen[i].store(1u, std::memory_order_release);
     }
     return have[i].load(std::memory_order_relaxed)
            ? val[i].load(std::memory_order_relaxed)
@@ -69813,13 +70112,13 @@ static int run_arm(ArmExecCtx &ctx, uint32_t entry_va,
     cfg.global_monitor = &ctx.excl_mon;
     a64_apply_optimizations(cfg);   /* the same LDXR/STXR choice, A32 side */
     // Fastmem: flat 4GB arena (LUNARIA_WATCH disables it for store traps).
-    if (const char *xr = lunaria_env("LUNARIA_TRACE_XCL")) {
+    if (const char *xr = LUNARIA_ENV("LUNARIA_TRACE_XCL")) {
       sscanf(xr, "%x:%x", &g_xcl_lo, &g_xcl_hi);
       fprintf(stderr, "[xcl] tracing exclusive writes in [0x%08x,0x%08x)\n",
               g_xcl_lo, g_xcl_hi);
     }
-    if (const char *wr = lunaria_env("LUNARIA_WATCH_RANGE")) {
-      const char *old_word = lunaria_env("LUNARIA_WRANGE_OLD_WORD");
+    if (const char *wr = LUNARIA_ENV("LUNARIA_WATCH_RANGE")) {
+      const char *old_word = LUNARIA_ENV("LUNARIA_WRANGE_OLD_WORD");
       g_wrange_old_word_set = old_word != NULL;
       g_wrange_old_word = old_word ? (uint32_t)strtoul(old_word, NULL, 16) : 0;
       sscanf(wr, "%x:%x", &g_wrange_lo, &g_wrange_hi);
@@ -69827,33 +70126,33 @@ static int run_arm(ArmExecCtx &ctx, uint32_t entry_va,
               g_wrange_lo, g_wrange_hi);
     }
     // LUNARIA_WATCH=lo:hi — arm the precise single-step wild-store capture over an explicit guest range (default path only.
-    if (const char *w = lunaria_env("LUNARIA_WATCH"))
+    if (const char *w = LUNARIA_ENV("LUNARIA_WATCH"))
       if (strchr(w, ':') && sscanf(w, "%x:%x", &g_watch_lo, &g_watch_hi) == 2)
         fprintf(stderr, "[watch] precise capture [0x%08x,0x%08x)\n",
                 g_watch_lo, g_watch_hi);
-    if (const char *st = lunaria_env("LUNARIA_STEP_TRACE"))
+    if (const char *st = LUNARIA_ENV("LUNARIA_STEP_TRACE"))
       g_steptrace_trigger = (uint32_t)strtoul(st, nullptr, 16) & ~1u;
-    if (const char *sv = lunaria_env("LUNARIA_STEP_ON_VAL")) {
+    if (const char *sv = LUNARIA_ENV("LUNARIA_STEP_ON_VAL")) {
       g_step_on_val = (uint32_t)strtoul(sv, nullptr, 16);
       g_step_on_val_set = true;
     }
-    if (const char *sa = lunaria_env("LUNARIA_STEP_ON_ADDR")) {
+    if (const char *sa = LUNARIA_ENV("LUNARIA_STEP_ON_ADDR")) {
       g_step_on_addr = (uint32_t)strtoul(sa, nullptr, 16);
       g_step_on_addr_set = true;
     }
-    if (const char *st2 = lunaria_env("LUNARIA_STEP_AFTER_TICKS"))
+    if (const char *st2 = LUNARIA_ENV("LUNARIA_STEP_AFTER_TICKS"))
       g_step_after_ticks = strtoull(st2, nullptr, 0);
-    if (const char *ww = lunaria_env("LUNARIA_WWATCH")) {
+    if (const char *ww = LUNARIA_ENV("LUNARIA_WWATCH")) {
       g_wwatch_addr = (uint32_t)strtoul(ww, nullptr, 16);
       fprintf(stderr, "[wwatch] watching stores to 0x%08x\n", g_wwatch_addr);
     }
-    if (lunaria_env("LUNARIA_NO_OPT")) {
+    if (LUNARIA_ENV("LUNARIA_NO_OPT")) {
       cfg.optimizations = Dynarmic::no_optimizations;
       fprintf(stderr, "[arm_exec] JIT optimizations DISABLED\n");
     }
-    if (!lunaria_env("LUNARIA_WATCH") && !lunaria_env("LUNARIA_WATCH_EXC_TYPE") &&
-        !lunaria_env("LUNARIA_STEP_ON_VAL") && !lunaria_env("LUNARIA_STEP_RANGE") &&
-        !lunaria_env("LUNARIA_WWATCH") && !g_wrange_hi)
+    if (!LUNARIA_ENV("LUNARIA_WATCH") && !LUNARIA_ENV("LUNARIA_WATCH_EXC_TYPE") &&
+        !LUNARIA_ENV("LUNARIA_STEP_ON_VAL") && !LUNARIA_ENV("LUNARIA_STEP_RANGE") &&
+        !LUNARIA_ENV("LUNARIA_WWATCH") && !g_wrange_hi)
       a32_apply_fastmem(cfg, ctx);
     install_stub_coprocessors(cfg);
     ctx.jit = std::make_unique<Dynarmic::A32::Jit>(cfg);
@@ -69871,8 +70170,8 @@ static int run_arm(ArmExecCtx &ctx, uint32_t entry_va,
                      HR::UserDefined3 | HR::UserDefined4 | HR::Step);
 
   // SVC tracing: set LUNARIA_TRACE_SVC=1 to log the first 1000 SVCs per call
-  cb.trace_svcs = lunaria_env("LUNARIA_TRACE_SVC") != nullptr;
-  if (const char *wf = lunaria_env("LUNARIA_WATCH_FLAG")) {
+  cb.trace_svcs = LUNARIA_ENV("LUNARIA_TRACE_SVC") != nullptr;
+  if (const char *wf = LUNARIA_ENV("LUNARIA_WATCH_FLAG")) {
     g_watch_flag_va = (uint32_t)strtoul(wf, nullptr, 0);
     g_watch_flag_last = g_watch_flag_va ? ctx.mem.read32(g_watch_flag_va) : 0;
   }
@@ -69900,7 +70199,7 @@ static int run_arm(ArmExecCtx &ctx, uint32_t entry_va,
   uint64_t hb_next = 500'000'000ULL;          /* heartbeat every 500M ticks */
   // LUNARIA_STEP_AFTER=<ticks>: once the tick budget passes this mark.
   static const uint64_t step_after =
-    lunaria_env("LUNARIA_STEP_AFTER") ? strtoull(lunaria_env("LUNARIA_STEP_AFTER"), nullptr, 0) : 0;
+    LUNARIA_ENV("LUNARIA_STEP_AFTER") ? strtoull(LUNARIA_ENV("LUNARIA_STEP_AFTER"), nullptr, 0) : 0;
   if (step_after && !g_step_after_mark) g_step_after_mark = step_after;
   static bool stepa_active = false;
   stepa_active = false;
@@ -69910,7 +70209,7 @@ static int run_arm(ArmExecCtx &ctx, uint32_t entry_va,
   static bool srange_parsed = false;
   if (!srange_parsed) {
     srange_parsed = true;
-    if (const char *sr = lunaria_env("LUNARIA_STEP_RANGE")) {
+    if (const char *sr = LUNARIA_ENV("LUNARIA_STEP_RANGE")) {
       char tmp[256];
       snprintf(tmp, sizeof tmp, "%s", sr);
       for (char *t = strtok(tmp, ","); t && srange_n < 8; t = strtok(nullptr, ",")) {
@@ -70026,7 +70325,7 @@ static int run_arm(ArmExecCtx &ctx, uint32_t entry_va,
               (unsigned)ctx.jit->Regs()[15],
               cb.last_svc);
       // Render-thread probe: where is the GfxDevice worker blocked?
-      if (lunaria_env("LUNARIA_TRACE_RENDER"))
+      if (LUNARIA_ENV("LUNARIA_TRACE_RENDER"))
         for (auto &t : g_threads)
           if (t.id == (uint32_t)env_ticks("LUNARIA_TRACE_RENDER", 68))
             fprintf(stderr, "[rt] tid=%u pc=0x%08x lr=0x%08x "
@@ -70062,7 +70361,7 @@ after_run_loop:;
       if (s < 4000)
         fprintf(stderr, "[st] %08x\n", prevpc);
       // Dump full regs + vtable chain at the known vcall sites so the NULL slot's owning object/vtable is visible pre-crash.
-      if (const char *dpc = lunaria_env("LUNARIA_STEP_DUMP_PC")) {
+      if (const char *dpc = LUNARIA_ENV("LUNARIA_STEP_DUMP_PC")) {
         uint32_t want = (uint32_t)strtoul(dpc, nullptr, 16) & ~1u;
         if (prevpc == want) {
           fprintf(stderr, "[stdump] pc=0x%08x", prevpc);
@@ -70108,7 +70407,7 @@ after_run_loop:;
       ctx.jit->ClearHalt(HR::UserDefined1 | HR::Step);
       hr = ctx.jit->Step();
 
-      if (lunaria_env("LUNARIA_WATCH_TO_NULL")) {
+      if (LUNARIA_ENV("LUNARIA_WATCH_TO_NULL")) {
         static uint32_t nr[128];
         static uint32_t nrp = 0;
         static bool started=false;
@@ -70165,7 +70464,7 @@ after_run_loop:;
     }
     g_step_mode = false;
   }
-  if (lunaria_env("LUNARIA_DUMP_LAST_SVC"))
+  if (LUNARIA_ENV("LUNARIA_DUMP_LAST_SVC"))
     fprintf(stderr, "[run_arm] exit: hr=0x%x pc=0x%08x sentinel=%d ticks=%llu\n",
             (unsigned)hr, ctx.jit->Regs()[15],
             pc_in_sentinel(ctx.jit->Regs()[15]) ? 1 : 0,
@@ -70191,7 +70490,7 @@ after_run_loop:;
     fprintf(stderr,"[arm_exec] run_arm: %llu instructions executed tid=%u pc=0x%08x\n",
             (unsigned long long)cb.ticks, g_current_tid,
             (unsigned)ctx.jit->Regs()[15]);
-  if (lunaria_env("LUNARIA_DUMP_LAST_SVC")) {
+  if (LUNARIA_ENV("LUNARIA_DUMP_LAST_SVC")) {
     auto &fr = ctx.jit->Regs();
     fprintf(stderr, "[arm_exec] final: pc=0x%08x lr=0x%08x sp=0x%08x "
                     "r0=0x%08x r7=0x%08x\n", fr[15], fr[14], fr[13], fr[0], fr[7]);
@@ -70699,7 +70998,7 @@ static bool link_guest_library(ArmExecCtx &ctx, const char *path, uint64_t base,
           ctx.is_arm64 ? 64u : 32u, path, (unsigned long long)base);
   /* LUNARIA_DUMP_ELF=<dir>: a copy of every library the guest links, as <base>-<name>.  Some
    * are decrypted by the app and deleted after loading; this is the way to read them. */
-  if (const char *dir = lunaria_env("LUNARIA_DUMP_ELF")) {
+  if (const char *dir = LUNARIA_ENV("LUNARIA_DUMP_ELF")) {
     const char *name = strrchr(path, '/');
     char out[PATH_MAX];
     snprintf(out, sizeof out, "%s/%llx-%s", dir, (unsigned long long)base,
@@ -71240,8 +71539,8 @@ extern "C" void arm_exec_prepare_mono_config(void) {
     return va;
   };
 
-  const char *cfg_dir = lunaria_env("MONO_CFG_DIR");
-  const char *apk_root = lunaria_env("ANDROID_PACKAGE_CODE_PATH");
+  const char *cfg_dir = LUNARIA_ENV("MONO_CFG_DIR");
+  const char *apk_root = LUNARIA_ENV("ANDROID_PACKAGE_CODE_PATH");
   char managed[PATH_MAX] = {};
   if (apk_root)
     snprintf(managed, sizeof managed, "%s/assets/bin/Data/Managed", apk_root);
@@ -71287,7 +71586,7 @@ extern "C" void arm_exec_prepare_mono_config(void) {
   if (g_mono_config_parse_tramp)
     (void)run_arm(*g_ctx, g_mono_config_parse_tramp, 0, 0, 0, 0, 50'000'000ULL);
 
-  if (lunaria_env("LUNARIA_TRACE_MONO")) {
+  if (LUNARIA_ENV("LUNARIA_TRACE_MONO")) {
     uint32_t mc = mono_fn_va("mono_get_machine_config", 0x1ef86cu);
     uint32_t cd = mono_fn_va("mono_get_config_dir", 0x1ef7f8u);
     fprintf(stderr, "[arm_exec] prepare_mono_config: machine_config=%#x config_dir=%#x\n",
@@ -71315,7 +71614,7 @@ extern "C" int arm_exec_host_egl_handles(void **display, void **config) {
   return 1;
 }
 extern "C" int arm_exec_host_activity_egl_init(void) {
-  bool pbuffer = lunaria_env("LUNARIA_PBUFFER") && lunaria_env("LUNARIA_PBUFFER")[0] != '0';
+  bool pbuffer = LUNARIA_ENV("LUNARIA_PBUFFER") && LUNARIA_ENV("LUNARIA_PBUFFER")[0] != '0';
   if (!pbuffer && g_egl_ctx != EGL_NO_CONTEXT && !g_glfw) {
     fprintf(stderr,"[activity-process] cannot promote an existing offscreen EGL display\n");
     return 0;
@@ -71452,7 +71751,7 @@ extern "C" int arm_exec_runtime_read_file(const char *path, unsigned char **data
     const uint64_t length = g_ctx->mem.read64(record + 8);
     const uint8_t *source = length <= SIZE_MAX
       ? g_ctx->mem.try_ptr(bytes, (size_t)length) : nullptr;
-    if (lunaria_env("LUNARIA_TRACE_RUNTIME_FILE"))
+    if (LUNARIA_ENV("LUNARIA_TRACE_RUNTIME_FILE"))
       fprintf(stderr, "[runtime-file] %s: data=%llx size=%llu mapped=%u readable=%d\n",
               path, (unsigned long long)bytes, (unsigned long long)length,
               g_ctx->mem.read32(record + 16), source != nullptr);
@@ -71464,7 +71763,7 @@ extern "C" int arm_exec_runtime_read_file(const char *path, unsigned char **data
       result = 1;
     }
     call_guest_cb64(*g_ctx, close_file, a64_guest_va(record), 0, 0, 0, nullptr, 0);
-  } else if (lunaria_env("LUNARIA_TRACE_RUNTIME_FILE")) {
+  } else if (LUNARIA_ENV("LUNARIA_TRACE_RUNTIME_FILE")) {
     fprintf(stderr, "[runtime-file] %s: open returned %lld\n", path, (long long)opened);
   }
   arm_free(*g_ctx, name);
@@ -71481,14 +71780,14 @@ extern "C" uint32_t arm_exec_native_activity_create(uint32_t clazz_handle) {
   for (uint32_t i = 0; i < 128; i += 4) g_ctx->mem.write32(cb + i, 0);
   for (uint32_t i = 0; i < 64; i += 4) g_ctx->mem.write32(act + i, 0);
 
-  const char *files = lunaria_env("ANDROID_EXTERNAL_FILES_DIR");
+  const char *files = LUNARIA_ENV("ANDROID_EXTERNAL_FILES_DIR");
   if (!files || !*files) files = "/tmp/lunaria-files";
   luna_file_mkdir(files, 0755);
   char internal[PATH_MAX], external[PATH_MAX];
   snprintf(internal, sizeof internal, "%s/internal", files);
   snprintf(external, sizeof external, "%s", files);
   luna_file_mkdir(internal, 0755);
-  const char *obb = lunaria_env("ANDROID_EXTERNAL_OBB_DIR");
+  const char *obb = LUNARIA_ENV("ANDROID_EXTERNAL_OBB_DIR");
   if (!obb || !*obb) obb = "/tmp/lunaria-obb";
   luna_file_mkdir(obb, 0755);
 
@@ -71572,7 +71871,7 @@ extern "C" void arm_exec_egl_swap(void) {
     eglSwapBuffers(g_egl_dpy, g_egl_surf);
     gl_restore_texture_units();
     ++g_host_egl_swap_count;
-    if (lunaria_env("LUNARIA_TRACE_EGL")) {
+    if (LUNARIA_ENV("LUNARIA_TRACE_EGL")) {
       static uint64_t n = 0;
       if (n < 5 || (n % 500) == 0)
         fprintf(stderr, "[egl] host fallback swap #%llu (guest_swaps=%llu glClear=%llu)\n",
@@ -71899,7 +72198,7 @@ static constexpr uint32_t TRAMP64_RET = 0xD65F03C0u;
 
 // Arm64Callbacks — implements Dynarmic::A64::UserCallbacks.
 /* SVC cost inside a slice (LUNARIA_SVC_TIME=1); see Arm64Callbacks::CallSVC. */
-static const bool g_svc_time = lunaria_env("LUNARIA_SVC_TIME") != nullptr;
+static const bool g_svc_time = LUNARIA_ENV("LUNARIA_SVC_TIME") != nullptr;
 static std::atomic<uint64_t> g_svc_ns{0}, g_svc_lock_ns{0}, g_svc_count{0};
 
 extern "C" int arm_exec_vorbis_decode(const unsigned char *data, size_t len,
@@ -72037,6 +72336,47 @@ static constexpr uint32_t kRewardFoundAt    = 0xf4u;   /* 0xd6e676c */
 static constexpr uint32_t kRewardNotFoundAt = 0x60u;   /* 0xd6e66d8 */
 static uint8_t g_reward_fold[256];
 
+/* std::map<FString, T>::emplace (libc++ __tree), the descent from the root to
+ * the slot the key belongs in: Stricmp(key, node) < 0 goes left, otherwise
+ * Stricmp(node, key) >= 0 means "found", otherwise right.  It is one Stricmp
+ * call per level (two when the key is not smaller), for every row the game's
+ * information tables insert, so a table of tens of thousands of rows spends
+ * its load inside this loop.  The words are the loop from its first
+ * instruction to the branch to the "not found" tail; only the two `bl Stricmp`
+ * differ between the two instantiations.  `x8` is the root node, `x25` the
+ * slot that holds it, `x23` the key, `x27` the empty string. */
+static const uint32_t kTreeFindWordsReward[] = {
+  0xaa0803fa, 0xb9400ae8, 0xf94002e9, 0xb9402b4a, 0x7100011f, 0xf9401348,
+  0x9a890360, 0x7100015f, 0x9a880361, 0x954443bd, 0x37fffe60, 0xb9402b48,
+  0xf9401349, 0xb9400aea, 0x7100011f, 0xf94002e8, 0x9a890360, 0x7100015f,
+  0x9a880361, 0x954443b3, 0x36f80500, 0xaa1a03f9, 0xf8408f28, 0xb5fffd28,
+  0x14000002,
+};
+static const uint32_t kTreeFindWordsGroup[] = {
+  0xaa0803fa, 0xb9400ae8, 0xf94002e9, 0xb9402b4a, 0x7100011f, 0xf9401348,
+  0x9a890360, 0x7100015f, 0x9a880361, 0x954442fc, 0x37fffe60, 0xb9402b48,
+  0xf9401349, 0xb9400aea, 0x7100011f, 0xf94002e8, 0x9a890360, 0x7100015f,
+  0x9a880361, 0x954442f2, 0x36f80500, 0xaa1a03f9, 0xf8408f28, 0xb5fffd28,
+  0x14000002,
+};
+/* Where the walk goes on, as bytes from the loop's first instruction. */
+static constexpr uint32_t kTreeFoundAt    = 0xf0u;
+static constexpr uint32_t kTreeNotFoundAt = 0x68u;
+
+/* FPackageName::InternalFilenameToLongPackageName, the loop that asks every
+ * registered mount root "is the file name under you" (FString::StartsWith,
+ * IgnoreCase) and stops at the first yes.  The engine's new-file delegate runs
+ * it once per file of each pak the game mounts: ~700,000 files by ~30 roots.
+ * The words are the loop's eight instructions, from `add x0, sp, #8` to the
+ * back branch.  x20 is the element (an FString and a second one, 0x20 bytes),
+ * x21 the bytes still to walk. */
+static const uint32_t kMountRootWords[] = {
+  0x910023e0, 0xaa1403e1, 0x52800022, 0x97f6e979,
+  0x370005c0, 0xf10082b5, 0x91008294, 0x54ffff21,
+};
+static constexpr uint32_t kMountRootFoundAt    = 0xc8u;   /* 0x1212e508 */
+static constexpr uint32_t kMountRootNotFoundAt = 0x20u;   /* 0x1212e460 */
+
 /* The handler numbers are the emulator's own index into the host
  * implementations in CallSVC below; they are not an instruction the guest
  * ever executes.  Sharing them keeps one implementation of each function. */
@@ -72071,6 +72411,21 @@ static const CodeHookDef kCodeHookSyms[] = {
     SVC_UE_REWARD_ARRAY_FIND, 0, 0, true,
     0x1ecu, kRewardFindWords, sizeof kRewardFindWords / sizeof kRewardFindWords[0]
   },
+  { "_ZNSt6__ndk16__treeINS_12__value_typeI7FString13FNkRewardInfoEENS_19__map_value_compareIS2_S4_NS_4lessIS2_EELb1EEENS_9allocatorIS4_EEE25__emplace_unique_key_argsIS2_JRKNS_21piecewise_construct_tENS_5tupleIJRKS2_EEENSG_IJEEEEEENS_4pairINS_15__tree_iteratorIS4_PNS_11__tree_nodeIS4_PvEElEEbEERKT_DpOT0_",
+    SVC_UE_TREE_FSTRING_FIND, 0, 0, true,
+    0x64u, kTreeFindWordsReward, sizeof kTreeFindWordsReward / sizeof kTreeFindWordsReward[0]
+  },
+  { "_ZNSt6__ndk16__treeINS_12__value_typeI7FString18FNkRewardInfoGroupEENS_19__map_value_compareIS2_S4_NS_4lessIS2_EELb1EEENS_9allocatorIS4_EEE25__emplace_unique_key_argsIS2_JRKNS_21piecewise_construct_tENS_5tupleIJRKS2_EEENSG_IJEEEEEENS_4pairINS_15__tree_iteratorIS4_PNS_11__tree_nodeIS4_PvEElEEbEERKT_DpOT0_",
+    SVC_UE_TREE_FSTRING_FIND, 0, 0, true,
+    0x64u, kTreeFindWordsGroup, sizeof kTreeFindWordsGroup / sizeof kTreeFindWordsGroup[0]
+  },
+  { "_ZN12FPackageName33InternalFilenameToLongPackageNameE11FStringViewR18FStringBuilderBase",
+    SVC_UE_MOUNT_ROOT_SCAN, 0, 0, true,
+    0x74u, kMountRootWords, sizeof kMountRootWords / sizeof kMountRootWords[0]
+  },
+  { "_ZN11FLinkerLoad14OnNewFileAddedERK7FString", SVC_UE_NEWFILE_SKIP, 0, 0, true },
+  { "_ZN14FCoreRedirects15AddKnownMissingE18ECoreRedirectFlagsRK23FCoreRedirectObjectName",
+    SVC_UE_KNOWNMISSING_NOTE, 0, 0, true },
   /* Opt-in (LUNARIA_SLEEP_DROP_NOTICES): see the handlers. */
   { "_ZN19FNkSleepModeManager4TickEf", SVC_UE_SLEEP_MGR_CAPTURE, 0, 0, true },
   { "_ZN23FNkSystemMessageManager16AddSystemMessageERK7FStringi",
@@ -72165,14 +72520,30 @@ static uint32_t g_code_hook_hi;
 struct HostHookSite {
   uint32_t handler;
   uint32_t site;
+  const StricmpSite *stricmp;   /* Stricmp/Strnicmp: fold table and widths, no lookup per call */
+  uint8_t findchar_width;       /* FindChar: 1 or 2 */
 };
+static uint64_t ue_cityhash64(const char *s, uint32_t len);
+/* A pointer argument of a host hook, in place.  The hooks stand in for guest
+ * functions that dereference the same pointers, so an invalid one faults the
+ * guest either way; what the hook must not do is pay for a mapping lookup
+ * (a reader lock on a miss) on every call of a function that runs millions of
+ * times.  The arena and the narrow window map straight onto the host backing;
+ * everything else is the identity-mapped guest heap and image. */
+static inline const uint8_t *hook_ptr(const ArmMemory &mem, uint64_t va) {
+  if ((uint64_t)(va - A64_GUEST_BASE) < A64_GUEST_SIZE)
+    return mem.host + (BackingOffset)(va - A64_GUEST_BASE);
+  if (va < A64_GUEST_SIZE)
+    return mem.host + (BackingOffset)va;
+  return (const uint8_t *)(uintptr_t)va;
+}
 static std::vector<HostHookSite> g_host_hook_sites;
 static std::map<uint32_t, uint32_t> g_host_hook_id_by_va;
 
 /* LUNARIA_HOST_HOOKS=0 puts these back on the SVC path, to measure against. */
 static bool a64_host_hooks_on(void) {
   static const bool on = [] {
-    const char *e = lunaria_env("LUNARIA_HOST_HOOKS");
+    const char *e = LUNARIA_ENV("LUNARIA_HOST_HOOKS");
     return !(e && (e[0] == '0' || e[0] == 'n'));
   }();
   return on;
@@ -72183,6 +72554,32 @@ static bool a64_host_hooks_on(void) {
  * the per-site tables, which are written once at hook installation and only
  * read here.  That is the same rule svc_lockfree() applies to these handlers
  * already; what is new is that there is no SVC to account for. */
+/* Stricmp/Strnicmp, as the guest's own loop does them: equal code units end
+ * at the terminator, a difference involving anything above 0x7f is the raw
+ * difference, otherwise the guest's fold table decides.  One instantiation per
+ * pair of widths, so the loop has no width test in it. */
+template <typename T>
+static inline uint32_t stricmp_load(const uint8_t *p, uint64_t n) {
+  T v;
+  std::memcpy(&v, p + n * sizeof(T), sizeof v);
+  return v;
+}
+template <typename T1, typename T2>
+static int32_t stricmp_loop(const uint8_t *fold, const uint8_t *a,
+                            const uint8_t *b, uint64_t limit) {
+  for (uint64_t n = 0; n < limit; ++n) {
+    const uint32_t c1 = stricmp_load<T1>(a, n), c2 = stricmp_load<T2>(b, n);
+    if (c1 == c2) {
+      if (!c1) return 0;
+      continue;
+    }
+    if ((c1 | c2) > 0x7fu) return (int32_t)c1 - (int32_t)c2;
+    const int32_t d = (int32_t)fold[c1] - (int32_t)fold[c2];
+    if (d) return d;
+  }
+  return 0;
+}
+
 static uint64_t a64_host_hook_call(uint32_t id, uint64_t a0, uint64_t a1,
                                    uint64_t a2) {
   if (!id || id > g_host_hook_sites.size() || !g_ctx) return 0;
@@ -72192,55 +72589,25 @@ static uint64_t a64_host_hook_call(uint32_t id, uint64_t a0, uint64_t a1,
    * answers.  A hook that is reached but answers wrongly looks exactly like
    * a slow emulator from the outside, so the answers have to be readable. */
   static const bool trace = [] {
-    const char *e = lunaria_env("LUNARIA_TRACE_HOSTHOOK");
+    const char *e = LUNARIA_ENV("LUNARIA_TRACE_HOSTHOOK");
     return e && *e && *e != '0';
   }();
   static std::atomic<int> traced{0};
   const bool say = trace && traced.fetch_add(1, std::memory_order_relaxed) < 24;
 
   if (hs.handler == SVC_UE_STRICMP || hs.handler == SVC_UE_STRNICMP) {
-    auto it = g_stricmp_sites.find(hs.site);
-    if (it == g_stricmp_sites.end()) return 0;
-    const StricmpSite &st = it->second;
-    const uint8_t *a = a0 ? mem.ptr((GuestVA)a0) : nullptr;
-    const uint8_t *b = a1 ? mem.ptr((GuestVA)a1) : nullptr;
+    const StricmpSite *sp = hs.stricmp;
+    if (!sp) return 0;
+    const StricmpSite &st = *sp;
+    const uint8_t *a = a0 ? hook_ptr(mem, a0) : nullptr;
+    const uint8_t *b = a1 ? hook_ptr(mem, a1) : nullptr;
     if (!a || !b) return 0;
-    uint64_t limit = hs.handler == SVC_UE_STRNICMP ? a2 : UINT64_MAX;
-    int32_t r = 0;
-    for (uint64_t n = 0; n < limit; ++n) {
-      uint32_t c1, c2;
-      if (st.w1 == 2) {
-        uint16_t v;
-        std::memcpy(&v, a, 2);
-        c1 = v;
-      }
-      else            {
-        c1 = *a;
-      }
-      if (st.w2 == 2) {
-        uint16_t v;
-        std::memcpy(&v, b, 2);
-        c2 = v;
-      }
-      else            {
-        c2 = *b;
-      }
-      a += st.w1;
-      b += st.w2;
-      int32_t d = (int32_t)c1 - (int32_t)c2;
-      if (d == 0) {
-        if (c1 == 0) break;
-        continue;
-      }
-      if ((c1 | c2) > 0x7fu) {
-        r = d;
-        break;
-      }
-      d = (int32_t)st.fold[c1] - (int32_t)st.fold[c2];
-      if (d == 0) continue;
-      r = d;
-      break;
-    }
+    const uint64_t limit = hs.handler == SVC_UE_STRNICMP ? a2 : UINT64_MAX;
+    int32_t r;
+    if (st.w1 == 2 && st.w2 == 2)      r = stricmp_loop<uint16_t, uint16_t>(st.fold, a, b, limit);
+    else if (st.w1 == 1 && st.w2 == 1) r = stricmp_loop<uint8_t, uint8_t>(st.fold, a, b, limit);
+    else if (st.w1 == 2)               r = stricmp_loop<uint16_t, uint8_t>(st.fold, a, b, limit);
+    else                               r = stricmp_loop<uint8_t, uint16_t>(st.fold, a, b, limit);
     if (say) {
       char sa[40], sb[40];
       const uint8_t *pa = mem.ptr((GuestVA)a0), *pb = mem.ptr((GuestVA)a1);
@@ -72266,19 +72633,46 @@ static uint64_t a64_host_hook_call(uint32_t id, uint64_t a0, uint64_t a1,
     return (uint64_t)(uint32_t)r;
   }
 
+  if (hs.handler == SVC_CITYHASH64) {
+    /* CityHash64(const char *buf, uint32 len): the buffer is the guest's own
+     * string, read in place.  Unlike ptr(), a miss is not answered with the
+     * scratch page: a hash of that page is the same for every string, which
+     * would collapse every FName into one bucket. */
+    const uint32_t len = (uint32_t)a1;
+    const char *str = nullptr;
+    if (a0) {
+      const GuestVA gva = (GuestVA)a0;
+      if ((uint64_t)(gva - A64_GUEST_BASE) < A64_GUEST_SIZE)
+        str = (const char *)(mem.host + (BackingOffset)(gva - A64_GUEST_BASE));
+      else if (gva < A64_GUEST_SIZE)
+        str = (const char *)(mem.host + (BackingOffset)gva);
+      else
+        str = (const char *)a0;   /* guest == host address in the mmap arena */
+    }
+    static const bool count_calls = LUNARIA_ENV("LUNARIA_TRACE_CITYHASH") != nullptr;
+    if (count_calls) {
+      static std::atomic<uint64_t> calls{0}, bytes{0};
+      const uint64_t n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
+      const uint64_t b = bytes.fetch_add(len, std::memory_order_relaxed) + len;
+      if ((n % 1000000u) == 0)
+        fprintf(stderr, "[cityhash64] %llu calls, %llu bytes\n",
+                (unsigned long long)n, (unsigned long long)b);
+    }
+    return str ? ue_cityhash64(str, len) : 0;
+  }
+
   if (hs.handler == SVC_UE_FINDCHAR) {
-    auto fs = g_ue_findchar_sites.find(hs.site);
-    const uint8_t w = (fs == g_ue_findchar_sites.end()) ? 2 : fs->second;
+    const uint8_t w = hs.findchar_width ? hs.findchar_width : 2;
     const uint32_t want = (uint32_t)a1 & (w == 2 ? 0xffffu : 0xffu);
     int32_t idx = -1;
     uint32_t found = 0;
-    const uint8_t *vp = a0 ? mem.ptr((GuestVA)a0) : nullptr;
+    const uint8_t *vp = a0 ? hook_ptr(mem, a0) : nullptr;
     if (vp) {
       uint64_t data_va = 0;
       int32_t size = 0;
       std::memcpy(&data_va, vp, 8);
       std::memcpy(&size, vp + 8, 4);
-      const uint8_t *d = data_va ? mem.ptr((GuestVA)data_va) : nullptr;
+      const uint8_t *d = data_va ? hook_ptr(mem, data_va) : nullptr;
       if (d && size > 0) {
         for (int32_t i = 0; i < size; ++i) {
           uint32_t c;
@@ -72346,16 +72740,313 @@ static void a64_install_code_hook_at(ArmExecCtx &ctx, uint32_t canon, uint32_t h
 static std::atomic<uint64_t> g_sleep_mgr_va{0};
 
 
+/* CityHash64 v1.1 over [s, s+len), as UE4 ships it: FName interning
+ * (HashLowerCase) and every path hash reach it.  A pure function of its
+ * bytes, so both the SVC handler and the SVC-free host hook run this one. */
+static uint64_t ue_cityhash64(const char *s, uint32_t len) {
+  auto ch_bswap64 = [](uint64_t x) -> uint64_t {
+    return __builtin_bswap64(x);
+  };
+  auto fetch64 = [](const char *p) -> uint64_t {
+    uint64_t v;
+    memcpy(&v, p, 8);
+    return v;
+  };
+  auto fetch32 = [](const char *p) -> uint32_t {
+    uint32_t v;
+    memcpy(&v, p, 4);
+    return v;
+  };
+  static const uint64_t k0 = 0xc3a5c85c97cb3127ULL;
+  static const uint64_t k1 = 0xb492b66fbe98f273ULL;
+  static const uint64_t k2 = 0x9ae16a3b2f90404fULL;
+  auto Rotate64 = [](uint64_t val, int shift) -> uint64_t {
+    return shift == 0 ? val : ((val >> shift) | (val << (64 - shift)));
+  };
+  auto ShiftMix = [](uint64_t val) -> uint64_t {
+    return val ^ (val >> 47);
+  };
+  /* HashLen16(u, v, mul): the length-dependent multiplier form. */
+  auto HashLen16Mul = [](uint64_t u, uint64_t v, uint64_t mul) -> uint64_t {
+    uint64_t a = (u ^ v) * mul;
+    a ^= (a >> 47);
+    uint64_t b = (v ^ a) * mul;
+    b ^= (b >> 47);
+    b *= mul;
+    return b;
+  };
+  /* HashLen16(u, v) == Hash128to64(uint128(u, v)), whose multiplier
+   * is kMul — not k2.  The guest's own CityHash64 builds exactly this
+   * constant (movz/movk 0x9ddf ea08 eb38 2d69). */
+  auto HashLen16 = [&](uint64_t u, uint64_t v) -> uint64_t {
+    return HashLen16Mul(u, v, 0x9ddfea08eb382d69ULL);
+  };
+  auto HashLen0to16 = [&](const char *s, uint32_t len) -> uint64_t {
+    if (len >= 8) {
+      uint64_t mul = k2 + (uint64_t)len * 2;
+      uint64_t a = fetch64(s) + k2;
+      uint64_t b = fetch64(s + len - 8);
+      uint64_t c = Rotate64(b, 37) * mul + a;
+      uint64_t d = (Rotate64(a, 25) + b) * mul;
+      return HashLen16Mul(c, d, mul);
+    }
+    if (len >= 4) {
+      uint64_t mul = k2 + (uint64_t)len * 2;
+      uint64_t a = fetch32(s);
+      return HashLen16Mul((uint64_t)len + (a << 3),
+                          fetch32(s + len - 4), mul);
+    }
+    if (len > 0) {
+      uint8_t a = (uint8_t)s[0];
+      uint8_t b = (uint8_t)s[len >> 1];
+      uint8_t c = (uint8_t)s[len - 1];
+      uint32_t y = (uint32_t)a + ((uint32_t)b << 8);
+      uint32_t z = len + ((uint32_t)c << 2);
+      return ShiftMix((uint64_t)y * k2 ^ (uint64_t)z * k0) * k2;
+    }
+    return k2;
+  };
+  auto HashLen17to32 = [&](const char *s, uint32_t len) -> uint64_t {
+    uint64_t mul = k2 + (uint64_t)len * 2;
+    uint64_t a = fetch64(s) * k1;
+    uint64_t b = fetch64(s + 8);
+    uint64_t c = fetch64(s + len - 8) * mul;
+    uint64_t d = fetch64(s + len - 16) * k2;
+    return HashLen16Mul(Rotate64(a + b, 43) + Rotate64(c, 30) + d,
+                        a + Rotate64(b + k2, 18) + c, mul);
+  };
+  auto WeakHashLen32WithSeeds = [&](uint64_t w, uint64_t x,
+                                    uint64_t y, uint64_t z,
+                                    uint64_t a, uint64_t b)
+  -> std::pair<uint64_t,uint64_t> {
+    a += w;
+    b = Rotate64(b + a + z, 21);
+    uint64_t c = a;
+    a += x;
+    a += y;
+    b += Rotate64(a, 44);
+    return {a + z, b + c};
+  };
+  auto WeakHashLen32WithSeedsStr = [&](const char *s,
+                                       uint64_t a, uint64_t b)
+  -> std::pair<uint64_t,uint64_t> {
+    return WeakHashLen32WithSeeds(fetch64(s), fetch64(s+8),
+                                  fetch64(s+16), fetch64(s+24), a, b);
+  };
+  auto HashLen33to64 = [&](const char *s, uint32_t len) -> uint64_t {
+    uint64_t mul = k2 + (uint64_t)len * 2;
+    uint64_t a = fetch64(s) * k2;
+    uint64_t b = fetch64(s + 8);
+    uint64_t c = fetch64(s + len - 24);
+    uint64_t d = fetch64(s + len - 32);
+    uint64_t e = fetch64(s + 16) * k2;
+    uint64_t f = fetch64(s + 24) * 9;
+    uint64_t g = fetch64(s + len - 8);
+    uint64_t h = fetch64(s + len - 16) * mul;
+    uint64_t u = Rotate64(a + g, 43) + (Rotate64(b, 30) + c) * 9;
+    uint64_t v = ((a + g) ^ d) + f + 1;
+    uint64_t w = ch_bswap64((u + v) * mul) + h;
+    uint64_t x = Rotate64(e + f, 42) + c;
+    uint64_t y = (ch_bswap64((v + w) * mul) + g) * mul;
+    uint64_t z = e + f + c;
+    a = ch_bswap64((x + z) * mul + y) + b;
+    b = ShiftMix((z + a) * mul + d + h) * mul;
+    return b + x;
+  };
+
+
+  uint64_t result = 0;
+  if (s) {
+    if (len <= 32) {
+      result = (len <= 16) ? HashLen0to16(s, len) : HashLen17to32(s, len);
+    } else if (len <= 64) {
+      result = HashLen33to64(s, len);
+    } else {
+      /* len > 64: CityHash64 v1.1 exact algorithm.
+       * Internal state: v, w, x, y, z (56 bytes).
+       * Mirrors CityHash.cpp lines 230-252 exactly. */
+      uint64_t x = fetch64(s + len - 40);
+      uint64_t y = fetch64(s + len - 16) + fetch64(s + len - 56);
+      uint64_t z = HashLen16(fetch64(s + len - 48) + (uint64_t)len,
+                             fetch64(s + len - 24));
+      auto v = WeakHashLen32WithSeedsStr(s + len - 64, (uint64_t)len, z);
+      auto w = WeakHashLen32WithSeedsStr(s + len - 32, y + k1, x);
+      x = x * k1 + fetch64(s);
+      /* Decrease len to nearest multiple of 64, iterate chunks. */
+      uint32_t tail = (len - 1) & ~63u;
+      const char *p = s;
+      do {
+        x = Rotate64(x + y + v.first + fetch64(p + 8), 37) * k1;
+        y = Rotate64(y + v.second + fetch64(p + 48), 42) * k1;
+        x ^= w.second;
+        y += v.first + fetch64(p + 40);
+        z = Rotate64(z + w.first, 33) * k1;
+        v = WeakHashLen32WithSeedsStr(p, v.second * k1, x + w.first);
+        w = WeakHashLen32WithSeedsStr(p + 32, z + w.second,
+                                      y + fetch64(p + 16));
+        std::swap(z, x);
+        p += 64;
+        tail -= 64;
+      } while (tail != 0);
+      result = HashLen16(HashLen16(v.first, w.first) + ShiftMix(y) * k1 + z,
+                         HashLen16(v.second, w.second) + x);
+    }
+  }
+
+  return result;
+}
+
+/* FLinkerLoad::OnNewFileAdded(const FString &Filename), UE 4.25.
+ *
+ *   FString PackageName;
+ *   if (FPackageName::TryConvertFilenameToLongPackageName(Filename, PackageName)) {
+ *     FName PackageFName(*PackageName, FNAME_Add);
+ *     if (FCoreRedirects::IsKnownMissing(Package, FCoreRedirectObjectName(PackageFName)))
+ *       FCoreRedirects::RemoveKnownMissing(Package, FCoreRedirectObjectName(PackageFName));
+ *   }
+ *
+ * The only effect that outlives the call is removing a package from the
+ * known-missing set (interning the name only fills the FName cache).  The pak
+ * mount calls it once per file, about 700,000 times, and each call is a full
+ * path normalisation, a mount-root scan and an FName insertion: most of the
+ * ~35 G guest instructions of the post-title load.
+ *
+ * A file can only matter to the set if a known-missing name ends in the file's
+ * own name, because the package name is the path with the mount root swapped
+ * and the extension dropped.  The host therefore keeps the leaf of every name
+ * AddKnownMissing was given, and runs the guest's function only for a file
+ * whose stem is one of them.  The set is a superset (RemoveKnownMissing never
+ * prunes it), so a skipped call is one the guest would have ended without
+ * touching anything.  If the FName pool cannot be read, nothing is skipped. */
+static std::mutex                     g_km_mx;
+static std::unordered_set<std::u16string> g_km_leaves;
+static std::atomic<bool>              g_km_unsafe{false};
+static std::atomic<uint64_t>          g_km_skipped{0}, g_km_kept{0};
+
+static GuestVA ue_fname_pool(ArmMemory &mem) {
+  static GuestVA pool = 0;
+  static std::atomic<int> done{0};
+  if (done.load(std::memory_order_acquire)) return pool;
+  GuestVA found = 0;
+  auto it = g_exported_syms64.find("_ZNK5FName8ToStringER7FString");
+  if (it != g_exported_syms64.end()) {
+    /* FNamePool is the object FName::ToString addresses with an adrp/add
+     * pair in its first instructions (the guard byte beside it is addressed
+     * with an adrp and a load, which this skips). */
+    for (uint32_t k = 0; k < 24 && !found; ++k) {
+      const uint32_t a = mem.read32((GuestVA)it->second + k * 4u);
+      if ((a & 0x9f000000u) != 0x90000000u) continue;
+      for (uint32_t j = 1; j <= 3; ++j) {
+        const uint32_t b = mem.read32((GuestVA)it->second + (k + j) * 4u);
+        if ((b & 0xffc00000u) != 0x91000000u || (b & 31u) != (a & 31u) ||
+            ((b >> 5) & 31u) != (a & 31u)) continue;
+        int64_t page = (int64_t)(((a >> 5) & 0x7ffffu) << 2) | (int64_t)((a >> 29) & 3u);
+        if (page & (1ll << 20)) page -= 1ll << 21;
+        found = (GuestVA)((((uint64_t)it->second + k * 4u) & ~0xfffull) +
+                          (uint64_t)(page * 4096ll)) + (GuestVA)(((b >> 10) & 0xfffu) << (((b >> 22) & 1u) ? 12 : 0));
+        break;
+      }
+    }
+  }
+  pool = found;
+  done.store(1, std::memory_order_release);
+  return pool;
+}
+
+/* The name behind an FName's comparison index, as the pool stores it: blocks
+ * of 2-byte-aligned entries, a 16-bit header (bit 0 wide, length above bit 5). */
+static bool ue_fname_text(ArmMemory &mem, uint32_t index, std::u16string &out) {
+  const GuestVA pool = ue_fname_pool(mem);
+  if (!pool) return false;
+  const uint8_t *bp = mem.try_ptr(pool + 0x40u + (GuestVA)(index >> 16) * 8u, 8);
+  if (!bp) return false;
+  uint64_t block;
+  std::memcpy(&block, bp, 8);
+  if (!block) return false;
+  const GuestVA at = (GuestVA)block + (GuestVA)(index & 0xffffu) * 2u;
+  const uint8_t *hp = mem.try_ptr(at, 2);
+  if (!hp) return false;
+  uint16_t hdr;
+  std::memcpy(&hdr, hp, 2);
+  const size_t len = hdr >> 6;
+  const bool wide = hdr & 1u;
+  const uint8_t *cp = mem.try_ptr(at + 2u, len * (wide ? 2u : 1u));
+  if (!cp) return false;
+  out.resize(len);
+  for (size_t i = 0; i < len; ++i) {
+    uint16_t c;
+    if (wide) std::memcpy(&c, cp + i * 2, 2);
+    else c = cp[i];
+    out[i] = c;
+  }
+  return true;
+}
+
+static void ue_km_fold(std::u16string &s) {
+  for (char16_t &c : s) if (c >= u'A' && c <= u'Z') c = (char16_t)(c + 32);
+}
+
+/* The names a file with this stem can stand for: with the last extension
+ * dropped, and with everything after the first dot dropped. */
+static void ue_km_insert_leaf(std::u16string name) {
+  const size_t slash = name.find_last_of(u'/');
+  if (slash != std::u16string::npos) name.erase(0, slash + 1);
+  ue_km_fold(name);
+  std::lock_guard<std::mutex> lk(g_km_mx);
+  g_km_leaves.insert(name);
+  const size_t dot = name.find(u'.');
+  if (dot != std::u16string::npos) g_km_leaves.insert(name.substr(0, dot));
+}
+
+static void ue_known_missing_note(ArmMemory &mem, GuestVA name_va) {
+  const uint8_t *p = name_va ? mem.try_ptr(name_va, 24) : nullptr;
+  if (!p) { g_km_unsafe.store(true); return; }
+  for (unsigned i = 0; i < 3; ++i) {      /* ObjectName, OuterName, PackageName */
+    uint32_t index;
+    std::memcpy(&index, p + i * 8u, 4);
+    std::u16string text;
+    if (!ue_fname_text(mem, index, text)) { g_km_unsafe.store(true); return; }
+    if (!text.empty()) ue_km_insert_leaf(std::move(text));
+  }
+}
+
+/* True when the guest's OnNewFileAdded has to run for this file name. */
+static bool ue_newfile_may_matter(ArmMemory &mem, GuestVA fstring_va) {
+  if (g_km_unsafe.load(std::memory_order_relaxed)) return true;
+  const uint8_t *fp = fstring_va ? mem.try_ptr(fstring_va, 12) : nullptr;
+  if (!fp) return true;
+  uint64_t data;
+  int32_t num;
+  std::memcpy(&data, fp, 8);
+  std::memcpy(&num, fp + 8, 4);
+  if (num <= 1 || !data) return true;
+  const uint8_t *cp = mem.try_ptr((GuestVA)data, (size_t)num * 2u);
+  if (!cp) return true;
+  std::u16string name((const char16_t *)cp, (size_t)num - 1u);
+  const size_t slash = name.find_last_of(u'/');
+  if (slash != std::u16string::npos) name.erase(0, slash + 1);
+  ue_km_fold(name);
+  std::lock_guard<std::mutex> lk(g_km_mx);
+  if (g_km_leaves.empty()) return false;
+  /* The stem with the last extension dropped, and with all of them dropped. */
+  const size_t last = name.find_last_of(u'.');
+  const size_t first = name.find(u'.');
+  if (g_km_leaves.count(name)) return true;
+  if (last != std::u16string::npos && g_km_leaves.count(name.substr(0, last))) return true;
+  if (first != std::u16string::npos && g_km_leaves.count(name.substr(0, first))) return true;
+  return false;
+}
+
 static void a64_install_code_hooks(ArmExecCtx &ctx) {
   static bool disabled = [] {
-    const char *e = lunaria_env("LUNARIA_CODE_HOOKS");
+    const char *e = LUNARIA_ENV("LUNARIA_CODE_HOOKS");
     return e && !strcmp(e, "0");
   }();
   if (disabled) return;
   /* Read when the first module installs, not at program start: the launcher
    * sets the per-package default after the process begins. */
   static const bool g_sleep_drop_notices = [] {
-    const char *e = lunaria_env("LUNARIA_SLEEP_DROP_NOTICES");
+    const char *e = LUNARIA_ENV("LUNARIA_SLEEP_DROP_NOTICES");
     return e && *e && strcmp(e, "0");
   }();
   /* Short hooks are opt-in. Taking an SVC used to cost more than running the
@@ -72364,19 +73055,22 @@ static void a64_install_code_hooks(ArmExecCtx &ctx) {
    * reached through dynarmic's host-hook encoding, a call inside the block
    * with no state flush (see HostHookSite). They stay opt-in for a different
    * reason: the first run with them on ended in
-   *     LowLevelFatalError: MallocBinned2 Corruption
-   *     Canary was 0x3941, should be 0x17ea
-   * which is the guest's allocator finding its own metadata overwritten. A
-   * default that may corrupt the guest heap is not a default.
-   * LUNARIA_CODE_HOOKS_SHORT=1 turns them on; see PROGRESS.md for what has and
+ *     LowLevelFatalError: MallocBinned2 Corruption
+ *     Canary was 0x3941, should be 0x17ea
+ * and one boot in roughly twenty has died in icu Locale::getDefault() (null)
+ * with them on.  Neither has been traced to a hook: 25 + 25 boots with and
+ * without them showed no difference, and the guest-vs-host semantics of all
+ * three were compared by hand.  They are on by default because Stricmp is on
+ * the critical path of the post-title load; LUNARIA_CODE_HOOKS_SHORT=0 turns
+ * them off.  See PROGRESS.md for what has and
    * has not been ruled out. */
   static const bool short_hooks = [] {
-    const char *e = lunaria_env("LUNARIA_CODE_HOOKS_SHORT");
-    return e && strcmp(e, "0");
+    const char *e = LUNARIA_ENV("LUNARIA_CODE_HOOKS_SHORT");
+    return !(e && !strcmp(e, "0"));   /* on unless LUNARIA_CODE_HOOKS_SHORT=0 */
   }();
   /* LUNARIA_CODE_HOOKS_SKIP=name,name: leave these symbols (substring match)
    * on the guest's own implementation, to measure one hook at a time. */
-  const char *skip = lunaria_env("LUNARIA_CODE_HOOKS_SKIP");
+  const char *skip = LUNARIA_ENV("LUNARIA_CODE_HOOKS_SKIP");
   for (const CodeHookDef &d : kCodeHookSyms) {
     if (!d.long_work && !short_hooks) continue;
     if ((d.handler == SVC_UE_SLEEP_MGR_CAPTURE || d.handler == SVC_UE_SYSMSG_SLEEP_DROP) &&
@@ -72419,7 +73113,8 @@ static void a64_install_code_hooks(ArmExecCtx &ctx) {
         continue;
       }
     }
-    if (d.handler == SVC_UE_REWARD_ARRAY_FIND) {
+    if (d.handler == SVC_UE_REWARD_ARRAY_FIND || d.handler == SVC_UE_MOUNT_ROOT_SCAN ||
+        d.handler == SVC_UE_TREE_FSTRING_FIND) {
       /* Its Stricmp is the case-fold table's owner: the host answer is the
        * same comparison, so it needs the same table. */
       auto st = g_exported_syms64.find("_ZN23FGenericPlatformStricmp7StricmpEPKDsS1_");
@@ -72500,7 +73195,8 @@ static void a64_install_code_hooks(ArmExecCtx &ctx) {
      * must say so: the guest's own code is the correct thing to run. */
     bool short_hook = d.handler == SVC_UE_STRICMP ||
                       d.handler == SVC_UE_STRNICMP ||
-                      d.handler == SVC_UE_FINDCHAR;
+                      d.handler == SVC_UE_FINDCHAR ||
+                      d.handler == SVC_CITYHASH64;
     if (short_hook &&
         (d.handler == SVC_UE_STRICMP || d.handler == SVC_UE_STRNICMP) &&
         g_stricmp_sites.find(canon) == g_stricmp_sites.end()) {
@@ -72511,7 +73207,12 @@ static void a64_install_code_hooks(ArmExecCtx &ctx) {
     }
     if (short_hook) {
       if (g_host_hook_sites.size() < 0xfffeu) {
-        g_host_hook_sites.push_back({ d.handler, canon });
+        HostHookSite hs{ d.handler, canon, nullptr, 0 };
+        if (d.handler == SVC_UE_STRICMP || d.handler == SVC_UE_STRNICMP)
+          hs.stricmp = &g_stricmp_sites.find(canon)->second;   /* map nodes do not move */
+        if (d.handler == SVC_UE_FINDCHAR)
+          hs.findchar_width = g_ue_findchar_sites[canon];
+        g_host_hook_sites.push_back(hs);
         g_host_hook_id_by_va[canon] = (uint32_t)g_host_hook_sites.size();
       } else {
         continue;   /* no id left: run the guest's code, not a stub */
@@ -72520,6 +73221,10 @@ static void a64_install_code_hooks(ArmExecCtx &ctx) {
     if (d.handler == SVC_UE_REPLACE_INLINE ||
         d.handler == SVC_UXCSV_FETCHROW ||
         d.handler == SVC_UE_REWARD_ARRAY_FIND ||
+        d.handler == SVC_UE_TREE_FSTRING_FIND ||
+        d.handler == SVC_UE_MOUNT_ROOT_SCAN ||
+        d.handler == SVC_UE_NEWFILE_SKIP ||
+        d.handler == SVC_UE_KNOWNMISSING_NOTE ||
         d.handler == SVC_UE_SLEEP_MGR_CAPTURE ||
         d.handler == SVC_UE_SYSMSG_SLEEP_DROP ||
         d.handler == SVC_UE_UTF8_TO_TCHAR ||
@@ -72566,7 +73271,7 @@ static void a64_install_code_hooks(ArmExecCtx &ctx) {
 
 /* LUNARIA_TRACE_ABORT_STACK: name the site that starts a JIT run at the abort() trampoline. */
 template <class J> static void a64_trace_abort_entry(const char *site, J &jit) {
-  if (jit.GetPC() != a64_guest_va(TRAMP_BASE + SVC_ABORT * TRAMP_STRIDE) || !lunaria_env("LUNARIA_TRACE_ABORT_STACK")) return;
+  if (jit.GetPC() != a64_guest_va(TRAMP_BASE + SVC_ABORT * TRAMP_STRIDE) || !LUNARIA_ENV("LUNARIA_TRACE_ABORT_STACK")) return;
   fprintf(stderr, "[abort] JIT run starts at abort(): %s tid=%u\n", site, g_current_tid);
 #ifdef __GLIBC__
   void *frames[48]; const int n = backtrace(frames, 48);
@@ -72592,7 +73297,7 @@ static const char *const g_glq_names[] = {
 static bool glq_enabled(void)
 {
   static const bool on = [] {
-    const char *e = lunaria_env("LUNARIA_GL_BATCH");
+    const char *e = LUNARIA_ENV("LUNARIA_GL_BATCH");
     return !(e && e[0] == '0');
   }();
   return on;
@@ -72717,7 +73422,7 @@ public:
    * access faults and never promotes it again, so a single unmapped page
    * touched once can cost every later execution of a hot load. */
   static void mem_cb_seen_at(uint64_t va, uint64_t pc) {
-    static const bool trace = lunaria_env("LUNARIA_TRACE_FASTMEM") != nullptr;
+    static const bool trace = LUNARIA_ENV("LUNARIA_TRACE_FASTMEM") != nullptr;
     if (!trace || !va) return;
     /* One line per distinct page, with what the host thinks that page is.
      * "It faulted" is not a diagnosis: a page that is absent, one that is
@@ -72756,12 +73461,12 @@ public:
     /* LUNARIA_A64_WATCH_VALUE=<hex 64-bit>: report the store whose first eight bytes are that
      * value, wherever it lands (to find the code that builds a string). */
     static const uint64_t value_watch = [] {
-      const char *e = lunaria_env("LUNARIA_A64_WATCH_VALUE");
+      const char *e = LUNARIA_ENV("LUNARIA_A64_WATCH_VALUE");
       return e ? strtoull(e, nullptr, 16) : 0ull;
     }();
     /* LUNARIA_A64_WATCH_VALUE32=<hex 32-bit>: report any store (4, 8 or 16 bytes) holding that word in a lane. */
     static const uint64_t value32 = [] {
-      const char *e = lunaria_env("LUNARIA_A64_WATCH_VALUE32");
+      const char *e = LUNARIA_ENV("LUNARIA_A64_WATCH_VALUE32");
       return e ? strtoull(e, nullptr, 16) | (1ull << 32) : 0ull;
     }();
     if (value32 && bytes >= 4 && bytes <= 16) {
@@ -72832,7 +73537,7 @@ public:
     GuestVA fault = (GuestVA)va;
     const int code = a64_access_fault((GuestVA)va, len, write, &fault);
     if (!code) return false;
-    if (lunaria_env("LUNARIA_TRACE_FAULT")) {
+    if (LUNARIA_ENV("LUNARIA_TRACE_FAULT")) {
       static std::atomic<int> shown{0};
       if (shown.fetch_add(1) < 24) {
         std::shared_lock<std::shared_mutex> lk(g_a64_maps_mu);
@@ -72892,7 +73597,7 @@ public:
      * Unlike an instruction probe, this does not replace guest opcodes.
      * The state PC is reported separately: translation can be speculative. */
     if (jit64) {
-      static const char *spec = lunaria_env("LUNARIA_TRACE_A64_COMPILE");
+      static const char *spec = LUNARIA_ENV("LUNARIA_TRACE_A64_COMPILE");
       static thread_local unsigned left = 24;
       unsigned long long lo = 0, hi = 0;
       if (spec && left && sscanf(spec, "%llx:%llx", &lo, &hi) == 2 &&
@@ -72912,7 +73617,7 @@ public:
       }
     }
     // One call per guest instruction *translated*.
-    if (++g_a64_code_reads % 20'000'000ull == 0 && lunaria_env("LUNARIA_TRACE_JIT"))
+    if (++g_a64_code_reads % 20'000'000ull == 0 && LUNARIA_ENV("LUNARIA_TRACE_JIT"))
       fprintf(stderr, "[arm64] translated %lluM instructions so far\n",
               (unsigned long long)(g_a64_code_reads / 1'000'000ull));
     g_guest_pc = va;
@@ -72960,7 +73665,7 @@ public:
        * Guest memory is never patched, and execution is identical
        * apart from leaving the JIT at the function boundary. */
       if (insn == 0xd65f03c0u) {
-        const char *spec = lunaria_env("LUNARIA_TRACE_A64_RET");
+        const char *spec = LUNARIA_ENV("LUNARIA_TRACE_A64_RET");
         const char *p = spec;
         while (p && *p) {
           char *end = nullptr;
@@ -73431,7 +74136,7 @@ public:
       {
         static unsigned when_reg = 99; static uint64_t when_val;
         static const bool when_on = [] {
-          const char *e = lunaria_env("LUNARIA_A64_BP_WHEN");
+          const char *e = LUNARIA_ENV("LUNARIA_A64_BP_WHEN");
           return e && sscanf(e, "%u=%llx", &when_reg, (unsigned long long *)&when_val) == 2 && when_reg < 31;
         }();
         if (when_on && jit64->GetRegister((int)when_reg) != when_val) {
@@ -73442,8 +74147,8 @@ public:
           return;
         }
       }
-      static const unsigned max_hits = [] { const char *e = lunaria_env("LUNARIA_A64_BP_MAX"); return e ? (unsigned)strtoul(e, nullptr, 0) : 200u; }();
-      static const unsigned min_tid = [] { const char *e = lunaria_env("LUNARIA_A64_BP_MINTID"); return e ? (unsigned)strtoul(e, nullptr, 0) : 0u; }();
+      static const unsigned max_hits = [] { const char *e = LUNARIA_ENV("LUNARIA_A64_BP_MAX"); return e ? (unsigned)strtoul(e, nullptr, 0) : 200u; }();
+      static const unsigned min_tid = [] { const char *e = LUNARIA_ENV("LUNARIA_A64_BP_MINTID"); return e ? (unsigned)strtoul(e, nullptr, 0) : 0u; }();
       if (g_current_tid >= min_tid && g_bp_hits.fetch_add(1) < max_hits) {
         /* One write for the whole report: other engines print to the same stream. */
         std::string rep;
@@ -73452,13 +74157,13 @@ public:
 #pragma GCC diagnostic ignored "-Wformat-security"
         auto add = [&](const char *fmt, auto... a) { snprintf(tmp, sizeof tmp, fmt, a...); rep += tmp; };
 #pragma GCC diagnostic pop
-        if (lunaria_env("LUNARIA_A64_BP_LOG")) {   /* one short line per pass */
+        if (LUNARIA_ENV("LUNARIA_A64_BP_LOG")) {   /* one short line per pass */
           add("[a64-bp] bp#%d pc=0x%llx tid=%u", bp_index, (unsigned long long)pc, g_current_tid);
           for (int r = 0; r < 8; ++r) add(" x%d=%llx", r, (unsigned long long)jit64->GetRegister(r));
           add(" x29=%llx x30=%llx sp=%llx", (unsigned long long)jit64->GetRegister(29), (unsigned long long)jit64->GetRegister(30),
               (unsigned long long)jit64->GetSP());
           /* LUNARIA_A64_BP_PEEK=<reg>:<hex off>,<hex off>...: the 8-byte words at those offsets from a register. */
-          if (const char *pk = lunaria_env("LUNARIA_A64_BP_PEEK")) {
+          if (const char *pk = LUNARIA_ENV("LUNARIA_A64_BP_PEEK")) {
             unsigned pr = 0; int adv = 0;
             if (sscanf(pk, "%u:%n", &pr, &adv) >= 1 && pr < 31 && adv) {
               const uint64_t q = jit64->GetRegister((int)pr);
@@ -73487,11 +74192,11 @@ public:
           }
           rep += "\n";
           fputs(rep.c_str(), stderr);
-          if (const char *tf = lunaria_env("LUNARIA_A64_BP_TRACE")) {
+          if (const char *tf = LUNARIA_ENV("LUNARIA_A64_BP_TRACE")) {
             static unsigned bp_seen_log;
-            static const unsigned nth = [] { const char *e = lunaria_env("LUNARIA_A64_BP_NTH"); return e ? (unsigned)strtoul(e, nullptr, 0) : 1u; }();
+            static const unsigned nth = [] { const char *e = LUNARIA_ENV("LUNARIA_A64_BP_NTH"); return e ? (unsigned)strtoul(e, nullptr, 0) : 1u; }();
             if (!g_a64_step_f && ++bp_seen_log == nth && (g_a64_step_f = fopen(tf, "wb"))) {
-              if (const char *dd = lunaria_env("LUNARIA_A64_BP_DUMP_MAPS")) a64_bp_dump_maps(ctx, dd); if (lunaria_env("LUNARIA_A64_STEP_STOP_AT_BP_NEXT")) g_a64_step_stop_pc = pc + 4; g_a64_step_tid = g_current_tid; g_a64_step_main = g_current_tid == 0; g_a64_step_on = true; }
+              if (const char *dd = LUNARIA_ENV("LUNARIA_A64_BP_DUMP_MAPS")) a64_bp_dump_maps(ctx, dd); if (LUNARIA_ENV("LUNARIA_A64_STEP_STOP_AT_BP_NEXT")) g_a64_step_stop_pc = pc + 4; g_a64_step_tid = g_current_tid; g_a64_step_main = g_current_tid == 0; g_a64_step_on = true; }
           }
           g_bp_skip.store(pc, std::memory_order_relaxed);
           jit64->InvalidateCacheRange(pc, 4);
@@ -73507,7 +74212,7 @@ public:
           for (int i = 0; i < n; ++i) { add("%02x", m[i]); }
         };
         /* LUNARIA_A64_BP_DUMP=<reg>:<bytes>: that much memory at the address a register holds (a table). */
-        if (const char *dspec = lunaria_env("LUNARIA_A64_BP_DUMP")) {
+        if (const char *dspec = LUNARIA_ENV("LUNARIA_A64_BP_DUMP")) {
           unsigned dr = 0, dn = 0;
           /* <reg>[>off...]:<bytes>: each ">off" first follows the pointer stored at that offset. */
           char *de = nullptr;
@@ -73539,7 +74244,7 @@ public:
           hexdump(m, 0x60);
           rep += "\n";
           /* LUNARIA_A64_BP_DEREF=1: one level further, for each pointer in the first six words. */
-          if (r <= 3 && lunaria_env("LUNARIA_A64_BP_DEREF"))
+          if (r <= 3 && LUNARIA_ENV("LUNARIA_A64_BP_DEREF"))
             for (int k = 0; k < 6; ++k) {
               uint64_t pp; memcpy(&pp, m + 8 * k, 8);
               if (pp < 0x10000u || pp > 0x7fffffffffffull) continue;
@@ -73556,11 +74261,11 @@ public:
       }
       /* LUNARIA_A64_BP_TRACE=<file>[, LUNARIA_A64_BP_NTH=<n>]: start the single-step branch trace at the
        * n-th hit of the breakpoint (the first by default), on that thread. */
-      if (const char *tf = lunaria_env("LUNARIA_A64_BP_TRACE")) {
+      if (const char *tf = LUNARIA_ENV("LUNARIA_A64_BP_TRACE")) {
         static unsigned bp_seen;
-        static const unsigned nth = [] { const char *e = lunaria_env("LUNARIA_A64_BP_NTH"); return e ? (unsigned)strtoul(e, nullptr, 0) : 1u; }();
+        static const unsigned nth = [] { const char *e = LUNARIA_ENV("LUNARIA_A64_BP_NTH"); return e ? (unsigned)strtoul(e, nullptr, 0) : 1u; }();
         if (!g_a64_step_f && ++bp_seen == nth && (g_a64_step_f = fopen(tf, "wb"))) {
-          if (const char *dd = lunaria_env("LUNARIA_A64_BP_DUMP_MAPS")) a64_bp_dump_maps(ctx, dd); if (lunaria_env("LUNARIA_A64_STEP_STOP_AT_BP_NEXT")) g_a64_step_stop_pc = pc + 4; g_a64_step_tid = g_current_tid; g_a64_step_main = g_current_tid == 0; g_a64_step_on = true; }
+          if (const char *dd = LUNARIA_ENV("LUNARIA_A64_BP_DUMP_MAPS")) a64_bp_dump_maps(ctx, dd); if (LUNARIA_ENV("LUNARIA_A64_STEP_STOP_AT_BP_NEXT")) g_a64_step_stop_pc = pc + 4; g_a64_step_tid = g_current_tid; g_a64_step_main = g_current_tid == 0; g_a64_step_on = true; }
       }
       /* Run the real instruction: it is translated again, from the guest's own bytes. */
       g_bp_skip.store(pc, std::memory_order_relaxed);
@@ -73571,7 +74276,7 @@ public:
     }
     if (ex == E::Breakpoint && ctx && jit64 &&
         ctx->mem.read32((GuestVA)pc) == 0xd65f03c0u) {
-      const char *spec = lunaria_env("LUNARIA_TRACE_A64_RET");
+      const char *spec = LUNARIA_ENV("LUNARIA_TRACE_A64_RET");
       const char *p = spec;
       const uint32_t cpc = a64_canon_va(pc);
       bool requested = false;
@@ -73614,7 +74319,7 @@ public:
       if (handler > 1u &&
           !(signal_mask_load(g_current_tid) & (1ull << (GUEST_SIGSEGV - 1))) &&
           enter_guest_signal(handler, GUEST_SIGSEGV, code, pc)) {
-        if (lunaria_env("LUNARIA_TRACE_SIGNALS"))
+        if (LUNARIA_ENV("LUNARIA_TRACE_SIGNALS"))
           fprintf(stderr, "[signal] SIGSEGV (execute 0x%llx, lr=0x%llx) -> guest handler 0x%llx tid=%u\n",
                   (unsigned long long)pc, (unsigned long long)jit64->GetRegister(30),
                   (unsigned long long)handler, g_current_tid);
@@ -73658,7 +74363,7 @@ public:
           fprintf(stderr, "  [x%d] \"%s\"\n", r, s);
         }
         /* The stack the faulting frame sits on: locals of every caller up to 0x1000 bytes. */
-        if (lunaria_env("LUNARIA_FAULT_STACK")) {
+        if (LUNARIA_ENV("LUNARIA_FAULT_STACK")) {
           const uint64_t sp = jit64->GetSP();
           fprintf(stderr, "  stack @0x%llx:", (unsigned long long)sp);
           for (uint64_t a = sp; a < sp + 0x1000u; a += 4) {
@@ -73671,7 +74376,7 @@ public:
         }
         a64_dump_exec_mappings();
         /* LUNARIA_FAULT_RANGE=<hex addr>:<hex length>:<file>: one more range of guest memory. */
-        if (const char *spec = lunaria_env("LUNARIA_FAULT_RANGE")) {
+        if (const char *spec = LUNARIA_ENV("LUNARIA_FAULT_RANGE")) {
           unsigned long long a = 0, n = 0;
           char file[512];
           if (sscanf(spec, "%llx:%llx:%511s", &a, &n, file) == 3) {
@@ -73871,7 +74576,7 @@ public:
   bool enter_guest_signal(GuestVA handler, int sig, int si_code,
                           GuestVA fault_addr) {
     if (!jit64 || !ctx) return false;
-    if (lunaria_env("LUNARIA_TRACE_SIGNALS"))
+    if (LUNARIA_ENV("LUNARIA_TRACE_SIGNALS"))
       fprintf(stderr, "[signal] enter handler=0x%llx sig=%d si_code=%d fault=0x%llx pc=0x%llx x30=0x%llx tid=%u\n",
               (unsigned long long)handler, sig, si_code, (unsigned long long)fault_addr,
               (unsigned long long)jit64->GetPC(), (unsigned long long)jit64->GetRegister(30), g_current_tid);
@@ -74043,12 +74748,21 @@ public:
 
   // ---- SVC dispatch (adapter to ARM32 dispatch_svc) ----
   void CallSVC(uint32_t svc_no) override {
+    if (!g_svc_prof_on || (g_svc_prof_tid && g_current_tid != g_svc_prof_tid)) { CallSVCInner(svc_no); return; }
+    const uint64_t t0 = svc_prof_now();
+    CallSVCInner(svc_no);
+    if (svc_no < SVC_PROF_N) {
+      g_svc_prof_ns[svc_no].fetch_add(svc_prof_now() - t0, std::memory_order_relaxed);
+      g_svc_prof_n[svc_no].fetch_add(1, std::memory_order_relaxed);
+    }
+  }
+  void CallSVCInner(uint32_t svc_no) {
     /* LUNARIA_A64_WATCHW=<hex addr>[,<hex addr>]: report each change of the 32-bit word there, seen at the next
      * call into the host (which call, which thread, from where): which check sets a flag, by what it does next. */
     {
       static const std::vector<uint64_t> addrs = [] {
         std::vector<uint64_t> v;
-        if (const char *e = lunaria_env("LUNARIA_A64_WATCHW"))
+        if (const char *e = LUNARIA_ENV("LUNARIA_A64_WATCHW"))
           for (const char *q = e; *q;) { v.push_back(strtoull(q, (char **)&q, 16)); if (*q == ',') ++q; else break; }
         return v;
       }();
@@ -74087,7 +74801,7 @@ public:
         return;
       }
     }
-    if (svc_no == SVC_ABORT && lunaria_env("LUNARIA_TRACE_ABORT_STACK")) {
+    if (svc_no == SVC_ABORT && LUNARIA_ENV("LUNARIA_TRACE_ABORT_STACK")) {
       /* the registers of the JIT that is actually calling, and the stack words above sp */
       fprintf(stderr, "[abort-caller] pc=0x%llx x30=0x%llx sp=0x%llx x29=0x%llx x0=0x%llx tid=%u\n",
               (unsigned long long)jit64->GetPC(), (unsigned long long)jit64->GetRegister(30),
@@ -74352,6 +75066,82 @@ public:
       g_code_hook_guest_resume = true;
       return;
     }
+    if (svc_no == SVC_UE_NEWFILE_SKIP || svc_no == SVC_UE_KNOWNMISSING_NOTE) {
+      const uint32_t site = g_code_hook_site;
+      auto rs = g_ue_replace_resume.find(site);
+      if (rs == g_ue_replace_resume.end()) { jit64->SetRegister(0, 0); return; }
+      bool skip = false;
+      if (svc_no == SVC_UE_KNOWNMISSING_NOTE) {
+        ue_known_missing_note(ctx->mem, (GuestVA)jit64->GetRegister(1));
+      } else if (!ue_newfile_may_matter(ctx->mem, (GuestVA)jit64->GetRegister(0))) {
+        skip = true;
+        g_km_skipped.fetch_add(1, std::memory_order_relaxed);
+      } else {
+        g_km_kept.fetch_add(1, std::memory_order_relaxed);
+      }
+      /* Skipped: OnNewFileAdded is void, return to the caller.  Otherwise run
+       * the displaced instructions and continue in the guest. */
+      jit64->SetPC(skip ? jit64->GetRegister(30) : a64_guest_va(rs->second));
+      g_code_hook_guest_resume = true;
+      return;
+    }
+    if (svc_no == SVC_UE_TREE_FSTRING_FIND) {
+      const uint32_t site = g_code_hook_site;
+      auto resume_guest = [&]() {
+        auto rs = g_ue_replace_resume.find(site);
+        if (rs != g_ue_replace_resume.end()) {
+          jit64->SetPC(a64_guest_va(rs->second));
+          g_code_hook_guest_resume = true;
+          return;
+        }
+        jit64->SetRegister(0, 0);
+      };
+      ArmMemory &mem = ctx->mem;
+      GuestVA node = jit64->GetRegister(8), slot = jit64->GetRegister(25);
+      const GuestVA keyp = jit64->GetRegister(23), empty = jit64->GetRegister(27);
+      const uint8_t *kp = keyp ? mem.try_ptr(keyp, 12) : nullptr;
+      const uint8_t *ep = empty ? mem.try_ptr(empty, 2) : nullptr;
+      if (!site || !node || !slot || !kp || !ep) { resume_guest(); return; }
+      uint64_t kdata;
+      int32_t knum;
+      std::memcpy(&kdata, kp, 8);
+      std::memcpy(&knum, kp + 8, 4);
+      const uint8_t *ks = knum != 0 ? (kdata ? mem.ptr((GuestVA)kdata) : nullptr) : ep;
+      if (!ks) { resume_guest(); return; }
+      bool found = false;
+      GuestVA parent = node;
+      for (unsigned depth = 0;; ++depth) {
+        const uint8_t *np = mem.try_ptr(node, 0x30);
+        if (!np || depth > 4096u) { resume_guest(); return; }
+        uint64_t left, right, ndata;
+        int32_t nnum;
+        std::memcpy(&left, np, 8);
+        std::memcpy(&right, np + 8, 8);
+        std::memcpy(&ndata, np + 0x20, 8);
+        std::memcpy(&nnum, np + 0x28, 4);
+        const uint8_t *ns = nnum != 0 ? (ndata ? mem.ptr((GuestVA)ndata) : nullptr) : ep;
+        if (!ns) { resume_guest(); return; }
+        parent = node;
+        if (stricmp_loop<uint16_t, uint16_t>(g_reward_fold, ks, ns, UINT64_MAX) < 0) {
+          slot = node;                       /* &node->left: left is the first word */
+          if (!left) break;
+          node = (GuestVA)left;
+          continue;
+        }
+        if (stricmp_loop<uint16_t, uint16_t>(g_reward_fold, ns, ks, UINT64_MAX) >= 0) {
+          found = true;
+          break;
+        }
+        slot = node + 8u;                    /* &node->right */
+        if (!right) break;
+        node = (GuestVA)right;
+      }
+      jit64->SetRegister(25, slot);
+      jit64->SetRegister(26, found ? node : parent);
+      jit64->SetPC(a64_guest_va(site + (found ? kTreeFoundAt : kTreeNotFoundAt)));
+      g_code_hook_guest_resume = true;
+      return;
+    }
     if (svc_no == SVC_UE_REWARD_ARRAY_FIND) {
       const uint32_t site = g_code_hook_site;
       auto resume_guest = [&]() {
@@ -74422,6 +75212,65 @@ public:
         found = equal;
       }
       jit64->SetPC(a64_guest_va(site + (found ? kRewardFoundAt : kRewardNotFoundAt)));
+      g_code_hook_guest_resume = true;
+      return;
+    }
+
+    if (svc_no == SVC_UE_MOUNT_ROOT_SCAN) {
+      const uint32_t site = g_code_hook_site;
+      auto resume_guest = [&]() {
+        auto rs = g_ue_replace_resume.find(site);
+        if (rs != g_ue_replace_resume.end()) {
+          jit64->SetPC(a64_guest_va(rs->second));
+          g_code_hook_guest_resume = true;
+          return;
+        }
+        jit64->SetRegister(0, 0);
+      };
+      ArmMemory &mem = ctx->mem;
+      const GuestVA el_va = jit64->GetRegister(20);
+      const uint64_t left = jit64->GetRegister(21);
+      const uint8_t *fs = mem.try_ptr(jit64->GetSP() + 8u, 12u);
+      const uint8_t *els = (left && !(left & 0x1fu)) ? mem.try_ptr(el_va, (size_t)left) : nullptr;
+      if (!site || !fs || !els) { resume_guest(); return; }
+      uint64_t fdata;
+      int32_t fnum;
+      std::memcpy(&fdata, fs, 8);
+      std::memcpy(&fnum, fs + 8, 4);
+      /* Only the plain shape: a terminated string the host can read whole.
+       * An empty one is the guest's own static empty string. */
+      uint16_t file[512];
+      const uint8_t *fp = (fnum > 0 && fnum <= 512) ? mem.try_ptr((GuestVA)fdata, (size_t)fnum * 2u) : nullptr;
+      if (!fp) { resume_guest(); return; }
+      std::memcpy(file, fp, (size_t)fnum * 2u);
+      bool found = false;
+      for (uint64_t i = 0; i < left / 0x20u && !found; ++i) {
+        uint64_t pdata;
+        int32_t pnum;
+        std::memcpy(&pdata, els + i * 0x20u, 8);
+        std::memcpy(&pnum, els + i * 0x20u + 8, 4);
+        if (pnum < 2) continue;                      /* Len() > 0 */
+        const uint8_t *pp = mem.try_ptr((GuestVA)pdata, (size_t)pnum * 2u);
+        if (!pp) { resume_guest(); return; }
+        /* Strnicmp(file, prefix, pnum - 1) == 0: equal characters go on until
+         * a shared NUL, a difference decides unless both are ASCII and fold to
+         * the same byte. */
+        const uint32_t lim = (uint32_t)pnum - 1u;
+        bool equal = true;
+        for (uint32_t k = 0; k < lim; ++k) {
+          if (k >= (uint32_t)fnum) { resume_guest(); return; }
+          uint16_t p;
+          std::memcpy(&p, pp + 2u * k, 2);
+          const uint16_t c = file[k];
+          if (c == p) {
+            if (!c) break;
+            continue;
+          }
+          if ((c | p) > 0x7fu || g_reward_fold[c] != g_reward_fold[p]) { equal = false; break; }
+        }
+        found = equal;
+      }
+      jit64->SetPC(a64_guest_va(site + (found ? kMountRootFoundAt : kMountRootNotFoundAt)));
       g_code_hook_guest_resume = true;
       return;
     }
@@ -74520,14 +75369,16 @@ public:
         resume_guest();
         return;
       }
-      uint8_t *src = ctx->mem.ptr(base);
-      if (!src) {
+      uint8_t *src = ctx->mem.try_ptr(base, size);
+      uint8_t *slots = ctx->mem.try_ptr(vb, columns * 24u);
+      if (!src || !slots) {
         n_src.fetch_add(1, std::memory_order_relaxed);
         resume_guest();
         return;
       }
       struct CsvField {
         char *p;
+        uint8_t *long_data;
         size_t n, cap;
       };
       /* FetchRow can run millions of times while loading a data table.
@@ -74629,18 +75480,16 @@ public:
           const CsvField *f = &fields[col];
           if (f->n > n_maxlen.load(std::memory_order_relaxed))
             n_maxlen.store(f->n, std::memory_order_relaxed);
-          uint8_t *sp = ctx->mem.ptr(vb + col * 24u);
-          if (!sp) {
-            parsed = false;
-            break;
-          }
+          uint8_t *sp = slots + col * 24u;
+          fields[col].long_data = nullptr;
           uint64_t cap_word = 0;
           std::memcpy(&cap_word, sp, 8);
           if (cap_word & 1u) {
             const uint64_t cap = cap_word & ~1ull;
             GuestVA data_va = 0;
             std::memcpy(&data_va, sp + 16, 8);
-            if (!data_va || cap <= f->n || !ctx->mem.ptr(data_va)) {
+            if (data_va && cap > f->n) fields[col].long_data = ctx->mem.try_ptr(data_va, f->n + 1);
+            if (!fields[col].long_data) {
               n_wasllong.fetch_add(1, std::memory_order_relaxed);
               parsed = false;
             }
@@ -74652,17 +75501,13 @@ public:
       }
       if (parsed) {
         for (uint64_t col = 0; col < columns; ++col) {
-          uint8_t *sp = ctx->mem.ptr(vb + col * 24u);
           const CsvField *f = &fields[col];
-          uint64_t cap_word = 0;
-          std::memcpy(&cap_word, sp, 8);
-          if (cap_word & 1u) {
+          uint8_t *sp = slots + col * 24u;
+          if (f->long_data) {
             /* Leave the capacity word and the data pointer exactly
              * as they are — that buffer stays the guest's — and
              * write only the bytes and the size. */
-            GuestVA data_va = 0;
-            std::memcpy(&data_va, sp + 16, 8);
-            uint8_t *dst = ctx->mem.ptr(data_va);
+            uint8_t *dst = f->long_data;
             if (f->n) std::memcpy(dst, f->p, f->n);
             dst[f->n] = 0;
             const uint64_t nsz = f->n;
@@ -74843,15 +75688,25 @@ public:
                * the terminator it counts is where Strstr would
                * stop anyway, and a match can never span it. */
               const size_t len = (size_t)num - 1;
-              for (size_t i = 0; i + sl <= len; ) {
-                if (data[i] == 0) break;
-                if (std::memcmp(data + i, search, sl * 2) != 0) {
-                  ++i;
-                  continue;
+              if (sl == 1) {
+                const uint16_t from = search[0], to = repl[0];
+                for (size_t i = 0; i < len && data[i]; ++i) {
+                  if (data[i] == from) {
+                    data[i] = to;
+                    ++count;
+                  }
                 }
-                std::memcpy(data + i, repl, rl * 2);
-                ++count;
-                i += sl;
+              } else {
+                for (size_t i = 0; i + sl <= len && data[i]; ) {
+                  if (data[i] != search[0] ||
+                      std::memcmp(data + i + 1, search + 1, (sl - 1) * 2)) {
+                    ++i;
+                    continue;
+                  }
+                  std::memcpy(data + i, repl, rl * 2);
+                  ++count;
+                  i += sl;
+                }
               }
             }
           }
@@ -75004,116 +75859,6 @@ public:
        * and, critically, in HashLen16(u,v): v1.1 keeps Hash128to64's kMul, while
        * the 3-argument overload takes the per-length multiplier. All helper
        * functions are inlined here to avoid polluting the namespace. */
-      auto ch_bswap64 = [](uint64_t x) -> uint64_t {
-        return __builtin_bswap64(x);
-      };
-      auto fetch64 = [](const char *p) -> uint64_t {
-        uint64_t v;
-        memcpy(&v, p, 8);
-        return v;
-      };
-      auto fetch32 = [](const char *p) -> uint32_t {
-        uint32_t v;
-        memcpy(&v, p, 4);
-        return v;
-      };
-      static const uint64_t k0 = 0xc3a5c85c97cb3127ULL;
-      static const uint64_t k1 = 0xb492b66fbe98f273ULL;
-      static const uint64_t k2 = 0x9ae16a3b2f90404fULL;
-      auto Rotate64 = [](uint64_t val, int shift) -> uint64_t {
-        return shift == 0 ? val : ((val >> shift) | (val << (64 - shift)));
-      };
-      auto ShiftMix = [](uint64_t val) -> uint64_t {
-        return val ^ (val >> 47);
-      };
-      /* HashLen16(u, v, mul): the length-dependent multiplier form. */
-      auto HashLen16Mul = [](uint64_t u, uint64_t v, uint64_t mul) -> uint64_t {
-        uint64_t a = (u ^ v) * mul;
-        a ^= (a >> 47);
-        uint64_t b = (v ^ a) * mul;
-        b ^= (b >> 47);
-        b *= mul;
-        return b;
-      };
-      /* HashLen16(u, v) == Hash128to64(uint128(u, v)), whose multiplier
-       * is kMul — not k2.  The guest's own CityHash64 builds exactly this
-       * constant (movz/movk 0x9ddf ea08 eb38 2d69). */
-      auto HashLen16 = [&](uint64_t u, uint64_t v) -> uint64_t {
-        return HashLen16Mul(u, v, 0x9ddfea08eb382d69ULL);
-      };
-      auto HashLen0to16 = [&](const char *s, uint32_t len) -> uint64_t {
-        if (len >= 8) {
-          uint64_t mul = k2 + (uint64_t)len * 2;
-          uint64_t a = fetch64(s) + k2;
-          uint64_t b = fetch64(s + len - 8);
-          uint64_t c = Rotate64(b, 37) * mul + a;
-          uint64_t d = (Rotate64(a, 25) + b) * mul;
-          return HashLen16Mul(c, d, mul);
-        }
-        if (len >= 4) {
-          uint64_t mul = k2 + (uint64_t)len * 2;
-          uint64_t a = fetch32(s);
-          return HashLen16Mul((uint64_t)len + (a << 3),
-                              fetch32(s + len - 4), mul);
-        }
-        if (len > 0) {
-          uint8_t a = (uint8_t)s[0];
-          uint8_t b = (uint8_t)s[len >> 1];
-          uint8_t c = (uint8_t)s[len - 1];
-          uint32_t y = (uint32_t)a + ((uint32_t)b << 8);
-          uint32_t z = len + ((uint32_t)c << 2);
-          return ShiftMix((uint64_t)y * k2 ^ (uint64_t)z * k0) * k2;
-        }
-        return k2;
-      };
-      auto HashLen17to32 = [&](const char *s, uint32_t len) -> uint64_t {
-        uint64_t mul = k2 + (uint64_t)len * 2;
-        uint64_t a = fetch64(s) * k1;
-        uint64_t b = fetch64(s + 8);
-        uint64_t c = fetch64(s + len - 8) * mul;
-        uint64_t d = fetch64(s + len - 16) * k2;
-        return HashLen16Mul(Rotate64(a + b, 43) + Rotate64(c, 30) + d,
-                            a + Rotate64(b + k2, 18) + c, mul);
-      };
-      auto WeakHashLen32WithSeeds = [&](uint64_t w, uint64_t x,
-                                        uint64_t y, uint64_t z,
-                                        uint64_t a, uint64_t b)
-      -> std::pair<uint64_t,uint64_t> {
-        a += w;
-        b = Rotate64(b + a + z, 21);
-        uint64_t c = a;
-        a += x;
-        a += y;
-        b += Rotate64(a, 44);
-        return {a + z, b + c};
-      };
-      auto WeakHashLen32WithSeedsStr = [&](const char *s,
-                                           uint64_t a, uint64_t b)
-      -> std::pair<uint64_t,uint64_t> {
-        return WeakHashLen32WithSeeds(fetch64(s), fetch64(s+8),
-                                      fetch64(s+16), fetch64(s+24), a, b);
-      };
-      auto HashLen33to64 = [&](const char *s, uint32_t len) -> uint64_t {
-        uint64_t mul = k2 + (uint64_t)len * 2;
-        uint64_t a = fetch64(s) * k2;
-        uint64_t b = fetch64(s + 8);
-        uint64_t c = fetch64(s + len - 24);
-        uint64_t d = fetch64(s + len - 32);
-        uint64_t e = fetch64(s + 16) * k2;
-        uint64_t f = fetch64(s + 24) * 9;
-        uint64_t g = fetch64(s + len - 8);
-        uint64_t h = fetch64(s + len - 16) * mul;
-        uint64_t u = Rotate64(a + g, 43) + (Rotate64(b, 30) + c) * 9;
-        uint64_t v = ((a + g) ^ d) + f + 1;
-        uint64_t w = ch_bswap64((u + v) * mul) + h;
-        uint64_t x = Rotate64(e + f, 42) + c;
-        uint64_t y = (ch_bswap64((v + w) * mul) + g) * mul;
-        uint64_t z = e + f + c;
-        a = ch_bswap64((x + z) * mul + y) + b;
-        b = ShiftMix((z + a) * mul + d + h) * mul;
-        return b + x;
-      };
-
       uint64_t buf_va = jit64->GetRegister(0);
       uint32_t len    = (uint32_t)jit64->GetRegister(1);
       /* Resolve buf_va to a host pointer. ctx->mem.ptr() falls back to a zero
@@ -75150,7 +75895,7 @@ public:
        * of a Cross Worlds startup), and the "len > 64" arm alone wrote 32k lines
        * in a single second while the pak index was built: enough stderr traffic to
        * be a measurable part of the startup time. Off unless asked for. */
-      static const bool trace_city = lunaria_env("LUNARIA_TRACE_CITYHASH") != nullptr;
+      static const bool trace_city = LUNARIA_ENV("LUNARIA_TRACE_CITYHASH") != nullptr;
       if (trace_city) {
         static std::atomic<int> nlog{0};
         int n = ++nlog;
@@ -75165,43 +75910,7 @@ public:
         if ((n % 10000) == 0)
           fprintf(stderr, "[cityhash64] %d calls so far\n", n);
       }
-      uint64_t result = 0;
-      if (s) {
-        if (len <= 32) {
-          result = (len <= 16) ? HashLen0to16(s, len) : HashLen17to32(s, len);
-        } else if (len <= 64) {
-          result = HashLen33to64(s, len);
-        } else {
-          /* len > 64: CityHash64 v1.1 exact algorithm.
-           * Internal state: v, w, x, y, z (56 bytes).
-           * Mirrors CityHash.cpp lines 230-252 exactly. */
-          uint64_t x = fetch64(s + len - 40);
-          uint64_t y = fetch64(s + len - 16) + fetch64(s + len - 56);
-          uint64_t z = HashLen16(fetch64(s + len - 48) + (uint64_t)len,
-                                 fetch64(s + len - 24));
-          auto v = WeakHashLen32WithSeedsStr(s + len - 64, (uint64_t)len, z);
-          auto w = WeakHashLen32WithSeedsStr(s + len - 32, y + k1, x);
-          x = x * k1 + fetch64(s);
-          /* Decrease len to nearest multiple of 64, iterate chunks. */
-          uint32_t tail = (len - 1) & ~63u;
-          const char *p = s;
-          do {
-            x = Rotate64(x + y + v.first + fetch64(p + 8), 37) * k1;
-            y = Rotate64(y + v.second + fetch64(p + 48), 42) * k1;
-            x ^= w.second;
-            y += v.first + fetch64(p + 40);
-            z = Rotate64(z + w.first, 33) * k1;
-            v = WeakHashLen32WithSeedsStr(p, v.second * k1, x + w.first);
-            w = WeakHashLen32WithSeedsStr(p + 32, z + w.second,
-                                          y + fetch64(p + 16));
-            std::swap(z, x);
-            p += 64;
-            tail -= 64;
-          } while (tail != 0);
-          result = HashLen16(HashLen16(v.first, w.first) + ShiftMix(y) * k1 + z,
-                             HashLen16(v.second, w.second) + x);
-        }
-      }
+      const uint64_t result = s ? ue_cityhash64(s, len) : 0;
       jit64->SetRegister(0, result);
       return;
     }
@@ -75598,7 +76307,7 @@ a64_hooks_done:
      * same range again the first time code inside it makes a syscall
      * (exec_<addr>_run.bin: by then a self-decrypting stage has unpacked itself). */
     if (!svc_no) {
-      static const char *dump_dir = lunaria_env("LUNARIA_DUMP_EXEC");
+      static const char *dump_dir = LUNARIA_ENV("LUNARIA_DUMP_EXEC");
       struct ExecRange { uint64_t lo, len; bool ran; };
       static std::vector<ExecRange> exec_ranges;
       auto dump = [&](const ExecRange &r, const char *tag) {
@@ -75624,7 +76333,7 @@ a64_hooks_done:
           }
       }
     }
-    static const bool trace_svc64 = lunaria_env("LUNARIA_TRACE_SVC") != nullptr;
+    static const bool trace_svc64 = LUNARIA_ENV("LUNARIA_TRACE_SVC") != nullptr;
     if (trace_svc64) {
       /* A raw `svc #0` carries the kernel syscall number in x8. */
       fprintf(stderr, "[svc64] t%u %u(%s) x8=%llu x0=0x%llx x1=0x%llx x2=0x%llx x3=0x%llx lr=0x%llx\n",
@@ -75641,16 +76350,16 @@ a64_hooks_done:
         fprintf(stderr, "[svc64]   getenv(\"%.100s\")\n", ctx->mem.cstr((GuestVA)x0));
       if (svc_no && !strcmp(svc_symbol_name(svc_no), "getenv") && !g_a64_step_f && !g_a64_step_on &&
           !strcmp(ctx->mem.cstr((GuestVA)x0), "__tmp__sec3__") && g_current_tid == 0 &&
-          !lunaria_env("LUNARIA_A64_BRANCH_TRACE_AFTER"))
-        if (const char *bp = lunaria_env("LUNARIA_A64_BRANCH_TRACE")) {
+          !LUNARIA_ENV("LUNARIA_A64_BRANCH_TRACE_AFTER"))
+        if (const char *bp = LUNARIA_ENV("LUNARIA_A64_BRANCH_TRACE")) {
           static bool once;
           if (!once && (g_a64_step_f = fopen(bp, "wb"))) { once = true; g_a64_step_on = true; jit64->HaltExecution(); }
         }
       /* LUNARIA_A64_BRANCH_TRACE_AFTER=<svc name>:<tid>: start the branch trace at that call of that thread
        * instead (a watchdog thread's check, for instance). */
       if (svc_no && !g_a64_step_f && !g_a64_step_on)
-        if (const char *bp = lunaria_env("LUNARIA_A64_BRANCH_TRACE"))
-          if (const char *after = lunaria_env("LUNARIA_A64_BRANCH_TRACE_AFTER")) {
+        if (const char *bp = LUNARIA_ENV("LUNARIA_A64_BRANCH_TRACE"))
+          if (const char *after = LUNARIA_ENV("LUNARIA_A64_BRANCH_TRACE_AFTER")) {
             char name[64] = ""; unsigned tid = 0, nth = 1;
             static unsigned seen;
             /* A tid of 65535 means whichever thread makes the call. */
@@ -75688,7 +76397,7 @@ a64_hooks_done:
        * protector erases the code it is about to leave). */
       bool dump_at_svc = false;
       if (svc_no)
-        if (const char *spec = lunaria_env("LUNARIA_DUMP_AT_SVC")) {
+        if (const char *spec = LUNARIA_ENV("LUNARIA_DUMP_AT_SVC")) {
           char name[64] = ""; unsigned tid = 0, nth = 1;
           static unsigned seen;
           if (sscanf(spec, "%63[^:]:%u:%u", name, &tid, &nth) >= 2 && tid == g_current_tid &&
@@ -75696,9 +76405,9 @@ a64_hooks_done:
         }
       if (svc_no && (dump_at_svc || (!strcmp(svc_symbol_name(svc_no), "setenv") &&
           (strstr(ctx->mem.cstr((GuestVA)x0), "ERRORDATA") ||
-           (lunaria_env("LUNARIA_DUMP_AT_SETENV") && !strcmp(ctx->mem.cstr((GuestVA)x0), lunaria_env("LUNARIA_DUMP_AT_SETENV"))))))) {
+           (LUNARIA_ENV("LUNARIA_DUMP_AT_SETENV") && !strcmp(ctx->mem.cstr((GuestVA)x0), LUNARIA_ENV("LUNARIA_DUMP_AT_SETENV"))))))) {
         static bool dumped;
-        if (const char *dir = (!dumped || !(lunaria_env("LUNARIA_DUMP_AT_SETENV") || lunaria_env("LUNARIA_DUMP_AT_SVC"))) ? lunaria_env("LUNARIA_DUMP_AT_ERRORDATA") : nullptr) {
+        if (const char *dir = (!dumped || !(LUNARIA_ENV("LUNARIA_DUMP_AT_SETENV") || LUNARIA_ENV("LUNARIA_DUMP_AT_SVC"))) ? LUNARIA_ENV("LUNARIA_DUMP_AT_ERRORDATA") : nullptr) {
           dumped = true;
           struct R { GuestVA lo; uint64_t len; const char *tag; };
           const GuestVA sp = jit64->GetSP();
@@ -75817,7 +76526,11 @@ a64_hooks_done:
      * both, so nothing has to be rewritten on the way in. */
     g_a64_cur_svc = svc_no;
     a64_gl_replay(*ctx, aelock.on);
-    std::array<uint64_t, 16> regs32 = {};
+    /* Every slot is written below or here; r8-r12 are the A32 callee-saved
+     * registers a handler may read as 0, so they are stored, not block-zeroed
+     * (a 128-byte `= {}` is a rep stos on every SVC). */
+    std::array<uint64_t, 16> regs32;
+    regs32[8] = regs32[9] = regs32[10] = regs32[11] = regs32[12] = 0;
     regs32[0]  = x0;
     regs32[1]  = x1;
     regs32[2]  = x2;
@@ -75830,7 +76543,7 @@ a64_hooks_done:
     if (svc_no == 0) {
       uint64_t x8 = jit64->GetRegister(8);
       uint32_t nr = (uint32_t)x8;
-      static const bool trace_raw_hot = lunaria_env("LUNARIA_TRACE_RAW_HOT") != nullptr;
+      static const bool trace_raw_hot = LUNARIA_ENV("LUNARIA_TRACE_RAW_HOT") != nullptr;
       if (trace_raw_hot && nr < 512u) {
         static uint64_t hot[512] = {};
         const uint64_t n = ++hot[nr];
@@ -75860,12 +76573,12 @@ a64_hooks_done:
        * answering it with the guest's pid. */
       else if (nr == 20u) nr = 2020u; /* epoll_create1 */
       regs32[7] = nr;
-      static const bool trace_svc0 = lunaria_env("LUNARIA_TRACE_SVC0") != nullptr;
+      static const bool trace_svc0 = LUNARIA_ENV("LUNARIA_TRACE_SVC0") != nullptr;
       if (trace_svc0 && nr != 240u && nr != 224u) {
         static int n = 0;
         static const int cap =
-          lunaria_env("LUNARIA_TRACE_SVC0_CAP")
-          ? atoi(lunaria_env("LUNARIA_TRACE_SVC0_CAP")) : 32;
+          LUNARIA_ENV("LUNARIA_TRACE_SVC0_CAP")
+          ? atoi(LUNARIA_ENV("LUNARIA_TRACE_SVC0_CAP")) : 32;
         if (n++ < cap)
           fprintf(stderr, "[arm64] raw svc0 nr_a64=%u -> %u x0=%llx lr=%llx\n",
                   (uint32_t)x8, nr, (unsigned long long)x0,
@@ -75884,7 +76597,7 @@ a64_hooks_done:
     g_svc_jit64  = jit64;
     g_svc_sp64   = jit64->GetSP();
     g_svc_fp64   = jit64->GetRegister(29);
-    static const bool trace_recreate_svc = lunaria_env("LUNARIA_TRACE_RECREATE_SVC") != nullptr;
+    static const bool trace_recreate_svc = LUNARIA_ENV("LUNARIA_TRACE_RECREATE_SVC") != nullptr;
     if (trace_recreate_svc)
       fprintf(stderr, "[recreate-svc] enter no=%u(%s) lr=%llx pc=%llx x0=%llx x1=%llx tls=%llx rem=%llu total=%llu\n",
               svc_no, svc_symbol_name(svc_no),
@@ -76097,14 +76810,14 @@ a64_hooks_done:
      * value the guest gets back and its errno.  LUNARIA_TRACE_SVC prints the
      * arguments only; this is the other half, for finding which call hands
      * the guest an unexpected -EINVAL. */
-    if (const char *want = lunaria_env("LUNARIA_TRACE_SVC_RET")) {
+    if (const char *want = LUNARIA_ENV("LUNARIA_TRACE_SVC_RET")) {
       /* "eventfd": follow whichever thread called epoll_create or eventfd last. */
       if (svc_no == SVC_EVENTFD || svc_no == SVC_NET_EPOLL_CREATE) g_svc_ret_follow_tid = g_current_tid;
       if (!strcmp(want, "all") ||
           (!strcmp(want, "eventfd") && g_svc_ret_follow_tid == (uint32_t)g_current_tid) ||
           (want[0] >= '0' && want[0] <= '9' && (unsigned)atoi(want) == (unsigned)g_current_tid)) {
         /* LUNARIA_TRACE_SVC_RET_NAMES=a,b,c keeps only calls with those names. */
-        if (const char *names = lunaria_env("LUNARIA_TRACE_SVC_RET_NAMES")) {
+        if (const char *names = LUNARIA_ENV("LUNARIA_TRACE_SVC_RET_NAMES")) {
           const char *nm = svc_symbol_name(svc_no);
           const size_t nl = nm ? strlen(nm) : 0;
           bool hit = false;
@@ -76184,7 +76897,7 @@ a64_hooks_done:
    * inclusive cost of the callers, which a leaf histogram cannot. */
   void stack_sample(void) {
     static FILE *out = [] {
-      const char *p = lunaria_env("LUNARIA_GUEST_STACKS");
+      const char *p = LUNARIA_ENV("LUNARIA_GUEST_STACKS");
       FILE *f = (p && *p) ? luna_file_fopen(p, "w") : nullptr;
       if (f) setvbuf(f, nullptr, _IOFBF, 1 << 16);
       return f;
@@ -76192,13 +76905,13 @@ a64_hooks_done:
     if (!out || !jit64 || !ctx) return;
     /* LUNARIA_GUEST_STACKS_TID=<tid>: sample only that guest thread. */
     static const uint32_t only_tid = [] {
-      const char *e = lunaria_env("LUNARIA_GUEST_STACKS_TID");
+      const char *e = LUNARIA_ENV("LUNARIA_GUEST_STACKS_TID");
       return e ? (uint32_t)strtoul(e, nullptr, 0) : 0u;
     }();
     if (only_tid && g_current_tid != only_tid) return;
     /* LUNARIA_GUEST_STACKS_AFTER_S=<s>: stay silent for the first s seconds. */
     static const uint64_t after_ns = [] {
-      const char *e = lunaria_env("LUNARIA_GUEST_STACKS_AFTER_S");
+      const char *e = LUNARIA_ENV("LUNARIA_GUEST_STACKS_AFTER_S");
       return (e ? (uint64_t)strtoull(e, nullptr, 0) : 0ull) * 1'000'000'000ull;
     }();
     static const uint64_t t_start = host_mono_ns();
@@ -76230,12 +76943,12 @@ a64_hooks_done:
     ticks_total += t;
     g_guest_ticks += t;
     {
-      static const bool sampling = lunaria_env("LUNARIA_GUEST_STACKS") != nullptr;
+      static const bool sampling = LUNARIA_ENV("LUNARIA_GUEST_STACKS") != nullptr;
       if (sampling) {
         thread_local uint64_t since = 0;
         /* LUNARIA_GUEST_STACKS_EVERY=<insns>: sample interval (default 1M). */
         static const uint64_t every = [] {
-          const char *e = lunaria_env("LUNARIA_GUEST_STACKS_EVERY");
+          const char *e = LUNARIA_ENV("LUNARIA_GUEST_STACKS_EVERY");
           const uint64_t v = e ? strtoull(e, nullptr, 0) : 0;
           return v ? v : 1'000'000ull;
         }();
@@ -76263,7 +76976,7 @@ a64_hooks_done:
       if (!call_trace_init) {
         const char *e;
         call_trace_init = true;
-        e = lunaria_env("LUNARIA_TRACE_A64_CALL");
+        e = LUNARIA_ENV("LUNARIA_TRACE_A64_CALL");
         if (e) {
           call_return_pc = strtoull(e, nullptr, 16);
           call_return_canon = a64_canon_va(call_return_pc);
@@ -76308,7 +77021,7 @@ a64_hooks_done:
       static bool trace_init = false;
       if (!trace_init) {
         trace_init = true;
-        if (const char *e = lunaria_env("LUNARIA_TRACE_A64_PCRANGE")) {
+        if (const char *e = LUNARIA_ENV("LUNARIA_TRACE_A64_PCRANGE")) {
           unsigned long long lo = 0, hi = 0;
           if (sscanf(e, "%llx:%llx", &lo, &hi) == 2 && lo < hi) {
             trace_lo = lo;
@@ -76386,7 +77099,7 @@ a64_hooks_done:
      * count this returned before, for bisecting against.  It is not a
      * counter any device has, so it is not the default. */
     static const int real = [] {
-      const char *e = lunaria_env("LUNARIA_A64_CNTVCT");
+      const char *e = LUNARIA_ENV("LUNARIA_A64_CNTVCT");
       return (e && (e[0] == 't' || e[0] == '0')) ? 0 : 1;
     }();
     if (!real) return ticks_total;
@@ -76717,7 +77430,7 @@ public:
  * guest loads and stores run as plain host accesses; an access the host refuses faults into the
  * callbacks, which apply the guest's own rules. */
 static void a64_image_fastmem(Dynarmic::A64::UserConfig &cfg) {
-  const char *e = lunaria_env("LUNARIA_A64_FASTMEM");
+  const char *e = LUNARIA_ENV("LUNARIA_A64_FASTMEM");
   if (e && (e[0] == '0' || e[0] == 'n')) return;
   cfg.fastmem_pointer = 0;
   cfg.fastmem_address_space_bits = 64;
@@ -76725,9 +77438,10 @@ static void a64_image_fastmem(Dynarmic::A64::UserConfig &cfg) {
   // The Darwin commpage is outside host userspace. Let Dynarmic retire a
   // faulting fastmem instruction and use its memory callback on later runs.
   cfg.recompile_on_fastmem_failure = true;
-  const char *xe = lunaria_env("LUNARIA_A64_FASTMEM_EXCLUSIVE");
+  const char *xe = LUNARIA_ENV("LUNARIA_A64_FASTMEM_EXCLUSIVE");
   cfg.fastmem_exclusive_access = !(xe && (xe[0] == '0' || xe[0] == 'n'));
-  cfg.recompile_on_exclusive_fastmem_failure = true;
+  { const char *xr = LUNARIA_ENV("LUNARIA_A64_EXCL_RECOMPILE");
+    cfg.recompile_on_exclusive_fastmem_failure = !(xr && (xr[0] == '0' || xr[0] == 'n')); }
 }
 
 extern "C" int arm_exec_a64_image_start(uint64_t entry, uint64_t sp, ImageTrap64 trap, int (*poll_events)(int),
@@ -77107,6 +77821,8 @@ static uint64_t a64_thread_slice(uint64_t requested, const ArmThread &t) {
  * every worker was busy, or pinned to the pump because the thread owns GL. */
 static std::atomic<uint64_t> g_disp_worker{0}, g_disp_inline{0}, g_disp_gl{0};
 static std::atomic<uint64_t> g_slice_n{0}, g_slice_ticks{0};
+/* Where the run time goes by guest thread (id & 255), reset with each report. */
+static std::atomic<uint64_t> g_tid_ns[256], g_tid_insn[256], g_tid_slices[256];
 static std::atomic<uint64_t> g_slice_pro_ns{0}, g_slice_unlock_ns{0},
        g_slice_run_ns{0}, g_slice_relock_ns{0},
        g_slice_epi_ns{0};
@@ -77168,7 +77884,7 @@ static uint64_t                         g_pc_histo_n;
 
 static bool pc_histo_on(void) {
   static const bool on = [] {
-    const char *e = lunaria_env("LUNARIA_PC_HISTO");
+    const char *e = LUNARIA_ENV("LUNARIA_PC_HISTO");
     return e && *e && *e != '0';
   }();
   return on;
@@ -77176,7 +77892,7 @@ static bool pc_histo_on(void) {
 
 static const char *pc_histo_file(void) {
   static const char *path = [] {
-    const char *e = lunaria_env("LUNARIA_PC_HISTO_FILE");
+    const char *e = LUNARIA_ENV("LUNARIA_PC_HISTO_FILE");
     return (e && *e) ? e : (const char *)NULL;
   }();
   return path;
@@ -77194,15 +77910,40 @@ static const char *pc_histo_file(void) {
  * addresses meaning. */
 static std::map<std::array<uint64_t, 3>, uint64_t> g_pc_histo_full;
 
-static void pc_histo_add(uint64_t pc, uint64_t lr, uint32_t tid) {
+/* LUNARIA_PC_HISTO_STACK=1: also keep the frame-pointer call chain of each
+ * sample ("C tid count pc ra1 ra2 ..." lines in the file).  A flat histogram
+ * cannot say that a thousand small functions all belong to one caller; the
+ * chains, summed per function offline, give the inclusive share. */
+static std::map<std::vector<uint64_t>, uint64_t> g_pc_histo_stacks;
+
+static void pc_histo_add(uint64_t pc, uint64_t lr, uint32_t tid, uint64_t fp) {
   if (!pc) return;
   const uint64_t base = a64_module_base_for(pc);
+  static const bool want_stack = LUNARIA_ENV("LUNARIA_PC_HISTO_STACK") != nullptr;
+  std::vector<uint64_t> chain;
+  if (want_stack && fp && g_ctx) {
+    chain.push_back((uint64_t)tid);
+    chain.push_back(pc);
+    chain.push_back(lr);
+    for (unsigned depth = 0; depth < 48 && fp; ++depth) {
+      const uint8_t *f = g_ctx->mem.try_ptr((GuestVA)fp, 16);
+      if (!f) break;
+      uint64_t next, ra;
+      std::memcpy(&next, f, 8);
+      std::memcpy(&ra, f + 8, 8);
+      if (!ra) break;
+      chain.push_back(ra);
+      if (next <= fp) break;      /* the chain only ever climbs */
+      fp = next;
+    }
+  }
   std::lock_guard<std::mutex> lk(g_pc_histo_mx);
   ++g_pc_histo[pc];
   ++g_pc_histo_mod[base];
   ++g_pc_histo_n;
   if (pc_histo_file())
     ++g_pc_histo_full[ { (uint64_t)tid, pc, lr }];
+  if (!chain.empty()) ++g_pc_histo_stacks[std::move(chain)];
 }
 
 /* The name a guest address has in the image it belongs to. */
@@ -77255,12 +77996,14 @@ static void pc_histo_report(void) {
   if (!pc_histo_on()) return;
   std::map<uint64_t, uint64_t> pcs, mods;
   std::map<std::array<uint64_t, 3>, uint64_t> full;
+  std::map<std::vector<uint64_t>, uint64_t> stacks;
   uint64_t total;
   {
     std::lock_guard<std::mutex> lk(g_pc_histo_mx);
     pcs.swap(g_pc_histo);
     mods.swap(g_pc_histo_mod);
     full.swap(g_pc_histo_full);
+    stacks.swap(g_pc_histo_stacks);
     total = g_pc_histo_n;
     g_pc_histo_n = 0;
   }
@@ -77281,6 +78024,11 @@ static void pc_histo_report(void) {
                 (unsigned long long)e.first[1],
                 (unsigned long long)e.first[2],
                 (unsigned long long)e.second);
+      for (const auto &e : stacks) {
+        fprintf(f, "C %llu", (unsigned long long)e.second);
+        for (uint64_t w : e.first) fprintf(f, " %llx", (unsigned long long)w);
+        fputc('\n', f);
+      }
       fclose(f);
     }
   }
@@ -77318,7 +78066,7 @@ static void slice_report(void) {
   clock_gettime(CLOCK_MONOTONIC, &ts);
   const double now = (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
   if (every < 0.0) {
-    const char *e = lunaria_env("LUNARIA_SLICE_REPORT_S");
+    const char *e = LUNARIA_ENV("LUNARIA_SLICE_REPORT_S");
     every = e && *e ? atof(e) : 5.0;
     if (every < 0.0) every = 0.0;
     last = now;
@@ -77326,11 +78074,28 @@ static void slice_report(void) {
   if (every == 0.0 || now - last < every) return;
   const double window = now - last;   /* the real one: slices can be rare */
   last = now;
+  if (g_svc_prof_on) {
+    uint64_t ns[SVC_PROF_N], cnt[SVC_PROF_N];
+    for (uint32_t i = 0; i < SVC_PROF_N; ++i) {
+      ns[i] = g_svc_prof_ns[i].exchange(0); cnt[i] = g_svc_prof_n[i].exchange(0);
+    }
+    for (int r = 0; r < 8; ++r) {
+      uint32_t b = 0;
+      for (uint32_t i = 1; i < SVC_PROF_N; ++i) if (ns[i] > ns[b]) b = i;
+      if (!ns[b]) break;
+      const char *hk = nullptr;
+      for (const CodeHookDef &h : kCodeHookSyms) if (h.handler == b) { hk = h.sym; break; }
+      fprintf(stderr, "[svcprof] #%u %s ", b, hk ? hk : "");
+      fprintf(stderr, "%-28s %7.3fs %9llu calls %6.1fus each\n", svc_symbol_name(b), ns[b] * 1e-9,
+              (unsigned long long)cnt[b], ns[b] * 1e-3 / (double)(cnt[b] ? cnt[b] : 1));
+      ns[b] = 0;
+    }
+  }
   const uint64_t n = g_slice_n.exchange(0);
   if (!n) {
     /* An A32 title never counts A64 slices, so the report below stays
      * silent for it; the execution lock's numbers still exist. */
-    if (lunaria_env("LUNARIA_SLICE_DETAIL")) {
+    if (LUNARIA_ENV("LUNARIA_SLICE_DETAIL")) {
       static unsigned long long w_last = 0, h_last = 0;
       const unsigned long long w = arm_lock_wait_ns(), h = arm_lock_held_ns();
       unsigned tag = 0;
@@ -77364,6 +78129,27 @@ static void slice_report(void) {
           (double)rel / (double)n / 1000.0,
           (double)epi / (double)n / 1000.0,
           (unsigned long long)(tot ? (tot - run) * 100ull / tot : 0ull));
+  {
+    const uint64_t pn = g_pread_n.exchange(0), pns = g_pread_ns.exchange(0), pb = g_pread_bytes.exchange(0),
+                   pmx = g_pread_max_ns.exchange(0);
+    if (pn)
+      fprintf(stderr, "[slice]   guest pread: %llu calls, %.1f ms waited in total (%.2f ms each, worst %.1f ms), %.1f MB\n",
+              (unsigned long long)pn, (double)pns / 1e6, (double)pns / 1e6 / (double)pn, (double)pmx / 1e6, (double)pb / 1e6);
+  }
+  {
+    int top[5] = {-1,-1,-1,-1,-1};
+    uint64_t ns[256], in[256], sl[256];
+    for (int i = 0; i < 256; ++i) {
+      ns[i] = g_tid_ns[i].exchange(0); in[i] = g_tid_insn[i].exchange(0); sl[i] = g_tid_slices[i].exchange(0);
+      for (int k = 0; k < 5; ++k)
+        if (top[k] < 0 || ns[i] > ns[top[k]]) { for (int m = 4; m > k; --m) top[m] = top[m-1]; top[k] = i; break; }
+    }
+    fprintf(stderr, "[slice]   run time by guest thread:");
+    for (int k = 0; k < 5 && top[k] >= 0; ++k)
+      fprintf(stderr, " tid%d %.0fms %lluMi %llusl;", top[k], (double)ns[top[k]] / 1e6,
+              (unsigned long long)(in[top[k]] >> 20), (unsigned long long)sl[top[k]]);
+    fprintf(stderr, "\n");
+  }
   pc_histo_report();
   /* How often the guest leaves the JIT.
    *
@@ -77428,6 +78214,25 @@ static void slice_report(void) {
       }
       fprintf(stderr, "\n");
     }
+  }
+  if (g_slice_detail) {
+    /* Which guest threads were on a core: the share of the window each one
+     * ran, by name.  Everything above is a sum over threads; this says whose
+     * work it was. */
+    static std::map<uint32_t, uint64_t> cpu_seen;
+    std::vector<std::pair<uint64_t, uint32_t>> top;
+    for (const auto &t : g_threads) {
+      if (t.finished) continue;
+      uint64_t &seen = cpu_seen[t.id];
+      if (t.cpu_ns > seen) top.push_back({ t.cpu_ns - seen, t.id });
+      seen = t.cpu_ns;
+    }
+    std::sort(top.begin(), top.end(), std::greater<>());
+    fprintf(stderr, "[slice]   thread cpu this window:");
+    for (size_t i = 0; i < top.size() && i < 6; ++i)
+      fprintf(stderr, " %s(%u) %.0f%%", thread_name_of(top[i].second),
+              top[i].second, window > 0 ? top[i].first / (window * 1e7) : 0.0);
+    fprintf(stderr, "\n");
   }
   if (g_slice_detail) {
     const uint64_t en = g_slice_eng_ns.exchange(0);
@@ -77572,6 +78377,18 @@ static void slice_report(void) {
                       "%llu whole-cache clears\n",
               (unsigned long long)ir, (unsigned long long)ic);
   }
+  {
+    /* Translating guest code for the first time is work a device never does:
+     * what the JIT spent on it in this window, across every engine. */
+    static uint64_t last_n = 0, last_ns = 0;
+    const uint64_t n = dynarmic_a64_compile_count(), ns = dynarmic_a64_compile_ns();
+    if (n != last_n)
+      fprintf(stderr, "[slice]   JIT compile: %llu blocks, %llu ms (%.1f us each)\n",
+              (unsigned long long)(n - last_n), (unsigned long long)((ns - last_ns) / 1000000ull),
+              (double)(ns - last_ns) / 1000.0 / (double)(n - last_n));
+    last_n = n;
+    last_ns = ns;
+  }
   wake_latency_report_and_reset();
   if (g_ctx && g_ctx->jvm)
   {
@@ -77587,7 +78404,7 @@ static void slice_report(void) {
               (unsigned long long)hc->contended,
               nmaps, g_file_capacity, nthr, g_threads.size());
     }
-    if (lunaria_env("LUNARIA_TRACE_JNI_LIVE")) jvm_report_live_classes(g_ctx->jvm);
+    if (LUNARIA_ENV("LUNARIA_TRACE_JNI_LIVE")) jvm_report_live_classes(g_ctx->jvm);
   }
   {
     const uint64_t dw = g_disp_worker.exchange(0, std::memory_order_relaxed);
@@ -77946,7 +78763,7 @@ static void sched64_run_thread(ArmExecCtx &ctx, ArmThread &t, uint64_t slice, ui
   if (ts.id < 256) g_tid_on_engine[ts.id].store(0, std::memory_order_release);
   /* A quantum end is a time sample of guest execution; see pc_histo_add. */
   if (pc_histo_on() && !cb64.ticks_remaining)
-    pc_histo_add(ts.pc64, ts.lr64, ts.id);
+    pc_histo_add(ts.pc64, ts.lr64, ts.id, registers[29]);
   // Mirror low halves for any A32-shaped helpers that still read t.regs.
   for (size_t r = 0; r < 8; ++r)
     ts.regs[r] = (uint32_t)ts.regs64[r];
@@ -77961,7 +78778,7 @@ static void sched64_run_thread(ArmExecCtx &ctx, ArmThread &t, uint64_t slice, ui
   if (ts.slices == 0 && ts.created_ns) {
     static uint64_t late_ms = 0;
     if (!late_ms) {
-      const char *e = lunaria_env("LUNARIA_THREAD_START_LATE_MS");
+      const char *e = LUNARIA_ENV("LUNARIA_THREAD_START_LATE_MS");
       late_ms = e ? (uint64_t)strtoull(e, nullptr, 0) : 8ull;
       if (!late_ms) late_ms = UINT64_MAX;
     }
@@ -78020,7 +78837,7 @@ static void sched64_run_thread(ArmExecCtx &ctx, ArmThread &t, uint64_t slice, ui
    * has to share the machine with it. A change to how every thread's turn is
    * sized needs a measurement it does not yet have. */
   static const bool rate_fix = [] {
-    const char *e = lunaria_env("LUNARIA_SLICE_RATE_FIX");
+    const char *e = LUNARIA_ENV("LUNARIA_SLICE_RATE_FIX");
     return !e || !*e || *e != '0';
   }();
   const uint64_t slice_run_ns = sl_t3 > sl_t2 ? sl_t3 - sl_t2 : 0;
@@ -78099,7 +78916,7 @@ static void sched64_run_thread(ArmExecCtx &ctx, ArmThread &t, uint64_t slice, ui
      * entry filter keeps a busy UE title's output bounded while allowing
      * a runtime-generated start routine (whose on-disk bytes need not
      * match) to be followed through its actual Android/SVC interactions. */
-    if (const char *want = lunaria_env("LUNARIA_TRACE_THREAD_EXIT")) {
+    if (const char *want = LUNARIA_ENV("LUNARIA_TRACE_THREAD_EXIT")) {
       const uint64_t entry = strtoull(want, nullptr, 0);
       if (entry && (ts.entry_pc == entry ||
                     (uint32_t)ts.entry_pc == (uint32_t)entry)) {
@@ -78163,6 +78980,9 @@ static void sched64_run_thread(ArmExecCtx &ctx, ArmThread &t, uint64_t slice, ui
   g_slice_run_ns    += sl_t3 - sl_t2;
   g_slice_relock_ns += sl_t4 - sl_t3;
   g_slice_epi_ns    += host_mono_ns() - sl_t4;
+  g_tid_ns[ts.id & 255] += sl_t3 - sl_t2;
+  g_tid_insn[ts.id & 255] += cb64.ticks_total;
+  ++g_tid_slices[ts.id & 255];
   g_slice_ticks     += cb64.ticks_total;
   ++g_slice_n;
   slice_report();
@@ -78369,7 +79189,7 @@ static ArmThread *a64_claim(bool sleepers_only, unsigned engine_idx) {
 static bool self_sched_enabled(void) {
   static int on = -1;
   if (on < 0) {
-    const char *e = lunaria_env("LUNARIA_A64_SELF_SCHED");
+    const char *e = LUNARIA_ENV("LUNARIA_A64_SELF_SCHED");
     on = (e && (e[0] == '1' || e[0] == 'y')) ? 1 : 0;
   }
   return on != 0;
@@ -79230,7 +80050,7 @@ static void call_guest_abi64(ArmExecCtx &ctx, GuestVA fn_va, const GuestArg *arg
   if (!g_ctx || !fn_va || g_process_stopping.load(std::memory_order_relaxed)) return;
   /* LUNARIA_TRACE_ABORT_STACK: a guest call whose entry is abort() itself -- the host code that
    * made it is named by the stack. */
-  if (fn_va == a64_guest_va(TRAMP_BASE + SVC_ABORT * TRAMP_STRIDE) && lunaria_env("LUNARIA_TRACE_ABORT_STACK")) {
+  if (fn_va == a64_guest_va(TRAMP_BASE + SVC_ABORT * TRAMP_STRIDE) && LUNARIA_ENV("LUNARIA_TRACE_ABORT_STACK")) {
     fprintf(stderr, "[abort] guest call with abort() as its entry, tid=%u\n", g_current_tid);
 #ifdef __GLIBC__
     void *frames[48]; const int n = backtrace(frames, 48);
@@ -79443,7 +80263,7 @@ static void call_guest_abi64(ArmExecCtx &ctx, GuestVA fn_va, const GuestArg *arg
      * parked ArmThread — then ClearHalt and resume. */
     bool lock_abandon = false;
     const bool waiting = g_cb_lock_wait.kind != CbLockWait::Idle;
-    const bool trace_wait = lunaria_env("LUNARIA_TRACE_CB_WAIT") != nullptr;
+    const bool trace_wait = LUNARIA_ENV("LUNARIA_TRACE_CB_WAIT") != nullptr;
     uint64_t wait_trace_at = trace_wait ? host_mono_ns() + 1000000000ull : 0;
     if (waiting) __atomic_add_fetch(&g_callback_waiters, 1u, __ATOMIC_RELEASE);
     while (g_cb_lock_wait.kind != CbLockWait::Idle) {
@@ -79550,7 +80370,7 @@ static void call_guest_abi64(ArmExecCtx &ctx, GuestVA fn_va, const GuestArg *arg
     const bool holds_heap = g_lh.ctl && g_lh.ctl->state &&
                             (g_lh.ctl->owner == 0 || g_lh.ctl->owner == callback_tpidr_el0);
     if (cb.ticks_remaining == 0) {
-      if (pc_histo_on()) pc_histo_add(pc, j.GetRegister(30), callback_tid);
+      if (pc_histo_on()) pc_histo_add(pc, j.GetRegister(30), callback_tid, j.GetRegister(29));
       /* Slice spent and the callback has not returned: it is waiting for somebody.
        * Run the other guest threads, then hand it another slice. Nested callbacks
        * stay out of the scheduler, which is already running one.
@@ -79643,7 +80463,7 @@ static void build_fast_rwlock_stubs64(ArmExecCtx &ctx) {
   if (g_fast64_rw_rdlock_va) return;
   /* LUNARIA_A64_FASTSTUBS=0 sends every one of these back through its SVC —
    * the comparison point when a guest misbehaves and the stubs are suspect. */
-  if (const char *e = lunaria_env("LUNARIA_A64_FASTSTUBS"))
+  if (const char *e = LUNARIA_ENV("LUNARIA_A64_FASTSTUBS"))
     if (e[0] == '0' || e[0] == 'n' || e[0] == 'N') return;
   static const uint32_t code[] = {
     /* rdlock +0x00 */
@@ -79676,7 +80496,7 @@ static void build_fast_rwlock_stubs64(ArmExecCtx &ctx) {
   g_fwa_tab = reinterpret_cast<std::atomic<uint32_t> *>(ctx.mem.ptr(FUTEX_TAB_VA));
   /* LUNARIA_FUTEX_ELIDE=0: every counter reads non-zero, so the guest's wakers
    * always make the system call (to tell a skipped wake from a different bug). */
-  if (const char *e = lunaria_env("LUNARIA_FUTEX_ELIDE"); e && *e == '0')
+  if (const char *e = LUNARIA_ENV("LUNARIA_FUTEX_ELIDE"); e && *e == '0')
     for (uint32_t i = 0; i < FUTEX_TAB_N; ++i) g_fwa_tab[i].store(0x40000000u);
   /* Code, and the literal pools some stubs load from: readable and
    * executable, in the VMA table strict fault delivery consults. */
@@ -80485,7 +81305,7 @@ static void build_fast_rwlock_stubs64(ArmExecCtx &ctx) {
     g_fast64_strcmp_va  = FAST_SYNC64_PAGE + 0xC20u;
     g_fast64_strncmp_va = FAST_SYNC64_PAGE + 0xC60u;
 #ifdef LUNARIA_TRACE_STRING_LOOKUPS
-    if (lunaria_env("LUNARIA_TRACE_STRING_MATCH")) {
+    if (LUNARIA_ENV("LUNARIA_TRACE_STRING_MATCH")) {
       g_fast64_strcmp_va = 0;
       g_fast64_strncmp_va = 0;
     }
@@ -81537,7 +82357,7 @@ static bool load_elf64(ArmExecCtx &ctx, const char *path,
              * weak _ZTH* init functions exactly this way). */
             sym_va = 0;
             static int nweak = 0;
-            if (nweak++ < 32 || lunaria_env("LUNARIA_WARN_MISSING"))
+            if (nweak++ < 32 || LUNARIA_ENV("LUNARIA_WARN_MISSING"))
               fprintf(stderr, "[arm64] weak undefined: %s -> NULL\n",
                       sname);
           } else {
@@ -81545,7 +82365,7 @@ static bool load_elf64(ArmExecCtx &ctx, const char *path,
             fprintf(stderr, "[arm64] cannot locate symbol %s referenced by %s\n", sname, path);
             return false;
           }
-          const char *trace_symbol = lunaria_env("LUNARIA_TRACE_BIND_SYMBOL");
+          const char *trace_symbol = LUNARIA_ENV("LUNARIA_TRACE_BIND_SYMBOL");
           if (trace_symbol && !strcmp(sname, trace_symbol)) {
             fprintf(stderr,
                     "[elf-bind] %s: %s -> 0x%llx "
@@ -81557,7 +82377,7 @@ static bool load_elf64(ArmExecCtx &ctx, const char *path,
           }
         }
 
-        if (lunaria_env("LUNARIA_TRACE_PTHREAD_BIND") &&
+        if (LUNARIA_ENV("LUNARIA_TRACE_PTHREAD_BIND") &&
             sname && !strncmp(sname, "pthread_", 8)) {
           const auto traced_exp = g_exported_syms64.find(sname);
           fprintf(stderr,
@@ -81646,7 +82466,7 @@ static bool load_elf64(ArmExecCtx &ctx, const char *path,
   }
 
   // Diagnostic detours: LUNARIA_DETOUR=hexva[:label][,hexva[:label].
-  if (const char *dl = lunaria_env("LUNARIA_DETOUR")) {
+  if (const char *dl = LUNARIA_ENV("LUNARIA_DETOUR")) {
     std::string list(dl);
     for (char *tok = strtok(&list[0], ","); tok; tok = strtok(nullptr, ",")) {
       char *colon = strchr(tok, ':');
@@ -81720,7 +82540,7 @@ static bool load_elf64(ArmExecCtx &ctx, const char *path,
     // libc++ global constructors are required.
     const bool skip_init = pure_libc_image ||
                            (std::strstr(path, "libc++_shared.so") != nullptr &&
-                            lunaria_env("LUNARIA_SKIP_LIBCXX_INIT") != nullptr);
+                            LUNARIA_ENV("LUNARIA_SKIP_LIBCXX_INIT") != nullptr);
     if (skip_init)
       fprintf(stderr, "[arm64] skipping INIT_ARRAY for %s%s\n", path,
               pure_libc_image ? " (pure-code provider)" :
@@ -81771,7 +82591,7 @@ static bool load_elf64(ArmExecCtx &ctx, const char *path,
   fprintf(stderr, "[arm64] %s loaded: base=0x%llx lo=0x%08x hi=0x%08x\n",
           path, (unsigned long long)base_addr, lib_lo, lib_hi);
   // Optional build-specific probe; off by default so unrelated Unity builds never receive a misleading hard-coded.
-  if (strstr(path, "libunity.so") && lunaria_env("LUNARIA_A64_TEXT_PROBE")) {
+  if (strstr(path, "libunity.so") && LUNARIA_ENV("LUNARIA_A64_TEXT_PROBE")) {
     uint32_t probe = 0x03116414u;
     uint32_t w = ctx.mem.read32(probe);
     fprintf(stderr, "[arm64] text-probe @0x%08x =0x%08x (expect 0xd63f0100 blr x8)\n",
@@ -81828,7 +82648,7 @@ static int64_t run_arm64(ArmExecCtx &ctx, uint64_t entry_va,
                          uint64_t x6, uint64_t x7, bool preemptible) {
   const uint64_t caller_tpidr_el0 = g_tpidr_el0_val;
   const uint64_t caller_tpidrro_el0 = g_tpidrro_el0_val;
-  if (entry_va == a64_guest_va(TRAMP_BASE + SVC_ABORT * TRAMP_STRIDE) && lunaria_env("LUNARIA_TRACE_ABORT_STACK")) {
+  if (entry_va == a64_guest_va(TRAMP_BASE + SVC_ABORT * TRAMP_STRIDE) && LUNARIA_ENV("LUNARIA_TRACE_ABORT_STACK")) {
     fprintf(stderr, "[abort] run_arm64 with abort() as its entry, tid=%u\n", g_current_tid);
 #ifdef __GLIBC__
     void *frames[48]; const int n = backtrace(frames, 48);
@@ -81930,7 +82750,7 @@ static int64_t run_arm64(ArmExecCtx &ctx, uint64_t entry_va,
     } else
       hr = j.Run();
     const bool wake_yield = Dynarmic::Has(hr, Dynarmic::HaltReason::UserDefined3);
-    if (lunaria_env("LUNARIA_TRACE_A64_HALT") &&
+    if (LUNARIA_ENV("LUNARIA_TRACE_A64_HALT") &&
         Dynarmic::Has(hr, Dynarmic::HaltReason::UserDefined1))
       fprintf(stderr, "[a64-halt] entry=%llx pc=%llx hr=%u rem=%llu total=%llu fault=%llx tid=%u\n",
               (unsigned long long)entry_va,
@@ -82151,7 +82971,7 @@ static bool dvm_call_guest_native(const char *klass, const char *method,
       fprintf(stderr, "[dvm] native %s.%s%s -> 0x%llx (%d args)\n",
               klass, method, sig, (unsigned long long)fn, ng - 2);
     /* LUNARIA_TRACE_NATIVE=<substring>: every call of the natives whose name contains it. */
-    static const char *const watch = lunaria_env("LUNARIA_TRACE_NATIVE");
+    static const char *const watch = LUNARIA_ENV("LUNARIA_TRACE_NATIVE");
     if (watch && *watch && key.find(watch) != std::string::npos)
       fprintf(stderr, "[native-call] %s.%s tid=%u\n", klass, method, g_current_tid);
   }
@@ -82247,10 +83067,10 @@ static bool dvm_call_guest_native(const char *klass, const char *method,
     fprintf(stderr, " ints=arg4:%d,arg7:%d\n", args[4].i, args[7].i);
   }
   const bool trace_download =
-    lunaria_env("LUNARIA_TRACE_DOWNLOAD_CB") &&
+    LUNARIA_ENV("LUNARIA_TRACE_DOWNLOAD_CB") &&
     !strcmp(klass, "com/unity3d/player/UnityWebRequest") &&
     !strcmp(method, "downloadCallback");
-  if (lunaria_env("LUNARIA_HTTP_DIAG") &&
+  if (LUNARIA_ENV("LUNARIA_HTTP_DIAG") &&
       !strcmp(klass, "com/unity3d/player/UnityWebRequest") &&
       (!strcmp(method, "errorCallback") ||
        !strcmp(method, "responseCodeCallback") ||
@@ -82270,7 +83090,7 @@ static bool dvm_call_guest_native(const char *klass, const char *method,
     call_guest_abi(*g_ctx, (GuestVA)fn, gargs, ng, ret, &rv);
   jobject native_result = ret == 'L'
                           ? (jobject)(a64 ? (uintptr_t)rv.u : (uintptr_t)(uint32_t)rv.u) : nullptr;
-  const bool trace_native_result = ret == 'L' && lunaria_env("LUNARIA_TRACE_JNI_REFS");
+  const bool trace_native_result = ret == 'L' && LUNARIA_ENV("LUNARIA_TRACE_JNI_REFS");
   if (trace_native_result)
     fprintf(stderr,"[jni-result] before %s.%s%s result=%p refs=%d token=%llu frame=%p\n",
             klass,method,sig,(void *)native_result,
@@ -82284,7 +83104,7 @@ static bool dvm_call_guest_native(const char *klass, const char *method,
             jvm_bridge_ref_count(native_jvm,native_result),
             (unsigned long long)arm_exec_jni_thread_token());
   if (ret == 'L') rv.u = (uintptr_t)native_result;
-  if (ret == 'L' && !native_result && lunaria_env("LUNARIA_TRACE_NATIVE_NULL"))
+  if (ret == 'L' && !native_result && LUNARIA_ENV("LUNARIA_TRACE_NATIVE_NULL"))
     fprintf(stderr, "[native-null] %s.%s%s tid=%u args=%d,%d,%d\n", klass, method, sig, g_current_tid,
             nargs > 0 ? args[0].i : 0, nargs > 1 ? args[1].i : 0, nargs > 2 ? args[2].i : 0);
   if (trace_download) {
@@ -82629,7 +83449,7 @@ extern "C" int arm64_exec_context_init(struct jvm *jvm) {
   /* The guest reads tzname/timezone/daylight as data, so they have to hold
    * something before any guest code runs. */
   arm_exec_publish_timezone(*g_ctx);
-  if (lunaria_env("LUNARIA_HEAP_SELFTEST")) {
+  if (LUNARIA_ENV("LUNARIA_HEAP_SELFTEST")) {
     if (!heap_self_test(*g_ctx)) {
       fprintf(stderr, "[heap] allocator self-test FAILED\n");
       return -1;
@@ -82850,7 +83670,7 @@ static bool guest_program_load(ArmExecCtx &ctx,
   }
   /* The guest usually unlinks the image right after starting it, so this is
    * the only moment it can be kept for analysis. */
-  if (const char *dump = lunaria_env("LUNARIA_DUMP_DIR")) {
+  if (const char *dump = LUNARIA_ENV("LUNARIA_DUMP_DIR")) {
     char save[PATH_MAX];
     const char *leaf = strrchr(host, '/');
     snprintf(save, sizeof save, "%s/lunaria-exec-%s", dump,
@@ -82872,7 +83692,7 @@ static bool guest_program_load(ArmExecCtx &ctx,
    * serialized below, and blocking socket I/O preserves the helper lifetime,
    * so this is normal process behaviour rather than an opt-in.
    * LUNARIA_GUEST_EXEC=0 remains available for diagnosis. */
-  const char *guest_exec = lunaria_env("LUNARIA_GUEST_EXEC");
+  const char *guest_exec = LUNARIA_ENV("LUNARIA_GUEST_EXEC");
   if (guest_exec && (guest_exec[0] == '0' || guest_exec[0] == 'n' ||
                      guest_exec[0] == 'N')) {
     fprintf(stderr, "[exec] %s: an AArch64 program image "
@@ -83128,7 +83948,7 @@ extern "C" int arm_exec_guest_is_64bit(void) {
  * (a hosted component process runs as that package's ledger uid). */
 extern "C" int arm_exec_guest_uid(void) {
   static const int uid = []() {
-    const char *e = lunaria_env("LUNARIA_GUEST_UID");
+    const char *e = LUNARIA_ENV("LUNARIA_GUEST_UID");
     const long v = e ? strtol(e, nullptr, 10) : 0;
     return v >= 10000 && v < 20000 ? (int)v : 10000;
   }
@@ -83147,7 +83967,7 @@ extern "C" int arm64_exec_map_image(const char *path) {
 extern "C" int arm64_exec_map_interpreter(void) {
   if (!g_ctx || !g_ctx->is_arm64) return -1;
   if (g_ctx->interpreter_base) return 0;
-  const char *root = lunaria_env("LUNARIA_GUEST_ROOT");
+  const char *root = LUNARIA_ENV("LUNARIA_GUEST_ROOT");
   if (!root || !*root) return 0;
   char path[PATH_MAX];
   const char *device = lunaria_sdk_int() >= 29
@@ -83399,14 +84219,14 @@ extern "C" uint64_t arm64_exec_native_activity_create(uint64_t clazz_handle) {
   memset(g_ctx->mem.ptr(cb),  0, 192u);
   memset(g_ctx->mem.ptr(act), 0, 96u);
 
-  const char *files = lunaria_env("ANDROID_EXTERNAL_FILES_DIR");
+  const char *files = LUNARIA_ENV("ANDROID_EXTERNAL_FILES_DIR");
   if (!files || !*files) files = "/tmp/lunaria-files";
   luna_file_mkdir(files, 0755);
   char internal[PATH_MAX], external[PATH_MAX];
   snprintf(internal, sizeof internal, "%s/internal", files);
   snprintf(external, sizeof external, "%s", files);
   luna_file_mkdir(internal, 0755);
-  const char *obb = lunaria_env("ANDROID_EXTERNAL_OBB_DIR");
+  const char *obb = LUNARIA_ENV("ANDROID_EXTERNAL_OBB_DIR");
   if (!obb || !*obb) obb = "/tmp/lunaria-obb";
   luna_file_mkdir(obb, 0755);
 
@@ -83522,7 +84342,7 @@ static void guest_watch_run(std::vector<uintptr_t> addrs) {
       last[i] = value;
       if (quiet) continue;
       /* LUNARIA_WATCH_DUMP=<hex address>:<bytes>[,...]: guest memory to show with every change. */
-      if (const char *dump = lunaria_env("LUNARIA_WATCH_DUMP")) {
+      if (const char *dump = LUNARIA_ENV("LUNARIA_WATCH_DUMP")) {
         for (const char *d = dump; *d;) {
           char *e1;
           const unsigned long long a = strtoull(d, &e1, 16);
@@ -83541,7 +84361,7 @@ static void guest_watch_run(std::vector<uintptr_t> addrs) {
       }
       /* LUNARIA_WATCH_CONTEXT=<n>: how many of the guest's latest SVCs to print per change. */
       static const uint32_t depth = [&addrs] {
-        const char *e = lunaria_env("LUNARIA_WATCH_CONTEXT");
+        const char *e = LUNARIA_ENV("LUNARIA_WATCH_CONTEXT");
         const unsigned long n = e ? strtoul(e, nullptr, 10) : 0;
         return n ? (uint32_t)std::min<unsigned long>(n, 1000) : (addrs.size() > 16 ? 2u : 8u);
       }();
@@ -83555,7 +84375,7 @@ static void guest_watch_run(std::vector<uintptr_t> addrs) {
   }
 }
 static void guest_watch_start(void) {
-  const char *list = lunaria_env("LUNARIA_WATCH_GUEST");
+  const char *list = LUNARIA_ENV("LUNARIA_WATCH_GUEST");
   if (!list || !*list) return;
   std::vector<uintptr_t> addrs;
   for (const char *p = list; *p;) {
@@ -83582,7 +84402,7 @@ extern "C" void arm64_exec_threads_run_engine(int on) {
 
 extern "C" void arm64_exec_run_pending_threads(void) {
   g_a64_is_pump = true;   /* this is the frame pump's host thread */
-  if (lunaria_env("LUNARIA_TRACE_PUMP_TID"))
+  if (LUNARIA_ENV("LUNARIA_TRACE_PUMP_TID"))
     fprintf(stderr, "[pump] frame pump host thread tid=%ld\n", (long)
 #ifdef _WIN32
             GetCurrentThreadId()
@@ -83714,7 +84534,7 @@ static uint64_t a64_module_base_for(uint64_t va) {
 /* LUNARIA_FAULT_EXEC_DIR=<dir>: every executable guest mapping, one file each named
  * <lo hex>-<hi hex>.bin -- code a packer decrypted into anonymous memory is in no file. */
 static void a64_dump_exec_mappings(void) {
-  const char *dir = lunaria_env("LUNARIA_FAULT_EXEC_DIR");
+  const char *dir = LUNARIA_ENV("LUNARIA_FAULT_EXEC_DIR");
   if (!dir || !g_ctx) return;
   std::vector<std::pair<GuestVA, GuestVA>> ranges;
   {
@@ -83824,7 +84644,7 @@ extern "C" void arm_exec_log_guest_chain(const char *tag) {
  * offset and dereference (64-bit) until the last, then print the 32 bytes there as
  * ints.  Used to read IL2CPP static fields at a stall (class ptr -> +0xb8 -> field). */
 static void peek_il2cpp_statics(void) {
-  const char *e = lunaria_env("LUNARIA_PEEK");
+  const char *e = LUNARIA_ENV("LUNARIA_PEEK");
   if (!e || !g_ctx) return;
   char buf[256];
   snprintf(buf, sizeof buf, "%s", e);
@@ -83862,7 +84682,7 @@ static void peek_il2cpp_statics(void) {
  * hit prints the object's first <nwords> 32-bit words (offset 0x10 is a
  * compiler-generated coroutine's `<>1__state`).  Diagnostics only. */
 static void find_il2cpp_objects(void) {
-  const char *e = lunaria_env("LUNARIA_FINDOBJ");
+  const char *e = LUNARIA_ENV("LUNARIA_FINDOBJ");
   if (!e || !g_ctx) return;
   unsigned long long gva = 0;
   unsigned nwords = 24;
@@ -83910,7 +84730,7 @@ extern "C" void arm64_exec_svc_ring_dump(void) {
   /* Thread-only dumps are useful when the global ring is dominated by a
    * hot allocator call site.  This changes diagnostics only; scheduling
    * and guest state are untouched. */
-  if (!lunaria_env("LUNARIA_DUMP_THREADS_ONLY"))
+  if (!LUNARIA_ENV("LUNARIA_DUMP_THREADS_ONLY"))
     svc_ring_dump();
   /* The queue itself, not just per-thread flags: "queued" and "in the queue"
    * are separate facts and a hang lives in the gap between them. */
@@ -84091,7 +84911,7 @@ extern "C" void arm64_exec_svc_ring_dump(void) {
      * or a clock it cannot use. This is the thread's saved context, not a live
      * read, so printing it costs nothing and cannot disturb what it is
      * describing. */
-    if (lunaria_env("LUNARIA_SCHED_REGS")) {
+    if (LUNARIA_ENV("LUNARIA_SCHED_REGS")) {
       for (unsigned i = 0; i < 31u; i += 4u) {
         fprintf(stderr, "[arm64]  ");
         for (unsigned j = i; j < i + 4u && j < 31u; ++j)
@@ -84204,14 +85024,14 @@ extern "C" void arm64_exec_svc_ring_dump(void) {
       }
     }
     a64_dump_guest_backtrace("thread", t.id, t.regs64[29]);
-    if (const char *dm = lunaria_env("LUNARIA_DUMP_MEM"); dm && g_ctx && t.id == (uint32_t)strtoul(getenv("LUNARIA_DUMP_MEM_TID") ? getenv("LUNARIA_DUMP_MEM_TID") : "0", nullptr, 10)) {
+    if (const char *dm = LUNARIA_ENV("LUNARIA_DUMP_MEM"); dm && g_ctx && t.id == (uint32_t)strtoul(getenv("LUNARIA_DUMP_MEM_TID") ? getenv("LUNARIA_DUMP_MEM_TID") : "0", nullptr, 10)) {
       /* LUNARIA_DUMP_MEM=<hex addr> (+ LUNARIA_DUMP_MEM_TID=<tid>, once per dump): 8 guest words from there. */
       const GuestVA a = (GuestVA)strtoull(dm, nullptr, 16);
       fprintf(stderr, "[arm64] mem@0x%llx:", (unsigned long long)a);
       for (unsigned i = 0; i < 8; ++i) fprintf(stderr, " %08x", g_ctx->mem.read32(a + 4u * i));
       fputc('\n', stderr);
     }
-    if (lunaria_env("LUNARIA_DUMP_STACKSCAN") && g_ctx) {
+    if (LUNARIA_ENV("LUNARIA_DUMP_STACKSCAN") && g_ctx) {
       /* Leaf wrappers (a futex syscall stub) leave no frame record, so the x29 chain above can be empty.  Scan the
        * top of the stack for words that point into a loaded module: the return addresses still live there. */
       fprintf(stderr, "[arm64] thread tid=%u stack scan (sp=0x%llx):\n", t.id, (unsigned long long)t.sp64);

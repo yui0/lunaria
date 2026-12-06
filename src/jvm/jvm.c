@@ -3993,7 +3993,9 @@ static int application_start_transaction(struct jvm *jvm,const char *manifest_cl
     jvm->native.ExceptionDescribe(&jvm->env);
     return -1;
   }
+  dvm_platform_stack("application.new");
   jobject application=jvm->native.NewObjectA(&jvm->env,cls,ctor,NULL);
+  dvm_platform_stack(NULL);
   if(!application || jvm->native.ExceptionCheck(&jvm->env)) {
     fprintf(stderr,"[application] %s: start failed at step 8\n",name);
     jvm->native.ExceptionDescribe(&jvm->env);

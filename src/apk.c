@@ -2546,6 +2546,7 @@ static int google_package_install(const char *root, const char *package,
  * PackageManager and native open() then observe the same installed bytes. */
 static int android_system_packages(const char *root, const char *device_root)
 {
+  const bool enabled = luna_google_services_enabled();
   for (size_t i = 0; i < sizeof google_packages / sizeof google_packages[0]; ++i) {
     const char *relative = google_packages[i].path;
     char source[APK_PATH], target[APK_PATH];
@@ -2553,6 +2554,10 @@ static int android_system_packages(const char *root, const char *device_root)
     if (path_join(source, sizeof source, root, relative) ||
         path_join(target, sizeof target, device_root, strchr(relative, '/') + 1))
       return -1;
+    if (!enabled) {   /* a device without GMS: take back what an earlier run published */
+      (void)luna_file_unlink(target);
+      continue;
+    }
     if (luna_file_infoat(LUNA_AT_FDCWD, source, &original, 0)) {
       if (errno == ENOENT) continue;
       return -1;
@@ -3748,7 +3753,8 @@ static int apk_prepare_inner(int *argc, const char ***argv)
       }
       if (copy_text(profile, sizeof profile, selected)) goto done;
     } else if (env_set("LUNARIA_GMS_PROFILE", profile, true)) goto done;
-  } else if (!prepare && !install && !system_install && google_environment_claim(root)) goto done;
+  } else if (!prepare && !install && !system_install && luna_google_services_enabled() &&
+             google_environment_claim(root)) goto done;
   if (profile_storage(root, m->package, profile))
     goto done;
   if (prepare) {

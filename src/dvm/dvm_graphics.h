@@ -2430,6 +2430,34 @@ static bool canvas_paint_mode(struct dvm *vm,dvm_ref paint,int *mode)
 /* saveLayer bounds are an allocation hint, not an extra clip. Keeping device
  * coordinates shared allows every raster primitive to use the same matrices.
  * Only the parent clip is composited; child clips/matrices are already popped. */
+struct canvas_layer_rows {
+  struct canvas_state *state;
+  const struct canvas_save *saved;
+  struct rt_bitmap *dst;
+  int left, right;
+};
+
+static void canvas_composite_layer_rows(void *context, int begin, int end)
+{
+  const struct canvas_layer_rows *job=context;
+  const struct canvas_save *saved=job->saved;
+  const bool opaque=!job->dst->has_alpha;
+  for(int y=begin; y<end; ++y) {
+    size_t row=(size_t)y*job->dst->w;
+    for(int x=job->left; x<job->right; ++x) {
+      if(!job->state->clip_simple && !canvas_clip_contains(job->state,x+.5f,y+.5f)) continue;
+      size_t at=row+x;
+      uint32_t source=saved->layer->px[at];
+      if(saved->alpha!=255)
+        source=(source&0xffffffu)|((((source>>24)*saved->alpha+127)/255)<<24);
+      if(saved->filter.active) source=color_filter_pixel(&saved->filter,source);
+      uint32_t *pixel=&job->dst->px[at];
+      *pixel=saved->mode==3 ? canvas_src_over(source,*pixel,opaque)
+                            : canvas_blend(source,*pixel,saved->mode,255,opaque);
+    }
+  }
+}
+
 static void canvas_restore_layer(struct dvm *vm,dvm_ref self,struct canvas_state *s,struct canvas_save *saved)
 {
   struct rt_bitmap *layer=saved->layer;
@@ -2438,14 +2466,17 @@ static void canvas_restore_layer(struct dvm *vm,dvm_ref self,struct canvas_state
   if(dst && !dst->recycled) {
     int limits[4];
     canvas_clip_limits(s,dst,limits);
-    for(int y=limits[1]; y<limits[3]; ++y) for(int x=limits[0]; x<limits[2]; ++x) {
-        if(!canvas_clip_contains(s,x+.5f,y+.5f)) continue;
-        size_t at=(size_t)y*dst->w+x;
-        uint32_t source=layer->px[at];
-        source=(source&0xffffffu)|((((source>>24)*saved->alpha+127)/255)<<24);
-        source=color_filter_pixel(&saved->filter,source);
-        dst->px[at]=canvas_blend(source,dst->px[at],saved->mode,255,!dst->has_alpha);
-      }
+    canvas_prepare_clip(s);
+    if(s->clip_simple) {
+      /* clip_limits rounds outwards. Test the centres of the boundary
+       * pixels once for a rectangular intersection. */
+      if(limits[0]+.5f<s->clip_bounds[0]) ++limits[0];
+      if(limits[1]+.5f<s->clip_bounds[1]) ++limits[1];
+      if(limits[2]-.5f>=s->clip_bounds[2]) --limits[2];
+      if(limits[3]-.5f>=s->clip_bounds[3]) --limits[3];
+    }
+    struct canvas_layer_rows job={s,saved,dst,limits[0],limits[2]};
+    canvas_run_rows(vm,canvas_composite_layer_rows,&job,limits,true);
     ++dst->gen;
   }
   canvas_layer_free(layer);
