@@ -29,7 +29,10 @@ protected:
     void RegisterNewBasicBlock(const IR::Block& block, const EmittedBlockInfo& block_info) override;
 
     const A64::UserConfig conf;
-    BlockRangeInformation<u64> block_ranges;
+    void ClearBlockRanges(unsigned segment) override {
+        block_ranges[segment].ClearCache();
+    }
+    std::array<BlockRangeInformation<u64>, DYNARMIC_CODE_CACHE_SEGMENTS> block_ranges;
 };
 
 }  // namespace Dynarmic::Backend::Arm64

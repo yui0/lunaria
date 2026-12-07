@@ -35134,8 +35134,18 @@ static void json_write(struct dvm *vm, dvm_ref v, struct rt_bytes *b)
     bytes_append(b, num, strlen(num));
     return;
   }
-  if (!strcmp(n, "java/lang/Double") || !strcmp(n, "java/lang/Float")) {
+  if (!strcmp(n, "java/lang/Double")) {
     snprintf(num, sizeof num, "%.17g", box_get(vm, v).d);
+    bytes_append(b, num, strlen(num));
+    return;
+  }
+  if (!strcmp(n, "java/lang/Float")) {
+    const double value = box_get(vm, v).f;
+    const int64_t integer = java_d2l(value);
+    if (value == (double)integer)
+      snprintf(num, sizeof num, "%lld", (long long)integer);
+    else
+      box_fp_str(num, sizeof num, value, true);
     bytes_append(b, num, strlen(num));
     return;
   }
@@ -35225,8 +35235,10 @@ static bool json_num(struct dvm *vm, dvm_ref v, double *d)
   }
   struct dvm_class *c = dvm_object_class(vm, v);
   const char *n = c ? c->name : "";
-  if (!strcmp(n, "java/lang/Double") || !strcmp(n, "java/lang/Float"))
+  if (!strcmp(n, "java/lang/Double"))
     *d = box_get(vm, v).d;
+  else if (!strcmp(n, "java/lang/Float"))
+    *d = box_get(vm, v).f;
   else if (!strcmp(n, "java/lang/Long"))
     *d = (double)box_get(vm, v).j;
   else if (!strcmp(n, "java/lang/Integer") || !strcmp(n, "java/lang/Short") ||
@@ -77648,8 +77660,34 @@ static bool context_wrapper_resolver(struct dvm *vm,dvm_ref self,const union dvm
   }
   return am_vcall(vm,base.l,"getContentResolver","()Landroid/content/ContentResolver;",args,nargs,out);
 }
+/* ContextImpl.createAppContext(ActivityThread, LoadedApk): the context an
+ * application's own code is given, a fresh ContextImpl bound to the process's
+ * thread and package.  Code that runs before Application.onCreate() (a
+ * protector's start-up among it) builds it by reflection on the hidden API. */
+static bool context_impl_create_app(struct dvm *vm, dvm_ref self,
+                                    const union dvm_value *args, int nargs,
+                                    union dvm_value *out)
+{
+  (void)self;
+  if (nargs < 2 || !ARG(1).l) {
+    dvm__throw(vm, "java/lang/IllegalArgumentException", "packageInfo");
+    return false;
+  }
+  struct dvm_class *c = dvm__class_by_desc(vm, "Landroid/app/ContextImpl;");
+  dvm_ref context = c ? dvm_new_object(vm, c) : 0;
+  if (!context) return false;
+  union dvm_value thread = { .l = ARG(0).l }, info = { .l = ARG(1).l };
+  (void)(dvm_set_field)(vm, context, "mMainThread", "Landroid/app/ActivityThread;", thread);
+  (void)(dvm_set_field)(vm, context, "mPackageInfo", "Landroid/app/LoadedApk;", info);
+  RETL(context);
+}
 static const struct rt_method rt_context_impl[] = {
-  M("getContentResolver","()Landroid/content/ContentResolver;",context_impl_resolver),M_END,
+  M("getContentResolver","()Landroid/content/ContentResolver;",context_impl_resolver),
+  SM("createAppContext", "(Landroid/app/ActivityThread;Landroid/app/LoadedApk;)Landroid/app/ContextImpl;",
+  context_impl_create_app),
+  SM("createAppContext", "(Landroid/app/ActivityThread;Landroid/app/LoadedApk;Ljava/lang/String;)Landroid/app/ContextImpl;",
+  context_impl_create_app),
+  M_END,
 };
 static const struct rt_method rt_context_wrapper[] = {
   M("getContentResolver","()Landroid/content/ContentResolver;",context_wrapper_resolver),
@@ -84521,6 +84559,7 @@ static bool at_current(struct dvm *vm, dvm_ref self,
 static const struct rt_field rt_activity_thread_fields[] = {
   { "mBoundApplication", "Landroid/app/ActivityThread$AppBindData;" },
   { "mInitialApplication", "Landroid/app/Application;" },
+  { "mInstrumentation", "Landroid/app/Instrumentation;" },
   { "mPackages", "Landroid/util/ArrayMap;" },
   { "mResourcePackages", "Landroid/util/ArrayMap;" }, F_END
 };

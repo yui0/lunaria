@@ -733,6 +733,13 @@ static uint64_t frame_now_ns(void)
  * lost shows up here by name. */
 static void watchdog_tick(void)
 {
+  static int enabled = -1;
+  if (enabled < 0) {
+    const char *value = getenv("LUNARIA_SCHED_WATCHDOG");
+    const char *pc = getenv("LUNARIA_PC_HISTO");
+    enabled = (value && !strcmp(value, "1")) || (pc && *pc && *pc != '0');
+  }
+  if (!enabled) return;
   static double last;
   struct timespec ts;
   clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -751,26 +758,24 @@ static void watchdog_tick(void)
  * runs the (decidedly not async-signal-safe) dumper on whatever thread the
  * signal lands on and takes the process down with it.
  *
- * LUNARIA_STALL_S seconds with no present triggers a report; 0 disables. */
+ * Set LUNARIA_STALL_S to the number of seconds without a present before
+ * collecting a report. */
 static void stall_watch_tick(void)
 {
-  static double next_s = -1.0;   /* -1: not configured yet, 0: disabled */
+  static double next_s;
+  static bool configured;
   static uint64_t last_swaps;
   static double last_change;
   static int reports;
 
-  struct timespec ts;
-  clock_gettime(CLOCK_MONOTONIC, &ts);
-  const double now = (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
-
-  if (next_s < 0.0) {
+  if (!configured) {
     const char *e = getenv("LUNARIA_STALL_S");
-    next_s = e && *e ? atof(e) : 10.0;
-    if (next_s < 0.0) next_s = 0.0;
-    last_change = now;
+    next_s = e && *e ? atof(e) : 0.0;
+    configured = true;
   }
   if (!(next_s > 0.0)) return;
 
+  const double now = (double)frame_now_ns() * 1e-9;
   const uint64_t swaps = arm_exec_guest_swap_count();
   if (swaps != last_swaps) {
     last_swaps = swaps;
@@ -1820,10 +1825,13 @@ static void
 pump_run_frame(void (*run_threads)(void))
 {
   static uint64_t budget_us = 0;
+  static bool profile;
   if (!budget_us) {
     const char *e = getenv("LUNARIA_FRAME_US");
     long v = (e && *e) ? atol(e) : 16000;
     budget_us = v > 0 ? (uint64_t)v : 16000;
+    e = getenv("LUNARIA_PUMP_PROF");
+    profile = e && !strcmp(e, "1");
   }
   /* The Java half of the frame runs after the guest's share, so the share
    * is whatever the budget leaves once last frame's Java half is paid for;
@@ -1859,7 +1867,7 @@ pump_run_frame(void (*run_threads)(void))
   java_us = pump_now_us() - java_start;
   /* Where a pump frame's time goes.  A thread that owns GL runs only here, so the guest's share of the
    * frame is exactly what the Java half leaves; the numbers below say how much that is. */
-  {
+  if (profile) {
     acc_guest += java_start - (deadline - guest_us);
     acc_java += java_us;
     if (++acc_n % 300u == 0) {
@@ -1877,7 +1885,7 @@ pump_run_frame(void (*run_threads)(void))
   static const uint64_t period_us = 16000;
   const uint64_t used = pump_now_us() - (deadline - guest_us);
   if (used < period_us) {
-    acc_wait += period_us - used;
+    if (profile) acc_wait += period_us - used;
     (void)dvm_pump_wait_us((unsigned)(period_us - used));
   }
 }
@@ -2234,6 +2242,8 @@ run_dex_activity(struct jvm *jvm, int is_a64)
   }
   fprintf(stderr, "[loader] dex startup: entering pump loop (max_frames=%d)\n",
           max_frames);
+  const char *trace_frame_value = getenv("LUNARIA_TRACE_PUMP");
+  const bool trace_frame = trace_frame_value && !strcmp(trace_frame_value, "1");
   dvm_media_start_event_thread(dvm_jni_vm());
   int frame = 0, exit_status = 0;
   for (; max_frames <= 0 || frame < max_frames; ++frame) {
@@ -2270,7 +2280,7 @@ run_dex_activity(struct jvm *jvm, int is_a64)
     }
     stall_watch_tick();
     watchdog_tick();
-    if (frame < 5 || frame % 50 == 0)
+    if (trace_frame && (frame < 5 || frame % 50 == 0))
       fprintf(stderr, "[loader] dex pump frame %d\n", frame);
     if (arm_exec_glfw_should_close()) {
       fprintf(stderr, "[loader] window closed — stopping dex loop (frame %d)\n", frame);

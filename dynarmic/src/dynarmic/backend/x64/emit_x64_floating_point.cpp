@@ -2101,6 +2101,10 @@ void EmitX64::EmitFPFixedU64ToSingle(EmitContext& ctx, IR::Inst* inst) {
         code.vcvtusi2ss(result, result, from);
     } else {
         const Xbyak::Reg64 from = ctx.reg_alloc.UseScratchGpr(args[0]);
+        /* Every register is allocated before the first branch: an allocation made inside one arm
+         * may emit spills or moves in that arm only, and the allocator would then describe the
+         * other arm's state wrongly (a live guest register such as x30 came back as stale memory). */
+        const Xbyak::Reg64 tmp = ctx.reg_alloc.ScratchGpr();
         code.pxor(result, result);
 
         Xbyak::Label negative;
@@ -2113,7 +2117,6 @@ void EmitX64::EmitFPFixedU64ToSingle(EmitContext& ctx, IR::Inst* inst) {
         code.jmp(end);
 
         code.L(negative);
-        const Xbyak::Reg64 tmp = ctx.reg_alloc.ScratchGpr();
         code.mov(tmp, from);
         code.shr(tmp, 1);
         code.and_(from.cvt32(), 1);

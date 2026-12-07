@@ -39,7 +39,29 @@ if ! command -v "${MAC_CC:-oa64-clang}" >/dev/null && [[ -z ${MAC_CC:-} ]]; then
     # search every place Debian/Ubuntu/Fedora put the Mach-O linker.
     mac_linker=""
     no_lto=""
-    clang_path=$(realpath "$(command -v clang)")
+    # Pick a clang/lld pair of the SAME major version first: -flto bitcode from a
+    # newer clang (e.g. llvm-mingw's 23) cannot be read by the distro's lld 18.
+    # Start from every ld64.lld we can find and look for the clang that matches it.
+    clang_path=""
+    pair_major() { "$1" --version 2>/dev/null | sed -n "s/^.*$2 \([0-9]*\)\..*/\1/p;q"; }
+    if [[ -n ${MAC_CLANG:-} ]]; then
+        clang_path=$(realpath "$(command -v "$MAC_CLANG")")
+    else
+        for lld in ${LD64_LLD:+"${LD64_LLD%% *}"} $(compgen -c 'ld64.lld-' | sort -Vu -r) \
+            /usr/lib/llvm-*/bin/ld64.lld /usr/lib64/llvm*/bin/ld64.lld; do
+            lld=$(command -v "$lld" 2>/dev/null || true)
+            [[ -n $lld ]] || continue
+            m=$(pair_major "$lld" LLD); [[ -n $m ]] || continue
+            for c in "$(dirname "$(realpath "$lld")")/clang" "$(command -v "clang-$m" 2>/dev/null || true)" \
+                "/usr/lib/llvm-$m/bin/clang" "/usr/lib64/llvm$m/bin/clang"; do
+                [[ -x $c ]] || continue
+                c=$(realpath "$c")
+                [[ $(pair_major "$c" "clang version") == "$m" ]] || continue
+                clang_path=$c; LD64_LLD=$lld; break 2
+            done
+        done
+    fi
+    [[ -n $clang_path ]] || clang_path=$(realpath "$(command -v clang)")
     clang_dir=$(dirname "$clang_path")
     clang_major=$("$clang_path" --version | sed -n 's/.*clang version \([0-9]*\)\..*/\1/p;q')
     if [[ -n ${LD64_LLD:-} && -x $(command -v "${LD64_LLD%% *}" 2>/dev/null || true) ]]; then
@@ -90,6 +112,13 @@ WRAPPER
         chmod +x "$tmp/compiler"
         mv "$tmp/compiler" "$wrapper"
     done
+    # Objects/archives from a different compiler (LTO bitcode!) must not be reused.
+    stamp="$clang_path|$mac_linker|$clang_major|$no_lto"
+    if [[ $(cat "$cache/toolchain.stamp" 2>/dev/null) != "$stamp" ]]; then
+        rm -rf /tmp/lunaria-dist-build/macos-arm64
+        printf '%s' "$stamp" >"$cache/toolchain.stamp"
+    fi
+    echo "macOS cross toolchain: $clang_path + $mac_linker${no_lto:+ (no LTO)}" >&2
     MAC_CC="$host_bin/arm64-macos-clang"
     MAC_CXX=${MAC_CXX:-$host_bin/arm64-macos-clang++}
     # LLVM selects the cctools-compatible interface from argv[0].

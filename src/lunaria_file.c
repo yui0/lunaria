@@ -315,6 +315,14 @@ static int sym_inode(const char *path,luna_file_info *info)
   return inode_mapper(path,info);
 }
 /* Evaluate DAC using guest credentials even when the host process is root. */
+static int sym_check_permission(const char *path,int mode,luna_file_info *info)
+{
+  if (!sym_inode(path,info)) return 0;
+  unsigned bits=info->mode>>(file_uid==info->uid ? 6 : file_gid==info->gid ? 3 : 0);
+  if (((unsigned)mode&bits)==(unsigned)mode && !(mac_check && mac_check(path,mode))) return 0;
+  errno=EACCES;
+  return -1;
+}
 static int sym_permission_uncached(const char *path,int mode,int directory);
 static int sym_permission(const char *path,int mode,int directory)
 {
@@ -333,11 +341,7 @@ static int sym_permission_uncached(const char *path,int mode,int directory)
     errno=ENOTDIR;
     return -1;
   }
-  if (!sym_inode(path,&info)) return 0;
-  unsigned bits=info.mode>>(file_uid==info.uid ? 6 : file_gid==info.gid ? 3 : 0);
-  if (((unsigned)mode&bits)==(unsigned)mode && !(mac_check && mac_check(path,mode))) return 0;
-  errno=EACCES;
-  return -1;
+  return sym_check_permission(path,mode,&info);
 }
 static int sym_parent_permission(const char *path,int mode)
 {
@@ -372,8 +376,9 @@ static int sym_open_permission(const char *path,int flags)
   if (flags&O_PATH) return 0;
 #endif
   int access=flags&O_ACCMODE;
-  return sym_permission(path,(access==O_WRONLY ? 0 : 4) |
-                        (access==O_RDONLY && !(flags&O_TRUNC) ? 0 : 2),0);
+  int required=(access==O_WRONLY ? 0 : 4) |
+               (access==O_RDONLY && !(flags&O_TRUNC) ? 0 : 2);
+  return sym_check_permission(path,required,&info);
 }
 static int sym_owner_permission(const char *path)
 {
@@ -1152,10 +1157,13 @@ static int sym_stat(const char *path,struct stat *info,int follow)
     projected.uid=info->st_uid;
     projected.gid=info->st_gid;
     projected.mode=info->st_mode;
+    projected.size=(int64_t)info->st_size;
     if (sym_inode(actual,&projected)) {
       info->st_uid=projected.uid;
       info->st_gid=projected.gid;
       info->st_mode=projected.mode;
+      /* procfs files report no size: the mapper says so by zeroing it. */
+      info->st_size=(off_t)projected.size;
     }
   }
   sym_leave();

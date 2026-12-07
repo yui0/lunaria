@@ -37,12 +37,8 @@ enum ios_metal_op {
     MTL_PIPELINE_CREATE,     /* {id, struct ios_metal_pipeline *}; 0 on success */
     MTL_DEPTHSTENCIL_CREATE, /* {id, struct ios_metal_depthstencil *} */
     MTL_SUBMIT,              /* {stream, words, drawable texture id or 0} */
-    MTL_RELEASE,             /* {kind, id} */
-    MTL_INPUT_POLL           /* {struct ios_metal_touch *}: 1 when a pointer event was taken */
+    MTL_RELEASE              /* {kind, id} */
 };
-
-/* A pointer event of the host window: action 0 down, 1 up, 2 move, 3 cancel; position in surface pixels. */
-struct ios_metal_touch { int32_t action; float x, y; };
 
 enum ios_metal_kind { MTL_KIND_TEXTURE = 1, MTL_KIND_SAMPLER, MTL_KIND_LIBRARY, MTL_KIND_PIPELINE, MTL_KIND_DEPTHSTENCIL };
 
@@ -63,8 +59,14 @@ struct ios_metal_attachment_blend {
 struct ios_metal_vertex_attribute { uint32_t format, offset, buffer; };
 struct ios_metal_vertex_layout { uint32_t stride, step_function, step_rate; };
 
+/* The function constants a function was specialised with: MTLDataType (Float 3, Int 29, UInt 33, Bool 53) and the value's bits. */
+struct ios_metal_constant { uint32_t index, type; uint64_t value; };
+#define IOS_METAL_CONSTANTS 24
+struct ios_metal_constants { uint32_t count; struct ios_metal_constant item[IOS_METAL_CONSTANTS]; };
+
 struct ios_metal_pipeline {
     uint64_t vertex_library, fragment_library;
+    struct ios_metal_constants vertex_constants, fragment_constants;
     char vertex_name[64], fragment_name[64];
     struct ios_metal_air vertex_air, fragment_air;
     struct ios_metal_attachment_blend color[8];

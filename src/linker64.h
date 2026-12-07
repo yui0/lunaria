@@ -58,6 +58,16 @@ typedef void *(*ln64_ptr_fn)(uint32_t off, size_t len, void *user);
 
 void ln64_init(ln64_ptr_fn ptr, void *user);
 
+/* Legacy native-entry index, separate from Android's scoped ELF lookup.
+ * Names and addresses stay in the index for the lifetime of the process. */
+enum ln64_export_abi {
+  LN64_EXPORT_ARM32,
+  LN64_EXPORT_ARM64,
+};
+bool ln64_export_add(enum ln64_export_abi abi, const char *name, uint64_t address, bool replace);
+uint64_t ln64_export_address(enum ln64_export_abi abi, const char *name);
+size_t ln64_export_count(enum ln64_export_abi abi);
+
 /* Compatibility entry point for ELF64. Register an image the loader has just mapped.  `dynamic_off` is the backing
  * offset of its PT_DYNAMIC contents (load_bias + p_vaddr).  `is_global` puts
  * the image in the global group -- true for the executable and everything

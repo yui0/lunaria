@@ -210,6 +210,7 @@ extern int64_t ios_metal_call(uint64_t op, uint64_t args);
 #include "ios_objc.h"
 extern void ios_foundation_init(void);
 extern void ios_uikit_init(void);
+static void ios_declare_absent_classes(const uint8_t *image);
 static void ios_mach_imports(void);
 static void ios_file_imports(void);
 extern void ios_gles1_init(void);
@@ -371,13 +372,70 @@ static int ios_export_address(const struct ios_exports *module, const char *symb
 extern void *arm_exec_a64_image_pointer(uint64_t, size_t, unsigned);
 extern void arm_exec_write32(uint32_t, uint32_t);
 
+/* Weak definitions coalesce: every use binds to the first image, in load order, that defines the symbol. */
+static const struct ios_exports *ios_weak_main;
+
+static int ios_weak_bind64(const uint8_t *info, const uint8_t *image, const uint8_t **segments,
+                           unsigned segment_count, uint64_t slide, const struct ios_exports *libraries)
+{
+    const uint8_t *p = image+read_le32(info+24), *end = p+read_le32(info+28);
+    const char *symbol = NULL;
+    unsigned flags = 0;
+    const uint8_t *segment = NULL;
+    uint64_t off = 0, addend = 0;
+    while (p < end) {
+        unsigned byte = *p++, imm = byte & 15;
+        uint64_t val = 0, repeats = 1, skip = 0;
+        switch (byte >> 4) {
+        case 0: symbol = NULL; segment = NULL; off = addend = flags = 0; continue;
+        case 1: case 3: continue;
+        case 2: if (bind_leb(&p, end, 0, &val)) return -1; continue;
+        case 4: {
+            const uint8_t *nul = memchr(p, 0, end-p);
+            if (!nul) return -1;
+            symbol = (const char *)p; flags = imm; p = nul+1; continue;
+        }
+        case 5: continue;
+        case 6: if (bind_leb(&p, end, 1, &val)) return -1; addend = val; continue;
+        case 7:
+            if (imm >= segment_count || bind_leb(&p, end, 0, &val)) return -1;
+            segment = segments[imm]; off = val; continue;
+        case 8: if (bind_leb(&p, end, 0, &val)) return -1; off += val; continue;
+        case 9: break;
+        case 10: if (bind_leb(&p, end, 0, &val)) return -1; skip = val; break;
+        case 11: skip = imm*8; break;
+        case 12:
+            if (bind_leb(&p, end, 0, &repeats) || bind_leb(&p, end, 0, &val)) return -1;
+            skip = val; break;
+        default: return -1;
+        }
+        if (!segment || !symbol) return -1;
+        uint64_t address = 0;
+        int found = 0;
+        (void)flags;
+        const struct ios_exports *candidates[2] = {ios_weak_main, libraries};
+        for (unsigned c = 0; c < 2 && !found; c++)
+            for (const struct ios_exports *x = candidates[c]; x && !found; x = c == 0 ? NULL : x->next)
+                found = ios_trie_address(x, symbol, &address, NULL, 1);
+        while (found && repeats--) {
+            void *target = arm_exec_a64_image_pointer(slide+read_le64(segment+24)+off, 8, 2);
+            if (!target) return -1;
+            uint64_t value = address+addend;
+            memcpy(target, &value, 8);
+            off += 8+skip;
+        }
+    }
+    return 0;
+}
+
 /* image has already passed ios_macho_map_main's command and range checks. */
-static int ios_bind_image(const uint8_t *image, const struct ios_exports *dependencies)
+static int ios_bind_image(const uint8_t *image, const struct ios_exports *dependencies, uint64_t slide)
 {
     unsigned wide = read_le32(image) == 0xfeedfacf;
     unsigned width = wide ? 8 : 4;
     static int host_ready;
-    if (!wide && !dependencies && !host_ready) { host_ready = 1; ios_foundation_init(); ios_uikit_init(); ios_gles1_init(); ios_audio_register(); ios_cxx_init(); ios_mach_imports(); ios_file_imports(); }
+    if (wide) { ios_guest64 = 1; ios_host64_init(); }
+    if ((wide || !dependencies) && !host_ready) { host_ready = 1; ios_foundation_init(); ios_uikit_init(); ios_gles1_init(); if (wide) ios_gles_init(); ios_audio_register(); ios_cxx_init(); ios_mach_imports(); ios_file_imports(); }
     const uint8_t *segments[16] = {0}, *info = NULL;
     const uint8_t *cmd = image + (wide ? 32 : 28);
     uint32_t count = read_le32(image + 16), libraries = 0, segment_count = 0;
@@ -400,7 +458,7 @@ static int ios_bind_image(const uint8_t *image, const struct ios_exports *depend
     for (unsigned i = 0; i < segment_count; i++)
         if (wide) {
             if (!read_le64(segments[i]+40) && read_le64(segments[i]+48))
-                self.base = read_le64(segments[i]+24);
+                self.base = read_le64(segments[i]+24)+slide;
         } else if (!read_le32(segments[i]+32) && read_le32(segments[i]+36))
             self.base = read_le32(segments[i]+24);
     size_t image_count = 1;
@@ -460,25 +518,46 @@ static int ios_bind_image(const uint8_t *image, const struct ios_exports *depend
                 skip = val; break;
             default: goto done;
             }
-            if (!segment || !symbol || ordinal < -1 || ordinal > (int)libraries ||
+            if (!segment || !symbol || ordinal < -2 || ordinal > (int)libraries ||
                 type < 1 || type > 3)
                 goto done;
             uint64_t address = 0;
-            uint64_t base = wide ? read_le64(segment+24) : read_le32(segment+24);
+            uint64_t base = wide ? read_le64(segment+24)+slide : read_le32(segment+24);
             uint64_t extent = wide ? read_le64(segment+32) : read_le32(segment+28);
             unsigned bytes = type == 1 ? width : 4;
             if (repeats > extent/bytes) goto done;
-            const struct ios_exports *module = &self;
-            if (ordinal > 0) {
-                module = ios_dependency(dependencies, names[ordinal]);
-            }
+            const struct ios_exports *module = ordinal == 0 ? &self : NULL;
+            if (ordinal > 0) module = ios_dependency(dependencies, names[ordinal]);
+            if (ordinal == -1) module = &self;
             /* Without a system cache, system imports are host-implemented. */
             int found;
-            if (!wide && ordinal > 0 && !dependencies) {
-                uint32_t narrow = 0;
-                found = ios_host_resolve(symbol,&narrow);
-                address = narrow;
-            } else found = ios_export_address(module,symbol,&address,dependencies,image_count);
+            /* The host's heap serves operator new, so the host must also take operator delete. */
+            static const char *const host_allocator[] = {"__ZdlPv","__ZdaPv","__ZdlPvm","__ZdaPvm",
+                "__ZnwmRKSt9nothrow_t","__ZnamRKSt9nothrow_t","__ZdlPvRKSt9nothrow_t","__ZdaPvRKSt9nothrow_t"};
+            int host_first = 0;
+            for (unsigned h = 0; wide && h < sizeof host_allocator/sizeof *host_allocator; h++)
+                if (!strcmp(symbol, host_allocator[h])) host_first = 1;
+            if (wide && ios_gles_owns(symbol)) host_first = 1;      /* OpenGL ES and EGL run on the host's GL, not on ANGLE */
+            if (host_first) {
+                ios_va resolved = 0;
+                found = ios_host_resolve(symbol,&resolved);
+                address = resolved;
+            } else if (!wide && ordinal > 0 && !dependencies) {
+                ios_va resolved = 0;
+                found = ios_host_resolve(symbol,&resolved);
+                address = resolved;
+            } else {
+                found = ordinal == -2 ? 0 : ios_export_address(module,symbol,&address,dependencies,image_count);
+                for (const struct ios_exports *lib = dependencies; ordinal == -2 && !found && lib; lib = lib->next)
+                    found = ios_export_address(lib,symbol,&address,dependencies,image_count);
+                /* A 64-bit app's system imports are host-implemented, as the 32-bit guest's are. */
+                if (!found && wide && ordinal != 0) {
+                    ios_va resolved = 0;
+                    found = ios_host_resolve(symbol,&resolved);
+                    address = resolved;
+                }
+            }
+            if (!found && (flags & 1) && getenv("LUNARIA_TRACE_IOS_SLOTS")) fprintf(stderr, "[ios] weak import %s unresolved\n", symbol);
             if (!found && !(flags & 1)) {
                 fprintf(stderr, "[ios] unresolved import %s from %s\n", symbol, ordinal > 0 ? names[ordinal] : "main executable");
                 goto done;
@@ -504,14 +583,15 @@ static int ios_bind_image(const uint8_t *image, const struct ios_exports *depend
             uint32_t type = read_le32(cmd);
             if (!ios_dependency_command(type) || type == 0x80000018) continue;
             const char *name = (const char *)cmd+read_le32(cmd+8);
-            if (!ios_dependency(dependencies,name)) {
+            if (!ios_dependency(dependencies,name) && !strncmp(name,"@rpath/",7)) {
                 fprintf(stderr,"[ios] unresolved library %s\n",name);
                 goto done;
             }
         }
     }
-    if (wide && read_le32(info+28)) {
-        fprintf(stderr,"[ios] ARM64 standalone loader needs weak symbol coalescing\n");
+    if (wide && read_le32(info+28) &&
+        ios_weak_bind64(info,image,segments,segment_count,slide,dependencies)) {
+        fprintf(stderr,"[ios] malformed weak binding information\n");
         goto done;
     }
     status = 0;
@@ -1772,8 +1852,17 @@ static int ios_make_container(const char *const *parts, unsigned nparts, const c
     return used < path_size ? 0 : -1;
 }
 
+/* devfs: the character devices an app uses are the host's own. */
+static int ios_is_device(const char *path)
+{
+    static const char *const devices[] = { "/dev/null", "/dev/zero", "/dev/random", "/dev/urandom" };
+    for (unsigned i = 0; i < sizeof devices / sizeof *devices; i++) if (!strcmp(path, devices[i])) return 1;
+    return 0;
+}
+
 static int ios_open_in_root(int root, const char *path, int flags)
 {
+    if (ios_is_device(path)) return open(path, flags | O_CLOEXEC);
 #ifdef __linux__
     if (root >= 0) {
         struct open_how how = { .flags = (unsigned)flags | O_CLOEXEC,
@@ -1899,6 +1988,21 @@ static int ios_open_data64(const char *path, int flags, mode_t mode)
 }
 #endif
 
+/* Files the user picked: the sandbox lets the app read exactly these, as a security-scoped URL does. */
+#define IOS_GRANTS 16
+static char ios_grants[IOS_GRANTS][1024];
+static unsigned ios_grant_count;
+void ios_host_grant_file(const char *path)
+{
+    for (unsigned i = 0; i < ios_grant_count; i++) if (!strcmp(ios_grants[i], path)) return;
+    if (ios_grant_count < IOS_GRANTS && strlen(path) < sizeof ios_grants[0]) strcpy(ios_grants[ios_grant_count++], path);
+}
+static int ios_file_granted(const char *path)
+{
+    for (unsigned i = 0; i < ios_grant_count; i++) if (!strcmp(ios_grants[i], path)) return 1;
+    return 0;
+}
+
 static int ios_open_file(const char *path, uint32_t flags, int wide, mode_t create_mode, unsigned protection)
 {
     /* O_EVTONLY affects vnode reference accounting, not the access mode. */
@@ -1934,6 +2038,7 @@ static int ios_open_file(const char *path, uint32_t flags, int wide, mode_t crea
     }
 #endif
     else if ((flags & 3) != 0) return -30;
+    else if (wide && ios_file_granted(path)) fd = open(path, mode);
     else fd = wide ? ios_open_path64(path, mode) : ios_root_open(path, mode);
     if (fd < 0) return errno == ELOOP ? -62 : -errno;
     int slot = ios_install_fd(fd, flags & 0x1000000u);
@@ -7210,7 +7315,8 @@ static uint32_t ios_vm_copy_remap64(uint64_t *target, uint64_t size, uint64_t ma
             }
         }
     }
-    uint32_t code = ios_vm_allocate64(target,size,mask,flags & ~0x100000u,3);
+    if ((flags & 0x4000) && !(flags & 1)) ios_vm_unmap64(*target & ~UINT64_C(16383), size);   /* VM_FLAGS_OVERWRITE */
+    uint32_t code = ios_vm_allocate64(target,size,mask,flags & ~0x104000u,3);
     if (code) return code;
     void *to = arm_exec_a64_image_pointer(*target,size,2);
     if (to) memcpy(to,from,size);
@@ -7220,6 +7326,13 @@ static uint32_t ios_vm_copy_remap64(uint64_t *target, uint64_t size, uint64_t ma
     }
     *target += offset;
     return 0;
+}
+
+/* vm_remap for host-implemented libSystem: the emulator has no shared mappings, so a remap copies. */
+uint32_t ios_vm_remap_host64(uint64_t *target, uint64_t size, uint64_t mask, uint32_t flags, uint64_t source,
+                             uint32_t *cur, uint32_t *max)
+{
+    return ios_vm_copy_remap64(target, size, mask, flags, source, cur, max);
 }
 
 /* Serialized XPC values are four-byte aligned. Container lengths include
@@ -9502,9 +9615,18 @@ static int ios_svc64(unsigned immediate, uint64_t *regs, uint32_t *flags, uint64
                 name ? name : "?", (unsigned long long)regs[30]);
         return -1;
     }
+    if (immediate == 128 && regs[16] == 0x7fe1) return ios_host_svc64(regs);
+    if (immediate == 128 && regs[16] == 0x7fe2) return 2;   /* a host-created thread's start routine returned */
     if (trace) fprintf(stderr, "[ios] %.8s svc %d lr=%#llx args=%#llx,%#llx,%#llx,%#llx\n",
                        ios_proc_comm, (int32_t)regs[16], (unsigned long long)regs[30], (unsigned long long)regs[0],
                        (unsigned long long)regs[1], (unsigned long long)regs[2], (unsigned long long)regs[3]);
+    if (trace) {                                  /* the path a file call names, where it names one */
+        int number = (int32_t)regs[16], at = number == 463 || number == 470 || number == 466 || number == 473;
+        if (number == 5 || number == 33 || number == 338 || number == 340 || number == 58 || number == 15 || at) {
+            const char *path = arm_exec_a64_image_pointer(regs[at], 1, 0);
+            if (path) fprintf(stderr, "[ios]   path(%d) %.200s\n", number, path);
+        }
+    }
     /* LUNARIA_TRACE_STACKS=<seconds>: once that long after the first call, print where every thread of every
      * process last entered a system call: for threads that are waiting, that is where they wait. */
     static int stacks = -1;
@@ -9650,6 +9772,7 @@ static int ios_svc64(unsigned immediate, uint64_t *regs, uint32_t *flags, uint64
             if (!ios_port_is(regs[0], IOS_TASK)) { regs[0] = 4; return 0; }
             uint64_t addr = regs[1], size = regs[2];
             static int traced;
+            if (getenv("LUNARIA_TRACE_VM")) fprintf(stderr, "[ios] vm_deallocate %#llx %#llx lr=%#llx\n", (unsigned long long)addr, (unsigned long long)size, (unsigned long long)regs[30]);
             if (getenv("LUNARIA_TRACE_VM") && traced < 60 && size >= 65536) {
                 traced++;
                 fprintf(stderr, "[ios] vm_deallocate %#llx size %#llx frames:", (unsigned long long)addr, (unsigned long long)size);
@@ -9681,6 +9804,7 @@ static int ios_svc64(unsigned immediate, uint64_t *regs, uint32_t *flags, uint64
             if (!out) { regs[0] = 1; return 0; }
             uint64_t addr = read_le64(out);
             regs[0] = ios_vm_allocate64(&addr, regs[2], map ? regs[3] : 0, options, prot);
+            if (getenv("LUNARIA_TRACE_VM")) fprintf(stderr, "[ios] vm_allocate size %#llx options %#x -> %u addr %#llx\n", (unsigned long long)regs[2], options, (unsigned)regs[0], (unsigned long long)addr);
             if (!regs[0]) memcpy(out, &addr, 8);
             return 0;
         }
@@ -13339,6 +13463,7 @@ static int ios_svc64(unsigned immediate, uint64_t *regs, uint32_t *flags, uint64
         }
         case 73: { /* munmap */
             uint64_t addr = regs[0], size = regs[1];
+            if (getenv("LUNARIA_TRACE_VM")) fprintf(stderr, "[ios] munmap %#llx %#llx lr=%#llx x29=%#llx\n", (unsigned long long)addr, (unsigned long long)size, (unsigned long long)regs[30], (unsigned long long)regs[29]);
             if ((addr & 16383) || !size || size > UINT64_MAX-16383 ||
                 addr > UINT64_MAX - ((size+16383) & ~UINT64_C(16383)))
                 return ios_bsd_result64(regs, flags, -22);
@@ -13346,11 +13471,18 @@ static int ios_svc64(unsigned immediate, uint64_t *regs, uint32_t *flags, uint64
             return ios_bsd_result64(regs, flags, 0);
         }
         case 194: {
-            if ((regs[0] & ~UINT64_C(0x1000)) != 8) break;
-            uint64_t limit[] = {ios_nofile_default, INT64_MAX};
+            unsigned resource = regs[0] & ~UINT64_C(0x1000);
+            if (resource > 9) return ios_bsd_result64(regs, flags, -22);
+            /* RLIMIT_STACK is the 8 MiB the main thread was given; the others are not limited. */
+            uint64_t limit[] = {resource == 8 ? ios_nofile_default : INT64_MAX, INT64_MAX};
+            if (resource == 3) { limit[0] = 8u << 20; limit[1] = 64u << 20; }
             void *out = arm_exec_a64_image_pointer(regs[1], sizeof limit, 2);
             if (!out) return ios_bsd_result64(regs, flags, -14);
             memcpy(out, limit, sizeof limit);
+            return ios_bsd_result64(regs, flags, 0);
+        }
+        case 195: { /* setrlimit: limits are not enforced, so a new one is accepted */
+            if ((regs[0] & ~UINT64_C(0x1000)) > 9) return ios_bsd_result64(regs, flags, -22);
             return ios_bsd_result64(regs, flags, 0);
         }
         case 5: case 216: case 398: case 463: case 464: {
@@ -13907,7 +14039,8 @@ static const uint8_t ios_commpage64[16384] = {
 
 /* LC_MAIN takes main(argc, argv, envp, apple). Bootstrap these arguments
  * from the Darwin process stack, and terminate via BSD exit on return. */
-static int ios_start_main64(const uint8_t *image, uint64_t header, uint64_t entry, const char *path)
+static int ios_start_main64(const uint8_t *image, uint64_t header, uint64_t entry, const char *path,
+                            const uint64_t *libraries, size_t library_count)
 {
     static const uint32_t bootstrap[] = {
         0xf94007f3, 0x910043f4, /* x19 = argc, x20 = argv */
@@ -13919,7 +14052,7 @@ static int ios_start_main64(const uint8_t *image, uint64_t header, uint64_t entr
         0xd63f0200, 0xf94002e4, 0xb5ffff24, /* call, loop if another target follows */
         0xd2800030, 0xd4001001  /* exit(main(...)) */
     };
-    size_t init_bytes = 0;
+    size_t init_bytes = 8*library_count;   /* the libraries' initializers run before the executable's */
     const uint8_t *cmd = image+32;
     for (unsigned i = 0; i < read_le32(image+16); i++, cmd += read_le32(cmd+4)) {
         uint32_t type = read_le32(cmd);
@@ -13943,6 +14076,8 @@ static int ios_start_main64(const uint8_t *image, uint64_t header, uint64_t entr
     if (!code) return EXIT_FAILURE;
     memcpy(code,bootstrap,sizeof bootstrap);
     size_t at = sizeof bootstrap;
+    memcpy(code+at,libraries,8*library_count);
+    at += 8*library_count;
     cmd = image+32;
     for (unsigned i = 0; i < read_le32(image+16); i++, cmd += read_le32(cmd+4)) {
         if (read_le32(cmd) != 0x19) continue;
@@ -14081,6 +14216,279 @@ static int ios_rebase_runtime64(const uint8_t **segments, unsigned count, uint64
     return 0;
 }
 
+/* The dylibs inside a 64-bit app: each is mapped wherever the emulator has room, rebased, then bound to the
+ * other app dylibs and to the host's own implementation of the system. */
+#define IOS_APP_LIBS 64
+struct ios_app_lib {
+    struct ios_exports exports;
+    const uint8_t *image;
+    uint64_t slide, span;
+    const uint8_t *segments[16];
+    unsigned segment_count;
+};
+struct ios_app_libs {
+    struct ios_app_lib lib[IOS_APP_LIBS];
+    unsigned count, order[IOS_APP_LIBS], ordered;
+    char directory[PATH_MAX];
+};
+
+static int ios_app_load64_file(struct ios_app_libs *set, const char *install, const char *path);
+static int ios_app_load64(struct ios_app_libs *set, const char *install)
+{
+    for (unsigned i = 0; i < set->count; i++)
+        if (!strcmp(set->lib[i].exports.install_name, install)) return 0;
+    if (strncmp(install, "@rpath/", 7) || set->count == IOS_APP_LIBS) return -1;
+    char path[PATH_MAX];
+    if (snprintf(path, sizeof path, "%s/%s", set->directory, install+7) >= (int)sizeof path) return -1;
+    return ios_app_load64_file(set, install, path);
+}
+static int ios_app_load64_file(struct ios_app_libs *set, const char *install, const char *path)
+{
+    for (unsigned i = 0; i < set->count; i++)
+        if (!strcmp(set->lib[i].exports.install_name, install)) return 0;
+    if (set->count == IOS_APP_LIBS) return -1;
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    struct stat st;
+    uint8_t *file = MAP_FAILED;
+    if (fd >= 0 && !fstat(fd, &st) && st.st_size >= 32) file = mmap(NULL, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (fd >= 0) close(fd);
+    if (file == MAP_FAILED) { fprintf(stderr, "[ios] cannot open %s\n", path); return -1; }
+    size_t size;
+    const uint8_t *image = ios_arm64_slice(file, st.st_size, &size);
+    if (!image || size < 32 || read_le32(image) != 0xfeedfacf || read_le32(image+12) != 6 ||
+        read_le32(image+20) > size-32) { fprintf(stderr, "[ios] %s is not an ARM64 dylib\n", path); return -1; }
+    struct ios_app_lib *lib = &set->lib[set->count];
+    memset(lib, 0, sizeof *lib);
+    lib->image = image;
+    const uint8_t *cmd = image+32, *info = NULL;
+    for (uint32_t i = 0; i < read_le32(image+16); i++, cmd += read_le32(cmd+4)) {
+        uint32_t type = read_le32(cmd);
+        if (type == 0x19 && lib->segment_count < 16) {
+            uint64_t end = read_le64(cmd+24)+read_le64(cmd+32);
+            if (end > lib->span) lib->span = end;
+            lib->segments[lib->segment_count++] = cmd;
+        } else if (type == 0xd) lib->exports.install_name = (const char *)cmd+read_le32(cmd+8);
+        else if (type == 0x22 || type == 0x80000022) info = cmd;
+    }
+    if (!lib->span || !info || !lib->exports.install_name) return -1;
+    /* The Swift runtime is Apple's and cannot be supplied: a Swift component stays unloaded, as an optional
+     * framework that failed to load would, and the app's own ObjC code copes with its absence. */
+    cmd = image+32;
+    for (uint32_t i = 0; i < read_le32(image+16); i++, cmd += read_le32(cmd+4))
+        if (ios_dependency_command(read_le32(cmd)) &&
+            !strncmp((const char *)cmd+read_le32(cmd+8), "/usr/lib/swift/", 15)) {
+            fprintf(stderr, "[ios] %s needs the Swift runtime: not loaded\n", install);
+            ios_declare_absent_classes(image);
+            lib->exports.header = image;
+            lib->exports.trie = NULL;
+            lib->exports.size = 0;
+            lib->span = 0;
+            lib->segment_count = 0;
+            set->order[set->ordered++] = set->count++;
+            return 0;
+        }
+    lib->span = (lib->span+16383) & ~UINT64_C(16383);
+    uint64_t base = arm_exec_a64_image_allocate(0, lib->span, 0x3fff, 0, 1);
+    if (!base) return -1;
+    arm_exec_a64_image_unmap(base, lib->span);
+    lib->slide = base;
+    for (unsigned i = 0; i < lib->segment_count; i++) {
+        cmd = lib->segments[i];
+        if (!read_le64(cmd+32) || !memcmp(cmd+8, "__LINKEDIT", 11)) continue;
+        if (arm_exec_a64_image_segment(base+read_le64(cmd+24), read_le64(cmd+32), read_le32(cmd+60),
+                image+read_le64(cmd+40), read_le64(cmd+48))) {
+            fprintf(stderr, "[ios] cannot map %s segment %.16s\n", install, cmd+8);
+            return -1;
+        }
+    }
+    const uint8_t *rebases = image+read_le32(info+8);
+    if (ios_rebase_runtime64(lib->segments, lib->segment_count, base, rebases, rebases+read_le32(info+12))) {
+        fprintf(stderr, "[ios] cannot rebase %s\n", install);
+        return -1;
+    }
+    lib->exports.header = image;
+    lib->exports.trie = image+read_le32(info+40);
+    lib->exports.size = read_le32(info+44);
+    lib->exports.base = base;
+    if (getenv("LUNARIA_TRACE_IOS_IMAGES"))
+        fprintf(stderr, "[ios] image %#llx-%#llx %s\n", (unsigned long long)base, (unsigned long long)(base+lib->span), install);
+    unsigned self = set->count++;
+    cmd = image+32;
+    for (uint32_t i = 0; i < read_le32(image+16); i++, cmd += read_le32(cmd+4))
+        if (ios_dependency_command(read_le32(cmd)) && read_le32(cmd) != 0x80000018 &&
+            !strncmp((const char *)cmd+read_le32(cmd+8), "@rpath/", 7) &&
+            ios_app_load64(set, (const char *)cmd+read_le32(cmd+8))) return -1;
+    set->order[set->ordered++] = self;           /* dependencies first */
+    return 0;
+}
+
+/* Initializer addresses of one app dylib, read from its rebased pointers. */
+static size_t ios_app_initializers64(const struct ios_app_lib *lib, uint64_t *out, size_t room)
+{
+    size_t n = 0;
+    for (unsigned i = 0; i < lib->segment_count; i++) {
+        const uint8_t *cmd = lib->segments[i];
+        for (uint32_t j = 0; j < read_le32(cmd+64); j++) {
+            const uint8_t *section = cmd+72+80*j;
+            unsigned type = read_le32(section+64) & 255;
+            uint64_t address = lib->slide+read_le64(section+32), bytes = read_le64(section+40);
+            if (type != 9 && type != 0x16) continue;
+            unsigned width = type == 9 ? 8 : 4;
+            for (uint64_t k = 0; k+width <= bytes && n < room; k += width) {
+                const uint8_t *slot = arm_exec_a64_image_pointer(address+k, width, 1);
+                if (!slot) continue;
+                out[n++] = type == 9 ? read_le64(slot) : lib->slide+read_le32(slot);
+            }
+        }
+    }
+    return n;
+}
+
+/* dlsym over everything the app loaded: the main image first, then its frameworks in load order. */
+static const struct ios_exports *ios_dl_main;
+static const struct ios_app_libs *ios_dl_set;
+
+/* dyld's image list for a 64-bit app: index 0 is the main executable, then its frameworks in load order. */
+static char ios_dyld_main_path[PATH_MAX];
+static uint64_t ios_dyld_main_text;
+static uint64_t ios_dyld_names[IOS_APP_LIBS+1];
+static unsigned ios_dyld_image(uint64_t index)      /* the framework slot of image `index`, or ~0 for the executable */
+{
+    return index ? (unsigned)index-1 : ~0u;
+}
+static void h64_dyld_image_count(ios_reg *r)
+{
+    unsigned n = 1;
+    for (unsigned i = 0; ios_dl_set && i < ios_dl_set->count; i++) n += ios_dl_set->lib[i].segment_count != 0;
+    r[0] = n;
+}
+static void h64_dyld_image_name(ios_reg *r)
+{
+    unsigned slot = ios_dyld_image(r[0]);
+    if (r[0] > IOS_APP_LIBS || (slot != ~0u && (!ios_dl_set || slot >= ios_dl_set->count))) { r[0] = 0; return; }
+    if (!ios_dyld_names[r[0]]) {
+        char virtual_path[PATH_MAX];
+        if (slot == ~0u) snprintf(virtual_path, sizeof virtual_path, "%s", ios_dyld_main_path);
+        else snprintf(virtual_path, sizeof virtual_path, "%s/Frameworks/%s", ios_host_bundle_virtual(),
+                      ios_dl_set->lib[slot].exports.install_name+7);
+        ios_dyld_names[r[0]] = ios_strdup(virtual_path);
+    }
+    r[0] = ios_dyld_names[r[0]];
+}
+static void h64_dyld_image_header(ios_reg *r)
+{
+    unsigned slot = ios_dyld_image(r[0]);
+    if (slot == ~0u) r[0] = ios_dyld_main_text;
+    else if (ios_dl_set && slot < ios_dl_set->count) r[0] = ios_dl_set->lib[slot].slide;
+    else r[0] = 0;
+}
+static void h64_dyld_image_slide(ios_reg *r)
+{
+    unsigned slot = ios_dyld_image(r[0]);
+    r[0] = slot != ~0u && ios_dl_set && slot < ios_dl_set->count ? ios_dl_set->lib[slot].slide : 0;
+}
+
+int ios_dl_lookup64(const char *name, uint64_t *address)
+{
+    char symbol[256];
+    if (!ios_dl_main || snprintf(symbol, sizeof symbol, "_%s", name) >= (int)sizeof symbol) return 0;
+    if (ios_export_address(ios_dl_main, symbol, address, NULL, 1)) return 1;
+    for (unsigned i = 0; ios_dl_set && i < ios_dl_set->count; i++)
+        if (ios_dl_set->lib[i].segment_count &&
+            ios_export_address(&ios_dl_set->lib[i].exports, symbol, address, &ios_dl_set->lib[0].exports, IOS_APP_LIBS)) {
+            return 1;
+        }
+    return 0;
+}
+
+/* The classes a skipped component defines are named in its __objc_classname section; they exist as classes that
+ * answer nil, as the classes of an optional framework that is not installed would. */
+extern ios_va ios_objc_class_cell(const char *name, int meta);
+static const char *absent_names[4096];
+static unsigned absent_count;
+static void ios_declare_absent_classes(const uint8_t *image)
+{
+    for (const uint8_t *c = image+32; c < image+32+read_le32(image+20); c += read_le32(c+4)) {
+        if (read_le32(c) != 0x19) continue;
+        for (uint32_t j = 0; j < read_le32(c+64); j++) {
+            const uint8_t *section = c+72+80*j;
+            if (strncmp((const char *)section, "__objc_classname", 16)) continue;
+            const char *text = (const char *)image+read_le32(section+48), *end = text+read_le64(section+40);
+            while (text < end && *text) {
+                if (absent_count < sizeof absent_names / sizeof *absent_names) absent_names[absent_count++] = text;
+                text += strlen(text)+1;
+            }
+        }
+    }
+}
+
+/* Register the ObjC classes and categories of one 64-bit image (sections hold 8-byte pointers).  Like dyld, make
+ * every selector reference point at the one string that names the selector, so that code compares SELs by address. */
+extern int ios_objc_load(uint64_t, uint64_t, uint64_t, uint64_t);
+static void ios_load_objc64(const uint8_t *image, uint64_t slide)
+{
+    uint64_t list[2] = {0}, count[2] = {0};
+    for (const uint8_t *c = image+32; c < image+32+read_le32(image+20); c += read_le32(c+4)) {
+        if (read_le32(c) != 0x19) continue;
+        for (uint32_t j = 0; j < read_le32(c+64); j++) {
+            const uint8_t *section = c+72+80*j;
+            if (!strncmp((const char *)section, "__objc_selrefs", 16)) {
+                uint64_t *ref = (uint64_t *)(slide+read_le64(section+32));
+                for (uint64_t k = 0; k < read_le64(section+40)/8; k++)
+                    if (ref[k]) ref[k] = ios_objc_sel((const char *)ref[k]);
+                continue;
+            }
+            int which = !strncmp((const char *)section, "__objc_classlist", 16) ? 0 :
+                        !strncmp((const char *)section, "__objc_catlist", 14) ? 1 : -1;
+            if (which < 0) continue;
+            list[which] = slide+read_le64(section+32);
+            count[which] = read_le64(section+40)/8;
+        }
+    }
+    if (count[0] || count[1]) ios_objc_load(list[0], count[0], list[1], count[1]);
+}
+
+/* dyld interposing: a library's __interpose pairs {replacement, replacee} redirect every other image's binding of
+ * the replacee (found in its pointer sections) to the replacement. */
+static void ios_interpose_in(const uint8_t *image, uint64_t slide, const uint64_t (*pairs)[2], size_t count)
+{
+    for (const uint8_t *c = image+32; c < image+32+read_le32(image+20); c += read_le32(c+4)) {
+        if (read_le32(c) != 0x19) continue;
+        for (uint32_t j = 0; j < read_le32(c+64); j++) {
+            const uint8_t *section = c+72+80*j;
+            unsigned type = read_le32(section+64) & 255;
+            if (type != 6 && type != 7 && type != 1 && type != 0) continue;
+            if (type == 0 || type == 1) {                       /* only the sections that hold bound pointers */
+                if (strncmp((const char *)section, "__got", 5) && strncmp((const char *)section, "__auth_got", 10) &&
+                    strncmp((const char *)section, "__la_symbol_ptr", 15)) continue;
+            }
+            uint64_t *slot = (uint64_t *)(slide+read_le64(section+32));
+            for (uint64_t k = 0; k < read_le64(section+40)/8; k++)
+                for (size_t n = 0; n < count; n++)
+                    if (slot[k] == pairs[n][1]) slot[k] = pairs[n][0];
+        }
+    }
+}
+static void ios_interpose64(struct ios_app_libs *set, const uint8_t *main_image)
+{
+    for (unsigned i = 0; i < set->count; i++) {
+        struct ios_app_lib *lib = &set->lib[i];
+        if (!lib->segment_count) continue;
+        for (unsigned s = 0; s < lib->segment_count; s++) {
+            const uint8_t *c = lib->segments[s];
+            for (uint32_t j = 0; j < read_le32(c+64); j++) {
+                const uint8_t *section = c+72+80*j;
+                if (strncmp((const char *)section, "__interpose", 12)) continue;
+                const uint64_t (*pairs)[2] = (const uint64_t (*)[2])(lib->slide+read_le64(section+32));
+                size_t count = read_le64(section+40)/16;
+                for (unsigned k = 0; k < set->count; k++)
+                    if (k != i && set->lib[k].segment_count) ios_interpose_in(set->lib[k].image, set->lib[k].slide, pairs, count);
+                ios_interpose_in(main_image, 0, pairs, count);
+            }
+        }
+    }
+}
+
 static int ios_run_standalone64(const uint8_t *image,uint64_t text,uint64_t entry,const char *path)
 {
     static const uint8_t runtime[] = {
@@ -14107,12 +14515,83 @@ static int ios_run_standalone64(const uint8_t *image,uint64_t text,uint64_t entr
             break;
         }
     }
+    static struct ios_app_libs set;
     if (info && lib.install_name) {
         const uint8_t *rebases = runtime+read_le32(info+8);
-        if (!ios_rebase_runtime64(segments,count,slide,rebases,rebases+read_le32(info+12)) &&
-            !ios_bind_image(image,&lib)) result = ios_start_main64(image,text,entry,path);
+        char host[PATH_MAX];
+        ios_host_path(path, host, sizeof host);
+        char *slash = strrchr(host, '/');
+        if (slash) *slash = 0;
+        snprintf(set.directory, sizeof set.directory, "%s/Frameworks", host);
+        set.count = set.ordered = 0;
+        struct ios_exports main_exports = {.header = image};
+        for (const uint8_t *c = image+32; c < image+32+read_le32(image+20); c += read_le32(c+4)) {
+            uint32_t type = read_le32(c);
+            if (type == 0x22 || type == 0x80000022) {
+                main_exports.trie = image+read_le32(c+40);
+                main_exports.size = read_le32(c+44);
+            } else if (type == 0x19 && !read_le64(c+40) && read_le64(c+48)) main_exports.base = read_le64(c+24);
+        }
+        ios_weak_main = &main_exports;
+        snprintf(ios_dyld_main_path, sizeof ios_dyld_main_path, "%s", path);
+        ios_dyld_main_text = text;
+        {
+            static const char *const names[] = { "__dyld_image_count", "__dyld_get_image_name", "__dyld_get_image_header",
+                                                 "__dyld_get_image_vmaddr_slide" };
+            static const ios_host_fn_t funcs[] = { h64_dyld_image_count, h64_dyld_image_name, h64_dyld_image_header, h64_dyld_image_slide };
+            ios_host_add_functions(names, funcs, sizeof names / sizeof *names);
+        }
+        ios_dl_main = &main_exports;
+        ios_dl_set = &set;
+        int ok = !ios_rebase_runtime64(segments,count,slide,rebases,rebases+read_le32(info+12));
+        /* Metal is not on this device: the host's Metal replaces it, interposed over the system's entry points. */
+        char metal_path[PATH_MAX];
+        const char *metal = getenv("LUNARIA_IOS_NO_HOST_METAL") ? NULL :
+            ios_system_file64("LUNARIA_IOS_ROOT", "usr/lib/libMetalHost.dylib", metal_path);
+        if (metal && ios_app_load64_file(&set, "/usr/lib/libMetalHost.dylib", metal)) ok = 0;
+        const uint8_t *dep = image+32;
+        for (uint32_t i = 0; ok && i < read_le32(image+16); i++, dep += read_le32(dep+4))
+            if (ios_dependency_command(read_le32(dep)) && !strncmp((const char *)dep+read_le32(dep+8), "@rpath/", 7))
+                ok = !ios_app_load64(&set, (const char *)dep+read_le32(dep+8));
+        for (unsigned i = 0; i < set.count; i++)
+            set.lib[i].exports.next = i+1 < set.count ? &set.lib[i+1].exports : NULL;
+        lib.next = set.count ? &set.lib[0].exports : NULL;
+        for (unsigned i = 0; ok && i < set.count; i++)
+            if (set.lib[i].segment_count) ok = !ios_bind_image(set.lib[i].image, &lib, set.lib[i].slide);
+        if (ok && !ios_bind_image(image,&lib,0)) {
+            ios_interpose64(&set, image);
+            ios_tls_register(image, 0);
+            for (unsigned i = 0; i < set.count; i++)
+                if (set.lib[i].segment_count) ios_tls_register(set.lib[i].image, set.lib[i].slide);
+            for (unsigned i = 0; i < set.count; i++)
+                if (set.lib[i].segment_count) ios_load_objc64(set.lib[i].image, set.lib[i].slide);
+            ios_load_objc64(image, 0);
+            for (unsigned i = 0; i < absent_count; i++) ios_objc_class_cell(absent_names[i], 0);
+            static uint64_t inits[4096];
+            size_t n = 0;
+            for (unsigned i = 0; i < set.ordered; i++)
+                n += ios_app_initializers64(&set.lib[set.order[i]], inits+n, sizeof inits/sizeof *inits-n);
+            /* The app's own constructors run last, after those of every framework it depends on. */
+            for (const uint8_t *c = image+32; c < image+32+read_le32(image+20); c += read_le32(c+4)) {
+                if (read_le32(c) != 0x19) continue;
+                for (uint32_t j = 0; j < read_le32(c+64); j++) {
+                    const uint8_t *section = c+72+80*j;
+                    unsigned type = read_le32(section+64) & 255;
+                    uint64_t address = read_le64(section+32), bytes = read_le64(section+40);
+                    if (type != 9 && type != 0x16) continue;
+                    unsigned width = type == 9 ? 8 : 4;
+                    for (uint64_t k = 0; k+width <= bytes && n < sizeof inits/sizeof *inits; k += width) {
+                        const uint8_t *slot = arm_exec_a64_image_pointer(address+k, width, 1);
+                        if (slot) inits[n++] = type == 9 ? read_le64(slot) : text+read_le32(slot);
+                    }
+                }
+            }
+            result = ios_start_main64(image,text,entry,path,inits,n);
+        }
     }
 done:
+    for (unsigned i = 0; i < set.count; i++) ios_vm_unmap64(set.lib[i].slide, set.lib[i].span);
+    set.count = 0;
     while (count) {
         cmd = segments[--count];
         ios_vm_unmap64(slide+read_le64(cmd+24),read_le64(cmd+32));
@@ -14434,7 +14913,7 @@ int luna_ios_launch(const char *path)
                     fprintf(stderr, "[ios] cannot load ARMv7 dyld shared cache %s\n", cache_path);
                 else if (getenv("LUNARIA_IOS_DYLD"))
                     result = ios_start_dyld(getenv("LUNARIA_IOS_DYLD"), data + offset, member);
-                else if (!ios_bind_image(data + offset, cache.head))
+                else if (!ios_bind_image(data + offset, cache.head, 0))
                     result = ios_main(data + offset, entry, member, &cache);
                 if (ios_root_fd >= 0) { close(ios_root_fd); ios_root_fd = -1; }
                 free(cache.exports);

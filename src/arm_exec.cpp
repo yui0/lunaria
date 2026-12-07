@@ -172,6 +172,7 @@ static const uint32_t cxa_guard_abort_code64[] = {
 #endif
 #include <sys/file.h>
 #include <unordered_map>
+#include <new>
 #include <unordered_set>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -2715,8 +2716,9 @@ static const A64SoftFpAbi kA64SoftFpAbi[] = {
 /* Pure libm and byte/string entry points are safe to satisfy from loaded
  * Android platform libraries: they share no allocator, pthread, stdio, or errno
  * state with the ABI bridge.  Keeping the bridge ahead of the guest export for
- * these would defeat the platform-library preload (pow/sincosf/logf and
- * memcpy/memcmp exited the JIT hundreds of thousands of times during UE startup). */
+ * these would defeat the platform-library preload. memcpy and memmove use
+ * Lunaria's guest stubs, which keep small copies in the JIT and call the
+ * host for bulk copies. */
 /* The platform library a host-implemented symbol belongs to on a device.  dlsym and
  * dladdr must tell one story: the library that exports a name is the library an address
  * for it is reported in. */
@@ -2794,8 +2796,6 @@ static bool svc_prefers_guest_export(const char *name, uint32_t svc) {
   case SVC_SCALBNF:
   case SVC_SINCOSF:
   case SVC_FMAF:
-  case SVC_MEMCPY:
-  case SVC_MEMMOVE:
   case SVC_MEMSET:
   case SVC_MEMCMP:
   case SVC_STRLEN:
@@ -3082,6 +3082,7 @@ static const std::unordered_map<std::string_view, DirectVaFn> &fast64_direct_va_
     {"pthread_getspecific", FV(g_fast64_getspecific_va)},
     {"pthread_setspecific", FV(g_fast64_setspecific_va)},
     {"memcpy",  FV(g_fast64_memcpy_va)},
+    {"lunaria_memcpy_fallback", FV(g_fast64_memcpy_va)},
     {"strlen",  FV(g_fast64_strlen_va)},
     {"memset",  FV(g_fast64_memset_va)},
     {"memmove", FV(g_fast64_memmove_va)},
@@ -3616,7 +3617,6 @@ static thread_local GuestVA  g_guest_pc = 0, g_guest_lr = 0;
  * the outside: a UE title spends most of its first minute inside dynarmic's
  * emitter, and counting both translated and executed instructions is the
  * only way to tell that from "the guest has a lot to do". */
-static uint64_t g_a64_code_reads = 0;
 static thread_local uint32_t g_current_tid;
 static const char *guest_pc_lr_str(void) {
   thread_local char buf[96];
@@ -3905,7 +3905,7 @@ static void a64_guest_memset(ArmMemory &mem, GuestVA dst, int c, size_t n) {
 }
 static void a64_guest_memmove(ArmMemory &mem, GuestVA dst, GuestVA src, size_t n) {
   if (!n || dst == src) return;
-  if (dst < src || dst >= src + n) {
+  if (dst < src || dst - src >= n) {
     while (n) {
       size_t cd = a64_guest_span(dst);
       size_t cs = a64_guest_span(src);
@@ -3917,6 +3917,12 @@ static void a64_guest_memmove(ArmMemory &mem, GuestVA dst, GuestVA src, size_t n
       n -= chunk;
     }
   } else {
+    /* Host memmove already walks overlapping ranges in the right direction.
+     * Keep a contiguous move in one call so it can use the host's bulk path. */
+    if (n <= a64_guest_span(dst) && n <= a64_guest_span(src)) {
+      memmove(mem.ptr(dst), mem.ptr(src), n);
+      return;
+    }
     dst += n;
     src += n;
     while (n) {
@@ -3979,36 +3985,68 @@ static ssize_t a64_guest_read(ArmMemory &mem, GuestVA dst, size_t total, int fd)
   }
   return (ssize_t)got;
 }
+static uint64_t host_mono_ns();
+
+static double slice_report_interval(void)
+{
+  static const double interval = [] {
+    const char *value = LUNARIA_ENV("LUNARIA_SLICE_REPORT_S");
+    if (value && *value) return atof(value);
+    const char *pc = LUNARIA_ENV("LUNARIA_PC_HISTO");
+    const char *svc = LUNARIA_ENV("LUNARIA_SVC_PROF");
+    return ((pc && *pc && *pc != '0') || (svc && *svc && *svc != '0') ||
+            LUNARIA_ENV("LUNARIA_SLICE_DETAIL")) ? 5.0 : 0.0;
+  }();
+  return interval;
+}
+
 /* What guest pread(2) costs the calling thread, summed per slice report: a
  * game that reads its paks through many small preads is latency-bound on the
  * medium, and nothing else in the report says so. */
 static std::atomic<uint64_t> g_pread_n{0}, g_pread_ns{0}, g_pread_bytes{0}, g_pread_max_ns{0};
 static ssize_t a64_guest_pread(ArmMemory &mem, GuestVA dst, size_t total,
-                               int fd, off_t off) {
+                               int fd, int64_t off) {
   size_t got = 0;
-  struct timespec t0;
-  clock_gettime(CLOCK_MONOTONIC, &t0);
+  const uint64_t start = slice_report_interval() > 0.0 ? host_mono_ns() : 0;
   struct PreadStat {
-    size_t &got; const struct timespec &t0;
+    size_t &got;
+    uint64_t start;
     ~PreadStat() {
-      struct timespec t1;
-      clock_gettime(CLOCK_MONOTONIC, &t1);
-      const uint64_t dt = (uint64_t)(t1.tv_sec - t0.tv_sec) * 1000000000ull + (uint64_t)(t1.tv_nsec - t0.tv_nsec);
+      if (!start) return;
+      const uint64_t dt = host_mono_ns() - start;
       g_pread_n++; g_pread_ns += dt; g_pread_bytes += got;
       uint64_t m = g_pread_max_ns.load(std::memory_order_relaxed);
       while (dt > m && !g_pread_max_ns.compare_exchange_weak(m, dt)) {}
     }
-  } stat{got, t0};
-  while (got < total) {
-    size_t chunk = a64_guest_span(dst + got);
-    if (chunk > total - got) chunk = total - got;
-    ssize_t n = luna_file_pread(fd, mem.ptr(dst + got), chunk, off + (off_t)got);
-    if (n < 0) return got ? (ssize_t)got : n;
-    if (n == 0) break;
-    got += (size_t)n;
-    if ((size_t)n < chunk) break;
+  } stat{got, start};
+  /* Android's 4 KiB kernel page size caps a single read at MAX_RW_COUNT.
+   * The destination can start anywhere in a page, and adjacent writable
+   * mappings can share one host call. The reserved arena and Dynarmic's
+   * scratch page must never stand in for inaccessible guest memory. */
+  size_t count = std::min(total, (size_t)0x7ffff000u);
+  void *buffer = nullptr;
+  if (dst && count) {
+    GuestVA fault;
+    size_t writable = count;
+    const GuestVA va = a64_mapping_va(dst);
+    if (a64_is_guest_va(va))
+      writable = std::min(writable, (size_t)(A64_GUEST_BASE + A64_GUEST_SIZE - va));
+    if (a64_access_fault_for_prot(dst, writable, 2u /* PROT_WRITE */, &fault))
+      writable = (size_t)(fault - dst);
+    if (writable) {
+      /* A writable prefix can still be returned when the next page faults.
+       * The checked range above may contain several adjacent mappings. */
+      buffer = a64_is_guest_va(va) ? mem.host + (va - A64_GUEST_BASE)
+                                   : (void *)(uintptr_t)va;
+      count = writable;
+    }
   }
-  return (ssize_t)got;
+  /* The host resolves EBADF, ESPIPE, and EOF in the normal syscall order,
+   * including when there is no accessible destination or count is zero. */
+  ArmLockDropped unlocked;
+  const ssize_t n = luna_file_pread(fd, buffer, count, off);
+  if (n > 0) got = (size_t)n;
+  return n;
 }
 
 /* read(2) into a buffer the guest has not mapped: EOF still reads as zero
@@ -4031,8 +4069,6 @@ static bool a64_read_unmapped(bool is_arm64, int fd, GuestVA dst, size_t len, ss
   *rc = n;
   return true;
 }
-
-static uint64_t host_mono_ns();
 
 /* The architected timer's frequency, which CNTFRQ_EL0 reports and CNTVCT_EL0
  * counts at.  19.2 MHz is what every Android SoC this emulator imitates uses,
@@ -4322,12 +4358,11 @@ static unsigned a64_engine_count(void) {
   if (g_a64_engines_forced) return g_a64_engines_forced;
   if (n) return n;
   const unsigned host_n = std::thread::hardware_concurrency();
-  /* One engine by default: the game thread is alone and CPU-bound (4.8 s of every 5 s while loading), all
-   * other guest threads together use under one core, and measured guest speed is the same with 1, 2 or 4
-   * engines.  Every engine holds its own 128 MB translated-code cache plus the metadata of what it
-   * translated, so each extra one costs ~0.45 GB of footprint (6.4 GB with 4, 5.1 GB with 1 on an 8 GB
-   * host) and lunaria is meant to run several instances.  LUNARIA_A64_ENGINES=<n> raises it. */
-  n = 1u;
+  /* Two engines by default: the game thread is CPU-bound, and a second engine lets the guest's other
+   * threads (loaders, audio, protector workers) run beside it instead of waiting for its turn.  Every
+   * engine holds its own 128 MB translated-code cache plus the metadata of what it translated, so each
+   * extra one costs ~0.45 GB of footprint.  LUNARIA_A64_ENGINES=<n> (1..8) overrides it. */
+  n = 2u;
   if (const char *e = LUNARIA_ENV("LUNARIA_A64_ENGINES")) {
     long v = strtol(e, nullptr, 0);
     if (v >= 1 && v <= 8) n = (unsigned)v;
@@ -5922,31 +5957,20 @@ static FILE* resolve_file(ArmExecCtx &ctx, GuestVA h) {
   return f;
 }
 
-/* Recycled A64 GFILE shims for synthetic /proc streams. Cross Worlds'
- * security module opens /proc/<tid>/status for every live thread in a tight
- * loop; allocating a shim + preload buffer per fopen and freeing both per
- * fclose was ~half of all SVCs while presents were frozen. Keep a freelist
- * of (shim, content buffer) and a single immortal host FILE* placeholder so
- * the host never fmemopen/fclose on the poll path. */
-struct SynthGFileRec {
-  uint32_t shim;
-  uint32_t buf;
-  uint32_t cap;
+/* A task file's snapshot fits in one fixed-size buffer. Keep it beside the
+ * guest FILE, aligned like the guest heap. Recycling a short comm record
+ * then opening a longer status record needs no new allocation. */
+enum {
+  SYNTH_TASK_TEXT_CAPACITY = 4096,
+  SYNTH_GFILE_BUFFER = (GFILE_A64 + HEAP_ALIGN - 1u) & ~(HEAP_ALIGN - 1u),
 };
-static std::vector<SynthGFileRec> g_synth_gfile_free;
-static std::mutex                 g_synth_gfile_mu;
-static FILE                      *g_synth_placeholder = nullptr;
-
-static FILE *synth_placeholder_file(void) {
-  if (!g_synth_placeholder) {
-    static char body = '\n';
-    g_synth_placeholder = luna_file_memory_reader(&body, 1);
-  }
-  return g_synth_placeholder;
-}
+static uint32_t g_synth_gfile_free[64];
+static size_t g_synth_gfile_free_count;
+static pthread_mutex_t g_synth_gfile_mu = PTHREAD_MUTEX_INITIALIZER;
+static FILE *g_synth_placeholder;
 
 static bool is_synth_placeholder(FILE *f) {
-  return f && g_synth_placeholder && f == g_synth_placeholder;
+  return f && f == __atomic_load_n(&g_synth_placeholder, __ATOMIC_ACQUIRE);
 }
 
 /* Claim a slot for a stream, or reserve it until fdopen succeeds. */
@@ -5983,63 +6007,53 @@ static bool file_table_claim(FILE *f, uint32_t *idx_out, uint32_t *gen_out) {
   return true;
 }
 
-/* Hand the guest a memory-backed /proc stream without a fresh host FILE* or
- * a fresh guest allocation on the steady-state poll. */
+static void synth_gfile_recycle(ArmExecCtx &ctx, uint32_t shim)
+{
+  memset(ctx.mem.ptr(shim), 0, GFILE_A64);
+  pthread_mutex_lock(&g_synth_gfile_mu);
+  if (g_synth_gfile_free_count < sizeof g_synth_gfile_free / sizeof g_synth_gfile_free[0]) {
+    g_synth_gfile_free[g_synth_gfile_free_count++] = shim;
+    shim = 0;
+  }
+  pthread_mutex_unlock(&g_synth_gfile_mu);
+  if (shim) arm_free(ctx, shim);
+}
+
 static uint32_t register_synth_gfile(ArmExecCtx &ctx, const char *src,
-                                     uint32_t n) {
-  if (!ctx.is_arm64 || !src || n > GFILE_PRELOAD_MAX) return 0u;
-  FILE *ph = synth_placeholder_file();
+                                    uint32_t n)
+{
+  if (!ctx.is_arm64 || !src || n >= SYNTH_TASK_TEXT_CAPACITY) return 0u;
+  pthread_mutex_lock(&g_synth_gfile_mu);
+  FILE *ph = __atomic_load_n(&g_synth_placeholder, __ATOMIC_RELAXED);
+  if (!ph) {
+    static char body = '\n';
+    ph = luna_file_memory_reader(&body, 1);
+    __atomic_store_n(&g_synth_placeholder, ph, __ATOMIC_RELEASE);
+  }
+  uint32_t shim = g_synth_gfile_free_count ?
+                  g_synth_gfile_free[--g_synth_gfile_free_count] : 0u;
+  pthread_mutex_unlock(&g_synth_gfile_mu);
   if (!ph) return 0u;
 
-  SynthGFileRec rec = {};
-  {
-    std::lock_guard<std::mutex> g(g_synth_gfile_mu);
-    if (!g_synth_gfile_free.empty()) {
-      rec = g_synth_gfile_free.back();
-      g_synth_gfile_free.pop_back();
-    }
-  }
-
-  uint32_t idx = 0, gen = 0;
-  if (!file_table_claim(ph, &idx, &gen)) {
-    std::lock_guard<std::mutex> g(g_synth_gfile_mu);
-    if (rec.shim) g_synth_gfile_free.push_back(rec);
-    arm_set_errno(ctx, errno ? errno : ENOMEM);
+  if (!shim) shim = arm_malloc(ctx, SYNTH_GFILE_BUFFER + SYNTH_TASK_TEXT_CAPACITY);
+  if (!shim) {
+    arm_set_errno(ctx, ENOMEM);
     return 0u;
   }
 
-  uint32_t shim = rec.shim;
-  if (!shim) {
-    shim = arm_malloc(ctx, (uint32_t)GFILE_A64);
-    if (!shim) {
-      (void)file_table_detach(idx, gen, true);
-      return 0u;
-    }
-    memset(ctx.mem.ptr(shim), 0, (size_t)GFILE_A64);
-    rec.shim = shim;
+  uint32_t idx, gen;
+  if (!file_table_claim(ph, &idx, &gen)) {
+    const int error = errno;
+    synth_gfile_recycle(ctx, shim);
+    arm_set_errno(ctx, error);
+    return 0u;
   }
 
-  const uint32_t need = n + 1u;
-  uint32_t cap = rec.cap;
-  if (!rec.buf || cap < need) {
-    if (rec.buf) arm_free(ctx, rec.buf);
-    cap = need < 512u ? 512u : need;
-    rec.buf = arm_malloc(ctx, cap);
-    rec.cap = rec.buf ? cap : 0u;
-    if (!rec.buf) {
-      (void)file_table_detach(idx, gen, true);
-      {
-        std::lock_guard<std::mutex> g(g_synth_gfile_mu);
-        g_synth_gfile_free.push_back(rec);
-      }
-      return 0u;
-    }
-  }
-
-  uint8_t *dst = ctx.mem.ptr(rec.buf);
+  const uint32_t buf = shim + SYNTH_GFILE_BUFFER;
+  uint8_t *dst = ctx.mem.ptr(buf);
   memcpy(dst, src, n);
   dst[n] = 0;
-  const GuestVA gbuf = a64_guest_va(rec.buf);
+  const GuestVA gbuf = a64_guest_va(buf);
   ctx.mem.write64(shim + GFILE_P, gbuf);
   ctx.mem.write32(shim + GFILE_R, n);
   ctx.mem.write32(shim + GFILE_FLAGS, (uint32_t)(GFILE_SRD | GFILE_POOLED));
@@ -6049,35 +6063,6 @@ static uint32_t register_synth_gfile(ArmExecCtx &ctx, const char *src,
   ctx.mem.write32(shim + GFILE_SIZE, n);
   ctx.mem.write32(shim + GFILE_FD, (uint32_t)-1);
   return shim;
-}
-
-/* Recycle a pooled synth GFILE after fclose. */
-static void synth_gfile_recycle(ArmExecCtx &ctx, GuestVA fh) {
-  if (!ctx.is_arm64 || fh < 256u) return;
-  fh = gfile_shim_va(ctx, fh);
-  if (!(ctx.mem.read32(fh + GFILE_FLAGS) & (uint32_t)GFILE_POOLED)) return;
-  const GuestVA base = ctx.mem.read64(fh + GFILE_BASE);
-  SynthGFileRec rec = {};
-  rec.shim = file_shim_backing(ctx, fh);
-  rec.buf = base ? file_shim_backing(ctx, base) : 0u;
-  /* Capacity is not in the shim; keep whatever we last allocated by
-   * reading SIZE as a lower bound and rounding up to the freelist's
-   * previous entry size when known.  Under-size is corrected on reuse. */
-  const uint32_t sz = ctx.mem.read32(fh + GFILE_SIZE);
-  rec.cap = rec.buf ? (sz + 1u < 512u ? 512u : sz + 1u) : 0u;
-  ctx.mem.write64(fh + GFILE_BASE, 0);
-  ctx.mem.write64(fh + GFILE_P, 0);
-  ctx.mem.write32(fh + GFILE_R, 0);
-  ctx.mem.write32(fh + GFILE_FLAGS, 0);
-  ctx.mem.write32(fh + GFILE_SIZE, 0);
-  std::lock_guard<std::mutex> g(g_synth_gfile_mu);
-  if (g_synth_gfile_free.size() < 64u)
-    g_synth_gfile_free.push_back(rec);
-  else {
-    /* Cap the pool so a burst of concurrent opens cannot pin guest RAM. */
-    if (rec.buf) arm_free(ctx, rec.buf);
-    if (rec.shim) arm_free(ctx, rec.shim);
-  }
 }
 
 static uint32_t file_shim_alloc(ArmExecCtx &ctx)
@@ -6140,12 +6125,18 @@ static std::unordered_map<uint32_t, FopenStat>    g_fopen_by_lr;
 static std::mutex g_fopen_prof_lock;
 static uint64_t   g_fopen_prof_next_ns = 0;
 
+static double fopen_prof_interval(void)
+{
+  static const double interval = [] {
+    const char *value = LUNARIA_ENV("LUNARIA_FOPEN_PROF");
+    return value ? atof(value) : 0.0;
+  }();
+  return interval;
+}
+
 static void fopen_prof_note(const char *path, uint32_t lr,
                             uint64_t map_ns, uint64_t open_ns) {
-  const char *every = LUNARIA_ENV("LUNARIA_FOPEN_PROF");
-  if (!every) return;
-  const double period = atof(every);
-  if (period <= 0.0) return;
+  const double period = fopen_prof_interval();
 
   std::lock_guard<std::mutex> guard(g_fopen_prof_lock);
   {
@@ -6579,23 +6570,31 @@ static void guest_dumpable_store(uint32_t pid, uint32_t value) {
     g_guest_dumpable_tab[slot].store(value + 1u,
                                      std::memory_order_relaxed);
 }
-/* The signals the process has set to SIG_IGN. */
-static uint64_t guest_sigign_mask(uint32_t pid) {
-  uint64_t mask = 0;
-  for (const auto &entry : g_sighandlers)
-    if (entry.first.first == pid && entry.first.second > 0 &&
-        entry.first.second <= 64 && entry.second == 1u)
-      mask |= 1ull << (unsigned)(entry.first.second - 1);
-  return mask;
+/* The signal dispositions a zygote child starts with, before app code has run.  The emulator does not run
+ * bionic's init, so the state it leaves behind has to be supplied: SIGPIPE is ignored (app_process sets
+ * it), and libc's debuggerd client catches SIGABRT, SIGBUS, SIGFPE, SIGILL, SIGSEGV, SIGSTKFLT, SIGSYS and
+ * SIGTRAP.  /proc/<pid>/status lists them in SigIgn and SigCgt on every device; a process that shows none
+ * has not been through libc's startup.  What the guest then sets with sigaction replaces these. */
+static constexpr uint64_t GUEST_SIGIGN_BASE = 1ull << (13 - 1);
+static constexpr uint64_t GUEST_SIGCGT_BASE =
+  (1ull << (6 - 1)) | (1ull << (7 - 1)) | (1ull << (8 - 1)) | (1ull << (4 - 1)) |
+  (1ull << (11 - 1)) | (1ull << (16 - 1)) | (1ull << (31 - 1)) | (1ull << (5 - 1));
+/* The signals the process ignores (SIG_IGN) or catches (a handler), from that start and the guest's own
+ * sigaction calls. */
+static uint64_t guest_sigmask(uint32_t pid, bool ignored) {
+  uint64_t ign = GUEST_SIGIGN_BASE, cgt = GUEST_SIGCGT_BASE;
+  for (const auto &entry : g_sighandlers) {
+    if (entry.first.first != pid || entry.first.second <= 0 || entry.first.second > 64) continue;
+    const uint64_t bit = 1ull << (unsigned)(entry.first.second - 1);
+    ign &= ~bit;
+    cgt &= ~bit;
+    if (entry.second == 1u) ign |= bit;
+    else if (entry.second > 1u) cgt |= bit;
+  }
+  return ignored ? ign : cgt;
 }
-static uint64_t guest_sigcgt_mask(uint32_t pid) {
-  uint64_t mask = 0;
-  for (const auto &entry : g_sighandlers)
-    if (entry.first.first == pid && entry.first.second > 0 &&
-        entry.first.second <= 64 && entry.second > 1u)
-      mask |= 1ull << (unsigned)(entry.first.second - 1);
-  return mask;
-}
+static uint64_t guest_sigign_mask(uint32_t pid) { return guest_sigmask(pid, true); }
+static uint64_t guest_sigcgt_mask(uint32_t pid) { return guest_sigmask(pid, false); }
 
 /* Synthetic /proc/<pid>/task.  Anti-tamper code enumerates the process's own
  * threads through this directory and treats an empty or missing one as "the
@@ -6603,7 +6602,8 @@ static uint64_t guest_sigcgt_mask(uint32_t pid) {
  * real objects the scheduler owns, so list them.  Defined after g_threads. */
 static const char *synth_guest_task_dir(uint32_t pid, const char *tail);
 static bool synth_guest_task_bytes(const char *path, char **out_buf,
-                                   size_t *out_len);
+                                   size_t *out_len, char *buffer = nullptr,
+                                   size_t capacity = 0);
 static uint32_t guest_process_of_tid(uint32_t linux_tid);
 static const char *synth_guest_proc_root(void);
 
@@ -6727,6 +6727,8 @@ static const std::string &guest_env_initial_block(void);
 static uint64_t guest_auxv_value(ArmExecCtx &ctx, uint64_t type, bool *present_out);
 static const char *synthetic_proc_path_raw(const char *path);
 static const char *synth_guest_fd_dir(uint32_t pid);
+static const char *synth_guest_map_files_dir(void);
+static bool guest_map_files_has(const char *name);
 static const char *synthetic_proc_path(const char *path)
 {
   const char *host = synthetic_proc_path_raw(path);
@@ -6847,9 +6849,7 @@ static const char *synthetic_proc_path_raw(const char *path) {
         if (live) return synth_guest_fd_dir(guest_pid());
       }
     }
-    /* /proc/<self|live pid>/map_files: the directory opens, but listing it needs
-     * CAP_CHECKPOINT_RESTORE, which an app never has, so a reader finds nothing in it.
-     * (Absent, it would say the kernel has no such interface: ENOENT.) */
+    /* /proc/<self|live pid>/map_files: opens, but lists nothing (see synth_guest_map_files_dir). */
     if (!strncmp(path, "/proc/", 6)) {
       const char *sl = strchr(path + 6, '/');
       if (sl && !strncmp(sl, "/map_files", 10) &&
@@ -6863,18 +6863,7 @@ static const char *synthetic_proc_path_raw(const char *path) {
                  ((uint32_t)n == guest_pid() ||
                   guest_process_of_tid((uint32_t)n) == guest_pid());
         }
-        if (live) {
-          static std::once_flag once;
-          static char empty_dir[SYNTH_TMP_PATH];
-          std::call_once(once, [] {
-            char directory[4096], tmpl[4096];
-            if (luna_file_temp_directory(directory, sizeof directory) == 0 &&
-                (size_t)snprintf(tmpl, sizeof tmpl, "%s/lunaria-proc-map_files-XXXXXX", directory) < sizeof tmpl &&
-                luna_temp_mkdtemp(tmpl, sizeof tmpl))
-              snprintf(empty_dir, sizeof empty_dir, "%s", tmpl);
-          });
-          return empty_dir[0] ? empty_dir : nullptr;
-        }
+        if (live) return synth_guest_map_files_dir();
       }
     }
     /* /proc/<pid>/task[/<tid>/...] — the thread list and its per-thread
@@ -7233,10 +7222,6 @@ static const char *synthetic_proc_path_raw(const char *path) {
   return file[0] ? file : nullptr;
 }
 
-// Cross-library exported symbol table: name -> ARM VA (with base applied)
-static std::map<std::string, uint32_t> g_exported_syms;
-// A64 exports are architectural 64-bit guest VAs.
-static std::map<std::string, GuestVA> g_exported_syms64;
 /* bionic's own pthread_exit (its default-visibility slots are redirected to the host implementation, which a
  * bionic-created thread must not use: bionic's pthread_join reads the pthread_internal_t it fills in). */
 static GuestVA g_bionic_pthread_exit = 0;
@@ -7796,21 +7781,21 @@ static void restore_a64_thread_registers(Dynarmic::A64::Jit &jit,
   jit.ClearExclusiveState();
 }
 
+static inline ArmThread *thread_slot_by_tid(uint32_t tid);
+
 static uint32_t guest_pid(void)
 {
-  if (!g_current_tid) return GUEST_TID_BASE;
-  for (const ArmThread &t : g_threads)
-    if (t.id == g_current_tid && !t.finished)
-      return t.process_pid ? t.process_pid : GUEST_TID_BASE;
+  const ArmThread *thread = thread_slot_by_tid(g_current_tid);
+  if (thread && !thread->finished && thread->process_pid)
+    return thread->process_pid;
   return GUEST_TID_BASE;
 }
 
 static uint32_t current_guest_ppid(void)
 {
-  if (!g_current_tid) return GUEST_PPID;
-  for (const ArmThread &t : g_threads)
-    if (t.id == g_current_tid && !t.finished)
-      return t.process_ppid ? t.process_ppid : GUEST_PPID;
+  const ArmThread *thread = thread_slot_by_tid(g_current_tid);
+  if (thread && !thread->finished && thread->process_ppid)
+    return thread->process_ppid;
   return GUEST_PPID;
 }
 
@@ -7824,13 +7809,12 @@ static uint32_t guest_process_of_tid(uint32_t linux_tid)
   if (sched_tid < 4096 && g_dvm_native_stacks[sched_tid].attached)
     return GUEST_TID_BASE;
 
-  for (const ArmThread &t : g_threads) {
-    if (t.id != sched_tid) continue;
-    const uint32_t owner = t.process_pid ? t.process_pid : GUEST_TID_BASE;
-    if (!t.finished) return owner;
+  const ArmThread *thread = thread_slot_by_tid(sched_tid);
+  if (thread) {
+    const uint32_t owner = thread->process_pid ? thread->process_pid : GUEST_TID_BASE;
+    if (!thread->finished) return owner;
     /* Unreaped fork-child zombie: still a /proc subject until waitpid. */
     if (owner == linux_tid && fork_child_outstanding(sched_tid)) return owner;
-    break;
   }
   return 0;
 }
@@ -8036,7 +8020,7 @@ static void sem_waiter_add(uint32_t tid, GuestVA sva);
 static void sem_waiter_remove(uint32_t tid, GuestVA sva);
 static void sem_waiter_remove_tid(uint32_t tid);
 static bool fd_try_complete(ArmExecCtx &ctx, ArmThread &t);
-static void fd_wake_all_ready(ArmExecCtx &ctx, bool fallback_only);
+static bool fd_wake_all_ready(ArmExecCtx &ctx, bool fallback_only);
 static void fd_deadline_republish(void);
 static void fd_monitor_ready(void);
 static bool fd_wait_needs_poll(uint32_t tid);
@@ -8692,12 +8676,15 @@ static const char *synth_guest_maps(void) {
                             : HEAP_BASE + g_heap_size;
   /* Image-window heap + mmap bump arenas (backing offsets). */
   if (g_guest_proc_arm64) {
+    /* Android's allocator never uses brk: its arenas are anonymous mappings the allocator names itself
+     * (scudo from Android 11, jemalloc's "libc_malloc" before), so no "[heap]" line exists on a device. */
+    const char *arena = lunaria_sdk_int() >= 30 ? "[anon:scudo:primary]" : "[anon:libc_malloc]";
     anon_a64(a64_guest_va(HEAP_BASE),
              a64_guest_va(heap_top),
-             "rw-p", "[heap]");
+             "rw-p", arena);
     if (g_mmap_next > MMAP_BASE)
       anon_a64(a64_guest_va(MMAP_BASE), a64_guest_va(g_mmap_next),
-               "rw-p", "[anon:libc_malloc]");
+               "rw-p", arena);
     uint32_t m2n = g_mmap2_next ? g_mmap2_next : g_mmap2_base;
     if (m2n > g_mmap2_base)
       anon_a64(a64_guest_va(g_mmap2_base), a64_guest_va(m2n),
@@ -9008,7 +8995,8 @@ static bool thread_name_is_set(uint32_t tid);
  * /proc/self/task/<tid>/stat never lists the directory first, and finding
  * nothing there is exactly the "this process is being hollowed out" answer
  * anti-tamper code looks for. */
-static void write_guest_status(FILE *fp, uint32_t tgid, uint32_t tid,
+static int format_guest_status(char *text, size_t capacity,
+                               uint32_t tgid, uint32_t tid,
                                uint32_t ppid, const char *comm,
                                char st, const char *st_name, unsigned threads,
                                uint64_t vol, uint64_t nonvol,
@@ -9110,8 +9098,6 @@ static bool guest_thread_is_parked(const ArmThread &th)
          th.waiting_join || th.waiting_fds || th.waiting_signal;
 }
 
-static inline ArmThread *thread_slot_by_tid(uint32_t tid);
-
 /* Java-created threads have no scheduler slot, but are kernel tasks too.
  * Use the same scheduler id for both sources, never a vector index. */
 static bool guest_task_visible(uint32_t pid, uint32_t tid)
@@ -9126,7 +9112,7 @@ static bool guest_task_visible(uint32_t pid, uint32_t tid)
 /* Which of a task directory's three files to produce. */
 enum SynthTaskFile { SYNTH_TASK_COMM, SYNTH_TASK_STAT, SYNTH_TASK_STATUS };
 
-/* Format one of them into `fp`.
+/* Format one task file into the caller's buffer.
  *
  * The bytes are the same whether they end up in a file under the synthetic
  * task directory (for opendir/openat, which need a path) or in a memory
@@ -9136,9 +9122,9 @@ enum SynthTaskFile { SYNTH_TASK_COMM, SYNTH_TASK_STAT, SYNTH_TASK_STATUS };
  * the same thread at the same moment.
  *
  * `sched_tid` names either an ArmThread or an attached Java thread. */
-static bool synth_guest_task_emit(FILE *fp, uint32_t target_pid, uint32_t sched_tid,
-                                  unsigned live, enum SynthTaskFile which) {
-  if (!fp || !guest_task_visible(target_pid, sched_tid)) return false;
+static int synth_guest_task_format(char *text, size_t capacity, uint32_t target_pid,
+                                   uint32_t sched_tid, unsigned live, enum SynthTaskFile which) {
+  if (!guest_task_visible(target_pid, sched_tid)) return -1;
   const ArmThread *self = thread_slot_by_tid(sched_tid);
   const uint32_t tid = sched_tid ? guest_tid_of(sched_tid) : target_pid;
   const uint32_t parent = self ? self->process_ppid : GUEST_PPID;
@@ -9154,10 +9140,7 @@ static bool synth_guest_task_emit(FILE *fp, uint32_t target_pid, uint32_t sched_
     snprintf(comm, sizeof comm, "%s", guest_process_comm(target_pid));
   else
     snprintf(comm, sizeof comm, "%s", nm);
-  if (which == SYNTH_TASK_COMM) {
-    fprintf(fp, "%s\n", comm);
-    return true;
-  }
+  if (which == SYNTH_TASK_COMM) return snprintf(text, capacity, "%s\n", comm);
   /* What the thread is actually doing. A parked thread is `S` (interruptible
    * sleep), a running one is `R`, and a finished-but-unjoined one is not
    * listed at all (above). Reporting a constant `R` would make a thread parked
@@ -9191,22 +9174,20 @@ static bool synth_guest_task_emit(FILE *fp, uint32_t target_pid, uint32_t sched_
    * this thread; report it, in the USER_HZ ticks /proc is written in. */
   const unsigned long long utime = (unsigned long long)(cpu_ns / 10000000ull);
   if (which == SYNTH_TASK_STAT) {
-    fprintf(fp,
+    return snprintf(text, capacity,
             "%u (%s) %c %u %u %u 0 -1 4194368 0 0 0 0 %llu 0 0 0 "
             "20 0 %u 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
             tid, comm, st,
             parent,
             target_pid, target_pid,
             utime, live);
-    return true;
   }
-  write_guest_status(fp, target_pid, tid,
+  return format_guest_status(text, capacity, target_pid, tid,
                      parent,
                      comm, st, st_name, live,
                      self ? self->vol_switches : 0ull,
                      self ? self->nonvol_switches : 0ull,
                      signal_mask_load(sched_tid));
-  return true;
 }
 
 /* The on-disk copy of one task entry, for the callers that need a path:
@@ -9230,7 +9211,9 @@ static void synth_guest_task_write_entry(const char *root, uint32_t target_pid,
     char f[PATH_MAX + 16];
     snprintf(f, sizeof f, "%s/%s", dir, e.name);
     if (FILE *fp = luna_file_fopen(f, "w")) {
-      (void)synth_guest_task_emit(fp, target_pid, sched_tid, live, e.which);
+      char text[SYNTH_TASK_TEXT_CAPACITY];
+      const int n = synth_guest_task_format(text, sizeof text, target_pid, sched_tid, live, e.which);
+      if (n >= 0 && (size_t)n < sizeof text) fwrite(text, 1, (size_t)n, fp);
       fclose(fp);
     }
   }
@@ -9393,7 +9376,7 @@ static unsigned guest_live_threads(void) {
  * the task list, openat(2) naming a file) still get the on-disk copy.
  * Returns NULL when `path` is not one of these files, and the caller falls
  * through to its existing handling. */
-/* Every number synth_guest_task_emit() builds a file from, folded into one.  Same inputs, same bytes. */
+/* Every number synth_guest_task_format() builds a file from, folded into one. */
 struct SynthTaskText {
   uint64_t digest = 0;
   uint64_t stamp_ns = 0;   /* when digest was last confirmed against the live thread */
@@ -9410,6 +9393,69 @@ static uint64_t synth_task_ttl_ns(void) {
     return (e && *e ? (uint64_t)strtoull(e, nullptr, 10) : 50000ull) * 1000ull;
   }();
   return ttl;
+}
+
+static size_t guest_resident_kb(void *arena)
+{
+  if (!g_guest_proc_arm64) {
+    const luna_resident_range range = {arena, A64_GUEST_SIZE, 0};
+    return luna_os_resident_bytes(&range, 1) / 1024u;
+  }
+
+  const GuestVA page_mask = a64_host_page_size() - 1u;
+  std::vector<luna_resident_range> ranges;
+  GuestVA lo = 0, hi = 0;
+  int file_backed = 0;
+  bool in_arena = false;
+  const auto append_range = [&] {
+    if (hi <= lo) return;
+    void *address = a64_is_guest_va(lo) ? (uint8_t *)arena + (lo - A64_GUEST_BASE)
+                                       : (void *)(uintptr_t)lo;
+    ranges.push_back({address, (size_t)(hi - lo), file_backed});
+  };
+  /* The host reserves a four-GiB window before the first guest mapping.
+   * Count only pages in guest VMAs, using the host address of each range. */
+  std::shared_lock<std::shared_mutex> lock(g_a64_maps_mu);
+  for (const A64Mapping &mapping : g_a64_maps) {
+    const bool mapped_in_arena = a64_is_guest_va(mapping.lo);
+    const GuestVA start = mapping.lo & ~page_mask;
+    const GuestVA end = (mapping.hi + page_mask) & ~page_mask;
+    if (start > hi || file_backed != mapping.file_backed ||
+        in_arena != mapped_in_arena) {
+      append_range();
+      lo = start > hi ? start : hi;
+      hi = lo;
+      file_backed = mapping.file_backed;
+      in_arena = mapped_in_arena;
+    }
+    if (end > hi) hi = end;
+  }
+  append_range();
+  return luna_os_resident_bytes(ranges.data(), ranges.size()) / 1024u;
+}
+
+/* Every thread in the guest arena shares its memory accounting. Sample its
+ * resident pages once per procfs refresh interval, even when many different
+ * task status files are read. */
+static size_t guest_status_resident_kb(void *arena)
+{
+  static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
+  static void *sample_arena;
+  static uint64_t sample_epoch;
+  static size_t sample_kb;
+  const uint64_t ttl = synth_task_ttl_ns();
+  if (!ttl) return guest_resident_kb(arena);
+
+  pthread_mutex_lock(&mutex);
+  const uint64_t epoch = host_mono_ns() / ttl;
+  if (sample_arena != arena || sample_epoch != epoch) {
+    sample_kb = guest_resident_kb(arena);
+    sample_epoch = epoch;
+    sample_arena = arena;
+  }
+  const size_t kb = sample_kb;
+  pthread_mutex_unlock(&mutex);
+  return kb;
 }
 static std::unordered_map<uint64_t, SynthTaskText> g_synth_task_cache;
 static std::mutex g_synth_task_cache_mu;
@@ -9442,9 +9488,23 @@ static uint64_t synth_task_digest(uint32_t pid, uint32_t sched_tid, unsigned liv
   return h;
 }
 
-/* Takes the GUEST path ("/proc/..."), never a mapped /tmp path: call it before map_guest_path(). */
+static bool synth_task_copy(const char *text, size_t len, char *buffer, size_t capacity,
+                            char **out_buf, size_t *out_len)
+{
+  const size_t size = len + 1;
+  char *copy = size <= capacity ? buffer : (char *)malloc(size);
+  if (!copy) return false;
+  if (copy != text) memcpy(copy, text, size);
+  *out_buf = copy;
+  *out_len = len;
+  return true;
+}
+
+/* Takes the GUEST path ("/proc/..."), before map_guest_path().
+ * The result belongs to the caller unless it points to its supplied buffer. */
 static bool synth_guest_task_bytes(const char *path, char **out_buf,
-                                   size_t *out_len) {
+                                   size_t *out_len, char *buffer,
+                                   size_t capacity) {
   if (!path || !out_buf || !out_len || strncmp(path, "/proc/", 6) != 0)
     return false;
   *out_buf = nullptr;
@@ -9498,58 +9558,39 @@ static bool synth_guest_task_bytes(const char *path, char **out_buf,
   const uint64_t slot = ((uint64_t)pid << 34) ^ ((uint64_t)tid << 2) ^ (uint64_t)which;
   const uint64_t ttl = synth_task_ttl_ns();
   const uint64_t now_ns = ttl ? host_mono_ns() : 0;
+  const bool status = which == SYNTH_TASK_STATUS;
   if (ttl) {
     std::lock_guard<std::mutex> lk(g_synth_task_cache_mu);
     auto it = g_synth_task_cache.find(slot);
     if (it != g_synth_task_cache.end() && it->second.stamp_ns &&
-        now_ns - it->second.stamp_ns < ttl) {
-      char *copy = (char *)malloc(it->second.text.size() + 1);
-      if (!copy) return false;
-      memcpy(copy, it->second.text.data(), it->second.text.size());
-      copy[it->second.text.size()] = '\0';
-      *out_buf = copy;
-      *out_len = it->second.text.size();
-      return true;
-    }
+        (status ? now_ns / ttl == it->second.stamp_ns / ttl
+                : now_ns - it->second.stamp_ns < ttl))
+      return synth_task_copy(it->second.text.c_str(), it->second.text.size(), buffer, capacity, out_buf, out_len);
   }
   const unsigned live = synth_guest_task_live(pid);
-  const uint64_t digest = synth_task_digest(pid, sched_tid, live, which);
-  {
+  const uint64_t digest = status ? 0 : synth_task_digest(pid, sched_tid, live, which);
+  if (!status) {
     std::lock_guard<std::mutex> lk(g_synth_task_cache_mu);
     auto it = g_synth_task_cache.find(slot);
     if (it != g_synth_task_cache.end() && it->second.digest == digest) {
       it->second.stamp_ns = now_ns;
-      char *copy = (char *)malloc(it->second.text.size() + 1);
-      if (!copy) return false;
-      memcpy(copy, it->second.text.data(), it->second.text.size());
-      copy[it->second.text.size()] = '\0';
-      *out_buf = copy;
-      *out_len = it->second.text.size();
-      return true;
+      return synth_task_copy(it->second.text.c_str(), it->second.text.size(), buffer, capacity, out_buf, out_len);
     }
   }
-  char *buf = nullptr;
-  size_t len = 0;
-  luna_file_memstream writer;
-  FILE *mem = luna_file_memstream_begin(&writer);
-  if (!mem) return false;
-  const bool ok = synth_guest_task_emit(mem, pid, sched_tid, live, which);
-  const bool finished = luna_file_memstream_finish(&writer, &buf, &len) == 0;
-  if (!ok || !finished || !buf) {
-    free(buf);
-    return false;
-  }
-  {
+  char local[SYNTH_TASK_TEXT_CAPACITY];
+  char *text = capacity >= sizeof local ? buffer : local;
+  const int n = synth_guest_task_format(text, sizeof local, pid, sched_tid, live, which);
+  if (n < 0 || (size_t)n >= sizeof local) return false;
+  const size_t len = (size_t)n;
+  if (!status || ttl) {
     std::lock_guard<std::mutex> lk(g_synth_task_cache_mu);
     SynthTaskText &e = g_synth_task_cache[slot];
     e.digest = digest;
     e.stamp_ns = now_ns;
-    e.text.assign(buf, len);
+    e.text.assign(text, len);
   }
 
-  *out_buf = buf;
-  *out_len = len;
-  return true;
+  return synth_task_copy(text, len, buffer, capacity, out_buf, out_len);
 }
 
 /* Each open gets its own file description and current task snapshot.
@@ -9749,7 +9790,10 @@ static uint32_t guest_cpu_mask(void)
  * The constants are the ones an installed Android app really has: uid/gid in
  * the 10000 range, the app group list, an empty effective capability set and
  * the bounding set a zygote child keeps. */
-static void write_guest_status(FILE *fp, uint32_t tgid, uint32_t tid,
+static uint32_t guest_tracer_of(uint32_t pid);
+
+static int format_guest_status(char *text, size_t capacity,
+                               uint32_t tgid, uint32_t tid,
                                uint32_t ppid, const char *comm,
                                char st, const char *st_name, unsigned threads,
                                uint64_t vol, uint64_t nonvol,
@@ -9766,10 +9810,7 @@ static void write_guest_status(FILE *fp, uint32_t tgid, uint32_t tid,
    * of the guest window are in memory (a mapped-but-untouched page is not resident). */
   unsigned long long rss_kb = rpages * 4ull;
   if (g_ctx && g_ctx->mem.host) {
-    /* The VM map's own per-region resident counts: a few hundred entries, however much of
-     * the 4 GiB window the guest has touched.  An anti-cheat poller reads this file for
-     * every thread many times a second, under the execution lock. */
-    rss_kb = (unsigned long long)luna_os_resident_bytes(g_ctx->mem.host, 0x100000000ull) / 1024ull;
+    rss_kb = guest_status_resident_kb(g_ctx->mem.host);
   }
   /* Peaks never fall. */
   static std::atomic<unsigned long long> peak_v{0}, peak_r{0};
@@ -9800,7 +9841,7 @@ static void write_guest_status(FILE *fp, uint32_t tgid, uint32_t tid,
   if (ncpu >= 64) snprintf(cpumask, sizeof cpumask, "ffffffffffffffff");
   else snprintf(cpumask, sizeof cpumask, "%llx",
                   (unsigned long long)((1ull << ncpu) - 1ull));
-  fprintf(fp,
+  return snprintf(text, capacity,
           "Name:\t%s\n"
           "Umask:\t0077\n"
           "State:\t%c (%s)\n"
@@ -9808,7 +9849,7 @@ static void write_guest_status(FILE *fp, uint32_t tgid, uint32_t tid,
           "Ngid:\t0\n"
           "Pid:\t%u\n"
           "PPid:\t%u\n"
-          "TracerPid:\t0\n"
+          "TracerPid:\t%u\n"
           "Uid:\t10000\t10000\t10000\t10000\n"
           "Gid:\t10000\t10000\t10000\t10000\n"
           "FDSize:\t256\n"
@@ -9858,7 +9899,7 @@ static void write_guest_status(FILE *fp, uint32_t tgid, uint32_t tid,
           "Mems_allowed_list:\t0\n"
           "voluntary_ctxt_switches:\t%llu\n"
           "nonvoluntary_ctxt_switches:\t%llu\n",
-          comm, st, st_name, tgid, tid, ppid,
+          comm, st, st_name, tgid, tid, ppid, guest_tracer_of(tgid),
           tgid, tid, guest_process_group(tgid), guest_process_session(tgid),
           vmpeak_kb, vsize_kb, 0ull, 0ull,
           vmhwm_kb, rss_kb,
@@ -9875,6 +9916,26 @@ static void write_guest_status(FILE *fp, uint32_t tgid, uint32_t tid,
           g_guest_no_new_privs ? 1u : 0u,
           cpumask, ncpu ? ncpu - 1u : 0u,
           (unsigned long long)vol, (unsigned long long)nonvol);
+}
+
+static void write_guest_status(FILE *fp, uint32_t tgid, uint32_t tid,
+                               uint32_t ppid, const char *comm,
+                               char st, const char *st_name, unsigned threads,
+                               uint64_t vol, uint64_t nonvol, uint64_t sigblk)
+{
+  char text[SYNTH_TASK_TEXT_CAPACITY];
+  const int n = format_guest_status(text, sizeof text, tgid, tid, ppid, comm,
+                                    st, st_name, threads, vol, nonvol, sigblk);
+  if (n >= 0 && (size_t)n < sizeof text) fwrite(text, 1, (size_t)n, fp);
+  /* LUNARIA_TRACE_PROC_DUMP=<dir>: the status text each open of /proc/<pid>/status was given. */
+  if (const char *dir = LUNARIA_ENV("LUNARIA_TRACE_PROC_DUMP")) {
+    char name[PATH_MAX];
+    snprintf(name, sizeof name, "%s/status.%u", dir, tgid);
+    if (FILE *f = fopen(name, "wb")) {
+      if (n >= 0 && (size_t)n < sizeof text) fwrite(text, 1, (size_t)n, f);
+      fclose(f);
+    }
+  }
 }
 
 static const char *synth_guest_status(uint32_t child) {
@@ -11023,7 +11084,8 @@ static void thread_mark_ready_ex(uint32_t tid, bool urgent)
   ArmThread *t = thread_slot_by_tid(tid);
   if (!t || t->finished || t->running) return;
   g_in_ready[tid] = true;
-  g_ready_since_ns[tid].store(host_mono_ns(), std::memory_order_relaxed);
+  if (slice_report_interval() > 0.0)
+    g_ready_since_ns[tid].store(host_mono_ns(), std::memory_order_relaxed);
   if (!t->slices) {
     g_start_queue.push_back((uint8_t)tid);
     start_queue_publish();
@@ -12380,7 +12442,7 @@ static uint32_t    g_svc_ring_by_tid_pos[THREAD_TID_MAX];
 /* Per-SVC call counts.  A slow guest is usually a guest that leaves the JIT too
  * often, and the ring only shows the last 1024 calls — the histogram says which
  * entry points are actually worth turning into guest-side code. */
-static uint64_t g_svc_total = 0;
+static std::atomic<uint64_t> g_svc_total{0};
 // Guest instructions retired, so throughput can be compared run to run.
 static uint64_t g_guest_ticks = 0;
 enum { TICKS_TID_MAX = 256 };
@@ -12395,6 +12457,11 @@ static bool a64_thread_on_an_engine(uint32_t tid);
 extern "C" void arm_exec_watchdog_tick(void)
 {
   pc_histo_report();   /* A32 has no per-slice report to carry it */
+  static const bool enabled = [] {
+    const char *value = LUNARIA_ENV("LUNARIA_SCHED_WATCHDOG");
+    return value && !strcmp(value, "1");
+  }();
+  if (!enabled) return;
   /* A thread marked running while no engine is executing it. a64_claim() sets
    * running under the execution lock and the engine clears it in its epilogue,
    * so the gap between the two is one dispatch; a thread still in that state
@@ -12617,20 +12684,38 @@ static double svc_ring_ns_per_stamp(void) {
   const uint64_t dns = host_mono_ns() - g_svc_ns0;
   return dstamp && dns ? (double)dns / (double)dstamp : 1.0;
 }
+
+static bool svc_ring_enabled(void)
+{
+  static const bool enabled = [] {
+    const char *ring = LUNARIA_ENV("LUNARIA_SVC_TRACE_RING");
+    const char *stall = LUNARIA_ENV("LUNARIA_STALL_S");
+    const char *watch = LUNARIA_ENV("LUNARIA_SCHED_WATCHDOG");
+    return (ring && !strcmp(ring, "1")) || (stall && atof(stall) > 0.0) ||
+           (watch && !strcmp(watch, "1")) ||
+           LUNARIA_ENV("LUNARIA_TRACE_PROCESS") || LUNARIA_ENV("LUNARIA_DUMP_LAST_SVC");
+  }();
+  return enabled;
+}
+
+static void svc_count_call(uint32_t svc)
+{
+  g_svc_total.fetch_add(1, std::memory_order_relaxed);
+  if (svc < SVC_TIME_MAX)
+    g_svc_calls_by_no[svc].fetch_add(1, std::memory_order_relaxed);
+}
+
 static void svc_ring_record(uint32_t svc, uint32_t lr, uint32_t r0,
                             uint32_t raw = 0) {
-  if (!g_svc_total) {
+  const bool record = svc_ring_enabled();
+  if (!record && !(slice_report_interval() > 0.0)) return;
+  svc_count_call(svc);
+  if (!record) return;
+  if (!g_svc_ns0) {
     (void)emu_uptime_s();   /* start the throughput clock */
     g_svc_stamp0 = svc_ring_stamp();
     g_svc_ns0 = host_mono_ns();
   }
-  ++g_svc_total;
-  /* A lost count under a race costs a diagnostic one tick; a locked add on a
-   * line every guest thread shares costs every SVC. */
-  if (svc < SVC_TIME_MAX)
-    g_svc_calls_by_no[svc].store(
-      g_svc_calls_by_no[svc].load(std::memory_order_relaxed) + 1,
-      std::memory_order_relaxed);
   const uint64_t now = svc_ring_stamp();
   g_svc_ring[g_svc_ring_pos++ & 1023] = {svc, lr, r0, g_current_tid, raw, now};
   if (g_current_tid == 0)
@@ -12646,13 +12731,13 @@ static void svc_ring_record(uint32_t svc, uint32_t lr, uint32_t r0,
  * empty for the thread that now owns the slot, or a dump mixes two
  * lifetimes. */
 static void svc_ring_reset_tid(uint32_t tid) {
-  if (tid >= THREAD_TID_MAX) return;
+  if (tid >= THREAD_TID_MAX || !svc_ring_enabled()) return;
   std::memset(g_svc_ring_by_tid[tid], 0, sizeof g_svc_ring_by_tid[tid]);
   g_svc_ring_by_tid_pos[tid] = 0;
 }
 
 static void svc_ring_dump_tid(uint32_t tid) {
-  if (tid >= THREAD_TID_MAX) return;
+  if (tid >= THREAD_TID_MAX || !svc_ring_enabled()) return;
   fprintf(stderr, "[arm_exec] last SVCs of tid=%u (%s), oldest first:\n",
           tid, thread_name_of(tid));
   const uint32_t pos = g_svc_ring_by_tid_pos[tid];
@@ -12685,6 +12770,7 @@ static void svc_ring_dump_tid(uint32_t tid) {
   }
 }
 static void svc_ring_dump(void) {
+  if (!svc_ring_enabled()) return;
   fprintf(stderr, "[arm_exec] last SVCs (oldest first):\n");
   for (uint32_t i = 0; i < 1024; ++i) {
     const SvcTraceEnt &e = g_svc_ring[(g_svc_ring_pos + i) & 1023];
@@ -13626,13 +13712,40 @@ extern "C" void arm_exec_alooper_mark_current_prepared(void)
   g_alooper_prepared.insert(g_current_tid);
 }
 
+/* ALooper's public flags are independent of the host poll(2) ABI.
+ * Convert requested events once at registration, and convert readiness
+ * back when delivering it to a guest callback or pollOnce caller. */
+enum {
+  LUNA_ALOOPER_INPUT = 1u << 0,
+  LUNA_ALOOPER_OUTPUT = 1u << 1,
+  LUNA_ALOOPER_ERROR = 1u << 2,
+  LUNA_ALOOPER_HANGUP = 1u << 3,
+  LUNA_ALOOPER_INVALID = 1u << 4,
+};
+
+static short alooper_poll_events(uint32_t events)
+{
+  short mask = 0;
+  if (events & LUNA_ALOOPER_INPUT) mask |= POLLIN;
+  if (events & LUNA_ALOOPER_OUTPUT) mask |= POLLOUT;
+  return mask;
+}
+
+static uint32_t alooper_guest_events(short revents)
+{
+  uint32_t events = 0;
+  if (revents & POLLIN) events |= LUNA_ALOOPER_INPUT;
+  if (revents & POLLOUT) events |= LUNA_ALOOPER_OUTPUT;
+  if (revents & POLLERR) events |= LUNA_ALOOPER_ERROR;
+  if (revents & POLLHUP) events |= LUNA_ALOOPER_HANGUP;
+  if (revents & POLLNVAL) events |= LUNA_ALOOPER_INVALID;
+  return events;
+}
+
 struct ALooperFd {
   int fd = -1;
   int ident = 0;
-  /* The event mask the guest asked to be watched (ALOOPER_EVENT_*, which are
-   * the poll(2) bits); polling for POLLIN alone would report readable for an
-   * fd registered for OUTPUT only. */
-  uint32_t events = 1 /* ALOOPER_EVENT_INPUT */;
+  short poll_events = POLLIN;
   /* ALooper_addFd's callback, when one was given.  Android then ignores
    * `ident`, calls this from pollOnce and returns ALOOPER_POLL_CALLBACK;
    * a callback returning 0 unregisters the descriptor. */
@@ -15297,8 +15410,7 @@ static int run_arm(ArmExecCtx &ctx, uint32_t entry_va,
 
 static uint32_t mono_sym_va(const char *sym) {
   if (!sym || !*sym) return 0;
-  auto it = g_exported_syms.find(sym);
-  return it != g_exported_syms.end() ? (it->second & ~1u) : 0u;
+  return (uint32_t)ln64_export_address(LN64_EXPORT_ARM32, sym) & ~1u;
 }
 
 // libmono export by name; fall back to legacy file offset for internal symbols that are not exported in dynsym.
@@ -16101,15 +16213,13 @@ static void post_choreographer_callback(GuestVA fn_va, GuestVA data_va,
   c.wide64 = wide64;
   auto it = g_choreo_owner_tid.find(choreo_handle);
   c.tid = (it != g_choreo_owner_tid.end()) ? it->second : g_current_tid;
-  { /* Per-poster counters: a chatty poster must not hide a rare one. */
+  static const bool trace = LUNARIA_ENV("LUNARIA_TRACE_CHOREO") != nullptr;
+  if (trace) {
     static std::unordered_map<uint32_t, uint64_t> n;
-    static const bool verbose = LUNARIA_ENV("LUNARIA_TRACE_CHOREO") != nullptr;
-    uint64_t &k = n[g_current_tid];
-    if (verbose || k < 4 || (k % 600) == 0)
-      fprintf(stderr, "[achoreo] queued cb=0x%llx from tid=%u -> deliver on tid=%u "
-                      "(handle=0x%x, #%llu)\n", (unsigned long long)fn_va,
-              g_current_tid, c.tid, choreo_handle, (unsigned long long)k);
-    ++k;
+    const uint64_t count = n[g_current_tid]++;
+    fprintf(stderr, "[achoreo] queued cb=0x%llx from tid=%u -> deliver on tid=%u "
+                    "(handle=0x%x, #%llu)\n", (unsigned long long)fn_va,
+            g_current_tid, c.tid, choreo_handle, (unsigned long long)count);
   }
   /* The first vsync strictly after the requested time.  "Strictly after" is
    * what makes a callback posted from inside a callback land on the next
@@ -16281,16 +16391,13 @@ static void drive_ndk_choreographer(ArmExecCtx &ctx) {
     g_ndk_choreo_q.erase(g_ndk_choreo_q.begin() + (long)best);
     const uint64_t delivered_frame = frame_time;
     static std::unordered_map<uint32_t, uint64_t> fired;
-    uint64_t &fn_n = fired[g_current_tid];
-    static const bool verbose = LUNARIA_ENV("LUNARIA_TRACE_CHOREO") != nullptr;
-    const bool log = (verbose || fn_n < 4 || (fn_n % 600) == 0);
-    if (log)
+    static const bool trace = LUNARIA_ENV("LUNARIA_TRACE_CHOREO") != nullptr;
+    if (trace)
       fprintf(stderr, "[achoreo] firing 1 callback on tid=%u (#%llu)\n",
-              g_current_tid, (unsigned long long)fn_n);
-    ++fn_n;
+              g_current_tid, (unsigned long long)fired[g_current_tid]++);
     fire_choreographer_callback(ctx, c.fn, c.data, c.wide64, c.refresh_rate,
                                 delivered_frame);
-    if (log)
+    if (trace)
       fprintf(stderr, "[achoreo] fired, back on tid=%u\n", g_current_tid);
 
     /* AChoreographer_postFrameCallback is one-shot: the callback that just ran
@@ -22026,15 +22133,58 @@ static void maybe_schedule_on_wait() {
  * slice quantum still bounds how long the spinner keeps its engine. Only the
  * cooperative case (one engine, where peers really do run in this thread's
  * place) has to hand the slice over, and even there not on every call. */
-/* AES-256-ECB decryption of `n` bytes (a multiple of 16) in place.  false if the cipher refuses. */
+struct AesDecryptState {
+  EVP_CIPHER_CTX *cipher;
+  uint8_t key[32];
+  bool ready;
+};
+
+static pthread_key_t aes_decrypt_tls;
+static pthread_once_t aes_decrypt_once = PTHREAD_ONCE_INIT;
+static int aes_decrypt_tls_error;
+
+static void aes_decrypt_dispose(void *ptr)
+{
+  struct AesDecryptState *state = (struct AesDecryptState *)ptr;
+  EVP_CIPHER_CTX_free(state->cipher);
+  OPENSSL_cleanse(state->key, sizeof state->key);
+  free(state);
+}
+
+static void aes_decrypt_create_tls(void)
+{
+  aes_decrypt_tls_error = pthread_key_create(&aes_decrypt_tls, aes_decrypt_dispose);
+}
+
+/* ECB has no inter-block state. With padding disabled, each whole-block
+ * update finishes with an empty input buffer, so consecutive calls using
+ * the same key can reuse the expanded key and the cipher context. */
 static bool aes256_ecb_decrypt(const uint8_t key[32], uint8_t *data, uint32_t n) {
-  EVP_CIPHER_CTX *c = EVP_CIPHER_CTX_new();
-  if (!c) return false;
+  pthread_once(&aes_decrypt_once, aes_decrypt_create_tls);
+  struct AesDecryptState *state = aes_decrypt_tls_error ? NULL :
+      (struct AesDecryptState *)pthread_getspecific(aes_decrypt_tls);
+  bool temporary = false;
+  if (!state) {
+    state = (struct AesDecryptState *)calloc(1, sizeof *state);
+    if (!state) return false;
+    state->cipher = EVP_CIPHER_CTX_new();
+    if (!state->cipher) {
+      free(state);
+      return false;
+    }
+    temporary = aes_decrypt_tls_error || pthread_setspecific(aes_decrypt_tls, state);
+  }
+  if (!state->ready || CRYPTO_memcmp(key, state->key, sizeof state->key)) {
+    state->ready = EVP_DecryptInit_ex(state->cipher, EVP_aes_256_ecb(), NULL, key, NULL) == 1 &&
+                   EVP_CIPHER_CTX_set_padding(state->cipher, 0) == 1;
+    if (state->ready) memcpy(state->key, key, sizeof state->key);
+  }
   int out = 0;
-  const bool ok = EVP_DecryptInit_ex(c, EVP_aes_256_ecb(), nullptr, key, nullptr) == 1 &&
-                  EVP_CIPHER_CTX_set_padding(c, 0) == 1 &&
-                  EVP_DecryptUpdate(c, data, &out, data, (int)n) == 1 && (uint32_t)out == n;
-  EVP_CIPHER_CTX_free(c);
+  const bool ok = state->ready &&
+                  EVP_DecryptUpdate(state->cipher, data, &out, data, (int)n) == 1 &&
+                  (uint32_t)out == n;
+  state->ready = ok;
+  if (temporary) aes_decrypt_dispose(state);
   return ok;
 }
 
@@ -24284,7 +24434,7 @@ extern "C" int arm_exec_apk_has_entry(const char *name) {
  * NULL when the package is a real zip (nothing to point at) or the entry
  * does not exist. The buffer is static and valid until the next call, which
  * is the same contract as the neighbouring arm_exec_apk_* string returns. */
-extern "C" const char *arm_exec_apk_entry_path(const char *name) {
+static const char *apk_entry_host_path(const char *name, uint64_t *length) {
   if (!name || !*name) return nullptr;
   static thread_local char path[PATH_MAX];
   const char *root;
@@ -24302,7 +24452,15 @@ extern "C" const char *arm_exec_apk_entry_path(const char *name) {
     return nullptr;
   struct stat sb;
   if (luna_file_stat_follow(path, &sb) != 0 || !S_ISREG(sb.st_mode)) return nullptr;
+  if (length) {
+    if (sb.st_size < 0) return nullptr;
+    *length = (uint64_t)sb.st_size;
+  }
   return path;
+}
+
+extern "C" const char *arm_exec_apk_entry_path(const char *name) {
+  return apk_entry_host_path(name, nullptr);
 }
 
 // NDK AAsset table (outside asset_bridge namespace)
@@ -24914,16 +25072,31 @@ static uint64_t guest_fs_magic(const char *guest_path) {
   return EXT4_MAGIC;   /* /data and everything else app-visible */
 }
 
+/* procfs has no storage: it reports no blocks, no inodes and no filesystem id, a 255-byte name limit and
+ * the mount flags Android gives /proc (nosuid, nodev, noexec, relatime).  The host answer for the file that
+ * stands in for a /proc file is about the host's temporary directory, and its block and inode counts say so. */
+static void guest_procfs_fs_info(luna_os_fs_info *st) {
+  st->f_bsize = st->f_frsize = 4096;
+  st->f_blocks = st->f_bfree = st->f_bavail = 0;
+  st->f_files = st->f_ffree = st->f_favail = 0;
+  st->f_fsid = 0;
+  st->f_namemax = 255;
+  st->f_flag = 0x20u /* ST_VALID */ | 0x2u /* ST_NOSUID */ | 0x4u /* ST_NODEV */ | 0x8u /* ST_NOEXEC */ |
+               0x1000u /* ST_RELATIME */;
+}
+
 /* Absolute guest path for whatever the guest spelled, relative or not. */
-static void guest_abs_path(const char *path, char *out, size_t outsz) {
+static bool guest_abs_path(const char *path, char *out, size_t outsz) {
+  int n;
   if (path[0] == '/') {
-    snprintf(out, outsz, "%s", path);
+    n = snprintf(out, outsz, "%s", path);
   } else {
     const char *cwd = guest_working_directory();
-    snprintf(out, outsz, "%s%s%s", cwd,
-             cwd[0] && cwd[strlen(cwd) - 1] == '/' ? "" : "/", path);
+    n = snprintf(out, outsz, "%s%s%s", cwd,
+                 cwd[0] && cwd[strlen(cwd) - 1] == '/' ? "" : "/", path);
   }
   guest_path_normalize(out);
+  return n >= 0 && (size_t)n < outsz;
 }
 
 static const char *map_guest_path_raw(const char *path, char *buf, size_t bufsz) {
@@ -25182,6 +25355,22 @@ static const char *map_guest_path_raw(const char *path, char *buf, size_t bufsz)
     for (const char *const *d = denied; !refused && *d; ++d)
       refused = !strcmp(path, *d);
     errno = refused ? EACCES : ENOENT;
+    /* /proc/<self|live pid>/map_files/<start>-<end>: opening follows the link (EPERM). */
+    if (!refused && !strncmp(path, "/proc/", 6)) {
+      const char *sl = strchr(path + 6, '/');
+      if (sl && !strncmp(sl, "/map_files/", 11) && sl[11] && !strchr(sl + 11, '/')) {
+        const size_t sl_len = (size_t)(sl - (path + 6));
+        bool live = sl_len == 4 && !memcmp(path + 6, "self", 4);
+        if (!live) {
+          char *end = nullptr;
+          unsigned long n = strtoul(path + 6, &end, 10);
+          live = end == sl && n <= UINT32_MAX &&
+                 ((uint32_t)n == guest_pid() ||
+                  guest_process_of_tid((uint32_t)n) == guest_pid());
+        }
+        if (live && guest_map_files_has(sl + 11)) errno = EPERM;
+      }
+    }
     return nullptr;
   }
 
@@ -25445,6 +25634,10 @@ static ptrdiff_t synth_proc_readlink(const char *path, char *out, size_t cap)
     snprintf(text, sizeof text, "%s", guest_working_directory());
   } else if (!strcmp(tail, "root")) {
     snprintf(text, sizeof text, "/");
+  } else if (!strncmp(tail, "map_files/", 10) && tail[10]) {
+    /* The entry exists, and following it is the capability an app lacks. */
+    errno = guest_map_files_has(tail + 10) ? EPERM : ENOENT;
+    return -1;
   } else if (!strncmp(tail, "fd/", 3) && tail[3]) {
     char *end = nullptr;
     unsigned long fd = strtoul(tail + 3, &end, 10);
@@ -25557,6 +25750,85 @@ static const char *synth_guest_fd_dir(uint32_t pid)
   static thread_local char out[PATH_MAX];
   snprintf(out, sizeof out, "%s", root.c_str());
   return out;
+}
+
+/* /proc/<pid>/map_files: one entry per file-backed mapping, named "<start>-<end>" in hex as maps
+ * prints the range, listed in address order.  Listing it needs only the ptrace access check an app
+ * passes for its own process; following an entry (readlink, open) needs CAP_CHECKPOINT_RESTORE,
+ * which an app never has, so that is EPERM.  A protector reads the names and compares them with
+ * /proc/self/maps: an empty directory says the kernel hides mappings from the reader.
+ *
+ * The entries come from the same rendering /proc/self/maps answers from, so the two never
+ * disagree.  next() yields one file-backed line at a time. */
+static bool map_files_next(FILE *maps, char *name, size_t name_cap, char *target, size_t target_cap)
+{
+  char line[PATH_MAX + 128];
+  while (fgets(line, sizeof line, maps)) {
+    unsigned long long lo, hi, off, ino;
+    unsigned maj, min;
+    char perm[8];
+    int at = 0;
+    if (sscanf(line, "%llx-%llx %7s %llx %x:%x %llu %n", &lo, &hi, perm, &off, &maj, &min, &ino, &at) < 7)
+      continue;
+    if (!ino) continue;                       /* no struct file behind it: not listed */
+    char *path = line + at;
+    size_t n = strlen(path);
+    while (n && (path[n - 1] == '\n' || path[n - 1] == '\r')) path[--n] = '\0';
+    if (!n) continue;
+    snprintf(name, name_cap, "%llx-%llx", lo, hi);
+    snprintf(target, target_cap, "%s", path);
+    return true;
+  }
+  return false;
+}
+
+static bool guest_map_files_has(const char *name)
+{
+  const char *maps = synth_guest_maps();
+  FILE *f = maps ? fopen(maps, "r") : nullptr;
+  if (!f) return false;
+  char entry[64], target[PATH_MAX];
+  bool found = false;
+  while (!found && map_files_next(f, entry, sizeof entry, target, sizeof target))
+    found = !strcmp(entry, name);
+  fclose(f);
+  return found;
+}
+
+/* The directory is rebuilt at every open, as procfs lists the VMAs at readdir. */
+static const char *synth_guest_map_files_dir(void)
+{
+  static std::mutex mu;
+  static char root[SYNTH_TMP_PATH];
+  std::lock_guard<std::mutex> lk(mu);
+  if (!root[0]) {
+    char directory[4096], tmpl[4096];
+    if (luna_file_temp_directory(directory, sizeof directory) != 0 ||
+        (size_t)snprintf(tmpl, sizeof tmpl, "%s/lunaria-proc-map_files-XXXXXX", directory) >= sizeof tmpl ||
+        !luna_temp_mkdtemp(tmpl, sizeof tmpl))
+      return nullptr;
+    snprintf(root, sizeof root, "%s", tmpl);
+  }
+  if (luna_directory *dir = luna_directory_open(root)) {
+    while (luna_directory_entry *de = luna_directory_read(dir)) {
+      if (de->d_name[0] == '.') continue;
+      char entry[PATH_MAX];
+      snprintf(entry, sizeof entry, "%s/%s", root, de->d_name);
+      (void)luna_file_unlink(entry);
+    }
+    luna_directory_close(dir);
+  }
+  const char *maps = synth_guest_maps();
+  FILE *f = maps ? fopen(maps, "r") : nullptr;
+  if (f) {
+    char name[64], target[PATH_MAX], entry[PATH_MAX];
+    while (map_files_next(f, name, sizeof name, target, sizeof target)) {
+      snprintf(entry, sizeof entry, "%s/%s", root, name);
+      (void)luna_file_symlink(target, entry);
+    }
+    fclose(f);
+  }
+  return root;
 }
 
 /* Backing files belong to the modeled Android principal, not the host user
@@ -26744,7 +27016,8 @@ static int guest_renameat_path(int fromfd, const char *from, int tofd, const cha
  * paths and even absolute filesystem paths before falling through.  Answer those
  * from the staged expansion / OBB zip / guest path map so content is readable. */
 static bool aasset_load_bytes(const char *fname, std::vector<uint8_t> &data,
-                              const char **via_out = nullptr) {
+                              const char **via_out = nullptr,
+                              bool search_loose_files = true) {
   if (!fname || !*fname) return false;
   auto via = [&](const char *tag) {
     if (via_out) *via_out = tag;
@@ -26800,7 +27073,7 @@ static bool aasset_load_bytes(const char *fname, std::vector<uint8_t> &data,
     via("obb");
     return true;
   }
-  if (asset_bridge::files_tree_read(fname, data)) {
+  if (search_loose_files && asset_bridge::files_tree_read(fname, data)) {
     via("files");
     return true;
   }
@@ -26849,20 +27122,16 @@ static bool aasset_resolve_host(const char *fname, std::string &host_out,
   };
   for (int pi = 0; prefixes[pi]; pi++) {
     std::string entry = std::string(prefixes[pi]) + fname;
-    if (const char *hp = arm_exec_apk_entry_path(entry.c_str())) {
-      if (asset_bridge::host_regular_stat(hp, len_out)) {
-        host_out = hp;
-        via("apk");
-        return true;
-      }
-    }
-  }
-  if (const char *hp = arm_exec_apk_entry_path(fname)) {
-    if (asset_bridge::host_regular_stat(hp, len_out)) {
+    if (const char *hp = apk_entry_host_path(entry.c_str(), &len_out)) {
       host_out = hp;
       via("apk");
       return true;
     }
+  }
+  if (const char *hp = apk_entry_host_path(fname, &len_out)) {
+    host_out = hp;
+    via("apk");
+    return true;
   }
   if (asset_bridge::files_tree_resolve(fname, host_out, len_out)) {
     via("files");
@@ -27214,29 +27483,6 @@ static uint32_t jni_arg_word(ArmExecCtx &ctx, std::array<uint64_t,16> &regs, int
   return ctx.mem.read32(regs[3] + (uint32_t)(i * 4));
 }
 
-// Count JNI method arguments from a JNI signature "(...)R".
-static int jni_sig_nargs(const char *sig) {
-  if (!sig || sig[0] != '(') return 0;
-  int n = 0;
-  const char *p = sig + 1;
-  while (*p && *p != ')') {
-    ++n;
-    if (*p == 'L') {
-      while (*p && *p != ';') ++p;
-      if (*p == ';') ++p;
-    } else if (*p == '[') {
-      while (*p == '[') ++p;
-      if (*p == 'L') {
-        while (*p && *p != ';') ++p;
-        if (*p == ';') ++p;
-      } else if (*p) ++p;
-    } else {
-      ++p; /* B C D F I J S Z V */
-    }
-  }
-  return n;
-}
-
 /* Walker for the variadic tail of a Call*Method / NewObject.
  *
  * The arguments have to be read the way the guest ABI laid them out, one
@@ -27344,10 +27590,9 @@ struct JniVaWalker {
 static int jni_marshal_jvalues(ArmExecCtx &ctx, std::array<uint64_t,16> &regs,
                                int variant, const char *sig,
                                jvalue *out, int maxn, unsigned named = 3) {
-  if (!out || maxn <= 0) return 0;
-  int n = jni_sig_nargs(sig);
-  if (n > maxn) n = maxn;
-  if (n <= 0) return 0;
+  if (!out || maxn <= 0 || !sig || sig[0] != '(') return 0;
+  const char *p = sig + 1;
+  if (!*p || *p == ')') return 0;
 
   /* variant 0 = (...), 1 = va_list, 2 = jvalue[].  `named` is how many
    * parameters precede the arguments: env, receiver and methodID (3) for
@@ -27380,25 +27625,16 @@ static int jni_marshal_jvalues(ArmExecCtx &ctx, std::array<uint64_t,16> &regs,
     }
   }
 
-  const char *p = (sig && sig[0] == '(') ? sig + 1 : nullptr;
-  for (int i = 0; i < n; ++i) {
+  int i = 0;
+  for (; i < maxn && *p && *p != ')'; ++i) {
     memset(&out[i], 0, sizeof(jvalue));
-    char kind = 'L';
-    if (p && *p && *p != ')') {
-      if (*p == '[') kind = 'L';
-      else kind = *p;
-      if (*p == 'L') {
-        while (*p && *p != ';') ++p;
-        if (*p == ';') ++p;
-      } else if (*p == '[') {
-        while (*p == '[') ++p;
-        if (*p == 'L') {
-          while (*p && *p != ';') ++p;
-          if (*p == ';') ++p;
-        } else if (*p) ++p;
-      } else {
-        ++p;
-      }
+    const char kind = *p == '[' ? 'L' : *p;
+    while (*p == '[') ++p;
+    if (*p == 'L') {
+      while (*p && *p != ';') ++p;
+      if (*p == ';') ++p;
+    } else if (*p) {
+      ++p;
     }
     if (variant == 2 && arg_ptr) {
       uint32_t lo = ctx.mem.read32(arg_ptr + (uint32_t)(i * 8));
@@ -27451,7 +27687,7 @@ static int jni_marshal_jvalues(ArmExecCtx &ctx, std::array<uint64_t,16> &regs,
       break;
     }
   }
-  return n;
+  return i;
 }
 
 /* Guest buffers handed out by Get<Type>ArrayElements, keyed by the address the
@@ -28689,8 +28925,6 @@ static const std::string &guest_env_initial_block(void) {
 static void guest_env_init_once(void) {
   if (!g_guest_env.empty()) return;
   for (const auto &kv : guest_env_initial()) g_guest_env[kv.first] = kv.second;
-  if (const char *pkg = LUNARIA_ENV("ANDROID_PACKAGE_NAME"))
-    if (*pkg) g_guest_env["ANDROID_PACKAGE_NAME"] = pkg;
 }
 
 extern "C" const char *arm_exec_guest_getenv(const char *name) {
@@ -28817,6 +29051,35 @@ static GuestVA guest_env_value_va(ArmExecCtx &ctx, const char *name) {
   return sit->second + (GuestVA)it->first.size() + 1u;   /* past the '=' */
 }
 
+/* A /proc file the guest stats is backed by a real file the emulator wrote, but procfs
+ * reports every such file as an empty, read-only regular file on the anonymous proc
+ * device: st_size 0 and st_blocks 0, because the content is generated on read.  A guest
+ * that sizes a buffer from fstat() or tells a real maps/status from a copy by its size
+ * reads the backing file's byte count otherwise. */
+static void guest_procfs_stat(const char *host_path, luna_file_info *st)
+{
+  char guest[PATH_MAX];
+  /* The emulator writes /proc files either to a named backing file (synthetic_proc_name) or,
+   * for the per-task ones, to a memfd it names "lunaria-proc". */
+  if (!host_path || (st->mode & 0170000u) != 0100000u ||
+      (!synthetic_proc_name(host_path, guest, sizeof guest) &&
+       strncmp(host_path, "/memfd:lunaria-proc", 19) != 0))
+    return;
+  st->device = 4;
+  st->mode = 0100444u;
+  st->links = 1;
+  st->size = 0;
+  st->blocks = 0;
+  st->block_size = 1024;
+  /* procfs owns a task's files by the task's own credentials while the task is dumpable, and by root once
+   * PR_SET_DUMPABLE(0) (or a setuid) has made it not.  The backing file belongs to whoever wrote it, which
+   * differs per file (the maps text and the memfd of status disagree), and no /proc file of one process is
+   * owned by two different users. */
+  const bool dumpable = guest_dumpable_load(guest_pid()) != 0;
+  st->uid = dumpable ? (uint32_t)arm_exec_guest_uid() : 0u;
+  st->gid = dumpable ? (uint32_t)arm_exec_guest_uid() : 0u;
+}
+
 /* A host filesystem can wait on a device. Keep guest memory protected, but
  * let other guest threads run while obtaining metadata. errno belongs to
  * the host operation, not to the lock reacquisition. */
@@ -28846,6 +29109,7 @@ static int host_file_infoat_unlocked(int fd, const char *path,
   const int rc = luna_file_infoat(fd, name, info, flags);
   const int error = errno;
   arm_lock_relock(depth);
+  if (rc == 0) guest_procfs_stat(name, info);
   errno = error;
   return rc;
 }
@@ -28856,6 +29120,10 @@ static int host_file_fd_info_unlocked(int fd, luna_file_info *info)
   const int rc = luna_file_fd_info(fd, info);
   const int error = errno;
   arm_lock_relock(depth);
+  if (rc == 0) {
+    char host[PATH_MAX];
+    if (luna_os_fd_path(fd, host, sizeof host) == 0) guest_procfs_stat(host, info);
+  }
   errno = error;
   return rc;
 }
@@ -30025,6 +30293,9 @@ struct FdWaitALooperCtx {
   bool is64;
   uint32_t self_tid;
 };
+/* The readiness callback uses zero for an unfinished wait. Android accepts
+ * zero as an ALooper identifier, so encode it until the wait completes. */
+enum { FD_WAIT_ALOOPER_IDENT_ZERO = INT_MIN };
 static int fd_wait_alooper_ready(void *vp);
 static int fd_wait_alooper_expire(void *vp) {
   auto *c = static_cast<FdWaitALooperCtx *>(vp);
@@ -30252,13 +30523,14 @@ static int fd_wait_alooper_ready(void *vp) {
     const ALooperFd &e = g_alooper_fds[i];
     if (e.fd < 0) continue;
     if (e.looper && e.looper != my_looper) continue;
-    pfds[np] = luna_pollfd_make(e.fd, (short)(e.events & 0xffffu));
+    pfds[np] = luna_pollfd_make(e.fd, e.poll_events);
     idx[np] = (int)i;
     ++np;
   }
   if (np && luna_socket_poll(pfds, np, 0) > 0) {
     for (size_t i = 0; i < np; ++i) {
-      if (!pfds[i].revents) continue;
+      const uint32_t events = alooper_guest_events(pfds[i].revents);
+      if (!events) continue;
       const ALooperFd &e = g_alooper_fds[idx[i]];
       /* A descriptor registered with a callback is answered by running
        * that callback, and this is the scheduler's wake path -- no
@@ -30269,14 +30541,12 @@ static int fd_wait_alooper_ready(void *vp) {
        * when none had. */
       if (e.callback) return -1; /* ALOOPER_POLL_WAKE */
       if (c->out_fd) c->mem->write32(c->out_fd, (uint32_t)e.fd);
-      if (c->out_ev)
-        c->mem->write32(c->out_ev,
-                        (uint32_t)(unsigned short)pfds[i].revents);
+      if (c->out_ev) c->mem->write32(c->out_ev, events);
       if (c->out_data) {
         if (c->is64) std::memcpy(c->mem->ptr(c->out_data), &e.data, 8);
         else c->mem->write32(c->out_data, (uint32_t)e.data);
       }
-      return e.ident ? e.ident : -2;
+      return e.ident ? e.ident : FD_WAIT_ALOOPER_IDENT_ZERO;
     }
   }
   if (alooper_wake_take(c->self_tid)) return -1;  /* ALOOPER_POLL_WAKE */
@@ -30581,7 +30851,7 @@ static void fd_deadline_republish(void)
       if (!fd_monitor_append(&fds, &count, &capacity, &wp, 1)) collected = false;
       for (const ALooperFd &e : g_alooper_fds) {
         if (e.fd < 0 || (e.looper && e.looper != my_looper)) continue;
-        struct pollfd p = luna_pollfd_make(e.fd, (short)(e.events & 0xffffu));
+        struct pollfd p = luna_pollfd_make(e.fd, e.poll_events);
         if (!fd_monitor_append(&fds, &count, &capacity, &p, 1)) collected = false;
       }
     } else {
@@ -30593,7 +30863,7 @@ static void fd_deadline_republish(void)
     const uint32_t looper=ARM_ALOOPER_BASE+wait.first;
     for(const ALooperFd &e:g_alooper_fds) {
       if(e.fd<0 || !e.callback || e.looper!=looper)continue;
-      struct pollfd p=luna_pollfd_make(e.fd,(short)(e.events&0xffffu));
+      struct pollfd p=luna_pollfd_make(e.fd,e.poll_events);
       if(!fd_monitor_append(&fds,&count,&capacity,&p,1))collected=false;
     }
   }
@@ -30627,24 +30897,6 @@ static bool fd_try_complete(ArmExecCtx &ctx, ArmThread &t)
     return true;
   }
   int rc = wit->second.ready ? wit->second.ready(wit->second.ctx) : 0;
-  /* The revents the guest will read, captured before the wait record goes
-   * away: "poll said ready" and "poll said the right thing" are different
-   * claims, and only the second one makes the guest act. */
-  char rv_seen[128] = "";
-  if (rc > 0 && wit->second.ready == guest_net::fd_wait_poll_ready) {
-    const auto *pc = static_cast<const guest_net::FdWaitPollCtx *>(wit->second.ctx);
-    size_t used = 0;
-    for (uint32_t i = 0; i < pc->n && i < 6 && used + 32 < sizeof rv_seen;
-         ++i) {
-      const uint32_t w = ctx.mem.read32(pc->fds + (GuestVA)i * 8u + 4u);
-      used += (size_t)snprintf(rv_seen + used, sizeof rv_seen - used,
-                               " %d/ev=0x%x/rv=0x%x",
-                               (int)ctx.mem.read32(pc->fds +
-                                 (GuestVA)i * 8u),
-                               (unsigned)(w & 0xffffu),
-                               (unsigned)(w >> 16));
-    }
-  }
   const bool timed_out =
     rc == 0 && wit->second.deadline_ms >= 0 &&
     guest_net::now_ms() >= wit->second.deadline_ms;
@@ -30664,13 +30916,15 @@ static bool fd_try_complete(ArmExecCtx &ctx, ArmThread &t)
               t.id, wit->second.what,
               (long long)(waited / 1000),
               (unsigned long long)wit->second.polls,
-              rv_seen[0] ? rv_seen : wit->second.fds.c_str(),
+              wit->second.fds.c_str(),
               (long long)wit->second.deadline_ms,
               (long long)now,
               (unsigned long long)ndk_choreo_looper_due_ns(t.id));
     }
     return false;
   }
+  if (rc == guest_net::FD_WAIT_ALOOPER_IDENT_ZERO &&
+      wit->second.ready == guest_net::fd_wait_alooper_ready) rc = 0;
   /* How a descriptor wait ended.  A guest that polls, is told nothing, and
    * walks away from an address that was reachable is the failure this is
    * here to explain: "ready" and "timed out" and "woken with nothing" are
@@ -30698,7 +30952,7 @@ static bool fd_try_complete(ArmExecCtx &ctx, ArmThread &t)
     guest_net::g_fd_waits.erase(wit);
     t.waiting_fds = false;
   } else {
-    if (rc == 0 && wit->second.expire) rc = wit->second.expire(wit->second.ctx);
+    if (timed_out && wit->second.expire) rc = wit->second.expire(wit->second.ctx);
     if (wit->second.raw) {
       t.regs[0]   = (uint32_t)rc;
       t.regs64[0] = (uint64_t)(uint32_t)rc;
@@ -30718,13 +30972,13 @@ static bool fd_try_complete(ArmExecCtx &ctx, ArmThread &t)
       t.waiting_fds = false;
     }
   }
-  fd_deadline_republish();
   return true;
 }
 
-static void fd_wake_all_ready(ArmExecCtx &ctx, bool fallback_only)
+static bool fd_wake_all_ready(ArmExecCtx &ctx, bool fallback_only)
 {
-  if (guest_net::g_fd_waits.empty()) return;
+  if (guest_net::g_fd_waits.empty()) return false;
+  bool completed = false;
   std::vector<uint32_t> tids;
   tids.reserve(guest_net::g_fd_waits.size());
   for (const auto &kv : guest_net::g_fd_waits)
@@ -30733,10 +30987,14 @@ static void fd_wake_all_ready(ArmExecCtx &ctx, bool fallback_only)
     ArmThread *tp = thread_slot_by_tid(tid);
     if (!tp || tp->finished || tp->running || !tp->waiting_fds) continue;
     if (!fd_try_complete(ctx, *tp)) continue;
+    completed = true;
     g_in_wait_poll[tid] = false;
     tp->io_ready = true;
     thread_mark_ready(tid);
   }
+  /* Publish once after the batch has removed all its completed waiters. */
+  if (completed) fd_deadline_republish();
+  return completed;
 }
 
 /* A regular file is poll-readable even while its pages are still on disk.
@@ -31361,6 +31619,92 @@ static bool guest_ptrace_traceme_start(uint32_t pid)
   return true;
 }
 
+/* Who traces whom, as /proc/<pid>/status shows it (TracerPid).  A protector's tracer is a host
+ * fork child, and the tracee reads its own status from another process, so the record lives in
+ * a page both share: created before the first fork() and inherited by the child.  A tracer that
+ * has died no longer traces (the kernel detaches its tracees on exit). */
+#define GUEST_TRACER_SLOTS 16u
+struct GuestTracerSlot {
+  std::atomic<uint32_t> tracee;       /* guest pid, 0 when the slot is free */
+  std::atomic<uint32_t> tracer;       /* guest pid of the tracer */
+  std::atomic<int32_t>  tracer_host;  /* host pid of the tracer, to see whether it is still there */
+};
+
+static GuestTracerSlot *guest_tracer_slots(void)
+{
+#ifdef _WIN32
+  return nullptr;
+#else
+  static GuestTracerSlot *slots = [] {
+    void *p = mmap(NULL, sizeof(GuestTracerSlot) * GUEST_TRACER_SLOTS, PROT_READ | PROT_WRITE,
+                   MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    return p == MAP_FAILED ? nullptr : static_cast<GuestTracerSlot *>(p);
+  }();
+  return slots;
+#endif
+}
+
+#ifndef _WIN32
+static bool host_process_alive(pid_t host)
+{
+  char path[64], line[512];
+  snprintf(path, sizeof path, "/proc/%d/stat", (int)host);
+  FILE *f = fopen(path, "r");
+  if (!f) return false;
+  char state = 0;
+  if (fgets(line, sizeof line, f)) {
+    const char *close = strrchr(line, ')');
+    if (close && close[1] == ' ') state = close[2];
+  }
+  fclose(f);
+  return state && state != 'Z' && state != 'X';
+}
+#endif
+
+static uint32_t guest_tracer_of(uint32_t pid)
+{
+  GuestTracerSlot *slots = guest_tracer_slots();
+  if (LUNARIA_ENV("LUNARIA_TRACE_PROC")) fprintf(stderr, "[proc-status] tracer_of(%u) slots=%p\n", pid, (void*)slots);
+  if (!slots) return 0;
+#ifndef _WIN32
+  for (unsigned i = 0; i < GUEST_TRACER_SLOTS; ++i) {
+    if (slots[i].tracee.load() != pid) continue;
+    if (host_process_alive((pid_t)slots[i].tracer_host.load())) {
+      if (LUNARIA_ENV("LUNARIA_TRACE_PROC"))
+        fprintf(stderr, "[proc-status] pid %u is traced by %u\n", pid, slots[i].tracer.load());
+      return slots[i].tracer.load();
+    }
+    slots[i].tracee.store(0);
+  }
+#endif
+  return 0;
+}
+
+static void guest_tracer_set(uint32_t tracee, uint32_t tracer, pid_t tracer_host)
+{
+  GuestTracerSlot *slots = guest_tracer_slots();
+  if (LUNARIA_ENV("LUNARIA_TRACE_PROC")) fprintf(stderr, "[proc-status] tracer_set(%u by %u)\n", tracee, tracer);
+  if (!slots) return;
+  for (unsigned i = 0; i < GUEST_TRACER_SLOTS; ++i) {
+    uint32_t free_slot = 0;
+    if (slots[i].tracee.compare_exchange_strong(free_slot, tracee)) {
+      slots[i].tracer.store(tracer);
+      slots[i].tracer_host.store((int32_t)tracer_host);
+      return;
+    }
+  }
+}
+
+static void guest_tracer_clear(uint32_t tracee)
+{
+  GuestTracerSlot *slots = guest_tracer_slots();
+  if (!slots) return;
+  for (unsigned i = 0; i < GUEST_TRACER_SLOTS; ++i) {
+    uint32_t expect = tracee;
+    slots[i].tracee.compare_exchange_strong(expect, 0);
+  }
+}
+
 /* ptrace(request, pid, addr, data) for the one tracer/tracee pair a protector builds: a process and
  * the host child it forked (or that child and its parent).  The kernel's rules, in the part that
  * matters here: a process cannot trace itself (EPERM), a pid that is nobody's is ESRCH, a tracee has
@@ -31463,6 +31807,7 @@ static int64_t guest_ptrace(int64_t request, int64_t pid, uint64_t addr, uint64_
       return -EPERM;
     g_guest_ptrace_stop_seen[g_guest_ptrace_tracee_count] = false;
     g_guest_ptrace_tracees[g_guest_ptrace_tracee_count++] = (uint32_t)pid;
+    guest_tracer_set((uint32_t)pid, guest_pid(), getpid());
     if (request == T_ATTACH && kill(host, SIGSTOP)) return -errno;
     return 0;
   }
@@ -31474,6 +31819,7 @@ static int64_t guest_ptrace(int64_t request, int64_t pid, uint64_t addr, uint64_
   }
   if (request == T_CONT || request == T_DETACH) {
     if (request == T_DETACH) {
+      guest_tracer_clear((uint32_t)pid);
       unsigned i;
       for (i = 0; i < g_guest_ptrace_tracee_count; ++i)
         if (g_guest_ptrace_tracees[i] == (uint32_t)pid) {
@@ -31516,7 +31862,7 @@ static void fd_service_ready(bool monitor_event)
       const uint32_t looper=ARM_ALOOPER_BASE+it->first;
       for(const ALooperFd &e:g_alooper_fds) {
         if(e.fd<0 || !e.callback || e.looper!=looper)continue;
-        struct pollfd fd=luna_pollfd_make(e.fd,(short)(e.events&0xffffu));
+        struct pollfd fd=luna_pollfd_make(e.fd,e.poll_events);
         if(luna_socket_poll(&fd,1,0)>0 && fd.revents) {ready=true;break;}
       }
       if(!ready) {++it;continue;}
@@ -31525,8 +31871,9 @@ static void fd_service_ready(bool monitor_event)
       changed=true;
     }
     if(changed)g_java_looper_wait_count.store(g_java_looper_waits.size(),std::memory_order_release);
-    fd_wake_all_ready(*g_ctx, !monitor_event);
-    if (monitor_event || changed) fd_deadline_republish();
+    const bool updated = fd_wake_all_ready(*g_ctx, !monitor_event);
+    /* One-shot events still need rearming when no guest wait completed. */
+    if (!updated && (monitor_event || changed)) fd_deadline_republish();
   }
 }
 
@@ -31798,7 +32145,7 @@ static void sleep_heap_wake_due(void)
     }
 
     tp->sleep_until_ns = 0;
-    {
+    if (slice_report_interval() > 0.0 || LUNARIA_ENV("LUNARIA_TRACE_PROCESS")) {
       const uint64_t late = now > e.deadline_ns ? now - e.deadline_ns : 0;
       g_sleep_late_ns.fetch_add(late, std::memory_order_relaxed);
       g_sleep_wakes.fetch_add(1, std::memory_order_relaxed);
@@ -32458,8 +32805,8 @@ static bool svc_lockfree_compute(uint32_t no) {
      * svc1482/1483 for most of the post-title window while every other engine
      * waited). */
     for (uint32_t n : {SVC_UE_STRICMP, SVC_UE_STRNICMP, SVC_UE_FINDCHAR,
-                       SVC_UE_REPLACE_INLINE, SVC_UE_UTF8_TO_TCHAR,
-                       SVC_UXCSV_FETCHROW, SVC_UE_REWARD_ARRAY_FIND, SVC_UE_TREE_FSTRING_FIND,
+                       SVC_UE_REPLACE_INLINE, SVC_UE_UTF8_TO_TCHAR, SVC_UE_TCHAR_TO_UTF8,
+                       SVC_UXCSV_FETCHROW, SVC_UE_REWARD_ARRAY_FIND, SVC_UE_TREE_FSTRING_FIND, SVC_UE_MULTIFIND_CHAIN,
                        SVC_UE_SLEEP_MGR_CAPTURE, SVC_UE_SYSMSG_SLEEP_DROP,
                        SVC_UE_MOUNT_ROOT_SCAN, SVC_UE_NEWFILE_SKIP, SVC_UE_KNOWNMISSING_NOTE,
                        /* The plate reverb's LFO is the same class: it
@@ -32702,10 +33049,10 @@ static void svc_info_build(void)
    * there must be listed here, or it is never reached. */
   for (uint32_t no : {
          SVC_FAES_DECRYPT, SVC_FSHA1_HASHBUFFER,
-         SVC_UE_STRICMP, SVC_UE_STRNICMP, SVC_UXCSV_FETCHROW, SVC_UE_REWARD_ARRAY_FIND, SVC_UE_TREE_FSTRING_FIND,
+         SVC_UE_STRICMP, SVC_UE_STRNICMP, SVC_UXCSV_FETCHROW, SVC_UE_REWARD_ARRAY_FIND, SVC_UE_TREE_FSTRING_FIND, SVC_UE_MULTIFIND_CHAIN,
          SVC_UE_SLEEP_MGR_CAPTURE, SVC_UE_SYSMSG_SLEEP_DROP, SVC_UE_MOUNT_ROOT_SCAN,
          SVC_UE_NEWFILE_SKIP, SVC_UE_KNOWNMISSING_NOTE,
-         SVC_UE_UTF8_TO_TCHAR, SVC_UE_REPLACE_INLINE,
+         SVC_UE_UTF8_TO_TCHAR, SVC_UE_TCHAR_TO_UTF8, SVC_UE_REPLACE_INLINE,
          SVC_UE_FINDCHAR, SVC_DES_NCBC, SVC_DES_EDE3_CBC,
          SVC_CITYHASH64, SVC_CITYHASH32, SVC_UE_PLATE_LFO,
          SVC_STB_VORBIS_INFO, SVC_STB_VORBIS_READ
@@ -33213,7 +33560,7 @@ static int a64_guest_mprotect(ArmExecCtx *ctx, GuestVA address,
   length = end - first;
   bool code_changed = false;
   if (length && a64_map_set_prot(address, address + length, prot, &code_changed)) return -1;
-  if (length && (code_changed || (prot & 4u))) {
+  if (length && code_changed) {
     GuestVA va = a64_mapping_va(address);
     a64_invalidate_main_jit(*ctx, va, (size_t)length);
     a64_invalidate_engines(va, (size_t)length);
@@ -35831,6 +36178,24 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
       ret64(result<0 ? (uint64_t)guest_syscall_errno(error) : (uint64_t)result);
       break;
     }
+    if (nr == (ctx.is_arm64 ? 67u : 180u)) { /* __NR_pread64 */
+      const int fd = child_fd_get(g_current_tid, (int)(int32_t)argp(0));
+      const GuestVA dst = argp(1);
+      const size_t count = (size_t)argp(2);
+      ssize_t result;
+      if (ctx.is_arm64) {
+        result = a64_guest_pread(ctx.mem, dst, count, fd, (int64_t)argp(3));
+      } else {
+        /* ARM EABI pads r3 and puts the signed 64-bit offset in r4:r5. */
+        const int64_t offset = (int64_t)((uint64_t)(uint32_t)regs[4] |
+                                        ((uint64_t)(uint32_t)regs[5] << 32));
+        void *buffer = dst ? ctx.mem.ptr((uint32_t)dst) : nullptr;
+        ArmLockDropped unlocked;
+        result = luna_file_pread(fd, buffer, count, offset);
+      }
+      ret64(result < 0 ? (uint64_t)guest_syscall_errno(errno) : (uint64_t)result);
+      break;
+    }
     /* The cases below are numbered for AArch64.  An ARM EABI program
      * reaches the same file operations under its own numbers (read is 3
      * there, 63 on A64, where A32 63 is dup2); they are mapped onto the
@@ -35864,6 +36229,16 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
     }
     if (nr == (ctx.is_arm64 ? 205u : 287u)) {
       raw_via_libc(SVC_NET_GETPEERNAME);
+      break;
+    }
+    /* statfs/fstatfs: the kernel's own struct statfs, which is what the libc entry points
+     * answer too.  A raw caller reads the filesystem type of what it just opened. */
+    if (ctx.is_arm64 && (nr == 43u || nr == 44u)) {
+      raw_via_libc(nr == 43u ? SVC_STATFS : SVC_FSTATFS);
+      break;
+    }
+    if (nr == (ctx.is_arm64 ? 49u : 12u)) {
+      raw_via_libc(SVC_CHDIR);
       break;
     }
     if (nr == (ctx.is_arm64 ? 50u : 133u)) {
@@ -39778,15 +40153,15 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
       for (const char *name : {
              "GErrorHist", "GErrorExceptionDescription"
            }) {
-        auto it = g_exported_syms64.find(name);
-        if (it == g_exported_syms64.end()) continue;
+        const GuestVA address = ln64_export_address(LN64_EXPORT_ARM64, name);
+        if (!address) continue;
         std::string text;
-        if (utf16_at(it->second, text))
+        if (utf16_at(address, text))
           fprintf(stderr, "[arm_jni] %s@0x%llx = \"%.2000s\"\n",
-                  name, (unsigned long long)it->second, text.c_str());
+                  name, (unsigned long long)address, text.c_str());
         else
           fprintf(stderr, "[arm_jni] %s@0x%llx is empty\n",
-                  name, (unsigned long long)it->second);
+                  name, (unsigned long long)address);
       }
       for (size_t i = 0; i < 31; ++i) {
         const GuestVA value = g_svc_jit64->GetRegister(i);
@@ -40437,10 +40812,11 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
   }
 
   // 144: GetStaticFieldID
-  case 144:
-    RET_OBJ(jvm->native.GetStaticFieldID(env, AS_CLASS(r1),
-                                         ARM_STR(r2), ARM_STR(r3)));
+  case 144: {
+    auto fid = jvm->native.GetStaticFieldID(env, AS_CLASS(r1), ARM_STR(r2), ARM_STR(r3));
+    RET_OBJ(fid);
     break;
+  }
 
   // 145-162: GetStatic/SetStaticXxxField
   case 145:
@@ -42744,7 +43120,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
   case SVC_ALOOPER_FORTHREAD:
     if (!g_alooper_prepared.count(g_current_tid)) {
       static int ft_log = 0;
-      if (ft_log++ < 16)
+      if (LUNARIA_ENV("LUNARIA_TRACE_CHOREO") && ft_log++ < 16)
         fprintf(stderr, "[alooper] forThread tid=%u -> NULL "
                         "(no looper prepared on this thread)\n", g_current_tid);
       ret32(0);
@@ -42761,8 +43137,9 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
     const bool poll_all = (svc_no == SVC_ALOOPER_POLLALL);
     g_alooper_prepared.insert(g_current_tid);
     int32_t timeout_ms = (int32_t)r0;
+    static const bool trace_looper = LUNARIA_ENV("LUNARIA_TRACE_CHOREO") != nullptr;
     static uint32_t alooper_poll_count = 0;
-    if (alooper_poll_count++ < 8)
+    if (trace_looper && alooper_poll_count++ < 8)
       fprintf(stderr, "[alooper] pollOnce/All timeout=%d fds=%zu tid=%u #%u\n",
               timeout_ms, g_alooper_fds.size(), g_current_tid, alooper_poll_count - 1);
 
@@ -42785,7 +43162,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
           ctx.mem.write32(r3, (uint32_t)e.data);
       }
       static int n = 0;
-      if (n++ < 20)
+      if (trace_looper && n++ < 20)
         fprintf(stderr, "[alooper] deliver ident=%d fd=%d events=0x%x "
                         "data=0x%llx tid=%u\n",
                 e.ident, e.fd, revents,
@@ -42822,8 +43199,9 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
           return x.fd == fd;
         }),
         g_alooper_fds.end());
-        fprintf(stderr, "[alooper] callback for fd=%d returned 0 — "
-                        "unregistered (n=%zu)\n", fd, g_alooper_fds.size());
+        if (trace_looper)
+          fprintf(stderr, "[alooper] callback for fd=%d returned 0 — "
+                          "unregistered (n=%zu)\n", fd, g_alooper_fds.size());
       }
       return true;
     };
@@ -42850,11 +43228,10 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
       for (const auto &e : snapshot) {
         if (e.fd < 0) continue;
         if (e.looper && e.looper != my_looper) continue;
-        /* ALOOPER_EVENT_* are the poll(2) bits, so the mask goes
-         * straight through; ERROR and HANGUP always report. */
-        struct pollfd pfd = luna_pollfd_make(e.fd, (short)(e.events & 0xffffu));
-        if (luna_socket_poll(&pfd, 1, 0) <= 0 || !pfd.revents) continue;
-        const uint32_t revents = (uint32_t)(unsigned short)pfd.revents;
+        struct pollfd pfd = luna_pollfd_make(e.fd, e.poll_events);
+        if (luna_socket_poll(&pfd, 1, 0) <= 0) continue;
+        const uint32_t revents = alooper_guest_events(pfd.revents);
+        if (!revents) continue;
         if (e.callback) {
           run_callback(e, revents);
           if (r1) ctx.mem.write32(r1, (uint32_t)e.fd);
@@ -42905,7 +43282,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
         if (alooper_deadline < 0 || choreo_ms < alooper_deadline)
           alooper_deadline = choreo_ms;
         static uint32_t park_choreo_logs;
-        if (park_choreo_logs++ < 32)
+        if (trace_looper && park_choreo_logs++ < 32)
           fprintf(stderr, "[alooper] park tid=%u choreo_deadline_in=%lldms "
                           "timeout=%d q_due=%llu\n",
                   self_tid,
@@ -42919,7 +43296,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
          * Filter ahead of RHI (signal with no waiter) and freezes
          * present. */
         static uint32_t park_empty_logs;
-        if (park_empty_logs++ < 16)
+        if (trace_looper && park_empty_logs++ < 16)
           fprintf(stderr, "[alooper] park tid=%u timeout=%d with no "
                           "queued choreographer callback\n",
                   self_tid, timeout_ms);
@@ -42948,7 +43325,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
      * contract instead of inferred from an aggregate lock profile. */
     {
       static unsigned fallback_reports;
-      if (fallback_reports++ < 16)
+      if (trace_looper && fallback_reports++ < 16)
         fprintf(stderr,
                 "[alooper] cannot park: timeout=%d tid=%u "
                 "ctx_cb=%d cb_depth=%d slice_depth=%d "
@@ -43265,7 +43642,6 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
       break;
     }
     if (callback) ident = -2 /* ALOOPER_POLL_CALLBACK */;
-    if (!events) events = 1 /* ALOOPER_EVENT_INPUT */;
 
     /* Re-registering a descriptor replaces the old registration. */
     g_alooper_fds.erase(
@@ -43279,12 +43655,13 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
     ALooperFd e;
     e.fd = fd;
     e.ident = ident;
-    e.events = events;
+    e.poll_events = alooper_poll_events(events);
     e.callback = callback;
     e.data = data;
     e.looper = looper;
     g_alooper_fds.push_back(e);
-    fprintf(stderr, "[alooper] addFd fd=%d ident=%d events=0x%x "
+    if (LUNARIA_ENV("LUNARIA_TRACE_CHOREO"))
+      fprintf(stderr, "[alooper] addFd fd=%d ident=%d events=0x%x "
                     "callback=0x%llx data=0x%llx (n=%zu)\n",
             fd, ident, events, (unsigned long long)callback,
             (unsigned long long)data, g_alooper_fds.size());
@@ -43304,7 +43681,8 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
     }),
     g_alooper_fds.end());
     const bool removed = g_alooper_fds.size() != before;
-    fprintf(stderr, "[alooper] removeFd fd=%d -> %d (n=%zu)\n",
+    if (LUNARIA_ENV("LUNARIA_TRACE_CHOREO"))
+      fprintf(stderr, "[alooper] removeFd fd=%d -> %d (n=%zu)\n",
             fd, removed ? 1 : 0, g_alooper_fds.size());
     fd_deadline_republish();
     ret32(removed ? 1u : 0u);
@@ -43937,13 +44315,6 @@ aaudio_write_retry:
                 svc_no == SVC_EGL_SWAP_DAMAGE ? "WithDamage" : "",
                 (unsigned long long)n, g_current_tid, g_egl_dpy != EGL_NO_DISPLAY);
       ++n;
-    } else {
-      static uint64_t n = 0;
-      if (n < 5)
-        fprintf(stderr, "[egl] ARM eglSwapBuffers%s called tid=%u #%llu egl_ready=%d\n",
-                svc_no == SVC_EGL_SWAP_DAMAGE ? "WithDamage" : "",
-                g_current_tid, (unsigned long long)n, g_egl_dpy != EGL_NO_DISPLAY);
-      ++n;
     }
     if (g_egl_dpy == EGL_NO_DISPLAY || g_egl_surf == EGL_NO_SURFACE || g_egl_ctx == EGL_NO_CONTEXT) {
       // No real EGL context — return failure so Unity initializes EGL
@@ -43953,7 +44324,7 @@ aaudio_write_retry:
     // Present always needs the window surface current on this context.
     egl_ensure_window_surface_current();
     poll_glfw_events();
-    if (g_guest_egl_swap_count <= 2)
+    if (g_guest_egl_swap_count <= 2 && LUNARIA_ENV("LUNARIA_GL_PRESENT_SAMPLE"))
       gl_sample_fbos_at_present();
     /* Present, and everything the emulator composites into it, is host GL and
      * nothing else. The present itself blocks until the compositor hands back a
@@ -43968,7 +44339,8 @@ aaudio_write_retry:
      * thread is here, so no other engine can issue a GL call while the lock is
      * down. */
     EGLBoolean ok;
-    const uint64_t swap_t0 = host_mono_ns();
+    static const bool trace_swap = LUNARIA_ENV("LUNARIA_TRACE_SWAP") != nullptr;
+    const uint64_t swap_t0 = trace_swap ? host_mono_ns() : 0;
     {
       unsigned swap_depth = arm_lock_unlock_all();
       if (luna_comp_active()) {
@@ -43993,8 +44365,7 @@ aaudio_write_retry:
       arm_lock_relock(swap_depth);
     }
     if (ok) egl_on_swap_complete();
-    {
-
+    if (trace_swap) {
       static uint64_t last_draw = 0, last_clear = 0, sn = 0;
       /* How long the present call itself held the thread, and the time from one
        * swap to the next, per 50 swaps: a frame is either spent here (the host
@@ -44004,7 +44375,7 @@ aaudio_write_retry:
       in_swap_ns += swap_t1 - swap_t0;
       if (last_swap_end) period_ns += swap_t1 - last_swap_end;
       last_swap_end = swap_t1;
-      if (LUNARIA_ENV("LUNARIA_TRACE_SWAP") && sn && (sn % 50) == 0) {
+      if ((sn + 1) % 50 == 0) {
         fprintf(stderr, "[swap-time] tid=%u: %.2f ms in the present call, "
                         "%.2f ms between swaps (avg of 50)\n", g_current_tid,
                 (double)in_swap_ns / 50e6, (double)period_ns / 50e6);
@@ -45382,7 +45753,7 @@ aaudio_write_retry:
     if (r1 == 0u)
       egl_ensure_window_surface_current();
     if (pfn_glBindFramebuffer) pfn_glBindFramebuffer((GLenum)r0,(GLuint)r1);
-    {
+    if (LUNARIA_ENV("LUNARIA_TRACE_GL")) {
       static int n0 = 0, nz = 0;
       if (r1 == 0u && n0++ < 16)
         fprintf(stderr, "[gl] BindFramebuffer tgt=0x%" PRIx64 " fb=0 tid=%u\n",
@@ -45409,7 +45780,7 @@ aaudio_write_retry:
     GLenum st = pfn_glCheckFramebufferStatus
                 ? pfn_glCheckFramebufferStatus((GLenum)r0) : 0x8CD5u;
     static int n = 0;
-    if (st != 0x8CD5u && n++ < 16) { /* not GL_FRAMEBUFFER_COMPLETE */
+    if (st != 0x8CD5u && LUNARIA_ENV("LUNARIA_TRACE_GL") && n++ < 16) {
       GLint fbo = 0, tex = 0, rb = 0;
       if (pfn_glGetIntegerv) {
         pfn_glGetIntegerv(0x8CA6 /* GL_FRAMEBUFFER_BINDING */, &fbo);
@@ -45427,23 +45798,27 @@ aaudio_write_retry:
     if (pfn_glFramebufferTexture2D) {
       GLint level = (GLint)(ctx.is_arm64 ? regs[4]
                             : ctx.mem.read32(regs[13]));
+      static const bool trace = LUNARIA_ENV("LUNARIA_TRACE_GL") != nullptr;
       static int n = 0;
+      const bool sample = trace && n < 40;
       GLint bound = 0;
-      if (pfn_glGetIntegerv) pfn_glGetIntegerv(0x8CA6, &bound);
-      GLsizei tw = 0, th = 0;
-      auto ts = g_gl_tex_size.find((GLuint)r3);
-      if (ts != g_gl_tex_size.end()) {
-        tw = ts->second.first;
-        th = ts->second.second;
-      }
-      if (n++ < 40)
+      if (sample) {
+        ++n;
+        if (pfn_glGetIntegerv) pfn_glGetIntegerv(0x8CA6, &bound);
+        GLsizei tw = 0, th = 0;
+        const auto ts = g_gl_tex_size.find((GLuint)r3);
+        if (ts != g_gl_tex_size.end()) {
+          tw = ts->second.first;
+          th = ts->second.second;
+        }
         fprintf(stderr, "[gl] FramebufferTexture2D tgt=0x%" PRIx64 " att=0x%" PRIx64 " "
                         "textgt=0x%" PRIx64 " tex=%" PRIu64 " lvl=%d bound_fb=%d size=%dx%d\n",
                 r0, r1, r2, r3, (int)level, bound, (int)tw, (int)th);
+      }
       pfn_glFramebufferTexture2D((GLenum)r0,(GLenum)r1,(GLenum)r2,(GLuint)r3,level);
       if (r1 >= 0x8CE0u && r1 <= 0x8CE7u)
         lunaria_note_color_tex((GLuint)r3);
-      if (g_guest_egl_swap_count <= 1 && pfn_glCheckFramebufferStatus &&
+      if (sample && g_guest_egl_swap_count <= 1 && pfn_glCheckFramebufferStatus &&
           n <= 24) {
         GLenum st = pfn_glCheckFramebufferStatus((GLenum)r0);
         if (st != 0x8CD5u)
@@ -46040,9 +46415,9 @@ aaudio_write_retry:
     }
     // A64 diagnosis: composite pass (count=3 -> default FB) sometimes loses to DEPTH_TEST when ClearDepthf hard-float is wrong.
     {
-      GLint fbo_before = -1, depth_on = 0, dfunc = 0;
-      if (g_gl_draw_count <= 6 && pfn_glGetIntegerv) {
-        pfn_glGetIntegerv(0x8CA6, &fbo_before);
+      GLint depth_on = 0, dfunc = 0;
+      const bool trace_draw = gldraw_traced();
+      if (trace_draw && g_gl_draw_count <= 6 && pfn_glGetIntegerv) {
         pfn_glGetIntegerv(0x0B71 /* GL_DEPTH_TEST */, &depth_on);
         pfn_glGetIntegerv(0x0B74 /* GL_DEPTH_FUNC */, &dfunc);
       }
@@ -46085,7 +46460,7 @@ aaudio_write_retry:
       gl_draw_census("DrawElements", (GLenum)r0, (GLsizei)r1);
       gl_trace_fb0_draw("DrawElements", (GLenum)r0, (GLsizei)r1);
       gl_dump_fb0_ui_draw((GLsizei)r1);
-      if (g_guest_egl_swap_count <= 3) {
+      if (trace_draw && g_guest_egl_swap_count <= 3) {
         GLenum sticky = 0;
         if (pfn_glGetError)
           while ((sticky = pfn_glGetError()) != 0) {
@@ -46094,14 +46469,11 @@ aaudio_write_retry:
               fprintf(stderr, "[gl] sticky-pre DrawElements "
                               "err=0x%x tid=%u\n", sticky, g_current_tid);
           }
-        if (g_guest_egl_swap_count <= 3) {
-          static int nd = 0;
-          if (nd++ < 16)
-            fprintf(stderr, "[gl] DrawElements args mode=0x%" PRIx64 " "
-                            "count=%d type=0x%" PRIx64 " idx=0x%" PRIx64 " ibo=%u tid=%u\n",
-                    r0, (int)r1, r2, r3, g_gl_bound_elem_buf,
-                    g_current_tid);
-        }
+        static int nd = 0;
+        if (nd++ < 16)
+          fprintf(stderr, "[gl] DrawElements args mode=0x%" PRIx64 " "
+                          "count=%d type=0x%" PRIx64 " idx=0x%" PRIx64 " ibo=%u tid=%u\n",
+                  r0, (int)r1, r2, r3, g_gl_bound_elem_buf, g_current_tid);
       }
       {
         const void *idx = gl_index_source(r3);
@@ -46114,7 +46486,7 @@ aaudio_write_retry:
         dbg_vid_dump_after("DE");
         if (g_dbg_vid_started && LUNARIA_ENV("LUNARIA_DBG_VID")) { GLint pg=0; pfn_glGetIntegerv(0x8B8D,&pg); GLint vp[4]; pfn_glGetIntegerv(0x0BA2,vp); static int rbn; if (pg==13 && vp[2]==2340 && rbn++==3) { int w=2340,h=1080; std::vector<uint8_t> px((size_t)w*h*4); pfn_glFinish(); typedef void (*PFr)(GLint,GLint,GLsizei,GLsizei,GLenum,GLenum,void*); ((PFr)eglGetProcAddress("glReadPixels"))(0,0,w,h,0x1908,0x1401,px.data()); FILE*fp=fopen("/tmp/vidrt13.ppm","wb"); if(fp){fprintf(fp,"P6 %d %d 255\n",w,h); for(int i=0;i<w*h;i++) fwrite(&px[i*4],1,3,fp); fclose(fp);} fprintf(stderr,"[viddbg] RT readback written\n"); } }
       }
-      if (g_guest_egl_swap_count <= 3) {
+      if (trace_draw && g_guest_egl_swap_count <= 3) {
         GLenum e = pfn_glGetError ? pfn_glGetError() : 0;
         if (e) {
           static int ne = 0;
@@ -46140,7 +46512,7 @@ aaudio_write_retry:
         }
       }
       gl_trace_fb0_draw_after();
-      if (gldraw_traced() && pfn_glGetError) {
+      if (trace_draw && pfn_glGetError) {
         GLenum e = pfn_glGetError();
         fprintf(stderr, "[gl] DrawElements#%llu mode=0x%" PRIx64 " count=%d type=0x%" PRIx64 " err=0x%x\n",
                 (unsigned long long)g_gl_draw_count, r0, (int)r1, r2, e);
@@ -48209,7 +48581,6 @@ aaudio_write_retry:
     }
     case SVC_NET_GETADDRINFO:
     case SVC_NET_GETADDRINFOFORNET: {
-      // Synchronous: DNS is one call per host and the answer is cached by the resolver, so the stall is bounded and rare.
       const char *node = argp(0) ? ctx.mem.cstr(argp(0)) : nullptr;
       const char *serv = argp(1) ? ctx.mem.cstr(argp(1)) : nullptr;
       const bool fornet = svc_no == SVC_NET_GETADDRINFOFORNET;
@@ -48228,11 +48599,12 @@ aaudio_write_retry:
         fprintf(stderr, "[net] getaddrinfofornet netId=%u mark=0x%x -> virtual network\n",
                 arg32(3), arg32(4));
       struct addrinfo hints {
-      }, *res = nullptr;
+      };
       bool use_hints = hintp != 0;
+      const uint32_t guest_flags = hintp ? ctx.mem.read32(hintp) : 0;
       if (hintp) {
         // The four leading ints are at the same offsets in every ABI.
-        int flag_error = android_ai_flags_to_host(ctx.mem.read32(hintp),
+        int flag_error = android_ai_flags_to_host(guest_flags,
                          &hints.ai_flags);
         if (flag_error) {
           ok(flag_error);
@@ -48279,49 +48651,26 @@ aaudio_write_retry:
        * stops every other engine at its next SVC for as long as the resolver takes
        * (292 ms was measured on a cold cache), and one of those engines may be the
        * guest thread whose reply this lookup is waiting for. */
-      int rc;
+      const std::string hostname = node ? node : "";
+      const std::string service = serv ? serv : "";
+      node = node ? hostname.c_str() : nullptr;
+      serv = serv ? service.c_str() : nullptr;
+      struct luna_dns_reply reply;
+      int rc, resolver_error;
       {
         ArmLockDropped unlocked;
-        (void)unlocked;
-        rc = ::luna_socket_dns(node, serv, use_hints ? &hints : nullptr,
-                               &res);
-      }
-      /* Candidate order.  The guest's connect loop takes the list as given and
-       * only moves on after a failure it can see; an IPv6 path that connects
-       * and then does not work (a broken tunnel or router) is not such a
-       * failure.  IPv4 candidates go first, IPv6 stays behind them as the
-       * fallback.  LUNARIA_NET_PREFER=v6 keeps the resolver's order. */
-      if (rc == 0 && res) {
-        static const bool keep_order = [] {
-          const char *e = LUNARIA_ENV("LUNARIA_NET_PREFER");
-          return e && (!strcmp(e, "v6") || !strcmp(e, "6"));
-        }();
-        if (!keep_order) {
-          struct addrinfo *v4 = nullptr, **t4 = &v4, *rest = nullptr, **tr = &rest;
-          for (struct addrinfo *a = res, *n; a; a = n) {
-            n = a->ai_next;
-            a->ai_next = nullptr;
-            if (a->ai_family == AF_INET) {
-              *t4 = a;
-              t4 = &a->ai_next;
-            }
-            else {
-              *tr = a;
-              tr = &a->ai_next;
-            }
-          }
-          *t4 = rest;
-          res = v4 ? v4 : rest;
-        }
+        rc = luna_socket_dns_acquire(node, serv, use_hints ? &hints : nullptr,
+                                     &reply);
+        resolver_error = errno;
       }
       if (trace() || rc != 0)
         fprintf(stderr, "[net] getaddrinfo(%s,%s) -> %d%s\n",
                 node ? node : "(null)", serv ? serv : "(null)", rc,
                 rc ? gai_strerror(rc) : "");
-      if (rc != 0 || !res) {
-        if (res) ::freeaddrinfo(res);
+      if (rc != 0 || !reply.addresses) {
+        luna_socket_dns_release(&reply);
 #ifdef EAI_SYSTEM
-        if (rc == EAI_SYSTEM) fail(errno, 11);
+        if (rc == EAI_SYSTEM) fail(resolver_error, 11);
         else
 #endif
           ok(rc ? android_gai_error(rc) : 8);
@@ -48329,11 +48678,17 @@ aaudio_write_retry:
       }
       const AiLayout L = ai_layout(ctx.is_arm64);
       uint32_t head = 0, prev = 0;
-      for (struct addrinfo *a = res; a; a = a->ai_next) {
+      /* Apply the guest's preference while copying the shared, immutable
+       * host result. Preserve resolver order within each address family. */
+      static const bool keep_order = [] {
+        const char *e = LUNARIA_ENV("LUNARIA_NET_PREFER");
+        return e && (!strcmp(e, "v6") || !strcmp(e, "6"));
+      }();
+      auto append = [&](const struct addrinfo *a) {
         uint32_t node_off = arm_malloc(ctx, L.size);
-        if (!node_off) break;
+        if (!node_off) return false;
         std::memset(ctx.mem.ptr(node_off), 0, L.size);
-        ctx.mem.write32(node_off + 0, hintp ? ctx.mem.read32(hintp) : 0u);
+        ctx.mem.write32(node_off + 0, guest_flags);
         ctx.mem.write32(node_off + 4,
                         (uint32_t)host_family_to_guest(a->ai_family));
         ctx.mem.write32(node_off + 8,  (uint32_t)a->ai_socktype);
@@ -48359,8 +48714,16 @@ aaudio_write_retry:
         if (!head) head = node_off;
         else put_ptr(ctx, prev + L.next, guest_ptr(ctx, node_off));
         prev = node_off;
+        return true;
+      };
+      bool copied = true;
+      for (int pass = 0; copied && pass < (keep_order ? 1 : 2); ++pass) {
+        for (const struct addrinfo *a = reply.addresses; a; a = a->ai_next) {
+          if (!keep_order && (a->ai_family == AF_INET) != (pass == 0)) continue;
+          if (!(copied = append(a))) break;
+        }
       }
-      ::freeaddrinfo(res);
+      luna_socket_dns_release(&reply);
       if (!head) {
         ok(6 /* bionic EAI_MEMORY */);
         break;
@@ -48976,6 +49339,7 @@ aaudio_write_retry:
                        : ctx.mem.cstr(r0);
     const char *mode = ctx.is_arm64 ? ctx.mem.cstr(g_svc_args64[1])
                        : ctx.mem.cstr(r1);
+    const bool profile = fopen_prof_interval() > 0.0;
     /* A thread's own /proc/<pid>/task/<tid>/{status,stat,comm} is formatted
      * straight into memory from the guest's spelling of the path.  This has
      * to run BEFORE map_guest_path(): that call routes /proc through
@@ -48985,33 +49349,34 @@ aaudio_write_retry:
      * every thread this way hundreds of times a second, so the disk
      * round trip was ~0.85 ms per fopen and grew with the thread count. */
     if (path && mode && mode[0] == 'r' && !strncmp(path, "/proc/", 6)) {
-      const uint64_t fo_ts = host_mono_ns();
+      const uint64_t fo_ts = profile ? host_mono_ns() : 0;
       if (ctx.is_arm64) {
+        char buffer[SYNTH_TASK_TEXT_CAPACITY];
         char *bytes = nullptr;
         size_t blen = 0;
-        if (synth_guest_task_bytes(path, &bytes, &blen) && bytes) {
+        if (synth_guest_task_bytes(path, &bytes, &blen, buffer, sizeof buffer)) {
           const uint32_t shim =
             register_synth_gfile(ctx, bytes, (uint32_t)blen);
-          free(bytes);
-          fopen_prof_note(path, lr, 0, host_mono_ns() - fo_ts);
+          if (bytes != buffer) free(bytes);
+          if (profile) fopen_prof_note(path, lr, 0, host_mono_ns() - fo_ts);
           retptr(guest_file_va(ctx, shim));
           break;
         }
       } else if (FILE *mem = synth_guest_task_stream(path)) {
-        fopen_prof_note(path, lr, 0, host_mono_ns() - fo_ts);
+        if (profile) fopen_prof_note(path, lr, 0, host_mono_ns() - fo_ts);
         retptr(guest_file_va(ctx, register_file(ctx, mem, true)));
         break;
       }
     }
     char fo_mapped[PATH_MAX];
-    const uint64_t fo_t0 = host_mono_ns();
+    const uint64_t fo_t0 = profile ? host_mono_ns() : 0;
     path = map_guest_path(path, fo_mapped, sizeof fo_mapped);
     if (!path) {
       arm_set_errno(ctx,errno);
       retptr(0);
       break;
     }
-    const uint64_t fo_map_ns = host_mono_ns() - fo_t0;
+    const uint64_t fo_map_ns = profile ? host_mono_ns() - fo_t0 : 0;
     // mono try_open_assembly passes "file:///abs/path" to fopen; strip scheme.
     if (path && strncmp(path, "file://", 7) == 0) {
       path += 7;
@@ -49028,7 +49393,7 @@ aaudio_write_retry:
       static int blocked = 0;
       if (blocked++ < 16)
         fprintf(stderr, "[fopen] blocked host /proc: %s\n", path);
-      fopen_prof_note(path, lr, fo_map_ns, 0);
+      if (profile) fopen_prof_note(path, lr, fo_map_ns, 0);
       /* Linux returns ENOENT for a thread that has exited between
        * readdir and open — never a NULL stream with errno left stale. */
       arm_set_errno(ctx, ENOENT);
@@ -49039,14 +49404,14 @@ aaudio_write_retry:
      * real cost; the host open(2) is not.  fopen/fclose run without the
      * ARM execution lock (svc_lockfree) so NMSS's status poll does not
      * park RenderThread behind every open. */
-    const uint64_t fo_t1 = host_mono_ns();
+    const uint64_t fo_t1 = profile ? host_mono_ns() : 0;
     FILE *f = (path && mode) ? luna_file_fopen(path, mode) : nullptr;
     if (!f && path && mode) {
       char cache[PATH_MAX];
       if (apk_extract_to_cache(path, cache, sizeof cache))
         f = luna_file_fopen(cache, mode);
     }
-    fopen_prof_note(path, lr, fo_map_ns, host_mono_ns() - fo_t1);
+    if (profile) fopen_prof_note(path, lr, fo_map_ns, host_mono_ns() - fo_t1);
     /* A C stream is byte-oriented; a directory is consumed through
      * opendir/readdir. Darwin permits luna_file_fopen(3) on a directory but its first
      * fgets(3) fails with EISDIR without setting EOF, and Android's callers
@@ -49134,9 +49499,7 @@ aaudio_write_retry:
                          (uint32_t)GFILE_POOLED);
     /* Free the guest read buffer before detaching the host stream.
      * Pooled synth /proc streams recycle the shim+buffer instead. */
-    if (pooled) {
-      synth_gfile_recycle(ctx, fh);
-    } else if (fh && ctx.is_arm64 && gfile_buffered(ctx, fh)) {
+    if (!pooled && fh && ctx.is_arm64 && gfile_buffered(ctx, fh)) {
       const GuestVA base = ctx.mem.read64(fh + GFILE_BASE);
       const uint32_t back = file_shim_backing(ctx, base);
       if (back) arm_free(ctx, back);
@@ -49145,6 +49508,8 @@ aaudio_write_retry:
       ctx.mem.write32(fh + GFILE_R, 0);
     }
     FILE *f = fh ? file_table_detach(idx, gen, stamped) : nullptr;
+    if (pooled && is_synth_placeholder(f))
+      synth_gfile_recycle(ctx, file_shim_backing(ctx, fh));
     if (LUNARIA_ENV("LUNARIA_TRACE_OPEN") && fh)
       fprintf(stderr, "[fclose] r0=%#llx idx=%u tab=%p lr=%#x\n",
               (unsigned long long)fh, idx, (void*)f, lr);
@@ -49765,11 +50130,22 @@ aaudio_write_retry:
     int rc;
     char host[PATH_MAX];
     const char *path = nullptr;
+    char fd_guest[PATH_MAX];
     if (svc_no == SVC_FSTATFS) {
       const int fd = (int)r0;
       {
         ArmLockDropped unlocked;
         rc = luna_os_fstatfs(fd, &st);
+      }
+      /* The guest path the descriptor stands for: the name a /proc file was given, the
+       * guest spelling of an app file.  Without one the app-private default stands. */
+      if (rc == 0 && luna_os_fd_path(fd, host, sizeof host) == 0) {
+        if (synthetic_proc_name(host, fd_guest, sizeof fd_guest))
+          path = fd_guest;
+        else if (!strncmp(host, "/memfd:lunaria-proc", 19))
+          path = "/proc/self";
+        else if (const char *g = unmap_guest_file(host, fd_guest, sizeof fd_guest); g && g != host)
+          path = g;
       }
     } else {
       path = ctx.is_arm64 ? ctx.mem.cstr(g_svc_args64[0])
@@ -49802,6 +50178,7 @@ aaudio_write_retry:
      * it; otherwise the app-private default stands, which is where an
      * app's descriptors nearly all live. */
     const uint64_t fs_magic = guest_fs_magic(path);
+    if (fs_magic == 0x9FA0ull) guest_procfs_fs_info(&st);
     if (buf) {
       auto w64 = [&](uint32_t off, uint64_t v) {
         std::memcpy(ctx.mem.ptr(buf + off), &v, 8);
@@ -50052,25 +50429,34 @@ aaudio_write_retry:
      * would drag them with it.  See g_guest_cwd. */
     /* -1 without an errno is not a failure the caller can act on: the
      * guest reads whatever its errno slot last held.  Say why. */
-    const char *path = ctx.mem.cstr(r0);
-    if (!path) {
-      arm_set_errno(ctx, EFAULT);
+    const GuestVA address = argp(0);
+    const char *path = address ? ctx.mem.cstr(address) : nullptr;
+    if (!path || !path[0]) {
+      arm_set_errno(ctx, path ? ENOENT : EFAULT);
       ret32(~0u);
       break;
     }
     char want[PATH_MAX], host[PATH_MAX];
-    guest_abs_path(path, want, sizeof want);
+    if (!guest_abs_path(path, want, sizeof want)) {
+      arm_set_errno(ctx, ENAMETOOLONG);
+      ret32(~0u);
+      break;
+    }
     const char *hp = map_guest_path(want, host, sizeof host);
     /* chdir("/proc/self") works on a device: the emulator's directory.  The
      * host's own /proc/<pid> must not be reachable from here (POLICY block
      * above synthetic_proc_path()). */
     if (hp) {
       if (const char *subst = synthetic_proc_path(hp)) hp = subst;
-      else if (proc_is_host(hp)) hp = nullptr;
+      else if (proc_is_host(hp)) {
+        arm_set_errno(ctx, ENOENT);
+        ret32(~0u);
+        break;
+      }
     }
     struct stat st;
     if (!hp || luna_file_stat_follow(hp, &st) != 0) {
-      arm_set_errno(ctx, ENOENT);
+      arm_set_errno(ctx, errno);
       ret32(~0u);
       break;
     }
@@ -50079,8 +50465,15 @@ aaudio_write_retry:
       ret32(~0u);
       break;
     }
-    set_guest_directory(strdup(want));
-    fprintf(stderr, "[chdir] -> %s\n", want);
+    char *cwd = strdup(want);
+    if (!cwd) {
+      arm_set_errno(ctx, ENOMEM);
+      ret32(~0u);
+      break;
+    }
+    set_guest_directory(cwd);
+    if (LUNARIA_ENV("LUNARIA_TRACE_OPEN"))
+      fprintf(stderr, "[chdir] -> %s\n", want);
     ret32(0);
     break;
   }
@@ -50415,7 +50808,7 @@ aaudio_write_retry:
      * backwards by up to a tick, and a std::chrono duration that comes out
      * negative is a std::system_error out of the next condition_variable wait. */
     if (r0 == 1 || r0 == 4) {
-      const uint64_t ticks = a64_cntvct_now();
+      uint64_t ticks = a64_cntvct_now();
       ts.tv_sec  = (time_t)(ticks / A64_CNTFRQ_HZ);
       ts.tv_nsec = (long)((ticks % A64_CNTFRQ_HZ) * 625ull / 12ull);
       const GuestVA mout = argp(1);
@@ -51434,8 +51827,14 @@ sigmask_done:
      * walk delivered -- which an integrity check reads as injected code.  Walk a snapshot. */
     const std::vector<ModulePhdr> modules = [&] {
       std::vector<ModulePhdr> v;
-      for (const auto &m : g_module_phdrs)
-        if (m.process_pid == guest_pid() && m.is_64 == ctx.is_arm64) v.push_back(m);
+      for (const auto &m : g_module_phdrs) {
+        if (m.process_pid != guest_pid() || m.is_64 != ctx.is_arm64) continue;
+        /* The emulator's own helper image exists in no Android process, and /proc/self/maps
+         * does not show it: a list that names it disagrees with the maps. */
+        const char *name = ctx.mem.cstr(m.name_va);
+        if (name && !strcmp(name, "liblunaria_guest.so")) continue;
+        v.push_back(m);
+      }
       return v;
     }();
     const uint64_t adds = modules.size();
@@ -54530,7 +54929,7 @@ fputws_done:
     /* An ES3 renderer clears through here, never through glClearColor, so
      * without this line the colour every render target starts from is
      * invisible in the log. */
-    if (v) {
+    if (v && LUNARIA_ENV("LUNARIA_TRACE_GL")) {
       static int n = 0;
       if (n++ < 16) {
         GLint fbo = -1;
@@ -56205,10 +56604,10 @@ fputws_done:
      * translate the kernel's -errno to libc -1/errno. In particular the
      * action/mask here use the kernel structure, not libc's sigaction. */
     if ((ctx.is_arm64 && (nr==19u || nr==20u || nr==21u || nr==22u ||
-                          (nr>=26u && nr<=28u) || nr==47u || nr==50u || nr==55u || nr==129u || nr==63u || nr==64u || nr==57u || nr==90u ||
-                          nr==131u || nr==134u || nr==135u || nr==232u || nr==233u || nr==34u || nr==38u ||
+                          (nr>=26u && nr<=28u) || nr==47u || nr==49u || nr==50u || nr==55u || nr==129u || nr==63u || nr==64u || nr==57u || nr==90u ||
+                          nr==67u || nr==131u || nr==134u || nr==135u || nr==232u || nr==233u || nr==34u || nr==38u ||
                           nr==93u || nr==117u || nr==167u || nr==260u)) ||
-        (!ctx.is_arm64 && (nr==352u || nr==95u || nr==133u || nr==207u || nr==3u || nr==4u || nr==6u || nr==184u ||
+        (!ctx.is_arm64 && (nr==352u || nr==95u || nr==133u || nr==207u || nr==3u || nr==4u || nr==6u || nr==12u || nr==180u || nr==184u ||
                            nr==90u || nr==91u || nr==125u || nr==192u || nr==219u || nr==220u || nr==323u || nr==329u ||
                            nr==37u || nr==174u || nr==175u || nr==268u ||
                            (nr>=316u && nr<=318u) || nr==360u))) {
@@ -57807,39 +58206,6 @@ fputws_done:
     ret32(0);
     break;
   }
-  case SVC_PREAD: {
-    // bionic LP32: pread(fd, buf, count, off_t(32bit) r3).
-    void *buf = ctx.is_arm64 ? (void *)ctx.mem.ptr(g_svc_args64[1])
-                : (void *)ctx.mem.ptr(r1);
-    size_t cnt = ctx.is_arm64 ? a64_buf_len(g_svc_args64[2]) : (size_t)r2;
-    off_t off = ctx.is_arm64 ? (off_t)(int64_t)g_svc_args64[3]
-                : (off_t)(int32_t)r3;
-    ssize_t n = -1;
-    if (buf) {
-      const int fd = (int)r0;
-      const GuestVA dst = ctx.is_arm64 ? g_svc_args64[1] : (GuestVA)r1;
-      /* A regular file is poll-ready even when reading it needs disk
-       * I/O. Snapshot shared SVC arguments before letting other guest
-       * threads run, just as read(2) does. */
-      const unsigned depth = arm_lock_unlock_all();
-      if (ctx.is_arm64)
-        n = a64_guest_pread(ctx.mem, dst, cnt, fd, off);
-      else
-        n = luna_file_pread(fd, buf, cnt, off);
-      const int e = errno;
-      arm_lock_relock(depth);
-      errno = e;
-    }
-    if (LUNARIA_ENV("LUNARIA_TRACE_FILE")) {
-      char lp[96] = {0}, proc[64];
-      if (luna_os_fd_path((int)r0, lp, sizeof lp) != 0) lp[0] = '\0';
-      fprintf(stderr, "[pread] fd=%d cnt=%zu off=%lld -> %zd errno=%d tid=%u "
-                      "path=%s lr=0x%08x\n", (int)r0, cnt, (long long)off, n,
-              n < 0 ? errno : 0, g_current_tid, lp, lr);
-    }
-    RET_SSIZE(n);
-    break;
-  }
   case SVC_PWRITE: {
     const void *buf = ctx.is_arm64 ? (const void *)ctx.mem.ptr(g_svc_args64[1])
                       : (const void *)ctx.mem.ptr(r1);
@@ -57854,44 +58220,40 @@ fputws_done:
     RET_SSIZE(n);
     break;
   }
+  case SVC_PREAD:
   case SVC_PREAD64: {
-    // pread64(fd, buf, count, off64): LP32 aligns offset onto the stack (r3 skipped).
-    uint64_t off = 0;
-    void *buf;
-    size_t cnt;
+    const bool wide = svc_no == SVC_PREAD64;
+    const int fd = child_fd_get(g_current_tid, (int)(int32_t)argp(0));
+    const GuestVA dst = argp(1);
+    const size_t count = (size_t)argp(2);
+    int64_t offset;
+    ssize_t n;
     if (ctx.is_arm64) {
-      buf = (void *)ctx.mem.ptr(g_svc_args64[1]);
-      cnt = a64_buf_len(g_svc_args64[2]);
-      off = g_svc_args64[3];
+      offset = (int64_t)argp(3);
+      n = a64_guest_pread(ctx.mem, dst, count, fd, offset);
     } else {
-      if (regs[13]) off = (uint64_t)ctx.mem.read32(regs[13]) |
-                            ((uint64_t)ctx.mem.read32(regs[13] + 4) << 32);
-      buf = (void *)ctx.mem.ptr(r1);
-      cnt = (size_t)r2;
+      /* LP32 pread uses r3. pread64 skips r3 and takes the offset from
+       * the aligned pair at the start of the caller's stack. */
+      offset = (int32_t)r3;
+      if (wide) {
+        offset = (int64_t)((uint64_t)ctx.mem.read32(regs[13]) |
+                           ((uint64_t)ctx.mem.read32(regs[13] + 4) << 32));
+      }
+      void *buffer = dst ? ctx.mem.ptr((uint32_t)dst) : nullptr;
+      ArmLockDropped unlocked;
+      n = luna_file_pread(fd, buffer, count, offset);
     }
-    ssize_t n = -1;
-    if (buf) {
-      const int fd = (int)r0;
-      const GuestVA dst = ctx.is_arm64 ? g_svc_args64[1] : (GuestVA)r1;
-      const unsigned depth = arm_lock_unlock_all();
-      if (ctx.is_arm64)
-        n = a64_guest_pread(ctx.mem, dst, cnt, fd, (off_t)off);
-      else
-        n = luna_file_pread(fd, buf, cnt, (off_t)off);
-      const int e = errno;
-      arm_lock_relock(depth);
-      errno = e;
-    }
+    const int error = errno;
     if (LUNARIA_ENV("LUNARIA_TRACE_FILE")) {
-      char lp[96] = {0}, proc[64];
-      if (luna_os_fd_path((int)r0, lp, sizeof lp) != 0) lp[0] = '\0';
-      fprintf(stderr, "[pread64] fd=%d buf=0x%llx cnt=%zu off=%llu -> %zd "
+      char path[96] = {0};
+      if (luna_os_fd_path(fd, path, sizeof path) != 0) path[0] = '\0';
+      fprintf(stderr, "[%s] fd=%d buf=0x%llx cnt=%zu off=%lld -> %zd "
                       "errno=%d tid=%u path=%s lr=0x%08x\n",
-              (int)r0, (unsigned long long)(ctx.is_arm64 ? g_svc_args64[1] : r1),
-              cnt, (unsigned long long)off, n, errno,
-              g_current_tid, lp, lr);
+              wide ? "pread64" : "pread", fd, (unsigned long long)dst, count,
+              (long long)offset, n, n < 0 ? error : 0, g_current_tid, path, lr);
+      errno = error;
     }
-    RET_SSIZE(n);
+    RET_SSIZE_ERRNO(n);
     break;
   }
   case SVC_PWRITE64: {
@@ -61486,6 +61848,7 @@ pv_done:
     if (ctx.is_arm64 && g_svc_jit64 && g_current_tid == 0 && !LUNARIA_ENV("LUNARIA_FORK_THREAD")) {
       const uint32_t parent_guest = GUEST_TID_BASE;
       const pid_t parent_host = getpid();
+      (void)guest_tracer_slots();  /* the page must exist before fork() for the child to share it */
       fflush(NULL);
       const pid_t hp = fork();
       if (hp < 0) {
@@ -63329,7 +63692,7 @@ mbsrtowcs_done:
      * from a thread that only ever makes one (Swappy's ChoreographerThread
      * calls this once, at start-up, and everything it does afterwards
      * depends on it). */
-    {
+    if (LUNARIA_ENV("LUNARIA_TRACE_CHOREO")) {
       static std::unordered_map<uint32_t, uint64_t> n;
       uint64_t &k = n[g_current_tid];
       if (k < 4 || (k % 600) == 0)
@@ -63348,33 +63711,27 @@ mbsrtowcs_done:
   }
   case SVC_ACHOREOGRAPHER_POST: {
     // void AChoreographer_postFrameCallback(ch[r0], cb[r1], data[r2])
-    static int n = 0;
-    if (n < 8 || (n % 600) == 0)
+    if (LUNARIA_ENV("LUNARIA_TRACE_CHOREO"))
       fprintf(stderr, "[achoreo] postFrameCallback cb=0x%08" PRIx64 " data=0x%08" PRIx64 " lr=0x%08x tid=%u\n",
               r1, r2, lr, g_current_tid);
-    ++n;
     post_choreographer_callback(argp(1), argp(2), /*wide64=*/false, 0, r0);
     break;
   }
   case SVC_ACHOREOGRAPHER_POST64: {
     // void AChoreographer_postFrameCallback64(ch[r0], cb[r1], data[r2])
-    static int n = 0;
-    if (n < 8 || (n % 600) == 0)
+    if (LUNARIA_ENV("LUNARIA_TRACE_CHOREO"))
       fprintf(stderr, "[achoreo] postFrameCallback64 cb=0x%08" PRIx64 " data=0x%08" PRIx64 " lr=0x%08x tid=%u\n",
               r1, r2, lr, g_current_tid);
-    ++n;
     post_choreographer_callback(argp(1), argp(2), /*wide64=*/true, 0, r0);
     break;
   }
   case SVC_ACHOREOGRAPHER_POSTDELAY: {
     // void AChoreographer_postFrameCallbackDelayed(ch[r0], cb[r1], data[r2], delay[r3])
     const uint64_t delay_ms = ctx.is_arm64 ? g_svc_args64[3] : (uint64_t)r3;
-    static int n = 0;
-    if (n < 8 || (n % 600) == 0)
+    if (LUNARIA_ENV("LUNARIA_TRACE_CHOREO"))
       fprintf(stderr, "[achoreo] postFrameCallbackDelayed cb=0x%08lx data=0x%08lx delay=%llu lr=0x%08x tid=%u\n",
               (unsigned long)argp(1), (unsigned long)argp(2),
               (unsigned long long)delay_ms, lr, g_current_tid);
-    ++n;
     post_choreographer_callback(argp(1), argp(2), /*wide64=*/false, delay_ms,
                                 (uint32_t)argp(0));
     break;
@@ -63413,7 +63770,7 @@ mbsrtowcs_done:
       /* With a callback the Looper reports ALOOPER_POLL_CALLBACK and
        * the ident is not used, exactly as in ALooper_addFd. */
       e.ident = callback ? -2 : (ident > 0 ? ident : 1);
-      e.events = 1 /* ALOOPER_EVENT_INPUT */;
+      e.poll_events = POLLIN;
       e.callback = callback;
       e.data = (uint64_t)data;
       e.looper = looper;
@@ -63704,10 +64061,10 @@ mbsrtowcs_done:
     {
       ArmLockDropped unlock_for_asset;
       have_host = aasset_resolve_host(namebuf, host, host_len, &via);
-      /* Absolute names have no archive entries. A failed filesystem lookup
-       * already checked every candidate for that name. */
+      /* The host lookup already checked the loose files. For relative names
+       * the APK and OBB archives can still supply the asset. */
       opened = have_host || (namebuf[0] != '/' &&
-                             aasset_load_bytes(namebuf, asset.data, &via));
+                             aasset_load_bytes(namebuf, asset.data, &via, false));
     }
 
     if (!opened) {
@@ -63788,6 +64145,7 @@ mbsrtowcs_done:
       ret32((uint32_t)-1);
       break;
     }
+    static const bool trace = LUNARIA_ENV("LUNARIA_TRACE_ASSET") != nullptr;
     GuestAsset &a = it->second;
     const GuestVA dst = argp_n(1);
     const uint64_t want = ctx.is_arm64 ? (uint64_t)argp_n(2) : (uint64_t)arg32(2);
@@ -63813,11 +64171,11 @@ mbsrtowcs_done:
         }
         ssize_t got;
         int e;
-        const uint64_t t0 = host_mono_ns();
+        const uint64_t t0 = trace ? host_mono_ns() : 0;
         got = (ssize_t)luna_read_cache_read(&a.read_cache, aasset_cache_pread,
                                             (void *)&fd, a.pos, alen, p, (size_t)n);
         e = errno;
-        a.read_ns += host_mono_ns() - t0;
+        if (trace) a.read_ns += host_mono_ns() - t0;
         if (got < 0) {
           arm_set_errno(ctx, e);
           ret32((uint32_t)-1);
@@ -63838,9 +64196,11 @@ mbsrtowcs_done:
       break;
     }
     a.pos += n;
-    ++a.n_reads;
-    a.n_bytes += n;
-    if (n > a.max_read) a.max_read = n;
+    if (trace) {
+      ++a.n_reads;
+      a.n_bytes += n;
+      if (n > a.max_read) a.max_read = n;
+    }
     ret32((uint32_t)n);
     break;
   }
@@ -66461,10 +66821,8 @@ public:
       uint64_t ret;
       if (leaf(ctx, a, &ret)) {
         r[0] = (uint32_t)ret;
-        ++g_svc_total;
-        g_svc_calls_by_no[svc_no].store(
-          g_svc_calls_by_no[svc_no].load(std::memory_order_relaxed) + 1,
-          std::memory_order_relaxed);
+        if (slice_report_interval() > 0.0 || svc_ring_enabled())
+          svc_count_call(svc_no);
         return;
       }
     }
@@ -66901,8 +67259,7 @@ public:
     if (trace_exc && jit) {
       static uint32_t va_mjiv = ~0u;
       if (va_mjiv == ~0u) {
-        auto it = g_exported_syms.find("mono_jit_init_version");
-        va_mjiv = (it != g_exported_syms.end()) ? (it->second & ~1u) : 0u;
+        va_mjiv = mono_sym_va("mono_jit_init_version");
         fprintf(stderr, "[exc] AddTicks self-test target mjiv=0x%08x\n", va_mjiv);
       }
       if (va_mjiv && (jit->Regs()[15] & ~1u) == va_mjiv) {
@@ -67276,6 +67633,7 @@ static void schedule_threads(uint64_t slice) {
     if (t.waiting_fds) {
       if (!fd_wait_needs_poll(t.id) || !fd_try_complete(ctx, t))
         return false;
+      fd_deadline_republish();
     }
     if (t.waiting_egl_sync) {
       const uint64_t now_ns = host_mono_ns();
@@ -69070,12 +69428,11 @@ static uint32_t build_mono_export_trampoline(ArmExecCtx &ctx, uint32_t export_va
 }
 
 static void redirect_export(ArmExecCtx &ctx, const char *sym, uint32_t stub_va) {
-  auto it = g_exported_syms.find(sym);
-  if (it == g_exported_syms.end()) {
+  const uint32_t va = mono_sym_va(sym);
+  if (!va) {
     fprintf(stderr, "[lunaria] redirect %s: symbol not exported, skip\n", sym);
     return;
   }
-  uint32_t va = it->second & ~1u;
   ctx.mem.write32(va,     0xE51FF004u);
   ctx.mem.write32(va + 4, stub_va);
   if (ctx.jit) ctx.jit->InvalidateCacheRange(va, 8);
@@ -69202,12 +69559,11 @@ static void hook_va_to_svc(ArmExecCtx &ctx, uint32_t va, uint32_t svc_no, const 
 }
 
 static void hook_export_to_svc(ArmExecCtx &ctx, const char *sym, uint32_t svc_no) {
-  auto it = g_exported_syms.find(sym);
-  if (it == g_exported_syms.end()) {
+  const uint32_t va = mono_sym_va(sym);
+  if (!va) {
     fprintf(stderr, "[lunaria] hook %s: symbol not exported, skip\n", sym);
     return;
   }
-  uint32_t va = it->second & ~1u;
   uint32_t tramp = TRAMP_BASE + svc_no * TRAMP_STRIDE;
   ctx.mem.write32(va,     0xE51FF004u); /* ldr pc,[pc,#-4] */
   ctx.mem.write32(va + 4, tramp);
@@ -69477,11 +69833,8 @@ static void relink_pending_xlib_relocs(ArmExecCtx &ctx) {
   unsigned fixed = 0;
   for (size_t i = 0; i < g_pending_xlib_relocs.size(); ++i) {
     auto &pr = g_pending_xlib_relocs[i];
-    uint32_t tv = 0;
-    if (auto it = g_exported_syms.find(pr.sym); it != g_exported_syms.end())
-      tv = it->second;
-    else
-      tv = lookup_symbol_direct_va(pr.sym.c_str());
+    uint32_t tv = (uint32_t)ln64_export_address(LN64_EXPORT_ARM32, pr.sym.c_str());
+    if (!tv) tv = lookup_symbol_direct_va(pr.sym.c_str());
     if (!tv) {
       if (keep != i) g_pending_xlib_relocs[keep] = std::move(pr);
       ++keep;
@@ -69508,13 +69861,13 @@ static void relink_pending_a64_relocs(ArmExecCtx &ctx) {
   unsigned fixed = 0;
   for (size_t i = 0; i < g_pending_a64_relocs.size(); ++i) {
     auto &pr = g_pending_a64_relocs[i];
-    auto it = g_exported_syms64.find(pr.sym);
-    if (it == g_exported_syms64.end()) {
+    const GuestVA address = ln64_export_address(LN64_EXPORT_ARM64, pr.sym.c_str());
+    if (!address) {
       if (keep != i) g_pending_a64_relocs[keep] = std::move(pr);
       ++keep;
       continue;
     }
-    const uint64_t val = it->second + (uint64_t)pr.addend;
+    const uint64_t val = address + (uint64_t)pr.addend;
     std::memcpy(ctx.mem.ptr(pr.addr), &val, sizeof(val));
     if (fixed < 8)
       fprintf(stderr, "[relink64] %s -> 0x%llx (slot 0x%08x)\n",
@@ -69699,12 +70052,12 @@ static bool load_elf(ArmExecCtx &ctx, const char *path,
       // Export defined symbols (non-UND, non-zero value)
       if(dynsym[i].st_shndx!=SHN_UNDEF && dynsym[i].st_value) {
         uint32_t sym_va = base_addr + dynsym[i].st_value;
-        if(!g_exported_syms.count(n))   /* first library wins */
-          g_exported_syms[n] = sym_va;
+        /* The first library to define the symbol wins. */
+        if (!ln64_export_add(LN64_EXPORT_ARM32, n, sym_va, false)) throw std::bad_alloc();
       }
     }
     fprintf(stderr,"[arm_exec] %s: exported %zu symbols (base=0x%08x)\n",
-            path, g_exported_syms.size(), base_addr);
+            path, ln64_export_count(LN64_EXPORT_ARM32), base_addr);
 
     // Apply relocations
     for(auto &rs:rel_secs) {
@@ -69790,10 +70143,7 @@ static bool load_elf(ArmExecCtx &ctx, const char *path,
           tv = stub;
         } else if(guest_symbol != 0 &&
                   strcmp(sym,"mono_jit_init_version")==0 && mjiv_wrap) {
-          uint32_t mdg = 0;
-          if (auto dg = g_exported_syms.find("mono_domain_get");
-              dg != g_exported_syms.end())
-            mdg = dg->second;
+          const uint32_t mdg = (uint32_t)ln64_export_address(LN64_EXPORT_ARM32, "mono_domain_get");
           tv = build_mjiv_stub(ctx, guest_symbol, mdg);
         } else if(guest_symbol != 0) {
           tv = guest_symbol;
@@ -69919,14 +70269,11 @@ static bool load_elf(ArmExecCtx &ctx, const char *path,
     hook_export_to_svc(ctx, "mono_file_map_size",         SVC_MONO_FILE_MAP_SIZE);
     hook_export_to_svc(ctx, "mono_file_map",              SVC_MONO_FILE_MAP);
     hook_export_to_svc(ctx, "mono_file_map_close",        SVC_MONO_FILE_MAP_CLOSE);
-    if (auto it = g_exported_syms.find("mono_config_for_assembly");
-        it != g_exported_syms.end()) {
+    if (mono_sym_va("mono_config_for_assembly")) {
       const uint32_t stub = build_mono_cfg_asm_stub(ctx);
       redirect_export(ctx, "mono_config_for_assembly", stub);
     }
-    if (auto it = g_exported_syms.find("mono_config_parse");
-        it != g_exported_syms.end()) {
-      const uint32_t exp_va = it->second & ~1u;
+    if (const uint32_t exp_va = mono_sym_va("mono_config_parse")) {
       g_mono_config_parse_tramp = build_mono_export_trampoline(ctx, exp_va);
       const uint32_t stub = build_mono_config_parse_stub(ctx);
       redirect_export(ctx, "mono_config_parse", stub);
@@ -69938,9 +70285,7 @@ static bool load_elf(ArmExecCtx &ctx, const char *path,
     ensure_mono_icall_hashes(ctx);
     /* Wrap mono_add_internal_call only for TRACE_ICALL diagnostics. */
     if (LUNARIA_ENV("LUNARIA_TRACE_ICALL")) {
-      if (auto it = g_exported_syms.find("mono_add_internal_call");
-          it != g_exported_syms.end()) {
-        const uint32_t exp_va = it->second & ~1u;
+      if (const uint32_t exp_va = mono_sym_va("mono_add_internal_call")) {
         g_mono_add_icall_real = build_mono_export_trampoline(ctx, exp_va);
         const uint32_t stub = build_exc_logger_stub(
                                 ctx, ICALL_PROBE_STUB_BASE - 0x30u, SVC_MONO_ADD_ICALL,
@@ -71164,8 +71509,8 @@ static uint32_t lookup_native_uncached(const char *klass, const char *method,
   // Implicit binding: short name first, then the long (overload) form.
   const std::string base = "Java_" + jni_mangle(klass) + "_" + jni_mangle(method);
   auto try_sym = [](const std::string &n) -> uint32_t {
-    auto it = g_exported_syms.find(n);
-    if (it != g_exported_syms.end()) return it->second;
+    if (const uint64_t address = ln64_export_address(LN64_EXPORT_ARM32, n.c_str()))
+      return (uint32_t)address;
     return lookup_symbol_direct_va(n.c_str());
   };
   uint32_t va = try_sym(base);
@@ -71219,8 +71564,8 @@ extern "C" uint32_t arm_exec_lookup_native_isig(const char *klass, const char *m
 
 extern "C" uint32_t arm_exec_lookup_export(const char *sym) {
   if (!sym || !*sym) return 0;
-  auto it = g_exported_syms.find(sym);
-  return it != g_exported_syms.end() ? it->second : 0;
+  ArmLockGuard guard;
+  return (uint32_t)ln64_export_address(LN64_EXPORT_ARM32, sym);
 }
 
 extern "C" int arm_exec_call(uint32_t fn_va, uint32_t r0, uint32_t r1,
@@ -72302,8 +72647,8 @@ static void stbv_on_read_compressed_info(ArmExecCtx &ctx, uint64_t this_va,
  * lookup the dynamic linker does), so nothing here hardcodes an offset, and
  * a build that does not export the symbol simply keeps its own code. This
  * replaces selected exported application functions without changing the
- * bytes visible to the guest. It is enabled by default; an explicit
- * LUNARIA_CODE_HOOKS=0 disables the mechanism for comparison runs. */
+ * bytes visible to the guest. Application code replacement is available
+ * for experiments with LUNARIA_CODE_HOOKS=1. */
 struct CodeHookDef {
   const char *sym;
   uint32_t handler;
@@ -72380,6 +72725,28 @@ static constexpr uint32_t kMountRootNotFoundAt = 0x20u;   /* 0x1212e460 */
 /* The handler numbers are the emulator's own index into the host
  * implementations in CallSVC below; they are not an instruction the guest
  * ever executes.  Sharing them keeps one implementation of each function. */
+/* Match the entry through the stores to the inline conversion object's
+ * length and result pointer before using its layout on the host. */
+static const uint32_t kTcharToUtf8Words[] = {
+  0xd101c3ff, 0xa9027bfd, 0xf9001bf9, 0xa9045ff8, 0xa90557f6, 0xa9064ff4,
+  0x910083fd, 0xd53bd058, 0x2a0203f5, 0xaa0103f3, 0xf9401708, 0x531e7441,
+  0x2a0303f4, 0xaa0003f6, 0x910023e0, 0xaa1303e2, 0x2a1503e3, 0xf81f83a8,
+  0xb9000bff, 0x94000069, 0xb9400be8, 0xaa1603e0, 0x2a1f03e1, 0x52800023,
+  0x0b140117, 0xb90092c8, 0x2a1703e2, 0x9400003d, 0xf94042c8, 0x0b150295,
+  0xb81f43b7, 0xf100011f, 0x9a8802c8, 0x710006bf, 0xf90046c8,
+};
+
+/* The second MultiFind chain walk starts after the guest appended a result.
+ * Run the read-only comparisons on the host. The guest still hashes the key,
+ * grows the output array and appends and orders every result itself. */
+static const uint32_t kMultiFindChainWords[] = {
+  0x8b38d10d, 0x2a1803f9, 0x394001ae, 0xb94009b8, 0x6b0901df, 0x54ffff21,
+  0x394005ae, 0x6b0a01df, 0x54fffec1, 0x394009ae, 0x6b0b01df, 0x54fffe61,
+  0x39400dad, 0x6b0c01bf, 0x54fffe01, 0x29412277,
+};
+static constexpr uint32_t kMultiFindMatched = 0x3cu;
+static constexpr uint32_t kMultiFindEnd = 0x7cu;
+
 static const CodeHookDef kCodeHookSyms[] = {
   /* FAES::DecryptData(uint8* Contents, uint32 NumBytes,
    *                   const uint8* Key, uint32 KeyLen) — AES-256-ECB in
@@ -72419,6 +72786,10 @@ static const CodeHookDef kCodeHookSyms[] = {
     SVC_UE_TREE_FSTRING_FIND, 0, 0, true,
     0x64u, kTreeFindWordsGroup, sizeof kTreeFindWordsGroup / sizeof kTreeFindWordsGroup[0]
   },
+  { "_ZNK9TMultiMapIN18FNkItemInfoManager15FCombineDataKeyEj20FDefaultSetAllocator27TDefaultMapHashableKeyFuncsIS1_jLb1EEE9MultiFindI22TSizedDefaultAllocatorILi32EEEEvRKS1_R6TArrayIjT_Eb",
+    SVC_UE_MULTIFIND_CHAIN, 0, 0, true,
+    0xf4u, kMultiFindChainWords, sizeof kMultiFindChainWords / sizeof kMultiFindChainWords[0]
+  },
   { "_ZN12FPackageName33InternalFilenameToLongPackageNameE11FStringViewR18FStringBuilderBase",
     SVC_UE_MOUNT_ROOT_SCAN, 0, 0, true,
     0x74u, kMountRootWords, sizeof kMountRootWords / sizeof kMountRootWords[0]
@@ -72432,6 +72803,10 @@ static const CodeHookDef kCodeHookSyms[] = {
     SVC_UE_SYSMSG_SLEEP_DROP, 0, 0, true },
   { "_ZN17TStringConversionI20FUTF8ToTCHAR_ConvertLi128EE4InitEPKciN21ENullTerminatedString4TypeE",
     SVC_UE_UTF8_TO_TCHAR, 0, 0, true
+  },
+  { "_ZN17TStringConversionI20FTCHARToUTF8_ConvertLi128EE4InitEPKDsiN21ENullTerminatedString4TypeE",
+    SVC_UE_TCHAR_TO_UTF8, 0, 0, true,
+    0, kTcharToUtf8Words, sizeof kTcharToUtf8Words / sizeof kTcharToUtf8Words[0]
   },
   { "_ZN7FString13ReplaceInlineEPKDsS1_N11ESearchCase4TypeE",
     SVC_UE_REPLACE_INLINE, 0, 0, true
@@ -72459,7 +72834,8 @@ static const CodeHookDef kCodeHookSyms[] = {
   },
 };
 
-enum { CODE_HOOK_MAX = sizeof kCodeHookSyms / sizeof kCodeHookSyms[0] };
+/* The listed symbols, plus libart's JNIEnv function table (jni_bind_libart_table). */
+enum { CODE_HOOK_MAX = sizeof kCodeHookSyms / sizeof kCodeHookSyms[0] + JNI_VTABLE_COUNT };
 
 /* `brk #0x4855`.  Any immediate does; this one is distinct from the RET probe
  * LUNARIA_TRACE_A64_RET uses so a stray report cannot be mistaken for it. */
@@ -72468,6 +72844,17 @@ static constexpr uint32_t CODE_HOOK_BRK = 0xd4200000u | (0x4855u << 5);
 /* LUNARIA_A64_BP_DUMP_MAPS=<dir>: every anonymous guest mapping up to 64 MiB, as <dir>/bp_map_<lo>.bin. */
 static void a64_bp_dump_maps(ArmExecCtx *ctx, const char *dir)
 {
+  /* LUNARIA_A64_BP_DUMP_RANGE=<lo>-<hi> (hex): that guest range as <dir>/bp_range.bin, whatever the mappings are. */
+  if (const char *r = LUNARIA_ENV("LUNARIA_A64_BP_DUMP_RANGE")) {
+    unsigned long long lo = 0, hi = 0;
+    char name[PATH_MAX];
+    snprintf(name, sizeof name, "%s/bp_range.bin", dir);
+    if (sscanf(r, "%llx-%llx", &lo, &hi) == 2 && hi > lo)
+      if (FILE *f = fopen(name, "wb")) {
+        fwrite(ctx->mem.ptr((GuestVA)lo), 1, (size_t)(hi - lo), f);
+        fclose(f);
+      }
+  }
   std::shared_lock<std::shared_mutex> lk(g_a64_maps_mu);
   for (const A64Mapping &m : g_a64_maps) {
     if (m.file_backed || m.hi - m.lo > 0x4000000ull) continue;
@@ -72567,6 +72954,7 @@ static inline uint32_t stricmp_load(const uint8_t *p, uint64_t n) {
 template <typename T1, typename T2>
 static int32_t stricmp_loop(const uint8_t *fold, const uint8_t *a,
                             const uint8_t *b, uint64_t limit) {
+  if (sizeof(T1) == sizeof(T2) && a == b) return 0;
   for (uint64_t n = 0; n < limit; ++n) {
     const uint32_t c1 = stricmp_load<T1>(a, n), c2 = stricmp_load<T2>(b, n);
     if (c1 == c2) {
@@ -72578,6 +72966,117 @@ static int32_t stricmp_loop(const uint8_t *fold, const uint8_t *a,
     if (d) return d;
   }
   return 0;
+}
+
+/* Return -1 to let the guest handle malformed input or allocate a larger buffer. */
+static int ue_utf8_inline_units(const uint8_t *src, size_t len,
+                                uint16_t *dst, size_t cap)
+{
+  size_t o = 0;
+  for (size_t i = 0; i < len; ) {
+    if (o == cap) return -1;
+    const uint8_t lead = src[i++];
+    if (lead < 0x80u) {
+      dst[o++] = lead;
+      continue;
+    }
+
+    uint32_t cp;
+    size_t need;
+    if (lead >= 0xc2u && lead <= 0xdfu) {
+      cp = lead & 0x1fu;
+      need = 1;
+    } else if (lead >= 0xe0u && lead <= 0xefu) {
+      cp = lead & 0x0fu;
+      need = 2;
+    } else if (lead >= 0xf0u && lead <= 0xf4u) {
+      cp = lead & 0x07u;
+      need = 3;
+    } else {
+      return -1;
+    }
+    if (need > len - i) return -1;
+    for (size_t j = 0; j < need; ++j) {
+      const uint8_t c = src[i++];
+      if ((c & 0xc0u) != 0x80u) return -1;
+      cp = (cp << 6) | (c & 0x3fu);
+    }
+    if ((need == 2 && cp < 0x800u) || (need == 3 && cp < 0x10000u) ||
+        (cp >= 0xd800u && cp <= 0xdfffu) ||
+        cp == 0xfffeu || cp == 0xffffu || cp > 0x10ffffu)
+      return -1;
+
+    if (cp <= 0xffffu) {
+      dst[o++] = (uint16_t)cp;
+    } else {
+      if (cap - o < 2u) return -1;
+      cp -= 0x10000u;
+      dst[o++] = (uint16_t)(0xd800u | (cp >> 10));
+      dst[o++] = (uint16_t)(0xdc00u | (cp & 0x3ffu));
+    }
+  }
+  return (int)o;
+}
+
+static int ue_utf16_inline_bytes(const uint8_t *src, size_t len,
+                                 uint8_t *dst, size_t cap)
+{
+  size_t out = 0;
+  for (size_t i = 0; i < len; ++i) {
+    uint16_t unit;
+    memcpy(&unit, src + i * sizeof unit, sizeof unit);
+    uint32_t cp = unit;
+    if (cp >= 0xd800u && cp <= 0xdbffu) {
+      if (++i == len) return -1;
+      memcpy(&unit, src + i * sizeof unit, sizeof unit);
+      if (unit < 0xdc00u || unit > 0xdfffu) return -1;
+      cp = 0x10000u + ((cp - 0xd800u) << 10) + (unit - 0xdc00u);
+    } else if ((cp >= 0xdc00u && cp <= 0xdfffu) || cp >= 0xfffeu) {
+      return -1;
+    }
+
+    const size_t bytes = cp < 0x80u ? 1u : cp < 0x800u ? 2u :
+                         cp < 0x10000u ? 3u : 4u;
+    if (bytes > cap - out) return -1;
+    static const uint8_t lead[] = {0, 0, 0xc0u, 0xe0u, 0xf0u};
+    for (size_t j = bytes - 1u; j > 0; --j) {
+      dst[out + j] = (uint8_t)(0x80u | (cp & 0x3fu));
+      cp >>= 6;
+    }
+    dst[out] = (uint8_t)(lead[bytes] | cp);
+    out += bytes;
+  }
+  return (int)out;
+}
+
+/* A node has a four-byte key at 0, the value at 4, and a little-endian
+ * next index at 8. Leave malformed chains to the guest. */
+static int ue_multifind_chain(const uint8_t *nodes, uint32_t count, uint32_t node,
+                              const uint8_t key[4], uint32_t *match, uint32_t *next)
+{
+  for (uint32_t visited = 0; node != UINT32_MAX; ++visited) {
+    if (node >= count || visited == count) return -1;
+    const uint8_t *entry = nodes + (size_t)node * 16u;
+    const uint32_t link = (uint32_t)entry[8] | ((uint32_t)entry[9] << 8) |
+                          ((uint32_t)entry[10] << 16) | ((uint32_t)entry[11] << 24);
+    if (!memcmp(entry, key, 4)) {
+      *match = node;
+      *next = link;
+      return 1;
+    }
+    node = link;
+  }
+  *next = UINT32_MAX;
+  return 0;
+}
+
+static int32_t stricmp_compare(const StricmpSite &st, const uint8_t *a,
+                               const uint8_t *b, uint64_t limit)
+{
+  if (st.w1 == 2 && st.w2 == 2) return stricmp_loop<uint16_t, uint16_t>(st.fold, a, b, limit);
+  if (st.w1 == 1 && st.w2 == 1) return stricmp_loop<uint8_t, uint8_t>(st.fold, a, b, limit);
+  if (st.w1 == 2) return stricmp_loop<uint16_t, uint8_t>(st.fold, a, b, limit);
+  return stricmp_loop<uint8_t, uint16_t>(st.fold, a, b, limit);
 }
 
 static uint64_t a64_host_hook_call(uint32_t id, uint64_t a0, uint64_t a1,
@@ -72603,11 +73102,7 @@ static uint64_t a64_host_hook_call(uint32_t id, uint64_t a0, uint64_t a1,
     const uint8_t *b = a1 ? hook_ptr(mem, a1) : nullptr;
     if (!a || !b) return 0;
     const uint64_t limit = hs.handler == SVC_UE_STRNICMP ? a2 : UINT64_MAX;
-    int32_t r;
-    if (st.w1 == 2 && st.w2 == 2)      r = stricmp_loop<uint16_t, uint16_t>(st.fold, a, b, limit);
-    else if (st.w1 == 1 && st.w2 == 1) r = stricmp_loop<uint8_t, uint8_t>(st.fold, a, b, limit);
-    else if (st.w1 == 2)               r = stricmp_loop<uint16_t, uint8_t>(st.fold, a, b, limit);
-    else                               r = stricmp_loop<uint8_t, uint16_t>(st.fold, a, b, limit);
+    const int32_t r = stricmp_compare(st, a, b, limit);
     if (say) {
       char sa[40], sb[40];
       const uint8_t *pa = mem.ptr((GuestVA)a0), *pb = mem.ptr((GuestVA)a1);
@@ -72736,7 +73231,7 @@ static void a64_install_code_hook_at(ArmExecCtx &ctx, uint32_t canon, uint32_t h
  * game tick rebuilds the Slate of every one of them.  The game's own
  * FNkSleepModeManager says when it sleeps (byte at +0xa: set by _BeginSleepMode,
  * cleared by _ExitSleepMode); AddSystemMessage then returns without queueing.
- * Off unless set; apk.c turns it on for Cross Worlds. */
+ * The Cross Worlds launcher enables this for normal launches. */
 static std::atomic<uint64_t> g_sleep_mgr_va{0};
 
 
@@ -72898,6 +73393,10 @@ static uint64_t ue_cityhash64(const char *s, uint32_t len) {
 
 /* FLinkerLoad::OnNewFileAdded(const FString &Filename), UE 4.25.
  *
+ * Keep this host optimization for PAK mount performance. The leaf index
+ * avoids repeated package-path conversions. If a name cannot be read,
+ * fall back to the guest's notification handling.
+ *
  *   FString PackageName;
  *   if (FPackageName::TryConvertFilenameToLongPackageName(Filename, PackageName)) {
  *     FName PackageFName(*PackageName, FNAME_Add);
@@ -72928,21 +73427,21 @@ static GuestVA ue_fname_pool(ArmMemory &mem) {
   static std::atomic<int> done{0};
   if (done.load(std::memory_order_acquire)) return pool;
   GuestVA found = 0;
-  auto it = g_exported_syms64.find("_ZNK5FName8ToStringER7FString");
-  if (it != g_exported_syms64.end()) {
+  const GuestVA fn = ln64_export_address(LN64_EXPORT_ARM64, "_ZNK5FName8ToStringER7FString");
+  if (fn) {
     /* FNamePool is the object FName::ToString addresses with an adrp/add
      * pair in its first instructions (the guard byte beside it is addressed
      * with an adrp and a load, which this skips). */
     for (uint32_t k = 0; k < 24 && !found; ++k) {
-      const uint32_t a = mem.read32((GuestVA)it->second + k * 4u);
+      const uint32_t a = mem.read32(fn + k * 4u);
       if ((a & 0x9f000000u) != 0x90000000u) continue;
       for (uint32_t j = 1; j <= 3; ++j) {
-        const uint32_t b = mem.read32((GuestVA)it->second + (k + j) * 4u);
+        const uint32_t b = mem.read32(fn + (k + j) * 4u);
         if ((b & 0xffc00000u) != 0x91000000u || (b & 31u) != (a & 31u) ||
             ((b >> 5) & 31u) != (a & 31u)) continue;
         int64_t page = (int64_t)(((a >> 5) & 0x7ffffu) << 2) | (int64_t)((a >> 29) & 3u);
         if (page & (1ll << 20)) page -= 1ll << 21;
-        found = (GuestVA)((((uint64_t)it->second + k * 4u) & ~0xfffull) +
+        found = (GuestVA)(((fn + k * 4u) & ~0xfffull) +
                           (uint64_t)(page * 4096ll)) + (GuestVA)(((b >> 10) & 0xfffu) << (((b >> 22) & 1u) ? 12 : 0));
         break;
       }
@@ -73022,9 +73521,12 @@ static bool ue_newfile_may_matter(ArmMemory &mem, GuestVA fstring_va) {
   if (num <= 1 || !data) return true;
   const uint8_t *cp = mem.try_ptr((GuestVA)data, (size_t)num * 2u);
   if (!cp) return true;
-  std::u16string name((const char16_t *)cp, (size_t)num - 1u);
-  const size_t slash = name.find_last_of(u'/');
-  if (slash != std::u16string::npos) name.erase(0, slash + 1);
+  /* Copy only the leaf. The directory is never consulted by this index. */
+  const char16_t *path = (const char16_t *)cp;
+  const size_t length = (size_t)num - 1u;
+  size_t start = length;
+  while (start && path[start - 1] != u'/') --start;
+  std::u16string name(path + start, length - start);
   ue_km_fold(name);
   std::lock_guard<std::mutex> lk(g_km_mx);
   if (g_km_leaves.empty()) return false;
@@ -73033,22 +73535,30 @@ static bool ue_newfile_may_matter(ArmMemory &mem, GuestVA fstring_va) {
   const size_t first = name.find(u'.');
   if (g_km_leaves.count(name)) return true;
   if (last != std::u16string::npos && g_km_leaves.count(name.substr(0, last))) return true;
-  if (first != std::u16string::npos && g_km_leaves.count(name.substr(0, first))) return true;
+  if (first != last && g_km_leaves.count(name.substr(0, first))) return true;
   return false;
 }
 
+static std::atomic<GuestVA> g_uxcsv_reader_vptr;
+
 static void a64_install_code_hooks(ArmExecCtx &ctx) {
-  static bool disabled = [] {
+  static const bool enabled = [] {
     const char *e = LUNARIA_ENV("LUNARIA_CODE_HOOKS");
-    return e && !strcmp(e, "0");
+    return e && !strcmp(e, "1");
   }();
-  if (disabled) return;
-  /* Read when the first module installs, not at program start: the launcher
-   * sets the per-package default after the process begins. */
-  static const bool g_sleep_drop_notices = [] {
+  /* Cross Worlds enables this when preparing the APK. Keep its two hooks
+   * independent of the experimental hooks so notices cannot accumulate just
+   * because the experimental setting is off. */
+  static const bool sleep_drop_notices = [] {
     const char *e = LUNARIA_ENV("LUNARIA_SLEEP_DROP_NOTICES");
     return e && *e && strcmp(e, "0");
   }();
+  if (!enabled && !sleep_drop_notices) return;
+  if (enabled) {
+    const GuestVA csv_vtable = ln64_export_address(LN64_EXPORT_ARM64, "_ZTV14UxBufferReader");
+    if (csv_vtable)
+      g_uxcsv_reader_vptr.store(csv_vtable + 16u, std::memory_order_release);
+  }
   /* Short hooks are opt-in. Taking an SVC used to cost more than running the
    * guest's own comparison or scan (141 s against 110 s on Cross Worlds'
    * post-title load); the three that fit "three registers in, one out" are now
@@ -73072,11 +73582,11 @@ static void a64_install_code_hooks(ArmExecCtx &ctx) {
    * on the guest's own implementation, to measure one hook at a time. */
   const char *skip = LUNARIA_ENV("LUNARIA_CODE_HOOKS_SKIP");
   for (const CodeHookDef &d : kCodeHookSyms) {
+    const bool sleep_hook = d.handler == SVC_UE_SLEEP_MGR_CAPTURE || d.handler == SVC_UE_SYSMSG_SLEEP_DROP;
+    if (sleep_hook ? !sleep_drop_notices : !enabled) continue;
     if (!d.long_work && !short_hooks) continue;
-    if ((d.handler == SVC_UE_SLEEP_MGR_CAPTURE || d.handler == SVC_UE_SYSMSG_SLEEP_DROP) &&
-        !g_sleep_drop_notices) continue;
-    auto it = g_exported_syms64.find(d.sym);
-    if (it == g_exported_syms64.end()) continue;
+    const GuestVA entry = ln64_export_address(LN64_EXPORT_ARM64, d.sym);
+    if (!entry) continue;
     if (skip && *skip) {
       bool skipped = false;
       for (const char *q = skip; *q;) {
@@ -73096,7 +73606,7 @@ static void a64_install_code_hooks(ArmExecCtx &ctx) {
       }
       if (skipped) continue;
     }
-    const uint32_t canon = a64_canon_va(it->second + d.offset);
+    const uint32_t canon = a64_canon_va(entry + d.offset);
     if (!canon || g_code_hook_n >= CODE_HOOK_MAX) continue;
     if (d.n_expect) {
       bool same = true;
@@ -73117,9 +73627,9 @@ static void a64_install_code_hooks(ArmExecCtx &ctx) {
         d.handler == SVC_UE_TREE_FSTRING_FIND) {
       /* Its Stricmp is the case-fold table's owner: the host answer is the
        * same comparison, so it needs the same table. */
-      auto st = g_exported_syms64.find("_ZN23FGenericPlatformStricmp7StricmpEPKDsS1_");
-      if (st == g_exported_syms64.end()) continue;
-      const uint32_t sc = a64_canon_va(st->second);
+      const GuestVA stricmp = ln64_export_address(LN64_EXPORT_ARM64, "_ZN23FGenericPlatformStricmp7StricmpEPKDsS1_");
+      if (!stricmp) continue;
+      const uint32_t sc = a64_canon_va(stricmp);
       uint32_t pair = 0;
       for (uint32_t k = 0; k < 3 && !pair; ++k) {
         const uint32_t a = ctx.mem.read32(sc + k * 4u), b = ctx.mem.read32(sc + k * 4u + 4u);
@@ -73158,7 +73668,7 @@ static void a64_install_code_hooks(ArmExecCtx &ctx) {
             rd == (b & 31u) && rd == ((b >> 5) & 31u)) {
           adrp = a;
           add = b;
-          pair_va = it->second + k * 4u;
+          pair_va = entry + k * 4u;
           break;
         }
       }
@@ -73222,12 +73732,14 @@ static void a64_install_code_hooks(ArmExecCtx &ctx) {
         d.handler == SVC_UXCSV_FETCHROW ||
         d.handler == SVC_UE_REWARD_ARRAY_FIND ||
         d.handler == SVC_UE_TREE_FSTRING_FIND ||
+        d.handler == SVC_UE_MULTIFIND_CHAIN ||
         d.handler == SVC_UE_MOUNT_ROOT_SCAN ||
         d.handler == SVC_UE_NEWFILE_SKIP ||
         d.handler == SVC_UE_KNOWNMISSING_NOTE ||
         d.handler == SVC_UE_SLEEP_MGR_CAPTURE ||
         d.handler == SVC_UE_SYSMSG_SLEEP_DROP ||
         d.handler == SVC_UE_UTF8_TO_TCHAR ||
+        d.handler == SVC_UE_TCHAR_TO_UTF8 ||
         d.handler == SVC_STB_VORBIS_INFO ||
         d.handler == SVC_STB_VORBIS_READ ||
         d.handler == SVC_UE_PLATE_LFO) {
@@ -73264,8 +73776,8 @@ static void a64_install_code_hooks(ArmExecCtx &ctx) {
     a64_invalidate_engines(hook_va, 4u);
     cb_invalidate_all(hook_va, 4u);
     fprintf(stderr, "[hook] %s @0x%08x -> host implementation "
-                    "(guest code unchanged; LUNARIA_CODE_HOOKS=0 to disable)\n",
-            d.sym, canon);
+                    "(%s=0 to disable)\n",
+            d.sym, canon, sleep_hook ? "LUNARIA_SLEEP_DROP_NOTICES" : "LUNARIA_CODE_HOOKS");
   }
 }
 
@@ -73354,6 +73866,27 @@ public:
    * is being invoked from.  Per host thread: with a parallel engine pool
    * several Run()s are on several stacks at once. */
   static thread_local Arm64Callbacks *running;
+
+  void InstructionCacheOperationRaised(Dynarmic::A64::InstructionCacheOperation op,
+                                       uint64_t address) override {
+    if (!ctx || op != Dynarmic::A64::InstructionCacheOperation::InvalidateByVAToPoU)
+      return;
+    /* CTR_EL0.IminLine is the log2 of the number of words in an instruction
+     * cache line. Translated blocks may straddle it, so invalidate the line
+     * through the same range caches used for mapping changes. */
+    static const size_t line_size = 4u << (Dynarmic::A64::UserConfig{}.ctr_el0 & 15u);
+    const GuestVA line = a64_mapping_va(address & ~(uint64_t)(line_size - 1));
+    const GuestVA aliases[] = {line, line - A64_GUEST_BASE};
+    const unsigned count = a64_is_guest_va(line) ? 2u : 1u;
+    for (unsigned i = 0; i < count; ++i) {
+      const GuestVA va = aliases[i];
+      if (jit64 && jit64 != ctx->jit64.get())
+        jit64->InvalidateCacheRange(va, line_size);
+      a64_invalidate_main_jit(*ctx, va, line_size);
+      a64_invalidate_engines(va, line_size);
+      cb_invalidate_all(va, line_size);
+    }
+  }
 
   // Print the full architectural state.
   static void dump_regs(const char *why) {
@@ -73616,10 +74149,13 @@ public:
         --left;
       }
     }
-    // One call per guest instruction *translated*.
-    if (++g_a64_code_reads % 20'000'000ull == 0 && LUNARIA_ENV("LUNARIA_TRACE_JIT"))
-      fprintf(stderr, "[arm64] translated %lluM instructions so far\n",
-              (unsigned long long)(g_a64_code_reads / 1'000'000ull));
+    static const bool trace_jit = LUNARIA_ENV("LUNARIA_TRACE_JIT") != nullptr;
+    if (trace_jit) {
+      static thread_local uint64_t code_reads;
+      if (++code_reads % 20'000'000ull == 0)
+        fprintf(stderr, "[arm64] translated %lluM instructions on this host thread\n",
+                (unsigned long long)(code_reads / 1'000'000ull));
+    }
     g_guest_pc = va;
     if (jit64) g_guest_lr = jit64->GetRegister(30);
     if (pc_in_sentinel((GuestVA)va))
@@ -73665,7 +74201,7 @@ public:
        * Guest memory is never patched, and execution is identical
        * apart from leaving the JIT at the function boundary. */
       if (insn == 0xd65f03c0u) {
-        const char *spec = LUNARIA_ENV("LUNARIA_TRACE_A64_RET");
+        static const char *spec = LUNARIA_ENV("LUNARIA_TRACE_A64_RET");
         const char *p = spec;
         while (p && *p) {
           char *end = nullptr;
@@ -74794,10 +75330,8 @@ public:
       if (leaf(ctx, a, &ret)) {
         jit64->SetRegister(0, ret);
         ++g_a64_slice_svcs;
-        ++g_svc_total;
-        g_svc_calls_by_no[svc_no].store(
-          g_svc_calls_by_no[svc_no].load(std::memory_order_relaxed) + 1,
-          std::memory_order_relaxed);
+        if (slice_report_interval() > 0.0 || svc_ring_enabled())
+          svc_count_call(svc_no);
         return;
       }
     }
@@ -74986,44 +75520,7 @@ public:
          * count of zero, exactly as the guest's own loop does. */
         uint64_t limit = svc_no == SVC_UE_STRNICMP
                          ? jit64->GetRegister(2) : UINT64_MAX;
-        if (a && b) {
-          /* Only Strnicmp's caller supplies a bound. Stricmp ends
-           * at the terminator or first unequal folded code unit. */
-          for (uint64_t n = 0; n < limit; ++n) {
-            uint32_t c1, c2;
-            if (st.w1 == 2) {
-              uint16_t v;
-              memcpy(&v, a, 2);
-              c1 = v;
-            }
-            else            {
-              c1 = *a;
-            }
-            if (st.w2 == 2) {
-              uint16_t v;
-              memcpy(&v, b, 2);
-              c2 = v;
-            }
-            else            {
-              c2 = *b;
-            }
-            a += st.w1;
-            b += st.w2;
-            int32_t d = (int32_t)c1 - (int32_t)c2;
-            if (d == 0) {
-              if (c1 == 0) break;
-              continue;
-            }
-            if ((c1 | c2) > 0x7fu) {
-              r = d;
-              break;
-            }
-            d = (int32_t)st.fold[c1] - (int32_t)st.fold[c2];
-            if (d == 0) continue;
-            r = d;
-            break;
-          }
-        }
+        if (a && b) r = stricmp_compare(st, a, b, limit);
       }
       jit64->SetRegister(0, (uint64_t)(uint32_t)r);
       return;
@@ -75122,13 +75619,14 @@ public:
         const uint8_t *ns = nnum != 0 ? (ndata ? mem.ptr((GuestVA)ndata) : nullptr) : ep;
         if (!ns) { resume_guest(); return; }
         parent = node;
-        if (stricmp_loop<uint16_t, uint16_t>(g_reward_fold, ks, ns, UINT64_MAX) < 0) {
+        const int32_t order = stricmp_loop<uint16_t, uint16_t>(g_reward_fold, ks, ns, UINT64_MAX);
+        if (order < 0) {
           slot = node;                       /* &node->left: left is the first word */
           if (!left) break;
           node = (GuestVA)left;
           continue;
         }
-        if (stricmp_loop<uint16_t, uint16_t>(g_reward_fold, ns, ks, UINT64_MAX) >= 0) {
+        if (order == 0) {
           found = true;
           break;
         }
@@ -75216,6 +75714,40 @@ public:
       return;
     }
 
+    if (svc_no == SVC_UE_MULTIFIND_CHAIN) {
+      const uint32_t site = g_code_hook_site;
+      const GuestVA header_va = jit64->GetRegister(22);
+      const GuestVA nodes_va = jit64->GetRegister(8);
+      GuestVA fault;
+      if (!a64_access_fault_for_prot(header_va + 8, 4, 1u, &fault)) {
+        const uint32_t count = ctx->mem.read32(header_va + 8);
+        if (count && count <= INT32_MAX &&
+            !a64_access_fault_for_prot(nodes_va, (size_t)count * 16u, 1u, &fault)) {
+          const uint8_t *nodes = ctx->mem.try_ptr(nodes_va, (size_t)count * 16u);
+          if (nodes) {
+            const uint8_t key[] = { (uint8_t)jit64->GetRegister(9), (uint8_t)jit64->GetRegister(10),
+                                    (uint8_t)jit64->GetRegister(11), (uint8_t)jit64->GetRegister(12) };
+            uint32_t match, next;
+            const int found = ue_multifind_chain(nodes, count, (uint32_t)jit64->GetRegister(24),
+                                                 key, &match, &next);
+            if (found >= 0) {
+              if (found) jit64->SetRegister(25, match);
+              jit64->SetRegister(24, next);
+              jit64->SetPC(a64_guest_va(site + (found ? kMultiFindMatched : kMultiFindEnd)));
+              g_code_hook_guest_resume = true;
+              return;
+            }
+          }
+        }
+      }
+      const auto resume = g_ue_replace_resume.find(site);
+      if (resume != g_ue_replace_resume.end()) {
+        jit64->SetPC(a64_guest_va(resume->second));
+        g_code_hook_guest_resume = true;
+      }
+      return;
+    }
+
     if (svc_no == SVC_UE_MOUNT_ROOT_SCAN) {
       const uint32_t site = g_code_hook_site;
       auto resume_guest = [&]() {
@@ -75279,33 +75811,32 @@ public:
       const uint32_t site = g_code_hook_site
                             ? g_code_hook_site
                             : a64_canon_va(jit64->GetPC() - 4u);
-      /* Why a row went back to the guest. The host path is worth having only for
-       * the rows it takes, so count the reasons and say so periodically: a row
-       * handed back runs the guest's own FetchRow (a virtual Read() and several
-       * basic_string operations per input byte), which is where the post-title
-       * stall's time goes (the stall PC sits inside FetchRow+0x124 with the thread
-       * runnable and running, not waiting on anything). A fallback rate near 100%
-       * means the hook is decoration. */
+      /* LUNARIA_TRACE_UXCSV=1 reports why rows fall back to the guest.
+       * Keep the counters off the normal path: loading game tables calls
+       * FetchRow millions of times. */
+      static const bool trace_csv = [] {
+        const char *value = LUNARIA_ENV("LUNARIA_TRACE_UXCSV");
+        return value && !strcmp(value, "1");
+      }();
       static std::atomic<uint64_t> n_call{0}, n_shape{0}, n_src{0},
-             n_alloc{0}, n_parse{0},
+             n_parse{0},
              n_longfield{0}, n_wasllong{0},
              n_maxlen{0}, n_bytes{0}, n_back_bytes{0};
-      n_call.fetch_add(1, std::memory_order_relaxed);
+      const uint64_t c = trace_csv ? n_call.fetch_add(1, std::memory_order_relaxed) + 1 : 0;
       auto uxcsv_census = [&]() {
-        const uint64_t c = n_call.load(std::memory_order_relaxed);
-        if (c != 1 && (c % 200000ull) != 0) return;
-        const uint64_t back = n_shape + n_src + n_alloc + n_parse +
+        if (!c || (c != 1 && (c % 200000ull) != 0)) return;
+        const uint64_t back = n_shape + n_src + n_parse +
                               n_longfield + n_wasllong;
         static const uint64_t t0_ns = host_mono_ns();
         fprintf(stderr, "[uxcsv] +%llu ms: %llu rows, %llu handed back to the "
-                        "guest (%llu%%): shape %llu src %llu alloc %llu "
+                        "guest (%llu%%): shape %llu src %llu "
                         "parse %llu long-field %llu was-long %llu "
                         "(longest field %llu bytes, parsed %llu bytes, handed-back bytes %llu)\n",
                 (unsigned long long)((host_mono_ns() - t0_ns) / 1000000ull),
                 (unsigned long long)c, (unsigned long long)back,
                 (unsigned long long)(c ? back * 100ull / c : 0),
                 (unsigned long long)n_shape, (unsigned long long)n_src,
-                (unsigned long long)n_alloc, (unsigned long long)n_parse,
+                (unsigned long long)n_parse,
                 (unsigned long long)n_longfield,
                 (unsigned long long)n_wasllong,
                 (unsigned long long)n_maxlen,
@@ -75343,7 +75874,7 @@ public:
         std::memcpy(&size, rp + 24, 8);
         std::memcpy(&current, rp + 32, 8);
       }
-      if (n_call.load(std::memory_order_relaxed) % 200000ull == 0)
+      if (c && c % 200000ull == 0)
         fprintf(stderr, "[uxcsv] sample reader=0x%llx base=0x%llx "
                         "cursor=%llu/%llu columns=%llu\n",
                 (unsigned long long)reader,
@@ -75351,9 +75882,7 @@ public:
                 (unsigned long long)(current >= base ? current - base : 0),
                 (unsigned long long)size,
                 (unsigned long long)columns);
-      auto vt = g_exported_syms64.find("_ZTV14UxBufferReader");
-      const GuestVA want_vptr = vt == g_exported_syms64.end()
-                                ? 0 : vt->second + 16u;
+      const GuestVA want_vptr = g_uxcsv_reader_vptr.load(std::memory_order_acquire);
       /* Prior row left size==columns; capacity must hold that many
        * string slots.  First row (empty vector) resumes the guest so
        * it owns the initial vector growth. */
@@ -75365,19 +75894,24 @@ public:
                             current >= base && current - base <= size &&
                             size <= (64u << 20);
       if (!shape_ok) {
-        n_shape.fetch_add(1, std::memory_order_relaxed);
+        if (trace_csv) n_shape.fetch_add(1, std::memory_order_relaxed);
         resume_guest();
         return;
       }
       uint8_t *src = ctx->mem.try_ptr(base, size);
       uint8_t *slots = ctx->mem.try_ptr(vb, columns * 24u);
-      if (!src || !slots) {
-        n_src.fetch_add(1, std::memory_order_relaxed);
+      const auto overlaps_source = [src, size](const uint8_t *p, size_t n) {
+        const uintptr_t s = (uintptr_t)src, d = (uintptr_t)p;
+        return d < s + size && s < d + n;
+      };
+      if (!src || !slots || overlaps_source(slots, columns * 24u)) {
+        if (trace_csv) n_src.fetch_add(1, std::memory_order_relaxed);
         resume_guest();
         return;
       }
       struct CsvField {
         char *p;
+        const uint8_t *span;
         uint8_t *long_data;
         size_t n, cap;
       };
@@ -75393,19 +75927,34 @@ public:
       };
       static thread_local CsvScratch scratch;
       CsvField *fields = scratch.fields;
-      for (uint64_t col = 0; col < columns; ++col) fields[col].n = 0;
+      for (uint64_t col = 0; col < columns; ++col) {
+        fields[col].n = 0;
+        fields[col].span = nullptr;
+      }
       bool parsed = true;
       size_t pos = (size_t)(current - base);
       const size_t start_pos = pos;
-      auto append = [](CsvField *f, uint8_t ch) -> bool {
-        if (f->n == f->cap) {
-          const size_t nc = f->cap ? f->cap * 2u : 32u;
+      /* Unescaped fields can be copied directly into the guest string.
+       * Materialize a scratch buffer only when CR or an escaped quote
+       * makes the decoded bytes non-contiguous. */
+      auto append = [](CsvField *f, const uint8_t *at) -> bool {
+        if (!f->n) f->span = at;
+        if (f->span && at == f->span + f->n) {
+          ++f->n;
+          return true;
+        }
+        if (f->n >= f->cap) {
+          const size_t nc = f->n < 32u ? 32u : f->n * 2u;
           void *np = realloc(f->p, nc);
           if (!np) return false;
           f->p = (char *)np;
           f->cap = nc;
         }
-        f->p[f->n++] = (char)ch;
+        if (f->span) {
+          memcpy(f->p, f->span, f->n);
+          f->span = nullptr;
+        }
+        f->p[f->n++] = (char)*at;
         return true;
       };
       for (uint64_t col = 0; parsed && col < columns; ++col) {
@@ -75421,13 +75970,13 @@ public:
             ch = src[pos++];
             if (ch == '\r') continue;
             if (ch != '"') {
-              if (!append(f, ch)) parsed = false;
+              if (!append(f, src + pos - 1)) parsed = false;
               if (!parsed) break;
               continue;
             }
             if (pos < size && src[pos] == '"') {
               ++pos;
-              if (!append(f, '"')) parsed = false;
+              if (!append(f, src + pos - 1)) parsed = false;
               if (!parsed) break;
               continue;
             }
@@ -75441,6 +75990,15 @@ public:
           }
           if (!closed) parsed = false;
         } else {
+          const size_t first = pos - 1u;
+          while (ch != ',' && ch != '\n' && ch != '\r' && pos < size)
+            ch = src[pos++];
+          f->span = src + first;
+          if (ch != '\r') {
+            f->n = pos - first - (ch == ',' || ch == '\n');
+            continue;
+          }
+          f->n = pos - first - 1u;
           for (;;) {
             if (ch == '\r') {
               if (pos >= size) break;
@@ -75448,7 +76006,7 @@ public:
               continue;
             }
             if (ch == ',' || ch == '\n') break;
-            if (!append(f, ch)) {
+            if (!append(f, src + pos - 1)) {
               parsed = false;
               break;
             }
@@ -75463,7 +76021,7 @@ public:
        * for every row was the post-title stall (svc1482).  A row that
        * needs a long buffer, or that would free a prior long buffer,
        * resumes the guest body so FMemory owns the growth. */
-      if (!parsed) n_parse.fetch_add(1, std::memory_order_relaxed);
+      if (trace_csv && !parsed) n_parse.fetch_add(1, std::memory_order_relaxed);
       /* A long buffer belongs to FMemory, so only the guest may create or destroy
        * one, but it does not have to be created if the slot already owns one big
        * enough. These rows re-fill the same columns over and over, so after the
@@ -75478,7 +76036,7 @@ public:
       if (parsed) {
         for (uint64_t col = 0; parsed && col < columns; ++col) {
           const CsvField *f = &fields[col];
-          if (f->n > n_maxlen.load(std::memory_order_relaxed))
+          if (trace_csv && f->n > n_maxlen.load(std::memory_order_relaxed))
             n_maxlen.store(f->n, std::memory_order_relaxed);
           uint8_t *sp = slots + col * 24u;
           fields[col].long_data = nullptr;
@@ -75489,12 +76047,13 @@ public:
             GuestVA data_va = 0;
             std::memcpy(&data_va, sp + 16, 8);
             if (data_va && cap > f->n) fields[col].long_data = ctx->mem.try_ptr(data_va, f->n + 1);
-            if (!fields[col].long_data) {
-              n_wasllong.fetch_add(1, std::memory_order_relaxed);
+            if (!fields[col].long_data ||
+                overlaps_source(fields[col].long_data, f->n + 1)) {
+              if (trace_csv) n_wasllong.fetch_add(1, std::memory_order_relaxed);
               parsed = false;
             }
           } else if (f->n > 22u) {
-            n_longfield.fetch_add(1, std::memory_order_relaxed);
+            if (trace_csv) n_longfield.fetch_add(1, std::memory_order_relaxed);
             parsed = false;
           }
         }
@@ -75502,13 +76061,14 @@ public:
       if (parsed) {
         for (uint64_t col = 0; col < columns; ++col) {
           const CsvField *f = &fields[col];
+          const void *contents = f->span ? (const void *)f->span : f->p;
           uint8_t *sp = slots + col * 24u;
           if (f->long_data) {
             /* Leave the capacity word and the data pointer exactly
              * as they are — that buffer stays the guest's — and
              * write only the bytes and the size. */
             uint8_t *dst = f->long_data;
-            if (f->n) std::memcpy(dst, f->p, f->n);
+            if (f->n) std::memcpy(dst, contents, f->n);
             dst[f->n] = 0;
             const uint64_t nsz = f->n;
             std::memcpy(sp + 8, &nsz, 8);
@@ -75516,16 +76076,16 @@ public:
           }
           std::memset(sp, 0, 24);
           sp[0] = (uint8_t)(f->n * 2u);
-          if (f->n) std::memcpy(sp + 1, f->p, f->n);
+          if (f->n) std::memcpy(sp + 1, contents, f->n);
         }
         const GuestVA next = base + pos;
         std::memcpy(rp + 32, &next, 8);
-        n_bytes.fetch_add(pos - start_pos, std::memory_order_relaxed);
+        if (trace_csv) n_bytes.fetch_add(pos - start_pos, std::memory_order_relaxed);
         jit64->SetRegister(0, 1);
         uxcsv_census();
       }
       if (parsed) return;
-      n_back_bytes.fetch_add(pos - start_pos, std::memory_order_relaxed);
+      if (trace_csv) n_back_bytes.fetch_add(pos - start_pos, std::memory_order_relaxed);
       resume_guest();
       return;
     }
@@ -75542,85 +76102,27 @@ public:
                             : a64_canon_va(jit64->GetPC() - 4u);
       const GuestVA self = jit64->GetRegister(0);
       const GuestVA src_va = jit64->GetRegister(1);
-      int32_t len = (int32_t)jit64->GetRegister(2);
+      const int32_t len = (int32_t)jit64->GetRegister(2);
       const uint32_t nullterm = (uint32_t)jit64->GetRegister(3);
-      uint8_t *obj = self ? ctx->mem.ptr(self) : nullptr;
-      const uint8_t *src = src_va ? ctx->mem.ptr(src_va) : nullptr;
-      bool handled = false;
-      if (obj && src && len >= 0 && len < (1 << 20)) {
-        /* Count UTF-16 code units (surrogate pairs = 2). */
-        uint32_t out_n = 0;
-        for (int32_t i = 0; i < len; ) {
-          uint32_t cp;
-          uint8_t c = src[i++];
-          if (c < 0x80u) cp = c;
-          else if ((c & 0xe0u) == 0xc0u && i < len) {
-            cp = (uint32_t)(c & 0x1fu) << 6;
-            cp |= (uint32_t)(src[i++] & 0x3fu);
-          } else if ((c & 0xf0u) == 0xe0u && i + 1 < len) {
-            cp = (uint32_t)(c & 0x0fu) << 12;
-            cp |= (uint32_t)(src[i++] & 0x3fu) << 6;
-            cp |= (uint32_t)(src[i++] & 0x3fu);
-          } else if ((c & 0xf8u) == 0xf0u && i + 2 < len) {
-            cp = (uint32_t)(c & 0x07u) << 18;
-            cp |= (uint32_t)(src[i++] & 0x3fu) << 12;
-            cp |= (uint32_t)(src[i++] & 0x3fu) << 6;
-            cp |= (uint32_t)(src[i++] & 0x3fu);
-          } else {
-            cp = 0x3fu; /* same replacement the guest uses */
-          }
-          out_n += (cp > 0xffffu) ? 2u : 1u;
-          if (out_n > 128u) break;
-        }
-        const uint32_t total = out_n + (nullterm ? 1u : 0u);
-        if (total <= 128u) {
-          GuestVA heap = 0;
-          std::memcpy(&heap, obj + 0x100, 8);
-          /* Inline-only path: do not free a prior heap buffer here —
-           * Init is constructed onto fresh storage in this title's
-           * call sites.  A lingering heap ptr means another shape. */
-          if (!heap) {
-            uint16_t *dst = (uint16_t *)obj;
-            uint32_t o = 0;
-            for (int32_t i = 0; i < len && o < out_n; ) {
-              uint32_t cp;
-              uint8_t c = src[i++];
-              if (c < 0x80u) cp = c;
-              else if ((c & 0xe0u) == 0xc0u && i < len) {
-                cp = (uint32_t)(c & 0x1fu) << 6;
-                cp |= (uint32_t)(src[i++] & 0x3fu);
-              } else if ((c & 0xf0u) == 0xe0u && i + 1 < len) {
-                cp = (uint32_t)(c & 0x0fu) << 12;
-                cp |= (uint32_t)(src[i++] & 0x3fu) << 6;
-                cp |= (uint32_t)(src[i++] & 0x3fu);
-              } else if ((c & 0xf8u) == 0xf0u && i + 2 < len) {
-                cp = (uint32_t)(c & 0x07u) << 18;
-                cp |= (uint32_t)(src[i++] & 0x3fu) << 12;
-                cp |= (uint32_t)(src[i++] & 0x3fu) << 6;
-                cp |= (uint32_t)(src[i++] & 0x3fu);
-              } else {
-                cp = 0x3fu;
-              }
-              if (cp > 0xffffu) {
-                cp -= 0x10000u;
-                dst[o++] = (uint16_t)(0xd800u | (cp >> 10));
-                dst[o++] = (uint16_t)(0xdc00u | (cp & 0x3ffu));
-              } else {
-                dst[o++] = (uint16_t)cp;
-              }
-            }
-            if (nullterm && o < 128u) dst[o] = 0;
-            const uint64_t zero = 0;
-            const uint64_t self64 = (uint64_t)self;
-            const uint32_t len32 = out_n; /* length excludes NUL */
-            std::memcpy(obj + 0x100, &zero, 8);
-            std::memcpy(obj + 0x108, &self64, 8);
-            std::memcpy(obj + 0x110, &len32, 4);
-            handled = true;
+      /* A UTF-16 unit accounts for at most three UTF-8 bytes. */
+      if (self && src_va && len >= 0 && len <= 3 * 128 && nullterm <= 1) {
+        uint8_t *obj = ctx->mem.try_ptr(self, 0x114);
+        const uint8_t *src = ctx->mem.try_ptr(src_va, (size_t)len + nullterm);
+        uint64_t heap = 0;
+        if (obj) memcpy(&heap, obj + 0x100, sizeof heap);
+        if (obj && src && !heap && (!nullterm || !src[len])) {
+          uint16_t units[128];
+          const int count = ue_utf8_inline_units(src, (size_t)len, units, 128u - nullterm);
+          if (count >= 0) {
+            const uint32_t length = (uint32_t)count;
+            if (nullterm) units[count] = 0;
+            memcpy(obj, units, (length + nullterm) * sizeof units[0]);
+            memcpy(obj + 0x108, &self, sizeof self);
+            memcpy(obj + 0x110, &length, sizeof length);
+            return;
           }
         }
       }
-      if (handled) return;
       auto rs = g_ue_replace_resume.find(site);
       if (rs != g_ue_replace_resume.end()) {
         jit64->SetPC(a64_guest_va(rs->second));
@@ -75628,6 +76130,46 @@ public:
         return;
       }
       fprintf(stderr, "[utf8] missing guest resume veneer @0x%08x\n", site);
+      return;
+    }
+
+    /* Use the host for the inline UTF-8 buffer. The guest retains allocation
+     * and malformed-input handling, and the source and object are disjoint. */
+    if (svc_no == SVC_UE_TCHAR_TO_UTF8) {
+      const uint32_t site = g_code_hook_site
+                            ? g_code_hook_site
+                            : a64_canon_va(jit64->GetPC() - 4u);
+      const GuestVA self = jit64->GetRegister(0);
+      const GuestVA src_va = jit64->GetRegister(1);
+      const int32_t len = (int32_t)jit64->GetRegister(2);
+      const uint32_t nullterm = (uint32_t)jit64->GetRegister(3);
+      if (self && src_va && len >= 0 && len <= 128 && nullterm <= 1) {
+        const size_t src_size = ((size_t)len + nullterm) * sizeof(uint16_t);
+        uint8_t *obj = ctx->mem.try_ptr(self, 0x94u);
+        const uint8_t *src = ctx->mem.try_ptr(src_va, src_size ? src_size : 1);
+        uint64_t heap = 0;
+        if (obj) memcpy(&heap, obj + 0x80, sizeof heap);
+        if (obj && src && !heap &&
+            ((uintptr_t)src + src_size <= (uintptr_t)obj ||
+             (uintptr_t)obj + 0x94u <= (uintptr_t)src) &&
+            (!nullterm || (!src[src_size - 2] && !src[src_size - 1]))) {
+          uint8_t bytes[128];
+          const int count = ue_utf16_inline_bytes(src, (size_t)len, bytes, sizeof bytes - nullterm);
+          if (count >= 0) {
+            const uint32_t length = (uint32_t)count;
+            if (nullterm) bytes[count] = 0;
+            memcpy(obj, bytes, length + nullterm);
+            memcpy(obj + 0x88, &self, sizeof self);
+            memcpy(obj + 0x90, &length, sizeof length);
+            return;
+          }
+        }
+      }
+      const auto resume = g_ue_replace_resume.find(site);
+      if (resume != g_ue_replace_resume.end()) {
+        jit64->SetPC(a64_guest_va(resume->second));
+        g_code_hook_guest_resume = true;
+      }
       return;
     }
 
@@ -76336,8 +76878,7 @@ a64_hooks_done:
     static const bool trace_svc64 = LUNARIA_ENV("LUNARIA_TRACE_SVC") != nullptr;
     if (trace_svc64) {
       /* A raw `svc #0` carries the kernel syscall number in x8. */
-      fprintf(stderr, "[svc64] t%u %u(%s) x8=%llu x0=0x%llx x1=0x%llx x2=0x%llx x3=0x%llx lr=0x%llx\n",
-              g_current_tid, svc_no, svc_symbol_name(svc_no),
+      fprintf(stderr, "[svc64] t%u %u(%s) x8=%llu x0=0x%llx x1=0x%llx x2=0x%llx x3=0x%llx lr=0x%llx\n", g_current_tid, svc_no, svc_symbol_name(svc_no),
               (unsigned long long)(svc_no ? 0u : jit64->GetRegister(8)),
               (unsigned long long)x0, (unsigned long long)x1,
               (unsigned long long)x2, (unsigned long long)x3, (unsigned long long)x30);
@@ -77120,10 +77661,30 @@ extern "C" void *arm_exec_a64_image_pointer(uint64_t address, size_t size, unsig
   return (void *)(uintptr_t)address;
 }
 
+/* The first mapping that ends above `address`: the region mach_vm_region reports for it. */
+extern "C" int arm_exec_a64_image_region(uint64_t address, uint64_t *lo, uint64_t *hi, uint32_t *prot) {
+  std::shared_lock<std::shared_mutex> lock(g_a64_maps_mu);
+  for (const A64Mapping &m : g_a64_maps) {
+    if (m.hi <= address) continue;
+    *lo = m.lo < address ? address : m.lo;
+    *hi = m.hi;
+    *prot = m.prot;
+    return 0;
+  }
+  return -1;
+}
+
+/* Guest code called from the host runs on extra Jit instances, one per nesting depth; they must forget code a
+ * protection or mapping change replaces just as the main one does. */
+static std::vector<std::unique_ptr<Dynarmic::A64::Jit>> g_image_nested_jits;
+static void image_invalidate_nested(uint64_t address, uint64_t length) {
+  for (auto &jit : g_image_nested_jits) jit->InvalidateCacheRange(address, length);
+}
+
 extern "C" int arm_exec_a64_image_protect(uint64_t address, uint64_t length, unsigned prot) {
   bool changed = false;
   if (a64_map_set_prot(address, address + length, prot, &changed)) return errno;
-  if (changed) Arm64Callbacks::running->jit64->InvalidateCacheRange(address, length);
+  if (changed) { Arm64Callbacks::running->jit64->InvalidateCacheRange(address, length); image_invalidate_nested(address, length); }
   return 0;
 }
 
@@ -77174,8 +77735,10 @@ extern "C" uint64_t arm_exec_a64_image_mmap(uint64_t hint, uint64_t size, unsign
       a64_map_remove(gap.lo, gap.hi, true);
     }
     if (!fixed) a64_map_remove(base, base+size, true);
-  } else if (executable && Arm64Callbacks::running)
+  } else if (executable && Arm64Callbacks::running) {
     Arm64Callbacks::running->jit64->InvalidateCacheRange(base, size);
+    image_invalidate_nested(base, size);
+  }
   return result;
 }
 
@@ -77277,6 +77840,19 @@ extern "C" void arm_exec_a64_image_wake_port(uint32_t port) {
 }
 
 using ImageTrap64 = int (*)(unsigned, uint64_t *, uint32_t *, uint64_t *);
+/* The guest thread that entered the trap in progress: a host service reads its stack pointer and floating-point
+ * arguments, and returns floating-point results, through these. */
+static thread_local Dynarmic::A64::Jit *g_image_trap_jit64 = nullptr;
+extern "C" uint64_t arm_exec_a64_trap_sp(void) { return g_image_trap_jit64 ? g_image_trap_jit64->GetSP() : 0; }
+extern "C" uint64_t arm_exec_a64_trap_vector(unsigned index, int high) {
+  return g_image_trap_jit64 && index < 32 ? g_image_trap_jit64->GetVectors()[index][high ? 1 : 0] : 0;
+}
+extern "C" void arm_exec_a64_trap_set_vector(unsigned index, uint64_t low, uint64_t high) {
+  if (!g_image_trap_jit64 || index >= 32) return;
+  auto vectors = g_image_trap_jit64->GetVectors();
+  vectors[index] = {low, high};
+  g_image_trap_jit64->SetVectors(vectors);
+}
 class ImageCallbacks64 final : public Arm64Callbacks {
 public:
   ImageTrap64 trap;
@@ -77311,10 +77887,13 @@ public:
     return read_rom(va, value) ? value : Arm64Callbacks::MemoryRead128(va);
   }
   bool stopped = false;
+  bool nested_done = false;
   int status = -1;
   void CallSVC(uint32_t immediate) override {
+    if (immediate == 0x7e57) { nested_done = true; jit64->HaltExecution(); return; }   /* a host-made call returned */
     auto regs = jit64->GetRegisters();
     uint32_t flags = jit64->GetPstate();
+    g_image_trap_jit64 = &*jit64;
     brk_poll();
     int action = trap(immediate, regs.data(), &flags, &thread_pointer);
     if (action == 3) { /* workqueue continuation on the current thread */
@@ -77444,6 +78023,123 @@ static void a64_image_fastmem(Dynarmic::A64::UserConfig &cfg) {
     cfg.recompile_on_exclusive_fastmem_failure = !(xr && (xr[0] == '0' || xr[0] == 'n')); }
 }
 
+static ImageCallbacks64 *g_image_callbacks;
+static Dynarmic::A64::UserConfig g_image_config;
+static unsigned g_nested_depth;
+
+/* Call guest code from inside a host service, on the calling thread's stack, and return x0. The running Jit
+ * cannot be re-entered, so the call runs on another instance whose registers start from the arguments; the
+ * callee returns into a one-instruction page that raises svc #0x7e57. */
+extern "C" uint64_t arm_exec_a64_nested_call(uint64_t fn, const uint64_t args[8], const uint64_t *stack, int nstack) {
+  ImageCallbacks64 *cb = g_image_callbacks;
+  if (!cb || !fn) return 0;
+  static uint64_t sentinel;
+  if (!sentinel) {
+    sentinel = arm_exec_a64_image_allocate(0, 16384, 0, 3, 1);
+    if (!sentinel) return 0;
+    *(uint32_t *)sentinel = 0xd4000001u | (0x7e57u << 5);
+    arm_exec_a64_image_protect(sentinel, 16384, 5);
+  }
+  Dynarmic::A64::Jit *outer = cb->jit64;
+  if (g_nested_depth >= 16) { fprintf(stderr, "[image] nested guest calls too deep\n"); return 0; }
+  const unsigned depth = g_nested_depth++;
+  while (g_image_nested_jits.size() <= depth) {
+    Dynarmic::A64::UserConfig config = g_image_config;
+    config.callbacks = cb;
+    g_image_nested_jits.push_back(std::make_unique<Dynarmic::A64::Jit>(config));
+  }
+  Dynarmic::A64::Jit *jit = g_image_nested_jits[depth].get();
+  Dynarmic::A64::Jit *outer_trap = g_image_trap_jit64;
+  Dynarmic::A64::Jit *outer_running_jit = cb->jit64;
+  uint64_t sp = (outer->GetSP() - 1024 - (uint64_t)nstack * 8) & ~UINT64_C(15);
+  for (int i = 0; i < nstack; i++) memcpy((void *)(sp + (uint64_t)i * 8), &stack[i], 8);
+  std::array<uint64_t, 31> regs{};
+  for (int i = 0; i < 8; i++) regs[i] = args[i];
+  regs[30] = sentinel;
+  jit->SetRegisters(regs);
+  jit->SetSP(sp);
+  jit->SetPC(fn);
+  jit->SetPstate(0);
+  jit->SetFpcr(outer->GetFpcr());
+  jit->ClearExclusiveState();
+  cb->jit64 = jit;
+  cb->nested_done = false;
+  const uint64_t ticks = cb->ticks_remaining;
+  for (;;) {
+    cb->ticks_remaining = UINT64_C(1) << 40;
+    auto reason = jit->Run();
+    if (cb->nested_done || cb->stopped) break;
+    if (Dynarmic::Has(reason, Dynarmic::HaltReason::MemoryAbort) || g_a64_fault.valid) {
+      fprintf(stderr, "[image] ARM64 memory fault at %#llx pc=%#llx (nested call %#llx)\n",
+              (unsigned long long)g_a64_fault.addr, (unsigned long long)jit->GetPC(), (unsigned long long)fn);
+      cb->dump_regs("ARM64 nested fault");
+      cb->stopped = true;
+      break;
+    }
+    /* The caller waits on something another guest thread must do (a retried wait yielded): while it is inside this
+     * call the pump cannot switch threads, so run one slice of the next runnable thread here, on this JIT. The
+     * caller's context is parked in locals and put back afterwards. */
+    if (image_other_runnable64()) {
+      const size_t self = image_current64;
+      const auto regs_self = jit->GetRegisters();
+      const auto vectors_self = jit->GetVectors();
+      const uint64_t pc_self = jit->GetPC(), sp_self = jit->GetSP(), tls_self = cb->thread_pointer;
+      const uint32_t pstate_self = jit->GetPstate(), fpcr_self = jit->GetFpcr(), fpsr_self = jit->GetFpsr();
+      static size_t cursor;                          /* a slice per visit, in turn, so no thread is starved */
+      size_t next = cursor % image_threads64.size();
+      for (size_t tried = 0; tried <= image_threads64.size(); ++tried) {
+        next = (next + 1) % image_threads64.size();
+        if (next != self && image_threads64[next].runnable()) break;
+      }
+      cursor = next;
+      if (next != self && image_threads64[next].runnable()) {
+        image_current64 = next;
+        auto &in = image_threads64[next];
+        if (in.report_run_queue) { in.regs[0] = image_other_runnable64(); in.report_run_queue = false; }
+        jit->SetRegisters(in.regs);
+        jit->SetVectors(in.vectors);
+        jit->SetPC(in.pc);
+        jit->SetSP(in.sp);
+        jit->SetPstate(in.pstate);
+        jit->SetFpcr(in.fpcr);
+        jit->SetFpsr(in.fpsr);
+        jit->ClearExclusiveState();
+        cb->thread_pointer = in.tls;
+        cb->ticks_remaining = 100000;
+        auto slice = jit->Run();
+        if (Dynarmic::Has(slice, Dynarmic::HaltReason::MemoryAbort) || g_a64_fault.valid) {
+          fprintf(stderr, "[image] ARM64 memory fault at %#llx pc=%#llx (thread %zu, during a nested call)\n",
+                  (unsigned long long)g_a64_fault.addr, (unsigned long long)jit->GetPC(), next + 1);
+          cb->dump_regs("ARM64 nested-slice fault");
+          cb->stopped = true;
+        }
+        auto &out = image_threads64[next];
+        out = {jit->GetRegisters(), jit->GetVectors(), jit->GetPC(), jit->GetSP(), cb->thread_pointer,
+               jit->GetPstate(), jit->GetFpcr(), jit->GetFpsr(), out.wait_port, out.exited, out.parked,
+               out.suspend_count, out.report_run_queue};
+        image_current64 = self;
+        jit->SetRegisters(regs_self);
+        jit->SetVectors(vectors_self);
+        jit->SetPC(pc_self);
+        jit->SetSP(sp_self);
+        jit->SetPstate(pstate_self);
+        jit->SetFpcr(fpcr_self);
+        jit->SetFpsr(fpsr_self);
+        jit->ClearExclusiveState();
+        cb->thread_pointer = tls_self;
+        if (cb->stopped) break;
+      }
+    }
+  }
+  const uint64_t result = jit->GetRegister(0);
+  cb->nested_done = false;
+  cb->jit64 = outer_running_jit;
+  cb->ticks_remaining = ticks;
+  g_image_trap_jit64 = outer_trap;
+  g_nested_depth--;
+  return result;
+}
+
 extern "C" int arm_exec_a64_image_start(uint64_t entry, uint64_t sp, ImageTrap64 trap, int (*poll_events)(int),
     uint64_t ro_base, const uint8_t *ro_bytes, size_t ro_length) {
   ArmExecCtx context;
@@ -77466,6 +78162,8 @@ extern "C" int arm_exec_a64_image_start(uint64_t entry, uint64_t sp, ImageTrap64
   config.code_cache_size = a64_code_cache_size();
   Dynarmic::A64::Jit jit(config);
   callbacks.jit64 = &jit;
+  g_image_callbacks = &callbacks;
+  g_image_config = config;
   jit.SetPC(entry);
   jit.SetSP(sp);
   Arm64Callbacks *previous = Arm64Callbacks::running;
@@ -77812,8 +78510,7 @@ static uint64_t a64_thread_slice(uint64_t requested, const ArmThread &t) {
  * threads mostly park — UE's idle workers retire a dozen instructions and call
  * a blocking SVC — that fixed cost *is* the emulator's cost, and it is
  * invisible in every other number: guest Mips looks low and nothing says why.
- * Reported as `[slice]` every LUNARIA_SLICE_REPORT_S seconds (5 by default;
- * 0 disables). */
+ * LUNARIA_SLICE_REPORT_S enables the report and sets its interval in seconds. */
 /* Where the slices of a window actually ran.  "N engines" only means the pool
  * exists; if every slice still runs on the pump thread the guest is executing
  * on one core and the pool is decoration.  Counted per dispatch decision so
@@ -78061,17 +78758,14 @@ static void pc_histo_report(void) {
 }
 
 static void slice_report(void) {
-  static double every = -1.0, last = 0.0;
+  const double every = slice_report_interval();
+  if (!(every > 0.0)) return;
+  static double last = 0.0;
   struct timespec ts;
   clock_gettime(CLOCK_MONOTONIC, &ts);
   const double now = (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
-  if (every < 0.0) {
-    const char *e = LUNARIA_ENV("LUNARIA_SLICE_REPORT_S");
-    every = e && *e ? atof(e) : 5.0;
-    if (every < 0.0) every = 0.0;
-    last = now;
-  }
-  if (every == 0.0 || now - last < every) return;
+  if (!last) last = now;
+  if (now - last < every) return;
   const double window = now - last;   /* the real one: slices can be rare */
   last = now;
   if (g_svc_prof_on) {
@@ -78484,9 +79178,12 @@ static void sched64_run_thread(ArmExecCtx &ctx, ArmThread &t, uint64_t slice, ui
   }
   state_sampler_start();
   futex_check_start();
-  const uint64_t sl_t0 = host_mono_ns();
-  if (!t.slices) t.engine_ns = sl_t0;
-  if (t.id < 256) {
+  const bool profile = slice_report_interval() > 0.0;
+  static const uint64_t late_ms = env_ticks("LUNARIA_THREAD_START_LATE_MS", 0);
+  const uint64_t sl_t0 = profile || g_slice_detail || (!t.slices && late_ms)
+                         ? host_mono_ns() : 0;
+  if (!t.slices && late_ms) t.engine_ns = sl_t0;
+  if (profile && t.id < 256) {
     const uint64_t since = g_ready_since_ns[t.id].exchange(0, std::memory_order_relaxed);
     if (since && sl_t0 > since) wake_latency_note(t.id, sl_t0 - since);
   }
@@ -78620,13 +79317,14 @@ static void sched64_run_thread(ArmExecCtx &ctx, ArmThread &t, uint64_t slice, ui
     g_slice_tid_ns  += sl_tid  - sl_regs;
   }
 
-  {
+  if (profile) {
     static uint32_t sched64_count = 0;
-    if (sched64_count < 10)
+    if (sched64_count < 10) {
       fprintf(stderr, "[sched64] running thread tid=%u fn=0x%llx pc=0x%llx #%u\n",
               t.id, (unsigned long long)t.entry_pc,
               (unsigned long long)j64.GetPC(), sched64_count);
-    ++sched64_count;
+      ++sched64_count;
+    }
   }
 
   // Stable id captured before Run: an SVC fired by this slice (pthread_create -> g_threads.
@@ -78635,7 +79333,6 @@ static void sched64_run_thread(ArmExecCtx &ctx, ArmThread &t, uint64_t slice, ui
   Arm64Callbacks *prev_running = Arm64Callbacks::running;
   Arm64Callbacks::running = &cb64;
   cb64.last_svc = UINT32_MAX;
-  const uint64_t slice_t0 = host_mono_ns();
   /* Guest code runs without the ARM execution lock: memory is identity-mapped
    * and shared on purpose, registers are per-engine, and the SVC entry point
    * takes the lock itself.  Holding it here would stop every other engine at
@@ -78730,12 +79427,12 @@ static void sched64_run_thread(ArmExecCtx &ctx, ArmThread &t, uint64_t slice, ui
   if (g_cb_lock_wait.kind != CbLockWait::Idle && g_cb_lock_wait.from_slice)
     cb_lock_wait_reset();
   const uint64_t sl_t3 = host_mono_ns();
-  const uint64_t slice_elapsed_ns = sl_t3 - slice_t0;
+  const uint64_t slice_elapsed_ns = sl_t3 - sl_t2;
   Arm64Callbacks::running = prev_running;
   const uint64_t slice_waits = g_a64_slice_waits;
   g_a64_slice_svcs = outer_svcs;
   g_a64_slice_waits = outer_waits;
-  {
+  if (profile) {
     const uint32_t ended = cb64.ticks_remaining ? cb64.last_svc
                            : SLICE_END_QUANTUM;
     g_slice_end_by[ended < SVC_TIME_MAX ? ended : SLICE_END_QUANTUM]
@@ -78775,13 +79472,7 @@ static void sched64_run_thread(ArmExecCtx &ctx, ArmThread &t, uint64_t slice, ui
   /* First slice: say how long the thread sat on the ready queue before an
    * engine picked it up.  See ArmThread::created_ns for why that number is
    * worth a line of log. */
-  if (ts.slices == 0 && ts.created_ns) {
-    static uint64_t late_ms = 0;
-    if (!late_ms) {
-      const char *e = LUNARIA_ENV("LUNARIA_THREAD_START_LATE_MS");
-      late_ms = e ? (uint64_t)strtoull(e, nullptr, 0) : 8ull;
-      if (!late_ms) late_ms = UINT64_MAX;
-    }
+  if (late_ms && ts.slices == 0 && ts.created_ns) {
     /* sl_t2 is the instant Run() was entered, which is the last moment before
      * the thread's first guest instruction. The start latency is measured from
      * there, not at the end of the slice (a thread whose first slice ran for 200
@@ -78789,7 +79480,7 @@ static void sched64_run_thread(ArmExecCtx &ctx, ArmThread &t, uint64_t slice, ui
      * both, each measured where it happens. */
     const uint64_t wait_ns =
       sl_t2 > ts.created_ns ? sl_t2 - ts.created_ns : 0ull;
-    if (late_ms != UINT64_MAX && wait_ns / 1000000ull >= late_ms) {
+    if (wait_ns / 1000000ull >= late_ms) {
       const uint64_t queued_ns = ts.engine_ns > ts.created_ns
                                  ? ts.engine_ns - ts.created_ns : 0ull;
       fprintf(stderr, "[sched] tid=%u first instruction %.1f ms after "
@@ -78862,7 +79553,7 @@ static void sched64_run_thread(ArmExecCtx &ctx, ArmThread &t, uint64_t slice, ui
    * thousand instructions stale — while this engine was still overwriting
    * those same registers.  With the old pool, where nothing claimed a thread
    * between passes, the window never opened. */
-  const uint64_t sl_t4 = host_mono_ns();
+  const uint64_t sl_t4 = profile ? host_mono_ns() : 0;
   g_sched_ticks_total += cb64.ticks_total;
 
   // PC on sentinel page -> thread returned cleanly.  pthread_exit marks the
@@ -78975,17 +79666,19 @@ static void sched64_run_thread(ArmExecCtx &ctx, ArmThread &t, uint64_t slice, ui
   ts.cpu_ns += sl_t3 - sl_t2;
   g_guest_cpu_ns.fetch_add(sl_t3 - sl_t2, std::memory_order_relaxed);
 
-  g_slice_pro_ns    += sl_t1 - sl_t0;
-  g_slice_unlock_ns += sl_t2 - sl_t1;
-  g_slice_run_ns    += sl_t3 - sl_t2;
-  g_slice_relock_ns += sl_t4 - sl_t3;
-  g_slice_epi_ns    += host_mono_ns() - sl_t4;
-  g_tid_ns[ts.id & 255] += sl_t3 - sl_t2;
-  g_tid_insn[ts.id & 255] += cb64.ticks_total;
-  ++g_tid_slices[ts.id & 255];
-  g_slice_ticks     += cb64.ticks_total;
-  ++g_slice_n;
-  slice_report();
+  if (profile) {
+    g_slice_pro_ns    += sl_t1 - sl_t0;
+    g_slice_unlock_ns += sl_t2 - sl_t1;
+    g_slice_run_ns    += sl_t3 - sl_t2;
+    g_slice_relock_ns += sl_t4 - sl_t3;
+    g_slice_epi_ns    += host_mono_ns() - sl_t4;
+    g_tid_ns[ts.id & 255] += sl_t3 - sl_t2;
+    g_tid_insn[ts.id & 255] += cb64.ticks_total;
+    ++g_tid_slices[ts.id & 255];
+    g_slice_ticks     += cb64.ticks_total;
+    ++g_slice_n;
+    slice_report();
+  }
 }
 
 /* Engine workers. Each extra engine is a host thread that schedules itself:
@@ -79493,8 +80186,9 @@ namespace a64par {
 static void a64_dispatch(ArmExecCtx &ctx, ArmThread &t, uint64_t slice, uint32_t prev_tid) {
   using namespace a64par;
   ensure_workers();
+  const bool profile = slice_report_interval() > 0.0;
   if (gl_tid_marked(t.id)) {
-    g_disp_gl.fetch_add(1, std::memory_order_relaxed);
+    if (profile) g_disp_gl.fetch_add(1, std::memory_order_relaxed);
     if (g_a64_is_pump) {
       /* A thread that has a GL context current may only run where that context is
        * bound, which is this host thread. Everything else (including a named
@@ -79530,13 +80224,13 @@ static void a64_dispatch(ArmExecCtx &ctx, ArmThread &t, uint64_t slice, uint32_t
      * the occupied worker cannot make progress. The execution lock and
      * running flag keep its claim exclusive with the worker queue. */
     if (__atomic_load_n(&g_callback_waiters, __ATOMIC_ACQUIRE)) {
-      g_disp_inline.fetch_add(1, std::memory_order_relaxed);
+      if (profile) g_disp_inline.fetch_add(1, std::memory_order_relaxed);
       t.run_site = 8; /* which path set `running`: see the LOST THREAD report */
       t.running = true;
       sched64_run_thread(ctx, t, slice, prev_tid);
       return;
     }
-    g_disp_worker.fetch_add(1, std::memory_order_relaxed);
+    if (profile) g_disp_worker.fetch_add(1, std::memory_order_relaxed);
     a64_poke();
     return;
   }
@@ -79573,14 +80267,14 @@ static void a64_dispatch(ArmExecCtx &ctx, ArmThread &t, uint64_t slice, uint32_t
       }
     }
     if (free_w) {
-      g_disp_worker.fetch_add(1, std::memory_order_relaxed);
+      if (profile) g_disp_worker.fetch_add(1, std::memory_order_relaxed);
       g_cv_work.notify_all();
       return;
     }
     (void)want;
   }
   if (g_a64_is_worker) return;   /* the pass is being driven from an engine */
-  g_disp_inline.fetch_add(1, std::memory_order_relaxed);
+  if (profile) g_disp_inline.fetch_add(1, std::memory_order_relaxed);
   t.run_site = 10; /* which path set `running`: see the LOST THREAD report */
   t.running = true;   /* see the GL branch above */
   sched64_run_thread(ctx, t, slice, prev_tid);
@@ -81320,6 +82014,24 @@ static void build_fast_rwlock_stubs64(ArmExecCtx &ctx) {
   g_fast64_rw_init_va      = FAST_SYNC64_PAGE + 0xE0u;
 }
 
+/* LUNARIA_JNI_IN_LIBART=1 (diagnostic, off by default: it gives up the guest-code fast paths of
+ * ExceptionOccurred / ExceptionCheck).  The JNIEnv function table of the real libart.so.  The runtime image is mapped without relocation, so
+ * the table's slots still hold link-time addresses; each is made the address of the function inside the
+ * mapped image (what RELR would have done) and that function is host-implemented as the same JNI slot,
+ * the way every other hooked function entry is.  JNIEnv::functions then points into libart's own
+ * mapping, and every entry it holds lies in libart's executable range, as on a device. */
+static void jni_bind_libart_table(ArmExecCtx &ctx, uint64_t image_base, uint64_t table_off) {
+  const uint32_t table = a64_canon_va((GuestVA)(image_base + table_off));
+  for (uint32_t i = 0; i < JNI_VTABLE_COUNT; ++i) {
+    const uint64_t link_va = ctx.mem.read64(table + i * 8u);
+    if (!link_va) continue;                     /* reserved0..3 are null in ART too */
+    const uint32_t fn = a64_canon_va((GuestVA)(image_base + link_va));
+    ctx.mem.write64(table + i * 8u, a64_guest_va(fn));
+    a64_install_code_hook_at(ctx, fn, jni_vtable_svc(i));
+  }
+  ctx.mem.write64(ENV_SLOT64_BASE, a64_guest_va(table));
+}
+
 static void build_jni_tables64(ArmExecCtx &ctx) {
   svc_map_selfcheck();
   build_fast_rwlock_stubs64(ctx);
@@ -81701,6 +82413,10 @@ static bool load_elf64(ArmExecCtx &ctx, const char *path,
           g_art_bridge_canon = a64_canon_va((GuestVA)(base_addr + syms[k].st_value));
           a64_install_code_hook_at(ctx, g_art_bridge_canon, SVC_ART_QUICK_INVOKE);
         }
+        else if (LUNARIA_ENV("LUNARIA_JNI_IN_LIBART") &&
+                 syms[k].st_value && syms[k].st_size == (uint64_t)JNI_VTABLE_COUNT * 8u &&
+                 !strcmp(names + syms[k].st_name, "_ZN3art27JniNativeInterfaceFunctionsILb0EE19gJniNativeInterfaceE"))
+          jni_bind_libart_table(ctx, base_addr, syms[k].st_value);
     }
   }
   if (g_map_image_only) {
@@ -82093,14 +82809,11 @@ static bool load_elf64(ArmExecCtx &ctx, const char *path,
         /* The main library heads the global lookup scope even though
          * its dependencies were mapped first, so its definitions
          * replace theirs; among the dependencies, load order wins. */
-        if (g_a64_loading_main)
-          g_exported_syms64[n] = sym_va;
-        else if (!g_exported_syms64.count(n))
-          g_exported_syms64[n] = sym_va;
+        if (!ln64_export_add(LN64_EXPORT_ARM64, n, sym_va, g_a64_loading_main)) throw std::bad_alloc();
       }
     }
     fprintf(stderr, "[arm64] %s: exported %zu symbols (base=0x%llx)\n",
-            path, g_exported_syms64.size(), (unsigned long long)base_addr);
+            path, ln64_export_count(LN64_EXPORT_ARM64), (unsigned long long)base_addr);
 
     /* The emulator's own guest-side libc.  Its functions replace the SVCs
      * of the same name for every library bound after it, and the state
@@ -82317,7 +83030,6 @@ static bool load_elf64(ArmExecCtx &ctx, const char *path,
           const uint32_t direct_va = lookup_symbol_direct_va_a64(sname);
           const uint32_t abi_svc = lookup_symbol_svc(sname);
           // CRITICAL: lookup_symbol_svc returns UINT32_MAX on miss.
-          auto exp_it = g_exported_syms64.find(sname);
           const bool scoped_found =
             lnmod && ln64_lookup(lnmod, sname, si, &scoped) &&
             !a64_symbol_is_ifunc(scoped.info);
@@ -82328,7 +83040,7 @@ static bool load_elf64(ArmExecCtx &ctx, const char *path,
                      svc_prefers_guest_export(sname, abi_svc)) {
             /* Android's own libm is already mapped into the guest. Run pure libc/libm
              * operations there just as a device does. This test must precede direct_va:
-             * the direct memcpy/memset/string helpers deliberately fall back to an SVC
+             * the direct memset/string helpers deliberately fall back to an SVC
              * for their general case, so choosing them first would silently defeat this
              * SVC-free path. The broader ABI boundary below remains intact for stateful
              * libc and pthread entry points. */
@@ -82379,12 +83091,10 @@ static bool load_elf64(ArmExecCtx &ctx, const char *path,
 
         if (LUNARIA_ENV("LUNARIA_TRACE_PTHREAD_BIND") &&
             sname && !strncmp(sname, "pthread_", 8)) {
-          const auto traced_exp = g_exported_syms64.find(sname);
           fprintf(stderr,
                   "[elf-bind] %s: %s -> 0x%llx (guest=0x%llx svc=%u direct=0x%x)\n",
                   path, sname, (unsigned long long)sym_va,
-                  (unsigned long long)(traced_exp != g_exported_syms64.end()
-                                       ? traced_exp->second : 0),
+                  (unsigned long long)ln64_export_address(LN64_EXPORT_ARM64, sname),
                   lookup_symbol_svc(sname), lookup_symbol_direct_va(sname));
         }
 
@@ -82448,9 +83158,9 @@ static bool load_elf64(ArmExecCtx &ctx, const char *path,
     g_tpidrro_el0_val = tls;
     ctx.mem.write32(thread + 0x10u, guest_pid()); /* tid */
     ctx.mem.write32(thread + 0x14u, guest_pid()); /* cached_pid_ */
-    auto attr_init = g_exported_syms64.find("pthread_attr_init");
-    if (attr_init != g_exported_syms64.end())
-      (void)run_arm64(ctx, attr_init->second, a64_guest_va(thread + 0x18u),
+    const GuestVA attr_init = ln64_export_address(LN64_EXPORT_ARM64, "pthread_attr_init");
+    if (attr_init)
+      (void)run_arm64(ctx, attr_init, a64_guest_va(thread + 0x18u),
                       0, 0, 0, 20'000'000ULL);
     (void)run_arm64(ctx, bionic_init_thread_va, a64_guest_va(thread), 0, 0, 0,
                     20'000'000ULL);
@@ -83383,6 +84093,29 @@ static void arm64_map_package_apks(void)
   }
 }
 
+/* The threads an Android app process owns before any app code runs.  ART starts them in every
+ * process the zygote forks: the signal catcher, the JIT pool, the JDWP and perfetto listeners,
+ * the four libcore daemons and the binder pool.  They sleep for the life of the process, so the
+ * guest never runs them; they are tasks all the same, and /proc/<pid>/task, Threads: in status
+ * and stat's num_threads must count them, or a reader sees a process that has one thread, which
+ * no app on a device ever is.  Each takes a real tid from the same space as every other thread. */
+static void guest_runtime_tasks_start(void) {
+  char binder[3][16];
+  for (int i = 0; i < 3; ++i) snprintf(binder[i], sizeof binder[i], "Binder:%u_%d", GUEST_TID_BASE, i + 1);
+  const char *names[] = {
+    "Signal Catcher", "Jit thread pool", "ADB-JDWP Connection Control Thread", "perfetto_hprof_listener",
+    "ReferenceQueueDaemon", "FinalizerDaemon", "FinalizerWatchdogDaemon", "HeapTaskDaemon",
+    binder[0], binder[1], binder[2],
+  };
+  for (const char *name : names) {
+    const uint32_t tid = alloc_guest_tid();
+    if (!tid) return;
+    thread_name_set(tid, name);
+    g_dvm_native_stacks[tid].attached = true;
+    g_dvm_native_stacks[tid].state = 'S';
+  }
+}
+
 extern "C" int arm64_exec_context_init(struct jvm *jvm) {
   if (!arm_android_log_stream()) {
     perror("arm64: open Android log output");
@@ -83403,6 +84136,7 @@ extern "C" int arm64_exec_context_init(struct jvm *jvm) {
   g_thread_stack_next = THREAD_STACK_BASE;
   g_thread_stack_free.clear();
   memset(g_dvm_native_stacks, 0, sizeof g_dvm_native_stacks);
+  guest_runtime_tasks_start();
   luna_run_queue_clear(&g_ready_queue);
   g_start_queue.clear();
   start_queue_publish();
@@ -84129,8 +84863,8 @@ extern "C" int64_t arm64_exec_call_unlimited(uint64_t fn_va, uint64_t x0,
 }
 
 extern "C" uint64_t arm64_exec_lookup_export(const char *sym) {
-  auto it = g_exported_syms64.find(sym);
-  return it != g_exported_syms64.end() ? it->second : 0ull;
+  ArmLockGuard guard;
+  return ln64_export_address(LN64_EXPORT_ARM64, sym);
 }
 
 // RegisterNatives table first, then JNI *implicit binding* against the loaded ELF exports.
@@ -84148,22 +84882,22 @@ static uint64_t lookup_native64_uncached(const char *klass, const char *method,
   if (framework) return a64_guest_va(TRAMP_BASE+framework*TRAMP_STRIDE);
   const std::string base = "Java_" + jni_mangle(klass) + "_" + jni_mangle(method);
   std::string symbol = base;
-  auto it = g_exported_syms64.find(symbol);
-  if (it == g_exported_syms64.end() && sig && *sig == '(') {
+  GuestVA address = ln64_export_address(LN64_EXPORT_ARM64, symbol.c_str());
+  if (!address && sig && *sig == '(') {
     const char *end = strchr(sig, ')');
     if (end) {
       const std::string parameters(sig + 1, (size_t)(end - sig - 1));
       symbol += "__" + jni_mangle(parameters.c_str());
-      it = g_exported_syms64.find(symbol);
+      address = ln64_export_address(LN64_EXPORT_ARM64, symbol.c_str());
     }
   }
-  if (it == g_exported_syms64.end()) return 0;
+  if (!address) return 0;
   static std::set<std::string> logged;
   if (logged.insert(symbol).second)
     fprintf(stderr, "[jni] implicit binding %s -> 0x%llx\n",
-            symbol.c_str(), (unsigned long long)it->second);
+            symbol.c_str(), (unsigned long long)address);
   if (sig && sig_out && sig_max > 0) snprintf(sig_out, (size_t)sig_max, "%s", sig);
-  return it->second;
+  return address;
 }
 
 static uint64_t lookup_native64_impl(const char *klass, const char *method,
@@ -84457,11 +85191,13 @@ static int java_looper_dispatch(uint32_t tid)
     const auto live=std::find_if(g_alooper_fds.begin(),g_alooper_fds.end(),
       [&](const ALooperFd &x) {return x.fd==e.fd && x.looper==e.looper && x.callback==e.callback && x.data==e.data;});
     if(live==g_alooper_fds.end()) continue;
-    struct pollfd fd=luna_pollfd_make(e.fd,(short)(e.events&0xffffu));
-    if(luna_socket_poll(&fd,1,0)<=0 || !fd.revents) continue;
+    struct pollfd fd=luna_pollfd_make(e.fd,e.poll_events);
+    if(luna_socket_poll(&fd,1,0)<=0) continue;
+    const uint32_t events=alooper_guest_events(fd.revents);
+    if(!events) continue;
     int32_t keep=g_ctx->is_arm64
-      ? call_guest_cb64(*g_ctx,e.callback,(uint32_t)e.fd,(unsigned short)fd.revents,e.data,0,nullptr,0)
-      : call_guest_cb(*g_ctx,(uint32_t)e.callback,(uint32_t)e.fd,(unsigned short)fd.revents,(uint32_t)e.data);
+      ? call_guest_cb64(*g_ctx,e.callback,(uint32_t)e.fd,events,e.data,0,nullptr,0)
+      : call_guest_cb(*g_ctx,(uint32_t)e.callback,(uint32_t)e.fd,events,(uint32_t)e.data);
     ++delivered;
     if(!keep) g_alooper_fds.erase(std::remove_if(g_alooper_fds.begin(),g_alooper_fds.end(),
       [&](const ALooperFd &x) {return x.fd==e.fd && x.looper==e.looper && x.callback==e.callback && x.data==e.data;}),g_alooper_fds.end());

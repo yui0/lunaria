@@ -184,14 +184,25 @@
 # LUNARIA_KEYMAP=keymaps/genshin.conf
 # LUNARIA_PROFILE_PROMPT=1
 
+# Optional diagnostics. Unset for normal launches.
+# LUNARIA_SLICE_REPORT_S=5   scheduler measurements, interval in seconds
+# LUNARIA_PUMP_PROF=1         guest and Java frame timing
+# LUNARIA_TRACE_PUMP=1       frame progress messages
+# LUNARIA_SVC_TRACE_RING=1   recent guest service calls for dumps
+# LUNARIA_STALL_S=10         dump threads after this many seconds without a frame
+# LUNARIA_SCHED_WATCHDOG=1   scheduler and heap-lock stall diagnostics
+# LUNARIA_TRACE_LOOPER=1    Java callback timing
+# LUNARIA_TRACE_SWAP=1      EGL present timing
+# LUNARIA_GL_PRESENT_SAMPLE=1  framebuffer readback for the first two presents
+
 # Sleep-mode notices (Cross Worlds): while the game's power-save screen is up its
 # world UI is off screen, so the on-screen notices (experience gained, about one a
 # second) never tick or finish and pile up; the game then rebuilds all of them every
 # tick and slows down hour by hour.  1 makes AddSystemMessage return at once while
 # the game's own sleep mode is active; the notices are not shown on the power-save
-# screen anyway.  Off by default; the Cross Worlds package (com.netmarble.enn) turns
-# it on by itself.  Set 0 under [com.netmarble.enn] to turn it off there.
-#LUNARIA_SLEEP_DROP_NOTICES=0
+# screen anyway. The Cross Worlds launcher defaults to 1 independently of
+# LUNARIA_CODE_HOOKS. Set 0 under [com.netmarble.enn] to disable it for testing.
+# LUNARIA_SLEEP_DROP_NOTICES=0
 
 # Guest graphics API: Vulkan is enabled by default when the host bridge is available.
 # Set 0 to expose OpenGL ES only. The right-click Graphics API menu saves

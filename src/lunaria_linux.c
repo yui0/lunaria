@@ -19,6 +19,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <sched.h>
+#include <stdatomic.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <malloc.h>
@@ -35,6 +36,7 @@
 #include <netinet/in.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <linux/fs.h>
 
 #include <sys/eventfd.h>
 #include <sys/timerfd.h>
@@ -339,8 +341,46 @@ int luna_os_residency(void *addr, size_t len, unsigned char *vector)
   return mincore(addr, len, vector);
 }
 
-size_t luna_os_resident_bytes(void *addr, size_t len)
+#ifdef PAGEMAP_SCAN
+static atomic_bool linux_pagemap_unavailable;
+
+/* Count present PTEs in contiguous runs. mincore also consults the file
+ * cache, which can be large even if this process has never faulted it in. */
+static int linux_present_bytes(int fd, void *addr, size_t len, size_t *bytes)
 {
+  struct page_region regions[256];
+  struct pm_scan_arg scan = {
+    .size = sizeof scan,
+    .start = (uintptr_t)addr,
+    .end = (uintptr_t)addr + len,
+    .vec = (uintptr_t)regions,
+    .vec_len = sizeof regions / sizeof regions[0],
+    .category_inverted = PAGE_IS_PFNZERO,
+    .category_mask = PAGE_IS_PRESENT | PAGE_IS_PFNZERO,
+    .return_mask = PAGE_IS_PRESENT
+  };
+  size_t total = 0;
+  while (scan.start < scan.end) {
+    const int count = ioctl(fd, PAGEMAP_SCAN, &scan);
+    if (count < 0 || scan.walk_end <= scan.start) {
+      if (count < 0 && (errno == ENOTTY || errno == EOPNOTSUPP))
+        atomic_store_explicit(&linux_pagemap_unavailable, true, memory_order_relaxed);
+      return -1;
+    }
+    for (int i = 0; i < count; ++i)
+      total += (size_t)(regions[i].end - regions[i].start);
+    scan.start = scan.walk_end;
+  }
+  *bytes = total;
+  return 0;
+}
+#endif
+
+static size_t linux_resident_bytes(void *addr, size_t len, int file_backed)
+{
+  /* Without PTE information the file page cache is not evidence of RSS in
+   * this process. Count anonymous residency and leave file residency unknown. */
+  if (file_backed) return 0;
   const size_t page = luna_os_page_size();
   const size_t chunk = (size_t)64 << 20;
   unsigned char vec[(64u << 20) / 4096u];
@@ -348,9 +388,52 @@ size_t luna_os_resident_bytes(void *addr, size_t len)
   for (size_t at = 0; at < len; at += chunk) {
     const size_t n = len - at < chunk ? len - at : chunk;
     if (mincore((char *)addr + at, n, vec) != 0) continue;
-    for (size_t i = 0; i < (n + page - 1) / page; ++i) pages += vec[i] & 1u;
+    const size_t count = (n + page - 1) / page;
+    const uint64_t low_bits = UINT64_C(0x0101010101010101);
+    size_t i = 0;
+    for (; i + sizeof(uint64_t) <= count; i += sizeof(uint64_t)) {
+      uint64_t group;
+      memcpy(&group, vec + i, sizeof group);
+      /* Multiplication adds the eight low bits into the highest byte. */
+      pages += ((group & low_bits) * low_bits) >> 56;
+    }
+    for (; i < count; ++i) pages += vec[i] & 1u;
   }
   return pages * page;
+}
+
+size_t luna_os_resident_bytes(const struct luna_resident_range *ranges, size_t count)
+{
+  size_t total = 0;
+#ifdef PAGEMAP_SCAN
+  int fd = -1;
+  if (count && !atomic_load_explicit(&linux_pagemap_unavailable, memory_order_relaxed)) {
+    fd = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
+    if (fd < 0 && (errno == ENOENT || errno == EACCES))
+      atomic_store_explicit(&linux_pagemap_unavailable, true, memory_order_relaxed);
+  }
+#endif
+  for (size_t i = 0; i < count; ++i) {
+    const struct luna_resident_range *range = &ranges[i];
+#ifdef PAGEMAP_SCAN
+    size_t bytes;
+    if (fd >= 0) {
+      if (linux_present_bytes(fd, range->addr, range->len, &bytes) == 0) {
+        total += bytes;
+        continue;
+      }
+      if (atomic_load_explicit(&linux_pagemap_unavailable, memory_order_relaxed)) {
+        close(fd);
+        fd = -1;
+      }
+    }
+#endif
+    total += linux_resident_bytes(range->addr, range->len, range->file_backed);
+  }
+#ifdef PAGEMAP_SCAN
+  if (fd >= 0) close(fd);
+#endif
+  return total;
 }
 
 /* ---- anonymous shared memory ------------------------------------------- */

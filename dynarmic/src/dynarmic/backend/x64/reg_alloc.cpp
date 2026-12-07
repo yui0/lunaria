@@ -81,7 +81,7 @@ bool HostLocInfo::IsLocked() const {
 }
 
 bool HostLocInfo::IsEmpty() const {
-    return is_being_used_count == 0 && values.empty();
+    return is_being_used_count == 0 && first_value == nullptr;
 }
 
 bool HostLocInfo::IsLastUse() const {
@@ -130,7 +130,8 @@ void HostLocInfo::ReleaseAll() {
     is_set_last_use = false;
 
     if (total_uses == accumulated_uses) {
-        values.clear();
+        first_value = nullptr;
+        aliases.clear();
         accumulated_uses = 0;
         total_uses = 0;
         max_bit_width = 0;
@@ -141,7 +142,8 @@ void HostLocInfo::ReleaseAll() {
 }
 
 bool HostLocInfo::ContainsValue(const IR::Inst* inst) const {
-    return std::find(values.begin(), values.end(), inst) != values.end();
+    return first_value && (first_value == inst ||
+                            std::find(aliases.begin(), aliases.end(), inst) != aliases.end());
 }
 
 /* True when ReleaseAll() would leave this location exactly as it is, so the
@@ -149,7 +151,7 @@ bool HostLocInfo::ContainsValue(const IR::Inst* inst) const {
 bool HostLocInfo::IsInert() const {
     return is_being_used_count == 0 && !is_scratch && !is_set_last_use
         && current_references == 0 && accumulated_uses == 0
-        && total_uses == 0 && values.empty();
+        && total_uses == 0 && first_value == nullptr;
 }
 
 size_t HostLocInfo::GetMaxBitWidth() const {
@@ -159,21 +161,32 @@ size_t HostLocInfo::GetMaxBitWidth() const {
 void HostLocInfo::AddValue(IR::Inst* inst) {
     if (is_set_last_use) {
         is_set_last_use = false;
-        values.clear();
+        first_value = nullptr;
+        aliases.clear();
     }
-    values.push_back(inst);
+    if (first_value) {
+        aliases.push_back(inst);
+    } else {
+        first_value = inst;
+    }
     total_uses += inst->UseCount();
     max_bit_width = std::max(max_bit_width, GetBitWidth(inst->GetType()));
 }
 
 void HostLocInfo::EmitVerboseDebuggingOutput(BlockOfCode& code, size_t host_loc_index) const {
     using namespace Xbyak::util;
-    for (IR::Inst* value : values) {
+    const auto emit_value = [&](const IR::Inst* value) {
         code.mov(code.ABI_PARAM1, rsp);
         code.mov(code.ABI_PARAM2, host_loc_index);
         code.mov(code.ABI_PARAM3, value->GetName());
         code.mov(code.ABI_PARAM4, GetBitWidth(value->GetType()));
         code.CallFunction(PrintVerboseDebuggingOutputLine);
+    };
+    if (first_value) {
+        emit_value(first_value);
+    }
+    for (const IR::Inst* value : aliases) {
+        emit_value(value);
     }
 }
 

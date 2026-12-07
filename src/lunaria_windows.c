@@ -732,7 +732,7 @@ int luna_os_residency(void *addr, size_t len, unsigned char *vector)
   return 0;
 }
 
-size_t luna_os_resident_bytes(void *addr, size_t len)
+static size_t windows_resident_bytes(void *addr, size_t len)
 {
   /* Committed bytes, walked region by region: asking the working set about a
    * multi-gigabyte window page by page costs a system call per 256 pages. */
@@ -747,6 +747,14 @@ size_t luna_os_resident_bytes(void *addr, size_t len)
     at = next;
   }
   return bytes;
+}
+
+size_t luna_os_resident_bytes(const struct luna_resident_range *ranges, size_t count)
+{
+  size_t total = 0;
+  for (size_t i = 0; i < count; ++i)
+    total += windows_resident_bytes(ranges[i].addr, ranges[i].len);
+  return total;
 }
 
 /* ---- anonymous shared memory ------------------------------------------- */

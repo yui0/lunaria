@@ -693,12 +693,14 @@ inline int a64_map_set_prot(GuestVA lo, GuestVA hi, uint32_t prot, bool *code_ch
   lo = a64_mapping_va(lo);
   hi = a64_mapping_va(hi - 1) + 1;
   std::unique_lock<std::shared_mutex> lk(g_a64_maps_mu);
+  bool changed = false;
   for (GuestVA cursor = lo; cursor < hi;) {
     const A64Mapping *m = a64_find_locked(cursor);
     if (!m) {
       errno = ENOMEM;
       return -1;
     }
+    changed |= m->prot != prot;
     cursor = std::min(hi, m->hi);
   }
   if (!a64_is_guest_va(lo)) {
@@ -706,11 +708,12 @@ inline int a64_map_set_prot(GuestVA lo, GuestVA hi, uint32_t prot, bool *code_ch
                              prot, a64_host_page_size(), luna_os_protect))
       return -1;
   }
+  if (!changed) return 0;
   for (size_t i = a64_first_ending_above(lo); i < g_a64_maps.size(); ++i) {
     A64Mapping &m = g_a64_maps[i];
     if (m.lo >= hi) break;
     if (m.hi <= lo || m.prot == prot) continue;
-    *code_changed |= ((m.prot ^ prot) & 4u) != 0;
+    *code_changed |= ((m.prot | prot) & LUNA_PROT_EXEC) != 0;
     GuestVA clo = std::max(m.lo, lo), chi = std::min(m.hi, hi);
     if (m.lo == clo && m.hi == chi) {
       m.prot = prot;
@@ -1560,6 +1563,9 @@ inline constexpr uint32_t MISC_PROGNAME_MAX = 0x100u;
  * at something that could never be mapped. */
 inline uint32_t misc_athermal(void)    {
   return MISC_DATA + 0x1E0u;
+}
+inline uint32_t misc_locale_name(bool utf8) {
+  return MISC_DATA + (utf8 ? 0x1F4u : 0x1F0u);
 }
 // glGetString/eglQueryString ring (8 × 8 KiB) — see stash_gl_c_string().
 inline uint32_t GL_STR_RING_BASE = 0x41020000u;

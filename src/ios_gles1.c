@@ -37,9 +37,6 @@
 #include "ios_host.h"
 #include "ios_objc.h"
 
-extern uint32_t arm_exec_read32(uint32_t);
-extern void arm_exec_write32(uint32_t, uint32_t);
-extern void *arm_exec_a32_host_ptr(uint32_t);
 
 #define GL_VERTEX_ARRAY 0x8074
 #define GL_NORMAL_ARRAY 0x8075
@@ -63,7 +60,7 @@ extern void *arm_exec_a32_host_ptr(uint32_t);
 #define GL_GENERATE_MIPMAP_PARAM 0x8191
 
 static inline float flt(uint32_t v) { float f; memcpy(&f, &v, 4); return f; }
-static inline void *gp(uint32_t va) { return arm_exec_a32_host_ptr(va); }
+static inline void *gp(uint32_t va) { return ios_gp(va); }
 
 struct array {
     int enabled;
@@ -215,7 +212,7 @@ static void f_Orthof(ios_reg *r)         /* (l, r, b, t) then n, f on the stack 
 {
     init_state();
     float l = flt(r[0]), rr = flt(r[1]), b = flt(r[2]), t = flt(r[3]);
-    float n = flt(arm_exec_read32(r[13])), f = flt(arm_exec_read32(r[13] + 4));
+    float n = flt(ios_rd32(r[13])), f = flt(ios_rd32(r[13] + 4));
     float o[16] = { 0 };
     o[0] = 2 / (rr - l); o[5] = 2 / (t - b); o[10] = -2 / (f - n);
     o[12] = -(rr + l) / (rr - l); o[13] = -(t + b) / (t - b); o[14] = -(f + n) / (f - n); o[15] = 1;
@@ -226,7 +223,7 @@ static void f_Frustumf(ios_reg *r)
 {
     init_state();
     float l = flt(r[0]), rr = flt(r[1]), b = flt(r[2]), t = flt(r[3]);
-    float n = flt(arm_exec_read32(r[13])), f = flt(arm_exec_read32(r[13] + 4));
+    float n = flt(ios_rd32(r[13])), f = flt(ios_rd32(r[13] + 4));
     float o[16] = { 0 };
     o[0] = 2 * n / (rr - l); o[5] = 2 * n / (t - b);
     o[8] = (rr + l) / (rr - l); o[9] = (t + b) / (t - b); o[10] = -(f + n) / (f - n); o[11] = -1;
@@ -269,7 +266,7 @@ static void f_MultiTexCoord4f(ios_reg *r)
     coord[0] = flt(r[1]);
     coord[1] = flt(r[2]);
     coord[2] = flt(r[3]);
-    coord[3] = flt(arm_exec_read32(r[13]));
+    coord[3] = flt(ios_rd32(r[13]));
 }
 static void f_TexCoordPointer(ios_reg *r) { init_state(); set_pointer(&S.texcoord[S.client_unit], r[0], r[1], r[2], r[3]); }
 
@@ -298,11 +295,11 @@ static void f_TexEnvfv(ios_reg *r)
     if (r[0] != GL_TEXTURE_ENV) return;
     if (r[1] == GL_TEXTURE_ENV_COLOR) {
         for (unsigned i = 0; i < 4; i++) {
-            float value = flt(arm_exec_read32(r[2] + 4 * i));
+            float value = flt(ios_rd32(r[2] + 4 * i));
             S.env_color[S.active_unit][i] = fminf(1, fmaxf(0, value));
         }
     } else if (r[1] == GL_TEXTURE_ENV_MODE) {
-        S.env_mode[S.active_unit] = (int)flt(arm_exec_read32(r[2]));
+        S.env_mode[S.active_unit] = (int)flt(ios_rd32(r[2]));
     }
 }
 static void light_parameter(ios_reg *r, int vector, int fixed, int query)
@@ -332,9 +329,9 @@ static void light_parameter(ios_reg *r, int vector, int fixed, int query)
             uint32_t bits;
             if (fixed) bits = (uint32_t)(int32_t)lrintf(field[i] * 65536.0f);
             else memcpy(&bits, field + i, 4);
-            arm_exec_write32(r[2] + 4 * i, bits);
+            ios_wr32(r[2] + 4 * i, bits);
         } else {
-            uint32_t bits = vector ? arm_exec_read32(r[2] + 4 * i) : r[2];
+            uint32_t bits = vector ? ios_rd32(r[2] + 4 * i) : r[2];
             values[i] = fixed ? (int32_t)bits / 65536.0f : flt(bits);
         }
     }
@@ -366,11 +363,11 @@ static void lighting_model(ios_reg *r, int vector, int fixed)
 {
     init_state();
     if (r[0] == GL_LIGHT_MODEL_TWO_SIDE) {
-        uint32_t bits = vector ? arm_exec_read32(r[1]) : r[1];
+        uint32_t bits = vector ? ios_rd32(r[1]) : r[1];
         S.two_sided = fixed ? bits != 0 : flt(bits) != 0.0f;
     } else if (r[0] == GL_LIGHT_MODEL_AMBIENT && vector) {
         for (unsigned i = 0; i < 4; i++) {
-            uint32_t bits = arm_exec_read32(r[1] + 4*i);
+            uint32_t bits = ios_rd32(r[1] + 4*i);
             S.scene_ambient[i] = fixed ? (int32_t)bits / 65536.0f : flt(bits);
         }
     }
@@ -395,9 +392,9 @@ static void material(ios_reg *r, int vector, int fixed, int query)
             uint32_t bits;
             if (fixed) bits = (uint32_t)(int32_t)lrintf(*field * 65536.0f);
             else memcpy(&bits, field, 4);
-            arm_exec_write32(r[2] + 4*i, bits);
+            ios_wr32(r[2] + 4*i, bits);
         } else {
-            uint32_t bits = vector ? arm_exec_read32(r[2] + 4*i) : r[2];
+            uint32_t bits = vector ? ios_rd32(r[2] + 4*i) : r[2];
             float value = fixed ? (int32_t)bits / 65536.0f : flt(bits);
             if (index == 4 && (value < 0 || value > 128)) return;
             *field = value;
@@ -428,7 +425,7 @@ static void clip_plane(ios_reg *r, int fixed, int query)
             uint32_t bits;
             if (fixed) bits = (uint32_t)(int32_t)lrintf(equation[i] * 65536.0f);
             else memcpy(&bits, equation + i, 4);
-            arm_exec_write32(r[1] + 4*i, bits);
+            ios_wr32(r[1] + 4*i, bits);
         }
         return;
     }
@@ -437,7 +434,7 @@ static void clip_plane(ios_reg *r, int fixed, int query)
     const float *m = S.m[0][S.depth[0]];
     for (unsigned i = 0; i < 4; i++) {
         memcpy(rows[i], m + 4*i, 4*sizeof(float));
-        uint32_t bits = arm_exec_read32(r[1] + 4*i);
+        uint32_t bits = ios_rd32(r[1] + 4*i);
         rows[i][4] = fixed ? (int32_t)bits / 65536.0f : flt(bits);
     }
     for (unsigned col = 0; col < 4; col++) {
@@ -470,7 +467,7 @@ static void fog_parameter(ios_reg *r, int vector, int fixed)
     if (count > 1 && !vector) return;
     float value[4];
     for (unsigned i = 0; i < count; i++) {
-        uint32_t bits = vector ? arm_exec_read32(r[1] + 4*i) : r[1];
+        uint32_t bits = vector ? ios_rd32(r[1] + 4*i) : r[1];
         value[i] = fixed ? (int32_t)bits / (r[0] == GL_FOG_MODE ? 1.0f : 65536.0f) : flt(bits);
     }
     switch (r[0]) {
@@ -523,7 +520,6 @@ static void f_Hint(ios_reg *r)
 }
 /* GL_GENERATE_MIPMAP is a texture parameter in ES 1: the levels are built whenever level 0 is specified.
  * ES 2 has only glGenerateMipmap, so remember the flag per texture and build after each upload. */
-extern uint32_t arm_exec_a32_call(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, const uint32_t *, int);
 #define MAX_TEX 16384
 static uint8_t auto_mipmap[MAX_TEX / 8];
 static uint32_t bound_tex[8];
@@ -862,7 +858,7 @@ static void f_GetIntegerv(ios_reg *r)               /* (pname, int *) */
     }
     if (getenv("LUNARIA_TRACE_GLES1")) fprintf(stderr, "[gles1] glGetIntegerv(%#x)%s\n", (unsigned)r[0], handled ? "" : " -> host");
     if (!handled) { ios_host_jump(ios_host_native_stub("glGetIntegerv")); return; }
-    arm_exec_write32(r[1], value);
+    ios_wr32(r[1], value);
 }
 static void f_GetFloatv(ios_reg *r)                 /* matrices */
 {
@@ -888,7 +884,7 @@ static void f_IsEnabled(ios_reg *r)
 static void f_GetError(ios_reg *r)
 {
     uint32_t stub = ios_host_native_stub("glGetError");
-    uint32_t e = stub ? arm_exec_a32_call(stub, 0, 0, 0, 0, NULL, 0) : 0;
+    uint32_t e = stub ? ios_call(stub, 0, 0, 0, 0, NULL, 0) : 0;
     if (getenv("LUNARIA_TRACE_GLERR") && e) fprintf(stderr, "[gles1] glGetError -> %#x (lr=%#x)\n", e, (unsigned)r[14]);
     r[0] = e;
 }
@@ -978,7 +974,7 @@ ES1_CALL(glColor4f, f_Color4f(r), void, (GLfloat red, GLfloat green, GLfloat blu
 ES1_CALL(glDepthRangef, ios_host_jump(ios_host_native_stub("glDepthRangef")), void, (GLfloat n, GLfloat f), , (flt(r[0]), flt(r[1])))
 ES1_CALL(glFogf, f_Fogf(r), void, (GLenum pname, GLfloat param), , (r[0], flt(r[1])))
 ES1_CALL(glFogfv, f_Fogfv(r), void, (GLenum pname, const GLfloat *params), , (r[0], (r[1] ? gp(r[1]) : NULL)))
-ES1_CALL(glFrustumf, f_Frustumf(r), void, (GLfloat l, GLfloat r, GLfloat b, GLfloat t, GLfloat n, GLfloat f), , (flt(r[0]), flt(r[1]), flt(r[2]), flt(r[3]), flt(arm_exec_read32(r[13] + 0)), flt(arm_exec_read32(r[13] + 4))))
+ES1_CALL(glFrustumf, f_Frustumf(r), void, (GLfloat l, GLfloat r, GLfloat b, GLfloat t, GLfloat n, GLfloat f), , (flt(r[0]), flt(r[1]), flt(r[2]), flt(r[3]), flt(ios_rd32(r[13] + 0)), flt(ios_rd32(r[13] + 4))))
 ES1_CALL(glGetClipPlanef, f_GetClipPlanef(r), void, (GLenum plane, GLfloat *equation), , (r[0], (r[1] ? gp(r[1]) : NULL)))
 ES1_CALL(glGetFloatv, f_GetFloatv(r), void, (GLenum pname, GLfloat *data), , (r[0], (r[1] ? gp(r[1]) : NULL)))
 ES1_CALL(glGetLightfv, f_GetLightfv(r), void, (GLenum light, GLenum pname, GLfloat *params), , (r[0], r[1], (r[2] ? gp(r[2]) : NULL)))
@@ -994,9 +990,9 @@ ES1_CALL(glLoadMatrixf, f_LoadMatrixf(r), void, (const GLfloat *m), , ((r[0] ? g
 ES1_CALL(glMaterialf, f_Materialf(r), void, (GLenum face, GLenum pname, GLfloat param), , (r[0], r[1], flt(r[2])))
 ES1_CALL(glMaterialfv, f_Materialfv(r), void, (GLenum face, GLenum pname, const GLfloat *params), , (r[0], r[1], (r[2] ? gp(r[2]) : NULL)))
 ES1_CALL(glMultMatrixf, f_MultMatrixf(r), void, (const GLfloat *m), , ((r[0] ? gp(r[0]) : NULL)))
-ES1_CALL(glMultiTexCoord4f, f_MultiTexCoord4f(r), void, (GLenum target, GLfloat s, GLfloat t, GLfloat r, GLfloat q), , (r[0], flt(r[1]), flt(r[2]), flt(r[3]), flt(arm_exec_read32(r[13] + 0))))
+ES1_CALL(glMultiTexCoord4f, f_MultiTexCoord4f(r), void, (GLenum target, GLfloat s, GLfloat t, GLfloat r, GLfloat q), , (r[0], flt(r[1]), flt(r[2]), flt(r[3]), flt(ios_rd32(r[13] + 0))))
 ES1_CALL(glNormal3f, f_Normal3f(r), void, (GLfloat nx, GLfloat ny, GLfloat nz), , (flt(r[0]), flt(r[1]), flt(r[2])))
-ES1_CALL(glOrthof, f_Orthof(r), void, (GLfloat l, GLfloat r, GLfloat b, GLfloat t, GLfloat n, GLfloat f), , (flt(r[0]), flt(r[1]), flt(r[2]), flt(r[3]), flt(arm_exec_read32(r[13] + 0)), flt(arm_exec_read32(r[13] + 4))))
+ES1_CALL(glOrthof, f_Orthof(r), void, (GLfloat l, GLfloat r, GLfloat b, GLfloat t, GLfloat n, GLfloat f), , (flt(r[0]), flt(r[1]), flt(r[2]), flt(r[3]), flt(ios_rd32(r[13] + 0)), flt(ios_rd32(r[13] + 4))))
 ES1_CALL(glPointParameterf, ios_host_jump(ios_host_native_stub("glPointParameterf")), void, (GLenum pname, GLfloat param), , (r[0], flt(r[1])))
 ES1_CALL(glPointParameterfv, ios_host_jump(ios_host_native_stub("glPointParameterfv")), void, (GLenum pname, const GLfloat *params), , (r[0], (r[1] ? gp(r[1]) : NULL)))
 ES1_CALL(glPointSize, f_PointSize(r), void, (GLfloat size), , (flt(r[0])))
@@ -1056,9 +1052,9 @@ static void guest_glCompressedTexImage2D(ios_reg *r)
     glCompressedTexImage2D(r[0],r[1],r[2],r[3],args[0],args[1],args[2],args[3] ? gp(args[3]) : NULL);
 }
 
-ES1_CALL(glCompressedTexSubImage2D, ios_host_jump(ios_host_native_stub("glCompressedTexSubImage2D")), void, (GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei width, GLsizei height, GLenum format, GLsizei imageSize, const void *data), , (r[0], r[1], r[2], r[3], arm_exec_read32(r[13] + 0), arm_exec_read32(r[13] + 4), arm_exec_read32(r[13] + 8), arm_exec_read32(r[13] + 12), (arm_exec_read32(r[13] + 16) ? gp(arm_exec_read32(r[13] + 16)) : NULL)))
-ES1_CALL(glCopyTexImage2D, ios_host_jump(ios_host_native_stub("glCopyTexImage2D")), void, (GLenum target, GLint level, GLenum internalformat, GLint x, GLint y, GLsizei width, GLsizei height, GLint border), , (r[0], r[1], r[2], r[3], arm_exec_read32(r[13] + 0), arm_exec_read32(r[13] + 4), arm_exec_read32(r[13] + 8), arm_exec_read32(r[13] + 12)))
-ES1_CALL(glCopyTexSubImage2D, ios_host_jump(ios_host_native_stub("glCopyTexSubImage2D")), void, (GLenum target, GLint level, GLint xoffset, GLint yoffset, GLint x, GLint y, GLsizei width, GLsizei height), , (r[0], r[1], r[2], r[3], arm_exec_read32(r[13] + 0), arm_exec_read32(r[13] + 4), arm_exec_read32(r[13] + 8), arm_exec_read32(r[13] + 12)))
+ES1_CALL(glCompressedTexSubImage2D, ios_host_jump(ios_host_native_stub("glCompressedTexSubImage2D")), void, (GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei width, GLsizei height, GLenum format, GLsizei imageSize, const void *data), , (r[0], r[1], r[2], r[3], ios_rd32(r[13] + 0), ios_rd32(r[13] + 4), ios_rd32(r[13] + 8), ios_rd32(r[13] + 12), (ios_rd32(r[13] + 16) ? gp(ios_rd32(r[13] + 16)) : NULL)))
+ES1_CALL(glCopyTexImage2D, ios_host_jump(ios_host_native_stub("glCopyTexImage2D")), void, (GLenum target, GLint level, GLenum internalformat, GLint x, GLint y, GLsizei width, GLsizei height, GLint border), , (r[0], r[1], r[2], r[3], ios_rd32(r[13] + 0), ios_rd32(r[13] + 4), ios_rd32(r[13] + 8), ios_rd32(r[13] + 12)))
+ES1_CALL(glCopyTexSubImage2D, ios_host_jump(ios_host_native_stub("glCopyTexSubImage2D")), void, (GLenum target, GLint level, GLint xoffset, GLint yoffset, GLint x, GLint y, GLsizei width, GLsizei height), , (r[0], r[1], r[2], r[3], ios_rd32(r[13] + 0), ios_rd32(r[13] + 4), ios_rd32(r[13] + 8), ios_rd32(r[13] + 12)))
 ES1_CALL(glCullFace, ios_host_jump(ios_host_native_stub("glCullFace")), void, (GLenum mode), , (r[0]))
 ES1_CALL(glDeleteBuffers, ios_host_jump(ios_host_native_stub("glDeleteBuffers")), void, (GLsizei n, const GLuint *buffers), , (r[0], (r[1] ? gp(r[1]) : NULL)))
 ES1_CALL(glDeleteTextures, ios_host_jump(ios_host_native_stub("glDeleteTextures")), void, (GLsizei n, const GLuint *textures), , (r[0], (r[1] ? gp(r[1]) : NULL)))
@@ -1076,7 +1072,7 @@ ES1_CALL(glFlush, ios_host_jump(ios_host_native_stub("glFlush")), void, (void), 
 ES1_CALL(glFogx, f_Fogx(r), void, (GLenum pname, GLfixed param), , (r[0], r[1]))
 ES1_CALL(glFogxv, f_Fogxv(r), void, (GLenum pname, const GLfixed *param), , (r[0], (r[1] ? gp(r[1]) : NULL)))
 ES1_CALL(glFrontFace, ios_host_jump(ios_host_native_stub("glFrontFace")), void, (GLenum mode), , (r[0]))
-ES1_CALL(glFrustumx, ios_host_jump(ios_host_native_stub("glFrustumx")), void, (GLfixed l, GLfixed r, GLfixed b, GLfixed t, GLfixed n, GLfixed f), , (r[0], r[1], r[2], r[3], arm_exec_read32(r[13] + 0), arm_exec_read32(r[13] + 4)))
+ES1_CALL(glFrustumx, ios_host_jump(ios_host_native_stub("glFrustumx")), void, (GLfixed l, GLfixed r, GLfixed b, GLfixed t, GLfixed n, GLfixed f), , (r[0], r[1], r[2], r[3], ios_rd32(r[13] + 0), ios_rd32(r[13] + 4)))
 ES1_CALL(glGetBooleanv, ios_host_jump(ios_host_native_stub("glGetBooleanv")), void, (GLenum pname, GLboolean *data), , (r[0], (r[1] ? gp(r[1]) : NULL)))
 ES1_CALL(glGetBufferParameteriv, ios_host_jump(ios_host_native_stub("glGetBufferParameteriv")), void, (GLenum target, GLenum pname, GLint *params), , (r[0], r[1], (r[2] ? gp(r[2]) : NULL)))
 ES1_CALL(glGetClipPlanex, f_GetClipPlanex(r), void, (GLenum plane, GLfixed *equation), , (r[0], (r[1] ? gp(r[1]) : NULL)))
@@ -1130,10 +1126,10 @@ ES1_CALL(glMaterialx, f_Materialx(r), void, (GLenum face, GLenum pname, GLfixed 
 ES1_CALL(glMaterialxv, f_Materialxv(r), void, (GLenum face, GLenum pname, const GLfixed *param), , (r[0], r[1], (r[2] ? gp(r[2]) : NULL)))
 ES1_CALL(glMatrixMode, f_MatrixMode(r), void, (GLenum mode), , (r[0]))
 ES1_CALL(glMultMatrixx, ios_host_jump(ios_host_native_stub("glMultMatrixx")), void, (const GLfixed *m), , ((r[0] ? gp(r[0]) : NULL)))
-ES1_CALL(glMultiTexCoord4x, ios_host_jump(ios_host_native_stub("glMultiTexCoord4x")), void, (GLenum texture, GLfixed s, GLfixed t, GLfixed r, GLfixed q), , (r[0], r[1], r[2], r[3], arm_exec_read32(r[13] + 0)))
+ES1_CALL(glMultiTexCoord4x, ios_host_jump(ios_host_native_stub("glMultiTexCoord4x")), void, (GLenum texture, GLfixed s, GLfixed t, GLfixed r, GLfixed q), , (r[0], r[1], r[2], r[3], ios_rd32(r[13] + 0)))
 ES1_CALL(glNormal3x, f_Normal3x(r), void, (GLfixed nx, GLfixed ny, GLfixed nz), , (r[0], r[1], r[2]))
 ES1_CALL(glNormalPointer, f_NormalPointer(r), void, (GLenum type, GLsizei stride, const void *pointer), , (r[0], r[1], buffer_pointer(r[2], GL_ARRAY_BUFFER_BINDING)))
-ES1_CALL(glOrthox, ios_host_jump(ios_host_native_stub("glOrthox")), void, (GLfixed l, GLfixed r, GLfixed b, GLfixed t, GLfixed n, GLfixed f), , (r[0], r[1], r[2], r[3], arm_exec_read32(r[13] + 0), arm_exec_read32(r[13] + 4)))
+ES1_CALL(glOrthox, ios_host_jump(ios_host_native_stub("glOrthox")), void, (GLfixed l, GLfixed r, GLfixed b, GLfixed t, GLfixed n, GLfixed f), , (r[0], r[1], r[2], r[3], ios_rd32(r[13] + 0), ios_rd32(r[13] + 4)))
 ES1_CALL(glPixelStorei, ios_host_jump(ios_host_native_stub("glPixelStorei")), void, (GLenum pname, GLint param), , (r[0], r[1]))
 ES1_CALL(glPointParameterx, ios_host_jump(ios_host_native_stub("glPointParameterx")), void, (GLenum pname, GLfixed param), , (r[0], r[1]))
 ES1_CALL(glPointParameterxv, ios_host_jump(ios_host_native_stub("glPointParameterxv")), void, (GLenum pname, const GLfixed *params), , (r[0], (r[1] ? gp(r[1]) : NULL)))
@@ -1141,7 +1137,7 @@ ES1_CALL(glPointSizex, ios_host_jump(ios_host_native_stub("glPointSizex")), void
 ES1_CALL(glPolygonOffsetx, ios_host_jump(ios_host_native_stub("glPolygonOffsetx")), void, (GLfixed factor, GLfixed units), , (r[0], r[1]))
 ES1_CALL(glPopMatrix, f_PopMatrix(r), void, (void), , ())
 ES1_CALL(glPushMatrix, f_PushMatrix(r), void, (void), , ())
-ES1_CALL(glReadPixels, ios_host_jump(ios_host_native_stub("glReadPixels")), void, (GLint x, GLint y, GLsizei width, GLsizei height, GLenum format, GLenum type, void *pixels), , (r[0], r[1], r[2], r[3], arm_exec_read32(r[13] + 0), arm_exec_read32(r[13] + 4), (arm_exec_read32(r[13] + 8) ? gp(arm_exec_read32(r[13] + 8)) : NULL)))
+ES1_CALL(glReadPixels, ios_host_jump(ios_host_native_stub("glReadPixels")), void, (GLint x, GLint y, GLsizei width, GLsizei height, GLenum format, GLenum type, void *pixels), , (r[0], r[1], r[2], r[3], ios_rd32(r[13] + 0), ios_rd32(r[13] + 4), (ios_rd32(r[13] + 8) ? gp(ios_rd32(r[13] + 8)) : NULL)))
 ES1_CALL(glRotatex, ios_host_jump(ios_host_native_stub("glRotatex")), void, (GLfixed angle, GLfixed x, GLfixed y, GLfixed z), , (r[0], r[1], r[2], r[3]))
 ES1_CALL(glSampleCoverage, ios_host_jump(ios_host_native_stub("glSampleCoverage")), void, (GLfloat value, GLboolean invert), , (flt(r[0]), r[1]))
 ES1_CALL(glSampleCoveragex, ios_host_jump(ios_host_native_stub("glSampleCoveragex")), void, (GLclampx value, GLboolean invert), , (r[0], r[1]))
@@ -1171,7 +1167,7 @@ ES1_CALL(glTexParameteri, f_TexParameter(r), void, (GLenum target, GLenum pname,
 ES1_CALL(glTexParameterx, ios_host_jump(ios_host_native_stub("glTexParameterx")), void, (GLenum target, GLenum pname, GLfixed param), , (r[0], r[1], r[2]))
 ES1_CALL(glTexParameteriv, ios_host_jump(ios_host_native_stub("glTexParameteriv")), void, (GLenum target, GLenum pname, const GLint *params), , (r[0], r[1], (r[2] ? gp(r[2]) : NULL)))
 ES1_CALL(glTexParameterxv, ios_host_jump(ios_host_native_stub("glTexParameterxv")), void, (GLenum target, GLenum pname, const GLfixed *params), , (r[0], r[1], (r[2] ? gp(r[2]) : NULL)))
-ES1_CALL(glTexSubImage2D, f_TexSubImage2D(r), void, (GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei width, GLsizei height, GLenum format, GLenum type, const void *pixels), , (r[0], r[1], r[2], r[3], arm_exec_read32(r[13] + 0), arm_exec_read32(r[13] + 4), arm_exec_read32(r[13] + 8), arm_exec_read32(r[13] + 12), (arm_exec_read32(r[13] + 16) ? gp(arm_exec_read32(r[13] + 16)) : NULL)))
+ES1_CALL(glTexSubImage2D, f_TexSubImage2D(r), void, (GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei width, GLsizei height, GLenum format, GLenum type, const void *pixels), , (r[0], r[1], r[2], r[3], ios_rd32(r[13] + 0), ios_rd32(r[13] + 4), ios_rd32(r[13] + 8), ios_rd32(r[13] + 12), (ios_rd32(r[13] + 16) ? gp(ios_rd32(r[13] + 16)) : NULL)))
 ES1_CALL(glTranslatex, ios_host_jump(ios_host_native_stub("glTranslatex")), void, (GLfixed x, GLfixed y, GLfixed z), , (r[0], r[1], r[2]))
 ES1_CALL(glVertexPointer, f_VertexPointer(r), void, (GLint size, GLenum type, GLsizei stride, const void *pointer), , (r[0], r[1], r[2], buffer_pointer(r[3], GL_ARRAY_BUFFER_BINDING)))
 ES1_CALL(glViewport, ios_host_jump(ios_host_native_stub("glViewport")), void, (GLint x, GLint y, GLsizei width, GLsizei height), , (r[0], r[1], r[2], r[3]))
@@ -1188,7 +1184,7 @@ ES1_CALL(glDeleteFramebuffersOES, ios_host_jump(ios_host_native_stub("glDeleteFr
 ES1_CALL(glGenFramebuffersOES, ios_host_jump(ios_host_native_stub("glGenFramebuffers")), void, (GLsizei n, GLuint *framebuffers), , (r[0], (r[1] ? gp(r[1]) : NULL)))
 ES1_CALL(glCheckFramebufferStatusOES, ios_host_jump(ios_host_native_stub("glCheckFramebufferStatus")), GLenum, (GLenum target), r[0] =, (r[0]))
 ES1_CALL(glFramebufferRenderbufferOES, ios_host_jump(ios_host_native_stub("glFramebufferRenderbuffer")), void, (GLenum target, GLenum attachment, GLenum renderbuffertarget, GLuint renderbuffer), , (r[0], r[1], r[2], r[3]))
-ES1_CALL(glFramebufferTexture2DOES, ios_host_jump(ios_host_native_stub("glFramebufferTexture2D")), void, (GLenum target, GLenum attachment, GLenum textarget, GLuint texture, GLint level), , (r[0], r[1], r[2], r[3], arm_exec_read32(r[13] + 0)))
+ES1_CALL(glFramebufferTexture2DOES, ios_host_jump(ios_host_native_stub("glFramebufferTexture2D")), void, (GLenum target, GLenum attachment, GLenum textarget, GLuint texture, GLint level), , (r[0], r[1], r[2], r[3], ios_rd32(r[13] + 0)))
 ES1_CALL(glGetFramebufferAttachmentParameterivOES, ios_host_jump(ios_host_native_stub("glGetFramebufferAttachmentParameteriv")), void, (GLenum target, GLenum attachment, GLenum pname, GLint *params), , (r[0], r[1], r[2], (r[3] ? gp(r[3]) : NULL)))
 ES1_CALL(glGenerateMipmapOES, ios_host_jump(ios_host_native_stub("glGenerateMipmap")), void, (GLenum target), , (r[0]))
 ES1_CALL(glMatrixIndexPointerOES, ios_host_jump(ios_host_native_stub("glMatrixIndexPointer")), void, (GLint size, GLenum type, GLsizei stride, const void *pointer), , (r[0], r[1], r[2], buffer_pointer(r[3], GL_ARRAY_BUFFER_BINDING)))

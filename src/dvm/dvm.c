@@ -2419,7 +2419,6 @@ static dvm_ref const_string(struct dvm *vm, struct dvm_dex *dd, uint32_t idx)
               dex_index(vm, dd));
   }
   dvm_ref r = dvm__intern(vm, s ? s : "");
-  if (!r) fprintf(stderr, "[dbg-cs] intern failed idx=%u s=%s exc=%d\n", idx, s ? s : "(null)", (int)vm->exception);
   if (dd->string_cache && idx < dd->file.string_ids_size)
     dd->string_cache[idx] = r;
   return r;
@@ -3122,7 +3121,6 @@ L_25: { /* filled-new-array[/range] */
         int n = gather_args(insns, nins, pc, range, r, nregs, slots);
         const char *ed = (t && t->desc[0] == '[') ? t->desc + 1 : "I";
         char kind = dvm__kind_of(ed);
-        for (int i = 0; i < n; ++i) if (!slots[i]) fprintf(stderr, "[dbg-fna] n=%d null at %d range=%d pc=%u nregs=%d desc=%s\n", n, i, (int)range, pc, (int)nregs, t ? t->desc : "?");
         dvm_ref arr = dvm_new_array(vm, kind, ed, (uint32_t)n);
         struct dvm_object *ao = dvm__obj(vm, arr);
         if (ao) {
@@ -5470,7 +5468,11 @@ static int drain_pending(struct dvm *vm, bool nested)
        * callback late.  That lateness is invisible unless it is measured,
        * and it is the difference between an emulator that a timing check
        * accepts and one it does not. */
-      if (entry_due && now > entry_due + DVM_LOOPER_LATE_MS) {
+      static int looper_trace = -1;
+      if (looper_trace < 0) looper_trace = getenv("LUNARIA_TRACE_LOOPER") != NULL;
+      const bool trace_sched = dvm__sched_trace();
+      if ((looper_trace || trace_sched) && entry_due &&
+          now > entry_due + DVM_LOOPER_LATE_MS) {
         static int late_warned;
         /* The line below is capped to keep a log readable; the count is
          * not, and a summary says how many ran late and by how much. */
@@ -5485,7 +5487,7 @@ static int drain_pending(struct dvm *vm, bool nested)
                     (unsigned long long)late_worst);
           late_last_report = now;
         }
-        if (late_warned++ < 64 || dvm__sched_trace())
+        if (late_warned++ < 64 || trace_sched)
           fprintf(stderr, "[sched] %s.run() ran %llu ms after its due "
                           "time (main-looper callback)\n",
                   run && run->cls ? run->cls->name : "?",
@@ -5494,8 +5496,9 @@ static int drain_pending(struct dvm *vm, bool nested)
       if ((run && (run->has_code || run->builtin)) || proxy_run) {
         union dvm_value ret;
         uint64_t before = vm->steps;
-        struct timespec looper_t0;
-        clock_gettime(CLOCK_MONOTONIC, &looper_t0);
+        const bool profile = looper_trace && !is_thread[i];
+        struct timespec looper_t0 = {0};
+        if (profile) clock_gettime(CLOCK_MONOTONIC, &looper_t0);
         /* The Runnable gets a slice of its own, so it starts from zero.
          * call_steps is only reset by dvm_call() at depth 0, and a drain
          * runs nested inside whatever call asked to wait — so without this
@@ -5539,41 +5542,37 @@ static int drain_pending(struct dvm *vm, bool nested)
         vm->call_steps = saved_steps;
         /* LUNARIA_TRACE_LOOPER: where the main looper's time goes, by
          * callback class, every five seconds. */
-        if (!is_thread[i]) {
-          static int looper_trace = -1;
+        if (profile) {
           static struct {
             const char *name;
             unsigned runs;
             uint64_t ns, steps;
           } top[24];
           static struct timespec looper_last;
-          if (looper_trace < 0) looper_trace = getenv("LUNARIA_TRACE_LOOPER") != NULL;
-          if (looper_trace) {
-            struct timespec t1;
-            clock_gettime(CLOCK_MONOTONIC, &t1);
-            const char *cname = c && c->name ? c->name : "?";
-            int slot = -1;
-            for (int k = 0; k < 24 && slot < 0; ++k)
-              if (top[k].name && !strcmp(top[k].name, cname)) slot = k;
-            for (int k = 0; k < 24 && slot < 0; ++k)
-              if (!top[k].name) {
-                top[k].name = cname;
-                slot = k;
-              }
-            if (slot >= 0) {
-              ++top[slot].runs;
-              top[slot].ns += (uint64_t)(t1.tv_sec - looper_t0.tv_sec) * 1000000000ull +
-                              (uint64_t)(t1.tv_nsec - looper_t0.tv_nsec);
-              top[slot].steps += vm->steps - before;
+          struct timespec t1;
+          clock_gettime(CLOCK_MONOTONIC, &t1);
+          const char *cname = c && c->name ? c->name : "?";
+          int slot = -1;
+          for (int k = 0; k < 24 && slot < 0; ++k)
+            if (top[k].name && !strcmp(top[k].name, cname)) slot = k;
+          for (int k = 0; k < 24 && slot < 0; ++k)
+            if (!top[k].name) {
+              top[k].name = cname;
+              slot = k;
             }
-            if (t1.tv_sec - looper_last.tv_sec >= 5) {
-              for (int k = 0; k < 24; ++k)
-                if (top[k].name && top[k].ns > 20000000ull)
-                  fprintf(stderr, "[looper] %6.0f ms %6u runs %10llu steps  %s\n", top[k].ns / 1e6,
-                          top[k].runs, (unsigned long long)top[k].steps, top[k].name);
-              memset(top, 0, sizeof top);
-              looper_last = t1;
-            }
+          if (slot >= 0) {
+            ++top[slot].runs;
+            top[slot].ns += (uint64_t)(t1.tv_sec - looper_t0.tv_sec) * 1000000000ull +
+                            (uint64_t)(t1.tv_nsec - looper_t0.tv_nsec);
+            top[slot].steps += vm->steps - before;
+          }
+          if (t1.tv_sec - looper_last.tv_sec >= 5) {
+            for (int k = 0; k < 24; ++k)
+              if (top[k].name && top[k].ns > 20000000ull)
+                fprintf(stderr, "[looper] %6.0f ms %6u runs %10llu steps  %s\n", top[k].ns / 1e6,
+                        top[k].runs, (unsigned long long)top[k].steps, top[k].name);
+            memset(top, 0, sizeof top);
+            looper_last = t1;
           }
         }
         char how[256];
@@ -5612,16 +5611,8 @@ static int drain_pending(struct dvm *vm, bool nested)
                   c && c->name ? c->name : "?", vm->drain_depth,
                   (unsigned long long)(vm->steps - before));
         }
-        static int log_n = 0;
-        /* The cap keeps startup readable; a trace run wants every one of
-           them, because a runnable that keeps re-queueing is the symptom.
-           An exception is not startup noise: it is dropped together with
-           the rest of the Runnable (Volley's Request.finish never runs),
-           and once the first two dozen callbacks have passed it used to
-           vanish entirely. Cross Worlds' sign-in delivery is one of those. */
         const bool failed = how[0] != '\0';
-        const bool report = failed || log_n < 24 || vm->trace;
-        if (!failed) ++log_n;
+        const bool report = failed || vm->trace;
         if (report)
           fprintf(stderr, "[dvm] thread %s.run() ran %llu steps%s%s\n",
                   c && c->name ? c->name : "?",

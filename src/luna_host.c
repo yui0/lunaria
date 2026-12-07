@@ -19,6 +19,7 @@
 #include <strings.h>
 #ifndef _WIN32
 #include <netdb.h>
+#include <pthread.h>
 #endif
 
 /* ---- fd readiness monitor ---- */
@@ -703,32 +704,41 @@ void luna_gl_inspect_draw(uint64_t frame)
 /* Name resolution with the user's host overrides (LUNARIA_HOSTS=/path/to/hosts, the /etc/hosts format, plus
  * "*.domain" wildcards): a game whose server is gone can be pointed at a replacement of the user's own. Shared
  * by every guest that resolves names through the host. */
-static const char *luna_hosts_lookup(const char *node) {
-  static char *table;
-  static int loaded;
-  if (!node) return NULL;
-  if (!loaded) {
-    loaded = 1;
-    const char *path = getenv("LUNARIA_HOSTS");
-    FILE *f = path && *path ? fopen(path, "r") : NULL;
-    if (f) {
-      char line[512];
-      size_t cap = 0, len = 0;
-      while (fgets(line, sizeof line, f)) {
-        char *hash = strchr(line, '#');
-        if (hash) *hash = 0;
-        size_t n = strlen(line);
-        if (len + n + 1 > cap) { cap = (len + n + 1) * 2; table = realloc(table, cap); if (!table) { fclose(f); return NULL; } }
-        memcpy(table + len, line, n);
-        len += n;
-        table[len] = 0;
-      }
-      fclose(f);
+static pthread_once_t hosts_once = PTHREAD_ONCE_INIT;
+static char *hosts_table;
+
+static void luna_hosts_load(void) {
+  const char *path = getenv("LUNARIA_HOSTS");
+  FILE *f = path && *path ? fopen(path, "r") : NULL;
+  if (!f) return;
+  char line[512];
+  size_t cap = 0, len = 0;
+  while (fgets(line, sizeof line, f)) {
+    char *comment = strchr(line, '#');
+    if (comment) {
+      *comment = '\n';
+      comment[1] = 0;
     }
+    size_t n = strlen(line);
+    if (len + n + 1 > cap) {
+      cap = (len + n + 1) * 2;
+      char *grown = realloc(hosts_table, cap);
+      if (!grown) break;
+      hosts_table = grown;
+    }
+    memcpy(hosts_table + len, line, n);
+    len += n;
+    hosts_table[len] = 0;
   }
-  if (!table) return NULL;
-  static char found[64];
-  for (const char *p = table; *p; ) {
+  fclose(f);
+}
+
+static const char *luna_hosts_lookup(const char *node) {
+  if (!node) return NULL;
+  pthread_once(&hosts_once, luna_hosts_load);
+  if (!hosts_table) return NULL;
+  static _Thread_local char found[64];
+  for (const char *p = hosts_table; *p; ) {
     const char *end = strchr(p, '\n');
     size_t n = end ? (size_t)(end - p) : strlen(p);
     char line[512];
@@ -757,5 +767,150 @@ int luna_socket_dns(const char *node, const char *service, const struct addrinfo
     return getaddrinfo(override, service, &numeric, out);
   }
   return getaddrinfo(node,service,h,out);
+}
+
+/* getaddrinfo does not expose DNS TTLs. Keep only outstanding requests here;
+ * the system resolver still controls caching and address selection. */
+struct dns_request {
+  struct dns_request *next;
+  const char *node, *service;
+  const struct addrinfo *hints;
+  struct addrinfo *addresses;
+  pthread_cond_t ready;
+  unsigned refs;
+  int done, status, error;
+};
+
+static pthread_mutex_t dns_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct dns_request *dns_pending[32];
+static pthread_once_t dns_once = PTHREAD_ONCE_INIT;
+static int dns_fork_ready;
+
+static void dns_fork_prepare(void) {
+  pthread_mutex_lock(&dns_lock);
+}
+
+static void dns_fork_parent(void) {
+  pthread_mutex_unlock(&dns_lock);
+}
+
+static void dns_fork_child(void) {
+  /* Resolver threads from the parent cannot publish replies in the child. */
+  for (size_t i = 0; i < sizeof dns_pending / sizeof *dns_pending; ++i)
+    dns_pending[i] = NULL;
+  pthread_mutex_unlock(&dns_lock);
+}
+
+static void dns_initialize(void) {
+  dns_fork_ready = pthread_atfork(dns_fork_prepare, dns_fork_parent,
+                                dns_fork_child) == 0;
+}
+
+static uint32_t dns_hash_string(uint32_t hash, const char *text) {
+  if (!text) return hash * 16777619u;
+  for (const unsigned char *p = (const unsigned char *)text; *p; ++p)
+    hash = (hash ^ *p) * 16777619u;
+  return (hash ^ 255u) * 16777619u;
+}
+
+static int dns_equal_string(const char *a, const char *b) {
+  return a == b || (a && b && strcmp(a, b) == 0);
+}
+
+static int dns_equal_hints(const struct addrinfo *a, const struct addrinfo *b) {
+  return a == b || (a && b && a->ai_flags == b->ai_flags &&
+      a->ai_family == b->ai_family && a->ai_protocol == b->ai_protocol &&
+      a->ai_socktype == b->ai_socktype);
+}
+
+static int dns_direct(const char *node, const char *service,
+    const struct addrinfo *hints, struct luna_dns_reply *reply) {
+  struct addrinfo *addresses = NULL;
+  int result = luna_socket_dns(node, service, hints, &addresses);
+  reply->addresses = addresses;
+  return result;
+}
+
+int luna_socket_dns_acquire(const char *node, const char *service,
+    const struct addrinfo *hints, struct luna_dns_reply *reply) {
+  reply->addresses = NULL;
+  reply->pending = NULL;
+  if (!node || (hints && (hints->ai_flags & AI_NUMERICHOST)))
+    return dns_direct(node, service, hints, reply);
+  pthread_once(&dns_once, dns_initialize);
+  if (!dns_fork_ready) return dns_direct(node, service, hints, reply);
+
+  uint32_t hash = dns_hash_string(dns_hash_string(2166136261u, node), service);
+  struct dns_request **bucket = &dns_pending[hash % (sizeof dns_pending / sizeof *dns_pending)];
+  pthread_mutex_lock(&dns_lock);
+  struct dns_request *q = *bucket;
+  while (q && !(dns_equal_string(q->node, node) &&
+      dns_equal_string(q->service, service) && dns_equal_hints(q->hints, hints)))
+    q = q->next;
+  if (q) {
+    ++q->refs;
+    while (!q->done) pthread_cond_wait(&q->ready, &dns_lock);
+  } else {
+    q = calloc(1, sizeof *q);
+    if (!q || pthread_cond_init(&q->ready, NULL)) {
+      free(q);
+      pthread_mutex_unlock(&dns_lock);
+      return dns_direct(node, service, hints, reply);
+    }
+    q->node = node;
+    q->service = service;
+    q->hints = hints;
+    q->refs = 1;
+    q->next = *bucket;
+    *bucket = q;
+    pthread_mutex_unlock(&dns_lock);
+
+    int status = luna_socket_dns(node, service, hints, &q->addresses);
+    int error = errno;
+    pthread_mutex_lock(&dns_lock);
+    struct dns_request **link = bucket;
+    while (*link != q) link = &(*link)->next;
+    *link = q->next;
+    q->status = status;
+    q->error = error;
+    q->done = 1;
+    if (q->refs > 1) pthread_cond_broadcast(&q->ready);
+  }
+  reply->addresses = q->addresses;
+  reply->pending = q;
+  int status = q->status;
+  int error = q->error;
+  pthread_mutex_unlock(&dns_lock);
+  errno = error;
+  return status;
+}
+
+void luna_socket_dns_release(struct luna_dns_reply *reply) {
+  struct dns_request *q = reply->pending;
+  if (q) {
+    pthread_mutex_lock(&dns_lock);
+    int last = --q->refs == 0;
+    pthread_mutex_unlock(&dns_lock);
+    if (last) {
+      if (q->addresses) freeaddrinfo(q->addresses);
+      pthread_cond_destroy(&q->ready);
+      free(q);
+    }
+  } else if (reply->addresses) {
+    freeaddrinfo((struct addrinfo *)reply->addresses);
+  }
+}
+#else
+int luna_socket_dns_acquire(const char *node, const char *service,
+    const struct addrinfo *hints, struct luna_dns_reply *reply) {
+  struct addrinfo *addresses = NULL;
+  int result = luna_socket_dns(node, service, hints, &addresses);
+  reply->addresses = addresses;
+  reply->pending = NULL;
+  return result;
+}
+
+void luna_socket_dns_release(struct luna_dns_reply *reply) {
+  if (reply->addresses) freeaddrinfo((struct addrinfo *)reply->addresses);
 }
 #endif

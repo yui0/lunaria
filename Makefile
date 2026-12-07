@@ -222,6 +222,10 @@ LUNARIA_LIBDIRS   = -L.
 OPENH264_SO      ?= runtime/libopenh264.so
 OPENH264_ARCH    ?= linux64
 OPENH264_ABI      = 7
+ifdef OPENH264_CACHE_DIR
+OPENH264_CACHED_SO = $(OPENH264_CACHE_DIR)/$(OPENH264_VERSION)/$(OPENH264_ARCH)/libopenh264.so
+OPENH264_LEGACY_SO = $(OPENH264_CACHE_DIR)/abi-$(OPENH264_ABI)/$(OPENH264_ARCH)/libopenh264.so
+endif
 OPENH264_URL      = https://ciscobinary.openh264.org/libopenh264-$(OPENH264_VERSION)-$(OPENH264_ARCH).$(OPENH264_ABI).so.bz2
 PTHREAD_SRC       = src/lib/pthread.c
 HOST_BIONIC_LIBC  = runtime/libc.so
@@ -368,9 +372,15 @@ ndk-fetch:
 	if [ -f "$(NDK_SYSROOT)/usr/lib/aarch64-linux-android/libz.a" ]; then exit 0; fi; \
 	mkdir -p "$(NDK_FETCH_DIR)"; \
 	zip="$(NDK_FETCH_DIR)/$(NDK_ZIP)"; \
-	echo "ndk: fetching $(NDK_URL)"; \
 	ok=0; \
+	if [ -s "$$zip" ] && unzip -q -o "$$zip" 'android-ndk-$(NDK_VERSION)/toolchains/llvm/prebuilt/linux-x86_64/sysroot/*' -d "$(NDK_FETCH_DIR)"; then \
+	    echo "ndk: using $$zip"; \
+	    ok=1; \
+	else \
+	    echo "ndk: fetching $(NDK_URL)"; \
+	fi; \
 	for attempt in 1 2 3 4 5 6; do \
+	    [ $$ok = 0 ] || break; \
 	    if curl -fL --retry 5 --retry-all-errors --retry-delay 2 -C - -o "$$zip" "$(NDK_URL)" \
 	       && unzip -q -o "$$zip" 'android-ndk-$(NDK_VERSION)/toolchains/llvm/prebuilt/linux-x86_64/sysroot/*' -d "$(NDK_FETCH_DIR)"; then \
 	        ok=1; break; \
@@ -882,7 +892,7 @@ $(BUILD_DIR)/arm_exec.o: src/lunaria_file.h src/lib/inc/log_assert.h
 LD64_LLD ?= ld64.lld
 
 ifeq ($(LUNA_OS_NAME),Linux)
-IOS_OBJ = $(BUILD_DIR)/ios_macho.o $(BUILD_DIR)/ios_host.o $(BUILD_DIR)/ios_objc.o $(BUILD_DIR)/ios_foundation.o $(BUILD_DIR)/ios_cxx.o $(BUILD_DIR)/ios_uikit.o $(BUILD_DIR)/ios_gles1.o $(BUILD_DIR)/ios_audio.o $(BUILD_DIR)/ios_metal_gl.o
+IOS_OBJ = $(BUILD_DIR)/ios_macho.o $(BUILD_DIR)/ios_host.o $(BUILD_DIR)/ios_objc.o $(BUILD_DIR)/ios_foundation.o $(BUILD_DIR)/ios_cxx.o $(BUILD_DIR)/ios_uikit.o $(BUILD_DIR)/ios_gles1.o $(BUILD_DIR)/ios_gles.o $(BUILD_DIR)/ios_audio.o $(BUILD_DIR)/ios_metal_gl.o
 IOS_LIBS ?= $(shell pkg-config --libs libplist-2.0 glib-2.0)
 IOS_CPPFLAGS ?= $(shell pkg-config --cflags libplist-2.0 glib-2.0)
 $(BUILD_DIR)/ios_libcpp64.inc: src/ios_libcpp64.c | $(BUILD_DIR)
@@ -905,6 +915,8 @@ $(BUILD_DIR)/ios_foundation.o: src/ios_foundation.c src/ios_objc.h | $(BUILD_DIR
 $(BUILD_DIR)/ios_audio.o: src/ios_audio.c src/ios_host.h src/thirdparty/dr_mp3.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(CPPFLAGS) -c $< -o $@
 $(BUILD_DIR)/ios_gles1.o: src/ios_gles1.c src/ios_host.h | $(BUILD_DIR)
+	$(CC) $(CFLAGS) $(CPPFLAGS) -c $< -o $@
+$(BUILD_DIR)/ios_gles.o: src/ios_gles.c src/ios_gles_table.h src/ios_host.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(CPPFLAGS) -c $< -o $@
 $(BUILD_DIR)/ios_uikit.o: src/ios_uikit.c src/ios_host.h src/ios_objc.h src/ios_foundation.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(CPPFLAGS) $(IOS_PLIST_DATE_FLAGS) $(IOS_CPPFLAGS) -c $< -o $@
@@ -2392,9 +2404,23 @@ DYNARMIC_LIBS = \
 	$(DYNARMIC_ZYD_LIB) $(DYNARMIC_ZYC_LIB)
 endif
 
+# dist-stage forces the outer Make build. Let CMake rebuild its own objects
+# only when inputs changed or its cache belonged to a different checkout.
 $(DYNARMIC_LIB): $(DYNARMIC_SOURCES) $(DYNARMIC_DIR)/CMakeLists.txt
+	@set -e; \
+	source=$$(cd "$(DYNARMIC_DIR)" && pwd -P); \
+	cache="$(DYNARMIC_BUILD)/CMakeCache.txt"; \
+	clean_first=; \
+	if [ -f "$$cache" ]; then \
+	    cached_source=$$(sed -n 's/^CMAKE_HOME_DIRECTORY:INTERNAL=//p' "$$cache"); \
+	    if [ "$$cached_source" != "$$source" ]; then \
+	        printf 'Dynarmic: resetting CMake cache from %s\n' "$$cached_source"; \
+	        $(RM) -r "$$cache" "$(DYNARMIC_BUILD)/CMakeFiles"; \
+	        clean_first=--clean-first; \
+	    fi; \
+	fi; \
 	$(CMAKE) -Wno-dev -DCMAKE_WARN_DEPRECATED=OFF \
-	    -B $(DYNARMIC_BUILD) -S $(DYNARMIC_DIR) \
+	    -B "$(DYNARMIC_BUILD)" -S "$$source" \
 	    -DDYNARMIC_WARNINGS_AS_ERRORS=OFF \
 	    -DDYNARMIC_TESTS=OFF \
 	    -DCMAKE_BUILD_TYPE=Release \
@@ -2402,8 +2428,8 @@ $(DYNARMIC_LIB): $(DYNARMIC_SOURCES) $(DYNARMIC_DIR)/CMakeLists.txt
 	    -DDYNARMIC_USE_BUNDLED_EXTERNALS=ON \
 	    $(DYNARMIC_CMAKE_FLAGS) \
 	    -DDYNARMIC_FRONTENDS="A32;A64" \
-	    -DCMAKE_POLICY_VERSION_MINIMUM=3.5
-	$(CMAKE) --build $(DYNARMIC_BUILD) -j$(DYNARMIC_JOBS)
+	    -DCMAKE_POLICY_VERSION_MINIMUM=3.5; \
+	MAKEFLAGS= MFLAGS= $(CMAKE) --build "$(DYNARMIC_BUILD)" $$clean_first -j$(DYNARMIC_JOBS)
 
 # These archives are emitted by the same CMake build.  Listing the relation
 # keeps a clean tree buildable: otherwise make sees them as prerequisites of
@@ -2746,6 +2772,10 @@ calendar-test: $(BUILD_DIR)/test_calendar
 .PHONY: calendar-test
 apk-launcher-test: $(LUNARIA_BIN)
 	python3 test/apk_launcher_test.py ./$(LUNARIA_BIN)
+
+.PHONY: cross-worlds-default-test
+cross-worlds-default-test: $(LUNARIA_BIN)
+	python3 test/apk_launcher_test.py ./$(LUNARIA_BIN) --cross-worlds-default
 
 $(BUILD_DIR)/test_apkpure: test/apkpure_test.c src/apkpure.c src/luna_boot.h src/dvm/dvm_net.h $(LUNA_OS_OBJ)
 	$(CC) -std=c11 -D_GNU_SOURCE -g -O1 -Wall -Wextra $(CPPFLAGS) $(DVM_TEST_SAN) -Isrc \
@@ -3595,11 +3625,29 @@ OPENH264_VERSION = 2.5.1
 fetch-openh264: $(OPENH264_SO)
 	@printf 'openh264 ready: $(OPENH264_SO)\n'
 
-$(OPENH264_SO):
-	mkdir -p "$(dir $(OPENH264_SO))"
-	curl -L --fail --retry 3 "$(OPENH264_URL)" -o $@.bz2
-	bunzip2 -c $@.bz2 > $@
-	$(RM) $@.bz2
+OPENH264_DOWNLOAD_SO = $(OPENH264_SO)
+ifeq ($(OPENH264_SO),runtime/libopenh264.so)
+ifneq ($(OPENH264_CACHED_SO),)
+OPENH264_DOWNLOAD_SO = $(OPENH264_CACHED_SO)
+$(OPENH264_SO): $(or $(wildcard $(OPENH264_CACHED_SO) $(OPENH264_LEGACY_SO)),$(OPENH264_CACHED_SO))
+	mkdir -p "$(dir $@)"
+	cp "$<" "$@.tmp" && mv "$@.tmp" "$@"
+endif
+endif
+
+$(OPENH264_DOWNLOAD_SO):
+	@set -e; \
+	mkdir -p "$(dir $@)"; \
+	tmp=$$(mktemp -d "$@.XXXXXX"); \
+	trap 'rm -rf "$$tmp"' EXIT; \
+	if [ -s "$@.bz2" ] && bunzip2 -c "$@.bz2" > "$$tmp/decoder"; then \
+	    echo "OpenH264: using $@.bz2"; \
+	else \
+	    curl -L --fail --retry 3 "$(OPENH264_URL)" -o "$$tmp/decoder.bz2"; \
+	    bunzip2 -c "$$tmp/decoder.bz2" > "$$tmp/decoder"; \
+	fi; \
+	mv "$$tmp/decoder" "$@"; \
+	$(RM) "$@.bz2"
 
 # Android framework resources (SDK Platform 31, unmodified): layouts of Java UI
 # such as a WebView dialog resolve their ?android:attr/ and @android: references
@@ -3717,7 +3765,7 @@ ifeq ($(DIST_OS),windows)
 	@echo "dist-luna-browser: skipped (luna-browser has no Windows port)"
 else ifeq ($(MACOS_CROSS),1)
 	$(MAKE) -C luna-browser -B LB_WINDOW=0 LUNA_UI=$(abspath $(LUNA_UI_DIR)) \
-	    CFLAGS="$(DIST_OPTFLAGS) -std=c11 -D_GNU_SOURCE -DEGL_NO_PLATFORM_SPECIFIC_TYPES -I$(MAC_DEPS)/linux-abi -I$(MAC_DEPS)/khronos/include -I$(MAC_OPENSSL)/include" $(LB_DIST_VARS)
+	    CFLAGS="$(DIST_OPTFLAGS) -std=c11 -D_GNU_SOURCE -DEGL_NO_PLATFORM_SPECIFIC_TYPES -I$(MAC_DEPS)/linux-abi -I$(MAC_DEPS)/khronos/include -I$(MAC_OPENSSL)/include" LDFLAGS="-Wl,-S -Wl,-headerpad_max_install_names" $(LB_DIST_VARS)
 else
 	-$(MAKE) -C luna-browser -B LB_WINDOW=0 LUNA_UI=$(abspath $(LUNA_UI_DIR)) \
 	    OPT="$(DIST_OPTFLAGS)" $(LB_DIST_VARS)

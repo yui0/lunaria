@@ -46,16 +46,15 @@ struct msl_stage {
     struct msl_buf buf[8];
     struct msl_tex tex[16];
 };
-int msl_translate(const char *source, const char *entry, int vertex, struct msl_stage *out, char *error, size_t error_size);
+int msl_translate(const char *source, const char *entry, int vertex, const struct ios_metal_constants *constants,
+                  struct msl_stage *out, char *error, size_t error_size);
 void msl_stage_free(struct msl_stage *stage);
 
 extern int arm_exec_host_egl_init(void);
 extern int arm_exec_host_egl_handles(void **display, void **config);
 extern void *arm_exec_a64_image_pointer(uint64_t address, size_t size, unsigned prot);
 extern bool luna_comp_active(void);
-extern int arm_exec_touch_poll(int *action, float *x, float *y);
 extern void luna_touch_test_tick(int frame_count);
-extern void arm_exec_pause_poll(void);
 extern bool luna_comp_submit_framebuffer(int w, int h, int swap_interval, unsigned int framebuffer, bool top_first);
 extern void luna_comp_submit_pixels(int w, int h, const void *pixels, int stride, bool bgra, int swap_interval);
 
@@ -1414,15 +1413,6 @@ int64_t ios_metal_call(uint64_t op, uint64_t block)
         struct submit_args a = {words, w[1], w[2]};
         return on_gl(job_submit, &a);
     }
-    case MTL_INPUT_POLL: {
-        arm_exec_pause_poll(); /* the host window's events (mouse, menu, close) are pumped once per frame, as on Android */
-        struct ios_metal_touch *t = arm_exec_a64_image_pointer(block, sizeof *t, 2);
-        int action;
-        if (!t || !arm_exec_touch_poll(&action, &t->x, &t->y)) return 0;
-        TRACE("pointer %d at %.0f,%.0f\n", action, t->x, t->y);
-        t->action = action;
-        return 1;
-    }
     case MTL_RELEASE: {
         struct release_args a = {w[0], w[1]};
         return on_gl(job_release, &a);
@@ -1743,6 +1733,7 @@ struct tr {
     int out_sidx, in_sidx;
     int tex_shadow[16], tex_sampler[16], tex_used[16], tex_kind[16];
     char tex_name[16][48];
+    const struct ios_metal_constants *constants;       /* the function constants the entry point is specialised with */
     int in_main;
     int ret_plain;
     struct ty ret_ty;
@@ -1811,6 +1802,10 @@ static int builtin_type(const char *name, struct ty *out)
 {
     struct ty r = mk(B_VOID, 1);
     if (!strcmp(name, "void")) { *out = r; return 1; }
+    static const char *const sized[][2] = {{"uint32_t", "uint"}, {"int32_t", "int"}, {"uint16_t", "ushort"},
+                                           {"int16_t", "short"}, {"uint8_t", "uchar"}, {"int8_t", "char"}};
+    for (unsigned i = 0; i < sizeof sized / sizeof *sized; i++)
+        if (!strcmp(name, sized[i][0])) name = sized[i][1];
     if (!strncmp(name, "packed_", 7)) { r.packed = 1; name += 7; }
     char base[16];
     size_t n = 0;
@@ -2617,7 +2612,16 @@ static struct ex parse_texture_method(struct tr *t, struct ex tex, const char *m
 }
 
 /* ---- attributes ---- */
-struct attrs { int attr, flat; long value; char user[64]; int bind; };
+struct attrs { int attr, flat; long value; char user[64]; int bind; int has_constant, constant; };
+
+/* The value a function constant was specialised with; one that was not set reads as zero. */
+static uint64_t constant_bits(struct tr *t, int index)
+{
+    const struct ios_metal_constants *c = t->constants;
+    for (unsigned i = 0; c && i < c->count; i++)
+        if ((int)c->item[i].index == index) return c->item[i].value;
+    return 0;
+}
 
 static void parse_attrs(struct tr *t, struct attrs *a)
 {
@@ -2658,6 +2662,7 @@ static void parse_attrs(struct tr *t, struct attrs *a)
             else if (!strcmp(name, "sampler")) { a->attr = A_SAMPLER; a->bind = (int)number; }
             else if (!strcmp(name, "stage_in")) a->attr = A_STAGE_IN;
             else if (!strcmp(name, "flat")) a->flat = 1;
+            else if (!strcmp(name, "function_constant")) { a->has_constant = 1; a->constant = (int)number; }
             accept(t, ",");
         }
     }
@@ -2706,7 +2711,14 @@ static void parse_declaration(struct tr *t, struct sb *o, int global)
             fail(t, "local variables of structure type are not supported");
         }
         char *init = NULL;
-        if (accept(t, "=")) {
+        if (at.has_constant) {                              /* constant T name [[function_constant(N)]]; */
+            uint64_t bits = constant_bits(t, at.constant);
+            float f;
+            memcpy(&f, &bits, sizeof f);
+            init = y.base == B_BOOL ? xs(t, "%s", bits & 255 ? "true" : "false") :
+                   y.base == B_FLOAT ? xs(t, "float(%.9g)", f) :
+                   y.base == B_UINT ? xs(t, "%uu", (unsigned)bits) : xs(t, "%d", (int)bits);
+        } else if (accept(t, "=")) {
             if (accept(t, "{")) {
                 struct sb b = {0};
                 int count = 0;
@@ -2919,6 +2931,7 @@ static void parse_struct(struct tr *t)
             while (is(t, "[") && strcmp(tk_at(t, 1), "[")) { t->pos++; y.arr = const_int(t); expect(t, "]"); }
             struct attrs at;
             parse_attrs(t, &at);
+            if (at.has_constant && !(constant_bits(t, at.constant) & 255)) continue;   /* the member exists only if the constant is true */
             if (sd->count >= 96) fail(t, "struct too large");
             struct member *m = &sd->m[sd->count++];
             snprintf(m->name, sizeof m->name, "%s", mname);
@@ -2941,6 +2954,20 @@ static void parse_struct(struct tr *t)
     sd->align = align;
     sd->size = (offset + align - 1) & ~(align - 1);
     t->nstructs++;
+}
+
+/* __attribute__((always_inline)) and the like do not change what a function computes. */
+static void skip_gnu_attributes(struct tr *t)
+{
+    while (is(t, "__attribute__")) {
+        t->pos++;
+        int depth = 0;
+        do {
+            if (is(t, "(")) depth++;
+            else if (is(t, ")")) depth--;
+            t->pos++;
+        } while (depth && t->pos < t->lx.n);
+    }
 }
 
 static void skip_braces(struct tr *t)
@@ -3143,13 +3170,15 @@ void msl_stage_free(struct msl_stage *stage)
     memset(stage, 0, sizeof *stage);
 }
 
-int msl_translate(const char *source, const char *entry, int vertex, struct msl_stage *out, char *error, size_t error_size)
+int msl_translate(const char *source, const char *entry, int vertex, const struct ios_metal_constants *constants,
+                  struct msl_stage *out, char *error, size_t error_size)
 {
     struct tr *t = calloc(1, sizeof *t);
     if (!t) return -1;
     t->err = error;
     t->err_size = error_size;
     t->vertex = vertex;
+    t->constants = constants;
     t->st = out;
     t->out_sidx = -1;
     t->in_sidx = -1;
@@ -3169,6 +3198,8 @@ int msl_translate(const char *source, const char *entry, int vertex, struct msl_
     if (setjmp(t->jb)) goto done;
     t->nsyms = 0;
     while (t->pos < t->lx.n) {
+        skip_gnu_attributes(t);
+        if (accept(t, ";")) continue;                       /* the empty declaration after a function body */
         if (is(t, "using")) { while (!is(t, ";")) t->pos++; t->pos++; continue; }
         if (is(t, "struct")) { parse_struct(t); continue; }
         int qualifier = tk_kind(t) == TK_ID && is_entry_qualifier(tk(t));
@@ -3809,7 +3840,7 @@ static int air_body(struct air_shader *s, air_ref fn)
 static int translate_library(struct library *l, struct ios_metal_air slice, const char *entry, int vertex,
                              struct msl_stage *out, char *error, size_t cap, struct ios_metal_pipeline *pipeline)
 {
-    if (!slice.size) return msl_translate(l->source,entry,vertex,out,error,cap);
+    if (!slice.size) return msl_translate(l->source,entry,vertex,vertex ? &pipeline->vertex_constants : &pipeline->fragment_constants,out,error,cap);
     if (slice.offset>l->length || slice.size>l->length-slice.offset || !air_init()) {
         snprintf(error,cap,"invalid AIR slice or LLVM bitcode reader unavailable"); return -1;
     }

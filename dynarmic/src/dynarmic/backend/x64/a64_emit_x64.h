@@ -12,6 +12,7 @@
 #include <tuple>
 
 #include "dynarmic/backend/block_range_information.h"
+#include "dynarmic/backend/code_cache_segment.h"
 #include "dynarmic/backend/x64/a64_jitstate.h"
 #include "dynarmic/backend/x64/emit_x64.h"
 #include "dynarmic/frontend/A64/a64_location_descriptor.h"
@@ -52,6 +53,8 @@ public:
 
     void InvalidateCacheRanges(const boost::icl::interval_set<u64>& ranges);
 
+    bool AdvanceCodeCache(size_t minimum_remaining);
+
 protected:
     // Cold exits of the block being emitted, placed after its code.
     std::vector<std::function<void()>> link_stubs;
@@ -65,15 +68,16 @@ protected:
 
     const A64::UserConfig conf;
     A64::Jit* jit_interface;
-    BlockRangeInformation<u64> block_ranges;
+    std::array<BlockRangeInformation<u64>, DYNARMIC_CODE_CACHE_SEGMENTS> block_ranges;
+    dynarmic_code_cache_segment code_segment;
+    void RetireCodeRange(CodePtr first, CodePtr end);
 
-    struct FastDispatchEntry {
+    struct alignas(16) FastDispatchEntry {
         u64 location_descriptor = 0xFFFF'FFFF'FFFF'FFFFull;
         const void* code_ptr = nullptr;
     };
     static_assert(sizeof(FastDispatchEntry) == 0x10);
-    static constexpr u64 fast_dispatch_table_mask = 0xFFFFF0;
-    static constexpr size_t fast_dispatch_table_size = 0x100000;
+    static constexpr size_t fast_dispatch_table_size = size_t{1} << 18;
     std::array<FastDispatchEntry, fast_dispatch_table_size> fast_dispatch_table;
     void ClearFastDispatchTable();
 
@@ -90,7 +94,6 @@ protected:
 
     const void* terminal_handler_pop_rsb_hint;
     const void* terminal_handler_fast_dispatch_hint = nullptr;
-    FastDispatchEntry& (*fast_dispatch_table_lookup)(u64) = nullptr;
     void GenTerminalHandlers();
 
     // Microinstruction emitters

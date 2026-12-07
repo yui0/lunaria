@@ -74,6 +74,7 @@ patch -s -p1 -d "$cross" -i "$patch_file"
 "$cmake" -S "$root/scripts/macos-moltenvk" -B "$build" \
     -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES="$arch" \
     -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \
+    -DCMAKE_C_FLAGS=-w -DCMAKE_CXX_FLAGS=-w -DCMAKE_OBJC_FLAGS=-w -DCMAKE_OBJCXX_FLAGS=-w \
     -DLUNARIA_MVK_SOURCES="$sources" -DLUNARIA_MVK_FINGERPRINT="$fingerprint"
 "$cmake" --build "$build" --target MoltenVK -j "${LUNARIA_BUILD_JOBS:-4}"
 

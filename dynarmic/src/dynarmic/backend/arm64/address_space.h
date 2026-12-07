@@ -17,6 +17,9 @@
 
 #include "dynarmic/backend/arm64/emit_arm64.h"
 #include "dynarmic/backend/arm64/fastmem.h"
+#include "dynarmic/backend/arm64/stack_layout.h"
+#include "dynarmic/backend/code_cache_segment.h"
+#include "dynarmic/backend/fast_dispatch_index.h"
 #include "dynarmic/interface/halt_reason.h"
 #include "dynarmic/ir/basic_block.h"
 #include "dynarmic/ir/location_descriptor.h"
@@ -25,7 +28,7 @@ namespace Dynarmic::Backend::Arm64 {
 
 class AddressSpace {
 public:
-    explicit AddressSpace(size_t code_cache_size);
+    explicit AddressSpace(size_t code_cache_size, bool segmented_cache = false);
     virtual ~AddressSpace();
 
     virtual IR::Block GenerateIR(IR::LocationDescriptor) const = 0;
@@ -38,7 +41,7 @@ public:
     // Returns "most likely" entry_point associated with the emitted code at that location
     CodePtr ReverseGetEntryPoint(CodePtr host_pc);
 
-    CodePtr GetOrEmit(IR::LocationDescriptor descriptor);
+    CodePtr GetOrEmit(IR::LocationDescriptor descriptor, StackLayout* stack = nullptr);
 
     void InvalidateBasicBlocks(const tsl::robin_set<IR::LocationDescriptor>& descriptors);
 
@@ -49,6 +52,7 @@ public:
 protected:
     virtual EmitConfig GetEmitConfig() = 0;
     virtual void RegisterNewBasicBlock(const IR::Block& block, const EmittedBlockInfo& block_info) = 0;
+    virtual void ClearBlockRanges(unsigned segment) = 0;
 
     void ProtectCodeMemory() {
 #if defined(DYNARMIC_ENABLE_NO_EXECUTE_SUPPORT) || defined(__APPLE__) || defined(__OpenBSD__)
@@ -62,8 +66,10 @@ protected:
 #endif
     }
 
-    size_t GetRemainingSize();
-    EmittedBlockInfo Emit(IR::Block ir_block);
+    void FinishPrelude();
+    void EnsureCodeSpace(StackLayout* stack);
+    void RetireCodeRange(CodePtr first, CodePtr end);
+    EmittedBlockInfo Emit(IR::Block& ir_block);
     void Link(EmittedBlockInfo& block);
     void LinkBlockLinks(const CodePtr entry_point, const CodePtr target_ptr, const std::vector<BlockRelocation>& block_relocations_list);
     void RelinkForDescriptor(IR::LocationDescriptor target_descriptor, CodePtr target_ptr);
@@ -71,6 +77,8 @@ protected:
     FakeCall FastmemCallback(u64 host_pc);
 
     const size_t code_cache_size;
+    const bool segmented_cache;
+    dynarmic_code_cache_segment code_segment{};
     oaknut::CodeBlock mem;
     oaknut::CodeGenerator code;
 
@@ -95,8 +103,7 @@ protected:
     };
     static constexpr size_t FastDispatchSize = size_t(1) << 16;
     static size_t FastDispatchIndex(u64 pc) {
-        const u64 x = pc >> 2;
-        return static_cast<size_t>((x ^ (x >> 16)) & (FastDispatchSize - 1));
+        return dynarmic_fast_dispatch_index(pc, FastDispatchSize - 1);
     }
     std::unique_ptr<FastDispatchEntry[]> fast_dispatch;
     void FastDispatchReset();

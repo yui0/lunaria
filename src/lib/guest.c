@@ -1322,7 +1322,7 @@ int pthread_cond_timedwait_relative_np(pthread_cond_t *cv, pthread_mutex_t *m,
  * definition cannot be resolved to anything but this code.  The others call
  * the plain entry point by name, as bionic's do. */
 
-/* memcpy/memmove/memset come from <string.h> and bind to the emulator's own
+/* memcpy is implemented below; memmove/memset bind to the emulator's
  * guest-side stubs.  This file is built with _FORTIFY_SOURCE off, so a call
  * to one of them here is a call to the plain function and not a recursion
  * back into the wrapper below it. */
@@ -1641,6 +1641,37 @@ int pthread_mutex_destroy(pthread_mutex_t *m)
  * Byte loops, as in any libc; the hot ones (strlen, strcmp, memcpy, ...) have
  * their own stubs elsewhere.  None of these allocates or touches errno. */
 #define LUN_EXPORT __attribute__((visibility("default")))
+
+/* The fallback is the existing guest stub, including its native bulk path.
+ * Clang guarantees that each fixed-size copy is inline, so even a build
+ * that does not optimize these calls cannot recurse through memcpy. */
+extern void *lunaria_memcpy_fallback(void *dst, const void *src, size_t count);
+
+LUN_EXPORT void *memcpy(void *restrict dst, const void *restrict src, size_t count)
+{
+  unsigned char *d = dst;
+  const unsigned char *s = src;
+  /* Two fixed-width transfers cover the entire short range, including
+   * unaligned buffers, without accessing any byte outside it. */
+  if (count >= 16 && count <= 32) {
+    __builtin_memcpy_inline(d, s, 16);
+    __builtin_memcpy_inline(d + count - 16, s + count - 16, 16);
+  } else if (count >= 8 && count < 16) {
+    __builtin_memcpy_inline(d, s, 8);
+    __builtin_memcpy_inline(d + count - 8, s + count - 8, 8);
+  } else if (count >= 4 && count < 8) {
+    __builtin_memcpy_inline(d, s, 4);
+    __builtin_memcpy_inline(d + count - 4, s + count - 4, 4);
+  } else if (count >= 2 && count < 4) {
+    __builtin_memcpy_inline(d, s, 2);
+    __builtin_memcpy_inline(d + count - 2, s + count - 2, 2);
+  } else if (count == 1) {
+    *d = *s;
+  } else if (count > 32) {
+    return lunaria_memcpy_fallback(dst, src, count);
+  }
+  return dst;
+}
 
 static inline int lun_lower(int c) { return (c >= 'A' && c <= 'Z') ? c + 32 : c; }
 

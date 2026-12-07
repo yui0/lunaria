@@ -2151,11 +2151,11 @@ enum SvcId : uint32_t {
    * roots ("does the file name start with this root", case-insensitive),
    * run on the host: it runs once per file of every pak the game mounts. */
   SVC_UE_MOUNT_ROOT_SCAN,
-  /* FLinkerLoad::OnNewFileAdded, which the pak mount runs once per file
-   * (~700,000), and FCoreRedirects::AddKnownMissing, which it consults:
-   * see ue_newfile_may_matter(). */
+  /* Host optimization for PAK mount notifications. See ue_newfile_may_matter(). */
   SVC_UE_NEWFILE_SKIP,
   SVC_UE_KNOWNMISSING_NOTE,
+  SVC_UE_TCHAR_TO_UTF8,
+  SVC_UE_MULTIFIND_CHAIN,
   SVC_TRAMP_TOTAL,
 };
 

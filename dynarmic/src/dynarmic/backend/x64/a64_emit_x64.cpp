@@ -13,6 +13,7 @@
 #include <mcl/stdint.hpp>
 #include <mcl/type_traits/integer_of_size.hpp>
 
+#include "dynarmic/backend/fast_dispatch_index.h"
 #include "dynarmic/backend/x64/a64_jitstate.h"
 #include "dynarmic/backend/x64/abi.h"
 #include "dynarmic/backend/x64/block_of_code.h"
@@ -56,6 +57,7 @@ A64EmitX64::A64EmitX64(BlockOfCode& code, A64::UserConfig conf, A64::Jit* jit_in
     GenFastmemFallbacks();
     GenTerminalHandlers();
     code.PreludeComplete();
+    code_segment = dynarmic_code_cache_segment_init(code.SpaceRemaining());
     ClearFastDispatchTable();
 
     exception_handler.SetFastmemCallback([this](u64 rip_) {
@@ -171,11 +173,11 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
 
     if (block.GuestRanges().empty()) {
         const auto range = boost::icl::discrete_interval<u64>::closed(descriptor.PC(), end_location.PC() - 1);
-        block_ranges.AddRange(range, descriptor);
+        block_ranges[code_segment.index].AddRange(range, descriptor);
     } else {
         // A trace: every run it translated has to invalidate it.
         for (const auto& [begin, end] : block.GuestRanges()) {
-            block_ranges.AddRange(boost::icl::discrete_interval<u64>::closed(begin, end - 1), descriptor);
+            block_ranges[code_segment.index].AddRange(boost::icl::discrete_interval<u64>::closed(begin, end - 1), descriptor);
         }
     }
 
@@ -184,13 +186,81 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
 
 void A64EmitX64::ClearCache() {
     EmitX64::ClearCache();
-    block_ranges.ClearCache();
+    for (auto& ranges : block_ranges) {
+        ranges.ClearCache();
+    }
+    code_segment = dynarmic_code_cache_segment_init(code.SpaceRemaining());
     ClearFastDispatchTable();
     fastmem_patch_info.clear();
 }
 
 void A64EmitX64::InvalidateCacheRanges(const boost::icl::interval_set<u64>& ranges) {
-    InvalidateBasicBlocks(block_ranges.InvalidateRanges(ranges));
+    tsl::robin_set<IR::LocationDescriptor> locations;
+    const auto first = static_cast<const u8*>(code.GetCodeBegin());
+    for (unsigned index = 0; index < code_segment.used; ++index) {
+        for (const auto& location : block_ranges[index].InvalidateRanges(ranges)) {
+            const auto block = GetBasicBlock(location);
+            // A translation already invalidated in this segment may have
+            // been emitted again in another segment with different ranges.
+            if (block && (code_segment.used == 1 ||
+                          (static_cast<const u8*>(block->entrypoint) - first) / code_segment.size == index)) {
+                locations.insert(location);
+            }
+        }
+    }
+    InvalidateBasicBlocks(locations);
+}
+
+bool A64EmitX64::AdvanceCodeCache(size_t minimum_remaining) {
+    const auto first = static_cast<const u8*>(code.GetCodeBegin());
+    const auto end = first + (code_segment.index + 1) * code_segment.size;
+    if (code_segment.size < minimum_remaining * 2 ||
+        end - code.getCurr() >= static_cast<ptrdiff_t>(minimum_remaining)) {
+        return false;
+    }
+
+    int retire;
+    const auto next = first + dynarmic_code_cache_segment_advance(&code_segment, &retire);
+    if (retire) {
+        RetireCodeRange(next, next + code_segment.size);
+        block_ranges[code_segment.index].ClearCache();
+    }
+    code.SetCodePtr(next);
+    return retire;
+}
+
+void A64EmitX64::RetireCodeRange(CodePtr first, CodePtr end) {
+    const auto contains = [first, end](CodePtr address) {
+        return first <= address && address < end;
+    };
+
+    // Remove links written inside retired code before unlinking live callers.
+    for (auto it = patch_information.begin(); it != patch_information.end();) {
+        auto& sites = it.value();
+        std::erase_if(sites.jg, contains);
+        std::erase_if(sites.jz, contains);
+        std::erase_if(sites.jmp, contains);
+        std::erase_if(sites.mov_rcx, contains);
+        if (sites.jg.empty() && sites.jz.empty() && sites.jmp.empty() && sites.mov_rcx.empty()) {
+            it = patch_information.erase(it);
+        } else {
+            ++it;
+        }
+    }
+
+    tsl::robin_set<IR::LocationDescriptor> retired;
+    for (const auto& [location, block] : block_descriptors) {
+        if (contains(block.entrypoint)) retired.insert(location);
+    }
+    InvalidateBasicBlocks(retired);
+
+    for (auto it = fastmem_patch_info.begin(); it != fastmem_patch_info.end();) {
+        if (contains(reinterpret_cast<CodePtr>(it.key()))) {
+            it = fastmem_patch_info.erase(it);
+        } else {
+            ++it;
+        }
+    }
 }
 
 void A64EmitX64::ClearFastDispatchTable() {
@@ -208,6 +278,16 @@ void A64EmitX64::GenTerminalHandlers() {
         code.and_(rcx, rbp);
         code.mov(rbx, qword[r15 + offsetof(A64JitState, fpcr_location_bits)]);
         code.or_(rbx, rcx);
+    };
+    // Same fold as dynarmic_fast_dispatch_index. Keep the low two bits
+    // cleared here so the addressing mode can scale the index by four.
+    const auto fast_dispatch_slot = [this] {
+        code.mov(r11, reinterpret_cast<u64>(fast_dispatch_table.data()));
+        code.mov(rbp, rbx);
+        code.shr(rbp, DYNARMIC_DISPATCH_FOLD_SHIFT);
+        code.xor_(rbp, rbx);
+        code.and_(ebp, (fast_dispatch_table_size - 1) << DYNARMIC_DISPATCH_PC_SHIFT);
+        code.lea(rbp, ptr[r11 + rbp * (sizeof(FastDispatchEntry) >> DYNARMIC_DISPATCH_PC_SHIFT)]);
     };
 
     /* A terminal handler jumps straight to the next block's code.  Like the
@@ -262,13 +342,7 @@ void A64EmitX64::GenTerminalHandlers() {
         code.align();
         terminal_handler_fast_dispatch_hint = code.getCurr<const void*>();
         calculate_location_descriptor();
-        code.mov(r11, reinterpret_cast<u64>(fast_dispatch_table.data()));
-        code.mov(rbp, rbx);
-        if (code.HasHostFeature(HostFeature::SSE42)) {
-            code.crc32(rbp, r11);
-        }
-        code.and_(ebp, fast_dispatch_table_mask);
-        code.lea(rbp, ptr[r11 + rbp]);
+        fast_dispatch_slot();
         code.cmp(rbx, qword[rbp + offsetof(FastDispatchEntry, location_descriptor)]);
         code.jne(fast_dispatch_cache_miss);
         code.mov(rax, ptr[rbp + offsetof(FastDispatchEntry, code_ptr)]);
@@ -282,32 +356,16 @@ void A64EmitX64::GenTerminalHandlers() {
         // miss path recomputes the table slot, the fast-dispatch one has it.
         code.align();
         code.L(rsb_cache_miss);
-        code.mov(r11, reinterpret_cast<u64>(fast_dispatch_table.data()));
-        code.mov(rbp, rbx);
-        if (code.HasHostFeature(HostFeature::SSE42)) {
-            code.crc32(rbp, r11);
-        }
-        code.and_(ebp, fast_dispatch_table_mask);
-        code.lea(rbp, ptr[r11 + rbp]);
+        fast_dispatch_slot();
         code.cmp(rbx, qword[rbp + offsetof(FastDispatchEntry, location_descriptor)]);
         code.jne(fast_dispatch_miss_path);
         code.jmp(ptr[rbp + offsetof(FastDispatchEntry, code_ptr)]);
         code.L(fast_dispatch_miss_path);
-        code.mov(qword[rbp + offsetof(FastDispatchEntry, location_descriptor)], rbx);
         code.LookupBlock();
+        // Lookup can retire code and invalidate entries before it returns.
+        code.mov(qword[rbp + offsetof(FastDispatchEntry, location_descriptor)], rbx);
         code.mov(ptr[rbp + offsetof(FastDispatchEntry, code_ptr)], rax);
         code.jmp(rax);
-
-        code.align();
-        fast_dispatch_table_lookup = code.getCurr<FastDispatchEntry& (*)(u64)>();
-        code.mov(code.ABI_PARAM2, reinterpret_cast<u64>(fast_dispatch_table.data()));
-        if (code.HasHostFeature(HostFeature::SSE42)) {
-            code.crc32(code.ABI_PARAM1, code.ABI_PARAM2);
-        }
-        code.and_(code.ABI_PARAM1.cvt32(), fast_dispatch_table_mask);
-        code.lea(code.ABI_RETURN, code.ptr[code.ABI_PARAM2 + code.ABI_PARAM1]);
-        code.ret();
-        PerfMapRegister(fast_dispatch_table_lookup, code.getCurr(), "a64_fast_dispatch_table_lookup");
     }
 }
 
@@ -918,9 +976,10 @@ void A64EmitX64::EmitPatchMovRcx(CodePtr target_code_ptr) {
 void A64EmitX64::Unpatch(const IR::LocationDescriptor& location) {
     EmitX64::Unpatch(location);
     if (conf.HasOptimization(OptimizationFlag::FastDispatch)) {
-        code.DisableWriting();
-        (*fast_dispatch_table_lookup)(location.Value()) = {};
-        code.EnableWriting();
+        auto& slot = fast_dispatch_table[dynarmic_fast_dispatch_index(location.Value(), fast_dispatch_table_size - 1)];
+        if (slot.location_descriptor == location.Value()) {
+            slot = {};
+        }
     }
 }
 

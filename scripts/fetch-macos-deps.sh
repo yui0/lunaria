@@ -233,6 +233,7 @@ if [ ! -s "$harfbuzz_library" ] || [ ! -s "$deps/lib/harfbuzz-LICENSE.txt" ] || 
     fi
     "$deps/bin/cmake" -S "$harfbuzz_source" -B "$harfbuzz_build" \
         -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON \
+        -DCMAKE_C_FLAGS=-w -DCMAKE_CXX_FLAGS=-w \
         -DHB_HAVE_CORETEXT=OFF -DHB_BUILD_SUBSET=OFF -DHB_BUILD_UTILS=OFF \
         -DCMAKE_OSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-13.0}"
     "$deps/bin/cmake" --build "$harfbuzz_build" --target harfbuzz \

@@ -63,7 +63,9 @@ private:
     size_t total_uses = 0;
 
     // Value state
-    std::vector<IR::Inst*> values;
+    // Most locations carry one value. Allocate storage only for aliases.
+    IR::Inst* first_value = nullptr;
+    std::vector<IR::Inst*> aliases;
     size_t max_bit_width = 0;
 };
 

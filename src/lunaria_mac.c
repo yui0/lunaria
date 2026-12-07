@@ -566,10 +566,11 @@ int luna_os_residency(void *addr, size_t len, unsigned char *vector)
   return result;
 }
 
-size_t luna_os_resident_bytes(void *addr, size_t len)
+static size_t mac_resident_bytes(void *addr, size_t len)
 {
   /* The VM map is a list of regions, each with its resident count, so this
-   * walks a few hundred entries instead of paging through a million. */
+   * walks a few hundred entries instead of paging through a million. For a
+   * partial region, count only the requested pages. */
   mach_vm_address_t at = (mach_vm_address_t)(uintptr_t)addr;
   const mach_vm_address_t end = at + len;
   uint64_t pages = 0;
@@ -582,11 +583,36 @@ size_t luna_os_resident_bytes(void *addr, size_t len)
     if (mach_vm_region(mach_task_self(), &region, &size, VM_REGION_TOP_INFO,
                        (vm_region_info_t)&info, &count, &object) != KERN_SUCCESS)
       break;
+    if (object != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), object);
     if (region >= end || !size) break;
-    pages += (uint64_t)info.private_pages_resident + info.shared_pages_resident;
-    at = region + size;
+    const mach_vm_address_t region_end = region + size;
+    if (region >= at && region_end <= end) {
+      pages += (uint64_t)info.private_pages_resident + info.shared_pages_resident;
+    } else {
+      const mach_vm_address_t limit = region_end < end ? region_end : end;
+      mach_vm_address_t first = region > at ? region : at;
+      unsigned char resident[4096];
+      while (first < limit) {
+        const size_t remaining = (size_t)((limit - first) / vm_page_size);
+        const size_t count_pages = remaining < sizeof resident ? remaining : sizeof resident;
+        if (!count_pages) break;
+        const size_t bytes = count_pages * vm_page_size;
+        if (!luna_os_residency((void *)(uintptr_t)first, bytes, resident))
+          for (size_t i = 0; i < count_pages; ++i) pages += resident[i];
+        first += bytes;
+      }
+    }
+    at = region_end;
   }
   return (size_t)(pages * (uint64_t)vm_page_size);
+}
+
+size_t luna_os_resident_bytes(const struct luna_resident_range *ranges, size_t count)
+{
+  size_t total = 0;
+  for (size_t i = 0; i < count; ++i)
+    total += mac_resident_bytes(ranges[i].addr, ranges[i].len);
+  return total;
 }
 
 /* ---- anonymous shared memory ------------------------------------------- */

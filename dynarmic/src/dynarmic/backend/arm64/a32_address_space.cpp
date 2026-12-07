@@ -319,12 +319,13 @@ void A32AddressSpace::EmitPrelude() {
 
         code.LDR(X0, l_this);
         code.MOV(X1, Xstate);
+        code.MOV(X2, SP);
         code.LDR(Xscratch0, l_addr);
         code.BLR(Xscratch0);
         code.BR(X0);
 
-        const auto fn = [](A32AddressSpace& self, A32JitState& context) -> CodePtr {
-            return self.GetOrEmit(context.GetLocationDescriptor());
+        const auto fn = [](A32AddressSpace& self, A32JitState& context, StackLayout* stack) -> CodePtr {
+            return self.GetOrEmit(context.GetLocationDescriptor(), stack);
         };
 
         code.align(8);
@@ -361,10 +362,7 @@ void A32AddressSpace::EmitPrelude() {
     code.l(l_return_to_dispatcher);
     code.dx(mcl::bit_cast<u64>(prelude_info.return_to_dispatcher));
 
-    prelude_info.end_of_prelude = code.offset();
-
-    mem.invalidate_all();
-    ProtectCodeMemory();
+    FinishPrelude();
 }
 
 EmitConfig A32AddressSpace::GetEmitConfig() {

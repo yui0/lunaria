@@ -29,6 +29,9 @@ protected:
     void RegisterNewBasicBlock(const IR::Block& block, const EmittedBlockInfo& block_info) override;
 
     const A32::UserConfig conf;
+    void ClearBlockRanges(unsigned) override {
+        block_ranges.ClearCache();
+    }
     BlockRangeInformation<u32> block_ranges;
 };
 

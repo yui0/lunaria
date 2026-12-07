@@ -2105,6 +2105,48 @@ static int i420_row_sse2(const uint8_t *yr, const uint8_t *ur, const uint8_t *vr
   }
   return x;
 }
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+
+static inline uint8x8_t i420_pack_channel(int32x4_t lo, int32x4_t hi)
+{
+  /* Round, shift and clamp as in the scalar (value + 128) >> 8. */
+  return vqmovn_u16(vcombine_u16(vqrshrun_n_s32(lo, 8), vqrshrun_n_s32(hi, 8)));
+}
+
+static inline uint8x8x4_t i420_neon_pixels(uint8x8_t y8, int16x8_t u, int16x8_t v)
+{
+  const int16x8_t y = vreinterpretq_s16_u16(vsubl_u8(y8, vdup_n_u8(16)));
+  const int32x4_t lo = vmull_n_s16(vget_low_s16(y), 298);
+  const int32x4_t hi = vmull_n_s16(vget_high_s16(y), 298);
+  const int16x4_t ul = vget_low_s16(u), uh = vget_high_s16(u);
+  const int16x4_t vl = vget_low_s16(v), vh = vget_high_s16(v);
+  uint8x8x4_t rgba;
+  rgba.val[0] = i420_pack_channel(vmlal_n_s16(lo, vl, 409), vmlal_n_s16(hi, vh, 409));
+  rgba.val[1] = i420_pack_channel(vmlsl_n_s16(vmlsl_n_s16(lo, ul, 100), vl, 208),
+                                 vmlsl_n_s16(vmlsl_n_s16(hi, uh, 100), vh, 208));
+  rgba.val[2] = i420_pack_channel(vmlal_n_s16(lo, ul, 516), vmlal_n_s16(hi, uh, 516));
+  rgba.val[3] = vdup_n_u8(255);
+  return rgba;
+}
+
+static int i420_row_neon(const uint8_t *yr, const uint8_t *ur, const uint8_t *vr,
+                         uint8_t *dst, int w)
+{
+  const uint8x8_t center = vdup_n_u8(128);
+  int x = 0;
+  /* Packed planes need no row or pointer alignment. Each load stays inside
+   * the current row, with the scalar loop handling the remaining pixels. */
+  for (; w - x >= 16; x += 16) {
+    const uint8x16_t y = vld1q_u8(yr + x);
+    const int16x8_t u = vreinterpretq_s16_u16(vsubl_u8(vld1_u8(ur + x / 2), center));
+    const int16x8_t v = vreinterpretq_s16_u16(vsubl_u8(vld1_u8(vr + x / 2), center));
+    uint8_t *d = dst + (size_t)x * 4;
+    vst4_u8(d, i420_neon_pixels(vget_low_u8(y), vzip1q_s16(u, u), vzip1q_s16(v, v)));
+    vst4_u8(d + 32, i420_neon_pixels(vget_high_u8(y), vzip2q_s16(u, u), vzip2q_s16(v, v)));
+  }
+  return x;
+}
 #endif
 
 static void i420_to_rgba(const uint8_t *yuv, int w, int h, uint8_t *rgba)
@@ -2121,9 +2163,13 @@ static void i420_to_rgba(const uint8_t *yuv, int w, int h, uint8_t *rgba)
     const uint8_t *vr = vp + (size_t)(y / 2) * cw;
     uint8_t *dst = rgba + (size_t)y * w * 4;
     int x = 0;
-#if defined(__SSE2__)
+#if defined(__SSE2__) || (defined(__aarch64__) && defined(__ARM_NEON))
     {
+#if defined(__SSE2__)
       const int done = i420_row_sse2(yr, ur, vr, dst, w);
+#else
+      const int done = i420_row_neon(yr, ur, vr, dst, w);
+#endif
       yr += done;
       ur += done / 2;
       vr += done / 2;

@@ -53,8 +53,9 @@ extern "C" void dynarmic_a64_set_progress_hook(void (*fn)(uint64_t, uint64_t)) {
 
 namespace Dynarmic::Backend::Arm64 {
 
-AddressSpace::AddressSpace(size_t code_cache_size)
+AddressSpace::AddressSpace(size_t code_cache_size, bool segmented_cache)
         : code_cache_size(code_cache_size)
+        , segmented_cache(segmented_cache)
         , mem(code_cache_size)
         , code(mem.ptr(), mem.ptr())
         , fastmem_manager(exception_handler) {
@@ -93,14 +94,15 @@ CodePtr AddressSpace::ReverseGetEntryPoint(CodePtr host_pc) {
     return nullptr;
 }
 
-CodePtr AddressSpace::GetOrEmit(IR::LocationDescriptor descriptor) {
+CodePtr AddressSpace::GetOrEmit(IR::LocationDescriptor descriptor, StackLayout* stack) {
     if (CodePtr block_entry = Get(descriptor)) {
         return block_entry;
     }
 
     const uint64_t started_ns = LunariaSteadyNs();
     IR::Block ir_block = GenerateIR(descriptor);
-    const EmittedBlockInfo block_info = Emit(std::move(ir_block));
+    EnsureCodeSpace(stack);
+    const EmittedBlockInfo block_info = Emit(ir_block);
     const uint64_t elapsed_ns = LunariaSteadyNs() - started_ns;
     const uint64_t total_ns = g_lunaria_compile_ns.fetch_add(
                                   elapsed_ns, std::memory_order_relaxed) + elapsed_ns;
@@ -173,6 +175,11 @@ void AddressSpace::ClearCache() {
     reverse_block_entries.clear();
     block_infos.clear();
     block_references.clear();
+    for (unsigned index = 0; index < code_segment.used; ++index) {
+        ClearBlockRanges(index);
+    }
+    code_segment = dynarmic_code_cache_segment_init(code_cache_size - prelude_info.end_of_prelude);
+    code_segment.size &= ~size_t{15};
     code.set_offset(prelude_info.end_of_prelude);
 }
 
@@ -182,8 +189,61 @@ void AddressSpace::DumpDisassembly() const {
     }
 }
 
-size_t AddressSpace::GetRemainingSize() {
-    return code_cache_size - static_cast<size_t>(code.offset());
+void AddressSpace::FinishPrelude() {
+    prelude_info.end_of_prelude = code.offset();
+    code_segment = dynarmic_code_cache_segment_init(code_cache_size - code.offset());
+    code_segment.size &= ~size_t{15};
+    mem.invalidate(mem.ptr(), prelude_info.end_of_prelude);
+    ProtectCodeMemory();
+}
+
+void AddressSpace::EnsureCodeSpace(StackLayout* stack) {
+    constexpr size_t reserved = 1024 * 1024;
+    const auto reset_return_stack = [this, stack] {
+        // Dispatcher misses compile with the current guest run frame live.
+        if (!stack) return;
+        for (auto& entry : stack->rsb) {
+            entry.code_ptr = mcl::bit_cast<u64>(prelude_info.return_to_dispatcher);
+        }
+    };
+    if (segmented_cache && code_segment.size >= reserved * 2) {
+        const size_t base = prelude_info.end_of_prelude;
+        const size_t segment_end = base + (code_segment.index + 1) * code_segment.size;
+        if (static_cast<size_t>(code.offset()) + reserved <= segment_end) return;
+
+        int retire;
+        const size_t next = base + dynarmic_code_cache_segment_advance(&code_segment, &retire);
+        if (retire) {
+            reset_return_stack();
+            const auto first = reinterpret_cast<CodePtr>(mem.ptr()) + next;
+            RetireCodeRange(first, first + code_segment.size);
+            ClearBlockRanges(code_segment.index);
+        }
+        code.set_offset(next);
+    } else if (static_cast<size_t>(code.offset()) + reserved > code_cache_size) {
+        reset_return_stack();
+        ClearCache();
+    }
+}
+
+void AddressSpace::RetireCodeRange(CodePtr first, CodePtr end) {
+    tsl::robin_set<IR::LocationDescriptor> retired;
+    auto it = reverse_block_entries.lower_bound(first);
+    while (it != reverse_block_entries.end() && it->first < end) {
+        const auto [entry, location] = *it;
+        const auto info = block_infos.find(entry);
+        for (const auto& [target, relocations] : info->second.block_relocations) {
+            auto refs = block_references.find(target);
+            refs.value().erase(entry);
+            if (refs.value().empty()) block_references.erase(refs);
+        }
+        if (Get(location) == entry) retired.insert(location);
+        block_infos.erase(info);
+        it = reverse_block_entries.erase(it);
+    }
+    // Unlink surviving callers and drop matching dispatcher entries before
+    // putting new code at those addresses.
+    InvalidateBasicBlocks(retired);
 }
 
 namespace {
@@ -211,14 +271,10 @@ void LunariaJitMapNote(const void* host, size_t size, u64 location) {
 }
 }  // namespace
 
-EmittedBlockInfo AddressSpace::Emit(IR::Block block) {
-    if (GetRemainingSize() < 1024 * 1024) {
-        ClearCache();
-    }
-
+EmittedBlockInfo AddressSpace::Emit(IR::Block& block) {
     UnprotectCodeMemory();
 
-    EmittedBlockInfo block_info = EmitArm64(code, std::move(block), GetEmitConfig(), fastmem_manager);
+    EmittedBlockInfo block_info = EmitArm64(code, block, GetEmitConfig(), fastmem_manager);
 
     ASSERT(block_entries.insert({block.Location(), block_info.entry_point}).second);
     ASSERT(reverse_block_entries.insert({block_info.entry_point, block.Location()}).second);
@@ -373,7 +429,7 @@ void AddressSpace::Link(EmittedBlockInfo& block_info) {
         }
     }
 
-    for (auto [target_descriptor, list] : block_info.block_relocations) {
+    for (const auto& [target_descriptor, list] : block_info.block_relocations) {
         block_references[target_descriptor].insert(block_info.entry_point);
         LinkBlockLinks(block_info.entry_point, Get(target_descriptor), list);
     }
@@ -409,7 +465,9 @@ void AddressSpace::LinkBlockLinks(const CodePtr entry_point, const CodePtr targe
 }
 
 void AddressSpace::RelinkForDescriptor(IR::LocationDescriptor target_descriptor, CodePtr target_ptr) {
-    for (auto code_ptr : block_references[target_descriptor]) {
+    const auto references = block_references.find(target_descriptor);
+    if (references == block_references.end()) return;
+    for (auto code_ptr : references->second) {
         if (auto block_iter = block_infos.find(code_ptr); block_iter != block_infos.end()) {
             const EmittedBlockInfo& block_info = block_iter->second;
 

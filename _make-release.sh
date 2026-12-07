@@ -42,6 +42,7 @@
 #   SYNC_TAG_PREFIX     — 同期先でのタグ接頭辞 (default: lunaria-)  例: lunaria-2026.10.9
 #   OPENH264_SO         — ネイティブのみのビルドで、runtime/ 外に置いた取得済みデコーダの絶対パス
 #                         Linux は libopenh264.so、macOS は libopenh264.dylib
+#   OPENH264_CACHE_DIR  — Linux 用 OpenH264 の保存先 (既定: ${XDG_CACHE_HOME:-$HOME/.cache}/lunaria/openh264)
 #   WIN_DEPS 他         — scripts/dist-cross-win.sh が参照する変数をそのまま引き継ぐ
 #
 # `sh _make-release.sh` (dash 等) でも動くよう、bash でなければ付け替える。
@@ -544,6 +545,34 @@ build_syslib() {
   warn "syslib/guestlib をビルドできませんでした。無しで同梱します。"
 }
 
+# 旧ビルドの runtime/ に残ったデコーダーを、対応するアーキ用に保存する。
+cache_linux_openh264() (
+  local decoder=runtime/libopenh264.so machine arch cached temp_dir= cache_tmp=
+  trap 'if [[ -n "$temp_dir" ]]; then rm -rf "$temp_dir"; fi
+        if [[ -n "$cache_tmp" ]]; then rm -f "$cache_tmp"; fi' EXIT
+  if [[ ! -s "$decoder" ]]; then
+    [[ -s "$decoder.bz2" ]] || return 0
+    temp_dir=$(mktemp -d "${TMPDIR:-/tmp}/lunaria-openh264.XXXXXX")
+    bunzip2 -c "$decoder.bz2" > "$temp_dir/decoder" || return 0
+    decoder="$temp_dir/decoder"
+  fi
+  machine=$(LC_ALL=C readelf -h "$decoder" 2>/dev/null | sed -n 's/^[[:space:]]*Machine:[[:space:]]*//p') || return 0
+  case "$machine" in
+    AArch64) arch=linux-arm64 ;;
+    'Advanced Micro Devices X86-64') arch=linux64 ;;
+    *) return 0 ;;
+  esac
+  LC_ALL=C readelf -d "$decoder" 2>/dev/null | grep -F 'Library soname: [libopenh264.so.7]' >/dev/null || return 0
+  cached="$OPENH264_CACHE_DIR/abi-7/$arch/libopenh264.so"
+  if [[ ! -s "$cached" ]]; then
+    mkdir -p "$(dirname "$cached")"
+    cache_tmp=$(mktemp "$cached.XXXXXX")
+    install -m 644 "$decoder" "$cache_tmp"
+    mv "$cache_tmp" "$cached"
+    info "OpenH264 をキャッシュに保存: $cached"
+  fi
+)
+
 # ビルドツリー直下のアーキ依存成果物を消す (ネイティブ/クロスの混在防止)
 # runtime/framework-res は取得物でありビルド成果物ではないので残す
 reset_tree() {
@@ -556,6 +585,8 @@ reset_tree() {
 # ─────────────────────────────────────────────────────────
 case "$HOST_OS" in
   Linux)
+    export OPENH264_CACHE_DIR="${OPENH264_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/lunaria/openh264}"
+    cache_linux_openh264
     NAME="lunaria-$DIST_DATE-linux-$HOST_ARCH"
     info "ビルド中: $NAME.tar.gz (ネイティブ) ..."
     build_syslib
@@ -616,7 +647,7 @@ if [[ "$HOST_OS" == "Linux" && "$LINUX_CROSS" == "true" ]]; then
   OBJDUMP="$CROSS_TRIPLE-objdump" \
   LIBRARY_PATH="${CROSS_SYSROOT:+$CROSS_SYSROOT/usr/lib/$CROSS_TRIPLE:$CROSS_SYSROOT/lib/$CROSS_TRIPLE:}${LIBRARY_PATH:-}" \
   DIST_LIB_DIRS="$_CROSS_LPATH" \
-  build_package "$NAME" make -j"$JOBS" "${_MAKE_CROSS_ARGS[@]}"
+  build_package "$NAME" env -u OPENH264_SO make -j"$JOBS" "${_MAKE_CROSS_ARGS[@]}"
   collect "$NAME.tar.gz"
   reset_tree
 fi
