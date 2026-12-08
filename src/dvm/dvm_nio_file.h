@@ -181,7 +181,7 @@ static bool nio_path_absolute(struct dvm *vm,dvm_ref self,const union dvm_value 
   if(!string) return false;
   const char *text=sref(vm,string);
   bool absolute=*text=='/';
-  if(!strcmp(builtin_name(),"isAbsolute")) RETI(absolute);
+  if(builtin_is("isAbsolute")) RETI(absolute);
   if(absolute) RETL(self);
   size_t n=strlen(text);
   char *joined=malloc(n+2);
@@ -278,8 +278,8 @@ static bool nio_exception_field(struct dvm *vm,dvm_ref self,const union dvm_valu
   (void)args;
   (void)nargs;
   const char *name=builtin_name();
-  if(!strcmp(name,"getIndex")) RETI(rt_get_int(vm,self,"index"));
-  const char *field=!strcmp(name,"getInput") ? "input" : !strcmp(name,"getFile") ? "file" : !strcmp(name,"getOtherFile") ? "other" : "reason";
+  if(dvm_streq(name,"getIndex")) RETI(rt_get_int(vm,self,"index"));
+  const char *field=dvm_streq(name,"getInput") ? "input" : dvm_streq(name,"getFile") ? "file" : dvm_streq(name,"getOtherFile") ? "other" : "reason";
   return (dvm_get_field)(vm,self,field,"Ljava/lang/String;",out);
 }
 static bool nio_io_error(struct dvm *vm,dvm_ref path,int error)
@@ -389,7 +389,7 @@ static bool nio_time_millis(struct dvm *vm,dvm_ref self,const union dvm_value *a
 static bool nio_time_compare(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
   (void)nargs;
-  bool equal=!strcmp(builtin_name(),"equals");
+  bool equal=builtin_is("equals");
   if(!ARG(0).l) {
     if(equal) RETI(0);
     dvm__throw(vm,"java/lang/NullPointerException","FileTime");
@@ -427,14 +427,14 @@ static bool nio_attrs_value(struct dvm *vm,dvm_ref self,const union dvm_value *a
     dvm__throw(vm,"java/lang/IllegalStateException","file attributes");
     return false;
   }
-  if(!strcmp(name,"size")) RETJ(info->size);
+  if(dvm_streq(name,"size")) RETJ(info->size);
   unsigned type=info->mode&0170000;
-  if(!strcmp(name,"isRegularFile")) RETI(type==0100000);
-  if(!strcmp(name,"isDirectory")) RETI(type==0040000);
-  if(!strcmp(name,"isSymbolicLink")) RETI(type==0120000);
-  if(!strcmp(name,"isOther")) RETI(type!=0100000 && type!=0040000 && type!=0120000);
+  if(dvm_streq(name,"isRegularFile")) RETI(type==0100000);
+  if(dvm_streq(name,"isDirectory")) RETI(type==0040000);
+  if(dvm_streq(name,"isSymbolicLink")) RETI(type==0120000);
+  if(dvm_streq(name,"isOther")) RETI(type!=0100000 && type!=0040000 && type!=0120000);
   union dvm_value cached= {0};
-  if(!strcmp(name,"fileKey")) {
+  if(dvm_streq(name,"fileKey")) {
     (dvm_get_field)(vm,self,"key","Ljava/lang/Object;",&cached);
     if(!cached.l) {
       dvm_ref key=dvm_new_object(vm,dvm_find_class(vm,"sun/nio/fs/UnixFileKey"));
@@ -451,7 +451,7 @@ static bool nio_attrs_value(struct dvm *vm,dvm_ref self,const union dvm_value *a
     RETL(cached.l);
   }
   /* Linux's UnixFileAttributes uses mtime when birth time is unavailable. */
-  bool access=!strcmp(name,"lastAccessTime");
+  bool access=dvm_streq(name,"lastAccessTime");
   const char *field=access ? "accessed" : "modified";
   (dvm_get_field)(vm,self,field,"Ljava/nio/file/attribute/FileTime;",&cached);
   if(!cached.l) {
@@ -469,8 +469,8 @@ static bool nio_key_value(struct dvm *vm,dvm_ref self,const union dvm_value *arg
   (dvm_get_field)(vm,self,"inode","J",&ino);
   uint64_t a=(uint64_t)dev.j,b=(uint64_t)ino.j;
   const char *name=builtin_name();
-  if(!strcmp(name,"hashCode")) RETI((int32_t)((uint32_t)(a^(a>>32))+(uint32_t)(b^(b>>32))));
-  if(!strcmp(name,"toString")) {
+  if(dvm_streq(name,"hashCode")) RETI((int32_t)((uint32_t)(a^(a>>32))+(uint32_t)(b^(b>>32))));
+  if(dvm_streq(name,"toString")) {
     char text[96];
     snprintf(text,sizeof text,"(dev=%llx,ino=%llu)",(unsigned long long)a,(unsigned long long)b);
     RETL(dvm_new_string(vm,text));
@@ -518,7 +518,7 @@ static bool nio_files_test(struct dvm *vm,dvm_ref self,const union dvm_value *ar
   if(!nio_link_flags(vm,ARG(1).l,&flags) || !nio_stat(vm,ARG(0).l,flags,&info,&error)) return false;
   if(error) RETI(0);
   const char *name=builtin_name();
-  RETI(!strcmp(name,"exists") || (info.mode&0170000)==(!strcmp(name,"isDirectory") ? 0040000 : 0100000));
+  RETI(dvm_streq(name,"exists") || (info.mode&0170000)==(dvm_streq(name,"isDirectory") ? 0040000 : 0100000));
 }
 /* The default file system and its provider.  Both are stateless: a path is the
  * string it was made from and every operation goes to the guest filesystem, so
@@ -621,7 +621,7 @@ static bool nio_path_part(struct dvm *vm,dvm_ref self,const union dvm_value *arg
   const char *text=sref(vm,string);
   size_t n=strlen(text);
   const char *slash=n ? strrchr(text,'/') : NULL;
-  if(!strcmp(builtin_name(),"getFileName")) {
+  if(builtin_is("getFileName")) {
     if(!n || (n==1 && *text=='/')) RETL(0);
     RETL(path_make(vm,slash ? slash+1 : text));
   }

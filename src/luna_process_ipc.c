@@ -14,6 +14,7 @@
 #endif
 #include "lunaria_os.h"
 #include "luna_google.h"
+#include "arm_exec.h"
 #if defined(__linux__) || defined(_WIN32)
 #include <errno.h>
 #include <fcntl.h>
@@ -938,6 +939,10 @@ struct luna_process_pool *luna_process_pool_open(const char *exe,const char *mod
   pool->mode=strdup(mode);
   pool->parent_pid=parent;
   pool->next_pid=first;
+  /* Processes of the same app share its uid (android:process only changes the
+   * process name); Binder security policies such as gRPC's internalOnly()
+   * compare the caller's uid with Process.myUid(). */
+  pool->guest_uid=(uint32_t)arm_exec_guest_uid();
   int rc=pthread_mutex_init(&pool->lock,NULL);
   if(!pool->executable || !pool->mode || rc) {
     if(!rc)pthread_mutex_destroy(&pool->lock);

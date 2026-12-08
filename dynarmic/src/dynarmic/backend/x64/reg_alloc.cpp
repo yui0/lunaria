@@ -290,8 +290,12 @@ RegAlloc::ArgumentInfo RegAlloc::GetArgumentInfo(IR::Inst* inst) {
         const IR::Value arg = inst->GetArg(i);
         ret[i].value = arg;
         if (!arg.IsImmediate() && !IsValuelessType(arg.GetType())) {
-            ASSERT_MSG(ValueLocation(arg.GetInst()), "argument must already been defined");
-            LocInfo(*ValueLocation(arg.GetInst())).AddArgReference();
+            // One lookup, not an assertion plus a second one: ValueLocation() scans
+            // every touched host location, and this runs for each argument of
+            // each instruction.
+            const auto loc = ValueLocation(arg.GetInst());
+            ASSERT_MSG(loc, "argument must already been defined");
+            LocInfo(*loc).AddArgReference();
         }
     }
     return ret;
@@ -602,12 +606,18 @@ std::optional<HostLoc> RegAlloc::ValueLocation(const IR::Inst* value) const {
 }
 
 void RegAlloc::DefineValueImpl(IR::Inst* def_inst, HostLoc host_loc) {
+#ifndef NDEBUG
+    // An invariant check that costs a scan of every touched location; the
+    // front end never defines a value twice, so release builds skip it.
     ASSERT_MSG(!ValueLocation(def_inst), "def_inst has already been defined");
+#endif
     LocInfo(host_loc).AddValue(def_inst);
 }
 
 void RegAlloc::DefineValueImpl(IR::Inst* def_inst, const IR::Value& use_inst) {
+#ifndef NDEBUG
     ASSERT_MSG(!ValueLocation(def_inst), "def_inst has already been defined");
+#endif
 
     if (use_inst.IsImmediate()) {
         const HostLoc location = ScratchImpl(gpr_order);
@@ -616,9 +626,9 @@ void RegAlloc::DefineValueImpl(IR::Inst* def_inst, const IR::Value& use_inst) {
         return;
     }
 
-    ASSERT_MSG(ValueLocation(use_inst.GetInst()), "use_inst must already be defined");
-    const HostLoc location = *ValueLocation(use_inst.GetInst());
-    DefineValueImpl(def_inst, location);
+    const auto use_location = ValueLocation(use_inst.GetInst());
+    ASSERT_MSG(use_location, "use_inst must already be defined");
+    DefineValueImpl(def_inst, *use_location);
 }
 
 HostLoc RegAlloc::LoadImmediate(IR::Value imm, HostLoc host_loc) {

@@ -729,10 +729,14 @@ static const std::pair<const char *, uint32_t> kSymbolSvcMap[] = {
    * dlopen.  The first two arguments are dlopen's; the extended info (a
    * library namespace, a load address hint) has no counterpart here. */
   {"android_dlopen_ext",   SVC_DLOPEN},
+  /* libdl's public name for the loader's namespace lookup (libvndksupport imports it). */
+  {"android_get_exported_namespace", SVC_LOADER_EXPORTED_NAMESPACE},
   /* The emulator's dlopen service under a name the guest's own dlopen wrappers
    * (src/lib/guest.c) can import without resolving to themselves. */
   {"lunaria_host_dlopen",  SVC_DLOPEN},
   {"dlsym",                SVC_DLSYM},
+  /* dlvsym(handle, name, version): the symbol lookup of dlsym with a version the symbols here do not carry. */
+  {"dlvsym",               SVC_DLSYM},
   {"dlclose",              SVC_DLCLOSE},
   {"__cfi_slowpath",       SVC_CFI_SLOWPATH},
   {"__cfi_slowpath_diag",  SVC_CFI_SLOWPATH},
@@ -2602,6 +2606,8 @@ static const std::pair<const char *, uint32_t> kSymbolSvcMap[] = {
   {"AThermal_releaseManager",               SVC_ATHERMAL_RELEASE},
   {"AThermal_getCurrentThermalStatus",      SVC_ATHERMAL_STATUS},
   {"AThermal_getThermalHeadroom",           SVC_ATHERMAL_HEADROOM},
+  {"AThermal_registerThermalStatusListener",   SVC_ATHERMAL_REGISTER},
+  {"AThermal_unregisterThermalStatusListener", SVC_ATHERMAL_UNREGISTER},
   {"AChoreographer_postFrameCallback",      SVC_ACHOREOGRAPHER_POST},
   {"AChoreographer_postFrameCallback64",    SVC_ACHOREOGRAPHER_POST64},
   {"AChoreographer_postFrameCallbackDelayed", SVC_ACHOREOGRAPHER_POSTDELAY},
@@ -2730,7 +2736,8 @@ static const char *platform_symbol_owner(const char *dsym) {
   if (!strncmp(dsym, "vk", 2)) return "libvulkan.so";
   if (!strncmp(dsym, "sl", 2) || !strncmp(dsym, "SL_IID_", 7)) return "libOpenSLES.so";
   if (!strncmp(dsym, "__android_log", 13)) return "liblog.so";
-  if (!strncmp(dsym, "dl", 2) || !strcmp(dsym, "android_dlopen_ext")) return "libdl.so";
+  if (!strncmp(dsym, "dl", 2) || luna_streq(dsym, "android_dlopen_ext") ||
+      luna_streq(dsym, "android_get_exported_namespace")) return "libdl.so";
   if (dsym[0] == 'A' && dsym[1] >= 'A' && dsym[1] <= 'Z') return "libandroid.so";
   return "libc.so";
 }
@@ -2746,29 +2753,29 @@ static bool svc_prefers_guest_export(const char *name, uint32_t svc) {
    * two incompatible implementations in one process. */
   if (name && !strncmp(name, "pthread_", sizeof("pthread_") - 1u))
     return false;
-  if (name && (!strcmp(name, "__errno") ||
-               !strcmp(name, "__errno_location") ||
-               !strcmp(name, "gettid")))
+  if (name && (luna_streq(name, "__errno") ||
+               luna_streq(name, "__errno_location") ||
+               luna_streq(name, "gettid")))
     return false;
   /* Allocation ownership is no more splittable than pthread ownership.  A pointer
    * returned by one allocator may legally reach realloc/free in another DSO through
    * ELF interposition.  Android resolves the whole family to bionic; leaving malloc
    * on Lunaria's SVC heap while pthread and scoped libc calls use bionic made UE's
    * FMallocBinned2 receive an unrecognized 0x500... block. */
-  if (name && (!strcmp(name, "malloc") || !strcmp(name, "calloc") ||
-               !strcmp(name, "realloc") || !strcmp(name, "free") ||
-               !strcmp(name, "memalign") || !strcmp(name, "aligned_alloc") ||
-               !strcmp(name, "posix_memalign") || !strcmp(name, "valloc") ||
-               !strcmp(name, "pvalloc") || !strcmp(name, "malloc_usable_size")))
+  if (name && (luna_streq(name, "malloc") || luna_streq(name, "calloc") ||
+               luna_streq(name, "realloc") || luna_streq(name, "free") ||
+               luna_streq(name, "memalign") || luna_streq(name, "aligned_alloc") ||
+               luna_streq(name, "posix_memalign") || luna_streq(name, "valloc") ||
+               luna_streq(name, "pvalloc") || luna_streq(name, "malloc_usable_size")))
     return false;
   /* getopt and its process-visible state are one unit.  Prefer the
    * platform image so the function and optarg/optind stay in the same
    * BSS; an SVC getopt writing host state while crashlytics reads a
    * guest optarg would be two ABIs for one API. */
-  if (name && (!strcmp(name, "getopt") || !strcmp(name, "getopt_long") ||
-               !strcmp(name, "getopt_long_only") ||
-               !strcmp(name, "optarg") || !strcmp(name, "optind") ||
-               !strcmp(name, "opterr") || !strcmp(name, "optopt")))
+  if (name && (luna_streq(name, "getopt") || luna_streq(name, "getopt_long") ||
+               luna_streq(name, "getopt_long_only") ||
+               luna_streq(name, "optarg") || luna_streq(name, "optind") ||
+               luna_streq(name, "opterr") || luna_streq(name, "optopt")))
     return true;
   if (svc >= SVC_MATH_F1_BASE && svc < SVC_MATH_F1_BASE + SVC_MATH_F1_COUNT)
     return true;
@@ -3129,8 +3136,8 @@ static uint32_t lookup_direct_va_fast64(const char *name)
   extern bool g_guest_bionic_loaded;
   if (!name) return 0;
   if (g_guest_bionic_loaded &&
-      (!strncmp(name, "pthread_", 8) || !strcmp(name, "gettid") ||
-       !strcmp(name, "__errno") || !strcmp(name, "__errno_location")))
+      (!strncmp(name, "pthread_", 8) || luna_streq(name, "gettid") ||
+       luna_streq(name, "__errno") || luna_streq(name, "__errno_location")))
     return 0;
   const auto &map = fast64_direct_va_map();
   auto it = map.find(name);
@@ -3212,7 +3219,7 @@ static uint32_t lookup_symbol_direct_va(const char *name) {
       return (uint32_t)(t - A64_GUEST_BASE);
   if (uint32_t va = lookup_direct_va_fast64(name)) return va;
   if (uint32_t va = lookup_direct_va_fast32(name)) return va;
-  if (strcmp(name, "__data_start") == 0 || strcmp(name, "data_start") == 0)
+  if (luna_streq(name, "__data_start") || luna_streq(name, "data_start"))
     return g_reloc_data_start ? g_reloc_data_start : LIBC_DATA;
   if (strncmp(name, "AMEDIAFORMAT_KEY_", 17) == 0) return media_format_key_va(name);
   // OpenSLES IIDs.  `SL_IID_ENGINE` and friends are declared.
@@ -3229,34 +3236,34 @@ static uint32_t lookup_symbol_direct_va(const char *name) {
     g_sl_iid_names.emplace(va, name);
     return va;
   }
-  if (strcmp(name, "__stack_chk_guard") == 0) return misc_stack_guard();
-  if (strcmp(name, "tzname") == 0) return misc_tzname();
-  if (strcmp(name, "__progname") == 0) return misc_progname();
-  if (strcmp(name, "timezone") == 0) return misc_tzvars();
-  if (strcmp(name, "daylight") == 0)  return misc_daylight();
+  if (luna_streq(name, "__stack_chk_guard")) return misc_stack_guard();
+  if (luna_streq(name, "tzname")) return misc_tzname();
+  if (luna_streq(name, "__progname")) return misc_progname();
+  if (luna_streq(name, "timezone")) return misc_tzvars();
+  if (luna_streq(name, "daylight"))  return misc_daylight();
   // bionic FILE* table / aliases — must be real data, not SVC trampolines
-  if (!strcmp(name, "stdin")) return misc_stdio();
-  if (!strcmp(name, "stdout")) return misc_stdio() + 8u;
-  if (!strcmp(name, "stderr")) return misc_stdio() + 16u;
-  if (!strcmp(name, "__sF")) return g_stdio_array;
-  if (strcmp(name, "environ") == 0 || strcmp(name, "__environ") == 0)
+  if (luna_streq(name, "stdin")) return misc_stdio();
+  if (luna_streq(name, "stdout")) return misc_stdio() + 8u;
+  if (luna_streq(name, "stderr")) return misc_stdio() + 16u;
+  if (luna_streq(name, "__sF")) return g_stdio_array;
+  if (luna_streq(name, "environ") || luna_streq(name, "__environ"))
     return misc_environ();
   /* getopt(3) state — same class as environ: process data, never an SVC.
    * When syslib's libc-pure is mapped these resolve there instead; this is
    * the fallback a device still has if that image is absent. */
-  if (strcmp(name, "optarg") == 0) return misc_optarg();
-  if (strcmp(name, "optind") == 0) return misc_optind();
-  if (strcmp(name, "opterr") == 0) return misc_opterr();
-  if (strcmp(name, "optopt") == 0) return misc_optopt();
+  if (luna_streq(name, "optarg")) return misc_optarg();
+  if (luna_streq(name, "optind")) return misc_optind();
+  if (luna_streq(name, "opterr")) return misc_opterr();
+  if (luna_streq(name, "optopt")) return misc_optopt();
   return 0;
 }
 
 /* The A64 view of the same exports: the ctype tables are pointer variables
  * there, so the symbol is the cell that holds the table's address. */
 static uint32_t lookup_symbol_direct_va_a64(const char *name) {
-  if (!strcmp(name, "_ctype_"))       return LIBC_CTYPE_PTR;
-  if (!strcmp(name, "_tolower_tab_")) return LIBC_TOLOWER_PTR;
-  if (!strcmp(name, "_toupper_tab_")) return LIBC_TOUPPER_PTR;
+  if (luna_streq(name, "_ctype_"))       return LIBC_CTYPE_PTR;
+  if (luna_streq(name, "_tolower_tab_")) return LIBC_TOLOWER_PTR;
+  if (luna_streq(name, "_toupper_tab_")) return LIBC_TOUPPER_PTR;
   return lookup_symbol_direct_va(name);
 }
 
@@ -3870,6 +3877,18 @@ static GuestVA g_mwatch;
  * instruction which changed it.  It deliberately works only through memory
  * callbacks; LUNARIA_A64_FASTMEM=0 is therefore required. */
 static std::atomic<uint64_t> g_a64_watch_va{0};
+/* LUNARIA_A64_RWATCH_NTH=<n>: LUNARIA_A64_RWATCH reports only after the n-th LUNARIA_A64_BP hit, so a buffer
+ * address the guest reuses is watched for the one use that matters. */
+static std::atomic<bool> g_rwatch_armed{true};
+/* LUNARIA_A64_RWATCH_ARM=maps|status: report only after the guest first opens that /proc file (works with
+ * fastmem off, where LUNARIA_A64_BP does not fire). */
+static void rwatch_arm_on_open(const char *what) {
+  static const char *want = LUNARIA_ENV("LUNARIA_A64_RWATCH_ARM");
+  if (!want) return;
+  g_rwatch_armed.store(!strcmp(want, what), std::memory_order_relaxed);
+}
+static std::atomic<unsigned> g_rwatch_hits{0};
+static const bool g_rwatch_init = [] { if (LUNARIA_ENV("LUNARIA_A64_RWATCH_ARM")) g_rwatch_armed.store(false); return true; }();
 /* LUNARIA_FIND_ON_SVC0: the thread to watch (set when the module logs "ms b"). */
 static std::atomic<uint32_t> g_find_tid{0};
 /* The guest function a host-driven callback is currently running, so the word
@@ -4260,7 +4279,7 @@ static void trace_string_lookup(const char *operation, const char *left,
   size_t nb = strnlen(right, right_span < 512 ? right_span : 512);
   memcpy(a, left, na); a[na] = 0;
   memcpy(b, right, nb); b[nb] = 0;
-  if (!strcmp(filter, "*") || strstr(a, filter) || strstr(b, filter))
+  if (luna_streq(filter, "*") || strstr(a, filter) || strstr(b, filter))
     fprintf(stderr, "[string-lookup] %s [%s] [%s]\n", operation, a, b);
 }
 #endif
@@ -4422,8 +4441,8 @@ static bool a64_unsafe_excl(void) {
 static bool a64_unfuse_fma(void) {
   static const bool on = [] {
     const char *e = LUNARIA_ENV("LUNARIA_FMA");
-    if (e && !strcmp(e, "exact")) return false;
-    bool want = e && !strcmp(e, "fast");
+    if (e && luna_streq(e, "exact")) return false;
+    bool want = e && luna_streq(e, "fast");
 #if defined(__x86_64__) || defined(__i386__)
     if (!want && !__builtin_cpu_supports("fma")) want = true;
 #endif
@@ -5155,9 +5174,10 @@ static void alloc_watch(uint32_t addr, uint32_t size, uint32_t lr, const char *w
 static uint32_t arm_malloc(ArmExecCtx &ctx, uint64_t size, bool *zeroed = nullptr) {
   uint32_t n;
   if (zeroed) *zeroed = false;
-  if (!heap_size32(size, &n)) return 0;
+  if (!heap_size32(size, &n)) { if (getenv("TMPM")) fprintf(stderr, "[tmpm] heap_size32 reject %llu tid=%u\n", (unsigned long long)size, g_current_tid); return 0; }
   GuestHeapLock hold(ctx);
   const uint32_t va = lh_malloc(hold.h, n, zeroed);
+  if (getenv("TMPM")) fprintf(stderr, "[tmpm] size=%u va=%x ptr=%x limit=%x tid=%u\n", n, va, hold.h->ctl->ptr, hold.h->ctl->limit, g_current_tid);
   if (!va) {
     static bool warned = false;
     if (!warned) {
@@ -6677,7 +6697,7 @@ static const char *synth_proc_constant(char *slot, size_t slot_size,
  * rule, so Java and native code see one process.
  * ========================================================================= */
 static inline bool proc_is_host(const char *path) {
-  return path && (!strncmp(path, "/proc/", 6) || !strcmp(path, "/proc"));
+  return path && (!strncmp(path, "/proc/", 6) || luna_streq(path, "/proc"));
 }
 
 /* A /proc file the guest opens is served from a host file the emulator wrote, but the guest
@@ -6766,8 +6786,8 @@ static const char *synthetic_proc_path_raw(const char *path) {
      * different process: answering these paths with the application's own name
      * and Pid 1000 would contradict getppid()==811 in a way no Android kernel
      * can produce. */
-    if (!strcmp(path, "/proc/811/status") ||
-        !strcmp(path, "/proc/811/cmdline")) {
+    if (luna_streq(path, "/proc/811/status") ||
+        luna_streq(path, "/proc/811/cmdline")) {
       static char parent_status[SYNTH_TMP_PATH] = "";
       static char parent_cmdline[SYNTH_TMP_PATH] = "";
       char *slot = strstr(path, "status") ? parent_status : parent_cmdline;
@@ -6801,7 +6821,7 @@ static const char *synthetic_proc_path_raw(const char *path) {
      * and exactly what a process-scanning sensor looks for. Only the entry names
      * matter to a reader walking this; every open underneath goes back through
      * the rules below. */
-    if (!strcmp(path, "/proc") || !strcmp(path, "/proc/")) {
+    if (luna_streq(path, "/proc") || luna_streq(path, "/proc/")) {
       return synth_guest_proc_root();
     }
     /* /proc/self and /proc/<live pid or tid> themselves.  They are
@@ -6893,8 +6913,8 @@ static const char *synthetic_proc_path_raw(const char *path) {
         const uint32_t owner = end == sl && linux_tid <= UINT32_MAX
                                ? guest_process_of_tid((uint32_t)linux_tid) : 0u;
         if (owner) {
-          if (!strcmp(sl, "/status") || !strcmp(sl, "/stat") ||
-              !strcmp(sl, "/comm")) {
+          if (luna_streq(sl, "/status") || luna_streq(sl, "/stat") ||
+              luna_streq(sl, "/comm")) {
             char tail[64];
             snprintf(tail, sizeof tail, "/%lu%s", linux_tid, sl);
             if (const char *d = synth_guest_task_dir(owner, tail)) return d;
@@ -6931,23 +6951,23 @@ static const char *synthetic_proc_path_raw(const char *path) {
     /* /proc/<pid>/exe is a link to the zygote's app_process on a device, so stat() and open()
      * follow it to a file; readlink() names it (synth_proc_readlink).  Following means the
      * device image's own file, never the host binary. */
-    if (slash && proc_subject_live && !strcmp(slash, "/exe")) {
+    if (slash && proc_subject_live && luna_streq(slash, "/exe")) {
       static thread_local char exe[PATH_MAX];
       return map_guest_path(g_guest_proc_arm64 ? "/system/bin/app_process64" : "/system/bin/app_process32",
                             exe, sizeof exe);
     }
     // /proc/self/maps or /proc/<live-pid-or-tid>/maps.
-    if (slash && proc_subject_live && !strcmp(slash, "/maps"))
+    if (slash && proc_subject_live && luna_streq(slash, "/maps"))
       return synth_guest_maps();
-    if (slash && proc_subject_live && !strcmp(slash, "/smaps"))
+    if (slash && proc_subject_live && luna_streq(slash, "/smaps"))
       return synth_guest_smaps();
-    if (slash && proc_subject_live && !strcmp(slash, "/stat"))
+    if (slash && proc_subject_live && luna_streq(slash, "/stat"))
       return synth_guest_stat(proc_child);
-    if (slash && proc_subject_live && !strcmp(slash, "/status"))
+    if (slash && proc_subject_live && luna_streq(slash, "/status"))
       return synth_guest_status(proc_child);
     /* /proc/self/auxv: the ELF auxiliary vector the kernel handed the process, as
      * (type,value) words, ended by AT_NULL.  Same answers as getauxval(). */
-    if (slash && proc_subject_live && !strcmp(slash, "/auxv")) {
+    if (slash && proc_subject_live && luna_streq(slash, "/auxv")) {
       static char f[SYNTH_TMP_PATH] = "";
       static const uint64_t types[] = { 16, 6, 17, 3, 4, 5, 7, 9, 11, 12, 13, 14, 23, 25, 26 };
       std::vector<uint8_t> body;
@@ -6963,15 +6983,15 @@ static const char *synthetic_proc_path_raw(const char *path) {
       put(0); put(0);
       return synth_proc_constant(f, sizeof f, "auxv", (const char *)body.data(), body.size());
     }
-    if (slash && proc_subject_live && !strcmp(slash, "/statm"))
+    if (slash && proc_subject_live && luna_streq(slash, "/statm"))
       return synth_guest_statm();
-    if (slash && proc_child && !strcmp(slash, "/comm")) {
+    if (slash && proc_child && luna_streq(slash, "/comm")) {
       static thread_local char f[SYNTH_TMP_PATH] = "";
       char body[32];
       snprintf(body, sizeof body, "%s\n", guest_comm());
       return synth_proc_constant(f, sizeof f, "child-comm", body, strlen(body));
     }
-    if (slash && proc_subject_live && !strcmp(slash, "/comm")) {
+    if (slash && proc_subject_live && luna_streq(slash, "/comm")) {
       char tail[64];
       snprintf(tail, sizeof tail, "/%u/comm", guest_pid());
       return synth_guest_task_dir(guest_pid(), tail);
@@ -7007,24 +7027,24 @@ static const char *synthetic_proc_path_raw(const char *path) {
       static const char body[] = "u:r:init:s0";
       return synth_proc_constant(f, sizeof f, "attr-prev", body, sizeof body);
     }
-    if (slash && proc_subject_live && !strcmp(slash, "/environ")) {
+    if (slash && proc_subject_live && luna_streq(slash, "/environ")) {
       /* The kernel shows the environment the process was exec'd with, not later
        * setenv()s: the same initial table the guest's environ starts from. */
       static char f[SYNTH_TMP_PATH] = "";
       const std::string &body = guest_env_initial_block();
       return synth_proc_constant(f, sizeof f, "environ", body.data(), body.size());
     }
-    if (!strcmp(path, "/proc/sys/fs/inotify/max_user_watches")) {
+    if (luna_streq(path, "/proc/sys/fs/inotify/max_user_watches")) {
       static char f[SYNTH_TMP_PATH] = "";
       static const char body[] = "8192\n";
       return synth_proc_constant(f, sizeof f, "inotify-watches", body, sizeof body - 1);
     }
-    if (!strcmp(path, "/proc/sys/fs/inotify/max_user_instances")) {
+    if (luna_streq(path, "/proc/sys/fs/inotify/max_user_instances")) {
       static char f[SYNTH_TMP_PATH] = "";
       static const char body[] = "128\n";
       return synth_proc_constant(f, sizeof f, "inotify-instances", body, sizeof body - 1);
     }
-    if (!strcmp(path, "/proc/sys/fs/inotify/max_queued_events")) {
+    if (luna_streq(path, "/proc/sys/fs/inotify/max_queued_events")) {
       static char f[SYNTH_TMP_PATH] = "";
       static const char body[] = "16384\n";
       return synth_proc_constant(f, sizeof f, "inotify-events", body, sizeof body - 1);
@@ -7034,7 +7054,7 @@ static const char *synthetic_proc_path_raw(const char *path) {
      * ENOENT for the guest's own pid (impossible on Android). Expose a small,
      * self-consistent Android namespace and never leak the macOS staging paths
      * into it. */
-    if (slash && proc_subject_live && !strcmp(slash, "/mountinfo") &&
+    if (slash && proc_subject_live && luna_streq(slash, "/mountinfo") &&
         !strncmp(path, "/proc/", 6)) {
       static char mountinfo_f[SYNTH_TMP_PATH] = "";
       if (!mountinfo_f[0]) {
@@ -7060,7 +7080,7 @@ static const char *synthetic_proc_path_raw(const char *path) {
     }
     /* The filesystem types the kernel supports.  A device kernel lists ext4/f2fs/sdcardfs-era
      * types and never a hypervisor's shared-folder driver. */
-    if (!strcmp(path, "/proc/filesystems")) {
+    if (luna_streq(path, "/proc/filesystems")) {
       static char f[SYNTH_TMP_PATH] = "";
       static const char body[] =
         "nodev\tsysfs\nnodev\ttmpfs\nnodev\tbdev\nnodev\tproc\nnodev\tcgroup\nnodev\tcgroup2\n"
@@ -7073,8 +7093,8 @@ static const char *synthetic_proc_path_raw(const char *path) {
     /* /proc/<pid>/mounts is the mountinfo namespace in the older fstab format, and
      * /proc/mounts links to it.  The same fixed Android view as mountinfo: nothing of
      * the host's mounts appears. */
-    if ((slash && proc_subject_live && !strcmp(slash, "/mounts") && !strncmp(path, "/proc/", 6)) ||
-        !strcmp(path, "/proc/mounts")) {
+    if ((slash && proc_subject_live && luna_streq(slash, "/mounts") && !strncmp(path, "/proc/", 6)) ||
+        luna_streq(path, "/proc/mounts")) {
       static char f[SYNTH_TMP_PATH] = "";
       static const char body[] =
         "/dev/block/dm-0 / ext4 ro,seclabel,relatime 0 0\n"
@@ -7087,16 +7107,16 @@ static const char *synthetic_proc_path_raw(const char *path) {
         "tmpfs /apex tmpfs rw,seclabel,nosuid,nodev,noexec,relatime,mode=755 0 0\n";
       return synth_proc_constant(f, sizeof f, "mounts", body, sizeof body - 1);
     }
-    if (slash && proc_subject_live && (!strcmp(slash, "/cmdline") ||
-                                       !strcmp(slash, "/oom_score") ||
-                                       !strcmp(slash, "/oom_score_adj")) &&
+    if (slash && proc_subject_live && (luna_streq(slash, "/cmdline") ||
+                                       luna_streq(slash, "/oom_score") ||
+                                       luna_streq(slash, "/oom_score_adj")) &&
         !strncmp(path, "/proc/", 6)) {
       static char cmdline_f[SYNTH_TMP_PATH] = "";
       static char oom_f[SYNTH_TMP_PATH] = "", oom_adj_f[SYNTH_TMP_PATH] = "";
       char *slot = nullptr;
-      if (!strcmp(slash, "/cmdline")) {
+      if (luna_streq(slash, "/cmdline")) {
         slot = cmdline_f;
-      } else if (!strcmp(slash, "/oom_score")) {
+      } else if (luna_streq(slash, "/oom_score")) {
         slot = oom_f;
       } else {
         slot = oom_adj_f;
@@ -7107,10 +7127,10 @@ static const char *synthetic_proc_path_raw(const char *path) {
                  slash + 1);
         int fd = luna_temp_mkstemp(buf, sizeof buf);
         if (fd >= 0) {
-          if (!strcmp(slash, "/cmdline")) {
+          if (luna_streq(slash, "/cmdline")) {
             const char *name = guest_process_name();
             if (luna_fd_write(fd, name, strlen(name) + 1) < 0) { }
-          } else if (!strcmp(slash, "/oom_score")) {
+          } else if (luna_streq(slash, "/oom_score")) {
             static const char oo[] = "0\n";
             if (luna_fd_write(fd, oo, sizeof oo - 1) < 0) { }
           } else {
@@ -7126,8 +7146,8 @@ static const char *synthetic_proc_path_raw(const char *path) {
     /* /proc/sys/kernel/hostname: "localhost" on a device. Passed through, it
      * would read the *host's* name and announce the machine to the guest through
      * the file system as well as through gethostname(). */
-    if (!strcmp(path, "/proc/sys/kernel/hostname") ||
-        !strcmp(path, "/proc/sys/kernel/domainname")) {
+    if (luna_streq(path, "/proc/sys/kernel/hostname") ||
+        luna_streq(path, "/proc/sys/kernel/domainname")) {
       static char host_f[SYNTH_TMP_PATH] = "", dom_f[SYNTH_TMP_PATH] = "";
       const bool dom = (path[18] == 'd');
       char *slot = dom ? dom_f : host_f;
@@ -7145,7 +7165,7 @@ static const char *synthetic_proc_path_raw(const char *path) {
       return slot;
     }
     // /proc/sys/kernel/random/uuid: the kernel yields a *fresh* random v4 UUID on every open.
-    if (!strcmp(path, "/proc/sys/kernel/random/uuid")) {
+    if (luna_streq(path, "/proc/sys/kernel/random/uuid")) {
       static char uuid_f[SYNTH_TMP_PATH] = "";
       uint8_t b[16];
       bool have = false;
@@ -7174,7 +7194,7 @@ static const char *synthetic_proc_path_raw(const char *path) {
       uuid_f[sizeof uuid_f - 1] = '\0';
       return uuid_f;
     }
-    if (!strcmp(path, "/proc/version")) {
+    if (luna_streq(path, "/proc/version")) {
       static char ver_f[SYNTH_TMP_PATH] = "";
       if (!ver_f[0]) {
         char buf[SYNTH_TMP_PATH];
@@ -7192,7 +7212,7 @@ static const char *synthetic_proc_path_raw(const char *path) {
       return ver_f[0] ? ver_f : nullptr;
     }
   }
-  if (!path || strcmp(path, "/proc/meminfo") != 0) return nullptr;
+  if (!path || !luna_streq(path, "/proc/meminfo")) return nullptr;
   static char file[SYNTH_TMP_PATH] = "";
   if (!file[0]) {
     char buf[SYNTH_TMP_PATH];
@@ -8272,8 +8292,8 @@ static const char *maps_device_path(const char *host, char *buf, size_t bufsz)
    * Android DSO: exposing it through /proc/maps and dl_iterate_phdr makes
    * those two kernel/linker interfaces describe a library that cannot
    * exist on a device.  Both interfaces must use libc's device identity. */
-  if (!strcmp(base, "libc-pure.so")) base = "libc.so";
-  if (!strcmp(base, "libc.so") || !strcmp(base, "libm.so") || !strcmp(base, "libdl.so")) {
+  if (luna_streq(base, "libc-pure.so")) base = "libc.so";
+  if (luna_streq(base, "libc.so") || luna_streq(base, "libm.so") || luna_streq(base, "libdl.so")) {
     const char *dir = lunaria_sdk_int() >= 29
       ? "/apex/com.android.runtime/lib64/bionic" : "/system/lib64";
     snprintf(buf, bufsz, "%s/%s", dir, base);
@@ -8309,7 +8329,7 @@ static const char *maps_device_path(const char *host, char *buf, size_t bufsz)
     };
     /* Lunaria's own helper image has no device counterpart: a name for it
      * would be a library that exists on no Android system. */
-    if (!strcmp(base, "liblunaria_guest.so")) return "";
+    if (luna_streq(base, "liblunaria_guest.so")) return "";
     for (const char *const *p = sys; *p; ++p)
       if (!strcmp(base, *p)) {
         snprintf(buf, bufsz, "/system/lib64/%s", base);
@@ -8468,7 +8488,8 @@ static void guest_maps_perm(uint32_t prot, char perm[5])
  * [lo,hi)).  /proc/self/maps lists exactly these and arm64_exec_map_package_apks() makes them
  * real, so a reader that follows a maps line to its address finds the file's bytes. */
 struct PackageApkMap { std::string guest, host; GuestVA lo, hi, file_size; };
-static constexpr GuestVA PACKAGE_APK_BASE = 0x700100000000ull;   /* above the heap and mmap arenas */
+static constexpr GuestVA PACKAGE_APK_BASE = 0x4800000000ull;   /* below the mmap area, so below the stack */
+static constexpr GuestVA PACKAGE_APK_SPAN = 0x80000000ull;
 static const std::vector<PackageApkMap> &package_apk_maps(void)
 {
   static const std::vector<PackageApkMap> maps = [] {
@@ -8520,6 +8541,7 @@ static const PackageApkMap *a32_package_apk(void)
 }
 
 static const char *synth_guest_maps(void) {
+  rwatch_arm_on_open("maps");
   /* One backing file per reader.  A single process-wide name let one guest
    * thread unlink the file another had just been handed but not yet opened,
    * which procfs cannot do to a reader. */
@@ -8708,6 +8730,19 @@ static const char *synth_guest_maps(void) {
     }
   }
 
+  /* The JNI entry points.  JNIEnv::functions and every function it holds lie inside libart.so on a
+   * device (code in its executable segment, the table in its read-only data), and a protector walks
+   * maps to check that each pointer it reads out of the table falls in a libart mapping.  Here the
+   * entries are the host-call trampolines and the table beside them, so those pages are libart's. */
+  if (g_guest_proc_arm64) {
+    static const char art[] = "/apex/com.android.art/lib64/libart.so";
+    unsigned maj, min;
+    unsigned long long ino;
+    maps_device_id(nullptr, art, 0, &maj, &min, &ino);
+    emit_a64(a64_guest_va(TRAMP_BASE), a64_guest_va(JNI_TBL_BASE), "r-xp", 0x200000u, maj, min, ino, art);
+    emit_a64(a64_guest_va(JNI_TBL_BASE), a64_guest_va(STR_SCRATCH), "r--p", 0x800000u, maj, min, ino, art);
+  }
+
   /* High guest==host mappings (anonymous mmap outside the image window). */
   if (g_guest_proc_arm64) {
     std::shared_lock<std::shared_mutex> lk(g_a64_maps_mu);
@@ -8722,15 +8757,32 @@ static const char *synth_guest_maps(void) {
        * for. */
       /* Pages still backed by a loaded image were named above; only the
        * rest of the mapping is anonymous. */
-      if (m.lo >= PACKAGE_APK_BASE && m.lo < PACKAGE_APK_BASE + 0x40000000ull) continue;  /* named above */
+      if (m.lo >= PACKAGE_APK_BASE && m.lo < PACKAGE_APK_BASE + PACKAGE_APK_SPAN) continue;  /* named above */
       /* The host-call trampolines are the entry points of that same host-side
        * libc, not a mapping of the app's address space. */
       if (m.lo >= a64_guest_va(HOSTCALL_BASE) &&
           m.hi <= a64_guest_va(HOSTCALL_BASE + HOSTCALL_MAX * HOSTCALL_TRAMP))
         continue;
+      /* The program break.  The emulator maps its whole sbrk window up front, but the kernel lists only
+       * what brk() has moved over, as "[heap]"; the rest of the window does not exist for the process.
+       * An allocator that never calls brk (every Android libc) leaves no line at all. */
+      const GuestVA brk_lo = a64_guest_va(BRK_BASE);
+      const GuestVA brk_used = a64_guest_va((uint32_t)(((uint64_t)g_brk + 0xfffu) & ~0xfffull));
+      /* Above the sbrk window come the emulator's own host-call and TLS windows, then the main stack's
+       * window: pages of the host side of libc, which on a device are inside libc.so, and the unused
+       * depth of a stack window much larger than the 8 MiB a device gives (drawn below as [stack]). */
+      const GuestVA brk_hi = a64_guest_va(STACK_BASE + STACK_SIZE);
+      const GuestVA host_lo = a64_guest_va(SENTINEL_ADDR & ~0xfffu);
+      const GuestVA host_hi = a64_guest_va(MMAP_BASE);
       GuestVA at = m.lo;
       while (at < m.hi) {
+        if (at >= brk_used && at < brk_hi) { at = std::min<GuestVA>(brk_hi, m.hi); continue; }
+        /* The emulator's own pages between the callback stacks and the image window (the sentinel page,
+         * the fast-sync stubs, the host-call code): no mapping of an app process. */
+        if (at >= host_lo && at < host_hi) { at = std::min<GuestVA>(host_hi, m.hi); continue; }
         GuestVA next = m.hi;
+        if (at < host_lo && next > host_lo) next = host_lo;
+        if (at < brk_used && next > brk_used && next > brk_lo && at < brk_hi) next = brk_used;
         bool named = false;
         for (const auto &r : g_loaded_regions) {
           if (r.process_pid != guest_pid()) continue;
@@ -8757,9 +8809,44 @@ static const char *synth_guest_maps(void) {
   }
 
   if (g_guest_proc_arm64) {
-    anon_a64(a64_guest_va(STACK_BASE),
-             a64_guest_va(STACK_BASE + STACK_SIZE),
-             "rw-p", "[stack]");
+    /* The managed heap.  ART reserves it low in the address space, below the boot image, in every app
+     * process the zygote forks, so it is the first line /proc/self/maps prints.  The runtime of this
+     * emulator keeps the Java heap on the host, but the reservation is part of the process as a device
+     * lists it. */
+    anon_a64(0x12c00000ull, 0x2ac00000ull, "rw-p", "[anon:dalvik-main space (region space)]");
+    /* The boot image: ART maps each .art file of the boot class path as an anonymous region named for
+     * the file, in the order the class path lists them. */
+    static const struct { uint64_t lo, hi; const char *name; } boot_images[] = {
+      { 0x704ee000ull, 0x707a7000ull, "[anon:dalvik-/system/framework/boot.art]" },
+      { 0x707a7000ull, 0x707f0000ull, "[anon:dalvik-/system/framework/boot-core-libart.art]" },
+      { 0x707f0000ull, 0x7081a000ull, "[anon:dalvik-/system/framework/boot-okhttp.art]" },
+      { 0x7081a000ull, 0x70858000ull, "[anon:dalvik-/system/framework/boot-bouncycastle.art]" },
+      /* The rest of the AOSP boot class path, in the order the runtime lists it. */
+      { 0x70858000ull, 0x7087c000ull, "[anon:dalvik-/system/framework/boot-apache-xml.art]" },
+      { 0x7087c000ull, 0x70a40000ull, "[anon:dalvik-/system/framework/boot-framework.art]" },
+      { 0x70a40000ull, 0x70a4d000ull, "[anon:dalvik-/system/framework/boot-framework-graphics.art]" },
+      { 0x70a4d000ull, 0x70a5f000ull, "[anon:dalvik-/system/framework/boot-ext.art]" },
+      { 0x70a5f000ull, 0x70a7e000ull, "[anon:dalvik-/system/framework/boot-telephony-common.art]" },
+      { 0x70a7e000ull, 0x70a82000ull, "[anon:dalvik-/system/framework/boot-voip-common.art]" },
+      { 0x70a82000ull, 0x70a88000ull, "[anon:dalvik-/system/framework/boot-ims-common.art]" },
+      { 0x70a88000ull, 0x70a8d000ull, "[anon:dalvik-/system/framework/boot-framework-atb-backward-compatibility.art]" },
+      { 0x70a8d000ull, 0x70a95000ull, "[anon:dalvik-/system/framework/boot-android.test.base.art]" },
+      /* The other ART spaces of a zygote-forked app process: the copy-on-write zygote space, the
+       * non-moving space and the large-object space. */
+      { 0x70a95000ull, 0x70cd5000ull, "[anon:dalvik-zygote space]" },
+      { 0x70cd5000ull, 0x70ced000ull, "[anon:dalvik-non moving space]" },
+      { 0x70ced000ull, 0x70cee000ull, "[anon:dalvik-free list large object space]" },
+    };
+    for (const auto &b : boot_images) anon_a64(b.lo, b.hi, "rw-p", b.name);
+    /* The main thread's stack: 8 MiB (RLIMIT_STACK) with the one guard page below it that the kernel
+     * leaves unnamed, ending where the thread's frames end.  The emulator runs the main thread's guest
+     * calls in the first callback window, which follows its stack window, so the stack the guest sees
+     * ends at that window's end. */
+    {
+      const GuestVA stk_lo = a64_guest_va(CB_STACK_BASE);
+      const GuestVA stk_hi = stk_lo + (GuestVA)CB_STACK_SIZE * (GuestVA)g_cb_slots;
+      anon_a64(stk_lo, stk_hi, "rw-p", "[stack]");
+    }
     /* The kernel stopped labelling thread stacks "[stack:<tid>]" in 4.5,
      * and every Android release this emulator claims to be runs a later
      * kernel, so that spelling is itself an artefact.  What a device shows
@@ -8806,6 +8893,7 @@ static const char *synth_guest_maps(void) {
   const uint32_t callbacks = g_cb_stack_mapped.load(std::memory_order_acquire);
   for (int i = 0; i < g_cb_slots; ++i) {
     if (!(callbacks & (1u << i))) continue;
+    if (i == 0 && g_guest_proc_arm64) continue;   /* part of [stack] above */
     const uint32_t lo = cb_stack_base(i), hi = lo + CB_STACK_SIZE;
     if (g_guest_proc_arm64)
       anon_a64(a64_guest_va(lo), a64_guest_va(hi), "rw-p", "");
@@ -8871,6 +8959,13 @@ static const char *synth_guest_maps(void) {
       snprintf(line, sizeof line, "%s %s %08llx %02x:%02x %-10llu %s\n", head, e.perm,
                (unsigned long long)e.off, e.maj, e.min, (unsigned long long)e.ino, e.name.c_str());
     out += line;
+    /* LUNARIA_MAPS_STOP_AT_UNNAMED=1 (debugging): end the text after the first mapping with no name. */
+    if (e.name.empty() && LUNARIA_ENV("LUNARIA_MAPS_STOP_AT_UNNAMED")) break;
+  }
+  /* LUNARIA_MAPS_FILE=<path> (debugging): that file's text is what /proc/<pid>/maps shows, and so what
+   * /proc/<pid>/map_files lists and what readlink on its entries answers, without a rebuild. */
+  if (const char *xf = LUNARIA_ENV("LUNARIA_MAPS_FILE")) {
+    if (FILE *xfp = fopen(xf, "rb")) { out.clear(); char xb[4096]; size_t xn; while ((xn = fread(xb, 1, sizeof xb, xfp)) > 0) out.append(xb, xn); fclose(xfp); }
   }
   if (LUNARIA_ENV("LUNARIA_TRACE_MAPS"))
     fprintf(stderr, "[maps] tid=%u rendered:\n%s", g_current_tid, out.c_str());
@@ -9297,7 +9392,7 @@ static const char *synth_guest_task_dir(uint32_t pid, const char *tail) {
    * kernel pathname lookup.  Keep only the returned spelling thread-local;
    * the per-process task snapshot itself remains shared. */
   static thread_local char out[PATH_MAX];
-  if (!tail || !tail[0] || !strcmp(tail, "/")) {
+  if (!tail || !tail[0] || luna_streq(tail, "/")) {
     /* Build one coherent snapshot before luna_directory_open().  Do not tear it down
      * while the caller walks the open directory and opens each TID's
      * status file: mutating a directory behind getdents produced missing
@@ -9543,9 +9638,9 @@ static bool synth_guest_task_bytes(const char *path, char **out_buf,
   }
 
   enum SynthTaskFile which;
-  if (!strcmp(leaf, "/status"))    which = SYNTH_TASK_STATUS;
-  else if (!strcmp(leaf, "/stat")) which = SYNTH_TASK_STAT;
-  else if (!strcmp(leaf, "/comm")) which = SYNTH_TASK_COMM;
+  if (luna_streq(leaf, "/status"))    which = SYNTH_TASK_STATUS;
+  else if (luna_streq(leaf, "/stat")) which = SYNTH_TASK_STAT;
+  else if (luna_streq(leaf, "/comm")) which = SYNTH_TASK_COMM;
   else return false;
 
   if (tid < GUEST_TID_BASE) return false;
@@ -9923,6 +10018,7 @@ static void write_guest_status(FILE *fp, uint32_t tgid, uint32_t tid,
                                char st, const char *st_name, unsigned threads,
                                uint64_t vol, uint64_t nonvol, uint64_t sigblk)
 {
+  rwatch_arm_on_open("status");
   char text[SYNTH_TASK_TEXT_CAPACITY];
   const int n = format_guest_status(text, sizeof text, tgid, tid, ppid, comm,
                                     st, st_name, threads, vol, nonvol, sigblk);
@@ -11014,7 +11110,7 @@ static void state_sampler_start(void) {
           for (auto &t : g_threads) {
             if (t.finished || !t.id) continue;
             if (!strncmp(want, "tid=", 4) ? t.id != (uint32_t)atoi(want + 4)
-                : !strcmp(want, "frame") ? t.id != g_frame_poster_tid.load(std::memory_order_relaxed)
+                : luna_streq(want, "frame") ? t.id != g_frame_poster_tid.load(std::memory_order_relaxed)
                                        : !strstr(thread_name_of(t.id), want)) continue;
             const char *st = t.running ? "on an engine"
               : g_in_ready[t.id] ? "queued for an engine"
@@ -12459,7 +12555,7 @@ extern "C" void arm_exec_watchdog_tick(void)
   pc_histo_report();   /* A32 has no per-slice report to carry it */
   static const bool enabled = [] {
     const char *value = LUNARIA_ENV("LUNARIA_SCHED_WATCHDOG");
-    return value && !strcmp(value, "1");
+    return value && luna_streq(value, "1");
   }();
   if (!enabled) return;
   /* A thread marked running while no engine is executing it. a64_claim() sets
@@ -12691,8 +12787,8 @@ static bool svc_ring_enabled(void)
     const char *ring = LUNARIA_ENV("LUNARIA_SVC_TRACE_RING");
     const char *stall = LUNARIA_ENV("LUNARIA_STALL_S");
     const char *watch = LUNARIA_ENV("LUNARIA_SCHED_WATCHDOG");
-    return (ring && !strcmp(ring, "1")) || (stall && atof(stall) > 0.0) ||
-           (watch && !strcmp(watch, "1")) ||
+    return (ring && luna_streq(ring, "1")) || (stall && atof(stall) > 0.0) ||
+           (watch && luna_streq(watch, "1")) ||
            LUNARIA_ENV("LUNARIA_TRACE_PROCESS") || LUNARIA_ENV("LUNARIA_DUMP_LAST_SVC");
   }();
   return enabled;
@@ -14354,7 +14450,7 @@ extern "C" void arm_exec_device_locale(char *lang2, char *country2)
      * actual language in LANG, so stopping at the first nonempty variable would
      * turn a ja_JP host into an en_US Android device. */
     auto usable = [](const char *s) {
-      return s && *s && strcmp(s, "C") != 0 &&
+      return s && *s && !luna_streq(s, "C") &&
              strncmp(s, "C.", 2) != 0 && strncmp(s, "POSIX", 5) != 0 &&
              isalpha((unsigned char)s[0]) &&
              isalpha((unsigned char)s[1]);
@@ -14576,7 +14672,7 @@ static void maybe_dump_screenshot(uint64_t swap_index, bool from_swap) {
    * or Shift+F12 takes the guest frame instead, which is what the frame-list
    * and every-N triggers always take: they are tied to the guest's swaps. */
   bool manual = false, guest_only = false;
-  if (const char *src = LUNARIA_ENV("LUNARIA_SHOT_SOURCE")) guest_only = !strcmp(src, "guest");
+  if (const char *src = LUNARIA_ENV("LUNARIA_SHOT_SOURCE")) guest_only = luna_streq(src, "guest");
 
   if (from_swap) {
     // Explicit frame list: LUNARIA_DUMP_FRAME=0,1,5
@@ -16203,6 +16299,9 @@ static void ndk_choreo_arm_looper(uint32_t tid, uint64_t due_ns)
   }
 }
 
+/* AThermal_registerThermalStatusListener() registrations: (callback, data). */
+static std::vector<std::pair<GuestVA, GuestVA>> g_athermal_listeners;
+
 static void post_choreographer_callback(GuestVA fn_va, GuestVA data_va,
                                         bool wide64, uint64_t delay_ms,
                                         uint32_t choreo_handle) {
@@ -16770,7 +16869,7 @@ static void arm_exec_run_runnable(uint32_t runnable_h)
                           runnable_h, 0, 0);
     return;
   }
-  bool java_side = !cname || !strcmp(cname, "java.lang.Object");
+  bool java_side = !cname || luna_streq(cname, "java.lang.Object");
   if (!java_side) {
     fprintf(stderr, "[arm_jni] Runnable.run(): no run()V native for class=%s\n", cname);
   } else {
@@ -17156,7 +17255,7 @@ static bool guest_gl_version_integer(GLenum name, GLint *value)
 static const char *guest_gl_identity_string(GLenum name) {
   static char version[64], glsl[64];
   const char *mode = LUNARIA_ENV("LUNARIA_GL_IDENTITY");
-  const int host_identity = mode && strcmp(mode, "host") == 0;
+  const int host_identity = mode && luna_streq(mode, "host");
   switch (name) {
   case 0x1F00 /* GL_VENDOR */:
     return host_identity ? NULL : "ARM";
@@ -19016,7 +19115,7 @@ extern "C" uint32_t arm_exec_input_queue_handle(void) {
  * aimed, so convert instead of assuming. */
 static bool host_window_scales() {
   const char *mode = LUNARIA_ENV("LUNARIA_RESIZE_MODE");
-  return luna_comp_active() && mode && !strcmp(mode, "scale");
+  return luna_comp_active() && mode && luna_streq(mode, "scale");
 }
 
 static void window_to_surface(double *x, double *y) {
@@ -19697,7 +19796,7 @@ static bool ensure_glfw_window() {
      * applied on the window thread, which is this one once the pump runs. */
     {
       const char *fs = std::getenv("LUNARIA_FULLSCREEN");
-      if (fs && *fs && std::strcmp(fs, "0") != 0)
+      if (fs && *fs && !luna_streq(fs, "0"))
         arm_exec_toggle_fullscreen();
     }
     window_take_app_identity(g_glfw);
@@ -20503,7 +20602,7 @@ static bool init_host_egl() {
       };
       const char *backend = LUNARIA_ENV("LUNARIA_ANGLE_BACKEND");
 #ifdef _WIN32
-      if (backend && !strcmp(backend, "vulkan")) {
+      if (backend && luna_streq(backend, "vulkan")) {
         if (!initialize_angle(EGL_PLATFORM_ANGLE_TYPE_VULKAN_ANGLE, "Vulkan"))
           g_egl_dpy = EGL_NO_DISPLAY;
       } else if (!initialize_angle(EGL_PLATFORM_ANGLE_TYPE_D3D11_ANGLE, "D3D11") &&
@@ -20511,7 +20610,7 @@ static bool init_host_egl() {
         g_egl_dpy = EGL_NO_DISPLAY;
       }
 #else
-      if (backend && !strcmp(backend, "metal")) {
+      if (backend && luna_streq(backend, "metal")) {
         if (!initialize_angle(EGL_PLATFORM_ANGLE_TYPE_METAL_ANGLE, "Metal"))
           g_egl_dpy = EGL_NO_DISPLAY;
       } else if (!initialize_angle(EGL_PLATFORM_ANGLE_TYPE_VULKAN_ANGLE, "Vulkan") &&
@@ -20962,6 +21061,12 @@ static const std::string &guest_gl_extension_string(void)
  * in the same guest handle space (ARM_EGL_*) the SVCs hand out. */
 
 static uint32_t egl_host_get_display(void) {
+  /* A component process (gms, Play's :background) has no window.  Its display
+   * is the headless one init_host_egl() makes: Mesa's X11 pbuffers have no
+   * readable default framebuffer for an ES context (glReadPixels fails with
+   * "no GL_READ_BUFFER"), which the surfaceless platform does not have. */
+  if (g_egl_dpy == EGL_NO_DISPLAY && getenv("ANDROID_SERVICE_HOST") && !g_activity_host_window)
+    init_host_egl();
   if (g_egl_dpy == EGL_NO_DISPLAY) {
     ensure_glfw_window();
     EGLNativeDisplayType native_dpy =
@@ -21391,7 +21496,7 @@ static const char *egl_host_query_string(int name) {
    * guest_gl_identity_string()); EGL passed the host's Mesa strings through, so
    * one process saw an ARM Mali renderer behind "Mesa Project". */
   const char *mode = LUNARIA_ENV("LUNARIA_GL_IDENTITY");
-  if (!(mode && strcmp(mode, "host") == 0)) {
+  if (!(mode && luna_streq(mode, "host"))) {
     if (name == EGL_VENDOR) return "Android";
     if (name == EGL_VERSION) return "1.5 Android META-EGL";
   }
@@ -23377,7 +23482,7 @@ static std::string apk_component_class(const std::vector<uint8_t> &buf,
     uint32_t dval = *(const uint32_t *)(buf.data() + ao + 16);
     const char *an = (an_idx >= 0 && (size_t)an_idx < strings.size())
                      ? strings[(size_t)an_idx].c_str() : "";
-    if (!strcmp(an, "name") && typ == 0x03 && dval < strings.size())
+    if (luna_streq(an, "name") && typ == 0x03 && dval < strings.size())
       name = strings[dval];
   }
   if (name.empty()) return name;
@@ -23514,13 +23619,13 @@ static void apk_meta_ensure_loaded() {
       const char *ename = (name_idx >= 0 && (size_t)name_idx < strings.size())
                           ? strings[(size_t)name_idx].c_str() : "";
       std::string owner;
-      if (!strcmp(ename, "service") || !strcmp(ename, "activity") ||
-          !strcmp(ename, "activity-alias") || !strcmp(ename, "receiver") ||
-          !strcmp(ename, "provider"))
+      if (luna_streq(ename, "service") || luna_streq(ename, "activity") ||
+          luna_streq(ename, "activity-alias") || luna_streq(ename, "receiver") ||
+          luna_streq(ename, "provider"))
         owner = apk_component_class(buf, strings, i, attr_start,
                                     attr_size, attr_count);
       meta_owner.push_back(std::move(owner));
-      if (!strcmp(ename, "manifest") && attr_size >= 20) {
+      if (luna_streq(ename, "manifest") && attr_size >= 20) {
         size_t base = i + 16 + attr_start;
         for (uint16_t a = 0; a < attr_count; ++a) {
           size_t ao = base + (size_t)a * attr_size;
@@ -23530,7 +23635,7 @@ static void apk_meta_ensure_loaded() {
           uint32_t dval = *(const uint32_t *)(buf.data() + ao + 16);
           const char *an = (an_idx >= 0 && (size_t)an_idx < strings.size())
                            ? strings[(size_t)an_idx].c_str() : "";
-          if (!strcmp(an, "versionName")) {
+          if (luna_streq(an, "versionName")) {
             if (typ == 0x03 && dval < strings.size()) {
               g_apk_version_name = strings[dval];
             } else if (typ == 0x01) {
@@ -23541,12 +23646,12 @@ static void apk_meta_ensure_loaded() {
                   rv < g_arsc_strings.size())
                 g_apk_version_name = g_arsc_strings[rv];
             }
-          } else if (!strcmp(an, "versionCode") && typ == 0x10) {
+          } else if (luna_streq(an, "versionCode") && typ == 0x10) {
             g_apk_version_code = (int32_t)dval;
           }
         }
       }
-      if (!strcmp(ename, "application") && attr_size >= 20) {
+      if (luna_streq(ename, "application") && attr_size >= 20) {
         size_t base = i + 16 + attr_start;
         for (uint16_t a = 0; a < attr_count; ++a) {
           size_t ao = base + (size_t)a * attr_size;
@@ -23556,21 +23661,21 @@ static void apk_meta_ensure_loaded() {
           uint32_t dval = *(const uint32_t *)(buf.data() + ao + 16);
           const char *an = (an_idx >= 0 && (size_t)an_idx < strings.size())
                            ? strings[(size_t)an_idx].c_str() : "";
-          if (!strcmp(an, "label")) {
+          if (luna_streq(an, "label")) {
             uint32_t rv = 0;
             if (typ == 0x03 && dval < strings.size())
               g_apk_app_label = strings[dval];
             else if (typ == 0x01 && arsc_lookup(dval, &rv) == 0x03 &&
                      rv < g_arsc_strings.size())
               g_apk_app_label = g_arsc_strings[rv];
-          } else if (!strcmp(an, "icon") && typ == 0x01) {
+          } else if (luna_streq(an, "icon") && typ == 0x01) {
             g_apk_app_icon = dval;
-          } else if (!strcmp(an, "theme") && typ == 0x01) {
+          } else if (luna_streq(an, "theme") && typ == 0x01) {
             g_apk_app_theme = dval;
           }
         }
       }
-      if ((!strcmp(ename, "activity") || !strcmp(ename, "activity-alias")) &&
+      if ((luna_streq(ename, "activity") || luna_streq(ename, "activity-alias")) &&
           attr_size >= 20) {
         std::string name;
         uint32_t theme = 0;
@@ -23585,11 +23690,11 @@ static void apk_meta_ensure_loaded() {
           uint32_t dval = *(const uint32_t *)(buf.data() + ao + 16);
           const char *an = (an_idx >= 0 && (size_t)an_idx < strings.size())
                            ? strings[(size_t)an_idx].c_str() : "";
-          if (!strcmp(an, "name") && typ == 0x03 && dval < strings.size())
+          if (luna_streq(an, "name") && typ == 0x03 && dval < strings.size())
             name = strings[dval];
-          else if (!strcmp(an, "theme") && typ == 0x01)
+          else if (luna_streq(an, "theme") && typ == 0x01)
             theme = dval;
-          else if (!strcmp(an, "screenOrientation") && (typ == 0x10 || typ == 0x11)) {
+          else if (luna_streq(an, "screenOrientation") && (typ == 0x10 || typ == 0x11)) {
             orientation = (int32_t)dval;
             have_orientation = true;
           }
@@ -23603,7 +23708,7 @@ static void apk_meta_ensure_loaded() {
           if (have_orientation) g_apk_activity_orientation[name] = orientation;
         }
       }
-      if (!strcmp(ename, "meta-data") && attr_size >= 20) {
+      if (luna_streq(ename, "meta-data") && attr_size >= 20) {
         std::string key, val_str;
         ApkMetaEntry ent;
         bool have_key = false, have_val = false;
@@ -23616,16 +23721,16 @@ static void apk_meta_ensure_loaded() {
           uint32_t dval = *(const uint32_t *)(buf.data() + ao + 16);
           const char *an = (an_idx >= 0 && (size_t)an_idx < strings.size())
                            ? strings[(size_t)an_idx].c_str() : "";
-          if (!strcmp(an, "name") && typ == 0x03 &&
+          if (luna_streq(an, "name") && typ == 0x03 &&
               dval < strings.size()) {
             key = strings[dval];
             have_key = true;
-          } else if (!strcmp(an, "resource")) {
+          } else if (luna_streq(an, "resource")) {
             /* android:resource is the resource id itself (a Bundle holds it as an int). */
             have_val = true;
             ent.kind = ApkMetaEntry::KindInt;
             ent.i = (int32_t)dval;
-          } else if (!strcmp(an, "value")) {
+          } else if (luna_streq(an, "value")) {
             have_val = true;
             if (typ == 0x03 && dval < strings.size()) {
               ent.kind = ApkMetaEntry::KindStr;
@@ -24144,7 +24249,7 @@ static void apk_list_dir(const std::string &name,
     if (!d) return;
     luna_directory_entry *de;
     while ((de = luna_directory_read(d))) {
-      if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+      if (luna_streq(de->d_name, ".") || luna_streq(de->d_name, "..")) continue;
       struct stat sb;
       std::string fp = dp + "/" + de->d_name;
       bool is_dir = (luna_file_stat_follow(fp.c_str(), &sb) == 0 && S_ISDIR(sb.st_mode));
@@ -25164,7 +25269,7 @@ static const char *map_guest_path_raw(const char *path, char *buf, size_t bufsz)
           if (code && *code && (size_t)snprintf(buf, bufsz, "%s", code) < bufsz)
             return buf;
         }
-        if (strcmp(fname, "base.apk") == 0) {
+        if (luna_streq(fname, "base.apk")) {
           const char *apk = LUNARIA_ENV("ANDROID_APK_FILE");
           if (!apk || !*apk) apk = LUNARIA_ENV("ANDROID_PACKAGE_CODE_PATH");
           if (apk && *apk && (size_t)snprintf(buf, bufsz, "%s", apk) < bufsz)
@@ -25203,7 +25308,7 @@ static const char *map_guest_path_raw(const char *path, char *buf, size_t bufsz)
          * same one, so it has to open: resolve it to the staged lib directory. */
         const char *libdir = LUNARIA_ENV("ANDROID_NATIVE_LIB_DIR");
         if (libdir && *libdir) {
-          if (!strcmp(fname, "lib") || !strcmp(fname, "lib/")) {
+          if (luna_streq(fname, "lib") || luna_streq(fname, "lib/")) {
             const char *abi = strrchr(libdir, '/');
             if (abi && abi > libdir && (size_t)(abi - libdir) < bufsz) {
               const size_t len = (size_t)(abi - libdir);
@@ -25241,12 +25346,12 @@ static const char *map_guest_path_raw(const char *path, char *buf, size_t bufsz)
       return buf;
     }
   }
-  if (!strcmp(path, "/proc/cpuinfo"))
+  if (luna_streq(path, "/proc/cpuinfo"))
     return lunaria_cpuinfo_path(g_ctx && g_ctx->is_arm64);
   // Clamp host CPU topology (/sys) to GUEST_NCPU so it matches sysconf.
-  if (strcmp(path, "/sys/devices/system/cpu/present") == 0 ||
-      strcmp(path, "/sys/devices/system/cpu/possible") == 0 ||
-      strcmp(path, "/sys/devices/system/cpu/online") == 0) {
+  if (luna_streq(path, "/sys/devices/system/cpu/present") ||
+      luna_streq(path, "/sys/devices/system/cpu/possible") ||
+      luna_streq(path, "/sys/devices/system/cpu/online")) {
     return lunaria_cpu_sysfs_path(0, "");
   }
   if (strncmp(path, "/sys/devices/system/cpu/cpu", 27) == 0) {
@@ -25402,7 +25507,7 @@ static const char *map_guest_path_raw(const char *path, char *buf, size_t bufsz)
     static const char *const sys_visible[] = {
       "/sys/devices/system/cpu",
     };
-    if (!path[4] || !strcmp(path, "/sys/devices") || !strcmp(path, "/sys/devices/system"))
+    if (!path[4] || luna_streq(path, "/sys/devices") || luna_streq(path, "/sys/devices/system"))
       return path;
     for (const char *d : sys_visible)
       if (path_under(path, d, strlen(d))) return path;
@@ -25583,7 +25688,7 @@ static ptrdiff_t synth_proc_readlink(const char *path, char *out, size_t cap)
     errno = EINVAL;
     return -1;
   }
-  if (!proc_is_host(path) || !strcmp(path, "/proc")) {
+  if (!proc_is_host(path) || luna_streq(path, "/proc")) {
     errno = ENOENT;
     return -1;
   }
@@ -25592,11 +25697,11 @@ static ptrdiff_t synth_proc_readlink(const char *path, char *out, size_t cap)
   if (!slash) {
     char target[48];
     int length;
-    if (!strcmp(subject, "self"))
+    if (luna_streq(subject, "self"))
       length = snprintf(target, sizeof target, "%u", guest_pid());
-    else if (!strcmp(subject, "thread-self"))
+    else if (luna_streq(subject, "thread-self"))
       length = snprintf(target, sizeof target, "%u/task/%u", guest_pid(), guest_tid_of(g_current_tid));
-    else if (!strcmp(subject, "mounts"))
+    else if (luna_streq(subject, "mounts"))
       length = snprintf(target, sizeof target, "self/mounts");
     else {
       char *end;
@@ -25625,14 +25730,14 @@ static ptrdiff_t synth_proc_readlink(const char *path, char *out, size_t cap)
   const char *tail = slash + 1;
   char text[PATH_MAX];
   text[0] = '\0';
-  if (!strcmp(tail, "exe")) {
+  if (luna_streq(tail, "exe")) {
     /* Every app process on a device is the zygote's child: its image is
      * app_process, not the app. */
     snprintf(text, sizeof text, "%s", g_guest_proc_arm64
              ? "/system/bin/app_process64" : "/system/bin/app_process32");
-  } else if (!strcmp(tail, "cwd")) {
+  } else if (luna_streq(tail, "cwd")) {
     snprintf(text, sizeof text, "%s", guest_working_directory());
-  } else if (!strcmp(tail, "root")) {
+  } else if (luna_streq(tail, "root")) {
     snprintf(text, sizeof text, "/");
   } else if (!strncmp(tail, "map_files/", 10) && tail[10]) {
     /* The entry exists, and following it is the capability an app lacks. */
@@ -25963,10 +26068,10 @@ static bool guest_is_install_lib_dir(const char *host_dir)
 }
 static int guest_dir_hide(const char *host_dir,const char *name)
 {
-  if (guest_is_install_lib_dir(host_dir)) return !strcmp(name,"arm64-v8a") || !strcmp(name,"armeabi-v7a");
+  if (guest_is_install_lib_dir(host_dir)) return luna_streq(name, "arm64-v8a") || luna_streq(name, "armeabi-v7a");
   if (!guest_is_install_dir(host_dir)) return 0;
-  if (!strcmp(name,".") || !strcmp(name,"..") || !strcmp(name,"base.apk") ||
-      !strcmp(name,"lib") || !strcmp(name,"oat")) return 0;
+  if (luna_streq(name, ".") || luna_streq(name, "..") || luna_streq(name, "base.apk") ||
+      luna_streq(name, "lib") || luna_streq(name, "oat")) return 0;
   return 1;
 }
 static const char *guest_dir_extra(const char *host_dir,unsigned index,unsigned char *type)
@@ -26042,8 +26147,8 @@ static const char *map_guest_path(const char *path,char *buf,size_t capacity)
 {
   static const bool registered=[] {
     luna_symlink_set_mapper(map_guest_path,unmap_guest_file);
-    (void)guest_root_dir();
     (void)guest_app_data_dir();
+    luna_file_set_namespace_root(guest_root_dir());
     luna_file_set_credentials(arm_exec_guest_uid(),arm_exec_guest_uid(),guest_file_inode);
     luna_file_set_mac(guest_mac_check);
     luna_file_set_dir_view(guest_dir_hide,guest_dir_extra);
@@ -26193,23 +26298,23 @@ struct DeviceCmdBuf {
  *
  * This is a view of the same registry PackageManager uses. */
 static int device_cmd_pm(int argc, char *const argv[], std::string &out) {
-  if (argc < 2 || strcmp(argv[1], "list") != 0 ||
-      (argc >= 3 && strcmp(argv[2], "packages") != 0)) {
+  if (argc < 2 || !luna_streq(argv[1], "list") ||
+      (argc >= 3 && !luna_streq(argv[2], "packages"))) {
     return 1;   /* pm prints usage and fails for anything else */
   }
   bool with_path = false;
   const char *filter = nullptr;
   for (int i = 3; i < argc; ++i) {
     if (argv[i][0] == '-') {
-      if (!strcmp(argv[i], "-f")) with_path = true;
+      if (luna_streq(argv[i], "-f")) with_path = true;
       continue;
     }
     filter = argv[i];
   }
   bool system_only = false, third_party_only = false;
   for (int i = 3; i < argc; ++i) {
-    if (!strcmp(argv[i], "-s")) system_only = true;
-    if (!strcmp(argv[i], "-3")) third_party_only = true;
+    if (luna_streq(argv[i], "-s")) system_only = true;
+    if (luna_streq(argv[i], "-3")) third_party_only = true;
   }
   const size_t count = lunaria_android_package_count();
   for (size_t i = 0; i < count; ++i) {
@@ -26511,23 +26616,23 @@ static int device_run_command(const std::vector<std::string> &words,
   const char *name = strrchr(argv[0], '/');
   name = name ? name + 1 : argv[0];
 
-  if (!strcmp(name, "sh") || !strcmp(name, "system")) {
+  if (luna_streq(name, "sh") || luna_streq(name, "system")) {
     /* sh -c "<list>"; an interactive shell has no meaning here.  The
      * argument is a job list, not a single pipeline: `prog &` is how a
      * program is started without waiting for it. */
     for (int i = 1; i < argc; ++i)
-      if (!strcmp(argv[i], "-c") && i + 1 < argc)
+      if (luna_streq(argv[i], "-c") && i + 1 < argc)
         return device_run_jobs(argv[i + 1], out, background);
     return 127;
   }
-  if (!strcmp(name, "pm"))   return device_cmd_pm(argc, argv.data(), out);
-  if (!strcmp(name, "getprop")) return device_cmd_getprop(argc, argv.data(), out);
-  if (!strcmp(name, "grep")) return device_cmd_grep(argc, argv.data(), in, out);
-  if (!strcmp(name, "cat"))  {
+  if (luna_streq(name, "pm"))   return device_cmd_pm(argc, argv.data(), out);
+  if (luna_streq(name, "getprop")) return device_cmd_getprop(argc, argv.data(), out);
+  if (luna_streq(name, "grep")) return device_cmd_grep(argc, argv.data(), in, out);
+  if (luna_streq(name, "cat"))  {
     out = in;
     return 0;
   }
-  if (!strcmp(name, "echo")) {
+  if (luna_streq(name, "echo")) {
     for (int i = 1; i < argc; ++i) {
       if (i > 1) out += ' ';
       out += argv[i];
@@ -26617,7 +26722,7 @@ static int device_exec(const char *path, const std::vector<std::string> &words,
   std::vector<std::string> effective = words;
   if (effective.empty()) effective.push_back(name);
   /* toybox/toolbox dispatch on argv[0] or on their first argument. */
-  if ((!strcmp(name, "toybox") || !strcmp(name, "toolbox")) &&
+  if ((luna_streq(name, "toybox") || luna_streq(name, "toolbox")) &&
       effective.size() > 1)
     effective.erase(effective.begin());
   return device_run_command(effective, std::string(), out, false);
@@ -26851,7 +26956,7 @@ static int guest_open_path(const char *path, int flags, mode_t mode) {
     path = subst; /* Already a host backing file, not a guest pathname. */
   else
     path = map_guest_path(path, mapped, sizeof mapped);
-  if (path && (!strncmp(path, "/proc/", 6) || !strcmp(path, "/proc"))) {
+  if (path && (!strncmp(path, "/proc/", 6) || luna_streq(path, "/proc"))) {
     static int blocked = 0;
     if (blocked++ < 16)
       fprintf(stderr, "[guest_open] blocked host /proc: %s\n", path);
@@ -26960,7 +27065,7 @@ static int guest_unlinkat_path(int dirfd, const char *path, int flags) {
   if (dirfd == LUNA_AT_FDCWD || path[0] == '/')
     path = map_guest_path(path, mapped, sizeof mapped);
   if (!path) return -1;
-  if (!strncmp(path, "/proc/", 6) || !strcmp(path, "/proc")) {
+  if (!strncmp(path, "/proc/", 6) || luna_streq(path, "/proc")) {
     errno = EACCES;
     return -1;
   }
@@ -27908,7 +28013,7 @@ static bool try_asset_jni(ArmExecCtx &ctx, uint32_t svc, std::array<uint64_t,16>
   }
   if (!name) return false;
 
-  if (!strcmp(name, "getAssets")) {
+  if (luna_streq(name, "getAssets")) {
 
     static jobject s_asset_manager = nullptr;
     if (!s_asset_manager) {
@@ -27919,7 +28024,7 @@ static bool try_asset_jni(ArmExecCtx &ctx, uint32_t svc, std::array<uint64_t,16>
     return true;
   }
 
-  if (!strcmp(name, "open")) {
+  if (luna_streq(name, "open")) {
     const char *cn = safe_class(self);
     if (!cn || !strstr(cn, "AssetManager")) return false;
     uint32_t hpath = jni_arg_word(ctx, regs, variant, 0);
@@ -27966,7 +28071,7 @@ static bool try_asset_jni(ArmExecCtx &ctx, uint32_t svc, std::array<uint64_t,16>
     return true;
   }
 
-  if (!strcmp(name, "read") && g_streams.count(self)) {
+  if (luna_streq(name, "read") && g_streams.count(self)) {
     Stream &st = g_streams[self];
     size_t remaining = st.data.size() - st.pos;
     int argc = sig_argc(msig);
@@ -28000,13 +28105,13 @@ static bool try_asset_jni(ArmExecCtx &ctx, uint32_t svc, std::array<uint64_t,16>
     return true;
   }
 
-  if (!strcmp(name, "available") && g_streams.count(self)) {
+  if (luna_streq(name, "available") && g_streams.count(self)) {
     Stream &st = g_streams[self];
     regs[0] = (uint32_t)(st.data.size() - st.pos);
     return true;
   }
 
-  if (!strcmp(name, "skip") && g_streams.count(self)) {
+  if (luna_streq(name, "skip") && g_streams.count(self)) {
     Stream &st = g_streams[self];
     uint32_t want = jni_arg_word(ctx, regs, variant, 0); /* low word of long */
     size_t remaining = st.data.size() - st.pos;
@@ -28017,23 +28122,23 @@ static bool try_asset_jni(ArmExecCtx &ctx, uint32_t svc, std::array<uint64_t,16>
     return true;
   }
 
-  if (!strcmp(name, "close") && g_streams.count(self)) {
+  if (luna_streq(name, "close") && g_streams.count(self)) {
     g_streams.erase(self);
     return true;
   }
 
   // Scanner over an asset stream: useDelimiter("\\z") then next() yields the whole text (this is how Unity reads boot.
-  bool scanner_call = !strcmp(name, "useDelimiter") || !strcmp(name, "next") || !strcmp(name, "hasNext");
+  bool scanner_call = luna_streq(name, "useDelimiter") || luna_streq(name, "next") || luna_streq(name, "hasNext");
   if (scanner_call && !g_scanner2stream.count(self)) {
     const char *cn = safe_class(self);
     if (cn && strstr(cn, "Scanner") && g_streams.count(g_last_stream))
       g_scanner2stream[self] = g_last_stream;
   }
-  if (!strcmp(name, "useDelimiter") && g_scanner2stream.count(self)) {
+  if (luna_streq(name, "useDelimiter") && g_scanner2stream.count(self)) {
     regs[0] = self;
     return true;
   }
-  if (!strcmp(name, "next") && g_scanner2stream.count(self)) {
+  if (luna_streq(name, "next") && g_scanner2stream.count(self)) {
     Stream &st = g_streams[g_scanner2stream[self]];
     std::string s((const char*)st.data.data() + st.pos, st.data.size() - st.pos);
     st.pos = st.data.size();
@@ -28041,7 +28146,7 @@ static bool try_asset_jni(ArmExecCtx &ctx, uint32_t svc, std::array<uint64_t,16>
     regs[0] = (uint32_t)(uintptr_t)js;
     return true;
   }
-  if (!strcmp(name, "hasNext") && g_scanner2stream.count(self)) {
+  if (luna_streq(name, "hasNext") && g_scanner2stream.count(self)) {
     Stream &st = g_streams[g_scanner2stream[self]];
     regs[0] = (st.pos < st.data.size()) ? 1u : 0u;
     return true;
@@ -30749,7 +30854,7 @@ void choreo_refresh_alooper_deadline(uint32_t tid, uint64_t due_ns)
   if (!tid || !due_ns) return;
   auto wit = g_fd_waits.find(tid);
   if (wit == g_fd_waits.end()) return;
-  if (!wit->second.what || strcmp(wit->second.what, "ALooper_pollOnce") != 0)
+  if (!wit->second.what || !luna_streq(wit->second.what, "ALooper_pollOnce"))
     return;
   /* Round the absolute deadline, not the remaining duration. Adding a
    * rounded duration to floor(now) can wake before due_ns and report a
@@ -32321,7 +32426,24 @@ extern "C" void arm_exec_prepare_mono_config(void);
  * recv()/send() already print theirs under LUNARIA_TRACE_NET; a TLS or HTTP
  * stack that uses the file-descriptor calls instead got only byte totals, so
  * the same trace said less about the connection that matters most. */
+/* LUNARIA_TRACE_NET_DUMP=<dir>: the raw bytes of every guest socket, one file
+ * per fd and direction (<dir>/<fd>.rx, <dir>/<fd>.tx, appended). A TLS
+ * handshake that the app aborts is judged by the certificate chain the server
+ * sent; the trace line above shows 400 printable characters of it, this keeps
+ * all of it for offline parsing. */
+static void net_dump_data(const char *what, int fd, const uint8_t *p, ssize_t n) {
+  static const char *dir = LUNARIA_ENV("LUNARIA_TRACE_NET_DUMP");
+  if (!dir || !*dir || n <= 0 || !p || !guest_net::is_guest_socket(fd)) return;
+  char path[512];
+  snprintf(path, sizeof path, "%s/%d.%s", dir, fd, what);
+  if (FILE *f = fopen(path, "ab")) {
+    fwrite(p, 1, (size_t)n, f);
+    fclose(f);
+  }
+}
+
 static void net_trace_data(const char *what, int fd, const uint8_t *p, ssize_t n) {
+  net_dump_data(what, fd, p, n);
   if (!guest_net::trace() || n <= 0 || !p || !guest_net::is_guest_socket(fd))
     return;
   size_t show = (size_t)n;
@@ -32498,7 +32620,7 @@ static bool svc_touches_gl_compute(uint32_t no) {
        * boundary is eglMakeCurrent: execute that on the pump, record
        * the binding there, and gl_tid_marked() keeps every subsequent
        * GL/EGL call by that guest thread on the same host thread. */
-      return strcmp(n, "eglMakeCurrent") == 0;
+      return luna_streq(n, "eglMakeCurrent");
     };
     for (const auto &kv : kSymbolSvcMap)
       if (is_gl_symbol(kv.first) && kv.second < SVC_TRAMP_TOTAL)
@@ -33414,7 +33536,7 @@ static int guest_inotify_call(uint32_t svc, uint64_t a0, uint64_t a1,
     char mapped[PATH_MAX];
     const char *host = map_guest_path(path, mapped, sizeof mapped);
     if (!host) return -1;
-    if (!strncmp(host, "/proc/", 6) || !strcmp(host, "/proc")) {
+    if (!strncmp(host, "/proc/", 6) || luna_streq(host, "/proc")) {
       errno = ENOENT;
       return -1;
     }
@@ -39251,16 +39373,33 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
                        ? jvm_get_class_name(jvm, AS_CLASS(r1)) : nullptr;
       static int no_diag = 0;
       if (no_diag++ < 60) {
-        fprintf(stderr, "[arm_jni] NewObject(%s%s) -> 0x%x (svc=%u tid=%u)\n",
+        fprintf(stderr, "[arm_jni] NewObject(%s%s) -> 0x%x (svc=%u tid=%u) arg0=0x%llx\n",
                 cn ? cn : "?", ctor_sig ? ctor_sig : "",
-                (uint32_t)(uintptr_t)no, svc_no, g_current_tid);
+                (uint32_t)(uintptr_t)no, svc_no, g_current_tid,
+                (unsigned long long)(ctor_nargs > 0 ? ctor_args[0].j : 0));
+      if (svc_no == 29 && ctx.is_arm64 && LUNARIA_ENV("LUNARIA_TRACE_JNI_VA")) {
+        const GuestVA ap = (GuestVA)g_svc_args64[3];
+        uint64_t w[4] = {0, 0, 0, 0};
+        int offs[2] = {0, 0};
+        if (ctx.mem.ptr(ap) && ctx.mem.ptr(ap + 28)) {
+          memcpy(w, ctx.mem.ptr(ap), 24);
+          memcpy(offs, ctx.mem.ptr(ap + 24), 8);
+        }
+        fprintf(stderr, "[arm_jni]   va_list@0x%llx stack=0x%llx gr_top=0x%llx vr_top=0x%llx gr_offs=%d vr_offs=%d\n",
+                (unsigned long long)ap, (unsigned long long)w[0], (unsigned long long)w[1],
+                (unsigned long long)w[2], offs[0], offs[1]);
+        if (const uint8_t *m = ctx.mem.try_ptr((GuestVA)w[0], 32)) {
+          uint64_t q[4]; memcpy(q, m, 32);
+          fprintf(stderr, "[arm_jni]   stack words: %llx %llx %llx %llx\n", (unsigned long long)q[0],
+                  (unsigned long long)q[1], (unsigned long long)q[2], (unsigned long long)q[3]);
+        }
+      }
       }
       /* UnityWebRequest(long, String, Map, String, int): log whichever
        * string arg looks like a URL. */
       if (cn && strstr(cn, "UnityWebRequest") && ctor_nargs >= 4 &&
           ctor_sig &&
-          !strcmp(ctor_sig,
-                  "(JLjava/lang/String;Ljava/util/Map;Ljava/lang/String;I)V")) {
+          luna_streq(ctor_sig, "(JLjava/lang/String;Ljava/util/Map;Ljava/lang/String;I)V")) {
         for (int ai : {
                1, 3
              }) {
@@ -39369,7 +39508,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
         msig = mo.method.signature.data;
       }
     }
-    if ((!strcmp(mname, "setTitle") || !strcmp(mname, "setMessage")) &&
+    if ((luna_streq(mname, "setTitle") || luna_streq(mname, "setMessage")) &&
         jvm_class_is(jvm, r1, "AlertDialog")) {
       uint32_t str_h = jni_arg_word(ctx, regs, (int)svc_no - 34, 0);
       const char *txt = str_h
@@ -39381,7 +39520,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
       ret32(r1); /* Builder methods return `this` */
       break;
     }
-    if (!strcmp(mname, "getName")) {
+    if (luna_streq(mname, "getName")) {
       auto ns = g_method_stub_names.find(r1);
       if (ns != g_method_stub_names.end()) {
         fprintf(stderr, "[jnibridge] Method.getName(0x%" PRIx64 ") -> \"%s\"\n",
@@ -39402,7 +39541,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
         }
       }
     }
-    if (!strcmp(mname, "getDeclaringClass")) {
+    if (luna_streq(mname, "getDeclaringClass")) {
       if (r1 > 0 && r1 <= 65536u) {
         auto &o = jvm->objects[r1 - 1];
         if (o.type == jvm_object::JVM_OBJECT_METHOD && o.method.klass) {
@@ -39411,7 +39550,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
         }
       }
     }
-    if (!strcmp(mname, "AndroidThunkJava_GetMetaDataString")) {
+    if (luna_streq(mname, "AndroidThunkJava_GetMetaDataString")) {
       int variant = (int)svc_no - 34;
       uint32_t key_h = jni_arg_word(ctx, regs, variant, 0);
       const char *key = key_h
@@ -39419,17 +39558,17 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
                         : nullptr;
       char val[256];
       val[0] = '\0';
-      if (key && !strcmp(key, "ue4.displaymetrics.dpi")) {
+      if (key && luna_streq(key, "ue4.displaymetrics.dpi")) {
         // "xdpi,ydpi,densityDpi" — one answer for the whole
         // process, from the emulated display.
         long dpi = lunaria_screen_dpi();
         if (dpi < 1) dpi = 420;
         snprintf(val, sizeof val, "%ld.0,%ld.0,%ld", dpi, dpi, dpi);
-      } else if (key && !strcmp(key, "audiomanager.optimalSampleRate")) {
+      } else if (key && luna_streq(key, "audiomanager.optimalSampleRate")) {
         // AudioManager.PROPERTY_OUTPUT_SAMPLE_RATE -> cached sample rate.
         snprintf(val, sizeof val, "%ld",
                  lunaria_env_long("LUNARIA_AUDIO_RATE", 48000));
-      } else if (key && !strcmp(key, "audiomanager.framesPerBuffer")) {
+      } else if (key && luna_streq(key, "audiomanager.framesPerBuffer")) {
         // AudioManager.PROPERTY_OUTPUT_FRAMES_PER_BUFFER.  Must be.
         long n = lunaria_env_long("LUNARIA_AUDIO_FRAMES", 1024);
         if (n < 1) n = 1024;
@@ -39448,14 +39587,14 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
       RET_OBJ(jvm->native.NewStringUTF(env, val));
       break;
     }
-    if (!strcmp(mname, "getDir") && msig && !strcmp(msig, "(Ljava/lang/String;I)Ljava/io/File;")) {
+    if (luna_streq(mname, "getDir") && msig && luna_streq(msig, "(Ljava/lang/String;I)Ljava/io/File;")) {
       int variant = (int)svc_no - 34;
       uint32_t name_h = jni_arg_word(ctx, regs, variant, 0);
       jint mode = (jint)jni_arg_word(ctx, regs, variant, 1);
       RET_OBJ(jni_context_get_dir(env, AS_STR(name_h), mode));
       break;
     }
-    if (!strcmp(mname, "loadClass") || !strcmp(mname, "findClass")) {
+    if (luna_streq(mname, "loadClass") || luna_streq(mname, "findClass")) {
       int variant = (int)svc_no - 34;
       uint32_t name_h = jni_arg_word(ctx, regs, variant, 0);
       const char *utf = nullptr;
@@ -39509,7 +39648,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
           RET_OBJ(nullptr);
           break;
         }
-        if (!strcmp(jni_name, "None")) {
+        if (luna_streq(jni_name, "None")) {
           static const char *kNoneRemap =
             "com/cherrybugs/netmarblesdk/NetmarbleUE4Plugin";
           cls = jvm->native.FindClass(env, kNoneRemap);
@@ -39570,7 +39709,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
                           "(mid=0x%x obj=0x%" PRIx64 ")\n", mname, res,
                   (unsigned)(uintptr_t)mid, r1);
           /* Reflection on a Class: say which class, the question is what is being asked. */
-          if (mname && (!strncmp(mname, "getDeclared", 11) || !strcmp(mname, "getConstructors"))) {
+          if (mname && (!strncmp(mname, "getDeclared", 11) || luna_streq(mname, "getConstructors"))) {
             const char *named = jvm_get_class_name(jvm, (jclass)AS_OBJ(r1));
             fprintf(stderr, "[arm_jni]   %s on class %s\n", mname, named ? named : "?");
           }
@@ -39598,7 +39737,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
         mname = mo.method.name.data;
     }
     if (try_asset_jni(ctx, svc_no, regs)) break;
-    if (mname && (!strcmp(mname, "add") || !strcmp(mname, "offer"))) {
+    if (mname && (luna_streq(mname, "add") || luna_streq(mname, "offer"))) {
       uint32_t elem_h;
       if (svc_no == 38 && r3) {
         if (ctx.is_arm64) {
@@ -39643,20 +39782,20 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
       bret = jvm->native.CallBooleanMethodA(env, AS_OBJ(r1), mid,
                                             bn > 0 ? bargs : nullptr) ? 1u : 0u;
     }
-    if (mname && !strcmp(mname, "playCoreApiMissing")) bret = 1;
+    if (mname && luna_streq(mname, "playCoreApiMissing")) bret = 1;
     // Unity nativeRecreateGfxState checks Surface.isValid() before.
-    if (mname && !strcmp(mname, "isValid")) bret = 1;
+    if (mname && luna_streq(mname, "isValid")) bret = 1;
     if (mname && strstr(mname, "sendMessage")) bret = 1;
     // UE AndroidThunkJava_HasMetaDataKey / GetMetaDataBoolean(key).
-    if (mname && (!strcmp(mname, "AndroidThunkJava_HasMetaDataKey") ||
-                  !strcmp(mname, "AndroidThunkJava_GetMetaDataBoolean"))) {
+    if (mname && (luna_streq(mname, "AndroidThunkJava_HasMetaDataKey") ||
+                  luna_streq(mname, "AndroidThunkJava_GetMetaDataBoolean"))) {
       int variant = (int)svc_no - 37;
       uint32_t key_h = jni_arg_word(ctx, regs, variant, 0);
       const char *key = key_h
                         ? jvm->native.GetStringUTFChars(env, AS_STR(key_h), nullptr)
                         : nullptr;
       const ApkMetaEntry *e = apk_meta_get(key);
-      if (!strcmp(mname, "AndroidThunkJava_HasMetaDataKey"))
+      if (luna_streq(mname, "AndroidThunkJava_HasMetaDataKey"))
         bret = e ? 1u : 0u;
       else if (e) {
         if (e->kind == ApkMetaEntry::KindBool) bret = e->b ? 1u : 0u;
@@ -39721,7 +39860,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
       if (mo.type == jvm_object::JVM_OBJECT_METHOD && mo.method.name.data)
         imname = mo.method.name.data;
     }
-    if (imname && !strcmp(imname, "AndroidThunkJava_GetMetaDataInt") &&
+    if (imname && luna_streq(imname, "AndroidThunkJava_GetMetaDataInt") &&
         !jni_dex_defines(jvm, mid)) {
       int variant = (int)svc_no - 49;
       uint32_t key_h = jni_arg_word(ctx, regs, variant, 0);
@@ -39729,10 +39868,10 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
                         ? jvm->native.GetStringUTFChars(env, AS_STR(key_h), nullptr)
                         : nullptr;
       long v = 0;
-      if (key && !strcmp(key, "audiomanager.framesPerBuffer")) {
+      if (key && luna_streq(key, "audiomanager.framesPerBuffer")) {
         v = lunaria_env_long("LUNARIA_AUDIO_FRAMES", 1024);
         if (v < 1) v = 1024;
-      } else if (key && !strcmp(key, "audiomanager.optimalSampleRate")) {
+      } else if (key && luna_streq(key, "audiomanager.optimalSampleRate")) {
         v = lunaria_env_long("LUNARIA_AUDIO_RATE", 48000);
         if (v < 1) v = 48000;
         // The buffer-queue pump times buffer playback from this.
@@ -39846,13 +39985,13 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
         mname = mo.method.name.data;
     }
 
-    if (mname && !strcmp(mname, "executeGLThreadJobs")) {
+    if (mname && luna_streq(mname, "executeGLThreadJobs")) {
       if (LUNARIA_ENV("LUNARIA_TRACE_GL"))
         fprintf(stderr, "[gl] executeGLThreadJobs (JNI svc %u)\n", svc_no);
       arm_exec_drain_gl_thread_jobs();
       break;
     }
-    if (mname && (!strcmp(mname, "getRealMetrics") || !strcmp(mname, "getMetrics"))) {
+    if (mname && (luna_streq(mname, "getRealMetrics") || luna_streq(mname, "getMetrics"))) {
       int variant = (int)svc_no - 61;
       uint32_t out_h = jni_arg_word(ctx, regs, variant, 0);
       if (out_h)
@@ -39880,7 +40019,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
        * PROGRESS.md's "Settings failed to load" investigation). Count this one
        * method's calls separately and print every one, capped, so a repeat is
        * visible. */
-      if (mname && !strcmp(mname, "AndroidThunkJava_ShowHiddenAlertDialog")) {
+      if (mname && luna_streq(mname, "AndroidThunkJava_ShowHiddenAlertDialog")) {
         static int n = 0;
         if (n++ < 20)
           fprintf(stderr, "[arm_jni] ShowHiddenAlertDialog call #%d "
@@ -39907,7 +40046,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
     /* XIGNCODE reports through AppSignClientSystem.OnHackDetected(int,String).
      * Record the verdict and the calls leading to it; the code and text say
      * which probe the module judged a failure. */
-    if (mname && !strcmp(mname, "OnHackDetected")) {
+    if (mname && luna_streq(mname, "OnHackDetected")) {
       const int variant = (int)svc_no - 61;
       const uint32_t a0 = jni_arg_word(ctx, regs, variant, 0);
       const uint32_t a1 = jni_arg_word(ctx, regs, variant, 1);
@@ -39925,8 +40064,8 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
     /* NGS-X (Nexon) reports init/run results through on*Callback(...). Log the
      * arguments so the verdict the module reached is visible. */
     if (mname && LUNARIA_ENV("LUNARIA_TRACE_NGSX") &&
-        (!strcmp(mname, "onInitCallback") || !strcmp(mname, "onRunCallback") ||
-         !strcmp(mname, "onSwitchCallback") || !strcmp(mname, "onDetectCallback"))) {
+        (luna_streq(mname, "onInitCallback") || luna_streq(mname, "onRunCallback") ||
+         luna_streq(mname, "onSwitchCallback") || luna_streq(mname, "onDetectCallback"))) {
       const int variant = (int)svc_no - 61;
       const char *msig = nullptr;
       if (midx > 0 && midx <= 65536) {
@@ -39946,7 +40085,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
       }
       fputc('\n', stderr);
     }
-    if (mname && !strcmp(mname, "DetectCallBack")) {
+    if (mname && luna_streq(mname, "DetectCallBack")) {
       static int n = 0;
       if (n++ < 4) {
         const char *msig = nullptr;
@@ -39970,7 +40109,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
           switch (arg.type) {
           case jvm_object::JVM_OBJECT_STRING:
             message_kind = "String";
-            if (msig && !strcmp(msig, "(ILjava/lang/String;Z)V"))
+            if (msig && luna_streq(msig, "(ILjava/lang/String;Z)V"))
               message = arg.string.data;
             break;
           case jvm_object::JVM_OBJECT_CLASS:
@@ -40111,7 +40250,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
     /* ForceQuit is the guest abandoning startup.  FJavaWrapper::CallVoidMethod
      * is the only lr the bridge sees, so surface the return-address chain —
      * otherwise there is nothing to identify which check gave up. */
-    if (mname && !strcmp(mname, "AndroidThunkJava_ForceQuit") &&
+    if (mname && luna_streq(mname, "AndroidThunkJava_ForceQuit") &&
         ctx.is_arm64 && g_svc_jit64) {
       const GuestVA lo = a64_guest_va(A64_IMAGE_BASE);
       const GuestVA hi = a64_guest_va(A64_IMAGE_END);
@@ -40206,7 +40345,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
      * here makes the relaunch the guest is asking for possible; ignoring it
      * would leave the emulator sitting on the last frame with the guest
      * finished, which reads as a hang. */
-    if (mname && !strcmp(mname, "AndroidThunkJava_ForceQuit")) {
+    if (mname && luna_streq(mname, "AndroidThunkJava_ForceQuit")) {
       fprintf(stderr, "[arm_jni] ForceQuit — the guest is ending the "
                       "process; shutting down\n");
       arm_exec_request_quit();
@@ -40216,7 +40355,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
      * to the display. Ignoring it would leave UE rendering its 1024x576 into the
      * bottom-left corner of a 1280x720 window, with black bars for the rest.
      * Record the size; the present path scales it. */
-    if (mname && !strcmp(mname, "AndroidThunkJava_SetDesiredViewSize")) {
+    if (mname && luna_streq(mname, "AndroidThunkJava_SetDesiredViewSize")) {
       /* UE gets here through FJavaWrapper::CallVoidMethod, which is
        * itself variadic and lands on CallVoidMethodV — so the two ints
        * are inside the va_list x3 points at, not in x3/x4.  Read them
@@ -40243,7 +40382,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
       }
       break;
     }
-    if (mname && !strcmp(mname, "AndroidThunkJava_InitHMDs")) {
+    if (mname && luna_streq(mname, "AndroidThunkJava_InitHMDs")) {
       static bool hmd_done = false;
       // UE5 ships the same activity as com.epicgames.unreal.
       GuestVA fn = 0;
@@ -40284,7 +40423,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
     jvalue host_args[LUNARIA_JNI_MAX_ARGS];
     int variant = (int)svc_no - 61;
     int nargs = jni_marshal_jvalues(ctx, regs, variant, sig, host_args, LUNARIA_JNI_MAX_ARGS);
-    if (mname && !strcmp(mname, "OnApplicationPause") && nargs >= 1) {
+    if (mname && luna_streq(mname, "OnApplicationPause") && nargs >= 1) {
       fprintf(stderr, "[arm_jni] OnApplicationPause(%u) — forcing false (emulator always focused)\n",
               (unsigned)host_args[0].z);
       host_args[0].z = JNI_FALSE;
@@ -40400,7 +40539,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
           fsig  = fo.method.signature.data;
         }
       }
-      if (fv && fsig && !strcmp(fsig, "Ljava/lang/String;")) {
+      if (fv && fsig && luna_streq(fsig, "Ljava/lang/String;")) {
         const char *utf = jvm->native.GetStringUTFChars(
                             env, (jstring)fv, nullptr);
         fprintf(stderr, "[arm_jni] GetObjectField: %s -> \"%s\"\n",
@@ -40437,7 +40576,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
     jlong value=jvm->native.GetLongField(env,object,field);
     const char *owner=nullptr, *name=nullptr, *type=nullptr;
     if (!value && jvm_field_info(jvm,field,&owner,&name,&type) &&
-        !strcmp(name,"artMethod") && !strcmp(type,"J") &&
+        luna_streq(name, "artMethod") && luna_streq(type, "J") &&
         dvm_jni_class_assignable(owner,"java/lang/reflect/Executable")) {
       const GuestVA address=art_method_address(ctx,env,(jmethodID)object);
       if (address) {
@@ -40558,7 +40697,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
     // ship it.  When the APK ships it (Unity 2018+), the bytecode builds
     // the java.lang.reflect.Proxy with its own InvocationHandler, and
     // Java callers invoking the proxy need that handler.
-    if (mname && !strcmp(mname, "newProxyInstance") &&
+    if (mname && luna_streq(mname, "newProxyInstance") &&
         !jni_dex_defines(jvm, mid)) {
       uint32_t ptr = 0;
       uint32_t cls_h = 0;
@@ -40617,8 +40756,8 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
       break;
     }
     // Class.forName(String) — read class name string from first arg
-    if (mname && !strcmp(mname, "forName") && mowner &&
-        (!strcmp(mowner,"java.lang.Class") || !strcmp(mowner,"java/lang/Class"))) {
+    if (mname && luna_streq(mname, "forName") && mowner &&
+        (luna_streq(mowner, "java.lang.Class") || luna_streq(mowner, "java/lang/Class"))) {
       uint32_t str_h = jni_arg_word(ctx, regs, (int)svc_no - 114, 0);
       const char *utf = jvm->native.GetStringUTFChars(env, (jstring)(uintptr_t)str_h, nullptr);
       if (utf && *utf) {
@@ -40641,7 +40780,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
       break;
     }
     // PlayAssetDeliveryUnityWrapper.init(UnityPlayer, Context) — return stub
-    if (mname && !strcmp(mname, "init") && msig &&
+    if (mname && luna_streq(mname, "init") && msig &&
         strstr(msig, "PlayAssetDeliveryUnityWrapper")) {
       static jobject pad_stub = nullptr;
       if (!pad_stub)
@@ -40650,7 +40789,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
       RET_OBJ(pad_stub);
       break;
     }
-    if (mname && !strcmp(mname, "instance") && msig &&
+    if (mname && luna_streq(mname, "instance") && msig &&
         strstr(msig, "IUnityCallback")) {
       static jobject iap_stub = nullptr;
       if (!iap_stub)
@@ -40662,7 +40801,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
       RET_OBJ(iap_stub);
       break;
     }
-    if (mname && (!strcmp(mname, "getFieldID") || !strcmp(mname, "getMethodID"))) {
+    if (mname && (luna_streq(mname, "getFieldID") || luna_streq(mname, "getMethodID"))) {
       jvalue host_args[LUNARIA_JNI_MAX_ARGS];
       int nargs = jni_marshal_jvalues(ctx, regs, (int)svc_no - 114, msig,
                                       host_args, LUNARIA_JNI_MAX_ARGS);
@@ -40711,7 +40850,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
       bret = jvm->native.CallStaticBooleanMethodA(env, AS_CLASS(r1), mid,
              bn > 0 ? ba : nullptr) ? 1u : 0u;
     }
-    if (mname && !strcmp(mname, "playCoreApiMissing")) bret = 1;
+    if (mname && luna_streq(mname, "playCoreApiMissing")) bret = 1;
     ret32(bret);
     break;
   }
@@ -41148,8 +41287,10 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
             if (auto *p = ctx.mem.ptr(buf))
               memcpy(host, p, std::min(it->second, alen * width));
           }
-          if (mode != 1 /* JNI_COMMIT keeps the buffer */)
+          if (mode != 1 /* JNI_COMMIT keeps the buffer */) {
             g_array_copies.erase(it);
+            arm_free(ctx, (uint32_t)buf);   /* the copy was arm_malloc'd for this pin alone */
+          }
         }
         ret32(0);
       }
@@ -41299,8 +41440,10 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
           memcpy(host, p, std::min(it->second,
                                    jni_array_bytes(jvm, env, arr)));
     }
-    if (it != g_array_copies.end() && mode != 1 /* JNI_COMMIT keeps it */)
+    if (it != g_array_copies.end() && mode != 1 /* JNI_COMMIT keeps it */) {
       g_array_copies.erase(it);
+      arm_free(ctx, (uint32_t)buf);
+    }
     ret32(0);
     break;
   }
@@ -41634,6 +41777,10 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
             break;
           }
         found_guest = ln64_lookup_next(caller, dsym, &found);
+        /* What follows the caller in its search order includes the platform
+         * libraries it links against: dlsym(RTLD_NEXT, "pthread_create") from
+         * an interposing library finds libc's, as it does under bionic. */
+        allow_host = caller && ln64_depends_on(caller, owner);
       } else if (opened && !opened->platform && opened->path[0]) {
         ln64_module *module = ln64_module_by_path(opened->path);
         found_guest = ln64_lookup_in(module, dsym, &found);
@@ -41646,10 +41793,10 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
          * there), and libz.so also links libm.so. */
         const char *self = opened->path;
         allow_host = !strcmp(self, owner) ||
-                     ((!strcmp(owner, "libc.so") || !strcmp(owner, "libdl.so")) && strcmp(self, "libdl.so")) ||
-                     (!strcmp(owner, "libm.so") && !strcmp(self, "libz.so")) ||
-                     (!strcmp(opened->path, "libnativewindow.so") && !strncmp(dsym, "ANativeWindow_", 14)) ||
-                     ((!strcmp(opened->path, "libGLESv1_CM.so") || !strcmp(opened->path, "libGLESv3.so")) && !strncmp(dsym, "gl", 2));
+                     ((luna_streq(owner, "libc.so") || luna_streq(owner, "libdl.so")) && strcmp(self, "libdl.so")) ||
+                     (luna_streq(owner, "libm.so") && luna_streq(self, "libz.so")) ||
+                     (luna_streq(opened->path, "libnativewindow.so") && !strncmp(dsym, "ANativeWindow_", 14)) ||
+                     ((luna_streq(opened->path, "libGLESv1_CM.so") || luna_streq(opened->path, "libGLESv3.so")) && !strncmp(dsym, "gl", 2));
       } else if (opened && !opened->path[0]) {
         allow_host = true; /* dlopen(NULL): the main program's scope */
       }
@@ -41686,7 +41833,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
         break;
       }
       // API 29+ vsync helpers need real FrameCallbackData.
-      if (!strcmp(dsym, "AChoreographer_postVsyncCallback") ||
+      if (luna_streq(dsym, "AChoreographer_postVsyncCallback") ||
           strstr(dsym, "AChoreographerFrameCallbackData_")) {
         guest_dl_error("undefined symbol", dsym);
         if (trace)
@@ -48628,9 +48775,9 @@ aaudio_write_retry:
         if (forced == -2) {
           const char *e = LUNARIA_ENV("LUNARIA_NET_FAMILY");
           forced = -1;
-          if (e && (!strcmp(e, "inet") || !strcmp(e, "4")))
+          if (e && (luna_streq(e, "inet") || luna_streq(e, "4")))
             forced = AF_INET;
-          else if (e && (!strcmp(e, "inet6") || !strcmp(e, "6")))
+          else if (e && (luna_streq(e, "inet6") || luna_streq(e, "6")))
             forced = AF_INET6;
         }
         if (forced >= 0) {
@@ -48682,7 +48829,7 @@ aaudio_write_retry:
        * host result. Preserve resolver order within each address family. */
       static const bool keep_order = [] {
         const char *e = LUNARIA_ENV("LUNARIA_NET_PREFER");
-        return e && (!strcmp(e, "v6") || !strcmp(e, "6"));
+        return e && (luna_streq(e, "v6") || luna_streq(e, "6"));
       }();
       auto append = [&](const struct addrinfo *a) {
         uint32_t node_off = arm_malloc(ctx, L.size);
@@ -49389,7 +49536,7 @@ aaudio_write_retry:
       fprintf(stderr, "[fopen] %s mode=%s\n", path ? path : "(null)", mode ? mode : "(null)");
     /* (/proc task files were already served from memory above, before mapping.) */
     if (const char *subst = synthetic_proc_path(path)) path = subst;
-    if (path && (!strncmp(path, "/proc/", 6) || !strcmp(path, "/proc"))) {
+    if (path && (!strncmp(path, "/proc/", 6) || luna_streq(path, "/proc"))) {
       static int blocked = 0;
       if (blocked++ < 16)
         fprintf(stderr, "[fopen] blocked host /proc: %s\n", path);
@@ -49831,7 +49978,7 @@ aaudio_write_retry:
       break;
     }
     if (const char *subst = synthetic_proc_path(path)) path = subst;
-    if (path && (!strncmp(path, "/proc/", 6) || !strcmp(path, "/proc"))) {
+    if (path && (!strncmp(path, "/proc/", 6) || luna_streq(path, "/proc"))) {
       static int blocked = 0;
       if (blocked++ < 8)
         fprintf(stderr, "[freopen] blocked host /proc: %s\n", path);
@@ -51728,6 +51875,9 @@ sigmask_done:
   case SVC_SYSCONF: {
     // bionic bits/sysconf.h values (not glibc).
     switch (r0) {
+    case 0:  /* _SC_ARG_MAX */
+      ret32(131072u);
+      break;
     case 39: /* _SC_PAGESIZE */
     case 40: /* _SC_PAGE_SIZE (distinct enum value in current bionic) */
       ret32(4096u);
@@ -51832,7 +51982,7 @@ sigmask_done:
         /* The emulator's own helper image exists in no Android process, and /proc/self/maps
          * does not show it: a list that names it disagrees with the maps. */
         const char *name = ctx.mem.cstr(m.name_va);
-        if (name && !strcmp(name, "liblunaria_guest.so")) continue;
+        if (name && luna_streq(name, "liblunaria_guest.so")) continue;
         v.push_back(m);
       }
       return v;
@@ -53560,10 +53710,10 @@ fputws_done:
     uint32_t kind = self ? (uint32_t)sl_load(ctx, sl_field(ctx, self, 1)) : 0u;
     if (auto it = g_sl_iid_names.find(r1); it != g_sl_iid_names.end()) {
       iid = it->second.c_str();
-      if      (!strcmp(iid, "SL_IID_ENGINE"))               vt = SL_VT_ENGINE;
-      else if (!strcmp(iid, "SL_IID_PLAY"))                 vt = SL_VT_PLAY;
-      else if (!strcmp(iid, "SL_IID_VOLUME"))               vt = SL_VT_VOLUME;
-      else if (!strcmp(iid, "SL_IID_ANDROIDCONFIGURATION")) vt = SL_VT_ANDROIDCFG;
+      if      (luna_streq(iid, "SL_IID_ENGINE"))               vt = SL_VT_ENGINE;
+      else if (luna_streq(iid, "SL_IID_PLAY"))                 vt = SL_VT_PLAY;
+      else if (luna_streq(iid, "SL_IID_VOLUME"))               vt = SL_VT_VOLUME;
+      else if (luna_streq(iid, "SL_IID_ANDROIDCONFIGURATION")) vt = SL_VT_ANDROIDCFG;
       else if (strstr(iid, "BUFFERQUEUE"))                  vt = SL_VT_BUFQ;
     } else if (kind == SL_KIND_PLAYER && self &&
                !sl_load(ctx, sl_field(ctx, self, 5))) {
@@ -56606,7 +56756,7 @@ fputws_done:
     if ((ctx.is_arm64 && (nr==19u || nr==20u || nr==21u || nr==22u ||
                           (nr>=26u && nr<=28u) || nr==47u || nr==49u || nr==50u || nr==55u || nr==129u || nr==63u || nr==64u || nr==57u || nr==90u ||
                           nr==67u || nr==131u || nr==134u || nr==135u || nr==232u || nr==233u || nr==34u || nr==38u ||
-                          nr==93u || nr==117u || nr==167u || nr==260u)) ||
+                          nr==93u || nr==117u || nr==167u || nr==260u || nr==278u /* getrandom */)) ||
         (!ctx.is_arm64 && (nr==352u || nr==95u || nr==133u || nr==207u || nr==3u || nr==4u || nr==6u || nr==12u || nr==180u || nr==184u ||
                            nr==90u || nr==91u || nr==125u || nr==192u || nr==219u || nr==220u || nr==323u || nr==329u ||
                            nr==37u || nr==174u || nr==175u || nr==268u ||
@@ -58134,7 +58284,7 @@ fputws_done:
       break;
     }
     if (const char *subst = synthetic_proc_path(path)) path = subst;
-    else if (path && (!strncmp(path, "/proc/", 6) || !strcmp(path, "/proc"))) {
+    else if (path && (!strncmp(path, "/proc/", 6) || luna_streq(path, "/proc"))) {
       arm_set_errno(ctx, ENOENT);
       ret32(~0u);
       break;
@@ -58181,7 +58331,7 @@ fputws_done:
       break;
     }
     if (const char *subst = synthetic_proc_path(path)) path = subst;
-    else if (path && (!strncmp(path, "/proc/", 6) || !strcmp(path, "/proc"))) {
+    else if (path && (!strncmp(path, "/proc/", 6) || luna_streq(path, "/proc"))) {
       ret32(0);
       break;
     }
@@ -58407,7 +58557,7 @@ fputws_done:
      * outright. What must stay hidden is the *host's* /proc, and the synthesis
      * is what hides it: anything it does not cover is still refused, but with
      * the errno a missing path has rather than a bare zero. */
-    if (path && (!strncmp(path, "/proc/", 6) || !strcmp(path, "/proc"))) {
+    if (path && (!strncmp(path, "/proc/", 6) || luna_streq(path, "/proc"))) {
       const char *subst = synthetic_proc_path(path);
       if (!subst) {
         static int blocked = 0;
@@ -60891,7 +61041,7 @@ fputws_done:
     }
     /* luna_directory_open() refuses /proc so the guest never sees host process ids;
      * scandir has to answer the same way or the two disagree. */
-    if (!strncmp(path, "/proc/", 6) || !strcmp(path, "/proc")) {
+    if (!strncmp(path, "/proc/", 6) || luna_streq(path, "/proc")) {
       sd_fail(ENOENT);
       break;
     }
@@ -63675,6 +63825,36 @@ mbsrtowcs_done:
   case SVC_ATHERMAL_STATUS:
     ret32(0u /* ATHERMAL_STATUS_NONE */);
     break;
+  case SVC_ATHERMAL_REGISTER: {
+    /* int AThermal_registerThermalStatusListener(mgr[r0], cb[r1], data[r2]):
+     * 0 on success, EINVAL when this (callback, data) pair is already
+     * registered.  The platform service tells a new listener the current
+     * status as soon as it is added, and that status here is NONE. */
+    const std::pair<GuestVA, GuestVA> key(r1, r2);
+    if (!r1 || std::find(g_athermal_listeners.begin(), g_athermal_listeners.end(),
+                         key) != g_athermal_listeners.end()) {
+      ret32(EINVAL);
+      break;
+    }
+    g_athermal_listeners.push_back(key);
+    ret32(0);
+    (void)call_guest_cb64(ctx, r1, r2, 0u /* ATHERMAL_STATUS_NONE */, 0, 0, nullptr, 0);
+    ret32(0);
+    break;
+  }
+  case SVC_ATHERMAL_UNREGISTER: {
+    /* int AThermal_unregisterThermalStatusListener(mgr, cb, data): 0, or
+     * EINVAL for a pair that was never registered. */
+    auto it = std::find(g_athermal_listeners.begin(), g_athermal_listeners.end(),
+                        std::pair<GuestVA, GuestVA>(r1, r2));
+    if (it == g_athermal_listeners.end()) {
+      ret32(EINVAL);
+      break;
+    }
+    g_athermal_listeners.erase(it);
+    ret32(0);
+    break;
+  }
   case SVC_ATHERMAL_HEADROOM: {
     /* float AThermal_getThermalHeadroom(AThermalManager*, int forecastSeconds).
      * 1.0 means throttling is imminent; 0.0 means none is in sight, at
@@ -68502,7 +68682,7 @@ struct AudioCbIdentity {
      * is the suspect. */
     static const bool own_identity = [] {
       const char *e = LUNARIA_ENV("LUNARIA_AUDIO_CB_TID");
-      return !e || strcmp(e, "0") != 0;
+      return !e || !luna_streq(e, "0");
     }();
     if (!own_identity) return;
     if (ArmThread *t = audio_cb_thread(ctx)) {
@@ -69974,7 +70154,7 @@ static bool load_elf(ArmExecCtx &ctx, const char *path,
     const char *shstr = (const char *)(buf.data() + shdrs[ehdr->e_shstrndx].sh_offset);
     for (int i = 0; i < ehdr->e_shnum; ++i) {
       const char *sname = shstr + shdrs[i].sh_name;
-      if (shdrs[i].sh_type == SHT_PROGBITS && strcmp(sname, ".data") == 0) {
+      if (shdrs[i].sh_type == SHT_PROGBITS && luna_streq(sname, ".data")) {
         g_reloc_data_start = base_addr + shdrs[i].sh_addr;
         break;
       }
@@ -70047,7 +70227,7 @@ static bool load_elf(ArmExecCtx &ctx, const char *path,
     for(size_t i=0; i<dynsym_n; ++i) {
       const char *n=dynstr+dynsym[i].st_name;
       if(!n||!*n) continue;
-      if(strcmp(n,"JNI_OnLoad")==0 && dynsym[i].st_value)
+      if(luna_streq(n, "JNI_OnLoad") && dynsym[i].st_value)
         jni_onload_va = base_addr + dynsym[i].st_value;
       // Export defined symbols (non-UND, non-zero value)
       if(dynsym[i].st_shndx!=SHN_UNDEF && dynsym[i].st_value) {
@@ -70116,23 +70296,23 @@ static bool load_elf(ArmExecCtx &ctx, const char *path,
                                       ? definition.value : 0;
         // mono_jit_init_version: redirect to the idempotency wrapper that caches the first non-NULL domain so per-frame re-init.
         const char *mjiv_env = LUNARIA_ENV("LUNARIA_MJIV_WRAP");
-        bool mjiv_wrap = !mjiv_env || strcmp(mjiv_env, "0") != 0;
+        bool mjiv_wrap = !mjiv_env || !luna_streq(mjiv_env, "0");
         // LUNARIA_TRACE_EXC — redirect the two libmono exception.
         static const bool trace_exc = LUNARIA_ENV("LUNARIA_TRACE_EXC") != nullptr;
         if(trace_exc && guest_symbol != 0 &&
-            strcmp(sym,"mono_exception_from_name_msg")==0) {
+            luna_streq(sym, "mono_exception_from_name_msg")) {
           if(!g_exc_stub_from_name)
             g_exc_stub_from_name = build_exc_logger_stub(
                                      ctx, EXC_STUB_BASE, SVC_EXC_FROM_NAME, guest_symbol);
           tv = g_exc_stub_from_name;
         } else if(trace_exc && guest_symbol != 0 &&
-                  strcmp(sym,"mono_raise_exception")==0) {
+                  luna_streq(sym, "mono_raise_exception")) {
           if(!g_exc_stub_raise)
             g_exc_stub_raise = build_exc_logger_stub(
                                  ctx, EXC_STUB_BASE + 0x40u, SVC_EXC_RAISE, guest_symbol);
           tv = g_exc_stub_raise;
         } else if(guest_symbol != 0 &&
-                  strcmp(sym,"__cxa_throw")==0) {
+                  luna_streq(sym, "__cxa_throw")) {
           // Always-on: log which managed exception IL2CPP throws.
           uint32_t &stub = g_exc_stub_cxa_throw[guest_symbol];
           if(!stub)
@@ -70142,7 +70322,7 @@ static bool load_elf(ArmExecCtx &ctx, const char *path,
                                          SVC_EXC_CXA_THROW, guest_symbol);
           tv = stub;
         } else if(guest_symbol != 0 &&
-                  strcmp(sym,"mono_jit_init_version")==0 && mjiv_wrap) {
+                  luna_streq(sym, "mono_jit_init_version") && mjiv_wrap) {
           const uint32_t mdg = (uint32_t)ln64_export_address(LN64_EXPORT_ARM32, "mono_domain_get");
           tv = build_mjiv_stub(ctx, guest_symbol, mdg);
         } else if(guest_symbol != 0) {
@@ -71489,8 +71669,8 @@ static bool jni_class_name_eq(const std::string &a, const char *b) {
  * application libraries. Keep their JNI entrypoints callable and reflectable. */
 static uint32_t framework_native_svc(const char *klass,const char *method,const char *sig)
 {
-  if (jni_class_name_eq(klass,"android/os/Process") && !strcmp(method,"sendSignal") &&
-      (!sig || !strcmp(sig,"(II)V"))) return SVC_PROCESS_SEND_SIGNAL;
+  if (jni_class_name_eq(klass,"android/os/Process") && luna_streq(method, "sendSignal") &&
+      (!sig || luna_streq(sig, "(II)V"))) return SVC_PROCESS_SEND_SIGNAL;
   return 0;
 }
 
@@ -71741,6 +71921,264 @@ static int a64_il2cpp_symbols(const char *path) {
   fclose(fp);
   fprintf(stderr, "[il2cpp-syms] %zu methods from %llu assemblies -> %s\n",
           out.size(), (unsigned long long)nasm, path);
+  return 0;
+}
+
+/* The platform's Widevine plugin, vendor/lib64/mediadrm/libwvdrmengine.so, linked as the dynamic linker
+ * would: MediaDrm is a thin Java face over android::DrmFactory / android::DrmPlugin objects it exports. */
+static GuestVA g_drm_factory;
+static bool g_drm_factory_tried;
+
+static GuestVA drm_factory(ArmExecCtx &ctx) {
+  if (g_drm_factory_tried) return g_drm_factory;
+  g_drm_factory_tried = true;
+  const char *dir = std::getenv("LUNARIA_SYSLIB_DIR");
+  if (!dir) return 0;
+  char path[1024];
+  snprintf(path, sizeof path, "%s/android/vendor/lib64/mediadrm/libwvdrmengine.so", dir);
+  if (arm64_exec_load_library(path, 0)) return 0;
+  struct ln64_sym create;
+  if (!ln64_lookup_global("createDrmFactory", &create)) return 0;
+  GuestRet rv{};
+  call_guest_abi64(ctx, (GuestVA)create.value, nullptr, 0, 'J', &rv);
+  g_drm_factory = (GuestVA)rv.u;
+  return g_drm_factory;
+}
+
+/* The Itanium vtable of android::DrmFactory: slots 0 and 1 are the destructors, then the virtuals in
+ * declaration order -- isCryptoSchemeSupported, isContentTypeSupported, createDrmPlugin. */
+static uint64_t drm_factory_call(ArmExecCtx &ctx, GuestVA factory, int slot, const GuestArg *args, int n) {
+  GuestRet rv{};
+  const GuestVA vtable = (GuestVA)ctx.mem.read64(factory);
+  call_guest_abi64(ctx, (GuestVA)ctx.mem.read64((GuestVA)(vtable + 8u * (unsigned)slot)), args, n, 'J', &rv);
+  return rv.u;
+}
+
+/* On a device the plugin lives in the Widevine HAL service, which runs as media:mediadrm; its files under
+ * /data/vendor/mediadrm are that service's.  Calls into it here run with those credentials. */
+struct DrmServiceIdentity {
+  unsigned uid = 1013, gid = 1031;
+  DrmServiceIdentity() { luna_file_swap_credentials(&uid, &gid); }
+  ~DrmServiceIdentity() { luna_file_swap_credentials(&uid, &gid); }
+  DrmServiceIdentity(const DrmServiceIdentity &) = delete;
+  DrmServiceIdentity &operator=(const DrmServiceIdentity &) = delete;
+};
+
+/* MediaDrm.isCryptoSchemeSupported(uuid, mimeType): the plugin's own answer for the scheme and,
+ * when a mime type is given, for the content type as well. */
+extern "C" int arm_exec_drm_is_scheme_supported(const uint8_t uuid[16], const char *mime) {
+  if (!g_ctx || !g_ctx->is_arm64) return 0;
+  ArmLockGuard linker_and_guest;  /* linking the plugin and running it are one operation, as in dlopen */
+  DrmServiceIdentity service;
+  ArmExecCtx &ctx = *g_ctx;
+  const GuestVA factory = drm_factory(ctx);
+  if (!factory) return 0;
+  const GuestVA uuid_va = (GuestVA)arm_malloc(ctx, 16);
+  if (!uuid_va) return 0;
+  a64_guest_write(ctx.mem, uuid_va, uuid, 16);
+  GuestArg sa[2] = { guest_arg_j(factory), guest_arg_j(uuid_va) };
+  const bool scheme = (drm_factory_call(ctx, factory, 2, sa, 2) & 0xff) != 0;
+  if (!scheme || !mime || !*mime) return scheme;
+  struct ln64_sym str8;
+  if (!ln64_lookup_global("_ZN7android7String8C1EPKc", &str8)) return 0;
+  const GuestVA obj = (GuestVA)arm_malloc(ctx, 16);
+  const size_t len = std::strlen(mime) + 1;
+  const GuestVA text = (GuestVA)arm_malloc(ctx, (uint32_t)len);
+  if (!obj || !text) return 0;
+  a64_guest_write(ctx.mem, text, mime, len);
+  GuestArg ca[2] = { guest_arg_j(obj), guest_arg_j(text) };
+  GuestRet rv{};
+  call_guest_abi64(ctx, (GuestVA)str8.value, ca, 2, 'J', &rv);
+  GuestArg ta[2] = { guest_arg_j(factory), guest_arg_j(obj) };
+  return (drm_factory_call(ctx, factory, 3, ta, 2) & 0xff) != 0;
+}
+
+/* ---- Calling the plugin's android::DrmPlugin methods from the host ----------------------------
+ * The plugin takes libutils objects: Vector<uint8_t> (a VectorImpl with the plugin's own vtable),
+ * String8 (one pointer to refcounted text) and KeyedVector.  They are built and read with libutils'
+ * real exports, so the layout is whatever the platform build uses.  Methods are called by their
+ * exported names rather than vtable slots. */
+static GuestVA drm_vec_new(ArmExecCtx &ctx, const uint8_t *data, size_t n) {
+  struct ln64_sym ctor, append, vt;
+  if (!ln64_lookup_global("_ZN7android10VectorImplC2Emj", &ctor) ||
+      !ln64_lookup_global("_ZN7android10VectorImpl11appendArrayEPKvm", &append) ||
+      !ln64_lookup_global("_ZTVN7android6VectorIhEE", &vt)) return 0;
+  const GuestVA obj = (GuestVA)arm_malloc(ctx, 48);
+  if (!obj) return 0;
+  GuestRet rv{};
+  GuestArg ca[3] = { guest_arg_j(obj), guest_arg_j(1), guest_arg_j(0) };
+  call_guest_abi64(ctx, (GuestVA)ctor.value, ca, 3, 'J', &rv);
+  ctx.mem.write64(obj, vt.value + 16);          /* Vector<uint8_t>'s vptr: past offset-to-top and typeinfo */
+  if (n) {
+    const GuestVA buf = (GuestVA)arm_malloc(ctx, (uint32_t)n);
+    if (!buf) return 0;
+    a64_guest_write(ctx.mem, buf, data, n);
+    GuestArg aa[3] = { guest_arg_j(obj), guest_arg_j(buf), guest_arg_j(n) };
+    call_guest_abi64(ctx, (GuestVA)append.value, aa, 3, 'J', &rv);
+    arm_free(ctx, (uint32_t)buf);
+  }
+  return obj;
+}
+
+static void drm_vec_free(ArmExecCtx &ctx, GuestVA obj) {
+  struct ln64_sym dtor;
+  if (!obj || !ln64_lookup_global("_ZN7android10VectorImplD2Ev", &dtor)) return;
+  GuestRet rv{};
+  GuestArg da[1] = { guest_arg_j(obj) };
+  call_guest_abi64(ctx, (GuestVA)dtor.value, da, 1, 'J', &rv);
+  arm_free(ctx, (uint32_t)obj);
+}
+
+/* An empty KeyedVector<String8, String8> const&: the plugin only reads it, through inline accessors,
+ * so a constructed-empty SortedVectorImpl with its item size is the whole object. */
+static GuestVA drm_empty_keyed_vector(ArmExecCtx &ctx) {
+  struct ln64_sym ctor, vt;
+  if (!ln64_lookup_global("_ZN7android16SortedVectorImplC2Emj", &ctor) ||
+      !ln64_lookup_global("_ZTVN7android16SortedVectorImplE", &vt)) return 0;
+  const GuestVA obj = (GuestVA)arm_malloc(ctx, 48);
+  if (!obj) return 0;
+  GuestRet rv{};
+  GuestArg ca[3] = { guest_arg_j(obj), guest_arg_j(16), guest_arg_j(0) };
+  call_guest_abi64(ctx, (GuestVA)ctor.value, ca, 3, 'J', &rv);
+  ctx.mem.write64(obj, vt.value + 16);
+  return obj;
+}
+
+static GuestVA drm_str8_new(ArmExecCtx &ctx, const char *text) {
+  struct ln64_sym ctor;
+  const GuestVA obj = (GuestVA)arm_malloc(ctx, 16);
+  if (!obj) return 0;
+  GuestRet rv{};
+  if (text) {
+    if (!ln64_lookup_global("_ZN7android7String8C1EPKc", &ctor)) return 0;
+    const size_t len = std::strlen(text) + 1;
+    const GuestVA buf = (GuestVA)arm_malloc(ctx, (uint32_t)len);
+    if (!buf) return 0;
+    a64_guest_write(ctx.mem, buf, text, len);
+    GuestArg ca[2] = { guest_arg_j(obj), guest_arg_j(buf) };
+    call_guest_abi64(ctx, (GuestVA)ctor.value, ca, 2, 'J', &rv);
+    arm_free(ctx, (uint32_t)buf);
+  } else {
+    if (!ln64_lookup_global("_ZN7android7String8C2Ev", &ctor)) return 0;
+    GuestArg ca[1] = { guest_arg_j(obj) };
+    call_guest_abi64(ctx, (GuestVA)ctor.value, ca, 1, 'J', &rv);
+  }
+  return obj;
+}
+
+static void drm_str8_free(ArmExecCtx &ctx, GuestVA obj) {
+  struct ln64_sym dtor;
+  if (!obj || !ln64_lookup_global("_ZN7android7String8D1Ev", &dtor)) return;
+  GuestRet rv{};
+  GuestArg da[1] = { guest_arg_j(obj) };
+  call_guest_abi64(ctx, (GuestVA)dtor.value, da, 1, 'J', &rv);
+  arm_free(ctx, (uint32_t)obj);
+}
+
+
+extern "C" int arm_exec_drm_open(const uint8_t uuid[16], uint64_t *plugin) {
+  if (!g_ctx || !g_ctx->is_arm64) return -1;
+  ArmLockGuard linker_and_guest;
+  DrmServiceIdentity service;
+  ArmExecCtx &ctx = *g_ctx;
+  const GuestVA factory = drm_factory(ctx);
+  struct ln64_sym create;
+  if (!factory || !ln64_lookup_global("_ZN5wvdrm12WVDrmFactory15createDrmPluginEPKhPPN7android9DrmPluginE", &create))
+    return -1;
+  const GuestVA uuid_va = (GuestVA)arm_malloc(ctx, 16);
+  const GuestVA cell = (GuestVA)arm_malloc(ctx, 8);
+  if (!uuid_va || !cell) return -1;
+  a64_guest_write(ctx.mem, uuid_va, uuid, 16);
+  ctx.mem.write64(cell, 0);
+  GuestArg ca[3] = { guest_arg_j(factory), guest_arg_j(uuid_va), guest_arg_j(cell) };
+  GuestRet rv{};
+  call_guest_abi64(ctx, (GuestVA)create.value, ca, 3, 'J', &rv);
+  *plugin = ctx.mem.read64(cell);
+  arm_free(ctx, (uint32_t)uuid_va);
+  arm_free(ctx, (uint32_t)cell);
+  return (int32_t)rv.u == 0 && *plugin ? 0 : -1;
+}
+
+extern "C" void arm_exec_drm_close(uint64_t plugin) {
+  if (!g_ctx || !plugin) return;
+  ArmLockGuard guest;
+  DrmServiceIdentity service;
+  ArmExecCtx &ctx = *g_ctx;
+  GuestRet rv{};
+  GuestArg da[1] = { guest_arg_j(plugin) };
+  const GuestVA vtable = (GuestVA)ctx.mem.read64((GuestVA)plugin);
+  call_guest_abi64(ctx, (GuestVA)ctx.mem.read64((GuestVA)(vtable + 8)), da, 1, 'J', &rv);  /* deleting destructor */
+}
+
+/* Call `sym` (an exported WVDrmPlugin member) on `plugin`; returns its status_t. */
+extern "C" int arm_exec_drm_invoke(uint64_t plugin, const char *sym, struct drm_arg *args, int nargs) {
+  if (!g_ctx || !g_ctx->is_arm64 || nargs > 8) return -1;
+  ArmLockGuard guest;
+  DrmServiceIdentity service;
+  ArmExecCtx &ctx = *g_ctx;
+  struct ln64_sym fn;
+  if (!ln64_lookup_global(sym, &fn)) {
+    fprintf(stderr, "[drm] plugin has no %s\n", sym);
+    return -1;
+  }
+  GuestArg ga[10];
+  GuestVA temp[8] = {};
+  ga[0] = guest_arg_j(plugin);
+  for (int k = 0; k < nargs; ++k) {
+    const drm_arg &a = args[k];
+    switch (a.kind) {
+    case 's': temp[k] = drm_str8_new(ctx, a.s); break;
+    case 'S': temp[k] = drm_str8_new(ctx, nullptr); break;
+    case 'v': temp[k] = drm_vec_new(ctx, a.p, a.n); break;
+    case 'V': temp[k] = drm_vec_new(ctx, nullptr, 0); break;
+    case 'k': temp[k] = drm_empty_keyed_vector(ctx); break;
+    case 'I': case 'z': temp[k] = (GuestVA)arm_malloc(ctx, 8); if (temp[k]) ctx.mem.write64(temp[k], 0); break;
+    case 'i': ga[k + 1] = guest_arg_j((uint64_t)(int64_t)a.i); continue;
+    default: return -1;
+    }
+    ga[k + 1] = guest_arg_j(temp[k]);
+  }
+  GuestRet rv{};
+  call_guest_abi64(ctx, (GuestVA)fn.value, ga, nargs + 1, 'J', &rv);
+  const int status = (int32_t)rv.u;
+  for (int k = 0; k < nargs; ++k) {
+    const drm_arg &a = args[k];
+    if (!temp[k]) continue;
+    switch (a.kind) {
+    case 'V': {
+      const size_t n = (size_t)ctx.mem.read64(temp[k] + 16);
+      const GuestVA data = (GuestVA)ctx.mem.read64(temp[k] + 8);
+      uint8_t *buf = (uint8_t *)malloc(n ? n : 1);
+      if (buf && n) a64_guest_read(ctx.mem, buf, data, n);
+      *a.out = buf;
+      *a.outn = buf ? n : 0;
+      drm_vec_free(ctx, temp[k]);
+      break;
+    }
+    case 'v': drm_vec_free(ctx, temp[k]); break;
+    case 'k': arm_free(ctx, (uint32_t)temp[k]); break;
+    case 'S': {
+      const GuestVA text = (GuestVA)ctx.mem.read64(temp[k]);
+      snprintf(a.sout, a.smax, "%s", text ? ctx.mem.cstr(text) : "");
+      drm_str8_free(ctx, temp[k]);
+      break;
+    }
+    case 's': drm_str8_free(ctx, temp[k]); break;
+    case 'I': *a.iout = (int32_t)ctx.mem.read32(temp[k]); arm_free(ctx, (uint32_t)temp[k]); break;
+    case 'z': *a.iout = (ctx.mem.read32(temp[k]) & 0xff) != 0; arm_free(ctx, (uint32_t)temp[k]); break;
+    }
+  }
+  return status;
+}
+
+/* Touch /tmp/lunaria-wv-probe at a quiet moment to log what the plugin says about Widevine. */
+extern "C" int arm_exec_wv_probe(void) {
+  static const uint8_t widevine[16] = {0xed,0xef,0x8b,0xa9,0x79,0xd6,0x4a,0xce,
+                                       0xa3,0xc8,0x27,0xdc,0xd5,0x1d,0x21,0xed};
+  if (!g_ctx || !g_ctx->is_arm64) return -1;
+  fprintf(stderr, "[wv-probe] Widevine=%d video/mp4=%d\n",
+          arm_exec_drm_is_scheme_supported(widevine, nullptr),
+          arm_exec_drm_is_scheme_supported(widevine, "video/mp4"));
   return 0;
 }
 
@@ -73544,7 +73982,7 @@ static std::atomic<GuestVA> g_uxcsv_reader_vptr;
 static void a64_install_code_hooks(ArmExecCtx &ctx) {
   static const bool enabled = [] {
     const char *e = LUNARIA_ENV("LUNARIA_CODE_HOOKS");
-    return e && !strcmp(e, "1");
+    return e && luna_streq(e, "1");
   }();
   /* Cross Worlds enables this when preparing the APK. Keep its two hooks
    * independent of the experimental hooks so notices cannot accumulate just
@@ -73576,7 +74014,7 @@ static void a64_install_code_hooks(ArmExecCtx &ctx) {
    * has not been ruled out. */
   static const bool short_hooks = [] {
     const char *e = LUNARIA_ENV("LUNARIA_CODE_HOOKS_SHORT");
-    return !(e && !strcmp(e, "0"));   /* on unless LUNARIA_CODE_HOOKS_SHORT=0 */
+    return !(e && luna_streq(e, "0"));   /* on unless LUNARIA_CODE_HOOKS_SHORT=0 */
   }();
   /* LUNARIA_CODE_HOOKS_SKIP=name,name: leave these symbols (substring match)
    * on the guest's own implementation, to measure one hook at a time. */
@@ -73954,6 +74392,21 @@ public:
    * guest PC.  dynarmic demotes an *instruction* the first time its host
    * access faults and never promotes it again, so a single unmapped page
    * touched once can cost every later execution of a hot load. */
+  /* LUNARIA_A64_RWATCH=<hex lo>-<hex hi>: report the pc of every guest load that overlaps the range.
+   * Loads reach these callbacks only with fastmem off (LUNARIA_A64_FASTMEM=0). */
+  void rwatch(uint64_t va, size_t len) {
+    static uint64_t lo = 0, hi = 0;
+    static const bool on = [] {
+      const char *e = LUNARIA_ENV("LUNARIA_A64_RWATCH");
+      return e && sscanf(e, "%llx-%llx", (unsigned long long *)&lo, (unsigned long long *)&hi) == 2;
+    }();
+    if (!on || va + len <= lo || va >= hi || !g_rwatch_armed.load(std::memory_order_relaxed)) return;
+    const uint64_t pc = cur_pc();
+    const uint64_t base = a64_module_base_for(pc);
+    fprintf(stderr, "[a64-rwatch] load va=0x%llx size=%zu pc=0x%llx image+0x%llx tid=%u\n",
+            (unsigned long long)va, len, (unsigned long long)pc,
+            (unsigned long long)(base ? pc - base : 0), g_current_tid);
+  }
   static void mem_cb_seen_at(uint64_t va, uint64_t pc) {
     static const bool trace = LUNARIA_ENV("LUNARIA_TRACE_FASTMEM") != nullptr;
     if (!trace || !va) return;
@@ -74094,11 +74547,13 @@ public:
   }
   uint8_t  MemoryRead8 (uint64_t va) override {
     mem_cb_seen_at(va, cur_pc());
+    rwatch(va, 1);
     if (guest_fault(va, 1, false)) return 0;
     return *ctx->mem.ptr((GuestVA)va);
   }
   uint16_t MemoryRead16(uint64_t va) override {
     mem_cb_seen_at(va, cur_pc());
+    rwatch(va, 2);
     if (guest_fault(va, 2, false)) return 0;
     uint16_t v;
     std::memcpy(&v, ctx->mem.ptr((GuestVA)va), 2);
@@ -74106,11 +74561,13 @@ public:
   }
   uint32_t MemoryRead32(uint64_t va) override {
     mem_cb_seen_at(va, cur_pc());
+    rwatch(va, 4);
     if (guest_fault(va, 4, false)) return 0;
     return ctx->mem.read32((GuestVA)va);
   }
   uint64_t MemoryRead64(uint64_t va) override {
     mem_cb_seen_at(va, cur_pc());
+    rwatch(va, 8);
     if (guest_fault(va, 8, false)) return 0;
     uint64_t v;
     std::memcpy(&v, ctx->mem.ptr((GuestVA)va), 8);
@@ -74693,9 +75150,14 @@ public:
 #pragma GCC diagnostic ignored "-Wformat-security"
         auto add = [&](const char *fmt, auto... a) { snprintf(tmp, sizeof tmp, fmt, a...); rep += tmp; };
 #pragma GCC diagnostic pop
+        if (const char *rn = LUNARIA_ENV("LUNARIA_A64_RWATCH_NTH")) {
+          const unsigned n = (unsigned)strtoul(rn, nullptr, 0);
+          const unsigned hit = g_rwatch_hits.fetch_add(1, std::memory_order_relaxed) + 1;
+          g_rwatch_armed.store(hit >= n, std::memory_order_relaxed);
+        }
         if (LUNARIA_ENV("LUNARIA_A64_BP_LOG")) {   /* one short line per pass */
           add("[a64-bp] bp#%d pc=0x%llx tid=%u", bp_index, (unsigned long long)pc, g_current_tid);
-          for (int r = 0; r < 8; ++r) add(" x%d=%llx", r, (unsigned long long)jit64->GetRegister(r));
+          for (int r = 0; r < 16; ++r) add(" x%d=%llx", r, (unsigned long long)jit64->GetRegister(r));
           add(" x29=%llx x30=%llx sp=%llx", (unsigned long long)jit64->GetRegister(29), (unsigned long long)jit64->GetRegister(30),
               (unsigned long long)jit64->GetSP());
           /* LUNARIA_A64_BP_PEEK=<reg>:<hex off>,<hex off>...: the 8-byte words at those offsets from a register. */
@@ -75816,7 +76278,7 @@ public:
        * FetchRow millions of times. */
       static const bool trace_csv = [] {
         const char *value = LUNARIA_ENV("LUNARIA_TRACE_UXCSV");
-        return value && !strcmp(value, "1");
+        return value && luna_streq(value, "1");
       }();
       static std::atomic<uint64_t> n_call{0}, n_shape{0}, n_src{0},
              n_parse{0},
@@ -76808,7 +77270,7 @@ a64_hooks_done:
        * is installed) — the guest's own ReadCompressedInfo still runs
        * right after this, unmodified.  This is the one label the SVC
        * dispatcher itself acts on instead of only logging. */
-      if (g_detour_names[n] && !strcmp(g_detour_names[n], "stb_vorbis_open_info"))
+      if (g_detour_names[n] && luna_streq(g_detour_names[n], "stb_vorbis_open_info"))
         stbv_on_read_compressed_info(*ctx, jit64->GetRegister(0),
                                      jit64->GetRegister(1),
                                      (uint32_t)jit64->GetRegister(2));
@@ -77354,8 +77816,8 @@ a64_hooks_done:
     if (const char *want = LUNARIA_ENV("LUNARIA_TRACE_SVC_RET")) {
       /* "eventfd": follow whichever thread called epoll_create or eventfd last. */
       if (svc_no == SVC_EVENTFD || svc_no == SVC_NET_EPOLL_CREATE) g_svc_ret_follow_tid = g_current_tid;
-      if (!strcmp(want, "all") ||
-          (!strcmp(want, "eventfd") && g_svc_ret_follow_tid == (uint32_t)g_current_tid) ||
+      if (luna_streq(want, "all") ||
+          (luna_streq(want, "eventfd") && g_svc_ret_follow_tid == (uint32_t)g_current_tid) ||
           (want[0] >= '0' && want[0] <= '9' && (unsigned)atoi(want) == (unsigned)g_current_tid)) {
         /* LUNARIA_TRACE_SVC_RET_NAMES=a,b,c keeps only calls with those names. */
         if (const char *names = LUNARIA_ENV("LUNARIA_TRACE_SVC_RET_NAMES")) {
@@ -78899,7 +79361,7 @@ static void slice_report(void) {
         const uint32_t no = top_svc[i].second;
         const char *nm = svc_symbol_name(no);
         char buf[24];
-        if (!nm || !strcmp(nm, "?")) {
+        if (!nm || luna_streq(nm, "?")) {
           snprintf(buf, sizeof buf, "svc%u", no);
           nm = buf;
         }
@@ -82651,11 +83113,11 @@ static bool load_elf64(ArmExecCtx &ctx, const char *path,
         if (!syms[k].st_value || !syms[k].st_name) continue;
         const char *name = names + syms[k].st_name;
         const GuestVA va = guest_base + syms[k].st_value;
-        if (!strcmp(name, "_Z10__init_tlsP18pthread_internal_t"))
+        if (luna_streq(name, "_Z10__init_tlsP18pthread_internal_t"))
           bionic_init_tls_va = va;
-        else if (!strcmp(name, "_Z13__init_threadP18pthread_internal_t"))
+        else if (luna_streq(name, "_Z13__init_threadP18pthread_internal_t"))
           bionic_init_thread_va = va;
-        else if (!strcmp(name, "_Z22__pthread_internal_addP18pthread_internal_t"))
+        else if (luna_streq(name, "_Z22__pthread_internal_addP18pthread_internal_t"))
           bionic_thread_add_va = va;
       }
     }
@@ -82795,7 +83257,7 @@ static bool load_elf64(ArmExecCtx &ctx, const char *path,
     for (size_t i = 0; i < dynsym_n; ++i) {
       const char *n = dynstr + dynsym[i].st_name;
       if (!n || !*n) continue;
-      if (strcmp(n, "JNI_OnLoad") == 0 && dynsym[i].st_value)
+      if (luna_streq(n, "JNI_OnLoad") && dynsym[i].st_value)
         jni_onload_va = guest_base + dynsym[i].st_value;
       if (dynsym[i].st_shndx != SHN_UNDEF && dynsym[i].st_value) {
         /* A pure-code image is not a process-global libc.  Keep its
@@ -82971,7 +83433,7 @@ static bool load_elf64(ArmExecCtx &ctx, const char *path,
            * TLS/heap/stdio state as bionic-private structures.
            * Keep direct intra-image calls untouched; only ELF
            * interposable slots can be redirected correctly. */
-          if (pure_libc_image && !g_bionic_pthread_exit && !strcmp(sname, "pthread_exit"))
+          if (pure_libc_image && !g_bionic_pthread_exit && luna_streq(sname, "pthread_exit"))
             g_bionic_pthread_exit = sym_va;   /* bionic's own definition, see SVC_PTHREAD_EXIT */
           if (pure_libc_image &&
               (rt == R_AARCH64_JUMP_SLOT || rt == R_AARCH64_GLOB_DAT) &&
@@ -83104,7 +83566,7 @@ static bool load_elf64(ArmExecCtx &ctx, const char *path,
           uint64_t val = sym_va + (uint64_t)(int64_t)rela.r_addend;
           std::memcpy(ctx.mem.ptr(ro), &val, 8);
           applied_got_relocs.push_back({ro, val, sname ? sname : ""});
-          if (!strcmp(sname, "__libc_init"))
+          if (luna_streq(sname, "__libc_init"))
             fprintf(stderr, "[elf-bind] %s: __libc_init slot=0x%x -> 0x%llx\n",
                     path, ro, (unsigned long long)val);
           break;
@@ -83311,14 +83773,14 @@ static bool load_elf64(ArmExecCtx &ctx, const char *path,
    * front end when both linker entry points were bound to guest code. */
   if (dynsym && dynstr && syslib_len &&
       !strncmp(path, syslib_dir, syslib_len) && path[syslib_len] == '/' &&
-      !strcmp(image_name, "libdl.so") &&
+      luna_streq(image_name, "libdl.so") &&
       g_guest_provider.count("__loader_dlopen") &&
       g_guest_provider.count("__loader_android_dlopen_ext")) {
     for (size_t i = 0; i < dynsym_n; ++i) {
       if (dynsym[i].st_shndx == SHN_UNDEF || !dynsym[i].st_value ||
           ELF64_ST_TYPE(dynsym[i].st_info) != STT_FUNC) continue;
       const char *name = dynstr + dynsym[i].st_name;
-      if (!strcmp(name, "dlopen") || !strcmp(name, "android_dlopen_ext"))
+      if (luna_streq(name, "dlopen") || luna_streq(name, "android_dlopen_ext"))
         g_guest_provider[name] = guest_base + dynsym[i].st_value;
     }
   }
@@ -83680,6 +84142,10 @@ static bool dvm_call_guest_native(const char *klass, const char *method,
     if (first)
       fprintf(stderr, "[dvm] native %s.%s%s -> 0x%llx (%d args)\n",
               klass, method, sig, (unsigned long long)fn, ng - 2);
+    if (getenv("TMPM") && luna_streq(method, "setApplicationProtocols") && nargs >= 1) {
+      uint64_t ssl = (uint64_t)args[0].j; const uint64_t *q = (const uint64_t *)g_ctx->mem.ptr((GuestVA)ssl);
+      fprintf(stderr, "[tmpm] alpn ssl=%llx cfg=%llx tid=%u\n", (unsigned long long)ssl, q ? (unsigned long long)q[1] : 0ull, g_current_tid);
+    }
     /* LUNARIA_TRACE_NATIVE=<substring>: every call of the natives whose name contains it. */
     static const char *const watch = LUNARIA_ENV("LUNARIA_TRACE_NATIVE");
     if (watch && *watch && key.find(watch) != std::string::npos)
@@ -83719,7 +84185,7 @@ static bool dvm_call_guest_native(const char *klass, const char *method,
    * Start that thread's diagnostic window at the JNI boundary so the dump
    * contains only Android/libc observations used by this invocation, not
    * hundreds of unrelated UE calls made earlier on the same DVM worker. */
-  if (!strcmp(klass, "nmss/app/NmssSa") && !strcmp(method, "nmssNativeRun") &&
+  if (luna_streq(klass, "nmss/app/NmssSa") && luna_streq(method, "nmssNativeRun") &&
       g_current_tid < THREAD_TID_MAX) {
     memset(g_svc_ring_by_tid[g_current_tid], 0,
            sizeof g_svc_ring_by_tid[g_current_tid]);
@@ -83738,8 +84204,8 @@ static bool dvm_call_guest_native(const char *klass, const char *method,
         jvm->native.ReleaseStringUTFChars(env, str, config);
     }
   }
-  if (!strcmp(klass, "nmss/app/NmssSa") &&
-      !strcmp(method, "nmssSetId") && nargs >= 2) {
+  if (luna_streq(klass, "nmss/app/NmssSa") &&
+      luna_streq(method, "nmssSetId") && nargs >= 2) {
     /* The identifiers the security module keys its stored state with: Android ID and
      * advertising ID.  They arrive asynchronously (the advertising ID from GMS), so the
      * moment they arrive relative to the module reading its state is part of what it sees. */
@@ -83755,8 +84221,8 @@ static bool dvm_call_guest_native(const char *klass, const char *method,
     }
     fprintf(stderr, " tid=%u\n", g_current_tid);
   }
-  if (!strcmp(klass, "nmss/app/NmssSa") &&
-      !strcmp(method, "nmssNativeInit") && nargs >= 8) {
+  if (luna_streq(klass, "nmss/app/NmssSa") &&
+      luna_streq(method, "nmssNativeInit") && nargs >= 8) {
     /* Keep this at the Java/native boundary.  The later shell command is
      * assembled entirely inside the guest, so logging getenv() there
      * only proves what Lunaria knows, not what Java actually supplied to
@@ -83778,13 +84244,13 @@ static bool dvm_call_guest_native(const char *klass, const char *method,
   }
   const bool trace_download =
     LUNARIA_ENV("LUNARIA_TRACE_DOWNLOAD_CB") &&
-    !strcmp(klass, "com/unity3d/player/UnityWebRequest") &&
-    !strcmp(method, "downloadCallback");
+    luna_streq(klass, "com/unity3d/player/UnityWebRequest") &&
+    luna_streq(method, "downloadCallback");
   if (LUNARIA_ENV("LUNARIA_HTTP_DIAG") &&
-      !strcmp(klass, "com/unity3d/player/UnityWebRequest") &&
-      (!strcmp(method, "errorCallback") ||
-       !strcmp(method, "responseCodeCallback") ||
-       !strcmp(method, "contentLengthCallback")))
+      luna_streq(klass, "com/unity3d/player/UnityWebRequest") &&
+      (luna_streq(method, "errorCallback") ||
+       luna_streq(method, "responseCodeCallback") ||
+       luna_streq(method, "contentLengthCallback")))
     fprintf(stderr, "[http-diag] callback %s value=%d tid=%u\n",
             method, nargs >= 2 ? args[1].i : -1, g_current_tid);
   const auto download_start = trace_download
@@ -84003,7 +84469,13 @@ static bool dvm_load_guest_library(const char *name) {
       return false;
     }
     fprintf(stderr, "[dvm] System.load(%s)\n", name);
-    if (guest_library_present(path.c_str())) return true;
+    /* ART calls JNI_OnLoad on the first load by a class loader even when the
+     * library is already mapped as another library's DT_NEEDED (fbjni is: its
+     * JNI_OnLoad registers NativeRunnable.run and the other fbjni natives).
+     * The linker records that per module (ln64_java_load_begin), so only the
+     * platform libraries, which have no JNI_OnLoad, are finished here. */
+    const char *leaf = strrchr(path.c_str(), '/');
+    if (guest_platform_library_name(leaf ? leaf + 1 : path.c_str())) return true;
   } else {
     if (g_main_lib_dir.empty()) return false;
     std::string soname(name);
@@ -84754,10 +85226,16 @@ extern "C" int arm64_exec_load_library(const char *path, uint64_t base_addr) {
    * main JIT exists, constructors and JNI_OnLoad must use the independent
    * callback JIT regardless of the immediate caller's SVC state. */
   const bool via_cb = (g_ctx->jit64 != nullptr);
-  if (!link_guest_library(*g_ctx, path, base_addr, &onload_va, via_cb)) return -1;
+  if (!link_guest_library(*g_ctx, path, base_addr, &onload_va, via_cb)) {
+    fprintf(stderr, "[arm64] %s: link failed\n", path);
+    return -1;
+  }
   ln64_module *module = ln64_module_by_path(path);
   int cached = 0;
-  if (module && !ln64_java_load_begin(module, &cached)) return cached;
+  if (module && !ln64_java_load_begin(module, &cached)) {
+    fprintf(stderr, "[arm64] %s: JNI_OnLoad already reported to the VM (version 0x%x)\n", path, cached);
+    return cached;
+  }
   if (!onload_va) {
     fprintf(stderr, "[arm64] %s: no JNI_OnLoad, skipping\n", path);
     ln64_java_load_end(module, 0);

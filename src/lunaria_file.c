@@ -244,6 +244,19 @@ void luna_file_set_mac(luna_file_mac_check check)
   mac_check=check;
   sym_leave();
 }
+/* Run as another principal for a while (a call into an in-process service that is a separate
+ * process on a device): installs uid/gid and returns the ones they replace. */
+void luna_file_swap_credentials(unsigned *uid,unsigned *gid)
+{
+  sym_enter();
+  verdicts_changed();
+  const unsigned old_uid=file_uid,old_gid=file_gid;
+  file_uid=*uid;
+  file_gid=*gid;
+  *uid=old_uid;
+  *gid=old_gid;
+  sym_leave();
+}
 void luna_file_set_credentials(unsigned uid,unsigned gid,luna_file_inode_mapper mapper)
 {
   sym_enter();
@@ -322,6 +335,27 @@ static int sym_check_permission(const char *path,int mode,luna_file_info *info)
   if (((unsigned)mode&bits)==(unsigned)mode && !(mac_check && mac_check(path,mode))) return 0;
   errno=EACCES;
   return -1;
+}
+/* The guest's filesystem lives in a directory of the host's.  The host directories above it are
+ * plumbing, not part of the guest's tree, so a walk to something inside the guest root does not
+ * ask the guest principal for search permission on them. */
+static char namespace_root[SYM_PATH];
+void luna_file_set_namespace_root(const char *root)
+{
+  sym_enter();
+  verdicts_changed();
+  snprintf(namespace_root,sizeof namespace_root,"%s",root ? root : "");
+  sym_leave();
+}
+static int sym_above_namespace(const char *prefix)
+{
+  const size_t n=strlen(prefix),r=strlen(namespace_root);
+  return r>n && !strncmp(namespace_root,prefix,n) && (n==1 || namespace_root[n]=='/');
+}
+static int sym_inside_namespace(const char *path)
+{
+  const size_t r=strlen(namespace_root);
+  return r && !strncmp(path,namespace_root,r) && (!path[r] || path[r]=='/');
 }
 static int sym_permission_uncached(const char *path,int mode,int directory);
 static int sym_permission(const char *path,int mode,int directory)
@@ -632,7 +666,7 @@ static int sym_resolve(const char *path,char *out,size_t cap,int follow)
       if (sym_copy(prefix,sizeof prefix,path)) return -1;
       for (size_t i=1; prefix[i]; ++i) if (prefix[i]=='/' && prefix[i-1]!='/') {
           prefix[i]=0;
-          int r=sym_permission(prefix,1,1);
+          int r=sym_above_namespace(prefix) && sym_inside_namespace(path) ? 0 : sym_permission(prefix,1,1);
           prefix[i]='/';
           if (r) return -1;
         }
@@ -660,7 +694,8 @@ restart:
     }
     int link=sym_probe(prefix,metadata,target);
     if (link<0) return -1;
-    if (!link && work[i] && sym_permission(prefix,1,1)) return -1;
+    if (!link && work[i] && !(sym_above_namespace(prefix) && sym_inside_namespace(path)) &&
+        sym_permission(prefix,1,1)) return -1;
     if (link && (follow || work[i])) {
       if (++hops>40) {
         errno=ELOOP;
@@ -1403,6 +1438,9 @@ static const struct {
   {"data/user_de/0",0771,1000,1000},{"data/app",0771,1000,1000},
   {"data/local",0751,0,0},{"data/local/tmp",0771,2000,2000},
   {"data/misc",01771,1000,9998},{"data/system",0775,1000,1000},
+  /* Created by init: the Widevine HAL's .rc does `mkdir /data/vendor/mediadrm 0770 media mediadrm`, and the
+   * plugin, which runs in the app process here, keeps its keybox and provisioning state below it. */
+  {"data/vendor",0771,0,0},{"data/vendor/mediadrm",0770,1013,1031},
   /* The read-only platform: root's, with /system/bin in the shell group. */
   {"system",0755,0,0},{"system/bin",0755,0,2000},{"system/usr",0755,0,0},
   {"system/app",0755,0,0},{"system/priv-app",0755,0,0},{"system/framework",0755,0,0},
@@ -1479,6 +1517,13 @@ int luna_android_fs_inode(const char *path,luna_file_info *info)
     info->uid=android_fs_files[i].uid;
     info->gid=android_fs_files[i].gid;
     info->mode=(info->mode&~07777u)|android_fs_files[i].mode;
+    luna_android_platform_device(path,info);
+    return 1;
+  }
+  /* What the Widevine HAL service creates below its init-made directory belongs to the service. */
+  if (!strncmp(path,"/data/vendor/mediadrm/",22)) {
+    info->uid=1013;
+    info->gid=1031;
     luna_android_platform_device(path,info);
     return 1;
   }

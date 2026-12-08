@@ -652,8 +652,8 @@ static bool x_uset_contains_set(struct dvm *vm, dvm_ref self, const union dvm_va
       if (uset_contains(s, c)) ++inside;
   free(cps);
   free(tmp.r);
-  if (!strcmp(name, "containsAll")) RETI(inside == total);
-  if (!strcmp(name, "containsNone")) RETI(inside == 0);
+  if (dvm_streq(name,"containsAll")) RETI(inside == total);
+  if (dvm_streq(name,"containsNone")) RETI(inside == 0);
   RETI(inside > 0);   /* containsSome */
 }
 
@@ -669,11 +669,11 @@ static bool x_uset_mutate(struct dvm *vm, dvm_ref self, const union dvm_value *a
   const bool one = !strcmp(sig, "(I)Landroid/icu/text/UnicodeSet;");
   const bool set = strstr(sig, "(Landroid/icu/text/UnicodeSet;)") != NULL;
   const bool cs = strstr(sig, "(Ljava/lang/CharSequence;)") != NULL;
-  if (!strcmp(name, "complement") && !one && !two && !set && !cs) {
+  if (dvm_streq(name,"complement") && !one && !two && !set && !cs) {
     ok = uset_complement(s);
-  } else if (!strcmp(name, "clear")) {
+  } else if (dvm_streq(name,"clear")) {
     s->n = 0;
-  } else if (!strcmp(name, "set")) {
+  } else if (dvm_streq(name,"set")) {
     s->n = 0;
     ok = uset_add_range(s, ARG(0).i, ARG(1).i);
   } else if (one || two) {
@@ -685,10 +685,10 @@ static bool x_uset_mutate(struct dvm *vm, dvm_ref self, const union dvm_value *a
     struct uset r = { 0 };
     ok = uset_add_range(&r, a, b);
     if (ok) {
-      if (!strcmp(name, "add")) ok = uset_add_all(s, &r);
-      else if (!strcmp(name, "remove")) ok = uset_combine(s, &r, true);
-      else if (!strcmp(name, "retain")) ok = uset_combine(s, &r, false);
-      else if (!strcmp(name, "complement")) {
+      if (dvm_streq(name,"add")) ok = uset_add_all(s, &r);
+      else if (dvm_streq(name,"remove")) ok = uset_combine(s, &r, true);
+      else if (dvm_streq(name,"retain")) ok = uset_combine(s, &r, false);
+      else if (dvm_streq(name,"complement")) {
         /* inside [a,b] what was out comes in and what was in goes out */
         struct uset keep = { 0 }, flip = { 0 };
         ok = uset_add_all(&keep, s) && uset_combine(&keep, &r, true) &&
@@ -721,10 +721,10 @@ static bool x_uset_mutate(struct dvm *vm, dvm_ref self, const union dvm_value *a
       o = &tmp;
     }
     if (ok) {
-      if (!strcmp(name, "add") || !strcmp(name, "addAll")) ok = uset_add_all(s, o);
-      else if (!strcmp(name, "remove") || !strcmp(name, "removeAll")) ok = uset_combine(s, o, true);
-      else if (!strcmp(name, "retain") || !strcmp(name, "retainAll")) ok = uset_combine(s, o, false);
-      else if (!strcmp(name, "complementAll")) {
+      if (dvm_streq(name,"add") || dvm_streq(name,"addAll")) ok = uset_add_all(s, o);
+      else if (dvm_streq(name,"remove") || dvm_streq(name,"removeAll")) ok = uset_combine(s, o, true);
+      else if (dvm_streq(name,"retain") || dvm_streq(name,"retainAll")) ok = uset_combine(s, o, false);
+      else if (dvm_streq(name,"complementAll")) {
         struct uset common = { 0 };
         ok = uset_add_all(&common, s) && uset_combine(&common, o, false);
         struct uset extra = { 0 };
@@ -763,7 +763,7 @@ static bool x_uset_freeze(struct dvm *vm, dvm_ref self, const union dvm_value *a
   (void)nargs;
   struct uset *s = uset_of(vm, self);
   if (!s) return false;
-  if (!strcmp(builtin_name(), "isFrozen")) RETI(s->frozen);
+  if (builtin_is("isFrozen")) RETI(s->frozen);
   s->frozen = true;
   RETL(self);
 }
@@ -781,7 +781,7 @@ static bool x_uset_clone(struct dvm *vm, dvm_ref self, const union dvm_value *ar
   if (!c) return false;
   /* clone() of a frozen set is frozen; cloneAsThawed() is always editable. */
   if (!uset_add_all(c, s)) return false;
-  c->frozen = s->frozen && !strcmp(builtin_name(), "clone");
+  c->frozen = s->frozen && builtin_is("clone");
   RETL(copy);
 }
 
@@ -792,18 +792,18 @@ static bool x_uset_query(struct dvm *vm, dvm_ref self, const union dvm_value *ar
   struct uset *s = uset_of(vm, self);
   if (!s) return false;
   const char *name = builtin_name();
-  if (!strcmp(name, "isEmpty")) RETI(s->n == 0);
-  if (!strcmp(name, "size")) RETI(uset_size(s));
-  if (!strcmp(name, "getRangeCount")) RETI(s->n / 2);
-  if (!strcmp(name, "getRangeStart") || !strcmp(name, "getRangeEnd")) {
+  if (dvm_streq(name,"isEmpty")) RETI(s->n == 0);
+  if (dvm_streq(name,"size")) RETI(uset_size(s));
+  if (dvm_streq(name,"getRangeCount")) RETI(s->n / 2);
+  if (dvm_streq(name,"getRangeStart") || dvm_streq(name,"getRangeEnd")) {
     const int i = ARG(0).i;
     if (i < 0 || (size_t)i >= s->n / 2) {
       dvm__throw(vm, "java/lang/ArrayIndexOutOfBoundsException", "%d", i);
       return false;
     }
-    RETI(!strcmp(name, "getRangeStart") ? s->r[i * 2] : s->r[i * 2 + 1] - 1);
+    RETI(dvm_streq(name,"getRangeStart") ? s->r[i * 2] : s->r[i * 2 + 1] - 1);
   }
-  if (!strcmp(name, "charAt")) {
+  if (dvm_streq(name,"charAt")) {
     size_t at = (size_t)(ARG(0).i < 0 ? 0 : ARG(0).i);
     if (ARG(0).i < 0) RETI(-1);
     for (size_t i = 0; i < s->n; i += 2) {
@@ -813,7 +813,7 @@ static bool x_uset_query(struct dvm *vm, dvm_ref self, const union dvm_value *ar
     }
     RETI(-1);
   }
-  if (!strcmp(name, "indexOf")) {
+  if (dvm_streq(name,"indexOf")) {
     size_t at = 0;
     for (size_t i = 0; i < s->n; i += 2) {
       if (ARG(0).i >= s->r[i] && ARG(0).i < s->r[i + 1]) RETI((int32_t)(at + (size_t)(ARG(0).i - s->r[i])));

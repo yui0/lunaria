@@ -133,8 +133,8 @@ static bool overlay_window_buffer(int w, int h)
 
 static bool overlay_document_wrapper(const LunaElement *e)
 {
-  return !strcmp(e->type, "body") || !strcmp(e->type, "html") ||
-         !strcmp(e->type, "head");
+  return luna_streq(e->type, "body") || luna_streq(e->type, "html") ||
+         luna_streq(e->type, "head");
 }
 
 /* Only a background-filled rectangle followed by a coincident CLEAR and no
@@ -1211,9 +1211,9 @@ static void overlay_service_dismiss(bool only_if_expired)
 static void overlay_google_dependency(const char *package, bool activity, bool connected)
 {
   if (!package) return;
-  unsigned bit = !strcmp(package, "com.android.vending") ? 1u :
-                 !strcmp(package, "com.google.android.gms") ? 2u :
-                 !strcmp(package, "com.google.android.gsf") ? 4u : 0u;
+  unsigned bit = luna_streq(package, "com.android.vending") ? 1u :
+                 luna_streq(package, "com.google.android.gms") ? 2u :
+                 luna_streq(package, "com.google.android.gsf") ? 4u : 0u;
   if (!bit) return;
   if (activity) bit <<= 3;
   pthread_mutex_lock(&g_doc_lock);
@@ -1385,7 +1385,7 @@ static void overlay_element_clicked(LunaElement *e)
 {
   if (!e || !e->id[0]) return;
   if (getenv("LUNARIA_TRACE_TOUCH")) fprintf(stderr, "[ovl-click] %s\n", e->id);
-  if (!strcmp(e->id, "lunaria-google-close")) {
+  if (luna_streq(e->id, "lunaria-google-close")) {
     overlay_service_dismiss(false);
     return;
   }
@@ -1566,7 +1566,7 @@ static void overlay_maybe_test_card(void)
   if (checked) return;
   checked = true;
   const char *e = getenv("LUNARIA_UI_TEST");
-  if (!e || !*e || !strcmp(e, "0")) return;
+  if (!e || !*e || luna_streq(e, "0")) return;
   /* A path names a document to load instead of the built-in card, so a known
    * good page can be put through this exact embedding. */
   if (strchr(e, '/')) {
@@ -2838,7 +2838,7 @@ static int keyfile_compare(const void *a, const void *b)
 }
 static bool keyfile_path(char *out, size_t cap, const char *name)
 {
-  return snprintf(out, cap, "%s%s%s", g_keydir, !strcmp(g_keydir, "/") ? "" : "/", name) < (int)cap;
+  return snprintf(out, cap, "%s%s%s", g_keydir, luna_streq(g_keydir, "/") ? "" : "/", name) < (int)cap;
 }
 static void keyfiles_read(void)
 {
@@ -2852,7 +2852,7 @@ static void keyfiles_read(void)
     char *slash = strrchr(g_keydir, '/');
     if (slash) {
       *slash = 0;
-      if (!strcmp(path, "off")) {
+      if (luna_streq(path, "off")) {
         size_t n = strlen(g_keydir);
         if (n + 9 < sizeof g_keydir) strcpy(g_keydir + n, "/keymaps");
       }
@@ -2866,7 +2866,7 @@ static void keyfiles_read(void)
   if (!dir) return;
   struct dirent *entry;
   while ((entry = readdir(dir))) {
-    if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
+    if (luna_streq(entry->d_name, ".") || luna_streq(entry->d_name, "..")) continue;
     char path[4096];
     struct stat st;
     if (!keyfile_path(path, sizeof path, entry->d_name) || stat(path, &st) ||
@@ -3072,7 +3072,7 @@ static int menu_sub_rows(struct menu_buf *b)
     char current[4096];
     luna_keymap_current(current, sizeof current);
     y += menu_header(b, "KEYBOARD CONTROLS");
-    y += menu_item(b, "km-off", "Off", !strcmp(current, "off"), NULL);
+    y += menu_item(b, "km-off", "Off", luna_streq(current, "off"), NULL);
     y += menu_item(b, strcmp(current, "off") ? "km-reload" : NULL, "Reload Current File", false, NULL);
     y += menu_sep(b);
     y += menu_item(b, "km-up", "Parent Folder", false, "..");
@@ -3109,7 +3109,7 @@ static int menu_sub_rows(struct menu_buf *b)
     if (!g_settings_loaded) settings_load();
     int dpi = 0;
     for (size_t i = 0; i < sizeof g_settings / sizeof g_settings[0]; ++i)
-      if (!strcmp(g_settings[i].key, "LUNARIA_DPI")) dpi = g_settings[i].initial;
+      if (luna_streq(g_settings[i].key, "LUNARIA_DPI")) dpi = g_settings[i].initial;
     for (size_t i = 0; i < sizeof dpi_choices / sizeof dpi_choices[0]; ++i) {
       char label[32];
       snprintf(id, sizeof id, "dpi-%zu", i);
@@ -3130,7 +3130,7 @@ static int menu_sub_rows(struct menu_buf *b)
     y += menu_sep(b);
     if (g_gl_identity_choice < 0) {
       const char *env = getenv("LUNARIA_GL_IDENTITY");
-      g_gl_identity_choice = env && !strcmp(env, "host");
+      g_gl_identity_choice = env && luna_streq(env, "host");
     }
     y += menu_header(b, "GL IDENTITY");
     y += menu_item(b, "glid-device", "Device: ARM / Mali-G78", g_gl_identity_choice == 0, NULL);
@@ -3163,7 +3163,7 @@ static int menu_sub_rows(struct menu_buf *b)
     const char *cur = luna_os_audio_device();
     /* "None" closes the playback device so another program can open the
      * card.  Mute only zeros samples and still holds the PCM. */
-    y += menu_item(b, "dev-off", "None", cur && !strcmp(cur, "off"), NULL);
+    y += menu_item(b, "dev-off", "None", cur && luna_streq(cur, "off"), NULL);
     y += menu_sep(b);
     for (int i = 0; i < g_menu_ndev; ++i) {
       snprintf(id, sizeof id, "dev-%d", i);
@@ -3276,8 +3276,8 @@ static void menu_publish_locked(void)
       snprintf(id, sizeof id, "setting-%zu", i);
       snprintf(value, sizeof value, "%d", g_settings[i].value);
       if (!g_settings[i].value) {
-        if (!strcmp(g_settings[i].key, "LUNARIA_A64_ENGINES")) snprintf(value, sizeof value, "Auto (%u)", arm_exec_engine_count());
-        else if (!strcmp(g_settings[i].key, "LUNARIA_DPI")) snprintf(value, sizeof value, "Auto (%d)", lunaria_screen()->density);
+        if (luna_streq(g_settings[i].key, "LUNARIA_A64_ENGINES")) snprintf(value, sizeof value, "Auto (%u)", arm_exec_engine_count());
+        else if (luna_streq(g_settings[i].key, "LUNARIA_DPI")) snprintf(value, sizeof value, "Auto (%d)", lunaria_screen()->density);
         else snprintf(value, sizeof value, "Automatic");
       }
       menu_item(&doc, id, g_settings[i].label, false, value);
@@ -3681,11 +3681,11 @@ static void menu_clicked(const char *id)
       menu_notice_locked("GMS environment selected; restart the app to apply");
     } else menu_notice_locked("Cannot save GMS environment");
     keep_open = true;
-  } else if (!strcmp(id, "google-install") || !strcmp(id, "google-signin") || !strcmp(id, "google-new")) {
+  } else if (luna_streq(id, "google-install") || luna_streq(id, "google-signin") || luna_streq(id, "google-new")) {
     char fresh[65];
     const char *profile = g_google_choice[0] ? g_google_choice : luna_google_profile_current();
     int result = 0;
-    if (!strcmp(id, "google-new")) {
+    if (luna_streq(id, "google-new")) {
       result = luna_apk_google_profile_create(fresh, sizeof fresh);
       profile = fresh;
       if (!result) {
@@ -3694,17 +3694,17 @@ static void menu_clicked(const char *id)
         else result = -1;
       }
     }
-    if (!result && !luna_apk_google_services_open(!strcmp(id, "google-install"), profile))
+    if (!result && !luna_apk_google_services_open(luna_streq(id, "google-install"), profile))
       menu_notice_locked("Opening Google services...");
     else {
       menu_notice_locked("Cannot open Google services");
       keep_open = true;
     }
-  } else if (!strcmp(id, "pause")) {
+  } else if (luna_streq(id, "pause")) {
     const bool paused = !luna_guest_paused();
     luna_guest_set_paused(paused);
     menu_notice_locked(paused ? "Paused" : "Resumed");
-  } else if (!strcmp(id, "settings")) {
+  } else if (luna_streq(id, "settings")) {
     settings_load();
     g_settings_open = true;
     g_menu_sub = SUB_NONE;
@@ -3719,7 +3719,7 @@ static void menu_clicked(const char *id)
       v->value = v->choices[next == v->count ? 0 : next];
     }
     keep_open = true;
-  } else if (!strcmp(id, "settings-resolution")) {
+  } else if (luna_streq(id, "settings-resolution")) {
     g_settings_resolution = (g_settings_resolution + 1) % (sizeof g_resolutions / sizeof g_resolutions[0]);
     g_resolution_dirty = true;
     keep_open = true;
@@ -3742,7 +3742,7 @@ static void menu_clicked(const char *id)
       if (saved) {
         if (!g_settings_loaded) settings_load();
         for (size_t j = 0; j < sizeof g_settings / sizeof g_settings[0]; ++j)
-          if (!strcmp(g_settings[j].key, "LUNARIA_DPI"))
+          if (luna_streq(g_settings[j].key, "LUNARIA_DPI"))
             g_settings[j].value = g_settings[j].initial = dpi_choices[i];
       }
       menu_notice_locked(saved ? "Screen density saved. Restart to apply." : "Cannot save screen density");
@@ -3756,7 +3756,7 @@ static void menu_clicked(const char *id)
       menu_notice_locked(saved ? "Resolution changed and saved." : "Cannot save resolution");
       keep_open = !saved;
     }
-  } else if (!strcmp(id, "settings-save")) {
+  } else if (luna_streq(id, "settings-save")) {
     bool saved = true, restart_required = false;
     for (size_t i = 0; i < sizeof g_settings / sizeof g_settings[0]; ++i) {
       struct menu_setting *v = &g_settings[i];
@@ -3774,16 +3774,16 @@ static void menu_clicked(const char *id)
     g_settings_open = !saved;
     keep_open = !saved;
     menu_notice_locked(saved ? (restart_required ? "Settings saved. Restart to apply hardware settings." : "Settings saved. Resolution applies now.") : "Cannot save settings; check lunaria.conf");
-  } else if (!strcmp(id, "settings-cancel")) {
+  } else if (luna_streq(id, "settings-cancel")) {
     g_settings_open = false;
-  } else if (!strcmp(id, "backdrop")) {
+  } else if (luna_streq(id, "backdrop")) {
     g_settings_open = false;
     /* a click outside: close (a submenu first) */
     if (g_menu_sub != SUB_NONE) {
       g_menu_sub = SUB_NONE;
       keep_open = true;
     }
-  } else if (!strcmp(id, "shot")) {
+  } else if (luna_streq(id, "shot")) {
     char path[600];
     menu_screenshot_path(path, sizeof path);
     /* The notice names the file, so it is raised once the picture is taken
@@ -3791,14 +3791,14 @@ static void menu_clicked(const char *id)
     const char *base = strrchr(path, '/');
     snprintf(g_shot_notice, sizeof g_shot_notice, "Screenshot saved: %s", base ? base + 1 : path);
     arm_exec_request_screenshot(path);
-  } else if (!strcmp(id, "paste")) {
+  } else if (luna_streq(id, "paste")) {
     pthread_mutex_unlock(&g_menu_lock);
     const int typed = menu_paste_clipboard();
     pthread_mutex_lock(&g_menu_lock);
     if (typed <= 0) menu_notice_locked("No text field has the focus");
-  } else if (!strcmp(id, "back")) {
+  } else if (luna_streq(id, "back")) {
     arm_exec_android_key(4 /* AKEYCODE_BACK */);
-  } else if (!strcmp(id, "rotate-device")) {
+  } else if (luna_streq(id, "rotate-device")) {
     const int width = arm_exec_fb_height(), height = arm_exec_fb_width();
     char w[16], h[16];
     snprintf(w, sizeof w, "%d", width);
@@ -3810,7 +3810,7 @@ static void menu_clicked(const char *id)
     g_menu_h = height;
     menu_notice_locked(saved_w && saved_h ? "Device orientation changed and saved."
                        : "Device orientation changed; cannot save settings.");
-  } else if (!strcmp(id, "network")) {
+  } else if (luna_streq(id, "network")) {
     const int enabled = !arm_exec_network_enabled();
     pthread_mutex_unlock(&g_menu_lock);
     arm_exec_set_network_enabled(enabled);
@@ -3819,7 +3819,7 @@ static void menu_clicked(const char *id)
     menu_notice_locked(saved ? (enabled ? "Network on" : "Network off")
                        : "Network changed; cannot save settings");
     keep_open = true;
-  } else if (!strcmp(id, "volup") || !strcmp(id, "voldown")) {
+  } else if (luna_streq(id, "volup") || luna_streq(id, "voldown")) {
     float v = luna_os_audio_volume() + (id[3] == 'u' ? 0.1f : -0.1f);
     char saved[16];
     luna_os_audio_set_volume(v < 0.0f ? 0.0f : v > 1.0f ? 1.0f : v);
@@ -3828,7 +3828,7 @@ static void menu_clicked(const char *id)
     menu_conf_set("LUNARIA_AUDIO_VOLUME", saved);
     menu_conf_set("LUNARIA_AUDIO_MUTE", "0");
     keep_open = true;
-  } else if (!strcmp(id, "mute")) {
+  } else if (luna_streq(id, "mute")) {
     luna_os_audio_set_muted(!luna_os_audio_muted());
     menu_conf_set("LUNARIA_AUDIO_MUTE", luna_os_audio_muted() ? "1" : "0");
     menu_notice_locked(luna_os_audio_muted() ? "Sound muted" : "Sound on");
@@ -3852,7 +3852,7 @@ static void menu_clicked(const char *id)
     }
     if (g_menu_sub == SUB_SOUND) g_menu_ndev = luna_os_audio_devices(g_menu_dev_name, g_menu_dev_desc, MAX_DEVICES);
     keep_open = true;
-  } else if (!strcmp(id, "km-up")) {
+  } else if (luna_streq(id, "km-up")) {
     char *slash = strrchr(g_keydir, '/');
     if (slash) {
       if (slash == g_keydir) slash[1] = 0;
@@ -3861,7 +3861,7 @@ static void menu_clicked(const char *id)
     else snprintf(g_keydir, sizeof g_keydir, "..");
     keyfiles_read();
     keep_open = true;
-  } else if (!strcmp(id, "km-next") || !strcmp(id, "km-prev")) {
+  } else if (luna_streq(id, "km-next") || luna_streq(id, "km-prev")) {
     if (id[3] == 'n' && (g_keypage + 1) * menu_keymap_page() < g_nkeyfiles) ++g_keypage;
     else if (id[3] == 'p' && g_keypage) --g_keypage;
     keep_open = true;
@@ -3881,18 +3881,18 @@ static void menu_clicked(const char *id)
         keep_open = true;
       }
     } else keep_open = true;
-  } else if (!strcmp(id, "km-off") || !strcmp(id, "km-reload")) {
+  } else if (luna_streq(id, "km-off") || luna_streq(id, "km-reload")) {
     char path[4096];
     luna_keymap_current(path, sizeof path);
-    if (!strcmp(id, "km-off")) strcpy(path, "off");
+    if (luna_streq(id, "km-off")) strcpy(path, "off");
     if (luna_keymap_select(path)) {
-      if (!strcmp(id, "km-off")) menu_conf_set("LUNARIA_KEYMAP", "off");
-      menu_notice_locked(!strcmp(path, "off") ? "Keyboard controls off" : "Keyboard controls reloaded");
+      if (luna_streq(id, "km-off")) menu_conf_set("LUNARIA_KEYMAP", "off");
+      menu_notice_locked(luna_streq(path, "off") ? "Keyboard controls off" : "Keyboard controls reloaded");
     } else {
       menu_notice_locked("Cannot load keymap file");
       keep_open = true;
     }
-  } else if (!strcmp(id, "dev-off")) {
+  } else if (luna_streq(id, "dev-off")) {
     if (luna_os_audio_select_device("off") == 0) {
       menu_conf_set("LUNARIA_ALSA_DEVICE", "off");
       menu_notice_locked("Sound output off");
@@ -3912,7 +3912,7 @@ static void menu_clicked(const char *id)
      * stored 0 would read back as a zoom.  The getter never returns 0, it
      * answers the density in that case, so the choice is the menu id. */
     dvm_webview_set_zoom((float)atoi(id + 5) / 1000.0f);
-    if (!strcmp(id, "zoom-0")) menu_conf_set("LUNARIA_WEB_ZOOM", NULL);
+    if (luna_streq(id, "zoom-0")) menu_conf_set("LUNARIA_WEB_ZOOM", NULL);
     else {
       char saved[16];
       snprintf(saved, sizeof saved, "%.3f", (float)atoi(id + 5) / 1000.0f);
@@ -3930,15 +3930,15 @@ static void menu_clicked(const char *id)
       menu_notice_locked("Engines saved: restart the app to apply");
     } else menu_notice_locked("Cannot save engine settings");
     keep_open = true;
-  } else if (!strcmp(id, "gfx-vulkan") || !strcmp(id, "gfx-opengl")) {
-    const int vulkan = !strcmp(id, "gfx-vulkan");
+  } else if (luna_streq(id, "gfx-vulkan") || luna_streq(id, "gfx-opengl")) {
+    const int vulkan = luna_streq(id, "gfx-vulkan");
     if (menu_conf_write("LUNARIA_VULKAN", vulkan ? "1" : "0", false)) {
       g_graphics_choice = vulkan;
       menu_notice_locked(vulkan ? "Vulkan selected: restart the app"
                          : "OpenGL ES selected: restart the app");
     } else menu_notice_locked("Cannot save graphics settings");
     keep_open = true;
-  } else if (!strcmp(id, "google-off")) {
+  } else if (luna_streq(id, "google-off")) {
     const bool off = luna_google_services_enabled();   /* toggle */
     if (menu_conf_write("LUNARIA_GOOGLE_SERVICES", off ? "0" : "1", false)) {
       luna_os_setenv("LUNARIA_GOOGLE_SERVICES", off ? "0" : "1", 1);
@@ -3946,8 +3946,8 @@ static void menu_clicked(const char *id)
                          : "Google services on: restart the app");
     } else menu_notice_locked("Cannot save Google services setting");
     keep_open = true;
-  } else if (!strcmp(id, "glid-device") || !strcmp(id, "glid-host")) {
-    const int host = !strcmp(id, "glid-host");
+  } else if (luna_streq(id, "glid-device") || luna_streq(id, "glid-host")) {
+    const int host = luna_streq(id, "glid-host");
     if (menu_conf_write("LUNARIA_GL_IDENTITY", host ? "host" : "device", false)) {
       g_gl_identity_choice = host;
       menu_notice_locked("GL identity saved: restart the app to apply");
@@ -3959,20 +3959,20 @@ static void menu_clicked(const char *id)
     char msg[64];
     snprintf(msg, sizeof msg, "WebView engine: %s", id + 4);
     menu_notice_locked(msg);
-  } else if (!strcmp(id, "reload")) {
+  } else if (luna_streq(id, "reload")) {
     dvm_webview_reload();
-  } else if (!strcmp(id, "full")) {
+  } else if (luna_streq(id, "full")) {
     /* The toggle lands on the window thread after this returns, so the
      * value to keep is the one the window is on its way to. */
     menu_conf_set("LUNARIA_FULLSCREEN", arm_exec_is_fullscreen() ? "0" : "1");
     arm_exec_toggle_fullscreen();
-  } else if (!strcmp(id, "restart") || !strcmp(id, "profile-new") ||
+  } else if (luna_streq(id, "restart") || luna_streq(id, "profile-new") ||
              !strncmp(id, "profile-id-", 11)) {
     /* Starting over is this command line again under the chosen profile.
      * A new profile is only a name until the app starts under it. */
     char names[PROFILE_MAX][65], fresh[65];
     const char *profile = NULL;
-    if (!strcmp(id, "profile-new")) {
+    if (luna_streq(id, "profile-new")) {
       if (luna_apk_profile_new_name(fresh, sizeof fresh) == 0) profile = fresh;
     } else if (id[0] == 'p') {
       const int n = luna_apk_profile_list(names, PROFILE_MAX);
@@ -3989,18 +3989,18 @@ static void menu_clicked(const char *id)
     }
     menu_notice_locked("Cannot restart");
     keep_open = true;
-  } else if (!strcmp(id, "launcher")) {
+  } else if (luna_streq(id, "launcher")) {
     pthread_mutex_unlock(&g_menu_lock);
     luna_apk_restart_launcher();
     pthread_mutex_lock(&g_menu_lock);
     menu_notice_locked("Cannot return to the launcher");
     keep_open = true;
-  } else if (!strcmp(id, "record") || !strcmp(id, "play")) {
+  } else if (luna_streq(id, "record") || luna_streq(id, "play")) {
     pthread_mutex_unlock(&g_menu_lock);
     if (id[0] == 'r') luna_input_record_toggle();
     else luna_input_play_toggle();
     pthread_mutex_lock(&g_menu_lock);
-  } else if (!strcmp(id, "quit")) {
+  } else if (luna_streq(id, "quit")) {
     arm_exec_request_quit();
   } else keep_open = true;
   g_menu_open = keep_open;

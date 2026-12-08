@@ -562,9 +562,9 @@ dvm_ref dvm__intern(struct dvm *vm, const char *utf8)
 
 static struct dvm_class *class_lookup(struct dvm *vm, const char *desc)
 {
-  uint32_t h = dvm_str_hash(desc) % DVM_CLASS_HASH;
-  for (struct dvm_class *c = vm->class_hash[h]; c; c = c->hash_next)
-    if (!strcmp(c->desc, desc)) return c;
+  const uint32_t full = dvm_str_hash(desc);
+  for (struct dvm_class *c = vm->class_hash[full % DVM_CLASS_HASH]; c; c = c->hash_next)
+    if (c->desc_hash == full && dvm_streq(c->desc, desc)) return c;
   return NULL;
 }
 
@@ -594,7 +594,8 @@ static struct dvm_class *class_register(struct dvm *vm, const char *desc)
     return NULL;
   }
 
-  uint32_t h = dvm_str_hash(desc) % DVM_CLASS_HASH;
+  c->desc_hash = dvm_str_hash(desc);
+  const uint32_t h = c->desc_hash % DVM_CLASS_HASH;
   c->hash_next = vm->class_hash[h];
   vm->class_hash[h] = c;
 
@@ -1187,8 +1188,8 @@ static struct dvm_field *class_find_field_slow(struct dvm_class *cls, const char
     struct dvm_field *list = statics ? c->sfields : c->ifields;
     int n = statics ? c->nsfields : c->nifields;
     for (int i = 0; i < n; ++i) {
-      if (!list[i].name || strcmp(list[i].name, name)) continue;
-      if (type && list[i].type && strcmp(list[i].type, type)) continue;
+      if (!list[i].name || !dvm_streq(list[i].name, name)) continue;
+      if (type && list[i].type && !dvm_streq(list[i].type, type)) continue;
       *owner = c;
       *index = i;
       return &list[i];
@@ -1238,15 +1239,15 @@ static struct dvm_field *class_find_field(struct dvm *vm, struct dvm_class *cls,
                          ((uintptr_t)type >> 2) * 40503u ^ (statics ? 1u : 0u)) * 2246822519u >> 7;
   struct field_hit *hit = &cache[key & 2047u];
   if (hit->missing && hit->cls == cls && hit->statics == statics &&
-      !strcmp(hit->miss_name, name) && !strcmp(hit->miss_type, type ? type : ""))
+      dvm_streq(hit->miss_name, name) && dvm_streq(hit->miss_type, type ? type : ""))
     return NULL;
   if (hit->cls == cls && hit->name == name && hit->statics == statics && hit->owner) {
     struct dvm_field *list = statics ? hit->owner->sfields : hit->owner->ifields;
     int count = statics ? hit->owner->nsfields : hit->owner->nifields;
     if (hit->index < count) {
       struct dvm_field *field = &list[hit->index];
-      if (field->name && !strcmp(field->name, name) &&
-          (!type || !field->type || !strcmp(field->type, type))) return field;
+      if (field->name && dvm_streq(field->name, name) &&
+          (!type || !field->type || dvm_streq(field->type, type))) return field;
     }
   }
   struct dvm_class *owner = NULL;
@@ -5224,6 +5225,20 @@ static bool invoke_body(struct dvm *vm, struct dvm_method *m, dvm_ref self,
                 o && o->kind == DVM_OBJ_STRING ? "\"" : "");
         if (desc[0] && (strstr(desc, "Exception") || strstr(desc, "Error")))
           fprintf(stderr, "[dvm] %*s    (%s)\n", vm->depth * 2, "", desc);
+        if (one[0] == '[' && one[1] == 'L') {
+          /* Reflection hands its real arguments over in an Object[]. */
+          const uint32_t n = dvm_array_length(vm, (dvm_ref)slots[slot]);
+          const dvm_ref *items = dvm_array_data(vm, (dvm_ref)slots[slot]);
+          for (uint32_t k = 0; items && k < n && k < 8; ++k) {
+            struct dvm_object *e = items[k] ? dvm__obj(vm, items[k]) : NULL;
+            fprintf(stderr, "[dvm] %*s    [%u] = %s%s%s\n", vm->depth * 2, "", k,
+                    !e ? "null" : e->kind == DVM_OBJ_STRING ? "\""
+                    : e->cls && e->cls->name ? e->cls->name : "?",
+                    e && e->kind == DVM_OBJ_STRING
+                    ? (dvm_string_utf8(vm, items[k]) ?: "") : "",
+                    e && e->kind == DVM_OBJ_STRING ? "\"" : "");
+          }
+        }
       } else if (one[0] != 'L' && one[0] != '[') {
         union dvm_value value = {0};
         value.ju = slots[slot];
@@ -5493,7 +5508,7 @@ static int drain_pending(struct dvm *vm, bool nested)
                   run && run->cls ? run->cls->name : "?",
                   (unsigned long long)(now - entry_due));
       }
-      if ((run && (run->has_code || run->builtin)) || proxy_run) {
+      if (dvm_method_runnable(run) || proxy_run) {
         union dvm_value ret;
         uint64_t before = vm->steps;
         const bool profile = looper_trace && !is_thread[i];
@@ -6930,6 +6945,7 @@ void dvm_destroy(struct dvm *vm)
   dvm_nsd_finish(vm);
   dvm_alarm_finish(vm);
   dvm_glsurface_finish(vm);
+  dvm_media_finish(vm);
   dvm_graphics_finish(vm);
   luna_fd_close(vm->io_cancel[0]);
   luna_fd_close(vm->io_cancel[1]);

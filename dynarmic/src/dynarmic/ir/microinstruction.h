@@ -133,7 +133,13 @@ public:
     /// Get the number of arguments this instruction has.
     size_t NumArgs() const;
 
+#ifdef NDEBUG
+    // The checks live in the out-of-line debug build; the release body is a
+    // single load, so it is defined here to be inlined into every caller.
+    Value GetArg(size_t index) const { return args[index]; }
+#else
     Value GetArg(size_t index) const;
+#endif
     void SetArg(size_t index, Value value);
 
     void Invalidate();

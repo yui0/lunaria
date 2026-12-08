@@ -377,17 +377,6 @@ android_view_Choreographer_getInstance(JNIEnv *env, jclass clazz)
   return jvm_cached_object(env, &sv, "android/view/Choreographer");
 }
 
-/* Long.longValue() — unboxes the frameTimeNanos argument that doFrame(J)
- * receives through the JNIBridge proxy Object[] args. */
-jlong
-java_lang_Long_longValue(JNIEnv *env, jobject object)
-{
-  assert(env);
-  struct timespec ts;
-  clock_gettime(CLOCK_MONOTONIC, &ts);
-  return (jlong)ts.tv_sec * 1000000000ll + ts.tv_nsec;
-}
-
 /* Scanner.useDelimiter(pattern) → the Scanner itself (fluent API).  Unity reads
  * small text resources via `new Scanner(stream).useDelimiter("\\A").next()`.
  * Returning NULL left the guest calling next() on a null Scanner → vtable load
@@ -2509,6 +2498,23 @@ android_content_Context_BLUETOOTH_SERVICE(JNIEnv *env, jobject obj)
   return (*env)->NewStringUTF(env, "bluetooth");
 }
 
+/* ---- android.content.Intent static String fields (broadcast actions) ---- */
+#define INTENT_ACTION(field, value)                                         \
+  jstring android_content_Intent_##field(JNIEnv *env, jobject obj)          \
+  {                                                                         \
+    (void)obj;                                                              \
+    return (*env)->NewStringUTF(env, value);                                \
+  }
+INTENT_ACTION(ACTION_BATTERY_CHANGED, "android.intent.action.BATTERY_CHANGED")
+INTENT_ACTION(ACTION_BATTERY_LOW, "android.intent.action.BATTERY_LOW")
+INTENT_ACTION(ACTION_BATTERY_OKAY, "android.intent.action.BATTERY_OKAY")
+INTENT_ACTION(ACTION_POWER_CONNECTED, "android.intent.action.ACTION_POWER_CONNECTED")
+INTENT_ACTION(ACTION_POWER_DISCONNECTED, "android.intent.action.ACTION_POWER_DISCONNECTED")
+INTENT_ACTION(ACTION_SCREEN_ON, "android.intent.action.SCREEN_ON")
+INTENT_ACTION(ACTION_SCREEN_OFF, "android.intent.action.SCREEN_OFF")
+INTENT_ACTION(ACTION_USER_PRESENT, "android.intent.action.USER_PRESENT")
+#undef INTENT_ACTION
+
 jstring
 android_content_Context_STORAGE_SERVICE(JNIEnv *env, jobject obj)
 {
@@ -3139,6 +3145,31 @@ jstring java_lang_Class_ANDROID_ID(JNIEnv *e, jobject o)
 {
   return android_provider_Settings_Secure_ANDROID_ID(e, o);
 }
+
+/* ---- String constants of the framework classes native code reads ----
+ * Each is the compile-time constant of the AOSP class; native code that
+ * reads it through GetStaticObjectField gets the same text a device gives. */
+#define STRING_CONSTANT(symbol, value)                                      \
+  jstring symbol(JNIEnv *env, jobject obj)                                  \
+  {                                                                         \
+    (void)obj;                                                              \
+    return (*env)->NewStringUTF(env, value);                                \
+  }
+STRING_CONSTANT(android_provider_Settings_Global_ADB_ENABLED, "adb_enabled")
+STRING_CONSTANT(android_provider_Settings_Global_BOOT_COUNT, "boot_count")
+STRING_CONSTANT(android_provider_Settings_Global_DEVELOPMENT_SETTINGS_ENABLED, "development_settings_enabled")
+STRING_CONSTANT(android_provider_Settings_Global_DEVICE_PROVISIONED, "device_provisioned")
+STRING_CONSTANT(android_content_Context_APP_OPS_SERVICE, "appops")
+STRING_CONSTANT(android_content_Context_BATTERY_SERVICE, "batterymanager")
+STRING_CONSTANT(android_os_BatteryManager_EXTRA_HEALTH, "health")
+STRING_CONSTANT(android_os_BatteryManager_EXTRA_LEVEL, "level")
+STRING_CONSTANT(android_os_BatteryManager_EXTRA_PLUGGED, "plugged")
+STRING_CONSTANT(android_os_BatteryManager_EXTRA_PRESENT, "present")
+STRING_CONSTANT(android_os_BatteryManager_EXTRA_SCALE, "scale")
+STRING_CONSTANT(android_os_BatteryManager_EXTRA_STATUS, "status")
+STRING_CONSTANT(android_content_pm_PackageManager_FEATURE_RAM_NORMAL, "android.hardware.ram.normal")
+STRING_CONSTANT(android_content_pm_PackageManager_FEATURE_VERIFIED_BOOT, "android.software.verified_boot")
+#undef STRING_CONSTANT
 
 /* Settings.Secure.getString(ContentResolver cr, String name). */
 jstring

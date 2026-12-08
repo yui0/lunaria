@@ -19,6 +19,7 @@
 
 #define _GNU_SOURCE
 #include <stdint.h>
+#include "lunaria_os.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1217,8 +1218,8 @@ static void h_getenv(ios_reg *r) { r[0] = 0; }
 static void h_sysctlbyname(ios_reg *r)  /* (name, old, oldlenp, new, newlen) */
 {
     const char *name = gp(r[0]);
-    const char *text = !strcmp(name, "hw.machine") ? "iPhone5,2" :
-                       !strcmp(name, "hw.model") ? "N42AP" : NULL;
+    const char *text = luna_streq(name, "hw.machine") ? "iPhone5,2" :
+                       luna_streq(name, "hw.model") ? "N42AP" : NULL;
     if (text && r[1] && r[2]) {
         ios_va n = (ios_va)strlen(text) + 1;
         if (ios_rd32(r[2]) >= n) memcpy(gp(r[1]), text, n);
@@ -1226,8 +1227,8 @@ static void h_sysctlbyname(ios_reg *r)  /* (name, old, oldlenp, new, newlen) */
         r[0] = 0;
         return;
     }
-    ios_va value = !strcmp(name, "hw.ncpu") || !strcmp(name, "hw.activecpu") ? 2 :
-                     !strcmp(name, "hw.memsize") ? 1u << 30 : !strcmp(name, "hw.cpufrequency") ? 1300000000u : 0;
+    ios_va value = luna_streq(name, "hw.ncpu") || luna_streq(name, "hw.activecpu") ? 2 :
+                     luna_streq(name, "hw.memsize") ? 1u << 30 : luna_streq(name, "hw.cpufrequency") ? 1300000000u : 0;
     if (r[1] && r[2] && ios_rd32(r[2]) >= 4) {
         ios_wr32(r[1], value);
         ios_wr32(r[2], 4);
@@ -3225,8 +3226,8 @@ static void make_stream_buffer(ios_va stream, int tag)
 
 static int is_std_stream(const char *name)
 {
-    return !strcmp(name, "__ZNSt3__14coutE") || !strcmp(name, "__ZNSt3__14cerrE") || !strcmp(name, "__ZNSt3__14clogE") ||
-           !strcmp(name, "__ZNSt3__13cinE");
+    return luna_streq(name, "__ZNSt3__14coutE") || luna_streq(name, "__ZNSt3__14cerrE") || luna_streq(name, "__ZNSt3__14clogE") ||
+           luna_streq(name, "__ZNSt3__13cinE");
 }
 
 int ios_host_resolve(const char *name, ios_va *address)
@@ -3254,8 +3255,8 @@ int ios_host_resolve(const char *name, ios_va *address)
     for (size_t i = 0; !slots[n].fn && i < extra_count; i++)
         if (!strcmp(extra[i].name, name)) slots[n].fn = extra[i].fn;
     if (!slots[n].fn) slots[n].host = passthrough_symbol(name);
-    if (!strcmp(name, "___CFConstantStringClassReference") || !strcmp(name, "__NSConcreteStackBlock") ||
-        !strcmp(name, "__NSConcreteGlobalBlock")) {
+    if (luna_streq(name, "___CFConstantStringClassReference") || luna_streq(name, "__NSConcreteStackBlock") ||
+        luna_streq(name, "__NSConcreteGlobalBlock")) {
         const char *cls = !strncmp(name, "___CF", 5) ? "__NSCFConstantString" :
                           strstr(name, "Stack") ? "__NSStackBlock__" : "__NSGlobalBlock__";
         slots[n].data = 1;
@@ -3289,20 +3290,20 @@ int ios_host_resolve(const char *name, ios_va *address)
             }
         }
     }
-    if (!strcmp(name, "__dispatch_main_q")) {
+    if (luna_streq(name, "__dispatch_main_q")) {
         if (!main_queue) main_queue=queue_new("com.apple.main-thread",0,1);
         slots[n].data=1;
         *address=slots[n].address=main_queue;
         return 1;
     }
-    if (!strcmp(name, "_mach_task_self_")) {
+    if (luna_streq(name, "_mach_task_self_")) {
         slots[n].data=1;
         slots[n].address=ios_host_data_alloc(8);
         ios_wr32(slots[n].address,ios_task_self_port());
         *address=slots[n].address;
         return 1;
     }
-    if (!strcmp(name, "_tzname")) {
+    if (luna_streq(name, "_tzname")) {
         slots[n].data = 1;
         slots[n].address = tz_cell = data_top;
         data_top += 8;
@@ -3310,8 +3311,8 @@ int ios_host_resolve(const char *name, ios_va *address)
         *address = tz_cell;
         return 1;
     }
-    if (!strcmp(name, "__ZNSs4_Rep20_S_empty_rep_storageE") ||
-        !strcmp(name, "__ZNSs4_Rep11_S_terminalE")) {
+    if (luna_streq(name, "__ZNSs4_Rep20_S_empty_rep_storageE") ||
+        luna_streq(name, "__ZNSs4_Rep11_S_terminalE")) {
         slots[n].data = 1;
         slots[n].address = ios_host_data_alloc(16);
         *address = slots[n].address;
@@ -3320,7 +3321,7 @@ int ios_host_resolve(const char *name, ios_va *address)
     if (!slots[n].fn && !slots[n].host && (is_data_symbol(name) || is_std_stream(name))) {
         slots[n].data = 1;
         int stream = is_std_stream(name);
-        slots[n].address = slot_data(!strcmp(name, "__DefaultRuneLocale") ? 4224 : stream ? 256 : 64);
+        slots[n].address = slot_data(luna_streq(name, "__DefaultRuneLocale") ? 4224 : stream ? 256 : 64);
         if (!slots[n].address) return 0;
         if (stream) {
             ios_va vtable = ios_calloc(128);
@@ -3341,18 +3342,18 @@ int ios_host_resolve(const char *name, ios_va *address)
                 ios_wrp(slots[n].address, string_maker(literal));
             } else ios_wrp(slots[n].address, string_maker(value));
         }
-        if (!strcmp(name, "_NSFoundationVersionNumber")) {
+        if (luna_streq(name, "_NSFoundationVersionNumber")) {
             double v = 1349.0;
             uint64_t bits;
             memcpy(&bits, &v, 8);
             ios_wr32(slots[n].address, (ios_va)bits);
             ios_wr32(slots[n].address + 4, (ios_va)(bits >> 32));
         }
-        if (!strcmp(name, "__DefaultRuneLocale")) fill_rune_locale(slots[n].address);
-        if (!strcmp(name, "___stdinp")) ios_wrp(slots[n].address, file_cell(0));
-        if (!strcmp(name, "___stdoutp")) ios_wrp(slots[n].address, file_cell(1));
-        if (!strcmp(name, "___stderrp")) ios_wrp(slots[n].address, file_cell(2));
-        if (!strcmp(name, "___stack_chk_guard")) ios_wrp(slots[n].address, 0xc0ffee00u);
+        if (luna_streq(name, "__DefaultRuneLocale")) fill_rune_locale(slots[n].address);
+        if (luna_streq(name, "___stdinp")) ios_wrp(slots[n].address, file_cell(0));
+        if (luna_streq(name, "___stdoutp")) ios_wrp(slots[n].address, file_cell(1));
+        if (luna_streq(name, "___stderrp")) ios_wrp(slots[n].address, file_cell(2));
+        if (luna_streq(name, "___stack_chk_guard")) ios_wrp(slots[n].address, 0xc0ffee00u);
     } else {
         slots[n].address = slot_stub(n, 0);
         if (!slots[n].address) return 0;

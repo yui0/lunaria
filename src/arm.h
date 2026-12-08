@@ -801,10 +801,12 @@ inline bool a64_va_usable(void *p, uint64_t len) {
   return true;
 }
 
-/* The highest gap of at least `len` bytes between the top of the mmap area and its floor, as Linux's top-down
+/* The mmap area lies below the image window (and so below the main stack, which is the window's top): the kernel
+ * puts the stack above every mapping, and a reader walking /proc/self/maps up to the stack must see them all.
+ * The highest gap of at least `len` bytes between the top of the mmap area and its floor, as Linux's top-down
  * allocator picks it (vm_unmapped_area): an address freed by munmap is found again here. 0 if there is none. */
-inline GuestVA a64_topdown_gap(uint64_t len, GuestVA kTop = 0x7f00000000ull,
-                               GuestVA kFloor = 0x7200000000ull) {
+inline GuestVA a64_topdown_gap(uint64_t len, GuestVA kTop = 0x6f00000000ull,
+                               GuestVA kFloor = 0x5000000000ull) {
   len = (len + 0xffffull) & ~0xffffull;
   std::shared_lock<std::shared_mutex> lk(g_a64_maps_mu);
   GuestVA cur = kTop;
@@ -1692,7 +1694,10 @@ inline void guest_va_layout_arm64(void) {
   STACK_BASE        = 0x0A100000u;
   STACK_SIZE        = 0x03000000u; /* 48 MiB */
   /* CB_MAX_SLOTS concurrent stacks x 1 MiB = 16 MiB. */
-  CB_STACK_BASE     = 0x0D100000u; /* .. 0x0E100000 */
+  /* The callback windows are the stacks the guest's threads run on, the main thread's among them, and
+   * they end the window: the main stack is the highest mapping of the process, as the kernel places it
+   * (everything else, mmap area and package APKs included, is at a lower address). */
+  CB_STACK_BASE     = 0xFF000000u; /* .. 0x100000000 */
   g_cb_slots        = CB_MAX_SLOTS;
   SENTINEL_ADDR     = 0x0E200000u; /* must not alias CB nest stacks */
   /* 0x0E300000: FAST_SYNC64_PAGE (arm_exec.cpp), 8 KiB of stubs. */
@@ -1706,6 +1711,7 @@ inline void guest_va_layout_arm64(void) {
   g_mmap_next       = MMAP_BASE;
   // Guest mmap now lives in the real 64-bit address space, so the image window only has to hold code.
   luna_os_setenv("LUNARIA_MMAP2_BASE", "0xF0000000", 0);
+  luna_os_setenv("LUNARIA_MMAP2_END", "0xFF000000", 0);
   fprintf(stderr, "[mem] a64 VA: tramp=%08x stack=%08x mmap=[%08x,%08x) "
                   "heap=%08x\n",
           TRAMP_BASE, STACK_BASE, MMAP_BASE, MMAP_END, HEAP_BASE);

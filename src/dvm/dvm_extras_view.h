@@ -87,7 +87,7 @@ static bool x_view_dispatchRestore(struct dvm *vm, dvm_ref self, const union dvm
 static bool x_group_dispatch_state(struct dvm *vm, dvm_ref self, const union dvm_value *args,
                                    int nargs, union dvm_value *out)
 {
-  const bool save = !strcmp(builtin_name(), "dispatchSaveInstanceState");
+  const bool save = builtin_is("dispatchSaveInstanceState");
   if (!(save ? x_view_dispatchSave : x_view_dispatchRestore)(vm, self, args, nargs, out)) return false;
   dvm_ref kids[UI_MAX_KIDS];
   const uint32_t nk = ui_children(vm, self, kids, UI_MAX_KIDS);
@@ -105,7 +105,7 @@ static bool x_view_hierarchy_state(struct dvm *vm, dvm_ref self, const union dvm
 {
   (void)nargs;
   (void)out;
-  const bool save = !strcmp(builtin_name(), "saveHierarchyState");
+  const bool save = builtin_is("saveHierarchyState");
   union dvm_value ignored = { 0 };
   if (!am_vcall(vm, self, save ? "dispatchSaveInstanceState" : "dispatchRestoreInstanceState",
                 "(Landroid/util/SparseArray;)V", args, 1, &ignored)) return false;
@@ -239,7 +239,7 @@ static bool x_view_canScroll(struct dvm *vm, dvm_ref self, const union dvm_value
                              int nargs, union dvm_value *out)
 {
   (void)nargs;
-  const bool vertical = !strcmp(builtin_name(), "canScrollVertically");
+  const bool vertical = builtin_is("canScrollVertically");
   union dvm_value offset = { 0 }, range = { 0 }, extent = { 0 };
   if (!am_vcall(vm, self, vertical ? "computeVerticalScrollOffset" : "computeHorizontalScrollOffset", "()I", NULL, 0, &offset) ||
       !am_vcall(vm, self, vertical ? "computeVerticalScrollRange" : "computeHorizontalScrollRange", "()I", NULL, 0, &range) ||
@@ -256,7 +256,7 @@ static bool x_scrollview_range(struct dvm *vm, dvm_ref self, const union dvm_val
 {
   (void)args;
   (void)nargs;
-  const bool vertical = !strcmp(builtin_name(), "computeVerticalScrollRange");
+  const bool vertical = builtin_is("computeVerticalScrollRange");
   dvm_ref kids[UI_MAX_KIDS];
   const uint32_t nk = ui_children(vm, self, kids, UI_MAX_KIDS);
   int32_t pad[4];
@@ -698,15 +698,15 @@ static bool x_gesture_setters(struct dvm *vm, dvm_ref self, const union dvm_valu
   struct x_gesture *g = x_gesture_of(vm, self);
   if (!g) RETV();
   const char *name = builtin_name();
-  if (!strcmp(name, "setOnDoubleTapListener")) {
+  if (dvm_streq(name,"setOnDoubleTapListener")) {
     x_gesture_pin(vm, &g->double_tap, ARG(0).l);
     RETV();
   }
-  if (!strcmp(name, "setIsLongpressEnabled")) {
+  if (dvm_streq(name,"setIsLongpressEnabled")) {
     g->long_press_enabled = ARG(0).i != 0;
     RETV();
   }
-  if (!strcmp(name, "isLongpressEnabled")) RETI(g->long_press_enabled);
+  if (dvm_streq(name,"isLongpressEnabled")) RETI(g->long_press_enabled);
   RETV();                                  /* setContextClickListener: stylus/mouse buttons are not delivered */
 }
 
@@ -989,7 +989,7 @@ static bool x_view_getForeground(struct dvm *vm, dvm_ref self, const union dvm_v
 static bool x_group_freeze_self(struct dvm *vm, dvm_ref self, const union dvm_value *args,
                                 int nargs, union dvm_value *out)
 {
-  return (!strcmp(builtin_name(), "dispatchFreezeSelfOnly") ? x_view_dispatchSave : x_view_dispatchRestore)
+  return (builtin_is("dispatchFreezeSelfOnly") ? x_view_dispatchSave : x_view_dispatchRestore)
          (vm, self, args, nargs, out);
 }
 
@@ -1035,7 +1035,7 @@ static bool x_image_tint_alpha(struct dvm *vm, dvm_ref self, const union dvm_val
   const char *name = builtin_name();
   dvm_ref drawable = ui_obj(vm, self, "drawable", "Landroid/graphics/drawable/Drawable;");
   union dvm_value list = { 0 }, mode = { 0 }, ignored = { 0 };
-  if (!strcmp(name, "setImageAlpha")) {
+  if (dvm_streq(name,"setImageAlpha")) {
     const int32_t a = ARG(0).i & 0xff;
     rt_set_int(vm, self, "imageAlpha", a);
     (void)x_flag_set(vm, self, "imageAlphaSet", 1);
@@ -1046,10 +1046,10 @@ static bool x_image_tint_alpha(struct dvm *vm, dvm_ref self, const union dvm_val
     ui_invalidate();
     RETV();
   }
-  if (!strcmp(name, "getImageAlpha")) RETI(rt_get_int(vm, self, "imageAlphaSet") ? rt_get_int(vm, self, "imageAlpha") : 255);
-  if (!strcmp(name, "getImageTintList")) return (dvm_get_field)(vm, self, "imageTintList", "Landroid/content/res/ColorStateList;", out);
-  if (!strcmp(name, "getImageTintMode")) return (dvm_get_field)(vm, self, "imageTintMode", "Landroid/graphics/PorterDuff$Mode;", out);
-  if (!strcmp(name, "setImageTintList"))
+  if (dvm_streq(name,"getImageAlpha")) RETI(rt_get_int(vm, self, "imageAlphaSet") ? rt_get_int(vm, self, "imageAlpha") : 255);
+  if (dvm_streq(name,"getImageTintList")) return (dvm_get_field)(vm, self, "imageTintList", "Landroid/content/res/ColorStateList;", out);
+  if (dvm_streq(name,"getImageTintMode")) return (dvm_get_field)(vm, self, "imageTintMode", "Landroid/graphics/PorterDuff$Mode;", out);
+  if (dvm_streq(name,"setImageTintList"))
     (void)(dvm_set_field)(vm, self, "imageTintList", "Landroid/content/res/ColorStateList;", ARG(0));
   else (void)(dvm_set_field)(vm, self, "imageTintMode", "Landroid/graphics/PorterDuff$Mode;", ARG(0));
   (void)(dvm_get_field)(vm, self, "imageTintList", "Landroid/content/res/ColorStateList;", &list);
@@ -1095,7 +1095,7 @@ static bool x_text_ellipsize(struct dvm *vm, dvm_ref self, const union dvm_value
                              int nargs, union dvm_value *out)
 {
   (void)nargs;
-  if (!strcmp(builtin_name(), "getEllipsize")) return (dvm_get_field)(vm, self, "ellipsize", "Landroid/text/TextUtils$TruncateAt;", out);
+  if (builtin_is("getEllipsize")) return (dvm_get_field)(vm, self, "ellipsize", "Landroid/text/TextUtils$TruncateAt;", out);
   (void)(dvm_set_field)(vm, self, "ellipsize", "Landroid/text/TextUtils$TruncateAt;", ARG(0));
   ui_layout_changed();
   ui_invalidate();
@@ -1482,27 +1482,27 @@ static bool x_cursor_builder(struct dvm *vm, dvm_ref self, const union dvm_value
 {
   (void)nargs;
   const char *name = builtin_name();
-  if (!strcmp(name, "<init>")) {
+  if (dvm_streq(name,"<init>")) {
     rt_set_int(vm, self, "selectionStart", -1);
     rt_set_int(vm, self, "selectionEnd", -1);
     rt_set_int(vm, self, "composingStart", -1);
     RETV();
   }
-  if (!strcmp(name, "setSelectionRange")) {
+  if (dvm_streq(name,"setSelectionRange")) {
     rt_set_int(vm, self, "selectionStart", ARG(0).i);
     rt_set_int(vm, self, "selectionEnd", ARG(1).i);
   }
-  else if (!strcmp(name, "setMatrix")) (void)(dvm_set_field)(vm, self, "matrix", "Landroid/graphics/Matrix;", ARG(0));
-  else if (!strcmp(name, "setComposingText")) {
+  else if (dvm_streq(name,"setMatrix")) (void)(dvm_set_field)(vm, self, "matrix", "Landroid/graphics/Matrix;", ARG(0));
+  else if (dvm_streq(name,"setComposingText")) {
     rt_set_int(vm, self, "composingStart", ARG(0).i);
     (void)(dvm_set_field)(vm, self, "composingText", "Ljava/lang/CharSequence;", ARG(1));
-  } else if (!strcmp(name, "setInsertionMarkerLocation")) {
+  } else if (dvm_streq(name,"setInsertionMarkerLocation")) {
     (void)(dvm_set_field)(vm, self, "markerHorizontal", "F", ARG(0));
     (void)(dvm_set_field)(vm, self, "markerTop", "F", ARG(1));
     (void)(dvm_set_field)(vm, self, "markerBaseline", "F", ARG(2));
     (void)(dvm_set_field)(vm, self, "markerBottom", "F", ARG(3));
     rt_set_int(vm, self, "markerFlags", ARG(4).i);
-  } else if (!strcmp(name, "build")) {
+  } else if (dvm_streq(name,"build")) {
     dvm_ref info = dvm_new_object(vm, dvm_find_class(vm, "android/view/inputmethod/CursorAnchorInfo"));
     if (!info) return false;
     static const char *const ints[] = { "selectionStart", "selectionEnd", "composingStart", "markerFlags" };
@@ -1529,15 +1529,15 @@ static bool x_cursor_get(struct dvm *vm, dvm_ref self, const union dvm_value *ar
   (void)args;
   (void)nargs;
   const char *name = builtin_name();
-  if (!strcmp(name, "getSelectionStart")) RETI(rt_get_int(vm, self, "selectionStart"));
-  if (!strcmp(name, "getSelectionEnd")) RETI(rt_get_int(vm, self, "selectionEnd"));
-  if (!strcmp(name, "getComposingTextStart")) RETI(rt_get_int(vm, self, "composingStart"));
-  if (!strcmp(name, "getComposingText")) return (dvm_get_field)(vm, self, "composingText", "Ljava/lang/CharSequence;", out);
-  if (!strcmp(name, "getMatrix")) return (dvm_get_field)(vm, self, "matrix", "Landroid/graphics/Matrix;", out);
-  if (!strcmp(name, "getInsertionMarkerFlags")) RETI(rt_get_int(vm, self, "markerFlags"));
-  const char *field = !strcmp(name, "getInsertionMarkerHorizontal") ? "markerHorizontal" :
-                      !strcmp(name, "getInsertionMarkerTop") ? "markerTop" :
-                      !strcmp(name, "getInsertionMarkerBaseline") ? "markerBaseline" : "markerBottom";
+  if (dvm_streq(name,"getSelectionStart")) RETI(rt_get_int(vm, self, "selectionStart"));
+  if (dvm_streq(name,"getSelectionEnd")) RETI(rt_get_int(vm, self, "selectionEnd"));
+  if (dvm_streq(name,"getComposingTextStart")) RETI(rt_get_int(vm, self, "composingStart"));
+  if (dvm_streq(name,"getComposingText")) return (dvm_get_field)(vm, self, "composingText", "Ljava/lang/CharSequence;", out);
+  if (dvm_streq(name,"getMatrix")) return (dvm_get_field)(vm, self, "matrix", "Landroid/graphics/Matrix;", out);
+  if (dvm_streq(name,"getInsertionMarkerFlags")) RETI(rt_get_int(vm, self, "markerFlags"));
+  const char *field = dvm_streq(name,"getInsertionMarkerHorizontal") ? "markerHorizontal" :
+                      dvm_streq(name,"getInsertionMarkerTop") ? "markerTop" :
+                      dvm_streq(name,"getInsertionMarkerBaseline") ? "markerBaseline" : "markerBottom";
   return (dvm_get_field)(vm, self, field, "F", out);
 }
 
@@ -1633,8 +1633,8 @@ static bool x_typed_value_complex(struct dvm *vm, dvm_ref self, const union dvm_
   }
   const float f = x_complex_to_dimension(vm, ARG(0).i, ARG(1).l);
   const char *name = builtin_name();
-  if (!strcmp(name, "complexToDimension")) RETF(f);
-  if (!strcmp(name, "complexToDimensionPixelOffset")) RETI((int32_t)f);
+  if (dvm_streq(name,"complexToDimension")) RETF(f);
+  if (dvm_streq(name,"complexToDimensionPixelOffset")) RETI((int32_t)f);
   const int32_t rounded = (int32_t)(f >= 0 ? f + .5f : f - .5f);
   RETI(rounded ? rounded : (f > 0 ? 1 : f < 0 ? -1 : 0));
 }
@@ -1759,7 +1759,7 @@ static bool x_animator_animationRes(struct dvm *vm, dvm_ref self, const union dv
   union dvm_value anim = { 0 }, ignored = { 0 };
   if (!x_call_static(vm, "android/view/animation/AnimationUtils", "loadAnimation",
                      "(Landroid/content/Context;I)Landroid/view/animation/Animation;", args, 2, &anim)) return false;
-  const bool in = !strcmp(builtin_name(), "setInAnimation");
+  const bool in = builtin_is("setInAnimation");
   (void)out;
   return am_vcall(vm, self, in ? "setInAnimation" : "setOutAnimation", "(Landroid/view/animation/Animation;)V", &anim, 1, &ignored);
 }
@@ -1776,7 +1776,7 @@ static bool x_relative_gravity(struct dvm *vm, dvm_ref self, const union dvm_val
                                int nargs, union dvm_value *out)
 {
   (void)nargs;
-  if (!strcmp(builtin_name(), "getGravity")) RETI(rt_get_int(vm, self, "gravity"));
+  if (builtin_is("getGravity")) RETI(rt_get_int(vm, self, "gravity"));
   rt_set_int(vm, self, "gravity", ARG(0).i);
   ui_layout_changed();
   ui_invalidate();
@@ -1798,10 +1798,10 @@ static bool x_va_get(struct dvm *vm, dvm_ref self, const union dvm_value *args,
   (void)args;
   (void)nargs;
   const char *name = builtin_name();
-  if (!strcmp(name, "getRepeatCount")) RETI(rt_get_int(vm, self, "repeatCount"));
-  if (!strcmp(name, "getRepeatMode")) RETI(rt_get_int(vm, self, "repeatMode") ? rt_get_int(vm, self, "repeatMode") : 1);
-  if (!strcmp(name, "getInterpolator")) return (dvm_get_field)(vm, self, "interpolator", "Landroid/animation/TimeInterpolator;", out);
-  if (!strcmp(name, "isPaused")) RETI(0);
+  if (dvm_streq(name,"getRepeatCount")) RETI(rt_get_int(vm, self, "repeatCount"));
+  if (dvm_streq(name,"getRepeatMode")) RETI(rt_get_int(vm, self, "repeatMode") ? rt_get_int(vm, self, "repeatMode") : 1);
+  if (dvm_streq(name,"getInterpolator")) return (dvm_get_field)(vm, self, "interpolator", "Landroid/animation/TimeInterpolator;", out);
+  if (dvm_streq(name,"isPaused")) RETI(0);
   /* getTotalDuration(): the repeats multiply the duration; infinite is -1. */
   union dvm_value d = { 0 }, delay = { 0 };
   (void)(dvm_get_field)(vm, self, "duration", "J", &d);

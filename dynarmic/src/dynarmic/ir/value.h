@@ -57,8 +57,12 @@ public:
 
     bool IsIdentity() const;
     bool IsEmpty() const;
-    bool IsImmediate() const;
-    Type GetType() const;
+    // Called for every argument by every pass and emitter.  A value that is not
+    // Opaque (an immediate, or empty) is answered here without a call; only an
+    // Opaque value, which refers to an instruction, takes the out-of-line path
+    // that follows Identity chains.
+    bool IsImmediate() const { return type != Type::Opaque || IsImmediateOpaque(); }
+    Type GetType() const { return type != Type::Opaque ? type : GetTypeOpaque(); }
 
     Inst* GetInst() const;
     Inst* GetInstRecursive() const;
@@ -131,6 +135,9 @@ public:
     bool IsZero() const;
 
 private:
+    bool IsImmediateOpaque() const;
+    Type GetTypeOpaque() const;
+
     Type type;
 
     union {

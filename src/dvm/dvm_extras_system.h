@@ -544,7 +544,7 @@ static bool work_get(struct dvm *vm, dvm_ref self, const union dvm_value *args,
     return false;
   }
   const char *method = builtin_name();
-  if (!strcmp(method, "get") || !strcmp(method, "getUid")) {
+  if (dvm_streq(method,"get") || dvm_streq(method,"getUid")) {
     const int32_t *uids = dvm_array_data(vm, work_field(vm, self, "mUids", "[I").l);
     RETI(uids[index]);
   }
@@ -633,7 +633,7 @@ static bool work_chain_snapshot(struct dvm *vm, dvm_ref self, const union dvm_va
   (void)args;
   (void)nargs;
   uint32_t count = (uint32_t)work_field(vm, self, "mSize", "I").i;
-  bool tags = !strcmp(builtin_name(), "getTags");
+  bool tags = builtin_is("getTags");
   dvm_ref snapshot = dvm_new_array(vm, tags ? 'L' : 'I', tags ? "Ljava/lang/String;" : NULL, count);
   if (!snapshot) return false;
   if (count) {
@@ -977,7 +977,7 @@ static bool ssl_engine_peer(struct dvm *vm, dvm_ref self, const union dvm_value 
 {
   (void)args;
   (void)nargs;
-  if (!strcmp(builtin_name(), "getPeerHost"))
+  if (builtin_is("getPeerHost"))
     return (dvm_get_field)(vm, self, "peerHost", "Ljava/lang/String;", out);
   return (dvm_get_field)(vm, self, "peerPort", "I", out);
 }
@@ -1390,7 +1390,7 @@ static bool x_hse_close(struct dvm *vm, dvm_ref self, const union dvm_value *arg
   (void)out;
   struct host_engine *h = host_engine_of(vm, self);
   if (!h) return false;
-  if (!strcmp(builtin_name(), "closeInbound")) {
+  if (builtin_is("closeInbound")) {
     /* Without the peer's close_notify the data may have been truncated. */
     if (!h->in_done && h->tls && dvm_tls_engine_established(h->tls) && !dvm_tls_engine_peer_closed(h->tls)) {
       h->in_done = true;
@@ -1413,7 +1413,7 @@ static bool x_hse_done(struct dvm *vm, dvm_ref self, const union dvm_value *args
   (void)nargs;
   struct host_engine *h = host_engine_of(vm, self);
   if (!h) return false;
-  if (!strcmp(builtin_name(), "isInboundDone")) RETI(h->in_done);
+  if (builtin_is("isInboundDone")) RETI(h->in_done);
   RETI(h->out_done && (!h->tls || !dvm_tls_engine_pending_out(h->tls)));
 }
 
@@ -1434,7 +1434,7 @@ static bool x_hse_supported(struct dvm *vm, dvm_ref self, const union dvm_value 
   (void)self;
   (void)args;
   (void)nargs;
-  if (!strcmp(builtin_name(), "getSupportedProtocols")) RETL(string_array_of(vm, g_ssl_protocols, 4));
+  if (builtin_is("getSupportedProtocols")) RETL(string_array_of(vm, g_ssl_protocols, 4));
   const char *const *all = dvm_tls_supported_ciphers();
   RETL(string_array_of(vm, all, cipher_count(all)));
 }
@@ -1446,7 +1446,7 @@ static bool x_hse_enabled(struct dvm *vm, dvm_ref self, const union dvm_value *a
   (void)nargs;
   struct host_engine *h = host_engine_of(vm, self);
   if (!h) return false;
-  if (!strcmp(builtin_name(), "getEnabledProtocols")) {
+  if (builtin_is("getEnabledProtocols")) {
     if (h->nprotocols) RETL(string_array_of(vm, (const char *const *)h->protocols, h->nprotocols));
     RETL(string_array_of(vm, g_ssl_default_protocols, 2));
   }
@@ -1462,7 +1462,7 @@ static bool x_hse_set_enabled(struct dvm *vm, dvm_ref self, const union dvm_valu
   (void)out;
   struct host_engine *h = host_engine_of(vm, self);
   if (!h) return false;
-  const bool protocols = !strcmp(builtin_name(), "setEnabledProtocols");
+  const bool protocols = builtin_is("setEnabledProtocols");
   if (!ARG(0).l) {
     dvm__throw(vm, "java/lang/IllegalArgumentException", protocols ? "protocols == null" : "suites == null");
     return false;
@@ -1497,7 +1497,7 @@ static bool x_hse_mode(struct dvm *vm, dvm_ref self, const union dvm_value *args
   struct host_engine *h = host_engine_of(vm, self);
   if (!h) return false;
   const char *name = builtin_name();
-  if (!strcmp(name, "setUseClientMode")) {
+  if (dvm_streq(name,"setUseClientMode")) {
     if (h->tls) {
       dvm__throw(vm, "java/lang/IllegalArgumentException", "Cannot change mode after handshake has started");
       return false;
@@ -1505,20 +1505,20 @@ static bool x_hse_mode(struct dvm *vm, dvm_ref self, const union dvm_value *args
     h->client = ARG(0).i != 0;
     RETV();
   }
-  if (!strcmp(name, "getUseClientMode")) RETI(h->client);
-  if (!strcmp(name, "setNeedClientAuth")) {
+  if (dvm_streq(name,"getUseClientMode")) RETI(h->client);
+  if (dvm_streq(name,"setNeedClientAuth")) {
     h->need_client_auth = ARG(0).i != 0;
     if (h->need_client_auth) h->want_client_auth = false;
     RETV();
   }
-  if (!strcmp(name, "getNeedClientAuth")) RETI(h->need_client_auth);
-  if (!strcmp(name, "setWantClientAuth")) {
+  if (dvm_streq(name,"getNeedClientAuth")) RETI(h->need_client_auth);
+  if (dvm_streq(name,"setWantClientAuth")) {
     h->want_client_auth = ARG(0).i != 0;
     if (h->want_client_auth) h->need_client_auth = false;
     RETV();
   }
-  if (!strcmp(name, "getWantClientAuth")) RETI(h->want_client_auth);
-  if (!strcmp(name, "setEnableSessionCreation")) {
+  if (dvm_streq(name,"getWantClientAuth")) RETI(h->want_client_auth);
+  if (dvm_streq(name,"setEnableSessionCreation")) {
     h->session_creation = ARG(0).i != 0;
     RETV();
   }

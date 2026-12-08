@@ -192,9 +192,9 @@ static bool abq_init(struct dvm *vm,dvm_ref self,const union dvm_value *args,int
 static bool abq_transfer(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
   const char *name=builtin_name();
-  bool insert=!strcmp(name,"add") || !strcmp(name,"offer") || !strcmp(name,"put");
+  bool insert=dvm_streq(name,"add") || dvm_streq(name,"offer") || dvm_streq(name,"put");
   bool timed=insert ? nargs==3 : nargs==2;
-  bool blocking=timed || !strcmp(name,"put") || !strcmp(name,"take");
+  bool blocking=timed || dvm_streq(name,"put") || dvm_streq(name,"take");
   if(insert && !ARG(0).l) { dvm__throw(vm,"java/lang/NullPointerException","element"); return false; }
   int64_t timeout=0;
   if(timed) {
@@ -218,7 +218,7 @@ static bool abq_transfer(struct dvm *vm,dvm_ref self,const union dvm_value *args
     else out->l=abq_remove_at(vm,self,q,0);
   } else if(good) {
     out->u=0;
-    if(!strcmp(name,"add") || !strcmp(name,"remove")) {
+    if(dvm_streq(name,"add") || dvm_streq(name,"remove")) {
       dvm__throw(vm,insert ? "java/lang/IllegalStateException" : "java/util/NoSuchElementException","queue has no available element/space");
       good=false;
     }
@@ -233,17 +233,17 @@ static bool abq_query(struct dvm *vm,dvm_ref self,const union dvm_value *args,in
   if(!q || !abq_lock(vm,self,q,false,NULL)) return false;
   const char *name=builtin_name();
   bool good=true;
-  if(!strcmp(name,"size")) out->i=(int32_t)q->count;
-  else if(!strcmp(name,"isEmpty")) out->i=!q->count;
-  else if(!strcmp(name,"remainingCapacity")) out->i=(int32_t)(q->capacity-q->count);
-  else if(!strcmp(name,"clear")) {
+  if(dvm_streq(name,"size")) out->i=(int32_t)q->count;
+  else if(dvm_streq(name,"isEmpty")) out->i=!q->count;
+  else if(dvm_streq(name,"remainingCapacity")) out->i=(int32_t)(q->capacity-q->count);
+  else if(dvm_streq(name,"clear")) {
     memset(abq_items(vm,q),0,(size_t)q->capacity*sizeof(dvm_ref));
     memset(q->ids,0,(size_t)q->capacity*sizeof(uint64_t));
     q->head=q->count=0;
     while(q->writers.first) abq_signal(self,q,&q->writers);
   } else {
     out->l=q->count ? abq_items(vm,q)[q->head] : 0;
-    if(!out->l && !strcmp(name,"element")) { dvm__throw(vm,"java/util/NoSuchElementException","empty queue"); good=false; }
+    if(!out->l && dvm_streq(name,"element")) { dvm__throw(vm,"java/util/NoSuchElementException","empty queue"); good=false; }
   }
   abq_unlock(self,q);
   return good;
@@ -263,7 +263,7 @@ static bool abq_find(struct dvm *vm,dvm_ref self,const union dvm_value *args,int
     /* equals may call back into this reentrant queue. */
     if(equal && i<q->count && q->ids[abq_slot(q,i)]==id) {
       found=true;
-      if(!strcmp(builtin_name(),"remove")) abq_remove_at(vm,self,q,i);
+      if(builtin_is("remove")) abq_remove_at(vm,self,q,i);
       break;
     }
   }
@@ -330,8 +330,8 @@ static bool abq_iter_op(struct dvm *vm,dvm_ref self,const union dvm_value *args,
   (void)(dvm_get_field)(vm,self,"nextId","J",&id);
   (void)(dvm_get_field)(vm,self,"lastId","J",&last);
   const char *name=builtin_name();
-  if(!strcmp(name,"hasNext")) RETI(next.l!=0);
-  bool advance=!strcmp(name,"next");
+  if(dvm_streq(name,"hasNext")) RETI(next.l!=0);
+  bool advance=dvm_streq(name,"next");
   if(advance && !next.l) { dvm__throw(vm,"java/util/NoSuchElementException","iterator exhausted"); return false; }
   if(!advance && !last.j) { dvm__throw(vm,"java/lang/IllegalStateException","iterator remove without next"); return false; }
   struct abq_state *q=abq_of(vm,owner.l);
@@ -374,7 +374,7 @@ static bool abq_bulk_remove(struct dvm *vm,dvm_ref self,const union dvm_value *a
 {
   (void)nargs;
   if(!ARG(0).l) { dvm__throw(vm,"java/lang/NullPointerException","collection"); return false; }
-  bool retain=!strcmp(builtin_name(),"retainAll"),changed=false,good=true;
+  bool retain=builtin_is("retainAll"),changed=false,good=true;
   union dvm_value it={0},has={0},item={0},contains={0},ignored={0};
   if(!abq_iterator(vm,self,NULL,0,&it)) return false;
   dvm_pin(vm,it.l);

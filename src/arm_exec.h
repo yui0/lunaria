@@ -10,6 +10,7 @@
 
 #include "jvm/jvm.h"
 
+#include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -385,6 +386,31 @@ uint32_t arm_exec_egl_get_current_surface(void);
 int      arm_exec_egl_query_context(uint32_t ctx, int attr, int32_t *value);
 int      arm_exec_egl_get_config_attrib(uint32_t cfg, int attr, int32_t *value);
 int      arm_exec_egl_get_error(void);
+/* android::DrmFactory of the platform Widevine plugin: is `uuid` (16 bytes, big-endian) a supported
+ * crypto scheme, and with `mime` (may be NULL) a supported content type. */
+int      arm_exec_drm_is_scheme_supported(const uint8_t uuid[16], const char *mime);
+
+/* One argument of an android::DrmPlugin member call (see arm_exec_drm_invoke).
+ * kind: 's' String8 const& (s), 'v' Vector<uint8_t> const& (p, n), 'V' Vector<uint8_t>& out (out, outn;
+ * malloc'd, the caller frees), 'S' String8& out (sout, smax), 'i' int32 by value (i), 'I' int32* out (iout),
+ * 'z' bool& out (iout), 'k' empty KeyedVector<String8,String8> const&. */
+struct drm_arg {
+  char kind;
+  const char *s;
+  const uint8_t *p;
+  size_t n;
+  int32_t i;
+  uint8_t **out;
+  size_t *outn;
+  char *sout;
+  size_t smax;
+  int32_t *iout;
+};
+/* Create / destroy the plugin's android::DrmPlugin for a scheme UUID (0 on success). */
+int      arm_exec_drm_open(const uint8_t uuid[16], uint64_t *plugin);
+void     arm_exec_drm_close(uint64_t plugin);
+/* Call an exported WVDrmPlugin member by mangled name; returns its status_t. */
+int      arm_exec_drm_invoke(uint64_t plugin, const char *sym, struct drm_arg *args, int nargs);
 
 /* Overlay (and any other host path) that calls eglMakeCurrent itself must
  * drop the scheduler's binding ledger, or the next slice would restore from

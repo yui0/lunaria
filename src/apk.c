@@ -395,7 +395,7 @@ static bool entry_safe(const char *name)
       b++;
     }
     part[b] = 0;
-    if (!strcmp(part, "CON") || !strcmp(part, "PRN") || !strcmp(part, "AUX") || !strcmp(part, "NUL") ||
+    if (luna_streq(part, "CON") || luna_streq(part, "PRN") || luna_streq(part, "AUX") || luna_streq(part, "NUL") ||
         (b == 4 && (!strncmp(part, "COM", 3) || !strncmp(part, "LPT", 3)) && part[3] >= '1' && part[3] <= '9'))
       return false;
 #endif
@@ -847,7 +847,7 @@ static bool package_valid(const char *s)
 static int attr_boolean(const struct attr *v)
 {
   if (v->type == 3)
-    return !strcmp(v->text, "true") || !strcmp(v->text, "1");
+    return luna_streq(v->text, "true") || luna_streq(v->text, "1");
   return v->value != 0;
 }
 struct registered_value {
@@ -956,12 +956,12 @@ static int parse_manifest_events(const unsigned char *data, size_t size, struct 
           a[i].text=numbers[i];
         }
       }
-      if (!strcmp(tag, "manifest")) {
+      if (luna_streq(tag, "manifest")) {
         if (copy_text(m->package, sizeof m->package, attr_text(a, count, "package")) || copy_text(m->split, sizeof m->split, attr_text(a, count, "split")))
           goto done;
         if (copy_text(m->version_name, sizeof m->version_name, attr_text(a,count,"versionName")) ||
             attr_number(m->version_code, sizeof m->version_code, a,count,"versionCode")) goto done;
-      } else if (!strcmp(tag, "application")) {
+      } else if (luna_streq(tag, "application")) {
         application_depth=depth;
         if (class_name(m->application, sizeof m->application, m->package, attr_text(a, count, "name")) || attr_number(app_theme, sizeof app_theme, a, count, "theme"))
           goto done;
@@ -978,7 +978,7 @@ static int parse_manifest_events(const unsigned char *data, size_t size, struct 
           int n=snprintf(m->application_process,sizeof m->application_process,"%s%s",m->package,app_process);
           if(n<0 || (size_t)n>=sizeof m->application_process)goto done;
         } else if(copy_text(m->application_process,sizeof m->application_process,*app_process ? app_process : m->package))goto done;
-      } else if (!strcmp(tag, "receiver")) {
+      } else if (luna_streq(tag, "receiver")) {
         if (class_name(receiver, sizeof receiver, m->package, attr_text(a, count, "name"))) goto done;
         const struct attr *v = attribute(a, count, "enabled");
         enabled = v ? attr_boolean(v) : 1;
@@ -998,7 +998,7 @@ static int parse_manifest_events(const unsigned char *data, size_t size, struct 
         receiver_depth = depth;
         receiver_filter = false;
         text_reset(&receiver_actions);
-      } else if (!strcmp(tag, "service")) {
+      } else if (luna_streq(tag, "service")) {
         if (class_name(service, sizeof service, m->package, attr_text(a, count, "name"))) goto done;
         const struct attr *v = attribute(a, count, "enabled");
         service_enabled = v ? attr_boolean(v) : 1;
@@ -1013,7 +1013,7 @@ static int parse_manifest_events(const unsigned char *data, size_t size, struct 
         } else if (copy_text(service_process, sizeof service_process, proc)) goto done;
         text_reset(&service_actions);
         service_depth = depth;
-      } else if (!strcmp(tag, "intent-filter") && receiver_depth >= 0) {
+      } else if (luna_streq(tag, "intent-filter") && receiver_depth >= 0) {
         receiver_filter = true;
         intent_depth = depth;
         const struct attr *priority = attribute(a,count,"priority");
@@ -1022,7 +1022,7 @@ static int parse_manifest_events(const unsigned char *data, size_t size, struct 
         text_reset(&filter_actions);
         text_reset(&filter_categories);
         text_reset(&filter_specs);
-      } else if (!strcmp(tag, "activity") || !strcmp(tag, "activity-alias")) {
+      } else if (luna_streq(tag, "activity") || luna_streq(tag, "activity-alias")) {
         const struct attr *pv=attribute(a,count,"process");
         const char *proc=pv && *pv->text ? pv->text : m->application_process;
         if(*proc==':') {
@@ -1039,11 +1039,11 @@ static int parse_manifest_events(const unsigned char *data, size_t size, struct 
         if (attr_number(activity_launch_mode, sizeof activity_launch_mode, a, count, "launchMode")) goto done;
         av = attribute(a, count, "permission");
         if (copy_text(activity_permission, sizeof activity_permission,
-                      av ? av->text : !strcmp(tag,"activity-alias") ? "" : app_permission)) goto done;
+                      av ? av->text : luna_streq(tag, "activity-alias") ? "" : app_permission)) goto done;
         activity_filter = false;
         activity_depth = depth;
         activity_launch = false;
-      } else if (!strcmp(tag, "intent-filter") && activity_depth >= 0) {
+      } else if (luna_streq(tag, "intent-filter") && activity_depth >= 0) {
         activity_filter = true;
         intent_depth = depth;
         main = launcher = false;
@@ -1053,7 +1053,7 @@ static int parse_manifest_events(const unsigned char *data, size_t size, struct 
         text_reset(&filter_actions);
         text_reset(&filter_categories);
         text_reset(&filter_specs);
-      } else if (!strcmp(tag, "action")) {
+      } else if (luna_streq(tag, "action")) {
         const char *v = attr_text(a, count, "name");
         if (queries_depth >= 0 && text_append(&m->query_actions, v, ","))
           goto done;
@@ -1062,13 +1062,13 @@ static int parse_manifest_events(const unsigned char *data, size_t size, struct 
         if (receiver_depth >= 0 && text_append(&receiver_actions, v, ","))
           goto done;
         if (intent_depth >= 0 && text_append(&filter_actions, v, ",")) goto done;
-        if (intent_depth >= 0 && !strcmp(v, "android.intent.action.MAIN"))
+        if (intent_depth >= 0 && luna_streq(v, "android.intent.action.MAIN"))
           main = true;
-      } else if (!strcmp(tag, "category") && intent_depth >= 0) {
+      } else if (luna_streq(tag, "category") && intent_depth >= 0) {
         const char *v = attr_text(a, count, "name");
         if (text_append(&filter_categories, v, ",")) goto done;
-        if (!strcmp(v, "android.intent.category.LAUNCHER")) launcher = true;
-      } else if (!strcmp(tag, "data") && intent_depth >= 0) {
+        if (luna_streq(v, "android.intent.category.LAUNCHER")) launcher = true;
+      } else if (luna_streq(tag, "data") && intent_depth >= 0) {
         filter_data = 1;
         /* One <data> element: its attributes as "key=value,..." with the
          * separators percent-escaped; elements are joined by ';'. */
@@ -1098,12 +1098,12 @@ static int parse_manifest_events(const unsigned char *data, size_t size, struct 
           goto done;
         }
         text_free(&spec);
-      } else if (!strcmp(tag, "queries"))
+      } else if (luna_streq(tag, "queries"))
         queries_depth = depth;
-      else if (!strcmp(tag, "package") && queries_depth >= 0) {
+      else if (luna_streq(tag, "package") && queries_depth >= 0) {
         if (text_append(&m->query_packages, attr_text(a, count, "name"), ","))
           goto done;
-      } else if (!strcmp(tag, "provider") && queries_depth < 0) {
+      } else if (luna_streq(tag, "provider") && queries_depth < 0) {
         /* A <provider> inside <queries> only declares visibility of another
          * app's provider (by authority); it is not a component of this one. */
         const struct attr *pv=attribute(a,count,"process");
@@ -1127,11 +1127,11 @@ static int parse_manifest_events(const unsigned char *data, size_t size, struct 
         if (text_add_row(&provider, "", "%s|%s|", qualified, attr_text(a, count, "authorities")))
           goto done;
         provider_depth = depth;
-      } else if (!strcmp(tag, "meta-data") && service_depth >= 0) {
+      } else if (luna_streq(tag, "meta-data") && service_depth >= 0) {
         const struct attr *v = attribute(a, count, "resource");
         if (v && text_add_row(&m->service_metadata, "\n", "%s|%s|%" PRIu32,
                               service, attr_text(a, count, "name"), v->value)) goto done;
-      } else if (!strcmp(tag, "meta-data") && provider_depth >= 0) {
+      } else if (luna_streq(tag, "meta-data") && provider_depth >= 0) {
         const struct attr *v = attribute(a, count, "resource");
         if (!v)
           v = attribute(a, count, "value");
@@ -1142,13 +1142,13 @@ static int parse_manifest_events(const unsigned char *data, size_t size, struct 
           if (text_add_row(&provider, "", "%s~%s", attr_text(a, count, "name"), v->text))
             goto done;
         }
-      } else if (!strcmp(tag, "uses-permission")) {
+      } else if (luna_streq(tag, "uses-permission")) {
         if (text_append(&m->permissions, attr_text(a, count, "name"), ","))
           goto done;
-      } else if (!strcmp(tag,"uses-library") && application_depth>=0 && depth==application_depth+1) {
+      } else if (luna_streq(tag, "uses-library") && application_depth>=0 && depth==application_depth+1) {
         const char *name=attr_text(a,count,"name");
         if(!*name || strchr(name,'\n') || strchr(name,'\r') || text_append(&m->libraries,name,"\n"))goto done;
-      } else if (!strcmp(tag, "uses-sdk")) {
+      } else if (luna_streq(tag, "uses-sdk")) {
         if (attr_number(m->min_sdk, sizeof m->min_sdk, a, count, "minSdkVersion") || attr_number(m->target_sdk, sizeof m->target_sdk, a, count, "targetSdkVersion"))
           goto done;
       }
@@ -2187,10 +2187,13 @@ static int copy_system_image(const char *src, const char *dst)
 {
   luna_file_info a, b;
   if (luna_file_infoat(LUNA_AT_FDCWD, src, &a, 0)) return -1;
+  if (!luna_file_infoat(LUNA_AT_FDCWD, dst, &b, 0) && b.inode == a.inode && b.device == a.device) return 0;
   if (!luna_file_infoat(LUNA_AT_FDCWD, dst, &b, LUNA_AT_NOFOLLOW)) {
-    if ((b.mode & 0170000) == 0100000 && b.size == a.size && b.modified.seconds >= a.modified.seconds) return 0;
-    if (luna_file_unlinkat(LUNA_AT_FDCWD, dst, 0)) return -1;
+    if (luna_file_unlinkat(LUNA_AT_FDCWD, dst, 0)) return -1;   /* a private copy from an earlier launch */
   }
+  /* The platform images never change: share one file (hard link, or the layer's symlink on exFAT/FAT)
+   * rather than a copy per guest process. */
+  if (!luna_file_link(src, dst) || !luna_symlink_create(src, dst)) return 0;
   FILE *in = luna_file_fopen(src, "rb"), *out = in ? luna_file_fopen(dst, "wb") : NULL;
   bool ok = in && out;
   char buf[65536];
@@ -2520,7 +2523,9 @@ static int system_publish_file(const char *source, const char *target, bool link
   if (fd < 0) return -1;
   luna_fd_close(fd);
   int result;
-  if (link && !luna_file_unlink(temp) && !luna_file_link(source, temp)) result = 0;
+  /* A hard link where the volume has them, else the layer's own symlink (exFAT, FAT): either way the
+   * installed bytes exist once instead of once per guest process. */
+  if (link && !luna_file_unlink(temp) && (!luna_file_link(source, temp) || !luna_symlink_create(source, temp))) result = 0;
   else result = copy_file(source, temp);
   if (!result) result = luna_file_rename(temp, target);
   if (result) luna_file_unlink(temp);
@@ -2562,12 +2567,12 @@ static int android_system_packages(const char *root, const char *device_root)
       if (errno == ENOENT) continue;
       return -1;
     }
-    if (!luna_file_infoat(LUNA_AT_FDCWD, target, &installed, LUNA_AT_NOFOLLOW) &&
-        (installed.mode & 0170000) == 0100000 && installed.size == original.size &&
-        installed.modified.seconds == original.modified.seconds &&
-        installed.modified.nanoseconds == original.modified.nanoseconds)
+    /* Already the same file (hard link or symlink to the installed archive): nothing to publish.  An
+     * older private copy has its own inode and is replaced by a link. */
+    if (!luna_file_infoat(LUNA_AT_FDCWD, target, &installed, 0) &&
+        installed.inode == original.inode && installed.device == original.device)
       continue;
-    if (system_publish_file(source, target, false))
+    if (system_publish_file(source, target, true))
       return apk_error("cannot publish system APK %s: %s", target, strerror(errno));
   }
   return 0;
@@ -2585,7 +2590,7 @@ int luna_apk_google_profile_list(char (*names)[65], int max)
   if (!d) return n;
   luna_directory_entry *entry;
   while (n < max && (entry = luna_directory_read(d))) {
-    if (!luna_google_profile_valid(entry->d_name) || !strcmp(entry->d_name, "default")) continue;
+    if (!luna_google_profile_valid(entry->d_name) || luna_streq(entry->d_name, "default")) continue;
     if (!path_join(path, sizeof path, dir, entry->d_name) && directory(path))
       copy_text(names[n++], 65, entry->d_name);
   }
@@ -2733,7 +2738,7 @@ static int profiles_choose(const char *root, const char *package, char *choice, 
     luna_directory_entry *entry;
     while ((entry = luna_directory_read(d))) {
       char path[APK_PATH];
-      if (!profile_valid(entry->d_name) || !strcmp(entry->d_name, "default")) continue;
+      if (!profile_valid(entry->d_name) || luna_streq(entry->d_name, "default")) continue;
       if (path_join(path, sizeof path, dir, entry->d_name)) {
         luna_directory_close(d);
         goto done;
@@ -2781,7 +2786,7 @@ static int profile_storage(const char *root, const char *package, const char *pr
   snprintf(relative, sizeof relative, "data/%s", package);
   if (path_join(common, sizeof common, storage_root, relative))
     return -1;
-  if (!strcmp(storage_profile, "default")) {
+  if (luna_streq(storage_profile, "default")) {
     if (copy_text(private_dir, sizeof private_dir, common))
       return -1;
   } else {
@@ -2809,7 +2814,7 @@ static int profile_storage(const char *root, const char *package, const char *pr
     if (mkdirs(path)) return -1;
 #ifndef _WIN32
     if (!external && !existed) {
-      const unsigned mode = !strcmp(subdir, "cache") || !strcmp(subdir, "code_cache") ? 02771 : 0771;
+      const unsigned mode = luna_streq(subdir, "cache") || luna_streq(subdir, "code_cache") ? 02771 : 0771;
       if (luna_file_chmodat(LUNA_AT_FDCWD, path, mode, 0)) return -1;
     }
 #endif
@@ -3056,10 +3061,10 @@ static int font_defaults(const char *exedir)
 static int keymap_resolve(const char *exedir)
 {
   const char *key = getenv("LUNARIA_KEYMAP");
-  if (!key || !*key || !strcmp(key, "off"))
+  if (!key || !*key || luna_streq(key, "off"))
     return 0;
   char path[APK_PATH];
-  if (!strcmp(key, "genshin") || !strcmp(key, "crossworlds")) {
+  if (luna_streq(key, "genshin") || luna_streq(key, "crossworlds")) {
     char relative[128];
     snprintf(relative, sizeof relative, "keymaps/%s.conf", key);
     if (path_join(path, sizeof path, exedir, relative))
@@ -3433,7 +3438,7 @@ static int launcher_ask(int *argc, const char ***argv)
     settings[i].hint = fields[i].hint;
     settings[i].folder = fields[i].folder;
     settings[i].compact = fields[i].compact;
-    settings[i].choices = !strcmp(fields[i].key, "LUNARIA_DEVICE") ? devices : NULL;
+    settings[i].choices = luna_streq(fields[i].key, "LUNARIA_DEVICE") ? devices : NULL;
     const char *env = getenv(fields[i].key);
     if (env && *env && strlen(env) < sizeof settings[i].value)
       strcpy(settings[i].value, env);
@@ -3494,38 +3499,38 @@ static int apk_prepare_inner(int *argc, const char ***argv)
   int at = 1;
   for (; at < *argc; at++) {
     const char *arg = (*argv)[at];
-    if (!strcmp(arg, "--")) {
+    if (luna_streq(arg, "--")) {
       at++;
       break;
     }
     if (*arg != '-')
       break;
-    if (!strcmp(arg, "--help") || !strcmp(arg, "-h")) {
+    if (luna_streq(arg, "--help") || luna_streq(arg, "-h")) {
       apk_help();
       return 1;
     }
-    if (!strcmp(arg, "--list-profiles")) {
+    if (luna_streq(arg, "--list-profiles")) {
       list = true;
       continue;
     }
-    if (!strcmp(arg, "--prepare-profile")) {
+    if (luna_streq(arg, "--prepare-profile")) {
       prepare = true;
       continue;
     }
-    if (!strcmp(arg, "--service-host")) {
+    if (luna_streq(arg, "--service-host")) {
       service_host = true;
       continue;
     }
-    if (!strcmp(arg, "--install-only")) {
+    if (luna_streq(arg, "--install-only")) {
       install = true;
       continue;
     }
-    if (!strcmp(arg, "--install-system") || !strcmp(arg, "--google-services")) {
+    if (luna_streq(arg, "--install-system") || luna_streq(arg, "--google-services")) {
       install = system_install = true;
-      google_setup = !strcmp(arg, "--google-services");
+      google_setup = luna_streq(arg, "--google-services");
       continue;
     }
-    if (!strcmp(arg, "--choose-profile")) {
+    if (luna_streq(arg, "--choose-profile")) {
       choose = true;
       profile_requested = false;
       continue;
@@ -3555,9 +3560,9 @@ static int apk_prepare_inner(int *argc, const char ***argv)
       return apk_error("unknown or incomplete option: %s", arg);
     if (env_set(key, value, true))
       return -1;
-    if ((!strcmp(key, "LUNARIA_CONF") || !strcmp(key, "LUNARIA_DATA_ROOT")) &&
+    if ((luna_streq(key, "LUNARIA_CONF") || luna_streq(key, "LUNARIA_DATA_ROOT")) &&
         restart_environment_option(key, value)) return -1;
-    if (!strcmp(key, "LUNARIA_PROFILE")) {
+    if (luna_streq(key, "LUNARIA_PROFILE")) {
       choose = false;
       profile_requested = true;
     }
@@ -3828,8 +3833,8 @@ static int apk_prepare_inner(int *argc, const char ***argv)
   const char *forced_activity = getenv("LUNARIA_LAUNCH_ACTIVITY");
   if (forced_activity && *forced_activity && class_name(m->activity, sizeof m->activity, m->package, forced_activity))
     goto done;
-  if (!install && !service_host && !strcmp(m->package, "com.google.android.gms") &&
-      forced_activity && !strcmp(forced_activity, "com.android.settings.accounts.AddAccountSettings") &&
+  if (!install && !service_host && luna_streq(m->package, "com.google.android.gms") &&
+      forced_activity && luna_streq(forced_activity, "com.android.settings.accounts.AddAccountSettings") &&
       google_sign_in_enter(root, profile)) goto done;
   const char *component_process = service_host ? getenv("ANDROID_PROCESS_NAME") : NULL;
   const struct {
@@ -3891,7 +3896,7 @@ static int apk_prepare_inner(int *argc, const char ***argv)
    * LUNARIA_CODE_HOOKS. For gameplay checks and all performance runs,
    * including baselines, leave LUNARIA_SLEEP_DROP_NOTICES unset and verify
    * the launcher reports 1 and the runtime installs both notice hooks. */
-  if (!strcmp(m->package, "com.netmarble.enn")) {
+  if (luna_streq(m->package, "com.netmarble.enn")) {
     if (env_default("LUNARIA_SLEEP_DROP_NOTICES", "1"))
       goto done;
     fprintf(stderr, "[apk] LUNARIA_SLEEP_DROP_NOTICES=%s\n",
@@ -3900,8 +3905,8 @@ static int apk_prepare_inner(int *argc, const char ***argv)
   /* An Android process starts at the launcher Activity in the dex; the app
    * loads its own engine library from there. */
   static const char *main_module;
-  main_module = service_host ? (!strcmp(arch, "arm64-v8a") ? "--service-process-arm64" : "--service-process-arm32")
-                : (!strcmp(arch, "arm64-v8a") ? "--apk-process-arm64" : "--apk-process-arm32");
+  main_module = service_host ? (luna_streq(arch, "arm64-v8a") ? "--service-process-arm64" : "--service-process-arm32")
+                : (luna_streq(arch, "arm64-v8a") ? "--apk-process-arm64" : "--apk-process-arm32");
   static const char *newargs[4];
   FILE *stamp = open_file(ready, "wb");
   if (!stamp)
@@ -4082,7 +4087,7 @@ int luna_apk_profile_list(char (*names)[65], int max)
   luna_directory_entry *e;
   while (n < max && (e = luna_directory_read(d))) {
     char path[APK_PATH];
-    if (!profile_valid(e->d_name) || !strcmp(e->d_name, "default")) continue;
+    if (!profile_valid(e->d_name) || luna_streq(e->d_name, "default")) continue;
     if (path_join(path, sizeof path, dir, e->d_name) || !directory(path)) continue;
     snprintf(names[n++], 65, "%.64s", e->d_name);
   }
@@ -4119,11 +4124,11 @@ int luna_apk_restart(const char *profile)
   args[n++] = exe;
   for (int i = 1; i < g_restart_argc; ++i) {
     const char *a = g_restart_argv[i];
-    if (!strcmp(a, "--profile")) {
+    if (luna_streq(a, "--profile")) {
       ++i;
       continue;
     }
-    if (!strncmp(a, "--profile=", 10) || !strcmp(a, "--choose-profile")) continue;
+    if (!strncmp(a, "--profile=", 10) || luna_streq(a, "--choose-profile")) continue;
     args[n++] = a;
   }
   /* --profile goes before the archive, which must stay last. */

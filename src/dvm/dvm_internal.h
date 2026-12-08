@@ -18,6 +18,24 @@
 #include <stdatomic.h>
 #include <string.h>
 
+/* FNV-1a over a NUL-terminated string.  Written as a plain loop so that, for a
+ * string literal, the compiler folds the whole call to a constant at -O2. */
+static inline __attribute__((always_inline)) uint32_t dvm_fnv1a(const char *s)
+{
+  uint32_t h = 2166136261u;
+  for (; *s; ++s) h = (h ^ (unsigned char)*s) * 16777619u;
+  return h;
+}
+
+/* Equality of two NUL-terminated strings for lookup tables, where nearly every
+ * comparison is a mismatch.  Identical pointers and a different first byte
+ * decide most cases without the call into libc; only a plausible match pays
+ * for strcmp(). */
+static inline bool dvm_streq(const char *a, const char *b)
+{
+  return a == b || (*a == *b && !strcmp(a, b));
+}
+
 /* A built-in method: implemented in C, but visible to bytecode exactly like a
  * dex method.  `args` excludes `this` (passed separately). */
 typedef bool (*dvm_builtin_fn)(struct dvm *vm, dvm_ref self,
@@ -56,26 +74,46 @@ struct dvm_field {
 
 #define DVM_FIELD_MISSING 0xffffu /* slot of a cached negative lookup */
 
+/* Grouped by size so there is no interior padding (176 -> 152 bytes); a
+ * class's whole method table is allocated up front, so this is paid for every
+ * method of every loaded class. */
 struct dvm_method {
+  /* 8-byte */
   struct dvm_class *cls;
   const char *name;
   char *sig;          /* owned */
   const char *shorty; /* into the dex mapping, or NULL for builtins */
-  uint32_t access;
   struct dex_file *dex;
-  struct dex_code code;
-  uint32_t dex_method_index, dex_code_offset;
-  bool has_code;
   dvm_builtin_fn builtin;
-  bool placeholder_warned; /* a no-op scaffold has reported itself once */
   struct dvm_dex *dd_cache; /* the dex that owns `dex`, found once */
-  int arg_slots;      /* parameter registers, excluding `this` */
-  int arg_count;      /* declared parameters */
-  char ret_kind;
   /* virtual_target()'s two-entry inline cache: receiver class -> override. */
   struct dvm_class *vt_cls[2];
   struct dvm_method *vt_m[2];
+  struct dex_code code;
+  /* 4-byte */
+  uint32_t access;
+  uint32_t dex_method_index, dex_code_offset;
+  uint32_t name_hash;   /* dvm_fnv1a(name) | 1, filled on first use; 0 = not yet */
+  /* 16 bits are enough (a dex method has at most 65535 registers) and keep the
+   * struct at 152 bytes with name_hash. */
+  uint16_t arg_slots; /* parameter registers, excluding `this` */
+  uint16_t arg_count; /* declared parameters */
+  /* 1-byte */
+  bool has_code;
+  bool placeholder_warned; /* a no-op scaffold has reported itself once */
+  char ret_kind;
 };
+_Static_assert(sizeof(struct dvm_method) <= 152 || sizeof(void *) != 8,
+               "struct dvm_method grew: keep fields grouped by size");
+
+/* Whether run() has something to execute: bytecode, a host builtin, or a JNI
+ * native.  fbjni's NativeRunnable.run() is declared native and bound by
+ * RegisterNatives, so it has neither code nor builtin yet it is the work a
+ * React Native message queue thread exists to run. */
+static inline bool dvm_method_runnable(const struct dvm_method *m)
+{
+  return m && (m->has_code || m->builtin || (m->access & DEX_ACC_NATIVE));
+}
 
 /* One resolved lookup, cached on the class it was asked of.  `hash` is zero
  * in an unused slot, so the table needs no separate occupancy word. */
@@ -86,37 +124,50 @@ struct dvm_mcache_slot {
   struct dvm_method *m;
 };
 
+/* Grouped by size (8-byte, 4-byte, then 1-byte fields) so there is no
+ * interior padding: 224 -> 192 bytes per class.  Keep new fields in their size
+ * group; the assertion below catches a layout that reintroduces padding. */
 struct dvm_class {
+  /* 8-byte */
   char *desc;         /* "Lcom/foo/Bar;" */
   char *name;         /* "com/foo/Bar" */
   struct dvm_class *super;
   struct dvm_class **ifaces;
-  int nifaces;
-  uint32_t access;
-
   struct dex_file *dex;
-  uint32_t class_def_idx;
-  uint32_t static_values_off;
   /* Generic metadata for builtins comes from the Android boot class path,
    * which is not a dex in this VM.  DEX classes read their Signature
    * annotation instead. */
   const char *runtime_signature;
-  dvm_ref type_parameters; /* cached TypeVariable[] for stable identity */
-
   struct dvm_field *ifields;
-  int nifields;
   struct dvm_field *sfields;
-  int nsfields;
   union dvm_value *sslots;    /* one per static field, wide fits in one */
-  int nsslots;
-
   struct dvm_method *methods;
-  int nmethods;
+  uint64_t init_owner;        /* logical Java Thread while initialising */
+  struct dvm_class *elem;     /* arrays */
+  struct dvm_class *hash_next;
+  /* Methods already looked up on this class — see dvm_find_method(). */
+  struct dvm_mcache_slot *mcache;
 
+  /* 4-byte */
+  int nifaces;
+  uint32_t access;
+  uint32_t class_def_idx;
+  uint32_t static_values_off;
+  dvm_ref type_parameters; /* cached TypeVariable[] for stable identity */
+  int nifields;
+  int nsfields;
+  int nsslots;
+  int nmethods;
   int islots;                 /* instance slots including the superclass */
   int init_state;             /* 0 unloaded, 1 running <clinit>, 2 done, 3 erroneous */
-  uint64_t init_owner;        /* logical Java Thread while initialising */
+  int unresolved_dexes;       /* DEX count at the last unsuccessful lookup */
+  dvm_ref class_object;       /* the java.lang.Class instance, made lazily */
+  dvm_ref defining_loader;    /* generated classes retain their loader */
+  uint32_t desc_hash;         /* dvm_str_hash(desc): rejects chain entries without a strcmp */
+  uint32_t mcache_cap;        /* a power of two, or 0 before the first put */
+  uint32_t mcache_len;
 
+  /* 1-byte */
   bool is_array;
   bool is_primitive;
   bool is_interface;
@@ -127,20 +178,11 @@ struct dvm_class {
    * application's own namespace it is a class that does not exist, and
    * bytecode that names it must be told so.  See new-instance in dvm.c. */
   bool synthesized;
-  int unresolved_dexes;       /* DEX count at the last unsuccessful lookup */
   char elem_kind;             /* arrays */
-  struct dvm_class *elem;     /* arrays */
-
-  dvm_ref class_object;       /* the java.lang.Class instance, made lazily */
-  dvm_ref defining_loader;    /* generated classes retain their loader */
   bool generated_proxy;
-  struct dvm_class *hash_next;
-
-  /* Methods already looked up on this class — see dvm_find_method(). */
-  struct dvm_mcache_slot *mcache;
-  uint32_t mcache_cap;        /* a power of two, or 0 before the first put */
-  uint32_t mcache_len;
 };
+_Static_assert(sizeof(struct dvm_class) <= 192 || sizeof(void *) != 8,
+               "struct dvm_class grew: keep fields grouped by size");
 
 enum dvm_obj_kind {
   DVM_OBJ_PLAIN,
@@ -150,61 +192,63 @@ enum dvm_obj_kind {
   DVM_OBJ_EXTERNAL,   /* wraps a host jobject */
 };
 
+/* Fields are ordered by size (8-byte, then 4-byte, then 1-byte) so the struct
+ * carries no interior padding: 168 bytes became 152 per object, and every
+ * object in a 4096-slot heap block pays it.  Keep new fields in their size
+ * group; the assertion below catches a layout that reintroduces padding. */
 struct dvm_object {
+  /* 8-byte */
   struct dvm_class *cls;
-  enum dvm_obj_kind kind;
-  uint32_t pins;
-  uint32_t host_handle;   /* jobject, for DVM_OBJ_EXTERNAL and lazily bound */
-  bool managed_retained; /* managed edges protect temporary storage, not GC roots */
-  bool host_binding_owned; /* one bridge global/pin, not a managed root */
   uint64_t builtin_frame; /* native temporaries live until their builtin returns */
-
-  /* strings */
-  char *utf8;
-  uint32_t utf8_len;
-  uint32_t builder_capacity; /* bytes including NUL; mutable builders only */
+  char *utf8;             /* strings */
   uint16_t *string_units; /* lazy immutable String index; NULL for ASCII */
-  uint32_t string_length;
-  bool string_index_ready;
-  bool string_hash_ready;  /* string_hash is valid; an immutable String only */
-  int32_t string_hash;
-
-  /* arrays */
-  uint32_t length;
-  char elem_kind;
-  void *data;
+  void *data;             /* arrays */
   /* Builtin payloads may own nested allocations. The callback releases
    * those allocations and the payload itself; plain arrays use free(). */
   void (*data_destroy)(void *);
   /* Optional owner passed to data_destroy when data is an interior pointer
    * (for example an unaligned window into a file mapping). */
   void *data_owner;
-
   /* java.lang.Class */
   struct dvm_class *klass;
-
   /* A materialised DEX annotation.  Its object class is the annotation
-   * interface, while these two words identify the encoded element values.
-   * Keeping the immutable mapping reference on the object avoids a global
-   * side table and needs no lock beyond the VM GIL. */
+   * interface, while annotation_dex and annotation_off identify the encoded
+   * element values.  Keeping the immutable mapping reference on the object
+   * avoids a global side table and needs no lock beyond the VM GIL. */
   struct dex_file *annotation_dex;
-  uint32_t annotation_off;
-
   /* instance fields */
   union dvm_value *slots;
-
   /* Java object monitor.  VM state is inspected while GIL is held; waits
    * release GIL through dvm_gil_wait_for(), so no host mutex is needed per
    * object.  The owner is a small process-local thread token, not pthread_t,
    * keeping this representation plain C and comparable. */
   uint64_t monitor_owner;
-  uint32_t monitor_depth;
   uint64_t monitor_seq;
 
+  /* 4-byte */
+  enum dvm_obj_kind kind;
+  uint32_t pins;
+  uint32_t host_handle;   /* jobject, for DVM_OBJ_EXTERNAL and lazily bound */
+  uint32_t utf8_len;
+  uint32_t builder_capacity; /* bytes including NUL; mutable builders only */
+  uint32_t string_length;
+  int32_t string_hash;
+  uint32_t length;           /* arrays */
+  uint32_t annotation_off;
+  uint32_t monitor_depth;
   /* Free-list link; also marks a dead slot when `cls` is NULL. */
   uint32_t next_free;
+
+  /* 1-byte */
+  bool managed_retained;   /* managed edges protect temporary storage, not GC roots */
+  bool host_binding_owned; /* one bridge global/pin, not a managed root */
+  bool string_index_ready;
+  bool string_hash_ready;  /* string_hash is valid; an immutable String only */
+  char elem_kind;
   bool live;
 };
+_Static_assert(sizeof(struct dvm_object) <= 152 || sizeof(void *) != 8,
+               "struct dvm_object grew: keep fields grouped by size");
 
 /* Objects per heap block.  Big enough that growth is rare, small enough that
  * a VM which allocates a handful of objects does not reserve a megabyte. */
@@ -216,6 +260,7 @@ struct dvm_object {
 struct dvm_dex {
   struct dex_file file;
   dvm_ref defining_loader; /* null for the application class path */
+  bool unattached;         /* opened through DexFile; no loader has defined from it yet */
   dvm_ref java_dex_file;   /* pinned DexFile backing the published path element */
   /* Per-index resolution caches.  A dex index is only meaningful inside its
    * own file, so the caches live here rather than in the VM. */
@@ -753,6 +798,7 @@ void dvm_alarm_poll_at(struct dvm *vm, int64_t wall_ms, int64_t elapsed_ms);
 void dvm_alarm_finish(struct dvm *vm);
 void dvm_nsd_finish(struct dvm *vm);
 void dvm_graphics_finish(struct dvm *vm);
+void dvm_media_finish(struct dvm *vm);
 /* Called by dvm.c when a class has no dex definition, before falling back to
  * the host stubs.  Returns NULL when the runtime has no built-in for it. */
 struct dvm_class *dvm_runtime_define(struct dvm *vm, const char *desc);

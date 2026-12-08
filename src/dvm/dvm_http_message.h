@@ -107,7 +107,7 @@ static bool http_params_typed_set(struct dvm *vm,dvm_ref self,const union dvm_va
 static bool http_params_predicate(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
   (void)nargs;
-  bool negate=!strcmp(builtin_name(),"isParameterFalse");
+  bool negate=builtin_is("isParameterFalse");
   union dvm_value query[2]= {ARG(0),{.i=0}},value= {0};
   if(!am_vcall(vm,self,"getBooleanParameter","(Ljava/lang/String;Z)Z",query,2,&value))return false;
   RETI(negate ? !value.i : value.i!=0);
@@ -115,7 +115,7 @@ static bool http_params_predicate(struct dvm *vm,dvm_ref self,const union dvm_va
 static bool http_params_is_set(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
   union dvm_value value= {0};
-  bool good=!strcmp(builtin_name(),"isParameterSetLocally") ? http_params_get(vm,self,args,nargs,&value) : am_vcall(vm,self,"getParameter","(Ljava/lang/String;)Ljava/lang/Object;",args,nargs,&value);
+  bool good=builtin_is("isParameterSetLocally") ? http_params_get(vm,self,args,nargs,&value) : am_vcall(vm,self,"getParameter","(Ljava/lang/String;)Ljava/lang/Object;",args,nargs,&value);
   if(!good)return false;
   RETI(value.l!=0);
 }
@@ -162,7 +162,7 @@ static bool http_params_copy(struct dvm *vm,dvm_ref self,const union dvm_value *
   if(!copy)return false;
   /* BasicHttpParams.clone is an Object.clone followed by copyParams: the
    * source's lazy HashMap is shallowly shared. copy() starts with a new map. */
-  if(!strcmp(builtin_name(),"clone")) {
+  if(builtin_is("clone")) {
     dvm_ref map=http_params_field(vm,self,"parameters","Ljava/util/HashMap;");
     (dvm_set_field)(vm,copy,"parameters","Ljava/util/HashMap;",(union dvm_value) {
       .l=map
@@ -235,7 +235,7 @@ static bool http_connection_parameter(struct dvm *vm,dvm_ref self,const union dv
     {"SocketBufferSize","http.socket.buffer-size",-1,false},{"Linger","http.socket.linger",-1,false},
     {"ConnectionTimeout","http.connection.timeout",0,false},{"StaleCheckingEnabled","http.connection.stalecheck",1,true}
   };
-  for(size_t i=0; i<sizeof fields/sizeof fields[0]; ++i)if((field_name && !strcmp(field_name,fields[i].name)) || (!strcmp(name,"isStaleCheckingEnabled") && i==5)) {
+  for(size_t i=0; i<sizeof fields/sizeof fields[0]; ++i)if((field_name && !strcmp(field_name,fields[i].name)) || (dvm_streq(name,"isStaleCheckingEnabled") && i==5)) {
       union dvm_value query[2]= {{.l=dvm_new_string(vm,fields[i].key)},setter ? ARG(1) : (union dvm_value) {
           .i=fields[i].value
         }
@@ -315,7 +315,7 @@ static bool http_pair_get(struct dvm *vm,dvm_ref self,const union dvm_value *arg
 {
   (void)args;
   (void)nargs;
-  return (dvm_get_field)(vm,self,!strcmp(builtin_name(),"getName") ? "name" : "value","Ljava/lang/String;",out);
+  return (dvm_get_field)(vm,self,builtin_is("getName") ? "name" : "value","Ljava/lang/String;",out);
 }
 static bool http_pair_text(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
@@ -399,14 +399,14 @@ static bool http_entity_header_get(struct dvm *vm,dvm_ref self,const union dvm_v
 {
   (void)args;
   (void)nargs;
-  return (dvm_get_field)(vm,self,!strcmp(builtin_name(),"getContentType") ? "contentType" : "contentEncoding","Lorg/apache/http/Header;",out);
+  return (dvm_get_field)(vm,self,builtin_is("getContentType") ? "contentType" : "contentEncoding","Lorg/apache/http/Header;",out);
 }
 static bool http_entity_header_set(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
   (void)nargs;
   (void)out;
   const char *method=builtin_name();
-  bool type=!strcmp(method,"setContentType");
+  bool type=dvm_streq(method,"setContentType");
   if(strstr(builtin_sig(),"Ljava/lang/String;")) {
     union dvm_value header= {.l=ARG(0).l ? http_header_new(vm,type ? "Content-Type" : "Content-Encoding",ARG(0).l) : 0},ignored= {0};
     if(ARG(0).l && !header.l)return false;
@@ -743,7 +743,7 @@ static bool http_version_get(struct dvm *vm,dvm_ref self,const union dvm_value *
   (void)args;
   (void)nargs;
   const char *name=builtin_name();
-  return (dvm_get_field)(vm,self,!strcmp(name,"getProtocol") ? "protocol" : !strcmp(name,"getMajor") ? "major" : "minor",!strcmp(name,"getProtocol") ? "Ljava/lang/String;" : "I",out);
+  return (dvm_get_field)(vm,self,dvm_streq(name,"getProtocol") ? "protocol" : dvm_streq(name,"getMajor") ? "major" : "minor",dvm_streq(name,"getProtocol") ? "Ljava/lang/String;" : "I",out);
 }
 static bool http_version_text(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
@@ -794,9 +794,9 @@ static bool http_line_get(struct dvm *vm,dvm_ref self,const union dvm_value *arg
   (void)args;
   (void)nargs;
   const char *name=builtin_name();
-  if(!strcmp(name,"getProtocolVersion"))return (dvm_get_field)(vm,self,"version","Lorg/apache/http/ProtocolVersion;",out);
-  if(!strcmp(name,"getStatusCode"))return (dvm_get_field)(vm,self,"statusCode","I",out);
-  return (dvm_get_field)(vm,self,!strcmp(name,"getMethod") ? "method" : !strcmp(name,"getUri") ? "uri" : "reasonPhrase","Ljava/lang/String;",out);
+  if(dvm_streq(name,"getProtocolVersion"))return (dvm_get_field)(vm,self,"version","Lorg/apache/http/ProtocolVersion;",out);
+  if(dvm_streq(name,"getStatusCode"))return (dvm_get_field)(vm,self,"statusCode","I",out);
+  return (dvm_get_field)(vm,self,dvm_streq(name,"getMethod") ? "method" : dvm_streq(name,"getUri") ? "uri" : "reasonPhrase","Ljava/lang/String;",out);
 }
 static bool http_line_text(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
@@ -893,8 +893,8 @@ static bool http_message_get_headers(struct dvm *vm,dvm_ref self,const union dvm
   }
   struct rt_list *values=list_of(vm,selected);
   const char *name=builtin_name();
-  if(!strcmp(name,"containsHeader"))RETI(values && values->size!=0);
-  if(!strcmp(name,"getFirstHeader") || !strcmp(name,"getLastHeader"))RETL(values && values->size ? values->items[!strcmp(name,"getFirstHeader") ? 0 : values->size-1] : 0);
+  if(dvm_streq(name,"containsHeader"))RETI(values && values->size!=0);
+  if(dvm_streq(name,"getFirstHeader") || dvm_streq(name,"getLastHeader"))RETL(values && values->size ? values->items[dvm_streq(name,"getFirstHeader") ? 0 : values->size-1] : 0);
   dvm_ref array=dvm_new_array(vm,'L',"Lorg/apache/http/Header;",values ? values->size : 0);
   values=list_of(vm,selected);
   if(array && values && values->size)memcpy(dvm_array_data(vm,array),values->items,values->size*sizeof(dvm_ref));
@@ -907,7 +907,7 @@ static bool http_message_mutate_headers(struct dvm *vm,dvm_ref self,const union 
   if(!list)return false;
   const char *name=builtin_name();
   union dvm_value ignored= {0};
-  if(!strcmp(name,"setHeaders")) {
+  if(dvm_streq(name,"setHeaders")) {
     if(!list_clear(vm,list,NULL,0,&ignored))return false;
     for(uint32_t i=0; ARG(0).l && i<dvm_array_length(vm,ARG(0).l); ++i) {
       union dvm_value header= {.l=((dvm_ref *)dvm_array_data(vm,ARG(0).l))[i]};
@@ -915,8 +915,8 @@ static bool http_message_mutate_headers(struct dvm *vm,dvm_ref self,const union 
     }
     RETV();
   }
-  if(!strcmp(name,"removeHeader"))return am_vcall(vm,list,"remove","(Ljava/lang/Object;)Z",args,1,&ignored);
-  if(!strcmp(name,"removeHeaders")) {
+  if(dvm_streq(name,"removeHeader"))return am_vcall(vm,list,"remove","(Ljava/lang/Object;)Z",args,1,&ignored);
+  if(dvm_streq(name,"removeHeaders")) {
     if(!ARG(0).l)RETV();
     for(uint32_t i=0; list_of(vm,list) && i<list_of(vm,list)->size;) {
       bool match=false;
@@ -936,7 +936,7 @@ static bool http_message_mutate_headers(struct dvm *vm,dvm_ref self,const union 
     if(!header.l || !http_pair_init(vm,header.l,args,2,&ignored))return false;
   }
   if(!header.l)RETV();
-  if(!strcmp(name,"setHeader")) {
+  if(dvm_streq(name,"setHeader")) {
     union dvm_value key= {0};
     if(!am_vcall(vm,header.l,"getName","()Ljava/lang/String;",NULL,0,&key))return false;
     for(uint32_t i=0; list_of(vm,list) && i<list_of(vm,list)->size; ++i) {
@@ -1032,7 +1032,7 @@ static bool http_request_aborted(struct dvm *vm,dvm_ref self,const union dvm_val
 {
   (void)args;
   (void)nargs;
-  if(!strcmp(builtin_name(),"abort")) {
+  if(builtin_is("abort")) {
     (dvm_set_field)(vm,self,"aborted","Z",(union dvm_value) {
       .i=1
     });

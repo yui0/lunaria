@@ -982,9 +982,26 @@ const int32_t *lm_aac_sample_rates(size_t *count)
   return rates;
 }
 
+/* LUNARIA_DISABLE_MIME is a comma-separated list of MIME types to treat as
+ * having no decoder, whatever libavcodec offers.  It lets a test exercise the
+ * "unsupported codec" path on a host that happens to decode the stream. */
+static bool mime_disabled(const char *mime)
+{
+  const char *list = getenv("LUNARIA_DISABLE_MIME");
+  if (!list || !*list) return false;
+  const size_t n = strlen(mime);
+  for (const char *p = list; *p;) {
+    const char *end = strchr(p, ',');
+    const size_t len = end ? (size_t)(end - p) : strlen(p);
+    if (len == n && !strncasecmp(p, mime, n)) return true;
+    p += len + (end ? 1 : 0);
+  }
+  return false;
+}
+
 bool lm_codec_supported(const char *mime)
 {
-  if (!mime) return false;
+  if (!mime || mime_disabled(mime)) return false;
   if (!strcasecmp(mime, "video/avc"))
     return avcodec_h264_ready() || openh264_ready();
   if (!strcasecmp(mime, "video/hevc")) return avcodec_video_ready("hevc");

@@ -23,9 +23,9 @@ static bool sax_locator_get(struct dvm *vm,dvm_ref self,const union dvm_value *a
   (void)args;
   (void)nargs;
   const char *name=builtin_name();
-  if(!strcmp(name,"getLineNumber"))RETI(dom_int(vm,self,"lineNumber","I"));
-  if(!strcmp(name,"getColumnNumber"))RETI(dom_int(vm,self,"columnNumber","I"));
-  RETL(dom_ref(vm,self,!strcmp(name,"getPublicId") ? "publicId" : "systemId","Ljava/lang/String;"));
+  if(dvm_streq(name,"getLineNumber"))RETI(dom_int(vm,self,"lineNumber","I"));
+  if(dvm_streq(name,"getColumnNumber"))RETI(dom_int(vm,self,"columnNumber","I"));
+  RETL(dom_ref(vm,self,dvm_streq(name,"getPublicId") ? "publicId" : "systemId","Ljava/lang/String;"));
 }
 static const struct rt_method rt_sax_locator[]= {M("getLineNumber","()I",sax_locator_get),M("getColumnNumber","()I",sax_locator_get),M("getPublicId","()Ljava/lang/String;",sax_locator_get),M("getSystemId","()Ljava/lang/String;",sax_locator_get),M_END};
 static const char *const rt_sax_locator_iface[]= {"Lorg/xml/sax/Locator;",NULL};
@@ -172,11 +172,11 @@ static bool sax_attributes_get(struct dvm *vm,dvm_ref self,const union dvm_value
         break;
       }
     }
-  if(!strcmp(name,"getIndex"))RETI(index);
+  if(dvm_streq(name,"getIndex"))RETI(index);
   if(index<0 || index>=count)RETL(0);
   values=list_of(vm,dom_ref(vm,self,"values","Ljava/util/List;"));
   dvm_ref *entry=dvm_array_data(vm,values->items[index]);
-  int slot=!strcmp(name,"getURI") ? 0 : !strcmp(name,"getLocalName") ? 1 : !strcmp(name,"getQName") ? 2 : !strcmp(name,"getType") ? 3 : 4;
+  int slot=dvm_streq(name,"getURI") ? 0 : dvm_streq(name,"getLocalName") ? 1 : dvm_streq(name,"getQName") ? 2 : dvm_streq(name,"getType") ? 3 : 4;
   RETL(entry[slot]);
 }
 static bool sax_element(struct dvm *vm,dvm_ref self,void *xml,bool start,bool aware,bool prefixes,dvm_ref *mappings)

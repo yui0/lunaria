@@ -1132,13 +1132,13 @@ static bool pbe_value(struct dvm *vm,dvm_ref self,const union dvm_value *args,in
   (void)nargs;
   const char *name=builtin_name();
   union dvm_value value= {0};
-  if(!strcmp(name,"getIterationCount"))RETI(rt_get_int(vm,self,"iterations"));
-  if(!strcmp(name,"getKeyLength"))RETI(rt_get_int(vm,self,"keyLength"));
-  if(!strcmp(name,"getEncoded")) {
+  if(dvm_streq(name,"getIterationCount"))RETI(rt_get_int(vm,self,"iterations"));
+  if(dvm_streq(name,"getKeyLength"))RETI(rt_get_int(vm,self,"keyLength"));
+  if(dvm_streq(name,"getEncoded")) {
     (dvm_get_field)(vm,self,"encoded","[B",&value);
     RETL(pbe_array_copy(vm,value.l,'B'));
   }
-  bool password=!strcmp(name,"getPassword");
+  bool password=dvm_streq(name,"getPassword");
   (dvm_get_field)(vm,self,password ? "password" : "salt",password ? "[C" : "[B",&value);
   if(password && !value.l) {
     dvm__throw(vm,"java/lang/IllegalStateException","Password has been cleared");
@@ -2487,12 +2487,16 @@ static bool mac_length(struct dvm *vm, dvm_ref self, const union dvm_value *args
  * which is when OpenSSL sees them; a key that does not parse fails there. */
 struct sig_alg {
   char digest[16];
-  bool none, pss, ecdsa;
+  bool none, pss, ecdsa, eddsa;   /* eddsa: Ed25519 signs the message itself, no digest */
 };
 
 static bool sig_parse(const char *name, struct sig_alg *a)
 {
   memset(a, 0, sizeof *a);
+  if (name && (!strcasecmp(name, "Ed25519") || !strcasecmp(name, "EdDSA"))) {
+    a->eddsa = true;
+    return true;
+  }
   const char *with = name ? luna_strcasestr(name, "with") : NULL;
   if (!with || with == name || (size_t)(with - name) >= sizeof a->digest) return false;
   memcpy(a->digest, name, (size_t)(with - name));
@@ -2545,7 +2549,7 @@ static bool sig_init(struct dvm *vm, dvm_ref self, dvm_ref key, int32_t state)
   const unsigned char *encoded=key_bytes(vm,key,&size),*cursor=encoded;
   EVP_PKEY *native=!encoded ? NULL : state==2 ? d2i_PUBKEY(NULL,&cursor,size) : d2i_AutoPrivateKey(NULL,&cursor,size);
   bool valid=sig_parse(dvm_string_utf8(vm,algorithm.l),&parsed) && native &&
-             kind.i==(state==2 ? 2 : 1) && (parsed.ecdsa ? EVP_PKEY_is_a(native,"EC") :
+             kind.i==(state==2 ? 2 : 1) && (parsed.eddsa ? EVP_PKEY_is_a(native,"ED25519") : parsed.ecdsa ? EVP_PKEY_is_a(native,"EC") :
                EVP_PKEY_is_a(native,"RSA") || (parsed.pss && EVP_PKEY_is_a(native,"RSA-PSS")));
   EVP_PKEY_free(native);
   if(!valid) {
@@ -2761,7 +2765,21 @@ static int sig_finish(struct dvm *vm, dvm_ref self, bool verify,
   EVP_PKEY_CTX *pctx = NULL;
   const EVP_MD *md = alg.none ? NULL : EVP_get_digestbyname(alg.digest);
   int result = -2;
-  if (alg.none) {
+  if (alg.eddsa) {
+    const uint8_t *msg = db ? db : (const uint8_t *)"";
+    if (mctx && (verify ? EVP_DigestVerifyInit(mctx, NULL, NULL, NULL, pkey)
+                        : EVP_DigestSignInit(mctx, NULL, NULL, NULL, pkey)) > 0) {
+      if (verify) {
+        result = EVP_DigestVerify(mctx, sig_in, sig_in_len, msg, dlen) == 1;
+      } else {
+        size_t n = 64;
+        if ((*sig_out = malloc(n)) != NULL && EVP_DigestSign(mctx, *sig_out, &n, msg, dlen) > 0) {
+          *sig_out_len = n;
+          result = 1;
+        }
+      }
+    }
+  } else if (alg.none) {
     /* No digest: the caller's bytes are what RSA signs (PKCS#1 v1.5). */
     pctx = pkey ? EVP_PKEY_CTX_new(pkey, NULL) : NULL;
     if (pctx && (verify ? EVP_PKEY_verify_init(pctx) : EVP_PKEY_sign_init(pctx)) > 0 &&
@@ -2982,29 +3000,29 @@ static bool ec_value(struct dvm *vm,dvm_ref self,const union dvm_value *args,int
   (void)args;
   (void)nargs;
   const char *method=builtin_name(),*field=NULL,*type="Ljava/math/BigInteger;";
-  if(!strcmp(method,"getAffineX"))field="x";
-  else if(!strcmp(method,"getAffineY"))field="y";
-  else if(!strcmp(method,"getP"))field="p";
-  else if(!strcmp(method,"getA"))field="a";
-  else if(!strcmp(method,"getB"))field="b";
-  else if(!strcmp(method,"getOrder"))field="order";
-  else if(!strcmp(method,"getCofactor")) {
+  if(dvm_streq(method,"getAffineX"))field="x";
+  else if(dvm_streq(method,"getAffineY"))field="y";
+  else if(dvm_streq(method,"getP"))field="p";
+  else if(dvm_streq(method,"getA"))field="a";
+  else if(dvm_streq(method,"getB"))field="b";
+  else if(dvm_streq(method,"getOrder"))field="order";
+  else if(dvm_streq(method,"getCofactor")) {
     field="cofactor";
     type="I";
   }
-  else if(!strcmp(method,"getField")) {
+  else if(dvm_streq(method,"getField")) {
     field="field";
     type="Ljava/security/spec/ECField;";
   }
-  else if(!strcmp(method,"getCurve")) {
+  else if(dvm_streq(method,"getCurve")) {
     field="curve";
     type="Ljava/security/spec/EllipticCurve;";
   }
-  else if(!strcmp(method,"getGenerator")) {
+  else if(dvm_streq(method,"getGenerator")) {
     field="generator";
     type="Ljava/security/spec/ECPoint;";
   }
-  else if(!strcmp(method,"getSeed")) {
+  else if(dvm_streq(method,"getSeed")) {
     union dvm_value seed= {0};
     (dvm_get_field)(vm,self,"seed","[B",&seed);
     if(!seed.l)RETL(0);
@@ -3164,7 +3182,7 @@ static bool ec_public_spec_value(struct dvm *vm, dvm_ref self,
 {
   (void)args;
   (void)nargs;
-  if (!strcmp(builtin_name(), "getW"))
+  if (builtin_is("getW"))
     return (dvm_get_field)(vm, self, "w", "Ljava/security/spec/ECPoint;", out);
   return (dvm_get_field)(vm, self, "params", "Ljava/security/spec/ECParameterSpec;", out);
 }

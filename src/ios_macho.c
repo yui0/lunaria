@@ -1749,7 +1749,7 @@ static int ios_tree_walk(size_t *cursor, const char *path, unsigned depth, size_
         if (!name || strlen(name) != length || memcmp(path, name, length)) path = NULL;
         else path += length;
     }
-    if (path && (!*path || !strcmp(path, "/"))) { *match = node; return 1; }
+    if (path && (!*path || luna_streq(path, "/"))) { *match = node; return 1; }
     const char *next = path && *path == '/' ? path + 1 : NULL;
     for (uint32_t i = 0; i < children; i++) {
         int found = ios_tree_walk(cursor, next, depth + 1, match);
@@ -1913,7 +1913,7 @@ static int ios_open_path64(const char *, int);
 static int ios_data_volume(const char *path)
 {
     if (!strncmp(path, "/private/", 9)) path += 8;
-    return !strncmp(path, "/var/", 5) || !strcmp(path, "/var");
+    return !strncmp(path, "/var/", 5) || luna_streq(path, "/var");
 }
 
 #ifdef __linux__
@@ -2016,8 +2016,8 @@ static int ios_open_file(const char *path, uint32_t flags, int wide, mode_t crea
     if (flags & 0x400) mode |= O_TRUNC;
     if (flags & 0x800) mode |= O_EXCL;
     int fd;
-    if (!strcmp(path, "/dev/random") || !strcmp(path, "/dev/urandom") ||
-        !strcmp(path, "/dev/null") || !strcmp(path, "/dev/zero"))
+    if (luna_streq(path, "/dev/random") || luna_streq(path, "/dev/urandom") ||
+        luna_streq(path, "/dev/null") || luna_streq(path, "/dev/zero"))
         fd = open(path, mode, create_mode & 0777);
 #ifdef __linux__
     else if (wide && ((flags & 3) || (mode & (O_CREAT | O_TRUNC)))) {
@@ -2141,7 +2141,7 @@ static void ios_mobile_owner(const char *path, struct stat *st)
     const char *data = ios_host_data_virtual();
     size_t n = strlen(data);
     if (!((!strncmp(path,data,n) && (!path[n] || path[n] == '/')) ||
-          !strncmp(path,"/var/mobile/Library/",20) || !strcmp(path,"/var/mobile/Library"))) return;
+          !strncmp(path,"/var/mobile/Library/",20) || luna_streq(path, "/var/mobile/Library"))) return;
     if (st->st_uid == geteuid()) st->st_uid = 501;
     if (st->st_gid == getegid()) st->st_gid = 501;
 }
@@ -2198,7 +2198,7 @@ static int ios_local_connect(uint32_t slot, const uint8_t *address, size_t len)
     memcpy(path, address+2, len-2);
     path[len-2] = 0;
     if (!*path) return -2;
-    if (!strcmp(path, "/var/run/mDNSResponder")) return ios_connect_dnssd(ios_fds[slot]-1);
+    if (luna_streq(path, "/var/run/mDNSResponder")) return ios_connect_dnssd(ios_fds[slot]-1);
     int endpoint = ios_root_open(path, O_PATH);
     if (endpoint < 0) return -errno;
     struct sockaddr_un local = {.sun_family = AF_UNIX};
@@ -3646,10 +3646,10 @@ static unsigned ios_xpc_domain_routine(const uint8_t *p, size_t len, const char 
         uint32_t type = read_le32(p);
         if (type == 0x4000 || type == 0x3000) {
             uint64_t n = read_le64(p+4);
-            if (!strcmp(key, "subsystem")) subsystem = n;
-            else if (!strcmp(key, "routine")) routine = n;
-            else if (!strcmp(key, "type")) domain = n;
-            else if (!strcmp(key, "handle")) handle = n;
+            if (luna_streq(key, "subsystem")) subsystem = n;
+            else if (luna_streq(key, "routine")) routine = n;
+            else if (luna_streq(key, "type")) domain = n;
+            else if (luna_streq(key, "handle")) handle = n;
         } else if (type == 0xa000) {
             if (end-p < 20 || (strcmp(key,"instance") && (read_le64(p+4) || read_le64(p+12)))) return 0;
             p += 20;
@@ -3659,13 +3659,13 @@ static unsigned ios_xpc_domain_routine(const uint8_t *p, size_t len, const char 
             size_t padded_size = ((uint64_t)n+3) & ~UINT64_C(3);
             if (!n || padded_size > (size_t)(end-p)-8 ||
                 memchr(p+8, 0, n) != p+8+n-1) return 0;
-            if (service && !strcmp(key, "name")) *service = (const char *)p+8;
+            if (service && luna_streq(key, "name")) *service = (const char *)p+8;
             p += 8+padded_size;
             continue;
         } else if (type == 0xf000) {
             uint32_t bytes = read_le32(p+4);
             if (bytes < 4 || bytes > (size_t)(end-p)-8) return 0;
-            if (!strcmp(key, "paths")) paths = read_le32(p+8) != 0;
+            if (luna_streq(key, "paths")) paths = read_le32(p+8) != 0;
             p += 8 + (size_t)bytes;
             continue;
         } else return 0;
@@ -6202,7 +6202,7 @@ static int ios_host_unpack(struct zip *archive, const char *identifier)
     const char *cache = getenv("XDG_CACHE_HOME");
     int use_cache = cache && cache[0] == '/';
     if (!identifier || !*identifier || strchr(identifier, '/') ||
-        !strcmp(identifier, ".") || !strcmp(identifier, "..")) return -1;
+        luna_streq(identifier, ".") || luna_streq(identifier, "..")) return -1;
     int n = snprintf(base, sizeof base, "%s%s/lunaria/ios/%s",
                      use_cache ? cache : (home ? home : "/tmp"),
                      use_cache ? "" : "/.cache", identifier);
@@ -6363,7 +6363,7 @@ static int ios_process_path(pid_t pid, char *out, size_t cap)
             close(fd);
             if (n <= 0 || command[n-1]) return -3;
             const char *arg = command+strlen(command)+1;
-            if (arg < command+n && !strcmp(arg,"--ios-xpc-service")) {
+            if (arg < command+n && luna_streq(arg, "--ios-xpc-service")) {
                 arg += sizeof "--ios-xpc-service";
                 if (arg < command+n && *arg == '/') path = arg;
             }
@@ -6569,7 +6569,7 @@ static int ios_at_path64(int slot, char path[1024])
         if (result) return result;
     }
     char absolute[1024];
-    int len = snprintf(absolute, sizeof absolute, "%s%s%s", dir, !strcmp(dir,"/") ? "" : "/", path);
+    int len = snprintf(absolute, sizeof absolute, "%s%s%s", dir, luna_streq(dir, "/") ? "" : "/", path);
     if ((unsigned)len >= sizeof absolute) return -63;
     memcpy(path, absolute, len+1);
     return 0;
@@ -6800,7 +6800,7 @@ static int64_t ios_getattrlistbulk64(const uint64_t *r)
         errno = 0;
         const struct dirent *entry = readdir(dir);
         if (!entry) { error = -errno; break; }
-        if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) { next = telldir(dir); continue; }
+        if (luna_streq(entry->d_name, ".") || luna_streq(entry->d_name, "..")) { next = telldir(dir); continue; }
         struct stat st;
         if (fstatat(dirfd(dir), entry->d_name, &st, AT_SYMLINK_NOFOLLOW)) { next = telldir(dir); continue; }
         uint32_t type = S_ISREG(st.st_mode) ? 1 : S_ISDIR(st.st_mode) ? 2 : S_ISLNK(st.st_mode) ? 5 : 0;
@@ -7164,16 +7164,16 @@ static uint32_t ios_surface_create(struct ios_port *client,const uint8_t *p,size
             p += 8;
         } else goto done;
         if (v > UINT32_MAX) goto done;
-        if (!strcmp(key,"IOSurfaceWidth")) info.width = v;
-        else if (!strcmp(key,"IOSurfaceHeight")) info.height = v;
-        else if (!strcmp(key,"IOSurfaceBytesPerRow")) info.row = v;
-        else if (!strcmp(key,"IOSurfaceBytesPerElement") && v && v <= UINT16_MAX) info.element_bytes = v;
-        else if (!strcmp(key,"IOSurfaceElementWidth") && v && v <= UINT8_MAX) info.element_width = v;
-        else if (!strcmp(key,"IOSurfaceElementHeight") && v && v <= UINT8_MAX) info.element_height = v;
-        else if (!strcmp(key,"IOSurfacePixelFormat")) info.format = v;
-        else if (!strcmp(key,"IOSurfaceAllocSize")) info.size = v;
-        else if (!strcmp(key,"IOSurfaceOffset")) info.offset = v;
-        else if (!strcmp(key,"IOSurfaceCacheMode")) info.cache = v;
+        if (luna_streq(key, "IOSurfaceWidth")) info.width = v;
+        else if (luna_streq(key, "IOSurfaceHeight")) info.height = v;
+        else if (luna_streq(key, "IOSurfaceBytesPerRow")) info.row = v;
+        else if (luna_streq(key, "IOSurfaceBytesPerElement") && v && v <= UINT16_MAX) info.element_bytes = v;
+        else if (luna_streq(key, "IOSurfaceElementWidth") && v && v <= UINT8_MAX) info.element_width = v;
+        else if (luna_streq(key, "IOSurfaceElementHeight") && v && v <= UINT8_MAX) info.element_height = v;
+        else if (luna_streq(key, "IOSurfacePixelFormat")) info.format = v;
+        else if (luna_streq(key, "IOSurfaceAllocSize")) info.size = v;
+        else if (luna_streq(key, "IOSurfaceOffset")) info.offset = v;
+        else if (luna_streq(key, "IOSurfaceCacheMode")) info.cache = v;
         else goto done;
     }
     if (p != end || !info.width || !info.height || !info.element_bytes) goto done;
@@ -7449,7 +7449,7 @@ static int ios_gestalt_question(const uint8_t *msg, size_t size, char *question,
         } else {
             if (ios_archive_string(&inv, key, sizeof key) ||
                 ios_archive_string(&inv, value, sizeof value)) return -1;
-            if (!strcmp(key, "se")) method = !strcmp(value, "getServerAnswerForQuestion:reply:");
+            if (luna_streq(key, "se")) method = luna_streq(value, "getServerAnswerForQuestion:reply:");
         }
     }
     return method && argument == 3 ? 0 : -1;
@@ -7502,7 +7502,7 @@ static int ios_pref_read(FILE *out, const uint8_t *request)
     const char *name = (const char *)domain+8;
     uint32_t n = read_le32(domain+4);
     if (n < 2 || memchr(name, 0, n) != name+n-1 || strchr(name, '/')) return -1;
-    int global = !strcmp(name, "kCFPreferencesAnyApplication");
+    int global = luna_streq(name, "kCFPreferencesAnyApplication");
     const uint8_t *managed = ios_xpc_field(request, "CFPreferencesIsManaged");
     const uint8_t *host = ios_xpc_field(request, "CFPreferencesIsByHost");
     if ((managed && read_le32(managed) != 0x2000) ||
@@ -8664,9 +8664,9 @@ static int ios_usernotify_request(const uint8_t *msg, size_t size)
         ios_archive_expect(&inv,"se") || ios_archive_string(&inv,method,sizeof method)) return -1;
     if (getenv("LUNARIA_TRACE_SVC")) fprintf(stderr,"[ios] UserNotifications %s (%s)\n",method,type);
     /* One-way removals have nothing to answer: no notification is ever pending or delivered here. */
-    if (!strcmp(method,"removeAllPendingNotificationRequestsForBundleIdentifier:") ||
-        !strcmp(method,"removeAllDeliveredNotificationsForBundleIdentifier:")) return 0;
-    if (!strcmp(method,"requestAuthorizationWithOptions:forBundleIdentifier:completionHandler:")) {
+    if (luna_streq(method, "removeAllPendingNotificationRequestsForBundleIdentifier:") ||
+        luna_streq(method, "removeAllDeliveredNotificationsForBundleIdentifier:")) return 0;
+    if (luna_streq(method, "requestAuthorizationWithOptions:forBundleIdentifier:completionHandler:")) {
         /* The device has not granted notification rights: completion(NO, nil). */
         const uint8_t *seq = ios_xpc_field(msg+32,"sequence");
         if (!seq || read_le32(seq) != 0x4000 || (!ios_port_is(port,IOS_RECEIVE) && !ios_port_is(port,IOS_REPLY))) return -1;
@@ -8686,9 +8686,9 @@ static int ios_usernotify_request(const uint8_t *msg, size_t size)
         if (fclose(f) || bad) { free(bytes); return -1; }
         return ios_invocation_reply(port,seq,bytes,length);
     }
-    int observe = !strcmp(method,"setObservingUserNotifications:forBundleIdentifier:");
-    int collection = !strcmp(method,"getPendingNotificationRequestsForBundleIdentifier:withCompletionHandler:") ||
-                     !strcmp(method,"getDeliveredNotificationsForBundleIdentifier:withCompletionHandler:");
+    int observe = luna_streq(method, "setObservingUserNotifications:forBundleIdentifier:");
+    int collection = luna_streq(method, "getPendingNotificationRequestsForBundleIdentifier:withCompletionHandler:") ||
+                     luna_streq(method, "getDeliveredNotificationsForBundleIdentifier:withCompletionHandler:");
     int enabled = 0;
     if (observe) {
         if (port || strcmp(type,"v@:B@") || inv.end-inv.p < 2 || *inv.p++ != 0xe0 ||
@@ -8850,9 +8850,9 @@ static int ios_gestalt_request(const uint8_t *msg, size_t size)
     uint32_t port = read_le32(msg+12);
     if (!ios_port_is(port, IOS_REPLY) || ios_gestalt_question(msg, size, question, sizeof question)) return -1;
     if (getenv("LUNARIA_TRACE_SVC")) fprintf(stderr, "[ios] MobileGestalt question %s\n", question);
-    int rotation = !strcmp(question, "MainDisplayRotation") || !strcmp(question, "IIYjwu1lbAyGz5t0c4ECoA");
+    int rotation = luna_streq(question, "MainDisplayRotation") || luna_streq(question, "IIYjwu1lbAyGz5t0c4ECoA");
     const char *inverse_key = "frZQaeyWLUvLjeuEK43hmg";
-    int inverse = !strcmp(question, "InverseDeviceID") || !strcmp(question, inverse_key);
+    int inverse = luna_streq(question, "InverseDeviceID") || !strcmp(question, inverse_key);
     if (inverse && ios_entitlements) {
         plist_t entitlements = NULL;
         plist_from_memory((const char *)ios_entitlements+8, read_be32(ios_entitlements+4)-8,
@@ -8861,12 +8861,12 @@ static int ios_gestalt_request(const uint8_t *msg, size_t size)
         int entitled = 0;
         for (uint32_t i=0; i<plist_array_get_size(keys); i++) {
             const char *name = plist_get_string_ptr(plist_array_get_item(keys,i),NULL);
-            if (name && (!strcmp(name,inverse_key) || !strcmp(name,"InverseDeviceID"))) entitled = 1;
+            if (name && (!strcmp(name,inverse_key) || luna_streq(name, "InverseDeviceID"))) entitled = 1;
         }
         plist_free(entitlements);
         if (entitled) return -1;
     }
-    int device_id = !strcmp(question, "UniqueDeviceID");
+    int device_id = luna_streq(question, "UniqueDeviceID");
     if (!inverse && !rotation && !device_id && strcmp(question, "MainScreenStaticInfo") && strcmp(question, "oBbtJ8x+s1q0OkaiocPuog")) return -1;
     const uint8_t *sequence = ios_xpc_field(msg+32, "sequence");
     if (!sequence || read_le32(sequence) != 0x4000) return -1;
@@ -9962,7 +9962,7 @@ static int ios_svc64(unsigned immediate, uint64_t *regs, uint32_t *flags, uint64
                             seconds = value;
                         }
                         uint64_t deadline = 0;
-                        if (action && !strcmp(action,"TimeoutActionRelease") && seconds > 0 &&
+                        if (action && luna_streq(action, "TimeoutActionRelease") && seconds > 0 &&
                             seconds < (UINT64_MAX-now)/1e9) deadline = now+(uint64_t)(seconds*1e9);
                         if (++ios_next_assertion == 0) ++ios_next_assertion;
                         *slot = (struct ios_idle_assertion){ios_next_assertion,1,deadline};
@@ -11047,9 +11047,9 @@ static int ios_svc64(unsigned immediate, uint64_t *regs, uint32_t *flags, uint64
                     uint32_t length = tag & 0xffffff;
                     const char *value = (const char *)msg+pos+4;
                     if ((tag >> 24) != 0x89 || regs[2] != pos+4+((length+3) & ~3u)) goto no_service;
-                    if (!strcmp(key, "IONameMatch")) {
+                    if (luna_streq(key, "IONameMatch")) {
                         if (length == 17 && !memcmp(value, "IOCoreSurfaceRoot", length)) service = IOS_SURFACE_ROOT;
-                    } else if (!strcmp(key, "IOProviderClass")) {
+                    } else if (luna_streq(key, "IOProviderClass")) {
                         if (length == 13 && !memcmp(value, "IOSurfaceRoot", length)) service = IOS_SURFACE_ROOT;
                         else if (length == 19 && !memcmp(value, "IOMobileFramebuffer", length)) service = IOS_FRAMEBUFFER;
                         else if (length == 13 && !memcmp(value, "AppleKeyStore", length)) service = IOS_KEYSTORE;
@@ -11100,13 +11100,13 @@ static int ios_svc64(unsigned immediate, uint64_t *regs, uint32_t *flags, uint64
                 uint32_t value_tag = 0x8a000000; /* OSData */
                 if (ios_port_is(dest, IOS_ACCELERATOR)) {
                     const char *string = NULL;
-                    if (!strcmp(key, "IOGLESBundleName")) string = "AGXGLDriver";
-                    else if (!strcmp(key, "MetalPluginName")) string = "AGXMetalA7";
-                    else if (!strcmp(key, "MetalPluginClassName")) string = "AGXA7Device";
-                    else if (!strcmp(key, "IOClass")) string = "AGXAcceleratorG3_B0";
-                    else if (!strcmp(key, "IOMatchCategory")) string = "IOAcceleratorES";
-                    else if (!strcmp(key, "IOProviderClass")) string = "AppleARMIODevice";
-                    else if (!strcmp(key, "CFBundleIdentifier")) string = "com.apple.AGX";
+                    if (luna_streq(key, "IOGLESBundleName")) string = "AGXGLDriver";
+                    else if (luna_streq(key, "MetalPluginName")) string = "AGXMetalA7";
+                    else if (luna_streq(key, "MetalPluginClassName")) string = "AGXA7Device";
+                    else if (luna_streq(key, "IOClass")) string = "AGXAcceleratorG3_B0";
+                    else if (luna_streq(key, "IOMatchCategory")) string = "IOAcceleratorES";
+                    else if (luna_streq(key, "IOProviderClass")) string = "AppleARMIODevice";
+                    else if (luna_streq(key, "CFBundleIdentifier")) string = "com.apple.AGX";
                     if (string) {
                         value_tag = 0x89000000; /* OSString */
                         value = (const uint8_t *)string;
@@ -12644,7 +12644,7 @@ static int ios_svc64(unsigned immediate, uint64_t *regs, uint32_t *flags, uint64
             if (error) return ios_bsd_result64(regs, flags, error);
             if (trace) fprintf(stderr, "[ios] mac_syscall policy=%s call=%u\n",
                                policy, (unsigned)regs[1]);
-            if (!strcmp(policy,"Sandbox") && (regs[1]==1 || regs[1]==22)) {
+            if (luna_streq(policy, "Sandbox") && (regs[1]==1 || regs[1]==22)) {
                 /* sandbox_apply's named form has a name and optional parameter blob. */
                 int install=regs[1]==1;
                 if (install && ios_main_manifest) return ios_bsd_result64(regs,flags,-1);
@@ -12656,7 +12656,7 @@ static int ios_svc64(unsigned immediate, uint64_t *regs, uint32_t *flags, uint64
                 if (!error) error=ios_sandbox_named_profile(name,install);
                 return ios_bsd_result64(regs,flags,error);
             }
-            if (!strcmp(policy, "Sandbox") && regs[1] == 5) {
+            if (luna_streq(policy, "Sandbox") && regs[1] == 5) {
                 /* sandbox_extension_issue_file(class, path, flags): the token is written to the
                  * caller's buffer. The application owns its container, so the grant is the token. */
                 const uint8_t *args = arm_exec_a64_image_pointer(regs[2], 40, 1);
@@ -12672,7 +12672,7 @@ static int ios_svc64(unsigned immediate, uint64_t *regs, uint32_t *flags, uint64
                 memcpy(out, token, length+1);
                 return ios_bsd_result64(regs, flags, 0);
             }
-            if (!strcmp(policy, "Sandbox") && regs[1] == 2) {
+            if (luna_streq(policy, "Sandbox") && regs[1] == 2) {
                 const uint8_t *check = arm_exec_a64_image_pointer(regs[2], 48, 1);
                 if (!check) return ios_bsd_result64(regs, flags, -14);
                 if (trace) {
@@ -12705,10 +12705,10 @@ static int ios_svc64(unsigned immediate, uint64_t *regs, uint32_t *flags, uint64
                 uint64_t denied = 0;
                 if (ios_sandbox.data) {
                     unsigned op;
-                    if (filter==6 && !strcmp(operation,"mach-lookup")) op=77;
-                    else if (filter==34 && !strcmp(operation,"system-info")) op=122;
-                    else if (filter==28 && !strcmp(operation,"user-preference-read")) op=93;
-                    else if (filter==28 && !strcmp(operation,"user-preference-write")) op=94;
+                    if (filter==6 && luna_streq(operation, "mach-lookup")) op=77;
+                    else if (filter==34 && luna_streq(operation, "system-info")) op=122;
+                    else if (filter==28 && luna_streq(operation, "user-preference-read")) op=93;
+                    else if (filter==28 && luna_streq(operation, "user-preference-write")) op=94;
                     else break;
                     int decision=ios_sandbox_decision(op,filter,service);
                     if (decision<0) return ios_bsd_result64(regs,flags,decision);
@@ -12719,7 +12719,7 @@ static int ios_svc64(unsigned immediate, uint64_t *regs, uint32_t *flags, uint64
                     denied = 1;
                 } else if (filter == 28) {
                     if (ios_main_manifest && ios_public_preference(service)) {
-                        if (!strcmp(operation,"user-preference-write")) {
+                        if (luna_streq(operation, "user-preference-write")) {
                             denied = 1;
                             for (uint32_t i=0; i<plist_array_get_size(ios_shared_preference_writes); i++) {
                                 plist_t item = plist_array_get_item(ios_shared_preference_writes,i);
@@ -14839,7 +14839,7 @@ int luna_ios_launch(const char *path)
         if (strncmp(name, "Payload/", 8)) continue;
         const char *slash = strchr(name + 8, '/');
         if (slash && slash - name > 12 && !memcmp(slash - 4, ".app", 4) &&
-            !strcmp(slash, "/Info.plist")) {
+            luna_streq(slash, "/Info.plist")) {
             if (manifest) { manifest = NULL; break; }
             manifest = name;
         }

@@ -1371,6 +1371,16 @@ static inline struct tm *luna_localtime(const time_t *value, struct tm *result)
 #include <stdlib.h>
 #include <string.h>
 
+/* strcmp()==0 for lookup chains such as `!strcmp(name, "malloc") || ...`,
+ * where nearly every comparison is a mismatch.  The same pointer or a
+ * different first byte settles most of them without calling into libc; only a
+ * plausible match pays for the full compare.  Same preconditions as strcmp:
+ * both arguments must be valid NUL-terminated strings. */
+static inline bool luna_streq(const char *a, const char *b)
+{
+  return a == b || (*a == *b && !strcmp(a, b));
+}
+
 /* Split in place, preserving empty fields like BSD strsep. */
 static inline char *luna_strsep(char **cursor, const char *delimiters)
 {

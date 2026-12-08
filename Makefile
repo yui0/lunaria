@@ -771,7 +771,7 @@ $(BUILD_DIR)/luna_vulkan.o: src/luna_vulkan.c src/luna_vulkan_cmds.h src/arm_exe
 
 # loader.o: compiled as C11 (arm_exec.h is C-compatible)
 $(BUILD_DIR)/loader.o: | $(BUILD_DIR)
-$(BUILD_DIR)/loader.o: src/loader.c src/arm_exec.h src/arm.h src/jvm/jvm.h src/jvm/jni.h
+$(BUILD_DIR)/loader.o: src/loader.c src/lunaria_os.h src/arm_exec.h src/arm.h src/jvm/jvm.h src/jvm/jni.h
 	$(CC) $(CFLAGS) $(CPPFLAGS) -D_GNU_SOURCE -c src/loader.c -o $@
 
 # luna_overlay.o: the emulator's own UI surface, backed by luna-ui.  Built with
@@ -901,16 +901,16 @@ $(BUILD_DIR)/ios_libcpp64.inc: src/ios_libcpp64.c | $(BUILD_DIR)
 	od -An -v -tu1 $(BUILD_DIR)/ios_libcpp64.dylib | awk '{for (i=1; i<=NF; i++) printf "%s,", $$i; print ""}' > $@.tmp
 	mv $@.tmp $@
 $(BUILD_DIR)/ios_macho.o: CPPFLAGS += -I$(BUILD_DIR)
-$(BUILD_DIR)/ios_macho.o: src/ios_macho.c $(BUILD_DIR)/ios_libcpp64.inc | $(BUILD_DIR)
+$(BUILD_DIR)/ios_macho.o: src/ios_macho.c src/lunaria_os.h $(BUILD_DIR)/ios_libcpp64.inc | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(CPPFLAGS) $(IOS_CPPFLAGS) -c $< -o $@
-$(BUILD_DIR)/ios_host.o: src/ios_host.c src/ios_host.h | $(BUILD_DIR)
+$(BUILD_DIR)/ios_host.o: src/ios_host.c src/lunaria_os.h src/ios_host.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(CPPFLAGS) -c $< -o $@
 $(BUILD_DIR)/ios_objc.o: src/ios_objc.c src/ios_objc.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(CPPFLAGS) -c $< -o $@
 # Probe the target headers, including when pkg-config uses a cross sysroot.
 IOS_PLIST_DATE_FLAGS = $(shell printf '%s\n' '#include <plist/plist.h>' 'void probe(void) { (void)plist_new_unix_date; (void)plist_get_unix_date_val; }' | $(CC) $(CFLAGS) $(CPPFLAGS) $(IOS_CPPFLAGS) -x c -fsyntax-only - >/dev/null 2>&1 || echo -DLUNARIA_LEGACY_PLIST_DATE)
 
-$(BUILD_DIR)/ios_foundation.o: src/ios_foundation.c src/ios_objc.h | $(BUILD_DIR)
+$(BUILD_DIR)/ios_foundation.o: src/ios_foundation.c src/lunaria_os.h src/ios_objc.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(CPPFLAGS) $(IOS_PLIST_DATE_FLAGS) $(IOS_CPPFLAGS) -c $< -o $@
 $(BUILD_DIR)/ios_audio.o: src/ios_audio.c src/ios_host.h src/thirdparty/dr_mp3.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(CPPFLAGS) -c $< -o $@
@@ -922,7 +922,7 @@ $(BUILD_DIR)/ios_uikit.o: src/ios_uikit.c src/ios_host.h src/ios_objc.h src/ios_
 	$(CC) $(CFLAGS) $(CPPFLAGS) $(IOS_PLIST_DATE_FLAGS) $(IOS_CPPFLAGS) -c $< -o $@
 $(BUILD_DIR)/ios_cxx.o: src/ios_cxx.c src/ios_host.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(CPPFLAGS) -c $< -o $@
-$(BUILD_DIR)/ios_metal_gl.o: src/ios_metal_gl.c src/ios_metal.h | $(BUILD_DIR)
+$(BUILD_DIR)/ios_metal_gl.o: src/ios_metal_gl.c src/lunaria_os.h src/ios_metal.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(CPPFLAGS) -c $< -o $@
 $(BUILD_DIR)/ios_macho.o: src/ios_metal.h
 $(BUILD_DIR)/ios_host.o: src/ios_objc.h

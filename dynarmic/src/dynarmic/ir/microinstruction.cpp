@@ -644,16 +644,24 @@ size_t Inst::NumArgs() const {
     return GetNumArgsOf(op);
 }
 
+#ifndef NDEBUG
+// Release builds inline GetArg() from the header (see microinstruction.h); this
+// is the checked version for debug builds.
 Value Inst::GetArg(size_t index) const {
     ASSERT_MSG(index < GetNumArgsOf(op), "Inst::GetArg: index {} >= number of arguments of {} ({})", index, op, GetNumArgsOf(op));
     ASSERT_MSG(!args[index].IsEmpty() || GetArgTypeOf(op, index) == IR::Type::Opaque, "Inst::GetArg: index {} is empty", index, args[index].GetType());
 
     return args[index];
 }
+#endif
 
 void Inst::SetArg(size_t index, Value value) {
+#ifndef NDEBUG
+    // Value::GetType() walks identity chains; checking every store is a
+    // debugging aid, not something to pay for in release builds.
     ASSERT_MSG(index < GetNumArgsOf(op), "Inst::SetArg: index {} >= number of arguments of {} ({})", index, op, GetNumArgsOf(op));
     ASSERT_MSG(AreTypesCompatible(value.GetType(), GetArgTypeOf(op, index)), "Inst::SetArg: type {} of argument {} not compatible with operation {} ({})", value.GetType(), index, op, GetArgTypeOf(op, index));
+#endif
 
     if (!args[index].IsImmediate()) {
         UndoUse(args[index]);

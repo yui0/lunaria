@@ -78,7 +78,7 @@ static void dom_string(struct dvm *vm,dvm_ref self,const char *field,const unsig
 static bool dom_source(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
   const char *name=builtin_name(),*field=NULL,*type=NULL;
-  if(!strcmp(name,"<init>")) {
+  if(dvm_streq(name,"<init>")) {
     if(!nargs)RETV();
     const char *sig=builtin_sig();
     field=strstr(sig,"Reader;") ? "characterStream" : strstr(sig,"InputStream;") ? "byteStream" : "systemId";
@@ -314,9 +314,9 @@ static bool dom_node_get(struct dvm *vm,dvm_ref self,const union dvm_value *args
   (void)args;
   (void)nargs;
   const char *name=builtin_name();
-  if(!strcmp(name,"getNodeType"))RETI(dom_int(vm,self,"nodeType","I"));
-  const char *field=!strcmp(name,"getNodeName") || !strcmp(name,"getTagName") || !strcmp(name,"getName") ? "nodeName" :
-                    !strcmp(name,"getNamespaceURI") ? "namespaceURI" : !strcmp(name,"getLocalName") ? "localName" : !strcmp(name,"getPrefix") ? "prefix" : "nodeValue";
+  if(dvm_streq(name,"getNodeType"))RETI(dom_int(vm,self,"nodeType","I"));
+  const char *field=dvm_streq(name,"getNodeName") || dvm_streq(name,"getTagName") || dvm_streq(name,"getName") ? "nodeName" :
+                    dvm_streq(name,"getNamespaceURI") ? "namespaceURI" : dvm_streq(name,"getLocalName") ? "localName" : dvm_streq(name,"getPrefix") ? "prefix" : "nodeValue";
   RETL(dom_ref(vm,self,field,"Ljava/lang/String;"));
 }
 static bool dom_node_relation(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
@@ -324,19 +324,19 @@ static bool dom_node_relation(struct dvm *vm,dvm_ref self,const union dvm_value 
   (void)args;
   (void)nargs;
   const char *name=builtin_name();
-  if(!strcmp(name,"getParentNode"))RETL(dom_ref(vm,self,"parent","Lorg/w3c/dom/Node;"));
-  if(!strcmp(name,"getOwnerDocument"))RETL(dom_ref(vm,self,"ownerDocument","Lorg/w3c/dom/Document;"));
+  if(dvm_streq(name,"getParentNode"))RETL(dom_ref(vm,self,"parent","Lorg/w3c/dom/Node;"));
+  if(dvm_streq(name,"getOwnerDocument"))RETL(dom_ref(vm,self,"ownerDocument","Lorg/w3c/dom/Document;"));
   struct rt_list *children=list_of(vm,dom_ref(vm,self,"children","Ljava/util/List;"));
-  if(!strcmp(name,"hasChildNodes"))RETI(children && children->size);
-  if(!strcmp(name,"getDocumentElement")) {
+  if(dvm_streq(name,"hasChildNodes"))RETI(children && children->size);
+  if(dvm_streq(name,"getDocumentElement")) {
     for(uint32_t i=0; children && i<children->size; ++i)if(dom_int(vm,children->items[i],"nodeType","I")==1)RETL(children->items[i]);
     RETL(0);
   }
-  if(!strcmp(name,"getFirstChild") || !strcmp(name,"getLastChild"))RETL(children && children->size ? children->items[!strcmp(name,"getFirstChild") ? 0 : children->size-1] : 0);
+  if(dvm_streq(name,"getFirstChild") || dvm_streq(name,"getLastChild"))RETL(children && children->size ? children->items[dvm_streq(name,"getFirstChild") ? 0 : children->size-1] : 0);
   dvm_ref parent=dom_ref(vm,self,"parent","Lorg/w3c/dom/Node;");
   children=list_of(vm,dom_ref(vm,parent,"children","Ljava/util/List;"));
   for(uint32_t i=0; children && i<children->size; ++i)if(children->items[i]==self) {
-      if(!strcmp(name,"getNextSibling"))RETL(i+1<children->size ? children->items[i+1] : 0);
+      if(dvm_streq(name,"getNextSibling"))RETL(i+1<children->size ? children->items[i+1] : 0);
       RETL(i ? children->items[i-1] : 0);
     }
   RETL(0);
@@ -357,7 +357,7 @@ static dvm_ref dom_list(struct dvm *vm,dvm_ref root,dvm_ref query,bool attribute
 }
 static bool dom_node_list(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
-  bool attrs=!strcmp(builtin_name(),"getAttributes");
+  bool attrs=builtin_is("getAttributes");
   if(attrs && dom_int(vm,self,"nodeType","I")!=1)RETL(0);
   RETL(dom_list(vm,self,nargs ? ARG(0).l : 0,attrs));
 }
@@ -396,7 +396,7 @@ static bool dom_list_get(struct dvm *vm,dvm_ref self,const union dvm_value *args
   struct rt_list *items=list_of(vm,dom_list_items(vm,self));
   if(dvm_exception(vm))return false;
   if(!nargs)RETI(items ? items->size : 0);
-  if(!strcmp(builtin_name(),"getNamedItem")) {
+  if(builtin_is("getNamedItem")) {
     uint32_t n=items ? items->size : 0;
     for(uint32_t i=0; i<n; ++i) {
       dvm_ref node=items->items[i];
@@ -420,11 +420,11 @@ static bool dom_attribute(struct dvm *vm,dvm_ref self,const union dvm_value *arg
     bool equal=false;
     if(!am_equals(vm,ARG(0).l,dom_ref(vm,node,"nodeName","Ljava/lang/String;"),&equal))return false;
     if(equal) {
-      if(!strcmp(builtin_name(),"hasAttribute"))RETI(1);
+      if(builtin_is("hasAttribute"))RETI(1);
       RETL(dom_ref(vm,node,"nodeValue","Ljava/lang/String;"));
     }
   }
-  if(!strcmp(builtin_name(),"hasAttribute"))RETI(0);
+  if(builtin_is("hasAttribute"))RETI(0);
   RETL(dvm_new_string(vm,""));
 }
 static bool dom_text_append(struct dvm *vm,dvm_ref node,struct rt_bytes *text)

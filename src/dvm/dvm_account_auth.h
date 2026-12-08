@@ -794,17 +794,17 @@ static const struct rt_field rt_account_binding_fields[] = {
   { "features", "[Ljava/lang/String;" }, { "options", "Landroid/os/Bundle;" }, F_END,
 };
 
-static bool aa_binding_connected(struct dvm *vm, dvm_ref self, const union dvm_value *args,
-                                 int nargs, union dvm_value *out)
+/* Hands the request to the authenticator's Transport.  This runs on a binder thread of the
+ * authenticator's process, never on the requester's looper: gms' own getAuthToken refuses the main
+ * thread ("Must not be called on the main application thread"). */
+static bool aa_binding_deliver(struct dvm *vm, dvm_ref self, dvm_ref transport)
 {
-  (void)nargs;
-  dvm_ref transport = args[1].l;
   dvm_ref future = aa_ref(vm, self, "future", "Llunaria/AccountFuture;");
   dvm_ref response = aa_ref(vm, self, "response", "Landroid/os/Binder;");
   const int request = aa_int(vm, self, "request");
   dvm_ref data = transport && future ? aa_parcel_new(vm, AA_DESCRIPTOR) : 0;
   struct rt_parcel *p = data ? parcel_of(vm, data) : NULL;
-  if (!p) RETV();
+  if (!p) return true;
   dvm_pin(vm, data);
   union dvm_value binder = { .l = response }, ignored = { 0 };
   dvm_ref account = aa_ref(vm, self, "account", "Landroid/accounts/Account;");
@@ -834,6 +834,55 @@ static bool aa_binding_connected(struct dvm *vm, dvm_ref self, const union dvm_v
   if (!ok) {
     if (dvm_exception(vm)) dvm_clear_exception(vm);
     aa_future_error(vm, future, AA_ERROR_REMOTE, "the authenticator did not accept the request");
+  }
+  return true;
+}
+
+/* A binder thread's one job: deliver the request of one binding. */
+static const struct rt_field rt_account_dispatch_fields[] = {
+  { "binding", "Llunaria/AccountBinding;" }, { "transport", "Landroid/os/IBinder;" }, F_END,
+};
+
+static bool aa_dispatch_run(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                            int nargs, union dvm_value *out)
+{
+  (void)args;
+  (void)nargs;
+  dvm_ref binding = aa_ref(vm, self, "binding", "Llunaria/AccountBinding;");
+  dvm_ref transport = aa_ref(vm, self, "transport", "Landroid/os/IBinder;");
+  if (binding && transport) (void)aa_binding_deliver(vm, binding, transport);
+  if (dvm_exception(vm)) dvm_clear_exception(vm);
+  RETV();
+}
+static const struct rt_method rt_account_dispatch[] = {
+  M("run", "()V", aa_dispatch_run),
+  M_END,
+};
+
+static bool aa_binding_connected(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                                 int nargs, union dvm_value *out)
+{
+  (void)nargs;
+  dvm_ref future = aa_ref(vm, self, "future", "Llunaria/AccountFuture;");
+  struct dvm_class *dc = dvm__class_by_desc(vm, "Llunaria/AccountDispatch;");
+  struct dvm_class *tc = dvm__class_by_desc(vm, "Ljava/lang/Thread;");
+  dvm_ref dispatch = dc ? dvm_new_object(vm, dc) : 0;
+  dvm_ref thread = tc && dispatch ? dvm_new_object(vm, tc) : 0;
+  union dvm_value ignored = { 0 }, runnable = { .l = dispatch };
+  bool started = false;
+  if (thread) {
+    dvm_pin(vm, dispatch);
+    dvm_pin(vm, thread);
+    (void)(dvm_set_field)(vm, dispatch, "binding", "Llunaria/AccountBinding;", (union dvm_value){ .l = self });
+    (void)(dvm_set_field)(vm, dispatch, "transport", "Landroid/os/IBinder;", (union dvm_value){ .l = args[1].l });
+    started = am_vcall(vm, thread, "<init>", "(Ljava/lang/Runnable;)V", &runnable, 1, &ignored) &&
+              am_vcall(vm, thread, "start", "()V", NULL, 0, &ignored);
+    dvm_unpin(vm, thread);
+    dvm_unpin(vm, dispatch);
+  }
+  if (!started) {
+    if (dvm_exception(vm)) dvm_clear_exception(vm);
+    if (future) aa_future_error(vm, future, AA_ERROR_REMOTE, "no thread to deliver the request");
   }
   RETV();
 }
@@ -1143,6 +1192,8 @@ static const struct rt_method rt_account_manager[] = {
   SM("get", "(Landroid/content/Context;)Landroid/accounts/AccountManager;", accman_get),
   M("getAccounts", "()[Landroid/accounts/Account;", accman_accounts),
   M("getAccountsByType", "(Ljava/lang/String;)[Landroid/accounts/Account;", accman_accounts),
+  /* (type, packageName): every account here is visible to every package. */
+  M("getAccountsByTypeForPackage", "(Ljava/lang/String;Ljava/lang/String;)[Landroid/accounts/Account;", accman_accounts),
   M("addOnAccountsUpdatedListener",
   "(Landroid/accounts/OnAccountsUpdateListener;Landroid/os/Handler;Z)V", accman_add_listener),
   M("addOnAccountsUpdatedListener",

@@ -73,7 +73,7 @@ static bool break_factory(struct dvm *vm,dvm_ref self,const union dvm_value *arg
     dvm__throw(vm,"java/lang/OutOfMemoryError","BreakIterator");
     return false;
   }
-  cursor->mask=!strcmp(builtin_name(),"getCharacterInstance") ? 2 : 1;
+  cursor->mask=builtin_is("getCharacterInstance") ? 2 : 1;
   struct dvm_object *obj=dvm__obj(vm,ref);
   obj->data=cursor;
   obj->data_destroy=break_cursor_destroy;
@@ -137,12 +137,12 @@ static bool break_move(struct dvm *vm,dvm_ref self,const union dvm_value *args,i
 {
   struct rt_break_cursor *c=dvm__obj(vm,self)->data;
   const char *name=builtin_name();
-  if(!strcmp(name,"first")) RETI(c->position=c->begin);
-  if(!strcmp(name,"last")) RETI(c->position=c->end);
-  if(!strcmp(name,"current")) RETI(c->position);
-  bool boundary=!strcmp(name,"isBoundary");
-  bool offset=boundary || !strcmp(name,"following") || !strcmp(name,"preceding");
-  int steps=!strcmp(name,"previous") || !strcmp(name,"preceding") ? -1 : 1;
+  if(dvm_streq(name,"first")) RETI(c->position=c->begin);
+  if(dvm_streq(name,"last")) RETI(c->position=c->end);
+  if(dvm_streq(name,"current")) RETI(c->position);
+  bool boundary=dvm_streq(name,"isBoundary");
+  bool offset=boundary || dvm_streq(name,"following") || dvm_streq(name,"preceding");
+  int steps=dvm_streq(name,"previous") || dvm_streq(name,"preceding") ? -1 : 1;
   if(offset) {
     int at=ARG(0).i;
     if(at<c->begin || at>c->end) {
@@ -873,12 +873,12 @@ static bool numfmt_factory(struct dvm *vm,dvm_ref self,const union dvm_value *ar
     const char *name=builtin_name();
     const bool indian=rt_get_int(vm,symbols.l,"secondaryGroup")==2;
     const char *pattern=indian ? "#,##,##0.###" : "#,##0.###";
-    if(!strcmp(name,"getIntegerInstance")) {
+    if(dvm_streq(name,"getIntegerInstance")) {
       pattern=indian ? "#,##,##0" : "#,##0";
       (void)(dvm_set_field)(vm,format,"parseIntegerOnly","Z",(union dvm_value) {
         .i=1
       });
-    } else if(!strcmp(name,"getPercentInstance")) {
+    } else if(dvm_streq(name,"getPercentInstance")) {
       union dvm_value locale= {0};
       if(nargs) locale=args[0];
       else if(!loc_getDefault(vm,0,NULL,0,&locale)) good=false;
@@ -2095,14 +2095,14 @@ static bool static_builder_set(struct dvm *vm,dvm_ref self,
   const char *name=builtin_name();
   for(size_t i=0; i<sizeof map/sizeof *map; ++i) if(!strcmp(name,map[i].method)) {
       if(!(dvm_set_field)(vm,self,map[i].field,map[i].type,ARG(0))) return false;
-      if(!strcmp(name,"setWidth")) {
+      if(dvm_streq(name,"setWidth")) {
         union dvm_value ellipsis= {0};
         (dvm_get_field)(vm,self,"ellipsize","Landroid/text/TextUtils$TruncateAt;",&ellipsis);
         if(!ellipsis.l) (dvm_set_field)(vm,self,"ellipsizedWidth","I",ARG(0));
       }
       RETL(self);
     }
-  if(!strcmp(name,"setLineSpacing")) {
+  if(dvm_streq(name,"setLineSpacing")) {
     (dvm_set_field)(vm,self,"spacingAdd","F",ARG(0));
     (dvm_set_field)(vm,self,"spacingMult","F",ARG(1));
   } else {
@@ -2337,7 +2337,7 @@ static bool static_layout_init(struct dvm *vm,dvm_ref self,
 static bool boring_layout_init(struct dvm *vm,dvm_ref self,
     const union dvm_value *args,int nargs,union dvm_value *out)
 {
-  const bool make=!strcmp(builtin_name(),"make"),ctor=!strcmp(builtin_name(),"<init>");
+  const bool make=builtin_is("make"),ctor=builtin_is("<init>");
   const bool modern=nargs==9;
   const int mi=modern ? 4 : 6,pi=mi+1,ei=mi+2;
   if (!ARG(mi).l) {dvm__throw(vm,"java/lang/NullPointerException","metrics");return false;}
@@ -2418,18 +2418,18 @@ static bool boring_layout_property(struct dvm *vm,dvm_ref self,
   struct textview_layout *layout=layout_data(vm,self);
   if (!layout) return false;
   const char *name=builtin_name();
-  if (!strcmp(name,"getLineStart")) RETI(ARG(0).i ? layout->source_end : 0);
-  if (!strcmp(name,"getLineTop")) RETI(ARG(0).i ? (int)layout->height : 0);
-  if (!strcmp(name,"getLineDescent")) RETI((int)layout->lines[0].descent);
-  if (!strcmp(name,"getParagraphDirection")) RETI(1);
-  if (!strcmp(name,"getLineWidth")) RETF(ARG(0).i ? 0 : layout->widest);
-  if (!strcmp(name,"getLineMax")) RETF(layout->widest);
-  if (!strcmp(name,"getEllipsizedWidth")) RETI(layout->ellipsized_width);
-  if (!strcmp(name,"getEllipsisCount")) RETI(layout->lines[0].ellipsis_count);
-  if (!strcmp(name,"getEllipsisStart")) RETI(layout->lines[0].ellipsis_start);
-  if (!strcmp(name,"isFallbackLineSpacingEnabled")) RETI(layout->fallback_spacing);
-  if (!strcmp(name,"getSpacingMultiplier")) RETF(1);
-  if (!strcmp(name,"getSpacingAdd")) RETF(0);
+  if (dvm_streq(name,"getLineStart")) RETI(ARG(0).i ? layout->source_end : 0);
+  if (dvm_streq(name,"getLineTop")) RETI(ARG(0).i ? (int)layout->height : 0);
+  if (dvm_streq(name,"getLineDescent")) RETI((int)layout->lines[0].descent);
+  if (dvm_streq(name,"getParagraphDirection")) RETI(1);
+  if (dvm_streq(name,"getLineWidth")) RETF(ARG(0).i ? 0 : layout->widest);
+  if (dvm_streq(name,"getLineMax")) RETF(layout->widest);
+  if (dvm_streq(name,"getEllipsizedWidth")) RETI(layout->ellipsized_width);
+  if (dvm_streq(name,"getEllipsisCount")) RETI(layout->lines[0].ellipsis_count);
+  if (dvm_streq(name,"getEllipsisStart")) RETI(layout->lines[0].ellipsis_start);
+  if (dvm_streq(name,"isFallbackLineSpacingEnabled")) RETI(layout->fallback_spacing);
+  if (dvm_streq(name,"getSpacingMultiplier")) RETF(1);
+  if (dvm_streq(name,"getSpacingAdd")) RETF(0);
   RETI(0);
 }
 

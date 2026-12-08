@@ -104,7 +104,7 @@ static bool opt_of(struct dvm *vm, dvm_ref self, const union dvm_value *args,
                    int nargs, union dvm_value *out)
 {
   (void)self;
-  if (!strcmp(builtin_name(), "of") && !ARG(0).l) {
+  if (builtin_is("of") && !ARG(0).l) {
     dvm__throw(vm, "java/lang/NullPointerException", "value");
     return false;
   }
@@ -123,7 +123,7 @@ static bool opt_isPresent(struct dvm *vm, dvm_ref self, const union dvm_value *a
 {
   (void)args; (void)nargs;
   bool present = opt_value(vm, self) != 0;
-  RETI(!strcmp(builtin_name(), "isEmpty") ? !present : present);
+  RETI(builtin_is("isEmpty") ? !present : present);
 }
 
 static bool opt_get(struct dvm *vm, dvm_ref self, const union dvm_value *args,
@@ -148,7 +148,7 @@ static bool opt_orElse(struct dvm *vm, dvm_ref self, const union dvm_value *args
   (void)nargs;
   dvm_ref v = opt_value(vm, self);
   if (v) RETL(v);
-  if (!strcmp(builtin_name(), "orElseGet")) {
+  if (builtin_is("orElseGet")) {
     union dvm_value r = { 0 };
     if (!am_vcall(vm, ARG(0).l, "get", "()Ljava/lang/Object;", NULL, 0, &r))
       return false;
@@ -175,13 +175,13 @@ static bool opt_map(struct dvm *vm, dvm_ref self, const union dvm_value *args,
   dvm_ref v = opt_value(vm, self);
   union dvm_value r = { 0 };
   if (!v) RETL(opt_make(vm, 0));
-  if (!strcmp(builtin_name(), "filter")) {
+  if (builtin_is("filter")) {
     if (!st_apply1(vm, ARG(0).l, "test", "(Ljava/lang/Object;)Z", v, &r)) return false;
     RETL(r.i ? self : opt_make(vm, 0));
   }
   if (!st_apply1(vm, ARG(0).l, "apply", "(Ljava/lang/Object;)Ljava/lang/Object;", v, &r))
     return false;
-  if (!strcmp(builtin_name(), "flatMap")) RETL(r.l);
+  if (builtin_is("flatMap")) RETL(r.l);
   RETL(opt_make(vm, r.l));
 }
 
@@ -229,8 +229,8 @@ static bool st_filter_map(struct dvm *vm, dvm_ref self, const union dvm_value *a
 {
   (void)nargs;
   const char *name = builtin_name();
-  bool filter = !strcmp(name, "filter"), flat = !strcmp(name, "flatMap"),
-       peek = !strcmp(name, "peek"), to_int = !strcmp(name, "mapToInt");
+  bool filter = dvm_streq(name,"filter"), flat = dvm_streq(name,"flatMap"),
+       peek = dvm_streq(name,"peek"), to_int = dvm_streq(name,"mapToInt");
   struct rt_list *src = st_items(vm, self);
   dvm_ref list = coll_new_list(vm, ST_LIST_DESC);
   if (!src || !list || !ARG(0).l) {
@@ -279,7 +279,7 @@ static bool st_match(struct dvm *vm, dvm_ref self, const union dvm_value *args,
 {
   (void)nargs;
   const char *name = builtin_name();
-  bool any = !strcmp(name, "anyMatch"), all = !strcmp(name, "allMatch");
+  bool any = dvm_streq(name,"anyMatch"), all = dvm_streq(name,"allMatch");
   struct rt_list *src = st_items(vm, self);
   for (uint32_t i = 0; src && i < src->size; ++i) {
     union dvm_value r = { 0 };
@@ -319,7 +319,7 @@ static bool st_limit_skip(struct dvm *vm, dvm_ref self, const union dvm_value *a
                           int nargs, union dvm_value *out)
 {
   (void)nargs;
-  bool limit = !strcmp(builtin_name(), "limit");
+  bool limit = builtin_is("limit");
   struct rt_list *src = st_items(vm, self);
   int64_t n = ARG(0).j;
   if (n < 0) {
@@ -413,7 +413,7 @@ static bool st_min_max(struct dvm *vm, dvm_ref self, const union dvm_value *args
                        int nargs, union dvm_value *out)
 {
   (void)nargs;
-  bool max = !strcmp(builtin_name(), "max");
+  bool max = builtin_is("max");
   struct rt_list *src = st_items(vm, self);
   dvm_ref best = 0;
   for (uint32_t i = 0; src && i < src->size; ++i) {
@@ -508,10 +508,10 @@ static bool cls_make(struct dvm *vm, dvm_ref self, const union dvm_value *args,
 {
   (void)self;
   const char *name = builtin_name();
-  if (!strcmp(name, "toList")) RETL(cl_make(vm, CK_LIST, 0, 0, 0, 0));
-  if (!strcmp(name, "toSet")) RETL(cl_make(vm, CK_SET, 0, 0, 0, 0));
-  if (!strcmp(name, "toCollection")) RETL(cl_make(vm, CK_COLLECTION, ARG(0).l, 0, 0, 0));
-  if (!strcmp(name, "joining"))
+  if (dvm_streq(name,"toList")) RETL(cl_make(vm, CK_LIST, 0, 0, 0, 0));
+  if (dvm_streq(name,"toSet")) RETL(cl_make(vm, CK_SET, 0, 0, 0, 0));
+  if (dvm_streq(name,"toCollection")) RETL(cl_make(vm, CK_COLLECTION, ARG(0).l, 0, 0, 0));
+  if (dvm_streq(name,"joining"))
     RETL(cl_make(vm, CK_JOIN, nargs > 0 ? ARG(0).l : 0, nargs > 1 ? ARG(1).l : 0,
                  nargs > 2 ? ARG(2).l : 0, 0));
   RETL(cl_make(vm, CK_MAP, ARG(0).l, ARG(1).l, nargs > 2 ? ARG(2).l : 0, 0));

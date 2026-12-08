@@ -171,7 +171,7 @@ static bool ps_value(struct dvm *vm,const union dvm_value *args,const char *sig,
 static bool ps_text(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
   const char *sig=builtin_sig();
-  bool newline=!strcmp(builtin_name(),"println");
+  bool newline=builtin_is("println");
   union dvm_value text={0},ignored={0};
   /* Object conversion is outside the println monitor in Android. */
   if(newline && nargs && !strcmp(sig,"(Ljava/lang/Object;)V")) {
@@ -225,10 +225,10 @@ static bool ps_control(struct dvm *vm,dvm_ref self,const union dvm_value *args,i
 {
   (void)args; (void)nargs;
   const char *name=builtin_name();
-  if(!strcmp(name,"setError") || !strcmp(name,"clearError")) {
-    rt_set_int(vm,self,"trouble",!strcmp(name,"setError")); RETV();
+  if(dvm_streq(name,"setError") || dvm_streq(name,"clearError")) {
+    rt_set_int(vm,self,"trouble",dvm_streq(name,"setError")); RETV();
   }
-  if(!strcmp(name,"checkError")) {
+  if(dvm_streq(name,"checkError")) {
     union dvm_value target={0},ignored={0};
     (void)(dvm_get_field)(vm,self,"out","Ljava/io/OutputStream;",&target);
     if(target.l && !am_vcall(vm,self,"flush","()V",NULL,0,&ignored)) return false;
@@ -239,7 +239,7 @@ static bool ps_control(struct dvm *vm,dvm_ref self,const union dvm_value *args,i
   }
   if(!dvm__monitor_enter(vm,self)) return false;
   bool good=true;
-  if(!strcmp(name,"flush")) {
+  if(dvm_streq(name,"flush")) {
     good=ps_target_flush(vm,self);
     if(!good) good=ps_io_error(vm,self,false);
   } else {
@@ -292,8 +292,8 @@ static bool console_write(struct dvm *vm,dvm_ref self,const union dvm_value *arg
 {
   if(rt_get_int(vm,self,"closed")) { dvm__throw(vm,"java/io/IOException","Console closed"); return false; }
   FILE *file=rt_get_int(vm,self,"stderr") ? stderr : stdout;
-  if(!strcmp(builtin_name(),"close")) { rt_set_int(vm,self,"closed",1); RETV(); }
-  if(!strcmp(builtin_name(),"flush")) {
+  if(builtin_is("close")) { rt_set_int(vm,self,"closed",1); RETV(); }
+  if(builtin_is("flush")) {
     if(fflush(file)) { dvm__throw(vm,"java/io/IOException","Console flush failed"); return false; }
     RETV();
   }

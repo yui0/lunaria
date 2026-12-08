@@ -324,6 +324,7 @@ struct jvm_object {
   int global_refs; /* JNI global ownership, included in refs. */
   bool bridge_owned; /* Opaque bridge instances are reclaimable at zero refs. */
   int bridge_pending; /* Bridge-held local refs not yet released or deleted by native code. */
+  bool weak_pinned;   /* Kept alive past its last strong reference only because a weak global names it. */
 
   /* JNI MonitorEnter/Exit state.  Access is serialized by the bridge's
    * monitor mutex; the small owner token avoids depending on pthread_t's
@@ -349,6 +350,8 @@ struct jvm {
   /* Weak handles occupy a disjoint, guest-pointer-width-safe namespace.
    * A generation prevents a recycled object slot from reviving a weak ref. */
   uint64_t object_generation[65536];
+  /* Live weak handles naming each slot's current tenant (see jvm_weak_ref_count). */
+  uint16_t object_weak_refs[65536];
   struct jvm_weak_ref {
     jobject target;
     uint64_t generation;
@@ -475,6 +478,8 @@ void *jvm_native_frame_begin(struct jvm *jvm);
 jobject jvm_native_frame_end(struct jvm *jvm, void *frame, jobject result);
 bool jvm_release_bridge_local(struct jvm *jvm, jobject object);
 int jvm_bridge_ref_count(struct jvm *jvm, jobject object);
+/* Weak global references that still resolve to this handle's object. */
+int jvm_weak_ref_count(struct jvm *jvm, jobject object);
 uint32_t jvm_handle_epoch(struct jvm *jvm, jobject object);
 /* Consume the bridge's own local reference; false if native code already deleted it. */
 bool jvm_bridge_take_pending(struct jvm *jvm, jobject object);

@@ -136,7 +136,7 @@ static bool cl_getField(struct dvm *vm, dvm_ref self,
   const char *name = dvm_string_utf8(vm, ARG(0).l);
   struct dvm_class *c = co->klass;
   const struct dvm_field *found = NULL;
-  if (!strcmp(builtin_name(),"getDeclaredField")) {
+  if (builtin_is("getDeclaredField")) {
     for (int i = 0; name && !found && i < c->nifields; ++i)
       if (c->ifields[i].name && !strcmp(c->ifields[i].name,name)) found = &c->ifields[i];
     for (int i = 0; name && !found && i < c->nsfields; ++i)
@@ -2184,7 +2184,8 @@ static bool reflect_param_sig(struct dvm *vm, dvm_ref types, char *buf,
  * A DexFile keeps the path it opened so the object is not a bare token. */
 static const struct rt_field rt_dexfile_fields[] = {
   { "path", "Ljava/lang/String;" },
-  { "classes", "Ljava/util/List;" }, F_END
+  { "classes", "Ljava/util/List;" },
+  { "firstDex", "I" }, { "dexCount", "I" }, F_END
 };
 
 static const char *file_path(struct dvm *vm, dvm_ref self);
@@ -2281,7 +2282,13 @@ static bool dexfile_open(struct dvm *vm, dvm_ref self, const char *guest_path)
     return false;
   }
   fprintf(stderr, "[dex] loaded %s\n", guest_path);
-  union dvm_value v = { .l = dvm_new_string(vm, guest_path) };
+  for (int index = first_dex; index < vm->ndexes; ++index)
+    vm->dexes[index]->unattached = true;
+  union dvm_value v = { .i = first_dex };
+  (void)(dvm_set_field)(vm, self, "firstDex", "I", v);
+  v.i = vm->ndexes - first_dex;
+  (void)(dvm_set_field)(vm, self, "dexCount", "I", v);
+  v.l = dvm_new_string(vm, guest_path);
   (void)(dvm_set_field)(vm, self, "path", "Ljava/lang/String;", v);
   dvm_ref classes = coll_new_list(vm, "Ljava/util/ArrayList;");
   if (!classes) return false;
@@ -2386,12 +2393,34 @@ static bool dexfile_loadClass(struct dvm *vm, dvm_ref self,
   bool defined = false;
   for (uint32_t i = 0; n && list && i < list->size; ++i) {
     const char *entry = dvm_string_utf8(vm, list->items[i]);
-    if (entry && !strcmp(n, entry)) {
+    /* ART's DexFile.loadClass() takes either spelling: it rewrites '.' to '/'
+     * before looking the descriptor up. */
+    size_t k = 0;
+    while (entry && n[k] && entry[k] &&
+           (n[k] == entry[k] ||
+            ((n[k] == '.' || n[k] == '/') && (entry[k] == '.' || entry[k] == '/')))) ++k;
+    if (entry && !n[k] && !entry[k]) {
       defined = true;
       break;
     }
   }
   if (!defined) RETL(0);
+  /* defineClass(): the loader passed in becomes the defining loader of what
+   * this dex holds.  A ClassLoader subclass that decrypts a payload and
+   * defines it through DexFile is that loader's child as far as
+   * Class.getClassLoader().getParent() is concerned. */
+  if (ARG(1).l) {
+    union dvm_value first = { 0 }, count = { 0 };
+    (void)(dvm_get_field)(vm, self, "firstDex", "I", &first);
+    (void)(dvm_get_field)(vm, self, "dexCount", "I", &count);
+    for (int i = first.i; i < first.i + count.i && i < vm->ndexes; ++i) {
+      vm->dexes[i]->unattached = false;
+      if (!vm->dexes[i]->defining_loader) {
+        vm->dexes[i]->defining_loader = ARG(1).l;
+        dvm_pin(vm, ARG(1).l);
+      }
+    }
+  }
   char desc[512];
   snprintf(desc, sizeof desc, "L%s;", n);
   for (char *q = desc; *q; ++q) if (*q == '.') *q = '/';
@@ -2718,7 +2747,7 @@ static bool cl_has_flag(struct dvm *vm,dvm_ref self,const union dvm_value *args,
   (void)args;
   (void)nargs;
   struct dvm_object *object=dvm__obj(vm,self);
-  uint32_t flag=!strcmp(builtin_name(),"isAnnotation") ? DEX_ACC_ANNOTATION : DEX_ACC_SYNTHETIC;
+  uint32_t flag=builtin_is("isAnnotation") ? DEX_ACC_ANNOTATION : DEX_ACC_SYNTHETIC;
   RETI(object && object->klass && (object->klass->access&flag)!=0);
 }
 
@@ -3067,6 +3096,48 @@ static bool cl_isAnnotationPresent(struct dvm *vm, dvm_ref self,
   RETI(class_annotation(vm, self, ARG(0).l, true) != 0);
 }
 
+/* getAnnotationsByType / getDeclaredAnnotationsByType: an array of the
+ * requested annotation type, which is empty -- never null -- when the class
+ * carries none.  Callers index and iterate the result without a null check
+ * (React Native's TurboModule registration reads @ReactModule this way). */
+static dvm_ref class_annotations_by_type(struct dvm *vm, dvm_ref self,
+                                         dvm_ref annotation_class_ref,
+                                         bool inherited)
+{
+  struct dvm_object *ac_obj = dvm__obj(vm, annotation_class_ref);
+  struct dvm_class *ac = ac_obj ? ac_obj->klass : NULL;
+  if (!ac || !ac->desc) return 0;
+  dvm_ref found = class_annotation(vm, self, annotation_class_ref, inherited);
+  dvm_ref arr = dvm_new_array(vm, 'L', ac->desc, found ? 1u : 0u);
+  dvm_ref *items = arr ? (dvm_ref *)dvm_array_data(vm, arr) : NULL;
+  if (items && found) items[0] = found;
+  return arr;
+}
+
+static bool cl_getAnnotationsByType(struct dvm *vm, dvm_ref self,
+                                    const union dvm_value *args, int nargs,
+                                    union dvm_value *out)
+{
+  (void)nargs;
+  if (!ARG(0).l) {
+    dvm__throw(vm, "java/lang/NullPointerException", "annotationClass");
+    return false;
+  }
+  RETL(class_annotations_by_type(vm, self, ARG(0).l, true));
+}
+
+static bool cl_getDeclaredAnnotationsByType(struct dvm *vm, dvm_ref self,
+                                            const union dvm_value *args,
+                                            int nargs, union dvm_value *out)
+{
+  (void)nargs;
+  if (!ARG(0).l) {
+    dvm__throw(vm, "java/lang/NullPointerException", "annotationClass");
+    return false;
+  }
+  RETL(class_annotations_by_type(vm, self, ARG(0).l, false));
+}
+
 /* Build the Annotation[] Class.getDeclaredAnnotations() answers.  Each
  * element is an instance of the annotation type with annotation_dex/off set
  * so element accessors can read the encoded form. */
@@ -3213,7 +3284,7 @@ static bool cl_getEnclosingExecutable(struct dvm *vm, dvm_ref self,
       !dex_class_enclosing_method(cls->dex, cls->class_def_idx, &index) ||
       !dex_method_id(cls->dex, index, &id)) RETL(0);
   const char *name = dex_string(cls->dex, id.name_idx);
-  bool constructor = !strcmp(builtin_name(), "getEnclosingConstructor");
+  bool constructor = builtin_is("getEnclosingConstructor");
   /* Class initializers have no public reflection object. Each API returns
    * null when the enclosing executable has the other kind. */
   if (!name || !strcmp(name, "<clinit>") ||
@@ -4057,7 +4128,7 @@ static bool rm_isDefault(struct dvm *vm, dvm_ref self,
 static bool rm_generic(struct dvm *vm, dvm_ref self, const union dvm_value *args,
                        int nargs, union dvm_value *out)
 {
-  const bool want_return = !strcmp(builtin_name(), "getGenericReturnType");
+  const bool want_return = builtin_is("getGenericReturnType");
   struct refl_decl d;
   char signature[4096];
   if (refl_decl_of(vm, self, &d) && d.cls->dex &&
@@ -4636,6 +4707,10 @@ static const struct rt_method rt_class[] = {
   M("getDeclaredAnnotations", "()[Ljava/lang/annotation/Annotation;",
   cl_getDeclaredAnnotations),
   M("isAnnotationPresent", "(Ljava/lang/Class;)Z", cl_isAnnotationPresent),
+  M("getAnnotationsByType", "(Ljava/lang/Class;)[Ljava/lang/annotation/Annotation;",
+  cl_getAnnotationsByType),
+  M("getDeclaredAnnotationsByType", "(Ljava/lang/Class;)[Ljava/lang/annotation/Annotation;",
+  cl_getDeclaredAnnotationsByType),
   M("isMemberClass", "()Z", cl_is_member),
   M("isAnonymousClass", "()Z", ret_false),
   M("isLocalClass", "()Z", ret_false),
@@ -4689,21 +4764,35 @@ static bool clsl_get_parent(struct dvm *vm, dvm_ref self,
   RETL(v.l);
 }
 
-/* findLoadedClass(name): the Class if this VM has it, else null — never a
- * throw.  AppsFlyer asks it before loading; the class is not initialised, as
- * a lookup of an already loaded class would not initialise it either. */
+/* findLoadedClass(name): the Class if this loader has loaded it, else null —
+ * never a throw.  AppsFlyer asks it before loading; the class is not
+ * initialised, as a lookup of an already loaded class would not initialise it
+ * either.
+ *
+ * The VM keeps every dex's classes in one table, so "exists" is not "loaded by
+ * this loader".  Two cases ART answers null for matter to code that overrides
+ * loadClass(): a class from a DexFile nobody has defined from yet, and a class
+ * that belongs to another loader when the receiver is an application-defined
+ * ClassLoader subclass (which then defines or delegates itself). */
 static bool clsl_findLoadedClass(struct dvm *vm, dvm_ref self,
                                  const union dvm_value *args, int nargs,
                                  union dvm_value *out)
 {
-  (void)self;
   (void)nargs;
   const char *n = ARG(0).l ? dvm_string_utf8(vm, ARG(0).l) : NULL;
   if (!n || !dvm_class_exists(vm, n)) RETL(0);
   char desc[512];
   snprintf(desc, sizeof desc, "L%s;", n);
   for (char *p = desc; *p; ++p) if (*p == '.') *p = '/';
-  RETL(class_object_for(vm, dvm__class_by_desc(vm, desc)));
+  struct dvm_class *c = dvm__class_by_desc(vm, desc);
+  if (!c) RETL(0);
+  for (int i = 0; c->dex && i < vm->ndexes; ++i)
+    if (&vm->dexes[i]->file == c->dex && vm->dexes[i]->unattached) RETL(0);
+  struct dvm_object *lo = dvm__obj(vm, self);
+  dvm_ref clazz = class_object_for(vm, c);
+  if (lo && lo->cls && lo->cls->dex && dvm_get_class_loader(vm, clazz) != self)
+    RETL(0);
+  RETL(clazz);
 }
 
 /* ClassLoader.getPackage(name) / getDefinedPackage(name): the Package of a package
@@ -4812,11 +4901,13 @@ static const struct rt_method rt_class_loader[] = {
   M("loadClass", "(Ljava/lang/String;)Ljava/lang/Class;", cl_forName),
   M("findLoadedClass", "(Ljava/lang/String;)Ljava/lang/Class;",
   clsl_findLoadedClass),
+  /* ClassLoader.findLibrary() finds nothing; BaseDexClassLoader overrides it. */
+  M("findLibrary", "(Ljava/lang/String;)Ljava/lang/String;", ret_null),
   SM("getSystemClassLoader", "()Ljava/lang/ClassLoader;", cl_getClassLoader),
-  M("getResource", "(Ljava/lang/String;)Ljava/net/URL;", cl_getResource),
+  M("getResource", "(Ljava/lang/String;)Ljava/net/URL;", clsl_getResource),
   SM("getSystemResource", "(Ljava/lang/String;)Ljava/net/URL;", cl_getResource),
   M("getResourceAsStream", "(Ljava/lang/String;)Ljava/io/InputStream;",
-  cl_getResourceAsStream),
+  clsl_getResourceAsStream),
   SM("getSystemResourceAsStream",
   "(Ljava/lang/String;)Ljava/io/InputStream;", cl_getResourceAsStream),
   M_END,
@@ -5514,7 +5605,7 @@ static bool props_names(struct dvm *vm,dvm_ref self,const union dvm_value *args,
 {
   (void)args;
   (void)nargs;
-  bool strings=!strcmp(builtin_name(),"stringPropertyNames");
+  bool strings=builtin_is("stringPropertyNames");
   dvm_ref snapshot=props_name_snapshot(vm,self,strings);
   if(!snapshot)return false;
   if(strings)return map_keySet(vm,snapshot,NULL,0,out);

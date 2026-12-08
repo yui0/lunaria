@@ -18,6 +18,7 @@
 
 #define _GNU_SOURCE
 #include <stdint.h>
+#include "lunaria_os.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -2451,8 +2452,8 @@ static void d_allKeysForObject(ios_reg *r)
 static void loc_objectForKey(ios_reg *r)
 {
     char *k = ns_utf8(r[2]);
-    r[0] = ns_string(!strcmp(k, "NSLocaleCountryCode") ? "US" : !strcmp(k, "NSLocaleLanguageCode") ? "en" :
-                     !strcmp(k, "NSLocaleCurrencyCode") ? "USD" : "en_US");
+    r[0] = ns_string(luna_streq(k, "NSLocaleCountryCode") ? "US" : luna_streq(k, "NSLocaleLanguageCode") ? "en" :
+                     luna_streq(k, "NSLocaleCurrencyCode") ? "USD" : "en_US");
     free(k);
 }
 static void loc_identifier(ios_reg *r) { r[0] = ns_string("en_US"); }
@@ -2748,7 +2749,7 @@ static ios_va unarchive_ref(struct keyed_reader *a, plist_t ref)
         plist_t desc = plist_array_get_item(a->objects, cls_id);
         const char *name = plist_get_string_ptr(plist_dict_get_item(desc, "$classname"), NULL);
         if (!name) break;
-        if (!strcmp(name,"NSDate")) {
+        if (luna_streq(name, "NSDate")) {
             double t;
             plist_t time=plist_dict_get_item(node,"NS.time");
             if (plist_get_node_type(time)!=PLIST_REAL) break;
@@ -2757,7 +2758,7 @@ static ios_va unarchive_ref(struct keyed_reader *a, plist_t ref)
             H(obj)->u.date=t+978307200.0;
             break;
         }
-        int dict = !strcmp(name, "NSDictionary") || !strcmp(name, "NSMutableDictionary");
+        int dict = luna_streq(name, "NSDictionary") || luna_streq(name, "NSMutableDictionary");
         if (!dict && strcmp(name, "NSArray") && strcmp(name, "NSMutableArray") &&
             strcmp(name, "NSSet") && strcmp(name, "NSMutableSet")) {
             ios_va cls=ios_objc_class(name);
@@ -2806,11 +2807,11 @@ static void coder_encode(ios_reg *r)
     const char *sel=gstr(r[1]);
     plist_t v;
     ios_va key=r[3];
-    if (!strcmp(sel,"encodeObject:forKey:")) v=archive_ref(c->u.coder.writer,r[2]);
-    else if (!strcmp(sel,"encodeBool:forKey:")) v=plist_new_bool((uint8_t)r[2]!=0);
-    else if (!strcmp(sel,"encodeFloat:forKey:")) {
+    if (luna_streq(sel, "encodeObject:forKey:")) v=archive_ref(c->u.coder.writer,r[2]);
+    else if (luna_streq(sel, "encodeBool:forKey:")) v=plist_new_bool((uint8_t)r[2]!=0);
+    else if (luna_streq(sel, "encodeFloat:forKey:")) {
         float f; memcpy(&f,r+2,4); v=plist_new_real(f);
-    } else if (!strcmp(sel,"encodeDouble:forKey:") || !strcmp(sel,"encodeInt64:forKey:")) {
+    } else if (luna_streq(sel, "encodeDouble:forKey:") || luna_streq(sel, "encodeInt64:forKey:")) {
         key=ios_arg(r,4);
         if (sel[6]=='D') { double d; memcpy(&d,r+2,8); v=plist_new_real(d); }
         else v=plist_new_int((int64_t)(((uint64_t)r[3]<<32)|r[2]));
@@ -2826,8 +2827,8 @@ static void coder_decode(ios_reg *r)
     plist_t v=plist_dict_get_item(c->u.coder.node,key);
     free(key);
     const char *sel=gstr(r[1]);
-    if (!strcmp(sel,"containsValueForKey:")) { r[0]=v!=NULL; return; }
-    if (!strcmp(sel,"decodeObjectForKey:")) { r[0]=v ? unarchive_ref(c->u.coder.reader,v) : 0; return; }
+    if (luna_streq(sel, "containsValueForKey:")) { r[0]=v!=NULL; return; }
+    if (luna_streq(sel, "decodeObjectForKey:")) { r[0]=v ? unarchive_ref(c->u.coder.reader,v) : 0; return; }
     int64_t n=0; double d=0;
     if (v && plist_get_node_type(v)==PLIST_REAL) plist_get_real_val(v,&d);
     else {
@@ -2835,8 +2836,8 @@ static void coder_decode(ios_reg *r)
         else if (v) plist_get_int_val(v,&n);
         d=(double)n;
     }
-    if (!strcmp(sel,"decodeDoubleForKey:")) ios_ret_double(r,d);
-    else if (!strcmp(sel,"decodeFloatForKey:")) { float f=d; memcpy(r,&f,4); }
+    if (luna_streq(sel, "decodeDoubleForKey:")) ios_ret_double(r,d);
+    else if (luna_streq(sel, "decodeFloatForKey:")) { float f=d; memcpy(r,&f,4); }
     else { r[0]=n; r[1]=(uint64_t)n>>32; }
 }
 static ios_va unarchive_doc(plist_t doc)
@@ -2981,7 +2982,7 @@ static void url_is_file(ios_reg *r)
 {
     struct hobj *h = H(r[0]);
     char *scheme = h && h->kind == K_FILE_URL && h->u.url.scheme ? ns_utf8(h->u.url.scheme) : NULL;
-    r[0] = scheme && !strcmp(scheme, "file");
+    r[0] = scheme && luna_streq(scheme, "file");
     free(scheme);
 }
 static void url_last_component(ios_reg *r)

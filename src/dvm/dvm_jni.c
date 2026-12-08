@@ -305,6 +305,9 @@ static void borrowed_import_end(struct dvm *vm,JNIEnv *env,
     struct dvm_object *object=dvm__obj(vm,item->ref);
     if(!object || object->pins!=1 || object->managed_retained ||
         object->host_handle!=(uint32_t)(uintptr_t)item->host)continue;
+    /* A weak global reference names this wrapper's handle; the object is alive
+     * on the Java side, so the handle must stay what the weak reference resolves to. */
+    if(jvm_weak_ref_count(jnienv_get_jvm(env),item->host)>0)continue;
     object->host_handle=0;
     object->host_binding_owned=false;
     forget_wrapper((uint32_t)(uintptr_t)item->host,item->ref);
@@ -333,7 +336,8 @@ bool dvm_jni_release_idle_wrapper(struct dvm *vm, dvm_ref ref, uint32_t host)
   if (!env || !object || !host || object->pins != 1 ||
       object->host_handle != host || find_wrapper(host) != ref)
     return false;
-  if (jvm_bridge_ref_count(jnienv_get_jvm(env), (jobject)(uintptr_t)host) != 1)
+  if (jvm_bridge_ref_count(jnienv_get_jvm(env), (jobject)(uintptr_t)host) != 1 ||
+      jvm_weak_ref_count(jnienv_get_jvm(env), (jobject)(uintptr_t)host) > 0)
     return false;
   object->host_handle = 0;
   object->host_binding_owned=false;
@@ -396,6 +400,9 @@ static bool bridge_release_one(struct dvm *vm, JNIEnv *env, struct jvm *jvm,
     (*env)->DeleteLocalRef(env, local->handle);
     return false;  /* another local, global or array reference owns it */
   }
+  /* A weak global reference (fbjni's weak_ref to a Java part) names this handle and the object is
+   * alive in the VM: keep the binding so the weak reference keeps resolving to it. */
+  if (jvm_weak_ref_count(jvm, local->handle) > 0) return false;
   struct dvm_object *o = local->source ? dvm__obj(vm, local->source) : NULL;
   if (o && o->host_handle == (uint32_t)(uintptr_t)local->handle) {
     o->host_handle = 0;

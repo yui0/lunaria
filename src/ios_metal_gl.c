@@ -23,6 +23,7 @@
 
 #define _GNU_SOURCE
 #include <stdint.h>
+#include "lunaria_os.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1773,8 +1774,8 @@ static const char *tk(struct tr *t) { return t->pos < t->lx.n ? t->lx.t[t->pos].
 static int tk_kind(struct tr *t) { return t->pos < t->lx.n ? t->lx.t[t->pos].kind : TK_END; }
 static const char *tk_at(struct tr *t, size_t k) { return t->pos + k < t->lx.n ? t->lx.t[t->pos + k].s : ""; }
 static int is(struct tr *t, const char *s) { return t->pos < t->lx.n && !strcmp(t->lx.t[t->pos].s, s); }
-static int accept(struct tr *t, const char *s) { if (is(t, s)) { t->pos++; return 1; } return 0; }
-static void expect(struct tr *t, const char *s) { if (!accept(t, s)) fail(t, "expected '%s'", s); }
+static int accept_token(struct tr *t, const char *s) { if (is(t, s)) { t->pos++; return 1; } return 0; }
+static void expect(struct tr *t, const char *s) { if (!accept_token(t, s)) fail(t, "expected '%s'", s); }
 static char *ident(struct tr *t)
 {
     if (tk_kind(t) != TK_ID) fail(t, "identifier expected");
@@ -1785,15 +1786,15 @@ static char *ident(struct tr *t)
 static int scalar_base(const char *s, int *bits)
 {
     *bits = 32;
-    if (!strcmp(s, "float")) return B_FLOAT;
-    if (!strcmp(s, "half")) { *bits = 16; return B_FLOAT; }
-    if (!strcmp(s, "int")) return B_INT;
-    if (!strcmp(s, "uint")) return B_UINT;
-    if (!strcmp(s, "short")) { *bits = 16; return B_INT; }
-    if (!strcmp(s, "ushort")) { *bits = 16; return B_UINT; }
-    if (!strcmp(s, "char")) { *bits = 8; return B_INT; }
-    if (!strcmp(s, "uchar")) { *bits = 8; return B_UINT; }
-    if (!strcmp(s, "bool")) { *bits = 8; return B_BOOL; }
+    if (luna_streq(s, "float")) return B_FLOAT;
+    if (luna_streq(s, "half")) { *bits = 16; return B_FLOAT; }
+    if (luna_streq(s, "int")) return B_INT;
+    if (luna_streq(s, "uint")) return B_UINT;
+    if (luna_streq(s, "short")) { *bits = 16; return B_INT; }
+    if (luna_streq(s, "ushort")) { *bits = 16; return B_UINT; }
+    if (luna_streq(s, "char")) { *bits = 8; return B_INT; }
+    if (luna_streq(s, "uchar")) { *bits = 8; return B_UINT; }
+    if (luna_streq(s, "bool")) { *bits = 8; return B_BOOL; }
     return -1;
 }
 
@@ -1801,7 +1802,7 @@ static int scalar_base(const char *s, int *bits)
 static int builtin_type(const char *name, struct ty *out)
 {
     struct ty r = mk(B_VOID, 1);
-    if (!strcmp(name, "void")) { *out = r; return 1; }
+    if (luna_streq(name, "void")) { *out = r; return 1; }
     static const char *const sized[][2] = {{"uint32_t", "uint"}, {"int32_t", "int"}, {"uint16_t", "ushort"},
                                            {"int16_t", "short"}, {"uint8_t", "uchar"}, {"int8_t", "char"}};
     for (unsigned i = 0; i < sizeof sized / sizeof *sized; i++)
@@ -1831,19 +1832,19 @@ static struct sdef *struct_find(struct tr *t, const char *name)
 
 static int is_qualifier(const char *s)
 {
-    return !strcmp(s, "const") || !strcmp(s, "constant") || !strcmp(s, "device") || !strcmp(s, "thread") ||
-           !strcmp(s, "threadgroup") || !strcmp(s, "static") || !strcmp(s, "constexpr") || !strcmp(s, "volatile");
+    return luna_streq(s, "const") || luna_streq(s, "constant") || luna_streq(s, "device") || luna_streq(s, "thread") ||
+           luna_streq(s, "threadgroup") || luna_streq(s, "static") || luna_streq(s, "constexpr") || luna_streq(s, "volatile");
 }
 
 static int texture_kind(const char *s)
 {
-    if (!strcmp(s, "texture2d")) return TX_2D;
-    if (!strcmp(s, "texture3d")) return TX_3D;
-    if (!strcmp(s, "texturecube")) return TX_CUBE;
-    if (!strcmp(s, "texture2d_array")) return TX_2DARRAY;
-    if (!strcmp(s, "depth2d")) return TX_DEPTH2D;
-    if (!strcmp(s, "depthcube")) return TX_DEPTHCUBE;
-    if (!strcmp(s, "depth2d_array")) return TX_DEPTH2DARRAY;
+    if (luna_streq(s, "texture2d")) return TX_2D;
+    if (luna_streq(s, "texture3d")) return TX_3D;
+    if (luna_streq(s, "texturecube")) return TX_CUBE;
+    if (luna_streq(s, "texture2d_array")) return TX_2DARRAY;
+    if (luna_streq(s, "depth2d")) return TX_DEPTH2D;
+    if (luna_streq(s, "depthcube")) return TX_DEPTHCUBE;
+    if (luna_streq(s, "depth2d_array")) return TX_DEPTH2DARRAY;
     return 0;
 }
 
@@ -1855,7 +1856,7 @@ static int is_type_start(struct tr *t)
     if (is_qualifier(s)) return 1;
     if (builtin_type(s, &tmp)) return 1;
     if (struct_find(t, s)) return 1;
-    return texture_kind(s) || !strcmp(s, "sampler");
+    return texture_kind(s) || luna_streq(s, "sampler");
 }
 
 struct tqual { int constant, device, thread; };
@@ -1880,10 +1881,10 @@ static int parse_type(struct tr *t, struct ty *ty, struct tqual *q)
         t->pos++;
         *ty = mk(B_TEX, 1);
         ty->tk = kind;
-        if (accept(t, "<")) { int depth = 1; while (depth && t->pos < t->lx.n) { if (is(t, "<")) depth++; if (is(t, ">")) depth--; t->pos++; } }
+        if (accept_token(t, "<")) { int depth = 1; while (depth && t->pos < t->lx.n) { if (is(t, "<")) depth++; if (is(t, ">")) depth--; t->pos++; } }
         return 1;
     }
-    if (!strcmp(s, "sampler")) { t->pos++; *ty = mk(B_SAMPLER, 1); return 1; }
+    if (luna_streq(s, "sampler")) { t->pos++; *ty = mk(B_SAMPLER, 1); return 1; }
     return 0;
 }
 
@@ -2063,8 +2064,8 @@ static struct ex compare(struct tr *t, const char *op, struct ex a, struct ex b)
     if (n == 1) return ev(xs(t, "(%s %s %s)", a.s, op, b.s), mk(B_BOOL, 1));
     if (a.t.n == 1) a = ev(xs(t, "%s(%s)", ty_name(t, mk(base, n)), a.s), mk(base, n));
     if (b.t.n == 1) b = ev(xs(t, "%s(%s)", ty_name(t, mk(base, n)), b.s), mk(base, n));
-    const char *fn = !strcmp(op, "<") ? "lessThan" : !strcmp(op, ">") ? "greaterThan" : !strcmp(op, "<=") ? "lessThanEqual" :
-                     !strcmp(op, ">=") ? "greaterThanEqual" : !strcmp(op, "==") ? "equal" : "notEqual";
+    const char *fn = luna_streq(op, "<") ? "lessThan" : luna_streq(op, ">") ? "greaterThan" : luna_streq(op, "<=") ? "lessThanEqual" :
+                     luna_streq(op, ">=") ? "greaterThanEqual" : luna_streq(op, "==") ? "equal" : "notEqual";
     return ev(xs(t, "%s(%s, %s)", fn, a.s, b.s), mk(B_BOOL, n));
 }
 
@@ -2076,7 +2077,7 @@ static struct ex parse_args_list(struct tr *t, struct ex *args, int *count, int 
         do {
             if (*count >= max) fail(t, "too many arguments");
             args[(*count)++] = parse_assign(t);
-        } while (accept(t, ","));
+        } while (accept_token(t, ","));
     }
     expect(t, ")");
     return ev(NULL, mk(B_VOID, 1));
@@ -2128,18 +2129,18 @@ static struct ex call_builtin(struct tr *t, const char *name)
     int n;
     parse_args_list(t, a, &n, 8);
     for (int i = 0; i < n; i++) if (a[i].s && a[i].s[0] != '\1') a[i] = val(t, a[i]);
-    if (!strcmp(name, "saturate")) {
+    if (luna_streq(name, "saturate")) {
         a[0] = conv(t, a[0], B_FLOAT);
         return ev(xs(t, "clamp(%s, 0.0, 1.0)", a[0].s), a[0].t);
     }
-    if (!strcmp(name, "fmod")) {
+    if (luna_streq(name, "fmod")) {
         unify(t, a, 2);
         struct ty r = mk(B_FLOAT, max_n(a, 2));
         return ev(xs(t, "(%s - %s * trunc(%s / %s))", a[0].s, a[1].s, a[0].s, a[1].s), r);
     }
-    if (!strcmp(name, "isfinite")) return ev(xs(t, "(!isnan(%s) && !isinf(%s))", a[0].s, a[0].s), mk(B_BOOL, 1));
-    if (!strcmp(name, "length_squared")) return ev(xs(t, "dot(%s, %s)", a[0].s, a[0].s), mk(B_FLOAT, 1));
-    if (!strcmp(name, "select")) {
+    if (luna_streq(name, "isfinite")) return ev(xs(t, "(!isnan(%s) && !isinf(%s))", a[0].s, a[0].s), mk(B_BOOL, 1));
+    if (luna_streq(name, "length_squared")) return ev(xs(t, "dot(%s, %s)", a[0].s, a[0].s), mk(B_FLOAT, 1));
+    if (luna_streq(name, "select")) {
         a[0] = val(t, a[0]); a[1] = val(t, a[1]);
         struct ex sel[2] = {a[0], a[1]};
         unify(t, sel, 2);
@@ -2149,8 +2150,8 @@ static struct ex call_builtin(struct tr *t, const char *name)
         r.n = sel[0].t.n > sel[1].t.n ? sel[0].t.n : sel[1].t.n;
         return ev(xs(t, "mix(%s, %s, %s)", sel[0].s, sel[1].s, c.s), r);
     }
-    if (!strcmp(name, "level") || !strcmp(name, "bias") || !strcmp(name, "gradient2d") || !strcmp(name, "gradientcube") ||
-        !strcmp(name, "gradient3d") || !strcmp(name, "min_lod_clamp")) {
+    if (luna_streq(name, "level") || luna_streq(name, "bias") || luna_streq(name, "gradient2d") || luna_streq(name, "gradientcube") ||
+        luna_streq(name, "gradient3d") || luna_streq(name, "min_lod_clamp")) {
         struct sb b = {0};
         sb_printf(&b, "\1%s", name);
         for (int i = 0; i < n; i++) sb_printf(&b, "\2%s", conv(t, a[i], B_FLOAT).s);
@@ -2158,8 +2159,8 @@ static struct ex call_builtin(struct tr *t, const char *name)
         free(b.p);
         return r;
     }
-    if (!strcmp(name, "popcount")) return ev(xs(t, "uint(bitCount(%s))", a[0].s), mk(B_UINT, a[0].t.n));
-    if (!strcmp(name, "mulhi") || !strcmp(name, "ctz") || !strcmp(name, "clz")) fail(t, "unsupported builtin '%s'", name);
+    if (luna_streq(name, "popcount")) return ev(xs(t, "uint(bitCount(%s))", a[0].s), mk(B_UINT, a[0].t.n));
+    if (luna_streq(name, "mulhi") || luna_streq(name, "ctz") || luna_streq(name, "clz")) fail(t, "unsupported builtin '%s'", name);
     for (int i = 0; builtins[i].msl; i++) {
         if (strcmp(builtins[i].msl, name)) continue;
         switch (builtins[i].kind) {
@@ -2169,21 +2170,21 @@ static struct ex call_builtin(struct tr *t, const char *name)
         case F_BINARY: case F_TERNARY: {
             int count = builtins[i].kind == F_BINARY ? 2 : 3;
             if (n < count) fail(t, "too few arguments to '%s'", name);
-            if (!strcmp(name, "mix") && a[2].t.base == B_BOOL) {
+            if (luna_streq(name, "mix") && a[2].t.base == B_BOOL) {
                 struct ex m[2] = {a[0], a[1]};
                 unify(t, m, 2);
                 a[0] = m[0]; a[1] = m[1];
             } else unify(t, a, count);
-            if (!strcmp(name, "fma") || !strcmp(name, "pow") || !strcmp(name, "atan2") || !strcmp(name, "cross") ||
-                !strcmp(name, "reflect") || (!strcmp(name, "mix") && a[2].t.base != B_BOOL)) {
-                int width = max_n(a, count), from = !strcmp(name, "mix") ? 2 : count;
+            if (luna_streq(name, "fma") || luna_streq(name, "pow") || luna_streq(name, "atan2") || luna_streq(name, "cross") ||
+                luna_streq(name, "reflect") || (luna_streq(name, "mix") && a[2].t.base != B_BOOL)) {
+                int width = max_n(a, count), from = luna_streq(name, "mix") ? 2 : count;
                 for (int k = 0; k < from; k++)
                     if (a[k].t.n == 1 && width > 1)
                         a[k] = ev(xs(t, "%s(%s)", ty_name(t, mk(a[k].t.base, width)), a[k].s), mk(a[k].t.base, width));
             }
             struct ty r = a[0].t;
             r.n = max_n(a, count);
-            if (!strcmp(name, "step")) r = a[1].t;
+            if (luna_streq(name, "step")) r = a[1].t;
             return join_args(t, builtins[i].glsl, a, count, r);
         }
         case F_SCALAR: {
@@ -2221,11 +2222,11 @@ static struct ex parse_primary(struct tr *t)
         if (is_uint) return ev(xs(t, "%su", buf), mk(B_UINT, 1));
         return ev(xs(t, "%s", buf), mk(B_INT, 1));
     }
-    if (accept(t, "(")) {
+    if (accept_token(t, "(")) {
         /* A C-style cast or a parenthesised expression. */
         size_t save = t->pos;
         struct ty ty;
-        if (is_type_start(t) && parse_type(t, &ty, NULL) && accept(t, ")")) {
+        if (is_type_start(t) && parse_type(t, &ty, NULL) && accept_token(t, ")")) {
             struct ex v = conv(t, parse_ternary(t), ty.base);
             if (v.t.n != ty.n && v.t.n == 1) return ev(xs(t, "%s(%s)", ty_name(t, ty), v.s), ty);
             return v;
@@ -2239,7 +2240,7 @@ static struct ex parse_primary(struct tr *t)
     if (tk_kind(t) != TK_ID) fail(t, "expression expected");
     const char *name = tk(t);
     /* as_type<T>(x) */
-    if (!strcmp(name, "as_type")) {
+    if (luna_streq(name, "as_type")) {
         t->pos++;
         expect(t, "<");
         struct ty to;
@@ -2270,7 +2271,7 @@ static struct ex parse_primary(struct tr *t)
         if (n == 1 && ty.n == 1 && !ty.cols) return ev(xs(t, "%s(%s)", ty_name(t, ty), a[0].s), ty);
         return join_args(t, ty_name(t, ty), a, n, ty);
     }
-    if (!strcmp(name, "true") || !strcmp(name, "false")) { t->pos++; return ev(xs(t, "%s", name), mk(B_BOOL, 1)); }
+    if (luna_streq(name, "true") || luna_streq(name, "false")) { t->pos++; return ev(xs(t, "%s", name), mk(B_BOOL, 1)); }
     struct sym *s = sym_find(t, name);
     if (s) {
         t->pos++;
@@ -2305,7 +2306,7 @@ static struct ex parse_primary(struct tr *t)
     }
     if (!strcmp(tk_at(t, 1), "(")) {
         t->pos++;
-        if (!strcmp(name, "discard_fragment")) { expect(t, "("); expect(t, ")"); return ev(xs(t, "discard"), mk(B_VOID, 1)); }
+        if (luna_streq(name, "discard_fragment")) { expect(t, "("); expect(t, ")"); return ev(xs(t, "discard"), mk(B_VOID, 1)); }
         return call_builtin(t, name);
     }
     fail(t, "undeclared identifier '%s'", name);
@@ -2339,7 +2340,7 @@ static struct ex parse_postfix(struct tr *t)
 {
     struct ex e = parse_primary(t);
     for (;;) {
-        if (accept(t, ".")) {
+        if (accept_token(t, ".")) {
             const char *name = ident(t);
             if (e.bufref && e.t.base == B_STRUCT && !e.t.arr) {
                 struct sdef *sd = &t->structs[e.t.sidx];
@@ -2427,11 +2428,11 @@ static struct ex parse_unary(struct tr *t)
     if (is(t, "-") || is(t, "+") || is(t, "!") || is(t, "~")) {
         const char *op = t->lx.t[t->pos++].s;
         struct ex e = val(t, parse_unary(t));
-        if (!strcmp(op, "!")) {
+        if (luna_streq(op, "!")) {
             if (e.t.base != B_BOOL) e = to_bool(t, e);
             return ev(xs(t, e.t.n > 1 ? "not(%s)" : "(!%s)", e.s), e.t);
         }
-        if (!strcmp(op, "+")) return e;
+        if (luna_streq(op, "+")) return e;
         return ev(xs(t, "(%s%s)", op, e.s), e.t);
     }
     if (is(t, "++") || is(t, "--")) {
@@ -2444,16 +2445,16 @@ static struct ex parse_unary(struct tr *t)
 
 static int binary_prec(const char *op)
 {
-    if (!strcmp(op, "||")) return 1;
-    if (!strcmp(op, "&&")) return 2;
-    if (!strcmp(op, "|")) return 3;
-    if (!strcmp(op, "^")) return 4;
-    if (!strcmp(op, "&")) return 5;
-    if (!strcmp(op, "==") || !strcmp(op, "!=")) return 6;
-    if (!strcmp(op, "<") || !strcmp(op, ">") || !strcmp(op, "<=") || !strcmp(op, ">=")) return 7;
-    if (!strcmp(op, "<<") || !strcmp(op, ">>")) return 8;
-    if (!strcmp(op, "+") || !strcmp(op, "-")) return 9;
-    if (!strcmp(op, "*") || !strcmp(op, "/") || !strcmp(op, "%")) return 10;
+    if (luna_streq(op, "||")) return 1;
+    if (luna_streq(op, "&&")) return 2;
+    if (luna_streq(op, "|")) return 3;
+    if (luna_streq(op, "^")) return 4;
+    if (luna_streq(op, "&")) return 5;
+    if (luna_streq(op, "==") || luna_streq(op, "!=")) return 6;
+    if (luna_streq(op, "<") || luna_streq(op, ">") || luna_streq(op, "<=") || luna_streq(op, ">=")) return 7;
+    if (luna_streq(op, "<<") || luna_streq(op, ">>")) return 8;
+    if (luna_streq(op, "+") || luna_streq(op, "-")) return 9;
+    if (luna_streq(op, "*") || luna_streq(op, "/") || luna_streq(op, "%")) return 10;
     return 0;
 }
 
@@ -2490,7 +2491,7 @@ static struct ex parse_binary(struct tr *t, int min_prec)
 static struct ex parse_ternary(struct tr *t)
 {
     struct ex c = parse_binary(t, 1);
-    if (!accept(t, "?")) return c;
+    if (!accept_token(t, "?")) return c;
     c = to_bool(t, c);
     struct ex a = val(t, parse_assign(t));
     expect(t, ":");
@@ -2505,15 +2506,15 @@ static struct ex parse_assign(struct tr *t)
     struct ex l = parse_ternary(t);
     if (tk_kind(t) == TK_PUNCT) {
         const char *op = tk(t);
-        if (!strcmp(op, "=") || !strcmp(op, "+=") || !strcmp(op, "-=") || !strcmp(op, "*=") || !strcmp(op, "/=") ||
-            !strcmp(op, "%=") || !strcmp(op, "&=") || !strcmp(op, "|=") || !strcmp(op, "^=") || !strcmp(op, "<<=") ||
-            !strcmp(op, ">>=")) {
+        if (luna_streq(op, "=") || luna_streq(op, "+=") || luna_streq(op, "-=") || luna_streq(op, "*=") || luna_streq(op, "/=") ||
+            luna_streq(op, "%=") || luna_streq(op, "&=") || luna_streq(op, "|=") || luna_streq(op, "^=") || luna_streq(op, "<<=") ||
+            luna_streq(op, ">>=")) {
             t->pos++;
             l = val(t, l);
             struct ex r = val(t, parse_assign(t));
             if (l.t.base <= B_FLOAT && l.t.base >= B_BOOL && !l.t.cols) {
                 r = conv(t, r, l.t.base);
-                if (r.t.n == 1 && l.t.n > 1 && !strcmp(op, "=")) r = ev(xs(t, "%s(%s)", ty_name(t, l.t), r.s), l.t);
+                if (r.t.n == 1 && l.t.n > 1 && luna_streq(op, "=")) r = ev(xs(t, "%s(%s)", ty_name(t, l.t), r.s), l.t);
             }
             return ev(xs(t, "%s %s %s", l.s, op, r.s), l.t);
         }
@@ -2564,12 +2565,12 @@ static struct ex parse_texture_method(struct tr *t, struct ex tex, const char *m
     int array = kind == TX_2DARRAY || kind == TX_DEPTH2DARRAY;
     int dims = (kind == TX_3D || kind == TX_CUBE || kind == TX_DEPTHCUBE) ? 3 : 2;
     const char *T = ts->glsl;
-    if (!strcmp(method, "get_width") || !strcmp(method, "get_height") || !strcmp(method, "get_depth")) {
+    if (luna_streq(method, "get_width") || luna_streq(method, "get_height") || luna_streq(method, "get_depth")) {
         int level = n > 0 ? 1 : 0;
-        const char *c = !strcmp(method, "get_width") ? "x" : !strcmp(method, "get_height") ? "y" : "z";
+        const char *c = luna_streq(method, "get_width") ? "x" : luna_streq(method, "get_height") ? "y" : "z";
         return ev(xs(t, "uint(textureSize(%s, %s).%s)", T, level ? conv(t, a[0], B_INT).s : "0", c), mk(B_UINT, 1));
     }
-    if (!strcmp(method, "read")) {
+    if (luna_streq(method, "read")) {
         struct ex c = conv(t, a[0], B_INT);
         int idx = 1;
         const char *coord = c.s;
@@ -2577,7 +2578,7 @@ static struct ex parse_texture_method(struct tr *t, struct ex tex, const char *m
         const char *lod = n > idx ? conv(t, a[idx], B_INT).s : "0";
         return ev(xs(t, "texelFetch(%s, %s, %s)%s", T, coord, lod, depth ? ".x" : ""), depth ? mk(B_FLOAT, 1) : mk(B_FLOAT, 4));
     }
-    int compare = !strcmp(method, "sample_compare");
+    int compare = luna_streq(method, "sample_compare");
     if (!compare && strcmp(method, "sample")) fail(t, "unsupported texture method '%s'", method);
     if (n < 2) fail(t, "too few texture arguments");
     if (a[0].sym >= 0 && t->syms[a[0].sym].kind == S_SAMPLER && t->tex_sampler[ti] == 0)
@@ -2632,7 +2633,7 @@ static void parse_attrs(struct tr *t, struct attrs *a)
             if (is(t, "]")) { t->pos++; expect(t, "]"); break; }
             const char *name = ident(t);
             char arg[96] = "";
-            if (accept(t, "(")) {
+            if (accept_token(t, "(")) {
                 int depth = 1;
                 while (depth && t->pos < t->lx.n) {
                     if (is(t, "(")) depth++;
@@ -2644,26 +2645,26 @@ static void parse_attrs(struct tr *t, struct attrs *a)
             const char *digits = arg;
             while (*digits && !isdigit((unsigned char)*digits)) digits++;
             long number = *digits ? strtol(digits, NULL, 10) : 0;
-            if (!strcmp(name, "attribute")) { a->attr = A_ATTRIBUTE; a->value = number; }
-            else if (!strcmp(name, "user")) { a->attr = A_USER; snprintf(a->user, sizeof a->user, "%s", arg); }
-            else if (!strcmp(name, "position")) a->attr = A_POSITION;
-            else if (!strcmp(name, "color")) { a->attr = A_COLOR; a->value = number; }
-            else if (!strcmp(name, "depth")) a->attr = A_DEPTH;
-            else if (!strcmp(name, "point_size")) a->attr = A_POINT_SIZE;
-            else if (!strcmp(name, "clip_distance")) a->attr = A_CLIP;
-            else if (!strcmp(name, "vertex_id")) a->attr = A_VERTEX_ID;
-            else if (!strcmp(name, "instance_id")) a->attr = A_INSTANCE_ID;
-            else if (!strcmp(name, "front_facing")) a->attr = A_FRONT_FACING;
-            else if (!strcmp(name, "base_instance")) a->attr = A_BASE_INSTANCE;
-            else if (!strcmp(name, "base_vertex")) a->attr = A_BASE_VERTEX;
-            else if (!strcmp(name, "sample_id")) a->attr = A_SAMPLE_ID;
-            else if (!strcmp(name, "buffer")) { a->attr = A_BUFFER; a->bind = (int)number; }
-            else if (!strcmp(name, "texture")) { a->attr = A_TEXTURE; a->bind = (int)number; }
-            else if (!strcmp(name, "sampler")) { a->attr = A_SAMPLER; a->bind = (int)number; }
-            else if (!strcmp(name, "stage_in")) a->attr = A_STAGE_IN;
-            else if (!strcmp(name, "flat")) a->flat = 1;
-            else if (!strcmp(name, "function_constant")) { a->has_constant = 1; a->constant = (int)number; }
-            accept(t, ",");
+            if (luna_streq(name, "attribute")) { a->attr = A_ATTRIBUTE; a->value = number; }
+            else if (luna_streq(name, "user")) { a->attr = A_USER; snprintf(a->user, sizeof a->user, "%s", arg); }
+            else if (luna_streq(name, "position")) a->attr = A_POSITION;
+            else if (luna_streq(name, "color")) { a->attr = A_COLOR; a->value = number; }
+            else if (luna_streq(name, "depth")) a->attr = A_DEPTH;
+            else if (luna_streq(name, "point_size")) a->attr = A_POINT_SIZE;
+            else if (luna_streq(name, "clip_distance")) a->attr = A_CLIP;
+            else if (luna_streq(name, "vertex_id")) a->attr = A_VERTEX_ID;
+            else if (luna_streq(name, "instance_id")) a->attr = A_INSTANCE_ID;
+            else if (luna_streq(name, "front_facing")) a->attr = A_FRONT_FACING;
+            else if (luna_streq(name, "base_instance")) a->attr = A_BASE_INSTANCE;
+            else if (luna_streq(name, "base_vertex")) a->attr = A_BASE_VERTEX;
+            else if (luna_streq(name, "sample_id")) a->attr = A_SAMPLE_ID;
+            else if (luna_streq(name, "buffer")) { a->attr = A_BUFFER; a->bind = (int)number; }
+            else if (luna_streq(name, "texture")) { a->attr = A_TEXTURE; a->bind = (int)number; }
+            else if (luna_streq(name, "sampler")) { a->attr = A_SAMPLER; a->bind = (int)number; }
+            else if (luna_streq(name, "stage_in")) a->attr = A_STAGE_IN;
+            else if (luna_streq(name, "flat")) a->flat = 1;
+            else if (luna_streq(name, "function_constant")) { a->has_constant = 1; a->constant = (int)number; }
+            accept_token(t, ",");
         }
     }
 }
@@ -2685,18 +2686,18 @@ static void parse_declaration(struct tr *t, struct sb *o, int global)
     for (size_t p = t->pos; p < t->lx.n && tk_kind(t) == TK_ID; p++) {
         const char *s = t->lx.t[p].s;
         if (!is_qualifier(s)) break;
-        if (!strcmp(s, "constant") || !strcmp(s, "constexpr") || !strcmp(s, "const")) is_const = 1;
+        if (luna_streq(s, "constant") || luna_streq(s, "constexpr") || luna_streq(s, "const")) is_const = 1;
     }
     struct ty ty;
     if (!parse_type(t, &ty, &q)) fail(t, "type expected");
     do {
         struct ty y = ty;
-        accept(t, "&");
+        accept_token(t, "&");
         const char *name = ident(t);
         int unsized = 0;
         while (is(t, "[") && strcmp(tk_at(t, 1), "[")) {
             t->pos++;
-            if (accept(t, "]")) unsized = 1;
+            if (accept_token(t, "]")) unsized = 1;
             else { y.arr = const_int(t); expect(t, "]"); }
         }
         struct attrs at;
@@ -2718,8 +2719,8 @@ static void parse_declaration(struct tr *t, struct sb *o, int global)
             init = y.base == B_BOOL ? xs(t, "%s", bits & 255 ? "true" : "false") :
                    y.base == B_FLOAT ? xs(t, "float(%.9g)", f) :
                    y.base == B_UINT ? xs(t, "%uu", (unsigned)bits) : xs(t, "%d", (int)bits);
-        } else if (accept(t, "=")) {
-            if (accept(t, "{")) {
+        } else if (accept_token(t, "=")) {
+            if (accept_token(t, "{")) {
                 struct sb b = {0};
                 int count = 0;
                 struct ty el = y;
@@ -2731,7 +2732,7 @@ static void parse_declaration(struct tr *t, struct sb *o, int global)
                     if (e.t.base != el.base && rank_of(e.t.base) >= 0) e = conv(t, e, el.base);
                     sb_printf(&items, "%s%s", count ? ", " : "", e.s);
                     count++;
-                    if (!accept(t, ",")) break;
+                    if (!accept_token(t, ",")) break;
                 }
                 expect(t, "}");
                 if (unsized || !y.arr) y.arr = count;
@@ -2754,7 +2755,7 @@ static void parse_declaration(struct tr *t, struct sb *o, int global)
         if (y.arr > 0) snprintf(dims, sizeof dims, "[%d]", y.arr);
         sb_printf(o, "%s%s %s%s%s%s;\n", is_const && (init || global) ? "const " : "", ty_name(t, el), s->glsl, dims,
                   init ? " = " : "", init ? init : "");
-    } while (accept(t, ","));
+    } while (accept_token(t, ","));
     expect(t, ";");
 }
 
@@ -2766,8 +2767,8 @@ static void epilogue(struct tr *t, struct sb *o)
 
 static void stmt(struct tr *t, struct sb *o)
 {
-    if (accept(t, ";")) return;
-    if (accept(t, "{")) {
+    if (accept_token(t, ";")) return;
+    if (accept_token(t, "{")) {
         sb_puts(o, "{\n");
         scope_push(t);
         while (!is(t, "}")) {
@@ -2779,7 +2780,7 @@ static void stmt(struct tr *t, struct sb *o)
         sb_puts(o, "}\n");
         return;
     }
-    if (accept(t, "if")) {
+    if (accept_token(t, "if")) {
         expect(t, "(");
         struct ex c = to_bool(t, parse_assign(t));
         expect(t, ")");
@@ -2787,7 +2788,7 @@ static void stmt(struct tr *t, struct sb *o)
         scope_push(t);
         stmt(t, o);
         scope_pop(t);
-        if (accept(t, "else")) {
+        if (accept_token(t, "else")) {
             sb_puts(o, "else ");
             scope_push(t);
             stmt(t, o);
@@ -2795,7 +2796,7 @@ static void stmt(struct tr *t, struct sb *o)
         }
         return;
     }
-    if (accept(t, "for")) {
+    if (accept_token(t, "for")) {
         expect(t, "(");
         scope_push(t);
         struct sb init = {0};
@@ -2803,7 +2804,7 @@ static void stmt(struct tr *t, struct sb *o)
             parse_declaration(t, &init, 0);
             if (init.n && init.p[init.n - 2] == ';') init.p[init.n - 2] = 0; /* "...;\n" */
             else if (init.n) init.p[init.n - 1] = 0;
-        } else if (!accept(t, ";")) {
+        } else if (!accept_token(t, ";")) {
             struct ex e = val(t, parse_assign(t));
             sb_puts(&init, e.s);
             expect(t, ";");
@@ -2820,7 +2821,7 @@ static void stmt(struct tr *t, struct sb *o)
         scope_pop(t);
         return;
     }
-    if (accept(t, "while")) {
+    if (accept_token(t, "while")) {
         expect(t, "(");
         struct ex c = to_bool(t, parse_assign(t));
         expect(t, ")");
@@ -2830,7 +2831,7 @@ static void stmt(struct tr *t, struct sb *o)
         scope_pop(t);
         return;
     }
-    if (accept(t, "do")) {
+    if (accept_token(t, "do")) {
         sb_puts(o, "do ");
         scope_push(t);
         stmt(t, o);
@@ -2843,7 +2844,7 @@ static void stmt(struct tr *t, struct sb *o)
         sb_printf(o, "while (%s);\n", c.s);
         return;
     }
-    if (accept(t, "switch")) {
+    if (accept_token(t, "switch")) {
         expect(t, "(");
         struct ex c = val(t, parse_assign(t));
         expect(t, ")");
@@ -2852,8 +2853,8 @@ static void stmt(struct tr *t, struct sb *o)
         sb_puts(o, "{\n");
         scope_push(t);
         while (!is(t, "}")) {
-            if (accept(t, "case")) { struct ex v = val(t, parse_ternary(t)); expect(t, ":"); sb_printf(o, "case %s:\n", v.s); }
-            else if (accept(t, "default")) { expect(t, ":"); sb_puts(o, "default:\n"); }
+            if (accept_token(t, "case")) { struct ex v = val(t, parse_ternary(t)); expect(t, ":"); sb_printf(o, "case %s:\n", v.s); }
+            else if (accept_token(t, "default")) { expect(t, ":"); sb_puts(o, "default:\n"); }
             else stmt(t, o);
         }
         t->pos++;
@@ -2861,9 +2862,9 @@ static void stmt(struct tr *t, struct sb *o)
         sb_puts(o, "}\n");
         return;
     }
-    if (accept(t, "break")) { expect(t, ";"); sb_puts(o, "break;\n"); return; }
-    if (accept(t, "continue")) { expect(t, ";"); sb_puts(o, "continue;\n"); return; }
-    if (accept(t, "return")) {
+    if (accept_token(t, "break")) { expect(t, ";"); sb_puts(o, "break;\n"); return; }
+    if (accept_token(t, "continue")) { expect(t, ";"); sb_puts(o, "continue;\n"); return; }
+    if (accept_token(t, "return")) {
         if (t->in_main) {
             size_t save = t->pos;
             struct ty lit;
@@ -2871,13 +2872,13 @@ static void stmt(struct tr *t, struct sb *o)
                 struct ex e = conv(t, parse_assign(t), t->ret_ty.base);
                 expect(t, ";");
                 sb_printf(o, "fo_0 = %s;\n", e.s);
-            } else if (accept(t, "(") && is_type_start(t) && parse_type(t, &lit, NULL) && lit.base == B_STRUCT &&
-                       accept(t, ")") && accept(t, "{")) {
+            } else if (accept_token(t, "(") && is_type_start(t) && parse_type(t, &lit, NULL) && lit.base == B_STRUCT &&
+                       accept_token(t, ")") && accept_token(t, "{")) {
                 /* (Output){ .member = value, ... }: each member is assigned to its stage output. */
                 struct sdef *sd = &t->structs[lit.sidx];
                 for (int index = 0; !is(t, "}"); index++) {
                     struct member *m = &sd->m[index < sd->count ? index : 0];
-                    if (accept(t, ".")) {
+                    if (accept_token(t, ".")) {
                         const char *name = ident(t);
                         expect(t, "=");
                         m = find_member(t, sd, name);
@@ -2886,7 +2887,7 @@ static void stmt(struct tr *t, struct sb *o)
                     struct ex e = val(t, parse_assign(t));
                     if (rank_of(e.t.base) >= 0 && m->t.base <= B_FLOAT) e = conv(t, e, m->t.base);
                     sb_printf(o, "%s = %s;\n", out_member_glsl(t, m), e.s);
-                    if (!accept(t, ",")) break;
+                    if (!accept_token(t, ",")) break;
                 }
                 expect(t, "}");
                 expect(t, ";");
@@ -2897,7 +2898,7 @@ static void stmt(struct tr *t, struct sb *o)
             }
             epilogue(t, o);
             sb_puts(o, "return;\n");
-        } else if (accept(t, ";")) sb_puts(o, "return;\n");
+        } else if (accept_token(t, ";")) sb_puts(o, "return;\n");
         else {
             struct ex e = val(t, parse_assign(t));
             expect(t, ";");
@@ -2946,11 +2947,11 @@ static void parse_struct(struct tr *t)
             m->offset = offset;
             offset += size;
             if (al > align) align = al;
-        } while (accept(t, ","));
+        } while (accept_token(t, ","));
         expect(t, ";");
     }
     expect(t, "}");
-    accept(t, ";");
+    accept_token(t, ";");
     sd->align = align;
     sd->size = (offset + align - 1) & ~(align - 1);
     t->nstructs++;
@@ -2981,7 +2982,7 @@ static void skip_braces(struct tr *t)
     }
 }
 
-static int is_entry_qualifier(const char *s) { return !strcmp(s, "vertex") || !strcmp(s, "fragment") || !strcmp(s, "kernel"); }
+static int is_entry_qualifier(const char *s) { return luna_streq(s, "vertex") || luna_streq(s, "fragment") || luna_streq(s, "kernel"); }
 
 static void decl_attr_in(struct tr *t, struct sb *g, struct sdef *sd)
 {
@@ -3066,9 +3067,9 @@ static void parse_params(struct tr *t, int entry, struct sb *decl_params)
         struct tqual q = {0};
         struct ty ty;
         if (!parse_type(t, &ty, &q)) fail(t, "parameter type expected");
-        int ref = accept(t, "&"), ptr = accept(t, "*");
+        int ref = accept_token(t, "&"), ptr = accept_token(t, "*");
         const char *name = ident(t);
-        while (is(t, "[") && strcmp(tk_at(t, 1), "[")) { t->pos++; if (!accept(t, "]")) { ty.arr = const_int(t); expect(t, "]"); } }
+        while (is(t, "[") && strcmp(tk_at(t, 1), "[")) { t->pos++; if (!accept_token(t, "]")) { ty.arr = const_int(t); expect(t, "]"); } }
         struct attrs at;
         parse_attrs(t, &at);
         if (entry) {
@@ -3110,7 +3111,7 @@ static void parse_params(struct tr *t, int entry, struct sb *decl_params)
             sb_printf(decl_params, "%s%s%s %s", first ? "" : ", ", ref && !q.constant ? "inout " : "", ty_name(t, ty), s->glsl);
             first = 0;
         }
-        if (!accept(t, ",")) break;
+        if (!accept_token(t, ",")) break;
     }
     expect(t, ")");
 }
@@ -3199,7 +3200,7 @@ int msl_translate(const char *source, const char *entry, int vertex, const struc
     t->nsyms = 0;
     while (t->pos < t->lx.n) {
         skip_gnu_attributes(t);
-        if (accept(t, ";")) continue;                       /* the empty declaration after a function body */
+        if (accept_token(t, ";")) continue;                       /* the empty declaration after a function body */
         if (is(t, "using")) { while (!is(t, ";")) t->pos++; t->pos++; continue; }
         if (is(t, "struct")) { parse_struct(t); continue; }
         int qualifier = tk_kind(t) == TK_ID && is_entry_qualifier(tk(t));
@@ -3522,9 +3523,9 @@ static int air_interface(struct air_shader *s, air_ref list, air_ref fn, int inp
             const char *key=air_mdstr(fields[k]);
             if (!strncmp(key,"generated(",10)) varying=key;
             if (k+1==n) continue;
-            if (!strcmp(key,"air.arg_type_name")) type=air_mdstr(fields[k+1]);
-            if (!strcmp(key,"air.location_index") || !strcmp(key,"air.render_target")) index=air.ConstIntGetZExtValue(fields[k+1]);
-            if (!strcmp(key,"air.buffer_size")) size=air.ConstIntGetZExtValue(fields[k+1]);
+            if (luna_streq(key, "air.arg_type_name")) type=air_mdstr(fields[k+1]);
+            if (luna_streq(key, "air.location_index") || luna_streq(key, "air.render_target")) index=air.ConstIntGetZExtValue(fields[k+1]);
+            if (luna_streq(key, "air.buffer_size")) size=air.ConstIntGetZExtValue(fields[k+1]);
         }
         struct air_value *a=input ? air_value_add(s,air.GetParam(fn,arg)) : NULL;
         if (input && !a) return 0;
@@ -3535,8 +3536,8 @@ static int air_interface(struct air_shader *s, air_ref list, air_ref fn, int inp
             char last=type[strlen(type)-1];
             if (last>='2' && last<='4') width=(unsigned)(last-'0');
         }
-        if (!strcmp(kind,"air.position")) snprintf(name,cap,"%s",input?"gl_FragCoord":"gl_Position");
-        else if (!strcmp(kind,"air.vertex_input") || !strcmp(kind,"air.render_target")) {
+        if (luna_streq(kind, "air.position")) snprintf(name,cap,"%s",input?"gl_FragCoord":"gl_Position");
+        else if (luna_streq(kind, "air.vertex_input") || luna_streq(kind, "air.render_target")) {
             snprintf(name,cap,"a%u",index);
             if (input && !s->vertex && s->blend_sum[0])
                 snprintf(name,cap,"%s(0.)",air_float_type(width));
@@ -3545,24 +3546,24 @@ static int air_interface(struct air_shader *s, air_ref list, air_ref fn, int inp
                 const char *storage=input?"in":(s->fetch_mask & (1u<<index))?"inout":"out";
                 sb_printf(&s->gl,"layout(location=%u) %s %s %s;\n",index,storage,air_float_type(width),name);
             }
-        } else if (!strcmp(kind,"air.vertex_output") || !strcmp(kind,"air.fragment_input")) {
+        } else if (luna_streq(kind, "air.vertex_output") || luna_streq(kind, "air.fragment_input")) {
             if (!*varying || strlen(varying)+2>cap) return 0;
             name[0]='u';
             for (size_t j=0;j<=strlen(varying);j++)
                 name[j+1]=!varying[j] ? 0 : isalnum((unsigned char)varying[j]) ? varying[j] : '_';
             sb_printf(&s->gl,"%s %s %s;\n",input?"in":"out",air_float_type(width),name);
-        } else if (input && !strcmp(kind,"air.buffer") && index<8 && s->stage->nbuf<8) {
+        } else if (input && luna_streq(kind, "air.buffer") && index<8 && s->stage->nbuf<8) {
             a->binding=(int)index+(s->vertex?0:8);
             sb_printf(&s->gl,"layout(std430,binding=%d) readonly buffer B%d { uint w%d[]; };\n",a->binding,a->binding,a->binding);
             s->stage->buf[s->stage->nbuf++]=(struct msl_buf){(int)index,size};
-        } else if (input && !strcmp(kind,"air.texture") && index<16 && s->stage->ntex<16 && !strncmp(type,"texture2d<",10)) {
+        } else if (input && luna_streq(kind, "air.texture") && index<16 && s->stage->ntex<16 && !strncmp(type,"texture2d<",10)) {
             a->binding=(int)index;
             snprintf(name,cap,"tex%d_%u",s->vertex,index);
             sb_printf(&s->gl,"uniform highp sampler2D %s;\n",name);
             struct msl_tex *t=&s->stage->tex[s->stage->ntex++];
             snprintf(t->name,sizeof t->name,"tex%d_%u",s->vertex,index);
             t->index=t->sampler=index; t->target=GL_TEXTURE_2D;
-        } else if (input && !strcmp(kind,"air.sampler") && index<16) a->binding=(int)index;
+        } else if (input && luna_streq(kind, "air.sampler") && index<16) a->binding=(int)index;
         else { snprintf(s->reason,sizeof s->reason,"unsupported AIR interface %.80s",kind); return 0; }
     }
     return 1;
@@ -3751,20 +3752,20 @@ static int air_instruction(struct air_shader *s, air_ref inst)
         size_t len;
         const char *fn=air.GetValueName2(air.GetCalledValue(inst),&len);
         if (!strncmp(fn,"air.convert.f.",14)) sb_printf(&s->gl,"%s %s=%s(%s);\n",air_decl(s,type,dst->text),dst->text,type,x[0]);
-        else if (!strcmp(fn,"air.convert.s.i32.f.f32")) sb_printf(&s->gl,"%s %s=int(%s);\n",air_decl(s,"int",dst->text),dst->text,x[0]);
-        else if (!strcmp(fn,"air.fast_sqrt.f32") || !strcmp(fn,"air.fast_cos.f32") ||
-                 !strcmp(fn,"air.fast_sin.f32")) {
-            const char *func = !strcmp(fn,"air.fast_sqrt.f32") ? "sqrt" :
-                               !strcmp(fn,"air.fast_cos.f32") ? "cos" : "sin";
+        else if (luna_streq(fn, "air.convert.s.i32.f.f32")) sb_printf(&s->gl,"%s %s=int(%s);\n",air_decl(s,"int",dst->text),dst->text,x[0]);
+        else if (luna_streq(fn, "air.fast_sqrt.f32") || luna_streq(fn, "air.fast_cos.f32") ||
+                 luna_streq(fn, "air.fast_sin.f32")) {
+            const char *func = luna_streq(fn, "air.fast_sqrt.f32") ? "sqrt" :
+                               luna_streq(fn, "air.fast_cos.f32") ? "cos" : "sin";
             sb_printf(&s->gl,"%s %s=%s(%s);\n",air_decl(s,type,dst->text),dst->text,func,x[0]);
-        } else if ((!strcmp(fn,"air.fmax.f16") || !strcmp(fn,"air.fmin.f16")) && air_expr(s,args[1],x[1])) {
+        } else if ((luna_streq(fn, "air.fmax.f16") || luna_streq(fn, "air.fmin.f16")) && air_expr(s,args[1],x[1])) {
             sb_printf(&s->gl,"%s %s=isnan(%s)?%s:isnan(%s)?%s:%s(%s,%s);\n",
                       air_decl(s,type,dst->text),dst->text,x[0],x[1],x[1],x[0],
-                      !strcmp(fn,"air.fmax.f16")?"max":"min",x[0],x[1]);
+                      luna_streq(fn, "air.fmax.f16")?"max":"min",x[0],x[1]);
         }
-        else if (!strcmp(fn,"air.fast_fmod.f32") && air_expr(s,args[1],x[1]))
+        else if (luna_streq(fn, "air.fast_fmod.f32") && air_expr(s,args[1],x[1]))
             sb_printf(&s->gl,"%s %s=%s-trunc(%s/%s)*%s;\n",air_decl(s,type,dst->text),dst->text,x[0],x[0],x[1],x[1]);
-        else if (!strcmp(fn,"air.fast_clamp.f32") && air_expr(s,args[1],x[1]) && air_expr(s,args[2],x[2]))
+        else if (luna_streq(fn, "air.fast_clamp.f32") && air_expr(s,args[1],x[1]) && air_expr(s,args[2],x[2]))
             sb_printf(&s->gl,"%s %s=clamp(%s,%s,%s);\n",air_decl(s,type,dst->text),dst->text,x[0],x[1],x[2]);
         else if (!strncmp(fn,"air.dot.",8) && air_expr(s,args[1],x[1])) sb_printf(&s->gl,"%s %s=dot(%s,%s);\n",air_decl(s,"float",dst->text),dst->text,x[0],x[1]);
         else if (!strncmp(fn,"air.sample_texture_2d.",22) && argc==8 && air_expr(s,args[2],x[2])) {

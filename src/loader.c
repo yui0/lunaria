@@ -239,14 +239,14 @@ static const char *a64_syslib_dir(void)
 static bool a64_platform_image_path(char *path, size_t size, const char *sys,
                                      const char *name)
 {
-  const bool bionic = !strcmp(name, "libc.so") || !strcmp(name, "libm.so") ||
-                      !strcmp(name, "libdl.so");
+  const bool bionic = luna_streq(name, "libc.so") || luna_streq(name, "libm.so") ||
+                      luna_streq(name, "libdl.so");
   if (!bionic || lunaria_sdk_int() >= 29) {
     const char *dir = bionic ? "apex/com.android.runtime/lib64/bionic" : "system/lib64";
     int n = snprintf(path, size, "%s/android/%s/%s", sys, dir, name);
     if (n >= 0 && (size_t)n < size && arm64_elf_is_arm64(path)) return true;
   }
-  if (!strcmp(name, "libc.so")) {
+  if (luna_streq(name, "libc.so")) {
     int n = snprintf(path, size, "%s/libc-pure.so", sys);
     if (n >= 0 && (size_t)n < size && arm64_elf_is_arm64(path)) return true;
   }
@@ -282,7 +282,7 @@ static void a64_preload_platform_libs(void)
    * relocations need the linker entry points at load time. */
   if (guest_dir) {
     const char *off = getenv("LUNARIA_GUEST_LIBC");
-    if (!(off && !strcmp(off, "0")) &&
+    if (!(off && luna_streq(off, "0")) &&
         (size_t)snprintf(libpath, sizeof libpath,
                          "%s/liblunaria_guest.so", guest_dir) < sizeof libpath &&
         stat(libpath, &stbuf) == 0 && arm64_elf_is_arm64(libpath)) {
@@ -367,7 +367,7 @@ static bool elf_preload_needed(const char *path, const char *dir,
   for (size_t i = 0; i < n; ++i) {
     /* A64 libc is already in the process namespace. Its native ABI goes
      * through the runtime and its stateless exports use the preloaded image. */
-    if (elf64 && !strcmp(needed[i], "libc.so")) continue;
+    if (elf64 && luna_streq(needed[i], "libc.so")) continue;
     char dep_path[PATH_MAX];
     struct stat st;
     if (elf_dep_seen(needed[i], seen, *seen_n)) continue;
@@ -737,7 +737,7 @@ static void watchdog_tick(void)
   if (enabled < 0) {
     const char *value = getenv("LUNARIA_SCHED_WATCHDOG");
     const char *pc = getenv("LUNARIA_PC_HISTO");
-    enabled = (value && !strcmp(value, "1")) || (pc && *pc && *pc != '0');
+    enabled = (value && luna_streq(value, "1")) || (pc && *pc && *pc != '0');
   }
   if (!enabled) return;
   static double last;
@@ -805,6 +805,7 @@ static void stall_watch_tick(void)
  * signal because the dump is not async-signal-safe — the handler route took
  * the process down instead of printing. */
 int arm_exec_il2cpp_symbols(const char *path);
+int arm_exec_wv_probe(void);
 
 #ifndef _WIN32
 _Static_assert(ATOMIC_BOOL_LOCK_FREE == 2,"diagnostic signal flag must be lock-free");
@@ -832,6 +833,12 @@ static void thread_dump_request_tick(void)
     if (unlink(own_syms)) unlink("/tmp/lunaria-il2cpp-syms");
     const int rc = arm_exec_il2cpp_symbols("/tmp/lunaria-il2cpp-syms.txt");
     if (rc) fprintf(stderr, "[il2cpp-syms] failed (%d)\n", rc);
+    return;
+  }
+  if (access("/tmp/lunaria-wv-probe", F_OK) == 0) {
+    unlink("/tmp/lunaria-wv-probe");
+    const int rc = arm_exec_wv_probe();
+    if (rc) fprintf(stderr, "[wv-probe] failed (%d)\n", rc);
     return;
   }
   bool requested=false;
@@ -1051,7 +1058,7 @@ run_jni_game(struct jvm *jvm)
     const char *obb_dir = getenv("ANDROID_EXTERNAL_OBB_DIR");
     if (obb_dir && (dir = opendir(obb_dir))) {
       for (struct dirent *d; (d = readdir(dir));) {
-        if (!strcmp(d->d_name, ".") || !strcmp(d->d_name, ".."))
+        if (luna_streq(d->d_name, ".") || luna_streq(d->d_name, ".."))
           continue;
 
         char path[4096];
@@ -1146,8 +1153,8 @@ static struct luna_process_pool *package_pool(const char *package)
 {
   if(g_service_channel)return NULL;   /* only the owner of the pools starts hosts */
   if(!luna_google_services_enabled() &&
-     (!strcmp(package,"com.google.android.gms") || !strcmp(package,"com.android.vending") ||
-      !strcmp(package,"com.google.android.gsf")))return NULL;
+     (luna_streq(package, "com.google.android.gms") || luna_streq(package, "com.android.vending") ||
+      luna_streq(package, "com.google.android.gsf")))return NULL;
   for(int i=0; i<PACKAGE_POOL_MAX; ++i)
     if(g_package_pools[i].package && !strcmp(g_package_pools[i].package,package))return g_package_pools[i].pool;
   int slot=-1;
@@ -1174,8 +1181,8 @@ static struct luna_process_pool *package_pool(const char *package)
   }
   const char *owner=getenv("ANDROID_PACKAGE_NAME");
   const char *profile=owner && !strcmp(owner,package) ? getenv("LUNARIA_PROFILE") :
-                      (!strcmp(package,"com.google.android.gms") || !strcmp(package,"com.android.vending") ||
-                       !strcmp(package,"com.google.android.gsf")) ? luna_google_profile_current() : "default";
+                      (luna_streq(package, "com.google.android.gms") || luna_streq(package, "com.android.vending") ||
+                       luna_streq(package, "com.google.android.gsf")) ? luna_google_profile_current() : "default";
   if(luna_process_pool_set_profile(pool,profile && *profile ? profile : "default")) {
     free(services);
     free(providers);
@@ -1831,7 +1838,7 @@ pump_run_frame(void (*run_threads)(void))
     long v = (e && *e) ? atol(e) : 16000;
     budget_us = v > 0 ? (uint64_t)v : 16000;
     e = getenv("LUNARIA_PUMP_PROF");
-    profile = e && !strcmp(e, "1");
+    profile = e && luna_streq(e, "1");
   }
   /* The Java half of the frame runs after the guest's share, so the share
    * is whatever the budget leaves once last frame's Java half is paid for;
@@ -2243,7 +2250,7 @@ run_dex_activity(struct jvm *jvm, int is_a64)
   fprintf(stderr, "[loader] dex startup: entering pump loop (max_frames=%d)\n",
           max_frames);
   const char *trace_frame_value = getenv("LUNARIA_TRACE_PUMP");
-  const bool trace_frame = trace_frame_value && !strcmp(trace_frame_value, "1");
+  const bool trace_frame = trace_frame_value && luna_streq(trace_frame_value, "1");
   dvm_media_start_event_thread(dvm_jni_vm());
   int frame = 0, exit_status = 0;
   for (; max_frames <= 0 || frame < max_frames; ++frame) {
@@ -2998,8 +3005,8 @@ main(int argc, const char *argv[])
   }
 
 #ifdef LUNARIA_IOS
-  if ((argc == 3 || (argc == 4 && !strcmp(argv[3], "--mach-socket"))) &&
-      !strcmp(argv[1], "--ios-xpc-service")) {
+  if ((argc == 3 || (argc == 4 && luna_streq(argv[3], "--mach-socket"))) &&
+      luna_streq(argv[1], "--ios-xpc-service")) {
     extern int luna_ios_launch_service(const char *, int);
     return luna_ios_launch_service(argv[2], argc == 4);
   }
@@ -3056,12 +3063,12 @@ main(int argc, const char *argv[])
    * app loads each JNI library itself with System.loadLibrary().  Requiring
    * an arbitrary .so here inverted that order and also rejected APKs whose
    * alphabetically first helper library had no JNI_OnLoad. */
-  if (!strcmp(argv[1], "--apk-process-arm64") ||
-      !strcmp(argv[1], "--apk-process-arm32") ||
-      !strcmp(argv[1], "--service-process-arm64") ||
-      !strcmp(argv[1], "--service-process-arm32")) {
+  if (luna_streq(argv[1], "--apk-process-arm64") ||
+      luna_streq(argv[1], "--apk-process-arm32") ||
+      luna_streq(argv[1], "--service-process-arm64") ||
+      luna_streq(argv[1], "--service-process-arm32")) {
     const int service_process=!strncmp(argv[1],"--service-process-",18);
-    const int is_a64 = !strcmp(argv[1], "--apk-process-arm64") || !strcmp(argv[1], "--service-process-arm64");
+    const int is_a64 = luna_streq(argv[1], "--apk-process-arm64") || luna_streq(argv[1], "--service-process-arm64");
     if(service_process && (argc!=3 || strcmp(argv[2],"3")))
       errx(EXIT_FAILURE,"component process requires control descriptor 3");
     const char *libdir = getenv("ANDROID_NATIVE_LIB_DIR");
@@ -3397,7 +3404,7 @@ main(int argc, const char *argv[])
 int wmain(int argc, wchar_t *wide_argv[])
 {
   const char *vpn = getenv("LUNARIA_HOST_VPN");
-  luna_vpn_init(vpn && !strcmp(vpn, "1"));
+  luna_vpn_init(vpn && luna_streq(vpn, "1"));
   char **argv = calloc((size_t)argc + 1, sizeof *argv);
   if (!argv) return EXIT_FAILURE;
   for (int i = 0; i < argc; i++) {
@@ -3410,8 +3417,8 @@ int wmain(int argc, wchar_t *wide_argv[])
     }
   }
   int result = EXIT_FAILURE;
-  if (argc == 3 && (!strcmp(argv[1], "--service-process-arm64") ||
-                    !strcmp(argv[1], "--service-process-arm32"))) {
+  if (argc == 3 && (luna_streq(argv[1], "--service-process-arm64") ||
+                    luna_streq(argv[1], "--service-process-arm32"))) {
     int error = luna_process_win_prepare_child();
     if (error) {
       fprintf(stderr, "[service-process] inherited Windows pipe: %s\n",strerror(-error));

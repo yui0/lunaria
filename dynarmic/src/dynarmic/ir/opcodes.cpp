@@ -8,6 +8,8 @@
 #include <array>
 #include <vector>
 
+#include <mcl/assert.hpp>
+
 #include "dynarmic/ir/type.h"
 
 namespace Dynarmic::IR {
@@ -52,16 +54,23 @@ static const std::array opcode_info{
 
 }  // namespace OpcodeInfo
 
+// These three run for every instruction argument in every optimisation pass and
+// every emitter, so they index the table directly: an Opcode is an enum with
+// one table entry per value, and the bounds-checked at() only added a compare
+// and an exception path to each call.  Debug builds keep the check.
 Type GetTypeOf(Opcode op) {
-    return OpcodeInfo::opcode_info.at(static_cast<size_t>(op)).type;
+    DEBUG_ASSERT(static_cast<size_t>(op) < OpcodeInfo::opcode_info.size());
+    return OpcodeInfo::opcode_info[static_cast<size_t>(op)].type;
 }
 
 size_t GetNumArgsOf(Opcode op) {
-    return OpcodeInfo::opcode_info.at(static_cast<size_t>(op)).arg_types.size();
+    DEBUG_ASSERT(static_cast<size_t>(op) < OpcodeInfo::opcode_info.size());
+    return OpcodeInfo::opcode_info[static_cast<size_t>(op)].arg_types.size();
 }
 
 Type GetArgTypeOf(Opcode op, size_t arg_index) {
-    return OpcodeInfo::opcode_info.at(static_cast<size_t>(op)).arg_types.at(arg_index);
+    DEBUG_ASSERT(static_cast<size_t>(op) < OpcodeInfo::opcode_info.size());
+    return OpcodeInfo::opcode_info[static_cast<size_t>(op)].arg_types.at(arg_index);
 }
 
 std::string GetNameOf(Opcode op) {

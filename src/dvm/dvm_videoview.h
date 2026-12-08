@@ -277,7 +277,7 @@ static bool vv_set_uri(struct dvm *vm,dvm_ref self,const union dvm_value *args,
                        int nargs,union dvm_value *out)
 {
   union dvm_value uri=ARG(0);
-  if (!strcmp(builtin_name(),"setVideoPath") && !uri_parse(vm,0,args,1,&uri)) return false;
+  if (builtin_is("setVideoPath") && !uri_parse(vm,0,args,1,&uri)) return false;
   vv_ref(vm,self,"mUri","Landroid/net/Uri;",uri.l);
   vv_ref(vm,self,"mHeaders","Ljava/util/Map;",nargs>1 ? args[1].l : 0);
   rt_set_int(vm,self,"mSeekWhenPrepared",0);
@@ -291,10 +291,10 @@ static bool vv_control(struct dvm *vm,dvm_ref self,const union dvm_value *args,
   (void)args;
   (void)nargs;
   const char *name=builtin_name();
-  if (!strcmp(name,"resume")) {
+  if (dvm_streq(name,"resume")) {
     if (!vv_open(vm,self,out)) return false;
   }
-  else if (!strcmp(name,"suspend")) {
+  else if (dvm_streq(name,"suspend")) {
     if (!vv_release(vm,self,false)) return false;
   }
   else if (!vv_release(vm,self,true)) return false;
@@ -305,15 +305,15 @@ static bool vv_query(struct dvm *vm,dvm_ref self,const union dvm_value *args,
                      int nargs,union dvm_value *out)
 {
   const char *name=builtin_name();
-  if (!strcmp(name,"canPause")) RETI(ui_int(vm,self,"mCanPause"));
-  if (!strcmp(name,"canSeekBackward")) RETI(ui_int(vm,self,"mCanSeekBack"));
-  if (!strcmp(name,"canSeekForward")) RETI(ui_int(vm,self,"mCanSeekForward"));
-  if (!strcmp(name,"getBufferPercentage"))
+  if (dvm_streq(name,"canPause")) RETI(ui_int(vm,self,"mCanPause"));
+  if (dvm_streq(name,"canSeekBackward")) RETI(ui_int(vm,self,"mCanSeekBack"));
+  if (dvm_streq(name,"canSeekForward")) RETI(ui_int(vm,self,"mCanSeekForward"));
+  if (dvm_streq(name,"getBufferPercentage"))
     RETI(vv_player(vm,self) ? ui_int(vm,self,"mCurrentBufferPercentage") : 0);
-  if (!vv_ready(vm,self)) RETI(!strcmp(name,"getDuration") ? -1 : 0);
+  if (!vv_ready(vm,self)) RETI(dvm_streq(name,"getDuration") ? -1 : 0);
   dvm_ref player=vv_player(vm,self);
-  if (!strcmp(name,"getDuration")) return mplayer_getDuration(vm,player,args,nargs,out);
-  if (!strcmp(name,"getCurrentPosition")) return mplayer_getCurrentPosition(vm,player,args,nargs,out);
+  if (dvm_streq(name,"getDuration")) return mplayer_getDuration(vm,player,args,nargs,out);
+  if (dvm_streq(name,"getCurrentPosition")) return mplayer_getCurrentPosition(vm,player,args,nargs,out);
   return mplayer_isPlaying(vm,player,args,nargs,out);
 }
 
@@ -322,11 +322,11 @@ static bool vv_set_listener(struct dvm *vm,dvm_ref self,const union dvm_value *a
 {
   (void)nargs;
   const char *name=builtin_name();
-  if (!strcmp(name,"setOnPreparedListener"))
+  if (dvm_streq(name,"setOnPreparedListener"))
     vv_ref(vm,self,"mOnPreparedListener","Landroid/media/MediaPlayer$OnPreparedListener;",ARG(0).l);
-  else if (!strcmp(name,"setOnCompletionListener"))
+  else if (dvm_streq(name,"setOnCompletionListener"))
     vv_ref(vm,self,"mOnCompletionListener","Landroid/media/MediaPlayer$OnCompletionListener;",ARG(0).l);
-  else if (!strcmp(name,"setOnInfoListener"))
+  else if (dvm_streq(name,"setOnInfoListener"))
     vv_ref(vm,self,"mOnInfoListener","Landroid/media/MediaPlayer$OnInfoListener;",ARG(0).l);
   else vv_ref(vm,self,"mOnErrorListener","Landroid/media/MediaPlayer$OnErrorListener;",ARG(0).l);
   RETV();
@@ -336,7 +336,7 @@ static bool vv_set_audio(struct dvm *vm,dvm_ref self,const union dvm_value *args
                          int nargs,union dvm_value *out)
 {
   (void)nargs;
-  if (!strcmp(builtin_name(),"setAudioFocusRequest")) {
+  if (builtin_is("setAudioFocusRequest")) {
     if (ARG(0).i<0 || ARG(0).i>4) {
       dvm__throw(vm,"java/lang/IllegalArgumentException","Illegal audio focus type");
       return false;
@@ -404,13 +404,13 @@ static bool vv_callback(struct dvm *vm,dvm_ref self,const union dvm_value *args,
   dvm_ref view=ui_obj(vm,self,"owner","Landroid/widget/VideoView;");
   const char *name=builtin_name();
   if (!view) RETV();
-  if (!strcmp(name,"surfaceCreated")) {
+  if (dvm_streq(name,"surfaceCreated")) {
     vv_ref(vm,view,"mSurfaceHolder","Landroid/view/SurfaceHolder;",ARG(0).l);
     if (!vv_open(vm,view,out)) return false;
-  } else if (!strcmp(name,"surfaceDestroyed")) {
+  } else if (dvm_streq(name,"surfaceDestroyed")) {
     vv_ref(vm,view,"mSurfaceHolder","Landroid/view/SurfaceHolder;",0);
     if (!vv_controller_call(vm,view,"hide","()V",NULL,0) || !vv_release(vm,view,true)) return false;
-  } else if (!strcmp(name,"surfaceChanged")) {
+  } else if (dvm_streq(name,"surfaceChanged")) {
     rt_set_int(vm,view,"mSurfaceWidth",args[2].i);
     rt_set_int(vm,view,"mSurfaceHeight",args[3].i);
     if (vv_ready(vm,view) && ui_int(vm,view,"mTargetState")==VV_PLAYING &&
@@ -419,31 +419,31 @@ static bool vv_callback(struct dvm *vm,dvm_ref self,const union dvm_value *args,
       if (seek.i && !vv_seek(vm,view,&seek,1,out)) return false;
       return vv_start(vm,view,NULL,0,out);
     }
-  } else if (!strcmp(name,"onClick")) {
+  } else if (dvm_streq(name,"onClick")) {
     union dvm_value player= {.l=vv_player(vm,view)};
     if (!vv_listener(vm,view,"mOnCompletionListener","Landroid/media/MediaPlayer$OnCompletionListener;",
                      "onCompletion","(Landroid/media/MediaPlayer;)V",&player,1,out)) return false;
   } else {
     /* Ignore notifications from a released/replaced playback session. */
     if (ARG(0).l!=vv_player(vm,view)) RETV();
-    if (!strcmp(name,"onError")) return vv_error(vm,view,args,nargs,out);
-    if (!strcmp(name,"onCompletion")) {
+    if (dvm_streq(name,"onError")) return vv_error(vm,view,args,nargs,out);
+    if (dvm_streq(name,"onCompletion")) {
       rt_set_int(vm,view,"mCurrentState",VV_COMPLETED);
       rt_set_int(vm,view,"mTargetState",VV_COMPLETED);
       if (!vv_controller_call(vm,view,"hide","()V",NULL,0)) return false;
       return vv_listener(vm,view,"mOnCompletionListener","Landroid/media/MediaPlayer$OnCompletionListener;",
                          name,"(Landroid/media/MediaPlayer;)V",args,nargs,out);
     }
-    if (!strcmp(name,"onInfo")) {
+    if (dvm_streq(name,"onInfo")) {
       if (!vv_listener(vm,view,"mOnInfoListener","Landroid/media/MediaPlayer$OnInfoListener;",
                        name,"(Landroid/media/MediaPlayer;II)Z",args,nargs,out)) return false;
       RETI(1);
     }
-    if (!strcmp(name,"onBufferingUpdate")) {
+    if (dvm_streq(name,"onBufferingUpdate")) {
       rt_set_int(vm,view,"mCurrentBufferPercentage",args[1].i);
       RETV();
     }
-    if (!strcmp(name,"onPrepared")) {
+    if (dvm_streq(name,"onPrepared")) {
       rt_set_int(vm,view,"mCurrentState",VV_PREPARED);
       (void)(dvm_set_field)(vm,view,"mCanPause","Z",(union dvm_value) {
         .i=1
@@ -464,7 +464,7 @@ static bool vv_callback(struct dvm *vm,dvm_ref self,const union dvm_value *args,
     if (!p) RETV();
     rt_set_int(vm,view,"mVideoWidth",p->width);
     rt_set_int(vm,view,"mVideoHeight",p->height);
-    if (!strcmp(name,"onPrepared")) {
+    if (dvm_streq(name,"onPrepared")) {
       union dvm_value seek= {.i=ui_int(vm,view,"mSeekWhenPrepared")};
       if (seek.i && !vv_seek(vm,view,&seek,1,out)) return false;
     }
@@ -474,7 +474,7 @@ static bool vv_callback(struct dvm *vm,dvm_ref self,const union dvm_value *args,
       if (!surface_holder_set_fixed_size(vm,holder,size,2,out) ||
           !view_request_layout(vm,view,NULL,0,out)) return false;
     }
-    if (!strcmp(name,"onPrepared") && ui_int(vm,view,"mTargetState")==VV_PLAYING &&
+    if (dvm_streq(name,"onPrepared") && ui_int(vm,view,"mTargetState")==VV_PLAYING &&
         ((!p->width || !p->height) ||
          (p->width==ui_int(vm,view,"mSurfaceWidth") && p->height==ui_int(vm,view,"mSurfaceHeight"))))
       return vv_start(vm,view,NULL,0,out);

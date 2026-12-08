@@ -51,6 +51,9 @@ char *luna_file_canonical_namespace(const char *path,char *out,size_t capacity,
  * Unmanaged host scratch paths retain host semantics. */
 typedef int (*luna_file_inode_mapper)(const char *,luna_file_info *);
 void luna_file_set_credentials(unsigned uid,unsigned gid,luna_file_inode_mapper mapper);
+void luna_file_swap_credentials(unsigned *uid,unsigned *gid);
+/* The directory holding the guest's filesystem: the host directories above it are not DAC-checked. */
+void luna_file_set_namespace_root(const char *root);
 /* Mandatory access control, the second check an Android kernel makes after the mode bits:
  * SELinux can refuse what the owner/group/other bits allow.  The hook gets the path and the
  * access wanted (4 read, 2 write, 1 search/execute) and returns non-zero to refuse it. */

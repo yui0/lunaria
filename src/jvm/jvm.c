@@ -187,6 +187,17 @@ release_string(struct jvm_object *o)
   jvm_string_release(&o->string);
 }
 
+
+#include <execinfo.h>
+static void jvm_slot_trace(const char *op, uintptr_t idx, const struct jvm_object *o)
+{
+  static long want = -2;
+  if (want == -2) { const char *e = getenv("LUNARIA_TRACE_SLOT"); want = e ? strtol(e, 0, 0) : -1; }
+  if (want < 0 || (uintptr_t)want != idx + 1) return;
+  fprintf(stderr, "[DBGS] %s slot 0x%lx type=%d refs=%d klass=%p\n", op, (unsigned long)(idx + 1), (int)o->type, o->refs, (void *)o->this_klass);
+  void *bt[10]; int n = backtrace(bt, 10); backtrace_symbols_fd(bt, n, 2);
+}
+
 static void
 jvm_object_release(struct jvm_object *o)
 {
@@ -463,9 +474,11 @@ jvm_add_object(struct jvm *jvm, const struct jvm_object *o)
   }
   jvm->next_object = i + 1;
   jvm->objects[i] = *o;
+  jvm_slot_trace("ALLOC", i, o);
   ++jvm->live_objects;
   ++jvm->object_allocations;
   ++jvm->object_generation[i];
+  jvm->object_weak_refs[i] = 0;
   jvm->objects[i].refs = 1;
   /* Slots are recycled, so a stale stub pointer from the previous tenant
    * would otherwise be handed to a different method. */
@@ -565,6 +578,15 @@ jvm_deref_object(struct jvm *jvm, jobject object)
     return;
   }
   jvm_trace_handle(jvm, "FREE(deref)", object);
+  /* A weak global reference names this object.  The Java object is alive on the VM side (a
+   * weak reference does not keep it so, but neither does native code letting go of its handle
+   * end it), so the handle must keep resolving until the weak reference is deleted. */
+  if (o->type == JVM_OBJECT_OPAQUE && jvm->object_weak_refs[(uintptr_t)object - 1]) {
+    o->refs = 1;
+    o->weak_pinned = true;
+    jvm_meta_unlock();
+    return;
+  }
   if (o->type != JVM_OBJECT_ARRAY && o->type != JVM_OBJECT_STRING &&
       o->type != JVM_OBJECT_MOTION &&
       !(o->type == JVM_OBJECT_OPAQUE && o->bridge_owned) &&
@@ -574,6 +596,7 @@ jvm_deref_object(struct jvm *jvm, jobject object)
     return;
   }
   uintptr_t idx = (uintptr_t)object - 1;
+  jvm_slot_trace("FREE-deref", idx, o);
   jvm_index_remove(jvm, idx);
   jvm_array_release_refs(jvm, o);
   jvm_object_release(o);
@@ -624,6 +647,18 @@ jvm_bridge_ref_count(struct jvm *jvm, jobject object)
   int refs = o->type == JVM_OBJECT_NONE ? 0 : o->refs;
   jvm_meta_unlock();
   return refs;
+}
+
+int
+jvm_weak_ref_count(struct jvm *jvm, jobject object)
+{
+  if (!jvm || !object || (uintptr_t)object > ARRAY_SIZE(jvm->objects))
+    return 0;
+  jvm_meta_lock();
+  const int n = jvm->objects[(uintptr_t)object - 1].type == JVM_OBJECT_NONE
+                ? 0 : jvm->object_weak_refs[(uintptr_t)object - 1];
+  jvm_meta_unlock();
+  return n;
 }
 
 /* Which class the live handles belong to.  "65,000 opaque objects" names the symptom; the class
@@ -727,6 +762,7 @@ jvm_release_bridge_local(struct jvm *jvm, jobject object)
     return false;
   }
   uintptr_t idx = (uintptr_t)object - 1;
+  jvm_slot_trace("FREE-local", idx, o);
   jvm_index_remove(jvm, idx);
   jvm_array_release_refs(jvm, o);
   jvm_object_release(o);
@@ -3417,6 +3453,8 @@ JNIEnv_NewWeakGlobalRef(JNIEnv* p0, jobject p1)
     p1,jvm->object_generation[(uintptr_t)p1 - 1],true
   };
   jvm->next_weak = i + 1;
+  if (jvm->object_weak_refs[(uintptr_t)p1 - 1] != UINT16_MAX)
+    ++jvm->object_weak_refs[(uintptr_t)p1 - 1];
   jweak result = (jweak)(uintptr_t)(ARRAY_SIZE(jvm->objects) + i + 1);
   jvm_meta_unlock();
   return result;
@@ -3430,13 +3468,24 @@ JNIEnv_DeleteWeakGlobalRef(JNIEnv* p0, jweak p1)
   struct jvm *jvm = jnienv_get_jvm(p0);
   jvm_meta_lock();
   size_t i = (uintptr_t)p1 - ARRAY_SIZE(jvm->objects) - 1;
+  jobject unpin = NULL;
   if (i < jvm->weak_capacity) {
+    const struct jvm_weak_ref *w = &jvm->weak_refs[i];
+    const uintptr_t slot = (uintptr_t)w->target;
+    if (w->used && slot && slot <= ARRAY_SIZE(jvm->objects) &&
+        jvm->object_generation[slot - 1] == w->generation &&
+        jvm->object_weak_refs[slot - 1] && jvm->object_weak_refs[slot - 1] != UINT16_MAX &&
+        --jvm->object_weak_refs[slot - 1] == 0 && jvm->objects[slot - 1].weak_pinned) {
+      jvm->objects[slot - 1].weak_pinned = false;
+      unpin = (jobject)slot;
+    }
     jvm->weak_refs[i] = (struct jvm_weak_ref) {
       0
     };
     if (i < jvm->next_weak) jvm->next_weak = i;
   }
   jvm_meta_unlock();
+  if (unpin) jvm_deref_object(jvm, unpin);
 }
 
 static jboolean

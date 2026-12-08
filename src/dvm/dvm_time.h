@@ -2636,7 +2636,7 @@ static bool month_shift(struct dvm *vm, dvm_ref self,
 {
   (void)nargs;
   int shift = (int)(ARG(0).j % 12);
-  if (!strcmp(builtin_name(), "minus")) shift = -shift;
+  if (builtin_is("minus")) shift = -shift;
   int index = (month_number(vm, self) - 1 + shift + 12) % 12;
   union dvm_value value = {.i = index + 1};
   return month_of(vm, 0, &value, 1, out);
@@ -2649,9 +2649,9 @@ static bool month_length(struct dvm *vm, dvm_ref self,
   static const int days[] = {31,28,31,30,31,30,31,31,30,31,30,31};
   int month = month_number(vm, self);
   const char *method = builtin_name();
-  bool leap = !strcmp(method, "maxLength") || (nargs && ARG(0).i);
-  if (!strcmp(method, "minLength")) leap = false;
-  if (!strcmp(method, "firstDayOfYear")) {
+  bool leap = dvm_streq(method,"maxLength") || (nargs && ARG(0).i);
+  if (dvm_streq(method,"minLength")) leap = false;
+  if (dvm_streq(method,"firstDayOfYear")) {
     int day = 1;
     for (int i = 1; i < month; ++i) day += days[i - 1] + (i == 2 && leap);
     RETI(day);
@@ -2958,12 +2958,12 @@ static bool duration_of(struct dvm *vm, dvm_ref self, const union dvm_value *arg
   (void)self;
   const char *name = builtin_name();
   int64_t v = ARG(0).j, seconds = 0, nanos = 0;
-  int64_t unit = !strcmp(name, "ofDays") ? 86400 : !strcmp(name, "ofHours") ? 3600
-               : !strcmp(name, "ofMinutes") ? 60 : 1;
-  if (!strcmp(name, "ofMillis")) {
+  int64_t unit = dvm_streq(name,"ofDays") ? 86400 : dvm_streq(name,"ofHours") ? 3600
+               : dvm_streq(name,"ofMinutes") ? 60 : 1;
+  if (dvm_streq(name,"ofMillis")) {
     seconds = lc_floor(v, 1000);
     nanos = (v - seconds * 1000) * 1000000;
-  } else if (!strcmp(name, "ofNanos")) {
+  } else if (dvm_streq(name,"ofNanos")) {
     seconds = lc_floor(v, 1000000000);
     nanos = v - seconds * 1000000000;
   } else {
@@ -3007,12 +3007,12 @@ static bool duration_to(struct dvm *vm, dvm_ref self, const union dvm_value *arg
   (void)args; (void)nargs;
   const char *name = builtin_name();
   int64_t s = jt_seconds(vm, self), n = jt_nano(vm, self), r;
-  if (!strcmp(name, "toDays")) RETJ(s / 86400);
-  if (!strcmp(name, "toHours")) RETJ(s / 3600);
-  if (!strcmp(name, "toMinutes")) RETJ(s / 60);
-  if (!strcmp(name, "toSeconds")) RETJ(s);
+  if (dvm_streq(name,"toDays")) RETJ(s / 86400);
+  if (dvm_streq(name,"toHours")) RETJ(s / 3600);
+  if (dvm_streq(name,"toMinutes")) RETJ(s / 60);
+  if (dvm_streq(name,"toSeconds")) RETJ(s);
   bool ovf;
-  if (!strcmp(name, "toNanos")) {
+  if (dvm_streq(name,"toNanos")) {
     /* A negative duration stores floor(seconds): fold the fraction in first. */
     ovf = __builtin_mul_overflow(s, 1000000000LL, &r) || __builtin_add_overflow(r, n, &r);
   } else { /* toMillis */
@@ -3065,7 +3065,7 @@ static bool duration_sign(struct dvm *vm, dvm_ref self, const union dvm_value *a
   int64_t s = jt_seconds(vm, self);
   int32_t n = jt_nano(vm, self);
   const char *name = builtin_name();
-  if (!strcmp(name, "isZero")) RETI(s == 0 && n == 0);
+  if (dvm_streq(name,"isZero")) RETI(s == 0 && n == 0);
   RETI(s < 0);
 }
 

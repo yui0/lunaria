@@ -86,14 +86,14 @@ static bool vpn_builder_options(struct dvm *vm, dvm_ref self, const union dvm_va
   struct luna_vpn_config *config = vpn_builder(vm, self);
   if (!config) return false;
   const char *method = builtin_name();
-  if (!strcmp(method, "setMtu")) {
+  if (dvm_streq(method,"setMtu")) {
     int mtu = ARG(0).i;
     if (mtu < 68 || mtu > LUNA_VPN_MAX_PACKET) {
       dvm__throw(vm, "java/lang/IllegalArgumentException", "unsupported VPN MTU");
       return false;
     }
     config->mtu = (unsigned)mtu;
-  } else if (!strcmp(method, "setBlocking")) {
+  } else if (dvm_streq(method,"setBlocking")) {
     config->blocking = ARG(0).i != 0;
   }
   /* The Android session label does not affect routing or the descriptor. */
@@ -120,7 +120,7 @@ static bool vpn_builder_address(struct dvm *vm, dvm_ref self, const union dvm_va
   struct luna_vpn_config *config = vpn_builder(vm, self);
   if (!config) return false;
   const char *method = builtin_name();
-  bool dns = !strcmp(method, "addDnsServer"), route = !strcmp(method, "addRoute");
+  bool dns = dvm_streq(method,"addDnsServer"), route = dvm_streq(method,"addRoute");
   struct luna_vpn_prefix prefix = {0};
   if (object_is_a(vm, ARG(0).l, "Ljava/net/InetAddress;")) {
     int length = inet_bytes(vm, ARG(0).l, prefix.bytes);

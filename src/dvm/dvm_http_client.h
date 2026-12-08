@@ -155,7 +155,7 @@ static bool http_client_stream_read(struct dvm *vm,dvm_ref self,const union dvm_
     return false;
   }
   if(http_client_flag(vm,self,"eof")) {
-    if(!strcmp(builtin_name(),"read")) {
+    if(builtin_is("read")) {
       if(nargs) {
         if(!ARG(0).l) {
           dvm__throw(vm,"java/lang/NullPointerException","buffer");
@@ -171,7 +171,7 @@ static bool http_client_stream_read(struct dvm *vm,dvm_ref self,const union dvm_
       }
       RETI(-1);
     }
-    if(!strcmp(builtin_name(),"skip"))RETJ(0);
+    if(builtin_is("skip"))RETJ(0);
     RETI(0);
   }
   dvm_ref client=http_params_field(vm,self,"client","Lorg/apache/http/impl/client/AbstractHttpClient;");
@@ -202,7 +202,7 @@ static bool http_client_stream_read(struct dvm *vm,dvm_ref self,const union dvm_
   (dvm_get_field)(vm,client,"readers","I",&readers);
   --readers.i;
   (dvm_set_field)(vm,client,"readers","I",readers);
-  if(good && !strcmp(builtin_name(),"read") && out->i<0) {
+  if(good && builtin_is("read") && out->i<0) {
     (dvm_set_field)(vm,self,"eof","Z",(union dvm_value) {
       .i=1
     });

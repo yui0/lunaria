@@ -103,9 +103,9 @@ static bool x_bitset_modify(struct dvm *vm, dvm_ref self, const union dvm_value 
   const char *name = builtin_name(), *sig = builtin_sig();
   struct rt_bitset *b = x_bits(vm, self);
   if (!b) RETV();
-  const bool is_set = !strcmp(name, "set"), is_flip = !strcmp(name, "flip");
+  const bool is_set = dvm_streq(name,"set"), is_flip = dvm_streq(name,"flip");
   int32_t from = nargs > 0 ? ARG(0).i : 0, to;
-  bool value = !strcmp(name, "set");
+  bool value = dvm_streq(name,"set");
   if (!strcmp(sig, "()V")) {
     from = 0;
     to = (int32_t)x_bits_length(b);
@@ -211,9 +211,9 @@ static bool x_bitset_combine(struct dvm *vm, dvm_ref self, const union dvm_value
   if (!x_bits_grow(vm, a, o->nbits)) return false;
   for (uint32_t i = 0; i < a->nbits / 8u; ++i) {
     const uint8_t ob = i < o->nbits / 8u ? o->bits[i] : 0u;
-    if (!strcmp(name, "and")) a->bits[i] &= ob;
-    else if (!strcmp(name, "or")) a->bits[i] |= ob;
-    else if (!strcmp(name, "xor")) a->bits[i] ^= ob;
+    if (dvm_streq(name,"and")) a->bits[i] &= ob;
+    else if (dvm_streq(name,"or")) a->bits[i] |= ob;
+    else if (dvm_streq(name,"xor")) a->bits[i] ^= ob;
     else a->bits[i] &= (uint8_t)~ob;
   }
   RETV();
@@ -1027,7 +1027,7 @@ static bool ni_find(struct dvm *vm, dvm_ref self, const union dvm_value *args,
   (void)self;
   (void)nargs;
   const char *what = builtin_name(), *sig = builtin_sig();
-  const bool by_name = !strcmp(what, "getByName"), by_index = !strcmp(what, "getByIndex");
+  const bool by_name = dvm_streq(what,"getByName"), by_index = dvm_streq(what,"getByIndex");
   const char *name = by_name && args[0].l ? dvm_string_utf8(vm, args[0].l) : NULL;
   if (by_name && !name) {
     dvm__throw(vm, "java/lang/NullPointerException", "name is null");
@@ -1074,26 +1074,26 @@ static bool ni_get(struct dvm *vm, dvm_ref self, const union dvm_value *args,
   (void)nargs;
   const char *n = builtin_name();
   union dvm_value v = { 0 };
-  if (!strcmp(n, "getName") || !strcmp(n, "getDisplayName")) {
+  if (dvm_streq(n,"getName") || dvm_streq(n,"getDisplayName")) {
     (void)(dvm_get_field)(vm, self, "name", "Ljava/lang/String;", &v);
     RETL(v.l);
   }
-  if (!strcmp(n, "getIndex")) RETI(rt_get_int(vm, self, "index"));
-  if (!strcmp(n, "getMTU")) RETI(rt_get_int(vm, self, "mtu"));
+  if (dvm_streq(n,"getIndex")) RETI(rt_get_int(vm, self, "index"));
+  if (dvm_streq(n,"getMTU")) RETI(rt_get_int(vm, self, "mtu"));
   const int flags = rt_get_int(vm, self, "flags");
-  if (!strcmp(n, "isUp")) RETI(flags & NI_UP);
-  if (!strcmp(n, "isLoopback")) RETI(flags & NI_LOOPBACK);
-  if (!strcmp(n, "supportsMulticast")) RETI(flags & NI_MULTICAST);
-  if (!strcmp(n, "isPointToPoint")) RETI(flags & NI_POINT_TO_POINT);
-  if (!strcmp(n, "getInetAddresses")) {
+  if (dvm_streq(n,"isUp")) RETI(flags & NI_UP);
+  if (dvm_streq(n,"isLoopback")) RETI(flags & NI_LOOPBACK);
+  if (dvm_streq(n,"supportsMulticast")) RETI(flags & NI_MULTICAST);
+  if (dvm_streq(n,"isPointToPoint")) RETI(flags & NI_POINT_TO_POINT);
+  if (dvm_streq(n,"getInetAddresses")) {
     (void)(dvm_get_field)(vm, self, "addresses", "Ljava/util/List;", &v);
     RETL(v.l ? ni_enumeration(vm, v.l) : 0);
   }
-  if (!strcmp(n, "getInterfaceAddresses")) {
+  if (dvm_streq(n,"getInterfaceAddresses")) {
     (void)(dvm_get_field)(vm, self, "interfaceAddresses", "Ljava/util/List;", &v);
     RETL(v.l);
   }
-  if (!strcmp(n, "getSubInterfaces")) RETL(ni_enumeration(vm, coll_new_list(vm, "Ljava/util/ArrayList;")));
+  if (dvm_streq(n,"getSubInterfaces")) RETL(ni_enumeration(vm, coll_new_list(vm, "Ljava/util/ArrayList;")));
   RETL(0);                    /* getParent, getHardwareAddress: none, as on Android 11+ */
 }
 
@@ -1140,11 +1140,11 @@ static bool ia_get(struct dvm *vm, dvm_ref self, const union dvm_value *args,
   (void)args;
   (void)nargs;
   union dvm_value v = { 0 };
-  if (!strcmp(builtin_name(), "getAddress")) {
+  if (builtin_is("getAddress")) {
     (void)(dvm_get_field)(vm, self, "address", "Ljava/net/InetAddress;", &v);
     RETL(v.l);
   }
-  if (!strcmp(builtin_name(), "getNetworkPrefixLength")) RETI(rt_get_int(vm, self, "prefix"));
+  if (builtin_is("getNetworkPrefixLength")) RETI(rt_get_int(vm, self, "prefix"));
   RETL(0);                    /* getBroadcast: the host does not say */
 }
 
@@ -1563,7 +1563,7 @@ static bool lang_bool_op(struct dvm *vm, dvm_ref self, const union dvm_value *ar
   (void)nargs;
   const char *n = builtin_name();
   const bool a = args[0].i != 0, b = args[1].i != 0;
-  RETI(!strcmp(n, "logicalAnd") ? a && b : !strcmp(n, "logicalOr") ? a || b : a != b);
+  RETI(dvm_streq(n,"logicalAnd") ? a && b : dvm_streq(n,"logicalOr") ? a || b : a != b);
 }
 
 static bool lang_unsigned_int(struct dvm *vm, dvm_ref self, const union dvm_value *args,
@@ -1573,7 +1573,7 @@ static bool lang_unsigned_int(struct dvm *vm, dvm_ref self, const union dvm_valu
   (void)self;
   (void)nargs;
   const char *n = builtin_name(), *sig = builtin_sig();
-  if (!strcmp(n, "toUnsignedInt"))                /* Short / Byte */
+  if (dvm_streq(n,"toUnsignedInt"))                /* Short / Byte */
     RETI(sig[1] == 'S' ? (uint16_t)args[0].i : (uint8_t)args[0].i);
   RETI(0);
 }
@@ -1587,15 +1587,15 @@ static bool lang_int_arith(struct dvm *vm, dvm_ref self, const union dvm_value *
   (void)nargs;
   const char *n = builtin_name();
   const int32_t a = args[0].i, b = args[1].i;
-  if (!strcmp(n, "sum")) RETI((int32_t)((uint32_t)a + (uint32_t)b));
-  if (!strcmp(n, "max")) RETI(a > b ? a : b);
-  if (!strcmp(n, "min")) RETI(a < b ? a : b);
-  if (!strcmp(n, "divideUnsigned") || !strcmp(n, "remainderUnsigned")) {
+  if (dvm_streq(n,"sum")) RETI((int32_t)((uint32_t)a + (uint32_t)b));
+  if (dvm_streq(n,"max")) RETI(a > b ? a : b);
+  if (dvm_streq(n,"min")) RETI(a < b ? a : b);
+  if (dvm_streq(n,"divideUnsigned") || dvm_streq(n,"remainderUnsigned")) {
     if (!b) {
       dvm__throw(vm, "java/lang/ArithmeticException", "/ by zero");
       return false;
     }
-    RETI(!strcmp(n, "divideUnsigned") ? (uint32_t)a / (uint32_t)b : (uint32_t)a % (uint32_t)b);
+    RETI(dvm_streq(n,"divideUnsigned") ? (uint32_t)a / (uint32_t)b : (uint32_t)a % (uint32_t)b);
   }
   RETI(0);
 }
@@ -1607,15 +1607,15 @@ static bool lang_long_arith(struct dvm *vm, dvm_ref self, const union dvm_value 
   (void)nargs;
   const char *n = builtin_name();
   const int64_t a = args[0].j, b = args[1].j;
-  if (!strcmp(n, "sum")) RETJ((int64_t)((uint64_t)a + (uint64_t)b));
-  if (!strcmp(n, "max")) RETJ(a > b ? a : b);
-  if (!strcmp(n, "min")) RETJ(a < b ? a : b);
-  if (!strcmp(n, "divideUnsigned") || !strcmp(n, "remainderUnsigned")) {
+  if (dvm_streq(n,"sum")) RETJ((int64_t)((uint64_t)a + (uint64_t)b));
+  if (dvm_streq(n,"max")) RETJ(a > b ? a : b);
+  if (dvm_streq(n,"min")) RETJ(a < b ? a : b);
+  if (dvm_streq(n,"divideUnsigned") || dvm_streq(n,"remainderUnsigned")) {
     if (!b) {
       dvm__throw(vm, "java/lang/ArithmeticException", "/ by zero");
       return false;
     }
-    RETJ(!strcmp(n, "divideUnsigned") ? (uint64_t)a / (uint64_t)b : (uint64_t)a % (uint64_t)b);
+    RETJ(dvm_streq(n,"divideUnsigned") ? (uint64_t)a / (uint64_t)b : (uint64_t)a % (uint64_t)b);
   }
   RETJ(0);
 }
@@ -1699,8 +1699,8 @@ static bool m_hyper(struct dvm *vm, dvm_ref self, const union dvm_value *args,
   (void)nargs;
   const char *n = builtin_name();
   const double x = args[0].d;
-  RETD(!strcmp(n, "sinh") ? sinh(x) : !strcmp(n, "cosh") ? cosh(x) : !strcmp(n, "tanh") ? tanh(x)
-       : !strcmp(n, "log1p") ? log1p(x) : expm1(x));
+  RETD(dvm_streq(n,"sinh") ? sinh(x) : dvm_streq(n,"cosh") ? cosh(x) : dvm_streq(n,"tanh") ? tanh(x)
+       : dvm_streq(n,"log1p") ? log1p(x) : expm1(x));
 }
 
 static bool m_ulp(struct dvm *vm, dvm_ref self, const union dvm_value *args,
@@ -1723,7 +1723,7 @@ static bool m_next(struct dvm *vm, dvm_ref self, const union dvm_value *args,
   (void)vm;
   (void)self;
   (void)nargs;
-  const bool up = !strcmp(builtin_name(), "nextUp");
+  const bool up = builtin_is("nextUp");
   if (builtin_sig()[1] == 'F') RETF(nextafterf(args[0].f, up ? INFINITY : -INFINITY));
   RETD(nextafter(args[0].d, up ? INFINITY : -INFINITY));
 }
@@ -1774,7 +1774,7 @@ static bool m_floor_div_mod(struct dvm *vm, dvm_ref self, const union dvm_value 
   (void)self;
   (void)nargs;
   const char *n = builtin_name(), *sig = builtin_sig();
-  const bool mod = !strcmp(n, "floorMod");
+  const bool mod = dvm_streq(n,"floorMod");
   const bool wide_a = sig[1] == 'J';
   const bool wide_b = sig[2] == 'J';
   const int64_t a = wide_a ? args[0].j : args[0].i;
@@ -1803,7 +1803,7 @@ static bool m_exact(struct dvm *vm, dvm_ref self, const union dvm_value *args,
   (void)self;
   const char *n = builtin_name(), *sig = builtin_sig();
   const bool wide = sig[1] == 'J';
-  if (!strcmp(n, "toIntExact")) {
+  if (dvm_streq(n,"toIntExact")) {
     if (args[0].j < INT32_MIN || args[0].j > INT32_MAX) return lang_overflow(vm, "integer");
     RETI((int32_t)args[0].j);
   }
@@ -1812,11 +1812,11 @@ static bool m_exact(struct dvm *vm, dvm_ref self, const union dvm_value *args,
   int64_t r = 0;
   bool over;
   const int64_t lo = wide ? INT64_MIN : INT32_MIN, hi = wide ? INT64_MAX : INT32_MAX;
-  if (!strcmp(n, "addExact")) over = __builtin_add_overflow(a, b, &r);
-  else if (!strcmp(n, "subtractExact")) over = __builtin_sub_overflow(a, b, &r);
-  else if (!strcmp(n, "multiplyExact")) over = __builtin_mul_overflow(a, b, &r);
-  else if (!strcmp(n, "negateExact")) over = __builtin_sub_overflow((int64_t)0, a, &r);
-  else if (!strcmp(n, "incrementExact")) over = __builtin_add_overflow(a, (int64_t)1, &r);
+  if (dvm_streq(n,"addExact")) over = __builtin_add_overflow(a, b, &r);
+  else if (dvm_streq(n,"subtractExact")) over = __builtin_sub_overflow(a, b, &r);
+  else if (dvm_streq(n,"multiplyExact")) over = __builtin_mul_overflow(a, b, &r);
+  else if (dvm_streq(n,"negateExact")) over = __builtin_sub_overflow((int64_t)0, a, &r);
+  else if (dvm_streq(n,"incrementExact")) over = __builtin_add_overflow(a, (int64_t)1, &r);
   else over = __builtin_sub_overflow(a, (int64_t)1, &r);           /* decrementExact */
   if (over || r < lo || r > hi) return lang_overflow(vm, wide ? "long" : "integer");
   if (wide) RETJ(r);

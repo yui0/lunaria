@@ -65,7 +65,7 @@ static bool x_strict_vmPolicy(struct dvm *vm, dvm_ref self, const union dvm_valu
 {
   (void)self;
   (void)nargs;
-  if (!strcmp(builtin_name(), "setVmPolicy")) {
+  if (builtin_is("setVmPolicy")) {
     if (!ARG(0).l) {
       dvm__throw(vm, "java/lang/NullPointerException", "policy");
       return false;
@@ -107,15 +107,15 @@ static bool x_vm_builder(struct dvm *vm, dvm_ref self, const union dvm_value *ar
   (void)nargs;
   const char *name = builtin_name();
   int32_t mask = rt_get_int(vm, self, "mask");
-  if (!strcmp(name, "<init>")) RETV();
-  if (!strcmp(name, "build")) {
+  if (dvm_streq(name,"<init>")) RETV();
+  if (dvm_streq(name,"build")) {
     dvm_ref policy = x_vm_policy_new(vm, mask);
     if (!policy) return false;
     RETL(policy);
   }
-  if (!strcmp(name, "detectAll")) mask |= 0x1fff;                       /* every detector, no penalty */
-  else if (!strcmp(name, "permitNonSdkApiUsage")) mask &= ~(1 << 10);
-  else if (!strcmp(name, "permitUnsafeIntentLaunch")) mask &= ~(1 << 11);
+  if (dvm_streq(name,"detectAll")) mask |= 0x1fff;                       /* every detector, no penalty */
+  else if (dvm_streq(name,"permitNonSdkApiUsage")) mask &= ~(1 << 10);
+  else if (dvm_streq(name,"permitUnsafeIntentLaunch")) mask &= ~(1 << 11);
   else for (int i = 0; x_vm_builder_bits[i]; ++i)
       if (!strcmp(name, x_vm_builder_bits[i])) {
         mask |= 1 << i;
@@ -265,7 +265,7 @@ static bool x_if_has(struct dvm *vm, dvm_ref self, const union dvm_value *args,
   (void)nargs;
   const char *name = builtin_name();
   const char *s = ARG(0).l ? dvm_string_utf8(vm, ARG(0).l) : NULL;
-  RETI(s && x_if_str_in(vm, x_if_list(vm, self, x_if_field_for(name), false), s, !strcmp(name, "hasDataType")));
+  RETI(s && x_if_str_in(vm, x_if_list(vm, self, x_if_field_for(name), false), s, dvm_streq(name,"hasDataType")));
 }
 
 static bool x_if_count(struct dvm *vm, dvm_ref self, const union dvm_value *args,
@@ -307,7 +307,7 @@ static bool x_if_setPriority(struct dvm *vm, dvm_ref self, const union dvm_value
 {
   (void)nargs;
   (void)out;
-  if (!strcmp(builtin_name(), "getPriority")) RETI(rt_get_int(vm, self, "priority"));
+  if (builtin_is("getPriority")) RETI(rt_get_int(vm, self, "priority"));
   rt_set_int(vm, self, "priority", ARG(0).i);
   RETV();
 }
@@ -635,7 +635,7 @@ static bool x_ni_state(struct dvm *vm, dvm_ref self, const union dvm_value *args
   (void)self;
   (void)args;
   (void)nargs;
-  const bool detailed = !strcmp(builtin_name(), "getDetailedState");
+  const bool detailed = builtin_is("getDetailedState");
   union dvm_value v = { 0 };
   (void)dvm_get_static(vm, dvm_find_class(vm, detailed ? "android/net/NetworkInfo$DetailedState" : "android/net/NetworkInfo$State"),
                        dvm_network_enabled() ? "CONNECTED" : "DISCONNECTED",
@@ -661,7 +661,7 @@ static bool x_cm_networkInfo(struct dvm *vm, dvm_ref self, const union dvm_value
   (void)nargs;
   union dvm_value info = { 0 };
   if (!cm_getActiveNetworkInfo(vm, self, NULL, 0, &info)) return false;
-  if (strcmp(builtin_name(), "getAllNetworkInfo")) RETL(info.l);
+  if (!builtin_is("getAllNetworkInfo")) RETL(info.l);
   dvm_ref arr = dvm_new_array(vm, 'L', "Landroid/net/NetworkInfo;", info.l ? 1u : 0u);
   if (arr && info.l) ((dvm_ref *)dvm_array_data(vm, arr))[0] = info.l;
   RETL(arr);
@@ -736,11 +736,11 @@ static bool x_lp_get(struct dvm *vm, dvm_ref self, const union dvm_value *args,
   (void)args;
   (void)nargs;
   const char *name = builtin_name();
-  if (!strcmp(name, "getInterfaceName")) return (dvm_get_field)(vm, self, "interfaceName", "Ljava/lang/String;", out);
-  if (!strcmp(name, "getDnsServers")) return (dvm_get_field)(vm, self, "dnsServers", "Ljava/util/List;", out);
-  if (!strcmp(name, "getHttpProxy") || !strcmp(name, "getPrivateDnsServerName") || !strcmp(name, "getDomains") ||
-      !strcmp(name, "getTcpBufferSizes")) RETL(0);
-  if (!strcmp(name, "isPrivateDnsActive")) RETI(0);
+  if (dvm_streq(name,"getInterfaceName")) return (dvm_get_field)(vm, self, "interfaceName", "Ljava/lang/String;", out);
+  if (dvm_streq(name,"getDnsServers")) return (dvm_get_field)(vm, self, "dnsServers", "Ljava/util/List;", out);
+  if (dvm_streq(name,"getHttpProxy") || dvm_streq(name,"getPrivateDnsServerName") || dvm_streq(name,"getDomains") ||
+      dvm_streq(name,"getTcpBufferSizes")) RETL(0);
+  if (dvm_streq(name,"isPrivateDnsActive")) RETI(0);
   RETL(coll_new_list(vm, "Ljava/util/ArrayList;"));          /* getLinkAddresses / getRoutes */
 }
 
@@ -1971,14 +1971,14 @@ static bool af_builder_set(struct dvm *vm, dvm_ref self, const union dvm_value *
 {
   (void)nargs;
   const char *n = builtin_name();
-  if (!strcmp(n, "setEncoding")) rt_set_int(vm, self, "encoding", args[0].i);
-  else if (!strcmp(n, "setSampleRate")) {
+  if (dvm_streq(n,"setEncoding")) rt_set_int(vm, self, "encoding", args[0].i);
+  else if (dvm_streq(n,"setSampleRate")) {
     if (args[0].i <= 0) {
       dvm__throw(vm, "java/lang/IllegalArgumentException", "Invalid sample rate %d", args[0].i);
       return false;
     }
     rt_set_int(vm, self, "rate", args[0].i);
-  } else if (!strcmp(n, "setChannelMask")) rt_set_int(vm, self, "mask", args[0].i);
+  } else if (dvm_streq(n,"setChannelMask")) rt_set_int(vm, self, "mask", args[0].i);
   RETL(self);                                   /* setChannelIndexMask and friends are ignored */
 }
 
@@ -2001,9 +2001,9 @@ static bool af_get(struct dvm *vm, dvm_ref self, const union dvm_value *args,
   (void)args;
   (void)nargs;
   const char *n = builtin_name();
-  if (!strcmp(n, "getSampleRate")) RETI(rt_get_int(vm, self, "rate"));
-  if (!strcmp(n, "getEncoding")) RETI(rt_get_int(vm, self, "encoding"));
-  if (!strcmp(n, "getChannelCount")) RETI(audiotrack_channel_count(rt_get_int(vm, self, "mask")));
+  if (dvm_streq(n,"getSampleRate")) RETI(rt_get_int(vm, self, "rate"));
+  if (dvm_streq(n,"getEncoding")) RETI(rt_get_int(vm, self, "encoding"));
+  if (dvm_streq(n,"getChannelCount")) RETI(audiotrack_channel_count(rt_get_int(vm, self, "mask")));
   RETI(rt_get_int(vm, self, "mask"));           /* getChannelMask */
 }
 
@@ -2063,10 +2063,10 @@ static bool atb_set(struct dvm *vm, dvm_ref self, const union dvm_value *args,
 {
   (void)nargs;
   const char *n = builtin_name();
-  if (!strcmp(n, "setAudioFormat")) (void)(dvm_set_field)(vm, self, "format", "Landroid/media/AudioFormat;", args[0]);
-  else if (!strcmp(n, "setBufferSizeInBytes")) rt_set_int(vm, self, "size", args[0].i);
-  else if (!strcmp(n, "setTransferMode")) rt_set_int(vm, self, "mode", args[0].i);
-  else if (!strcmp(n, "setSessionId")) rt_set_int(vm, self, "session", args[0].i);
+  if (dvm_streq(n,"setAudioFormat")) (void)(dvm_set_field)(vm, self, "format", "Landroid/media/AudioFormat;", args[0]);
+  else if (dvm_streq(n,"setBufferSizeInBytes")) rt_set_int(vm, self, "size", args[0].i);
+  else if (dvm_streq(n,"setTransferMode")) rt_set_int(vm, self, "mode", args[0].i);
+  else if (dvm_streq(n,"setSessionId")) rt_set_int(vm, self, "session", args[0].i);
   RETL(self);              /* setAudioAttributes, setPerformanceMode, setOffloadedPlayback ... */
 }
 
@@ -2637,7 +2637,7 @@ static bool qb_property(struct dvm *vm,dvm_ref self,const union dvm_value *args,
 {
   (void)nargs;
   const char *method=builtin_name();
-  const char *name=!strcmp(method,"setProjectionMap") ? "projection" :
+  const char *name=dvm_streq(method,"setProjectionMap") ? "projection" :
                    strstr(method,"Distinct") ? "distinct" : "tables";
   const char *type=!strcmp(name,"projection") ? "Ljava/util/Map;" :
                    !strcmp(name,"distinct") ? "Z" : "Ljava/lang/String;";
@@ -2651,7 +2651,7 @@ static bool qb_append_where(struct dvm *vm,dvm_ref self,const union dvm_value *a
 {
   (void)nargs;
   const char *method=builtin_name();
-  bool escape=!strcmp(method,"appendWhereEscapeString"),standalone=!strcmp(method,"appendWhereStandalone");
+  bool escape=dvm_streq(method,"appendWhereEscapeString"),standalone=dvm_streq(method,"appendWhereStandalone");
   union dvm_value previous= {0},chunk= {0};
   if(!ARG(0).l) {
     dvm__throw(vm,"java/lang/NullPointerException","where");
@@ -3355,7 +3355,7 @@ static bool shortcut_set_intents(struct dvm *vm,dvm_ref self,const union dvm_val
     dvm__throw(vm,"java/lang/NullPointerException","intents"); return false;
   }
   dvm_ref source=ARG(0).l;
-  if (!strcmp(builtin_name(),"setIntent")) {
+  if (builtin_is("setIntent")) {
     source=dvm_new_array(vm,'L',"Landroid/content/Intent;",1);
     if (!source) return false;
     ((dvm_ref *)dvm_array_data(vm,source))[0]=ARG(0).l;
@@ -3430,7 +3430,7 @@ static bool shortcut_get_intents(struct dvm *vm,dvm_ref self,const union dvm_val
   if (!v.l) RETL(0);
   dvm_ref copy=shortcut_intents_copy(vm,v.l,false);
   if (!copy) return false;
-  if (!strcmp(builtin_name(),"getIntent")) {
+  if (builtin_is("getIntent")) {
     struct dvm_object *array=dvm__obj(vm,copy);
     RETL(array->length ? ((dvm_ref *)array->data)[array->length-1] : 0);
   }

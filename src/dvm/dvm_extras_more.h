@@ -874,7 +874,7 @@ static bool x_paint_letter_spacing(struct dvm *vm, dvm_ref self, const union dvm
                                    int nargs, union dvm_value *out)
 {
   (void)nargs;
-  if (!strcmp(builtin_name(), "getLetterSpacing")) {
+  if (builtin_is("getLetterSpacing")) {
     union dvm_value v = { 0 };
     (void)(dvm_get_field)(vm, self, "letterSpacing", "F", &v);
     RETF(v.f);
@@ -916,7 +916,7 @@ static bool x_text_drawable_padding(struct dvm *vm, dvm_ref self, const union dv
                                     int nargs, union dvm_value *out)
 {
   (void)nargs;
-  if (!strcmp(builtin_name(), "getCompoundDrawablePadding")) {
+  if (builtin_is("getCompoundDrawablePadding")) {
     union dvm_value v = { 0 };
     (void)(dvm_get_field)(vm, self, "drawablePadding", "I", &v);
     RETI(v.i);
