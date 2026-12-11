@@ -3734,8 +3734,8 @@ public:
       a64_check_narrowed((uint32_t)va);
       return host + (BackingOffset)va;
     }
-    if (a64_mapped(va))
-      return (uint8_t *)va;
+    if (uintptr_t address = a64_host_address(va))
+      return (uint8_t *)address;
     return unmapped_ptr(va);
   }
   uint8_t *ptr(GuestVA va) {
@@ -3754,8 +3754,7 @@ public:
       a64_check_narrowed((uint32_t)va);
       return host + (BackingOffset)va;
     }
-    if (!a64_mapped_len(va, len)) return nullptr;
-    return (uint8_t *)(uintptr_t)va;
+    return (uint8_t *)a64_host_address(va, len);
   }
   // Scratch page for unmapped accesses (also used as the miss target so callers never dereference a null pointer).
   uint8_t *unmapped_ptr(GuestVA va) {
@@ -15389,6 +15388,7 @@ static uint32_t g_anw_lock_format = 0;
 struct android_bitmap_lock_entry {
   uint32_t va;      /* guest-heap address of the locked image */
   uint32_t size;
+  uint32_t depth;
 };
 static std::map<uint32_t, android_bitmap_lock_entry> g_bitmap_locks;
 /* The single ANativeWindowBuffer dequeueBuffer() hands back. */
@@ -16614,13 +16614,48 @@ struct GlMappedBuf {
   int shared;
 };
 static std::map<uint32_t, GlMappedBuf> g_gl_mapped;    /* keyed by buffer name */
+
+/* A low host address looks like an image-window offset to the A64 runtime.
+ * Give it a high guest address backed by a no-access reservation, so fastmem
+ * faults to the normal memory callbacks and they reach the driver's bytes. */
+static GuestVA gl_mapped_guest_address(void *host, uint32_t len, uint32_t access)
+{
+  const GuestVA host_address = (GuestVA)(uintptr_t)host;
+  GuestVA address = host_address;
+  if (!a64_va_usable(host, len)) {
+    const size_t page = a64_host_page_size();
+    const size_t offset = host_address & (page - 1);
+    const size_t size = (offset + len + page - 1) & ~(page - 1);
+    void *guard = luna_os_reserve(NULL, size, 0);
+    if (!guard) return 0;
+    if (!a64_va_usable(guard, size) || luna_os_protect(guard, size, LUNA_PROT_NONE)) {
+      luna_os_release(guard, size);
+      return 0;
+    }
+    address = (GuestVA)(uintptr_t)guard + offset;
+  }
+  a64_map_insert(address, address + len,
+                 (access & 2u) ? LUNA_PROT_READ | LUNA_PROT_WRITE : LUNA_PROT_READ,
+                 false, false, false, 0, 0, host_address - address);
+  return address;
+}
+
 static void gl_mapped_release(ArmExecCtx &ctx,GLuint buffer)
 {
   auto found=g_gl_mapped.find(buffer);
   if (found==g_gl_mapped.end()) return;
   const GlMappedBuf *mapping=&found->second;
-  if (mapping->shared) a64_map_remove(mapping->gva,mapping->gva+mapping->len,false);
-  else arm_free(ctx,(uint32_t)mapping->gva);
+  if (mapping->shared) {
+    a64_map_remove(mapping->gva, mapping->gva + mapping->len, false);
+    if (mapping->gva != (GuestVA)(uintptr_t)mapping->host) {
+      const size_t page = a64_host_page_size();
+      const size_t offset = mapping->gva & (page - 1);
+      const size_t size = (offset + mapping->len + page - 1) & ~(page - 1);
+      luna_os_release((void *)(uintptr_t)(mapping->gva - offset), size);
+    }
+  } else {
+    arm_free(ctx, (uint32_t)mapping->gva);
+  }
   g_gl_mapped.erase(found);
 }
 static thread_local std::map<uint32_t, uint32_t> g_gl_bound_bufs;   /* target -> buffer name */
@@ -43046,14 +43081,19 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
    * bitmap carried. */
   case SVC_ANDROIDBITMAP_GETINFO: {
     struct dvm *vm = dvm_jni_vm();
-    if (!vm) { ret32((GuestVA)(int64_t)-2); break; }
+    const uint32_t host = (uint32_t)argp(1);
+    const GuestVA info = argp(2);
+    if (!argp(0) || !host || (info && !ctx.mem.try_ptr(info, 20u))) {
+      ret32((uint32_t)DVM_BITMAP_BAD_PARAMETER);
+      break;
+    }
+    if (!vm) { ret32((uint32_t)DVM_BITMAP_JNI_EXCEPTION); break; }
     dvm_gil_acquire(vm);
-    const uint32_t info = argp(1);
     uint32_t w = 0, h = 0, stride = 0, flags = 0;
     int32_t fmt = 0;
-    const int r = dvm_android_bitmap_info((uint32_t)argp(0),
+    const int r = dvm_android_bitmap_info(host,
                                           &w, &h, &stride, &fmt, &flags);
-    if (!r && info && ctx.mem.try_ptr(info, 20u)) {
+    if (!r && info) {
       ctx.mem.write32(info + 0u, w);
       ctx.mem.write32(info + 4u, h);
       ctx.mem.write32(info + 8u, stride);
@@ -43066,52 +43106,56 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
   }
   case SVC_ANDROIDBITMAP_LOCKPIXELS: {
     struct dvm *vm = dvm_jni_vm();
-    if (!vm) { ret32(0u); break; }
+    const uint32_t host = (uint32_t)argp(1);
+    const GuestVA addr_out = argp(2);
+    if (!argp(0) || !host || (addr_out && !ctx.mem.try_ptr(addr_out, ctx.is_arm64 ? 8u : 4u))) {
+      ret32((uint32_t)DVM_BITMAP_BAD_PARAMETER);
+      break;
+    }
+    if (!vm) { ret32((uint32_t)DVM_BITMAP_JNI_EXCEPTION); break; }
     dvm_gil_acquire(vm);
-    uint8_t *bytes = NULL;
-    uint32_t n = 0;
-    const int r = dvm_android_bitmap_lock((uint32_t)argp(0), &bytes, &n);
-    GuestVA out = 0;
-    if (!r && n) {
-      uint32_t backing = arm_malloc(ctx, n);
-      if (backing) {
-        memcpy(ctx.mem.ptr(backing), bytes, n);
-        out = ctx.is_arm64 ? a64_guest_va(backing) : (GuestVA)backing;
-        const uint32_t host = (uint32_t)argp(0);
-        auto &rec = g_bitmap_locks[host];
-        rec.va = backing;
-        rec.size = n;
+    uint32_t backing = 0;
+    int r = 0;
+    auto it = g_bitmap_locks.find(host);
+    if (it != g_bitmap_locks.end()) {
+      backing = it->second.va;
+      ++it->second.depth;
+    } else {
+      uint32_t w = 0, h = 0, stride = 0, flags = 0;
+      int32_t fmt = 0;
+      r = dvm_android_bitmap_info(host, &w, &h, &stride, &fmt, &flags);
+      const uint64_t bytes = (uint64_t)stride * h;
+      if (!r && (flags & (UINT32_C(1) << 31))) r = DVM_BITMAP_JNI_EXCEPTION;
+      if (!r) {
+        backing = bytes <= UINT32_MAX ? arm_malloc(ctx, (uint32_t)bytes) : 0;
+        r = backing ? dvm_android_bitmap_lock(host, ctx.mem.ptr(backing), (uint32_t)bytes)
+                    : DVM_BITMAP_ALLOCATION_FAILED;
+        if (!r) g_bitmap_locks[host] = { backing, (uint32_t)bytes, 1 };
+        else if (backing) arm_free(ctx, backing);
       }
     }
-    free(bytes);
-    const GuestVA addr_out = argp(1);
-    if (out && addr_out && ctx.mem.try_ptr(addr_out, ctx.is_arm64 ? 8u : 4u)) {
-      if (ctx.is_arm64) ctx.mem.write64(addr_out, out);
-      else              ctx.mem.write32(addr_out, (uint32_t)out);
+    if (!r && addr_out) {
+      if (ctx.is_arm64) ctx.mem.write64(addr_out, a64_guest_va(backing));
+      else              ctx.mem.write32(addr_out, backing);
     }
     dvm_gil_release(vm);
-    ret32(out); /* AndroidBitmap_lockPixels answers the pixels, NULL on error */
+    ret32((uint32_t)r);
     break;
   }
   case SVC_ANDROIDBITMAP_UNLOCKPIXELS: {
     struct dvm *vm = dvm_jni_vm();
-    if (!vm) { ret32((GuestVA)(int64_t)-1); break; }
+    const uint32_t host = (uint32_t)argp(1);
+    if (!argp(0) || !host) { ret32((uint32_t)DVM_BITMAP_BAD_PARAMETER); break; }
+    if (!vm) { ret32((uint32_t)DVM_BITMAP_JNI_EXCEPTION); break; }
     dvm_gil_acquire(vm);
-    int r = -1;
-    const uint32_t host = (uint32_t)argp(0);
+    int r = DVM_BITMAP_JNI_EXCEPTION;
     auto it = g_bitmap_locks.find(host);
-    if (it != g_bitmap_locks.end() && it->second.va >= 0x100000u) {
-      /* Copy before releasing GIL: dvm_android_bitmap_unlock() takes the
-       * lock table's own mutex and writing px must be ordered with it. */
-      uint8_t *bytes = (uint8_t *)malloc(it->second.size);
-      if (bytes) {
-        memcpy(bytes, ctx.mem.ptr(it->second.va), it->second.size);
-        r = dvm_android_bitmap_unlock(host, bytes, it->second.size);
-        free(bytes);
-        if (!r) {
-          arm_free(ctx, it->second.va);
-          g_bitmap_locks.erase(it);
-        }
+    if (it != g_bitmap_locks.end()) {
+      r = 0;
+      if (!--it->second.depth) {
+        r = dvm_android_bitmap_unlock(host, ctx.mem.ptr(it->second.va), it->second.size);
+        arm_free(ctx, it->second.va);
+        g_bitmap_locks.erase(it);
       }
     }
     dvm_gil_release(vm);
@@ -54647,7 +54691,7 @@ fputws_done:
     break;
   }
   case SVC_GL3_MapBufferRange: {
-    // Host pointers can't be handed to the guest; shadow the mapping in a guest buffer and copy back on flush/unmap.
+    // Ordinary mappings use a guest copy and commit it on flush or unmap.
     uint32_t off = r1, len = r2, access = r3;
     uint32_t buf = gl_mapping_buffer((GLenum)r0);
     void *host = nullptr;
@@ -54663,10 +54707,18 @@ fputws_done:
     /* Persistent CPU/GPU access requires one storage object, not a copy
      * published only at unmap. A64 can address the driver mapping directly;
      * register its exact lifetime and permissions in the ordinary guest VM. */
-    if (ctx.is_arm64 && (access&0x40u) && (GuestVA)(uintptr_t)host>=A64_GUEST_SIZE) {
-      const GuestVA address=(GuestVA)(uintptr_t)host;
-      a64_map_insert(address,address+len,(access&2u) ? 3u : 1u,false);
-      g_gl_mapped[buf]={host,address,len,access,1};
+    if (ctx.is_arm64 && (access & 0x40u)) {
+      const GuestVA address = gl_mapped_guest_address(host, len, access);
+      if (!address) {
+        if (pfn_glUnmapBuffer) pfn_glUnmapBuffer((GLenum)r0);
+        guest_gl_set_error(0x0505u /* GL_OUT_OF_MEMORY */);
+        retptr(0u);
+        break;
+      }
+      g_gl_mapped[buf] = {host, address, len, access, 1};
+      if (LUNARIA_ENV("LUNARIA_TRACE_GL"))
+        fprintf(stderr, "[gl] Persistent mapping buf=%u len=%u host=%p guest=0x%" PRIx64 "\n",
+                buf, len, host, address);
       retptr(address);
       break;
     }

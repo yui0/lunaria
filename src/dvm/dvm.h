@@ -268,12 +268,15 @@ dvm_ref dvm_wrap_external(struct dvm *vm, const char *class_name, uint32_t host_
 uint32_t dvm_external_handle(struct dvm *vm, dvm_ref ref);
 /* The dvm object a JNI handle refers to (see dvm_jni.c's wrapper table). */
 dvm_ref dvm_host_wrapper_ref(uint32_t host);
-/* android/bitmap.h (libjnigraphics) backend, implemented next to the Bitmap
- * class.  Return 0 on success, -2 when `host` is not a live Bitmap
- * (ANDROIDBITMAP_RESULT_BAD_PARAMETER) and -1 when allocation failed. */
+/* android/bitmap.h (libjnigraphics) backend, called with the VM lock held. */
+enum {
+  DVM_BITMAP_BAD_PARAMETER = -1,
+  DVM_BITMAP_JNI_EXCEPTION = -2,
+  DVM_BITMAP_ALLOCATION_FAILED = -3
+};
 int dvm_android_bitmap_info(uint32_t host, uint32_t *w, uint32_t *h,
                             uint32_t *stride, int32_t *fmt, uint32_t *flags);
-int dvm_android_bitmap_lock(uint32_t host, uint8_t **out, uint32_t *bytes_out);
+int dvm_android_bitmap_lock(uint32_t host, uint8_t *bytes, uint32_t n);
 int dvm_android_bitmap_unlock(uint32_t host, const uint8_t *bytes, uint32_t n);
 
 /* --- fields (for the JNI bridge) ---------------------------------------- */

@@ -35,8 +35,8 @@
 #   SDKROOT=/path/to/MacOSX.sdk (macOS 13 以降)
 #   MAC_DEPS=/path/to/.deps (任意。省略時は各アーキ用の依存をクロスビルド)
 #   MAC_OPENSSL=/path/to/openssl (対象アーキ用 include/ と lib/。Intel 用は MAC_OPENSSL_X64 / MAC_DEPS_X64 / ANGLE_LIB_DIR_X64)
-#   Intel (x86_64) は ANGLE の配布済みバイナリが無いため、ANGLE_LIB_DIR=/path/to/x64/angle
-#   (x86_64 版 libEGL.dylib / libGLESv2.dylib を含むディレクトリ) の指定が必要。
+#   Intel (x86_64) の ANGLE は Electron 35 (darwin-x64) から自動取得する。差し替える場合は
+#   ANGLE_LIB_DIR=/path/to/x64/angle (x86_64 版 libEGL.dylib / libGLESv2.dylib のあるディレクトリ)。
 #   MAC_DEPS / MAC_OPENSSL / SDKROOT を指定する場合、Intel 用は arm64 と別の依存を用意すること
 #   (MAC_DEPS は Intel 時 .deps-cross-macos-x86_64 が既定)。SDK は共用できる。
 #   MACOS_PKG=/path/to/archive を指定すると、作成済みの配布物を使う。
@@ -700,8 +700,8 @@ if [[ ( "$BUILD_MACOS" == true || "$BUILD_MACOS_INTEL" == true ) && "$HOST_OS" =
       reset_tree
       # 依存 (MAC_DEPS) / MAC_OPENSSL / ANGLE_LIB_DIR はアーキ別。arm64 用の指定を Intel に流用しない。
       if [[ "$mac_arch" == x86_64 ]]; then
-        [[ -n "${ANGLE_LIB_DIR_X64:-${ANGLE_LIB_DIR:-}}" ]] || die "macOS Intel には x86_64 版 ANGLE が必要です (ANGLE_LIB_DIR または ANGLE_LIB_DIR_X64)"
-        MAC_TARGET_ARCH=x86_64 ANGLE_LIB_DIR="${ANGLE_LIB_DIR_X64:-$ANGLE_LIB_DIR}" MAC_DEPS="${MAC_DEPS_X64:-}" MAC_OPENSSL="${MAC_OPENSSL_X64:-}" \
+        # ANGLE_LIB_DIR(_X64) 未指定なら fetch-macos-deps.sh が x86_64 版 ANGLE を自動取得する (Electron 35 同梱)
+        MAC_TARGET_ARCH=x86_64 ANGLE_LIB_DIR="${ANGLE_LIB_DIR_X64:-${ANGLE_LIB_DIR:-}}" MAC_DEPS="${MAC_DEPS_X64:-}" MAC_OPENSSL="${MAC_OPENSSL_X64:-}" \
           build_package "$NAME" bash scripts/dist-cross-macos.sh "$NAME" "$JOBS"
       else
         MAC_TARGET_ARCH=arm64 build_package "$NAME" bash scripts/dist-cross-macos.sh "$NAME" "$JOBS"

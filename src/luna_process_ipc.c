@@ -245,7 +245,7 @@ int luna_process_capture_memory(const struct luna_guest_mapping *maps, size_t co
     if (!m->shared) {
       if (size > (uint64_t)INT64_MAX - offset) { error = EOVERFLOW; break; }
       ranges[range_count++] = (struct luna_process_memory_range){
-        (void *)(uintptr_t)lo, (size_t)size, offset
+        (void *)(uintptr_t)(lo + m->host_bias), (size_t)size, offset
       };
       offset += size;
     }

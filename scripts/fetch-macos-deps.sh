@@ -145,6 +145,26 @@ if [ -z "$angle" ] && [ "${MAC_TARGET_ARCH:-$(uname -m)}" = arm64 ]; then
         trap - EXIT HUP INT TERM
     fi
 fi
+if [ -z "$angle" ] && [ "${MAC_TARGET_ARCH:-$(uname -m)}" = x86_64 ]; then
+    # No standalone x86_64 ANGLE is published.  Electron 35 still ships
+    # x86_64 libEGL/libGLESv2 (later releases link ANGLE statically).
+    electron_version=35.7.5
+    angle="$deps/angle-electron-$electron_version-x64"
+    if [ ! -f "$angle/libEGL.dylib" ] || [ ! -f "$angle/libGLESv2.dylib" ]; then
+        archive=$(mktemp "${TMPDIR:-/tmp}/lunaria-electron.XXXXXX.zip")
+        trap 'rm -f "$archive"' EXIT HUP INT TERM
+        fetch \
+            "https://github.com/electron/electron/releases/download/v${electron_version}/electron-v${electron_version}-darwin-x64.zip" \
+            --output "$archive"
+        expected=48a426bb5df999dd46c0700261a1a7f572b17581c4c0d1c28afade5ae600cdc9
+        actual=$(sha256 "$archive" | cut -d ' ' -f 1)
+        [ "$actual" = "$expected" ] || { echo "Electron archive checksum mismatch" >&2; exit 1; }
+        mkdir -p "$angle"
+        unzip -oj "$archive" "*/Libraries/libEGL.dylib" "*/Libraries/libGLESv2.dylib" -d "$angle" >/dev/null
+        rm -f "$archive"
+        trap - EXIT HUP INT TERM
+    fi
+fi
 if [ -z "$angle" ]; then
     angle=$(find "/Applications/Google Chrome.app/Contents/Frameworks" \
                   "/Applications/ChatGPT.app/Contents/Frameworks" \

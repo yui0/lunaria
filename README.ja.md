@@ -667,7 +667,7 @@ LUNARIA_DUMP_DIR=/tmp/lunaria-shots LUNARIA_SCREENSHOT_EVERY=60 ./lunaria game.x
 | `LUNARIA_FD_PARK` | on / off | ブロッキングreadを待機状態に移す |
 | `LUNARIA_SYSLIB_DIR` | あれば`syslib-arm64/` | ゲストコードとして動くAArch64プラットフォームライブラリ |
 | `LUNARIA_VULKAN` | 利用可能ならon | `0`でVulkanブリッジを無効化 |
-| `LUNARIA_DEVICE` | Pixel 6 Pro | `pixel6`、`pixel6pro`、`pixel7`、`galaxys21`、`lunaria`（通常は`lunaria.conf`を推奨） |
+| `LUNARIA_DEVICE` | `desktop`（Pixel 6） | `pixel6`、`pixel6pro`、`pixel7`、`galaxys21`、`lunaria`（通常は`lunaria.conf`を推奨） |
 | `LUNARIA_DATA_ROOT` | 起動ディレクトリ | ゲストの`/data`と`/storage`（`--data-root DIR`） |
 | `LUNARIA_CONF` | 起動ディレクトリの`lunaria.conf` | 設定ファイル（`--config FILE`）。別の場所は自動検索しない |
 | `LUNARIA_CACHE_DIR` / `LUNARIA_NO_CACHE` | `cache/packages/` / off | パッケージキャッシュの場所 / 毎回展開し直す |

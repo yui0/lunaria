@@ -674,7 +674,7 @@ struct manifest {
   char version_name[256], version_code[32];
   char package[256], split[256], activity[512], application[512], application_process[512], activity_process[512];
   char orientation[32], theme[32], min_sdk[32], target_sdk[32], config_changes[32];
-  char cleartext[8], network_security[32];
+  char cleartext[8], network_security[32], back_invoked[8];
   struct text receivers, receiver_filters, services, activities, activity_filters;
   struct text providers, permissions, query_actions, query_packages;
   struct text libraries, service_metadata;
@@ -874,7 +874,8 @@ static bool manifest_string_attribute(const char *key)
 static bool manifest_boolean_attribute(const char *key)
 {
   static const char *const names[]= {"enabled","exported","directBootAware","grantUriPermissions",
-                                     "multiprocess","debuggable","allowBackup","supportsRtl","usesCleartextTraffic"
+                                     "multiprocess","debuggable","allowBackup","supportsRtl","usesCleartextTraffic",
+                                     "enableOnBackInvokedCallback"
                                     };
   for(size_t i=0; i<sizeof names/sizeof *names; ++i)if(!strcmp(key,names[i]))return true;
   return false;
@@ -969,6 +970,8 @@ static int parse_manifest_events(const unsigned char *data, size_t size, struct 
         if (v) app_enabled = attr_boolean(v);
         v = attribute(a, count, "usesCleartextTraffic");
         if (v) snprintf(m->cleartext, sizeof m->cleartext, "%d", attr_boolean(v));
+        v = attribute(a, count, "enableOnBackInvokedCallback");
+        if (v) snprintf(m->back_invoked, sizeof m->back_invoked, "%d", attr_boolean(v));
         if (attr_number(m->network_security, sizeof m->network_security, a, count, "networkSecurityConfig")) goto done;
         v = attribute(a, count, "directBootAware");
         if (v) app_boot = attr_boolean(v);
@@ -3943,6 +3946,7 @@ static int apk_prepare_inner(int *argc, const char ***argv)
     {"ANDROID_CONTENT_PROVIDERS", text_get(&m->providers)}, {"ANDROID_REQUESTED_PERMISSIONS", text_get(&m->permissions)},
     {"ANDROID_MIN_SDK", m->min_sdk}, {"ANDROID_TARGET_SDK", m->target_sdk},
     {"ANDROID_USES_CLEARTEXT_TRAFFIC", m->cleartext},
+    {"ANDROID_ENABLE_ON_BACK_INVOKED_CALLBACK", m->back_invoked},
     {"ANDROID_NETWORK_SECURITY_CONFIG", m->network_security},
     {"ANDROID_QUERY_ACTIONS", text_get(&m->query_actions)}, {"ANDROID_QUERY_PACKAGES", text_get(&m->query_packages)},
     {"ANDROID_USES_LIBRARIES", text_get(&m->libraries)},

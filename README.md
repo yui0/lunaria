@@ -664,7 +664,7 @@ Everyday and diagnostic options; development-only switches are in the source and
 | `LUNARIA_FD_PARK` | on / off | Park blocking reads |
 | `LUNARIA_SYSLIB_DIR` | `syslib-arm64/` if present | AArch64 platform libraries run as guest code |
 | `LUNARIA_VULKAN` | on when available | `0` disables the Vulkan bridge |
-| `LUNARIA_DEVICE` | Pixel 6 Pro | `pixel6`, `pixel6pro`, `pixel7`, `galaxys21`, `lunaria` (prefer `lunaria.conf`) |
+| `LUNARIA_DEVICE` | `desktop` (Pixel 6) | `pixel6`, `pixel6pro`, `pixel7`, `galaxys21`, `lunaria` (prefer `lunaria.conf`) |
 | `LUNARIA_DATA_ROOT` | startup directory | Guest `/data` and `/storage` (`--data-root DIR`) |
 | `LUNARIA_CONF` | `lunaria.conf` in startup directory | Settings file (`--config FILE`); no fallback search |
 | `LUNARIA_CACHE_DIR` / `LUNARIA_NO_CACHE` | `cache/packages/` / off | Package cache location / force fresh unpack |

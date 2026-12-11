@@ -36940,6 +36940,17 @@ static const struct rt_const rt_consts[] = {
   {"Landroid/app/Notification;","PRIORITY_DEFAULT",0},
   {"Landroid/app/Notification;","PRIORITY_HIGH",1},
   {"Landroid/app/Notification;","PRIORITY_MAX",2},
+  {"Landroid/window/OnBackInvokedDispatcher;","PRIORITY_DEFAULT",0},
+  {"Landroid/window/OnBackInvokedDispatcher;","PRIORITY_OVERLAY",1000000},
+  {"Landroid/media/Spatializer;","SPATIALIZER_IMMERSIVE_LEVEL_NONE",0},
+  {"Landroid/media/Spatializer;","SPATIALIZER_IMMERSIVE_LEVEL_MULTICHANNEL",1},
+  {"Landroid/media/Spatializer;","SPATIALIZER_IMMERSIVE_LEVEL_MCHAN_BED_PLUS_OBJECTS",2},
+  {"Landroid/graphics/text/LineBreakConfig;","LINE_BREAK_STYLE_NONE",0},
+  {"Landroid/graphics/text/LineBreakConfig;","LINE_BREAK_STYLE_LOOSE",1},
+  {"Landroid/graphics/text/LineBreakConfig;","LINE_BREAK_STYLE_NORMAL",2},
+  {"Landroid/graphics/text/LineBreakConfig;","LINE_BREAK_STYLE_STRICT",3},
+  {"Landroid/graphics/text/LineBreakConfig;","LINE_BREAK_WORD_STYLE_NONE",0},
+  {"Landroid/graphics/text/LineBreakConfig;","LINE_BREAK_WORD_STYLE_PHRASE",1},
   {"Landroid/app/Notification;","VISIBILITY_PRIVATE",0},
   {"Landroid/app/Notification;","VISIBILITY_PUBLIC",1},
   {"Landroid/app/Notification;","VISIBILITY_SECRET",-1},
@@ -53306,11 +53317,24 @@ AATTR_SET(aattr_set_content_type, "contentType")
 AATTR_SET(aattr_set_flags, "flags")
 AATTR_SET(aattr_set_legacy_stream, "legacyStreamType")
 AATTR_SET(aattr_set_capture_policy, "capturePolicy")
+AATTR_SET(aattr_set_content_spatialized, "contentSpatialized")
 #undef AATTR_SET
+
+static bool aattr_set_spatialization_behavior(struct dvm *vm, dvm_ref self,
+                                             const union dvm_value *args, int nargs,
+                                             union dvm_value *out)
+{
+  if (ARG(0).i != 0 && ARG(0).i != 1) {
+    dvm__throw(vm, "java/lang/IllegalArgumentException", "Invalid spatialization behavior");
+    return false;
+  }
+  return aattr_builder_set_int(vm, self, "spatializationBehavior", args, nargs, out);
+}
 
 static const struct rt_field rt_audio_attributes_fields[] = {
   { "usage", "I" }, { "contentType", "I" }, { "flags", "I" },
-  { "legacyStreamType", "I" }, { "capturePolicy", "I" }, F_END,
+  { "legacyStreamType", "I" }, { "capturePolicy", "I" },
+  { "contentSpatialized", "I" }, { "spatializationBehavior", "I" }, F_END,
 };
 
 /* build() copies the accumulated fields onto a fresh AudioAttributes: the
@@ -53344,6 +53368,8 @@ static const struct rt_method rt_audio_attributes_builder[] = {
   aattr_set_capture_policy),
   M("setHapticChannelsMuted", "(Z)Landroid/media/AudioAttributes$Builder;",
   return_self),
+  M("setIsContentSpatialized", "(Z)Landroid/media/AudioAttributes$Builder;", aattr_set_content_spatialized),
+  M("setSpatializationBehavior", "(I)Landroid/media/AudioAttributes$Builder;", aattr_set_spatialization_behavior),
   M("build", "()Landroid/media/AudioAttributes;", aattr_build),
   M_END,
 };
@@ -53357,12 +53383,16 @@ static bool fn(struct dvm *vm, dvm_ref self, const union dvm_value *args,   \
 AATTR_GET(aattr_get_usage, "usage")
 AATTR_GET(aattr_get_content_type, "contentType")
 AATTR_GET(aattr_get_flags, "flags")
+AATTR_GET(aattr_is_content_spatialized, "contentSpatialized")
+AATTR_GET(aattr_get_spatialization_behavior, "spatializationBehavior")
 #undef AATTR_GET
 
 static const struct rt_method rt_audio_attributes[] = {
   M("getUsage", "()I", aattr_get_usage),
   M("getContentType", "()I", aattr_get_content_type),
   M("getFlags", "()I", aattr_get_flags),
+  M("isContentSpatialized", "()Z", aattr_is_content_spatialized),
+  M("getSpatializationBehavior", "()I", aattr_get_spatialization_behavior),
   M("getVolumeControlStream", "()I", ret_zero),
   M_END,
 };
@@ -53538,18 +53568,31 @@ static bool audio_setRingerMode(struct dvm *vm, dvm_ref self,
 /* The devices a phone always has: earpiece and speaker out, microphone in.
  * Nothing is plugged in and there is no Bluetooth (the package manager does
  * not report the feature), so that is the whole list. */
+enum { AUDIO_EARPIECE, AUDIO_SPEAKER, AUDIO_MIC };
 static const struct {
   int id, type;
   bool sink;
 } g_audio_devices[] = {
-  { 1, 1 /* TYPE_BUILTIN_EARPIECE */, true },
-  { 2, 2 /* TYPE_BUILTIN_SPEAKER */, true },
-  { 3, 15 /* TYPE_BUILTIN_MIC */, false },
+  [AUDIO_EARPIECE] = { 1, 1 /* TYPE_BUILTIN_EARPIECE */, true },
+  [AUDIO_SPEAKER] = { 2, 2 /* TYPE_BUILTIN_SPEAKER */, true },
+  [AUDIO_MIC] = { 3, 15 /* TYPE_BUILTIN_MIC */, false },
 };
 
 static const struct rt_field rt_audio_device_fields[] = {
   { "id", "I" }, { "type", "I" }, { "sink", "Z" }, F_END
 };
+
+static dvm_ref audio_device_new(struct dvm *vm, int index)
+{
+  struct dvm_class *cls = dvm__class_by_desc(vm, "Landroid/media/AudioDeviceInfo;");
+  dvm_ref device = cls ? dvm_new_object(vm, cls) : 0;
+  if (device) {
+    rt_set_int(vm, device, "id", g_audio_devices[index].id);
+    rt_set_int(vm, device, "type", g_audio_devices[index].type);
+    rt_set_int(vm, device, "sink", g_audio_devices[index].sink);
+  }
+  return device;
+}
 
 static bool audio_getDevices(struct dvm *vm, dvm_ref self,
                              const union dvm_value *args, int nargs,
@@ -53567,21 +53610,38 @@ static bool audio_getDevices(struct dvm *vm, dvm_ref self,
   int count = 0;
   for (int i = 0; i < n; ++i)
     if (flags & (g_audio_devices[i].sink ? 2 : 1)) ++count;
-  struct dvm_class *c = dvm__class_by_desc(vm, "Landroid/media/AudioDeviceInfo;");
   dvm_ref arr = dvm_new_array(vm, 'L', "Landroid/media/AudioDeviceInfo;",
                               (uint32_t)count);
-  if (!arr || !c) RETL(arr);
+  if (!arr) return false;
   dvm_pin(vm, arr);
   for (int i = 0, k = 0; i < n; ++i) {
     if (!(flags & (g_audio_devices[i].sink ? 2 : 1))) continue;
-    dvm_ref d = dvm_new_object(vm, c);
-    rt_set_int(vm, d, "id", g_audio_devices[i].id);
-    rt_set_int(vm, d, "type", g_audio_devices[i].type);
-    rt_set_int(vm, d, "sink", g_audio_devices[i].sink);
+    dvm_ref d = audio_device_new(vm, i);
+    if (!d) {
+      dvm_unpin(vm, arr);
+      return false;
+    }
     ((dvm_ref *)dvm_array_data(vm, arr))[k++] = d;
   }
   dvm_unpin(vm, arr);
   RETL(arr);
+}
+
+static bool audio_get_devices_for_attributes(struct dvm *vm, dvm_ref self,
+                                             const union dvm_value *args, int nargs,
+                                             union dvm_value *out)
+{
+  (void)nargs;
+  if (!ARG(0).l) return coll_emptyList(vm, 0, NULL, 0, out);
+  enum { USAGE_VOICE_COMMUNICATION = 2 };
+  const bool earpiece = rt_get_int(vm, ARG(0).l, "usage") == USAGE_VOICE_COMMUNICATION &&
+                        !rt_get_int(vm, self, "speakerphone");
+  union dvm_value device = { .l = audio_device_new(vm, earpiece ? AUDIO_EARPIECE : AUDIO_SPEAKER) };
+  if (!device.l) return false;
+  dvm_pin(vm, device.l);
+  const bool good = coll_singletonList(vm, 0, &device, 1, out);
+  dvm_unpin(vm, device.l);
+  return good;
 }
 
 static bool audio_device_getId(struct dvm *vm, dvm_ref self,
@@ -53668,6 +53728,40 @@ static const struct rt_method rt_bluetooth_adapter[] = {
   M_END,
 };
 
+static bool audio_get_spatializer(struct dvm *vm, dvm_ref self,
+                                  const union dvm_value *args, int nargs,
+                                  union dvm_value *out)
+{
+  (void)self;
+  (void)args;
+  (void)nargs;
+  RETL(dvm_new_object(vm, dvm__class_by_desc(vm, "Landroid/media/Spatializer;")));
+}
+
+static bool audio_can_be_spatialized(struct dvm *vm, dvm_ref self,
+                                     const union dvm_value *args, int nargs,
+                                     union dvm_value *out)
+{
+  (void)self;
+  (void)nargs;
+  if (!ARG(0).l || !ARG(1).l) {
+    dvm__throw(vm, "java/lang/NullPointerException", !ARG(0).l ? "attributes" : "format");
+    return false;
+  }
+  RETI(0);
+}
+
+/* The software PCM output has no spatializer effect. Android still supplies
+ * a Spatializer handle whose immersive level describes that capability. */
+static const struct rt_method rt_spatializer[] = {
+  M("getImmersiveAudioLevel", "()I", ret_zero),
+  M("isAvailable", "()Z", ret_false),
+  M("isEnabled", "()Z", ret_false),
+  M("isHeadTrackerAvailable", "()Z", ret_false),
+  M("canBeSpatialized", "(Landroid/media/AudioAttributes;Landroid/media/AudioFormat;)Z", audio_can_be_spatialized),
+  M_END
+};
+
 static const struct rt_method rt_audio_manager[] = {
   M("getProperty", "(Ljava/lang/String;)Ljava/lang/String;", audio_getProperty),
   M("getStreamVolume", "(I)I", audio_getStreamVolume),
@@ -53677,6 +53771,8 @@ static const struct rt_method rt_audio_manager[] = {
   M("getMode", "()I", audio_getMode),
   M("isMusicActive", "()Z", ret_false),
   M("getDevices", "(I)[Landroid/media/AudioDeviceInfo;", audio_getDevices),
+  M("getAudioDevicesForAttributes", "(Landroid/media/AudioAttributes;)Ljava/util/List;", audio_get_devices_for_attributes),
+  M("getSpatializer", "()Landroid/media/Spatializer;", audio_get_spatializer),
   M("getRingerMode", "()I", audio_getRingerMode),
   M("setRingerMode", "(I)V", audio_setRingerMode),
   /* Nothing is plugged into the headset jack, and there is no Bluetooth. */
@@ -61475,6 +61571,7 @@ static bool window_set_flags(struct dvm *vm, dvm_ref self,
 }
 
 static const struct rt_field rt_window_fields[] = {
+  { "backDispatcher", "Landroid/window/OnBackInvokedDispatcher;" },
   { "layoutInflater", "Landroid/view/LayoutInflater;" },
   {"context","Landroid/content/Context;"},
   { "frameMetricsListeners", "Ljava/util/List;" },
@@ -61676,7 +61773,109 @@ static bool window_get_insets_controller(struct dvm *vm, dvm_ref self,
   RETL(controller.l);
 }
 
+#define BACK_DISPATCHER "Landroid/window/OnBackInvokedDispatcher;"
+#define BACK_CALLBACK "Landroid/window/OnBackInvokedCallback;"
+#define BACK_ENTRY "Llunaria/BackCallbackEntry;"
+
+static const char *const rt_back_dispatcher_ifaces[] = { BACK_DISPATCHER, NULL };
+static const struct rt_field rt_back_dispatcher_fields[] = {
+  { "callbacks", BACK_ENTRY }, F_END
+};
+static const struct rt_field rt_back_callback_fields[] = {
+  { "callback", BACK_CALLBACK }, { "priority", "I" }, { "next", BACK_ENTRY }, F_END
+};
+
+static bool back_dispatcher_register(struct dvm *vm, dvm_ref self,
+                                     const union dvm_value *args, int nargs,
+                                     union dvm_value *out)
+{
+  (void)nargs;
+  const bool unregister = builtin_is("unregisterOnBackInvokedCallback");
+  const dvm_ref callback = ARG(unregister ? 0 : 1).l;
+  const int32_t priority = unregister ? 0 : ARG(0).i;
+  const char *enabled = getenv("ANDROID_ENABLE_ON_BACK_INVOKED_CALLBACK");
+  if (!unregister && (!enabled || !dvm_streq(enabled, "1"))) RETV();
+  if (unregister && !callback) RETV();
+  if (priority < 0 || !callback) {
+    dvm__throw(vm, priority < 0 ? "java/lang/IllegalArgumentException" :
+               "java/lang/NullPointerException", priority < 0 ? "priority" : "callback");
+    return false;
+  }
+
+  dvm_ref owner = self;
+  const char *field = "callbacks";
+  union dvm_value entry = { 0 };
+  while ((dvm_get_field)(vm, owner, field, BACK_ENTRY, &entry) && entry.l) {
+    union dvm_value registered = { 0 };
+    (void)(dvm_get_field)(vm, entry.l, "callback", BACK_CALLBACK, &registered);
+    if (registered.l == callback) {
+      union dvm_value next = { 0 };
+      (void)(dvm_get_field)(vm, entry.l, "next", BACK_ENTRY, &next);
+      (void)(dvm_set_field)(vm, owner, field, BACK_ENTRY, next);
+      break;
+    }
+    owner = entry.l;
+    field = "next";
+  }
+  if (unregister) RETV();
+  if (!entry.l) entry.l = dvm_new_object(vm, dvm__class_by_desc(vm, BACK_ENTRY));
+  if (!entry.l) return false;
+  (void)(dvm_set_field)(vm, entry.l, "callback", BACK_CALLBACK, (union dvm_value){ .l = callback });
+  (void)(dvm_set_field)(vm, entry.l, "priority", "I", (union dvm_value){ .i = priority });
+
+  /* Higher priority first. Ties go to the latest registration. */
+  owner = self;
+  field = "callbacks";
+  union dvm_value next = { 0 };
+  while ((dvm_get_field)(vm, owner, field, BACK_ENTRY, &next) && next.l) {
+    union dvm_value other_priority = { 0 };
+    (void)(dvm_get_field)(vm, next.l, "priority", "I", &other_priority);
+    if (other_priority.i <= priority) break;
+    owner = next.l;
+    field = "next";
+  }
+  (void)(dvm_set_field)(vm, entry.l, "next", BACK_ENTRY, next);
+  (void)(dvm_set_field)(vm, owner, field, BACK_ENTRY, entry);
+  RETV();
+}
+
+static const struct rt_method rt_back_dispatcher[] = {
+  M("registerOnBackInvokedCallback", "(I" BACK_CALLBACK ")V", back_dispatcher_register),
+  M("unregisterOnBackInvokedCallback", "(" BACK_CALLBACK ")V", back_dispatcher_register),
+  M_END
+};
+
+static dvm_ref window_top_back_callback(struct dvm *vm, dvm_ref owner)
+{
+  union dvm_value window = { 0 }, dispatcher = { 0 }, entry = { 0 }, callback = { 0 };
+  if (owner && (dvm_get_field)(vm, owner, "window", "Landroid/view/Window;", &window) &&
+      window.l && (dvm_get_field)(vm, window.l, "backDispatcher", BACK_DISPATCHER, &dispatcher) &&
+      dispatcher.l && (dvm_get_field)(vm, dispatcher.l, "callbacks", BACK_ENTRY, &entry) && entry.l)
+    (void)(dvm_get_field)(vm, entry.l, "callback", BACK_CALLBACK, &callback);
+  return callback.l;
+}
+
+static bool window_back_dispatcher(struct dvm *vm, dvm_ref self,
+                                   const union dvm_value *args, int nargs,
+                                   union dvm_value *out)
+{
+  (void)args;
+  (void)nargs;
+  union dvm_value dispatcher = { 0 };
+  (void)(dvm_get_field)(vm, self, "backDispatcher",
+                       "Landroid/window/OnBackInvokedDispatcher;", &dispatcher);
+  if (!dispatcher.l) {
+    dispatcher.l = dvm_new_object(vm, dvm__class_by_desc(vm,
+                                "Landroid/window/WindowOnBackInvokedDispatcher;"));
+    if (!dispatcher.l) return false;
+    (void)(dvm_set_field)(vm, self, "backDispatcher",
+                         "Landroid/window/OnBackInvokedDispatcher;", dispatcher);
+  }
+  RETL(dispatcher.l);
+}
+
 static const struct rt_method rt_window[] = {
+  M("getOnBackInvokedDispatcher", "()Landroid/window/OnBackInvokedDispatcher;", window_back_dispatcher),
   M("getLayoutInflater","()Landroid/view/LayoutInflater;",window_get_layout_inflater),
   M("<init>","(Landroid/content/Context;)V",window_context),
   M("getContext","()Landroid/content/Context;",window_context),
@@ -75369,6 +75568,21 @@ static void *prof_thread(void *arg)
   return NULL;
 }
 
+void dvm_activity_back(struct dvm *vm)
+{
+  unsigned cookie=dvm_gil_enter_from_guest(vm);
+  struct dvm_tstate saved,turn={0};
+  dvm__tstate_save(vm,&saved);turn.cur_thread=vm->main_thread;dvm__tstate_load(vm,&turn);
+  ++vm->main_transaction_depth; ++vm->drain_depth;
+  dvm_ref window = g_ui_vm == vm ? g_ui_focused_window : 0;
+  dvm_ref callback = window_top_back_callback(vm, window);
+  if (callback) act_call(vm,callback,"onBackInvoked","()V",NULL,0);
+  else if (g_nacts) act_call(vm,g_acts[g_nacts-1].activity,"onBackPressed","()V",NULL,0);
+  --vm->drain_depth; --vm->main_transaction_depth;
+  dvm__tstate_load(vm,&saved);
+  dvm_gil_leave_to_guest(vm,cookie);
+}
+
 /* A key from the window system, delivered the way the framework does: to the
  * focused window's dispatchKeyEvent().  `action` is ACTION_DOWN (0) or
  * ACTION_UP (1); a held key repeats with `repeat` counting up. */
@@ -75377,6 +75591,16 @@ bool dvm_ui_dispatch_key(struct dvm *vm, int action, int keycode, int meta, int 
   if (!vm) return false;
   dvm_gil_acquire(vm);
   dvm_ref window = g_ui_vm == vm ? g_ui_focused_window : 0;
+  dvm_ref callback = keycode == 4 ? window_top_back_callback(vm, window) : 0;
+  if (callback) {
+    if (action == 1) {
+      union dvm_value out = { 0 };
+      (void)am_vcall(vm, callback, "onBackInvoked", "()V", NULL, 0, &out);
+      if (dvm_exception(vm)) ui_report_exception(vm, "onBackInvoked");
+    }
+    dvm_gil_release(vm);
+    return true;
+  }
   struct dvm_class *kc = window ? dvm_find_class(vm, "android/view/KeyEvent") : NULL;
   dvm_ref event = kc ? dvm_new_object(vm, kc) : 0;
   bool handled = false;
@@ -76888,6 +77112,15 @@ static bool dialog_get_layout_inflater(struct dvm *vm, dvm_ref self,
   return li_from(vm, 0, &a, 1, out);
 }
 
+static bool dialog_get_back_dispatcher(struct dvm *vm, dvm_ref self,
+                                       const union dvm_value *args, int nargs,
+                                       union dvm_value *out)
+{
+  union dvm_value window = { 0 };
+  if (!dialog_get_window(vm, self, NULL, 0, &window) || !window.l) return false;
+  return window_back_dispatcher(vm, window.l, args, nargs, out);
+}
+
 static bool dialog_set_content_view(struct dvm *vm, dvm_ref self,
                                     const union dvm_value *args, int nargs,
                                     union dvm_value *out)
@@ -77136,6 +77369,7 @@ static const struct rt_method rt_dialog[] = {
   dialog_init),
   M("getContext", "()Landroid/content/Context;", dialog_get_context),
   M("getWindow", "()Landroid/view/Window;", dialog_get_window),
+  M("getOnBackInvokedDispatcher", "()" BACK_DISPATCHER, dialog_get_back_dispatcher),
   /* Touches reach a dialog the way they reach an Activity: its content view
    * first, then the dialog's own onTouchEvent. */
   M("dispatchTouchEvent", "(Landroid/view/MotionEvent;)Z", activity_dispatch_touch),
@@ -79639,6 +79873,7 @@ static const struct rt_field rt_paint_fields[] = {
   { "shadowColor", "I" },
   { "color", "I" }, { "flags", "I" },
   { "typeface", "Landroid/graphics/Typeface;" },
+  { "textLocales", "Landroid/os/LocaleList;" },
   { "xfermode", "Landroid/graphics/Xfermode;" }, F_END
 };
 
@@ -79684,6 +79919,47 @@ static bool paint_init(struct dvm *vm, dvm_ref self,
   (void)(dvm_set_field)(vm, self, "color", "I", v);
   v.i = (nargs > 0 ? ARG(0).i : 1) | 0x502;
   (void)(dvm_set_field)(vm, self, "flags", "I", v);
+  struct dvm_class *base = dvm_find_class(vm, "android/graphics/Paint");
+  v.l = locale_list_default(vm);
+  if (!(dvm__set_field_from)(vm, self, base, "textLocales", "Landroid/os/LocaleList;", v)) return false;
+  RETV();
+}
+
+static dvm_ref paint_locale_list(struct dvm *vm, dvm_ref self)
+{
+  struct dvm_class *base = dvm_find_class(vm, "android/graphics/Paint");
+  union dvm_value locales = { 0 };
+  (void)(dvm__get_field_from)(vm, self, base, "textLocales", "Landroid/os/LocaleList;", &locales);
+  return locales.l ? locales.l : locale_list_default(vm);
+}
+
+static bool paint_get_text_locale(struct dvm *vm, dvm_ref self,
+                                  const union dvm_value *args, int nargs,
+                                  union dvm_value *out)
+{
+  (void)args;
+  (void)nargs;
+  const dvm_ref locales = paint_locale_list(vm, self);
+  RETL(builtin_is("getTextLocale") ? ll_at(vm, locales, 0) : locales);
+}
+
+static bool paint_set_text_locale(struct dvm *vm, dvm_ref self,
+                                  const union dvm_value *args, int nargs,
+                                  union dvm_value *out)
+{
+  (void)nargs;
+  const bool single = builtin_is("setTextLocale");
+  if (!ARG(0).l || (!single && !ll_count(vm, ARG(0).l))) {
+    dvm__throw(vm, "java/lang/IllegalArgumentException", "text locales cannot be null or empty");
+    return false;
+  }
+  union dvm_value locales = ARG(0);
+  if (single) {
+    locales.l = dvm_new_object(vm, dvm__class_by_desc(vm, "Landroid/os/LocaleList;"));
+    if (!locales.l || !(dvm_set_field)(vm, locales.l, "locale", "Ljava/util/Locale;", ARG(0))) return false;
+  }
+  struct dvm_class *base = dvm_find_class(vm, "android/graphics/Paint");
+  if (!(dvm__set_field_from)(vm, self, base, "textLocales", "Landroid/os/LocaleList;", locales)) return false;
   RETV();
 }
 
@@ -80291,10 +80567,17 @@ static bool textview_layout_build(struct dvm *vm,struct textview_layout *layout)
     dvm__throw(vm,"java/lang/OutOfMemoryError","Text boundaries");
     return false;
   }
-  char language[16]= {0},country[16]= {0},locale[40];
-  arm_exec_device_locale(language,country);
-  snprintf(locale,sizeof locale,"%s%s%s",language,*country ? "_" : "",country);
-  bool good=luna_overlay_text_breaks(layout->text.data,length,locale,breaks);
+  union dvm_value locale = { 0 };
+  if (layout->line_break_style || layout->line_break_word_style) {
+    dvm_ref primary = ll_at(vm, paint_locale_list(vm, layout->paint), 0);
+    if (primary && !loc_toLanguageTag(vm, primary, NULL, 0, &locale)) {
+      free(breaks);
+      free(advances);
+      return false;
+    }
+  }
+  bool good=luna_overlay_text_breaks_config(layout->text.data,length,dvm_string_utf8(vm,locale.l),
+                                           layout->line_break_style,layout->line_break_word_style,breaks);
   if(!good) {
     free(breaks);
     free(advances);
@@ -80491,6 +80774,10 @@ static struct textview_layout *textview_layout_get(struct dvm *vm,dvm_ref view,i
 }
 
 static const struct rt_method rt_paint[] = {
+  M("getTextLocale", "()Ljava/util/Locale;", paint_get_text_locale),
+  M("getTextLocales", "()Landroid/os/LocaleList;", paint_get_text_locale),
+  M("setTextLocale", "(Ljava/util/Locale;)V", paint_set_text_locale),
+  M("setTextLocales", "(Landroid/os/LocaleList;)V", paint_set_text_locale),
   M("setShader","(Landroid/graphics/Shader;)Landroid/graphics/Shader;",paint_shader),
   M("getShader","()Landroid/graphics/Shader;",paint_shader),
   M("setColorFilter","(Landroid/graphics/ColorFilter;)Landroid/graphics/ColorFilter;",paint_color_filter),
@@ -94867,118 +95154,107 @@ static bool surface_post_canvas(struct dvm *vm,dvm_ref self,
  * small table keyed by the JNI handle, not a global. */
 
 struct android_bitmap_lock_state {
-  uint32_t host;              /* 0 = slot free */
-  struct rt_bitmap *bm;
-  uint32_t bytes;
-  uint8_t *copy;              /* the locked image, owned while locked */
+  uint32_t host;
+  dvm_ref ref;
 };
 
 #define ANDROID_BITMAP_LOCK_SLOTS 8
 static struct android_bitmap_lock_state android_bitmap_locks[ANDROID_BITMAP_LOCK_SLOTS];
-static pthread_mutex_t android_bitmap_mx = PTHREAD_MUTEX_INITIALIZER;
 
-static struct rt_bitmap *android_bitmap_of(struct dvm *vm, uint32_t host)
+static struct rt_bitmap *android_bitmap_ref(struct dvm *vm, dvm_ref ref)
 {
-  dvm_ref ref = vm ? dvm_host_wrapper_ref(host) : 0;
-  struct dvm_object *o = ref ? dvm__obj(vm, ref) : NULL;
-  struct rt_bitmap *bm = o && o->cls &&
-                         o->cls->name && !strcmp(o->cls->name, "android/graphics/Bitmap")
-                         ? (struct rt_bitmap *)o->data : NULL;
-  return bm && bm->px && !bm->recycled ? bm : NULL;
+  const struct dvm_object *object = vm ? dvm__obj(vm, ref) : NULL;
+  if (!object || !object->cls || !dvm_streq(object->cls->name, "android/graphics/Bitmap"))
+    return NULL;
+  return object->data;
 }
 
 int dvm_android_bitmap_info(uint32_t host, uint32_t *w, uint32_t *h,
                             uint32_t *stride, int32_t *fmt, uint32_t *flags)
 {
-  struct rt_bitmap *bm = android_bitmap_of(dvm_current(), host);
-  if (!bm) return -2;          /* ANDROID_BITMAP_RESULT_BAD_PARAMETER */
+  const struct rt_bitmap *bm = android_bitmap_ref(dvm_current(), dvm_host_wrapper_ref(host));
+  if (!bm || !bm->px || bm->recycled) return DVM_BITMAP_JNI_EXCEPTION;
+  /* Android promotes deprecated ARGB_4444 bitmaps to ARGB_8888. */
+  static const int32_t formats[] = { 8, 4, 1, 1, 9, 1 };
   *w = (uint32_t)bm->w;
   *h = (uint32_t)bm->h;
-  *stride = (uint32_t)bm->w * 4u;
-  *fmt = 1;                    /* ANDROID_BITMAP_FORMAT_RGBA_8888 */
-  *flags = bm->unpremultiplied ? 0u : 1u; /* ANDROID_BITMAP_FLAGS_ALPHA_PREMUL */
+  *stride = (uint32_t)((size_t)bm->w * bitmap_pixel_bytes(bm));
+  *fmt = (unsigned)bm->config_index < sizeof formats / sizeof *formats ? formats[bm->config_index] : 0;
+  *flags = !bm->has_alpha ? 1u : bm->unpremultiplied ? 2u : 0u;
+  if (bm->config_index == 5) *flags |= UINT32_C(1) << 31;
   return 0;
 }
 
-/* The bitmap as native storage reads it: premultiplied RGBA, one word per
- * pixel, little-endian.  Same convention as bm_copyPixelsToBuffer for the
- * same storage, so both answers agree where they overlap.  Returns -3
- * (ALLOCATION_FAILED) when the table or the image cannot be allocated —
- * a full table means a caller forgot to unlock, not a bad bitmap. */
-int dvm_android_bitmap_lock(uint32_t host, uint8_t **out, uint32_t *bytes_out)
+int dvm_android_bitmap_lock(uint32_t host, uint8_t *bytes, uint32_t n)
 {
-  struct rt_bitmap *bm = android_bitmap_of(dvm_current(), host);
-  if (!bm) return -2;
-  const uint32_t bytes = (uint32_t)bm->w * (uint32_t)bm->h * 4u;
-  uint8_t *copy = malloc(bytes ? bytes : 1u);
-  if (!copy) return -1;        /* ANDROID_BITMAP_RESULT_ALLOCATION_FAILED */
-
-  pthread_mutex_lock(&android_bitmap_mx);
-  struct android_bitmap_lock_state *slot = NULL;
-  for (int i = 0; i < ANDROID_BITMAP_LOCK_SLOTS; ++i)
-    if (!android_bitmap_locks[i].host) { slot = &android_bitmap_locks[i]; break; }
-  if (slot) {
-    slot->host = host;
-    slot->bm = bm;
-    slot->bytes = bytes;
-    slot->copy = copy;
+  struct dvm *vm = dvm_current();
+  const dvm_ref ref = dvm_host_wrapper_ref(host);
+  struct rt_bitmap *bm = android_bitmap_ref(vm, ref);
+  if (!bm || !bm->px || bm->recycled || bm->config_index == 5) return DVM_BITMAP_JNI_EXCEPTION;
+  if (!host || !bytes || n != (size_t)bm->w * bm->h * bitmap_pixel_bytes(bm)) return DVM_BITMAP_BAD_PARAMETER;
+  for (int i = 0; i < ANDROID_BITMAP_LOCK_SLOTS; ++i) {
+    if (android_bitmap_locks[i].host) continue;
+    dvm_pin(vm, ref);
+    android_bitmap_locks[i] = (struct android_bitmap_lock_state){ .host = host, .ref = ref };
+    bitmap_write_native(bm, bytes);
+    return 0;
   }
-  pthread_mutex_unlock(&android_bitmap_mx);
-  if (!slot) {
-    free(copy);
-    return -1;
-  }
-
-  const bool pre = !bm->unpremultiplied;
-  for (size_t i = 0; i < (size_t)bm->w * bm->h; ++i, copy += 4) {
-    uint32_t color = bm->px[i];
-    unsigned a = bm->has_alpha ? color >> 24 : 255;
-    unsigned r = (color >> 16) & 255, g = (color >> 8) & 255, b = color & 255;
-    if (pre) {
-      r = (r * a + 127) / 255;
-      g = (g * a + 127) / 255;
-      b = (b * a + 127) / 255;
-    }
-    copy[0] = (uint8_t)r;
-    copy[1] = (uint8_t)g;
-    copy[2] = (uint8_t)b;
-    copy[3] = (uint8_t)a;
-  }
-  *out = slot->copy;
-  *bytes_out = bytes;
-  return 0;
+  return DVM_BITMAP_ALLOCATION_FAILED;
 }
 
-/* Unlock: copy premultiplied RGBA back into the bitmap's unpremultiplied
- * ARGB words, and move the generation so PNG caches that read px re-encode. */
 int dvm_android_bitmap_unlock(uint32_t host, const uint8_t *bytes, uint32_t n)
 {
-  pthread_mutex_lock(&android_bitmap_mx);
-  struct android_bitmap_lock_state *slot = NULL;
-  for (int i = 0; i < ANDROID_BITMAP_LOCK_SLOTS; ++i)
-    if (android_bitmap_locks[i].host == host) { slot = &android_bitmap_locks[i]; break; }
-  if (!slot || !bytes || n != slot->bytes) {
-    pthread_mutex_unlock(&android_bitmap_mx);
-    return -1;                 /* ANDROID_BITMAP_RESULT_JNI_EXCEPTION */
+  if (!host) return DVM_BITMAP_BAD_PARAMETER;
+  struct dvm *vm = dvm_current();
+  dvm_ref ref = 0;
+  for (int i = 0; i < ANDROID_BITMAP_LOCK_SLOTS; ++i) {
+    if (android_bitmap_locks[i].host != host) continue;
+    ref = android_bitmap_locks[i].ref;
+    android_bitmap_locks[i] = (struct android_bitmap_lock_state){ 0 };
+    break;
   }
-  struct rt_bitmap *bm = slot->bm;
-  const bool pre = !bm->unpremultiplied;
-  for (size_t i = 0; i < (size_t)bm->w * bm->h; ++i, bytes += 4) {
-    unsigned a = bm->has_alpha ? bytes[3] : 255, r = bytes[0], g = bytes[1], b = bytes[2];
-    if (pre && a) {
-      r = (r * 255u + a / 2u) / a;
-      g = (g * 255u + a / 2u) / a;
-      b = (b * 255u + a / 2u) / a;
+  if (!ref) return DVM_BITMAP_JNI_EXCEPTION;
+  struct rt_bitmap *bm = android_bitmap_ref(vm, ref);
+  dvm_unpin(vm, ref);
+  if (!bm || !bm->px || bm->recycled) return DVM_BITMAP_JNI_EXCEPTION;
+  const size_t width = bitmap_pixel_bytes(bm), pixels = (size_t)bm->w * bm->h;
+  if (!bytes || n != pixels * width) return DVM_BITMAP_BAD_PARAMETER;
+  const bool premultiplied = bm->has_alpha && !bm->unpremultiplied;
+  for (size_t i = 0; i < pixels; ++i, bytes += width) {
+    unsigned a = 255, r = 0, g = 0, b = 0;
+    switch (bm->config_index) {
+    case 0:
+      a = bytes[0];
+      break;
+    case 1: {
+      const unsigned packed = bytes[0] | (unsigned)bytes[1] << 8;
+      r = (packed >> 11) * 255 / 31;
+      g = ((packed >> 5) & 63) * 255 / 63;
+      b = (packed & 31) * 255 / 31;
+      break;
     }
-    bm->px[i] = (bm->has_alpha ? a : 255) << 24 | r << 16 | g << 8 | b;
+    case 4: {
+      unsigned values[4];
+      for (int k = 0; k < 4; ++k) {
+        const uint16_t half = (uint16_t)(bytes[k * 2] | (unsigned)bytes[k * 2 + 1] << 8);
+        values[k] = (unsigned)lroundf(255 * fmaxf(0.f, fminf(1.f, half_to_float(half))));
+      }
+      r = values[0]; g = values[1]; b = values[2]; a = values[3];
+      break;
+    }
+    default:
+      r = bytes[0]; g = bytes[1]; b = bytes[2]; a = bytes[3];
+      break;
+    }
+    if (!bm->has_alpha) a = 255;
+    if (premultiplied && a) {
+      r = r >= a ? 255 : (r * 255u + a / 2u) / a;
+      g = g >= a ? 255 : (g * 255u + a / 2u) / a;
+      b = b >= a ? 255 : (b * 255u + a / 2u) / a;
+    }
+    bm->px[i] = a << 24 | r << 16 | g << 8 | b;
   }
   ++bm->gen;
-  free(slot->copy);
-  slot->host = 0;
-  slot->bm = NULL;
-  slot->bytes = 0;
-  slot->copy = NULL;
-  pthread_mutex_unlock(&android_bitmap_mx);
   return 0;
 }
 
@@ -101283,6 +101559,7 @@ static const struct rt_class rt_classes[] = {
   { "Landroid/media/AudioManager;", "Ljava/lang/Object;",
     rt_audio_manager, rt_audio_manager_fields, NULL, rt_audio_manager_sfields
   },
+  { "Landroid/media/Spatializer;", "Ljava/lang/Object;", rt_spatializer, NULL, NULL },
   {"Landroid/media/MediaRouter;","Ljava/lang/Object;",rt_media_router,rt_mr_fields,NULL},
   {"Landroid/media/MediaRouter$RouteInfo;","Ljava/lang/Object;",rt_mr_route,rt_mr_route_fields,NULL},
   {"Landroid/media/MediaRouter$UserRouteInfo;",MR_ROUTE,rt_mr_user_route,NULL,NULL},
@@ -101529,7 +101806,7 @@ static const struct rt_class rt_classes[] = {
     rt_asset_manager, rt_asset_manager_fields, NULL
   },
   { "Landroid/content/res/AssetFileDescriptor;", "Ljava/lang/Object;",
-    rt_asset_fd, rt_asset_fd_fields, NULL
+    rt_asset_fd, rt_asset_fd_fields, rt_iface_closeable
   },
   { "Landroid/content/res/AssetFileDescriptor$AutoCloseInputStream;", "Landroid/os/ParcelFileDescriptor$AutoCloseInputStream;",
     rt_asset_auto,rt_asset_auto_fields,NULL },
@@ -102995,6 +103272,11 @@ static const struct rt_class rt_classes[] = {
     rt_window_fields, NULL
   },
   { "Lcom/android/internal/policy/PhoneWindow;", "Landroid/view/Window;", rt_phone_window, NULL, NULL },
+  { "Landroid/window/OnBackInvokedCallback;", "Ljava/lang/Object;", NULL, NULL, NULL, NULL, true },
+  { "Landroid/window/OnBackInvokedDispatcher;", "Ljava/lang/Object;", rt_back_dispatcher, NULL, NULL, NULL, true },
+  { "Landroid/window/WindowOnBackInvokedDispatcher;", "Ljava/lang/Object;",
+    rt_back_dispatcher, rt_back_dispatcher_fields, rt_back_dispatcher_ifaces },
+  { "Llunaria/BackCallbackEntry;", "Ljava/lang/Object;", NULL, rt_back_callback_fields, NULL },
   { "Landroid/view/WindowManager$LayoutParams;",
     "Landroid/view/ViewGroup$LayoutParams;", rt_window_layout_params,
     rt_window_layout_params_fields, NULL
@@ -103600,6 +103882,8 @@ static const struct rt_class rt_classes[] = {
     rt_kill_application_handler, NULL, rt_iface_uncaught_handler
   },
   { "Landroid/text/Layout;", "Ljava/lang/Object;", rt_text_layout, rt_text_layout_fields, NULL },
+  { LINE_BREAK_CONFIG, "Ljava/lang/Object;", rt_line_break_config, rt_line_break_config_fields, NULL },
+  { LINE_BREAK_BUILDER, "Ljava/lang/Object;", rt_line_break_builder, rt_line_break_config_fields, NULL },
   { "Landroid/text/StaticLayout$Builder;", "Ljava/lang/Object;", rt_static_builder, rt_static_builder_fields, NULL },
   { "Landroid/text/StaticLayout;", "Landroid/text/Layout;", rt_static_layout, rt_text_layout_fields, NULL },
   { "Landroid/util/Patterns;", "Ljava/lang/Object;", NULL, NULL, NULL, rt_patterns_sfields },

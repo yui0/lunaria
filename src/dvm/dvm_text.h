@@ -2033,6 +2033,72 @@ static bool layout_desired_width(struct dvm *vm,dvm_ref self,
   RETF(widest);
 }
 
+#define LINE_BREAK_CONFIG "Landroid/graphics/text/LineBreakConfig;"
+#define LINE_BREAK_BUILDER "Landroid/graphics/text/LineBreakConfig$Builder;"
+
+static const struct rt_field rt_line_break_config_fields[] = {
+  { "lineBreakStyle", "I" }, { "lineBreakWordStyle", "I" }, F_END
+};
+
+static bool line_break_builder_set(struct dvm *vm, dvm_ref self,
+                                   const union dvm_value *args, int nargs,
+                                   union dvm_value *out)
+{
+  (void)nargs;
+  rt_set_int(vm, self, builtin_is("setLineBreakStyle") ? "lineBreakStyle" : "lineBreakWordStyle", ARG(0).i);
+  RETL(self);
+}
+
+static bool line_break_builder_build(struct dvm *vm, dvm_ref self,
+                                     const union dvm_value *args, int nargs,
+                                     union dvm_value *out)
+{
+  (void)args;
+  (void)nargs;
+  dvm_ref config = dvm_new_object(vm, dvm__class_by_desc(vm, LINE_BREAK_CONFIG));
+  if (!config) return false;
+  rt_set_int(vm, config, "lineBreakStyle", rt_get_int(vm, self, "lineBreakStyle"));
+  rt_set_int(vm, config, "lineBreakWordStyle", rt_get_int(vm, self, "lineBreakWordStyle"));
+  RETL(config);
+}
+
+static bool line_break_config_get(struct dvm *vm, dvm_ref self,
+                                  const union dvm_value *args, int nargs,
+                                  union dvm_value *out)
+{
+  (void)args;
+  (void)nargs;
+  RETI(rt_get_int(vm, self, builtin_is("getLineBreakStyle") ? "lineBreakStyle" : "lineBreakWordStyle"));
+}
+
+static bool line_break_config_value(struct dvm *vm, dvm_ref self,
+                                    const union dvm_value *args, int nargs,
+                                    union dvm_value *out)
+{
+  (void)nargs;
+  const int32_t style = rt_get_int(vm, self, "lineBreakStyle");
+  const int32_t word = rt_get_int(vm, self, "lineBreakWordStyle");
+  if (builtin_is("hashCode")) RETI((int32_t)(31u * (31u + (uint32_t)style) + (uint32_t)word));
+  RETI(dvm_object_class(vm, ARG(0).l) == dvm_object_class(vm, self) &&
+       style == rt_get_int(vm, ARG(0).l, "lineBreakStyle") &&
+       word == rt_get_int(vm, ARG(0).l, "lineBreakWordStyle"));
+}
+
+static const struct rt_method rt_line_break_config[] = {
+  M("getLineBreakStyle", "()I", line_break_config_get),
+  M("getLineBreakWordStyle", "()I", line_break_config_get),
+  M("equals", "(Ljava/lang/Object;)Z", line_break_config_value),
+  M("hashCode", "()I", line_break_config_value),
+  M_END
+};
+static const struct rt_method rt_line_break_builder[] = {
+  M("<init>", "()V", empty_void),
+  M("setLineBreakStyle", "(I)" LINE_BREAK_BUILDER, line_break_builder_set),
+  M("setLineBreakWordStyle", "(I)" LINE_BREAK_BUILDER, line_break_builder_set),
+  M("build", "()" LINE_BREAK_CONFIG, line_break_builder_build),
+  M_END
+};
+
 /* StaticLayout builders own VM references in fields; each build owns a new
  * snapshot of UTF-16 units and shaped lines, independently of any TextView. */
 static const struct rt_field rt_static_builder_fields[]= {
@@ -2043,7 +2109,8 @@ static const struct rt_field rt_static_builder_fields[]= {
   {"alignment","Landroid/text/Layout$Alignment;"},
   {"ellipsize","Landroid/text/TextUtils$TruncateAt;"},{"ellipsizedWidth","I"},
   {"breakStrategy","I"},{"hyphenation","I"},{"justification","I"},
-  {"fallbackSpacing","Z"},{"leftIndents","[I"},{"rightIndents","[I"},F_END
+  {"fallbackSpacing","Z"},{"leftIndents","[I"},{"rightIndents","[I"},
+  {"lineBreakConfig",LINE_BREAK_CONFIG},F_END
 };
 
 static bool static_builder_obtain(struct dvm *vm,dvm_ref self,
@@ -2090,9 +2157,14 @@ static bool static_builder_set(struct dvm *vm,dvm_ref self,
     {"setEllipsizedWidth","ellipsizedWidth","I"},{"setIncludePad","includePad","Z"},
     {"setBreakStrategy","breakStrategy","I"},{"setHyphenationFrequency","hyphenation","I"},
     {"setJustificationMode","justification","I"},{"setUseLineSpacingFromFallbacks","fallbackSpacing","Z"},
-    {"setWidth","width","I"},{"setPaint","paint","Landroid/text/TextPaint;"}
+    {"setWidth","width","I"},{"setPaint","paint","Landroid/text/TextPaint;"},
+    {"setLineBreakConfig","lineBreakConfig",LINE_BREAK_CONFIG}
   };
   const char *name=builtin_name();
+  if(dvm_streq(name,"setLineBreakConfig") && !ARG(0).l) {
+    dvm__throw(vm,"java/lang/NullPointerException","lineBreakConfig");
+    return false;
+  }
   for(size_t i=0; i<sizeof map/sizeof *map; ++i) if(!strcmp(name,map[i].method)) {
       if(!(dvm_set_field)(vm,self,map[i].field,map[i].type,ARG(0))) return false;
       if(dvm_streq(name,"setWidth")) {
@@ -2223,7 +2295,7 @@ static bool layout_measure_replacements(struct dvm *vm,dvm_ref source,dvm_ref pa
 static bool static_layout_build(struct dvm *vm,dvm_ref self,
                                 dvm_ref result,union dvm_value *out)
 {
-  union dvm_value source= {0},paint= {0},add= {0},mult= {0},ellipsis= {0},left= {0},right= {0},direction= {0},alignment= {0};
+  union dvm_value source= {0},paint= {0},add= {0},mult= {0},ellipsis= {0},left= {0},right= {0},direction= {0},alignment= {0},line_break= {0};
   (dvm_get_field)(vm,self,"source","Ljava/lang/CharSequence;",&source);
   (dvm_get_field)(vm,self,"paint","Landroid/text/TextPaint;",&paint);
   if(!source.l || !paint.l) {
@@ -2277,6 +2349,7 @@ static bool static_layout_build(struct dvm *vm,dvm_ref self,
   free(units.owned);
   (dvm_get_field)(vm,self,"spacingAdd","F",&add);
   (dvm_get_field)(vm,self,"spacingMult","F",&mult);
+  (dvm_get_field)(vm,self,"lineBreakConfig",LINE_BREAK_CONFIG,&line_break);
   union dvm_value px= {0},scale= {0},face= {0},flags= {0};
   (dvm_get_field)(vm,paint.l,"textSize","F",&px);
   (dvm_get_field)(vm,paint.l,"textScaleX","F",&scale);
@@ -2288,6 +2361,8 @@ static bool static_layout_build(struct dvm *vm,dvm_ref self,
                                                                                                         .spacing_add=add.f,.spacing_mult=mult.f,.fallback_spacing=rt_get_int(vm,self,"fallbackSpacing")!=0,
                                                                                                                                                 .px=px.f,.scale=scale.f,.width=width,.max_lines=max,.padding=rt_get_int(vm,self,"includePad")!=0,
     .single=result && ui_is_a(vm,result,"android/text/BoringLayout"),.ellipsized_width=width,
+    .line_break_style=line_break.l ? rt_get_int(vm,line_break.l,"lineBreakStyle") : 0,
+    .line_break_word_style=line_break.l ? rt_get_int(vm,line_break.l,"lineBreakWordStyle") : 0,
                                                                                                                                                                                                     .bold=(flags.i&32) || (face.l && (rt_get_int(vm,face.l,"style")&1))
   };
   if(!layout_measure_replacements(vm,source.l,paint.l,start,end)) {
@@ -2473,6 +2548,7 @@ static const struct rt_method rt_static_builder[]= {
   SL_SET("setBreakStrategy","(I)"),SL_SET("setHyphenationFrequency","(I)"),SL_SET("setIndents","([I[I)"),
   SL_SET("setJustificationMode","(I)"),SL_SET("setUseLineSpacingFromFallbacks","(Z)"),
   SL_SET("setWidth","(I)"),SL_SET("setPaint","(Landroid/text/TextPaint;)"),
+  SL_SET("setLineBreakConfig","(" LINE_BREAK_CONFIG ")"),
   M("build","()Landroid/text/StaticLayout;",static_builder_build),M_END
 };
 #undef SL_SET

@@ -899,6 +899,41 @@ static uint16_t bitmap_half(float value)
   return (uint16_t)(rounded + (rest > 4096 || (rest == 4096 && (rounded & 1))));
 }
 
+static void bitmap_write_native(const struct rt_bitmap *bm, uint8_t *dst)
+{
+  const size_t width = bitmap_pixel_bytes(bm);
+  for (size_t i = 0; i < (size_t)bm->w * bm->h; ++i, dst += width) {
+    uint32_t color = bm->px[i];
+    unsigned a = bm->has_alpha ? color >> 24 : 255;
+    unsigned r = (color >> 16) & 255, g = (color >> 8) & 255, b = color & 255;
+    if (bm->config_index == 0) {
+      dst[0] = (uint8_t)a;
+      continue;
+    }
+    if (bm->config_index == 1) {
+      uint16_t packed = (uint16_t)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
+      dst[0] = (uint8_t)packed;
+      dst[1] = (uint8_t)(packed >> 8);
+    } else if (bm->config_index == 4) {
+      float alpha = bm->unpremultiplied ? 1.0f : (float)a / 255.0f;
+      uint16_t half[4] = { bitmap_half((float)r / 255.0f * alpha),
+                           bitmap_half((float)g / 255.0f * alpha),
+                           bitmap_half((float)b / 255.0f * alpha), bitmap_half((float)a / 255.0f)
+                         };
+      for (int c = 0; c < 4; ++c) {
+        dst[c*2] = (uint8_t)half[c];
+        dst[c*2+1] = (uint8_t)(half[c] >> 8);
+      }
+    } else {
+      const unsigned component_alpha = bm->unpremultiplied ? 255 : a;
+      dst[0] = (uint8_t)((r*component_alpha + 127) / 255);
+      dst[1] = (uint8_t)((g*component_alpha + 127) / 255);
+      dst[2] = (uint8_t)((b*component_alpha + 127) / 255);
+      dst[3] = (uint8_t)a;
+    }
+  }
+}
+
 static bool bm_copyPixelsToBuffer(struct dvm *vm, dvm_ref self,
                                   const union dvm_value *args, int nargs,
                                   union dvm_value *out)
@@ -929,36 +964,7 @@ static bool bm_copyPixelsToBuffer(struct dvm *vm, dvm_ref self,
     return false;
   }
   if (!bb_writable(vm, buffer)) return false;
-  uint8_t *dst = data + pos;
-  for (size_t i = 0; i < pixels; ++i, dst += width) {
-    uint32_t color = bm->px[i];
-    unsigned a = bm->has_alpha ? color >> 24 : 255;
-    unsigned r = (color >> 16) & 255, g = (color >> 8) & 255, b = color & 255;
-    if (bm->config_index == 0) {
-      dst[0] = (uint8_t)a;
-      continue;
-    }
-    if (bm->config_index == 1) {
-      uint16_t packed = (uint16_t)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
-      dst[0] = (uint8_t)packed;
-      dst[1] = (uint8_t)(packed >> 8);
-    } else if (bm->config_index == 4) {
-      float alpha = (float)a / 255.0f;
-      uint16_t half[4] = { bitmap_half((float)r / 255.0f * alpha),
-                           bitmap_half((float)g / 255.0f * alpha),
-                           bitmap_half((float)b / 255.0f * alpha), bitmap_half(alpha)
-                         };
-      for (int c = 0; c < 4; ++c) {
-        dst[c*2] = (uint8_t)half[c];
-        dst[c*2+1] = (uint8_t)(half[c] >> 8);
-      }
-    } else {
-      dst[0] = (uint8_t)((r*a + 127) / 255);
-      dst[1] = (uint8_t)((g*a + 127) / 255);
-      dst[2] = (uint8_t)((b*a + 127) / 255);
-      dst[3] = (uint8_t)a;
-    }
-  }
+  bitmap_write_native(bm, data + pos);
   stream_set_field(vm, buffer, "pos", pos + (int32_t)(pixels * width));
   RETV();
 }
@@ -2920,20 +2926,34 @@ static inline uint32_t gradient_lut_sample(const struct canvas_shader *s,const u
 
 /* Coverage texels describe pixel areas, whose centres are at n + .5.
  * Fractional transforms need interpolation rather than snapping the mask. */
-static inline unsigned canvas_mask_sample(const unsigned char *mask,int width,int height,float u,float v)
+static inline unsigned canvas_mask_sample_row(const unsigned char *top, const unsigned char *bottom,
+                                              int width, float u, float fy)
 {
-  float x=u-.5f,y=v-.5f;
-  int ix=(int)floorf(x),iy=(int)floorf(y);
-  float fx=x-ix,fy=y-iy;
-  unsigned a=0,b=0,c=0,d=0;
-  if (ix>=0 && ix<width && iy>=0 && iy<height) a=mask[4*((size_t)iy*width+ix)+3];
+  const float x = u - .5f;
+  const int ix = (int)floorf(x);
+  const float fx = x - ix;
+  const bool left = ix >= 0 && ix < width, right = ix + 1 >= 0 && ix + 1 < width;
+  const unsigned a = top && left ? top[4 * (size_t)ix + 3] : 0;
   /* On a texel centre (integer translation at unit scale) the neighbours weigh nothing. */
   if (fx==0.0f && fy==0.0f) return a;
-  if (ix+1>=0 && ix+1<width && iy>=0 && iy<height) b=mask[4*((size_t)iy*width+ix+1)+3];
-  if (ix>=0 && ix<width && iy+1>=0 && iy+1<height) c=mask[4*((size_t)(iy+1)*width+ix)+3];
-  if (ix+1>=0 && ix+1<width && iy+1>=0 && iy+1<height) d=mask[4*((size_t)(iy+1)*width+ix+1)+3];
+  const unsigned b = top && right ? top[4 * (size_t)(ix + 1) + 3] : 0;
+  const unsigned c = bottom && left ? bottom[4 * (size_t)ix + 3] : 0;
+  const unsigned d = bottom && right ? bottom[4 * (size_t)(ix + 1) + 3] : 0;
   if (a==b && a==c && a==d) return a;
   return (unsigned)lroundf((a+(b-(float)a)*fx)*(1-fy)+(c+(d-(float)c)*fx)*fy);
+}
+
+static inline const unsigned char *canvas_mask_row(const unsigned char *mask, int width, int height, int y)
+{
+  return y >= 0 && y < height ? mask + 4 * (size_t)y * width : NULL;
+}
+
+static inline unsigned canvas_mask_sample(const unsigned char *mask,int width,int height,float u,float v)
+{
+  const float y = v - .5f;
+  const int iy = (int)floorf(y);
+  return canvas_mask_sample_row(canvas_mask_row(mask, width, height, iy),
+                               canvas_mask_row(mask, width, height, iy + 1), width, u, y - iy);
 }
 
 struct canvas_path_rows {
@@ -2970,23 +2990,30 @@ static void canvas_path_rows_draw(void *context, int begin, int end)
    * row's y-side is one value, and so is the mask row it reads. */
   const bool axis = inverse[1]==0.0f && inverse[3]==0.0f && inverse[6]==0.0f &&
                     inverse[7]==0.0f && inverse[8]==1.0f;
+  const bool interpolate = job->antialias && !device_coverage;
+  /* A rectangular clip bounds each row at the same two columns. */
+  int x_begin=limits[0],x_end=limits[2];
+  if(simple_clip) {
+    const float lo=ceilf(cb[0]-.5f),hi=ceilf(cb[2]-.5f);
+    if(lo>(float)x_begin) x_begin=lo>=(float)x_end ? x_end : (int)lo;
+    if(hi<(float)x_end) x_end=hi<=(float)x_begin ? x_begin : (int)hi;
+  }
   for(int y=begin; y<end; ++y) {
     if(simple_clip && !(y+.5f>=cb[1] && y+.5f<cb[3])) continue;
-    float row_ly=0,row_v=0;
-    const unsigned char *row_mask=NULL;
+    float row_ly=0, row_fraction=0;
+    const unsigned char *row_mask=NULL, *next_mask=NULL;
     if(axis) {
       const float row_y=y+.5f;
       row_ly=inverse[3]*0.0f+inverse[4]*row_y+inverse[5];
-      row_v=device_coverage ? row_y : row_ly*scale-bounds[1];
+      const float row_v=device_coverage ? row_y : row_ly*scale-bounds[1];
       if(!isfinite(row_v) || row_v<0 || row_v>=height) continue;
-      row_mask=mask+4*(size_t)(int)row_v*width;
-    }
-    /* A rectangular clip bounds the row once: pixels x with cb[0] <= x+.5 < cb[2]. */
-    int x_begin=limits[0],x_end=limits[2];
-    if(simple_clip) {
-      const float lo=ceilf(cb[0]-.5f),hi=ceilf(cb[2]-.5f);
-      if(lo>(float)x_begin) x_begin=lo>=(float)x_end ? x_end : (int)lo;
-      if(hi<(float)x_end) x_end=hi<=(float)x_begin ? x_begin : (int)hi;
+      if (interpolate) {
+        const float offset = row_v - .5f;
+        const int row = (int)floorf(offset);
+        row_mask = canvas_mask_row(mask, width, height, row);
+        next_mask = canvas_mask_row(mask, width, height, row + 1);
+        row_fraction = offset - row;
+      } else row_mask=mask+4*(size_t)(int)row_v*width;
     }
     for(int x=x_begin; x<x_end; ++x) {
       if(!simple_clip && !canvas_clip_contains(state,x+.5f,y+.5f)) continue;
@@ -2998,7 +3025,7 @@ static void canvas_path_rows_draw(void *context, int begin, int end)
         ly=row_ly;
         const float u=device_coverage ? column_x : lx*scale-bounds[0];
         if(!isfinite(u) || u<0 || u>=width) continue;
-        coverage=job->antialias && !device_coverage ? canvas_mask_sample(mask,width,height,u,row_v) : row_mask[4*(size_t)(int)u+3];
+        coverage=interpolate ? canvas_mask_sample_row(row_mask,next_mask,width,u,row_fraction) : row_mask[4*(size_t)(int)u+3];
       } else {
         mat_map(inverse,x+.5f,y+.5f,&lx,&ly);
         float u=x+.5f,v=y+.5f;
@@ -3007,7 +3034,7 @@ static void canvas_path_rows_draw(void *context, int begin, int end)
           v=ly*scale-bounds[1];
         }
         if(!isfinite(u) || !isfinite(v) || u<0 || v<0 || u>=width || v>=height) continue;
-        coverage=job->antialias && !device_coverage ? canvas_mask_sample(mask,width,height,u,v) : mask[4*((size_t)(int)v*width+(int)u)+3];
+        coverage=interpolate ? canvas_mask_sample(mask,width,height,u,v) : mask[4*((size_t)(int)v*width+(int)u)+3];
       }
       if(!coverage) continue;
       size_t index=(size_t)y*dst->w+x;
@@ -3618,24 +3645,6 @@ static void canvas_sample(const struct rt_bitmap *src, float x, float y,
   }
 }
 
-/* Source-over of one straight-alpha pixel at 8-bit paint alpha `pa`. */
-static inline uint32_t canvas_over_pixel(uint32_t s, uint32_t old, bool dst_alpha)
-{
-  unsigned sa = s >> 24;
-  if (sa == 0) return old;
-  if (sa == 255) return s;
-  unsigned da = dst_alpha ? old >> 24 : 255;
-  unsigned keep = da * (255 - sa);                 /* dst weight, scale 255*255 */
-  unsigned total = sa * 255 + keep;                /* alpha, scale 255*255 */
-  unsigned out_a = (total + 127) / 255;
-  uint32_t r = (uint32_t)((out_a > 255 ? 255 : out_a)) << 24;
-  for (int sh = 16; sh >= 0; sh -= 8) {
-    unsigned v = (((s >> sh) & 255) * sa * 255 + ((old >> sh) & 255) * keep + total / 2) / total;
-    r |= (v > 255 ? 255 : v) << sh;
-  }
-  return r;
-}
-
 /* Blend two opaque pixels, weight w/256 on b (0..255), two channels per
  * multiply: each 16-bit lane holds at most 255*256 + 128, so none carries. */
 static inline uint32_t blit_lerp(uint32_t a, uint32_t b, unsigned w)
@@ -3769,7 +3778,7 @@ static void canvas_blit_scaled(const struct rt_bitmap *src, struct rt_bitmap *ds
         unsigned sa = ((s >> 24) * paint_alpha + 127) / 255;
         s = (s & 0x00ffffffu) | sa << 24;
       }
-      row[x] = canvas_over_pixel(s, row[x], dst_alpha);
+      if (s >> 24) row[x] = canvas_src_over(s, row[x], !dst_alpha);
     }
   }
   if (vrow != stack_row) free(vrow);

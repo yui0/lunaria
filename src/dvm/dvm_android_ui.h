@@ -9184,6 +9184,19 @@ static bool act_get_window(struct dvm *vm, dvm_ref self,
   RETL(window.l);
 }
 
+static bool act_get_back_dispatcher(struct dvm *vm, dvm_ref self,
+                                    const union dvm_value *args, int nargs,
+                                    union dvm_value *out)
+{
+  union dvm_value window = { 0 };
+  (void)(dvm_get_field)(vm, self, "window", "Landroid/view/Window;", &window);
+  if (!window.l) {
+    dvm__throw(vm, "java/lang/IllegalStateException", "Activity has no window");
+    return false;
+  }
+  return window_back_dispatcher(vm, window.l, args, nargs, out);
+}
+
 static bool act_getCurrentFocus(struct dvm *vm, dvm_ref self,
                                 const union dvm_value *args, int nargs,
                                 union dvm_value *out);
@@ -10460,6 +10473,8 @@ static void activity_process_transition(struct dvm *vm,dvm_ref activity,const ch
 void dvm__activity_attach(struct dvm *vm, dvm_ref activity)
 {
   if (act_index(activity) >= 0 || g_nacts >= ACT_MAX) return;
+  union dvm_value window = { 0 };
+  (void)act_get_window(vm, activity, NULL, 0, &window);
   dvm_pin(vm, activity);
   g_acts[g_nacts++] = (struct act_rec) {
     .activity = activity, .attached_only = true, .importance = 100
@@ -11123,6 +11138,8 @@ static void act_do_launch(struct dvm *vm, const struct act_launch *l)
   if (base.l) act_call(vm, obj, "attachBaseContext", "(Landroid/content/Context;)V",
                          &base, 1);
   if (app.l) (void)(dvm_set_field)(vm, obj, "application", "Landroid/app/Application;", app);
+  union dvm_value window = { 0 };
+  (void)act_get_window(vm, obj, NULL, 0, &window);
   /* ActivityThread applies the manifest theme before onCreate. */
   {
     const uint32_t theme = arm_exec_activity_theme(l->cls->name);
@@ -11356,17 +11373,6 @@ void dvm_activity_foreground(struct dvm *vm,bool foreground)
       act_perform(vm,g_acts[g_nacts-1].activity,"Resumed","onResume","()V",NULL,0);
     }
   }
-  --vm->drain_depth; --vm->main_transaction_depth;
-  dvm__tstate_load(vm,&saved);
-  dvm_gil_leave_to_guest(vm,cookie);
-}
-void dvm_activity_back(struct dvm *vm)
-{
-  unsigned cookie=dvm_gil_enter_from_guest(vm);
-  struct dvm_tstate saved,turn={0};
-  dvm__tstate_save(vm,&saved);turn.cur_thread=vm->main_thread;dvm__tstate_load(vm,&turn);
-  ++vm->main_transaction_depth; ++vm->drain_depth;
-  if (g_nacts) act_call(vm,g_acts[g_nacts-1].activity,"onBackPressed","()V",NULL,0);
   --vm->drain_depth; --vm->main_transaction_depth;
   dvm__tstate_load(vm,&saved);
   dvm_gil_leave_to_guest(vm,cookie);
@@ -12036,6 +12042,7 @@ static const struct rt_method rt_activity[] = {
   M("getLocalClassName", "()Ljava/lang/String;", act_get_local_class_name),
   M("getPreferences", "(I)Landroid/content/SharedPreferences;", act_get_preferences),
   M("getWindow", "()Landroid/view/Window;", act_get_window),
+  M("getOnBackInvokedDispatcher", "()" BACK_DISPATCHER, act_get_back_dispatcher),
   M("getCurrentFocus", "()Landroid/view/View;", act_getCurrentFocus),
   M("getLayoutInflater", "()Landroid/view/LayoutInflater;", act_get_layout_inflater),
   M("requestWindowFeature", "(I)Z", act_request_window_feature),
@@ -16914,6 +16921,7 @@ struct textview_layout {
   int source_start,source_end,paragraph_direction;
   float px,scale,height,widest,top_padding,bottom_padding,spacing_mult,spacing_add;
   int width,max_lines,ellipsized_width;
+  int line_break_style,line_break_word_style;
   bool bold,single,padding,fallback_spacing;
 };
 static bool text_layout_direction(struct dvm *,struct textview_layout *,size_t,size_t);

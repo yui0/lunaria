@@ -618,11 +618,8 @@ static const struct lunaria_device k_devices[] = {
     "LSM6DSM Gyroscope", 27,
     720, 1440, 320
   },
-  /* The default.  A Pixel 6 Pro (raven, same gs101 / Mali-G78 as the Pixel 6;
-   * Android 13 build matching /data/adb/pif.json) in every respect an engine can match on --
-   * make, brand, model, device, board, platform, hardware -- with a
-   * 1024x576 landscape panel, which is the surface this emulator actually
-   * presents on a desktop.
+  /* The default.  A Pixel 6 (oriole, gs101 / Mali-G78) with a 1024x576
+   * landscape panel for desktop use.
    *
    * The identity has to be a real device, and it has to be *this* one.
    * Android engines pick their per-device settings by matching those
@@ -642,12 +639,12 @@ static const struct lunaria_device k_devices[] = {
    * so DisplayMetrics, Display.getRealSize() and AConfiguration all report
    * the surface the app is really given -- which is what an app is entitled
    * to assume, and what a scaled-down window used to break. */
-  { "desktop", "Google", "google", "Pixel 6 Pro", "raven", "raven", "raven",
-    "gs101", "raven", "TQ3A.230901.001", "10750268", "2023-09-01",
-    "Bosch", "LSM6DSO Accelerometer", "LSM6DSO Gyroscope", 33,
+  { "desktop", "Google", "google", "Pixel 6", "oriole", "oriole", "oriole",
+    "gs101", "oriole", "SQ3A.220705.003.A1", "8672226", "2022-07-05",
+    "Bosch", "LSM6DSO Accelerometer", "LSM6DSO Gyroscope", 31,
     576, 1024, 320
   },
-  /* The same Pixel 6 Pro with its own 1440x3120 / 512 dpi panel. */
+  /* Pixel 6 Pro with its own 1440x3120 / 512 dpi panel. */
   { "pixel6pro", "Google", "google", "Pixel 6 Pro", "raven", "raven", "raven",
     "gs101", "raven", "TQ3A.230901.001", "10750268", "2023-09-01",
     "Bosch", "LSM6DSO Accelerometer", "LSM6DSO Gyroscope", 33,
@@ -829,9 +826,8 @@ lunaria_screen(void)
    * stretched it over the window (measured with LUNARIA_DRAW_CENSUS,
    * 2026-09-18: exactly 10% of the surface at both 1024x576 and 1280x720).
    *
-   * Which panel that is, is the device profile's business, not this
-   * function's: the default profile is a real low-resolution phone for
-   * exactly the reason a smaller frame is wanted (see k_devices).
+   * The desktop profile defines a smaller panel for desktop use (see
+   * k_devices).
    * LUNARIA_SCALE, LUNARIA_WIDTH/HEIGHT and LUNARIA_DEVICE_SCREEN_* still
    * name something else for an operator who wants it -- and an operator who
    * does gets the mismatch back, knowingly. */

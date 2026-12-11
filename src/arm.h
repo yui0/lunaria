@@ -367,7 +367,7 @@ inline GuestVA a64_guest_va(BackingOffset backing) {
 inline GuestVA a64_mapping_va(GuestVA va) {
   return va < A64_GUEST_SIZE ? a64_guest_va((BackingOffset)va) : va;
 }
-// A64: real 64-bit guest address space; outside image window, guest VA == host VA.
+// A64: guest VA usually equals host VA outside the image window.
 using A64Mapping = luna_guest_mapping;
 // Sorted by lo; disjoint.
 inline std::vector<A64Mapping> g_a64_maps;
@@ -403,6 +403,7 @@ inline std::atomic<uint64_t> g_a64_unmap_gen{1};
 struct A64RangeCache {
   GuestVA lo = 1, hi = 0;
   uint64_t gen = 0;
+  uint64_t host_bias = 0;
 };
 inline thread_local A64RangeCache t_a64_cache[8];
 /* The span answer depends on where the mapping *ends*, which an insert that
@@ -422,24 +423,26 @@ inline const A64Mapping *a64_find_locked(GuestVA va) {
   return (va >= it->lo && va < it->hi) ? &*it : nullptr;
 }
 
-inline bool a64_mapped(GuestVA va) {
+inline uintptr_t a64_host_address(GuestVA va, size_t len = 1) {
   va = a64_mapping_va(va);
   const uint64_t gen = g_a64_unmap_gen.load(std::memory_order_acquire);
   A64RangeCache &c = t_a64_cache[(va >> 21) & 7u];
-  if (gen == c.gen && va >= c.lo && va < c.hi)
-    return true;
+  if (gen == c.gen && va >= c.lo && va < c.hi && len <= c.hi - va)
+    return (uintptr_t)(va + c.host_bias);
   for (const A64RangeCache &o : t_a64_cache)
-    if (gen == o.gen && va >= o.lo && va < o.hi) {
+    if (gen == o.gen && va >= o.lo && va < o.hi && len <= o.hi - va) {
       c = o;
-      return true;
+      return (uintptr_t)(va + c.host_bias);
     }
   std::shared_lock<std::shared_mutex> lk(g_a64_maps_mu);
   const A64Mapping *m = a64_find_locked(va);
-  if (!m) return false;
-  c.lo  = m->lo;
-  c.hi  = m->hi;
-  c.gen = gen;
-  return true;
+  if (!m) return 0;
+  c = {m->lo, m->hi, gen, m->host_bias};
+  return len <= c.hi - va ? (uintptr_t)(va + c.host_bias) : 0;
+}
+
+inline bool a64_mapped(GuestVA va) {
+  return a64_host_address(va) != 0;
 }
 
 /* Instruction fetch permission is distinct from address validity.  The old
@@ -472,22 +475,6 @@ inline size_t a64_mapped_span(GuestVA va) {
   return (size_t)(m->hi - va);
 }
 
-/* True when [va, va+len) is mapped.  A range inside one mapping that this
- * thread already looked up is answered from the per-thread cache, which only
- * an unmap invalidates (an insert or mprotect never unmaps a byte), so the
- * mmap/mprotect traffic of a heap allocator does not push every host-side
- * access to a high address through the reader lock.  Anything else -- a range
- * that crosses mappings, or a first look -- takes the exact path. */
-inline bool a64_mapped_len(GuestVA va, size_t len) {
-  const GuestVA a = a64_mapping_va(va);
-  const uint64_t gen = g_a64_unmap_gen.load(std::memory_order_acquire);
-  for (const A64RangeCache &c : t_a64_cache)
-    if (gen == c.gen && a >= c.lo && a < c.hi && len <= (size_t)(c.hi - a))
-      return true;
-  if (!a64_mapped(va)) return false;
-  return a64_mapped_span(va) >= len;
-}
-
 /* True when every byte in [va, va+len) has the requested guest permission.
  * The host reserves the whole A64 arena, so host pointer validity is not a
  * substitute for the guest's mmap table.  Walk adjacent entries as Linux
@@ -518,14 +505,16 @@ inline void a64_vma_trace(const char *what, GuestVA lo, GuestVA hi, uint32_t pro
 inline void a64_map_coalesce(GuestVA lo, GuestVA hi);
 inline void a64_map_insert(GuestVA lo, GuestVA hi, uint32_t prot, bool owned,
                            bool file_backed = false, bool shared = false,
-                           unsigned backing_handle = 0, uint64_t backing_offset = 0) {
+                           unsigned backing_handle = 0, uint64_t backing_offset = 0,
+                           uint64_t host_bias = 0) {
   a64_vma_trace("insert", lo, hi, prot);
   std::unique_lock<std::shared_mutex> lk(g_a64_maps_mu);
   auto it = std::lower_bound(g_a64_maps.begin(), g_a64_maps.end(), lo,
   [](const A64Mapping &m, GuestVA v) {
     return m.lo < v;
   });
-  g_a64_maps.insert(it, A64Mapping{lo, hi, prot, owned, file_backed, shared, backing_handle, backing_offset});
+  g_a64_maps.insert(it, A64Mapping{lo, hi, prot, owned, file_backed, shared,
+                                  backing_handle, backing_offset, 0, host_bias});
   a64_map_coalesce(lo, hi);
   a64_maps_bump();
 }
@@ -616,6 +605,7 @@ inline size_t a64_first_ending_above(GuestVA lo) {
 inline bool a64_mapping_mergeable(const A64Mapping &a, const A64Mapping &b) {
   return a.hi == b.lo && a.prot == b.prot && a.owned == b.owned && a.shared == b.shared &&
          !a.file_backed && !b.file_backed && !a.backing_handle && !b.backing_handle &&
+         !a.host_bias && !b.host_bias &&
          a.name_id == b.name_id;
 }
 inline void a64_map_coalesce(GuestVA lo, GuestVA hi) {
@@ -707,8 +697,8 @@ inline int a64_map_set_prot(GuestVA lo, GuestVA hi, uint32_t prot, bool *code_ch
   bool changed = false;
   for (GuestVA cursor = lo; cursor < hi;) {
     const A64Mapping *m = a64_find_locked(cursor);
-    if (!m) {
-      errno = ENOMEM;
+    if (!m || m->host_bias) {
+      errno = m ? EACCES : ENOMEM;
       return -1;
     }
     changed |= m->prot != prot;

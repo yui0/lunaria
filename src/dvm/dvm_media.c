@@ -469,9 +469,7 @@ static bool avcodec_ready(void)
             : dlopen_any(codec_names, 2);
   void *u = dlopen_any(util_names, 2);
   if (!c || !u) {
-    fprintf(stderr, "[media] no libavcodec/libavutil: %s\n"
-                    "[media] AAC and libavcodec H.264 decoding are unavailable\n",
-            luna_os_library_error());
+    fprintf(stderr, "[media] libavcodec backend unavailable: %s\n", luna_os_library_error());
     return false;
   }
 #define AV_SYM(dst, lib, name) \
@@ -515,6 +513,50 @@ static bool avcodec_ready(void)
 static bool avcodec_aac_ready(void)
 {
   return avcodec_ready() && av.find_decoder_by_name("aac");
+}
+
+/* Public FDK AAC decoder ABI. The stream-info prefix is shared by upstream
+ * FDK and compatible providers. RAW accepts MediaCodec's ASC and access units. */
+struct fdk_stream_info { int rate, frame_size, channels; };
+static struct {
+  void *(*open)(int, unsigned);
+  void (*close)(void *);
+  int (*config)(void *, uint8_t **, const unsigned *);
+  int (*fill)(void *, uint8_t **, const unsigned *, unsigned *);
+  int (*decode)(void *, int16_t *, int, unsigned);
+  int (*set)(void *, int, int);
+  const struct fdk_stream_info *(*info)(void *);
+} fdk;
+static pthread_once_t fdk_once = PTHREAD_ONCE_INIT;
+enum { FDK_RAW = 0, FDK_NOT_ENOUGH_BITS = 0x1002, FDK_CLEAR_BUFFER = 0x0603, FDK_CLEAR_HISTORY = 8 };
+
+static void fdk_load(void)
+{
+  static const char *const names[] = {
+    "libfdk-aac.so.2", "libfdk-aac.so", "libfdk-aac.2.dylib", "fdk-aac.dll"
+  };
+  void *library = dlopen_any(names, sizeof names / sizeof *names);
+  if (!library) return;
+#define FDK_SYMBOL(member, name) do { \
+  void *symbol = luna_os_library_symbol(library, "aacDecoder_" name); \
+  if (!symbol) { luna_os_library_close(library); memset(&fdk, 0, sizeof fdk); return; } \
+  _Static_assert(sizeof fdk.member == sizeof symbol, "host function pointer size"); \
+  memcpy(&fdk.member, &symbol, sizeof symbol); \
+} while (0)
+  FDK_SYMBOL(open, "Open");
+  FDK_SYMBOL(close, "Close");
+  FDK_SYMBOL(config, "ConfigRaw");
+  FDK_SYMBOL(fill, "Fill");
+  FDK_SYMBOL(decode, "DecodeFrame");
+  FDK_SYMBOL(set, "SetParam");
+  FDK_SYMBOL(info, "GetStreamInfo");
+#undef FDK_SYMBOL
+}
+
+static bool fdk_ready(void)
+{
+  pthread_once(&fdk_once, fdk_load);
+  return fdk.open != NULL;
 }
 
 /* A device's MediaCodec decodes every H.264 profile a movie is mastered in —
@@ -923,6 +965,8 @@ struct lm_codec {
 
   /* audio */
   void *actx, *aframe;
+  void *fdk_decoder;
+  bool fdk_clear_history;
   int rate, channels;
   int aac_profile, aac_freq_idx, aac_chan_cfg;   /* from csd-0 */
   bool aac_config;
@@ -1007,7 +1051,7 @@ bool lm_codec_supported(const char *mime)
   if (!strcasecmp(mime, "video/hevc")) return avcodec_video_ready("hevc");
   if (is_vp9_mime(mime)) return avcodec_vp9_ready();
   if (is_mpeg4_mime(mime)) return avcodec_video_ready("mpeg4");
-  if (is_aac_mime(mime)) return avcodec_aac_ready();
+  if (is_aac_mime(mime)) return fdk_ready() || avcodec_aac_ready();
   return false;
 }
 
@@ -1015,6 +1059,14 @@ static struct lm_codec *aac_codec_new(void)
 {
   struct lm_codec *c = calloc(1, sizeof *c);
   if (!c) return NULL;
+  if (fdk_ready()) {
+    c->fdk_decoder = fdk.open(FDK_RAW, 1);
+    if (c->fdk_decoder) return c;
+  }
+  if (!avcodec_aac_ready()) {
+    free(c);
+    return NULL;
+  }
   void *codec = av.find_decoder_by_name("aac");
   c->actx = codec ? av.alloc_context3(codec) : NULL;
   c->aframe = c->actx ? av.frame_alloc() : NULL;
@@ -1125,6 +1177,7 @@ void lm_codec_free(struct lm_codec *c)
     av.free(c->actx);
   }
   if (c->aframe) av.frame_free(&c->aframe);
+  if (c->fdk_decoder) fdk.close(c->fdk_decoder);
   if (c->vctx) {
     av.close(c->vctx);
     av.free(c->vctx);
@@ -1578,6 +1631,13 @@ static bool decode_au(struct lm_codec *c, const uint8_t *data, size_t len,
 static void aac_take_config(struct lm_codec *c, const uint8_t *asc, size_t len)
 {
   if (len < 2) return;
+  if (c->fdk_decoder) {
+    uint8_t *data = (uint8_t *)asc;
+    const unsigned size = (unsigned)len;
+    c->aac_config = len <= UINT_MAX && !fdk.config(c->fdk_decoder, &data, &size);
+    if (!c->aac_config) c->error = -1007; /* ERROR_MALFORMED */
+    return;
+  }
   c->aac_profile = (asc[0] >> 3) & 0x1f;              /* audioObjectType */
   c->aac_freq_idx = ((asc[0] & 0x07) << 1) | (asc[1] >> 7);
   c->aac_chan_cfg = (asc[1] >> 3) & 0x0f;
@@ -1636,10 +1696,56 @@ static size_t aac_pack_s16(int fmt, int channels, int nb, uint8_t *const *planes
   }
 }
 
+static bool decode_fdk_aac(struct lm_codec *c, const uint8_t *data, size_t len, int64_t pts_us)
+{
+  struct lm_outbuf *o = free_outbuf(c);
+  if (!o || len > UINT_MAX) return false;
+  enum { PCM_CAPACITY = 4096 * LM_AAC_MAX_CHANNELS };
+  const size_t capacity = PCM_CAPACITY * sizeof(int16_t);
+  if (o->cap < capacity) {
+    uint8_t *pixels = realloc(o->yuv, capacity);
+    if (!pixels) return false;
+    o->yuv = pixels;
+    o->cap = capacity;
+  }
+  uint8_t *input = (uint8_t *)data;
+  const unsigned size = (unsigned)len;
+  unsigned valid = size;
+  int status = fdk.fill(c->fdk_decoder, &input, &size, &valid);
+  if (status || valid) {
+    c->error = -1007;
+    return false;
+  }
+  const unsigned flags = c->fdk_clear_history ? FDK_CLEAR_HISTORY : 0;
+  c->fdk_clear_history = false;
+  status = fdk.decode(c->fdk_decoder, (int16_t *)o->yuv, PCM_CAPACITY, flags);
+  if (status == FDK_NOT_ENOUGH_BITS) return true;
+  const struct fdk_stream_info *info = fdk.info(c->fdk_decoder);
+  if (status || !info || info->rate <= 0 || info->frame_size <= 0 || info->frame_size > 4096 ||
+      info->channels <= 0 || info->channels > LM_AAC_MAX_CHANNELS) {
+    c->error = -1007;
+    return false;
+  }
+  o->len = (size_t)info->frame_size * info->channels * sizeof(int16_t);
+  o->w = o->h = 0;
+  o->pts_us = pts_us;
+  o->flags = 0;
+  o->sequence = ++c->output_sequence;
+  o->ready = true;
+  if (c->rate != info->rate || c->channels != info->channels) {
+    fprintf(stderr, "[media] FDK AAC %d Hz, %d channel(s)\n", info->rate, info->channels);
+    c->announced_format = false;
+  }
+  c->rate = info->rate;
+  c->channels = info->channels;
+  return true;
+}
+
 static bool decode_aac(struct lm_codec *c, const uint8_t *data, size_t len,
                        int64_t pts_us)
 {
   if (!c->aac_config || !len) return true;
+  if (c->fdk_decoder) return decode_fdk_aac(c, data, len, pts_us);
 
   /* One ADTS frame: header + payload, in a buffer libavcodec may read a
    * little past (it wants FF_INPUT_BUFFER_PADDING_SIZE of slack). */
@@ -1824,6 +1930,10 @@ void lm_codec_flush(struct lm_codec *c)
   if (c->vctx) pthread_mutex_lock(&c->mu);
   codec_flush_locked(c);
   if(c->actx) av.flush_buffers(c->actx);
+  if (c->fdk_decoder) {
+    (void)fdk.set(c->fdk_decoder, FDK_CLEAR_BUFFER, 1);
+    c->fdk_clear_history = true;
+  }
   if (c->vctx) pthread_mutex_unlock(&c->mu);
 }
 
