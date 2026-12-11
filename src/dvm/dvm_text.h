@@ -2197,6 +2197,29 @@ static bool static_layout_ellipsize(struct dvm *vm,struct textview_layout *layou
   for(size_t i=0; i<layout->count; ++i) layout->widest=fmaxf(layout->widest,layout->lines[i].run.width*layout->scale);
   return true;
 }
+/* A ReplacementSpan draws itself in place of its text, so a layout asks it
+ * for its size while measuring (StaticLayout does so through
+ * MeasuredParagraph).  Compose's placeholder spans take their width and height
+ * from this call and refuse to answer until it has happened.  Only the call
+ * is made here: the shaper lays the replaced characters out as text. */
+static bool layout_measure_replacements(struct dvm *vm,dvm_ref source,dvm_ref paint,int start,int end)
+{
+  struct dvm_object *so=dvm__obj(vm,source);
+  if(!so || !so->cls || !dvm_jni_class_assignable(so->cls->name,"android/text/Spanned")) return true;
+  dvm_ref spans=0;
+  if(!span_recipients(vm,source,start,end,"android/text/style/ReplacementSpan",&spans)) return false;
+  for(uint32_t i=0; i<dvm_array_length(vm,spans); ++i) {
+    dvm_ref span=((dvm_ref *)dvm_array_data(vm,spans))[i];
+    union dvm_value from= {0},to= {0},ignored= {0};
+    union dvm_value at[]= {{.l=span}};
+    dvm_ref metrics=dvm_new_object(vm,dvm_find_class(vm,"android/graphics/Paint$FontMetricsInt"));
+    if(!metrics || !am_vcall(vm,source,"getSpanStart","(Ljava/lang/Object;)I",at,1,&from) ||
+        !am_vcall(vm,source,"getSpanEnd","(Ljava/lang/Object;)I",at,1,&to)) return false;
+    union dvm_value args[]= {{.l=paint},{.l=source},{.i=from.i<start ? start : from.i},{.i=to.i>end ? end : to.i},{.l=metrics}};
+    if(!am_vcall(vm,span,"getSize","(Landroid/graphics/Paint;Ljava/lang/CharSequence;IILandroid/graphics/Paint$FontMetricsInt;)I",args,5,&ignored)) return false;
+  }
+  return true;
+}
 static bool static_layout_build(struct dvm *vm,dvm_ref self,
                                 dvm_ref result,union dvm_value *out)
 {
@@ -2267,6 +2290,10 @@ static bool static_layout_build(struct dvm *vm,dvm_ref self,
     .single=result && ui_is_a(vm,result,"android/text/BoringLayout"),.ellipsized_width=width,
                                                                                                                                                                                                     .bold=(flags.i&32) || (face.l && (rt_get_int(vm,face.l,"style")&1))
   };
+  if(!layout_measure_replacements(vm,source.l,paint.l,start,end)) {
+    textview_layout_destroy(layout);
+    return false;
+  }
   if(max && !textview_layout_build(vm,layout)) {
     textview_layout_destroy(layout);
     return false;

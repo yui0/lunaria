@@ -60,6 +60,8 @@ static RunCodeCallbacks GenRunCodeCallbacks(A64::UserCallbacks* cb, CodePtr (*Lo
         std::make_unique<ArgCallback>(Devirtualize<&A64::UserCallbacks::AddTicks>(cb)),
         std::make_unique<ArgCallback>(Devirtualize<&A64::UserCallbacks::GetTicksRemaining>(cb)),
         conf.enable_cycle_counting,
+        // Identity fastmem reserves r13 but has no base address to hold there.
+        conf.fastmem_pointer == 0 && conf.HasOptimization(OptimizationFlag::ReturnStackBuffer),
     };
 }
 
@@ -68,7 +70,7 @@ static std::function<void(BlockOfCode&)> GenRCP(const A64::UserConfig& conf) {
         if (conf.page_table) {
             code.mov(code.r14, mcl::bit_cast<u64>(conf.page_table));
         }
-        if (conf.fastmem_pointer) {
+        if (conf.fastmem_pointer.value_or(0)) {
             code.mov(code.r13, *conf.fastmem_pointer);
         }
     };
@@ -109,7 +111,10 @@ public:
             const u32 new_rsb_ptr = (jit_state.rsb_ptr - 1) & A64JitState::RSBPtrMask;
             if (jit_state.GetUniqueHash() == jit_state.rsb_location_descriptors[new_rsb_ptr]) {
                 jit_state.rsb_ptr = new_rsb_ptr;
-                return reinterpret_cast<CodePtr>(jit_state.rsb_codeptrs[new_rsb_ptr]);
+                const auto target = reinterpret_cast<CodePtr>(jit_state.rsb_codeptrs[new_rsb_ptr]);
+                if (!emitter.IsUnlinkedRSBTarget(target)) {
+                    return target;
+                }
             }
 
             return GetCurrentBlock();

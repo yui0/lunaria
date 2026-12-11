@@ -390,7 +390,6 @@ static bool elf_preload_needed(const char *path, const char *dir,
       if (sys) {
         char cand[PATH_MAX];
         if (a64_platform_image_path(cand, sizeof cand, sys, needed[i])) {
-          printf("preloading arm64 platform library: %s\n", cand);
           if (arm_exec_link_library(cand) < 0)
             warnx("failed to load platform library %s", cand);
         }
@@ -398,7 +397,6 @@ static bool elf_preload_needed(const char *path, const char *dir,
       continue;
     }
     if (!elf_preload_needed(dep_path, dir, seen, seen_n, elf64)) return false;
-    printf("loading ELF%u DT_NEEDED: %s\n", elf64 ? 64u : 32u, dep_path);
     if (arm_exec_link_library(dep_path) < 0) {
       warnx("failed to load ELF dependency %s", dep_path);
       return false;
@@ -526,6 +524,46 @@ static void touch_fifo_line(const char *line, int frame_count)
       if(!activity_forward_key(code))arm_exec_android_key(code);
       fprintf(stderr, "[loader] TOUCH_FIFO key %d frame %d\n", code, frame_count);
     }
+    return;
+  }
+  /* "shot [-ui] [path]": a screenshot of the window as it looks (emulator UI included), written to
+   * path, or to the default place when none is given.  What F12 does, for a script.  -ui takes the
+   * picture in the component process that has a window of its own (the Google sign-in screen is one,
+   * apart from the game's): it finds the request in "<fifo>.ui-shot", whose text is the path. */
+  if (!strncmp(line, "shot", 4) && (line[4] == '\0' || line[4] == ' ' || line[4] == '\n')) {
+    char path[512] = "";
+    const char *arg = line + 4;
+    while (*arg == ' ') ++arg;
+    const bool ui = !strncmp(arg, "-ui", 3) && (arg[3] == '\0' || arg[3] == ' ');
+    if (ui) arg += 3;
+    while (*arg == ' ') ++arg;
+    snprintf(path, sizeof path, "%s", arg);
+    path[strcspn(path, "\r\n")] = '\0';
+    if (ui) {
+      const char *trigger = getenv("LUNARIA_UI_SHOT_TRIGGER");
+      FILE *f = trigger ? luna_file_fopen(trigger, "wb") : NULL;
+      if (f) {
+        fprintf(f, "%s", path);
+        fclose(f);
+      }
+      fprintf(stderr, "[loader] TOUCH_FIFO shot -ui %s frame %d%s\n", path[0] ? path : "(default)", frame_count,
+              f ? "" : " (no trigger file)");
+      return;
+    }
+    arm_exec_request_screenshot(path[0] ? path : NULL);
+    fprintf(stderr, "[loader] TOUCH_FIFO shot %s frame %d\n", path[0] ? path : "(default)", frame_count);
+    return;
+  }
+  /* "tap -ui x,y": a tap, in the pixels of the component process that has a window of its own, at x,y.
+   * The coordinates go to that process through "<fifo>.ui-tap" untouched: they are not the game's. */
+  if (!strncmp(line, "tap -ui ", 8)) {
+    const char *trigger = getenv("LUNARIA_UI_TAP_TRIGGER");
+    FILE *f = trigger ? luna_file_fopen(trigger, "wb") : NULL;
+    if (f) {
+      fprintf(f, "%s", line + 8);
+      fclose(f);
+    }
+    fprintf(stderr, "[loader] TOUCH_FIFO tap -ui %s frame %d%s", line + 8, frame_count, f ? "\n" : " (no trigger file)\n");
     return;
   }
   /* "text <chars>" types into the on-screen field the way the host keyboard does
@@ -1372,8 +1410,9 @@ static int activity_route(const char *package,const unsigned char *message,size_
 {
   const unsigned char *body=NULL; size_t length=0;
   if(binder_route_body(message,size,&body,&length) || length<16)return -EINVAL;
-  size_t cn=binder_route_u32(body),pn=binder_route_u32(body+12);
-  if(!cn || cn>511 || cn>length-16 || pn!=length-16-cn || memchr(body+16,0,cn))return -EINVAL;
+  /* body: component length, token, calling-activity class length, intent length, then the three. */
+  size_t cn=binder_route_u32(body),kn=binder_route_u32(body+8),pn=binder_route_u32(body+12);
+  if(!cn || cn>511 || kn>255 || cn+kn>length-16 || pn!=length-16-cn-kn || memchr(body+16,0,cn))return -EINVAL;
   char component[512]; memcpy(component,body+16,cn); component[cn]=0;
   struct lunaria_android_package record;
   if(!lunaria_android_package_find(package,&record))return -ENOENT;
@@ -2956,6 +2995,20 @@ main(int argc, const char *argv[])
    * "loading module" and dependency messages at the end of the file. */
   setvbuf(stdout, NULL, _IOLBF, 0);
   luna_os_tune_allocator();
+  {
+    /* The first process names itself, so that the component processes it starts can tell they are not it. */
+    char main_pid[32];
+    snprintf(main_pid, sizeof main_pid, "%d", (int)getpid());
+    luna_os_setenv("LUNARIA_MAIN_PID", main_pid, 0);
+    /* The component processes do not read the touch FIFO (they would take the taps), but they do
+     * watch this file for "shot -ui". */
+    const char *fifo = getenv("LUNARIA_TOUCH_FIFO");
+    char trigger[600];
+    if (fifo && *fifo && snprintf(trigger, sizeof trigger, "%s.ui-shot", fifo) < (int)sizeof trigger)
+      luna_os_setenv("LUNARIA_UI_SHOT_TRIGGER", trigger, 0);
+    if (fifo && *fifo && snprintf(trigger, sizeof trigger, "%s.ui-tap", fifo) < (int)sizeof trigger)
+      luna_os_setenv("LUNARIA_UI_TAP_TRIGGER", trigger, 0);
+  }
 #ifndef _WIN32
   signal(SIGABRT, host_abort_report);
   /* Register before selecting a launch path, including DEX/NativeActivity. */

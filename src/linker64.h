@@ -58,6 +58,10 @@ typedef void *(*ln64_ptr_fn)(uint32_t off, size_t len, void *user);
 
 void ln64_init(ln64_ptr_fn ptr, void *user);
 
+/* AArch64 image placement. A zero request takes the next available base. */
+uint32_t ln64_reserve_image(uint64_t requested, uint32_t span,
+                            uint32_t floor, uint32_t limit);
+
 /* Legacy native-entry index, separate from Android's scoped ELF lookup.
  * Names and addresses stay in the index for the lifetime of the process. */
 enum ln64_export_abi {

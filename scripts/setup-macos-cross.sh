@@ -1,6 +1,10 @@
 # Sourced by dist-cross-macos.sh. Install missing host tools and cache the
 # target SDK, signer and static OpenSSL separately from native dependencies.
-cache=${MAC_CROSS_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/lunaria/macos-arm64}
+# Target CPU of the Mach-O we build: arm64 (Apple Silicon) or x86_64 (Intel Mac).
+target_arch=${MAC_TARGET_ARCH:-arm64}
+case $target_arch in arm64|x86_64) ;; *) fail "unsupported MAC_TARGET_ARCH=$target_arch (arm64|x86_64)";; esac
+cache_root=${XDG_CACHE_HOME:-$HOME/.cache}/lunaria
+cache=${MAC_CROSS_CACHE:-$cache_root/macos-$target_arch}
 mkdir -p "$cache"
 cache=$(realpath "$cache")
 exec {setup_lock}>"$cache/setup.lock"
@@ -104,10 +108,10 @@ if ! command -v "${MAC_CC:-oa64-clang}" >/dev/null && [[ -z ${MAC_CC:-} ]]; then
     fi
     [[ -n $mac_linker ]] || fail "missing macOS linker ld64.lld (checked PATH, /usr/lib/llvm-*/bin, versioned ld64.lld-N)"
     for driver in clang clang++; do
-        wrapper="$host_bin/arm64-macos-$driver"
+        wrapper="$host_bin/$target_arch-macos-$driver"
         cat >"$tmp/compiler" <<WRAPPER
 #!/bin/sh
-exec "$clang_dir/$driver" --target=arm64-apple-darwin -isysroot "\$SDKROOT" -mmacosx-version-min=13.0 -fuse-ld=lld --ld-path="$mac_linker" -Wno-unused-command-line-argument "\$@" ${no_lto:-}
+exec "$clang_dir/$driver" --target=$target_arch-apple-darwin -isysroot "\$SDKROOT" -mmacosx-version-min=13.0 -fuse-ld=lld --ld-path="$mac_linker" -Wno-unused-command-line-argument "\$@" ${no_lto:-}
 WRAPPER
         chmod +x "$tmp/compiler"
         mv "$tmp/compiler" "$wrapper"
@@ -115,12 +119,12 @@ WRAPPER
     # Objects/archives from a different compiler (LTO bitcode!) must not be reused.
     stamp="$clang_path|$mac_linker|$clang_major|$no_lto"
     if [[ $(cat "$cache/toolchain.stamp" 2>/dev/null) != "$stamp" ]]; then
-        rm -rf /tmp/lunaria-dist-build/macos-arm64
+        rm -rf "/tmp/lunaria-dist-build/macos-$target_arch"
         printf '%s' "$stamp" >"$cache/toolchain.stamp"
     fi
     echo "macOS cross toolchain: $clang_path + $mac_linker${no_lto:+ (no LTO)}" >&2
-    MAC_CC="$host_bin/arm64-macos-clang"
-    MAC_CXX=${MAC_CXX:-$host_bin/arm64-macos-clang++}
+    MAC_CC="$host_bin/$target_arch-macos-clang"
+    MAC_CXX=${MAC_CXX:-$host_bin/$target_arch-macos-clang++}
     # LLVM selects the cctools-compatible interface from argv[0].
     ln -sfn "$(command -v llvm-objdump)" "$host_bin/llvm-otool"
     ln -sfn "$(command -v llvm-objcopy)" "$host_bin/llvm-install-name-tool"
@@ -131,7 +135,7 @@ fi
 
 if [[ -z ${SDKROOT:-} ]]; then
     for sdk in "$HOME/osxcross/target/SDK"/MacOSX*.sdk /opt/osxcross/target/SDK/MacOSX*.sdk \
-        /usr/local/osxcross/SDK/MacOSX*.sdk "$cache/MacOSX15.5.sdk"; do
+        /usr/local/osxcross/SDK/MacOSX*.sdk "$cache/MacOSX15.5.sdk" "$cache_root/macos-arm64/MacOSX15.5.sdk" "$cache_root/macos-x86_64/MacOSX15.5.sdk"; do
         [[ -s "$sdk/usr/lib/libz.tbd" ]] && { SDKROOT=$sdk; break; }
     done
     if [[ -z ${SDKROOT:-} ]]; then
@@ -172,7 +176,7 @@ if [[ -z ${MAC_OPENSSL:-} ]]; then
             cd "$tmp/openssl-$version"
             export CC=${MAC_CC:-oa64-clang} AR=${MAC_AR:-llvm-ar}
             export RANLIB=${MAC_RANLIB:-llvm-ranlib} MACOSX_DEPLOYMENT_TARGET=13.0
-            ./Configure darwin64-arm64-cc no-shared no-tests no-module --prefix="$MAC_OPENSSL" --libdir=lib
+            ./Configure darwin64-$target_arch-cc no-shared no-tests no-module --prefix="$MAC_OPENSSL" --libdir=lib
             make -j"${JOBS:-4}" build_libs
             make install_dev DESTDIR="$tmp/stage"
         )
@@ -212,7 +216,7 @@ if [[ ! -x "$host_bin/mig" || ! -x "$host_bin/migcom" ]]; then
 #!/bin/sh
 # Minimal Linux `mig`: mig [-arch A] [-user F] [-header F] [-server F] [-sheader F] file.defs
 set -eu
-arch=arm64 flags=
+arch=${MAC_TARGET_ARCH:-arm64} flags=
 while [ $# -gt 1 ]; do
     case $1 in
         -arch) arch=$2; shift 2 ;;

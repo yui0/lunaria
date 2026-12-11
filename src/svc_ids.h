@@ -2158,6 +2158,7 @@ enum SvcId : uint32_t {
   SVC_UE_KNOWNMISSING_NOTE,
   SVC_UE_TCHAR_TO_UTF8,
   SVC_UE_MULTIFIND_CHAIN,
+  SVC_GL_MaxShaderCompilerThreadsKHR,
   SVC_TRAMP_TOTAL,
 };
 

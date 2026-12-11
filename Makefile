@@ -179,7 +179,7 @@ HOST_TEST_RPATH   = -Wl,-rpath,@loader_path/../.deps/lib
 LUNARIA_LIBDIRS   = -L.
 
 OPENH264_SO      ?= runtime/libopenh264.dylib
-OPENH264_ARCH    ?= mac-arm64
+OPENH264_ARCH    ?= mac-$(if $(filter x86_64,$(or $(MAC_TARGET_ARCH),$(shell uname -m))),x64,arm64)
 OPENH264_URL      = https://ciscobinary.openh264.org/libopenh264-$(OPENH264_VERSION)-$(OPENH264_ARCH).dylib.bz2
 PTHREAD_SRC       = src/lib/stub.c
 PTHREAD_CPPFLAGS  = -DLUNARIA_STUB_SVC_RUNTIME
@@ -1293,10 +1293,10 @@ $(BUILD_DIR)/overlay_image_source_test: test/overlay_image_source_test.c src/lun
 overlay-image-source-test: $(BUILD_DIR)/overlay_image_source_test
 	$(BUILD_DIR)/overlay_image_source_test
 
-test/test_http_chunked: test/http_chunked_test.c src/dvm/dvm_net.c src/dvm/dvm_net.h src/lunaria_os.h
+test/test_http_chunked: test/http_chunked_test.c src/dvm/dvm_net.c src/dvm/dvm_net.h src/lunaria_os.h $(BUILD_DIR)/luna_host.o
 	$(CC) -std=c11 -O2 -g -Wall -Wextra -D_GNU_SOURCE -Isrc \
-	    test/http_chunked_test.c src/dvm/dvm_net.c \
-	    $(HOST_CRYPTO_LIBS) -lpthread -o $@
+	    test/http_chunked_test.c src/dvm/dvm_net.c $(BUILD_DIR)/luna_host.o \
+	    $(HOST_GL_LIBS) $(HOST_CRYPTO_LIBS) -lpthread -o $@
 
 http-chunked-test: test/test_http_chunked
 	./test/test_http_chunked
@@ -2372,7 +2372,7 @@ DYNARMIC_ZYC_LIB = $(DYNARMIC_BUILD)/externals/zydis/zycore/libZycore.a
 DYNARMIC_SOURCES := $(shell find $(DYNARMIC_DIR)/src \
 	$(DYNARMIC_DIR)/externals/mcl/include \
 	$(DYNARMIC_DIR)/externals/mcl/src \
-	-type f \( -name '*.cpp' -o -name '*.h' -o -name '*.hpp' \
+	-type f \( -name '*.c' -o -name '*.cpp' -o -name '*.h' -o -name '*.hpp' \
 	            -o -name '*.inc' \) 2>/dev/null)
 
 DYNARMIC_INCS = \
@@ -2916,7 +2916,7 @@ test/test_arsc_bag: test/arsc_bag_test.c src/arm_exec.h
 # The same scope tests cover both ELF classes and both dynamic hash formats.
 .PHONY: linker-scope-test
 linker-scope-test:
-	$(CC) -std=c11 -Wall -Wextra -Werror test/linker_scope_test.c src/linker64.c -o /tmp/lunaria-linker-scope-test
+	$(CC) -std=c11 -Wall -Wextra -Werror -pthread test/linker_scope_test.c src/linker64.c -o /tmp/lunaria-linker-scope-test
 	/tmp/lunaria-linker-scope-test
 
 # ARM32 runs the same dlopen suite and constructor-order fixture as ARM64.
@@ -3499,8 +3499,8 @@ sax-test: test/test_dvm
 	./test/test_dvm --sax-test
 
 .PHONY: http-transport-test
-$(BUILD_DIR)/test_http_transport: test/http_transport_test.c src/dvm/dvm_net.c src/dvm/dvm_net.h $(LUNA_OS_OBJ)
-	$(CC) -std=c11 -O1 -g -Wall -Wextra -D_GNU_SOURCE $(CPPFLAGS) -Isrc test/http_transport_test.c src/dvm/dvm_net.c $(LUNA_OS_OBJ) $(HOST_WINDOW_LIBS) $(HOST_AUDIO_LIBS) $(HOST_CRYPTO_LIBS) -lpthread -o $@
+$(BUILD_DIR)/test_http_transport: test/http_transport_test.c src/dvm/dvm_net.c src/dvm/dvm_net.h $(LUNA_OS_OBJ) $(BUILD_DIR)/luna_host.o
+	$(CC) -std=c11 -O1 -g -Wall -Wextra -D_GNU_SOURCE $(CPPFLAGS) -Isrc test/http_transport_test.c src/dvm/dvm_net.c $(LUNA_OS_OBJ) $(BUILD_DIR)/luna_host.o $(HOST_WINDOW_LIBS) $(HOST_AUDIO_LIBS) $(HOST_GL_LIBS) $(HOST_CRYPTO_LIBS) -lpthread -o $@
 http-transport-test: $(BUILD_DIR)/test_http_transport
 	$(BUILD_DIR)/test_http_transport
 

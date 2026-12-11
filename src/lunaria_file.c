@@ -394,11 +394,11 @@ static int sym_parent_permission(const char *path,int mode)
   else *slash=0;
   return sym_permission(parent,mode,1);
 }
-static int sym_open_permission(const char *path,int flags)
+static int sym_open_permission(const char *path,int flags,luna_file_info *resolved)
 {
   if (!inode_mapper) return 0;
   luna_file_info info;
-  if (luna_file_infoat(LUNA_AT_FDCWD,path,&info,0)) {
+  if (!resolved && luna_file_infoat(LUNA_AT_FDCWD,path,&info,0)) {
     if (errno==ENOENT && (flags&O_CREAT)) return sym_parent_permission(path,3);
     return -1;
   }
@@ -412,7 +412,7 @@ static int sym_open_permission(const char *path,int flags)
   int access=flags&O_ACCMODE;
   int required=(access==O_WRONLY ? 0 : 4) |
                (access==O_RDONLY && !(flags&O_TRUNC) ? 0 : 2);
-  return sym_check_permission(path,required,&info);
+  return sym_check_permission(path,required,resolved ? resolved : &info);
 }
 static int sym_owner_permission(const char *path)
 {
@@ -499,6 +499,9 @@ static int sym_text(const char *metadata,char *target,size_t cap)
  * removes a link, and by the time limit for a change made behind our back. */
 static int sym_dir_has_no_links(const char *path)
 {
+  /* A mutation invalidates the verdict on exit. Probe the one metadata name
+   * instead of scanning a directory again for each rename or unlink. */
+  if (verdict_dirty) return 0;
   const char *slash=strrchr(path,'/');
   if (!slash || slash==path || (size_t)(slash-path)>=SYM_PATH) return 0;
   char dirpath[SYM_PATH];
@@ -647,7 +650,10 @@ done:
   sym_leave();
   return result;
 }
-static int sym_resolve(const char *path,char *out,size_t cap,int follow)
+/* Return 1 if the lookup that resolved the path also supplies the requested
+ * stat, 0 if only the path is ready, and -1 on error. */
+static int sym_resolve_info(const char *path,char *out,size_t cap,int follow,
+                            luna_file_info *info,int flags)
 {
   if (!path) {
     errno=EFAULT;
@@ -660,7 +666,8 @@ static int sym_resolve(const char *path,char *out,size_t cap,int follow)
   /* Ordinary existing paths need no component walk or metadata file reads. */
   luna_file_info existing;
   if (!strstr(path,".sym.") && !strstr(path,".sym-stage-") &&
-      !luna_file_infoat(LUNA_AT_FDCWD,path,&existing,LUNA_AT_NOFOLLOW)) {
+      !luna_file_infoat(LUNA_AT_FDCWD,path,&existing,
+                        LUNA_AT_NOFOLLOW | (flags & LUNA_AT_NO_AUTOMOUNT))) {
     if (inode_mapper) {
       char prefix[SYM_PATH];
       if (sym_copy(prefix,sizeof prefix,path)) return -1;
@@ -671,7 +678,18 @@ static int sym_resolve(const char *path,char *out,size_t cap,int follow)
           if (r) return -1;
         }
     }
-    return sym_copy(out,cap,path);
+    if (sym_copy(out,cap,path)) return -1;
+    /* A native link still needs a following lookup. On Windows a reparse
+     * point can also be reported as a directory (for example, a junction). */
+    int matches=!follow;
+#ifndef _WIN32
+    matches=matches || !S_ISLNK(existing.mode);
+#endif
+    if (info && matches) {
+      *info=existing;
+      return 1;
+    }
+    return 0;
   }
   char work[SYM_PATH];
   if (sym_copy(work,sizeof work,path)) return -1;
@@ -740,6 +758,10 @@ restart:
     if (!work[i]) break;
   }
   return sym_copy(out,cap,work);
+}
+static int sym_resolve(const char *path,char *out,size_t cap,int follow)
+{
+  return sym_resolve_info(path,out,cap,follow,NULL,0);
 }
 int luna_symlink_resolve(const char *path,char *out,size_t cap,int follow)
 {
@@ -947,10 +969,14 @@ int luna_symlink_openat(int fd,const char *path,int flags,unsigned mode)
   char absolute[SYM_PATH],actual[SYM_PATH],metadata[SYM_PATH],target[SYM_PATH];
   int r=-1;
   int nofollow=(flags&LUNA_FILE_NOFOLLOW) || ((flags&O_CREAT)&&(flags&O_EXCL));
-  if (!sym_at(fd,path,absolute) && !sym_resolve(absolute,actual,sizeof actual,!nofollow)) {
+  luna_file_info info;
+  int resolved=sym_at(fd,path,absolute);
+  if (!resolved)
+    resolved=sym_resolve_info(absolute,actual,sizeof actual,!nofollow,nofollow ? NULL : &info,0);
+  if (resolved>=0) {
     int link=nofollow ? sym_probe(actual,metadata,target) : 0;
     if (link==1) errno=(flags&O_CREAT)&&(flags&O_EXCL) ? EEXIST : ELOOP;
-    else if (!link && !sym_open_permission(actual,flags)) r=luna_file_open(actual,flags,mode);
+    else if (!link && !sym_open_permission(actual,flags,resolved ? &info : NULL)) r=luna_file_open(actual,flags,mode);
   }
   sym_leave();
   return r;
@@ -965,14 +991,16 @@ FILE *luna_symlink_fopen(const char *path,const char *mode)
   char actual[SYM_PATH],metadata[SYM_PATH],target[SYM_PATH];
   FILE *r=NULL;
   int exclusive=mode && strchr(mode,'x');
-  if (!sym_resolve(path,actual,sizeof actual,!exclusive)) {
+  luna_file_info info;
+  int resolved=sym_resolve_info(path,actual,sizeof actual,!exclusive,exclusive ? NULL : &info,0);
+  if (resolved>=0) {
     int link=exclusive ? sym_probe(actual,metadata,target) : 0;
     int flags=mode && *mode=='r' ? O_RDONLY : O_WRONLY|O_CREAT;
     if (mode && strchr(mode,'+')) flags=(flags&~O_ACCMODE)|O_RDWR;
     if (mode && *mode=='w') flags|=O_TRUNC;
     if (exclusive) flags|=O_EXCL;
     if (link==1) errno=EEXIST;
-    else if (!link && !sym_open_permission(actual,flags)) r=luna_file_fopen(actual,mode);
+    else if (!link && !sym_open_permission(actual,flags,resolved ? &info : NULL)) r=luna_file_fopen(actual,mode);
   }
   sym_leave();
   return r;
@@ -1016,7 +1044,11 @@ int luna_symlink_infoat(int fd,const char *path,luna_file_info *info,int flags)
   sym_enter();
   char absolute[SYM_PATH],actual[SYM_PATH],metadata[SYM_PATH],target[SYM_PATH];
   int r=-1;
-  if (!sym_at(fd,path,absolute) && !sym_resolve(absolute,actual,sizeof actual,!(flags&LUNA_AT_NOFOLLOW))) {
+  int resolved=sym_at(fd,path,absolute);
+  if (!resolved)
+    resolved=sym_resolve_info(absolute,actual,sizeof actual,!(flags&LUNA_AT_NOFOLLOW),info,flags);
+  if (resolved==1) r=0;
+  else if (!resolved) {
     int link=flags&LUNA_AT_NOFOLLOW ? sym_probe(actual,metadata,target) : 0;
     if (link==1) {
       r=luna_file_infoat(LUNA_AT_FDCWD,metadata,info,LUNA_AT_NOFOLLOW);

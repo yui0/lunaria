@@ -405,6 +405,11 @@ bool luna_path_append(luna_path *path,const luna_path *other,const float *matrix
 bool luna_path_transform(luna_path *path,const float matrix[9]);
 bool luna_path_arc(luna_path *path,const float rect[4],float start,float sweep,bool move);
 bool luna_path_round_rect(luna_path *path,const float rect[4],const float radii[8],bool counterclockwise);
+/* The path as Skia stores it: verbs in drawing order (0 move, 4 cubic, 5 close) and the
+ * x,y points they consume.  A luna_path keeps cubics only, so a line comes back as the
+ * cubic that draws the same stroke.  The caller frees both arrays. */
+bool luna_path_skia_export(const luna_path *path,float **points,size_t *npoints,
+                           unsigned char **verbs,size_t *nverbs);
 bool luna_path_parse(luna_path *path,const char *data);
 bool luna_path_trim(luna_path *out,const luna_path *path,float start,float end,float offset);
 void luna_path_bounds(const luna_path *path,float bounds[4]);

@@ -328,6 +328,9 @@ void BlockOfCode::GenRunCode(std::function<void(BlockOfCode&)> rcp) {
     }
 
     rcp(*this);
+    if (HasRegisterRSB()) {
+        mov(r13d, dword[r15 + jsi.offsetof_rsb_ptr]);
+    }
 
     cmp(dword[r15 + jsi.offsetof_halt_reason], 0);
     jne(return_to_caller_mxcsr_already_exited, T_NEAR);
@@ -348,6 +351,9 @@ void BlockOfCode::GenRunCode(std::function<void(BlockOfCode&)> rcp) {
     }
 
     rcp(*this);
+    if (HasRegisterRSB()) {
+        mov(r13d, dword[r15 + jsi.offsetof_rsb_ptr]);
+    }
 
     cmp(dword[r15 + jsi.offsetof_halt_reason], 0);
     jne(return_to_caller_mxcsr_already_exited, T_NEAR);
@@ -394,6 +400,9 @@ void BlockOfCode::GenRunCode(std::function<void(BlockOfCode&)> rcp) {
     return_from_run_code[MXCSR_ALREADY_EXITED | FORCE_RETURN] = getCurr<const void*>();
     L(return_to_caller_mxcsr_already_exited);
 
+    if (HasRegisterRSB()) {
+        mov(dword[r15 + jsi.offsetof_rsb_ptr], r13d);
+    }
     if (cb.enable_cycle_counting) {
         cb.AddTicks->EmitCall(*this, [this](RegList param) {
             mov(param[0], qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_to_run)]);

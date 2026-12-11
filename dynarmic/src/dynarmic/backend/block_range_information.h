@@ -25,7 +25,7 @@ public:
     tsl::robin_set<IR::LocationDescriptor> InvalidateRanges(const boost::icl::interval_set<ProgramCounterType>& ranges);
 
 private:
-    dynarmic_block_range_node* block_ranges = nullptr;
+    dynarmic_block_range_index block_ranges{};
 };
 
 }  // namespace Dynarmic::Backend

@@ -2570,32 +2570,26 @@ static bool shader_matrix(struct dvm *vm,dvm_ref self,const union dvm_value *arg
 static void shader_gradient_destroy(void *data) {
   vector_gradient_free(data);
 }
-static bool linear_gradient_init(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
+/* Installs a gradient's stops and takes ownership of `g`.  The colours are
+ * either an int[] with optional positions, or the two ints c0 and c1. */
+static bool gradient_init(struct dvm *vm,dvm_ref self,struct vector_gradient *g,int type,int tile,
+                          bool array,bool wide,const union dvm_value *colors_in,dvm_ref positions_in)
 {
-  (void)nargs;
-  struct vector_gradient *g=calloc(1,sizeof *g);
-  if(!g) {
-    dvm__throw(vm,"java/lang/OutOfMemoryError","LinearGradient");
-    return false;
-  }
-  g->x0=ARG(0).f;
-  g->y0=ARG(1).f;
-  g->x1=ARG(2).f;
-  g->y1=ARG(3).f;
-  bool array=strstr(dvm__builtin_method()->sig,"[I")!=NULL;
-  uint32_t count=array ? dvm_array_length(vm,ARG(4).l) : 2;
-  dvm_ref mode=ARG(6).l;
-  if(!mode || count<2 || (array && ARG(5).l && dvm_array_length(vm,ARG(5).l)!=count)) {
+  const uint32_t count=array ? dvm_array_length(vm,colors_in[0].l) : 2;
+  if(count<2 || (array && positions_in && dvm_array_length(vm,positions_in)!=count)) {
     free(g);
-    dvm__throw(vm,!mode ? "java/lang/NullPointerException" : "java/lang/IllegalArgumentException","gradient colors, positions or tile mode");
+    dvm__throw(vm,"java/lang/IllegalArgumentException","gradient colors or positions");
     return false;
   }
-  g->tile=path_enum_ordinal(vm,mode);
-  const uint32_t *colors=array ? dvm_array_data(vm,ARG(4).l) : NULL;
-  const float *positions=array && ARG(5).l ? dvm_array_data(vm,ARG(5).l) : NULL;
+  g->type=type;
+  g->tile=tile;
+  const void *colors=array ? dvm_array_data(vm,colors_in[0].l) : NULL;
+  const float *positions=positions_in ? dvm_array_data(vm,positions_in) : NULL;
   for(uint32_t i=0; i<count; ++i) {
-    uint32_t color=array ? colors[i] : args[4+i].u;
-    float position=positions ? positions[i] : (float)i/(float)(count-1);
+    /* Two-colour forms hold a long in a slot of its own, so they are one wide each. */
+    const uint32_t color=wide ? color_long_to_argb(array ? ((const uint64_t *)colors)[i] : colors_in[i].j)
+                         : array ? ((const uint32_t *)colors)[i] : colors_in[i].u;
+    const float position=positions ? positions[i] : (float)i/(float)(count-1);
     if(!vector_gradient_stop(g,color,position)) {
       vector_gradient_free(g);
       dvm__throw(vm,"java/lang/IllegalArgumentException","gradient stop");
@@ -2606,6 +2600,64 @@ static bool linear_gradient_init(struct dvm *vm,dvm_ref self,const union dvm_val
   if(o->data_destroy) o->data_destroy(o->data);
   o->data=g;
   o->data_destroy=shader_gradient_destroy;
+  return true;
+}
+/* The gradient constructors share a shape: geometry floats, the colours, then
+ * (except for a sweep) positions and a tile mode.  `geometry` is how many floats. */
+static bool gradient_construct(struct dvm *vm,dvm_ref self,const union dvm_value *args,int geometry,int type)
+{
+  struct vector_gradient *g=calloc(1,sizeof *g);
+  if(!g) {
+    dvm__throw(vm,"java/lang/OutOfMemoryError","gradient");
+    return false;
+  }
+  const char *sig=dvm__builtin_method()->sig;
+  const bool array=strstr(sig,"[I")!=NULL || strstr(sig,"[J")!=NULL;
+  const bool wide=strstr(sig,"[J")!=NULL || strstr(sig,"JJ")!=NULL;
+  const bool sweep=type==2;
+  /* A long argument takes two slots in a call but one value here. */
+  dvm_ref mode=sweep ? 0 : args[geometry+2].l;
+  if(!sweep && !mode) {
+    free(g);
+    dvm__throw(vm,"java/lang/NullPointerException","tile mode");
+    return false;
+  }
+  if(type==0) {
+    g->x0=args[0].f;
+    g->y0=args[1].f;
+    g->x1=args[2].f;
+    g->y1=args[3].f;
+  } else {
+    g->cx=args[0].f;
+    g->cy=args[1].f;
+    if(type==1) {
+      g->radius=args[2].f;
+      if(!(g->radius>0)) {
+        free(g);
+        dvm__throw(vm,"java/lang/IllegalArgumentException","radius must be > 0");
+        return false;
+      }
+    }
+  }
+  return gradient_init(vm,self,g,type,mode ? path_enum_ordinal(vm,mode) : 0,array,wide,args+geometry,
+                       array ? args[geometry+1].l : 0);
+}
+static bool linear_gradient_init(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
+{
+  (void)nargs;
+  if(!gradient_construct(vm,self,args,4,0)) return false;
+  RETV();
+}
+static bool radial_gradient_init(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
+{
+  (void)nargs;
+  if(!gradient_construct(vm,self,args,3,1)) return false;
+  RETV();
+}
+static bool sweep_gradient_init(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
+{
+  (void)nargs;
+  if(!gradient_construct(vm,self,args,2,2)) return false;
   RETV();
 }
 static bool bitmap_shader_init(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
@@ -2625,8 +2677,20 @@ static const struct rt_field rt_shader_fields[]= {{"localMatrix","[F"},F_END};
 static const struct rt_method rt_shader_methods[]= {
   M("setLocalMatrix","(Landroid/graphics/Matrix;)V",shader_matrix),M("getLocalMatrix","(Landroid/graphics/Matrix;)Z",shader_matrix),M_END
 };
+static const struct rt_method rt_radial_gradient[]= {
+  M("<init>","(FFF[I[FLandroid/graphics/Shader$TileMode;)V",radial_gradient_init),
+  M("<init>","(FFF[J[FLandroid/graphics/Shader$TileMode;)V",radial_gradient_init),
+  M("<init>","(FFFJJLandroid/graphics/Shader$TileMode;)V",radial_gradient_init),
+  M("<init>","(FFFIILandroid/graphics/Shader$TileMode;)V",radial_gradient_init),M_END
+};
+static const struct rt_method rt_sweep_gradient[]= {
+  M("<init>","(FF[I[F)V",sweep_gradient_init),M("<init>","(FFII)V",sweep_gradient_init),
+  M("<init>","(FF[J[F)V",sweep_gradient_init),M("<init>","(FFJJ)V",sweep_gradient_init),M_END
+};
 static const struct rt_method rt_linear_gradient[]= {
   M("<init>","(FFFF[I[FLandroid/graphics/Shader$TileMode;)V",linear_gradient_init),
+  M("<init>","(FFFF[J[FLandroid/graphics/Shader$TileMode;)V",linear_gradient_init),
+  M("<init>","(FFFFJJLandroid/graphics/Shader$TileMode;)V",linear_gradient_init),
   M("<init>","(FFFFIILandroid/graphics/Shader$TileMode;)V",linear_gradient_init),M_END
 };
 static const struct rt_field rt_bitmap_shader_fields[]= {
@@ -2658,7 +2722,9 @@ static bool canvas_shader_prepare(struct dvm *vm,dvm_ref paint,struct canvas_sha
   (dvm_get_field)(vm,paint,"shader","Landroid/graphics/Shader;",&shader);
   if(!shader.l) return true;
   struct dvm_object *o=dvm__obj(vm,shader.l);
-  if(object_is_a(vm,shader.l,"Landroid/graphics/LinearGradient;")) s->gradient=o ? o->data : NULL;
+  if(object_is_a(vm,shader.l,"Landroid/graphics/LinearGradient;") ||
+     object_is_a(vm,shader.l,"Landroid/graphics/RadialGradient;") ||
+     object_is_a(vm,shader.l,"Landroid/graphics/SweepGradient;")) s->gradient=o ? o->data : NULL;
   else if(object_is_a(vm,shader.l,"Landroid/graphics/BitmapShader;")) {
     union dvm_value bitmap= {0};
     (dvm_get_field)(vm,shader.l,"bitmap","Landroid/graphics/Bitmap;",&bitmap);
@@ -4299,6 +4365,123 @@ static bool color_drawable_draw(struct dvm *vm,dvm_ref self,const union dvm_valu
   return canvas_fill_color(vm,ARG(0).l,rect,color.u,0,0,false,3,out);
 }
 
+static bool render_node_init(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
+{
+  (void)args;
+  (void)nargs;
+  (dvm_set_field)(vm,self,"scaleX","F",(union dvm_value) {
+    .f=1
+  });
+  (dvm_set_field)(vm,self,"scaleY","F",(union dvm_value) {
+    .f=1
+  });
+  (dvm_set_field)(vm,self,"clipToBounds","Z",(union dvm_value) {
+    .i=1
+  });
+  (dvm_set_field)(vm,self,"alpha","F",(union dvm_value) {
+    .f=1
+  });
+  RETV();
+}
+
+/* android.graphics.Picture: a recording that is replayed with draw().  It is a
+ * RenderNode with no transform, so recording and replay are the node's own. */
+static const struct rt_field rt_picture_fields[]= {{"node","Landroid/graphics/RenderNode;"},F_END};
+static dvm_ref picture_node(struct dvm *vm,dvm_ref self)
+{
+  union dvm_value node= {0};
+  (dvm_get_field)(vm,self,"node","Landroid/graphics/RenderNode;",&node);
+  return node.l;
+}
+static bool picture_init(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
+{
+  dvm_ref node=nargs ? picture_node(vm,args[0].l) : 0;
+  if(!node) {
+    union dvm_value ignored= {0};
+    node=dvm_new_object(vm,dvm_find_class(vm,"android/graphics/RenderNode"));
+    if(!node || !render_node_init(vm,node,NULL,0,&ignored)) return false;
+    (dvm_set_field)(vm,node,"clipToBounds","Z",(union dvm_value) {
+      0
+    });
+  }
+  (dvm_set_field)(vm,self,"node","Landroid/graphics/RenderNode;",(union dvm_value) {
+    .l=node
+  });
+  RETV();
+}
+static bool picture_call(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
+{
+  const char *name=builtin_name();
+  dvm_ref node=picture_node(vm,self);
+  if(!node) {
+    dvm__throw(vm,"java/lang/IllegalStateException","Picture is not initialised");
+    return false;
+  }
+  if(dvm_streq(name,"getWidth")) RETI(rt_get_int(vm,node,"right"));
+  if(dvm_streq(name,"getHeight")) RETI(rt_get_int(vm,node,"bottom"));
+  if(dvm_streq(name,"requiresHardwareAcceleration")) RETI(0);
+  if(dvm_streq(name,"beginRecording")) {
+    rt_set_int(vm,node,"right",args[0].i);
+    rt_set_int(vm,node,"bottom",args[1].i);
+    return am_vcall(vm,node,"beginRecording","(II)Landroid/graphics/RecordingCanvas;",args,2,out);
+  }
+  if(dvm_streq(name,"endRecording")) return am_vcall(vm,node,"endRecording","()V",NULL,0,out);
+  if(!args[0].l) {
+    dvm__throw(vm,"java/lang/NullPointerException","canvas");
+    return false;
+  }
+  union dvm_value target= {.l=node};
+  return am_vcall(vm,args[0].l,"drawRenderNode","(Landroid/graphics/RenderNode;)V",&target,1,out);
+}
+static const struct rt_method rt_picture[]= {
+  M("<init>","()V",picture_init),M("<init>","(Landroid/graphics/Picture;)V",picture_init),
+  M("beginRecording","(II)Landroid/graphics/Canvas;",picture_call),M("endRecording","()V",picture_call),
+  M("getWidth","()I",picture_call),M("getHeight","()I",picture_call),
+  M("requiresHardwareAcceleration","()Z",picture_call),M("draw","(Landroid/graphics/Canvas;)V",picture_call),M_END
+};
+/* Canvas.drawPicture, with the optional destination rectangle the picture is fitted to. */
+static bool canvas_draw_picture(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
+{
+  union dvm_value ignored= {0},saved= {0};
+  if(!args[0].l) {
+    dvm__throw(vm,"java/lang/NullPointerException","picture");
+    return false;
+  }
+  if(!am_vcall(vm,self,"save","()I",NULL,0,&saved)) return false;
+  bool good=true;
+  if(nargs>1 && args[1].l) {
+    float l,t,r,b;
+    const bool is_float=!strcmp(builtin_sig(),"(Landroid/graphics/Picture;Landroid/graphics/RectF;)V");
+    union dvm_value v[4]= {{0}};
+    union dvm_value iv= {0};
+    const char *names[4]= {"left","top","right","bottom"};
+    float *dst[4]= {&l,&t,&r,&b};
+    for(int i=0; i<4; ++i) {
+      if(is_float) {
+        (dvm_get_field)(vm,args[1].l,names[i],"F",&v[i]);
+        *dst[i]=v[i].f;
+      } else {
+        (dvm_get_field)(vm,args[1].l,names[i],"I",&iv);
+        *dst[i]=(float)iv.i;
+      }
+    }
+    const dvm_ref node=picture_node(vm,args[0].l);
+    const float w=node ? (float)rt_get_int(vm,node,"right") : 0.f,h=node ? (float)rt_get_int(vm,node,"bottom") : 0.f;
+    union dvm_value move[]= {{.f=l},{.f=t}},scale[]= {{.f=w>0 ? (r-l)/w : 1.f},{.f=h>0 ? (b-t)/h : 1.f}};
+    good=am_vcall(vm,self,"translate","(FF)V",move,2,&ignored) &&
+         am_vcall(vm,self,"scale","(FF)V",scale,2,&ignored);
+  }
+  if(good) good=picture_call(vm,args[0].l,&(union dvm_value) {
+    .l=self
+  },1,&ignored);
+  dvm_ref raised=vm->exception;
+  if(raised) dvm_clear_exception(vm);
+  const bool restored=am_vcall(vm,self,"restoreToCount","(I)V",&saved,1,&ignored);
+  if(raised) vm->exception=raised;
+  (void)out;
+  return good && restored;
+}
+
 static const struct rt_field rt_canvas_fields[] = {
   {"bitmap", "Landroid/graphics/Bitmap;"}, {"matrix", "Landroid/graphics/Matrix;"}, F_END
 };
@@ -4324,6 +4507,9 @@ static const struct rt_method rt_canvas[] = {
   M("drawRoundRect", "(Landroid/graphics/RectF;FFLandroid/graphics/Paint;)V", canvas_round_rect),
   M("drawRoundRect", "(FFFFFFLandroid/graphics/Paint;)V", canvas_round_rect),
   M("drawRenderNode", "(Landroid/graphics/RenderNode;)V", canvas_draw_render_node),
+  M("drawPicture","(Landroid/graphics/Picture;)V",canvas_draw_picture),
+  M("drawPicture","(Landroid/graphics/Picture;Landroid/graphics/Rect;)V",canvas_draw_picture),
+  M("drawPicture","(Landroid/graphics/Picture;Landroid/graphics/RectF;)V",canvas_draw_picture),
   M("drawText","(Ljava/lang/String;FFLandroid/graphics/Paint;)V",canvas_draw_text),
   M("drawText","(Ljava/lang/String;IIFFLandroid/graphics/Paint;)V",canvas_draw_text),
   M("drawText","(Ljava/lang/CharSequence;IIFFLandroid/graphics/Paint;)V",canvas_draw_text),
@@ -4606,24 +4792,6 @@ static const struct rt_field rt_render_node_fields[]= {
   {"outline","Landroid/graphics/Outline;"},{"clipToOutline","Z"},
   {"hasOverlappingRendering","Z"},{"usesCompositingLayer","Z"},F_END
 };
-static bool render_node_init(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
-{
-  (void)args;
-  (void)nargs;
-  (dvm_set_field)(vm,self,"scaleX","F",(union dvm_value) {
-    .f=1
-  });
-  (dvm_set_field)(vm,self,"scaleY","F",(union dvm_value) {
-    .f=1
-  });
-  (dvm_set_field)(vm,self,"clipToBounds","Z",(union dvm_value) {
-    .i=1
-  });
-  (dvm_set_field)(vm,self,"alpha","F",(union dvm_value) {
-    .f=1
-  });
-  RETV();
-}
 static float render_node_float(struct dvm *vm,dvm_ref self,const char *field)
 {
   union dvm_value value= {0};
@@ -5135,6 +5303,7 @@ static const struct rt_method rt_render_node[]= {
   M("hasDisplayList","()Z",render_node_record),
   M("discardDisplayList","()V",render_node_record),M_END
 };
+
 
 
 /* View.draw's background, content, children and foreground are distinct

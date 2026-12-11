@@ -204,7 +204,7 @@ static ssize_t stream_write(struct stream *s, const void *buf, size_t len)
 static bool stream_ready(struct stream *s)
 {
   if (s->io.read) return false;
-  if (s->ssl && SSL_pending(s->ssl) > 0) return true;
+  if (s->ssl) return SSL_pending(s->ssl) > 0;
   if (s->fd < 0) return false;
   struct pollfd p = { .fd = s->fd, .events = POLLIN };
   return luna_socket_poll(&p, 1, 0) > 0 && (p.revents & POLLIN);
@@ -877,13 +877,12 @@ long dvm_http_read(struct dvm_http_response *r, void *buf, size_t n)
     r->ra_pos += take;
     done += take;
   }
-  while (done < n && r->stream) {
-    if (r->content_length >= 0 &&
-        r->body_read + (long long)done >= r->content_length)
-      break;
-    size_t want = n - done;
+  /* A streaming read may return as soon as body bytes are available. */
+  if (!done && r->stream &&
+      (r->content_length < 0 || r->body_read < r->content_length)) {
+    size_t want = n;
     if (r->content_length >= 0) {
-      long long left = r->content_length - (r->body_read + (long long)done);
+      long long left = r->content_length - r->body_read;
       if ((long long)want > left) want = (size_t)left;
     }
     /* Read into the read-ahead buffer whenever the caller's request is
@@ -897,22 +896,13 @@ long dvm_http_read(struct dvm_http_response *r, void *buf, size_t n)
     }
     if (r->ra_cap && want < r->ra_cap && r->content_length >= 0) {
       size_t fill = r->ra_cap;
-      long long left = r->content_length - (r->body_read + (long long)done);
+      long long left = r->content_length - r->body_read;
       if ((long long)fill > left) fill = (size_t)left;
-      /* Fill it, rather than stopping at whatever one read returned: a TLS
-       * stream hands back a record at a time (16 KiB), and one guest read
-       * per record is most of the hand-off cost back again.  Bounded by
-       * Content-Length, so this never waits for bytes the body does not
-       * have — which is also why a close-terminated body does not come
-       * here at all. */
+      /* Read ahead while data is already available, up to Content-Length. */
       r->ra_len = 0;
       r->ra_pos = 0;
       bool closed = false;
       while (r->ra_len < fill) {
-        /* The first bytes go to the caller as soon as there are any. Waiting
-         * for the whole buffer to fill first made a media loader's first
-         * read take as long as eight megabytes of transfer — and a dozen
-         * of them sharing one link all timed out and started over. */
         if (r->ra_len > 0 && !stream_ready((struct stream *)r->stream)) break;
         ssize_t got = stream_read((struct stream *)r->stream,
                                   r->ra + r->ra_len, fill - r->ra_len);
@@ -920,7 +910,7 @@ long dvm_http_read(struct dvm_http_response *r, void *buf, size_t n)
           snprintf(r->error, sizeof r->error, "read failed: %s",
                    strerror(errno));
           http_stream_done(r);
-          return done ? (long)done : -1;
+          return -1;
         }
         if (got == 0) {
           closed = true;
@@ -928,30 +918,21 @@ long dvm_http_read(struct dvm_http_response *r, void *buf, size_t n)
         }
         r->ra_len += (size_t)got;
       }
-      if (!r->ra_len) {
-        if (closed) http_stream_done(r);
-        break;
-      }
       size_t take = r->ra_len < want ? r->ra_len : want;
-      memcpy((uint8_t *)buf + done, r->ra, take);
+      memcpy(buf, r->ra, take);
       r->ra_pos = take;
-      done += take;
+      done = take;
       if (closed) http_stream_done(r);
-      continue;
+    } else {
+      ssize_t got = stream_read((struct stream *)r->stream, buf, want);
+      if (got < 0) {
+        snprintf(r->error, sizeof r->error, "read failed: %s", strerror(errno));
+        http_stream_done(r);
+        return -1;
+      }
+      if (!got) http_stream_done(r);
+      done = (size_t)got;
     }
-    ssize_t got = stream_read((struct stream *)r->stream,
-                              (uint8_t *)buf + done, want);
-    if (got < 0) {
-      snprintf(r->error, sizeof r->error, "read failed: %s",
-               strerror(errno));
-      http_stream_done(r);
-      return done ? (long)done : -1;
-    }
-    if (got == 0) {           /* peer closed */
-      http_stream_done(r);
-      break;
-    }
-    done += (size_t)got;
   }
   r->body_read += (long long)done;
   if (r->content_length >= 0 && r->body_read >= r->content_length)

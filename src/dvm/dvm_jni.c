@@ -8,6 +8,7 @@
 
 #include "dvm/dvm.h"
 #include "dvm/dvm_internal.h"
+#include "dvm/dvm_lib.h"
 #include "jvm/jvm.h"
 #include "arm_exec.h"
 #include "arm.h"
@@ -3253,6 +3254,20 @@ bool dvm_jni_quick_invoke(JNIEnv *env, jmethodID method, dvm_ref self,
   }
   dvm_gil_leave_to_guest(vm,cookie);
   g_env = saved_env;
+  return good;
+}
+
+bool dvm_jni_path_snapshot(JNIEnv *env, jobject path, float **points, size_t *npoints,
+                           unsigned char **verbs, size_t *nverbs)
+{
+  struct dvm *vm = vm_get();
+  if (!vm || !env || !path) return false;
+  unsigned cookie = dvm_gil_enter_from_guest(vm);
+  dvm_ref ref = from_jobject(vm, env, path);
+  struct dvm_object *o = ref ? dvm__obj(vm, ref) : NULL;
+  bool good = o && o->cls && !strcmp(o->cls->name, "android/graphics/Path") &&
+              luna_path_skia_export(o->data, points, npoints, verbs, nverbs);
+  dvm_gil_leave_to_guest(vm, cookie);
   return good;
 }
 

@@ -10,7 +10,8 @@
 #     その場合は .deb を .cross-sysroot-amd64/ に展開してクロスリンクする。
 #   ./_make-release.sh --windows           # + Windows (mingw クロス, .zip)
 #   ./_make-release.sh --macos             # Linux + macOS (.tar.gz; Linux では クロスコンパイルで arm64 をビルド)
-#   ./_make-release.sh --all-targets       # Linux + Windows + macOS すべて
+#   ./_make-release.sh --macos-intel       # + macOS Intel (x86_64) も作る (--macos と併用可。単独指定でも Intel のみ追加)
+#   ./_make-release.sh --all-targets       # Linux + Windows + macOS (arm64 + Intel) すべて
 #   ./_make-release.sh --push              # タグを自動的にリモートへプッシュ (確認省略)
 #   ./_make-release.sh --no-upload         # ビルドのみ (GitHub Release を作らない)
 #   ./_make-release.sh --no-framework      # runtime/framework-res (Android SDK Platform 31 のリソース) を導入しない
@@ -22,7 +23,8 @@
 #                            : Linux (同梱 lib/runtime/fonts 付き)。ホストが aarch64 なら
 #                              x86_64 を gcc クロス (crossbuild-essential-amd64) で作る
 #   lunaria-*-windows-x86_64.zip : Windows x86_64 UCRT (Linux から `make dist-cross-win`)
-#   lunaria-*-macos-arm64.tar.gz : macOS (.app バンドル同梱; Linux クロスは rcodesign で署名)
+#   lunaria-*-macos-arm64.tar.gz : macOS Apple Silicon (.app バンドル同梱; Linux クロスは rcodesign で署名)
+#   lunaria-*-macos-x86_64.tar.gz: macOS Intel (--macos-intel。Linux クロス専用)
 #
 # 注意: ツリー直下の lunaria / runtime/ / libdl.so / libpthread.so はビルドのたびに
 #       消して作り直す (アーキ違いのビルド成果物が混ざらないようにするため)。
@@ -31,8 +33,12 @@
 # macOS について:
 #   Linux は SDK・署名ツール・OpenSSL を自動取得する。既存環境を使う場合の指定例。
 #   SDKROOT=/path/to/MacOSX.sdk (macOS 13 以降)
-#   MAC_DEPS=/path/to/.deps (任意。省略時は arm64 用の依存をクロスビルド)
-#   MAC_OPENSSL=/path/to/openssl (macOS arm64 用 include/ と lib/)
+#   MAC_DEPS=/path/to/.deps (任意。省略時は各アーキ用の依存をクロスビルド)
+#   MAC_OPENSSL=/path/to/openssl (対象アーキ用 include/ と lib/。Intel 用は MAC_OPENSSL_X64 / MAC_DEPS_X64 / ANGLE_LIB_DIR_X64)
+#   Intel (x86_64) は ANGLE の配布済みバイナリが無いため、ANGLE_LIB_DIR=/path/to/x64/angle
+#   (x86_64 版 libEGL.dylib / libGLESv2.dylib を含むディレクトリ) の指定が必要。
+#   MAC_DEPS / MAC_OPENSSL / SDKROOT を指定する場合、Intel 用は arm64 と別の依存を用意すること
+#   (MAC_DEPS は Intel 時 .deps-cross-macos-x86_64 が既定)。SDK は共用できる。
 #   MACOS_PKG=/path/to/archive を指定すると、作成済みの配布物を使う。
 #
 # 環境変数:
@@ -58,6 +64,7 @@ cd "$SCRIPT_DIR"
 # ── 引数パース ─────────────────────────────────────────
 BUILD_WINDOWS=false
 BUILD_MACOS=false
+BUILD_MACOS_INTEL=false
 AUTO_PUSH=false
 SYNC_OS=false
 UPLOAD=true
@@ -67,7 +74,8 @@ while [[ $# -gt 0 ]]; do
   case "${1:-}" in
     --windows)       BUILD_WINDOWS=true ;;
     --macos)         BUILD_MACOS=true ;;
-    --all-targets)   BUILD_WINDOWS=true; BUILD_MACOS=true ;;
+    --macos-intel)   BUILD_MACOS_INTEL=true ;;
+    --all-targets)   BUILD_WINDOWS=true; BUILD_MACOS=true; BUILD_MACOS_INTEL=true ;;
     --push)          AUTO_PUSH=true ;;
     --sync-os)       SYNC_OS=true ;;
     --no-upload)     UPLOAD=false ;;
@@ -116,8 +124,11 @@ if [[ "$HOST_OS" == "Linux" ]]; then
   [[ "$LINUX_CROSS" == "true" ]] && info "Linux クロス: $HOST_ARCH → $CROSS_ARCH ($CROSS_TRIPLE)"
 fi
 
-if [[ "$HOST_OS" == Linux && "$BUILD_MACOS" == true ]]; then
-  PKG="${MACOS_PKG:-${MACOS_DMG:-}}"
+PKG=""
+if [[ "$HOST_OS" == Linux && ( "$BUILD_MACOS" == true || "$BUILD_MACOS_INTEL" == true ) ]]; then
+  if [[ "$BUILD_MACOS" == true ]]; then
+    PKG="${MACOS_PKG:-${MACOS_DMG:-}}"
+  fi
   if [[ -n "$PKG" ]]; then
     [[ -f "$PKG" ]] || die "macOS パッケージが見つかりません: $PKG"
     # dist-clean removes old archives in the source directory.
@@ -125,6 +136,11 @@ if [[ "$HOST_OS" == Linux && "$BUILD_MACOS" == true ]]; then
     trap 'rm -rf "$saved_pkg"' EXIT
     cp "$PKG" "$saved_pkg/"
     PKG="$saved_pkg/$(basename "$PKG")"
+  else
+    for path in scripts/dist-cross-macos.sh scripts/osxcross.cmake; do
+      [[ -s "$SCRIPT_DIR/$path" ]] \
+        || die "macOS クロスビルドに必要なファイルがありません: $SCRIPT_DIR/$path。公開用リポジトリにファイルを含め、ビルド先のチェックアウトを更新してください。"
+    done
   fi
 fi
 
@@ -669,17 +685,30 @@ if [[ "$BUILD_WINDOWS" == "true" ]]; then
 fi
 
 # ─────────────────────────────────────────────────────────
-# ③ macOS arm64
+# ③ macOS arm64 / Intel (x86_64)
 # ─────────────────────────────────────────────────────────
-if [[ "$BUILD_MACOS" == true && "$HOST_OS" == Linux ]]; then
+if [[ ( "$BUILD_MACOS" == true || "$BUILD_MACOS_INTEL" == true ) && "$HOST_OS" == Linux ]]; then
   if [[ -n "$PKG" ]]; then
     cp "$PKG" "$ARTIFACTS_DIR/"
   else
-    NAME="lunaria-$DIST_DATE-macos-arm64"
-    reset_tree
-    build_package "$NAME" bash scripts/dist-cross-macos.sh "$NAME" "$JOBS"
-    collect "$NAME.tar.gz"
-    reset_tree
+    mac_archs=()
+    [[ "$BUILD_MACOS" == true ]] && mac_archs+=(arm64)
+    [[ "$BUILD_MACOS_INTEL" == true ]] && mac_archs+=(x86_64)
+    for mac_arch in "${mac_archs[@]}"; do
+      NAME="lunaria-$DIST_DATE-macos-$mac_arch"
+      info "ビルド中: $NAME.tar.gz (クロス) ..."
+      reset_tree
+      # 依存 (MAC_DEPS) / MAC_OPENSSL / ANGLE_LIB_DIR はアーキ別。arm64 用の指定を Intel に流用しない。
+      if [[ "$mac_arch" == x86_64 ]]; then
+        [[ -n "${ANGLE_LIB_DIR_X64:-${ANGLE_LIB_DIR:-}}" ]] || die "macOS Intel には x86_64 版 ANGLE が必要です (ANGLE_LIB_DIR または ANGLE_LIB_DIR_X64)"
+        MAC_TARGET_ARCH=x86_64 ANGLE_LIB_DIR="${ANGLE_LIB_DIR_X64:-$ANGLE_LIB_DIR}" MAC_DEPS="${MAC_DEPS_X64:-}" MAC_OPENSSL="${MAC_OPENSSL_X64:-}" \
+          build_package "$NAME" bash scripts/dist-cross-macos.sh "$NAME" "$JOBS"
+      else
+        MAC_TARGET_ARCH=arm64 build_package "$NAME" bash scripts/dist-cross-macos.sh "$NAME" "$JOBS"
+      fi
+      collect "$NAME.tar.gz"
+      reset_tree
+    done
   fi
 fi
 
@@ -743,7 +772,7 @@ the running system's C library.
 
 ### macOS (manual)
 ```bash
-tar -xzf lunaria-*-macos-arm64.tar.gz
+tar -xzf lunaria-*-macos-arm64.tar.gz   # Intel Mac: lunaria-*-macos-x86_64.tar.gz
 open Lunaria.app   # or: ./Lunaria.app/Contents/MacOS/Lunaria /path/to/app.apk
 ```
 

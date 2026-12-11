@@ -33,6 +33,7 @@ struct RunCodeCallbacks {
     std::unique_ptr<Callback> AddTicks;
     std::unique_ptr<Callback> GetTicksRemaining;
     bool enable_cycle_counting;
+    bool register_rsb = false;
 };
 
 class BlockOfCode final : public Xbyak::CodeGenerator {
@@ -173,6 +174,7 @@ public:
 #endif
 
     JitStateInfo GetJitStateInfo() const { return jsi; }
+    bool HasRegisterRSB() const { return cb.register_rsb; }
 
     bool HasHostFeature(HostFeature feature) const {
         return (host_features & feature) == feature;

@@ -44,8 +44,12 @@ static bool http_client_init(struct dvm *vm,dvm_ref self,const union dvm_value *
   (void)out;
   dvm_ref params=0;
   if(nargs==2 && ARG(0).l) {
-    dvm__throw(vm,"java/lang/UnsupportedOperationException","Custom HTTP connection managers are not implemented");
-    return false;
+    /* Transport runs over URL/TLS streams, so the manager is only the object the caller reads
+     * the scheme registry from; a manager built on the builtin base also shuts this client down. */
+    (dvm_set_field)(vm,self,"manager","Lorg/apache/http/conn/ClientConnectionManager;",ARG(0));
+    (dvm_set_field)(vm,ARG(0).l,"client","Lorg/apache/http/impl/client/AbstractHttpClient;",(union dvm_value) {
+      .l=self
+    });
   }
   if(nargs)params=ARG(nargs-1).l;
   if(!params)params=dvm_new_object(vm,dvm_find_class(vm,"org/apache/http/params/BasicHttpParams"));
@@ -606,3 +610,263 @@ static const struct rt_method rt_http_client[]= {
 };
 static const struct rt_method rt_http_manager[]= {M("shutdown","()V",http_client_shutdown),M_END};
 static const struct rt_method rt_http_managed_stream[]= {M("read","()I",http_client_stream_read),M("read","([B)I",http_client_stream_read),M("read","([BII)I",http_client_stream_read),M("available","()I",http_client_stream_read),M("skip","(J)J",http_client_stream_read),M("close","()V",http_client_stream_close),M_END};
+
+/* org.apache.http.params.HttpProtocolParams, client.params.HttpClientParams and conn.params
+ * beans: typed accessors over the HttpParams key/value store, with the library's defaults. */
+static bool http_param_key(struct dvm *vm,const char *method,const char **key,char *kind,union dvm_value *dflt)
+{
+  static const struct {
+    const char *name,*key;
+    char kind; /* Z boolean, I int, L object */
+    int dflt;
+  } map[]= {
+    {"HttpElementCharset","http.protocol.element-charset",'L',0},{"ContentCharset","http.protocol.content-charset",'L',0},
+    {"Version","http.protocol.version",'L',0},{"UserAgent","http.useragent",'L',0},
+    {"UseExpectContinue","http.protocol.expect-continue",'Z',0},{"ExpectContinue","http.protocol.expect-continue",'Z',0},
+    {"Redirecting","http.protocol.handle-redirects",'Z',1},{"Authenticating","http.protocol.handle-authentication",'Z',1},
+    {"CookiePolicy","http.protocol.cookie-policy",'L',0}
+  };
+  const bool setter=!strncmp(method,"set",3);
+  const char *name=method+(setter ? 3 : !strncmp(method,"get",3) ? 3 : !strncmp(method,"is",2) ? 2 : 0);
+  for(size_t i=0; i<sizeof map/sizeof map[0]; ++i) {
+    if(strcmp(name,map[i].name))continue;
+    *key=map[i].key;
+    *kind=map[i].kind;
+    dflt->i=map[i].dflt;
+    if(!strcmp(name,"HttpElementCharset"))dflt->l=dvm_new_string(vm,"US-ASCII");
+    else if(!strcmp(name,"ContentCharset"))dflt->l=dvm_new_string(vm,"ISO-8859-1");
+    else if(!strcmp(name,"CookiePolicy"))dflt->l=dvm_new_string(vm,"best-match");
+    return true;
+  }
+  dvm__throw(vm,"java/lang/NoSuchMethodError","%s",method);
+  return false;
+}
+static bool http_typed_params(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
+{
+  (void)self;
+  if(!ARG(0).l) {
+    dvm__throw(vm,"java/lang/IllegalArgumentException","HTTP parameters may not be null");
+    return false;
+  }
+  const char *method=builtin_name(),*key=NULL;
+  char kind=0;
+  union dvm_value dflt= {0},query[2]= {{0},{0}},r= {0};
+  if(!http_param_key(vm,method,&key,&kind,&dflt))return false;
+  query[0].l=dvm_new_string(vm,key);
+  if(!strncmp(method,"set",3)) {
+    query[1]=ARG(1);
+    return kind=='Z' ? am_vcall(vm,ARG(0).l,"setBooleanParameter","(Ljava/lang/String;Z)Lorg/apache/http/params/HttpParams;",query,2,&r)
+           : am_vcall(vm,ARG(0).l,"setParameter","(Ljava/lang/String;Ljava/lang/Object;)Lorg/apache/http/params/HttpParams;",query,2,&r);
+  }
+  if(kind=='Z') {
+    query[1]=dflt;
+    if(!am_vcall(vm,ARG(0).l,"getBooleanParameter","(Ljava/lang/String;Z)Z",query,2,&r))return false;
+    *out=r;
+    return true;
+  }
+  if(!am_vcall(vm,ARG(0).l,"getParameter","(Ljava/lang/String;)Ljava/lang/Object;",query,1,&r))return false;
+  out->l=r.l ? r.l : dflt.l;
+  return true;
+}
+static const struct rt_method rt_http_protocol_params[]= {
+  SM("getHttpElementCharset","(Lorg/apache/http/params/HttpParams;)Ljava/lang/String;",http_typed_params),SM("setHttpElementCharset","(Lorg/apache/http/params/HttpParams;Ljava/lang/String;)V",http_typed_params),
+  SM("getContentCharset","(Lorg/apache/http/params/HttpParams;)Ljava/lang/String;",http_typed_params),SM("setContentCharset","(Lorg/apache/http/params/HttpParams;Ljava/lang/String;)V",http_typed_params),
+  SM("getVersion","(Lorg/apache/http/params/HttpParams;)Lorg/apache/http/ProtocolVersion;",http_typed_params),SM("setVersion","(Lorg/apache/http/params/HttpParams;Lorg/apache/http/ProtocolVersion;)V",http_typed_params),
+  SM("getUserAgent","(Lorg/apache/http/params/HttpParams;)Ljava/lang/String;",http_typed_params),SM("setUserAgent","(Lorg/apache/http/params/HttpParams;Ljava/lang/String;)V",http_typed_params),
+  SM("useExpectContinue","(Lorg/apache/http/params/HttpParams;)Z",http_typed_params),SM("setUseExpectContinue","(Lorg/apache/http/params/HttpParams;Z)V",http_typed_params),M_END
+};
+static const struct rt_method rt_http_client_params[]= {
+  SM("isRedirecting","(Lorg/apache/http/params/HttpParams;)Z",http_typed_params),SM("setRedirecting","(Lorg/apache/http/params/HttpParams;Z)V",http_typed_params),
+  SM("isAuthenticating","(Lorg/apache/http/params/HttpParams;)Z",http_typed_params),SM("setAuthenticating","(Lorg/apache/http/params/HttpParams;Z)V",http_typed_params),
+  SM("getCookiePolicy","(Lorg/apache/http/params/HttpParams;)Ljava/lang/String;",http_typed_params),SM("setCookiePolicy","(Lorg/apache/http/params/HttpParams;Ljava/lang/String;)V",http_typed_params),M_END
+};
+
+/* conn.params beans: ConnPerRouteBean holds the per-route limit, ConnManagerParamBean writes the
+ * connection-manager keys into the HttpParams it wraps. */
+static const struct rt_field rt_http_conn_per_route_fields[]= {{"max","I"},F_END};
+static const struct rt_field rt_http_conn_bean_fields[]= {{"params","Lorg/apache/http/params/HttpParams;"},F_END};
+static bool http_conn_per_route(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
+{
+  const char *name=builtin_name();
+  union dvm_value max= {0};
+  if(!strcmp(name,"<init>")) {
+    (dvm_set_field)(vm,self,"max","I",nargs ? ARG(0) : (union dvm_value) {
+      .i=2
+    });
+    RETV();
+  }
+  (dvm_get_field)(vm,self,"max","I",&max);
+  if(!strcmp(name,"setDefaultMaxPerRoute")) {
+    if(ARG(0).i<1) {
+      dvm__throw(vm,"java/lang/IllegalArgumentException","The maximum must be greater than 0.");
+      return false;
+    }
+    (dvm_set_field)(vm,self,"max","I",ARG(0));
+    RETV();
+  }
+  RETI(max.i);
+}
+static bool http_conn_manager_bean(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
+{
+  (void)out;
+  const char *name=builtin_name();
+  if(!strcmp(name,"<init>")) {
+    (dvm_set_field)(vm,self,"params","Lorg/apache/http/params/HttpParams;",ARG(0));
+    RETV();
+  }
+  dvm_ref params=http_params_field(vm,self,"params","Lorg/apache/http/params/HttpParams;");
+  union dvm_value query[2]= {{0},ARG(0)},r= {0};
+  if(!strcmp(name,"setTimeout")) {
+    query[0].l=dvm_new_string(vm,"http.conn-manager.timeout");
+    return am_vcall(vm,params,"setLongParameter","(Ljava/lang/String;J)Lorg/apache/http/params/HttpParams;",query,2,&r);
+  }
+  if(!strcmp(name,"setMaxTotalConnections")) {
+    query[0].l=dvm_new_string(vm,"http.conn-manager.max-total");
+    return am_vcall(vm,params,"setIntParameter","(Ljava/lang/String;I)Lorg/apache/http/params/HttpParams;",query,2,&r);
+  }
+  query[0].l=dvm_new_string(vm,"http.conn-manager.max-per-route");
+  return am_vcall(vm,params,"setParameter","(Ljava/lang/String;Ljava/lang/Object;)Lorg/apache/http/params/HttpParams;",query,2,&r);
+}
+static const struct rt_method rt_http_conn_per_route[]= {
+  M("<init>","(I)V",http_conn_per_route),M("<init>","()V",http_conn_per_route),M("getDefaultMax","()I",http_conn_per_route),
+  M("setDefaultMaxPerRoute","(I)V",http_conn_per_route),M("getMaxForRoute","(Lorg/apache/http/conn/routing/HttpRoute;)I",http_conn_per_route),M_END
+};
+static const struct rt_method rt_http_conn_manager_bean[]= {
+  M("<init>","(Lorg/apache/http/params/HttpParams;)V",http_conn_manager_bean),M("setTimeout","(J)V",http_conn_manager_bean),
+  M("setMaxTotalConnections","(I)V",http_conn_manager_bean),M("setConnectionsPerRoute","(Lorg/apache/http/conn/params/ConnPerRouteBean;)V",http_conn_manager_bean),M_END
+};
+
+/* conn.scheme.Scheme / SchemeRegistry and the thread-safe manager that carries them. */
+static const struct rt_field rt_http_scheme_fields[]= {
+  {"name","Ljava/lang/String;"},{"factory","Ljava/lang/Object;"},{"port","I"},F_END
+};
+static bool http_scheme(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
+{
+  const char *name=builtin_name();
+  union dvm_value v= {0};
+  if(!strcmp(name,"<init>")) {
+    if(!ARG(0).l || !ARG(1).l) {
+      dvm__throw(vm,"java/lang/IllegalArgumentException","%s may not be null",ARG(0).l ? "Socket factory" : "Scheme name");
+      return false;
+    }
+    if(ARG(2).i<=0 || ARG(2).i>0xffff) {
+      dvm__throw(vm,"java/lang/IllegalArgumentException","Port is invalid: %d",ARG(2).i);
+      return false;
+    }
+    union dvm_value lower= {0};
+    if(!am_vcall(vm,ARG(0).l,"toLowerCase","()Ljava/lang/String;",NULL,0,&lower))return false;
+    (dvm_set_field)(vm,self,"name","Ljava/lang/String;",lower);
+    (dvm_set_field)(vm,self,"factory","Ljava/lang/Object;",ARG(1));
+    (dvm_set_field)(vm,self,"port","I",ARG(2));
+    RETV();
+  }
+  if(!strcmp(name,"getName")) {
+    (dvm_get_field)(vm,self,"name","Ljava/lang/String;",&v);
+    RETL(v.l);
+  }
+  if(!strcmp(name,"getSocketFactory")) {
+    (dvm_get_field)(vm,self,"factory","Ljava/lang/Object;",&v);
+    RETL(v.l);
+  }
+  (dvm_get_field)(vm,self,"port","I",&v);
+  if(!strcmp(name,"resolvePort"))RETI(ARG(0).i>0 ? ARG(0).i : v.i);
+  if(!strcmp(name,"isLayered")) {
+    union dvm_value f= {0};
+    (dvm_get_field)(vm,self,"factory","Ljava/lang/Object;",&f);
+    RETI(f.l && object_is_a(vm,f.l,"Lorg/apache/http/conn/scheme/LayeredSocketFactory;"));
+  }
+  RETI(v.i);
+}
+static const struct rt_method rt_http_scheme[]= {
+  M("<init>","(Ljava/lang/String;Lorg/apache/http/conn/scheme/SocketFactory;I)V",http_scheme),M("getName","()Ljava/lang/String;",http_scheme),
+  M("getSocketFactory","()Lorg/apache/http/conn/scheme/SocketFactory;",http_scheme),M("getDefaultPort","()I",http_scheme),
+  M("resolvePort","(I)I",http_scheme),M("isLayered","()Z",http_scheme),M_END
+};
+static const struct rt_field rt_http_scheme_registry_fields[]= {{"schemes","Ljava/util/ArrayList;"},F_END};
+static bool http_scheme_registry(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
+{
+  const char *name=builtin_name();
+  dvm_ref list=http_params_field(vm,self,"schemes","Ljava/util/ArrayList;");
+  if(!list) {
+    list=coll_new_list(vm,"Ljava/util/ArrayList;");
+    if(!list)return false;
+    (dvm_set_field)(vm,self,"schemes","Ljava/util/ArrayList;",(union dvm_value) {
+      .l=list
+    });
+  }
+  if(!strcmp(name,"<init>"))RETV();
+  if(!strcmp(name,"getSchemeNames")) {
+    dvm_ref names=coll_new_list(vm,"Ljava/util/ArrayList;");
+    struct rt_list *schemes=list_of(vm,list);
+    for(int i=0; names && schemes && i<(int)schemes->size; ++i) {
+      union dvm_value n= {0},ignored= {0};
+      if(!am_vcall(vm,schemes->items[i],"getName","()Ljava/lang/String;",NULL,0,&n) || !list_add(vm,names,&n,1,&ignored))return false;
+      schemes=list_of(vm,list);
+    }
+    RETL(names);
+  }
+  /* register / unregister / get / getScheme: look the scheme up by name, then act. */
+  const bool registering=!strcmp(name,"register");
+  if(!ARG(0).l) {
+    dvm__throw(vm,"java/lang/IllegalArgumentException","%s may not be null",registering ? "Scheme" : "Name");
+    return false;
+  }
+  union dvm_value key= {0};
+  if(registering) {
+    if(!am_vcall(vm,ARG(0).l,"getName","()Ljava/lang/String;",NULL,0,&key))return false;
+  } else if(!am_vcall(vm,ARG(0).l,"toLowerCase","()Ljava/lang/String;",NULL,0,&key))return false;
+  struct rt_list *schemes=list_of(vm,list);
+  int found=-1;
+  for(int i=0; schemes && i<(int)schemes->size; ++i) {
+    union dvm_value n= {0},eq= {0};
+    if(!am_vcall(vm,schemes->items[i],"getName","()Ljava/lang/String;",NULL,0,&n) ||
+       !am_vcall(vm,n.l,"equals","(Ljava/lang/Object;)Z",&key,1,&eq))return false;
+    schemes=list_of(vm,list);
+    if(eq.i) {
+      found=i;
+      break;
+    }
+  }
+  union dvm_value previous= {.l=found>=0 ? schemes->items[found] : 0},r= {0},index= {.i=found};
+  if(registering) {
+    if(found>=0 && !am_vcall(vm,list,"remove","(I)Ljava/lang/Object;",&index,1,&r))return false;
+    if(!am_vcall(vm,list,"add","(Ljava/lang/Object;)Z",args,1,&r))return false;
+    RETL(previous.l);
+  }
+  if(!strcmp(name,"getScheme") && found<0) {
+    dvm__throw(vm,"java/lang/IllegalStateException","Scheme '%s' not registered.",dvm_string_utf8(vm,ARG(0).l));
+    return false;
+  }
+  if(!strcmp(name,"unregister") && found>=0 && !am_vcall(vm,list,"remove","(I)Ljava/lang/Object;",&index,1,&r))return false;
+  RETL(previous.l);
+}
+static const struct rt_method rt_http_scheme_registry[]= {
+  M("<init>","()V",http_scheme_registry),M("register","(Lorg/apache/http/conn/scheme/Scheme;)Lorg/apache/http/conn/scheme/Scheme;",http_scheme_registry),
+  M("unregister","(Ljava/lang/String;)Lorg/apache/http/conn/scheme/Scheme;",http_scheme_registry),M("get","(Ljava/lang/String;)Lorg/apache/http/conn/scheme/Scheme;",http_scheme_registry),
+  M("getScheme","(Ljava/lang/String;)Lorg/apache/http/conn/scheme/Scheme;",http_scheme_registry),M("getSchemeNames","()Ljava/util/List;",http_scheme_registry),M_END
+};
+static const struct rt_field rt_http_tsccm_fields[]= {
+  {"client","Lorg/apache/http/impl/client/AbstractHttpClient;"},{"params","Lorg/apache/http/params/HttpParams;"},
+  {"registry","Lorg/apache/http/conn/scheme/SchemeRegistry;"},F_END
+};
+static bool http_tsccm(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
+{
+  const char *name=builtin_name();
+  if(!strcmp(name,"<init>")) {
+    if(!ARG(0).l || !ARG(1).l) {
+      dvm__throw(vm,"java/lang/IllegalArgumentException","%s may not be null",ARG(0).l ? "Scheme registry" : "HTTP parameters");
+      return false;
+    }
+    (dvm_set_field)(vm,self,"params","Lorg/apache/http/params/HttpParams;",ARG(0));
+    (dvm_set_field)(vm,self,"registry","Lorg/apache/http/conn/scheme/SchemeRegistry;",ARG(1));
+    RETV();
+  }
+  if(!strcmp(name,"getSchemeRegistry"))RETL(http_params_field(vm,self,"registry","Lorg/apache/http/conn/scheme/SchemeRegistry;"));
+  if(!strcmp(name,"shutdown"))return http_client_shutdown(vm,self,args,nargs,out);
+  RETV(); /* closeIdleConnections / closeExpiredConnections: no pooled connections exist */
+}
+static const struct rt_method rt_http_tsccm[]= {
+  M("<init>","(Lorg/apache/http/params/HttpParams;Lorg/apache/http/conn/scheme/SchemeRegistry;)V",http_tsccm),
+  M("getSchemeRegistry","()Lorg/apache/http/conn/scheme/SchemeRegistry;",http_tsccm),M("shutdown","()V",http_tsccm),
+  M("closeIdleConnections","(JLjava/util/concurrent/TimeUnit;)V",http_tsccm),M("closeExpiredConnections","()V",http_tsccm),M_END
+};

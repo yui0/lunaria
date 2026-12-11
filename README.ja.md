@@ -159,6 +159,7 @@ LUNARIA_ARCH=arm64-v8a lunaria app.apk   # 複数ABIを含む場合は明示指�
 ソースからビルドした場合は`lunaria`を`./lunaria`に読み替えてください。
 
 - **ホストメニュー：** 実行中に右クリック。スクリーンショット（**F12**）、貼り付け、戻る、音量、キーマップ、WebView、入力の録画、プロファイル、再起動、フルスクリーン、終了。
+- 右クリックの **Device profile** で端末を選ぶと、選択中のセーブデータ用プロファイルを引き継いでアプリが再起動します。コマンドラインでは `./lunaria --list-devices` で一覧を表示し、`./lunaria --device pixel6 game.xapk` で端末を選びます。
 - **表示密度：** 右クリックの**Display → SCREEN DENSITY (DPI)**から変更できます。アプリごとに保存され、再起動後に反映されます。**Automatic**で端末の既定値に戻せます。
 - **アプリ検索：** ランチャーの*Find an app on APKPure*に名前を入力し、候補のパッケージ名を確認して選ぶと、XAPKをダウンロードして開きます。保存先はパッケージキャッシュ配下の`downloads`、なければデータフォルダの`cache/packages/downloads`、それもなければ`~/Downloads/Lunaria`です。
 - **パッケージ：** split APKは元のベースAPKを書き換えずに重ね合わせ、AABはベースモジュールとアセットパックを読み込み、OBBは可能な限りハードリンク／シンボリックリンクで共有します。展開結果は`cache/packages/`にキャッシュされます（移動は`LUNARIA_CACHE_DIR`、無効化は`LUNARIA_NO_CACHE=1`）。旧形式の暗号化APKMはlibsodiumがインストールされていれば復号します（現行のAPKMは通常のZIPです）。
@@ -199,7 +200,7 @@ LUNARIA_ARCH=arm64-v8a lunaria app.apk   # 複数ABIを含む場合は明示指�
 | **JavaとUI** | `classes*.dex`をDalvikインタプリタで実行。ビュー、テキスト、レイアウトはホスト側で描画。 |
 | **動画・音声・WebView** | H.264はOpenH264、AACはlibavcodec。WebViewはChrome／Chromiumまたはluna-browser。 |
 | **入力** | キーボード・マウスをタッチへ割り当て。マクロや録画・再生にも対応。 |
-| **プロファイルと端末情報** | `--profile`でアカウント別データ。端末プロファイルは`lunaria.conf`（標準はPixel 6）。 |
+| **プロファイルと端末情報** | `--profile`でアカウント別データを選択。端末は`--device`、右クリックの **Device profile**、または`lunaria.conf`の`LUNARIA_DEVICE`で選択。 |
 | **Googleサービス（GMS）** | Google Play services、Play Store、Services Frameworkを、お手元の正規パッケージから任意で実行。サインイン環境は再利用可能。 |
 | **画面なし実行・診断** | X11なしのEGL描画、フレーム保存、JIT計測、SVCトレース。 |
 
@@ -666,7 +667,7 @@ LUNARIA_DUMP_DIR=/tmp/lunaria-shots LUNARIA_SCREENSHOT_EVERY=60 ./lunaria game.x
 | `LUNARIA_FD_PARK` | on / off | ブロッキングreadを待機状態に移す |
 | `LUNARIA_SYSLIB_DIR` | あれば`syslib-arm64/` | ゲストコードとして動くAArch64プラットフォームライブラリ |
 | `LUNARIA_VULKAN` | 利用可能ならon | `0`でVulkanブリッジを無効化 |
-| `LUNARIA_DEVICE` | `pixel6` | `pixel6`、`pixel7`、`galaxys21`、`lunaria`（通常は`lunaria.conf`を推奨） |
+| `LUNARIA_DEVICE` | Pixel 6 Pro | `pixel6`、`pixel6pro`、`pixel7`、`galaxys21`、`lunaria`（通常は`lunaria.conf`を推奨） |
 | `LUNARIA_DATA_ROOT` | 起動ディレクトリ | ゲストの`/data`と`/storage`（`--data-root DIR`） |
 | `LUNARIA_CONF` | 起動ディレクトリの`lunaria.conf` | 設定ファイル（`--config FILE`）。別の場所は自動検索しない |
 | `LUNARIA_CACHE_DIR` / `LUNARIA_NO_CACHE` | `cache/packages/` / off | パッケージキャッシュの場所 / 毎回展開し直す |
@@ -677,7 +678,7 @@ LUNARIA_DUMP_DIR=/tmp/lunaria-shots LUNARIA_SCREENSHOT_EVERY=60 ./lunaria game.x
 | `LUNARIA_DVM` | `1` | Dalvikエミュレーター。`0`無効、`1`ホストスタブがない場合のみdexを実行、`2`スタブよりdexを優先 |
 | `LUNARIA_DEX_START` | on | Activityライフサイクルをdexから開始。旧来の起動と比較する時だけ`0` |
 | `LUNARIA_TOUCH_TEST` | off | `x,y[;x,y…]`でタップを注入（最大8個）。`_FRAME`／`_HOLD`／`_GAP`は`60`／`10`／`60` |
-| `LUNARIA_TOUCH_FIFO` | off | タップ`x,y[,hold]`、`key N`（4＝戻る）、ドラッグ`down`／`move`／`up x,y`。Windowsは`\\.\pipe\lunaria-touch` |
+| `LUNARIA_TOUCH_FIFO` | off | タップ`x,y[,hold]`、`key N`（4＝戻る）、`shot [-ui] [path]`（スクリーンショット。`-ui` は独自ウィンドウを持つコンポーネントプロセス、例えば Google サインイン画面を撮る）、ドラッグ`down`／`move`／`up x,y`。Windowsは`\\.\pipe\lunaria-touch` |
 | `LUNARIA_DUMP_FRAME` / `_SCREENSHOT_EVERY` / `_DUMP_DIR` | off / off / `/tmp` | フレーム保存 |
 | `LUNARIA_TRACE_SVC` / `_TRACE_MEDIA` / `_TRACE_HEAP` | off | SVC呼び出し／MediaCodec状態／破損したfree-listのトレース |
 | `LUNARIA_DVM_TRACE` | off | Dalvikで処理できなかったメソッドを記録 |

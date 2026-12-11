@@ -10,6 +10,7 @@
  * JNI native method stubs for Android/Java/Unity APIs (merged from libjvm-*.c).
  */
 
+#include <ctype.h>
 #include <assert.h>
 #include "lunaria_os.h"
 
@@ -438,17 +439,6 @@ java_util_Scanner_close(JNIEnv *env, jobject object)
 /* Collections are owned by the DVM runtime. JNI calls must reach its Map,
  * Set and Iterator methods so native writes and bytecode reads share state. */
 
-/* Rate-limited call trace so we can see which MotionEvent/InputDevice getters
- * Unity actually reads after nativeInjectEvent. */
-static void motion_trace(const char *m)
-{
-  static int n;
-  if (n < 60) {
-    fprintf(stderr, "[motion] %s\n", m);
-    ++n;
-  }
-}
-
 /* ------------------------------------------------------------------------ *
  * android.util.Log
  *
@@ -628,7 +618,8 @@ static const struct lunaria_device k_devices[] = {
     "LSM6DSM Gyroscope", 27,
     720, 1440, 320
   },
-  /* The default.  A Pixel 6 in every respect an engine can match on --
+  /* The default.  A Pixel 6 Pro (raven, same gs101 / Mali-G78 as the Pixel 6;
+   * Android 13 build matching /data/adb/pif.json) in every respect an engine can match on --
    * make, brand, model, device, board, platform, hardware -- with a
    * 1024x576 landscape panel, which is the surface this emulator actually
    * presents on a desktop.
@@ -651,16 +642,22 @@ static const struct lunaria_device k_devices[] = {
    * so DisplayMetrics, Display.getRealSize() and AConfiguration all report
    * the surface the app is really given -- which is what an app is entitled
    * to assume, and what a scaled-down window used to break. */
-  { "desktop", "Google", "google", "Pixel 6", "oriole", "oriole", "oriole",
-    "gs101", "oriole", "SQ3A.220705.003.A1", "8672226", "2022-07-05",
-    "Bosch", "LSM6DSO Accelerometer", "LSM6DSO Gyroscope", 31,
+  { "desktop", "Google", "google", "Pixel 6 Pro", "raven", "raven", "raven",
+    "gs101", "raven", "TQ3A.230901.001", "10750268", "2023-09-01",
+    "Bosch", "LSM6DSO Accelerometer", "LSM6DSO Gyroscope", 33,
     576, 1024, 320
+  },
+  /* The same Pixel 6 Pro with its own 1440x3120 / 512 dpi panel. */
+  { "pixel6pro", "Google", "google", "Pixel 6 Pro", "raven", "raven", "raven",
+    "gs101", "raven", "TQ3A.230901.001", "10750268", "2023-09-01",
+    "Bosch", "LSM6DSO Accelerometer", "LSM6DSO Gyroscope", 33,
+    1440, 3120, 512
   },
 };
 
 static const struct lunaria_device *const k_device_list[] = {
   &k_devices[0], &k_devices[1], &k_devices[2], &k_devices[3], &k_devices[4],
-  &k_devices[5], NULL
+  &k_devices[5], &k_devices[6], NULL
 };
 
 const struct lunaria_device *const *
@@ -876,6 +873,7 @@ lunaria_sdk_int(void)
   static int cached;
   if (!cached) {
     const char *e = getenv("LUNARIA_SDK_INT");
+    if (!e || !*e) e = getenv("LUNARIA_PROP_RO_BUILD_VERSION_SDK");
     long v = (e && *e) ? strtol(e, NULL, 10) : 0;
     /* Unset, the level is the one the chosen device actually shipped with,
      * so the build id and the fingerprint cannot describe a release that
@@ -1060,6 +1058,23 @@ lunaria_android_release(void)
  *
  * Values that follow from the platform level come from the same two functions
  * that decide it, so the build string cannot drift from SDK_INT either. */
+/* lunaria.conf can replace any property in the table below:
+ * LUNARIA_PROP_<NAME>, NAME being the property name in capitals with every
+ * '.' as '_' (ro.boot.verifiedbootstate -> LUNARIA_PROP_RO_BOOT_VERIFIEDBOOTSTATE).
+ * A value set there wins over the profile and over anything derived from it. */
+static const char *
+property_override(const char *name)
+{
+  char var[160] = "LUNARIA_PROP_";
+  size_t n = strlen(var);
+  if (strlen(name) + n + 1 > sizeof var) return NULL;
+  for (const char *c = name; *c; ++c)
+    var[n++] = (*c == '.') ? '_' : (char)toupper((unsigned char)*c);
+  var[n] = 0;
+  const char *v = getenv(var);
+  return v && *v ? v : NULL;
+}
+
 static const char *
 android_property_entry(const char *name, size_t index)
 {
@@ -1082,6 +1097,10 @@ android_property_entry(const char *name, size_t index)
              "%s/%s/%s:%s/%s/%s:user/release-keys",
              dev->brand, dev->name, dev->device,
              lunaria_android_release(), build_id, dev->incremental);
+    /* The system / vendor / boot-image fingerprints are copies of this one,
+     * so replacing it here keeps them in step. */
+    const char *fp = property_override("ro.build.fingerprint");
+    if (fp) snprintf(fingerprint, sizeof fingerprint, "%s", fp);
   }
 
   const struct {
@@ -1138,6 +1157,7 @@ android_property_entry(const char *name, size_t index)
     { "ro.serialno",              "unknown" },
     { "gsm.version.baseband",     "unknown" },
     { "ro.build.version.sdk", sdk },
+    { "ro.product.first_api_level", "31" },
     { "ro.build.version.release", lunaria_android_release() },
     { "ro.build.version.release_or_codename", lunaria_android_release() },
     { "ro.build.id", build_id },
@@ -1149,6 +1169,8 @@ android_property_entry(const char *name, size_t index)
   };
 
   if (!name) return index < sizeof fixed / sizeof fixed[0] ? fixed[index].name : NULL;
+  const char *over = property_override(name);
+  if (over) return over;
   for (size_t i = 0; i < sizeof fixed / sizeof fixed[0]; ++i)
     if (!strcmp(name, fixed[i].name)) return fixed[i].value;
   return "";
@@ -1602,7 +1624,6 @@ jobject
 android_view_InputEvent_getDevice(JNIEnv *env, jobject object, va_list args)
 {
   assert(env && object);
-  motion_trace("getDevice");
   return input_device_singleton(env);
 }
 
@@ -1630,7 +1651,6 @@ jint
 android_view_InputDevice_getId(JNIEnv *env, jobject object, va_list args)
 {
   assert(env && object);
-  motion_trace("getId");
   return 0;
 }
 
@@ -1638,7 +1658,6 @@ jstring
 android_view_InputDevice_getName(JNIEnv *env, jobject object, va_list args)
 {
   assert(env && object);
-  motion_trace("getName");
   return (*env)->NewStringUTF(env, "lunaria-touchscreen");
 }
 
@@ -1648,7 +1667,6 @@ jobject
 android_view_KeyCharacterMap_load(JNIEnv *env, jobject object, va_list args)
 {
   assert(env && object);
-  motion_trace("load");
   static jobject sv;
   return jvm_cached_object(env, &sv, "android/view/KeyCharacterMap");
 }
@@ -1664,7 +1682,6 @@ jint
 android_view_InputEvent_getDeviceId(JNIEnv *env, jobject object, va_list args)
 {
   assert(env && object);
-  motion_trace("getDeviceId");
   return 0;
 }
 
@@ -1676,7 +1693,6 @@ jint
 android_view_MotionEvent_getSource(JNIEnv *env, jobject object, va_list args)
 {
   assert(env && object);
-  motion_trace("getSource");
   return 0x00001002; // SOURCE_TOUCHSCREEN
 }
 
@@ -1697,7 +1713,6 @@ jobject
 android_view_MotionEvent_obtain(JNIEnv *env, jclass clazz, va_list args)
 {
   assert(env && clazz);
-  motion_trace("obtain");
   struct jvm *jvm = jnienv_get_jvm(env);
   jobject src = va_arg(args, jobject);
   lunaria_touch_event ev = {0};
@@ -1714,7 +1729,6 @@ void
 android_view_MotionEvent_recycle(JNIEnv *env, jobject object, va_list args)
 {
   assert(env && object);
-  motion_trace("recycle");
   (void)args;
 }
 
@@ -1723,7 +1737,6 @@ jint
 android_view_MotionEvent_getAction(JNIEnv *env, jobject object, va_list args)
 {
   assert(env && object);
-  motion_trace("getAction");
   const lunaria_touch_event *ev = motion_payload(env, object);
   return ev ? ev->action : 0;
 }
@@ -1732,7 +1745,6 @@ jint
 android_view_MotionEvent_getActionMasked(JNIEnv *env, jobject object, va_list args)
 {
   assert(env && object);
-  motion_trace("getActionMasked");
   const lunaria_touch_event *ev = motion_payload(env, object);
   return ev ? (ev->action & 0xff) : 0;
 }
@@ -1741,7 +1753,6 @@ jint
 android_view_MotionEvent_getActionIndex(JNIEnv *env, jobject object, va_list args)
 {
   assert(env && object);
-  motion_trace("getActionIndex");
   const lunaria_touch_event *ev = motion_payload(env, object);
   return ev ? ((ev->action >> 8) & 0xff) : 0;
 }
@@ -1750,7 +1761,6 @@ jfloat
 android_view_MotionEvent_getX(JNIEnv *env, jobject object, va_list args)
 {
   assert(env && object);
-  motion_trace("getX");
   const lunaria_touch_event *ev = motion_payload(env, object);
   return ev ? ev->x : 0.f;
 }
@@ -1759,7 +1769,6 @@ jfloat
 android_view_MotionEvent_getY(JNIEnv *env, jobject object, va_list args)
 {
   assert(env && object);
-  motion_trace("getY");
   const lunaria_touch_event *ev = motion_payload(env, object);
   return ev ? ev->y : 0.f;
 }
@@ -1768,7 +1777,6 @@ jfloat
 android_view_MotionEvent_getRawX(JNIEnv *env, jobject object, va_list args)
 {
   assert(env && object);
-  motion_trace("getRawX");
   const lunaria_touch_event *ev = motion_payload(env, object);
   return ev ? ev->x : 0.f;
 }
@@ -1777,7 +1785,6 @@ jfloat
 android_view_MotionEvent_getRawY(JNIEnv *env, jobject object, va_list args)
 {
   assert(env && object);
-  motion_trace("getRawY");
   const lunaria_touch_event *ev = motion_payload(env, object);
   return ev ? ev->y : 0.f;
 }
@@ -1786,7 +1793,6 @@ jint
 android_view_MotionEvent_getPointerCount(JNIEnv *env, jobject object, va_list args)
 {
   assert(env && object);
-  motion_trace("getPointerCount");
   return luna_event_count(motion_payload(env, object));
 }
 
@@ -1794,7 +1800,6 @@ jint
 android_view_MotionEvent_getPointerId(JNIEnv *env, jobject object, va_list args)
 {
   assert(env && object);
-  motion_trace("getPointerId");
   return luna_event_id(motion_payload(env, object), va_arg(args, int));
 }
 
@@ -1802,7 +1807,6 @@ jlong
 android_view_MotionEvent_getEventTime(JNIEnv *env, jobject object, va_list args)
 {
   assert(env && object);
-  motion_trace("getEventTime");
   const lunaria_touch_event *ev = motion_payload(env, object);
   return ev ? (jlong)ev->event_ms : 0;
 }
@@ -1811,7 +1815,6 @@ jlong
 android_view_MotionEvent_getDownTime(JNIEnv *env, jobject object, va_list args)
 {
   assert(env && object);
-  motion_trace("getDownTime");
   const lunaria_touch_event *ev = motion_payload(env, object);
   return ev ? (jlong)ev->down_ms : 0;
 }
@@ -1820,7 +1823,6 @@ jint
 android_view_MotionEvent_getMetaState(JNIEnv *env, jobject object, va_list args)
 {
   assert(env && object);
-  motion_trace("getMetaState");
   return 0;
 }
 
@@ -1828,7 +1830,6 @@ jint
 android_view_MotionEvent_getDeviceId(JNIEnv *env, jobject object, va_list args)
 {
   assert(env && object);
-  motion_trace("getDeviceId");
   return 0;
 }
 
@@ -1836,7 +1837,6 @@ jfloat
 android_view_MotionEvent_getPressure(JNIEnv *env, jobject object, va_list args)
 {
   assert(env && object);
-  motion_trace("getPressure");
   const lunaria_touch_event *ev = motion_payload(env, object);
   return luna_event_axis(ev,2,0);
 }
@@ -1845,7 +1845,6 @@ jint
 android_view_MotionEvent_getToolType(JNIEnv *env, jobject object, va_list args)
 {
   assert(env && object);
-  motion_trace("getToolType");
   return 1; /* TOOL_TYPE_FINGER */
 }
 
@@ -1853,7 +1852,6 @@ jint
 android_view_MotionEvent_getHistorySize(JNIEnv *env, jobject object, va_list args)
 {
   assert(env && object);
-  motion_trace("getHistorySize");
   return 0; /* mouse-injected events carry no historical samples */
 }
 
@@ -3169,6 +3167,31 @@ STRING_CONSTANT(android_os_BatteryManager_EXTRA_SCALE, "scale")
 STRING_CONSTANT(android_os_BatteryManager_EXTRA_STATUS, "status")
 STRING_CONSTANT(android_content_pm_PackageManager_FEATURE_RAM_NORMAL, "android.hardware.ram.normal")
 STRING_CONSTANT(android_content_pm_PackageManager_FEATURE_VERIFIED_BOOT, "android.software.verified_boot")
+STRING_CONSTANT(android_security_keystore_KeyProperties_KEY_ALGORITHM_EC, "EC")
+STRING_CONSTANT(android_security_keystore_KeyProperties_KEY_ALGORITHM_RSA, "RSA")
+STRING_CONSTANT(android_security_keystore_KeyProperties_KEY_ALGORITHM_AES, "AES")
+STRING_CONSTANT(android_security_keystore_KeyProperties_KEY_ALGORITHM_HMAC_SHA1, "HmacSHA1")
+STRING_CONSTANT(android_security_keystore_KeyProperties_KEY_ALGORITHM_HMAC_SHA224, "HmacSHA224")
+STRING_CONSTANT(android_security_keystore_KeyProperties_KEY_ALGORITHM_HMAC_SHA256, "HmacSHA256")
+STRING_CONSTANT(android_security_keystore_KeyProperties_KEY_ALGORITHM_HMAC_SHA384, "HmacSHA384")
+STRING_CONSTANT(android_security_keystore_KeyProperties_KEY_ALGORITHM_HMAC_SHA512, "HmacSHA512")
+STRING_CONSTANT(android_security_keystore_KeyProperties_DIGEST_NONE, "NONE")
+STRING_CONSTANT(android_security_keystore_KeyProperties_DIGEST_MD5, "MD5")
+STRING_CONSTANT(android_security_keystore_KeyProperties_DIGEST_SHA1, "SHA-1")
+STRING_CONSTANT(android_security_keystore_KeyProperties_DIGEST_SHA224, "SHA-224")
+STRING_CONSTANT(android_security_keystore_KeyProperties_DIGEST_SHA256, "SHA-256")
+STRING_CONSTANT(android_security_keystore_KeyProperties_DIGEST_SHA384, "SHA-384")
+STRING_CONSTANT(android_security_keystore_KeyProperties_DIGEST_SHA512, "SHA-512")
+STRING_CONSTANT(android_security_keystore_KeyProperties_BLOCK_MODE_ECB, "ECB")
+STRING_CONSTANT(android_security_keystore_KeyProperties_BLOCK_MODE_CBC, "CBC")
+STRING_CONSTANT(android_security_keystore_KeyProperties_BLOCK_MODE_CTR, "CTR")
+STRING_CONSTANT(android_security_keystore_KeyProperties_BLOCK_MODE_GCM, "GCM")
+STRING_CONSTANT(android_security_keystore_KeyProperties_ENCRYPTION_PADDING_NONE, "NoPadding")
+STRING_CONSTANT(android_security_keystore_KeyProperties_ENCRYPTION_PADDING_PKCS7, "PKCS7Padding")
+STRING_CONSTANT(android_security_keystore_KeyProperties_ENCRYPTION_PADDING_RSA_PKCS1, "PKCS1Padding")
+STRING_CONSTANT(android_security_keystore_KeyProperties_ENCRYPTION_PADDING_RSA_OAEP, "OAEPPadding")
+STRING_CONSTANT(android_security_keystore_KeyProperties_SIGNATURE_PADDING_RSA_PKCS1, "PKCS1")
+STRING_CONSTANT(android_security_keystore_KeyProperties_SIGNATURE_PADDING_RSA_PSS, "PSS")
 #undef STRING_CONSTANT
 
 /* Settings.Secure.getString(ContentResolver cr, String name). */

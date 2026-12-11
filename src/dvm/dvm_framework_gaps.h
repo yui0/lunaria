@@ -3681,9 +3681,46 @@ static bool x_activity_set_title_res(struct dvm *vm, dvm_ref self, const union d
       !am_vcall(vm, res.l, "getText", "(I)Ljava/lang/CharSequence;", args, 1, &text)) return false;
   return am_vcall(vm, self, "setTitle", "(Ljava/lang/CharSequence;)V", &text, 1, out);
 }
+static bool act_get_window_manager(struct dvm *vm, dvm_ref self,
+                                   const union dvm_value *args, int nargs,
+                                   union dvm_value *out)
+{
+  (void)args;
+  (void)nargs;
+  union dvm_value base = {0};
+  (void)(dvm_get_field)(vm, self, "mBase", "Landroid/content/Context;", &base);
+  if (!base.l) RETL(0);
+
+  const char *type = "Landroid/view/WindowManager;";
+  union dvm_value manager = {0};
+  (void)(dvm_get_field)(vm, self, "mWindowManager", type, &manager);
+  if (!manager.l) {
+    manager.l = dvm_new_object(vm, dvm__class_by_desc(vm, type));
+    if (manager.l)
+      (void)(dvm_set_field)(vm, self, "mWindowManager", type, manager);
+  }
+  RETL(manager.l);
+}
+
+static bool act_get_system_service(struct dvm *vm, dvm_ref self,
+                                   const union dvm_value *args, int nargs,
+                                   union dvm_value *out)
+{
+  const char *name = nargs ? dvm_string_utf8(vm, ARG(0).l) : NULL;
+  if (!name || strcmp(name, "window"))
+    return ctw_get_system_service(vm, self, args, nargs, out);
+  if (!act_get_window_manager(vm, self, NULL, 0, out)) return false;
+  if (out->l) return true;
+  dvm__throw(vm, "java/lang/IllegalStateException",
+             "System services not available to Activities before onCreate()");
+  return false;
+}
+
 static const struct rt_method rt_gap_activity2[] = {
   M("finishAffinity", "()V", x_activity_finish_affinity),
   M("setTitle", "(I)V", x_activity_set_title_res),
+  M("getWindowManager", "()Landroid/view/WindowManager;", act_get_window_manager),
+  M("getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;", act_get_system_service),
   M_END,
 };
 
@@ -5353,10 +5390,21 @@ static bool x_ret_null(struct dvm *vm, dvm_ref self, const union dvm_value *args
   (void)vm; (void)self; (void)args; (void)nargs;
   RETL(0);
 }
+static bool x_empty_string_array(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                                 int nargs, union dvm_value *out)
+{
+  (void)self;
+  (void)args;
+  (void)nargs;
+  RETL(dvm_new_array(vm, 'L', "Ljava/lang/String;", 0));
+}
+
 static const struct rt_method rt_gap_device_policy2[] = {
   /* a personal device: no device owner and no managed profile */
   M("getDeviceOwnerComponentOnAnyUser", "()Landroid/content/ComponentName;", x_ret_null),
   M("isOrganizationOwnedDeviceWithManagedProfile", "()Z", ret_false),
+  /* no account type is barred from being added or removed by a device policy */
+  M("getAccountTypesWithManagementDisabled", "()[Ljava/lang/String;", x_empty_string_array),
   M_END,
 };
 static bool x_component_short(struct dvm *vm, dvm_ref self, const union dvm_value *args, int nargs, union dvm_value *out)
@@ -5474,31 +5522,6 @@ static bool x_pm_flags(struct dvm *vm, dvm_ref self, const union dvm_value *args
 static const struct rt_method rt_pm_flags[] = {
   SM("of", "(J)Landroid/content/pm/PackageManager$PackageInfoFlags;", x_pm_flags), M("getValue", "()J", x_pm_flags), M_END,
 };
-static bool x_installer_empty_list(struct dvm *vm, dvm_ref self, const union dvm_value *args, int nargs, union dvm_value *out)
-{
-  (void)self; (void)args; (void)nargs;
-  RETL(coll_new_list(vm, "Ljava/util/ArrayList;"));
-}
-static bool x_pm_get_installer(struct dvm *vm, dvm_ref self, const union dvm_value *args, int nargs, union dvm_value *out)
-{
-  (void)self; (void)args; (void)nargs;
-  RETL(dvm_new_object(vm, dvm_find_class(vm, "android/content/pm/PackageInstaller")));
-}
-static const struct rt_method rt_gap_pm_installer[] = {
-  M("getPackageInstaller", "()Landroid/content/pm/PackageInstaller;", x_pm_get_installer), M_END,
-};
-/* No installation session exists on this device, so the session lists are empty and no session info resolves. */
-static const struct rt_method rt_package_installer[] = {
-  M("getAllSessions", "()Ljava/util/List;", x_installer_empty_list),
-  M("getMySessions", "()Ljava/util/List;", x_installer_empty_list),
-  M("getStagedSessions", "()Ljava/util/List;", x_installer_empty_list),
-  M("getSessionInfo", "(I)Landroid/content/pm/PackageInstaller$SessionInfo;", x_ret_null),
-  M("registerSessionCallback", "(Landroid/content/pm/PackageInstaller$SessionCallback;)V", empty_void),
-  M("registerSessionCallback", "(Landroid/content/pm/PackageInstaller$SessionCallback;Landroid/os/Handler;)V", empty_void),
-  M("unregisterSessionCallback", "(Landroid/content/pm/PackageInstaller$SessionCallback;)V", empty_void),
-  M_END,
-};
-
 /* ---- java.io.PipedInputStream / PipedOutputStream --------------------------------------------------------------- */
 /* A bounded ring buffer between a reader thread and a writer thread; either side blocks, as Java's does. */
 static const struct rt_field rt_piped_in_fields[] = {

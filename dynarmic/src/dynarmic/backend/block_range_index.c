@@ -9,6 +9,24 @@ struct dynarmic_block_range_node {
     unsigned height;
 };
 
+struct dynarmic_block_range_chunk {
+    struct dynarmic_block_range_chunk *next;
+    unsigned used;
+    struct dynarmic_block_range_node nodes[256];
+};
+
+static struct dynarmic_block_range_node *allocate_node(struct dynarmic_block_range_index *index) {
+    struct dynarmic_block_range_chunk *chunk = index->chunks;
+    if (!chunk || chunk->used == sizeof chunk->nodes / sizeof chunk->nodes[0]) {
+        chunk = malloc(sizeof *chunk);
+        if (!chunk) return NULL;
+        chunk->next = index->chunks;
+        chunk->used = 0;
+        index->chunks = chunk;
+    }
+    return &chunk->nodes[chunk->used++];
+}
+
 static unsigned height(const struct dynarmic_block_range_node *node) {
     return node ? node->height : 0;
 }
@@ -49,11 +67,12 @@ static int compare(uint64_t first, uint64_t last, uint64_t location,
     return 0;
 }
 
-static struct dynarmic_block_range_node *insert(struct dynarmic_block_range_node *node,
+static struct dynarmic_block_range_node *insert(struct dynarmic_block_range_index *index,
+                                               struct dynarmic_block_range_node *node,
                                                uint64_t first, uint64_t last,
                                                uint64_t location, int *success) {
     if (!node) {
-        node = malloc(sizeof *node);
+        node = allocate_node(index);
         if (!node) {
             *success = 0;
             return NULL;
@@ -66,18 +85,21 @@ static struct dynarmic_block_range_node *insert(struct dynarmic_block_range_node
     }
     const int order = compare(first, last, location, node);
     if (order < 0)
-        node->left = insert(node->left, first, last, location, success);
+        node->left = insert(index, node->left, first, last, location, success);
     else if (order > 0)
-        node->right = insert(node->right, first, last, location, success);
+        node->right = insert(index, node->right, first, last, location, success);
     else
         return node;
-    update(node);
-    if (height(node->left) > height(node->right) + 1) {
+    if (!*success) return node;
+    if (last > node->max_last) node->max_last = last;
+    const unsigned left = height(node->left), right = height(node->right);
+    node->height = 1 + (left > right ? left : right);
+    if (left > right + 1) {
         if (height(node->left->right) > height(node->left->left))
             node->left = rotate_left(node->left);
         return rotate_right(node);
     }
-    if (height(node->right) > height(node->left) + 1) {
+    if (right > left + 1) {
         if (height(node->right->left) > height(node->right->right))
             node->right = rotate_right(node->right);
         return rotate_left(node);
@@ -85,29 +107,37 @@ static struct dynarmic_block_range_node *insert(struct dynarmic_block_range_node
     return node;
 }
 
-int dynarmic_block_range_add(struct dynarmic_block_range_node **root,
+int dynarmic_block_range_add(struct dynarmic_block_range_index *index,
                             uint64_t first, uint64_t last, uint64_t location) {
     int success = 1;
     if (first <= last)
-        *root = insert(*root, first, last, location, &success);
+        index->root = insert(index, index->root, first, last, location, &success);
     return success;
 }
 
-void dynarmic_block_range_clear(struct dynarmic_block_range_node **root) {
-    struct dynarmic_block_range_node *node = *root;
-    if (!node) return;
-    dynarmic_block_range_clear(&node->left);
-    dynarmic_block_range_clear(&node->right);
-    free(node);
-    *root = NULL;
+void dynarmic_block_range_clear(struct dynarmic_block_range_index *index) {
+    struct dynarmic_block_range_chunk *chunk = index->chunks;
+    while (chunk) {
+        struct dynarmic_block_range_chunk *next = chunk->next;
+        free(chunk);
+        chunk = next;
+    }
+    index->chunks = NULL;
+    index->root = NULL;
 }
 
-void dynarmic_block_range_query(const struct dynarmic_block_range_node *node,
-                               uint64_t first, uint64_t last,
-                               dynarmic_block_range_visit visit, void *context) {
-    if (!node || first > last || node->max_last < first) return;
-    dynarmic_block_range_query(node->left, first, last, visit, context);
+static void query(const struct dynarmic_block_range_node *node,
+                  uint64_t first, uint64_t last,
+                  dynarmic_block_range_visit visit, void *context) {
+    if (!node || node->max_last < first) return;
+    query(node->left, first, last, visit, context);
     if (node->first > last) return;
     if (node->last >= first) visit(node->location, context);
-    dynarmic_block_range_query(node->right, first, last, visit, context);
+    query(node->right, first, last, visit, context);
+}
+
+void dynarmic_block_range_query(const struct dynarmic_block_range_index *index,
+                               uint64_t first, uint64_t last,
+                               dynarmic_block_range_visit visit, void *context) {
+    if (first <= last) query(index->root, first, last, visit, context);
 }

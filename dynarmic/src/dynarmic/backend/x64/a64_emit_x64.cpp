@@ -69,9 +69,9 @@ A64EmitX64::~A64EmitX64() = default;
 
 A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
     nzcv_store_end = nullptr;
+    nzcv_flags_end = nullptr;
     nzcv_in_reg = -1;
-    pc_store_end = nullptr;
-    pc_in_reg = -1;
+    dispatch_pc = nullptr;
     if (conf.very_verbose_debugging_output) {
         std::puts(IR::DumpBlock(block).c_str());
     }
@@ -100,6 +100,16 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
 
     RegAlloc reg_alloc{code, gpr_order, any_xmm};
     A64EmitContext ctx{conf, reg_alloc, block};
+    const auto& terminal = block.GetTerminal();
+    const bool dispatch =
+        (boost::get<IR::Term::PopRSBHint>(&terminal) && conf.HasOptimization(OptimizationFlag::ReturnStackBuffer)) ||
+        (boost::get<IR::Term::FastDispatchHint>(&terminal) && conf.HasOptimization(OptimizationFlag::FastDispatch));
+    if (dispatch && !ctx.IsSingleStep() && !conf.very_verbose_debugging_output && !block.empty()) {
+        const auto& last = block.back();
+        if (last.GetOpcode() == IR::Opcode::A64SetPC) {
+            dispatch_pc = &last;
+        }
+    }
 
     // Start emitting.
     code.align();
@@ -143,17 +153,10 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
     // The terminal's condition reads NZCV.  If the block's last emitted
     // instruction stored it from a register, the value is still there.
     nzcv_in_reg = (nzcv_store_end == code.getCurr()) ? nzcv_store_reg : -1;
-    {
-        // Only when the terminal is the dispatch itself: a conditional one emits
-        // code of its own first (EmitCond uses rax).
-        const auto& term = block.GetTerminal();
-        const bool dispatch = boost::get<IR::Term::PopRSBHint>(&term) || boost::get<IR::Term::FastDispatchHint>(&term);
-        pc_in_reg = (dispatch && pc_store_end == code.getCurr()) ? pc_store_reg : -1;
-    }
     if (conf.enable_cycle_counting) {
         EmitAddCycles(block.CycleCount());   // touches flags and r12 only
     }
-    EmitX64::EmitTerminal(block.GetTerminal(), ctx.Location().SetSingleStepping(false), ctx.IsSingleStep());
+    EmitX64::EmitTerminal(terminal, ctx.Location().SetSingleStepping(false), ctx.IsSingleStep());
     code.int3();
 
     for (auto& deferred_emit : ctx.deferred_emits) {
@@ -279,15 +282,15 @@ void A64EmitX64::GenTerminalHandlers() {
         code.mov(rbx, qword[r15 + offsetof(A64JitState, fpcr_location_bits)]);
         code.or_(rbx, rcx);
     };
-    // Same fold as dynarmic_fast_dispatch_index. Keep the low two bits
-    // cleared here so the addressing mode can scale the index by four.
+    // Same fold as dynarmic_fast_dispatch_index. Keep the raw PC in rbp
+    // until a cache miss needs to publish it for the block lookup.
     const auto fast_dispatch_slot = [this] {
         code.mov(r11, reinterpret_cast<u64>(fast_dispatch_table.data()));
-        code.mov(rbp, rbx);
-        code.shr(rbp, DYNARMIC_DISPATCH_FOLD_SHIFT);
-        code.xor_(rbp, rbx);
-        code.and_(ebp, (fast_dispatch_table_size - 1) << DYNARMIC_DISPATCH_PC_SHIFT);
-        code.lea(rbp, ptr[r11 + rbp * (sizeof(FastDispatchEntry) >> DYNARMIC_DISPATCH_PC_SHIFT)]);
+        code.mov(rax, rbx);
+        code.shr(rax, DYNARMIC_DISPATCH_FOLD_SHIFT);
+        code.xor_(rax, rbx);
+        code.and_(eax, (fast_dispatch_table_size - 1) << DYNARMIC_DISPATCH_PC_SHIFT);
+        code.lea(r11, ptr[r11 + rax * (sizeof(FastDispatchEntry) >> DYNARMIC_DISPATCH_PC_SHIFT)]);
     };
 
     /* A terminal handler jumps straight to the next block's code.  Like the
@@ -300,10 +303,8 @@ void A64EmitX64::GenTerminalHandlers() {
      * preemption watchdog issued tens of thousands of halts against a Run()
      * that could not observe any of them.
      *
-     * The check goes before the handler touches any state (the RSB pointer), so a run that ends here resumes at exactly this terminal.
-     * jit_state.pc already holds the destination, which is what the block
-     * lookup on re-entry needs.  Cost is one compare and a predicted branch
-     * per transition, the same price LinkBlock pays. */
+     * The check goes before changing the RSB pointer. Its stop path writes
+     * the destination PC so the next run resumes at that block. */
     /* The handlers below are functions that return the host address to go to
      * in rax; the `jmp rax` is at each guest ret/blr (EmitTerminalImpl).  One
      * shared indirect jump has a single prediction slot for every return in
@@ -316,11 +317,16 @@ void A64EmitX64::GenTerminalHandlers() {
     code.align();
     terminal_handler_pop_rsb_hint = code.getCurr<const void*>();
     calculate_location_descriptor();
-    code.mov(eax, dword[r15 + offsetof(A64JitState, rsb_ptr)]);
-    code.sub(eax, 1);
-    code.and_(eax, u32(A64JitState::RSBPtrMask));
-    code.mov(dword[r15 + offsetof(A64JitState, rsb_ptr)], eax);
-    code.cmp(rbx, qword[r15 + offsetof(A64JitState, rsb_location_descriptors) + rax * sizeof(u64)]);
+    const auto rsb_index = code.HasRegisterRSB() ? r13 : rax;
+    if (!code.HasRegisterRSB()) {
+        code.mov(eax, dword[r15 + offsetof(A64JitState, rsb_ptr)]);
+    }
+    code.sub(rsb_index.cvt32(), 1);
+    code.and_(rsb_index.cvt32(), u32(A64JitState::RSBPtrMask));
+    if (!code.HasRegisterRSB()) {
+        code.mov(dword[r15 + offsetof(A64JitState, rsb_ptr)], eax);
+    }
+    code.cmp(rbx, qword[r15 + offsetof(A64JitState, rsb_location_descriptors) + rsb_index * sizeof(u64)]);
     if (conf.HasOptimization(OptimizationFlag::FastDispatch)) {
         Xbyak::Label rsb_hit;
         code.je(rsb_hit);
@@ -330,11 +336,12 @@ void A64EmitX64::GenTerminalHandlers() {
     } else {
         Xbyak::Label rsb_hit;
         code.je(rsb_hit);
+        code.mov(qword[r15 + offsetof(A64JitState, pc)], rbp);
         code.mov(rax, reinterpret_cast<u64>(code.GetReturnFromRunCodeAddress()));
         code.ret();
         code.L(rsb_hit);
     }
-    code.mov(rax, qword[r15 + offsetof(A64JitState, rsb_codeptrs) + rax * sizeof(u64)]);
+    code.mov(rax, qword[r15 + offsetof(A64JitState, rsb_codeptrs) + rsb_index * sizeof(u64)]);
     code.ret();
     PerfMapRegister(terminal_handler_pop_rsb_hint, code.getCurr(), "a64_terminal_handler_pop_rsb_hint");
 
@@ -343,9 +350,9 @@ void A64EmitX64::GenTerminalHandlers() {
         terminal_handler_fast_dispatch_hint = code.getCurr<const void*>();
         calculate_location_descriptor();
         fast_dispatch_slot();
-        code.cmp(rbx, qword[rbp + offsetof(FastDispatchEntry, location_descriptor)]);
+        code.cmp(rbx, qword[r11 + offsetof(FastDispatchEntry, location_descriptor)]);
         code.jne(fast_dispatch_cache_miss);
-        code.mov(rax, ptr[rbp + offsetof(FastDispatchEntry, code_ptr)]);
+        code.mov(rax, ptr[r11 + offsetof(FastDispatchEntry, code_ptr)]);
         code.ret();
         code.L(fast_dispatch_cache_miss);
         code.lea(rax, ptr[rip + fast_dispatch_miss_path]);
@@ -357,16 +364,27 @@ void A64EmitX64::GenTerminalHandlers() {
         code.align();
         code.L(rsb_cache_miss);
         fast_dispatch_slot();
-        code.cmp(rbx, qword[rbp + offsetof(FastDispatchEntry, location_descriptor)]);
+        code.cmp(rbx, qword[r11 + offsetof(FastDispatchEntry, location_descriptor)]);
         code.jne(fast_dispatch_miss_path);
-        code.jmp(ptr[rbp + offsetof(FastDispatchEntry, code_ptr)]);
+        code.jmp(ptr[r11 + offsetof(FastDispatchEntry, code_ptr)]);
         code.L(fast_dispatch_miss_path);
+        code.mov(qword[r15 + offsetof(A64JitState, pc)], rbp);
+        code.mov(rbp, r11); // keep the slot across the C++ call
         code.LookupBlock();
         // Lookup can retire code and invalidate entries before it returns.
         code.mov(qword[rbp + offsetof(FastDispatchEntry, location_descriptor)], rbx);
         code.mov(ptr[rbp + offsetof(FastDispatchEntry, code_ptr)], rax);
         code.jmp(rax);
     }
+
+    terminal_handler_dispatch_stop = code.getCurr<const void*>();
+    code.mov(qword[r15 + offsetof(A64JitState, pc)], rbp);
+    code.jmp(code.GetForceReturnFromRunCodeAddress());
+
+    // A return address can be in the RSB before its block is compiled.
+    terminal_handler_rsb_unlinked = code.getCurr<const void*>();
+    code.mov(qword[r15 + offsetof(A64JitState, pc)], rbp);
+    code.jmp(code.GetReturnFromRunCodeAddress());
 }
 
 void A64EmitX64::EmitPushRSB(EmitContext& ctx, IR::Inst* inst) {
@@ -429,8 +447,13 @@ void A64EmitX64::EmitA64SetNZCVRaw(A64EmitContext& ctx, IR::Inst* inst) {
 void A64EmitX64::EmitA64SetNZCV(A64EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     const Xbyak::Reg32 to_store = ctx.reg_alloc.UseScratchGpr(args[0]).cvt32();
+    const auto value = inst->GetArg(0);
+    // LAHF, SETO and the store itself leave the arithmetic flags intact.
+    const bool host_flags_live = code.getCurr() == ctx.arithmetic_nzcv_end &&
+                                 !value.IsImmediate() && value.GetInst() == ctx.arithmetic_nzcv;
     code.mov(dword[r15 + offsetof(A64JitState, cpsr_nzcv)], to_store);
     nzcv_store_end = code.getCurr();
+    nzcv_flags_end = host_flags_live ? nzcv_store_end : nullptr;
     nzcv_store_reg = to_store.getIdx();
 }
 
@@ -504,17 +527,25 @@ void A64EmitX64::EmitA64SetW(A64EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     const A64::Reg reg = inst->GetArg(0).GetA64RegRef();
     const auto addr = qword[r15 + offsetof(A64JitState, reg) + sizeof(u64) * static_cast<size_t>(reg)];
+    // A result store can follow the NZCV store in the same guest instruction.
+    const auto store = [&](auto value) {
+        const bool host_flags_live = nzcv_flags_end == code.getCurr();
+        code.mov(addr, value);
+        if (host_flags_live) nzcv_flags_end = code.getCurr();
+    };
     if (args[1].FitsInImmediateS32()) {
-        code.mov(addr, args[1].GetImmediateS32());
+        store(args[1].GetImmediateS32());
     } else {
         if (IsZeroExtendedBelow(inst->GetArg(1), 32)) {
-            code.mov(addr, ctx.reg_alloc.UseGpr(args[1]));
+            store(ctx.reg_alloc.UseGpr(args[1]));
             return;
         }
         // TODO: xmm variant
         const Xbyak::Reg64 to_store = ctx.reg_alloc.UseScratchGpr(args[1]);
+        const bool host_flags_live = nzcv_flags_end == code.getCurr();
         code.mov(to_store.cvt32(), to_store.cvt32());
         code.mov(addr, to_store);
+        if (host_flags_live) nzcv_flags_end = code.getCurr();
     }
 }
 
@@ -522,14 +553,19 @@ void A64EmitX64::EmitA64SetX(A64EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     const A64::Reg reg = inst->GetArg(0).GetA64RegRef();
     const auto addr = qword[r15 + offsetof(A64JitState, reg) + sizeof(u64) * static_cast<size_t>(reg)];
+    const auto store = [&](auto value) {
+        const bool host_flags_live = nzcv_flags_end == code.getCurr();
+        code.mov(addr, value);
+        if (host_flags_live) nzcv_flags_end = code.getCurr();
+    };
     if (args[1].FitsInImmediateS32()) {
-        code.mov(addr, args[1].GetImmediateS32());
+        store(args[1].GetImmediateS32());
     } else if (args[1].IsInXmm()) {
         const Xbyak::Xmm to_store = ctx.reg_alloc.UseXmm(args[1]);
         code.movq(addr, to_store);
     } else {
         const Xbyak::Reg64 to_store = ctx.reg_alloc.UseGpr(args[1]);
-        code.mov(addr, to_store);
+        store(to_store);
     }
 }
 
@@ -576,8 +612,6 @@ void A64EmitX64::EmitA64SetSP(A64EmitContext& ctx, IR::Inst* inst) {
     } else {
         const Xbyak::Reg64 to_store = ctx.reg_alloc.UseGpr(args[0]);
         code.mov(addr, to_store);
-        pc_store_end = code.getCurr();
-        pc_store_reg = to_store.getIdx();
     }
 }
 
@@ -607,6 +641,13 @@ void A64EmitX64::EmitA64SetFPSR(A64EmitContext& ctx, IR::Inst* inst) {
 
 void A64EmitX64::EmitA64SetPC(A64EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    if (inst == dispatch_pc) {
+        const auto target = ctx.reg_alloc.UseGpr(args[0]);
+        if (target.getIdx() != Xbyak::Operand::RBP) {
+            code.mov(rbp, target);
+        }
+        return;
+    }
     const auto addr = qword[r15 + offsetof(A64JitState, pc)];
     if (args[0].FitsInImmediateS32()) {
         code.mov(addr, args[0].GetImmediateS32());
@@ -854,20 +895,15 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::LinkBlockFast terminal, IR::Location
  * see GenTerminalHandlers), ask the handler where to go, and go there from an
  * indirect jump that belongs to this site alone. */
 void A64EmitX64::EmitDispatchSite(const void* handler) {
-    code.cmp(dword[r15 + offsetof(A64JitState, halt_reason)], 0);
-    code.jne(code.GetForceReturnFromRunCodeAddress());
-    if (conf.enable_cycle_counting) {
-        code.cmp(r12, 0);
-        code.jng(code.GetForceReturnFromRunCodeAddress());
-    }
-    if (pc_in_reg >= 0) {
-        if (pc_in_reg != Xbyak::Operand::RBP) {
-            code.mov(rbp, Xbyak::Reg64{pc_in_reg});
-        }
-    } else {
+    if (!dispatch_pc) {
         code.mov(rbp, qword[r15 + offsetof(A64JitState, pc)]);
     }
-    pc_in_reg = -1;
+    code.cmp(dword[r15 + offsetof(A64JitState, halt_reason)], 0);
+    code.jne(terminal_handler_dispatch_stop);
+    if (conf.enable_cycle_counting) {
+        code.cmp(r12, 0);
+        code.jng(terminal_handler_dispatch_stop);
+    }
     code.call(handler);
     code.jmp(rax);
 }
@@ -966,7 +1002,7 @@ void A64EmitX64::EmitPatchJmp(const IR::LocationDescriptor& target_desc, CodePtr
 
 void A64EmitX64::EmitPatchMovRcx(CodePtr target_code_ptr) {
     if (!target_code_ptr) {
-        target_code_ptr = code.GetReturnFromRunCodeAddress();
+        target_code_ptr = terminal_handler_rsb_unlinked;
     }
     const CodePtr patch_location = code.getCurr();
     code.mov(code.rcx, reinterpret_cast<u64>(target_code_ptr));

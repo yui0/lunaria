@@ -188,14 +188,13 @@ release_string(struct jvm_object *o)
 }
 
 
-#include <execinfo.h>
 static void jvm_slot_trace(const char *op, uintptr_t idx, const struct jvm_object *o)
 {
   static long want = -2;
   if (want == -2) { const char *e = getenv("LUNARIA_TRACE_SLOT"); want = e ? strtol(e, 0, 0) : -1; }
   if (want < 0 || (uintptr_t)want != idx + 1) return;
   fprintf(stderr, "[DBGS] %s slot 0x%lx type=%d refs=%d klass=%p\n", op, (unsigned long)(idx + 1), (int)o->type, o->refs, (void *)o->this_klass);
-  void *bt[10]; int n = backtrace(bt, 10); backtrace_symbols_fd(bt, n, 2);
+  void *bt[10]; int n = luna_os_backtrace(bt, 10); luna_os_backtrace_print(bt, n);
 }
 
 static void

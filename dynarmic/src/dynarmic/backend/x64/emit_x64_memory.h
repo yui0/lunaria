@@ -167,9 +167,12 @@ template<>
 template<>
 [[maybe_unused]] Xbyak::RegExp EmitFastmemVAddr<A64EmitContext>(BlockOfCode& code, A64EmitContext& ctx, Xbyak::Label& abort, Xbyak::Reg64 vaddr, bool& require_abort_handling, std::optional<Xbyak::Reg64> tmp) {
     const size_t unused_top_bits = 64 - ctx.conf.fastmem_address_space_bits;
+    const auto host_address = [&ctx](Xbyak::Reg64 address) -> Xbyak::RegExp {
+        return ctx.conf.fastmem_pointer == 0 ? Xbyak::RegExp{address} : r13 + address;
+    };
 
     if (unused_top_bits == 0) {
-        return r13 + vaddr;
+        return host_address(vaddr);
     } else if (ctx.conf.silently_mirror_fastmem) {
         if (!tmp) {
             tmp = ctx.reg_alloc.ScratchGpr();
@@ -184,7 +187,7 @@ template<>
             code.mov(tmp->cvt32(), vaddr.cvt32());
             code.and_(*tmp, u32((1 << ctx.conf.fastmem_address_space_bits) - 1));
         }
-        return r13 + *tmp;
+        return host_address(*tmp);
     } else {
         if (ctx.conf.fastmem_address_space_bits < 32) {
             code.test(vaddr, u32(-(1 << ctx.conf.fastmem_address_space_bits)));
@@ -200,41 +203,20 @@ template<>
             code.jnz(abort, code.T_NEAR);
             require_abort_handling = true;
         }
-        return r13 + vaddr;
+        return host_address(vaddr);
     }
 }
 
 template<std::size_t bitsize>
 const void* EmitReadMemoryMov(BlockOfCode& code, int value_idx, const Xbyak::RegExp& addr, bool ordered) {
-    if (ordered) {
-        if constexpr (bitsize != 128) {
-            code.xor_(Xbyak::Reg32{value_idx}, Xbyak::Reg32{value_idx});
-        } else {
+    if constexpr (bitsize == 128) {
+        if (ordered) {
             code.xor_(eax, eax);
             code.xor_(ebx, ebx);
             code.xor_(ecx, ecx);
             code.xor_(edx, edx);
-        }
 
-        const void* fastmem_location = code.getCurr();
-        switch (bitsize) {
-        case 8:
-            code.lock();
-            code.xadd(code.byte[addr], Xbyak::Reg32{value_idx}.cvt8());
-            break;
-        case 16:
-            code.lock();
-            code.xadd(word[addr], Xbyak::Reg16{value_idx});
-            break;
-        case 32:
-            code.lock();
-            code.xadd(dword[addr], Xbyak::Reg32{value_idx});
-            break;
-        case 64:
-            code.lock();
-            code.xadd(qword[addr], Xbyak::Reg64{value_idx});
-            break;
-        case 128:
+            const void* fastmem_location = code.getCurr();
             code.lock();
             code.cmpxchg16b(xword[addr]);
             if (code.HasHostFeature(HostFeature::SSE41)) {
@@ -245,13 +227,12 @@ const void* EmitReadMemoryMov(BlockOfCode& code, int value_idx, const Xbyak::Reg
                 code.movq(xmm0, rdx);
                 code.punpcklqdq(Xbyak::Xmm{value_idx}, xmm0);
             }
-            break;
-        default:
-            ASSERT_FALSE("Invalid bitsize");
+            return fastmem_location;
         }
-        return fastmem_location;
     }
 
+    // x86 scalar loads already have acquire ordering. Ordered stores still
+    // use XCHG (or a fence after a callback) to order StoreRelease -> LoadAcquire.
     const void* fastmem_location = code.getCurr();
     switch (bitsize) {
     case 8:

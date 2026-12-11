@@ -2244,6 +2244,23 @@ static bool have_android_apex(const char *sys, const char *module)
       path_join(probe, sizeof probe, sys, rel)) return false;
   return !luna_file_infoat(LUNA_AT_FDCWD, probe, &info, 0);
 }
+
+static int android_system_library_alias(const char *path, const char *target)
+{
+  char existing[128];
+  const size_t length = strlen(target);
+  ptrdiff_t n = luna_symlink_readlink(path, existing, sizeof existing);
+  luna_file_info info;
+  if (n < 0 && !luna_file_infoat(LUNA_AT_FDCWD, path, &info, LUNA_AT_NOFOLLOW)) {
+    /* A regular file left by an older image can mask the guest link. */
+    if (luna_symlink_unlink(path)) return -1;
+    n = luna_symlink_readlink(path, existing, sizeof existing);
+  }
+  if (n == (ptrdiff_t)length && !memcmp(target, existing, length)) return 0;
+  if (n >= 0 && luna_symlink_unlink(path)) return -1;
+  return luna_symlink_create(target, path);
+}
+
 static int android_system_libs(const char *root)
 {
   static const struct { const char *name, *backing; bool bionic; } libs[] = {
@@ -2290,15 +2307,12 @@ static int android_system_libs(const char *root)
         return -1;
       }
       if (in_apex) {
-        char link[PATH_MAX], target[128], existing[128];
+        char link[PATH_MAX], target[128];
         if (path_join(link, sizeof link, dir, libs[i].name)) return -1;
         snprintf(target, sizeof target, "/apex/com.android.runtime/%s/bionic/%s",
                  dirs[d], libs[i].name);
-        const ptrdiff_t n = luna_symlink_readlink(link, existing, sizeof existing);
-        if (n == (ptrdiff_t)strlen(target) && !memcmp(target, existing, (size_t)n)) continue;
-        if ((n >= 0 || !luna_file_infoat(LUNA_AT_FDCWD, link, &info, LUNA_AT_NOFOLLOW)) &&
-            luna_symlink_unlink(link)) return -1;
-        if (luna_symlink_create(target, link)) return -1;
+        if (android_system_library_alias(link, target))
+          return apk_error("cannot link %s: %s", link, strerror(errno));
       }
     }
   }
@@ -3238,9 +3252,17 @@ static int obb_setup(const char *input, const char *container, const char *inst,
   }
   return 0;
 }
+static const struct lunaria_device *apk_device_find(const char *name)
+{
+  for (const struct lunaria_device *const *dev = lunaria_device_list(); *dev; ++dev)
+    if (!strcasecmp(name, (*dev)->key)) return *dev;
+  return NULL;
+}
+
 static void apk_help(void)
 {
-  puts("Usage: lunaria [--config FILE] [--data-root DIR] [--profile NAME] APP.apk|APP.apkm|APP.aab|APP.xapk|APP.apks\n"
+  puts("Usage: lunaria [--config FILE] [--data-root DIR] [--device NAME] [--profile NAME] APP.apk|APP.apkm|APP.aab|APP.xapk|APP.apks\n"
+       "       lunaria --list-devices\n"
        "       lunaria [--list-profiles | --choose-profile | --prepare-profile | --install-only] APP.apk\n"
        "       lunaria --install-system APP.apk\n"
        "       lunaria --google-services [--data-root DIR]\n"
@@ -3409,6 +3431,61 @@ done:
   return result;
 }
 
+/* Publish the active guest properties as the default JSON identity. Explicit
+ * LUNARIA_PIF_<FIELD> values and LUNARIA_PIF=0 still take precedence. */
+static int pif_publish(const char *root)
+{
+  static const struct { const char *key, *property; } f[] = {
+    {"PRODUCT", "ro.product.name"},
+    {"DEVICE", "ro.product.device"},
+    {"MANUFACTURER", "ro.product.manufacturer"},
+    {"BRAND", "ro.product.brand"},
+    {"MODEL", "ro.product.model"},
+    {"FINGERPRINT", "ro.build.fingerprint"},
+    {"SECURITY_PATCH", "ro.build.version.security_patch"},
+    {"FIRST_API_LEVEL", "ro.product.first_api_level"},
+  };
+  const char *on = getenv("LUNARIA_PIF");
+  if (on && *on && !strcmp(on, "0")) return 0;
+  char dir[APK_PATH], path[APK_PATH], temp[APK_PATH];
+  if (path_join(dir, sizeof dir, root, "data/adb") || mkdirs(dir) ||
+      path_join(path, sizeof path, dir, "pif.json") ||
+      path_join(temp, sizeof temp, dir, ".pif-XXXXXX")) return -1;
+  int fd = luna_file_mkstemp(temp);
+  if (fd < 0) return -1;
+  FILE *out = fdopen(fd, "wb");
+  if (!out) {
+    int error = errno;
+    luna_fd_close(fd);
+    luna_file_unlink(temp);
+    errno = error;
+    return -1;
+  }
+  fputs("{\n", out);
+  for (size_t i = 0; i < sizeof f / sizeof f[0]; i++) {
+    char var[64];
+    snprintf(var, sizeof var, "LUNARIA_PIF_%s", f[i].key);
+    const char *v = env_value(var, lunaria_android_property(f[i].property));
+    fprintf(out, "  \"%s\": \"", f[i].key);
+    for (const char *c = v; *c; c++) {   /* JSON string escaping */
+      if (*c == '"' || *c == '\\') fprintf(out, "\\%c", *c);
+      else if ((unsigned char)*c < 0x20) fprintf(out, "\\u%04x", *c);
+      else fputc(*c, out);
+    }
+    fprintf(out, "\"%s\n", i + 1 < sizeof f / sizeof f[0] ? "," : "");
+  }
+  fputs("}\n", out);
+  int error = ferror(out) ? errno : 0;
+  if (fclose(out) && !error) error = errno;
+  if (!error && luna_file_rename(temp, path)) error = errno;
+  if (error) {
+    luna_file_unlink(temp);
+    errno = error;
+    return -1;
+  }
+  return 0;
+}
+
 /* No application on the command line: ask which to open and how this
  * installation is set up, save what was changed, and carry on as if the path
  * had been given.  The data folder leads because it is the one choice that
@@ -3416,7 +3493,7 @@ done:
  * earlier one downloaded. */
 static int launcher_ask(int *argc, const char ***argv)
 {
-  static const char *const devices[] = {"", "pixel6", "pixel7", "galaxys21", "lunaria", NULL};
+  static const char *const devices[] = {"", "pixel6", "pixel6pro", "pixel7", "galaxys21", "lunaria", NULL};
   static const struct {
     const char *key, *label, *hint;
     int folder, compact;
@@ -3509,6 +3586,11 @@ static int apk_prepare_inner(int *argc, const char ***argv)
       apk_help();
       return 1;
     }
+    if (luna_streq(arg, "--list-devices")) {
+      for (const struct lunaria_device *const *dev = lunaria_device_list(); *dev; ++dev)
+        printf("%-12s %s (Android API %d)\n", (*dev)->key, (*dev)->model, (*dev)->sdk);
+      return 1;
+    }
     if (luna_streq(arg, "--list-profiles")) {
       list = true;
       continue;
@@ -3540,6 +3622,7 @@ static int apk_prepare_inner(int *argc, const char ***argv)
       const char *option, *key;
     } options[] = {
       {"--config", "LUNARIA_CONF"}, {"--data-root", "LUNARIA_DATA_ROOT"}, {"--profile", "LUNARIA_PROFILE"},
+      {"--device", "LUNARIA_DEVICE"},
     };
     for (size_t i = 0; i < sizeof options / sizeof options[0]; i++) {
       size_t n = strlen(options[i].option);
@@ -3558,9 +3641,15 @@ static int apk_prepare_inner(int *argc, const char ***argv)
     }
     if (!key || !value || !*value)
       return apk_error("unknown or incomplete option: %s", arg);
+    if (luna_streq(key, "LUNARIA_DEVICE")) {
+      const struct lunaria_device *device = apk_device_find(value);
+      if (!device) return apk_error("unknown device '%s'; see --list-devices", value);
+      value = device->key;
+    }
     if (env_set(key, value, true))
       return -1;
-    if ((luna_streq(key, "LUNARIA_CONF") || luna_streq(key, "LUNARIA_DATA_ROOT")) &&
+    if ((luna_streq(key, "LUNARIA_CONF") || luna_streq(key, "LUNARIA_DATA_ROOT") ||
+         luna_streq(key, "LUNARIA_DEVICE")) &&
         restart_environment_option(key, value)) return -1;
     if (luna_streq(key, "LUNARIA_PROFILE")) {
       choose = false;
@@ -3733,6 +3822,8 @@ static int apk_prepare_inner(int *argc, const char ***argv)
     goto done;
   if (directory(olddata) && !exists(newdata) && luna_file_rename(olddata, newdata))
     goto done;
+  if (pif_publish(root))
+    fprintf(stderr, "[apk] cannot write %s/data/adb/pif.json: %s\n", root, strerror(errno));
   if (list) {
     result = profiles_list(root, m->package) ? -1 : 1;
     goto done;
@@ -4110,38 +4201,43 @@ int luna_apk_profile_new_name(char *out, size_t cap)
   return -1;
 }
 
-/* Starts this launch over under `profile` (NULL: the same one).  Returns only
- * when it could not. */
-int luna_apk_restart(const char *profile)
+static int apk_restart(const char *profile, const struct lunaria_device *device)
 {
   char exe[APK_PATH];
-  if (!g_restart_argv || !g_restart_environment || luna_os_executable_path(exe, sizeof exe)) return -1;
+  if (g_restart_argc < 2 || !g_restart_argv || !g_restart_environment ||
+      luna_os_executable_path(exe, sizeof exe)) return -1;
   if (!profile) profile = luna_apk_profile_current();
   if (!profile_valid(profile)) return -1;
-  const char **args = calloc((size_t)g_restart_argc + 3, sizeof *args);
+  const char **args = calloc((size_t)g_restart_argc + 5, sizeof *args);
   if (!args) return -1;
   int n = 0;
+  bool separator = false;
   args[n++] = exe;
-  for (int i = 1; i < g_restart_argc; ++i) {
+  for (int i = 1; i < g_restart_argc - 1; ++i) {
     const char *a = g_restart_argv[i];
-    if (luna_streq(a, "--profile")) {
+    if (luna_streq(a, "--")) {
+      separator = true;
+      break;
+    }
+    if (luna_streq(a, "--profile") || (device && luna_streq(a, "--device"))) {
       ++i;
       continue;
     }
     if (!strncmp(a, "--profile=", 10) || luna_streq(a, "--choose-profile")) continue;
+    if (device && !strncmp(a, "--device=", 9)) continue;
     args[n++] = a;
   }
-  /* --profile goes before the archive, which must stay last. */
-  const char *archive = n > 1 ? args[n - 1] : NULL;
-  if (!archive) {
-    free(args);
-    return -1;
+  if (device) {
+    args[n++] = "--device";
+    args[n++] = device->key;
   }
-  args[n - 1] = "--profile";
+  args[n++] = "--profile";
   args[n++] = profile;
-  args[n++] = archive;
+  if (separator) args[n++] = "--";
+  args[n++] = g_restart_argv[g_restart_argc - 1];
   args[n] = NULL;
-  fprintf(stderr, "[apk] restarting under profile %s\n", profile);
+  if (device) fprintf(stderr, "[apk] restarting under profile %s with device %s\n", profile, device->key);
+  else fprintf(stderr, "[apk] restarting under profile %s\n", profile);
   fflush(NULL);
 #ifdef _WIN32
   _execve(exe, args, (const char *const *)g_restart_environment);
@@ -4150,6 +4246,17 @@ int luna_apk_restart(const char *profile)
 #endif
   free(args);
   return -1;
+}
+
+int luna_apk_restart(const char *profile)
+{
+  return apk_restart(profile, NULL);
+}
+
+int luna_apk_restart_device(const char *name)
+{
+  const struct lunaria_device *device = apk_device_find(name);
+  return device ? apk_restart(NULL, device) : -1;
 }
 
 /* Launch a setup/account window without replacing the running application or

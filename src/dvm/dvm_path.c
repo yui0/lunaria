@@ -486,6 +486,42 @@ static bool boolean_emit(void *user,int action,float x,float y)
   luna_path *path=user;
   return action==0 ? luna_path_move(path,x,y) : action==1 ? luna_path_line(path,x,y) : luna_path_close(path);
 }
+bool luna_path_skia_export(const luna_path *p,float **points,size_t *npoints,
+                           unsigned char **verbs,size_t *nverbs)
+{
+  size_t np=0,nv=0;
+  for(const NSVGpath *n=p ? p->first : NULL; n; n=n->next) {
+    if(n->npts<1) continue;
+    np+=1+(size_t)(n->npts-1);
+    nv+=1+(size_t)(n->npts-1)/3+(n->closed ? 1 : 0);
+  }
+  /* Skia readers dereference the arrays even when empty. */
+  float *pts=malloc((np ? np : 1)*2*sizeof *pts);
+  unsigned char *vb=malloc(nv ? nv : 1);
+  if(!pts || !vb) {
+    free(pts);
+    free(vb);
+    return false;
+  }
+  size_t ip=0,iv=0;
+  for(const NSVGpath *n=p ? p->first : NULL; n; n=n->next) {
+    if(n->npts<1) continue;
+    vb[iv++]=0;
+    memcpy(pts+2*ip,n->pts,2*sizeof *pts);
+    ++ip;
+    for(int i=1; i+2<n->npts; i+=3) {
+      vb[iv++]=4;
+      memcpy(pts+2*ip,n->pts+2*i,6*sizeof *pts);
+      ip+=3;
+    }
+    if(n->closed) vb[iv++]=5;
+  }
+  *points=pts;
+  *npoints=ip;
+  *verbs=vb;
+  *nverbs=iv;
+  return true;
+}
 bool luna_path_boolean(luna_path *out,const luna_path *a,const luna_path *b,int operation)
 {
   if(operation<0 || operation>4)return false;

@@ -204,7 +204,7 @@ struct lh_ctl {
   uint32_t pad0;
   uint64_t owner;                /* who holds it, for diagnostics and boost */
   uint32_t start;                /* first block header */
-  uint32_t ptr;                  /* bump pointer (next header) */
+  uint32_t ptr;                  /* bump pointer, published to lock-free readers */
   uint32_t high_water;           /* highest bump ever: above it is zero */
   uint32_t limit;                /* the small-mmap arena comes down to here */
   uint64_t free_blocks;
@@ -220,6 +220,11 @@ struct lh_heap {
   struct lh_ctl *ctl;
   uint64_t tid;                  /* the thread using it; 0 bypasses its cache */
 };
+
+static inline uint32_t lh_published_top(const struct lh_ctl *c)
+{
+  return __atomic_load_n(&c->ptr, __ATOMIC_RELAXED);
+}
 
 static inline uint32_t lh_r32(const struct lh_heap *h, uint32_t off)
 {
@@ -409,7 +414,8 @@ static inline void lh_release(struct lh_heap *h, uint32_t va, uint32_t size)
   }
 
   lh_mark_free(h, va, size);
-  if ((uint64_t)va + size == c->ptr) c->ptr = hdr;
+  if ((uint64_t)va + size == c->ptr)
+    __atomic_store_n(&c->ptr, hdr, __ATOMIC_RELAXED);
   else lh_bin_put(h, va, size);
 }
 
@@ -426,31 +432,37 @@ static inline struct lh_tc *lh_tc_slot(struct lh_heap *h, bool create)
   uint32_t i = (uint32_t)((h->tid * 0x9E3779B97F4A7C15ull) >> 57);
   for (uint32_t n = 0; n < LH_TC_SLOTS; ++n, i = (i + 1u) & (LH_TC_SLOTS - 1u)) {
     struct lh_tc *t = &c->tc[i];
-    if (t->tid == h->tid) return t;
-    if (t->tid == LH_TC_DEAD) {
+    const uint64_t tid = __atomic_load_n(&t->tid, __ATOMIC_ACQUIRE);
+    if (tid == h->tid) return t;
+    if (tid == LH_TC_DEAD) {
       if (!spare) spare = t;
       continue;
     }
-    if (t->tid == 0) {
+    if (tid == 0) {
       if (!spare) spare = t;
       break;
     }
   }
   if (!create || !spare) return 0;
-  memset(spare, 0, sizeof *spare);
-  spare->tid = h->tid;
+  /* Keep a reclaimed slot marked dead until its cache is initialized.
+   * A lock-free lookup probing past the slot must never see a false empty. */
+  spare->bytes = 0;
+  memset(spare->cnt, 0, sizeof spare->cnt);
+  memset(spare->top, 0, sizeof spare->top);
+  __atomic_store_n(&spare->tid, h->tid, __ATOMIC_RELEASE);
   return spare;
 }
 
-/* The newest cached block of exactly `size`, or 0.  A chain whose header was
- * overwritten is abandoned rather than followed. */
-static inline uint32_t lh_tc_take(struct lh_heap *h, uint32_t size)
+/* The newest cached block of exactly this size, if its address meets the
+ * requested alignment. A miss leaves the block available for normal malloc. */
+static inline uint32_t lh_tc_take(struct lh_heap *h, uint32_t size, uint32_t align_mask)
 {
   struct lh_tc *t = lh_tc_slot(h, false);
   const uint32_t k = size / LH_ALIGN;
   if (!t || !t->cnt[k]) return 0;
   const uint32_t va = t->top[k];
-  if (va < h->ctl->start + LH_HDR || va >= h->ctl->ptr ||
+  if (va & align_mask) return 0;
+  if (va < h->ctl->start + LH_HDR || va >= lh_published_top(h->ctl) ||
       lh_r32(h, va - 4u) != LH_CACHED_MAGIC || lh_r32(h, va - LH_HDR) != size) {
     const uint32_t lost = (uint32_t)t->cnt[k] * size;
     t->bytes = t->bytes > lost ? t->bytes - lost : 0u;
@@ -494,25 +506,15 @@ static inline void lh_tc_drop(struct lh_heap *h)
       lh_release(h, va, lh_r32(h, va - LH_HDR));
     }
   }
-  t->tid = LH_TC_DEAD;
+  __atomic_store_n(&t->tid, LH_TC_DEAD, __ATOMIC_RELEASE);
 }
 
-/* `zeroed` reports memory that has never been handed out before. */
-static inline uint32_t lh_malloc(struct lh_heap *h, uint32_t size, bool *zeroed)
+/* Allocate a rounded size after the caller has checked the thread cache. */
+static inline uint32_t lh_malloc_shared(struct lh_heap *h, uint32_t size, bool *zeroed)
 {
   struct lh_ctl *c = h->ctl;
   if (zeroed) *zeroed = false;
-  if (size == 0) size = 1;
-  size = lh_align(size);
   ++c->malloc_calls;
-
-  if (size <= LH_SMALL_MAX) {
-    const uint32_t cached = lh_tc_take(h, size);
-    if (cached) {
-      ++c->malloc_reused;
-      return cached;
-    }
-  }
 
   for (uint32_t b = lh_bin_next(c, lh_bin_of(size)); b < LH_NBINS;
        b = lh_bin_next(c, b + 1u)) {
@@ -540,17 +542,33 @@ static inline uint32_t lh_malloc(struct lh_heap *h, uint32_t size, bool *zeroed)
   lh_w32(h, hdr + 4u, 0u);
   lh_w32(h, hdr, size);
   lh_w32(h, hdr + LH_HDR - 4u, LH_ALLOC_MAGIC);
-  c->ptr = va + size;
+  __atomic_store_n(&c->ptr, va + size, __ATOMIC_RELAXED);
   const bool never_used = va >= c->high_water;
-  if (c->ptr > c->high_water) c->high_water = c->ptr;
+  if (va + size > c->high_water) c->high_water = va + size;
   if (zeroed) *zeroed = never_used;
   return va;
+}
+
+/* `zeroed` reports memory that has never been handed out before. */
+static inline uint32_t lh_malloc(struct lh_heap *h, uint32_t size, bool *zeroed)
+{
+  size = lh_align(size ? size : 1u);
+  if (size <= LH_SMALL_MAX) {
+    const uint32_t cached = lh_tc_take(h, size, 0);
+    if (cached) {
+      ++h->ctl->malloc_calls;
+      ++h->ctl->malloc_reused;
+      if (zeroed) *zeroed = false;
+      return cached;
+    }
+  }
+  return lh_malloc_shared(h, size, zeroed);
 }
 
 static inline bool lh_owns(const struct lh_heap *h, uint32_t va)
 {
   const struct lh_ctl *c = h->ctl;
-  return va >= c->start + LH_HDR && va < c->ptr &&
+  return va >= c->start + LH_HDR && va < lh_published_top(c) &&
          lh_r32(h, va - 4u) == LH_ALLOC_MAGIC;
 }
 
@@ -599,8 +617,8 @@ static inline uint32_t lh_realloc(struct lh_heap *h, uint32_t va, uint32_t newsi
   }
   if ((uint64_t)va + blk == c->ptr && (uint64_t)va + want <= c->limit) {
     lh_w32(h, va - LH_HDR, want);
-    c->ptr = va + want;
-    if (c->ptr > c->high_water) c->high_water = c->ptr;
+    __atomic_store_n(&c->ptr, va + want, __ATOMIC_RELAXED);
+    if (va + want > c->high_water) c->high_water = va + want;
     return va;
   }
   const uint32_t right_hdr = va + blk;
@@ -821,6 +839,22 @@ static void set_errno(int e)
   if (p) *p = e;
 }
 
+static __attribute__((always_inline)) inline uint32_t
+guest_heap_alloc(struct lh_heap *h, uint32_t size, bool *zeroed)
+{
+  if (size <= LH_SMALL_MAX) {
+    const uint32_t cached = lh_tc_take(h, size, 0);
+    if (cached) {
+      if (zeroed) *zeroed = false;
+      return cached;
+    }
+  }
+  heap_lock(h->ctl);
+  const uint32_t off = lh_malloc_shared(h, size, zeroed);
+  heap_unlock(h->ctl);
+  return off;
+}
+
 __attribute__((visibility("default")))
 void *malloc(size_t n)
 {
@@ -830,15 +864,7 @@ void *malloc(size_t n)
     set_errno(ENOMEM);
     return 0;
   }
-  /* A block this thread freed a moment ago is handed back without the heap lock: its cache
-   * slot belongs to this thread alone (see lh_tc_slot), so the pop touches nothing shared. */
-  if (size && size <= LH_SMALL_MAX) {
-    const uint32_t hit = lh_tc_take(&h, lh_align(size));
-    if (hit) return to_ptr(&h, hit);
-  }
-  heap_lock(h.ctl);
-  const uint32_t off = lh_malloc(&h, size, (bool *)0);
-  heap_unlock(h.ctl);
+  const uint32_t off = guest_heap_alloc(&h, lh_align(size ? size : 1u), NULL);
   if (!off) set_errno(ENOMEM);
   return to_ptr(&h, off);
 }
@@ -854,7 +880,8 @@ void free(void *p)
    * same checks lh_free makes, and only a full cache or a thread without a slot takes the lock. */
   if (lh_owns(&h, off)) {
     const uint32_t size = lh_r32(&h, off - LH_HDR);
-    if (size >= LH_MIN && !(size & (LH_ALIGN - 1u)) && (uint64_t)off + size <= h.ctl->ptr &&
+    if (size >= LH_MIN && !(size & (LH_ALIGN - 1u)) &&
+        (uint64_t)off + size <= lh_published_top(h.ctl) &&
         lh_tc_put(&h, off, size, false))
       return;
   }
@@ -877,9 +904,7 @@ void *calloc(size_t count, size_t n)
     return 0;
   }
   bool zeroed = false;
-  heap_lock(h.ctl);
-  const uint32_t off = lh_malloc(&h, size, &zeroed);
-  heap_unlock(h.ctl);
+  const uint32_t off = guest_heap_alloc(&h, lh_align(size ? size : 1u), &zeroed);
   if (!off) {
     set_errno(ENOMEM);
     return 0;
@@ -918,13 +943,22 @@ void *memalign(size_t align, size_t n)
     set_errno(ENOMEM);
     return 0;
   }
-  if (!lh_memalign_alignment(a, &a)) {
-    set_errno(ENOMEM);
-    return 0;
+  uint32_t off;
+  if (a <= LH_ALIGN) {
+    off = guest_heap_alloc(&h, lh_align(size ? size : 1u), NULL);
+  } else {
+    if (!lh_memalign_alignment(a, &a)) {
+      set_errno(ENOMEM);
+      return 0;
+    }
+    if (size <= LH_SMALL_MAX) {
+      const uint32_t hit = lh_tc_take(&h, lh_align(size ? size : 1u), a - 1u);
+      if (hit) return to_ptr(&h, hit);
+    }
+    heap_lock(h.ctl);
+    off = lh_memalign(&h, a, size);
+    heap_unlock(h.ctl);
   }
-  heap_lock(h.ctl);
-  const uint32_t off = lh_memalign(&h, a, size);
-  heap_unlock(h.ctl);
   if (!off) set_errno(ENOMEM);
   return to_ptr(&h, off);
 }
@@ -969,10 +1003,9 @@ size_t malloc_usable_size(const void *p)
   if (!p || !heap_get(&h)) return 0;
   const uint32_t off = to_off(&h, (void *)(uintptr_t)p);
   if (!off) return 0;
-  heap_lock(h.ctl);
-  const uint32_t n = lh_usable_size(&h, off);
-  heap_unlock(h.ctl);
-  return n;
+  /* A live allocation owns these header words until free or realloc.
+   * Coalescing adjacent blocks only updates the separate left-size word. */
+  return lh_usable_size(&h, off);
 }
 
 
@@ -1011,6 +1044,7 @@ size_t malloc_usable_size(const void *p)
 #include <errno.h>
 #include <pthread.h>
 #include <time.h>
+#include <unistd.h>
 
 /* {0,0} is success and is not a sleep.  Answering it with a syscall made a
  * poll leave the JIT tens of thousands of times a second.  A positive
@@ -1634,6 +1668,42 @@ __attribute__((visibility("default")))
 int pthread_mutex_destroy(pthread_mutex_t *m)
 {
   if (m) *(uint32_t *)m = 0;
+  return 0;
+}
+
+extern int lunaria_mutex_trylock_fallback(pthread_mutex_t *m);
+
+__attribute__((visibility("default")))
+int pthread_mutex_trylock(pthread_mutex_t *m)
+{
+  enum {
+    unlocked = 0, locked = 1, state_mask = 3,
+    count_bit = 4, count_mask = 0x1ffc,
+    shared_bit = 0x2000, recursive = 0x4000, errorcheck = 0x8000,
+    type_mask = 0xc000,
+  };
+  if (!m) return lunaria_mutex_trylock_fallback(m);
+  uint32_t *word = (uint32_t *)m;
+  uint32_t state = __atomic_load_n(word, __ATOMIC_RELAXED);
+  const uint32_t type = state & type_mask;
+  if ((state >> 16) || (type != recursive && type != errorcheck))
+    return lunaria_mutex_trylock_fallback(m);
+
+  const uint32_t tid = (uint32_t)gettid();
+  if ((state & state_mask) != unlocked &&
+      __atomic_load_n(word + 1, __ATOMIC_RELAXED) == tid) {
+    if (type == errorcheck) return EBUSY;
+    if ((state & count_mask) == count_mask) return EAGAIN;
+    /* Waiters can change the lock state, but only the owner increments depth. */
+    __atomic_fetch_add(word, count_bit, __ATOMIC_RELAXED);
+    return 0;
+  }
+
+  uint32_t free_state = state & (type_mask | shared_bit);
+  if (!__atomic_compare_exchange_n(word, &free_state, free_state | locked,
+                                   0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+    return EBUSY;
+  __atomic_store_n(word + 1, tid, __ATOMIC_RELAXED);
   return 0;
 }
 

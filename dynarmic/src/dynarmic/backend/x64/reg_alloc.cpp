@@ -280,8 +280,7 @@ RegAlloc::RegAlloc(BlockOfCode& code, std::vector<HostLoc> gpr_order, std::vecto
         , xmm_order(xmm_order)
         , hostloc_info(NonSpillHostLocCount + SpillCount)
         , code(code) {
-    static_assert(NonSpillHostLocCount + SpillCount <= 128,
-                  "touched_locs is a 128-bit mask over the host locations");
+    static_assert(NonSpillHostLocCount + SpillCount <= 64 * DYNARMIC_REG_LOCATION_WORDS);
 }
 
 RegAlloc::ArgumentInfo RegAlloc::GetArgumentInfo(IR::Inst* inst) {
@@ -290,9 +289,7 @@ RegAlloc::ArgumentInfo RegAlloc::GetArgumentInfo(IR::Inst* inst) {
         const IR::Value arg = inst->GetArg(i);
         ret[i].value = arg;
         if (!arg.IsImmediate() && !IsValuelessType(arg.GetType())) {
-            // One lookup, not an assertion plus a second one: ValueLocation() scans
-            // every touched host location, and this runs for each argument of
-            // each instruction.
+            // Resolve each argument once, including on a location cache miss.
             const auto loc = ValueLocation(arg.GetInst());
             ASSERT_MSG(loc, "argument must already been defined");
             LocInfo(*loc).AddArgReference();
@@ -331,8 +328,19 @@ Xbyak::Xmm RegAlloc::UseXmm(Argument& arg) {
     return HostLocToXmm(UseImpl(arg.value, xmm_order));
 }
 
-OpArg RegAlloc::UseOpArg(Argument& arg) {
-    return UseGpr(arg);
+OpArg RegAlloc::UseOpArg(Argument& arg, int bits) {
+    ASSERT(!arg.allocated);
+    ASSERT(bits == 32 || bits == 64);
+    arg.allocated = true;
+    // Narrow spills initialize the low word only. An x86 dword operand
+    // reads exactly those bytes, even when the slot previously held a qword.
+    const HostLoc loc = UseImpl(arg.value, gpr_order, bits == 32);
+    if (HostLocIsSpill(loc)) {
+        auto address = SpillToOpArg(loc);
+        address.setBit(32);
+        return address;
+    }
+    return HostLocToReg64(loc).changeBit(bits);
 }
 
 void RegAlloc::Use(Argument& arg, HostLoc host_loc) {
@@ -393,7 +401,8 @@ Xbyak::Xmm RegAlloc::ScratchXmm(HostLoc desired_location) {
     return HostLocToXmm(ScratchImpl({desired_location}));
 }
 
-HostLoc RegAlloc::UseImpl(IR::Value use_value, const std::vector<HostLoc>& desired_locations) {
+HostLoc RegAlloc::UseImpl(IR::Value use_value, const std::vector<HostLoc>& desired_locations,
+                         bool allow_dword_spill) {
     if (use_value.IsImmediate()) {
         return LoadImmediate(use_value, ScratchImpl(desired_locations));
     }
@@ -402,7 +411,8 @@ HostLoc RegAlloc::UseImpl(IR::Value use_value, const std::vector<HostLoc>& desir
     const HostLoc current_location = *ValueLocation(use_inst);
     const size_t max_bit_width = LocInfo(current_location).GetMaxBitWidth();
 
-    const bool can_use_current_location = std::find(desired_locations.begin(), desired_locations.end(), current_location) != desired_locations.end();
+    const bool can_use_current_location = (allow_dword_spill && HostLocIsSpill(current_location)) ||
+        std::find(desired_locations.begin(), desired_locations.end(), current_location) != desired_locations.end();
     if (can_use_current_location) {
         LocInfo(current_location).ReadLock();
         return current_location;
@@ -546,14 +556,15 @@ void RegAlloc::ReleaseStackSpace(size_t stack_space) {
 }
 
 void RegAlloc::EndOfAllocScope() {
-    for (size_t w = 0; w < touched_locs.size(); w++) {
-        u64 bits = touched_locs[w];
+    // A live location with no changes in this scope has nothing to release.
+    for (size_t w = 0; w < DYNARMIC_REG_LOCATION_WORDS; w++) {
+        u64 bits = std::exchange(locations.pending[w], 0);
         while (bits) {
             const size_t i = (w << 6) + static_cast<size_t>(std::countr_zero(bits));
             bits &= bits - 1;
             hostloc_info[i].ReleaseAll();
             if (hostloc_info[i].IsInert())
-                touched_locs[w] &= ~(u64(1) << (i & 63));
+                locations.live[w] &= ~(u64(1) << (i & 63));
         }
     }
 }
@@ -592,12 +603,17 @@ HostLoc RegAlloc::SelectARegister(const std::vector<HostLoc>& desired_locations)
 }
 
 std::optional<HostLoc> RegAlloc::ValueLocation(const IR::Inst* value) const {
-    for (size_t w = 0; w < touched_locs.size(); w++) {
-        u64 bits = touched_locs[w];
+    uint8_t* hint = dynarmic_reg_location_hint(&locations, value->GetName());
+    if (*hint && hostloc_info[*hint - 1u].ContainsValue(value)) {
+        return static_cast<HostLoc>(*hint - 1u);
+    }
+    for (size_t w = 0; w < DYNARMIC_REG_LOCATION_WORDS; w++) {
+        u64 bits = locations.live[w];
         while (bits) {
             const size_t i = (w << 6) + static_cast<size_t>(std::countr_zero(bits));
             bits &= bits - 1;
             if (hostloc_info[i].ContainsValue(value)) {
+                *hint = static_cast<uint8_t>(i + 1u);
                 return static_cast<HostLoc>(i);
             }
         }
@@ -612,6 +628,8 @@ void RegAlloc::DefineValueImpl(IR::Inst* def_inst, HostLoc host_loc) {
     ASSERT_MSG(!ValueLocation(def_inst), "def_inst has already been defined");
 #endif
     LocInfo(host_loc).AddValue(def_inst);
+    *dynarmic_reg_location_hint(&locations, def_inst->GetName()) =
+        static_cast<uint8_t>(static_cast<unsigned>(host_loc) + 1u);
 }
 
 void RegAlloc::DefineValueImpl(IR::Inst* def_inst, const IR::Value& use_inst) {
@@ -729,7 +747,7 @@ HostLoc RegAlloc::FindFreeSpill() const {
 
 HostLocInfo& RegAlloc::LocInfo(HostLoc loc) {
     ASSERT(loc != HostLoc::RSP && loc != HostLoc::R15);
-    MarkTouched(loc);
+    dynarmic_reg_location_touch(&locations, static_cast<unsigned>(loc));
     return hostloc_info[static_cast<size_t>(loc)];
 }
 

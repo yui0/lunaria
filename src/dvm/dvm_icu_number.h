@@ -1,0 +1,285 @@
+/*
+ * Copyright © 2026 Yuichiro Nakada / Project Lunaria
+ *
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+
+/* android.icu.number: the NumberFormatter fluent API.  Formatters are immutable, so every
+ * configuring call returns a copy.  Supported: unit (byte to terabyte, second to day, percent),
+ * unit width, precision (fraction digits), rounding mode, compact notation and the en and ja
+ * unit names; any other locale formats like en.  Grouping is by thousands with ',' and the
+ * decimal point is '.'. */
+
+enum { NF_NARROW, NF_SHORT, NF_FULL_NAME, NF_ISO_CODE, NF_HIDDEN };
+enum { NF_SIMPLE, NF_COMPACT_SHORT, NF_COMPACT_LONG };
+/* java.math.RoundingMode ordinals. */
+enum { NF_UP, NF_DOWN, NF_CEILING, NF_FLOOR, NF_HALF_UP, NF_HALF_DOWN, NF_HALF_EVEN };
+
+static const struct rt_field rt_nf_fields[]= {
+  {"unit","Ljava/lang/String;"},{"width","I"},{"minFrac","I"},{"maxFrac","I"},{"rounding","I"},
+  {"notation","I"},{"locale","Ljava/util/Locale;"},F_END
+};
+static const struct rt_field rt_nf_precision_fields[]= {{"minFrac","I"},{"maxFrac","I"},F_END};
+static const struct rt_field rt_nf_notation_fields[]= {{"kind","I"},F_END};
+static const struct rt_field rt_nf_unit_fields[]= {{"id","Ljava/lang/String;"},F_END};
+static const struct rt_field rt_nf_formatted_fields[]= {{"text","Ljava/lang/String;"},F_END};
+static const struct rt_field rt_nf_width_fields[]= {
+  {"NARROW","Landroid/icu/number/NumberFormatter$UnitWidth;"},{"SHORT","Landroid/icu/number/NumberFormatter$UnitWidth;"},
+  {"FULL_NAME","Landroid/icu/number/NumberFormatter$UnitWidth;"},{"ISO_CODE","Landroid/icu/number/NumberFormatter$UnitWidth;"},
+  {"HIDDEN","Landroid/icu/number/NumberFormatter$UnitWidth;"},F_END
+};
+static const struct rt_field rt_nf_unit_sfields[]= {
+  {"BYTE","Landroid/icu/util/MeasureUnit;"},{"KILOBYTE","Landroid/icu/util/MeasureUnit;"},
+  {"MEGABYTE","Landroid/icu/util/MeasureUnit;"},{"GIGABYTE","Landroid/icu/util/MeasureUnit;"},
+  {"TERABYTE","Landroid/icu/util/MeasureUnit;"},{"PERCENT","Landroid/icu/util/MeasureUnit;"},
+  {"SECOND","Landroid/icu/util/TimeUnit;"},{"MINUTE","Landroid/icu/util/TimeUnit;"},
+  {"HOUR","Landroid/icu/util/TimeUnit;"},{"DAY","Landroid/icu/util/TimeUnit;"},F_END
+};
+BUILTIN_ENUM_TABLE(rt_enum_nf_width,"Landroid/icu/number/NumberFormatter$UnitWidth;")
+
+/* A fresh formatter of `cls` with the settings of `from` (all unset when 0). */
+static dvm_ref nf_clone(struct dvm *vm,dvm_ref from,const char *cls)
+{
+  dvm_ref copy=dvm_new_object(vm,dvm_find_class(vm,cls));
+  if(!copy) return 0;
+  static const char *const ints[]= {"width","minFrac","maxFrac","rounding","notation"};
+  for(int i=0; i<5; ++i) {
+    const int32_t unset=!strcmp(ints[i],"width") ? NF_SHORT : !strcmp(ints[i],"rounding") ? NF_HALF_EVEN :
+                        !strcmp(ints[i],"notation") ? NF_SIMPLE : -1;
+    rt_set_int(vm,copy,ints[i],from ? rt_get_int(vm,from,ints[i]) : unset);
+  }
+  union dvm_value v= {0};
+  if(from && (dvm_get_field)(vm,from,"unit","Ljava/lang/String;",&v))
+    (dvm_set_field)(vm,copy,"unit","Ljava/lang/String;",v);
+  v.l=0;
+  if(from && (dvm_get_field)(vm,from,"locale","Ljava/util/Locale;",&v))
+    (dvm_set_field)(vm,copy,"locale","Ljava/util/Locale;",v);
+  return copy;
+}
+static bool nf_with(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
+{
+  (void)self; (void)args; (void)nargs;
+  dvm_ref f=nf_clone(vm,0,"android/icu/number/UnlocalizedNumberFormatter");
+  if(!f) return false;
+  RETL(f);
+}
+/* unit, unitWidth, precision, roundingMode, notation: copy, then set the one setting. */
+static bool nf_configure(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
+{
+  (void)nargs;
+  const char *name=builtin_name();
+  struct dvm_object *o=dvm__obj(vm,self);
+  dvm_ref copy=nf_clone(vm,self,o && o->cls ? o->cls->name : "android/icu/number/UnlocalizedNumberFormatter");
+  if(!copy) return false;
+  if(!args[0].l) {
+    dvm__throw(vm,"java/lang/NullPointerException","%s",name);
+    return false;
+  }
+  if(dvm_streq(name,"unit")) {
+    union dvm_value id= {0};
+    (dvm_get_field)(vm,args[0].l,"id","Ljava/lang/String;",&id);
+    (dvm_set_field)(vm,copy,"unit","Ljava/lang/String;",id);
+  } else if(dvm_streq(name,"unitWidth")) rt_set_int(vm,copy,"width",path_enum_ordinal(vm,args[0].l));
+  else if(dvm_streq(name,"roundingMode")) rt_set_int(vm,copy,"rounding",path_enum_ordinal(vm,args[0].l));
+  else if(dvm_streq(name,"precision")) {
+    rt_set_int(vm,copy,"minFrac",rt_get_int(vm,args[0].l,"minFrac"));
+    rt_set_int(vm,copy,"maxFrac",rt_get_int(vm,args[0].l,"maxFrac"));
+  } else if(dvm_streq(name,"notation")) rt_set_int(vm,copy,"notation",rt_get_int(vm,args[0].l,"kind"));
+  RETL(copy);
+}
+static bool nf_locale(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
+{
+  (void)nargs;
+  dvm_ref copy=nf_clone(vm,self,"android/icu/number/LocalizedNumberFormatter");
+  if(!copy) return false;
+  (dvm_set_field)(vm,copy,"locale","Ljava/util/Locale;",args[0]);
+  RETL(copy);
+}
+static bool nf_precision(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
+{
+  (void)self; (void)nargs;
+  const char *name=builtin_name();
+  int32_t min=0,max=-1;
+  if(dvm_streq(name,"integer")) max=0;
+  else if(dvm_streq(name,"fixedFraction")) min=max=args[0].i;
+  else if(dvm_streq(name,"maxFraction")) max=args[0].i;
+  else if(dvm_streq(name,"minFraction")) min=args[0].i;
+  else if(dvm_streq(name,"minMaxFraction")) {
+    min=args[0].i;
+    max=args[1].i;
+  }
+  if(max>=0 && min>max) {
+    dvm__throw(vm,"java/lang/IllegalArgumentException","Fraction length must be between 0 and 999");
+    return false;
+  }
+  dvm_ref p=dvm_new_object(vm,dvm_find_class(vm,"android/icu/number/FractionPrecision"));
+  if(!p) return false;
+  rt_set_int(vm,p,"minFrac",min);
+  rt_set_int(vm,p,"maxFrac",max);
+  RETL(p);
+}
+static bool nf_notation(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
+{
+  (void)self; (void)args; (void)nargs;
+  const char *name=builtin_name();
+  dvm_ref n=dvm_new_object(vm,dvm_find_class(vm,"android/icu/number/Notation"));
+  if(!n) return false;
+  rt_set_int(vm,n,"kind",dvm_streq(name,"compactShort") ? NF_COMPACT_SHORT : dvm_streq(name,"compactLong") ? NF_COMPACT_LONG : NF_SIMPLE);
+  RETL(n);
+}
+static double nf_round(double x,int mode)
+{
+  const double f=floor(x),frac=x-f;
+  switch(mode) {
+  case NF_UP: return x<0 ? floor(x) : ceil(x);
+  case NF_DOWN: return trunc(x);
+  case NF_CEILING: return ceil(x);
+  case NF_FLOOR: return f;
+  case NF_HALF_UP: return x<0 ? -floor(-x+.5) : floor(x+.5);
+  case NF_HALF_DOWN: return x<0 ? -ceil(-x-.5) : ceil(x-.5);
+  default:
+    if(frac<.5) return f;
+    if(frac>.5) return f+1;
+    return fmod(f,2)==0 ? f : f+1;
+  }
+}
+/* The digits of `v` with at most `max` (-1: no limit, 6 used) and at least `min` fraction digits. */
+static void nf_digits(double v,int min,int max,int mode,char *out,size_t size)
+{
+  const int limit=max<0 ? 6 : max;
+  const double scale=pow(10,limit);
+  const double rounded=nf_round(fabs(v)*scale,mode)/scale;
+  char raw[96];
+  snprintf(raw,sizeof raw,"%.*f",limit,rounded);
+  char *dot=strchr(raw,'.');
+  if(dot) {
+    char *end=raw+strlen(raw);
+    const char *keep=dot+1+min;
+    while(end>keep && end[-1]=='0') *--end=0;
+    if(end==dot+1) *dot=0;
+  }
+  /* Thousands grouping on the integer part. */
+  const char *point=strchr(raw,'.');
+  const size_t whole=point ? (size_t)(point-raw) : strlen(raw);
+  size_t n=0;
+  if(v<0 && rounded!=0) out[n++]='-';
+  for(size_t i=0; i<whole && n+4<size; ++i) {
+    out[n++]=raw[i];
+    if(i+1<whole && (whole-i-1)%3==0) out[n++]=',';
+  }
+  snprintf(out+n,size-n,"%s",point ? point : "");
+}
+struct nf_unit_text {
+  const char *id,*narrow,*shortened,*one,*other;
+};
+static const struct nf_unit_text nf_units_en[]= {
+  {"byte","B"," byte"," byte"," bytes"},{"kilobyte","kB"," kB"," kilobyte"," kilobytes"},
+  {"megabyte","MB"," MB"," megabyte"," megabytes"},{"gigabyte","GB"," GB"," gigabyte"," gigabytes"},
+  {"terabyte","TB"," TB"," terabyte"," terabytes"},{"second","s"," sec"," second"," seconds"},
+  {"minute","m"," min"," minute"," minutes"},{"hour","h"," hr"," hour"," hours"},
+  {"day","d"," day"," day"," days"},{"percent","%","%"," percent"," percent"},{NULL,NULL,NULL,NULL,NULL}
+};
+static const struct nf_unit_text nf_units_ja[]= {
+  {"byte","B","バイト","バイト","バイト"},{"kilobyte","kB","kB","キロバイト","キロバイト"},
+  {"megabyte","MB","MB","メガバイト","メガバイト"},{"gigabyte","GB","GB","ギガバイト","ギガバイト"},
+  {"terabyte","TB","TB","テラバイト","テラバイト"},{"second","秒","秒","秒","秒"},
+  {"minute","分","分","分","分"},{"hour","時間","時間","時間","時間"},
+  {"day","日","日","日","日"},{"percent","%","%","パーセント","パーセント"},{NULL,NULL,NULL,NULL,NULL}
+};
+static bool nf_format(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
+{
+  (void)nargs;
+  const bool is_long=!strcmp(dvm__builtin_method()->sig,"(J)Landroid/icu/number/FormattedNumber;");
+  double v=is_long ? (double)args[0].j : args[0].d;
+  const int notation=rt_get_int(vm,self,"notation");
+  const int width=rt_get_int(vm,self,"width"),mode=rt_get_int(vm,self,"rounding");
+  int min=rt_get_int(vm,self,"minFrac"),max=rt_get_int(vm,self,"maxFrac");
+  char text[160]="",suffix[24]="";
+  if(min<0) min=0;
+  if(notation!=NF_SIMPLE) {
+    static const char *const shortened[]= {"","K","M","B","T"};
+    static const char *const longer[]= {""," thousand"," million"," billion"," trillion"};
+    int step=0;
+    double a=fabs(v);
+    while(step<4 && a>=999.5*pow(1000,step)) ++step;
+    v/=pow(1000,step);
+    snprintf(suffix,sizeof suffix,"%s",notation==NF_COMPACT_SHORT ? shortened[step] : longer[step]);
+    /* Without a precision, compact numbers keep two significant digits below 100. */
+    if(max<0) max=fabs(v)>=10 || fabs(v)==floor(fabs(v)) ? 0 : 1;
+  } else if(max<0) max=3;
+  nf_digits(v,min,max,mode,text,sizeof text);
+  strncat(text,suffix,sizeof text-strlen(text)-1);
+  union dvm_value unit= {0},locale= {0};
+  (dvm_get_field)(vm,self,"unit","Ljava/lang/String;",&unit);
+  (dvm_get_field)(vm,self,"locale","Ljava/util/Locale;",&locale);
+  const char *id=unit.l ? dvm_string_utf8(vm,unit.l) : NULL;
+  if(id && width!=NF_HIDDEN) {
+    union dvm_value lang= {0};
+    const char *language=locale.l && am_vcall(vm,locale.l,"getLanguage","()Ljava/lang/String;",NULL,0,&lang) && lang.l
+                         ? dvm_string_utf8(vm,lang.l) : "en";
+    const struct nf_unit_text *table=!strcmp(language,"ja") ? nf_units_ja : nf_units_en;
+    const bool single=!strcmp(text,"1");
+    for(const struct nf_unit_text *u=table; u->id; ++u) {
+      if(strcmp(u->id,id)) continue;
+      const char *add=width==NF_NARROW ? u->narrow : width==NF_SHORT ? u->shortened : single ? u->one : u->other;
+      /* ISO_CODE has no unit code; it reads like the short form. */
+      if(width==NF_ISO_CODE) add=u->shortened;
+      strncat(text,add,sizeof text-strlen(text)-1);
+      break;
+    }
+  }
+  dvm_ref formatted=dvm_new_object(vm,dvm_find_class(vm,"android/icu/number/FormattedNumber"));
+  if(!formatted) return false;
+  union dvm_value str= {.l=dvm_new_string(vm,text)};
+  (dvm_set_field)(vm,formatted,"text","Ljava/lang/String;",str);
+  RETL(formatted);
+}
+static bool nf_formatted_to_string(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
+{
+  (void)args; (void)nargs;
+  union dvm_value text= {0};
+  (dvm_get_field)(vm,self,"text","Ljava/lang/String;",&text);
+  RETL(text.l);
+}
+static bool nf_measure_unit_get(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
+{
+  (void)args; (void)nargs;
+  union dvm_value id= {0};
+  (dvm_get_field)(vm,self,"id","Ljava/lang/String;",&id);
+  RETL(id.l);
+}
+static const struct rt_method rt_nf_static[]= {SM("with","()Landroid/icu/number/UnlocalizedNumberFormatter;",nf_with),M_END};
+static const struct rt_method rt_nf_settings[]= {
+  M("unit","(Landroid/icu/util/MeasureUnit;)Landroid/icu/number/NumberFormatterSettings;",nf_configure),
+  M("unitWidth","(Landroid/icu/number/NumberFormatter$UnitWidth;)Landroid/icu/number/NumberFormatterSettings;",nf_configure),
+  M("precision","(Landroid/icu/number/Precision;)Landroid/icu/number/NumberFormatterSettings;",nf_configure),
+  M("roundingMode","(Ljava/math/RoundingMode;)Landroid/icu/number/NumberFormatterSettings;",nf_configure),
+  M("notation","(Landroid/icu/number/Notation;)Landroid/icu/number/NumberFormatterSettings;",nf_configure),M_END
+};
+static const struct rt_method rt_nf_unlocalized[]= {
+  M("locale","(Ljava/util/Locale;)Landroid/icu/number/LocalizedNumberFormatter;",nf_locale),M_END
+};
+static const struct rt_method rt_nf_localized[]= {
+  M("format","(D)Landroid/icu/number/FormattedNumber;",nf_format),
+  M("format","(J)Landroid/icu/number/FormattedNumber;",nf_format),M_END
+};
+static const struct rt_method rt_nf_precision[]= {
+  SM("integer","()Landroid/icu/number/FractionPrecision;",nf_precision),
+  SM("fixedFraction","(I)Landroid/icu/number/FractionPrecision;",nf_precision),
+  SM("maxFraction","(I)Landroid/icu/number/FractionPrecision;",nf_precision),
+  SM("minFraction","(I)Landroid/icu/number/FractionPrecision;",nf_precision),
+  SM("minMaxFraction","(II)Landroid/icu/number/FractionPrecision;",nf_precision),M_END
+};
+static const struct rt_method rt_nf_notation[]= {
+  SM("compactShort","()Landroid/icu/number/CompactNotation;",nf_notation),
+  SM("compactLong","()Landroid/icu/number/CompactNotation;",nf_notation),
+  SM("simple","()Landroid/icu/number/SimpleNotation;",nf_notation),M_END
+};
+static const struct rt_method rt_nf_formatted[]= {
+  M("toString","()Ljava/lang/String;",nf_formatted_to_string),M_END
+};
+static const struct rt_method rt_nf_measure_unit[]= {
+  M("getSubtype","()Ljava/lang/String;",nf_measure_unit_get),M("getIdentifier","()Ljava/lang/String;",nf_measure_unit_get),M_END
+};

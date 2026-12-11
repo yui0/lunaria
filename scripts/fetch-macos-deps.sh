@@ -171,6 +171,7 @@ if [ -z "$angle" ] || [ ! -f "$angle/libEGL.dylib" ] || \
         angle="$deps/lib" # reuse the already installed local copies
     else
         echo "ANGLE not found; set ANGLE_LIB_DIR to a directory containing libEGL.dylib and libGLESv2.dylib" >&2
+        [ "${MAC_TARGET_ARCH:-$(uname -m)}" != x86_64 ] || echo "(no prebuilt x86_64 ANGLE is published: supply an Intel build, e.g. from Chrome/Electron x64 or a self-built ANGLE)" >&2
         exit 1
     fi
 fi

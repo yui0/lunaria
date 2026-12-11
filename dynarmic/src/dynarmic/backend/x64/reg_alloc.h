@@ -17,6 +17,7 @@
 #include "dynarmic/backend/x64/block_of_code.h"
 #include "dynarmic/backend/x64/hostloc.h"
 #include "dynarmic/backend/x64/oparg.h"
+#include "dynarmic/backend/x64/reg_location_index.h"
 #include "dynarmic/ir/cond.h"
 #include "dynarmic/ir/microinstruction.h"
 #include "dynarmic/ir/value.h"
@@ -118,7 +119,7 @@ public:
 
     Xbyak::Reg64 UseGpr(Argument& arg);
     Xbyak::Xmm UseXmm(Argument& arg);
-    OpArg UseOpArg(Argument& arg);
+    OpArg UseOpArg(Argument& arg, int bits = 64);
     void Use(Argument& arg, HostLoc host_loc);
 
     Xbyak::Reg64 UseScratchGpr(Argument& arg);
@@ -161,7 +162,8 @@ private:
     HostLoc SelectARegister(const std::vector<HostLoc>& desired_locations) const;
     std::optional<HostLoc> ValueLocation(const IR::Inst* value) const;
 
-    HostLoc UseImpl(IR::Value use_value, const std::vector<HostLoc>& desired_locations);
+    HostLoc UseImpl(IR::Value use_value, const std::vector<HostLoc>& desired_locations,
+                    bool allow_dword_spill = false);
     HostLoc UseScratchImpl(IR::Value use_value, const std::vector<HostLoc>& desired_locations);
     HostLoc ScratchImpl(const std::vector<HostLoc>& desired_locations);
     void DefineValueImpl(IR::Inst* def_inst, HostLoc host_loc);
@@ -177,20 +179,8 @@ private:
     HostLoc FindFreeSpill() const;
 
     std::vector<HostLocInfo> hostloc_info;
-    /* Which host locations may not be inert.  There are 96 of them — 32
-     * registers and 64 spill slots — and almost all the spill slots stay
-     * untouched for a whole block, yet EndOfAllocScope() and ValueLocation()
-     * walked all 96 for every microinstruction: 7 KB of scattered reads each
-     * time, which measured as the single largest cost of compiling a block.
-     * A location can only stop being inert through the non-const LocInfo()
-     * below, so setting a bit there covers every way one is used.  The bit is
-     * conservative — set does not prove non-inert — and is cleared again when
-     * EndOfAllocScope() finds the location empty. */
-    std::array<u64, 2> touched_locs{};
-    void MarkTouched(HostLoc loc) {
-        const size_t i = static_cast<size_t>(loc);
-        touched_locs[i >> 6] |= u64(1) << (i & 63);
-    }
+    // The non-const LocInfo records changes to locations and to the current scope.
+    mutable dynarmic_reg_location_index locations{};
     HostLocInfo& LocInfo(HostLoc loc);
     const HostLocInfo& LocInfo(HostLoc loc) const;
 

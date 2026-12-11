@@ -55,16 +55,16 @@ public:
 
     bool AdvanceCodeCache(size_t minimum_remaining);
 
+    bool IsUnlinkedRSBTarget(CodePtr target) const { return target == terminal_handler_rsb_unlinked; }
+
 protected:
     // Cold exits of the block being emitted, placed after its code.
     std::vector<std::function<void()>> link_stubs;
     const void* nzcv_store_end = nullptr;
     int nzcv_store_reg = -1;
-    /// The same for SetPC: where the guest pc was stored from, so a dispatch
-    /// terminal right behind it does not read it back from memory.
-    const void* pc_store_end = nullptr;
-    int pc_store_reg = -1;
-    int pc_in_reg = -1;
+    CodePtr nzcv_flags_end = nullptr;
+    // A final SetPC that feeds the dispatch's destination directly in rbp.
+    const IR::Inst* dispatch_pc = nullptr;
 
     const A64::UserConfig conf;
     A64::Jit* jit_interface;
@@ -94,6 +94,8 @@ protected:
 
     const void* terminal_handler_pop_rsb_hint;
     const void* terminal_handler_fast_dispatch_hint = nullptr;
+    const void* terminal_handler_dispatch_stop;
+    const void* terminal_handler_rsb_unlinked;
     void GenTerminalHandlers();
 
     // Microinstruction emitters

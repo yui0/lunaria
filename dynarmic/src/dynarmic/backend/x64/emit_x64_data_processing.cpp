@@ -964,8 +964,7 @@ static void EmitAdd(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, int bit
             code.adc(result, op_arg);
         }
     } else {
-        OpArg op_arg = ctx.reg_alloc.UseOpArg(args[1]);
-        op_arg.setBit(bitsize);
+        OpArg op_arg = ctx.reg_alloc.UseOpArg(args[1], bitsize);
         if (carry_in.IsImmediate()) {
             if (carry_in.GetImmediateU1()) {
                 code.stc();
@@ -983,6 +982,8 @@ static void EmitAdd(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, int bit
         code.lahf();
         code.seto(code.al);
         ctx.reg_alloc.DefineValue(nzcv_inst, nzcv);
+        ctx.arithmetic_nzcv = nzcv_inst;
+        ctx.arithmetic_nzcv_end = code.getCurr();
     }
     if (carry_inst) {
         code.setc(carry);
@@ -1038,8 +1039,7 @@ static void EmitSub(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, int bit
             const u32 op_arg = args[1].GetImmediateU32();
             code.cmp(result, op_arg);
         } else {
-            OpArg op_arg = ctx.reg_alloc.UseOpArg(args[1]);
-            op_arg.setBit(bitsize);
+            OpArg op_arg = ctx.reg_alloc.UseOpArg(args[1], bitsize);
             code.cmp(result, *op_arg);
         }
     } else if (args[1].IsImmediate() && args[1].GetType() == IR::Type::U32) {
@@ -1057,8 +1057,7 @@ static void EmitSub(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, int bit
             invert_output_carry = false;
         }
     } else {
-        OpArg op_arg = ctx.reg_alloc.UseOpArg(args[1]);
-        op_arg.setBit(bitsize);
+        OpArg op_arg = ctx.reg_alloc.UseOpArg(args[1], bitsize);
         if (carry_in.IsImmediate()) {
             if (carry_in.GetImmediateU1()) {
                 code.sub(result, *op_arg);
@@ -1080,6 +1079,8 @@ static void EmitSub(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, int bit
         code.lahf();
         code.seto(code.al);
         ctx.reg_alloc.DefineValue(nzcv_inst, nzcv);
+        ctx.arithmetic_nzcv = nzcv_inst;
+        ctx.arithmetic_nzcv_end = code.getCurr();
     }
     if (carry_inst) {
         if (invert_output_carry) {
@@ -1113,8 +1114,7 @@ void EmitX64::EmitMul32(EmitContext& ctx, IR::Inst* inst) {
     if (args[1].IsImmediate()) {
         code.imul(result, result, args[1].GetImmediateU32());
     } else {
-        OpArg op_arg = ctx.reg_alloc.UseOpArg(args[1]);
-        op_arg.setBit(32);
+        OpArg op_arg = ctx.reg_alloc.UseOpArg(args[1], 32);
 
         code.imul(result, *op_arg);
     }
@@ -1255,8 +1255,7 @@ void EmitX64::EmitAnd32(EmitContext& ctx, IR::Inst* inst) {
 
         code.and_(result, op_arg);
     } else {
-        OpArg op_arg = ctx.reg_alloc.UseOpArg(args[1]);
-        op_arg.setBit(32);
+        OpArg op_arg = ctx.reg_alloc.UseOpArg(args[1], 32);
 
         code.and_(result, *op_arg);
     }
@@ -1275,7 +1274,6 @@ void EmitX64::EmitAnd64(EmitContext& ctx, IR::Inst* inst) {
         code.and_(result, op_arg);
     } else {
         OpArg op_arg = ctx.reg_alloc.UseOpArg(args[1]);
-        op_arg.setBit(64);
 
         code.and_(result, *op_arg);
     }
@@ -1308,8 +1306,7 @@ void EmitX64::EmitAndNot32(EmitContext& ctx, IR::Inst* inst) {
         const u32 op_arg = args[0].GetImmediateU32();
         code.and_(result, op_arg);
     } else {
-        OpArg op_arg = ctx.reg_alloc.UseOpArg(args[0]);
-        op_arg.setBit(32);
+        OpArg op_arg = ctx.reg_alloc.UseOpArg(args[0], 32);
         code.and_(result, *op_arg);
     }
 
@@ -1342,7 +1339,6 @@ void EmitX64::EmitAndNot64(EmitContext& ctx, IR::Inst* inst) {
         code.and_(result, op_arg);
     } else {
         OpArg op_arg = ctx.reg_alloc.UseOpArg(args[0]);
-        op_arg.setBit(64);
         code.and_(result, *op_arg);
     }
 
@@ -1359,8 +1355,7 @@ void EmitX64::EmitEor32(EmitContext& ctx, IR::Inst* inst) {
 
         code.xor_(result, op_arg);
     } else {
-        OpArg op_arg = ctx.reg_alloc.UseOpArg(args[1]);
-        op_arg.setBit(32);
+        OpArg op_arg = ctx.reg_alloc.UseOpArg(args[1], 32);
 
         code.xor_(result, *op_arg);
     }
@@ -1379,7 +1374,6 @@ void EmitX64::EmitEor64(EmitContext& ctx, IR::Inst* inst) {
         code.xor_(result, op_arg);
     } else {
         OpArg op_arg = ctx.reg_alloc.UseOpArg(args[1]);
-        op_arg.setBit(64);
 
         code.xor_(result, *op_arg);
     }
@@ -1397,8 +1391,7 @@ void EmitX64::EmitOr32(EmitContext& ctx, IR::Inst* inst) {
 
         code.or_(result, op_arg);
     } else {
-        OpArg op_arg = ctx.reg_alloc.UseOpArg(args[1]);
-        op_arg.setBit(32);
+        OpArg op_arg = ctx.reg_alloc.UseOpArg(args[1], 32);
 
         code.or_(result, *op_arg);
     }
@@ -1417,7 +1410,6 @@ void EmitX64::EmitOr64(EmitContext& ctx, IR::Inst* inst) {
         code.or_(result, op_arg);
     } else {
         OpArg op_arg = ctx.reg_alloc.UseOpArg(args[1]);
-        op_arg.setBit(64);
 
         code.or_(result, *op_arg);
     }

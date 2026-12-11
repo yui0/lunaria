@@ -497,6 +497,7 @@ bool luna_comp_shot(const char *path)
   snprintf(g_shot_path, sizeof g_shot_path, "%s", path);
   pthread_mutex_unlock(&g_shot_lock);
   atomic_store(&g_shot_requested, true);
+  luna_comp_wake();   /* an idle screen presents nothing, and the picture is taken on a present */
   return true;
 }
 

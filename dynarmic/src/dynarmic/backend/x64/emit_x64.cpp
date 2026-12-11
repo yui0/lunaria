@@ -86,9 +86,11 @@ void EmitX64::PushRSBHelper(Xbyak::Reg64 loc_desc_reg, Xbyak::Reg64 index_reg, I
     const auto iter = block_descriptors.find(target);
     CodePtr target_code_ptr = iter != block_descriptors.end()
                                 ? iter->second.entrypoint
-                                : code.GetReturnFromRunCodeAddress();
+                                : nullptr;
 
-    code.mov(index_reg.cvt32(), dword[r15 + code.GetJitStateInfo().offsetof_rsb_ptr]);
+    if (!code.HasRegisterRSB()) {
+        code.mov(index_reg.cvt32(), dword[r15 + code.GetJitStateInfo().offsetof_rsb_ptr]);
+    }
 
     code.mov(loc_desc_reg, target.Value());
 
@@ -100,7 +102,9 @@ void EmitX64::PushRSBHelper(Xbyak::Reg64 loc_desc_reg, Xbyak::Reg64 index_reg, I
 
     code.add(index_reg.cvt32(), 1);
     code.and_(index_reg.cvt32(), u32(code.GetJitStateInfo().rsb_ptr_mask));
-    code.mov(dword[r15 + code.GetJitStateInfo().offsetof_rsb_ptr], index_reg.cvt32());
+    if (!code.HasRegisterRSB()) {
+        code.mov(dword[r15 + code.GetJitStateInfo().offsetof_rsb_ptr], index_reg.cvt32());
+    }
 }
 
 void EmitX64::EmitVerboseDebuggingOutput(RegAlloc& reg_alloc) {
@@ -140,7 +144,7 @@ void EmitX64::EmitPushRSB(EmitContext& ctx, IR::Inst* inst) {
 
     ctx.reg_alloc.ScratchGpr(HostLoc::RCX);
     const Xbyak::Reg64 loc_desc_reg = ctx.reg_alloc.ScratchGpr();
-    const Xbyak::Reg64 index_reg = ctx.reg_alloc.ScratchGpr();
+    const Xbyak::Reg64 index_reg = code.HasRegisterRSB() ? code.r13 : ctx.reg_alloc.ScratchGpr();
 
     PushRSBHelper(loc_desc_reg, index_reg, IR::LocationDescriptor{unique_hash_of_target});
 }
@@ -280,17 +284,22 @@ void EmitX64::EmitAddCycles(size_t cycles) {
     code.sub(r12, static_cast<u32>(cycles));
 }
 
-Xbyak::Label EmitX64::EmitCond(IR::Cond cond, bool near_jump) {
+Xbyak::Label EmitX64::EmitCond(IR::Cond cond, bool near_jump, bool host_flags_live) {
     Xbyak::Label pass;
 
-    if (nzcv_in_reg < 0) {
-        code.mov(eax, dword[r15 + code.GetJitStateInfo().offsetof_cpsr_nzcv]);
-    } else if (nzcv_in_reg != Xbyak::Operand::EAX) {
-        code.mov(eax, Xbyak::Reg32{nzcv_in_reg});
+    if (host_flags_live) {
+        // JA/JBE interpret carry as borrow, unlike ARM HI/LS.
+        if (cond == IR::Cond::HI || cond == IR::Cond::LS)
+            code.cmc();
+    } else {
+        if (nzcv_in_reg < 0) {
+            code.mov(eax, dword[r15 + code.GetJitStateInfo().offsetof_cpsr_nzcv]);
+        } else if (nzcv_in_reg != Xbyak::Operand::EAX) {
+            code.mov(eax, Xbyak::Reg32{nzcv_in_reg});
+        }
+        code.LoadRequiredFlagsForCondFromRax(cond);
     }
     nzcv_in_reg = -1;
-
-    code.LoadRequiredFlagsForCondFromRax(cond);
 
     switch (cond) {
     case IR::Cond::EQ:

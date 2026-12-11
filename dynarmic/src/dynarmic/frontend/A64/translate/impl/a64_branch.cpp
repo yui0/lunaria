@@ -83,9 +83,12 @@ bool TranslatorVisitor::B_uncond(Imm<26> imm26) {
     const s64 offset = concatenate(imm26, Imm<2>{0}).SignExtend<s64>();
     const u64 target = ir.PC() + offset;
 
-    if (CanTraceTo(target, true)) {
-        ++trace.jumps;
-        trace.redirect = target;
+    const bool redirect = offset != 4;
+    if (CanTraceTo(target, redirect)) {
+        if (redirect) {
+            ++trace.jumps;
+            trace.redirect = target;
+        }
         return true;
     }
 

@@ -14,6 +14,17 @@
 #include <stddef.h>
 #include <errno.h>
 
+/* Both AT_HWCAP and /proc/cpuinfo describe the guest instruction set.
+ * The x86-64 backend can translate ARM LSE atomics to locked instructions. */
+#define GUEST_A64_BASE_FEATURES "fp asimd evtstrm aes pmull sha1 sha2 crc32"
+#if defined(__x86_64__)
+#define GUEST_A64_HWCAP UINT64_C(0x1ff)
+#define GUEST_A64_CPU_FEATURES GUEST_A64_BASE_FEATURES " atomics"
+#else
+#define GUEST_A64_HWCAP UINT64_C(0xff)
+#define GUEST_A64_CPU_FEATURES GUEST_A64_BASE_FEATURES
+#endif
+
 /* One bit per 4 KiB page in the 32-bit image window. Readers run inside
  * parallel JIT translation; writers hold the ARM execution lock. Build the
  * replacement privately, then publish complete words, never an empty table.

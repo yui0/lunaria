@@ -47,10 +47,11 @@ IR::Block Translate(LocationDescriptor descriptor, MemoryReadCodeFuncType memory
 
         block.CycleCount()++;
         if (should_continue && visitor.trace.redirect) {
-            // A branch the block continues through: what was translated so far
-            // is one range, the target starts the next.
-            visitor.trace.closed_ranges.emplace_back(visitor.trace.segment_begin, pc + 4);
-            visitor.trace.segment_begin = *visitor.trace.redirect;
+            // An adjacent target stays in the current invalidation range.
+            if (*visitor.trace.redirect != pc + 4) {
+                visitor.trace.closed_ranges.emplace_back(visitor.trace.segment_begin, pc + 4);
+                visitor.trace.segment_begin = *visitor.trace.redirect;
+            }
             visitor.ir.current_location = visitor.ir.current_location->SetPC(*visitor.trace.redirect);
             visitor.trace.redirect.reset();
         } else {

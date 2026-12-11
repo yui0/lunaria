@@ -14,13 +14,18 @@
 # actually built, and the platform level has to be one that machine shipped
 # with.  Each profile below is a real retail device, copied out of its getprop;
 # selecting one sets all of those together, including Build.VERSION.SDK_INT.
+# Use ./lunaria --list-devices to list profiles and --device pixel6 to choose
+# a device for one launch. A [package.name] section can set a lasting choice.
 #
-#   pixel6     Google Pixel 6      (gs101,      Android 12)   <- default
+#   desktop    Google Pixel 6 Pro  (gs101,      Android 13)   <- default,
+#              1024x576 window; matches /data/adb/pif.json below
+#   pixel6     Google Pixel 6      (gs101,      Android 12)
+#   pixel6pro  Google Pixel 6 Pro  (gs101,      Android 13, its own 1440x3120 panel)
 #   pixel7     Google Pixel 7      (gs201,      Android 13)
 #   galaxys21  Samsung SM-G991B    (exynos2100, Android 12)
 #   lunaria    the emulator's own identity — names no device that exists
 #
-#LUNARIA_DEVICE=pixel6
+#LUNARIA_DEVICE=pixel6pro
 
 # GL identity: device (default) keeps the historical ARM / Mali-G78 strings;
 # host reports the real GL driver's vendor and renderer. Capabilities and
@@ -36,18 +41,45 @@
 # cannot end up disagreeing with each other.
 #LUNARIA_DEVICE_MANUFACTURER=Google
 #LUNARIA_DEVICE_BRAND=google
-#LUNARIA_DEVICE_MODEL=Pixel 6
-#LUNARIA_DEVICE_NAME=oriole
-#LUNARIA_DEVICE_DEVICE=oriole
-#LUNARIA_DEVICE_BOARD=oriole
+#LUNARIA_DEVICE_MODEL=Pixel 6 Pro
+#LUNARIA_DEVICE_NAME=raven
+#LUNARIA_DEVICE_DEVICE=raven
+#LUNARIA_DEVICE_BOARD=raven
 #LUNARIA_DEVICE_PLATFORM=gs101
-#LUNARIA_DEVICE_HARDWARE=oriole
-#LUNARIA_DEVICE_BUILD_ID=SQ3A.220705.003.A1
-#LUNARIA_DEVICE_INCREMENTAL=8672226
-#LUNARIA_DEVICE_SECURITY_PATCH=2022-07-05
+#LUNARIA_DEVICE_HARDWARE=raven
+#LUNARIA_DEVICE_BUILD_ID=TQ3A.230901.001
+#LUNARIA_DEVICE_INCREMENTAL=10750268
+#LUNARIA_DEVICE_SECURITY_PATCH=2023-09-01
+
+# /data/adb/pif.json, the identity Play Integrity Fix style modules read.  It
+# is (re)written under the data folder at every launch.  LUNARIA_PIF=0 stops
+# that and leaves any file you placed there alone. Values come from the active
+# Android system properties unless individually overridden here.
+#LUNARIA_PIF=1
+#LUNARIA_PIF_PRODUCT=raven
+#LUNARIA_PIF_DEVICE=raven
+#LUNARIA_PIF_MANUFACTURER=Google
+#LUNARIA_PIF_BRAND=google
+#LUNARIA_PIF_MODEL=Pixel 6 Pro
+#LUNARIA_PIF_FINGERPRINT=google/raven/raven:13/TQ3A.230901.001/10750268:user/release-keys
+#LUNARIA_PIF_SECURITY_PATCH=2023-09-01
+#LUNARIA_PIF_FIRST_API_LEVEL=31
+
+# Any system property can be replaced: LUNARIA_PROP_<NAME>, where NAME is the
+# property name in capitals with each '.' written as '_'.  It wins over the
+# device profile.  Replacing ro.build.fingerprint also replaces the system,
+# vendor and boot-image copies of it; ro.build.version.sdk also sets
+# Build.VERSION.SDK_INT (as LUNARIA_SDK_INT does).  Defaults shown:
+#LUNARIA_PROP_RO_BOOT_VERIFIEDBOOTSTATE=green
+#LUNARIA_PROP_RO_BOOT_FLASH_LOCKED=1
+#LUNARIA_PROP_RO_BOOT_VBMETA_DEVICE_STATE=locked
+#LUNARIA_PROP_RO_BUILD_FINGERPRINT=google/raven/raven:13/TQ3A.230901.001/10750268:user/release-keys
+#LUNARIA_PROP_RO_BUILD_VERSION_SECURITY_PATCH=2023-09-01
+#LUNARIA_PROP_RO_PRODUCT_FIRST_API_LEVEL=31
+#LUNARIA_PROP_RO_BUILD_VERSION_SDK=33
 
 # The platform level.  Unset, it is the one the chosen device shipped with.
-#LUNARIA_SDK_INT=31
+#LUNARIA_SDK_INT=33
 
 # ---------------------------------------------------------------------------
 # Where the guest's own files live (its /data and /storage).  Unset, it is the

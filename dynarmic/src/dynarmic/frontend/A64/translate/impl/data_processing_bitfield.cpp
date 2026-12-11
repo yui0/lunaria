@@ -144,9 +144,11 @@ bool TranslatorVisitor::EXTR(bool sf, bool N, Reg Rm, Imm<6> imms, Reg Rn, Reg R
 
     const size_t datasize = sf ? 64 : 32;
 
+    const IR::U8 shift = ir.Imm8(imms.ZeroExtend<u8>());
     const IR::U32U64 m = X(datasize, Rm);
-    const IR::U32U64 n = X(datasize, Rn);
-    const IR::U32U64 result = ir.ExtractRegister(m, n, ir.Imm8(imms.ZeroExtend<u8>()));
+    // EXTR with matching source registers is the ROR immediate alias.
+    const IR::U32U64 result = Rm == Rn ? ir.RotateRight(m, shift)
+                                       : ir.ExtractRegister(m, X(datasize, Rn), shift);
 
     X(datasize, Rd, result);
     return true;

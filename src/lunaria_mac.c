@@ -68,6 +68,7 @@ int luna_os_setenv(const char *name, const char *value, int overwrite)
   }
   return setenv(name, value, overwrite);
 }
+
 static unsigned netif_prefix(const struct sockaddr *mask, size_t len)
 {
   if (!mask) return 0;

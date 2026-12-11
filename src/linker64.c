@@ -22,6 +22,7 @@
 #include "linker64.h"
 
 #include <elf.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -33,6 +34,25 @@
 #define LN64_VERSYM_HIDDEN 0x8000u
 #define LN64_VER_LOCAL     0u
 #define LN64_VER_GLOBAL    1u
+
+static _Atomic uint32_t image_end;
+
+uint32_t ln64_reserve_image(uint64_t requested, uint32_t span,
+                            uint32_t floor, uint32_t limit)
+{
+  uint32_t end = atomic_load_explicit(&image_end, memory_order_relaxed);
+  for (;;) {
+    const uint32_t next = end < floor ? floor : end;
+    const uint64_t base = requested ? requested : next;
+    if (!span || base < next || base > limit || span > limit - base)
+      return 0;
+    const uint64_t reserved_end = (base + span + 0xffffu) & ~UINT64_C(0xffff);
+    if (reserved_end > limit) return 0;
+    if (atomic_compare_exchange_weak_explicit(&image_end, &end, (uint32_t)reserved_end,
+                                              memory_order_relaxed, memory_order_relaxed))
+      return (uint32_t)base;
+  }
+}
 
 /* The legacy native-entry lookup is process-wide. Keep its precedence
  * separate from the ELF scopes below. Store names in one packed buffer so

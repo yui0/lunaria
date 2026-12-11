@@ -498,8 +498,10 @@ void A64EmitX64::EmitA64ExitIfCond(A64EmitContext& ctx, IR::Inst* inst) {
     const IR::LocationDescriptor target{args[1].GetImmediateU64()};
     const u32 cycles = args[2].GetImmediateU32();
 
-    ctx.reg_alloc.ScratchGpr(HostLoc::RAX);   // EmitCond reads the flags through it
-    const auto stub = std::make_shared<Xbyak::Label>(EmitCond(cond, true));
+    const bool host_flags_live = nzcv_flags_end == code.getCurr();
+    if (!host_flags_live)
+        ctx.reg_alloc.ScratchGpr(HostLoc::RAX);   // EmitCond reads stored NZCV through it
+    const auto stub = std::make_shared<Xbyak::Label>(EmitCond(cond, true, host_flags_live));
     EmitSideExitStub(stub, target, cycles);
 }
 

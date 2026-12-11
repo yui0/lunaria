@@ -62,6 +62,8 @@ struct EmitContext {
     RegAlloc& reg_alloc;
     IR::Block& block;
 
+    const IR::Inst* arithmetic_nzcv = nullptr;
+    CodePtr arithmetic_nzcv_end = nullptr;
     std::vector<std::function<void()>> deferred_emits;
 };
 
@@ -107,7 +109,7 @@ protected:
     // Helpers
     virtual std::string LocationDescriptorToFriendlyName(const IR::LocationDescriptor&) const = 0;
     void EmitAddCycles(size_t cycles);
-    Xbyak::Label EmitCond(IR::Cond cond, bool near_jump = false);
+    Xbyak::Label EmitCond(IR::Cond cond, bool near_jump = false, bool host_flags_live = false);
     BlockDescriptor RegisterBlock(const IR::LocationDescriptor& location_descriptor, CodePtr entrypoint, size_t size);
     void PushRSBHelper(Xbyak::Reg64 loc_desc_reg, Xbyak::Reg64 index_reg, IR::LocationDescriptor target);
 

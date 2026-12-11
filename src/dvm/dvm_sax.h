@@ -448,6 +448,20 @@ static const struct rt_method rt_sax_default_handler[]= {
   M("unparsedEntityDecl","(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V",empty_void),
   M("warning","(Lorg/xml/sax/SAXParseException;)V",empty_void),M("error","(Lorg/xml/sax/SAXParseException;)V",empty_void),M("fatalError","(Lorg/xml/sax/SAXParseException;)V",sax_default_fatal),M_END
 };
+/* DefaultHandler2: the no-op LexicalHandler, DeclHandler and EntityResolver2 callbacks
+ * an app's handler inherits. */
+static const struct rt_method rt_sax_default_handler2[]= {
+  M("<init>","()V",empty_void),M("startCDATA","()V",empty_void),M("endCDATA","()V",empty_void),
+  M("startDTD","(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V",empty_void),M("endDTD","()V",empty_void),
+  M("startEntity","(Ljava/lang/String;)V",empty_void),M("endEntity","(Ljava/lang/String;)V",empty_void),
+  M("comment","([CII)V",empty_void),
+  M("attributeDecl","(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V",empty_void),
+  M("elementDecl","(Ljava/lang/String;Ljava/lang/String;)V",empty_void),
+  M("externalEntityDecl","(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V",empty_void),
+  M("internalEntityDecl","(Ljava/lang/String;Ljava/lang/String;)V",empty_void),
+  M("getExternalSubset","(Ljava/lang/String;Ljava/lang/String;)Lorg/xml/sax/InputSource;",ret_zero),
+  M("resolveEntity","(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Lorg/xml/sax/InputSource;",ret_zero),M_END
+};
 static const char *const rt_sax_reader_iface[]= {"Lorg/xml/sax/XMLReader;",NULL};
 static const char *const rt_sax_attributes_iface[]= {"Lorg/xml/sax/Attributes;",NULL};
 static const char *const rt_sax_handler_ifaces[]= {"Lorg/xml/sax/ContentHandler;","Lorg/xml/sax/ErrorHandler;","Lorg/xml/sax/DTDHandler;","Lorg/xml/sax/EntityResolver;",NULL};

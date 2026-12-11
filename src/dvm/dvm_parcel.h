@@ -821,6 +821,63 @@ static bool parcel_list_size(struct dvm *vm, dvm_ref l, uint32_t *n)
   return true;
 }
 
+/* writeParcelableArray: the length, then each element as writeParcelable does (class name and
+ * body; a null element is a null name).  Unlike a typed array the reader needs no CREATOR. */
+static bool parcel_write_parcelable_array(struct dvm *vm, dvm_ref self, struct rt_parcel *p, dvm_ref array, int32_t flags)
+{
+  if (!array) return parcel_put_i32(vm, p, -1);
+  const uint32_t n = dvm_array_length(vm, array);
+  if (!parcel_put_i32(vm, p, (int32_t)n)) return false;
+  for (uint32_t i = 0; i < n; ++i) {
+    dvm_ref e = parcel_array_at(vm, array, i);
+    if (!e) {
+      if (!parcel_put_string(vm, p, 0)) return false;
+      continue;
+    }
+    if (!parcel_write_class_name(vm, p, e) || !parcel_write_parcelable_body(vm, self, e, flags)) return false;
+  }
+  return true;
+}
+
+static bool parcel_read_parcelable_array(struct dvm *vm, dvm_ref self, struct rt_parcel *p, dvm_ref *out)
+{
+  *out = 0;
+  const int32_t n = parcel_take_i32(p);
+  if (n < 0) return true;
+  if (p->ipc && (uint32_t)n > (p->size - p->pos) / 4) {
+    p->failed = true;
+    return false;
+  }
+  dvm_ref array = dvm_new_array(vm, 'L', "Landroid/os/Parcelable;", (uint32_t)n);
+  if (!array) return false;
+  dvm_pin(vm, array);
+  for (int32_t i = 0; i < n; ++i) {
+    dvm_ref name, creator, e = 0;
+    if ((!parcel_take_string(vm, p, &name) && dvm_exception(vm)) ||
+        (name && (!parcel_creator_for(vm, name, &creator) || !parcel_create_from(vm, self, creator, &e)))) {
+      dvm_unpin(vm, array);
+      return false;
+    }
+    ((uint32_t *)dvm_array_data(vm, array))[i] = e;
+  }
+  dvm_unpin(vm, array);
+  *out = array;
+  return true;
+}
+
+static bool parcel_writeParcelableArray(struct dvm *vm, dvm_ref self, const union dvm_value *args, int nargs, union dvm_value *out)
+{
+  PARCEL_SELF() (void)out;
+  return parcel_write_parcelable_array(vm, self, p, ARG(0).l, ARG(1).i);
+}
+static bool parcel_readParcelableArray(struct dvm *vm, dvm_ref self, const union dvm_value *args, int nargs, union dvm_value *out)
+{
+  PARCEL_SELF()
+  dvm_ref r;
+  if (!parcel_read_parcelable_array(vm, self, p, &r)) return false;
+  RETL(r);
+}
+
 static bool parcel_writeTypedArray(struct dvm *vm, dvm_ref self, const union dvm_value *args, int nargs, union dvm_value *out)
 {
   PARCEL_SELF() (void)out;
@@ -1179,6 +1236,13 @@ static bool parcel_write_value_inner(struct dvm *vm, dvm_ref self, struct rt_par
       return parcel_put_i32(vm, p, PARCEL_VAL_STRINGARRAY) &&
              parcel_writeStringArray(vm, self, &a, 1, &ignored);
     }
+    if (o->cls && o->cls->name && o->cls->name[0] == '[' && o->cls->name[1] == 'L') {
+      const uint32_t n = dvm_array_length(vm, v);
+      dvm_ref first = 0;
+      for (uint32_t i = 0; i < n && !first; ++i) first = parcel_array_at(vm, v, i);
+      if (!first || parcel_value_is(vm, first, "Landroid/os/Parcelable;"))
+        return parcel_put_i32(vm, p, PARCEL_VAL_PARCELABLEARRAY) && parcel_write_parcelable_array(vm, self, p, v, 0);
+    }
   } else {
     if (parcel_value_is(vm, v, "Landroid/os/Bundle;"))
       return parcel_put_i32(vm, p, PARCEL_VAL_BUNDLE) && parcel_write_bundle(vm, self, p, v);
@@ -1318,6 +1382,8 @@ static bool parcel_read_value_inner(struct dvm *vm, dvm_ref self, struct rt_parc
     *out = l;
     return true;
   }
+  case PARCEL_VAL_PARCELABLEARRAY:
+    return parcel_read_parcelable_array(vm, self, p, out);
   case PARCEL_VAL_PARCELABLE: {
     dvm_ref name, creator;
     if (!parcel_take_string(vm, p, &name) && dvm_exception(vm)) return false;
@@ -1844,10 +1910,14 @@ void dvm_binder_set_provider_server(int (*serve)(struct dvm *, uint32_t, uint32_
  * waits (interpreter lock released) for its reply.  0 on a reply, with the peer's
  * status and a malloc'd payload; negative errno when the peer cannot be reached
  * or does not answer in time. */
-int dvm_binder_request(struct dvm *vm, const char *package, const char *magic,
-                       const void *body, size_t body_size,
-                       int32_t *status, uint8_t **payload, size_t *payload_size)
+/* As dvm_binder_request(), and a reply that carries a file descriptor hands
+ * it over in *fd (-1 when there is none).  Without `fd` such a reply is an
+ * error: the caller has no place to put it. */
+int dvm_binder_request_fd(struct dvm *vm, const char *package, const char *magic,
+                          const void *body, size_t body_size,
+                          int32_t *status, uint8_t **payload, size_t *payload_size,int *fd)
 {
+  if(fd) *fd=-1;
   *status = 0;
   *payload = NULL;
   *payload_size = 0;
@@ -1871,7 +1941,7 @@ int dvm_binder_request(struct dvm *vm, const char *package, const char *magic,
     binder_pending_drop(wait);
     return -ETIMEDOUT;
   }
-  if(wait->descriptors.count) {
+  if(wait->descriptors.count && (!fd || wait->descriptors.count!=1 || (*fd=luna_fd_dup(wait->descriptors.fds[0],0,1))<0)) {
     binder_pending_drop(wait);
     return -ENOTSUP;
   }
@@ -1881,6 +1951,12 @@ int dvm_binder_request(struct dvm *vm, const char *package, const char *magic,
   wait->payload = NULL;
   binder_pending_drop(wait);
   return 0;
+}
+int dvm_binder_request(struct dvm *vm, const char *package, const char *magic,
+                       const void *body, size_t body_size,
+                       int32_t *status, uint8_t **payload, size_t *payload_size)
+{
+  return dvm_binder_request_fd(vm,package,magic,body,body_size,status,payload,payload_size,NULL);
 }
 
 /* Binder objects in a Parcel.
@@ -2140,7 +2216,8 @@ static const struct rt_method rt_parcel_methods[] = {
   M("writeTypedObject", "(Landroid/os/Parcelable;I)V", parcel_writeTypedObject),
   M("readTypedObject", "(Landroid/os/Parcelable$Creator;)Ljava/lang/Object;", parcel_readTypedObject),
   M("writeTypedArray", "([Landroid/os/Parcelable;I)V", parcel_writeTypedArray),
-  M("writeParcelableArray", "([Landroid/os/Parcelable;I)V", parcel_writeTypedArray),
+  M("writeParcelableArray", "([Landroid/os/Parcelable;I)V", parcel_writeParcelableArray),
+  M("readParcelableArray", "(Ljava/lang/ClassLoader;)[Landroid/os/Parcelable;", parcel_readParcelableArray),
   M("createTypedArray", "(Landroid/os/Parcelable$Creator;)[Ljava/lang/Object;", parcel_createTypedArray),
   M("writeTypedList", "(Ljava/util/List;)V", parcel_writeTypedList),
   M("createTypedArrayList", "(Landroid/os/Parcelable$Creator;)Ljava/util/ArrayList;", parcel_createTypedArrayList),
@@ -2406,13 +2483,21 @@ int dvm_binder_remote_activity(struct dvm *vm,const char *package,dvm_ref intent
     wait->next=activity_results; activity_results=wait;
     dvm_pin(vm,caller);
   }
-  uint8_t *body=malloc(16+cn+psize);
+  /* A result-bound start also names the activity that asked (Activity.getCallingActivity() there). */
+  char caller_class[256]="";
+  if (wait && caller) {
+    struct dvm_class *caller_cls=dvm_object_class(vm,caller);
+    if (caller_cls) snprintf(caller_class,sizeof caller_class,"%s",caller_cls->name);
+    for (char *c=caller_class;*c;++c) if (*c=='/') *c='.';
+  }
+  size_t kn=strlen(caller_class);
+  uint8_t *body=malloc(16+cn+kn+psize);
   if (!body) rc=-ENOMEM;
   else {
-    bput(body,(uint32_t)cn); bput(body+4,token); bput(body+8,0); bput(body+12,(uint32_t)psize);
-    memcpy(body+16,component,cn); memcpy(body+16+cn,packed,psize);
+    bput(body,(uint32_t)cn); bput(body+4,token); bput(body+8,(uint32_t)kn); bput(body+12,(uint32_t)psize);
+    memcpy(body+16,component,cn); memcpy(body+16+cn,caller_class,kn); memcpy(body+16+cn+kn,packed,psize);
     int32_t status=0; uint8_t *reply=NULL; size_t reply_size=0;
-    rc=dvm_binder_request(vm,package,"LBA1",body,16+cn+psize,&status,&reply,&reply_size);
+    rc=dvm_binder_request(vm,package,"LBA1",body,16+cn+kn+psize,&status,&reply,&reply_size);
     if (!rc) rc=status;
     free(reply); free(body);
   }
@@ -2999,10 +3084,12 @@ static int binder_receive(struct dvm *vm, const char *name, const void *bytes, s
   if (activity) {
     int32_t status=-EINVAL;
     if (blen>=16) {
-      size_t cn=bget(body), length=bget(body+12);
-      if (cn>0 && cn<=511 && cn<=blen-16 && length==blen-16-cn) {
+      size_t cn=bget(body), kn=bget(body+8), length=bget(body+12);
+      if (cn>0 && cn<=511 && kn<=255 && cn+kn<=blen-16 && length==blen-16-cn-kn) {
         uint32_t intent=0; int operation=0;
-        status=dvm_service_unpack(vm,body+16+cn,length,&operation,&intent);
+        char caller_class[256];
+        memcpy(caller_class,body+16+cn,kn); caller_class[kn]='\0';
+        status=dvm_service_unpack(vm,body+16+cn+kn,length,&operation,&intent);
         if (!status && operation==4) {
           dvm_pin(vm,intent);
           union dvm_value component={0},name={0};
@@ -3010,7 +3097,7 @@ static int binder_receive(struct dvm *vm, const char *name, const void *bytes, s
           if(component.l)(dvm_get_field)(vm,component.l,"cls","Ljava/lang/String;",&name);
           const char *actual=name.l ? dvm_string_utf8(vm,name.l) : NULL;
           status=actual && strlen(actual)==cn && !memcmp(actual,body+16,cn) ?
-            dvm_activity_accept(vm,intent,caller_uid,sender,bget(body+4)) : -EINVAL;
+            dvm_activity_accept(vm,intent,caller_uid,sender,bget(body+4),caller_class) : -EINVAL;
           dvm_unpin(vm,intent);
         } else if (!status) status=-EINVAL;
       }

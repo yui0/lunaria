@@ -1444,6 +1444,26 @@ static const char *const rt_secret_key_ifaces[]= {"Ljavax/crypto/SecretKey;",NUL
 
 static void cipher_parse(const char *, char *, size_t, char *, size_t, char *, size_t);
 
+/* Digest size, in bytes, named by "OAEPWithSHA-256AndMGF1Padding".  Conscrypt
+ * and BouncyCastle also take the name without the hyphen ("SHA1", "SHA256"),
+ * so both spellings are read.  0 when the padding is not an OAEP-with-digest
+ * transformation. */
+static int oaep_digest_bytes(const char *pad)
+{
+  if (!pad || strncasecmp(pad, "OAEPWithSHA", 11)) return 0;
+  const char *d = pad + 11;
+  if (*d == '-') ++d;
+  static const struct { const char *name; int bytes; } digests[] = {
+    { "1And", 20 }, { "224And", 28 }, { "256And", 32 }, { "384And", 48 }, { "512And", 64 }
+  };
+  for (size_t i = 0; i < sizeof digests / sizeof digests[0]; ++i) {
+    size_t n = strlen(digests[i].name);
+    if (!strncasecmp(d, digests[i].name, n) && !strcasecmp(d + n, "MGF1Padding"))
+      return digests[i].bytes;
+  }
+  return 0;
+}
+
 static bool cipher_validate_transform(struct dvm *vm, const char *t)
 {
   char alg[128], mode[128], pad[128];
@@ -1465,11 +1485,7 @@ static bool cipher_validate_transform(struct dvm *vm, const char *t)
   bool padding = !*pad || !strcasecmp(pad, "NoPadding") ||
                  (!rsa && !rc4 && (!strcasecmp(pad, "PKCS5Padding") || !strcasecmp(pad, "PKCS7Padding"))) ||
                  (rsa && (!strcasecmp(pad, "PKCS1Padding") || !strcasecmp(pad, "OAEPPadding") ||
-                          !strcasecmp(pad, "OAEPWithSHA-1AndMGF1Padding") ||
-                          !strcasecmp(pad, "OAEPWithSHA-224AndMGF1Padding") ||
-                          !strcasecmp(pad, "OAEPWithSHA-256AndMGF1Padding") ||
-                          !strcasecmp(pad, "OAEPWithSHA-384AndMGF1Padding") ||
-                          !strcasecmp(pad, "OAEPWithSHA-512AndMGF1Padding")));
+                          oaep_digest_bytes(pad)));
   if (aes && (!strcasecmp(mode, "CTR") || !strcasecmp(mode, "OFB") || !strcasecmp(mode, "GCM")))
     padding = !strcasecmp(pad, "NoPadding");        /* stream modes take no padding */
   if (!padding) {
@@ -2252,11 +2268,8 @@ static bool cipher_getBlockSize(struct dvm *vm, dvm_ref self,
   (void)(dvm_get_field)(vm, self, "opmode", "I", &op);
   if (op.i == JCE_ENCRYPT || op.i == JCE_WRAP) {
     if (luna_strcasestr(pad, "OAEP")) {
-      int digest = 20;
-      if (luna_strcasestr(pad, "SHA-224")) digest = 28;
-      else if (luna_strcasestr(pad, "SHA-256")) digest = 32;
-      else if (luna_strcasestr(pad, "SHA-384")) digest = 48;
-      else if (luna_strcasestr(pad, "SHA-512")) digest = 64;
+      int digest = oaep_digest_bytes(pad);
+      if (!digest) digest = 20;
       size -= 2 * digest + 2;
     } else if (!strcasecmp(pad, "PKCS1Padding") || !*pad) size -= 11;
   }
@@ -3459,7 +3472,15 @@ static bool kpg_initialize_spec(struct dvm *vm,dvm_ref self,const union dvm_valu
   union dvm_value algorithm= {0};
   (dvm_get_field)(vm,self,"algorithm","Ljava/lang/String;",&algorithm);
   const char *name=dvm_string_utf8(vm,algorithm.l);
-  EC_GROUP *group=name && !strcasecmp(name,"EC") ? ec_group_from_spec(vm,ARG(0).l) : NULL;
+  /* AndroidKeyStore asks for its key through a KeyGenParameterSpec, which
+   * carries no curve of its own for EC: the provider's default is P-256. */
+  const bool keystore_spec=ARG(0).l && object_is_a(vm,ARG(0).l,"Landroid/security/keystore/KeyGenParameterSpec;");
+  EC_GROUP *group=name && !strcasecmp(name,"EC") ? (keystore_spec ? EC_GROUP_new_by_curve_name(NID_X9_62_prime256v1) : ec_group_from_spec(vm,ARG(0).l)) : NULL;
+  if(keystore_spec) {
+    union dvm_value alias= {0};
+    (dvm_get_field)(vm,ARG(0).l,"keystoreAlias","Ljava/lang/String;",&alias);
+    (dvm_set_field)(vm,self,"alias","Ljava/lang/String;",alias);
+  }
   if(!group) {
     dvm__throw(vm,"java/security/InvalidAlgorithmParameterException","Unsupported key generation parameters");
     return false;
@@ -3540,6 +3561,10 @@ static bool kpg_generate(struct dvm *vm, dvm_ref self,
   dvm_ref pair = dvm_new_object(vm, dvm__class_by_desc(vm, "Ljava/security/KeyPair;"));
   union dvm_value keys[] = {{.l = public_key}, {.l = private_key}}, ignored;
   bool good=pair && public_key && private_key && kp_init(vm,pair,keys,2,&ignored);
+  /* A key pair made for the AndroidKeyStore lives under its alias. */
+  union dvm_value alias= {0};
+  if(good && (dvm_get_field)(vm,self,"alias","Ljava/lang/String;",&alias) && alias.l)
+    (void)ks_set_alias(vm,0,alias.l,private_key);
   dvm_unpin(vm,public_key);
   dvm_unpin(vm,private_key);
   if(!good)return false;
@@ -3547,7 +3572,7 @@ static bool kpg_generate(struct dvm *vm, dvm_ref self,
 }
 
 static const struct rt_field rt_kpg_fields[] = {
-  {"algorithm", "Ljava/lang/String;"}, {"keySize", "I"}, {"parameters","[B"}, F_END
+  {"algorithm", "Ljava/lang/String;"}, {"keySize", "I"}, {"parameters","[B"}, {"alias","Ljava/lang/String;"}, F_END
 };
 static const struct rt_field rt_kp_fields[] = {
   {"publicKey", "Ljava/security/PublicKey;"},
@@ -4362,6 +4387,56 @@ static bool cipher_getOutputSize(struct dvm *vm,dvm_ref self,
   RETI((int32_t)total);
 }
 
+/* doFinal(input, output): the input buffer's remaining bytes through the cipher, the result written at the
+ * output's position.  Both positions move; an output too small for the result leaves the cipher as it was. */
+static bool cipher_doFinal_buffers(struct dvm *vm,dvm_ref self,
+                                   const union dvm_value *args,int nargs,
+                                   union dvm_value *out)
+{
+  (void)nargs;
+  if(!ARG(0).l || !ARG(1).l) {
+    dvm__throw(vm,"java/lang/NullPointerException","cipher buffer");
+    return false;
+  }
+  if(ARG(0).l==ARG(1).l) {
+    dvm__throw(vm,"java/lang/IllegalArgumentException","input and output are the same buffer");
+    return false;
+  }
+  union dvm_value readonly= {0};
+  (void)(dvm_get_field)(vm,ARG(1).l,"readOnly","Z",&readonly);
+  if(readonly.i) {
+    dvm__throw(vm,"java/nio/ReadOnlyBufferException","cipher output");
+    return false;
+  }
+  struct dvm_object *dst=stream_buf(vm,ARG(1).l);
+  int32_t op=0,ol=0;
+  (void)stream_field(vm,ARG(1).l,"pos",&op);
+  (void)stream_field(vm,ARG(1).l,"count",&ol);
+  if(!dst || op<0 || ol<op || (uint32_t)ol>dst->length) {
+    dvm__throw(vm,"java/lang/IllegalArgumentException","invalid cipher buffer window");
+    return false;
+  }
+  const uint8_t *input;
+  uint32_t count;
+  if(!crypto_take_buffer(vm,ARG(0).l,&input,&count)) return false;
+  dvm_ref bytes=dvm_new_array(vm,'B',NULL,count);
+  if(!bytes) return false;
+  dvm_pin(vm,bytes);
+  if(count) memcpy(dvm_array_data(vm,bytes),input,count);
+  union dvm_value in= {.l=bytes},result= {0};
+  const bool done=cipher_doFinal(vm,self,&in,1,&result);
+  dvm_unpin(vm,bytes);
+  if(!done) return false;
+  const uint32_t written=result.l ? dvm_array_length(vm,result.l) : 0;
+  if(written>(uint32_t)(ol-op)) {
+    dvm__throw(vm,"javax/crypto/ShortBufferException","output buffer too small");
+    return false;
+  }
+  if(written) memcpy((uint8_t *)dst->data+op,dvm_array_data(vm,result.l),written);
+  stream_set_field(vm,ARG(1).l,"pos",op+(int32_t)written);
+  RETI((int32_t)written);
+}
+
 static const struct rt_method rt_cipher[] = {
   SM("getInstance", "(Ljava/lang/String;)Ljavax/crypto/Cipher;",
   cipher_getInstance),
@@ -4377,6 +4452,7 @@ static const struct rt_method rt_cipher[] = {
   M("doFinal", "([B)[B", cipher_doFinal),
   M("doFinal", "()[B", cipher_doFinal),
   M("update", "(Ljava/nio/ByteBuffer;Ljava/nio/ByteBuffer;)I", cipher_update_buffers),
+  M("doFinal", "(Ljava/nio/ByteBuffer;Ljava/nio/ByteBuffer;)I", cipher_doFinal_buffers),
   M("update", "([B)[B", cipher_update_array),
   M("update", "([BII)[B", cipher_update_array),
   M("doFinal", "([BII)[B", cipher_doFinal),

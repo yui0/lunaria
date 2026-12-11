@@ -1188,10 +1188,79 @@ static bool x_accman_getAuthToken_legacy(struct dvm *vm, dvm_ref self, const uni
   RETL(aa_start(vm, AA_TOKEN, type, args[0].l, args[1].l, 0, 0, 0, args[3].l, args[4].l, args[2].i != 0));
 }
 
+/* android.accounts.AuthenticatorDescription: an account type and the package that authenticates it.
+ * The fields are the public final ones the framework class has. */
+static const struct rt_field rt_authenticator_description_fields[] = {
+  { "type", "Ljava/lang/String;" }, { "packageName", "Ljava/lang/String;" },
+  { "labelId", "I" }, { "iconId", "I" }, { "smallIconId", "I" }, { "accountPreferencesId", "I" },
+  { "customTokens", "Z" }, F_END
+};
+
+static bool authenticator_init(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                               int nargs, union dvm_value *out)
+{
+  (void)out;
+  (void)(dvm_set_field)(vm, self, "type", "Ljava/lang/String;", args[0]);
+  (void)(dvm_set_field)(vm, self, "packageName", "Ljava/lang/String;", args[1]);
+  (void)(dvm_set_field)(vm, self, "labelId", "I", args[2]);
+  (void)(dvm_set_field)(vm, self, "iconId", "I", args[3]);
+  (void)(dvm_set_field)(vm, self, "smallIconId", "I", args[4]);
+  (void)(dvm_set_field)(vm, self, "accountPreferencesId", "I", args[5]);
+  if (nargs > 6) (void)(dvm_set_field)(vm, self, "customTokens", "Z", args[6]);
+  RETV();
+}
+
+static bool authenticator_new_key(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                                  int nargs, union dvm_value *out)
+{
+  (void)self;
+  (void)nargs;
+  if (!args[0].l) {
+    dvm__throw(vm, "java/lang/IllegalArgumentException", "type cannot be null");
+    return false;
+  }
+  dvm_ref key = dvm_new_object(vm, dvm_find_class(vm, "android/accounts/AuthenticatorDescription"));
+  if (!key) return false;
+  (void)(dvm_set_field)(vm, key, "type", "Ljava/lang/String;", args[0]);
+  RETL(key);
+}
+
+static const struct rt_method rt_authenticator_description[] = {
+  M("<init>", "(Ljava/lang/String;Ljava/lang/String;IIII)V", authenticator_init),
+  M("<init>", "(Ljava/lang/String;Ljava/lang/String;IIIIZ)V", authenticator_init),
+  SM("newKey", "(Ljava/lang/String;)Landroid/accounts/AuthenticatorDescription;", authenticator_new_key),
+  M_END
+};
+
+/* AccountManager.getAuthenticatorTypes(): the account types an installed package authenticates.  Google
+ * accounts belong to Google Play services, when it is installed. */
+static bool accman_authenticator_types(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                                       int nargs, union dvm_value *out)
+{
+  (void)self;
+  (void)args;
+  (void)nargs;
+  struct lunaria_android_package gms;
+  const bool google = lunaria_android_package_find("com.google.android.gms", &gms);
+  dvm_ref array = dvm_new_array(vm, 'L', "Landroid/accounts/AuthenticatorDescription;", google ? 1u : 0u);
+  if (!array || !google) RETL(array);
+  dvm_pin(vm, array);
+  dvm_ref description = dvm_new_object(vm, dvm_find_class(vm, "android/accounts/AuthenticatorDescription"));
+  if (description) {
+    union dvm_value fields[6] = { { .l = dvm_new_string(vm, "com.google") },
+                                  { .l = dvm_new_string(vm, "com.google.android.gms") } }, ignored = { 0 };
+    (void)authenticator_init(vm, description, fields, 6, &ignored);
+    ((dvm_ref *)dvm_array_data(vm, array))[0] = description;
+  }
+  dvm_unpin(vm, array);
+  RETL(array);
+}
+
 static const struct rt_method rt_account_manager[] = {
   SM("get", "(Landroid/content/Context;)Landroid/accounts/AccountManager;", accman_get),
   M("getAccounts", "()[Landroid/accounts/Account;", accman_accounts),
   M("getAccountsByType", "(Ljava/lang/String;)[Landroid/accounts/Account;", accman_accounts),
+  M("getAuthenticatorTypes", "()[Landroid/accounts/AuthenticatorDescription;", accman_authenticator_types),
   /* (type, packageName): every account here is visible to every package. */
   M("getAccountsByTypeForPackage", "(Ljava/lang/String;Ljava/lang/String;)[Landroid/accounts/Account;", accman_accounts),
   M("addOnAccountsUpdatedListener",

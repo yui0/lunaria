@@ -2179,13 +2179,14 @@ static inline uint32_t luna_vm_edge_prot(const struct luna_guest_mapping *maps,
     size_t count, uint64_t page, uint64_t page_size,
     uint64_t lo, uint64_t hi, uint32_t prot)
 {
+  const uint64_t page_end = page + page_size;
   size_t i;
   for (i = 0; i < count; ++i) {
     const struct luna_guest_mapping *m = maps + i;
     if (m->hi <= page) continue;
-    if (m->lo >= page + page_size) break;
-    if ((m->lo < lo && m->hi > page) ||
-        (m->hi > hi && m->lo < page + page_size)) prot |= m->prot;
+    if (m->lo >= page_end) break;
+    if ((page < lo && m->lo < lo) || (hi < page_end && m->hi > hi))
+      prot |= m->prot;
   }
   return prot;
 }
@@ -2222,6 +2223,8 @@ static inline int luna_vm_protect_host(const struct luna_guest_mapping *maps,
 {
   uint64_t first = lo & ~(page_size - 1);
   uint64_t end = (hi + page_size - 1) & ~(page_size - 1);
+  if (page_size == 4096u && first == lo && end == hi)
+    return luna_vm_protect_span(maps, count, lo, hi, prot, page_size, protect);
   uint32_t edge = luna_vm_edge_prot(maps, count, first, page_size, lo, hi, prot);
   if (end - first == page_size)
     return luna_vm_protect_span(maps, count, first, end, edge, page_size, protect);

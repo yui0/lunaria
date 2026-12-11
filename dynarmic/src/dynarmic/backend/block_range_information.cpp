@@ -30,7 +30,7 @@ template<typename ProgramCounterType>
 tsl::robin_set<IR::LocationDescriptor> BlockRangeInformation<ProgramCounterType>::InvalidateRanges(const boost::icl::interval_set<ProgramCounterType>& ranges) {
     tsl::robin_set<IR::LocationDescriptor> erase_locations;
     for (const auto& range : ranges) {
-        dynarmic_block_range_query(block_ranges, boost::icl::first(range),
+        dynarmic_block_range_query(&block_ranges, boost::icl::first(range),
                                   boost::icl::last(range),
                                   [](uint64_t location, void* context) {
                                       auto& locations = *static_cast<tsl::robin_set<IR::LocationDescriptor>*>(context);

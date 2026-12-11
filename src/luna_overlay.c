@@ -2718,7 +2718,7 @@ bool luna_overlay_get_font_metrics(float px,bool bold,struct luna_overlay_font_m
  * ======================================================================== */
 
 /* The right-click menu is a short main list; each group opens one panel beside it. */
-enum { SUB_NONE, SUB_INPUT, SUB_DISPLAY, SUB_GRAPHICS, SUB_SOUND, SUB_LOCALE, SUB_WEBVIEW, SUB_PROFILE, SUB_GOOGLE, SUB_ENGINES, SUB_COUNT };
+enum { SUB_NONE, SUB_INPUT, SUB_DISPLAY, SUB_GRAPHICS, SUB_SOUND, SUB_LOCALE, SUB_WEBVIEW, SUB_PROFILE, SUB_GOOGLE, SUB_ENGINES, SUB_DEVICE, SUB_COUNT };
 
 #define MENU_W 248
 #define ROW_H 24
@@ -3034,6 +3034,8 @@ static int menu_main_rows(struct menu_buf *b, int parent_y[SUB_COUNT])
   y += menu_item(b, "settings", "Settings...", false, NULL);
   y += menu_sep(b);
   if (getenv("ANDROID_PACKAGE_NAME")) {
+    parent_y[SUB_DEVICE] = y;
+    y += menu_item(b, "sub-device", "Device profile", false, lunaria_device()->key);
     parent_y[SUB_GOOGLE] = y;
     y += menu_item(b, "sub-google", "Google services", false, arrow);
     parent_y[SUB_PROFILE] = y;
@@ -3232,6 +3234,15 @@ static int menu_sub_rows(struct menu_buf *b)
     y += menu_sep(b);
     y += menu_item(b, NULL, busy ? "Google services window is open" : "Uses this app's data folder", false, NULL);
     y += menu_item(b, NULL, "Restart app to apply changes", false, NULL);
+  } else if (g_menu_sub == SUB_DEVICE) {
+    const char *cur = lunaria_device()->key;
+    y += menu_header(b, "DEVICE PROFILE");
+    for (const struct lunaria_device *const *dev = lunaria_device_list(); *dev; ++dev) {
+      snprintf(id, sizeof id, "device-id-%s", (*dev)->key);
+      y += menu_item(b, id, (*dev)->model, !strcmp((*dev)->key, cur), (*dev)->key);
+    }
+    y += menu_sep(b);
+    y += menu_item(b, NULL, "Switching restarts the app", false, NULL);
   } else if (g_menu_sub == SUB_PROFILE) {
     char names[PROFILE_MAX][65];
     const int n = luna_apk_profile_list(names, PROFILE_MAX);
@@ -3839,7 +3850,7 @@ static void menu_clicked(const char *id)
     } groups[] = {
       { "input", SUB_INPUT }, { "display", SUB_DISPLAY }, { "graphics", SUB_GRAPHICS },
       { "sound", SUB_SOUND }, { "locale", SUB_LOCALE }, { "webview", SUB_WEBVIEW },
-      { "profile", SUB_PROFILE },
+      { "profile", SUB_PROFILE }, { "device", SUB_DEVICE },
       { "google", SUB_GOOGLE }, { "engines", SUB_ENGINES },
     };
     int sub = SUB_NONE;
@@ -3966,6 +3977,16 @@ static void menu_clicked(const char *id)
      * value to keep is the one the window is on its way to. */
     menu_conf_set("LUNARIA_FULLSCREEN", arm_exec_is_fullscreen() ? "0" : "1");
     arm_exec_toggle_fullscreen();
+  } else if (!strncmp(id, "device-id-", 10)) {
+    if (strcmp(id + 10, lunaria_device()->key)) {
+      char device[64];
+      snprintf(device, sizeof device, "%s", id + 10);
+      pthread_mutex_unlock(&g_menu_lock);
+      luna_apk_restart_device(device);
+      pthread_mutex_lock(&g_menu_lock);
+      menu_notice_locked("Cannot switch device profile");
+    }
+    keep_open = true;
   } else if (luna_streq(id, "restart") || luna_streq(id, "profile-new") ||
              !strncmp(id, "profile-id-", 11)) {
     /* Starting over is this command line again under the chosen profile.

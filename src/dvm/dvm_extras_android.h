@@ -941,10 +941,11 @@ static dvm_ref x_find_provider(struct dvm *vm, const char *wanted)
  *     query:   projection[] | selection | selectionArgs[] | sortOrder
  *     call:    method | arg | u32 length + extras Bundle parcel (0 = null)
  *     getType: (none)
+     openFile: mode   (the reply carries the file descriptor, no payload)
  * with a string written as u32 length + bytes (0xFFFFFFFF is null) and a string
  * array as i32 count (-1 is null) + strings.  The reply's status is 0 with a
  * payload, 1 for a null result, or a negative errno. */
-enum { PQ_QUERY = 1, PQ_CALL = 2, PQ_GET_TYPE = 3, PQ_INSERT = 4, PQ_UPDATE = 5, PQ_DELETE = 6 };
+enum { PQ_QUERY = 1, PQ_CALL = 2, PQ_GET_TYPE = 3, PQ_INSERT = 4, PQ_UPDATE = 5, PQ_DELETE = 6, PQ_OPEN_FILE = 7 };
 
 struct pq_writer {
   uint8_t *p;
@@ -1185,6 +1186,8 @@ static bool x_provider_remote(struct dvm *vm, uint32_t operation, const union dv
   } else if (operation == PQ_DELETE) {
     pq_string(vm, &w, args[1].l);
     pq_strings(vm, &w, args[2].l);
+  } else if (operation == PQ_OPEN_FILE) {
+    pq_string(vm, &w, args[1].l);
   }
   if (!ok || w.failed) {
     free(w.p);
@@ -1194,7 +1197,8 @@ static bool x_provider_remote(struct dvm *vm, uint32_t operation, const union dv
   int32_t status = 0;
   uint8_t *payload = NULL;
   size_t psize = 0;
-  const int rc = dvm_binder_request(vm, owner, "LBQ1", w.p, w.n, &status, &payload, &psize);
+  int fd = -1;
+  const int rc = dvm_binder_request_fd(vm, owner, "LBQ1", w.p, w.n, &status, &payload, &psize, &fd);
   free(w.p);
   if (rc < 0) {
     dvm__throw(vm, "android/os/DeadObjectException", "content provider process %s: %s", owner, strerror(-rc));
@@ -1208,6 +1212,11 @@ static bool x_provider_remote(struct dvm *vm, uint32_t operation, const union dv
     dvm__throw(vm, "java/lang/IllegalArgumentException", "Unknown content provider %s", name);
     return false;
   }
+  if (status == 0 && operation == PQ_OPEN_FILE && fd >= 0) {
+    out->l = parcel_fd_adopt(vm, fd);
+    fd = -1;
+  }
+  if (fd >= 0) luna_fd_close(fd);
   if (status == 0 && operation == PQ_QUERY) out->l = dvm_sqlite_cursor_from_snapshot(vm, payload, psize);
   else if (status == 0 && operation == PQ_CALL) out->l = pq_bundle_in(vm, payload, psize);
   else if (status == 0 && operation == PQ_GET_TYPE) out->l = dvm_new_string_n(vm, (const char *)payload, psize);
@@ -1346,6 +1355,26 @@ static int x_provider_serve(struct dvm *vm, uint32_t sender, uint32_t seq, const
             else ok = false;
           }
         }
+      } else if (operation == PQ_OPEN_FILE) {
+        union dvm_value a[2] = { uri, { .l = pq_get_string(vm, &r) } };
+        union dvm_value fd = { .i = -1 };
+        ok = !r.failed && am_vcall(vm, provider, "openFile",
+                                   "(Landroid/net/Uri;Ljava/lang/String;)Landroid/os/ParcelFileDescriptor;", a, 2, &result);
+        if (ok && !result.l) status = 1;
+        else if (ok) ok = am_vcall(vm, result.l, "getFd", "()I", NULL, 0, &fd);
+        if (dvm_exception(vm)) {
+          dvm_clear_exception(vm);
+          ok = false;
+        }
+        if (ok && !status) {
+          int fds[1] = { fd.i };
+          struct parcel_fds list = { fds, 1 };
+          binder_reply_fds(sender, seq, 0, 0, NULL, 0, &list);
+        } else binder_reply(sender, seq, ok ? status : -EIO, 0, NULL, 0);
+        if (result.l) (void)am_vcall(vm, result.l, "close", "()V", NULL, 0, &fd);
+        dvm_unpin(vm, uri.l);
+        dvm_unpin(vm, uri_text);
+        return 0;
       } else if (operation == PQ_GET_TYPE) {
         ok = am_vcall(vm, provider, "getType", "(Landroid/net/Uri;)Ljava/lang/String;", &uri, 1, &result);
         if (ok && !result.l) status = 1;
@@ -1370,6 +1399,33 @@ static int x_provider_serve(struct dvm *vm, uint32_t sender, uint32_t seq, const
   dvm_unpin(vm, uri_text);
   if (dvm_exception(vm)) dvm_clear_exception(vm);
   return rc;
+}
+
+/* openFileDescriptor / openFile (uri, mode[, CancellationSignal]): the provider's
+ * openFile(), in this process or the one that owns the authority.  A remote
+ * provider's descriptor travels over the process channel, so both processes
+ * read and write the same open file. */
+static bool x_open_file(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                        int nargs, union dvm_value *out)
+{
+  (void)self;
+  (void)nargs;
+  if (!ARG(0).l || !ARG(1).l) {
+    dvm__throw(vm, "java/lang/NullPointerException", !ARG(0).l ? "uri" : "mode");
+    return false;
+  }
+  union dvm_value authority = {0};
+  if (!am_vcall(vm, ARG(0).l, "getAuthority", "()Ljava/lang/String;", NULL, 0, &authority)) return false;
+  const char *name = authority.l ? dvm_string_utf8(vm, authority.l) : NULL;
+  dvm_ref provider = name ? x_find_provider(vm, name) : 0;
+  if (provider)
+    return am_vcall(vm, provider, "openFile", "(Landroid/net/Uri;Ljava/lang/String;)Landroid/os/ParcelFileDescriptor;",
+                    (union dvm_value *)args, 2, out);
+  bool handled = false;
+  if (name && !x_provider_remote(vm, PQ_OPEN_FILE, args, out, &handled)) return false;
+  if (handled && out->l) return true;
+  dvm__throw(vm, "java/io/FileNotFoundException", "No content provider: %s", name ? name : "");
+  return false;
 }
 
 /* call(uri, method, arg, extras): the provider's own call(), the way the
@@ -1424,6 +1480,14 @@ static bool x_resolver_operation(struct dvm *vm,dvm_ref self,const union dvm_val
     dvm__throw(vm,"java/lang/NullPointerException","uri");
     return false;
   }
+  /* query(..., CancellationSignal) is the five-argument query to a provider
+   * that does not watch the signal, which is what ContentProvider's own
+   * default does.  FontsContractCompat reaches fonts providers this way. */
+  const char *sig=operation->sig;
+  if (!strcmp(operation->name,"query") && nargs==6) {
+    nargs=5;
+    sig="(Landroid/net/Uri;[Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;Ljava/lang/String;)Landroid/database/Cursor;";
+  }
   union dvm_value scheme= {0},authority= {0};
   if (!am_vcall(vm,ARG(0).l,"getScheme","()Ljava/lang/String;",NULL,0,&scheme) ||
       !am_vcall(vm,ARG(0).l,"getAuthority","()Ljava/lang/String;",NULL,0,&authority)) return false;
@@ -1453,7 +1517,7 @@ static bool x_resolver_operation(struct dvm *vm,dvm_ref self,const union dvm_val
     dvm__throw(vm,"java/lang/IllegalArgumentException","Unknown content provider %s",name ? name : "");
     return false;
   }
-  return am_vcall(vm,provider,operation->name,operation->sig,args,nargs,out);
+  return am_vcall(vm,provider,operation->name,sig,args,nargs,out);
 }
 
 /* ---- ContentProviderClient ------------------------------------------------
@@ -1541,11 +1605,14 @@ static const struct rt_field rt_content_provider_client_fields[] = {
 };
 static const struct rt_method rt_content_provider_client[] = {
   M("query", "(Landroid/net/Uri;[Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;Ljava/lang/String;)Landroid/database/Cursor;", x_resolver_operation),
+  M("query", "(Landroid/net/Uri;[Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;Ljava/lang/String;Landroid/os/CancellationSignal;)Landroid/database/Cursor;", x_resolver_operation),
   M("insert", "(Landroid/net/Uri;Landroid/content/ContentValues;)Landroid/net/Uri;", x_resolver_operation),
   M("update", "(Landroid/net/Uri;Landroid/content/ContentValues;Ljava/lang/String;[Ljava/lang/String;)I", x_resolver_operation),
   M("delete", "(Landroid/net/Uri;Ljava/lang/String;[Ljava/lang/String;)I", x_resolver_operation),
   M("call", "(Ljava/lang/String;Ljava/lang/String;Landroid/os/Bundle;)Landroid/os/Bundle;", x_client_call),
   M("call", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Landroid/os/Bundle;)Landroid/os/Bundle;", x_client_call),
+  M("openFile", "(Landroid/net/Uri;Ljava/lang/String;)Landroid/os/ParcelFileDescriptor;", x_open_file),
+  M("openFile", "(Landroid/net/Uri;Ljava/lang/String;Landroid/os/CancellationSignal;)Landroid/os/ParcelFileDescriptor;", x_open_file),
   M("close", "()V", x_client_void),
   M("release", "()Z", x_client_true),
   M_END,
@@ -1556,6 +1623,8 @@ static const struct rt_method rt_x_content_resolver[] = {
   M("insert","(Landroid/net/Uri;Landroid/content/ContentValues;)Landroid/net/Uri;",x_resolver_operation),
   M("update","(Landroid/net/Uri;Landroid/content/ContentValues;Ljava/lang/String;[Ljava/lang/String;)I",x_resolver_operation),
   M("delete","(Landroid/net/Uri;Ljava/lang/String;[Ljava/lang/String;)I",x_resolver_operation),
+  M("openFileDescriptor","(Landroid/net/Uri;Ljava/lang/String;)Landroid/os/ParcelFileDescriptor;",x_open_file),
+  M("openFileDescriptor","(Landroid/net/Uri;Ljava/lang/String;Landroid/os/CancellationSignal;)Landroid/os/ParcelFileDescriptor;",x_open_file),
   M("acquireContentProviderClient","(Landroid/net/Uri;)Landroid/content/ContentProviderClient;",x_resolver_acquire),
   M("acquireContentProviderClient","(Ljava/lang/String;)Landroid/content/ContentProviderClient;",x_resolver_acquire),
   M("acquireUnstableContentProviderClient","(Landroid/net/Uri;)Landroid/content/ContentProviderClient;",x_resolver_acquire),
@@ -2351,7 +2420,6 @@ static const struct rt_method rt_x_activity[] = {
   M("getRequestedOrientation", "()I", act_get_requested_orientation),
   M("setFinishOnTouchOutside", "(Z)V", empty_void),
   M("reportFullyDrawn", "()V", empty_void),
-  M("getCallingPackage", "()Ljava/lang/String;", ret_null),
   M("onContentChanged", "()V", empty_void),
   M_END,
 };
@@ -2396,7 +2464,9 @@ void dvm_alarm_finish(struct dvm *vm)
     alarm_free(vm,a);
   }
 }
-static bool pending_send_token(struct dvm *vm,dvm_ref token,int alarm_count)
+/* Sends the PendingIntent; `fill_in` carries the extras a sender such as the
+ * package installer adds to a mutable one. */
+static bool pending_send_filled(struct dvm *vm,dvm_ref token,int alarm_count,dvm_ref fill_in)
 {
   if(!token || rt_get_int(vm,token,"cancelled")) {
     dvm__throw(vm,"android/app/PendingIntent$CanceledException","PendingIntent is cancelled");
@@ -2414,6 +2484,12 @@ static bool pending_send_token(struct dvm *vm,dvm_ref token,int alarm_count)
   /* FLAG_IMMUTABLE ignores sender fill-in extras, including alarm counts. */
   if(alarm_count>0 && !(flags&UINT32_C(0x04000000)))
     intent_put_int(vm,intent,"android.intent.extra.ALARM_COUNT",alarm_count);
+  if(fill_in && !(flags&UINT32_C(0x04000000)) &&
+     !am_vcall(vm,intent,"putExtras","(Landroid/content/Intent;)Landroid/content/Intent;",
+               &(union dvm_value) {.l=fill_in},1,&(union dvm_value) {0})) {
+    dvm_unpin(vm,intent);
+    return false;
+  }
   if(flags&UINT32_C(0x40000000))pending_cancel_token(vm,token);
   dvm_ref context=pending_field(vm,token,"context","Landroid/content/Context;");
   union dvm_value a= {.l=intent},ignored= {0};
@@ -2433,6 +2509,10 @@ static bool pending_send_token(struct dvm *vm,dvm_ref token,int alarm_count)
   }
   dvm_unpin(vm,intent);
   return handled && !dvm_exception(vm);
+}
+static bool pending_send_token(struct dvm *vm,dvm_ref token,int alarm_count)
+{
+  return pending_send_filled(vm,token,alarm_count,0);
 }
 static bool alarm_listener_run(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {

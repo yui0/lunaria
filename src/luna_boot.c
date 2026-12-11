@@ -1190,7 +1190,7 @@ static void pick_select_label(size_t i)
   char id[32], label[1100];
   snprintf(id, sizeof id, "set%zu", i);
   snprintf(label, sizeof label, "%s", *pick_settings[i].value ?
-           pick_settings[i].value : "Default (pixel6)");
+           pick_settings[i].value : "Default (Pixel 6 Pro)");
   if (pick_settings[i].choice_labels)
     for (size_t k = 0; pick_settings[i].choices[k]; ++k)
       if (!strcmp(pick_settings[i].value, pick_settings[i].choices[k])) {
@@ -1671,7 +1671,7 @@ static int launcher_form(char *path, size_t capacity,
         snprintf(option_id, sizeof option_id, "option%zu_%zu", i, k);
         int node = luna_get_element_by_id(option_id);
         const char *text = settings[i].choice_labels ? settings[i].choice_labels[k] : settings[i].choices[k];
-        luna_set_text(node, *text ? text : "Default (pixel6)");
+        luna_set_text(node, *text ? text : "Default (Pixel 6 Pro)");
         luna_set_on_click(node, pick_select_option);
       }
     }

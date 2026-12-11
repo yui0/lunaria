@@ -2635,6 +2635,55 @@ static bool attribution_context_source(struct dvm *vm, dvm_ref self,
   return context_own_attribution_source(vm, self, out);
 }
 
+/* android.content.ContextParams (API 31): what createContext(params) is built from.  Only the
+ * attribution tag is kept; the other builder options do not change what this device reports. */
+static const struct rt_field rt_context_params_fields[] = { { "tag", "Ljava/lang/String;" }, F_END };
+
+static bool context_params_builder(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                                   int nargs, union dvm_value *out)
+{
+  (void)nargs;
+  if (builtin_is("setAttributionTag"))
+    (void)(dvm_set_field)(vm, self, "tag", "Ljava/lang/String;", ARG(0));
+  if (!builtin_is("build")) RETL(self);
+  union dvm_value tag = { 0 };
+  (void)(dvm_get_field)(vm, self, "tag", "Ljava/lang/String;", &tag);
+  dvm_ref params = dvm_new_object(vm, dvm_find_class(vm, "android/content/ContextParams"));
+  if (!params) return false;
+  (void)(dvm_set_field)(vm, params, "tag", "Ljava/lang/String;", tag);
+  RETL(params);
+}
+
+static bool context_params_tag(struct dvm *vm, dvm_ref self, const union dvm_value *args, int nargs,
+                               union dvm_value *out)
+{
+  (void)args; (void)nargs;
+  return (dvm_get_field)(vm, self, "tag", "Ljava/lang/String;", out);
+}
+
+static const struct rt_method rt_context_params[] = {
+  M("getAttributionTag", "()Ljava/lang/String;", context_params_tag), M_END,
+};
+static const struct rt_method rt_context_params_builder[] = {
+  M("<init>", "()V", empty_void),
+  M("setAttributionTag", "(Ljava/lang/String;)Landroid/content/ContextParams$Builder;", context_params_builder),
+  M("setRenouncedPermissions", "(Ljava/util/Set;)Landroid/content/ContextParams$Builder;", context_params_builder),
+  M("setShouldRegisterAttributionSource", "(Z)Landroid/content/ContextParams$Builder;", context_params_builder),
+  M("setNextAttributionSource", "(Landroid/content/AttributionSource;)Landroid/content/ContextParams$Builder;", context_params_builder),
+  M("build", "()Landroid/content/ContextParams;", context_params_builder),
+  M_END,
+};
+
+static bool context_create_with_params(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                                       int nargs, union dvm_value *out)
+{
+  (void)nargs;
+  union dvm_value tag = { 0 }, one[1];
+  if (ARG(0).l) (void)(dvm_get_field)(vm, ARG(0).l, "tag", "Ljava/lang/String;", &tag);
+  one[0] = tag;
+  return context_create_attribution(vm, self, one, 1, out);
+}
+
 static const struct rt_field rt_attribution_context_fields[] = {
   { "attributionTag", "Ljava/lang/String;" },
   { "attributionSource", "Landroid/content/AttributionSource;" }, F_END
@@ -2698,6 +2747,74 @@ static const struct rt_method rt_attribution[] = {
   M("getToken", "()Landroid/os/IBinder;", attribution_token),
   M_END
 };
+/* AttributionSource.Builder (API 31): collects the same fields an AttributionSource holds and
+ * build() hands them to a new one. */
+static const char *const attribution_string_fields[] = { "packageName", "attributionTag" };
+
+static void attribution_copy(struct dvm *vm, dvm_ref from, dvm_ref to)
+{
+  union dvm_value v = { 0 };
+  const char *ints[] = { "uid", "pid" };
+  for (int i = 0; i < 2; ++i)
+    if ((dvm_get_field)(vm, from, ints[i], "I", &v)) (void)(dvm_set_field)(vm, to, ints[i], "I", v);
+  for (int i = 0; i < 2; ++i)
+    if ((dvm_get_field)(vm, from, attribution_string_fields[i], "Ljava/lang/String;", &v))
+      (void)(dvm_set_field)(vm, to, attribution_string_fields[i], "Ljava/lang/String;", v);
+  if ((dvm_get_field)(vm, from, "next", "Landroid/content/AttributionSource;", &v))
+    (void)(dvm_set_field)(vm, to, "next", "Landroid/content/AttributionSource;", v);
+  if ((dvm_get_field)(vm, from, "token", "Landroid/os/IBinder;", &v))
+    (void)(dvm_set_field)(vm, to, "token", "Landroid/os/IBinder;", v);
+}
+
+static bool attribution_builder_init(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                                     int nargs, union dvm_value *out)
+{
+  (void)nargs; (void)out;
+  if (!strcmp(dvm__builtin_method()->sig, "(I)V")) {
+    (void)(dvm_set_field)(vm, self, "uid", "I", ARG(0));
+  } else if (ARG(0).l) {
+    attribution_copy(vm, ARG(0).l, self);
+  }
+  return true;
+}
+
+static bool attribution_builder(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                                int nargs, union dvm_value *out)
+{
+  (void)nargs;
+  if (builtin_is("setPackageName"))
+    (void)(dvm_set_field)(vm, self, "packageName", "Ljava/lang/String;", ARG(0));
+  else if (builtin_is("setAttributionTag"))
+    (void)(dvm_set_field)(vm, self, "attributionTag", "Ljava/lang/String;", ARG(0));
+  else if (builtin_is("setPid"))
+    (void)(dvm_set_field)(vm, self, "pid", "I", ARG(0));
+  else if (builtin_is("setNext"))
+    (void)(dvm_set_field)(vm, self, "next", "Landroid/content/AttributionSource;", ARG(0));
+  else if (builtin_is("setToken"))
+    (void)(dvm_set_field)(vm, self, "token", "Landroid/os/IBinder;", ARG(0));
+  if (!builtin_is("build")) RETL(self);
+  dvm_ref source = dvm_new_object(vm, dvm_find_class(vm, "android/content/AttributionSource"));
+  if (!source) return false;
+  attribution_copy(vm, self, source);
+  RETL(source);
+}
+
+#define ATTRIBUTION_SETTER(name, arg) \
+  M(name, "(" arg ")Landroid/content/AttributionSource$Builder;", attribution_builder)
+static const struct rt_method rt_attribution_builder[] = {
+  M("<init>", "(I)V", attribution_builder_init),
+  M("<init>", "(Landroid/content/AttributionSource;)V", attribution_builder_init),
+  ATTRIBUTION_SETTER("setPackageName", "Ljava/lang/String;"),
+  ATTRIBUTION_SETTER("setAttributionTag", "Ljava/lang/String;"),
+  ATTRIBUTION_SETTER("setPid", "I"),
+  ATTRIBUTION_SETTER("setNext", "Landroid/content/AttributionSource;"),
+  ATTRIBUTION_SETTER("setToken", "Landroid/os/IBinder;"),
+  ATTRIBUTION_SETTER("setRenouncedPermissions", "Ljava/util/Set;"),
+  ATTRIBUTION_SETTER("setDeviceId", "I"),
+  M("build", "()Landroid/content/AttributionSource;", attribution_builder),
+  M_END
+};
+#undef ATTRIBUTION_SETTER
 static const struct rt_field rt_context_fields[] = {
   { "keyguardManager", "Landroid/app/KeyguardManager;" },
   { "autofillManager", "Landroid/view/autofill/AutofillManager;" },
@@ -2902,6 +3019,8 @@ static const struct rt_method rt_context[] = {
   return_self),
   M("createAttributionContext", "(Ljava/lang/String;)Landroid/content/Context;",
   context_create_attribution),
+  M("createContext", "(Landroid/content/ContextParams;)Landroid/content/Context;", context_create_with_params),
+  M("createContextAsUser", "(Landroid/os/UserHandle;I)Landroid/content/Context;", return_self),
   M("getSharedPreferences",
   "(Ljava/lang/String;I)Landroid/content/SharedPreferences;",
   context_get_shared_preferences),
@@ -6123,6 +6242,7 @@ static const char *drawable_class_of_xml(const unsigned char *bytes, size_t n)
     { "animated-vector", "Landroid/graphics/drawable/AnimatedVectorDrawable;" },
     { "shape", "Landroid/graphics/drawable/GradientDrawable;" },
     { "selector", "Landroid/graphics/drawable/StateListDrawable;" },
+    { "animated-selector", "Landroid/graphics/drawable/AnimatedStateListDrawable;" },
     { "layer-list", "Landroid/graphics/drawable/LayerDrawable;" },
     { "clip", "Landroid/graphics/drawable/ClipDrawable;" },
     { "ripple", "Landroid/graphics/drawable/RippleDrawable;" },
@@ -8458,12 +8578,33 @@ static bool xml_parser_attribute_namespace(struct dvm *vm,dvm_ref self,
   RETL(ns ? ns : dvm_new_string(vm,""));
 }
 
+/* require(type, namespace, name): the current event must be that type, and that element when a name is given. */
+static bool xml_parser_require(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                               int nargs, union dvm_value *out)
+{
+  union dvm_value ev = { 0 }, name = { 0 };
+  (void)out;
+  if (!xml_parser_event(vm, self, args, 0, &ev)) return false;
+  bool ok = ev.i == ARG(0).i;
+  if (ok && ARG(2).l) {
+    const char *want = dvm_string_utf8(vm, ARG(2).l), *have = NULL;
+    if (xml_parser_name(vm, self, args, 0, &name) && name.l) have = dvm_string_utf8(vm, name.l);
+    ok = want && have && !strcmp(want, have);
+  }
+  if (!ok) {
+    dvm__throw(vm, "org/xmlpull/v1/XmlPullParserException", "expected event or element does not match");
+    return false;
+  }
+  RETV();
+}
+
 static const struct rt_method rt_xml_parser[] = {
   M("getAttributeNamespace", "(I)Ljava/lang/String;", xml_parser_attribute_namespace),
   M("getStyleAttribute", "()I", xml_parser_style),
   M("nextText", "()Ljava/lang/String;", xml_parser_nextText),
   M("nextTag", "()I", xml_parser_nextTag),
   M("isEmptyElementTag", "()Z", xml_parser_false),
+  M("require", "(ILjava/lang/String;Ljava/lang/String;)V", xml_parser_require),
   M("next", "()I", xml_parser_next), M("getEventType", "()I", xml_parser_event),
   /* A compiled-XML parser has no comments or CDATA to report separately, so
    * its token stream is its event stream. */
@@ -9170,6 +9311,7 @@ static const struct rt_field rt_activity_fields[] = {
   { "contentView", "Landroid/view/View;" },
   { "application", "Landroid/app/Application;" },
   { "window", "Landroid/view/Window;" },
+  { "mWindowManager", "Landroid/view/WindowManager;" },
   { "fragmentManager", "Landroid/app/FragmentManager;" },
   { "actionBar", "Landroid/app/ActionBar;" },
   { "splashScreen", "Landroid/window/SplashScreen;" },
@@ -10219,6 +10361,7 @@ struct act_rec {
   int importance;        /* ActivityThread lifecycle state, zero before launch */
   bool attached_only;    /* in the stack, window not shown yet */
   uint32_t remote_sender, remote_token;
+  char remote_caller[256];  /* "pkg/cls" of the activity in another process that started this one for a result */
 };
 static struct act_rec g_acts[ACT_MAX];
 static int g_nacts;
@@ -10233,6 +10376,7 @@ struct act_launch {
   dvm_ref saved;         /* recreate(): the state onSaveInstanceState() wrote */
   int replace_at;        /* recreate(): the stack slot the new instance takes */
   uint32_t remote_sender, remote_token;
+  char remote_caller[256];  /* "pkg/cls" of the activity in another process that started this one for a result */
 };
 static struct act_launch g_act_launches[8];
 static int g_nact_launches;
@@ -10744,8 +10888,9 @@ launch_new:
                                                           .request_code = request_code, .for_result = for_result,
                                                           .replace_at = -1,
   };
-  fprintf(stderr, "[activity] start %s%s\n", cls->name,
-          for_result ? " (for result)" : "");
+  fprintf(stderr, "[activity] start %s%s from %s\n", cls->name,
+          for_result ? " (for result)" : "",
+          self ? dvm_object_class(vm, self)->name : "(no activity)");
   if (dvm__env("LUNARIA_TRACE_ACCOUNTS")) {
     union dvm_value extras = { 0 }, keys = { 0 }, text = { 0 };
     if (intent_getExtras(vm, intent, NULL, 0, &extras) && extras.l &&
@@ -11022,6 +11167,7 @@ static void act_do_launch(struct dvm *vm, const struct act_launch *l)
                        .request_code = l->request_code, .for_result = l->for_result,
                        .remote_sender=l->remote_sender, .remote_token=l->remote_token,
     };
+    if (g_nacts && l->remote_caller[0]) memcpy(g_acts[g_nacts - 1].remote_caller, l->remote_caller, sizeof l->remote_caller);
     if (l->caller && l->for_result) dvm_pin(vm, l->caller);
   }
   union dvm_value bundle = { .l = recreated ? l->saved : 0 };
@@ -11225,12 +11371,43 @@ void dvm_activity_back(struct dvm *vm)
   dvm__tstate_load(vm,&saved);
   dvm_gil_leave_to_guest(vm,cookie);
 }
+/* A Fragment that started an activity for a result: the request code carries the fragment's slot in
+ * its upper 16 bits (Android encodes the fragment's index there), and the result goes back to the
+ * fragment, not to the activity that hosts it. */
+#define FRAG_REQUESTS 8
+static dvm_ref g_frag_requests[FRAG_REQUESTS];
+
+static int32_t frag_request_code(struct dvm *vm, dvm_ref fragment, int32_t code)
+{
+  if (code < 0) return code;
+  for (int i = 0; i < FRAG_REQUESTS; ++i)
+    if (!g_frag_requests[i]) {
+      g_frag_requests[i] = fragment;
+      dvm_pin(vm, fragment);
+      return (int32_t)((uint32_t)(i + 1) << 16 | ((uint32_t)code & 0xffffu));
+    }
+  return code & 0xffff;
+}
+
+static bool frag_dispatch_result(struct dvm *vm, int32_t request, int32_t code, uint32_t data)
+{
+  const uint32_t slot = (uint32_t)request >> 16;
+  if (!slot || slot > FRAG_REQUESTS || !g_frag_requests[slot - 1]) return false;
+  dvm_ref fragment = g_frag_requests[slot - 1];
+  g_frag_requests[slot - 1] = 0;
+  union dvm_value a[3] = { { .i = request & 0xffff }, { .i = code }, { .l = data } }, ignored = { 0 };
+  (void)am_vcall(vm, fragment, "onActivityResult", "(IILandroid/content/Intent;)V", a, 3, &ignored);
+  dvm_unpin(vm, fragment);
+  return true;
+}
+
 void dvm_activity_result(struct dvm *vm,uint32_t caller,int32_t request,int32_t code,uint32_t data)
 {
+  if (frag_dispatch_result(vm,request,code,data)) return;
   union dvm_value a[3]={ {.i=request},{.i=code},{.l=data} };
   act_call(vm,caller,"onActivityResult","(IILandroid/content/Intent;)V",a,3);
 }
-int dvm_activity_accept(struct dvm *vm,uint32_t intent,uint32_t uid,uint32_t sender,uint32_t token)
+int dvm_activity_accept(struct dvm *vm,uint32_t intent,uint32_t uid,uint32_t sender,uint32_t token,const char *caller_class)
 {
   union dvm_value list={0},info={0},package={0},process={0},exported={0};
   if (!pm_query_activities(vm,intent,0x10000,true,&list)) return -EINVAL;
@@ -11250,6 +11427,11 @@ int dvm_activity_accept(struct dvm *vm,uint32_t intent,uint32_t uid,uint32_t sen
   if (g_nact_launches!=before+1) return -EIO;
   g_act_launches[before].remote_sender=sender;
   g_act_launches[before].remote_token=token;
+  char buffer[256];
+  const char *caller_package = token && caller_class && *caller_class ?
+    lunaria_android_package_uid_name((int)uid, buffer, sizeof buffer) : NULL;
+  if (caller_package)
+    snprintf(g_act_launches[before].remote_caller, sizeof g_act_launches[before].remote_caller, "%s/%s", caller_package, caller_class);
   return 0;
 }
 
@@ -13723,14 +13905,18 @@ static dvm_ref dx_build(struct dvm *vm, struct dx *x, const struct dx_tag *t,
     dvm_unpin(vm, animation);
     return good ? animation : 0;
   }
-  const bool selector = !strcmp(t->name, "selector");
+  /* <animated-selector> is a selector whose items may also carry ids and
+   * <transition> children; the states and drawables load the same way. */
+  const bool animated_selector = !strcmp(t->name, "animated-selector");
+  const bool selector = animated_selector || !strcmp(t->name, "selector");
   const bool transition = !strcmp(t->name, "transition");
   const bool layers = transition || !strcmp(t->name, "layer-list") || !strcmp(t->name, "ripple");
   const bool animated_rotate=!strcmp(t->name,"animated-rotate");
   const bool inset = animated_rotate || !strcmp(t->name, "inset") || !strcmp(t->name, "rotate") ||
                      !strcmp(t->name, "scale") || !strcmp(t->name, "clip");
   if (selector || layers || inset) {
-    const char *cls = selector ? "Landroid/graphics/drawable/StateListDrawable;"
+    const char *cls = animated_selector ? "Landroid/graphics/drawable/AnimatedStateListDrawable;"
+                      : selector ? "Landroid/graphics/drawable/StateListDrawable;"
                       : transition ? "Landroid/graphics/drawable/TransitionDrawable;"
                       : !strcmp(t->name, "ripple") ? "Landroid/graphics/drawable/RippleDrawable;"
                       : layers ? "Landroid/graphics/drawable/LayerDrawable;"
@@ -15084,23 +15270,29 @@ static const struct rt_field rt_font_fields[]= {
   {"handle","I"},{"fontStyle","Landroid/graphics/fonts/FontStyle;"},{"ttcIndex","I"},F_END
 };
 static const struct rt_field rt_font_builder_fields[]= {
-  {"path","Ljava/lang/String;"},{"weight","I"},{"slant","I"},{"ttcIndex","I"},F_END
+  {"path","Ljava/lang/String;"},{"fd","I"},{"weight","I"},{"slant","I"},{"ttcIndex","I"},F_END
 };
-static uint32_t font_file_load(const char *path,int index,int *weight,int *slant)
+/* The whole of the file behind `fd`, read in place (the offset is not moved). */
+static unsigned char *font_fd_read(int fd,size_t *size)
 {
-  FILE *file=path ? luna_file_fopen(path,"rb") : NULL;
-  if(!file) return 0;
-  long size=0;
-  unsigned char *bytes=NULL;
-  if(!fseek(file,0,SEEK_END) && (size=ftell(file))>0 && size<=INT_MAX && !fseek(file,0,SEEK_SET)) {
-    bytes=malloc((size_t)size);
-    if(bytes && fread(bytes,1,(size_t)size,file)!=(size_t)size) {
+  struct stat st;
+  if(fd<0 || fstat(fd,&st) || st.st_size<=0 || st.st_size>INT_MAX) return NULL;
+  unsigned char *bytes=malloc((size_t)st.st_size);
+  for(size_t done=0; bytes && done<(size_t)st.st_size;) {
+    ptrdiff_t n=luna_file_pread(fd,bytes+done,(size_t)st.st_size-done,(int64_t)done);
+    if(n<=0) {
       free(bytes);
-      bytes=NULL;
+      return NULL;
     }
+    done+=(size_t)n;
   }
-  fclose(file);
-  uint32_t handle=bytes ? luna_overlay_font_load(bytes,(size_t)size,index) : 0;
+  *size=(size_t)st.st_size;
+  return bytes;
+}
+/* Loads the font in `bytes` (taken over) and reads its weight and slant. */
+static uint32_t font_bytes_load(unsigned char *bytes,size_t size,int index,int *weight,int *slant)
+{
+  const uint32_t handle=bytes ? luna_overlay_font_load(bytes,size,index) : 0;
   if(handle && (weight || slant)) {
     /* OS/2 usWeightClass and fsSelection, with the Android default on absence. */
     if(weight) *weight=400;
@@ -15124,6 +15316,22 @@ static uint32_t font_file_load(const char *path,int index,int *weight,int *slant
   free(bytes);
   return handle;
 }
+static uint32_t font_file_load(const char *path,int index,int *weight,int *slant)
+{
+  FILE *file=path ? luna_file_fopen(path,"rb") : NULL;
+  if(!file) return 0;
+  long size=0;
+  unsigned char *bytes=NULL;
+  if(!fseek(file,0,SEEK_END) && (size=ftell(file))>0 && size<=INT_MAX && !fseek(file,0,SEEK_SET)) {
+    bytes=malloc((size_t)size);
+    if(bytes && fread(bytes,1,(size_t)size,file)!=(size_t)size) {
+      free(bytes);
+      bytes=NULL;
+    }
+  }
+  fclose(file);
+  return font_bytes_load(bytes,(size_t)size,index,weight,slant);
+}
 static bool font_builder_method(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
   (void)nargs;
@@ -15135,7 +15343,17 @@ static bool font_builder_method(struct dvm *vm,dvm_ref self,const union dvm_valu
     }
     const char *path=NULL;
     char host[DVM_PATH_MAX];
-    if(!strcmp(builtin_sig(),"(Landroid/content/res/Resources;I)V")) {
+    if(!strcmp(builtin_sig(),"(Landroid/os/ParcelFileDescriptor;)V")) {
+      /* The builder owns a copy of the descriptor, so the caller may close its own. */
+      union dvm_value fd= {0},copy= {0};
+      if(!am_vcall(vm,ARG(0).l,"getFd","()I",NULL,0,&fd)) return false;
+      copy.i=luna_fd_dup(fd.i,0,1);
+      if(copy.i<0) {
+        dvm__throw(vm,"java/io/IOException","font descriptor: %s",strerror(errno));
+        return false;
+      }
+      rt_set_int(vm,self,"fd",copy.i);
+    } else if(!strcmp(builtin_sig(),"(Landroid/content/res/Resources;I)V")) {
       int32_t value=ARG(1).i;
       const char *entry=NULL;
       int kind=1;
@@ -15175,7 +15393,14 @@ static bool font_builder_method(struct dvm *vm,dvm_ref self,const union dvm_valu
   union dvm_value path= {0};
   (void)(dvm_get_field)(vm,self,"path","Ljava/lang/String;",&path);
   int weight=400,slant=0,index=rt_get_int(vm,self,"ttcIndex");
-  uint32_t handle=font_file_load(path.l ? dvm_string_utf8(vm,path.l) : NULL,index,&weight,&slant);
+  uint32_t handle=0;
+  if(rt_get_int(vm,self,"fd")>0) {
+    size_t size=0;
+    unsigned char *bytes=font_fd_read(rt_get_int(vm,self,"fd"),&size);
+    luna_fd_close(rt_get_int(vm,self,"fd"));
+    rt_set_int(vm,self,"fd",0);
+    handle=font_bytes_load(bytes,size,index,&weight,&slant);
+  } else handle=font_file_load(path.l ? dvm_string_utf8(vm,path.l) : NULL,index,&weight,&slant);
   if(!handle) {
     dvm__throw(vm,"java/io/IOException","Failed to read font contents");
     return false;
@@ -15194,6 +15419,7 @@ static bool font_builder_method(struct dvm *vm,dvm_ref self,const union dvm_valu
 static const struct rt_method rt_font_builder[]= {
   M("<init>","(Landroid/content/res/Resources;I)V",font_builder_method),
   M("<init>","(Ljava/io/File;)V",font_builder_method),
+  M("<init>","(Landroid/os/ParcelFileDescriptor;)V",font_builder_method),
   M("setWeight","(I)Landroid/graphics/fonts/Font$Builder;",font_builder_method),
   M("setSlant","(I)Landroid/graphics/fonts/Font$Builder;",font_builder_method),
   M("setTtcIndex","(I)Landroid/graphics/fonts/Font$Builder;",font_builder_method),
@@ -16814,6 +17040,8 @@ static bool layout_line_edge(struct dvm *vm, dvm_ref self, const union dvm_value
   struct textview_layout *layout=layout_data(vm,self);
   if(!layout) return false;
   int64_t line=ARG(0).i;
+  /* getLineBottom(line) is getLineTop(line+1) (API 31), so line -1 is the top of line 0. */
+  if(line==-1 && dvm_streq(name,"getLineBottom")) RETI(0);
   if(line<0 || line>(int64_t)layout->count || (!dvm_streq(name,"getLineTop") && line==(int64_t)layout->count)) {
     dvm__throw(vm,"java/lang/IndexOutOfBoundsException","line");
     return false;
@@ -16892,6 +17120,32 @@ static bool layout_line_position(struct dvm *vm,dvm_ref self,const union dvm_val
   if(dvm_streq(name,"getLineRight")) RETF(entry->left+entry->run.width*layout->scale);
   RETF(entry->left);
 }
+/* getLineForOffset(offset) / getLineForVertical(y) / isRtlCharAt(offset) / getLineAscent(line). */
+static bool layout_lookup(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
+{
+  (void)nargs;
+  struct textview_layout *layout=layout_data(vm,self);
+  if(!layout || !layout->count) RETI(0);
+  const char *name=builtin_name();
+  const int last=(int)layout->count-1;
+  int line=0;
+  if(dvm_streq(name,"getLineAscent")) {
+    line=args[0].i;
+    if(line<0 || line>last) {
+      dvm__throw(vm,"java/lang/IndexOutOfBoundsException","line");
+      return false;
+    }
+    RETI((int32_t)(layout->lines[line].top-layout->lines[line].baseline));
+  }
+  if(dvm_streq(name,"getLineForVertical")) {
+    while(line<last && (float)args[0].i>=layout->lines[line].bottom) ++line;
+  } else {
+    const int offset=args[0].i-layout->source_start;
+    while(line<last && offset>=(int)layout->lines[line].end) ++line;
+    if(dvm_streq(name,"isRtlCharAt")) RETI(layout->lines[line].direction==2);
+  }
+  RETI(line);
+}
 static bool layout_property(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
   (void)args;
@@ -16922,6 +17176,8 @@ static const struct rt_method rt_text_layout[] = {
   M("getParagraphDirection","(I)I",layout_line_position),
   M("getLineLeft","(I)F",layout_line_position),M("getLineRight","(I)F",layout_line_position),
   M("getLineCount", "()I", layout_line_count),
+  M("getLineForOffset","(I)I",layout_lookup),M("getLineForVertical","(I)I",layout_lookup),
+  M("isRtlCharAt","(I)Z",layout_lookup),M("getLineAscent","(I)I",layout_lookup),
   M("getHeight", "()I", layout_get_height),
   M("getWidth", "()I", layout_get_width),
   M("getLineTop", "(I)I", layout_line_edge),
@@ -18637,6 +18893,27 @@ static bool ui_window_dims(struct dvm *vm, dvm_ref window)
   return ui_window_floating(vm, window);
 }
 
+/* android:windowMinWidthMajor / windowMinWidthMinor, in pixels: a dimension, or a fraction of the display
+ * width.  0 when the theme sets neither. */
+static int32_t ui_window_min_width(struct dvm *vm, dvm_ref window, int32_t display_w, int32_t display_h)
+{
+  const int32_t theme = ui_int(vm, window, "themeResId");
+  if (!theme) return 0;
+  int32_t value = 0;
+  const char *string = NULL;
+  const uint32_t attr = display_w < display_h ? 0x01010357u : 0x01010356u;     /* Minor in portrait */
+  int kind = arm_exec_apk_style_value((uint32_t)theme, attr, &value, &string);
+  for (int hops = 0; kind == AX_REFERENCE && hops < 4; ++hops)
+    kind = arm_exec_apk_resource_value((uint32_t)value, &value, &string);
+  if (kind == AX_DIMENSION) return android_dimension_pixel_size(value);
+  if (kind == AX_FRACTION) {
+    union dvm_value data = { .i = value }, fraction = { 0 };
+    (void)typed_value_complexToFloat(vm, 0, &data, 1, &fraction);
+    return (int32_t)(fraction.f * (float)display_w);
+  }
+  return 0;
+}
+
 /* Where the window sits and how big it is, from its own LayoutParams.
  *
  * MATCH_PARENT (-1) fills the screen along that axis, WRAP_CONTENT (-2) and an
@@ -18670,6 +18947,11 @@ static void ui_emit_window_box(struct dvm *vm, struct ui_buf *css, dvm_ref windo
   struct ui_ms hs = h == -1 ? ui_ms_make(UI_MS_EXACT, sh)
                     : h == -2 ? ui_ms_make(UI_MS_ATMOST, sh)
                     : ui_ms_make(UI_MS_EXACT, h);
+  /* DecorView.onMeasure: a floating window that wraps its width is at least the theme's minimum. */
+  if (floating && ws.mode == UI_MS_ATMOST) {
+    const int32_t min = ui_window_min_width(vm, window, sw, sh);
+    if (min > 0) ws = ui_ms_make(UI_MS_EXACT, min < ws.size ? min : ws.size);
+  }
   dvm_ref content = ui_presented_window_content(vm, window);
   int32_t win_w = ws.size, win_h = hs.size;
   if (content) {
@@ -19508,14 +19790,29 @@ static dvm_ref html_alignment(struct dvm *vm,unsigned value)
                                 names[value],"Landroid/text/Layout$Alignment;",&result))return 0;
   return result.l;
 }
-static dvm_ref html_make_span(struct dvm *vm,const struct lh_span *span)
+static dvm_ref html_make_span(struct dvm *vm,const struct lh_span *span,dvm_ref getter)
 {
   const char *classes[]= {"StyleSpan","StyleSpan","UnderlineSpan","StrikethroughSpan","SuperscriptSpan","SubscriptSpan",
                           "RelativeSizeSpan","TypefaceSpan","URLSpan","ForegroundColorSpan","BackgroundColorSpan","BulletSpan","QuoteSpan","AlignmentSpan$Standard","ImageSpan"
                          };
   if(span->kind==LH_IMAGE) {
-    dvm__throw(vm,"java/lang/UnsupportedOperationException","Html image drawable conversion is not implemented");
-    return 0;
+    /* The caller's ImageGetter names the picture for the source; without one, or
+     * when it has none, Android shows its stock "unknown image" icon, which has
+     * no equivalent here. */
+    union dvm_value source= {.l=dvm_new_string(vm,span->text?span->text:"")},drawable= {0};
+    if(!getter || !am_vcall(vm,getter,"getDrawable","(Ljava/lang/String;)Landroid/graphics/drawable/Drawable;",&source,1,&drawable)) {
+      if(!dvm_exception(vm))dvm__throw(vm,"java/lang/UnsupportedOperationException","Html image without an ImageGetter drawable");
+      return 0;
+    }
+    if(!drawable.l) {
+      dvm__throw(vm,"java/lang/UnsupportedOperationException","Html ImageGetter returned no drawable for %s",span->text?span->text:"");
+      return 0;
+    }
+    dvm_ref image=dvm_new_object(vm,dvm_find_class(vm,"android/text/style/ImageSpan"));
+    union dvm_value args[]= {drawable,source};
+    union dvm_value ignored= {0};
+    if(!image || !am_vcall(vm,image,"<init>","(Landroid/graphics/drawable/Drawable;Ljava/lang/String;)V",args,2,&ignored)) return 0;
+    return image;
   }
   char name[96];
   snprintf(name,sizeof name,"android/text/style/%s",classes[span->kind]);
@@ -19559,6 +19856,22 @@ static dvm_ref html_make_span(struct dvm *vm,const struct lh_span *span)
   dvm_unpin(vm,result);
   return good?result:0;
 }
+/* The text of units [from, to) of a parsed document, as a String. */
+static dvm_ref html_text_range(struct dvm *vm,const struct lh_document *parsed,size_t from,size_t to)
+{
+  char *bytes=malloc(to>from?(to-from)*3:1);
+  if(!bytes) {
+    dvm__throw(vm,"java/lang/OutOfMemoryError","HTML text");
+    return 0;
+  }
+  size_t length=jcs_utf16_to_wtf8(parsed->text+from,to-from,bytes);
+  dvm_ref string=dvm_new_string_n(vm,bytes,length);
+  free(bytes);
+  return string;
+}
+/* Html.fromHtml(source[, flags][, ImageGetter, TagHandler]).  Text goes into the result in the
+ * order of the document, and the caller's TagHandler is called, at the length the text has
+ * reached, for each tag the converter does not handle itself. */
 static bool html_from(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
   (void)self;
@@ -19567,39 +19880,40 @@ static bool html_from(struct dvm *vm,dvm_ref self,const union dvm_value *args,in
     dvm__throw(vm,"java/lang/NullPointerException","source");
     return false;
   }
+  const bool flagged=!strcmp(builtin_sig(),"(Ljava/lang/String;I)Landroid/text/Spanned;") ||
+                     !strcmp(builtin_sig(),"(Ljava/lang/String;ILandroid/text/Html$ImageGetter;Landroid/text/Html$TagHandler;)Landroid/text/Spanned;");
+  const dvm_ref getter=nargs>2?ARG(flagged?2:1).l:0,handler=nargs>2?ARG(flagged?3:2).l:0;
   struct lh_document parsed;
-  if(!luna_html_parse(source,nargs>1?(unsigned)ARG(1).i:0,&parsed)) {
+  if(!luna_html_parse(source,flagged?(unsigned)ARG(1).i:0,&parsed)) {
     dvm__throw(vm,"java/lang/OutOfMemoryError","HTML conversion");
     return false;
   }
-  if(parsed.length>SIZE_MAX/3) {
-    luna_html_document_free(&parsed);
-    dvm__throw(vm,"java/lang/OutOfMemoryError","HTML text");
-    return false;
-  }
-  char *bytes=malloc(parsed.length?parsed.length*3:1);
-  if(!bytes) {
-    luna_html_document_free(&parsed);
-    dvm__throw(vm,"java/lang/OutOfMemoryError","HTML text");
-    return false;
-  }
-  size_t length=jcs_utf16_to_wtf8(parsed.text,parsed.length,bytes);
-  dvm_ref string=dvm_new_string_n(vm,bytes,length);
-  free(bytes);
-  if(string)dvm_pin(vm,string);
   dvm_ref result=dvm_new_object(vm,dvm_find_class(vm,"android/text/SpannableStringBuilder"));
-  if(!result||!string) {
-    if(string)dvm_unpin(vm,string);
+  if(!result) {
     luna_html_document_free(&parsed);
     return false;
   }
   dvm_pin(vm,result);
-  union dvm_value initial= {.l=string},ignored= {0};
-  bool good=span_init(vm,result,&initial,1,&ignored);
-  dvm_unpin(vm,string);
+  union dvm_value ignored= {0};
+  union dvm_value empty= {.l=dvm_new_string(vm,"")};
+  bool good=empty.l && span_init(vm,result,&empty,1,&ignored);
+  size_t done=0;
+  for(size_t i=0; i<=parsed.tag_count && good; ++i) {
+    const size_t stop=i<parsed.tag_count?(size_t)parsed.tags[i].offset:parsed.length;
+    if(stop>done) {
+      dvm_ref piece=html_text_range(vm,&parsed,done,stop);
+      union dvm_value append[]= {{.l=piece}};
+      good=piece && am_vcall(vm,result,"append","(Ljava/lang/CharSequence;)Landroid/text/Editable;",append,1,&ignored);
+      done=stop;
+    }
+    if(good && i<parsed.tag_count && handler) {
+      union dvm_value call[]= {{.i=parsed.tags[i].opening},{.l=dvm_new_string(vm,parsed.tags[i].name)},{.l=result},{.l=0}};
+      good=call[1].l && am_vcall(vm,handler,"handleTag","(ZLjava/lang/String;Landroid/text/Editable;Lorg/xml/sax/XMLReader;)V",call,4,&ignored);
+    }
+  }
   for(size_t i=0; i<parsed.count&&good; ++i) {
     const struct lh_span *s=&parsed.spans[i];
-    dvm_ref ref=html_make_span(vm,s);
+    dvm_ref ref=html_make_span(vm,s,getter);
     int flags=s->kind==LH_BULLET||s->kind==LH_QUOTE||s->kind==LH_ALIGNMENT?51:33;
     if(ref)dvm_pin(vm,ref);
     good=ref&&span_add(vm,result,ref,s->start,s->end,flags);
@@ -19612,7 +19926,9 @@ static bool html_from(struct dvm *vm,dvm_ref self,const union dvm_value *args,in
 }
 static const struct rt_method rt_html[]= {
   SM("fromHtml","(Ljava/lang/String;)Landroid/text/Spanned;",html_from),
-  SM("fromHtml","(Ljava/lang/String;I)Landroid/text/Spanned;",html_from),M_END
+  SM("fromHtml","(Ljava/lang/String;I)Landroid/text/Spanned;",html_from),
+  SM("fromHtml","(Ljava/lang/String;Landroid/text/Html$ImageGetter;Landroid/text/Html$TagHandler;)Landroid/text/Spanned;",html_from),
+  SM("fromHtml","(Ljava/lang/String;ILandroid/text/Html$ImageGetter;Landroid/text/Html$TagHandler;)Landroid/text/Spanned;",html_from),M_END
 };
 
 /* ======== merged from dvm_list_view.h ======== */
