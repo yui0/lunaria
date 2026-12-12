@@ -199,24 +199,7 @@ static bool surface_refresh_bitmap_mode(struct dvm *vm, dvm_ref surface,bool dir
   if (!bm->overlay_key[0]) bitmap_assign_key(bm);
   const bool published = luna_overlay_image_rgba(bm->overlay_key, w, h, rgba);
   /* The Bitmap still holds the pixels, for anything that reads or draws it. */
-  size_t i = 0;
-  const size_t count = (size_t)w * h;
-#if defined(__SSE2__)
-  {
-    const __m128i green_alpha = _mm_set1_epi32((int)0xff00ff00u), low = _mm_set1_epi32(0xff);
-    for (; i + 4 <= count; i += 4) {
-      const __m128i x = _mm_loadu_si128((const __m128i *)(rgba + 4 * i));
-      const __m128i r = _mm_slli_epi32(_mm_and_si128(x, low), 16);          /* R to bits 16..23 */
-      const __m128i b = _mm_and_si128(_mm_srli_epi32(x, 16), low);          /* B to bits 0..7 */
-      _mm_storeu_si128((__m128i *)(bm->px + i),
-                       _mm_or_si128(_mm_or_si128(_mm_and_si128(x, green_alpha), r), b));
-    }
-  }
-#endif
-  for (; i < count; ++i)
-    bm->px[i] = ((uint32_t)rgba[4*i+3] << 24) |
-                ((uint32_t)rgba[4*i] << 16) |
-                ((uint32_t)rgba[4*i+1] << 8) | rgba[4*i+2];
+  lm_rgba_to_argb(bm->px,rgba,(size_t)w*h);
   ++bm->gen;
   if (published) {
     bm->overlay_gen = bm->gen;
@@ -2096,6 +2079,48 @@ static inline bool canvas_clip_contains(struct canvas_state *s, float x, float y
   return canvas_clip_contains_general(s,x,y);
 }
 
+struct canvas_mask_rows {
+  const unsigned char *alpha;
+  size_t pitch, step;
+  int top;
+  struct canvas_state *general;
+};
+
+static struct canvas_mask_rows canvas_clip_mask_rows(struct canvas_state *s, int limits[4])
+{
+  /* At these coordinates the float pixel centre is exactly x + 0.5. */
+  if (!s || !s->clip_cache_valid || !(s->clip_single_mask || s->clip_merged_on) ||
+      limits[0]<0 || limits[1]<0 || limits[2]>(1<<23) || limits[3]>(1<<23))
+    return (struct canvas_mask_rows){.general=s};
+
+  for (int axis=0; axis<2; ++axis) {
+    const double lo=ceil((double)s->clip_bounds[axis]-.5);
+    const double hi=ceil((double)s->clip_bounds[axis+2]-.5);
+    if (lo>limits[axis]) limits[axis]=lo>=limits[axis+2] ? limits[axis+2] : (int)lo;
+    if (hi<limits[axis+2]) limits[axis+2]=hi<=limits[axis] ? limits[axis] : (int)hi;
+  }
+  if (limits[0]>=limits[2] || limits[1]>=limits[3]) return (struct canvas_mask_rows){0};
+
+  if (s->clip_merged_on) {
+    const size_t pitch=(size_t)s->clip_merged_w;
+    return (struct canvas_mask_rows){
+      .alpha=s->clip_merged+(size_t)(limits[1]-s->clip_merged_y)*pitch+(limits[0]-s->clip_merged_x),
+      .pitch=pitch, .step=1, .top=limits[1]
+    };
+  }
+  const struct canvas_clip *c=&s->clip[s->clip_mask_index];
+  const size_t pitch=(size_t)c->mask_width*4;
+  return (struct canvas_mask_rows){
+    .alpha=c->mask+(size_t)(limits[1]-c->mask_y)*pitch+(size_t)(limits[0]-c->mask_x)*4+3,
+    .pitch=pitch, .step=4, .top=limits[1]
+  };
+}
+
+static inline const unsigned char *canvas_clip_mask_row(const struct canvas_mask_rows *clip, int y)
+{
+  return clip->alpha ? clip->alpha+(size_t)(y-clip->top)*clip->pitch : NULL;
+}
+
 /* Intersections cannot affect pixels outside their mapped bounds. Differences
  * do not shrink this conservative rectangle; their exact shape is still
  * tested by canvas_clip_contains. Saved clips carry their bounds with them. */
@@ -2448,10 +2473,14 @@ static void canvas_composite_layer_rows(void *context, int begin, int end)
   const struct canvas_layer_rows *job=context;
   const struct canvas_save *saved=job->saved;
   const bool opaque=!job->dst->has_alpha;
-  for(int y=begin; y<end; ++y) {
+  int limits[4]={job->left,begin,job->right,end};
+  const struct canvas_mask_rows clip=canvas_clip_mask_rows(job->state->clip_simple ? NULL : job->state,limits);
+  for(int y=limits[1]; y<limits[3]; ++y) {
     size_t row=(size_t)y*job->dst->w;
-    for(int x=job->left; x<job->right; ++x) {
-      if(!job->state->clip_simple && !canvas_clip_contains(job->state,x+.5f,y+.5f)) continue;
+    const unsigned char *alpha=canvas_clip_mask_row(&clip,y);
+    for(int x=limits[0]; x<limits[2]; ++x) {
+      if(alpha && !alpha[(size_t)(x-limits[0])*clip.step]) continue;
+      if(clip.general && !canvas_clip_contains(clip.general,x+.5f,y+.5f)) continue;
       size_t at=row+x;
       uint32_t source=saved->layer->px[at];
       if(saved->alpha!=255)
@@ -2593,7 +2622,7 @@ static bool gradient_init(struct dvm *vm,dvm_ref self,struct vector_gradient *g,
   const float *positions=positions_in ? dvm_array_data(vm,positions_in) : NULL;
   for(uint32_t i=0; i<count; ++i) {
     /* Two-colour forms hold a long in a slot of its own, so they are one wide each. */
-    const uint32_t color=wide ? color_long_to_argb(array ? ((const uint64_t *)colors)[i] : colors_in[i].j)
+    const uint32_t color=wide ? color_long_to_argb(array ? ((const uint64_t *)colors)[i] : colors_in[i].ju)
                          : array ? ((const uint32_t *)colors)[i] : colors_in[i].u;
     const float position=positions ? positions[i] : (float)i/(float)(count-1);
     if(!vector_gradient_stop(g,color,position)) {
@@ -2897,48 +2926,71 @@ static uint32_t gd_sample(const uint32_t *,uint32_t,const float *,float,uint32_t
  * table of the finished colours (stops, paint alpha and colour filter already
  * applied) instead of walking the stops and blending them for every pixel. */
 #define GRADIENT_LUT 512
-static void gradient_lut_build(const struct canvas_shader *s,uint32_t *lut)
+struct canvas_gradient_lut {
+  float dx,dy,length;
+  uint32_t colors[GRADIENT_LUT];
+};
+
+static void gradient_lut_build(const struct canvas_shader *s,struct canvas_gradient_lut *lut)
 {
   const struct vector_gradient *g=s->gradient;
+  lut->dx=g->x1-g->x0;
+  lut->dy=g->y1-g->y0;
+  lut->length=lut->dx*lut->dx+lut->dy*lut->dy;
   for(int i=0; i<GRADIENT_LUT; ++i) {
     uint32_t c=gd_sample(g->colors,(uint32_t)g->count,g->positions,(float)i/(GRADIENT_LUT-1),0);
     c=(c&0xffffffu)|((((c>>24)*s->alpha+127)/255)<<24);
-    lut[i]=color_filter_pixel(&s->filter,c);
+    lut->colors[i]=color_filter_pixel(&s->filter,c);
   }
 }
-static inline uint32_t gradient_lut_sample(const struct canvas_shader *s,const uint32_t *lut,float x,float y)
+static inline uint32_t gradient_lut_sample(const struct canvas_shader *s,
+                                           const struct canvas_gradient_lut *lut,float x,float y)
 {
   float u,v;
   mat_map(s->inverse,x,y,&u,&v);
   if(!isfinite(u) || !isfinite(v)) return 0;
   const struct vector_gradient *g=s->gradient;
-  const float dx=g->x1-g->x0,dy=g->y1-g->y0,length=dx*dx+dy*dy;
-  float t=length>0 ? ((u-g->x0)*dx+(v-g->y0)*dy)/length : 1;
+  float t=lut->length>0 ? ((u-g->x0)*lut->dx+(v-g->y0)*lut->dy)/lut->length : 1;
   if(g->tile==1) t-=floorf(t);
   else if(g->tile==2) {
     t=fmodf(t,2);
     if(t<0) t+=2;
     if(t>1) t=2-t;
   }
-  t=fmaxf(0,fminf(1,t));
-  return lut[(int)(t*(GRADIENT_LUT-1)+.5f)];
+  /* Match fmaxf(0,fminf(1,t)) including the upper stop for NaN. */
+  if(!(t<1)) return lut->colors[GRADIENT_LUT-1];
+  if(t<=0) return lut->colors[0];
+  return lut->colors[(int)(t*(GRADIENT_LUT-1)+.5f)];
 }
 
-/* Coverage texels describe pixel areas, whose centres are at n + .5.
- * Fractional transforms need interpolation rather than snapping the mask. */
-static inline unsigned canvas_mask_sample_row(const unsigned char *top, const unsigned char *bottom,
-                                              int width, float u, float fy)
+struct canvas_mask_column {
+  int left, right;
+  float fraction;
+};
+
+/* Coverage texels describe pixel areas, whose centres are at n + .5. */
+static inline struct canvas_mask_column canvas_mask_column(int width, float u)
 {
   const float x = u - .5f;
   const int ix = (int)floorf(x);
-  const float fx = x - ix;
-  const bool left = ix >= 0 && ix < width, right = ix + 1 >= 0 && ix + 1 < width;
-  const unsigned a = top && left ? top[4 * (size_t)ix + 3] : 0;
+  return (struct canvas_mask_column) {
+    .left = ix >= 0 && ix < width ? ix : -1,
+    .right = ix + 1 >= 0 && ix + 1 < width ? ix + 1 : -1,
+    .fraction = x - ix
+  };
+}
+
+static inline unsigned canvas_mask_sample_row(const unsigned char *top, const unsigned char *bottom,
+                                              struct canvas_mask_column column, float fy)
+{
+  const int left = column.left, right = column.right;
+  const float fx = column.fraction;
+  const unsigned a = top && left >= 0 ? top[4 * (size_t)left + 3] : 0;
   /* On a texel centre (integer translation at unit scale) the neighbours weigh nothing. */
   if (fx==0.0f && fy==0.0f) return a;
-  const unsigned b = top && right ? top[4 * (size_t)(ix + 1) + 3] : 0;
-  const unsigned c = bottom && left ? bottom[4 * (size_t)ix + 3] : 0;
-  const unsigned d = bottom && right ? bottom[4 * (size_t)(ix + 1) + 3] : 0;
+  const unsigned b = top && right >= 0 ? top[4 * (size_t)right + 3] : 0;
+  const unsigned c = bottom && left >= 0 ? bottom[4 * (size_t)left + 3] : 0;
+  const unsigned d = bottom && right >= 0 ? bottom[4 * (size_t)right + 3] : 0;
   if (a==b && a==c && a==d) return a;
   return (unsigned)lroundf((a+(b-(float)a)*fx)*(1-fy)+(c+(d-(float)c)*fx)*fy);
 }
@@ -2953,7 +3005,8 @@ static inline unsigned canvas_mask_sample(const unsigned char *mask,int width,in
   const float y = v - .5f;
   const int iy = (int)floorf(y);
   return canvas_mask_sample_row(canvas_mask_row(mask, width, height, iy),
-                               canvas_mask_row(mask, width, height, iy + 1), width, u, y - iy);
+                               canvas_mask_row(mask, width, height, iy + 1),
+                               canvas_mask_column(width, u), y - iy);
 }
 
 struct canvas_path_rows {
@@ -2962,12 +3015,38 @@ struct canvas_path_rows {
   struct canvas_shader shader;
   const float *inverse, *bounds;
   const unsigned char *mask;
-  const uint32_t *lut;
+  const struct canvas_gradient_lut *lut;
+  const struct canvas_mask_column *columns;
   int limits[4], width, height, mode;
-  float scale;
+  float scale, gradient_x;
   uint32_t color;
-  bool device_coverage, solid, use_lut, antialias;
+  bool device_coverage, solid, use_lut, antialias, gradient_by_row;
 };
+
+static inline bool canvas_path_axis(const float *inverse)
+{
+  return inverse[1]==0.0f && inverse[3]==0.0f && inverse[6]==0.0f &&
+         inverse[7]==0.0f && inverse[8]==1.0f;
+}
+
+/* For a vertical gradient with separable transforms, the horizontal term
+ * is zero. Check both ends before treating it as constant: subtracting the
+ * gradient origin must be finite even at the far end of the fill. */
+static bool canvas_path_row_gradient(const struct canvas_shader *shader,const struct canvas_gradient_lut *lut,
+                                     const float inverse[9],const int limits[4],float *first_x)
+{
+  if (lut->dx!=0 || shader->gradient->tile!=0 || !canvas_path_axis(shader->inverse)) return false;
+  const float first=inverse[0]*(limits[0]+.5f)+inverse[1]*0.0f+inverse[2];
+  const float last=inverse[0]*((limits[2]-1)+.5f)+inverse[1]*0.0f+inverse[2];
+  if (!isfinite(first) || !isfinite(last)) return false;
+  float u0,u1,v;
+  mat_map(shader->inverse,first,0,&u0,&v);
+  mat_map(shader->inverse,last,0,&u1,&v);
+  if (!isfinite(u0-shader->gradient->x0) || !isfinite(u1-shader->gradient->x0)) return false;
+  *first_x=first;
+  return true;
+}
+
 static void canvas_path_rows_draw(void *context, int begin, int end)
 {
   const struct canvas_path_rows *job = context;
@@ -2976,20 +3055,20 @@ static void canvas_path_rows_draw(void *context, int begin, int end)
   const struct canvas_shader shader = job->shader;
   const float *inverse = job->inverse, *bounds = job->bounds;
   const unsigned char *mask = job->mask;
-  const uint32_t *lut = job->lut;
+  const struct canvas_gradient_lut *lut = job->lut;
   const int *limits = job->limits;
   const int width = job->width, height = job->height, mode = job->mode;
   const float scale = job->scale;
   const uint32_t color = job->color;
   const bool device_coverage = job->device_coverage, solid = job->solid, use_lut = job->use_lut;
+  const bool gradient_by_row=job->gradient_by_row;
   const bool simple_clip = state->clip_simple, opaque_dst = !dst->has_alpha;
   const float *cb = state->clip_bounds;
   const unsigned solid_alpha = color >> 24;
   /* Only a scale and a translation: then x does not reach y or the other way
    * round (inverse[1] and [3] are zero, so those terms add an exact zero), the
    * row's y-side is one value, and so is the mask row it reads. */
-  const bool axis = inverse[1]==0.0f && inverse[3]==0.0f && inverse[6]==0.0f &&
-                    inverse[7]==0.0f && inverse[8]==1.0f;
+  const bool axis = canvas_path_axis(inverse);
   const bool interpolate = job->antialias && !device_coverage;
   /* A rectangular clip bounds each row at the same two columns. */
   int x_begin=limits[0],x_end=limits[2];
@@ -2998,7 +3077,9 @@ static void canvas_path_rows_draw(void *context, int begin, int end)
     if(lo>(float)x_begin) x_begin=lo>=(float)x_end ? x_end : (int)lo;
     if(hi<(float)x_end) x_end=hi<=(float)x_begin ? x_begin : (int)hi;
   }
-  for(int y=begin; y<end; ++y) {
+  int clipped[4]={x_begin,begin,x_end,end};
+  const struct canvas_mask_rows clip=canvas_clip_mask_rows(simple_clip ? NULL : state,clipped);
+  for(int y=clipped[1]; y<clipped[3]; ++y) {
     if(simple_clip && !(y+.5f>=cb[1] && y+.5f<cb[3])) continue;
     float row_ly=0, row_fraction=0;
     const unsigned char *row_mask=NULL, *next_mask=NULL;
@@ -3015,17 +3096,27 @@ static void canvas_path_rows_draw(void *context, int begin, int end)
         row_fraction = offset - row;
       } else row_mask=mask+4*(size_t)(int)row_v*width;
     }
-    for(int x=x_begin; x<x_end; ++x) {
-      if(!simple_clip && !canvas_clip_contains(state,x+.5f,y+.5f)) continue;
+    const uint32_t row_color=gradient_by_row ? gradient_lut_sample(&shader,lut,job->gradient_x,row_ly) : 0;
+    const unsigned char *alpha=canvas_clip_mask_row(&clip,y);
+    for(int x=clipped[0]; x<clipped[2]; ++x) {
+      if(alpha && !alpha[(size_t)(x-clipped[0])*clip.step]) continue;
+      if(clip.general && !canvas_clip_contains(clip.general,x+.5f,y+.5f)) continue;
       float lx,ly;
       unsigned coverage;
-      if(axis) {
+      if(job->columns) {
+        struct canvas_mask_column column=job->columns[x-limits[0]];
+        if(column.left<0 && column.right<0) continue;
+        coverage=interpolate ? canvas_mask_sample_row(row_mask,next_mask,column,row_fraction)
+                             : row_mask[4*(size_t)column.left+3];
+        lx=ly=0; /* Solid paint and vertical gradients have no per-pixel color coordinates. */
+      } else if(axis) {
         const float column_x=x+.5f;
         lx=inverse[0]*column_x+inverse[1]*0.0f+inverse[2];
         ly=row_ly;
         const float u=device_coverage ? column_x : lx*scale-bounds[0];
         if(!isfinite(u) || u<0 || u>=width) continue;
-        coverage=interpolate ? canvas_mask_sample_row(row_mask,next_mask,width,u,row_fraction) : row_mask[4*(size_t)(int)u+3];
+        coverage=interpolate ? canvas_mask_sample_row(row_mask,next_mask,canvas_mask_column(width,u),row_fraction)
+                             : row_mask[4*(size_t)(int)u+3];
       } else {
         mat_map(inverse,x+.5f,y+.5f,&lx,&ly);
         float u=x+.5f,v=y+.5f;
@@ -3047,7 +3138,7 @@ static void canvas_path_rows_draw(void *context, int begin, int end)
         }
         if(mode==6 && !opaque_dst) continue;
       }
-      uint32_t sample=solid ? color : use_lut ? gradient_lut_sample(&shader,lut,lx,ly)
+      uint32_t sample=solid ? color : gradient_by_row ? row_color : use_lut ? gradient_lut_sample(&shader,lut,lx,ly)
                       : canvas_shader_sample(&shader,lx,ly,color);
       dst->px[index]=canvas_blend(sample,dst->px[index],mode,coverage,opaque_dst);
     }
@@ -3144,18 +3235,40 @@ static bool canvas_path_color(struct dvm *vm,dvm_ref self,const luna_path *path,
   /* A rectangular clip is a bounds test; only a complex one needs the per-pixel query. */
   canvas_prepare_clip(state);
   const bool solid=!shader.gradient && !shader.bitmap;
-  uint32_t lut[GRADIENT_LUT];
+  struct canvas_gradient_lut lut;
   const bool use_lut=!solid && shader.gradient && !shader.bitmap && shader.gradient->type==0 &&
                      shader.gradient->count>=2 && shader.gradient->colors &&
                      (long)(limits[2]-limits[0])*(limits[3]-limits[1])>=2048;
-  if(use_lut) gradient_lut_build(&shader,lut);
+  if(use_lut) gradient_lut_build(&shader,&lut);
+  float gradient_x=0;
+  const bool axis=canvas_path_axis(inverse);
+  const bool gradient_by_row=use_lut && axis && canvas_path_row_gradient(&shader,&lut,inverse,limits,&gradient_x);
+  struct canvas_mask_column *columns=NULL;
+  /* An axis-aligned transform maps each device column to the same mask
+   * column on every row. Prepare it once, including the bilinear weights. */
+  if((solid || gradient_by_row) && axis && limits[3]-limits[1]>4) {
+    columns=malloc((size_t)(limits[2]-limits[0])*sizeof *columns);
+    if(columns) for(int x=limits[0]; x<limits[2]; ++x) {
+      const float center=x+.5f;
+      const float lx=inverse[0]*center+inverse[1]*0.0f+inverse[2];
+      const float u=device_coverage ? center : lx*scale-bounds[0];
+      struct canvas_mask_column column={.left=-1,.right=-1};
+      if(isfinite(u) && u>=0 && u<width) {
+        if(aa && !device_coverage) column=canvas_mask_column(width,u);
+        else column.left=(int)u;
+      }
+      columns[x-limits[0]]=column;
+    }
+  }
   struct canvas_path_rows job = {
     .state=state, .dst=dst, .shader=shader, .inverse=inverse, .bounds=bounds,
-    .mask=mask, .lut=lut, .width=width, .height=height, .mode=mode, .scale=scale,
-    .color=color, .antialias=aa, .device_coverage=device_coverage, .solid=solid, .use_lut=use_lut
+    .mask=mask, .lut=&lut, .columns=columns, .width=width, .height=height, .mode=mode, .scale=scale,
+    .color=color, .antialias=aa, .device_coverage=device_coverage, .solid=solid, .use_lut=use_lut,
+    .gradient_x=gradient_x, .gradient_by_row=gradient_by_row
   };
   memcpy(job.limits, limits, sizeof limits);
   canvas_run_rows(vm, canvas_path_rows_draw, &job, limits, shader.bitmap != dst);
+  free(columns);
   if(!mask_cached) free(mask);
   if(cprof) {
     struct timespec c1;
@@ -3353,6 +3466,63 @@ static bool canvas_clip_path(struct dvm *vm,dvm_ref self,const union dvm_value *
   RETI(canvas_clip_has_pixels(state,bitmap));
 }
 
+struct canvas_rect_samples {
+  unsigned char outer,inner;
+};
+
+static struct canvas_rect_samples canvas_sample_rect_axis(int pixel,float scale,float offset,
+                                                         float lo,float hi,float half,bool outline)
+{
+  struct canvas_rect_samples samples={0};
+  for (unsigned i=0;i<4;++i) {
+    /* Keep mat_map's intermediate rounding before adding the translation. */
+    const float local=(scale*(pixel+(i+.5f)*.25f)+0.0f)+offset;
+    if (!isfinite(local)) continue;
+    samples.outer+=local>=lo-half && local<hi+half;
+    samples.inner+=outline && local>=lo+half && local<hi-half;
+  }
+  return samples;
+}
+
+static bool canvas_fill_axis_rect(struct canvas_state *state,struct rt_bitmap *dst,
+                                  const int bounds[4],const float inverse[9],const float rect[4],
+                                  float half_x,float half_y,int style,uint32_t color,int mode)
+{
+  int limits[4]={bounds[0],bounds[1],bounds[2],bounds[3]};
+  const struct canvas_mask_rows clip=canvas_clip_mask_rows(state,limits);
+  if (limits[2]<=limits[0] || limits[3]<=limits[1]) return true;
+
+  struct canvas_rect_samples stack[1024],*columns=stack;
+  const size_t count=(size_t)(limits[2]-limits[0]);
+  if (count>sizeof stack/sizeof *stack) {
+    columns=malloc(count*sizeof *columns);
+    if (!columns) return false;
+  }
+  /* The 4x4 coverage grid is separable for a scale and translation. The
+   * outer and inner counts stay independent when the shape is stroked. */
+  const bool outline=style==1,opaque=!dst->has_alpha;
+  if (!style) half_x=half_y=0;
+  for(int x=limits[0];x<limits[2];++x)
+    columns[x-limits[0]]=canvas_sample_rect_axis(x,inverse[0],inverse[2],rect[0],rect[2],half_x,outline);
+
+  for (int y=limits[1];y<limits[3];++y) {
+    const struct canvas_rect_samples row=canvas_sample_rect_axis(y,inverse[4],inverse[5],rect[1],rect[3],half_y,outline);
+    if (!row.outer) continue;
+    const unsigned char *alpha=canvas_clip_mask_row(&clip,y);
+    uint32_t *pixels=dst->px+(size_t)y*dst->w;
+    for (int x=limits[0];x<limits[2];++x) {
+      const size_t i=(size_t)(x-limits[0]);
+      if (alpha && !alpha[i*clip.step]) continue;
+      if (clip.general && !canvas_clip_contains(clip.general,x+.5f,y+.5f)) continue;
+      const struct canvas_rect_samples column=columns[i];
+      unsigned covered=row.outer*column.outer-row.inner*column.inner;
+      if (covered) pixels[x]=canvas_blend(color,pixels[x],mode,(covered*255+8)/16,opaque);
+    }
+  }
+  if (columns!=stack) free(columns);
+  return true;
+}
+
 static bool canvas_fill_color(struct dvm *vm,dvm_ref self,const float *rect,
                               uint32_t color,int style,float stroke,bool aa,int mode,
                               union dvm_value *out)
@@ -3438,6 +3608,13 @@ static bool canvas_fill_color(struct dvm *vm,dvm_ref self,const float *rect,
       }
     ++dst->gen;
     RETV();
+  }
+  if(rect && aa && canvas_path_axis(inverse)) {
+    const int bounds[4]={x0,y0,x1,y1};
+    if (canvas_fill_axis_rect(state,dst,bounds,inverse,rect,half_x,half_y,style,color,mode)) {
+      ++dst->gen;
+      RETV();
+    }
   }
   for(int y=y0; y<y1; ++y) for(int x=x0; x<x1; ++x) {
       if (!canvas_clip_contains(state,x+0.5f,y+0.5f)) continue;
@@ -3706,7 +3883,9 @@ static void canvas_blit_scaled(const struct rt_bitmap *src, struct rt_bitmap *ds
     if (col != stack_cols) free(col);
     return;
   }
-  for (int y = y0; y < y1; ++y) {
+  int clipped[4]={x0,y0,x1,y1};
+  const struct canvas_mask_rows mask_clip=canvas_clip_mask_rows(clip_state,clipped);
+  for (int y = clipped[1]; y < clipped[3]; ++y) {
     float fy = inverse[4] * (y + .5f) + inverse[5];
     if (!(fy >= subset[1] && fy < subset[3])) continue;
     int64_t v = (int64_t)llroundf((fy - (filter ? .5f : 0.f)) * 65536.f);
@@ -3730,8 +3909,10 @@ static void canvas_blit_scaled(const struct rt_bitmap *src, struct rt_bitmap *ds
         vrow[ix] = blit_lerp(r0[ix], r1[ix], wy);
       vr = vrow;
     }
-    for (int x = x0; x < x1; ++x) {
-      if (clip_state && !canvas_clip_contains(clip_state,x+.5f,y+.5f)) continue;
+    const unsigned char *alpha=canvas_clip_mask_row(&mask_clip,y);
+    for (int x = clipped[0]; x < clipped[2]; ++x) {
+      if (alpha && !alpha[(size_t)(x-clipped[0])*mask_clip.step]) continue;
+      if (mask_clip.general && !canvas_clip_contains(mask_clip.general,x+.5f,y+.5f)) continue;
       const struct blit_col *c = &col[x - x0];
       if (!c->inside) continue;
       uint32_t s;
@@ -4048,7 +4229,7 @@ static bool canvas_text_run(struct dvm *vm,dvm_ref canvas,dvm_ref paint,
   struct canvas_state *recording=canvas_state(vm,canvas);
   if(!recording) return false;
   if(recording->recording) return recording_text_run(vm,canvas,paint,run,x,baseline,apply_align,out);
-  union dvm_value target= {0},size= {0},scale= {0},skew= {0},flags= {0},color= {0},align= {0},style= {0},xfer= {0};
+  union dvm_value size= {0},scale= {0},skew= {0},flags= {0},color= {0},align= {0},style= {0},xfer= {0};
   struct rt_bitmap *dst=canvas_bitmap(vm,canvas);
   (void)(dvm_get_field)(vm,paint,"textSize","F",&size);
   (void)(dvm_get_field)(vm,paint,"textScaleX","F",&scale);
@@ -4201,7 +4382,6 @@ static bool canvas_draw_text_run(struct dvm *vm,dvm_ref self,const union dvm_val
 
 static bool layout_draw(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
-  (void)nargs;
   if(!ARG(0).l) {
     dvm__throw(vm,"java/lang/NullPointerException","canvas");
     return false;
@@ -4210,6 +4390,34 @@ static bool layout_draw(struct dvm *vm,dvm_ref self,const union dvm_value *args,
   if(!layout) {
     dvm__throw(vm,"java/lang/IllegalStateException","uninitialized Layout");
     return false;
+  }
+  if (nargs == 4 && args[1].l) {
+    if (!args[2].l) {
+      dvm__throw(vm, "java/lang/NullPointerException", "highlight paint");
+      return false;
+    }
+    const dvm_ref canvas = args[0].l;
+    union dvm_value saved = {0}, unused = {0};
+    const bool translated = args[3].i != 0;
+    if (translated && !am_vcall(vm, canvas, "save", "()I", NULL, 0, &saved))
+      return false;
+    union dvm_value offset[] = {{.f = 0}, {.f = (float)args[3].i}};
+    bool good = (!translated || am_vcall(vm, canvas, "translate", "(FF)V", offset, 2, &unused)) &&
+      am_vcall(vm, canvas, "drawPath", "(Landroid/graphics/Path;Landroid/graphics/Paint;)V",
+               args + 1, 2, &unused);
+    if (translated) {
+      dvm_ref raised = dvm_exception(vm);
+      if (raised) {
+        dvm_pin(vm, raised);
+        dvm_clear_exception(vm);
+      }
+      good = am_vcall(vm, canvas, "restoreToCount", "(I)V", &saved, 1, &unused) && good;
+      if (raised) {
+        vm->exception = raised;
+        dvm_unpin(vm, raised);
+      }
+    }
+    if (!good) return false;
   }
   struct dvm_class *cls=dvm_object_class(vm,args[0].l);
   struct dvm_method *draw=cls ? dvm_find_method(vm,cls,"drawTextRun","([CIIIIFFZLandroid/graphics/Paint;)V") : NULL;
@@ -4356,6 +4564,18 @@ static bool text_on_draw(struct dvm *vm,dvm_ref self,const union dvm_value *args
   return good && restored;
 }
 
+static bool canvas_solid_rect(struct dvm *vm,dvm_ref canvas,const float rect[4],
+                              uint32_t color,union dvm_value *out)
+{
+  struct canvas_state *state=canvas_state(vm,canvas);
+  if (!state || !state->recording)
+    return canvas_fill_color(vm,canvas,rect,color,0,0,false,3,out);
+  dvm_ref paint=dvm_new_object(vm,dvm_find_class(vm,"android/graphics/Paint"));
+  if (!paint || !(dvm_set_field)(vm,paint,"color","I",(union dvm_value){.u=color})) return false;
+  union dvm_value draw[]={{.f=rect[0]},{.f=rect[1]},{.f=rect[2]},{.f=rect[3]},{.l=paint}};
+  return am_vcall(vm,canvas,"drawRect","(FFFFLandroid/graphics/Paint;)V",draw,5,out);
+}
+
 static bool color_drawable_draw(struct dvm *vm,dvm_ref self,const union dvm_value *args,
                                 int nargs,union dvm_value *out)
 {
@@ -4371,7 +4591,7 @@ static bool color_drawable_draw(struct dvm *vm,dvm_ref self,const union dvm_valu
   if (!color_filter_apply(vm,filter.l,color.u,&color.u)) return false;
   float rect[4];
   for (int i=0; i<4; ++i) rect[i]=(float)ui_int(vm,bounds.l,layer_edges[i]);
-  return canvas_fill_color(vm,ARG(0).l,rect,color.u,0,0,false,3,out);
+  return canvas_solid_rect(vm,ARG(0).l,rect,color.u,out);
 }
 
 static bool render_node_init(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
@@ -5190,7 +5410,7 @@ static bool render_node_sig(struct dvm *vm,dvm_ref node,int depth,uint64_t *h)
     const struct dvm_object *o=dvm__obj(vm,outline.l);
     if(!o || !o->cls) return false;
     sig_mix(h,1);
-    for(uint32_t i=0; o->slots && i<o->cls->islots; ++i) sig_mix(h,(uint64_t)o->slots[i].j);
+    for(int i=0; o->slots && i<o->cls->islots; ++i) sig_mix(h,(uint64_t)o->slots[i].j);
   } else sig_mix(h,0);
   (void)(dvm_get_field)(vm,node,"displayList","Landroid/graphics/RecordingCanvas;",&list);
   if(!list.l) {
@@ -5317,6 +5537,19 @@ static const struct rt_method rt_render_node[]= {
 
 /* View.draw's background, content, children and foreground are distinct
  * paint stages. The scroll offset applies to content and children. */
+/* View drawing can target a Compose layer's display list. Its transforms must
+ * be replayed alongside the clips and paint operations they apply to. */
+static bool view_draw_matrix(struct dvm *vm,dvm_ref canvas,const float matrix[9])
+{
+  struct canvas_state *state=canvas_state(vm,canvas);
+  if (!state || !state->recording) return canvas_write_matrix(vm,canvas,matrix);
+  union dvm_value value={.l=dvm_new_object(vm,dvm_find_class(vm,"android/graphics/Matrix"))},ignored={0};
+  float *values=matrix_values(vm,value.l);
+  if (!values) return false;
+  memcpy(values,matrix,9*sizeof *values);
+  return am_vcall(vm,canvas,"setMatrix","(Landroid/graphics/Matrix;)V",&value,1,&ignored);
+}
+
 static bool view_draw(struct dvm *vm,dvm_ref self,const union dvm_value *args,
                       int nargs,union dvm_value *out)
 {
@@ -5387,7 +5620,7 @@ static bool view_draw(struct dvm *vm,dvm_ref self,const union dvm_value *args,
     int32_t color=ui_int(vm,self,"backgroundColor");
     if (color) {
       float rect[]= {0,0,(float)width,(float)height};
-      if (!canvas_fill_color(vm,canvas,rect,(uint32_t)color,0,0,false,3,out)) return false;
+      if (!canvas_solid_rect(vm,canvas,rect,(uint32_t)color,out)) return false;
     }
   }
   float original[9],matrix[9],scroll[9]= {1,0,0,0,1,0,0,0,1};
@@ -5395,12 +5628,14 @@ static bool view_draw(struct dvm *vm,dvm_ref self,const union dvm_value *args,
   scroll[2]=-(float)ui_int(vm,self,"scrollX");
   scroll[5]=-(float)ui_int(vm,self,"scrollY");
   mat_mul(matrix,original,scroll);
-  if (!canvas_write_matrix(vm,canvas,matrix)) return false;
+  const bool scrolled=scroll[2]!=0.f || scroll[5]!=0.f;
+  if (scrolled && !view_draw_matrix(vm,canvas,matrix)) return false;
   bool good=true;
   if (!ui_int(vm,self,"willNotDraw"))
     good=am_vcall(vm,self,"onDraw","(Landroid/graphics/Canvas;)V",(union dvm_value *)args,1,out);
   if (good) good=am_vcall(vm,self,"dispatchDraw","(Landroid/graphics/Canvas;)V",(union dvm_value *)args,1,out);
-  if (!canvas_write_matrix(vm,canvas,original)) return false;
+  canvas_read_matrix(vm,canvas,matrix);
+  if (memcmp(matrix,original,sizeof matrix) && !view_draw_matrix(vm,canvas,original)) return false;
   if (!good) return false;
   return am_vcall(vm,self,"onDrawForeground","(Landroid/graphics/Canvas;)V",(union dvm_value *)args,1,out);
 }
@@ -5442,7 +5677,7 @@ static bool vg_draw_child(struct dvm *vm,dvm_ref self,const union dvm_value *arg
     if (!values) good=false;
     else mat_mul(matrix,matrix,values);
   }
-  if (good) good=canvas_write_matrix(vm,canvas,matrix);
+  if (good) good=view_draw_matrix(vm,canvas,matrix);
   if (good && !ui_int(vm,self,"clipChildrenOff")) {
     int w=node ? node->w : ui_int(vm,child,"right")-ui_int(vm,child,"left");
     int h=node ? node->h : ui_int(vm,child,"bottom")-ui_int(vm,child,"top");
@@ -6270,10 +6505,13 @@ static const char *ui_capture_custom_view(struct dvm *vm,dvm_ref view)
   }
   const bool own_picture_only=ui_is_a(vm,view,"android/view/ViewGroup") && !ui_capture_draws_children(vm,view);
   capture->accelerated=true;
+  const dvm_ref saved_capture = g_ui_active_capture;
   const bool saved_capture_mode=g_ui_capture_without_children;
+  g_ui_active_capture=view;
   g_ui_capture_without_children=own_picture_only;
   const bool drawn=am_vcall(vm,view,"draw","(Landroid/graphics/Canvas;)V",&argument,1,&ignored);
   g_ui_capture_without_children=saved_capture_mode;
+  g_ui_active_capture=saved_capture;
   capture->accelerated=false;
   capture->tracking=false;
   if (!drawn) {
@@ -7686,7 +7924,7 @@ static bool gd_draw(struct dvm *vm,dvm_ref self,const union dvm_value *args,
     return false;
   }
   if (shape<0 || shape>3) RETV();
-  union dvm_value filter= {0},colors_ref= {0},positions_ref= {0},radii_ref= {0},orientation= {0},target= {0};
+  union dvm_value filter= {0},colors_ref= {0},positions_ref= {0},radii_ref= {0},orientation= {0};
   (void)(dvm_get_field)(vm,self,"colorFilter","Landroid/graphics/ColorFilter;",&filter);
   struct color_filter_state filter_state;
   if(!color_filter_prepare(vm,filter.l,&filter_state)) return false;

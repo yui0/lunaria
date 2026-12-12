@@ -2527,6 +2527,16 @@ int luna_apk_system_archive(const char *package, char *out, size_t cap)
   const char *rel = package ? google_package_path(package) : NULL;
   return rel && root && !path_join(out, cap, root, rel) && exists(out) ? 0 : -1;
 }
+static bool google_package_installed_input(const char *root, const char *system_path,
+                                           const char *package, const char *input)
+{
+  char installed[APK_PATH], canonical[APK_PATH];
+  if (!luna_apk_system_archive(package, installed, sizeof installed) &&
+      luna_file_realpath(installed, canonical, sizeof canonical) && !strcmp(input, canonical))
+    return true;
+  return !path_join(installed, sizeof installed, root, system_path) &&
+         luna_file_realpath(installed, canonical, sizeof canonical) && !strcmp(input, canonical);
+}
 static int system_publish_file(const char *source, const char *target, bool link)
 {
   char dir[APK_PATH], temp[APK_PATH], actual[APK_PATH];
@@ -3915,13 +3925,11 @@ static int apk_prepare_inner(int *argc, const char ***argv)
    * identity. A standalone APK with the same manifest name does not. */
   luna_os_unsetenv("ANDROID_SYSTEM_SOURCE_DIR");
   const char *system_path = google_package_path(m->package);
-  if (system_path) {
-    char installed[APK_PATH], canonical[APK_PATH];
-    if (!luna_apk_system_archive(m->package, installed, sizeof installed) &&
-        luna_file_realpath(installed, canonical, sizeof canonical) &&
-        !strcmp(input, canonical) &&
-        env_set("ANDROID_SYSTEM_SOURCE_DIR", strchr(system_path, '/'), true))
-      goto done;
+  if (system_path && google_package_installed_input(root, system_path, m->package, input)) {
+    char uid[16];
+    snprintf(uid, sizeof uid, "%d", lunaria_android_system_package_uid(m->package));
+    if (env_set("ANDROID_SYSTEM_SOURCE_DIR", strchr(system_path, '/'), true) ||
+        env_default("LUNARIA_GUEST_UID", uid)) goto done;
   }
   /* `am start -n`: the component named here is launched instead of the manifest's launcher. */
   const char *forced_activity = getenv("LUNARIA_LAUNCH_ACTIVITY");

@@ -190,11 +190,11 @@ static void aa_future_result(struct dvm *vm, dvm_ref future, dvm_ref result)
           const char *from = at;
           while (from > rows && from[-1] != '\n') --from;
           const char *to = strchr(at, '\n');
-          fprintf(stderr, "[accounts] filter row: %.*s\n", (int)(to ? to - from : strlen(from)), from);
+          fprintf(stderr, "[accounts] filter row: %.*s\n", to ? (int)(to - from) : (int)strlen(from), from);
           const char *acts = getenv("ANDROID_ACTIVITIES"), *row = acts ? strstr(acts, "UnpackingRedirectActivity") : NULL;
           if (row) {
             const char *end = strchr(row, '\n');
-            fprintf(stderr, "[accounts] activity row: %.*s\n", (int)(end ? end - row : strlen(row)), row);
+            fprintf(stderr, "[accounts] activity row: %.*s\n", end ? (int)(end - row) : (int)strlen(row), row);
           } else fprintf(stderr, "[accounts] no activity row for UnpackingRedirectActivity\n");
         } else fprintf(stderr, "[accounts] no filter row names UNPACKING_REDIRECT\n");
       }

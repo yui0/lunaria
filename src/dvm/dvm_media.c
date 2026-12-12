@@ -27,6 +27,10 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#endif
+
 struct liq_image {
   struct liq_image *next;
   struct liq_queue *queue;
@@ -845,6 +849,26 @@ bool lm_sink_take(struct lm_sink *s,const uint8_t **rgba,int *w,int *h)
   return lm_sink_take_at(s,0,rgba,w,h);
 }
 
+void lm_rgba_to_argb(uint32_t *dst,const uint8_t *src,size_t count)
+{
+  size_t i=0;
+#if defined(__SSE2__)
+  const __m128i green_alpha=_mm_set1_epi32((int)0xff00ff00u);
+  const __m128i low_byte=_mm_set1_epi32(0xff);
+  for(; count-i>=4; i+=4) {
+    const __m128i rgba=_mm_loadu_si128((const __m128i *)(src+4*i));
+    const __m128i red=_mm_slli_epi32(_mm_and_si128(rgba,low_byte),16);
+    const __m128i blue=_mm_and_si128(_mm_srli_epi32(rgba,16),low_byte);
+    _mm_storeu_si128((__m128i *)(dst+i),
+                     _mm_or_si128(_mm_or_si128(_mm_and_si128(rgba,green_alpha),red),blue));
+  }
+#endif
+  for(; i<count; ++i) {
+    const uint8_t *p=src+4*i;
+    dst[i]=((uint32_t)p[3]<<24)|((uint32_t)p[0]<<16)|((uint32_t)p[1]<<8)|p[2];
+  }
+}
+
 bool lm_sink_snapshot_argb(struct lm_sink *s,uint64_t *serial,uint32_t **pixels,int *w,int *h)
 {
   if(!s || !serial || !pixels || !w || !h) return false;
@@ -863,8 +887,7 @@ bool lm_sink_snapshot_argb(struct lm_sink *s,uint64_t *serial,uint32_t **pixels,
       free(*pixels);
       *pixels=dst;
     }
-    const uint8_t *src=front->rgba;
-    for(size_t i=0; i<count; ++i) dst[i]=((uint32_t)src[4*i+3]<<24)|((uint32_t)src[4*i]<<16)|((uint32_t)src[4*i+1]<<8)|src[4*i+2];
+    lm_rgba_to_argb(dst,front->rgba,count);
     *w=front->w;
     *h=front->h;
     *serial=s->front_serial;

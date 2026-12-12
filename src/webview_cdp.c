@@ -9,6 +9,7 @@
 #include "webview_cdp.h"
 
 #include <ctype.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -324,6 +325,18 @@ int lunaria_cdp_json_integer(const char *json, const char *key, long *out)
                    !isspace((unsigned char)*end))) return -1;
   *out = value;
   return 0;
+}
+
+double lunaria_cdp_screencast_page_scale(const char *json)
+{
+  const char *p = json_field(json, "pageScaleFactor");
+  if (!p) return 1.0;
+  char *end;
+  const double scale = strtod(p, &end);
+  if (end == p || (*end && *end != ',' && *end != '}' &&
+                   !isspace((unsigned char)*end)) || !isfinite(scale) || scale <= 0.0)
+    return 1.0;
+  return scale;
 }
 
 char *lunaria_cdp_json_quote(const char *value)
@@ -699,10 +712,11 @@ int lunaria_cdp_page_mouse(struct lunaria_cdp_page *page,
 }
 
 int lunaria_cdp_page_touch(struct lunaria_cdp_page *page,
-                           int x, int y, int action)
+                           double x, double y, int action)
 {
   if (!page || !page->transport || !page->session_id[0] ||
-      (action != 1 && action != -1 && action != 0 && action != 2)) return -1;
+      (action != 1 && action != -1 && action != 0 && action != 2) ||
+      !isfinite(x) || !isfinite(y)) return -1;
   char command[448];
   const unsigned id = page->next_id++;
   const char *type = action == 1 ? "touchStart" :
@@ -718,7 +732,7 @@ int lunaria_cdp_page_touch(struct lunaria_cdp_page *page,
              "{\"id\":%u,\"sessionId\":\"%s\","
              "\"method\":\"Input.dispatchTouchEvent\","
              "\"params\":{\"type\":\"%s\","
-             "\"touchPoints\":[{\"x\":%d,\"y\":%d}]}}",
+             "\"touchPoints\":[{\"x\":%.9g,\"y\":%.9g}]}}",
              id, page->session_id, type, x, y);
   return lunaria_cdp_send(page->transport, command);
 }

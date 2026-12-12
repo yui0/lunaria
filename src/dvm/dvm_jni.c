@@ -675,8 +675,9 @@ static struct dvm_object *dvm_buffer_array(struct dvm *vm, dvm_ref r)
   return dvm__obj(vm, bufv.l);
 }
 
-/* The array's storage is borrowed (caller-owned native memory): nothing to free. */
-static void native_buffer_data_release(void *data) {
+/* The array's allocation belongs to the JNI caller. */
+static void native_buffer_data_release(void *data)
+{
   (void)data;
 }
 
@@ -692,13 +693,35 @@ static void direct_region_release(void *handle)
 
 /* The guest-backed handle for this buffer, allocated once and remembered on
  * the object, with the VM's bytes copied into it. */
-static uint32_t dvm_direct_buffer_to_host(struct dvm *vm, dvm_ref r)
+static uint32_t dvm_direct_buffer_to_host(struct dvm *vm, JNIEnv *env, dvm_ref r)
 {
-  uint32_t len = 0;
-  uint8_t *src = dvm_buffer_bytes(vm, r, &len);
-  if (!src) return 0;
-
+  struct dvm_object *array = dvm_buffer_array(vm, r);
+  if (!array || !array->data) return 0;
   uint32_t handle = dvm_external_handle(vm, r);
+  if (array->data_destroy == native_buffer_data_release) {
+    if (handle && wrapper_current(env, handle, r)) {
+      jobject local = (*env)->NewLocalRef(env, (jobject)(uintptr_t)handle);
+      if (local) {
+        bridge_record(local, r, true);
+        return handle;
+      }
+    }
+    union dvm_value offset = {0}, capacity = {0};
+    (void)(dvm_get_field)(vm, r, "off", "I", &offset);
+    (void)(dvm_get_field)(vm, r, "cap", "I", &capacity);
+    if (offset.i < 0 || capacity.i < 0) return 0;
+    const dvm_ref backing = (dvm_ref)(uintptr_t)array->data_owner;
+    handle = arm_exec_direct_buffer_view(dvm_external_handle(vm, backing),
+                                         (uint32_t)offset.i, (uint32_t)capacity.i);
+    if (handle) {
+      dvm__obj(vm, r)->host_handle = handle;
+      remember_wrapper(handle, r);
+      bridge_record((jobject)(uintptr_t)handle, r, true);
+    }
+    return handle;
+  }
+  uint32_t len = array->length;
+  uint8_t *src = array->data;
   if (!handle) {
     uint64_t addr = 0;
     handle = arm_exec_new_guest_direct_buffer(len, &addr);
@@ -717,9 +740,8 @@ static uint32_t dvm_direct_buffer_to_host(struct dvm *vm, dvm_ref r)
    * native that was handed only the buffer's address (Conscrypt reads and writes
    * through `long` pointers) never crosses the bridge again, so copying around
    * calls would leave each side looking at stale bytes. */
-  struct dvm_object *array = dst && cap >= len ? dvm_buffer_array(vm, r) : NULL;
-  JNIEnv *env = current_env();
-  if (array && array->data == src && array->data_destroy != direct_region_release && env &&
+  array = dst && cap >= len ? dvm_buffer_array(vm, r) : NULL;
+  if (array && array->data == src && !array->data_destroy &&
       (*env)->NewGlobalRef(env, (jobject)(uintptr_t)handle)) {
     free(array->data);
     array->data = dst;
@@ -732,6 +754,8 @@ static uint32_t dvm_direct_buffer_to_host(struct dvm *vm, dvm_ref r)
 /* The other direction, once the native has written into the region. */
 static void dvm_direct_buffer_from_host(struct dvm *vm, dvm_ref r)
 {
+  struct dvm_object *array = dvm_buffer_array(vm, r);
+  if (array && array->data_destroy == native_buffer_data_release) return;
   union dvm_value readonly = {0};
   (void)(dvm_get_field)(vm, r, "readOnly", "Z", &readonly);
   if (readonly.i) return;
@@ -762,6 +786,7 @@ static dvm_ref native_buffer_import(struct dvm *vm,JNIEnv *env,jobject host,
   free(array->data);
   array->data=address;
   array->length=(uint32_t)capacity;
+  array->data_owner = (void *)(uintptr_t)buffer;
   array->data_destroy=native_buffer_data_release;
   (void)(dvm_set_field)(vm,buffer,"buf","[B",(union dvm_value) {
     .l=bytes
@@ -770,6 +795,9 @@ static dvm_ref native_buffer_import(struct dvm *vm,JNIEnv *env,jobject host,
     .i=0
   });
   (void)(dvm_set_field)(vm,buffer,"count","I",(union dvm_value) {
+    .i=(int32_t)capacity
+  });
+  (void)(dvm_set_field)(vm,buffer,"cap","I",(union dvm_value) {
     .i=(int32_t)capacity
   });
   (void)(dvm_set_field)(vm,buffer,"mark","I",(union dvm_value) {
@@ -1013,7 +1041,7 @@ static jobject to_jobject(struct dvm *vm, JNIEnv *env, dvm_ref r)
   /* Before the handle shortcut: a direct buffer's bytes have to be in the
    * guest region on every crossing, not only the first. */
   if (dvm_buffer_is_direct(vm, r)) {
-    uint32_t bb = dvm_direct_buffer_to_host(vm, r);
+    uint32_t bb = dvm_direct_buffer_to_host(vm, env, r);
     if (bb) return (jobject)(uintptr_t)bb;
     jvm_throw_new(jnienv_get_jvm(env), "java/lang/OutOfMemoryError", "direct buffer storage");
     return NULL;

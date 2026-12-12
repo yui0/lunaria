@@ -294,6 +294,8 @@ static int http_frame_feed(struct http_frame *f, const char *data, size_t n,
 
 #define LB_VERSION "0.1"
 #define LB_PRODUCT "LunaBrowser/" LB_VERSION
+#define TARGET_ID "5A1E9A2F0D7B4C3E9F1A2B3C4D5E6F70"
+#define FRAME_ID TARGET_ID
 
 static const char lb_prelude[] =
 #include "luna-browser.js.h"
@@ -956,6 +958,7 @@ static char *header_get(const char *headers, const char *name)
 static char g_user_agent[512] =
   "Mozilla/5.0 (Linux; Android 13; Lunaria) AppleWebKit/537.36 "
   "(KHTML, like Gecko) " LB_PRODUCT " Mobile Safari/537.36";
+static pthread_mutex_t g_user_agent_lock = PTHREAD_MUTEX_INITIALIZER;
 
 /* Cookies: one jar per process, keyed by host (domain cookies match
  * subdomains).  Enough for session cookies a login page sets. */
@@ -1518,7 +1521,7 @@ static void pool_put(struct conn *c)
 
 /* One request/response exchange, no redirects. */
 static int http_exchange(const char *url, const char *method, const char *extra_headers,
-                         const unsigned char *body, size_t body_len, struct response *r)
+                         const unsigned char *body, size_t body_len, struct response *r, const char *ua)
 {
   struct url u;
   if (url_parse(url, &u) != 0 || !u.host) {
@@ -1547,7 +1550,7 @@ retry:
              u.query ? "?" : "", u.query ? u.query : "", u.host);
   if (u.port >= 0) buf_printf(&req, ":%d", u.port);
   buf_printf(&req, "\r\nUser-Agent: %s\r\nAccept-Encoding: %s\r\n"
-                   "Connection: keep-alive\r\n", g_user_agent,
+                   "Connection: keep-alive\r\n", ua,
 #ifndef LB_NO_ZLIB
                    "gzip, deflate"
 #else
@@ -1803,11 +1806,11 @@ static int response_copy(struct response *to, const struct response *from)
   return 0;
 }
 
-static char *http_cache_key(const char *url)
+static char *http_cache_key(const char *url, const char *ua)
 {
   char *cookies = cookie_header(url);
   struct buf key = { 0 };
-  buf_printf(&key, "%s\n%s\n%s", url, g_user_agent, cookies ? cookies : "");
+  buf_printf(&key, "%s\n%s\n%s", url, ua, cookies ? cookies : "");
   free(cookies);
   return buf_take(&key);
 }
@@ -1894,7 +1897,7 @@ static void http_cache_put(const char *key, const char *url, const struct respon
 
 static int lb_fetch_hops(const char *url, const char *method, const char *headers,
                          const unsigned char *body, size_t body_len, struct response *r,
-                         char **frag);
+                         char **frag, const char *ua);
 
 /* GET or any method; follows redirects.  Always fills r (r->error on
  * failure).  r->url keeps the fragment: the request's, or the one a
@@ -1902,10 +1905,19 @@ static int lb_fetch_hops(const char *url, const char *method, const char *header
 static int lb_fetch(const char *url, const char *method, const char *headers,
                     const unsigned char *body, size_t body_len, struct response *r)
 {
+  if (!url) {
+    memset(r, 0, sizeof *r);
+    r->error = lb_strdup("could not resolve URL");
+    return -1;
+  }
+  char ua[sizeof g_user_agent];
+  pthread_mutex_lock(&g_user_agent_lock);
+  memcpy(ua, g_user_agent, sizeof ua);
+  pthread_mutex_unlock(&g_user_agent_lock);
   int cacheable = !t_fetch_navigation && (!method || !strcmp(method, "GET")) &&
                   (!headers || !*headers) && !body_len && !strchr(url, '#') &&
                   (!strncmp(url, "https://", 8) || !strncmp(url, "http://", 7));
-  char *key = cacheable ? http_cache_key(url) : NULL;
+  char *key = cacheable ? http_cache_key(url, ua) : NULL;
   if (key && atomic_load(&g_network_online) && http_cache_get(key, r)) {
     LB_LOG("HTTP cache %s\n", url);
     free(key);
@@ -1913,7 +1925,7 @@ static int lb_fetch(const char *url, const char *method, const char *headers,
   }
   const char *hash = strchr(url, '#');
   char *frag = hash ? lb_strdup(hash) : NULL;
-  int rc = lb_fetch_hops(url, method, headers, body, body_len, r, &frag);
+  int rc = lb_fetch_hops(url, method, headers, body, body_len, r, &frag, ua);
   if (frag && r->url) {
     struct buf b = { 0 };
     buf_puts(&b, r->url);
@@ -1929,7 +1941,7 @@ static int lb_fetch(const char *url, const char *method, const char *headers,
 
 static int lb_fetch_hops(const char *url, const char *method, const char *headers,
                          const unsigned char *body, size_t body_len, struct response *r,
-                         char **frag)
+                         char **frag, const char *ua)
 {
   memset(r, 0, sizeof *r);
   char *cur = lb_strdup(url);
@@ -2009,7 +2021,7 @@ static int lb_fetch_hops(const char *url, const char *method, const char *header
       return -1;
     }
     url_free(&u);
-    if (http_exchange(cur, method, headers, body, body_len, r) != 0) {
+    if (http_exchange(cur, method, headers, body, body_len, r, ua) != 0) {
       r->url = cur;
       return -1;
     }
@@ -2429,9 +2441,9 @@ static char *document_base_url(const char *html, const char *url)
   return NULL; /* without a base element, history URL changes remain effective */
 }
 
-static struct pf_pool prefetch_collect(const char *html, int scripts)
+static struct pf_pool prefetch_collect(const char *html, const char *base, int scripts)
 {
-  if (!strncmp(g_page.url, "file:", 5) || !strncmp(g_page.url, "about:", 6)) return (struct pf_pool){ 0 };
+  if (!strncmp(base, "file:", 5) || !strncmp(base, "about:", 6)) return (struct pf_pool){ 0 };
   struct pf_pool pool = { calloc(LB_PF_MAX, sizeof(struct pf_job)), 0, 0 };
   if (!pool.jobs) return pool;
   for (const char *p = html; (p = strchr(p, '<')) != NULL && pool.n < LB_PF_MAX; ) {
@@ -2476,10 +2488,10 @@ static struct pf_pool prefetch_collect(const char *html, int scripts)
     if (ok && !strncasecmp(val, "data:", 5)) ok = 0;
     if (ok) {
       decode_html_entities(val);
-      char *abs = url_resolve(page_base(), val);
+      char *abs = url_resolve(base, val);
       char *hash = abs ? strchr(abs, '#') : NULL;
       if (hash) *hash = 0;
-      int dup = !abs || cache_find(abs) >= 0;
+      int dup = !abs || (scripts && cache_find(abs) >= 0);
       for (int i = 0; !dup && i < pool.n; ++i) dup = !strcmp(pool.jobs[i].url, abs);
       if (dup) free(abs);
       else {
@@ -2538,14 +2550,6 @@ static void prefetch_free(struct pf_pool *pool)
     response_free(&pool->jobs[i].r);
   }
   free(pool->jobs);
-}
-
-static void page_prefetch(const char *html)
-{
-  struct pf_pool pool = prefetch_collect(html, 0);
-  prefetch_run(&pool);
-  prefetch_apply(&pool);
-  prefetch_free(&pool);
 }
 
 /* luna-ui's resource reader: every relative reference in the document is a
@@ -2651,6 +2655,7 @@ enum {
   PS_FIRST = 1, PS_LAST = 2, PS_ONLY = 4, PS_EMPTY = 8, PS_ROOT = 16,
   PS_CHECKED = 32, PS_DISABLED = 64, PS_ENABLED = 128, PS_FOCUS = 256,
   PS_NTH = 512, PS_NTH_LAST = 1024, PS_NEVER = 2048, PS_TARGET = 4096, PS_DEFINED = 8192,
+  PS_SCOPE = 16384,
 };
 
 struct sel_attr {
@@ -2667,7 +2672,8 @@ struct sel_simple {
   int nat;
   unsigned ps;
   int nth_a, nth_b;
-  struct sel_simple *neg;     /* :not(compound) */
+  struct sel_simple *neg[6];  /* successive :not(compound) clauses */
+  int nneg;
   char comb;                  /* combinator on the left: ' ', '>', '+', '~' */
 };
 
@@ -2680,16 +2686,24 @@ struct selector {
   int n;
 };
 
+static void sel_simple_clear(struct sel_simple *s)
+{
+  for (int i = 0; i < s->nneg; ++i) {
+    sel_simple_clear(s->neg[i]);
+    free(s->neg[i]);
+  }
+}
+
+static void sel_complex_clear(struct sel_complex *s)
+{
+  for (int i = 0; i < s->n; ++i) sel_simple_clear(&s->c[i]);
+  free(s->c);
+}
+
 static void sel_free(struct selector *s)
 {
   if (!s) return;
-  for (int i = 0; i < s->n; ++i) {
-    for (int k = 0; k < s->g[i].n; ++k) {
-      struct sel_simple *neg = s->g[i].c[k].neg;
-      free(neg);
-    }
-    free(s->g[i].c);
-  }
+  for (int i = 0; i < s->n; ++i) sel_complex_clear(&s->g[i]);
   free(s->g);
   free(s);
 }
@@ -2831,6 +2845,7 @@ static int sel_compound(const char **pp, struct sel_simple *s)
       else if (!strcmp(name, "only-child")) s->ps |= PS_ONLY;
       else if (!strcmp(name, "empty")) s->ps |= PS_EMPTY;
       else if (!strcmp(name, "root")) s->ps |= PS_ROOT;
+      else if (!strcmp(name, "scope") && !arg) s->ps |= PS_SCOPE;
       else if (!strcmp(name, "target")) s->ps |= PS_TARGET;
       else if (!strcmp(name, "defined") && !arg) s->ps |= PS_DEFINED;
       else if (!strcmp(name, "checked")) s->ps |= PS_CHECKED;
@@ -2843,13 +2858,18 @@ static int sel_compound(const char **pp, struct sel_simple *s)
         snprintf(tmp, sizeof tmp, "%.*s", (int)arglen, arg);
         sel_nth(tmp, &s->nth_a, &s->nth_b);
         s->ps |= name[4] == 'l' ? PS_NTH_LAST : PS_NTH;
-      } else if (!strcmp(name, "not") && arg && !s->neg) {
+      } else if (!strcmp(name, "not") && arg && s->nneg < 6) {
         char tmp[256];
+        if (arglen >= sizeof tmp) return -1;
         snprintf(tmp, sizeof tmp, "%.*s", (int)arglen, arg);
-        s->neg = calloc(1, sizeof *s->neg);
+        struct sel_simple *neg = calloc(1, sizeof *neg);
+        if (!neg) return -1;
+        s->neg[s->nneg++] = neg;
         const char *q = tmp;
-        while (*q == ' ') q++;
-        if (!s->neg || sel_compound(&q, s->neg) != 0) return -1;
+        while (isspace((unsigned char)*q)) q++;
+        if (sel_compound(&q, neg) != 0) return -1;
+        while (isspace((unsigned char)*q)) q++;
+        if (*q) return -1;
       } else if (!strcmp(name, "hover") || !strcmp(name, "active") ||
                  !strcmp(name, "visited")) {
         s->ps |= PS_NEVER;
@@ -2863,11 +2883,14 @@ static int sel_compound(const char **pp, struct sel_simple *s)
           const char *q = tmp;
           while (*q == ' ') q++;
           struct sel_simple inner = { 0 };
-          if (sel_compound(&q, &inner) != 0) return -1;
+          if (sel_compound(&q, &inner) != 0) {
+            sel_simple_clear(&inner);
+            return -1;
+          }
           if (!s->tag[0]) memcpy(s->tag, inner.tag, sizeof s->tag);
           for (int i = 0; i < inner.ncls && s->ncls < 6; ++i)
             memcpy(s->cls[s->ncls++], inner.cls[i], sizeof s->cls[0]);
-          free(inner.neg);
+          sel_simple_clear(&inner);
         } else if (s->nat < 4) {
           strcpy(s->at[s->nat++].name, "href");
         }
@@ -2891,15 +2914,16 @@ static struct selector *sel_parse(const char *text)
     for (;;) {
       struct sel_simple one = { 0 };
       if (sel_compound(&p, &one) != 0) {
-        free(one.neg);
-        free(cx.c);
+        sel_simple_clear(&one);
+        sel_complex_clear(&cx);
         sel_free(s);
         return NULL;
       }
       one.comb = comb;
       struct sel_simple *g = realloc(cx.c, sizeof *g * (size_t)(cx.n + 1));
       if (!g) {
-        free(cx.c);
+        sel_simple_clear(&one);
+        sel_complex_clear(&cx);
         sel_free(s);
         return NULL;
       }
@@ -2916,14 +2940,14 @@ static struct selector *sel_parse(const char *text)
       } else if (*p == ',' || !*p) break;
       else if (ws) comb = ' ';
       else {
-        free(cx.c);
+        sel_complex_clear(&cx);
         sel_free(s);
         return NULL;
       }
     }
     struct sel_complex *g = realloc(s->g, sizeof *g * (size_t)(s->n + 1));
     if (!g) {
-      free(cx.c);
+      sel_complex_clear(&cx);
       sel_free(s);
       return NULL;
     }
@@ -3028,10 +3052,11 @@ static int selector_defined(const char *tag)
   return defined;
 }
 
-static int sel_simple_match(const struct sel_simple *s, int i)
+static int sel_simple_match(const struct sel_simple *s, int i, int scope)
 {
   const LunaElement *e = &elements[i];
   if (s->ps & PS_NEVER) return 0;
+  if ((s->ps & PS_SCOPE) && i != scope) return 0;
   for (int k = 0; k < s->ncls; ++k)        /* the class bloom rules most out */
     if (!(e->class_bloom & class_bit(s->cls[k], strlen(s->cls[k])))) return 0;
   if (s->id[0] && (s->id[0] != e->id[0] || strcmp(s->id, e->id))) return 0;
@@ -3104,36 +3129,40 @@ static int sel_simple_match(const struct sel_simple *s, int i)
       if (!nth_ok(s->nth_a, s->nth_b, pos)) return 0;
     }
   }
-  if (s->neg && sel_simple_match(s->neg, i)) return 0;
+  for (int k = 0; k < s->nneg; ++k)
+    if (sel_simple_match(s->neg[k], i, scope)) return 0;
   return 1;
 }
 
-static int sel_match_from(const struct sel_complex *cx, int k, int i)
+static int sel_match_from(const struct sel_complex *cx, int k, int i, int scope)
 {
-  if (!sel_simple_match(&cx->c[k], i)) return 0;
+  if (!sel_simple_match(&cx->c[k], i, scope)) return 0;
   if (k == 0) return 1;
   switch (cx->c[k].comb) {
   case '>': {
     int p = el_parent(i);
-    return p >= 0 && sel_match_from(cx, k - 1, p);
+    return p >= 0 && sel_match_from(cx, k - 1, p, scope);
   }
   case '+': {
     int s = el_prev(i);
-    return s >= 0 && sel_match_from(cx, k - 1, s);
+    return s >= 0 && sel_match_from(cx, k - 1, s, scope);
   }
   case '~':
-    for (int s = el_prev(i); s >= 0; s = el_prev(s)) if (sel_match_from(cx, k - 1, s)) return 1;
+    for (int s = el_prev(i); s >= 0; s = el_prev(s))
+      if (sel_match_from(cx, k - 1, s, scope)) return 1;
     return 0;
   default:
-    for (int p = el_parent(i); p >= 0; p = el_parent(p)) if (sel_match_from(cx, k - 1, p)) return 1;
+    for (int p = el_parent(i); p >= 0; p = el_parent(p))
+      if (sel_match_from(cx, k - 1, p, scope)) return 1;
     return 0;
   }
 }
 
-static int sel_match(const struct selector *s, int i)
+static int sel_match(const struct selector *s, int i, int scope)
 {
   if (!el_node(i) || elements[i].anon_text) return 0;
-  for (int g = 0; g < s->n; ++g) if (sel_match_from(&s->g[g], s->g[g].n - 1, i)) return 1;
+  for (int g = 0; g < s->n; ++g)
+    if (sel_match_from(&s->g[g], s->g[g].n - 1, i, scope)) return 1;
   return 0;
 }
 
@@ -3260,7 +3289,7 @@ static JSValue lb_query(JSContext *ctx, JSValueConst this_val, int argc, JSValue
     }
   }
   for (int i = fast ? from : 0; i < elem_count; ++i) {
-    if (!(fast ? in[i] : el_within(i, root)) || !sel_match(sel, i)) continue;
+    if (!(fast ? in[i] : el_within(i, root)) || !sel_match(sel, i, root)) continue;
     if (!all) {
       out = js_uid(ctx, i);
       break;
@@ -3281,7 +3310,7 @@ static JSValue lb_matches(JSContext *ctx, JSValueConst this_val, int argc, JSVal
   struct selector *sel = sel_parse(text);
   JS_FreeCString(ctx, text);
   if (!sel) return JS_ThrowSyntaxError(ctx, "invalid selector");
-  int m = i >= 0 && sel_match(sel, i);
+  int m = i >= 0 && sel_match(sel, i, i);
   sel_free(sel);
   return JS_NewBool(ctx, m);
 }
@@ -3955,7 +3984,8 @@ static void js_arm(void)
 static void js_run_jobs(void)
 {
   JSContext *jc;
-  for (int i = 0; i < 10000; ++i) {
+  double end = lb_now_ms() + 8.0;
+  for (int i = 0; i < 10000 && lb_now_ms() < end; ++i) {
     int r = JS_ExecutePendingJob(g_page.rt, &jc);
     if (r <= 0) {
       if (r < 0) js_report(jc, "promise job");
@@ -3963,7 +3993,6 @@ static void js_run_jobs(void)
     }
     /* straight under __lb_tick no native frame holds an element index */
     if (g_in_tick == 1 && (i & 15) == 15) page_gc(0);
-    if (i == 9999) LB_LOG("microtask queue not draining\n");
   }
 }
 
@@ -4269,9 +4298,10 @@ struct http_job {
   char *method, *url, *headers, *body;
   size_t body_len;
   int binary;
-  int kind;                     /* 1: a picture for the renderer, kept in the page cache */
+  enum { HTTP_SCRIPT, HTTP_IMAGE, HTTP_NAVIGATION } kind;
   char *path;                   /* ... as the renderer named it */
   struct response r;
+  struct pf_pool styles;
   struct http_job *next;
 };
 static pthread_mutex_t g_done_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -4279,13 +4309,14 @@ static struct http_job *g_done, *g_done_tail;
 static int g_wake[2] = { -1, -1 };
 static unsigned g_page_gen = 1;
 static int g_jobs_out;
+static unsigned g_navigation_id;
+static int g_navigation_pending;
+static struct http_job *g_navigation_ready;
 
 static JSValue js_hook(const char *name, int argc, JSValueConst *argv);
 
-static void *http_worker(void *arg)
+static void http_complete(struct http_job *j)
 {
-  struct http_job *j = arg;
-  lb_fetch(j->url, j->method, j->headers, (const unsigned char *)j->body, j->body_len, &j->r);
   pthread_mutex_lock(&g_done_lock);
   if (g_done_tail) g_done_tail->next = j;
   else g_done = j;
@@ -4295,6 +4326,27 @@ static void *http_worker(void *arg)
     ssize_t w = write(g_wake[1], "x", 1);
     (void)w;
   }
+}
+
+static void *http_worker(void *arg)
+{
+  struct http_job *j = arg;
+  t_fetch_navigation = j->kind == HTTP_NAVIGATION;
+  lb_fetch(j->url, j->method, j->headers, (const unsigned char *)j->body, j->body_len, &j->r);
+  t_fetch_navigation = 0;
+  if (j->kind == HTTP_NAVIGATION && j->r.body && !j->r.error) {
+    char *mime = header_get(j->r.headers, "content-type");
+    if (!mime || strcasestr(mime, "html") ||
+        (strncasecmp(mime, "text/", 5) && strncasecmp(mime, "image/", 6))) {
+      const char *url = j->r.url ? j->r.url : j->url;
+      char *base = document_base_url((const char *)j->r.body, url);
+      j->styles = prefetch_collect((const char *)j->r.body, base ? base : url, 0);
+      free(base);
+      prefetch_run(&j->styles);
+    }
+    free(mime);
+  }
+  http_complete(j);
   return NULL;
 }
 
@@ -4305,8 +4357,21 @@ static void http_job_free(struct http_job *j)
   free(j->headers);
   free(j->body);
   free(j->path);
+  prefetch_free(&j->styles);
   response_free(&j->r);
   free(j);
+}
+
+static int http_job_start(struct http_job *j)
+{
+  pthread_attr_t attr;
+  if (pthread_attr_init(&attr) != 0) return 0;
+  pthread_t thread;
+  int started = pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED) == 0 &&
+                pthread_create(&thread, &attr, http_worker, j) == 0;
+  pthread_attr_destroy(&attr);
+  if (started) g_jobs_out++;
+  return started;
 }
 
 static char **g_inflight;
@@ -4345,7 +4410,7 @@ static int resource_fetch_async(const char *abs, const char *path)
   struct http_job *j = calloc(1, sizeof *j);
   if (!j) return 0;
   j->id = 0;
-  j->kind = 1;
+  j->kind = HTTP_IMAGE;
   j->gen = g_page_gen;
   j->method = lb_strdup("GET");
   j->url = lb_strdup(abs);
@@ -4357,18 +4422,11 @@ static int resource_fetch_async(const char *abs, const char *path)
   }
   g_inflight = grown;
   g_inflight[g_ninflight++] = lb_strdup(abs);
-  pthread_t t;
-  pthread_attr_t attr;
-  pthread_attr_init(&attr);
-  pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-  if (pthread_create(&t, &attr, http_worker, j) != 0) {
+  if (!http_job_start(j)) {
     inflight_remove(abs);
     http_job_free(j);
-    pthread_attr_destroy(&attr);
     return 0;
   }
-  g_jobs_out++;
-  pthread_attr_destroy(&attr);
   return 1;
 }
 
@@ -4396,20 +4454,16 @@ static JSValue lb_http_async(JSContext *ctx, JSValueConst this_val, int argc, JS
   if (rel) JS_FreeCString(ctx, rel);
   if (headers) JS_FreeCString(ctx, headers);
   if (body) JS_FreeCString(ctx, body);
-  pthread_t t;
-  pthread_attr_t attr;
-  pthread_attr_init(&attr);
-  pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-  if (pthread_create(&t, &attr, http_worker, j) != 0) {
+  if (!http_job_start(j)) {
     j->r.error = lb_strdup("no thread");
-    http_worker(j);
-  } else g_jobs_out++;
-  pthread_attr_destroy(&attr);
+    g_jobs_out++;
+    http_complete(j);
+  }
   return JS_NewInt32(ctx, j->id);
 }
 
 /* Hands finished requests to the page (main thread). */
-static void http_drain(void)
+static int http_drain(void)
 {
   if (g_wake[0] >= 0) {
     char tmp[64];
@@ -4417,13 +4471,22 @@ static void http_drain(void)
   }
   pthread_mutex_lock(&g_done_lock);
   struct http_job *j = g_done;
+  struct http_job *tail = g_done_tail;
   g_done = g_done_tail = NULL;
   pthread_mutex_unlock(&g_done_lock);
-  while (j) {
+  double deadline = lb_now_ms() + 8.0;
+  for (; j && lb_now_ms() < deadline; ) {
     struct http_job *next = j->next;
     if (g_jobs_out > 0) g_jobs_out--;
     LB_LOG("%s %s -> %d %s\n", j->method, j->url, j->r.status, j->r.error ? j->r.error : "");
-    if (j->kind == 1) {
+    if (j->kind == HTTP_NAVIGATION) {
+      if (j->gen == g_navigation_id) {
+        g_navigation_ready = j;
+        j->next = NULL;
+        j = next;
+        continue;
+      }
+    } else if (j->kind == HTTP_IMAGE) {
       if (j->gen == g_page_gen) {
         inflight_remove(j->url);
         int ok = j->r.body && j->r.length && j->r.status >= 200 && j->r.status < 300;
@@ -4457,26 +4520,50 @@ static void http_drain(void)
     http_job_free(j);
     j = next;
   }
+  if (!j) return 0;
+  /* Completions can trigger script and layout. Yield between them, keeping
+   * their arrival order relative to work posted by the network threads. */
+  pthread_mutex_lock(&g_done_lock);
+  tail->next = g_done;
+  g_done = j;
+  if (!g_done_tail) g_done_tail = tail;
+  pthread_mutex_unlock(&g_done_lock);
+  return 1;
 }
+
+static int g_page_loading;
+static int g_evaluate_depth;
 
 static JSValue lb_set_url(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
 {
   (void)this_val;
-  (void)argc;
   const char *u = JS_ToCString(ctx, argv[0]);
   if (!u) return JS_EXCEPTION;
-  free(g_page.url);
-  g_page.url = lb_strdup(u);
+  if (!g_page.url || strcmp(g_page.url, u)) {
+    char *url = lb_strdup(u);
+    if (url) {
+      free(g_page.url);
+      g_page.url = url;
+      if (!g_page_loading && !g_navigation_pending) {
+        struct buf event = { 0 };
+        buf_puts(&event, "{\"frameId\":\"" FRAME_ID "\",\"url\":");
+        buf_json_str(&event, url);
+        buf_puts(&event, argc > 1 && JS_ToBool(ctx, argv[1]) ?
+                 ",\"navigationType\":\"historyApi\",\"replace\":true}" :
+                 ",\"navigationType\":\"historyApi\"}");
+        page_emit("Page.navigatedWithinDocument", event.p);
+        free(event.p);
+      }
+    }
+  }
   JS_FreeCString(ctx, u);
   return JS_UNDEFINED;
 }
 
-static int g_page_loading;
-
 static JSValue lb_load_complete(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
 {
   g_page.ready = 2;
-  if (!g_page_loading) {
+  if (!g_page_loading && !g_navigation_pending) {
     page_emit("Page.loadEventFired", "{}");
     page_emit("Page.frameStoppedLoading", "{}");
   }
@@ -4712,7 +4799,7 @@ static const JSCFunctionListEntry lb_funcs[] = {
   JS_CFUNC_DEF("redraw", 0, lb_redraw),
   JS_CFUNC_DEF("resolve", 2, lb_resolve),
   JS_CFUNC_DEF("random", 1, lb_random),
-  JS_CFUNC_DEF("setURL", 1, lb_set_url),
+  JS_CFUNC_DEF("setURL", 2, lb_set_url),
   JS_CFUNC_DEF("loadComplete", 0, lb_load_complete),
 };
 
@@ -5283,7 +5370,7 @@ static void run_parser_scripts(struct script_tag *scripts, int n, double total, 
   LB_LOG("load events %.0fms, total %.0fms\n", lb_now_ms() - stage, lb_now_ms() - total);
 }
 
-static void page_load_html(const char *html, const char *url)
+static void page_load_document(const char *html, const char *url, struct pf_pool *styles)
 {
   double stage = lb_now_ms(), total = stage;
   g_page_loading++;
@@ -5307,7 +5394,13 @@ static void page_load_html(const char *html, const char *url)
     url_free(&u);
   } else luna_set_html_base_dir(page_base());
   snprintf(luna_doc_title, sizeof luna_doc_title, "%s", "");
-  page_prefetch(html);
+  if (styles) prefetch_apply(styles);
+  else {
+    struct pf_pool pool = prefetch_collect(html, page_base(), 0);
+    prefetch_run(&pool);
+    prefetch_apply(&pool);
+    prefetch_free(&pool);
+  }
   LB_LOG("load prefetch %.0fms\n", lb_now_ms() - stage);
   stage = lb_now_ms();
   js_open();
@@ -5331,7 +5424,7 @@ static void page_load_html(const char *html, const char *url)
   cast_pump();
   struct script_tag *scripts = NULL;
   int n = scan_scripts(html, &scripts);
-  struct pf_pool pool = prefetch_collect(html, 1);
+  struct pf_pool pool = prefetch_collect(html, page_base(), 1);
   if (pool.n && cast_active() && pending_scripts_start(pool, scripts, n, total, stage)) {
     g_page_loading--;
     return;
@@ -5340,6 +5433,11 @@ static void page_load_html(const char *html, const char *url)
   prefetch_apply(&pool);
   prefetch_free(&pool);
   run_parser_scripts(scripts, n, total, stage);
+}
+
+static void page_load_html(const char *html, const char *url)
+{
+  page_load_document(html, url, NULL);
 }
 
 static void finish_pending_scripts(void)
@@ -5362,17 +5460,11 @@ static void finish_pending_scripts(void)
   }
 }
 
-static int page_navigate_request(const char *url, const char *post_body)
+static void page_commit_response(const char *abs, const struct response *response, struct pf_pool *styles)
 {
-  struct response r;
-  char *abs = url_resolve(page_base(), url);
-  t_fetch_navigation = 1;
-  int rc = lb_fetch(abs, post_body ? "POST" : "GET",
-                    post_body ? "Content-Type: application/x-www-form-urlencoded\r\n" : NULL,
-                    (const unsigned char *)post_body, post_body ? strlen(post_body) : 0, &r);
-  t_fetch_navigation = 0;
+  struct response r = *response;
   LB_LOG("navigate %s -> %d %s\n", abs, r.status, r.error ? r.error : "");
-  if (rc != 0 || !r.body) {
+  if (r.error || !r.body) {
     struct buf b = { 0 };
     buf_puts(&b, "<body style=\"font-family:sans-serif;padding:24px\"><h2>This page could not be loaded</h2><p>");
     html_escape(&b, abs, 0);
@@ -5397,9 +5489,21 @@ static int page_navigate_request(const char *url, const char *post_body)
       buf_puts(&b, "\"></body>");
       page_load_html(b.p, r.url ? r.url : abs);
       free(b.p);
-    } else page_load_html((const char *)r.body, r.url ? r.url : abs);
+    } else page_load_document((const char *)r.body, r.url ? r.url : abs, styles);
     free(ctype);
   }
+}
+
+static int page_navigate_request(const char *url, const char *post_body)
+{
+  struct response r;
+  char *abs = url_resolve(page_base(), url);
+  t_fetch_navigation = 1;
+  int rc = lb_fetch(abs, post_body ? "POST" : "GET",
+                    post_body ? "Content-Type: application/x-www-form-urlencoded\r\n" : NULL,
+                    (const unsigned char *)post_body, post_body ? strlen(post_body) : 0, &r);
+  t_fetch_navigation = 0;
+  page_commit_response(abs ? abs : url, &r, NULL);
   response_free(&r);
   free(abs);
   return rc;
@@ -5750,32 +5854,6 @@ static void page_gc(int force)
          lb_now_ms() - t0);
 }
 
-static double page_pump(void)
-{
-  if (!g_page_loading && g_page.nav_url) {             /* the page's own navigation (a link, location) */
-    char *u = g_page.nav_url;
-    char *body = g_page.nav_body;
-    g_page.nav_url = NULL;
-    g_page.nav_body = NULL;
-    cdp_navigate_request(u, body);
-    free(body);
-    free(u);
-  }
-  http_drain();
-  finish_pending_scripts();
-  if (!g_page.ctx) return -1;
-  JSValue a = JS_NewFloat64(g_page.ctx, lb_now_ms());
-  g_in_tick++;
-  JSValue r = js_hook("__lb_tick", 1, &a);
-  g_in_tick--;
-  double next = -1;
-  JS_ToFloat64(g_page.ctx, &next, r);
-  JS_FreeValue(g_page.ctx, r);
-  sync_focus_and_value();
-  if (!g_in_tick) page_gc(0);
-  return next;
-}
-
 static int fb_w(void) {
   return (int)((float)g_page.w * g_page.scale + 0.5f);
 }
@@ -5885,9 +5963,7 @@ static unsigned char *page_capture(size_t *len, int jpeg_quality)
  * Chrome DevTools Protocol over the pipe
  * ======================================================================== */
 
-#define TARGET_ID "5A1E9A2F0D7B4C3E9F1A2B3C4D5E6F70"
 #define SESSION_ID "L1B2S3E4S5S6I7O8N9A0B1C2D3E4F5A6"
-#define FRAME_ID TARGET_ID
 
 static int g_cdp_in = 3, g_cdp_out = 4;
 static int g_attached;
@@ -5988,6 +6064,8 @@ static char *cdp_evaluate(const char *expr, int by_value, int await_promise)
 {
   JSContext *ctx = g_page.ctx;
   if (!ctx) return lb_strdup("{\"result\":{\"type\":\"undefined\"}}");
+  g_evaluate_depth++;  /* keep this context alive while evaluation waits */
+  js_arm();
   JSValue v = JS_Eval(ctx, expr, strlen(expr), "<evaluate>", JS_EVAL_TYPE_GLOBAL);
   int threw = JS_IsException(v);
   if (threw) v = JS_GetException(ctx);
@@ -6014,6 +6092,7 @@ static char *cdp_evaluate(const char *expr, int by_value, int await_promise)
   char *out = lb_strdup(s ? s : "{\"result\":{\"type\":\"undefined\"}}");
   if (s) JS_FreeCString(ctx, s);
   JS_FreeValue(ctx, r);
+  g_evaluate_depth--;
   return out;
 }
 
@@ -6030,11 +6109,8 @@ static void set_viewport(int w, int h, float scale)
   g_page.dirty = 1;
 }
 
-static void cdp_navigate_request(const char *url, const char *post_body)
+static void cdp_navigation_committed(void)
 {
-  g_loader_seq++;
-  cdp_emit("Page.frameStartedLoading", "{}");
-  page_navigate_request(url, post_body);
   cdp_navigated();
   if (g_page.ready == 2) {
     cdp_emit("Page.loadEventFired", "{}");
@@ -6042,9 +6118,89 @@ static void cdp_navigate_request(const char *url, const char *post_body)
   }
 }
 
+static void cancel_pending_navigation(void)
+{
+  g_navigation_id++;
+  g_navigation_pending = 0;
+  if (g_navigation_ready) {
+    http_job_free(g_navigation_ready);
+    g_navigation_ready = NULL;
+  }
+}
+
+static void cdp_navigate_request(const char *url, const char *post_body)
+{
+  g_loader_seq++;
+  cancel_pending_navigation();
+  cdp_emit("Page.frameStartedLoading", "{}");
+  char *abs = url_resolve(page_base(), url);
+  if (abs && cast_active() && g_wake[1] >= 0 &&
+      (!strncmp(abs, "http://", 7) || !strncmp(abs, "https://", 8))) {
+    struct http_job *j = calloc(1, sizeof *j);
+    if (j) {
+      j->kind = HTTP_NAVIGATION;
+      j->gen = g_navigation_id;
+      j->url = abs;
+      abs = NULL;
+      j->method = lb_strdup(post_body ? "POST" : "GET");
+      if (post_body) {
+        j->headers = lb_strdup("Content-Type: application/x-www-form-urlencoded\r\n");
+        j->body = lb_strdup(post_body);
+        j->body_len = strlen(post_body);
+      }
+      if (j->method && (!post_body || (j->headers && j->body)) && http_job_start(j)) {
+        g_navigation_pending = 1;
+        if (g_pending_scripts) {
+          pending_scripts_release(g_pending_scripts);
+          g_pending_scripts = NULL;
+        }
+        return;
+      }
+      http_job_free(j);
+    }
+  }
+  free(abs);
+  page_navigate_request(url, post_body);
+  cdp_navigation_committed();
+}
+
 static void cdp_navigate_now(const char *url)
 {
   cdp_navigate_request(url, NULL);
+}
+
+static double page_pump(void)
+{
+  if (!g_page_loading && !g_evaluate_depth && g_page.nav_url) {
+    char *u = g_page.nav_url;
+    char *body = g_page.nav_body;
+    g_page.nav_url = NULL;
+    g_page.nav_body = NULL;
+    cdp_navigate_request(u, body);
+    free(body);
+    free(u);
+  }
+  int more_http = http_drain();
+  if (g_navigation_ready && !g_page_loading && !g_evaluate_depth) {
+    struct http_job *j = g_navigation_ready;
+    g_navigation_ready = NULL;
+    g_navigation_pending = 0;
+    page_commit_response(j->url, &j->r, &j->styles);
+    http_job_free(j);
+    cdp_navigation_committed();
+  }
+  finish_pending_scripts();
+  if (!g_page.ctx) return more_http ? 0 : -1;
+  JSValue a = JS_NewFloat64(g_page.ctx, lb_now_ms());
+  g_in_tick++;
+  JSValue r = js_hook("__lb_tick", 1, &a);
+  g_in_tick--;
+  double next = -1;
+  JS_ToFloat64(g_page.ctx, &next, r);
+  JS_FreeValue(g_page.ctx, r);
+  sync_focus_and_value();
+  if (!g_in_tick) page_gc(0);
+  return more_http || JS_IsJobPending(g_page.rt) ? 0 : next;
 }
 
 /* One CDP Network.CookieParam into the jar. */
@@ -6197,6 +6353,7 @@ static void cdp_handle(const char *text)
   } else if (!strcmp(method, "Page.setDocumentContent")) {
     const char *html = jstr(params, "html");
     cdp_reply(id, in_session, "{}");
+    cancel_pending_navigation();
     char *u = lb_strdup(g_page.url ? g_page.url : "about:blank");
     page_load_html(html ? html : "", u);
     free(u);
@@ -6331,7 +6488,11 @@ static void cdp_handle(const char *text)
   } else if (!strcmp(method, "Emulation.setUserAgentOverride") ||
              !strcmp(method, "Network.setUserAgentOverride")) {
     const char *ua = jstr(params, "userAgent");
-    if (ua) snprintf(g_user_agent, sizeof g_user_agent, "%s", ua);
+    if (ua) {
+      pthread_mutex_lock(&g_user_agent_lock);
+      snprintf(g_user_agent, sizeof g_user_agent, "%s", ua);
+      pthread_mutex_unlock(&g_user_agent_lock);
+    }
     cdp_reply(id, in_session, "{}");
   } else if (!strcmp(method, "Input.dispatchMouseEvent")) {
     const char *type = jstr(params, "type");
@@ -6497,10 +6658,10 @@ static int cast_pump(void)
   struct buf b = { 0 };
   buf_puts(&b, "{\"data\":\"");
   buf_base64(&b, img, len);
-  buf_printf(&b, "\",\"metadata\":{\"offsetTop\":0,\"pageScaleFactor\":%g,"
+  buf_printf(&b, "\",\"metadata\":{\"offsetTop\":0,\"pageScaleFactor\":1,"
                  "\"deviceWidth\":%d,\"deviceHeight\":%d,\"scrollOffsetX\":0,"
                  "\"scrollOffsetY\":0,\"timestamp\":%.6f},\"sessionId\":%d}",
-             (double)g_page.scale, g_page.w, g_page.h, now / 1000.0, ++g_cast.seq);
+             g_page.w, g_page.h, now / 1000.0, ++g_cast.seq);
   cdp_emit("Page.screencastFrame", b.p);
   free(b.p);
   free(img);
@@ -6614,8 +6775,9 @@ static void settle(double budget_ms)
     double next = page_pump();
     double left = end - lb_now_ms();
     if (g_jobs_out > 0 && left < 20) left = 20;
+    if (left <= 0) break;
     if (next < 0 || next > left) next = left;
-    if (next <= 0) break;
+    if (next == 0) continue;
     if (next > 50) next = 50;
     struct timespec ts = { 0, (long)(next * 1e6) };
     nanosleep(&ts, NULL);
@@ -7102,7 +7264,7 @@ static void ui_on_reload(LunaElement *e) {
 }
 
 /* A page committed: the address bar, the history, then its title. */
-static void ui_committed(const char *url, const char *loader)
+static void ui_committed(const char *url, const char *loader, int replace)
 {
   int u = ui_el("url");
   g_ui.t->committed = 1;
@@ -7113,6 +7275,12 @@ static void ui_committed(const char *url, const char *loader)
     g_ui.t->history_loader[0] = '\0';
     g_ui.t->cur = g_ui.t->going;
     g_ui.t->going = -1;
+    char *entry = lb_strdup(url);
+    if (entry) {
+      free(g_ui.t->hist[g_ui.t->cur]);
+      g_ui.t->hist[g_ui.t->cur] = entry;
+    }
+  } else if (replace && g_ui.t->cur < g_ui.t->nhist) {
     char *entry = lb_strdup(url);
     if (entry) {
       free(g_ui.t->hist[g_ui.t->cur]);
@@ -7178,7 +7346,10 @@ static void ui_message(const char *text)
   } else if (method && !strcmp(method, "Page.frameNavigated")) {
     const struct jv *frame = jget(params, "frame");
     const char *url = jstr(frame, "url");
-    if (url) ui_committed(url, jstr(frame, "loaderId"));
+    if (url) ui_committed(url, jstr(frame, "loaderId"), 0);
+  } else if (method && !strcmp(method, "Page.navigatedWithinDocument")) {
+    const char *url = jstr(params, "url");
+    if (url) ui_committed(url, NULL, jbool(params, "replace"));
   } else if (method && !strcmp(method, "Lunaria.hover")) {
     ui_show_hover(jstr(params, "url"));
   } else if (method && !strcmp(method, "Lunaria.findResult")) {
@@ -8407,17 +8578,18 @@ int main(int argc, char **argv)
     }
     unsigned char *png = page_capture(&len, 0);
     FILE *f = png ? fopen(shot, "wb") : NULL;
-    if (f && fwrite(png, 1, len, f) == len) fprintf(stderr, "luna-browser: wrote %s (%dx%d)\n", shot, g_page.w, g_page.h);
+    int written = f && len && fwrite(png, 1, len, f) == len;
+    if (f && fclose(f) != 0) written = 0;
+    if (written) fprintf(stderr, "luna-browser: wrote %s (%dx%d)\n", shot, g_page.w, g_page.h);
+    else {
+      fprintf(stderr, "luna-browser: screenshot failed (%s)\n", shot);
+      rc = 1;
+    }
     if (g_verbose) {
       int live = 0;
       for (int i = 0; i < elem_count; ++i) live += luna_dom_is_connected(i);
       fprintf(stderr, "luna-browser: %d elements, %d connected\n", elem_count, live);
     }
-    else {
-      fprintf(stderr, "luna-browser: screenshot failed\n");
-      rc = 1;
-    }
-    if (f) fclose(f);
     free(png);
   }
   page_teardown();

@@ -431,12 +431,13 @@ static void rt_reflect_log(struct dvm *vm, const struct dvm_class *cls,
  * target and reporting only the method name turned every reflective failure
  * into the same contentless wrapper — including the one that took AppsFlyer's
  * <clinit> down, where nothing in the process could say what had failed. */
-static bool reflect_target_failed(struct dvm *vm, const char *what)
+static bool reflect_target_failed(struct dvm *vm, const char *cls,
+                                  const char *name, const char *sig)
 {
   const dvm_ref target = dvm_exception(vm);
   dvm_pin(vm, target);
   dvm_clear_exception(vm);
-  dvm__throw(vm, "java/lang/reflect/InvocationTargetException", "%s", what);
+  dvm__throw(vm, "java/lang/reflect/InvocationTargetException", "%s.%s%s", cls, name, sig);
   const dvm_ref ite = dvm_exception(vm);
   if (ite && target) {
     union dvm_value v = { .l = target };
@@ -448,22 +449,28 @@ static bool reflect_target_failed(struct dvm *vm, const char *what)
 static bool rm_invoke(struct dvm *vm, dvm_ref self, const union dvm_value *args,
                       int nargs, union dvm_value *out)
 {
-  union dvm_value ownerv = { 0 }, namev = { 0 }, ptypesv = { 0 };
+  union dvm_value ownerv = { 0 }, namev = { 0 }, ptypesv = { 0 }, sigv = { 0 };
   (void)(dvm_get_field)(vm, self, "owner", "Ljava/lang/Class;", &ownerv);
   (void)(dvm_get_field)(vm, self, "name", "Ljava/lang/String;", &namev);
   (void)(dvm_get_field)(vm, self, "paramTypes", "[Ljava/lang/Class;", &ptypesv);
+  (void)(dvm_get_field)(vm, self, "sig", "Ljava/lang/String;", &sigv);
   const char *name = dvm_string_utf8(vm, namev.l);
-  const bool is_static = (rt_get_int(vm, self, "access") & 0x0008) != 0;
+  const char *declared_sig = dvm_string_utf8(vm, sigv.l);
+  const uint32_t access = (uint32_t)rt_get_int(vm, self, "access");
+  const bool is_static = (access & DEX_ACC_STATIC) != 0;
 
   dvm_ref recv = ARG(0).l;
+  struct dvm_object *owner = dvm__obj(vm, ownerv.l);
+  struct dvm_class *declaring_class = owner ? owner->klass : NULL;
   struct dvm_class *cls = NULL;
   if (is_static) {
     /* Static Method.invoke(null, …) — and also invoke(SomeClass.class, …),
      * which some SDKs use.  The receiver is never the Class meta-object;
      * dispatch goes to the method's declaring class. */
-    struct dvm_object *co = dvm__obj(vm, ownerv.l);
-    cls = co ? co->klass : NULL;
+    cls = declaring_class;
     recv = 0;
+  } else if (access & DEX_ACC_PRIVATE) {
+    cls = declaring_class;
   } else if (recv) {
     /* Dispatch through the receiver's Java type.  A Class meta-object keeps
      * the represented type in object->klass, but its runtime type is still
@@ -472,10 +479,7 @@ static bool rm_invoke(struct dvm *vm, dvm_ref self, const union dvm_value *args,
      * unresolved call. */
     cls = dvm_object_class(vm, recv);
   }
-  if (!cls) {
-    struct dvm_object *co = dvm__obj(vm, ownerv.l);
-    cls = co ? co->klass : NULL;
-  }
+  if (!cls) cls = declaring_class;
   /* The trailing Object[] carries the arguments. */
   uint32_t slots[16];
   int n = 0;
@@ -491,7 +495,7 @@ static bool rm_invoke(struct dvm *vm, dvm_ref self, const union dvm_value *args,
   char prefix[256];
   int at = 0;
   prefix[at++] = '(';
-  bool have_types = ptypesv.l != 0;
+  bool have_types = !declared_sig && ptypesv.l != 0;
   uint32_t np = ptypesv.l ? dvm_array_length(vm, ptypesv.l) : 0;
   const dvm_ref *ptv = ptypesv.l ? dvm_array_data(vm, ptypesv.l) : NULL;
   char pdesc[16][64];
@@ -514,7 +518,14 @@ static bool rm_invoke(struct dvm *vm, dvm_ref self, const union dvm_value *args,
   }
 
   struct dvm_method *m = NULL;
-  if (cls && name && have_types) {
+  /* Enumeration and enclosing-method lookup supply the full JVM descriptor.
+   * Keep it through virtual dispatch so the first overload with this name
+   * cannot replace the reflected method. */
+  if (cls && name && declared_sig) {
+    m = dvm_find_method(vm, cls, name, declared_sig);
+    if (!m && declaring_class && cls != declaring_class)
+      m = dvm_find_method(vm, declaring_class, name, declared_sig);
+  } else if (cls && name && have_types) {
     size_t plen = strlen(prefix);
     for (struct dvm_class *k = cls; k && !m; k = k->super)
       for (int i = 0; i < k->nmethods; ++i)
@@ -525,20 +536,20 @@ static bool rm_invoke(struct dvm *vm, dvm_ref self, const union dvm_value *args,
           break;
         }
   }
-  if (!m) m = (cls && name) ? dvm_find_method(vm, cls, name, NULL) : NULL;
+  if (!m && !declared_sig && cls && name)
+    m = dvm_find_method(vm, cls, name, NULL);
   if (!m) {
-    /* No dex definition: hand it to the host stubs, the same way the
-     * interpreter does for a call into a host-backed class.  Reflection
-     * carries no descriptor, so synthesise one of the right arity. */
+    /* Host-backed classes go through the interpreter's external-call path.
+     * A name-only lookup needs a descriptor even without a dex definition. */
     if (!cls || !name) {
       dvm__throw(vm, "java/lang/reflect/InvocationTargetException", "%s",
                  name ? name : "?");
       return false;
     }
     char sig[320];
-    if (have_types) {
+    if (!declared_sig && have_types) {
       snprintf(sig, sizeof sig, "%sLjava/lang/Object;", prefix);
-    } else {
+    } else if (!declared_sig) {
       int k = 0;
       sig[k++] = '(';
       for (int i = 0; i < n && k < 280; ++i) {
@@ -549,14 +560,12 @@ static bool rm_invoke(struct dvm *vm, dvm_ref self, const union dvm_value *args,
       strcat(sig, ")Ljava/lang/Object;");
     }
     union dvm_value ret = { 0 };
-    if (!dvm__call_out(vm, cls, name, sig, is_static, false, recv, slots, n,
-                       &ret)) {
-      char what[256];
-      snprintf(what, sizeof what, "%s.%s%s", cls->name, name, sig);
-      return reflect_target_failed(vm, what);
-    }
+    const char *call_sig = declared_sig ? declared_sig : sig;
+    if (!dvm__call_out(vm, cls, name, call_sig, is_static, false, recv, slots, n,
+                       &ret))
+      return reflect_target_failed(vm, cls->name, name, call_sig);
     if (rt_reflect_trace())
-      rt_reflect_log(vm, cls, name, sig, slots, n, ret.l);
+      rt_reflect_log(vm, cls, name, call_sig, slots, n, ret.l);
     *out = ret;
     return true;
   }
@@ -595,13 +604,9 @@ static bool rm_invoke(struct dvm *vm, dvm_ref self, const union dvm_value *args,
   if (rt_reflect_trace())
     rt_reflect_log(vm, m->cls, m->name, m->sig, slots, n, 0);
   union dvm_value ret = { 0 };
-  if (!dvm_call(vm, m, recv, call_args, n, &ret)) {
-    char what[256];
-    snprintf(what, sizeof what, "%s.%s%s",
-             m->cls && m->cls->name ? m->cls->name : "?", m->name,
-             m->sig ? m->sig : "");
-    return reflect_target_failed(vm, what);
-  }
+  if (!dvm_call(vm, m, recv, call_args, n, &ret))
+    return reflect_target_failed(vm, m->cls && m->cls->name ? m->cls->name : "?",
+                                 m->name, m->sig ? m->sig : "");
   /* invoke() answers Object, so a primitive result comes back boxed. */
   dvm_ref boxed = 0;
   switch (m->ret_kind) {
@@ -1716,7 +1721,7 @@ static struct dvm_field *unsafe_field(struct dvm *vm, dvm_ref object, int64_t of
       (uint64_t)(offset - UNSAFE_OBJECT_HEADER) % sizeof(union dvm_value)) return NULL;
   uint64_t slot = (uint64_t)(offset - UNSAFE_OBJECT_HEADER) / sizeof(union dvm_value);
   struct dvm_class *cls = dvm_object_class(vm, object);
-  if (!cls || slot >= cls->islots) return NULL;
+  if (!cls || cls->islots <= 0 || slot >= (uint64_t)cls->islots) return NULL;
   for (struct dvm_class *c = cls; c; c = c->super)
     for (int i = 0; i < c->nifields; ++i)
       if (c->ifields[i].slot == slot) return &c->ifields[i];
@@ -2639,11 +2644,8 @@ static bool rc_newInstance(struct dvm *vm, dvm_ref self,
     rt_reflect_log(vm, cls, "<init>",
                    ctor && ctor->sig ? ctor->sig : "(?)", slots, n, 0);
   union dvm_value ret = { 0 };
-  if (ctor && !dvm_call(vm, ctor, o, call_args, n, &ret)) {
-    char what[256];
-    snprintf(what, sizeof what, "%s.<init>", cls->name);
-    return reflect_target_failed(vm, what);
-  }
+  if (ctor && !dvm_call(vm, ctor, o, call_args, n, &ret))
+    return reflect_target_failed(vm, cls->name, "<init>", "");
   RETL(o);
 }
 

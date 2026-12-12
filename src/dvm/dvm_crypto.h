@@ -1802,7 +1802,7 @@ static bool cipher_rsa(struct dvm *vm, int opmode, const char *pad,
   EVP_PKEY_free(pkey);
   if (!ok || !buf) {
     free(buf);
-    char what[128];
+    char what[160];
     snprintf(what, sizeof what, "RSA/%s %s failed", pad && *pad ? pad : "-",
              enc ? "encrypt" : "decrypt");
     return cipher_fail(vm, what);

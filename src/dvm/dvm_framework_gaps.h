@@ -4872,10 +4872,9 @@ static bool x_context_external_media_dirs(struct dvm *vm, dvm_ref self, const un
       snprintf(built, sizeof built, "%.*s/Android/media/%.*s", (int)(at - orig), orig,
                (int)(slash ? slash - pkg : (int)strlen(pkg)), pkg);
     } else snprintf(built, sizeof built, "%s-media", orig);    /* a host-backed external dir has no Android/data tree */
-    union dvm_value arg = { .l = dvm_new_string(vm, built) }, file = { 0 }, ign = { 0 };
+    union dvm_value arg = { .l = dvm_new_string(vm, built) }, ign = { 0 };
     dvm_ref f = dvm_new_object(vm, dvm_find_class(vm, "java/io/File"));
     if (!f || !am_vcall(vm, f, "<init>", "(Ljava/lang/String;)V", &arg, 1, &ign)) return false;
-    file.l = f;
     (void)am_vcall(vm, f, "mkdirs", "()Z", NULL, 0, &ign);
     ((dvm_ref *)dvm_array_data(vm, array))[0] = f;
   }

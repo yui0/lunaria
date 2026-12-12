@@ -10,7 +10,7 @@ z=zipfile.ZipFile(sys.argv[1])
 N=0x110000
 cats=('Cn','Lu','Ll','Lt','Lm','Lo','Mn','Me','Mc','Nd','Nl','No','Zs','Zl','Zp','Cc','Cf','Co','Cs','Pd','Ps','Pe','Pc','Po','Sm','Sc','Sk','So','Pi','Pf')
 category=bytearray(N); flags=bytearray(N); combining=bytearray(N)
-cases={}; decomps={}
+cases={}; title_cases={}; decomps={}
 def lines(name):
  for l in z.read(name).decode().splitlines():
   l=l.split('#')[0].strip()
@@ -27,7 +27,9 @@ for row in lines('UnicodeData.txt'):
  category[cp]=cat; combining[cp]=ccc
  upper=int(row[12],16) if row[12] else cp
  lower=int(row[13],16) if row[13] else cp
+ title=int(row[14],16) if row[14] else cp
  if (upper,lower)!=(cp,cp): cases[cp]=(upper,lower)
+ if title!=upper: title_cases[cp]=title
  if row[5]:
   seq=row[5].split(); compat=seq[0].startswith('<')
   if compat: seq=seq[1:]
@@ -56,6 +58,8 @@ out+=['{%#x,%#x,%d,%d,%d},'%r for r in ranges(lambda cp:(category[cp],flags[cp],
 out+=['{%#x,%#x,%d,%d,%d},'%(cp,cp,category[cp],flags[cp],combining[cp]) for cp in range(128)];out+=['};']
 out+=['static const struct uc_case { uint32_t cp,upper,lower; } uc_cases[]={']
 out+=['{%#x,%#x,%#x},'%(cp,*v) for cp,v in sorted(cases.items())];out+=['};']
+out+=['static const struct uc_title_case { uint32_t cp,title; } uc_title_cases[]={']
+out+=['{%#x,%#x},'%(cp,v) for cp,v in sorted(title_cases.items())];out+=['};']
 pool=[];rows=[]
 for cp,(compat,seq) in sorted(decomps.items()):
  rows.append((cp,len(pool),len(seq),int(compat)));pool+=seq

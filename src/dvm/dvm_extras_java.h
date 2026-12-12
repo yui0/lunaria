@@ -1504,9 +1504,6 @@ static bool lang_overflow(struct dvm *vm, const char *what)
 static int lang_cmp_i64(int64_t a, int64_t b) {
   return a < b ? -1 : a > b ? 1 : 0;
 }
-static int lang_cmp_u64(uint64_t a, uint64_t b) {
-  return a < b ? -1 : a > b ? 1 : 0;
-}
 
 /* ---- compare / hashCode on the small boxes --------------------------------- */
 

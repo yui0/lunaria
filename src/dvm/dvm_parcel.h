@@ -22,7 +22,7 @@ enum {
   PARCEL_VAL_LIST = 11, PARCEL_VAL_BYTEARRAY = 13, PARCEL_VAL_STRINGARRAY = 14,
   PARCEL_VAL_IBINDER = 15,
   PARCEL_VAL_PARCELABLEARRAY = 16, PARCEL_VAL_INTARRAY = 18,
-  PARCEL_VAL_LONGARRAY = 19, PARCEL_VAL_BYTE = 20
+  PARCEL_VAL_LONGARRAY = 19, PARCEL_VAL_BYTE = 20, PARCEL_VAL_SERIALIZABLE = 21
 };
 #define PARCEL_BUNDLE_MAGIC 0x4C444E42
 
@@ -1194,6 +1194,50 @@ static bool parcel_read_bundle(struct dvm *vm, dvm_ref self, struct rt_parcel *p
   return parcel_read_bundle_as(vm, self, p, out, "Landroid/os/Bundle;");
 }
 
+static bool parcel_write_serializable(struct dvm *vm, struct rt_parcel *p, dvm_ref value)
+{
+  if (!value) return parcel_put_string(vm, p, 0);
+  union dvm_value sink = {.l = dvm_new_object(vm, dvm_find_class(vm, "java/io/ByteArrayOutputStream"))};
+  if (!sink.l) return false;
+  dvm_pin(vm, sink.l);
+  dvm_ref stream = dvm_new_object(vm, dvm_find_class(vm, "java/io/ObjectOutputStream"));
+  dvm_pin(vm, stream);
+  union dvm_value ignored = {0};
+  const bool ok = stream && st_init(vm, sink.l, NULL, 0, &ignored) &&
+    oos_init(vm, stream, &sink, 1, &ignored) &&
+    object_stream_write(vm, stream, value, &ignored);
+  uint32_t size = 0;
+  const uint8_t *bytes = ok ? stream_content(vm, sink.l, &size) : NULL;
+  const bool written = bytes && parcel_write_class_name(vm, p, value) &&
+    parcel_put_i32(vm, p, (int32_t)size) && parcel_put(vm, p, bytes, size);
+  dvm_unpin(vm, stream);
+  dvm_unpin(vm, sink.l);
+  return written;
+}
+
+static bool parcel_read_serializable(struct dvm *vm, struct rt_parcel *p, dvm_ref *out)
+{
+  dvm_ref name = 0;
+  if (!parcel_take_string(vm, p, &name) && (p->failed || dvm_exception(vm))) return false;
+  *out = 0;
+  if (!name) return true;
+  bool invalid;
+  union dvm_value bytes = {.l = parcel_read_prim_array(vm, p, 'B', 0, &invalid)};
+  if (invalid || !bytes.l) return false;
+  dvm_pin(vm, bytes.l);
+  union dvm_value source = {.l = dvm_new_object(vm, dvm_find_class(vm, "java/io/ByteArrayInputStream"))};
+  dvm_pin(vm, source.l);
+  dvm_ref stream = dvm_new_object(vm, dvm_find_class(vm, "java/io/ObjectInputStream"));
+  dvm_pin(vm, stream);
+  union dvm_value ignored = {0}, value = {0};
+  const bool ok = source.l && stream && st_init_bytes(vm, source.l, &bytes, 1, &ignored) &&
+    ois_init(vm, stream, &source, 1, &ignored) && object_stream_read(vm, stream, &value);
+  *out = value.l;
+  dvm_unpin(vm, stream);
+  dvm_unpin(vm, source.l);
+  dvm_unpin(vm, bytes.l);
+  return ok;
+}
 
 static bool parcel_write_value_inner(struct dvm *vm, dvm_ref self, struct rt_parcel *p, dvm_ref v)
 {
@@ -1270,6 +1314,8 @@ static bool parcel_write_value_inner(struct dvm *vm, dvm_ref self, struct rt_par
              parcel_put_string(vm, p, s.l);
     }
   }
+  if (parcel_value_is(vm, v, "Ljava/io/Serializable;"))
+    return parcel_put_i32(vm, p, PARCEL_VAL_SERIALIZABLE) && parcel_write_serializable(vm, p, v);
   dvm__throw(vm, "java/lang/RuntimeException", "Parcel: unable to marshal value %s", cn);
   return false;
 }
@@ -1384,6 +1430,8 @@ static bool parcel_read_value_inner(struct dvm *vm, dvm_ref self, struct rt_parc
   }
   case PARCEL_VAL_PARCELABLEARRAY:
     return parcel_read_parcelable_array(vm, self, p, out);
+  case PARCEL_VAL_SERIALIZABLE:
+    return parcel_read_serializable(vm, p, out);
   case PARCEL_VAL_PARCELABLE: {
     dvm_ref name, creator;
     if (!parcel_take_string(vm, p, &name) && dvm_exception(vm)) return false;
@@ -1571,10 +1619,6 @@ static int binder_send_peer_fds(uint32_t peer,const void *bytes,size_t size,cons
       return rc;
     }
   return -ENOENT;
-}
-static int binder_send_peer(uint32_t peer,const void *bytes,size_t size)
-{
-  return binder_send_peer_fds(peer,bytes,size,NULL);
 }
 
 static void bput(uint8_t *p, uint32_t v) {
@@ -2291,7 +2335,7 @@ int dvm_service_pack(struct dvm *vm,uint32_t intent,int operation,void **bytes,s
   *bytes=NULL;
   *size=0;
   if(!intent || (operation<1 || operation>5))return -EINVAL;
-  union dvm_value parcel= {0},value= {0},ignored= {0};
+  union dvm_value parcel= {0},ignored= {0};
   if(!parcel_obtain(vm,0,NULL,0,&parcel))return -ENOMEM;
   dvm_pin(vm,parcel.l);
   dvm_pin(vm,intent);
@@ -2814,7 +2858,7 @@ static int binder_pick_worker(bool oneway)
 }
 static dvm_ref binder_worker(struct dvm *vm, int index)
 {
-  char name[16];
+  char name[24];
   snprintf(name, sizeof name, "Binder:%d", index + 1);
   return worker_handler(vm, name, &g_binder_workers[index]);
 }

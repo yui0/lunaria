@@ -27,6 +27,10 @@ int luna_uc_directionality(int32_t cp);
 int32_t luna_uc_numeric_value(int32_t cp);
 int32_t luna_uc_upper(int32_t cp);
 int32_t luna_uc_lower(int32_t cp);
+int32_t luna_uc_title(int32_t cp);
+/* Canonical BCP 47 spelling of a language tag. The caller frees the result.
+ * On invalid input, error is the byte index. SIZE_MAX indicates allocation failure. */
+char *luna_uc_language_tag(const char *tag, size_t *error);
 enum { LUNA_UC_ALPHABETIC, LUNA_UC_IDEOGRAPHIC, LUNA_UC_LOWERCASE, LUNA_UC_UPPERCASE, LUNA_UC_ALNUM };
 bool luna_uc_property(int32_t cp, int property);
 bool luna_uc_space(int32_t cp);

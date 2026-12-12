@@ -587,7 +587,9 @@ static size_t mac_resident_bytes(void *addr, size_t len)
     if (object != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), object);
     if (region >= end || !size) break;
     const mach_vm_address_t region_end = region + size;
-    if (region >= at && region_end <= end) {
+    /* TOP_INFO may sum a page in several copy-on-write shadow objects.
+     * Use the page query for those mappings, even for a full region. */
+    if (region >= at && region_end <= end && info.share_mode != SM_COW) {
       pages += (uint64_t)info.private_pages_resident + info.shared_pages_resident;
     } else {
       const mach_vm_address_t limit = region_end < end ? region_end : end;
@@ -598,8 +600,9 @@ static size_t mac_resident_bytes(void *addr, size_t len)
         const size_t count_pages = remaining < sizeof resident ? remaining : sizeof resident;
         if (!count_pages) break;
         const size_t bytes = count_pages * vm_page_size;
-        if (!luna_os_residency((void *)(uintptr_t)first, bytes, resident))
-          for (size_t i = 0; i < count_pages; ++i) pages += resident[i];
+        /* mach_vm_region already checked that this range is mapped. */
+        if (!mincore((const void *)(uintptr_t)first, bytes, (char *)resident))
+          for (size_t i = 0; i < count_pages; ++i) pages += resident[i] & 1u;
         first += bytes;
       }
     }
@@ -611,8 +614,20 @@ static size_t mac_resident_bytes(void *addr, size_t len)
 size_t luna_os_resident_bytes(const struct luna_resident_range *ranges, size_t count)
 {
   size_t total = 0;
-  for (size_t i = 0; i < count; ++i)
-    total += mac_resident_bytes(ranges[i].addr, ranges[i].len);
+  for (size_t i = 0; i < count;) {
+    const uintptr_t start = (uintptr_t)ranges[i].addr;
+    uintptr_t end = start + ranges[i++].len;
+    /* Rounding adjacent guest mappings to host pages can overlap on
+     * Apple Silicon. Query each covered host page once across the run. */
+    while (i < count) {
+      const uintptr_t next = (uintptr_t)ranges[i].addr;
+      if (next < start || next > end) break;
+      const uintptr_t next_end = next + ranges[i].len;
+      if (next_end > end) end = next_end;
+      ++i;
+    }
+    total += mac_resident_bytes((void *)start, (size_t)(end - start));
+  }
   return total;
 }
 

@@ -64,7 +64,7 @@ int lunaria_cdp_page_mouse(struct lunaria_cdp_page *page,
                            unsigned *request_id);
 /* action: 1 down, -1 move, 0 up, 2 cancel. */
 int lunaria_cdp_page_touch(struct lunaria_cdp_page *page,
-                           int x, int y, int action);
+                           double x, double y, int action);
 int lunaria_cdp_page_insert_text(struct lunaria_cdp_page *page,
                                  const char *text, unsigned *request_id);
 int lunaria_cdp_page_key(struct lunaria_cdp_page *page,
@@ -87,6 +87,7 @@ char *lunaria_cdp_page_receive(struct lunaria_cdp_page *page);
 int lunaria_cdp_json_string(const char *json, const char *key,
                             char *out, size_t capacity);
 int lunaria_cdp_json_integer(const char *json, const char *key, long *out);
+double lunaria_cdp_screencast_page_scale(const char *json);
 /* The raw JSON text of a field's value (owned), e.g. for a RemoteObject's
  * "value" handed on as JSON. */
 char *lunaria_cdp_json_raw(const char *json, const char *key);

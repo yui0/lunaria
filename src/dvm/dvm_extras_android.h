@@ -679,7 +679,10 @@ static bool x_default_interface(char *name, size_t size)
   if (!f) return false;
   char line[256];
   bool found = false;
-  (void)fgets(line, sizeof line, f);                   /* header */
+  if (!fgets(line, sizeof line, f)) {                  /* header */
+    fclose(f);
+    return false;
+  }
   while (fgets(line, sizeof line, f)) {
     char iface[32];
     unsigned long dest;
@@ -1260,11 +1263,8 @@ static int x_provider_serve(struct dvm *vm, uint32_t sender, uint32_t seq, const
       size_t psize = 0;
       if (operation == PQ_QUERY) {
         union dvm_value a[5] = { uri, { .l = pq_get_strings(vm, &r) }, {0}, {0}, {0} };
-        dvm_ref hold[3] = { a[1].l, 0, 0 };
         a[2].l = pq_get_string(vm, &r);
-        hold[1] = a[2].l;
         a[3].l = pq_get_strings(vm, &r);
-        hold[2] = a[3].l;
         a[4].l = pq_get_string(vm, &r);
         if (a[1].l) dvm_pin(vm, a[1].l);
         if (a[3].l) dvm_pin(vm, a[3].l);
@@ -3055,7 +3055,6 @@ static bool fn(struct dvm *vm, dvm_ref self, const union dvm_value *args, \
 NOTIFICATION_GETTER(notification_get_group, "group", "Ljava/lang/String;", RETL)
 NOTIFICATION_GETTER(notification_get_sort_key, "sortKey", "Ljava/lang/String;", RETL)
 NOTIFICATION_GETTER(notification_get_channel_id, "channelId", "Ljava/lang/String;", RETL)
-NOTIFICATION_GETTER(notification_get_category, "category", "Ljava/lang/String;", RETL)
 
 static bool notification_get_when(struct dvm *vm, dvm_ref self, const union dvm_value *args,
                                   int nargs, union dvm_value *out)

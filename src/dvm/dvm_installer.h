@@ -330,7 +330,11 @@ static bool session_open_write(struct dvm *vm, dvm_ref self, const union dvm_val
     return false;
   }
   char path[PATH_MAX];
-  snprintf(path, sizeof path, "%s/%s", s->dir, name);
+  const int length = snprintf(path, sizeof path, "%s/%s", s->dir, name);
+  if (length < 0 || (size_t)length >= sizeof path) {
+    dvm__throw(vm, "java/io/IOException", "Session file path is too long");
+    return false;
+  }
   struct dvm_class *fc = dvm__class_by_desc(vm, "Ljava/io/FileOutputStream;");
   struct dvm_method *ctor = fc ? dvm_find_method(vm, fc, "<init>", "(Ljava/lang/String;)V") : NULL;
   dvm_ref stream = fc ? dvm_new_object(vm, fc) : 0;
@@ -429,10 +433,12 @@ static bool session_commit(struct dvm *vm, dvm_ref self, const union dvm_value *
     install_each_file(s->dir, install_move_one, &move);
     if (move.base[0]) {
       char apk[PATH_MAX];
-      snprintf(apk, sizeof apk, "%s/%s", target, move.base);
-      (void)lunaria_android_package_install(s->package, 10000 + dvm_fnv1a(s->package) % 9000, apk);
-      status = INSTALL_STATUS_SUCCESS;
-      message = "INSTALL_SUCCEEDED";
+      const int length = snprintf(apk, sizeof apk, "%s/%s", target, move.base);
+      if (length >= 0 && (size_t)length < sizeof apk) {
+        (void)lunaria_android_package_install(s->package, 10000 + dvm_fnv1a(s->package) % 9000, apk);
+        status = INSTALL_STATUS_SUCCESS;
+        message = "INSTALL_SUCCEEDED";
+      } else message = "INSTALL_FAILED_INVALID_APK: APK path is too long";
     }
   }
   fprintf(stderr, "[installer] session %d: %s -> %s\n", s->id, s->package, message);

@@ -511,6 +511,9 @@ void arm_exec_dvm_thread_update(uint64_t token, const char *name, int runnable);
  * The low byte of token - 1 identifies its slot (0..255). */
 uint64_t arm_exec_jni_thread_token(void);
 int arm_exec_jni_thread_alive(uint64_t token);
+/* Create a JNI view into an existing direct buffer without taking ownership
+ * of the underlying native storage. */
+uint32_t arm_exec_direct_buffer_view(uint32_t source, uint64_t offset, uint64_t capacity);
 
 /* Java Looper.prepare* and the NDK ALooper for a thread are one looper on a
  * device.  Call when the bytecode VM binds a Looper to the current thread so

@@ -315,6 +315,13 @@ void dvm_webview_reload(void);
 const char *dvm_webview_engine(void);
 void dvm_webview_set_engine(const char *name);
 int dvm_webview_count(void);
+enum dvm_browser_screen {
+  DVM_BROWSER_SCREEN_NONE,
+  DVM_BROWSER_SCREEN_GAME,
+  DVM_BROWSER_SCREEN_WEBVIEW
+};
+enum dvm_browser_screen dvm_browser_screen(void);
+void dvm_browser_switch_screen(bool show_webview);
 /* One turn of the main thread's Looper — see dvm.c.  The frame pump calls it
  * so a Handler.postDelayed() callback runs near its due time instead of
  * waiting for the guest to call into Java. */

@@ -3569,10 +3569,6 @@ static bool image_set_drawable(struct dvm *vm, dvm_ref self,
     if (!view_request_layout(vm,self,NULL,0,out)) return false;
   }
   ui_invalidate_view(vm,self,NULL,0);
-  /* Built-in ImageViews publish the Drawable in the host document, whereas
-   * app onDraw overrides publish retained pixels. Re-emit either form without
-   * evicting unrelated View pictures. */
-  if (!g_ui_building && rt_get_int(vm,self,"attachedToWindow")) g_ui_pixels_only=false;
   if (dvm__env("LUNARIA_TRACE_DRAWABLE"))
     fprintf(stderr,"[image] view=%x drawable=%x intrinsic=%dx%d\n",self,drawable.l,
             dimensions[1][0],dimensions[1][1]);
@@ -4203,6 +4199,74 @@ static const struct rt_method rt_link_movement_method[] = {
   SM("getInstance", "()Landroid/text/method/MovementMethod;", movement_get_instance),
   M_END,
 };
+
+static bool qwerty_full_keyboard(struct dvm *vm, dvm_ref self,
+                                 const union dvm_value *args, int nargs,
+                                 union dvm_value *out)
+{
+  (void)self;
+  (void)args;
+  (void)nargs;
+  const char *desc = "Landroid/text/method/QwertyKeyListener;";
+  struct dvm_class *cls = dvm__builtin_method()->cls;
+  union dvm_value instance = {0};
+  if (!dvm_get_static(vm, cls, "sFullKeyboardInstance", desc, &instance)) return false;
+  if (!instance.l) {
+    instance.l = dvm_new_object(vm, cls);
+    if (!instance.l ||
+        !dvm_set_static(vm, cls, "sFullKeyboardInstance", desc, instance)) return false;
+  }
+  RETL(instance.l);
+}
+
+static bool qwerty_input_type(struct dvm *vm, dvm_ref self,
+                              const union dvm_value *args, int nargs,
+                              union dvm_value *out)
+{
+  (void)vm;
+  (void)self;
+  (void)args;
+  (void)nargs;
+  RETI(1);   /* TYPE_CLASS_TEXT */
+}
+
+static bool qwerty_key_down(struct dvm *vm, dvm_ref self,
+                            const union dvm_value *args, int nargs,
+                            union dvm_value *out)
+{
+  (void)self;
+  (void)nargs;
+  dvm_ref text = args[1].l;
+  union dvm_value key = {0}, ignored = {0};
+  if (!am_vcall(vm, args[3].l, "getUnicodeChar", "()I", NULL, 0, &key)) return false;
+  if (key.u == 0 || key.u > 0x10ffff || (key.u >= 0xd800 && key.u <= 0xdfff)) RETI(0);
+  int a, b;
+  if (!selection_position(vm, text, false, &a) || !selection_position(vm, text, true, &b))
+    return false;
+  if (a < 0 || b < 0) a = b = 0;
+  if (a > b) { int swap = a; a = b; b = swap; }
+  char utf8[4];
+  const size_t size = utf8_encode(utf8, key.u);
+  dvm_ref string = dvm_new_string_n(vm, utf8, size);
+  if (!string) return false;
+  union dvm_value replace[] = {{.i = a}, {.i = b}, {.l = string}};
+  if (!am_vcall(vm, text, "replace", "(IILjava/lang/CharSequence;)Landroid/text/Editable;",
+                replace, 3, &ignored)) return false;
+  const int end = a + (key.u > 0xffff ? 2 : 1);
+  if (!selection_assign(vm, text, end, end)) return false;
+  RETI(1);
+}
+
+static const struct rt_method rt_qwerty_key_listener[] = {
+  SM("getInstanceForFullKeyboard", "()Landroid/text/method/QwertyKeyListener;", qwerty_full_keyboard),
+  M("getInputType", "()I", qwerty_input_type),
+  M("onKeyDown", "(Landroid/view/View;Landroid/text/Editable;ILandroid/view/KeyEvent;)Z", qwerty_key_down),
+  M_END,
+};
+static const struct rt_field rt_qwerty_key_listener_sfields[] = {
+  { "sFullKeyboardInstance", "Landroid/text/method/QwertyKeyListener;" }, F_END
+};
+static const char *const rt_key_listener_ifaces[] = {"Landroid/text/method/KeyListener;", NULL};
 
 /* DigitsKeyListener.getInstance(accepted | sign, decimal): a KeyListener that
  * accepts only the listed characters; its input type is TYPE_CLASS_NUMBER. */
@@ -5578,10 +5642,10 @@ static uint32_t integer_plural_attr(const char *locale, int32_t quantity)
     if ((((n == 0) || (n == 1))) || (((n == 0)) && ((0 == 1)))) return 0x01000006u;
     break;
   case 5:
-    if ((((n >= 0 && n <= 1)))) return 0x01000006u;
+    if ((((n <= 1)))) return 0x01000006u;
     break;
   case 6:
-    if ((((n >= 0 && n <= 1))) || (((n >= 11 && n <= 99)))) return 0x01000006u;
+    if ((((n <= 1))) || (((n >= 11 && n <= 99)))) return 0x01000006u;
     break;
   case 7:
     if (n == 1) return 0x01000006u;
@@ -5631,7 +5695,7 @@ static uint32_t integer_plural_attr(const char *locale, int32_t quantity)
     if ((((0 == 0)) && !((n == 0)) && (((n % 1000000) == 0)) && ((0 == 0))) || (!((0 >= 0 && 0 <= 5)))) return 0x01000009u;
     break;
   case 20:
-    if ((((n >= 0 && n <= 1)))) return 0x01000006u;
+    if ((((n <= 1)))) return 0x01000006u;
     if ((((0 == 0)) && !((n == 0)) && (((n % 1000000) == 0)) && ((0 == 0))) || (!((0 >= 0 && 0 <= 5)))) return 0x01000009u;
     break;
   case 21:
@@ -5660,7 +5724,7 @@ static uint32_t integer_plural_attr(const char *locale, int32_t quantity)
   case 26:
     if ((((n == 1)) && ((0 == 0)))) return 0x01000006u;
     if ((((n == 2)) && ((0 == 0)))) return 0x01000007u;
-    if ((((0 == 0)) && !((n >= 0 && n <= 10)) && (((n % 10) == 0)))) return 0x01000009u;
+    if ((((0 == 0)) && !((n <= 10)) && (((n % 10) == 0)))) return 0x01000009u;
     break;
   case 27:
     if ((((n == 1)) && ((0 == 0)))) return 0x01000006u;
@@ -5670,7 +5734,7 @@ static uint32_t integer_plural_attr(const char *locale, int32_t quantity)
   case 28:
     if ((((n == 1)) && ((0 == 0)))) return 0x01000006u;
     if ((((0 == 0)) && (((n % 10) >= 2 && (n % 10) <= 4)) && !(((n % 100) >= 12 && (n % 100) <= 14)))) return 0x01000008u;
-    if ((((0 == 0)) && !((n == 1)) && (((n % 10) >= 0 && (n % 10) <= 1))) || (((0 == 0)) && (((n % 10) >= 5 && (n % 10) <= 9))) || (((0 == 0)) && (((n % 100) >= 12 && (n % 100) <= 14)))) return 0x01000009u;
+    if ((((0 == 0)) && !((n == 1)) && (((n % 10) <= 1))) || (((0 == 0)) && (((n % 10) >= 5 && (n % 10) <= 9))) || (((0 == 0)) && (((n % 100) >= 12 && (n % 100) <= 14)))) return 0x01000009u;
     break;
   case 29:
     if (((((n % 10) == 1)) && !(((n % 100) == 11)))) return 0x01000006u;
@@ -9620,7 +9684,7 @@ static struct svc_bind *svc_bind_entry(struct dvm *vm, struct svc_rec *r, dvm_re
   svc_call_void(vm, r->obj, "onBind", "(Landroid/content/Intent;)Landroid/os/IBinder;", &a, 1, &ret);
   if (getenv("LUNARIA_TRACE_SVC_BIND"))
     fprintf(stderr, "[svc-bind] %s onBind returned binder=v%u exception=%d nbinds=%d\n", r->cls->name,
-            (unsigned)ret.l, dvm_exception(vm) != NULL, r->nbinds);
+            (unsigned)ret.l, dvm_exception(vm) != 0, r->nbinds);
   struct svc_bind *e = &r->binds[r->nbinds++];
   e->binder = ret.l;
   e->intent = intent;
@@ -10507,11 +10571,10 @@ void dvm__activity_visible(struct dvm *vm, dvm_ref activity)
 static int act_launch_mode(const char *dotted_class)
 {
   const char *table = getenv("ANDROID_ACTIVITIES");
-  char want[512];
-  snprintf(want, sizeof want, "%s|", dotted_class);
+  const size_t class_len = strlen(dotted_class);
   for (const char *row = table; row && *row; ) {
     const char *eol = strchr(row, '\n');
-    if (!strncmp(row, want, strlen(want))) {
+    if (!strncmp(row, dotted_class, class_len) && row[class_len] == '|') {
       const char *f = row;
       for (int i = 0; i < 5 && f && (!eol || f < eol); ++i) { f = strchr(f, '|'); if (f) ++f; }
       return f && (!eol || f < eol) ? atoi(f) : 0;
@@ -10529,7 +10592,25 @@ static int act_launch_mode(const char *dotted_class)
  * Chrome does: a link or redirect to a scheme the browser cannot show (`intent:` URIs and
  * app schemes such as lineauth://) is an Intent for the app that declares it -- LINE
  * Login's redirect returns to the game that way.  One page at a time, like a Custom Tab. */
-static dvm_ref g_browser_dialog, g_browser_view, g_browser_caller;
+static dvm_ref g_browser_dialog;
+/* Keep the dialog identity with each request so a click for a closed
+ * browser cannot hide or raise its replacement. */
+static atomic_uint_fast64_t g_browser_screen, g_browser_screen_request;
+
+enum dvm_browser_screen dvm_browser_screen(void)
+{
+  uint64_t screen = atomic_load(&g_browser_screen);
+  if (!screen) return DVM_BROWSER_SCREEN_NONE;
+  return (screen & 1) ? DVM_BROWSER_SCREEN_WEBVIEW : DVM_BROWSER_SCREEN_GAME;
+}
+
+void dvm_browser_switch_screen(bool show_webview)
+{
+  uint64_t screen = atomic_load(&g_browser_screen);
+  if (!screen || (screen & 1) == show_webview) return;
+  atomic_store(&g_browser_screen_request, (screen & ~UINT64_C(1)) | show_webview);
+  dvm_pump_wake();
+}
 
 static bool browser_is_web_url(const char *u)
 {
@@ -10540,14 +10621,36 @@ static bool browser_is_web_url(const char *u)
 
 static void browser_close(struct dvm *vm)
 {
+  dvm_ref dialog = g_browser_dialog;
+  if (!dialog) return;
+  g_browser_dialog = 0;
+  atomic_store(&g_browser_screen, 0);
   union dvm_value ignored = { 0 };
-  if (g_browser_dialog) {
-    (void)am_vcall(vm, g_browser_dialog, "dismiss", "()V", NULL, 0, &ignored);
-    dvm_unpin(vm, g_browser_dialog);
+  (void)am_vcall(vm, dialog, "dismiss", "()V", NULL, 0, &ignored);
+  dvm_unpin(vm, dialog);
+}
+
+static bool browser_client_close(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                                  int nargs, union dvm_value *out)
+{
+  (void)args;
+  (void)nargs;
+  if (g_browser_dialog && g_browser_dialog == ui_obj(vm,self,"dialog","Landroid/app/Dialog;"))
+    browser_close(vm);
+  RETV();
+}
+
+static bool browser_client_dismissed(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                                      int nargs, union dvm_value *out)
+{
+  (void)nargs;
+  if (g_browser_dialog && g_browser_dialog == ARG(0).l) {
+    g_browser_dialog = 0;
+    atomic_store(&g_browser_screen, 0);
+    dvm_unpin(vm,ARG(0).l);
   }
-  if (g_browser_view) dvm_unpin(vm, g_browser_view);
-  if (g_browser_caller) dvm_unpin(vm, g_browser_caller);
-  g_browser_dialog = g_browser_view = g_browser_caller = 0;
+  dvm_ref view = ui_obj(vm,self,"view","Landroid/webkit/WebView;");
+  return !view || am_vcall(vm,view,"destroy","()V",NULL,0,out);
 }
 
 /* The Intent a non-web URL stands for.  "intent://host/path#Intent;scheme=s;package=p;S.k=v;end"
@@ -10618,7 +10721,8 @@ static bool act_start_common(struct dvm *vm, dvm_ref self, dvm_ref intent,
 static bool browser_client_override(struct dvm *vm, dvm_ref self, const union dvm_value *args,
                                     int nargs, union dvm_value *out)
 {
-  (void)self;
+  if (!g_browser_dialog || g_browser_dialog != ui_obj(vm,self,"dialog","Landroid/app/Dialog;"))
+    RETI(0);
   const char *url = NULL;
   union dvm_value text = { 0 };
   if (nargs >= 2 && args[1].l) {
@@ -10633,7 +10737,7 @@ static bool browser_client_override(struct dvm *vm, dvm_ref self, const union dv
   }
   if (!url || browser_is_web_url(url)) RETI(0);
   dvm_ref intent = browser_intent_for(vm, url);
-  dvm_ref caller = g_browser_caller;
+  dvm_ref caller = ui_obj(vm,self,"caller","Landroid/content/Context;");
   if (dvm__env("LUNARIA_WEB_TRACE")) fprintf(stderr, "[browser] %s -> an Intent for the app\n", url);
   if (intent && caller) {
     dvm_pin(vm, caller);
@@ -10652,8 +10756,42 @@ static bool browser_client_override(struct dvm *vm, dvm_ref self, const union dv
 static const struct rt_method rt_browser_client[] = {
   M("shouldOverrideUrlLoading", "(Landroid/webkit/WebView;Ljava/lang/String;)Z", browser_client_override),
   M("shouldOverrideUrlLoading", "(Landroid/webkit/WebView;Landroid/webkit/WebResourceRequest;)Z", browser_client_override),
+  M("onClick", "(Landroid/view/View;)V", browser_client_close),
+  M("onDismiss", "(Landroid/content/DialogInterface;)V", browser_client_dismissed),
   M_END,
 };
+
+static const struct rt_field rt_browser_client_fields[] = {
+  { "dialog", "Landroid/app/Dialog;" },
+  { "view", "Landroid/webkit/WebView;" },
+  { "caller", "Landroid/content/Context;" },
+  F_END,
+};
+
+static const char *const rt_browser_client_ifaces[] = {
+  "Landroid/view/View$OnClickListener;", "Landroid/content/DialogInterface$OnDismissListener;", NULL
+};
+
+static dvm_ref browser_new(struct dvm *vm, const char *desc, const char *sig,
+                           const union dvm_value *args, int nargs)
+{
+  struct dvm_class *cls = dvm__class_by_desc(vm, desc);
+  struct dvm_method *init = cls && sig ? dvm_find_method(vm, cls, "<init>", sig) : NULL;
+  dvm_ref object = cls ? dvm_new_object(vm, cls) : 0;
+  union dvm_value ignored = { 0 };
+  if (object && sig && (!init || !dvm_call(vm,init,object,args,nargs,&ignored))) return 0;
+  return object;
+}
+
+static bool browser_add_view(struct dvm *vm, dvm_ref root, dvm_ref view,
+                             int width, int height, float weight)
+{
+  union dvm_value layout[] = { {.i=width}, {.i=height}, {.f=weight} };
+  dvm_ref params = browser_new(vm,"Landroid/widget/LinearLayout$LayoutParams;","(IIF)V",layout,3);
+  union dvm_value child[] = { {.l=view}, {.l=params} }, ignored = { 0 };
+  return params && am_vcall(vm,root,"addView","(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V",
+                            child,2,&ignored);
+}
 
 /* ACTION_VIEW on a web URL that no installed app handles: show it. */
 static bool browser_show(struct dvm *vm, dvm_ref caller, dvm_ref intent)
@@ -10666,40 +10804,53 @@ static bool browser_show(struct dvm *vm, dvm_ref caller, dvm_ref intent)
   if (!browser_is_web_url(url) || !caller) return false;
   browser_close(vm);
 
-  struct dvm_class *wc = dvm__class_by_desc(vm, "Landroid/webkit/WebView;");
-  struct dvm_class *dc = dvm__class_by_desc(vm, "Landroid/app/Dialog;");
-  struct dvm_class *cc = dvm__class_by_desc(vm, "Llunaria/BrowserClient;");
-  struct dvm_class *lc = dvm__class_by_desc(vm, "Landroid/view/ViewGroup$LayoutParams;");
-  dvm_ref view = wc ? dvm_new_object(vm, wc) : 0, dialog = dc ? dvm_new_object(vm, dc) : 0;
-  dvm_ref client = cc ? dvm_new_object(vm, cc) : 0, params = lc ? dvm_new_object(vm, lc) : 0;
-  if (!view || !dialog || !client || !params) return false;
   union dvm_value ctx = { .l = caller };
-  struct dvm_method *init = dvm_find_method(vm, wc, "<init>", "(Landroid/content/Context;)V");
-  if (!init || !dvm_call(vm, init, view, &ctx, 1, &ignored)) return false;
-  init = dvm_find_method(vm, dc, "<init>", "(Landroid/content/Context;)V");
-  if (!init || !dvm_call(vm, init, dialog, &ctx, 1, &ignored)) return false;
+  const char *context_init = "(Landroid/content/Context;)V";
+  dvm_ref view = browser_new(vm,"Landroid/webkit/WebView;",context_init,&ctx,1);
+  dvm_ref dialog = browser_new(vm,"Landroid/app/Dialog;",context_init,&ctx,1);
+  dvm_ref root = browser_new(vm,"Landroid/widget/LinearLayout;",context_init,&ctx,1);
+  dvm_ref close = browser_new(vm,"Landroid/widget/Button;",context_init,&ctx,1);
+  dvm_ref client = browser_new(vm,"Llunaria/BrowserClient;",NULL,NULL,0);
   union dvm_value wh[2] = { { .i = -1 }, { .i = -1 } };
-  init = dvm_find_method(vm, lc, "<init>", "(II)V");
-  if (init) (void)dvm_call(vm, init, params, wh, 2, &ignored);
-  dvm_pin(vm, view);
-  dvm_pin(vm, dialog);
-  dvm_pin(vm, caller);
-  g_browser_view = view;
-  g_browser_dialog = dialog;
-  g_browser_caller = caller;
+  dvm_ref params = browser_new(vm,"Landroid/view/ViewGroup$LayoutParams;","(II)V",wh,2);
+  if (!view || !dialog || !root || !close || !client || !params) return false;
+
+  union dvm_value vertical = { .i = 1 }, label = { .l = dvm_new_string(vm,"×") },
+                  description = { .l = dvm_new_string(vm,"Close browser") },
+                  size = { .f = 16 }, background = { .i = (int32_t)0xfff1f3f4u },
+                  cl = { .l = client };
+  float density = device_density_dpi() / 160.f;
+  int button_width = (int)(48.f * density + 0.5f);
+  int toolbar_height = (int)(32.f * density + 0.5f);
+  if (!am_vcall(vm,root,"setOrientation","(I)V",&vertical,1,&ignored) ||
+      !am_vcall(vm,root,"setBackgroundColor","(I)V",&background,1,&ignored) ||
+      !am_vcall(vm,close,"setText","(Ljava/lang/CharSequence;)V",&label,1,&ignored) ||
+      !am_vcall(vm,close,"setTextSize","(F)V",&size,1,&ignored) ||
+      !am_vcall(vm,close,"setContentDescription","(Ljava/lang/CharSequence;)V",&description,1,&ignored) ||
+      !am_vcall(vm,close,"setOnClickListener","(Landroid/view/View$OnClickListener;)V",&cl,1,&ignored) ||
+      !browser_add_view(vm,root,close,button_width,toolbar_height,0) ||
+      !browser_add_view(vm,root,view,-1,0,1)) return false;
+
+  (void)(dvm_set_field)(vm,client,"dialog","Landroid/app/Dialog;",(union dvm_value){.l=dialog});
+  (void)(dvm_set_field)(vm,client,"view","Landroid/webkit/WebView;",(union dvm_value){.l=view});
+  (void)(dvm_set_field)(vm,client,"caller","Landroid/content/Context;",ctx);
+  if (!am_vcall(vm,dialog,"setOnDismissListener","(Landroid/content/DialogInterface$OnDismissListener;)V",&cl,1,&ignored))
+    return false;
   union dvm_value settings = { 0 }, on = { .i = 1 };
   if (am_vcall(vm, view, "getSettings", "()Landroid/webkit/WebSettings;", NULL, 0, &settings) && settings.l) {
     (void)am_vcall(vm, settings.l, "setJavaScriptEnabled", "(Z)V", &on, 1, &ignored);
     (void)am_vcall(vm, settings.l, "setDomStorageEnabled", "(Z)V", &on, 1, &ignored);
   }
-  union dvm_value cl = { .l = client };
-  (void)am_vcall(vm, view, "setWebViewClient", "(Landroid/webkit/WebViewClient;)V", &cl, 1, &ignored);
-  union dvm_value cv[2] = { { .l = view }, { .l = params } };
-  (void)am_vcall(vm, dialog, "setContentView", "(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V", cv, 2, &ignored);
-  (void)am_vcall(vm, dialog, "show", "()V", NULL, 0, &ignored);
+  union dvm_value cv[2] = { { .l = root }, { .l = params } };
+  if (!am_vcall(vm,view,"setWebViewClient","(Landroid/webkit/WebViewClient;)V",&cl,1,&ignored) ||
+      !am_vcall(vm,dialog,"setContentView","(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V",cv,2,&ignored) ||
+      !am_vcall(vm,dialog,"show","()V",NULL,0,&ignored)) return false;
+  dvm_pin(vm, dialog);
+  g_browser_dialog = dialog;
+  atomic_store(&g_browser_screen, ((uint64_t)dialog << 1) | 1);
   union dvm_value u = { .l = text.l };
-  (void)am_vcall(vm, view, "loadUrl", "(Ljava/lang/String;)V", &u, 1, &ignored);
-  fprintf(stderr, "[browser] showing %s\n", url);
+  if (!am_vcall(vm,view,"loadUrl","(Ljava/lang/String;)V",&u,1,&ignored)) return false;
+  fprintf(stderr, "[browser] opened view=%u\n", (unsigned)view);
   return true;
 }
 
@@ -10723,12 +10874,22 @@ static bool browser_open(struct dvm *vm, dvm_ref caller, dvm_ref intent)
 }
 static void browser_flush(struct dvm *vm)
 {
-  if (!g_browser_pending_intent) return;
-  dvm_ref intent = g_browser_pending_intent, caller = g_browser_pending_caller;
-  g_browser_pending_intent = g_browser_pending_caller = 0;
-  if (!browser_show(vm, caller, intent) && dvm_exception(vm)) dvm_clear_exception(vm);
-  dvm_unpin(vm, intent);
-  dvm_unpin(vm, caller);
+  if (g_browser_pending_intent) {
+    dvm_ref intent = g_browser_pending_intent, caller = g_browser_pending_caller;
+    g_browser_pending_intent = g_browser_pending_caller = 0;
+    if (!browser_show(vm, caller, intent) && dvm_exception(vm)) dvm_clear_exception(vm);
+    dvm_unpin(vm, intent);
+    dvm_unpin(vm, caller);
+  }
+  if (!atomic_load(&g_browser_screen_request)) return;
+  uint64_t request = atomic_exchange(&g_browser_screen_request, 0);
+  uint64_t screen = atomic_load(&g_browser_screen);
+  if (!screen || (request >> 1) != (screen >> 1) || request == screen) return;
+  /* Dialog.hide() detaches the window and returns input focus to the game.
+   * Its WebView and browser session stay alive until the dialog is dismissed. */
+  union dvm_value ignored = { 0 };
+  if (am_vcall(vm,g_browser_dialog,(request & 1) ? "show" : "hide","()V",NULL,0,&ignored))
+    atomic_store(&g_browser_screen, request);
 }
 
 static void act_trace_intent(struct dvm *vm, dvm_ref intent, struct dvm_class *cls, bool resolved)
@@ -11942,15 +12103,8 @@ static bool act_back_pressed(struct dvm *vm,dvm_ref self,const union dvm_value *
   return finish && dvm_call(vm,finish,self,NULL,0,out);
 }
 
-/* Activity.dispatchKeyEvent(): the event reaches onKeyDown() / onKeyUp(), which
- * an application overrides.  The defaults are the Back key: tracked while it is
- * down, and onBackPressed() once it comes up uncancelled. */
-/* KeyEvent.DispatcherState: a key that started tracking on DOWN is marked
- * tracking on its UP, which is a different KeyEvent object.  Only one key is
- * down at a time on the host's keyboard path, so one slot is the state. */
-static int32_t g_key_tracked = -1;
-
-static bool act_dispatch_key_event(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
+/* KeyEvent.DispatcherState keeps the tracked key with its window. */
+static bool window_dispatch_key_callback(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
   enum { FLAG_TRACKING = 0x200, FLAG_START_TRACKING = 0x40000000 };
   (void)nargs;
@@ -11965,8 +12119,10 @@ static bool act_dispatch_key_event(struct dvm *vm,dvm_ref self,const union dvm_v
   (void)(dvm_get_field)(vm,event,"repeat","I",&repeat);
   (void)(dvm_get_field)(vm,event,"flags","I",&flags);
   if(action.i!=0 && action.i!=1) RETI(0);
-  if(action.i==1 && g_key_tracked==code.i) {
-    g_key_tracked=-1;
+  dvm_ref window=ui_obj(vm,self,"window","Landroid/view/Window;");
+  int tracked=window ? rt_get_int(vm,window,"trackedKey") : 0;
+  if(action.i==1 && tracked && tracked-1==code.i) {
+    rt_set_int(vm,window,"trackedKey",0);
     flags.i|=FLAG_TRACKING;
     (void)(dvm_set_field)(vm,event,"flags","I",flags);
   }
@@ -11974,7 +12130,8 @@ static bool act_dispatch_key_event(struct dvm *vm,dvm_ref self,const union dvm_v
   if(!am_vcall(vm,self,action.i ? "onKeyUp" : "onKeyDown","(ILandroid/view/KeyEvent;)Z",key,2,out)) return false;
   if(action.i==0 && out->i) {
     (void)(dvm_get_field)(vm,event,"flags","I",&flags);
-    if(repeat.i==0 && (flags.i&FLAG_START_TRACKING)) g_key_tracked=code.i;
+    if(window && repeat.i==0 && (flags.i&FLAG_START_TRACKING) && code.i>=0 && code.i<INT32_MAX)
+      rt_set_int(vm,window,"trackedKey",code.i+1);
   }
   return true;
 }
@@ -12008,7 +12165,7 @@ static bool act_key_false(struct dvm *vm,dvm_ref self,const union dvm_value *arg
 }
 
 static const struct rt_method rt_activity[] = {
-  M("dispatchKeyEvent", "(Landroid/view/KeyEvent;)Z", act_dispatch_key_event),
+  M("dispatchKeyEvent", "(Landroid/view/KeyEvent;)Z", window_dispatch_key_callback),
   M("onKeyDown", "(ILandroid/view/KeyEvent;)Z", act_on_key_down),
   M("onKeyUp", "(ILandroid/view/KeyEvent;)Z", act_on_key_up),
   M("onKeyLongPress", "(ILandroid/view/KeyEvent;)Z", act_key_false),
@@ -16483,7 +16640,7 @@ static void ui_emit_drawables(struct dvm *vm, struct ui_buf *css, dvm_ref view,
 static const char *ui_capture_custom_view(struct dvm *vm,dvm_ref view);
 struct ui_node;
 static bool ui_view_to_root(struct dvm *vm,dvm_ref view,float *ox,float *oy);
-static void ui_captured_add(struct dvm *vm, dvm_ref view, const char *key, const struct ui_node *n);
+static void ui_captured_add(struct dvm *vm, dvm_ref view, const char *key);
 static void ui_emit_view(struct dvm *vm, struct ui_buf *b, struct ui_buf *css,
                          dvm_ref view, int parent_orientation, unsigned depth);
 static bool ui_is_clickable(struct dvm *vm, dvm_ref view);
@@ -17178,6 +17335,7 @@ static const struct rt_method rt_text_layout[] = {
   SM("getDesiredWidth","(Ljava/lang/CharSequence;IILandroid/text/TextPaint;Landroid/text/TextDirectionHeuristic;)F",layout_desired_width),
   SM("getDesiredWidthWithLimit","(Ljava/lang/CharSequence;IILandroid/text/TextPaint;Landroid/text/TextDirectionHeuristic;F)F",layout_desired_width),
   M("draw","(Landroid/graphics/Canvas;)V",layout_draw),
+  M("draw","(Landroid/graphics/Canvas;Landroid/graphics/Path;Landroid/graphics/Paint;I)V",layout_draw),
   M("getPaint","()Landroid/text/TextPaint;",layout_property),
   M("getAlignment","()Landroid/text/Layout$Alignment;",layout_property),
   M("getLineStart","(I)I",layout_line_position),M("getLineEnd","(I)I",layout_line_position),
@@ -17236,7 +17394,6 @@ static void ui_measure_leaf(struct dvm *vm, dvm_ref view, struct ui_ms ws,
   ui_pad(vm, view, pad);
   const bool is_text = ui_is_a(vm, view, "android/widget/TextView");
   const bool is_button = ui_is_a(vm, view, "android/widget/Button");
-  const bool is_edit = ui_is_a(vm, view, "android/widget/EditText");
   int32_t want_w = pad[0] + pad[2], want_h = pad[1] + pad[3];
   if (is_text) {
     float tw = 0.f;
@@ -18379,8 +18536,6 @@ static bool view_frame_api(struct dvm *vm,dvm_ref self,const union dvm_value *ar
     node->w=new_w;
     node->h=new_h;
   }
-  /* Bounds are host document geometry as well as retained View pixels. */
-  if(!g_ui_building && rt_get_int(vm,self,"attachedToWindow")) g_ui_pixels_only=false;
   if(new_w!=old_w || new_h!=old_h) {
     union dvm_value size[]= {{.i=new_w},{.i=new_h},{.i=old_w},{.i=old_h}},ignored= {0};
     if(!am_vcall(vm,self,"onSizeChanged","(IIII)V",size,4,&ignored)) return false;
@@ -18478,7 +18633,7 @@ static void ui_emit_view_inner(struct dvm *vm, struct ui_buf *b, struct ui_buf *
 
   const char *raster=ui_capture_custom_view(vm,view);
   if (dvm_exception(vm)) return;
-  if (raster) ui_captured_add(vm, view, raster, n);
+  if (raster) ui_captured_add(vm, view, raster);
   const char *simple = ui_class_simple_name(vm, view);
   const bool is_compound = ui_is_a(vm, view, "android/widget/CompoundButton");
   const bool is_scroll = ui_is_a(vm, view, "android/widget/ScrollView") ||
@@ -18644,17 +18799,15 @@ static int g_ui_nwindows;
 static bool g_ui_dirty;
 
 static bool g_ui_building;
+static bool g_ui_repainting;
+static dvm_ref g_ui_active_capture;
 
-/* The views whose picture the last full rebuild captured into a raster (video
- * surfaces, shimmer placeholders, custom-drawn views), with where they sit.  A
- * rebuild whose only cause is that some of them were repainted needs no new
- * document: the rasters are redrawn and nothing else is touched. */
+/* The pictures published by the last full traversal. Pixel changes owned by
+ * these views can update the existing document's images in place. */
 #define UI_CAPTURED_MAX 96
 static struct ui_captured {
   dvm_ref view;
   char key[64];
-  float x, y;
-  int w, h;
 } g_ui_captured[UI_CAPTURED_MAX];
 static int g_ui_ncaptured;
 static bool g_ui_captured_complete;     /* the list holds every captured view of the last document */
@@ -18664,17 +18817,9 @@ static void ui_captured_clear(struct dvm *vm)
   g_ui_ncaptured = 0;
   g_ui_captured_complete = true;
 }
-static void ui_captured_add(struct dvm *vm, dvm_ref view, const char *key, const struct ui_node *n)
+static void ui_captured_add(struct dvm *vm, dvm_ref view, const char *key)
 {
-  float ox = 0, oy = 0;
-  if (g_ui_ncaptured >= UI_CAPTURED_MAX || !key || strlen(key) >= sizeof g_ui_captured[0].key ||
-      !ui_view_to_root(vm, view, &ox, &oy)) {
-    if (dvm__env("LUNARIA_TRACE_REBUILD")) {
-      static int said;
-      if (said++ < 12)
-        fprintf(stderr, "[captured-incomplete] ncaptured=%d key=%s keylen=%zu to_root=%d\n", g_ui_ncaptured,
-                key ? key : "-", key ? strlen(key) : 0, (int)(key != NULL));
-    }
+  if (g_ui_ncaptured >= UI_CAPTURED_MAX || strlen(key) >= sizeof g_ui_captured[0].key) {
     g_ui_captured_complete = false;
     return;
   }
@@ -18682,19 +18827,12 @@ static void ui_captured_add(struct dvm *vm, dvm_ref view, const char *key, const
   c->view = view;
   dvm_pin(vm, view);
   strcpy(c->key, key);
-  c->x = ox;
-  c->y = oy;
-  c->w = n->w;
-  c->h = n->h;
 }
-static bool ui_damage_inside_captured(void)
+static bool ui_has_capture(dvm_ref view)
 {
-  if (!g_ui_damage.any || g_ui_damage.full) return false;   /* (nothing damaged is handled by the caller) */
-  for (int i = 0; i < g_ui_ncaptured; ++i) {
-    const struct ui_captured *c = &g_ui_captured[i];
-    if ((float)g_ui_damage.l >= c->x && (float)g_ui_damage.t >= c->y &&
-        (float)g_ui_damage.r <= c->x + (float)c->w && (float)g_ui_damage.b <= c->y + (float)c->h) return true;
-  }
+  if (view == g_ui_active_capture) return true;
+  for (int i = 0; i < g_ui_ncaptured; ++i)
+    if (view == g_ui_captured[i].view) return true;
   return false;
 }
 static const char *ui_capture_custom_view(struct dvm *vm,dvm_ref view);
@@ -18706,6 +18844,7 @@ static bool ui_compute_scroll(struct dvm *vm,dvm_ref view,unsigned depth);
 static bool ui_rebuild_pixels(struct dvm *vm)
 {
   g_ui_building = true;
+  g_ui_repainting = true;
   g_ui_frame_damage = g_ui_damage;
   g_ui_damage = (struct ui_damage) {
     0
@@ -18718,7 +18857,7 @@ static bool ui_rebuild_pixels(struct dvm *vm)
     dvm_ref content = ui_presented_window_content(vm, g_ui_windows[i]);
     if (content && !ui_compute_scroll(vm, content, 0)) ok = false;
   }
-  for (int i = 0; ok && i < g_ui_ncaptured; ++i) {
+  for (int i = 0; ok && !g_ui_document_dirty && i < g_ui_ncaptured; ++i) {
     if (!dvm__obj(vm, g_ui_captured[i].view)) {
       ok = false;
       break;
@@ -18726,6 +18865,8 @@ static bool ui_rebuild_pixels(struct dvm *vm)
     const char *key = ui_capture_custom_view(vm, g_ui_captured[i].view);
     if (dvm_exception(vm) || !key || strcmp(key, g_ui_captured[i].key)) ok = false;
   }
+  ok = ok && !g_ui_document_dirty;
+  g_ui_repainting = false;
   g_ui_building = false;
   if (!ok) {
     if (dvm_exception(vm)) dvm_clear_exception(vm);
@@ -19124,6 +19265,8 @@ static void ui_rebuild(struct dvm *vm)
     }
   }
   g_ui_dirty = false;
+  const bool document_dirty = g_ui_document_dirty;
+  g_ui_document_dirty = false;
   if (!g_ui_nwindows) {
     luna_overlay_set_document(NULL, NULL);
     return;
@@ -19145,28 +19288,18 @@ static void ui_rebuild(struct dvm *vm)
     luna_overlay_set_document(NULL, NULL);
     return;
   }
-  const bool pixels_only = g_ui_pixels_only;
-  g_ui_pixels_only = false;
   if (dvm__env("LUNARIA_TRACE_REBUILD")) {
-    static unsigned long n[8];
+    static unsigned long n[6];
     static time_t last;
     ++n[0];
-    if (!pixels_only) ++n[1];
+    if (document_dirty) ++n[1];
     if (g_ui_measure_dirty) ++n[2];
     if (!g_ui_captured_complete) ++n[3];
     if (!g_ui_ncaptured) ++n[4];
     if (g_ui_damage.full) ++n[5];
-    if (pixels_only && !g_ui_damage.full && !ui_damage_inside_captured()) ++n[6];
-    { static int shown;
-      if (pixels_only && !ui_damage_inside_captured() && shown++ < 6) {
-        fprintf(stderr, "[rebuild] damage %d,%d..%d,%d any=%d full=%d; captured:", g_ui_damage.l, g_ui_damage.t, g_ui_damage.r, g_ui_damage.b, g_ui_damage.any, g_ui_damage.full);
-        for (int i = 0; i < g_ui_ncaptured && i < 8; ++i) fprintf(stderr, " [%g,%g %dx%d]", g_ui_captured[i].x, g_ui_captured[i].y, g_ui_captured[i].w, g_ui_captured[i].h);
-        fputc('\n', stderr);
-      }
-    }
     time_t now = time(NULL);
     if (now != last) {
-      fprintf(stderr, "[rebuild] %lu rebuilds: not-pixels-only %lu, measure %lu, incomplete %lu, no-captured %lu, full-damage %lu, damage-outside %lu\n", n[0], n[1], n[2], n[3], n[4], n[5], n[6]);
+      fprintf(stderr, "[rebuild] %lu rebuilds: document %lu, measure %lu, incomplete %lu, no-captured %lu, full-damage %lu\n", n[0], n[1], n[2], n[3], n[4], n[5]);
       memset(n, 0, sizeof n);
       last = now;
     }
@@ -19174,8 +19307,7 @@ static void ui_rebuild(struct dvm *vm)
   {
     static int tm = -1;
     if (tm < 0) tm = dvm__env("LUNARIA_TRACE_REBUILD") != NULL;
-    if (pixels_only && !g_ui_measure_dirty && g_ui_captured_complete && g_ui_ncaptured &&
-        (!g_ui_damage.any || ui_damage_inside_captured()) && !g_ui_damage.full) {
+    if (!document_dirty && !g_ui_measure_dirty && g_ui_captured_complete && g_ui_ncaptured) {
       struct timespec t0, t1;
       if (tm) clock_gettime(CLOCK_MONOTONIC, &t0);
       const bool did = ui_rebuild_pixels(vm);
@@ -19196,6 +19328,7 @@ static void ui_rebuild(struct dvm *vm)
         }
       }
       if (did) return;
+      g_ui_document_dirty = false;
     }
   }
   ui_captured_clear(vm);
@@ -19477,8 +19610,7 @@ static bool view_perform_click(struct dvm *vm, dvm_ref self,
  * watches.  Without the guard the rebuild would mark itself stale for ever. */
 static void ui_mark_dirty(void)
 {
-  if (g_ui_nwindows && !g_ui_building) {
-    if (!g_ui_dirty) g_ui_pixels_only = true;   /* a rectangle repaint, until something says more */
+  if (g_ui_nwindows && (!g_ui_building || g_ui_repainting)) {
     g_ui_dirty = true;
     if (g_ui_vm) (void)ui_schedule_traversal(g_ui_vm);
   }
@@ -19500,10 +19632,10 @@ static void ui_invalidate(void)
   /* Unscoped framework setters may change any captured View. Even while
    * building, their old pictures must not become reusable. */
   ++g_ui_draw_epoch;
-  if (g_ui_nwindows && !g_ui_building) {
+  if (g_ui_nwindows && (!g_ui_building || g_ui_repainting)) {
     ui_damage_full();
     g_ui_dirty = true;
-    g_ui_pixels_only = false;
+    g_ui_document_dirty = true;
     if (g_ui_vm) (void)ui_schedule_traversal(g_ui_vm);
   }
 }
@@ -19535,7 +19667,7 @@ static void ui_layout_changed(void)
     }
   }
   ++g_ui_measure_epoch;
-  if (g_ui_building) return;
+  if (g_ui_building && !g_ui_repainting) return;
   g_ui_measure_dirty = true;
   ui_invalidate();
 }
@@ -19623,9 +19755,9 @@ static void ui_view_layout_changed_at(struct dvm *vm,dvm_ref view,const char *si
     view=ui_obj(vm,view,"parent","Landroid/view/ViewParent;");
   }
   ui_invalidate_view(vm,requested,NULL,0);
-  if(g_ui_building || !rt_get_int(vm,requested,"attachedToWindow")) return;
+  if((g_ui_building && !g_ui_repainting) || !rt_get_int(vm,requested,"attachedToWindow")) return;
   g_ui_measure_dirty=true;
-  g_ui_pixels_only=false;
+  g_ui_document_dirty=true;
   ui_damage_full();
 }
 
@@ -19637,7 +19769,7 @@ static void ui_window_shown(struct dvm *vm, dvm_ref window)
   g_ui_measure_dirty = true;
   for (int i = 0; i < g_ui_nwindows; ++i)
     if (g_ui_windows[i] == window) {
-      g_ui_dirty = true, g_ui_pixels_only = false;
+      g_ui_dirty = true, g_ui_document_dirty = true;
       return;
     }
   if (g_ui_nwindows >= UI_MAX_WINDOWS) return;
@@ -19650,7 +19782,7 @@ static void ui_window_shown(struct dvm *vm, dvm_ref window)
   g_ui_windows[g_ui_nwindows++] = window;
   fprintf(stderr, "[ui] window %u shown (%d up)\n", (unsigned)window,
           g_ui_nwindows);
-  g_ui_dirty = true, g_ui_pixels_only = false;
+  g_ui_dirty = true, g_ui_document_dirty = true;
 }
 
 static void ui_window_hidden(struct dvm *vm, dvm_ref window)
@@ -19667,7 +19799,7 @@ static void ui_window_hidden(struct dvm *vm, dvm_ref window)
     dvm_unpin(vm, window);
     fprintf(stderr, "[ui] window %u hidden (%d up)\n", (unsigned)window,
             g_ui_nwindows);
-    g_ui_dirty = true, g_ui_pixels_only = false;
+    g_ui_dirty = true, g_ui_document_dirty = true;
     return;
   }
 }

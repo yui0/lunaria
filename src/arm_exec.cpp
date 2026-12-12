@@ -4433,13 +4433,23 @@ static bool a64_unsafe_excl(void) {
  * by at most one ulp in the rare case the product's low bits matter.  Code that
  * needs the exact fused value (an error-free transformation) can say so with
  * LUNARIA_FMA=exact; LUNARIA_FMA=fast forces the quick form on any host. */
+#if defined(__x86_64__) || defined(__i386__)
+#include <cpuid.h>
+/* __builtin_cpu_supports needs __cpu_model from libgcc/compiler-rt, which the
+ * macOS cross link (ld64.lld, no compiler-rt) lacks; ask CPUID directly. */
+static bool host_has_fma3(void) {
+  unsigned a, b, c, d;
+  if (!__get_cpuid(1, &a, &b, &c, &d)) return false;
+  return (c & (1u << 12)) && (c & (1u << 27)) && (c & (1u << 28));  /* FMA, OSXSAVE, AVX */
+}
+#endif
 static bool a64_unfuse_fma(void) {
   static const bool on = [] {
     const char *e = LUNARIA_ENV("LUNARIA_FMA");
     if (e && luna_streq(e, "exact")) return false;
     bool want = e && luna_streq(e, "fast");
 #if defined(__x86_64__) || defined(__i386__)
-    if (!want && !__builtin_cpu_supports("fma")) want = true;
+    if (!want && !host_has_fma3()) want = true;
 #endif
     if (want)
       fprintf(stderr, "[jit] fused multiply-add emitted unfused (host has no FMA3 "
@@ -10435,6 +10445,10 @@ static uint32_t dvm_native_stack(ArmExecCtx &ctx)
   if (!g_dvm_guest_tid || g_dvm_guest_tid >= 4096) return 0;
   auto &stack = g_dvm_native_stacks[g_dvm_guest_tid];
   if (stack.base) return stack.base;
+  /* Java threads can enter A64 JNI concurrently. Allocate under the same
+   * lock as pthread creation and stack recycling, or two native calls can
+   * pop the same stack and overwrite each other's return addresses. */
+  arm_lock_acquire();
   auto &pool = g_thread_stack_free[CB_STACK_SIZE];
   if (!pool.empty()) {
     stack.base = pool.back();
@@ -10443,12 +10457,15 @@ static uint32_t dvm_native_stack(ArmExecCtx &ctx)
     stack.base = g_thread_stack_next;
     g_thread_stack_next += CB_STACK_SIZE;
   }
-  if (!stack.base) return 0;
-  stack.size = CB_STACK_SIZE;
-  thread_stack_map(ctx, stack.base, stack.size);
-  if (!ctx.is_arm64) ctx.mem.map(stack.base, stack.size);
-  guest_pthread_refresh(ctx, g_dvm_guest_tid);
-  return stack.base;
+  const uint32_t base = stack.base;
+  if (base) {
+    stack.size = CB_STACK_SIZE;
+    thread_stack_map(ctx, base, stack.size);
+    if (!ctx.is_arm64) ctx.mem.map(base, stack.size);
+    guest_pthread_refresh(ctx, g_dvm_guest_tid);
+  }
+  arm_lock_release();
+  return base;
 }
 
 // Per-thread stack size.
@@ -24132,6 +24149,10 @@ struct ZipEntry {
   uint32_t lho, comp, uncomp;
   uint16_t method;
 };
+struct ZipSpan {
+  const char *path;
+  int64_t offset, length;
+};
 static std::map<std::string, ZipEntry> g_dir;
 static FILE *g_fp = nullptr;
 /* The same package, as a descriptor.  A read is
@@ -24141,6 +24162,7 @@ static FILE *g_fp = nullptr;
  * once could interleave and each get the other's bytes.  pread(2) takes the
  * offset with the read and has no shared position at all. */
 static int  g_apk_fd = -1;
+static const char *g_apk_file = NULL;
 static bool  g_tried = false;
 static std::string g_apk_dir;
 
@@ -24185,6 +24207,7 @@ static bool apk_open() {
     return !g_apk_dir.empty();
   }
   g_apk_fd = luna_file_open(path, O_RDONLY | LUNA_FILE_CLOEXEC, 0);
+  if (g_apk_fd >= 0) g_apk_file = path;
   fseek(g_fp, 0, SEEK_END);
   long fsz = ftell(g_fp);
   long tail = fsz < 65557 ? fsz : 65557;
@@ -24239,42 +24262,46 @@ static bool apk_open() {
  * all.  Only a *stored* (method 0) entry has a contiguous, ready-to-read run
  * in the zip; a deflated one exists only once it has been inflated, which is
  * precisely the distinction AAsset_openFileDescriptor() reports. */
-static bool apk_entry_stored_span(const std::string &name, std::string &path,
-                                  int64_t &offset, int64_t &length) {
-  if (!apk_open() || g_apk_fd < 0) return false;
-  auto it = g_dir.find(name);
-  if (it == g_dir.end()) return false;
-  const ZipEntry &e = it->second;
-  if (e.method != 0) return false;
+static bool apk_entry_offset(const ZipEntry &e, uint64_t *offset) {
   uint8_t lh[30];
   if (!apk_pread(lh, 30, e.lho)) return false;
   if (!(lh[0]==0x50 && lh[1]==0x4b && lh[2]==0x03 && lh[3]==0x04)) return false;
   const uint16_t nlen = lh[26] | (lh[27]<<8), elen = lh[28] | (lh[29]<<8);
-  const char *pkg = LUNARIA_ENV("ANDROID_PACKAGE_CODE_PATH");
-  if (!pkg || !*pkg) return false;
-  path = pkg;
-  offset = (int64_t)e.lho + 30 + nlen + elen;
+  *offset = (uint64_t)e.lho + 30u + nlen + elen;
+  return true;
+}
+
+static bool apk_entry_stored_span(const std::string &name, std::string &path,
+                                  int64_t &offset, int64_t &length) {
+  if (!apk_open() || !g_apk_file) return false;
+  auto it = g_dir.find(name);
+  if (it == g_dir.end()) return false;
+  const ZipEntry &e = it->second;
+  uint64_t start;
+  if (e.method != 0 || e.comp != e.uncomp || !apk_entry_offset(e, &start)) return false;
+  path = g_apk_file;
+  offset = (int64_t)start;
   length = (int64_t)e.uncomp;
   return true;
 }
 
-static bool apk_read(const std::string &name, std::vector<uint8_t> &out) {
+static bool apk_read(const std::string &name, std::vector<uint8_t> &out,
+                     struct ZipSpan *span = NULL) {
   if (!apk_open()) return false;
   /* Zip index first: O(log n) miss.  Disk is only needed for split overlays
    * that landed in the unpacked tree but not the base APK index — check it
    * after a zip miss, not before every probe. */
   auto it = g_dir.find(name);
   if (it != g_dir.end()) {
-    ZipEntry &e = it->second;
-    uint8_t lh[30];
-    /* pread, not fseek+fread: see g_apk_fd. */
-    if (!apk_pread(lh, 30, e.lho)) return false;
-    if (!(lh[0]==0x50 && lh[1]==0x4b && lh[2]==0x03 && lh[3]==0x04)) return false;
-    uint16_t nlen = lh[26] | (lh[27]<<8), elen = lh[28] | (lh[29]<<8);
+    const ZipEntry &e = it->second;
+    uint64_t start;
+    if (!apk_entry_offset(e, &start)) return false;
+    if (span && e.method == 0 && e.comp == e.uncomp) {
+      *span = {g_apk_file, (int64_t)start, (int64_t)e.uncomp};
+      return true;
+    }
     std::vector<uint8_t> comp(e.comp);
-    if (e.comp &&
-        !apk_pread(comp.data(), e.comp,
-                   (uint64_t)e.lho + 30u + nlen + elen))
+    if (e.comp && !apk_pread(comp.data(), e.comp, start))
       return false;
     if (e.method == 0) {
       out = std::move(comp);
@@ -24322,8 +24349,9 @@ static bool apk_read(const std::string &name, std::vector<uint8_t> &out) {
 }
 
 // Read `name`, or if missing concatenate its .splitN pieces.
-static bool apk_read_or_splits(const std::string &name, std::vector<uint8_t> &out) {
-  if (apk_read(name, out)) return true;
+static bool apk_read_or_splits(const std::string &name, std::vector<uint8_t> &out,
+                              struct ZipSpan *span = NULL) {
+  if (apk_read(name, out, span)) return true;
   const char *dot = strrchr(name.c_str(), '.');
   if (dot && strncmp(dot, ".split", 6) == 0 && isdigit((unsigned char)dot[6]))
     return false;
@@ -27245,7 +27273,8 @@ static int guest_renameat_path(int fromfd, const char *from, int tofd, const cha
  * from the staged expansion / OBB zip / guest path map so content is readable. */
 static bool aasset_load_bytes(const char *fname, std::vector<uint8_t> &data,
                               const char **via_out = nullptr,
-                              bool search_loose_files = true) {
+                              bool search_loose_files = true,
+                              struct asset_bridge::ZipSpan *span = NULL) {
   if (!fname || !*fname) return false;
   auto via = [&](const char *tag) {
     if (via_out) *via_out = tag;
@@ -27286,13 +27315,13 @@ static bool aasset_load_bytes(const char *fname, std::vector<uint8_t> &data,
     "assets/", "base/assets/", "UnityDataAssetPack/assets/", nullptr
   };
   for (int pi = 0; prefixes[pi]; pi++) {
-    if (asset_bridge::apk_read_or_splits(std::string(prefixes[pi]) + fname, data)) {
+    if (asset_bridge::apk_read_or_splits(std::string(prefixes[pi]) + fname, data, span)) {
       via("apk");
       return true;
     }
   }
   // Already-qualified zip entry (e.g. "assets/UE4CommandLine.txt").
-  if (asset_bridge::apk_read_or_splits(fname, data)) {
+  if (asset_bridge::apk_read_or_splits(fname, data, span)) {
     via("apk");
     return true;
   }
@@ -27987,6 +28016,23 @@ static jobject jni_new_direct_buffer(ArmExecCtx &ctx, struct jvm *jvm,
   std::lock_guard<std::mutex> locked(g_direct_bb_mx);
   g_direct_buffers[(uint32_t)(uintptr_t)bb] = { addr, cap };
   return bb;
+}
+
+extern "C" uint32_t arm_exec_direct_buffer_view(uint32_t source, uint64_t offset,
+                                                  uint64_t capacity)
+{
+  if (!g_ctx || !g_ctx->jvm) return 0;
+  GuestVA address;
+  {
+    std::lock_guard<std::mutex> locked(g_direct_bb_mx);
+    auto it = g_direct_buffers.find(source);
+    if (it == g_direct_buffers.end() || offset > it->second.second ||
+        capacity > it->second.second - offset || offset > UINT64_MAX - it->second.first)
+      return 0;
+    address = it->second.first + offset;
+  }
+  struct jvm *jvm = g_ctx->jvm;
+  return (uint32_t)(uintptr_t)jni_new_direct_buffer(*g_ctx, jvm, &jvm->env, address, capacity);
 }
 
 /* Java-owned direct buffers use the ordinary guest heap. Their JNI handle
@@ -33101,7 +33147,7 @@ static bool svc_lockfree_compute(uint32_t no) {
      * waited). */
     for (uint32_t n : {SVC_UE_STRICMP, SVC_UE_STRNICMP, SVC_UE_FINDCHAR,
                        SVC_UE_REPLACE_INLINE, SVC_UE_UTF8_TO_TCHAR, SVC_UE_TCHAR_TO_UTF8,
-                       SVC_UXCSV_FETCHROW, SVC_UE_REWARD_ARRAY_FIND, SVC_UE_TREE_FSTRING_FIND, SVC_UE_MULTIFIND_CHAIN,
+                       SVC_UXCSV_FETCHROW, SVC_UE_REWARD_ARRAY_FIND, SVC_UE_TREE_FSTRING_FIND,
                        SVC_UE_SLEEP_MGR_CAPTURE, SVC_UE_SYSMSG_SLEEP_DROP,
                        SVC_UE_MOUNT_ROOT_SCAN, SVC_UE_NEWFILE_SKIP, SVC_UE_KNOWNMISSING_NOTE,
                        /* The plate reverb's LFO is the same class: it
@@ -33344,7 +33390,7 @@ static void svc_info_build(void)
    * there must be listed here, or it is never reached. */
   for (uint32_t no : {
          SVC_FAES_DECRYPT, SVC_FSHA1_HASHBUFFER,
-         SVC_UE_STRICMP, SVC_UE_STRNICMP, SVC_UXCSV_FETCHROW, SVC_UE_REWARD_ARRAY_FIND, SVC_UE_TREE_FSTRING_FIND, SVC_UE_MULTIFIND_CHAIN,
+         SVC_UE_STRICMP, SVC_UE_STRNICMP, SVC_UXCSV_FETCHROW, SVC_UE_REWARD_ARRAY_FIND, SVC_UE_TREE_FSTRING_FIND,
          SVC_UE_SLEEP_MGR_CAPTURE, SVC_UE_SYSMSG_SLEEP_DROP, SVC_UE_MOUNT_ROOT_SCAN,
          SVC_UE_NEWFILE_SKIP, SVC_UE_KNOWNMISSING_NOTE,
          SVC_UE_UTF8_TO_TCHAR, SVC_UE_TCHAR_TO_UTF8, SVC_UE_REPLACE_INLINE,
@@ -68517,6 +68563,12 @@ static GuestVA cb_nested_sp(bool a64) {
   return (sp - 64u) & ~(GuestVA)0xf;
 }
 
+/* The Android main thread's native frames use the stack published by
+ * pthread_getattr_np, including JNI entries from its managed looper. */
+static bool cb_uses_main_stack(void) {
+  return g_current_tid == 0 && dvm_on_main_thread();
+}
+
 // Run a short guest function fn_va(a, b[, c, d] + stack) on a dedicated callback JIT and return its r0 as a signed int.
 static void call_guest_abi32(ArmExecCtx &ctx, uint32_t fn_va, const GuestArg *args,
                              int nargs, char ret_kind, GuestRet *out) {
@@ -68546,6 +68598,8 @@ static void call_guest_abi32(ArmExecCtx &ctx, uint32_t fn_va, const GuestArg *ar
     const uint32_t base = dvm_native_stack(ctx);
     if (!base) return;
     stack_top = base + CB_STACK_SIZE - 16u;
+  } else if (depth == 0 && !g_svc_caller_sp && cb_uses_main_stack()) {
+    stack_top = STACK_BASE + STACK_SIZE - 16u;
   } else if (depth == 0 && !g_svc_caller_sp) {
     const int slot = cb_claim_stack();
     if (slot < 0) return;
@@ -70860,7 +70914,11 @@ static int run_arm(ArmExecCtx &ctx, uint32_t entry_va,
   // Restore callee-saved registers (R4-R11) from previous JNI call to model JVM thread state.
   if(ctx.regs_valid)
     for(int i=0; i<8; ++i) regs[4+i]=ctx.saved_regs[i];
-  regs[13]=ctx.image_initial_sp ? ctx.image_initial_sp : STACK_BASE+STACK_SIZE-16;
+  /* Loader-side guest calls made from an SVC share the caller's stack.
+   * Starting at the main stack top would overwrite the live JNI frames. */
+  const uint32_t caller_sp = (uint32_t)cb_nested_sp(false);
+  regs[13] = caller_sp ? caller_sp :
+      ctx.image_initial_sp ? ctx.image_initial_sp : STACK_BASE + STACK_SIZE - 16;
   ctx.image_initial_sp = 0;
   regs[14]=SENTINEL_ADDR;
   regs[15]=pc;
@@ -73332,17 +73390,6 @@ static const uint32_t kTcharToUtf8Words[] = {
   0xb81f43b7, 0xf100011f, 0x9a8802c8, 0x710006bf, 0xf90046c8,
 };
 
-/* The second MultiFind chain walk starts after the guest appended a result.
- * Run the read-only comparisons on the host. The guest still hashes the key,
- * grows the output array and appends and orders every result itself. */
-static const uint32_t kMultiFindChainWords[] = {
-  0x8b38d10d, 0x2a1803f9, 0x394001ae, 0xb94009b8, 0x6b0901df, 0x54ffff21,
-  0x394005ae, 0x6b0a01df, 0x54fffec1, 0x394009ae, 0x6b0b01df, 0x54fffe61,
-  0x39400dad, 0x6b0c01bf, 0x54fffe01, 0x29412277,
-};
-static constexpr uint32_t kMultiFindMatched = 0x3cu;
-static constexpr uint32_t kMultiFindEnd = 0x7cu;
-
 static const CodeHookDef kCodeHookSyms[] = {
   /* FAES::DecryptData(uint8* Contents, uint32 NumBytes,
    *                   const uint8* Key, uint32 KeyLen) — AES-256-ECB in
@@ -73381,10 +73428,6 @@ static const CodeHookDef kCodeHookSyms[] = {
   { "_ZNSt6__ndk16__treeINS_12__value_typeI7FString18FNkRewardInfoGroupEENS_19__map_value_compareIS2_S4_NS_4lessIS2_EELb1EEENS_9allocatorIS4_EEE25__emplace_unique_key_argsIS2_JRKNS_21piecewise_construct_tENS_5tupleIJRKS2_EEENSG_IJEEEEEENS_4pairINS_15__tree_iteratorIS4_PNS_11__tree_nodeIS4_PvEElEEbEERKT_DpOT0_",
     SVC_UE_TREE_FSTRING_FIND, 0, 0, true,
     0x64u, kTreeFindWordsGroup, sizeof kTreeFindWordsGroup / sizeof kTreeFindWordsGroup[0]
-  },
-  { "_ZNK9TMultiMapIN18FNkItemInfoManager15FCombineDataKeyEj20FDefaultSetAllocator27TDefaultMapHashableKeyFuncsIS1_jLb1EEE9MultiFindI22TSizedDefaultAllocatorILi32EEEEvRKS1_R6TArrayIjT_Eb",
-    SVC_UE_MULTIFIND_CHAIN, 0, 0, true,
-    0xf4u, kMultiFindChainWords, sizeof kMultiFindChainWords / sizeof kMultiFindChainWords[0]
   },
   { "_ZN12FPackageName33InternalFilenameToLongPackageNameE11FStringViewR18FStringBuilderBase",
     SVC_UE_MOUNT_ROOT_SCAN, 0, 0, true,
@@ -73645,27 +73688,6 @@ static int ue_utf16_inline_bytes(const uint8_t *src, size_t len,
   return (int)out;
 }
 
-/* A node has a four-byte key at 0, the value at 4, and a little-endian
- * next index at 8. Leave malformed chains to the guest. */
-static int ue_multifind_chain(const uint8_t *nodes, uint32_t count, uint32_t node,
-                              const uint8_t key[4], uint32_t *match, uint32_t *next)
-{
-  for (uint32_t visited = 0; node != UINT32_MAX; ++visited) {
-    if (node >= count || visited == count) return -1;
-    const uint8_t *entry = nodes + (size_t)node * 16u;
-    const uint32_t link = (uint32_t)entry[8] | ((uint32_t)entry[9] << 8) |
-                          ((uint32_t)entry[10] << 16) | ((uint32_t)entry[11] << 24);
-    if (!memcmp(entry, key, 4)) {
-      *match = node;
-      *next = link;
-      return 1;
-    }
-    node = link;
-  }
-  *next = UINT32_MAX;
-  return 0;
-}
-
 static int32_t stricmp_compare(const StricmpSite &st, const uint8_t *a,
                                const uint8_t *b, uint64_t limit)
 {
@@ -73673,6 +73695,45 @@ static int32_t stricmp_compare(const StricmpSite &st, const uint8_t *a,
   if (st.w1 == 1 && st.w2 == 1) return stricmp_loop<uint8_t, uint8_t>(st.fold, a, b, limit);
   if (st.w1 == 2) return stricmp_loop<uint16_t, uint8_t>(st.fold, a, b, limit);
   return stricmp_loop<uint8_t, uint16_t>(st.fold, a, b, limit);
+}
+
+/* A negative result means the validated bounds ended before a decision. */
+static int ue_reward_name_equal(const uint8_t *fold, const uint8_t *a,
+                                const uint8_t *b, size_t units)
+{
+  const uint16_t one = 1;
+  const int little_endian = *(const unsigned char *)&one;
+  size_t i = 0;
+  while (i < units) {
+    if (little_endian && units - i >= 4) {
+      uint64_t x, y;
+      memcpy(&x, a + 2 * i, sizeof x);
+      memcpy(&y, b + 2 * i, sizeof y);
+      /* Find the first differing or zero unit. A borrow in the zero test
+       * can also mark a higher unit, which cannot affect the first one. */
+      uint64_t events = (x ^ y) |
+        ((x - UINT64_C(0x0001000100010001)) & ~x & UINT64_C(0x8000800080008000));
+      if (!events) {
+        i += 4;
+        continue;
+      }
+      if (!(uint32_t)events) {
+        i += 2;
+        events >>= 32;
+      }
+      i += !(uint16_t)events;
+    }
+    uint16_t x, y;
+    memcpy(&x, a + 2 * i, sizeof x);
+    memcpy(&y, b + 2 * i, sizeof y);
+    ++i;
+    if (x == y) {
+      if (!x) return 1;
+    } else if ((x | y) > 0x7fu || fold[x] != fold[y]) {
+      return 0;
+    }
+  }
+  return -1;
 }
 
 static uint64_t a64_host_hook_call(uint32_t id, uint64_t a0, uint64_t a1,
@@ -74328,7 +74389,6 @@ static void a64_install_code_hooks(ArmExecCtx &ctx) {
         d.handler == SVC_UXCSV_FETCHROW ||
         d.handler == SVC_UE_REWARD_ARRAY_FIND ||
         d.handler == SVC_UE_TREE_FSTRING_FIND ||
-        d.handler == SVC_UE_MULTIFIND_CHAIN ||
         d.handler == SVC_UE_MOUNT_ROOT_SCAN ||
         d.handler == SVC_UE_NEWFILE_SKIP ||
         d.handler == SVC_UE_KNOWNMISSING_NOTE ||
@@ -74336,6 +74396,8 @@ static void a64_install_code_hooks(ArmExecCtx &ctx) {
         d.handler == SVC_UE_SYSMSG_SLEEP_DROP ||
         d.handler == SVC_UE_UTF8_TO_TCHAR ||
         d.handler == SVC_UE_TCHAR_TO_UTF8 ||
+        d.handler == SVC_DES_NCBC ||
+        d.handler == SVC_DES_EDE3_CBC ||
         d.handler == SVC_STB_VORBIS_INFO ||
         d.handler == SVC_STB_VORBIS_READ ||
         d.handler == SVC_UE_PLATE_LFO) {
@@ -76274,9 +76336,9 @@ public:
       ArmMemory &mem = ctx->mem;
       const GuestVA arr = jit64->GetRegister(23), empty = jit64->GetRegister(26);
       const GuestVA sp = jit64->GetSP();
-      const uint8_t *ap = arr ? mem.ptr(arr) : nullptr;
-      const uint8_t *kp = mem.ptr(sp + 0x10u);
-      const uint8_t *e0 = empty ? mem.ptr(empty) : nullptr;
+      const uint8_t *ap = mem.try_ptr(arr, 12);
+      const uint8_t *kp = mem.try_ptr(sp + 0x10u, 20);
+      const uint8_t *e0 = mem.try_ptr(empty, 2);
       if (!site || !ap || !kp || !e0) { resume_guest(); return; }
       uint64_t data_va, key_va;
       int32_t num, key_num;
@@ -76285,22 +76347,16 @@ public:
       const uint8_t key_type = kp[0];
       std::memcpy(&key_va, kp + 8, 8);
       std::memcpy(&key_num, kp + 16, 4);
-      const uint8_t *elems = data_va ? mem.ptr((GuestVA)data_va) : nullptr;
-      const uint8_t *ks = key_num > 0 ? mem.ptr((GuestVA)key_va) : e0;
-      if (num <= 0 || !elems || !ks || key_num < 0 ||
-          !mem.ptr((GuestVA)(data_va + (uint64_t)num * 24u - 1u))) { resume_guest(); return; }
-      /* The key never changes during the scan: lower it once. */
-      const uint32_t kn = key_num > 0 ? (uint32_t)key_num : 1u;
-      uint16_t kbuf[256];
-      bool key_wide = key_num > 255;
-      if (!key_wide) {
-        for (uint32_t k = 0; k < kn; ++k) {
-          uint16_t c;
-          std::memcpy(&c, ks + 2u * k, 2);
-          kbuf[k] = c;
-        }
+      if (num <= 0 || (size_t)num > SIZE_MAX / 24u || key_num < 0 || key_num > 255) {
+        resume_guest();
+        return;
       }
-      if (key_wide) { resume_guest(); return; }
+      const uint8_t *elems = mem.try_ptr(data_va, (size_t)num * 24u);
+      const size_t kn = key_num ? (size_t)key_num : 1u;
+      const uint8_t *ks = key_num ? mem.try_ptr(key_va, 2 * kn) : e0;
+      if (!elems || !ks) { resume_guest(); return; }
+      uint8_t kbuf[2 * 255];
+      memcpy(kbuf, ks, 2 * kn);
       bool found = false;
       for (int32_t i = 0; i < num && !found; ++i) {
         const uint8_t *el = elems + (size_t)i * 24u;
@@ -76309,62 +76365,17 @@ public:
         int32_t sn;
         std::memcpy(&sv, el + 8, 8);
         std::memcpy(&sn, el + 16, 4);
-        const uint8_t *es = sn > 0 ? mem.ptr((GuestVA)sv) : e0;
-        if (sn < 0 || !es) { resume_guest(); return; }
-        /* Stricmp's walk: equal characters go on until a NUL, a difference
-         * decides unless both sides are ASCII and fold to the same byte. */
-        const uint32_t en = sn > 0 ? (uint32_t)sn : 1u;
-        const uint32_t lim = en < kn ? en : kn;
-        bool equal = false, decided = false;
-        for (uint32_t k = 0; k < lim; ++k) {
-          uint16_t c1;
-          std::memcpy(&c1, es + 2u * k, 2);
-          const uint16_t c2 = kbuf[k];
-          if (c1 == c2) {
-            if (!c1) { equal = true; decided = true; break; }
-            continue;
-          }
-          if ((c1 | c2) > 0x7fu || g_reward_fold[c1] != g_reward_fold[c2]) { decided = true; break; }
-        }
-        if (!decided) { resume_guest(); return; }   /* ran off an unterminated string */
-        found = equal;
+        if (sn < 0) { resume_guest(); return; }
+        const size_t en = sn ? (size_t)sn : 1u;
+        const size_t lim = en < kn ? en : kn;
+        const uint8_t *es = sn ? mem.try_ptr(sv, 2 * lim) : e0;
+        if (!es) { resume_guest(); return; }
+        const int equal = ue_reward_name_equal(g_reward_fold, es, kbuf, lim);
+        if (equal < 0) { resume_guest(); return; }
+        found = equal != 0;
       }
       jit64->SetPC(a64_guest_va(site + (found ? kRewardFoundAt : kRewardNotFoundAt)));
       g_code_hook_guest_resume = true;
-      return;
-    }
-
-    if (svc_no == SVC_UE_MULTIFIND_CHAIN) {
-      const uint32_t site = g_code_hook_site;
-      const GuestVA header_va = jit64->GetRegister(22);
-      const GuestVA nodes_va = jit64->GetRegister(8);
-      GuestVA fault;
-      if (!a64_access_fault_for_prot(header_va + 8, 4, 1u, &fault)) {
-        const uint32_t count = ctx->mem.read32(header_va + 8);
-        if (count && count <= INT32_MAX &&
-            !a64_access_fault_for_prot(nodes_va, (size_t)count * 16u, 1u, &fault)) {
-          const uint8_t *nodes = ctx->mem.try_ptr(nodes_va, (size_t)count * 16u);
-          if (nodes) {
-            const uint8_t key[] = { (uint8_t)jit64->GetRegister(9), (uint8_t)jit64->GetRegister(10),
-                                    (uint8_t)jit64->GetRegister(11), (uint8_t)jit64->GetRegister(12) };
-            uint32_t match, next;
-            const int found = ue_multifind_chain(nodes, count, (uint32_t)jit64->GetRegister(24),
-                                                 key, &match, &next);
-            if (found >= 0) {
-              if (found) jit64->SetRegister(25, match);
-              jit64->SetRegister(24, next);
-              jit64->SetPC(a64_guest_va(site + (found ? kMultiFindMatched : kMultiFindEnd)));
-              g_code_hook_guest_resume = true;
-              return;
-            }
-          }
-        }
-      }
-      const auto resume = g_ue_replace_resume.find(site);
-      if (resume != g_ue_replace_resume.end()) {
-        jit64->SetPC(a64_guest_va(resume->second));
-        g_code_hook_guest_resume = true;
-      }
       return;
     }
 
@@ -76954,8 +76965,8 @@ public:
      * The key schedule is left to the guest: it is built by the guest's own
      * DES_set_key* into the public OpenSSL layout (16 x 8 bytes of little-endian
      * DES_LONG pairs), which is the same 128-byte object the host's
-     * DES_ncbc_encrypt expects, so it is handed over as-is rather than rebuilt.
-     * ivec is updated in place by both. Opt out with LUNARIA_HOST_DES=0. */
+     * DES_ncbc_encrypt expects. Copy the schedule into an aligned host object
+     * without rebuilding it. Both implementations update ivec in place. */
     if (svc_no == SVC_DES_NCBC || svc_no == SVC_DES_EDE3_CBC) {
       const bool ede3 = (svc_no == SVC_DES_EDE3_CBC);
       const uint64_t in_va  = jit64->GetRegister(0);
@@ -76966,38 +76977,37 @@ public:
       const uint64_t ks3_va = ede3 ? jit64->GetRegister(5) : 0;
       const uint64_t iv_va  = jit64->GetRegister(ede3 ? 6 : 4);
       const int      enc    = (int)(uint32_t)jit64->GetRegister(ede3 ? 7 : 5);
-      /* The bound rejects a nonsense register, not the work: content
-       * blobs here run to tens of megabytes. */
-      const bool ok = in_va && out_va && ks1_va && iv_va &&
-                      len > 0 && len < (1ll << 32) &&
-                      (!ede3 || (ks2_va && ks3_va));
-      const uint8_t *in = ok ? ctx->mem.ptr((GuestVA)in_va) : nullptr;
-      uint8_t *out      = ok ? ctx->mem.ptr((GuestVA)out_va) : nullptr;
-      uint8_t *ks1      = ok ? ctx->mem.ptr((GuestVA)ks1_va) : nullptr;
-      uint8_t *iv       = ok ? ctx->mem.ptr((GuestVA)iv_va)  : nullptr;
-      if (in && out && ks1 && iv) {
-        if (ede3) {
-          uint8_t *ks2 = ctx->mem.ptr((GuestVA)ks2_va);
-          uint8_t *ks3 = ctx->mem.ptr((GuestVA)ks3_va);
-          DES_ede3_cbc_encrypt(in, out, (long)len,
-                               (DES_key_schedule *)ks1,
-                               (DES_key_schedule *)ks2,
-                               (DES_key_schedule *)ks3,
-                               (DES_cblock *)iv, enc);
-        } else {
-          DES_ncbc_encrypt(in, out, (long)len,
-                           (DES_key_schedule *)ks1,
-                           (DES_cblock *)iv, enc);
+      static_assert(sizeof(DES_key_schedule) == 128, "guest DES schedule ABI");
+      /* A final partial block is padded on encryption and read in full on
+       * decryption. The host API also requires that len fit in a long. */
+      if (len > 0 && len <= LONG_MAX && (uint64_t)len <= SIZE_MAX - 7u) {
+        const size_t n = (size_t)len;
+        const size_t blocks = (n + 7u) & ~(size_t)7u;
+        const uint8_t *in = ctx->mem.try_ptr(in_va, enc ? n : blocks);
+        uint8_t *out = ctx->mem.try_ptr(out_va, enc ? blocks : n);
+        const uint8_t *ks1 = ctx->mem.try_ptr(ks1_va, sizeof(DES_key_schedule));
+        const uint8_t *ks2 = ede3 ? ctx->mem.try_ptr(ks2_va, sizeof(DES_key_schedule)) : NULL;
+        const uint8_t *ks3 = ede3 ? ctx->mem.try_ptr(ks3_va, sizeof(DES_key_schedule)) : NULL;
+        uint8_t *iv = ctx->mem.try_ptr(iv_va, sizeof(DES_cblock));
+        if (in && out && ks1 && iv && (!ede3 || (ks2 && ks3))) {
+          DES_key_schedule schedule1;
+          memcpy(&schedule1, ks1, sizeof schedule1);
+          if (ede3) {
+            DES_key_schedule schedule2, schedule3;
+            memcpy(&schedule2, ks2, sizeof schedule2);
+            memcpy(&schedule3, ks3, sizeof schedule3);
+            DES_ede3_cbc_encrypt(in, out, (long)len, &schedule1, &schedule2,
+                                 &schedule3, (DES_cblock *)iv, enc);
+          } else {
+            DES_ncbc_encrypt(in, out, (long)len, &schedule1, (DES_cblock *)iv, enc);
+          }
+          return;
         }
-      } else {
-        static int bad = 0;
-        if (bad++ < 8)
-          fprintf(stderr, "[des] refused %s in=0x%llx out=0x%llx "
-                          "len=%lld ks=0x%llx iv=0x%llx\n",
-                  ede3 ? "ede3_cbc" : "ncbc",
-                  (unsigned long long)in_va, (unsigned long long)out_va,
-                  (long long)len, (unsigned long long)ks1_va,
-                  (unsigned long long)iv_va);
+      }
+      const auto resume = g_ue_replace_resume.find(g_code_hook_site);
+      if (resume != g_ue_replace_resume.end()) {
+        jit64->SetPC(a64_guest_va(resume->second));
+        g_code_hook_guest_resume = true;
       }
       return;
     }
@@ -81403,6 +81413,8 @@ static void call_guest_abi64(ArmExecCtx &ctx, GuestVA fn_va, const GuestArg *arg
     const uint32_t base = dvm_native_stack(ctx);
     if (!base) return;
     stack_top = a64_guest_va(base + CB_STACK_SIZE - 16u);
+  } else if (depth == 0 && !g_svc_caller_sp && cb_uses_main_stack()) {
+    stack_top = a64_guest_va(STACK_BASE + STACK_SIZE - 16u);
   } else if (depth == 0 && !g_svc_caller_sp) {
     const int slot = cb_claim_stack();
     if (slot < 0) return;

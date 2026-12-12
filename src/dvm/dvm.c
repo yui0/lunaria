@@ -859,10 +859,10 @@ bool dvm_method_is_static(const struct dvm_method *m)
 
 static void method_finish(struct dvm_method *m)
 {
-  m->arg_slots = dvm_sig_arg_slots(m->sig);
-  if (m->arg_slots < 0) m->arg_slots = 0;
-  m->arg_count = dvm_sig_arg_count(m->sig);
-  if (m->arg_count < 0) m->arg_count = 0;
+  const int slots = dvm_sig_arg_slots(m->sig);
+  const int count = dvm_sig_arg_count(m->sig);
+  m->arg_slots = slots < 0 ? 0 : slots;
+  m->arg_count = count < 0 ? 0 : count;
   m->ret_kind = dvm_sig_return_kind(m->sig);
 }
 
@@ -1661,7 +1661,7 @@ bool dvm__get_field_ic(struct dvm *vm, dvm_ref obj, struct dvm_class *owner,
   struct dvm_class *lookup = owner ? owner : o->cls;
   const int slot = ic_find(ic, lookup, vm);
   if (slot >= 0) {
-    if (o->slots && (uint32_t)slot < o->cls->islots) {
+    if (o->slots && slot < o->cls->islots) {
       *out = o->slots[slot];
       return true;
     }
@@ -1683,7 +1683,7 @@ bool dvm__set_field_ic(struct dvm *vm, dvm_ref obj, struct dvm_class *owner,
   struct dvm_class *lookup = owner ? owner : o->cls;
   const int slot = ic_find(ic, lookup, vm);
   if (slot >= 0) {
-    if (o->slots && (uint32_t)slot < o->cls->islots) {
+    if (o->slots && slot < o->cls->islots) {
       o->slots[slot] = val;
       return true;
     }
@@ -2509,7 +2509,6 @@ static bool execute(struct dvm *vm, struct frame *fr, union dvm_value *out)
    * tracing, the end of the method) stays at the top of the loop, and
    * DISPATCH() falls back to it whenever any of that is due. */
   static const void *const dtab[256] = {
-    [0 ... 255] = &&L_switch,
     [0x00] = &&L_00,
     [0x01] = &&L_01,
     [0x02] = &&L_02,
@@ -2572,6 +2571,7 @@ static bool execute(struct dvm *vm, struct frame *fr, union dvm_value *out)
     [0x3b] = &&L_3b,
     [0x3c] = &&L_3c,
     [0x3d] = &&L_3d,
+    [0x3e ... 0x43] = &&L_switch,
     [0x44] = &&L_44,
     [0x45] = &&L_45,
     [0x46] = &&L_46,
@@ -2619,11 +2619,13 @@ static bool execute(struct dvm *vm, struct frame *fr, union dvm_value *out)
     [0x70] = &&L_70,
     [0x71] = &&L_71,
     [0x72] = &&L_72,
+    [0x73] = &&L_switch,
     [0x74] = &&L_74,
     [0x75] = &&L_75,
     [0x76] = &&L_76,
     [0x77] = &&L_77,
     [0x78] = &&L_78,
+    [0x79 ... 0x7a] = &&L_switch,
     [0x7b] = &&L_7b,
     [0x7c] = &&L_7c,
     [0x7d] = &&L_7d,
@@ -2728,6 +2730,7 @@ static bool execute(struct dvm *vm, struct frame *fr, union dvm_value *out)
     [0xe0] = &&L_e0,
     [0xe1] = &&L_e1,
     [0xe2] = &&L_e2,
+    [0xe3 ... 0xf9] = &&L_switch,
     [0xfa] = &&L_fa,
     [0xfb] = &&L_fb,
     [0xfc] = &&L_fc,
@@ -5383,7 +5386,7 @@ bool dvm__sched_trace_for(const char *class_name)
  * below that it is indistinguishable from a device's own scheduling jitter. */
 #define DVM_LOOPER_LATE_MS 32u
 
-static int drain_pending(struct dvm *vm, bool nested)
+static int drain_pending(struct dvm *vm, bool nested, bool stop_at_display)
 {
   if (dvm_is_stopping(vm)) return 0;
   dvm_nsd_poll(vm);
@@ -5400,6 +5403,7 @@ static int drain_pending(struct dvm *vm, bool nested)
   ++vm->drain_depth;
   uint64_t saved_limit = vm->step_limit;
   bool saved_quiet = vm->quiet_uncaught;
+  const uint64_t display_pulse = vm->main_display_pulse;
 
   /* One entry is taken from the queue at a time, immediately before it runs.
    *
@@ -5656,6 +5660,10 @@ static int drain_pending(struct dvm *vm, bool nested)
       }
       dvm_unpin(vm, list[i]);
     }
+    /* The host polls input and presents after this Looper turn. A slow draw
+     * can make another vsync due before the queue empties. Return at the
+     * display boundary so that the next pulse can see that input. */
+    if (stop_at_display && vm->main_display_pulse != display_pulse) break;
   }
 
   vm->step_limit = saved_limit;
@@ -5666,13 +5674,13 @@ static int drain_pending(struct dvm *vm, bool nested)
 
 void dvm__run_pending_threads(struct dvm *vm)
 {
-  (void)drain_pending(vm, false);
+  (void)drain_pending(vm, false, false);
   /* Only at the top: a nested drain is inside somebody's Runnable, and a
    * click callback dispatched there would run underneath a wait. */
   if (vm->drain_depth == 0) dvm__ui_tick(vm);
 }
 int dvm__drain_for_wait(struct dvm *vm) {
-  return drain_pending(vm, true);
+  return drain_pending(vm, true, false);
 }
 
 /* Whether the main Looper has a message whose time has come.  The frame pump
@@ -5749,7 +5757,7 @@ bool dvm_main_work_due(struct dvm *vm)
  *
  * The pump's frame is this emulator's main-thread loop, so this belongs in it
  * next to the other things a device's main thread does every turn. */
-void dvm_main_looper_tick(struct dvm *vm)
+static void main_looper_tick(struct dvm *vm, bool stop_at_display)
 {
   /* Not only when a message is pending: input the emulator's own windows
    * took (a tap on a guest dialog) and their redraws are the main thread's
@@ -5795,11 +5803,17 @@ void dvm_main_looper_tick(struct dvm *vm)
       dispatched = true;
       break;
     }
-  dvm__run_pending_threads(vm);
+  (void)drain_pending(vm, false, stop_at_display);
+  if (!vm->drain_depth) dvm__ui_tick(vm);
   dvm__main_queue_idle(vm, dispatched);
   g_current_looper = saved_looper;
   dvm__tstate_load(vm, &saved);
   dvm_gil_leave_to_guest(vm, cookie);
+}
+
+void dvm_main_looper_tick(struct dvm *vm)
+{
+  main_looper_tick(vm, true);
 }
 
 
@@ -6257,9 +6271,9 @@ static void ui_before_platform_wait(struct dvm *vm)
   active = true;
   if (!dvm__logical_main_thread(vm) && arm_exec_main_looper_enter &&
       arm_exec_main_looper_leave && arm_exec_main_looper_enter()) {
-    /* The host executor is borrowed by a suspended non-main guest. Run
-     * the main Looper as its own Java/native identity, then restore it. */
-    dvm_main_looper_tick(vm);
+    /* The borrowed executor is about to block. A runnable beyond the
+     * display pulse may be the one that wakes it. */
+    main_looper_tick(vm, false);
     arm_exec_main_looper_leave();
     if (arm_exec_service_host_ui) arm_exec_service_host_ui();
     active = false;

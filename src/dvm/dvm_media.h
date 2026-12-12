@@ -117,6 +117,9 @@ bool lm_sink_take(struct lm_sink *s, const uint8_t **rgba, int *w, int *h);
 bool lm_sink_take_at(struct lm_sink *s, int64_t expected_present_ns,
                      const uint8_t **rgba, int *w, int *h);
 
+/* Copy RGBA bytes into a separate buffer of Android ARGB color words. */
+void lm_rgba_to_argb(uint32_t *dst,const uint8_t *src,size_t count);
+
 /* Lazily mirror the acquired front into a caller-owned ARGB Bitmap. The copy
  * is serialized with acquisition; serial avoids copying an unchanged front. */
 bool lm_sink_snapshot_argb(struct lm_sink *s,uint64_t *serial,uint32_t **pixels,int *w,int *h);

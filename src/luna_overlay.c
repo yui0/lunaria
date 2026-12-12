@@ -1350,6 +1350,8 @@ bool luna_overlay_web_text(const char *utf8)
 bool luna_overlay_web_key(int key, int action, int mods)
 {
   if (luna_guest_paused()) return true;
+  /* The host maps Escape to Android Back, which belongs to the window. */
+  if (key == LUNA_KEY_ESCAPE) return false;
   char id[sizeof g_web_focus];
   pthread_mutex_lock(&g_ptr_lock);
   memcpy(id, g_web_focus, sizeof id);
@@ -3100,6 +3102,13 @@ static int menu_main_rows(struct menu_buf *b, int parent_y[SUB_COUNT])
   static const char arrow[] = "\xe2\x80\xba";
   int y = PAD;
   y += menu_item(b, "back", "Back", false, "Esc");
+  enum dvm_browser_screen screen = dvm_browser_screen();
+  if (screen != DVM_BROWSER_SCREEN_NONE) {
+    y += menu_item(b, screen == DVM_BROWSER_SCREEN_WEBVIEW ? "screen-game" : NULL,
+                   "Game Screen", screen == DVM_BROWSER_SCREEN_GAME, NULL);
+    y += menu_item(b, screen == DVM_BROWSER_SCREEN_GAME ? "screen-webview" : NULL,
+                   "WebView Screen", screen == DVM_BROWSER_SCREEN_WEBVIEW, NULL);
+  }
   y += menu_item(b, "pause", luna_guest_paused() ? "Resume" : "Pause", false, NULL);
   y += menu_sep(b);
   parent_y[SUB_INPUT] = y;
@@ -3799,6 +3808,8 @@ static void menu_clicked(const char *id)
       menu_notice_locked("Cannot open Google services");
       keep_open = true;
     }
+  } else if (luna_streq(id, "screen-game") || luna_streq(id, "screen-webview")) {
+    dvm_browser_switch_screen(luna_streq(id, "screen-webview"));
   } else if (luna_streq(id, "pause")) {
     const bool paused = !luna_guest_paused();
     luna_guest_set_paused(paused);

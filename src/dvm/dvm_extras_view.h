@@ -1333,38 +1333,6 @@ static bool x_vto_listener(struct dvm *vm, dvm_ref self, const union dvm_value *
   RETV();
 }
 
-/* Calls `method` on every listener of every registered observer, from a
- * snapshot: a listener may add or remove listeners while it runs. */
-static void x_vto_fire(struct dvm *vm, const char *field, const char *method, const char *sig,
-                       const union dvm_value *a, int n)
-{
-  const size_t count = vm->nlayout_observers;
-  if (!count) return;
-  dvm_ref *observers = malloc(count * sizeof *observers);
-  if (!observers) return;
-  memcpy(observers, vm->layout_observers, count * sizeof *observers);
-  for (size_t i = 0; i < count; ++i) dvm_pin(vm, observers[i]);
-  for (size_t i = 0; i < count; ++i) {
-    union dvm_value list = { 0 };
-    (void)(dvm_get_field)(vm, observers[i], field, "Ljava/util/List;", &list);
-    struct rt_list *items = list.l ? list_of(vm, list.l) : NULL;
-    const uint32_t listeners = items ? items->size : 0;
-    dvm_ref *snapshot = listeners ? malloc((size_t)listeners * sizeof *snapshot) : NULL;
-    if (listeners && !snapshot) continue;
-    if (listeners) memcpy(snapshot, items->items, (size_t)listeners * sizeof *snapshot);
-    for (uint32_t j = 0; j < listeners; ++j) dvm_pin(vm, snapshot[j]);
-    for (uint32_t j = 0; j < listeners; ++j) {
-      struct dvm_class *c = dvm_object_class(vm, snapshot[j]);
-      struct dvm_method *m = c ? dvm_find_method(vm, c, method, sig) : NULL;
-      union dvm_value ignored = { 0 };
-      if (m && !dvm_call(vm, m, snapshot[j], a, n, &ignored)) ui_report_exception(vm, method);
-    }
-    for (uint32_t j = 0; j < listeners; ++j) dvm_unpin(vm, snapshot[j]);
-    free(snapshot);
-  }
-  for (size_t i = 0; i < count; ++i) dvm_unpin(vm, observers[i]);
-  free(observers);
-}
 
 static const struct rt_method rt_x_view_tree_observer[] = {
   M("addOnScrollChangedListener", "(Landroid/view/ViewTreeObserver$OnScrollChangedListener;)V", x_vto_listener),

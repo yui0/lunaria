@@ -402,6 +402,7 @@ struct dvm {
   dvm_ref accepted_issuers; /* host CA snapshot belongs to this VM */
   dvm_ref main_thread;
   dvm_ref main_looper; /* Process-owned Looper; never a reference into another VM. */
+  uint64_t main_display_pulse;
   unsigned main_transaction_depth; /* lifecycle work holds the main Looper until completion */
   uint64_t main_host_thread;
   dvm_ref main_thread_group, system_thread_group;
@@ -572,33 +573,33 @@ struct dvm_method *dvm__find_method_ic(struct dvm *vm, struct dvm_class *cls,
 #if defined(__GNUC__) && !defined(__cplusplus) && !defined(DVM_NO_CALLSITE_CACHE)
 #define DVM_LITERAL2(a, b) (__builtin_constant_p(a) && __builtin_constant_p(b))
 #define dvm_get_field(vm, obj, name, type, out) \
-   (DVM_LITERAL2(name, type) \
+   ({ DVM_LITERAL2(name, type) \
     ? ({ static struct dvm_field_ic ic_; dvm__get_field_ic((vm), (obj), NULL, (name), (type), (out), &ic_); }) \
-    : (dvm_get_field)((vm), (obj), (name), (type), (out)))
+    : (dvm_get_field)((vm), (obj), (name), (type), (out)); })
 #define dvm_set_field(vm, obj, name, type, val) \
-   (DVM_LITERAL2(name, type) \
+   ({ DVM_LITERAL2(name, type) \
     ? ({ static struct dvm_field_ic ic_; dvm__set_field_ic((vm), (obj), NULL, (name), (type), (val), &ic_); }) \
-    : (dvm_set_field)((vm), (obj), (name), (type), (val)))
+    : (dvm_set_field)((vm), (obj), (name), (type), (val)); })
 #define dvm__get_field_from(vm, obj, owner, name, type, out) \
-   (DVM_LITERAL2(name, type) \
+   ({ DVM_LITERAL2(name, type) \
     ? ({ static struct dvm_field_ic ic_; dvm__get_field_ic((vm), (obj), (owner), (name), (type), (out), &ic_); }) \
-    : (dvm__get_field_from)((vm), (obj), (owner), (name), (type), (out)))
+    : (dvm__get_field_from)((vm), (obj), (owner), (name), (type), (out)); })
 #define dvm__set_field_from(vm, obj, owner, name, type, val) \
-   (DVM_LITERAL2(name, type) \
+   ({ DVM_LITERAL2(name, type) \
     ? ({ static struct dvm_field_ic ic_; dvm__set_field_ic((vm), (obj), (owner), (name), (type), (val), &ic_); }) \
-    : (dvm__set_field_from)((vm), (obj), (owner), (name), (type), (val)))
+    : (dvm__set_field_from)((vm), (obj), (owner), (name), (type), (val)); })
 #define dvm_find_class(vm, name) \
-   (__builtin_constant_p(name) \
+   ({ __builtin_constant_p(name) \
     ? ({ static _Atomic uint64_t ic_; dvm__find_class_ic((vm), (name), &ic_); }) \
-    : (dvm_find_class)((vm), (name)))
+    : (dvm_find_class)((vm), (name)); })
 #define dvm__class_by_desc(vm, desc) \
-   (__builtin_constant_p(desc) \
+   ({ __builtin_constant_p(desc) \
     ? ({ static _Atomic uint64_t ic_; dvm__class_by_desc_ic((vm), (desc), &ic_); }) \
-    : (dvm__class_by_desc)((vm), (desc)))
+    : (dvm__class_by_desc)((vm), (desc)); })
 #define dvm_find_method(vm, cls, name, sig) \
-   (DVM_LITERAL2(name, sig) \
+   ({ DVM_LITERAL2(name, sig) \
     ? ({ static _Thread_local struct dvm_method_ic ic_; dvm__find_method_ic((vm), (cls), (name), (sig), &ic_); }) \
-    : (dvm_find_method)((vm), (cls), (name), (sig)))
+    : (dvm_find_method)((vm), (cls), (name), (sig)); })
 #endif
 
 bool dvm__monitor_enter(struct dvm *vm, dvm_ref ref);

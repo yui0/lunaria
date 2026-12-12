@@ -26,6 +26,7 @@
 
 #include "dvm/dvm.h"
 #include "dvm/dvm_internal.h"
+#include "arm.h"
 #include "arm_exec.h"
 #include "lunaria_os.h"
 #include "luna_google.h"
@@ -79,6 +80,8 @@ static struct sq_api {
   int (*open_v2)(const char *, sqlite3 **, int, const char *);
   int (*close_v2)(sqlite3 *);
   int (*busy_timeout)(sqlite3 *, int);
+  int (*busy_handler)(sqlite3 *, int (*)(void *, int), void *);
+  int (*sleep_ms)(int);
   int (*prepare_v2)(sqlite3 *, const char *, int, sqlite3_stmt **, const char **);
   int (*step)(sqlite3_stmt *);
   int (*finalize)(sqlite3_stmt *);
@@ -127,6 +130,8 @@ static void sq_load_once(void)
   SQ_SYM(open_v2, "sqlite3_open_v2");
   SQ_SYM(close_v2, "sqlite3_close_v2");
   SQ_SYM(busy_timeout, "sqlite3_busy_timeout");
+  SQ_SYM(busy_handler, "sqlite3_busy_handler");
+  SQ_SYM(sleep_ms, "sqlite3_sleep");
   SQ_SYM(prepare_v2, "sqlite3_prepare_v2");
   SQ_SYM(step, "sqlite3_step");
   SQ_SYM(finalize, "sqlite3_finalize");
@@ -230,13 +235,41 @@ struct sq_transaction {
 
 struct sq_db {
   sqlite3 *db;
+  struct dvm *vm;
+  uint64_t busy_started;
   struct sq_transaction *transaction;
   dvm_ref object;
   dvm_ref owner;
   bool closed;
   bool readonly;
   bool wal;
+  bool busy_wait;
 };
+
+/* SQLite still owns its connection mutex while its busy handler runs. Let
+ * other guest threads finish transactions on their own connections, while
+ * callers of this connection wait outside SQLite. */
+static int sq_guest_busy(void *context, int attempts)
+{
+  struct sq_db *d = context;
+  struct dvm *vm = d->vm;
+  if (dvm_is_stopping(vm)) return 0;
+  const uint64_t now = luna_os_monotonic_ns();
+  if (!attempts) d->busy_started = now;
+  const uint64_t elapsed_ms = (now - d->busy_started) / 1000000u;
+  if (elapsed_ms >= 2500) return 0;
+  int ms = attempts < 20 ? attempts + 1 : 20;
+  if ((uint64_t)ms > 2500 - elapsed_ms) ms = (int)(2500 - elapsed_ms);
+  d->busy_wait = true;
+  unsigned gil = dvm_gil_unlock_all(vm);
+  unsigned arm = arm_lock_unlock_all();
+  (void)sq.sleep_ms(ms);
+  dvm_gil_relock(vm, gil);
+  arm_lock_relock(arm);
+  d->busy_wait = false;
+  dvm_gil_notify_for((uintptr_t)d);
+  return !dvm_is_stopping(vm);
+}
 
 /* The host state of a database, cursor or statement lives in the object's own
  * `data` slot, so the VM frees it with the object (and at shutdown). */
@@ -290,8 +323,8 @@ static bool sq_check_canceled(struct dvm *vm, dvm_ref signal)
 
 static bool sq_wait_primary(struct dvm *vm, struct sq_db *d, dvm_ref signal)
 {
-  dvm_ref thread = d->owner ? dvm__current_thread(vm) : 0;
-  while (d->owner && d->owner != thread && !d->closed) {
+  dvm_ref thread = d->owner || d->busy_wait ? dvm__current_thread(vm) : 0;
+  while ((d->busy_wait || (d->owner && d->owner != thread)) && !d->closed) {
     if (dvm_is_stopping(vm)) return false;
     if (!sq_check_canceled(vm, signal)) return false;
     dvm__thread_set_state(vm, thread, DVM_THREAD_WAITING);
@@ -408,7 +441,8 @@ dvm_ref dvm_sqlite_open(struct dvm *vm, const char *path, int flags)
     return 0;
   }
   d->readonly = (flags & 1) != 0;
-  (void)sq.busy_timeout(d->db, 2500);
+  d->vm = vm;
+  (void)sq.busy_handler(d->db, sq_guest_busy, d);
   /* A commit that waits for the host disk to confirm (two or three fsyncs per
    * transaction by default) is paid by the thread that wrote, and on the main
    * thread that is a dropped frame per insert.  What the app stored only has
@@ -2563,7 +2597,12 @@ static bool db_close(struct dvm *vm, dvm_ref self, const union dvm_value *args,
   (void)nargs;
   (void)out;
   struct sq_db *d = host_data(vm, self);
-  if (!d || d->closed) return true;
+  if (!d) return true;
+  while (d->busy_wait && !d->closed) {
+    if (dvm_is_stopping(vm)) return true;
+    dvm_gil_wait_for_ns(vm, (uintptr_t)d, UINT64_MAX);
+  }
+  if (d->closed) return true;
   d->closed = true;
   if (!d->owner) db_release_primary(vm, d);
   else dvm_gil_notify_for((uintptr_t)d);

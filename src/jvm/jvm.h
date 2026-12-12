@@ -247,6 +247,7 @@ int lunaria_android_package_at(size_t index,
                                struct lunaria_android_package *out);
 int lunaria_android_package_find(const char *name,
                                  struct lunaria_android_package *out);
+int lunaria_android_system_package_uid(const char *package);
 const char *lunaria_android_package_uid_name(int uid, char *buffer, size_t capacity);
 /* Adds an installed package to the ledger (a peer's package, learned over
  * Binder), with its APK at `host_apk` shown at its sourceDir.  A name already

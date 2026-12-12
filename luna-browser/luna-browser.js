@@ -1260,6 +1260,7 @@ class HTMLHtmlElement extends HTMLElement {}
 class HTMLDivElement extends HTMLElement {}
 class HTMLSpanElement extends HTMLElement {}
 class HTMLParagraphElement extends HTMLElement {}
+class HTMLHeadingElement extends HTMLElement {}
 class HTMLUListElement extends HTMLElement {}
 class HTMLLIElement extends HTMLElement {}
 class HTMLTitleElement extends HTMLElement {}
@@ -1277,6 +1278,8 @@ const TAGS = {
    canvas: HTMLCanvasElement, video: HTMLVideoElement, audio: HTMLAudioElement, iframe: HTMLIFrameElement,
    template: HTMLTemplateElement, label: HTMLLabelElement, body: HTMLBodyElement, head: HTMLHeadElement,
    html: HTMLHtmlElement, div: HTMLDivElement, span: HTMLSpanElement, p: HTMLParagraphElement,
+   h1: HTMLHeadingElement, h2: HTMLHeadingElement, h3: HTMLHeadingElement,
+   h4: HTMLHeadingElement, h5: HTMLHeadingElement, h6: HTMLHeadingElement,
    ul: HTMLUListElement, li: HTMLLIElement, title: HTMLTitleElement, svg: SVGSVGElement,
 };
 
@@ -1307,6 +1310,96 @@ class DocumentFragment extends Node {
 
 /* --------------------------------------------------------------- document */
 
+const NodeFilter = Object.freeze({
+   FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3, SHOW_ALL: 0xffffffff,
+   SHOW_ELEMENT: 1, SHOW_ATTRIBUTE: 2, SHOW_TEXT: 4, SHOW_CDATA_SECTION: 8,
+   SHOW_ENTITY_REFERENCE: 16, SHOW_ENTITY: 32, SHOW_PROCESSING_INSTRUCTION: 64,
+   SHOW_COMMENT: 128, SHOW_DOCUMENT: 256, SHOW_DOCUMENT_TYPE: 512,
+   SHOW_DOCUMENT_FRAGMENT: 1024, SHOW_NOTATION: 2048,
+});
+class TreeWalker {
+   constructor(root, whatToShow, filter) {
+      this.root = this.currentNode = root;
+      this.whatToShow = whatToShow >>> 0;
+      this.filter = filter;
+   }
+   _filter(node) {
+      if (!(this.whatToShow & (1 << (node.nodeType - 1)))) return NodeFilter.FILTER_SKIP;
+      if (!this.filter) return NodeFilter.FILTER_ACCEPT;
+      return typeof this.filter === 'function' ? this.filter(node) : this.filter.acceptNode(node);
+   }
+   _child(node, boundary, child, sibling) {
+      while (node) {
+         const state = this._filter(node);
+         if (state === NodeFilter.FILTER_ACCEPT) return node;
+         if (state === NodeFilter.FILTER_SKIP && node[child]) {
+            node = node[child];
+            continue;
+         }
+         while (node && node !== boundary && !node[sibling]) node = node.parentNode;
+         if (!node || node === boundary) break;
+         node = node[sibling];
+      }
+      return null;
+   }
+   _select(node) {
+      if (node) this.currentNode = node;
+      return node;
+   }
+   parentNode() {
+      for (let node = this.currentNode; node && node !== this.root;) {
+         node = node.parentNode;
+         if (node && this._filter(node) === NodeFilter.FILTER_ACCEPT) return this._select(node);
+      }
+      return null;
+   }
+   firstChild() { return this._select(this._child(this.currentNode.firstChild, this.currentNode, 'firstChild', 'nextSibling')); }
+   lastChild() { return this._select(this._child(this.currentNode.lastChild, this.currentNode, 'lastChild', 'previousSibling')); }
+   _sibling(child, sibling) {
+      for (let node = this.currentNode; node && node !== this.root; node = node.parentNode) {
+         const parent = node.parentNode;
+         if (!parent) break;
+         const match = this._child(node[sibling], parent, child, sibling);
+         if (match) return this._select(match);
+         if (parent === this.root || this._filter(parent) === NodeFilter.FILTER_ACCEPT) break;
+      }
+      return null;
+   }
+   nextSibling() { return this._sibling('firstChild', 'nextSibling'); }
+   previousSibling() { return this._sibling('lastChild', 'previousSibling'); }
+   nextNode() {
+      let node = this.currentNode, state = NodeFilter.FILTER_ACCEPT;
+      while (node) {
+         if (state !== NodeFilter.FILTER_REJECT && node.firstChild) node = node.firstChild;
+         else {
+            while (node && node !== this.root && !node.nextSibling) node = node.parentNode;
+            if (!node || node === this.root) return null;
+            node = node.nextSibling;
+         }
+         state = this._filter(node);
+         if (state === NodeFilter.FILTER_ACCEPT) return this._select(node);
+      }
+      return null;
+   }
+   previousNode() {
+      for (let node = this.currentNode; node && node !== this.root;) {
+         let sibling = node.previousSibling;
+         while (sibling) {
+            node = sibling;
+            let state = this._filter(node);
+            while (state !== NodeFilter.FILTER_REJECT && node.lastChild) {
+               node = node.lastChild;
+               state = this._filter(node);
+            }
+            if (state === NodeFilter.FILTER_ACCEPT) return this._select(node);
+            sibling = node.previousSibling;
+         }
+         node = node.parentNode;
+         if (node && this._filter(node) === NodeFilter.FILTER_ACCEPT) return this._select(node);
+      }
+      return null;
+   }
+}
 class Document extends Node {
    constructor() {
       super();
@@ -1409,11 +1502,7 @@ class Document extends Node {
       return { selectNodeContents() {}, setStart() {}, setEnd() {}, collapse() {}, getBoundingClientRect: () => new DOMRect(),
                createContextualFragment: html => { const t = this.createElement('template'); t.innerHTML = html; return t.content; } };
    }
-   createTreeWalker(root) {
-      const nodes = [root, ...Array.from(root.querySelectorAll ? root.querySelectorAll('*') : [])];
-      let i = 0;
-      return { currentNode: root, nextNode() { i++; return (this.currentNode = nodes[i] || null); } };
-   }
+   createTreeWalker(root, whatToShow = NodeFilter.SHOW_ALL, filter = null) { return new TreeWalker(root, whatToShow, filter); }
    importNode(n, deep) { return n.cloneNode(deep); }
    adoptNode(n) { return n; }
    execCommand() { return false; }
@@ -1708,10 +1797,10 @@ const location = {
    reload() { L.navigate(L.url()); },
    toString() { return L.url(); },
 };
-function setURL(u) {
+function setURL(u, replace) {
    const abs = L.resolve(String(u));
    if (!abs || new URL(abs).origin !== location.origin) throw new DOMException('cross-origin history URL', 'SecurityError');
-   L.setURL(abs);
+   L.setURL(abs, replace);
 }
 function hashTo(href) { history.pushState(null, '', href); dispatch(g, new Event('hashchange')); }
 g.location = location;
@@ -1721,8 +1810,8 @@ const history = {
    get state() { return this._states[this._i]; },
    scrollRestoration: 'auto',
    /* Same-document URL changes: the address changes, nothing loads. */
-   pushState(s, t, u) { this._states.length = this._i + 1; this._states.push(s); this._i++; if (u !== undefined && u !== null) setURL(u); },
-   replaceState(s, t, u) { this._states[this._i] = s; if (u !== undefined && u !== null) setURL(u); },
+   pushState(s, t, u) { if (u !== undefined && u !== null) setURL(u, false); this._states.length = this._i + 1; this._states.push(s); this._i++; },
+   replaceState(s, t, u) { if (u !== undefined && u !== null) setURL(u, true); this._states[this._i] = s; },
    back() { this.go(-1); }, forward() { this.go(1); },
    go(n = 0) {
       const i = this._i + n;
@@ -1829,20 +1918,50 @@ g.__lb_tick = function (now) {
       rafs.clear();
       const ts = now - T0;
       for (const f of cbs) { const t0 = L.verbose ? L.now() : 0; try { f(ts); } catch (e) { reportError(e); } if (L.verbose && L.now() - t0 > 150) L.log('warn', 'slow raf ' + Math.round(L.now() - t0) + 'ms: ' + String(f).replace(/\s+/g, ' ').slice(0, 160)); }
-      L.redraw();
    }
    let next = rafs.size ? Math.max(0, 16 - (L.now() - lastFrame)) : -1;
    for (const t of timers.values()) { const d = Math.max(0, t.due - L.now()); if (next < 0 || d < next) next = d; }
    return next;
 };
 
+let performanceEntries = [];
+function performanceEntry(name, entryType, startTime, duration, detail) {
+   const entry = { name: String(name), entryType, startTime, duration, detail };
+   performanceEntries.push(entry);
+   return entry;
+}
+function performanceTime(value, fallback) {
+   if (value === undefined) return fallback;
+   if (typeof value === 'number') return value;
+   const mark = performanceEntries.findLast(e => e.entryType === 'mark' && e.name === String(value));
+   if (!mark) throw new DOMException('Unknown performance mark: ' + value, 'SyntaxError');
+   return mark.startTime;
+}
+function clearPerformanceEntries(type, name) {
+   performanceEntries = performanceEntries.filter(e => e.entryType !== type ||
+      (name !== undefined && e.name !== String(name)));
+}
 g.performance = {
    now: () => L.now() - T0,
    timeOrigin: Date.now() - (L.now() - T0),
    timing: { navigationStart: Date.now(), fetchStart: Date.now(), domLoading: Date.now(), domComplete: 0, loadEventEnd: 0 },
    navigation: { type: 0, redirectCount: 0 },
-   mark() {}, measure() {}, clearMarks() {}, clearMeasures() {},
-   getEntries: () => [], getEntriesByType: () => [], getEntriesByName: () => [],
+   mark(name, options = {}) {
+      return performanceEntry(name, 'mark', options.startTime ?? g.performance.now(), 0, options.detail ?? null);
+   },
+   measure(name, startOrOptions, endMark) {
+      const options = startOrOptions && typeof startOrOptions === 'object' ? startOrOptions : {start: startOrOptions, end: endMark};
+      const end = performanceTime(options.end, g.performance.now());
+      const start = performanceTime(options.start, options.duration === undefined ? 0 : end - options.duration);
+      return performanceEntry(name, 'measure', start, options.duration ?? end - start, options.detail ?? null);
+   },
+   clearMarks: name => clearPerformanceEntries('mark', name),
+   clearMeasures: name => clearPerformanceEntries('measure', name),
+   clearResourceTimings: () => clearPerformanceEntries('resource'),
+   getEntries: () => performanceEntries.slice().sort((a, b) => a.startTime - b.startTime),
+   getEntriesByType: type => g.performance.getEntries().filter(e => e.entryType === String(type)),
+   getEntriesByName: (name, type) => g.performance.getEntries().filter(e => e.name === String(name) &&
+      (type === undefined || e.entryType === String(type))),
    memory: { usedJSHeapSize: 0, totalJSHeapSize: 0, jsHeapSizeLimit: 0 },
    toJSON() { return {}; },
 };
@@ -2367,12 +2486,12 @@ Object.assign(g, {
    Event, CustomEvent, UIEvent, MouseEvent, PointerEvent, WheelEvent, KeyboardEvent, FocusEvent, InputEvent,
    SubmitEvent, TouchEvent, Touch, MessageEvent, ProgressEvent, ErrorEvent, PromiseRejectionEvent, PopStateEvent, EventTarget,
    Node, Element, HTMLElement, Text, Comment, CharacterData, Document, HTMLDocument: Document, DocumentFragment,
-   DOMPoint, DOMPointReadOnly, NodeList, HTMLCollection: NodeList, DOMTokenList, DOMRect, DOMException,
+   DOMPoint, DOMPointReadOnly, NodeList, NodeFilter, TreeWalker, HTMLCollection: NodeList, DOMTokenList, DOMRect, DOMException,
    HTMLInputElement, HTMLTextAreaElement, HTMLSelectElement, HTMLOptionElement, HTMLButtonElement,
    HTMLAnchorElement, HTMLImageElement, HTMLFormElement, HTMLScriptElement, HTMLStyleElement, HTMLLinkElement,
    HTMLMetaElement, CSSStyleSheet, HTMLCanvasElement, CanvasRenderingContext2D, HTMLMediaElement, HTMLVideoElement, HTMLAudioElement, HTMLIFrameElement,
    HTMLTemplateElement, HTMLLabelElement, HTMLBodyElement, HTMLHeadElement, HTMLHtmlElement, HTMLDivElement,
-   HTMLSpanElement, HTMLParagraphElement, HTMLUListElement, HTMLLIElement, HTMLTitleElement, SVGElement, SVGSVGElement,
+   HTMLSpanElement, HTMLParagraphElement, HTMLHeadingElement, HTMLUListElement, HTMLLIElement, HTMLTitleElement, SVGElement, SVGSVGElement,
    URL, URLSearchParams, TextEncoder, TextDecoder, Blob, File, FileReader, FormData, Headers, Request, Response,
    AbortController, AbortSignal, XMLHttpRequest, WebSocket, Storage,
    MutationObserver, MutationRecord, ResizeObserver, IntersectionObserver, PerformanceObserver, Image, Audio, DOMParser, XMLSerializer, Window: Object,

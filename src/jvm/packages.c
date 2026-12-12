@@ -367,7 +367,12 @@ static struct ledger_row *row_find(const char *name)
  * Everything after the package name may be left off; the defaults describe an
  * ordinary user-installed app, which is what a bare name in
  * LUNARIA_PACKAGES_EXTRA means. */
-static void ledger_add_line(const char *line, size_t len)
+struct ledger_uid_lookup {
+  const char *package;
+  int uid;
+};
+
+static void ledger_add_line(const char *line, size_t len, struct ledger_uid_lookup *lookup)
 {
   const char *tok[5] = { NULL, NULL, NULL, NULL, NULL };
   size_t toklen[5] = { 0, 0, 0, 0, 0 };
@@ -389,6 +394,12 @@ static void ledger_add_line(const char *line, size_t len)
   if (toklen[0] >= sizeof name) return;
   memcpy(name, tok[0], toklen[0]);
   name[toklen[0]] = '\0';
+  int uid = (ntok > 1) ? (int)strtol(tok[1], NULL, 10) : 0;
+  if (lookup) {
+    if (!lookup->uid && !strcmp(lookup->package, name))
+      lookup->uid = uid > 0 ? uid : -1;
+    return;
+  }
   struct ledger_row *existing = row_find(name);
   const char *self = getenv("ANDROID_PACKAGE_NAME");
   if (existing && (!self || strcmp(name, self))) return;
@@ -396,7 +407,6 @@ static void ledger_add_line(const char *line, size_t len)
   /* An app uid that no other row claims, for entries that do not state one.
    * FIRST_APPLICATION_UID is 10000; the running app already holds one. */
   static int next_uid = 10200;
-  int uid = (ntok > 1) ? (int)strtol(tok[1], NULL, 10) : 0;
   if (uid <= 0) uid = next_uid++;
 
   int flags = AI_FLAGS_BASE;
@@ -496,7 +506,7 @@ static void ledger_add_line(const char *line, size_t len)
   ledger_materialise(row->source_dir);
 }
 
-static void ledger_add_text(const char *text)
+static void ledger_add_text(const char *text, struct ledger_uid_lookup *lookup)
 {
   const char *p = text;
   while (*p) {
@@ -507,7 +517,7 @@ static void ledger_add_text(const char *text)
     while (len && (p[len - 1] == ' ' || p[len - 1] == '\t' ||
                    p[len - 1] == '\r'))
       --len;
-    if (len) ledger_add_line(p, len);
+    if (len) ledger_add_line(p, len, lookup);
     if (!nl) break;
     p = nl + 1;
   }
@@ -558,35 +568,37 @@ static void ledger_remove(const char *name)
 
 /* One item of an inline list: `default` (the built-in image), `-name` (drop a
  * package), or a ledger line / bare package name. */
-static void ledger_add_item(char *item)
+static void ledger_add_item(char *item, struct ledger_uid_lookup *lookup)
 {
   while (*item == ' ' || *item == '\t') ++item;
   size_t n = strlen(item);
   while (n && (item[n - 1] == ' ' || item[n - 1] == '\t')) item[--n] = '\0';
   if (!n) return;
-  if (!strcmp(item, "default")) ledger_add_text(kDefaultLedger);
-  else if (item[0] == '-') ledger_remove(item + 1);
-  else ledger_add_line(item, n);
+  if (!strcmp(item, "default")) ledger_add_text(kDefaultLedger, lookup);
+  else if (item[0] == '-') {
+    if (!lookup) ledger_remove(item + 1);
+    else if (!strcmp(item + 1, lookup->package)) lookup->uid = 0;
+  } else ledger_add_line(item, n, lookup);
 }
 
 /* LUNARIA_PACKAGES: `default`, `none`, the path of a ledger file, or an inline
  * list separated by ';' -- e.g.
  *   default;-com.google.android.googlequicksearchbox;com.google.android.gms 10109 system,queryable /product/priv-app/PrebuiltGmsCore/PrebuiltGmsCore.apk
  * A value with no ';' that is not a readable file is a one-item list. */
-static void ledger_add_spec(const char *spec)
+static void ledger_add_spec(const char *spec, struct ledger_uid_lookup *lookup)
 {
   if (!strcmp(spec, "none")) return;   /* no device packages, only the app */
   if (!strchr(spec, ';')) {
     char *text = read_file(spec);
     if (text) {
-      ledger_add_text(text);
+      ledger_add_text(text, lookup);
       free(text);
       return;
     }
     if (strchr(spec, '/') || strchr(spec, '\\')) {
       fprintf(stderr, "[pm] LUNARIA_PACKAGES=%s cannot be read (%s) -- "
                       "using the built-in ledger\n", spec, strerror(errno));
-      ledger_add_text(kDefaultLedger);
+      ledger_add_text(kDefaultLedger, lookup);
       return;
     }
   }
@@ -595,17 +607,50 @@ static void ledger_add_spec(const char *spec)
   for (char *e = copy; *e; ) {
     char *sep = strchr(e, ';');
     if (sep) *sep = '\0';
-    ledger_add_item(e);
+    ledger_add_item(e, lookup);
     if (!sep) break;
     e = sep + 1;
   }
   free(copy);
 }
 
+static void ledger_add_configured(struct ledger_uid_lookup *lookup)
+{
+  const char *spec = getenv("LUNARIA_PACKAGES");
+  if (!spec || !*spec) spec = "default";
+  ledger_add_spec(spec, lookup);
+
+  const char *extra = getenv("LUNARIA_PACKAGES_EXTRA");
+  if (!extra || !*extra) return;
+  char *copy = dup_range(extra, strlen(extra));
+  if (!copy) return;
+  for (char *e = copy; *e; ) {
+    char *sep = strpbrk(e, ",;");
+    if (sep) *sep = '\0';
+    ledger_add_line(e, strlen(e), lookup);
+    if (!sep) break;
+    e = sep + 1;
+  }
+  free(copy);
+}
+
+/* Resolve the installed package identity before the process probes its UID
+ * or creates the guest's package table and filesystem. */
+int lunaria_android_system_package_uid(const char *package)
+{
+  if (!package || !*package) return 0;
+  struct ledger_uid_lookup lookup = { .package = package };
+  ledger_add_configured(&lookup);
+  if (lookup.uid <= 0) {
+    lookup.uid = 0;
+    ledger_add_text(kDefaultLedger, &lookup);
+  }
+  return lookup.uid;
+}
+
 static void ledger_build(void)
 {
   struct lunaria_android_package self;
-  const char *spec, *extra;
 
   g_built = 1;
   build_prop_materialise();
@@ -624,26 +669,7 @@ static void ledger_build(void)
     ++g_nrows;
   }
 
-  spec = getenv("LUNARIA_PACKAGES");
-  if (!spec || !*spec) spec = "default";
-  ledger_add_spec(spec);
-
-  /* Packages this installation adds on top, as bare names or as full ledger
-   * lines separated by ';'. */
-  extra = getenv("LUNARIA_PACKAGES_EXTRA");
-  if (extra && *extra) {
-    char *copy = dup_range(extra, strlen(extra));
-    if (copy) {
-      for (char *e = copy; *e; ) {
-        char *sep = strpbrk(e, ",;");
-        if (sep) *sep = '\0';
-        ledger_add_line(e, strlen(e));
-        if (!sep) break;
-        e = sep + 1;
-      }
-      free(copy);
-    }
-  }
+  ledger_add_configured(NULL);
 
   if (getenv("LUNARIA_TRACE_PM")) {
     for (size_t i = 0; i < g_nrows; ++i)
@@ -711,7 +737,7 @@ int lunaria_android_package_install(const char *name, uint32_t uid, const char *
   snprintf(guest, sizeof guest, "/data/app/%s/base.apk", name);
   snprintf(line, sizeof line, "%s %u - %s", name, uid, guest);
   size_t before = g_nrows;
-  ledger_add_line(line, strlen(line));
+  ledger_add_line(line, strlen(line), NULL);
   if (g_nrows == before) return -1;
   if (have_manifest) {
     struct ledger_row *row = &g_rows[g_nrows-1];

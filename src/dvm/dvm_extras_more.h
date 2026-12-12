@@ -289,15 +289,6 @@ static const struct rt_method rt_x_thread_pool_more[] = {
 };
 
 /* ---- small statics ------------------------------------------------------------ */
-static bool x_null_static(struct dvm *vm, dvm_ref self, const union dvm_value *args,
-                          int nargs, union dvm_value *out)
-{
-  (void)vm;
-  (void)self;
-  (void)args;
-  (void)nargs;
-  RETL(0);
-}
 static bool x_true(struct dvm *vm, dvm_ref self, const union dvm_value *args,
                    int nargs, union dvm_value *out)
 {

@@ -343,36 +343,6 @@ static bool tz_getID(struct dvm *vm, dvm_ref self, const union dvm_value *args,
   RETL(dvm_new_string(vm, time_zone_label(&tm)));
 }
 
-static bool tz_getOffset(struct dvm *vm, dvm_ref self,
-                         const union dvm_value *args, int nargs,
-                         union dvm_value *out)
-{
-  char zone[128];
-  (void)time_zone_of(vm, self, zone, sizeof zone);
-  int64_t at = nargs >= 1 ? ARG(0).j : now_millis();
-  RETI(time_offset(at, zone) * 1000);
-}
-
-static bool tz_getRawOffset(struct dvm *vm, dvm_ref self,
-                            const union dvm_value *args, int nargs,
-                            union dvm_value *out)
-{
-  (void)args;
-  (void)nargs;
-  char zone[128];
-  (void)time_zone_of(vm, self, zone, sizeof zone);
-  /* January is outside DST in every zone that observes it in the northern
-   * hemisphere, and inside it for none in the southern; midwinter UTC is the
-   * closest this can get to a raw offset without a zone database. */
-  struct tm tm;
-  time_break(now_millis(), zone, &tm);
-  struct tm jan = tm;
-  jan.tm_mon = 0;
-  jan.tm_mday = 15;
-  jan.tm_isdst = -1;
-  RETI(time_offset((int64_t)time_utc(&jan) * 1000, zone) * 1000);
-}
-
 static bool tz_inDaylightTime(struct dvm *vm, dvm_ref self,
                               const union dvm_value *args, int nargs,
                               union dvm_value *out)
@@ -723,6 +693,29 @@ static bool cal_init(struct dvm *vm,dvm_ref self,const union dvm_value *args,int
   }
   RETV();
 }
+static bool cal_java_locale(struct dvm *vm,dvm_ref ulocale,union dvm_value *locale)
+{
+  if (!ulocale) {
+    dvm__throw(vm,"java/lang/NullPointerException","locale");
+    return false;
+  }
+  union dvm_value tag = {0};
+  return ulocale_read_tag(vm,ulocale,NULL,0,&tag) &&
+    loc_forLanguageTag(vm,0,&tag,1,locale);
+}
+static dvm_ref cal_for_locale(struct dvm *vm,dvm_ref tz,dvm_ref locale,bool icu)
+{
+  const struct cal_region *region = cal_locale_region(vm,locale);
+  const bool buddhist = !strcmp(region->type,"buddhist");
+  if (icu && strcmp(region->type,"gregorian") && !buddhist) {
+    dvm__throw(vm,"java/lang/UnsupportedOperationException",region->type);
+    return 0;
+  }
+  const char *name = icu ? buddhist ? "android/icu/util/BuddhistCalendar" :
+    "android/icu/util/GregorianCalendar" : "java/util/GregorianCalendar";
+  dvm_ref result = dvm_new_object(vm,dvm_find_class(vm,name));
+  return result && cal_initialize(vm,result,tz,locale,icu && buddhist) ? result : 0;
+}
 static bool cal_getInstance(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
   (void)self;
@@ -742,16 +735,13 @@ static bool cal_getInstance(struct dvm *vm,dvm_ref self,const union dvm_value *a
       if(nargs>1) locale=args[1].l;
     }
     else locale=args[0].l;
+    if (method && strstr(method->sig,"Landroid/icu/util/ULocale;")) {
+      if (!cal_java_locale(vm,locale,&def)) return false;
+      locale=def.l;
+    }
   }
-  const struct cal_region *region=cal_locale_region(vm,locale);
-  bool buddhist=!strcmp(region->type,"buddhist");
-  if(icu && strcmp(region->type,"gregorian") && !buddhist) {
-    dvm__throw(vm,"java/lang/UnsupportedOperationException",region->type);
-    return false;
-  }
-  const char *name=icu ? buddhist ? "android/icu/util/BuddhistCalendar" : "android/icu/util/GregorianCalendar" : "java/util/GregorianCalendar";
-  dvm_ref result=dvm_new_object(vm,dvm_find_class(vm,name));
-  if(!result || !cal_initialize(vm,result,tz,locale,icu && buddhist)) return false;
+  dvm_ref result = cal_for_locale(vm,tz,locale,icu);
+  if (!result) return false;
   RETL(result);
 }
 #define CAL_STATE() struct cal_zone_context context;struct lc_zone zone;struct lc_calendar *c=cal_state(vm,self,&context,&zone);if(!c) return false
@@ -935,6 +925,19 @@ static bool cal_type(struct dvm *vm,dvm_ref self,const union dvm_value *args,int
   CAL_STATE();
   RETL(dvm_new_string(vm,c->buddhist ? "buddhist" : "gregorian"));
 }
+static bool cal_java_type(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
+{
+  union dvm_value cls = {0};
+  return o_getClass(vm,self,args,nargs,&cls) && cls.l &&
+    cl_getName(vm,cls.l,NULL,0,out);
+}
+static bool cal_gregorian_type(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
+{
+  (void)self;
+  (void)args;
+  (void)nargs;
+  RETL(dvm_new_string(vm,"gregory"));
+}
 static bool cal_tz_factory(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
   (void)self;
@@ -1002,10 +1005,13 @@ static const struct rt_method rt_icu_simple_timezone[]= {M("<init>","(ILjava/lan
 static const struct rt_method rt_calendar[]= {
   SM("getInstance","()Ljava/util/Calendar;",cal_getInstance),SM("getInstance","(Ljava/util/Locale;)Ljava/util/Calendar;",cal_getInstance),
   SM("getInstance","(Ljava/util/TimeZone;)Ljava/util/Calendar;",cal_getInstance),SM("getInstance","(Ljava/util/TimeZone;Ljava/util/Locale;)Ljava/util/Calendar;",cal_getInstance),
+  M("getCalendarType","()Ljava/lang/String;",cal_java_type),
   M("getTimeZone","()Ljava/util/TimeZone;",cal_getTimeZone),M("setTimeZone","(Ljava/util/TimeZone;)V",cal_setTimeZone),CAL_COMMON_METHODS,M_END
 };
 static const struct rt_method rt_icu_calendar[]= {
   SM("getInstance","()Landroid/icu/util/Calendar;",cal_getInstance),SM("getInstance","(Ljava/util/Locale;)Landroid/icu/util/Calendar;",cal_getInstance),
+  SM("getInstance","(Landroid/icu/util/ULocale;)Landroid/icu/util/Calendar;",cal_getInstance),
+  SM("getInstance","(Landroid/icu/util/TimeZone;Landroid/icu/util/ULocale;)Landroid/icu/util/Calendar;",cal_getInstance),
   SM("getInstance","(Landroid/icu/util/TimeZone;)Landroid/icu/util/Calendar;",cal_getInstance),SM("getInstance","(Landroid/icu/util/TimeZone;Ljava/util/Locale;)Landroid/icu/util/Calendar;",cal_getInstance),
   M("getTimeZone","()Landroid/icu/util/TimeZone;",cal_getTimeZone),M("setTimeZone","(Landroid/icu/util/TimeZone;)V",cal_setTimeZone),
   M("getType","()Ljava/lang/String;",cal_type),M("setRepeatedWallTimeOption","(I)V",cal_attribute),M("getRepeatedWallTimeOption","()I",cal_attribute),
@@ -1014,6 +1020,7 @@ static const struct rt_method rt_icu_calendar[]= {
 #undef CAL_COMMON_METHODS
 static const struct rt_method rt_gregorian_calendar[]= {
   M("<init>","()V",cal_init),M("<init>","(Ljava/util/Locale;)V",cal_init),M("<init>","(Ljava/util/TimeZone;)V",cal_init),
+  M("getCalendarType","()Ljava/lang/String;",cal_gregorian_type),
   M("<init>","(Ljava/util/TimeZone;Ljava/util/Locale;)V",cal_init),M("<init>","(III)V",cal_init),M("<init>","(IIIII)V",cal_init),M("<init>","(IIIIII)V",cal_init),M_END
 };
 static const struct rt_method rt_icu_gregorian_calendar[]= {
@@ -1174,21 +1181,21 @@ static const struct {
   {"shortWeekdays","getShortWeekdays","setShortWeekdays",36,8},
   {"ampms","getAmPmStrings","setAmPmStrings",44,2}
 };
-static unsigned dfs_locale_row(char *locale)
+static struct date_symbol_locale dfs_locale(char *locale)
 {
   for (;;) {
     size_t lo = 0, hi = sizeof(date_symbol_locales)/sizeof(date_symbol_locales[0]);
     while (lo < hi) {
       size_t mid = lo + (hi-lo)/2;
       int cmp = strcmp(locale, date_symbol_locales[mid].locale);
-      if (!cmp) return date_symbol_locales[mid].row;
+      if (!cmp) return date_symbol_locales[mid];
       if (cmp < 0) hi = mid;
       else lo = mid+1;
     }
     char *end = strrchr(locale, '_');
     if (end) *end = 0;
     else if (strcmp(locale, "root")) strcpy(locale, "root");
-    else return 0;
+    else return (struct date_symbol_locale){0};
   }
 }
 static dvm_ref dfs_copy_array(struct dvm *vm, dvm_ref source)
@@ -1222,7 +1229,7 @@ static bool dfs_init(struct dvm *vm, dvm_ref self,
   const char *text = dvm_string_utf8(vm, name.l);
   char id[256];
   snprintf(id, sizeof id, "%s", text && *text ? text : "root");
-  unsigned row = dfs_locale_row(id);
+  unsigned row = dfs_locale(id).symbols;
   for (unsigned k = 0; k < sizeof dfs_arrays/sizeof dfs_arrays[0]; ++k) {
     dvm_ref array = dvm_new_array(vm, 'L', "Ljava/lang/String;", dfs_arrays[k].count);
     if (!array) return false;
@@ -1347,23 +1354,6 @@ static const char *const kDays[] = { "Sunday", "Monday", "Tuesday",
                                      "Wednesday", "Thursday", "Friday", "Saturday"
                                    };
 
-static unsigned date_pattern_row(char *locale)
-{
-  for (;;) {
-    size_t lo=0,hi=sizeof date_pattern_locales/sizeof *date_pattern_locales;
-    while (lo<hi) {
-      size_t mid=lo+(hi-lo)/2;
-      int cmp=strcmp(locale,date_pattern_locales[mid].locale);
-      if (!cmp) return date_pattern_locales[mid].row;
-      if (cmp<0) hi=mid;
-      else lo=mid+1;
-    }
-    char *end=strrchr(locale,'_');
-    if (end) *end=0;
-    else if (strcmp(locale,"root")) strcpy(locale,"root");
-    else return 0;
-  }
-}
 static bool date_locale_name(struct dvm *vm,dvm_ref locale,char *name,size_t size)
 {
   union dvm_value text= {0};
@@ -1588,6 +1578,10 @@ static void time_render(struct rt_bytes *b, const char *pat,
   }
 }
 
+static const char *sdf_calendar_desc(struct dvm *vm,dvm_ref self)
+{
+  return cal_icu(vm,self) ? "Landroid/icu/util/Calendar;" : "Ljava/util/Calendar;";
+}
 static bool sdf_format(struct dvm *vm, dvm_ref self,
                        const union dvm_value *args, int nargs,
                        union dvm_value *out)
@@ -1609,7 +1603,7 @@ static bool sdf_format(struct dvm *vm, dvm_ref self,
       ms = time_millis(vm, ARG(0).l);
   }
   union dvm_value calendar= {0};
-  (dvm_get_field)(vm,self,"calendar","Ljava/util/Calendar;",&calendar);
+  (dvm_get_field)(vm,self,"calendar",sdf_calendar_desc(vm,self),&calendar);
   struct cal_zone_context context;
   struct lc_zone zone;
   struct lc_calendar *state=cal_state(vm,calendar.l,&context,&zone);
@@ -1640,11 +1634,15 @@ static bool sdf_format(struct dvm *vm, dvm_ref self,
   union dvm_value locale= {0};
   (dvm_get_field)(vm,self,"locale","Ljava/util/Locale;",&locale);
   if (!locale.l && !loc_getDefault(vm,0,NULL,0,&locale)) return false;
-  char symbol_name[256],pattern_name[256];
-  if (!date_locale_name(vm,locale.l,symbol_name,sizeof symbol_name)) return false;
-  snprintf(pattern_name,sizeof pattern_name,"%s",symbol_name);
-  unsigned row=dfs_locale_row(symbol_name),pattern_row=date_pattern_row(pattern_name);
-  time_render(&b,pat,&tm,sub,off,date_symbol_rows[row],date_pattern_rows[pattern_row].zero,fields[LC_ERA]);
+  char name[256];
+  if (!date_locale_name(vm,locale.l,name,sizeof name)) return false;
+  const struct date_symbol_locale data = dfs_locale(name);
+  unsigned zero = date_pattern_rows[data.patterns].zero;
+  if (cal_icu(vm,self)) {
+    union dvm_value digits = {0};
+    if ((dvm_get_field)(vm,self,"zero","I",&digits) && digits.u) zero = digits.u;
+  }
+  time_render(&b,pat,&tm,sub,off,date_symbol_rows[data.symbols],zero,fields[LC_ERA]);
   dvm_ref s = dvm_new_string_n(vm, b.p ? (const char *)b.p : "", b.len);
   free(b.p);
   RETL(s);
@@ -1655,14 +1653,14 @@ static bool sdf_setTimeZone(struct dvm *vm, dvm_ref self,
                             union dvm_value *out)
 {
   union dvm_value calendar= {0};
-  (dvm_get_field)(vm,self,"calendar","Ljava/util/Calendar;",&calendar);
+  (dvm_get_field)(vm,self,"calendar",sdf_calendar_desc(vm,self),&calendar);
   return cal_setTimeZone(vm,calendar.l,args,nargs,out);
 }
 
 static bool sdf_getTimeZone(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
   union dvm_value calendar= {0};
-  (dvm_get_field)(vm,self,"calendar","Ljava/util/Calendar;",&calendar);
+  (dvm_get_field)(vm,self,"calendar",sdf_calendar_desc(vm,self),&calendar);
   return cal_getTimeZone(vm,calendar.l,args,nargs,out);
 }
 
@@ -1673,11 +1671,11 @@ static bool sdf_calendar(struct dvm *vm,dvm_ref self,const union dvm_value *args
       dvm__throw(vm,"java/lang/NullPointerException","calendar");
       return false;
     }
-    (dvm_set_field)(vm,self,"calendar","Ljava/util/Calendar;",ARG(0));
+    (dvm_set_field)(vm,self,"calendar",sdf_calendar_desc(vm,self),ARG(0));
     RETV();
   }
   union dvm_value calendar= {0};
-  (dvm_get_field)(vm,self,"calendar","Ljava/util/Calendar;",&calendar);
+  (dvm_get_field)(vm,self,"calendar",sdf_calendar_desc(vm,self),&calendar);
   RETL(calendar.l);
 }
 static bool sdf_lenient(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
@@ -1825,7 +1823,7 @@ static bool date_instance(struct dvm *vm,dvm_ref self,const union dvm_value *arg
   else if (!loc_getDefault(vm,0,NULL,0,&locale)) return false;
   char name[256];
   if (!date_locale_name(vm,locale.l,name,sizeof name)) return false;
-  unsigned row=date_pattern_row(name);
+  unsigned row=dfs_locale(name).patterns;
   dvm_ref format=dvm_new_object(vm,dvm_find_class(vm,"java/text/SimpleDateFormat"));
   if (!format) return false;
   dvm_pin(vm,format);
@@ -2866,6 +2864,36 @@ static bool ld_toEpochDay(struct dvm *vm,dvm_ref self,
   RETJ(jt_seconds(vm,self)/86400);
 }
 
+static bool ld_add_days(struct dvm *vm,dvm_ref self,int64_t days,union dvm_value *out)
+{
+  if (!days) RETL(self);
+  const int64_t day=jt_seconds(vm,self)/86400;
+  if ((days>0 && day>INT64_MAX-days) || (days<0 && day<INT64_MIN-days)) {
+    dvm__throw(vm,"java/lang/ArithmeticException","long overflow");
+    return false;
+  }
+  dvm_ref date=ld_new_day(vm,day+days);
+  if (!date) return false;
+  RETL(date);
+}
+
+static bool ld_plusDays(struct dvm *vm,dvm_ref self,
+                        const union dvm_value *args,int nargs,union dvm_value *out)
+{
+  (void)nargs;
+  return ld_add_days(vm,self,ARG(0).j,out);
+}
+
+static bool ld_minusDays(struct dvm *vm,dvm_ref self,
+                         const union dvm_value *args,int nargs,union dvm_value *out)
+{
+  (void)nargs;
+  const int64_t days=ARG(0).j;
+  /* For Long.MIN_VALUE libcore first adds Long.MAX_VALUE, which is outside
+   * the LocalDate range for every valid starting date. */
+  return ld_add_days(vm,self,days==INT64_MIN ? INT64_MAX : -days,out);
+}
+
 static bool ld_toString(struct dvm *vm,dvm_ref self,
                         const union dvm_value *args,int nargs,union dvm_value *out)
 {
@@ -2905,6 +2933,8 @@ static const struct rt_method rt_local_date[]= {
   SM("of","(III)Ljava/time/LocalDate;",ld_of),
   SM("ofEpochDay","(J)Ljava/time/LocalDate;",ld_ofEpochDay),
   M("toEpochDay","()J",ld_toEpochDay),
+  M("plusDays","(J)Ljava/time/LocalDate;",ld_plusDays),
+  M("minusDays","(J)Ljava/time/LocalDate;",ld_minusDays),
   M("getYear","()I",ldt_getYear),
   M("getMonthValue","()I",ldt_getMonthValue),
   M("getMonth","()Ljava/time/Month;",ldt_getMonth),
@@ -3875,7 +3905,6 @@ static const struct {
   {"zh_TW",{"%p %I:%M:%S","%Y 年 %-m 月 %-e 日","%Y/%-m/%-e %p %I:%M:%S"}},
   {"zu",{"%-l:%M:%S %p","%-e %B %Y","%-l:%M:%S %p %-e %b %Y"}},
 };
-#include "time_standalone_months.h"
 struct android_time_format {
   struct dvm *vm;
   struct rt_bytes output;
@@ -3891,11 +3920,14 @@ static const char *const *android_time_standalone(const char *locale)
   char name[256];
   snprintf(name,sizeof name,"%s",locale);
   for(;;) {
-    size_t lo=0,hi=sizeof time_standalone_locales/sizeof time_standalone_locales[0];
+    size_t lo=0,hi=sizeof date_standalone_month_locales/sizeof *date_standalone_month_locales;
     while(lo<hi) {
       size_t mid=lo+(hi-lo)/2;
-      int cmp=strcmp(name,time_standalone_locales[mid].locale);
-      if(!cmp)return time_standalone_months[time_standalone_locales[mid].row];
+      int cmp=strcmp(name,date_standalone_month_locales[mid].locale);
+      if(!cmp) {
+        int row=date_standalone_month_locales[mid].row;
+        return row<0 ? date_standalone_month_rows[-row-1] : date_symbol_rows[row]+2;
+      }
       if(cmp<0)hi=mid;
       else lo=mid+1;
     }
@@ -4220,10 +4252,10 @@ static bool android_time_format(struct dvm *vm,dvm_ref self,const union dvm_valu
   if(!loc_getDefault(vm,0,NULL,0,&locale) || !date_locale_name(vm,locale.l,f.locale,sizeof f.locale))return false;
   char name[256];
   snprintf(name,sizeof name,"%s",f.locale);
-  f.symbols=date_symbol_rows[dfs_locale_row(name)];
+  const struct date_symbol_locale data=dfs_locale(name);
+  f.symbols=date_symbol_rows[data.symbols];
   f.standalone=android_time_standalone(f.locale);
-  snprintf(name,sizeof name,"%s",f.locale);
-  f.zero=date_pattern_rows[date_pattern_row(name)].zero;
+  f.zero=date_pattern_rows[data.patterns].zero;
   const char *pattern=ARG(0).l ? dvm_string_utf8(vm,ARG(0).l) : "%c";
   size_t length=ARG(0).l ? dvm__obj(vm,ARG(0).l)->utf8_len : 2;
   bool good=android_time_format_pattern(&f,pattern,length,0);

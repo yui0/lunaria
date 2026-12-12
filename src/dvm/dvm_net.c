@@ -647,8 +647,13 @@ static bool exchange(void **transport, const char *method, const struct url *u,
 
   struct buf req = { 0 };
   char line[4352];
-  snprintf(line, sizeof line, "%s %s HTTP/1.1\r\n", method, u->path);
-  buf_str(&req, line);
+  if (!buf_str(&req, method) || !buf_str(&req, " ") || !buf_str(&req, u->path) ||
+      !buf_str(&req, " HTTP/1.1\r\n")) {
+    free(req.p);
+    stream_close(&s);
+    snprintf(out->error, sizeof out->error, "Could not allocate HTTP request line");
+    return false;
+  }
   snprintf(line, sizeof line, "Host: %s%s%s\r\n", u->host,
            strcmp(u->port, u->tls ? "443" : "80") ? ":" : "",
            strcmp(u->port, u->tls ? "443" : "80") ? u->port : "");
