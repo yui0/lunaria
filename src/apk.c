@@ -4004,6 +4004,14 @@ static int apk_prepare_inner(int *argc, const char ***argv)
       goto done;
     fprintf(stderr, "[apk] LUNARIA_SLEEP_DROP_NOTICES=%s\n",
             env_value("LUNARIA_SLEEP_DROP_NOTICES", "0"));
+    /* The post-title load runs ~3.5x fewer guest instructions with the host
+     * implementations of AES/DES/SHA1/CityHash/Stricmp/string conversion and
+     * the Nk table scans (84 Gi -> 23 Gi).  Each returns what the guest
+     * function returns; LUNARIA_CODE_HOOKS=0 runs the guest's own code. */
+    if (env_default("LUNARIA_CODE_HOOKS", "1"))
+      goto done;
+    fprintf(stderr, "[apk] LUNARIA_CODE_HOOKS=%s\n",
+            env_value("LUNARIA_CODE_HOOKS", "0"));
   }
   /* An Android process starts at the launcher Activity in the dex; the app
    * loads its own engine library from there. */

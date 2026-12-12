@@ -8526,8 +8526,31 @@ static void guest_maps_perm(uint32_t prot, char perm[5])
  * [lo,hi)).  /proc/self/maps lists exactly these and arm64_exec_map_package_apks() makes them
  * real, so a reader that follows a maps line to its address finds the file's bytes. */
 struct PackageApkMap { std::string guest, host; GuestVA lo, hi, file_size; };
+#if defined(__APPLE__)
+/* macOS refuses every fixed mapping below 0x7000000000, so the APKs sit above the guest window, in the gap
+ * between the host's malloc zones (0x72..) and its system mappings (0x79..). */
+static constexpr GuestVA PACKAGE_APK_BASE = 0x7400000000ull;
+#else
 static constexpr GuestVA PACKAGE_APK_BASE = 0x4800000000ull;   /* below the mmap area, so below the stack */
+#endif
 static constexpr GuestVA PACKAGE_APK_SPAN = 0x80000000ull;
+/* The address the APK window starts at.  The constant above is only a hint: the host decides
+ * what is free (its allocators and drivers land in this range from run to run), so the window is
+ * reserved from the OS here, once, before anything reads it, and the APKs are mapped over that
+ * reservation.  A fixed guess that another host mapping already held left the maps line pointing
+ * at nothing and the guest faulted reading it. */
+static bool g_package_apk_reserved;
+static GuestVA package_apk_window(void)
+{
+  static const GuestVA base = [] {
+    const GuestVA align = 0x200000ull;
+    void *p = luna_os_reserve((void *)PACKAGE_APK_BASE, PACKAGE_APK_SPAN + align, 0);
+    if (!p) return PACKAGE_APK_BASE;
+    g_package_apk_reserved = true;
+    return ((GuestVA)(uintptr_t)p + align - 1u) & ~(align - 1u);
+  }();
+  return base;
+}
 static const std::vector<PackageApkMap> &package_apk_maps(void)
 {
   static const std::vector<PackageApkMap> maps = [] {
@@ -8545,7 +8568,7 @@ static const std::vector<PackageApkMap> &package_apk_maps(void)
                         std::string(bar + 1, sep - (bar + 1))});
       e = *sep == ';' ? sep + 1 : sep;
     }
-    GuestVA at = PACKAGE_APK_BASE;
+    GuestVA at = package_apk_window();
     for (const apk_map &a : apks) {
       struct stat st;
       if (luna_file_stat_follow(a.host.c_str(), &st) != 0 || st.st_size <= 0) continue;
@@ -8795,7 +8818,7 @@ static const char *synth_guest_maps(void) {
        * for. */
       /* Pages still backed by a loaded image were named above; only the
        * rest of the mapping is anonymous. */
-      if (m.lo >= PACKAGE_APK_BASE && m.lo < PACKAGE_APK_BASE + PACKAGE_APK_SPAN) continue;  /* named above */
+      if (m.lo >= package_apk_window() && m.lo < package_apk_window() + PACKAGE_APK_SPAN) continue;  /* named above */
       /* The host-call trampolines are the entry points of that same host-side
        * libc, not a mapping of the app's address space. */
       if (m.lo >= a64_guest_va(HOSTCALL_BASE) &&
@@ -9532,6 +9555,7 @@ static uint64_t synth_task_ttl_ns(void) {
 
 static size_t guest_resident_kb(void *arena)
 {
+  if (const size_t bytes = luna_os_process_resident_bytes()) return bytes / 1024u;
   if (!g_guest_proc_arm64) {
     const luna_resident_range range = {arena, A64_GUEST_SIZE, 0};
     return luna_os_resident_bytes(&range, 1) / 1024u;
@@ -9950,6 +9974,9 @@ static int format_guest_status(char *text, size_t capacity,
   unsigned long long rss_kb = rpages * 4ull;
   if (g_ctx && g_ctx->mem.host) {
     rss_kb = guest_status_resident_kb(g_ctx->mem.host);
+    /* The host counter also holds the host's own memory; the guest cannot be
+     * resident in more than it has mapped. */
+    if (rss_kb > rpages * 4ull) rss_kb = rpages * 4ull;
   }
   /* Peaks never fall. */
   static std::atomic<unsigned long long> peak_v{0}, peak_r{0};
@@ -84730,8 +84757,10 @@ static void arm64_map_package_apks(void)
     const int fd = luna_file_open(a.host.c_str(), O_RDONLY | LUNA_FILE_CLOEXEC, 0);
     if (fd < 0) continue;
     const size_t length = (size_t)a.file_size;
+    /* Over the window reserved for exactly this; without one, never over somebody else's. */
     void *p = luna_os_map_file_flags((void *)a.lo, length, LUNA_PROT_READ,
-                                     LUNA_MAP_PRIVATE | LUNA_MAP_NOREPLACE, fd, 0);
+                                     LUNA_MAP_PRIVATE | (g_package_apk_reserved ? LUNA_MAP_FIXED : LUNA_MAP_NOREPLACE),
+                                     fd, 0);
     const int error = errno;
     luna_fd_close(fd);
     if ((GuestVA)(uintptr_t)p != a.lo) {

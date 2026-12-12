@@ -1684,6 +1684,11 @@ struct luna_resident_range {
   int file_backed;
 };
 size_t luna_os_resident_bytes(const struct luna_resident_range *ranges, size_t count);
+/* Resident bytes of the whole process in constant time, or 0 when the host has
+ * no such counter.  Per-range accounting walks every mapping (mincore on
+ * copy-on-write ones), which is far too slow for a value the guest polls from
+ * /proc/<tid>/status hundreds of thousands of times. */
+size_t luna_os_process_resident_bytes(void);
 /* Lock committed pages, or unlock them when unlock is nonzero. */
 int luna_os_memory_lock(void *addr, size_t len, int unlock);
 /* Advice uses Android/Linux MADV_* values, regardless of host constants. */

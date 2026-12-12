@@ -186,6 +186,12 @@ template<>
 void EmitIR<IR::Opcode::A64ExitIfBit>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     ctx.fpsr.Spill();
+    if (args[0].IsImmediate()) {
+        // The tested bit was constant-folded: the side exit is either always or never taken.
+        if (args[0].GetImmediateU1() == args[3].GetImmediateU1())
+            EmitTraceExit(code, ctx, args[1], args[2]);
+        return;
+    }
     auto bit = ctx.reg_alloc.ReadW(args[0]);
     RegAlloc::Realize(bit);
     oaknut::Label resume;

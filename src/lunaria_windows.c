@@ -749,6 +749,11 @@ static size_t windows_resident_bytes(void *addr, size_t len)
   return bytes;
 }
 
+size_t luna_os_process_resident_bytes(void)
+{
+  return 0;
+}
+
 size_t luna_os_resident_bytes(const struct luna_resident_range *ranges, size_t count)
 {
   size_t total = 0;

@@ -337,11 +337,19 @@ void *luna_os_map_file_flags(void *want, size_t len, int prot, int policy,
     errno = EINVAL;
     return NULL;
   }
+  if (policy & LUNA_MAP_NOREPLACE) {
+    /* mmap() treats the address as a hint and the kernel ignores it here, so the range is claimed first:
+     * a fixed vm_allocate fails when anything overlaps it, then the file replaces the claim. */
+    mach_vm_address_t at = (mach_vm_address_t)(uintptr_t)want;
+    if (mach_vm_allocate(mach_task_self(), &at, (mach_vm_size_t)len, VM_FLAGS_FIXED) != KERN_SUCCESS) {
+      errno = EEXIST;
+      return NULL;
+    }
+    flags |= MAP_FIXED;
+  }
   void *p = mmap(want, len, luna_prot_to_host(prot), flags, fd, (off_t)off);
-  if (p == MAP_FAILED) return NULL;
-  if ((policy & LUNA_MAP_NOREPLACE) && p != want) {
-    munmap(p, len);
-    errno = EEXIST;
+  if (p == MAP_FAILED) {
+    if (policy & LUNA_MAP_NOREPLACE) mach_vm_deallocate(mach_task_self(), (mach_vm_address_t)(uintptr_t)want, (mach_vm_size_t)len);
     return NULL;
   }
   return p;
@@ -609,6 +617,16 @@ static size_t mac_resident_bytes(void *addr, size_t len)
     at = region_end;
   }
   return (size_t)(pages * (uint64_t)vm_page_size);
+}
+
+size_t luna_os_process_resident_bytes(void)
+{
+  task_vm_info_data_t info;
+  mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+  if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count) != KERN_SUCCESS)
+    return 0;
+  /* Pages the process has touched, including ones the compressor holds. */
+  return (size_t)info.phys_footprint;
 }
 
 size_t luna_os_resident_bytes(const struct luna_resident_range *ranges, size_t count)
