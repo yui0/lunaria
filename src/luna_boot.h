@@ -432,7 +432,7 @@ void luna_overlay_poll_image_sources(int64_t present_ns);
 struct luna_text_glyph {
   const void *font,*font_data;
   uint32_t glyph,cluster;
-  float x,y,advance;
+  float x,y,advance,pixel_size;
 };
 struct luna_text_run {
   struct luna_text_glyph *glyphs;
@@ -490,6 +490,7 @@ enum {
  * field's own single/multi-line setting. */
 /* `direct`: the field is visible Android UI that takes the typing itself; no panel is drawn. */
 void luna_ime_show(const char *initial, int input_type, bool multiline, bool direct);
+void luna_ime_set_direct(bool direct);
 void luna_ime_hide(void);
 bool luna_ime_active(void);
 

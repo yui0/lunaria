@@ -42,7 +42,7 @@ static const struct {
   const char *name;
   const char *aliases[14];
 } g_builtin[] = {
-  { JCS_UTF8, "UTF-8", { "utf8", "unicode-1-1-utf-8", NULL } },
+  { JCS_UTF8, "UTF-8", { "utf8", "utf_8", "unicode-1-1-utf-8", NULL } },
   { JCS_LATIN1, "ISO-8859-1",
     { "iso8859_1", "iso_8859_1", "iso8859-1", "iso-8859-1:1987",
       "iso_8859-1:1987", "iso_8859-1", "iso-ir-100", "latin1", "l1",

@@ -1573,7 +1573,10 @@ void dvm_binder_set_transport(int (*send)(void *, const char *, const void *, si
 static uint32_t binder_self(void)
 {
   static uint32_t pid;
-  if (!pid) pid = (uint32_t)getpid();
+  if (!pid) {
+    const char *endpoint = getenv("LUNARIA_BINDER_ENDPOINT");
+    pid = endpoint ? (uint32_t)strtoul(endpoint, NULL, 10) : (uint32_t)getpid();
+  }
   return pid;
 }
 
@@ -1606,6 +1609,7 @@ static void binder_link_learn(uint32_t peer, const char *name)
 static int binder_send_peer_fds(uint32_t peer,const void *bytes,size_t size,const struct parcel_fds *fds)
 {
   if (!g_binder_send && !g_binder_fd_send) return -ENOSYS;
+  if (size > LUNA_PROCESS_MESSAGE_MAX - 8) return -EMSGSIZE;
   for (struct binder_link *l = g_binder_links; l; l = l->next)
     if (l->peer == peer) {
       /* A package can have both a foreground process and component hosts. */
@@ -1811,6 +1815,8 @@ static bool binder_pump_once(struct binder_pending *wait, unsigned wait_ms)
 static bool binder_wait(struct dvm *vm, struct binder_pending *wait)
 {
   enum { SLICE_MS = 20 };
+  /* A Binder callback can run guest code in this process before it replies. */
+  const unsigned arm_depth = arm_lock_unlock_all();
   const unsigned depth = dvm_gil_unlock_all(vm);
   struct timespec limit;
   clock_gettime(CLOCK_MONOTONIC, &limit);
@@ -1846,6 +1852,7 @@ static bool binder_wait(struct dvm *vm, struct binder_pending *wait)
   pthread_cond_broadcast(&g_binder_done);
   pthread_mutex_unlock(&g_binder_lock);
   dvm_gil_relock(vm, depth);
+  arm_lock_relock(arm_depth);
   return done;
 }
 
@@ -1882,7 +1889,8 @@ bool dvm_binder_proxy_transact(struct dvm *vm, dvm_ref proxy, int32_t code, dvm_
   free(m);
   if (rc < 0) {
     if (wait) binder_pending_drop(wait);
-    dvm__throw(vm, "android/os/DeadObjectException", "Binder peer %u: %s", peer, strerror(-rc));
+    dvm__throw(vm, rc == -EMSGSIZE ? "android/os/TransactionTooLargeException" :
+               "android/os/DeadObjectException", "Binder peer %u: %s", peer, strerror(-rc));
     return false;
   }
   if (oneway) {
@@ -1890,6 +1898,8 @@ bool dvm_binder_proxy_transact(struct dvm *vm, dvm_ref proxy, int32_t code, dvm_
     return true;
   }
   if (!binder_wait(vm, wait)) {
+    fprintf(stderr, "[binder] timeout peer=%u seq=%u handle=%d code=%d size=%u\n",
+            peer, wait->seq, handle, code, dsize);
     binder_pending_drop(wait);
     dvm__throw(vm, "android/os/DeadObjectException", "Binder transaction timed out");
     return false;
@@ -1912,10 +1922,11 @@ bool dvm_binder_proxy_transact(struct dvm *vm, dvm_ref proxy, int32_t code, dvm_
     }
   }
   *result = wait->status > 0;
-  const bool failed = wait->status < 0;
+  const int status = wait->status;
   binder_pending_drop(wait);
-  if (failed) {
-    dvm__throw(vm, "android/os/RemoteException", "Binder transaction failed");
+  if (status < 0) {
+    dvm__throw(vm, status == -EMSGSIZE ? "android/os/TransactionTooLargeException" :
+               "android/os/RemoteException", "Binder transaction failed (%d)", status);
     return false;
   }
   return true;
@@ -1926,13 +1937,32 @@ static void binder_reply_fds(uint32_t peer,uint32_t seq,int32_t status,int32_t h
 {
   uint8_t *at = NULL;
   size_t total = 0;
+  /* Report failed transactions in a small reply, without the rejected data or FDs. */
+  if (size > LUNA_PROCESS_MESSAGE_MAX) {
+    status = -EMSGSIZE;
+    handle = 0;
+    size = 0;
+    fds = NULL;
+  }
   uint8_t *m = binder_message("LBR1", seq, 12 + size, &at, &total);
   if (!m) return;
   bput(at, (uint32_t)status);
   bput(at + 4, (uint32_t)handle);
   bput(at + 8, (uint32_t)size);
   if (size) memcpy(at + 12, payload, size);
-  (void)binder_send_peer_fds(peer,m,total,fds);
+  int rc = binder_send_peer_fds(peer,m,total,fds);
+  if (rc == -EMSGSIZE && size) {
+    /* Transport headers can push a near-limit Parcel over the limit. */
+    bput(at, (uint32_t)-EMSGSIZE);
+    bput(at + 4, 0);
+    bput(at + 8, 0);
+    rc = binder_send_peer_fds(peer,m,total-size,NULL);
+    status = -EMSGSIZE;
+    size = 0;
+  }
+  if (rc < 0 || getenv("LUNARIA_TRACE_BINDER"))
+    fprintf(stderr, "[binder] reply peer=%u seq=%u size=%zu status=%d send=%d\n",
+            peer, seq, size, status, rc);
   free(m);
 }
 static void binder_reply(uint32_t peer,uint32_t seq,int32_t status,int32_t handle,const uint8_t *payload,size_t size)
@@ -2150,15 +2180,63 @@ static bool parcel_writeNoException(struct dvm *vm, dvm_ref self, const union dv
   PARCEL_SELF() (void)out;
   return parcel_put_i32(vm, p, 0);
 }
+/* Android Parcel EX_* codes are negative indices into this table. */
+static const char *const parcel_exception_types[] = {
+  NULL, "java/lang/SecurityException", "android/os/BadParcelableException",
+  "java/lang/IllegalArgumentException", "java/lang/NullPointerException",
+  "java/lang/IllegalStateException", "android/os/NetworkOnMainThreadException",
+  "java/lang/UnsupportedOperationException", "android/os/ServiceSpecificException"
+};
+
+static bool parcel_writeException(struct dvm *vm, dvm_ref self, const union dvm_value *args, int nargs, union dvm_value *out)
+{
+  PARCEL_SELF() (void)out;
+  dvm_ref ex = ARG(0).l;
+  struct dvm_class *cls = dvm_object_class(vm, ex);
+  for (size_t i = 1; cls && i < sizeof parcel_exception_types / sizeof *parcel_exception_types; ++i) {
+    struct dvm_class *type = dvm_find_class(vm, parcel_exception_types[i]);
+    if (!type || !dvm__class_assignable(vm, cls, type)) continue;
+    union dvm_value msg = {0}, error = {0};
+    (void)(dvm_get_field)(vm, ex, "detailMessage", "Ljava/lang/String;", &msg);
+    if (!parcel_put_i32(vm, p, -(int32_t)i) || !parcel_put_string(vm, p, msg.l) ||
+        !parcel_put_i32(vm, p, 0)) return false; /* No remote stack trace. */
+    if (i != 8) return true;
+    (void)(dvm_get_field)(vm, ex, "errorCode", "I", &error);
+    return parcel_put_i32(vm, p, error.i);
+  }
+  if (cls && dvm__class_assignable(vm, cls, dvm_find_class(vm, "java/lang/RuntimeException")))
+    vm->exception = ex;
+  else {
+    dvm__throw(vm, "java/lang/RuntimeException", NULL);
+    (void)(dvm_set_field)(vm, vm->exception, "cause", "Ljava/lang/Throwable;", ARG(0));
+  }
+  return false;
+}
+
 static bool parcel_readException(struct dvm *vm, dvm_ref self, const union dvm_value *args, int nargs, union dvm_value *out)
 {
   PARCEL_SELF() (void)out;
   int32_t code = parcel_take_i32(p);
-  if (!code) RETV();
+  if (!code && !p->failed) RETV();
   dvm_ref msg;
-  if (!parcel_take_string(vm, p, &msg) && dvm_exception(vm)) return false;
-  dvm__throw(vm, "java/lang/RuntimeException", "remote exception %d: %s", code,
-             dvm_string_utf8(vm, msg) ? dvm_string_utf8(vm, msg) : "");
+  if (!parcel_take_string(vm, p, &msg)) return false;
+  uint32_t start = p->pos;
+  uint32_t trace = parcel_take_i32(p);
+  if (p->failed || (trace && (trace < 4 || trace > p->size - start))) {
+    dvm__throw(vm, "android/os/BadParcelableException", "Invalid exception header");
+    return false;
+  }
+  if (trace) p->pos = start + trace;
+  if (code < 0 && code > -(int32_t)(sizeof parcel_exception_types / sizeof *parcel_exception_types)) {
+    int32_t error = code == -8 ? parcel_take_i32(p) : 0;
+    dvm__throw(vm, parcel_exception_types[-code], NULL);
+    (void)(dvm_set_field)(vm, vm->exception, "detailMessage", "Ljava/lang/String;", (union dvm_value){.l=msg});
+    if (code == -8)
+      (void)(dvm_set_field)(vm, vm->exception, "errorCode", "I", (union dvm_value){.i=error});
+  } else {
+    dvm__throw(vm, "java/lang/RuntimeException", "remote exception %d: %s", code,
+               dvm_string_utf8(vm, msg) ? dvm_string_utf8(vm, msg) : "");
+  }
   return false;
 }
 
@@ -2281,6 +2359,7 @@ static const struct rt_method rt_parcel_methods[] = {
   M("readStrongBinder", "()Landroid/os/IBinder;", parcel_readStrongBinder),
   M("writeInterfaceToken", "(Ljava/lang/String;)V", parcel_writeInterfaceToken),
   M("enforceInterface", "(Ljava/lang/String;)V", parcel_enforceInterface),
+  M("writeException", "(Ljava/lang/Exception;)V", parcel_writeException),
   M("writeNoException", "()V", parcel_writeNoException),
   M("readException", "()V", parcel_readException),
   M_END

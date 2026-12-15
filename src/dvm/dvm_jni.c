@@ -306,9 +306,11 @@ static void borrowed_import_end(struct dvm *vm,JNIEnv *env,
     struct dvm_object *object=dvm__obj(vm,item->ref);
     if(!object || object->pins!=1 || object->managed_retained ||
         object->host_handle!=(uint32_t)(uintptr_t)item->host)continue;
-    /* A weak global reference names this wrapper's handle; the object is alive
-     * on the Java side, so the handle must stay what the weak reference resolves to. */
-    if(jvm_weak_ref_count(jnienv_get_jvm(env),item->host)>0)continue;
+    /* Keep opaque Java state available through weak handles. A borrowed
+     * String is a copy of the host payload, so its temporary binding must
+     * not keep the host String alive after its last strong reference dies. */
+    if(object->kind!=DVM_OBJ_STRING &&
+       jvm_weak_ref_count(jnienv_get_jvm(env),item->host)>0)continue;
     object->host_handle=0;
     object->host_binding_owned=false;
     forget_wrapper((uint32_t)(uintptr_t)item->host,item->ref);
@@ -590,20 +592,17 @@ static dvm_ref host_array_to_dvm(struct dvm *vm, JNIEnv *env, jobject o)
     for (; rest[i] && i + 1 < sizeof ed; ++i)
       ed[i] = (rest[i] == '.') ? '/' : rest[i];
     ed[i] = '\0';
-    dvm_ref r = dvm_new_array(vm, 'L', ed[0] ? ed : "Ljava/lang/Object;",
-                              (uint32_t)n);
-    dvm_ref *slots = r ? dvm_array_data(vm, r) : NULL;
-    for (jsize ei = 0; slots && ei < n; ++ei) {
+    dvm_ref r = dvm_new_array(vm, 'L', ed[0] ? ed : "Ljava/lang/Object;", (uint32_t)n);
+    /* Register the binding before importing the elements so that an array
+     * containing itself keeps its identity. The managed reachability pass
+     * releases the global reference when the array becomes unreachable. */
+    if (!bind_payload(vm, env, r, o)) return 0;
+    dvm_ref *slots = dvm_array_data(vm, r);
+    for (jsize ei = 0; ei < n; ++ei) {
       jobject el = (*env)->GetObjectArrayElement(env, (jobjectArray)o, ei);
       slots[ei] = from_jobject(vm, env, el);
       if (slots[ei]) dvm_keep_managed(vm, slots[ei]);
       if (el) (*env)->DeleteLocalRef(env, el);
-    }
-    struct dvm_object *ao = r ? dvm__obj(vm, r) : NULL;
-    if (ao) {
-      /* The identity-bound VM array outlives the native return local. */
-      ao->host_handle = (uint32_t)(uintptr_t)(*env)->NewGlobalRef(env,o);
-      remember_wrapper(ao->host_handle, r);
     }
     return r;
   }
@@ -2364,6 +2363,9 @@ struct binding_mark {
   uint64_t *frames;
   size_t frame_cap;
 };
+
+enum { BINDING_REACHABLE = 1, BINDING_REFERENCE };
+
 static bool binding_frame_live(const struct binding_mark *mark,uint64_t serial)
 {
   size_t at=(size_t)serial & (mark->frame_cap-1);
@@ -2374,7 +2376,7 @@ static void binding_visit(dvm_ref ref,void *context)
 {
   struct binding_mark *mark=context;
   if (!ref || ref>mark->vm->heap_size || mark->seen[ref] || !dvm__obj(mark->vm,ref)) return;
-  mark->seen[ref]=1;
+  mark->seen[ref]=BINDING_REACHABLE;
   mark->work[mark->count++]=ref;
 }
 static void binding_scan_words(struct binding_mark *mark,const void *data,size_t size)
@@ -2393,6 +2395,9 @@ static void collect_managed_bindings(struct dvm *vm,JNIEnv *env)
   uint64_t allocations=0;
   if (jvm_live_objects(jvm,&allocations)<(dvm__env("LUNARIA_TRACE_JNI_GC")?1500:49152) || allocations-last_allocation<4096) return;
   last_allocation=allocations;
+  struct dvm_class *reference=dvm_find_class(vm,"java/lang/ref/Reference");
+  int referent_slot=dvm__field_slot(vm,reference,"referent","Ljava/lang/Object;");
+  dvm_ref heap_size=vm->heap_size;
   struct binding_mark mark={.vm=vm,.frame_cap=16};
   size_t frames=0;
   for (const struct dvm_call_frame *f=vm->live_frames; f; f=f->live_next) ++frames;
@@ -2404,8 +2409,8 @@ static void collect_managed_bindings(struct dvm *vm,JNIEnv *env)
     while (mark.frames[at]) at=(at+1)&(mark.frame_cap-1);
     mark.frames[at]=f->serial;
   }
-  mark.seen=calloc((size_t)vm->heap_size+1,1);
-  mark.work=malloc(((size_t)vm->heap_size+1)*sizeof *mark.work);
+  mark.seen=calloc((size_t)heap_size+1,1);
+  mark.work=malloc(((size_t)heap_size+1)*sizeof *mark.work);
   if (!mark.seen || !mark.work) {free(mark.seen);free(mark.work);free(mark.frames);return;}
   jvm_binding_collection_begin();
   /* Conservatively include scalar runtime roots as well as explicit queues.
@@ -2429,7 +2434,11 @@ static void collect_managed_bindings(struct dvm *vm,JNIEnv *env)
     binding_visit(cls->class_object,&mark);
     binding_visit(cls->defining_loader,&mark);
     binding_visit(cls->type_parameters,&mark);
-    for (int k=0; cls->sslots && k<cls->nsslots; ++k) binding_visit(cls->sslots[k].l,&mark);
+    binding_visit(cls->enum_constants,&mark);
+    for (int k=0; cls->sslots && cls->sfields && k<cls->nsfields; ++k) {
+      const struct dvm_field *field=&cls->sfields[k];
+      if (field->kind=='L') binding_visit(cls->sslots[field->slot].l,&mark);
+    }
   }
   for (const struct dvm_call_frame *frame=vm->live_frames; frame; frame=frame->live_next) {
     binding_visit(frame->self,&mark);
@@ -2439,16 +2448,16 @@ static void collect_managed_bindings(struct dvm *vm,JNIEnv *env)
     for (const struct dvm_local_root *root=frame->locals; root; root=root->next) binding_visit(root->ref,&mark);
   }
   unsigned why[5]={0,0,0,0,0};
-  for (dvm_ref ref=1; ref<=vm->heap_size; ++ref) {
+  for (dvm_ref ref=1; ref<=heap_size; ++ref) {
     const struct dvm_object *object=dvm__obj(vm,ref);
     if (!object) continue;
     const unsigned owned=object->host_binding_owned ? 1u : 0u;
-    bool root=object->pins>owned || object->monitor_depth ||
-              (object->data && object->kind!=DVM_OBJ_ARRAY);
+    bool external_payload=object->data && dvm_runtime_payload_has_external_roots(object);
+    bool root=object->pins>owned || object->monitor_depth || external_payload;
     if (object->host_binding_owned) {
       why[0]+=object->pins>owned;
       why[1]+=object->monitor_depth!=0;
-      why[2]+=object->data && object->kind!=DVM_OBJ_ARRAY;
+      why[2]+=external_payload;
     }
     if (object->host_handle && wrapper_current(env,object->host_handle,ref) &&
         jvm_bridge_ref_count(jvm,(jobject)(uintptr_t)object->host_handle)>(int)owned) {
@@ -2465,17 +2474,37 @@ static void collect_managed_bindings(struct dvm *vm,JNIEnv *env)
     fprintf(stderr,"[dvm-jni] binding roots among owned: pins=%u monitor=%u payload=%u bridge-refs=%u frame=%u\n",
             why[0],why[1],why[2],why[3],why[4]);
   for (uint32_t cursor=0; cursor<mark.count; ++cursor) {
-    const struct dvm_object *object=dvm__obj(vm,mark.work[cursor]);
-    if (object->slots && object->cls)
-      for (int i=0; i<object->cls->islots; ++i) binding_visit(object->slots[i].l,&mark);
+    dvm_ref ref=mark.work[cursor];
+    const struct dvm_object *object=dvm__obj(vm,ref);
+    if (object->slots) {
+      for (const struct dvm_class *cls=object->cls; cls; cls=cls->super) {
+        for (int i=0; cls->ifields && i<cls->nifields; ++i) {
+          const struct dvm_field *field=&cls->ifields[i];
+          if (field->kind!='L') continue;
+          if (cls==reference && field->slot==referent_slot) mark.seen[ref]=BINDING_REFERENCE;
+          else binding_visit(object->slots[field->slot].l,&mark);
+        }
+      }
+    }
     if (object->kind==DVM_OBJ_ARRAY && object->elem_kind=='L' && object->data) {
       const dvm_ref *items=object->data;
       for (uint32_t i=0; i<object->length; ++i) binding_visit(items[i],&mark);
     }
     dvm_runtime_visit_payload_refs(object,binding_visit,&mark);
   }
-  unsigned released=0;
-  for (dvm_ref ref=1; ref<=vm->heap_size; ++ref) {
+  unsigned references_cleared=0, released=0;
+  for (uint32_t cursor=0; cursor<mark.count; ++cursor) {
+    dvm_ref ref=mark.work[cursor];
+    if (mark.seen[ref]!=BINDING_REFERENCE) continue;
+    struct dvm_object *object=dvm__obj(vm,ref);
+    dvm_ref target=object->slots[referent_slot].l;
+    if (!target || target>heap_size || mark.seen[target]) continue;
+    if (dvm_runtime_enqueue_discovered_reference(vm,ref)) {
+      object->slots[referent_slot].l=0;
+      ++references_cleared;
+    }
+  }
+  for (dvm_ref ref=1; ref<=heap_size; ++ref) {
     struct dvm_object *object=dvm__obj(vm,ref);
     if (mark.seen[ref] || !object || !object->host_binding_owned || !object->host_handle) continue;
     uint32_t handle=object->host_handle;
@@ -2492,8 +2521,9 @@ static void collect_managed_bindings(struct dvm *vm,JNIEnv *env)
   free(mark.work);
   free(mark.seen);
   free(mark.frames);
-  if (released) fprintf(stderr,"[dvm-jni] collected %u unreachable managed bindings (%zu JNI objects live)\n",
-                        released,jvm_live_objects(jvm,NULL));
+  if (released || references_cleared)
+    fprintf(stderr,"[dvm-jni] collected %u unreachable managed bindings, cleared %u references (%zu JNI objects live)\n",
+            released,references_cleared,jvm_live_objects(jvm,NULL));
 }
 
 static bool dvm_jni_invoke_locked(JNIEnv *env, const char *class_name, const char *method,

@@ -31,7 +31,6 @@
 
 #include "ios_host.h"
 #include "ios_objc.h"
-#include "ios_foundation.h"
 
 #define DR_MP3_IMPLEMENTATION
 #define DR_MP3_ONLY_MP3

@@ -30,8 +30,7 @@
 
 #include "ios_host.h"
 #include "ios_objc.h"
-#include "ios_foundation.h"
-#include <plist/plist.h>
+#include "plist_compat.h"
 #include <glib.h>
 void ios_audio_init(void);
 void ios_audio_pump(void);

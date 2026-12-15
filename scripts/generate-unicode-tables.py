@@ -34,10 +34,11 @@ for row in lines('UnicodeData.txt'):
   seq=row[5].split(); compat=seq[0].startswith('<')
   if compat: seq=seq[1:]
   decomps[cp]=(compat,[int(s,16) for s in seq])
+properties=('Alphabetic','Ideographic','Lowercase','Uppercase','Case_Ignorable')
 for name in ('DerivedCoreProperties.txt','PropList.txt'):
  for row in lines(name):
-  if row[1] in ('Alphabetic','Ideographic','Lowercase','Uppercase'):
-   bit=('Alphabetic','Ideographic','Lowercase','Uppercase').index(row[1])
+  if row[1] in properties:
+   bit=properties.index(row[1])
    for cp in points(row[0]): flags[cp]|=1<<bit
 exclude=set()
 for row in lines('DerivedNormalizationProps.txt'):

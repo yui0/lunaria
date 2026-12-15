@@ -305,6 +305,35 @@ static const struct rt_method rt_decimal_symbols[]= {
   M("getGroupingSeparator","()C",decsym_char),M("setGroupingSeparator","(C)V",decsym_char),
   M("getMinusSign","()C",decsym_char),M("setMinusSign","(C)V",decsym_char),M_END
 };
+static const struct rt_field rt_decimal_style_fields[] = {
+  {"zeroDigit","C"}, {"positiveSign","C"}, {"negativeSign","C"}, {"decimalSeparator","C"}, F_END
+};
+
+static bool decimal_style_of(struct dvm *vm, dvm_ref self,
+                             const union dvm_value *args, int nargs, union dvm_value *out)
+{
+  (void)self;
+  union dvm_value symbols = {0}, zero = {0}, minus = {0}, dot = {0};
+  if (!decsym_factory(vm, 0, args, nargs, &symbols)) return false;
+  (void)(dvm_get_field)(vm, symbols.l, "zeroDigit", "C", &zero);
+  (void)(dvm_get_field)(vm, symbols.l, "minusSign", "C", &minus);
+  (void)(dvm_get_field)(vm, symbols.l, "decimalSeparator", "C", &dot);
+  struct dvm_class *c = dvm__class_by_desc(vm, "Ljava/time/format/DecimalStyle;");
+  dvm_ref style = c ? dvm_new_object(vm, c) : 0;
+  if (!style) return false;
+  (void)(dvm_set_field)(vm, style, "zeroDigit", "C", zero);
+  (void)(dvm_set_field)(vm, style, "positiveSign", "C", (union dvm_value){.i='+'});
+  (void)(dvm_set_field)(vm, style, "negativeSign", "C", minus);
+  (void)(dvm_set_field)(vm, style, "decimalSeparator", "C", dot);
+  RETL(style);
+}
+
+static const struct rt_method rt_decimal_style[] = {
+  SM("of", "(Ljava/util/Locale;)Ljava/time/format/DecimalStyle;", decimal_style_of),
+  SM("ofDefaultLocale", "()Ljava/time/format/DecimalStyle;", decimal_style_of),
+  M_END,
+};
+
 static int decfmt_symbol(struct dvm *vm,dvm_ref self,const char *name,int fallback)
 {
   union dvm_value symbols= {0},value= {0};
@@ -1995,7 +2024,9 @@ static bool layout_desired_width(struct dvm *vm,dvm_ref self,
   }
   union dvm_value scale= {0};
   (dvm_get_field)(vm,paint,"textScaleX","F",&scale);
-  struct textview_layout context= {.source=ARG(0).l,.direction=nargs>=5 ? ARG(4).l : 0};
+  struct textview_layout context= {
+    .source=ARG(0).l,.paint=paint,.text=text,.direction=nargs>=5 ? ARG(4).l : 0
+  };
   float widest=0,limit=nargs==6 ? ARG(5).f : INFINITY;
   size_t paragraph=(size_t)start;
   bool good=true;
@@ -2012,7 +2043,7 @@ static bool layout_desired_width(struct dvm *vm,dvm_ref self,
       size_t next=segment;
       while(next<stop && text.data[next]!='\t') ++next;
       struct luna_text_run run= {0};
-      good=paint_shape_units_direction(vm,paint,text.data+segment,next-segment,context.paragraph_direction,&run);
+      good=text_shape_sizes(vm,&context,segment,next,&run,NULL,NULL);
       if(!good) break;
       width+=run.width*scale.f;
       free(run.glyphs);
@@ -2189,7 +2220,7 @@ static bool static_builder_set(struct dvm *vm,dvm_ref self,
  * kept from the start (END), the end (START) or both ends (MIDDLE).  The
  * line keeps its source range; only what it paints changes. */
 static bool layout_units_width(struct dvm *vm,struct textview_layout *layout,
-                               const uint16_t *units,size_t count,float *width,
+                               size_t start,size_t count,float *width,
                                struct luna_text_run *keep)
 {
   struct luna_text_run run= {0};
@@ -2198,7 +2229,7 @@ static bool layout_units_width(struct dvm *vm,struct textview_layout *layout,
     if(keep) *keep=run;
     return true;
   }
-  if(!paint_shape_units_direction(vm,layout->paint,units,count,layout->paragraph_direction,&run)) return false;
+  if(!text_shape_sizes(vm,layout,start,start+count,&run,NULL,NULL)) return false;
   *width=run.width*layout->scale;
   if(keep) *keep=run;
   else free(run.glyphs);
@@ -2207,15 +2238,16 @@ static bool layout_units_width(struct dvm *vm,struct textview_layout *layout,
 /* The most units of `units[0..count)` (from its end when `from_end`) that fit
  * `budget`, never splitting a surrogate pair. */
 static bool layout_fit_units(struct dvm *vm,struct textview_layout *layout,
-                             const uint16_t *units,size_t count,float budget,bool from_end,size_t *kept)
+                             size_t start,size_t count,float budget,bool from_end,size_t *kept)
 {
   size_t low=0,high=count;
   while(low<high) {
     size_t mid=low+(high-low+1)/2;
-    const uint16_t *at=from_end ? units+count-mid : units;
+    size_t offset=from_end ? start+count-mid : start;
+    const uint16_t *at=layout->text.data+offset;
     bool split=mid<count && (from_end ? (at[0]>=0xdc00 && at[0]<=0xdfff) : (at[mid-1]>=0xd800 && at[mid-1]<=0xdbff));
     float width=0;
-    if(!split && !layout_units_width(vm,layout,at,mid,&width,NULL)) return false;
+    if(!split && !layout_units_width(vm,layout,offset,mid,&width,NULL)) return false;
     if(!split && width<=budget) low=mid;
     else high=mid-1;
   }
@@ -2232,22 +2264,25 @@ static bool static_layout_ellipsize(struct dvm *vm,struct textview_layout *layou
   const uint16_t *src=layout->text.data+from;
   size_t n=total-from;
   float width;
-  if(!layout_units_width(vm,layout,src,n,&width,NULL)) return false;
+  if(!layout_units_width(vm,layout,from,n,&width,NULL)) return false;
   if(width<=avail) return true;
   static const uint16_t ellipsis[1]= {0x2026};
   float ellipsis_width;
-  if(!layout_units_width(vm,layout,ellipsis,1,&ellipsis_width,NULL)) return false;
+  struct textview_layout marker=*layout;
+  marker.text=(struct rt_text_units){.data=ellipsis,.length=1};
+  marker.source=0;
+  if(!layout_units_width(vm,&marker,0,1,&ellipsis_width,NULL)) return false;
   float budget=avail-ellipsis_width;
   size_t left=0,right=0;
   if(budget>0) {
     if(!strcmp(where,"START")) {
-      if(!layout_fit_units(vm,layout,src,n,budget,true,&right)) return false;
+      if(!layout_fit_units(vm,layout,from,n,budget,true,&right)) return false;
     } else if(!strcmp(where,"MIDDLE")) {
       float right_width=0;
-      if(!layout_fit_units(vm,layout,src,n,budget/2,true,&right) ||
-          !layout_units_width(vm,layout,src+n-right,right,&right_width,NULL) ||
-          !layout_fit_units(vm,layout,src,n-right,budget-right_width,false,&left)) return false;
-    } else if(!layout_fit_units(vm,layout,src,n,budget,false,&left)) return false;
+      if(!layout_fit_units(vm,layout,from,n,budget/2,true,&right) ||
+          !layout_units_width(vm,layout,total-right,right,&right_width,NULL) ||
+          !layout_fit_units(vm,layout,from,n-right,budget-right_width,false,&left)) return false;
+    } else if(!layout_fit_units(vm,layout,from,n,budget,false,&left)) return false;
   }
   uint16_t *shown=malloc((left+1+right)*sizeof *shown);
   if(!shown) {
@@ -2258,15 +2293,50 @@ static bool static_layout_ellipsize(struct dvm *vm,struct textview_layout *layou
   shown[left]=ellipsis[0];
   memcpy(shown+left+1,src+n-right,right*sizeof *shown);
   struct luna_text_run run= {0};
-  bool good=layout_units_width(vm,layout,shown,left+1+right,&width,&run);
+  dvm_ref spans=0;
+  bool good=text_size_spans(vm,layout->source,layout->source_start+(int)from,layout->source_start+(int)total,&spans);
+  if (good && !dvm_array_length(vm,spans)) {
+    good=paint_shape_units_direction(vm,layout->paint,shown,left+1+right,layout->paragraph_direction,&run);
+  } else if (good) {
+    struct luna_text_run parts[3]={{0}};
+    marker.source=layout->source;
+    marker.source_start=layout->source_start+(int)(from+left);
+    good=text_shape_sizes(vm,layout,from,from+left,&parts[0],NULL,NULL) &&
+         text_shape_sizes(vm,&marker,0,1,&parts[1],NULL,NULL) &&
+         text_shape_sizes(vm,layout,total-right,total,&parts[2],NULL,NULL);
+    const size_t count=parts[0].count+parts[1].count+parts[2].count;
+    if (good && count && (count>SIZE_MAX/sizeof *run.glyphs ||
+        !(run.glyphs=malloc(count*sizeof *run.glyphs)))) {
+      dvm__throw(vm,"java/lang/OutOfMemoryError","Ellipsized text glyphs");
+      good=false;
+    }
+    const size_t shifts[]={0,left,left+1};
+    for (int i=0; good && i<3; ++i) {
+      int part=layout->paragraph_direction==2 ? 2-i : i;
+      for (size_t j=0;j<parts[part].count;++j) {
+        struct luna_text_glyph glyph=parts[part].glyphs[j];
+        glyph.cluster+=(uint32_t)shifts[part];
+        glyph.x+=run.width;
+        run.glyphs[run.count++]=glyph;
+      }
+      run.width+=parts[part].width;
+      run.ascent=fminf(run.ascent,parts[part].ascent);
+      run.descent=fmaxf(run.descent,parts[part].descent);
+      run.missing|=parts[part].missing;
+    }
+    for (int i=0;i<3;++i) free(parts[i].glyphs);
+  }
   free(shown);
   if(!good) return false;
   free(line->run.glyphs);
   line->run=run;
+  line->shaped_end=total;
+  line->end=line->end>total ? line->end : total;
+  line->visible_width=run.width;
   line->ellipsis_start=left;
   line->ellipsis_count=n-left-right;
   layout->widest=0;
-  for(size_t i=0; i<layout->count; ++i) layout->widest=fmaxf(layout->widest,layout->lines[i].run.width*layout->scale);
+  for(size_t i=0; i<layout->count; ++i) layout->widest=fmaxf(layout->widest,layout->lines[i].visible_width*layout->scale);
   return true;
 }
 /* A ReplacementSpan draws itself in place of its text, so a layout asks it
@@ -2386,7 +2456,7 @@ static bool static_layout_build(struct dvm *vm,dvm_ref self,
   int align=rt_get_int(vm,alignment.l,"ordinal");
   for(size_t i=0; i<layout->count; ++i) {
     struct textview_line *line=&layout->lines[i];
-    float remaining=width-line->run.width*layout->scale;
+    float remaining=width-line->visible_width*layout->scale;
     bool rtl=line->direction==2;
     line->left=align==2 ? remaining*.5f : align==4 || (align==0 && rtl) || (align==1 && !rtl) ? remaining : 0;
   }
@@ -2400,6 +2470,8 @@ static bool static_layout_build(struct dvm *vm,dvm_ref self,
   o->data=layout;
   o->data_destroy=textview_layout_destroy;
   (dvm_set_field)(vm,result,"source","Ljava/lang/CharSequence;",source);
+  (dvm_set_field)(vm,result,"displayText","Ljava/lang/CharSequence;",(union dvm_value){0});
+  (dvm_set_field)(vm,result,"drawUnits","[C",(union dvm_value){0});
   (dvm_set_field)(vm,result,"paint","Landroid/text/TextPaint;",paint);
   (dvm_set_field)(vm,result,"alignment","Landroid/text/Layout$Alignment;",alignment);
   (dvm_set_field)(vm,result,"direction","Landroid/text/TextDirectionHeuristic;",direction);
@@ -2483,6 +2555,7 @@ static bool boring_layout_init(struct dvm *vm,dvm_ref self,
     if (!layout->lines[0].ellipsis_count) {
       layout->widest=(float)rt_get_int(vm,ARG(mi).l,"width");
       if (layout->scale!=0) layout->lines[0].run.width=layout->widest/layout->scale;
+      layout->lines[0].visible_width=layout->lines[0].run.width;
     }
     float remaining=layout->width-layout->widest;
     int alignment=rt_get_int(vm,ARG(3).l,"ordinal");
@@ -2499,8 +2572,7 @@ static bool boring_layout_init(struct dvm *vm,dvm_ref self,
         free(shown);
         good=text!=0;
         if (good) {
-          layout->source=text;
-          (dvm_set_field)(vm,result,"source","Ljava/lang/CharSequence;",(union dvm_value){.l=text});
+          (dvm_set_field)(vm,result,"displayText","Ljava/lang/CharSequence;",(union dvm_value){.l=text});
         }
       }
     }

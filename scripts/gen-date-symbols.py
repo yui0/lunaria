@@ -31,6 +31,37 @@ close_date = fn('udat_close', None, [c.c_void_p])
 get = fn('udat_getSymbols', c.c_int, [c.c_void_p,c.c_int,c.c_int,c.POINTER(c.c_uint16),c.c_int,errptr])
 count = fn('uloc_countAvailable', c.c_int, [])
 available = fn('uloc_getAvailable', c.c_char_p, [c.c_int])
+open_resource = fn('ures_open', c.c_void_p, [c.c_char_p, c.c_char_p, errptr])
+get_resource = fn('ures_getByKey', c.c_void_p, [c.c_void_p, c.c_char_p, c.c_void_p, errptr])
+int_vector = fn('ures_getIntVector', errptr, [c.c_void_p, errptr, errptr])
+close_resource = fn('ures_close', None, [c.c_void_p])
+capitalization_fields = (
+    b'month-format-except-narrow', b'month-standalone-except-narrow',
+    b'day-format-except-narrow', b'day-standalone-except-narrow',
+    b'era-abbr', b'era-name',
+)
+
+def capitalization(locale):
+    error = c.c_int(0)
+    bundle = open_resource(None, locale.encode(), c.byref(error))
+    error.value = 0
+    transforms = get_resource(bundle, b'contextTransforms', None, c.byref(error))
+    flags = 0
+    if transforms:
+        for field, name in enumerate(capitalization_fields):
+            error.value = 0
+            entry = get_resource(transforms, name, None, c.byref(error))
+            if entry:
+                length = c.c_int()
+                values = int_vector(entry, c.byref(length), c.byref(error))
+                if length.value == 2 and error.value <= 0:
+                    for context in range(2):
+                        flags |= bool(values[context]) << (2 * field + context)
+                close_resource(entry)
+        close_resource(transforms)
+    close_resource(bundle)
+    return flags
+
 locales = sorted({'root'} | {available(i).decode() for i in range(count())})
 def symbols(fmt, kind, size):
     values = []
@@ -50,6 +81,7 @@ def symbols(fmt, kind, size):
 
 rows, index, lookup = [], {}, {}
 standalone_months = {}
+weekday_rows, weekday_index, weekday_lookup = [], {}, {}
 for locale in locales:
     error = c.c_int(0)
     fmt = open_date(2,2,(locale+'@calendar=gregorian').encode(),None,0,None,0,c.byref(error))
@@ -59,6 +91,13 @@ for locale in locales:
         row = tuple(value for kind, size in enumerate([2, 13, 13, 8, 8, 2])
                     for value in symbols(fmt, kind, size))
         standalone_months[locale] = tuple(symbols(fmt, 10, 12))
+        # UDAT weekday types in java.time.format.TextStyle ordinal order.
+        widths = [tuple(symbols(fmt, kind, 8)[1:]) for kind in (3, 13, 4, 14, 9, 15)]
+        for names in widths:
+            if names not in weekday_index:
+                weekday_index[names] = len(weekday_rows)
+                weekday_rows.append(names)
+        weekday_lookup[locale] = [weekday_index[names] for names in widths]
     finally:
         close_date(fmt)
     if row not in index:
@@ -141,6 +180,14 @@ def write_data(out, rows, lookup, patterns, pattern_lookup, standalone_months):
     out.write('static const struct { const char *locale; short row; } date_standalone_month_locales[] = {\n')
     for locale, row in standalone_lookup.items():
         out.write(f' {{{quote(locale)},{row}}},\n')
+    out.write('};\n')
+    out.write('static const char *const date_weekday_rows[][7] = {\n')
+    for row in weekday_rows:
+        out.write(' {' + ','.join(map(quote, row)) + '},\n')
+    out.write('};\n')
+    out.write('static const struct { const char *locale; unsigned short widths[6], caps; } date_weekday_locales[] = {\n')
+    for locale, widths in weekday_lookup.items():
+        out.write(f' {{{quote(locale)},{{{",".join(map(str, widths))}}},{capitalization(locale)}}},\n')
     out.write('};\n')
     return len(standalone_rows)
 

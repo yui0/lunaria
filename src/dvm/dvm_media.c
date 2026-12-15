@@ -962,12 +962,12 @@ struct lm_codec {
   bool prepend_csd;        /* prefix decoder configuration to the first access unit */
   char mime[48];
 
-  /* The codec thread (libavcodec only).  MediaCodec decodes on a thread of
+  /* The video codec thread.  MediaCodec decodes on a thread of
    * its own; doing it inside queueInputBuffer / releaseOutputBuffer put the
    * whole H.264 decode and colour conversion of a background movie on
    * whichever guest thread drove the player -- the frame pump, which is also
    * where UE's game thread runs.  Everything below `mu` is shared with it;
-   * vctx/vframe/vpad are the thread's alone. */
+   * dec/vctx/vframe/vpad are the thread's alone. */
   pthread_t th;
   bool th_on, th_stop;
   pthread_mutex_t mu;
@@ -982,7 +982,7 @@ struct lm_codec {
   } jobs[16];
   int job_head, job_n;
   unsigned epoch;          /* bumped by flush(): older work is discarded */
-  bool flush_decoder;      /* the thread owes avcodec_flush_buffers() */
+  bool flush_decoder;      /* reset decoder state before the next job */
   bool draining, drained;  /* past END_OF_STREAM: pulling held-back pictures */
   int pending_decodes;     /* queued or running, each may yield a picture */
 
@@ -1129,6 +1129,15 @@ static bool av_video_open(struct lm_codec *c, const char *decoder, bool prepend_
   return true;
 }
 
+static bool openh264_init(struct lm_codec *c)
+{
+  struct SDecodingParam param;
+  memset(&param, 0, sizeof param);
+  param.eEcActiveIdc = LM_ERROR_CON_SLICE_COPY;
+  param.sVideoProperty.size = sizeof param.sVideoProperty;
+  return (*c->dec)->Initialize(c->dec, &param) == 0;
+}
+
 struct lm_codec *lm_codec_new(const char *mime)
 {
   if (!lm_codec_supported(mime)) return NULL;
@@ -1164,23 +1173,21 @@ struct lm_codec *lm_codec_new(const char *mime)
     free(c);
     return NULL;
   }
-  struct SDecodingParam param;
-  memset(&param, 0, sizeof param);
-  param.eEcActiveIdc = LM_ERROR_CON_SLICE_COPY;
-  param.sVideoProperty.size = sizeof param.sVideoProperty;
-  if ((*c->dec)->Initialize(c->dec, &param) != 0) {
+  if (!openh264_init(c)) {
     fprintf(stderr, "[media] openh264 Initialize failed\n");
     lm_WelsDestroyDecoder(c->dec);
     free(c);
     return NULL;
   }
+  pthread_mutex_init(&c->mu, NULL);
+  pthread_cond_init(&c->cv, NULL);
   return c;
 }
 
 void lm_codec_free(struct lm_codec *c)
 {
   if (!c) return;
-  if (c->vctx) {
+  if (c->video) {
     pthread_mutex_lock(&c->mu);
     c->th_stop = true;
     pthread_cond_broadcast(&c->cv);
@@ -1424,16 +1431,16 @@ static void codec_record_rendered(struct lm_codec *c,int64_t pts,int64_t nano_ti
 void lm_codec_render_notifications(struct lm_codec *c,bool enabled)
 {
   if(!c) return;
-  if(c->vctx) pthread_mutex_lock(&c->mu);
+  if(c->video) pthread_mutex_lock(&c->mu);
   c->notify_rendered=enabled;
   ++c->render_generation;
   c->rendered_count=c->rendered_head=0;
-  if(c->vctx) pthread_mutex_unlock(&c->mu);
+  if(c->video) pthread_mutex_unlock(&c->mu);
 }
 bool lm_codec_dequeue_rendered(struct lm_codec *c,int64_t *pts_us,int64_t *nano_time)
 {
   if(!c) return false;
-  if(c->vctx) pthread_mutex_lock(&c->mu);
+  if(c->video) pthread_mutex_lock(&c->mu);
   bool available=c->rendered_head<c->rendered_count;
   if(available) {
     const struct lm_render_event *event=&c->rendered[c->rendered_head++];
@@ -1441,7 +1448,7 @@ bool lm_codec_dequeue_rendered(struct lm_codec *c,int64_t *pts_us,int64_t *nano_
     *nano_time=event->nano_time;
     if(c->rendered_head==c->rendered_count) c->rendered_head=c->rendered_count=0;
   }
-  if(c->vctx) pthread_mutex_unlock(&c->mu);
+  if(c->video) pthread_mutex_unlock(&c->mu);
   return available;
 }
 
@@ -1478,6 +1485,59 @@ static bool codec_commit_sink(struct lm_codec *c, struct lm_sink *sink,
   }
 }
 
+/* Only the worker touches the decoder. Keep the input slot reserved while
+ * decoding without the queue lock, then publish only in the original epoch. */
+static bool openh264_decode_locked(struct lm_codec *c, const uint8_t *data, size_t len,
+                      int64_t pts_us, unsigned epoch)
+{
+  unsigned char *planes[3] = { NULL, NULL, NULL };
+  struct SBufferInfo info;
+  memset(&info, 0, sizeof info);
+  info.uiInBsTimeStamp = (unsigned long long)pts_us;
+
+  pthread_mutex_unlock(&c->mu);
+  int st = (*c->dec)->DecodeFrameNoDelay(c->dec, data, (int)len, planes, &info);
+  pthread_mutex_lock(&c->mu);
+  if (epoch != c->epoch || c->th_stop) return true;
+  if (st != 0) {
+    static _Thread_local int warned;
+    if (warned++ < 8)
+      fprintf(stderr, "[media] openh264 decode state 0x%x (%zu bytes)\n",
+              st, len);
+    /* A concealed or dropped picture is not a codec failure; the next AU
+     * usually recovers.  Only report it — unless nothing has ever decoded,
+     * in which case this is not a dropped frame, it is a stream the decoder
+     * cannot read.  See lm_codec::undecodable. */
+    if (!c->produced_picture && !c->undecodable &&
+        ++c->dec_errors >= LM_DECODE_GIVE_UP) {
+      c->undecodable = true;
+      fprintf(stderr,
+              "[media] this H.264 stream is not decodable here: %d access "
+              "units, no picture.  openh264 decodes Constrained Baseline, "
+              "and Main/High with CABAC or B-frames is not that — reporting "
+              "the stream unsupported so the caller stops waiting on it.\n",
+              c->dec_errors);
+    }
+  }
+  if (info.iBufferStatus != 1) return true;   /* nothing came out this time */
+  c->produced_picture = true;
+  c->dec_errors = 0;
+
+  const struct SSysMEMBuffer *b = &info.UsrData.sSystemBuffer;
+  int w = b->iWidth, h = b->iHeight;
+  if (w <= 0 || h <= 0 || w > 8192 || h > 8192 ||
+      b->iStride[0] < w || b->iStride[1] < (w + 1) / 2 ||
+      !planes[0] || !planes[1] || !planes[2]) {
+    fprintf(stderr, "[media] openh264 handed back an unusable picture "
+                    "(%dx%d stride %d/%d) — refusing it\n",
+            w, h, b->iStride[0], b->iStride[1]);
+    return false;
+  }
+
+  int stride[3] = { b->iStride[0], b->iStride[1], b->iStride[1] };
+  return keep_picture(c, planes, stride, w, h, (int64_t)info.uiOutYuvTimeStamp);
+}
+
 static void *codec_thread_main(void *arg)
 {
   struct lm_codec *c = arg;
@@ -1492,8 +1552,13 @@ static void *codec_thread_main(void *arg)
     if (c->flush_decoder) {
       c->flush_decoder = false;
       pthread_mutex_unlock(&c->mu);
-      av.flush_buffers(c->vctx);
+      bool ok = true;
+      if (c->dec) {
+        (*c->dec)->Uninitialize(c->dec);
+        ok = openh264_init(c);
+      } else av.flush_buffers(c->vctx);
       pthread_mutex_lock(&c->mu);
+      if (!ok) c->error = INT32_MIN;
       continue;
     }
     if (!c->job_n) {
@@ -1515,32 +1580,43 @@ static void *codec_thread_main(void *arg)
       const bool with_csd = c->vcsd_pending && j.epoch == c->epoch;
       if (with_csd) c->vcsd_pending = false;
       c->in[j.idx].decoding = true;
-      pthread_mutex_unlock(&c->mu);
-      struct timespec dt0;
-      clock_gettime(CLOCK_MONOTONIC, &dt0);
-      const bool got = j.epoch == c->epoch &&
-                       avcodec_decode_packet(c, c->in[j.idx].p + j.off, (size_t)j.size,
-                                             j.pts, with_csd);
-      {
-        static __thread uint64_t sum, n;
-        static __thread time_t last;
-        struct timespec dt1;
-        clock_gettime(CLOCK_MONOTONIC, &dt1);
-        sum += (uint64_t)((dt1.tv_sec - dt0.tv_sec) * 1000000000LL + (dt1.tv_nsec - dt0.tv_nsec));
-        ++n;
-        if (dt1.tv_sec != last && getenv("LUNARIA_TRACE_MEDIA_TIME")) {
-          if (last) fprintf(stderr, "[media-time] decode %.2f ms avg over %llu packets\n", sum / 1e6 / (double)n, (unsigned long long)n);
-          last = dt1.tv_sec;
-          sum = n = 0;
+      if (c->dec) {
+        if (with_csd && !c->error)
+          for (int i = 0; i < c->ncsd && j.epoch == c->epoch && !c->th_stop; ++i)
+            if (!openh264_decode_locked(c, c->csd[i].p, c->csd[i].len, 0, j.epoch))
+              c->error = INT32_MIN;
+        if (j.size && j.epoch == c->epoch && !c->th_stop && !c->error &&
+            !openh264_decode_locked(c, c->in[j.idx].p + j.off, (size_t)j.size, j.pts, j.epoch))
+          c->error = INT32_MIN;
+      } else {
+        pthread_mutex_unlock(&c->mu);
+        struct timespec dt0;
+        clock_gettime(CLOCK_MONOTONIC, &dt0);
+        const bool got = avcodec_decode_packet(c, c->in[j.idx].p + j.off, (size_t)j.size,
+                                               j.pts, with_csd);
+        {
+          static __thread uint64_t sum, n;
+          static __thread time_t last;
+          struct timespec dt1;
+          clock_gettime(CLOCK_MONOTONIC, &dt1);
+          sum += (uint64_t)((dt1.tv_sec - dt0.tv_sec) * 1000000000LL + (dt1.tv_nsec - dt0.tv_nsec));
+          ++n;
+          if (dt1.tv_sec != last && getenv("LUNARIA_TRACE_MEDIA_TIME")) {
+            if (last) fprintf(stderr, "[media-time] decode %.2f ms avg over %llu packets\n", sum / 1e6 / (double)n, (unsigned long long)n);
+            last = dt1.tv_sec;
+            sum = n = 0;
+          }
         }
+        pthread_mutex_lock(&c->mu);
+        if (got && j.epoch == c->epoch) (void)avcodec_keep_frame(c);
       }
-      pthread_mutex_lock(&c->mu);
       c->in[j.idx].decoding = false;
       c->in[j.idx].queued = false;
       if (c->pending_decodes > 0) --c->pending_decodes;
-      if (got && j.epoch == c->epoch) (void)avcodec_keep_frame(c);
-      if ((j.flags & LM_BUFFER_FLAG_END_OF_STREAM) && j.epoch == c->epoch)
-        c->draining = true;
+      if ((j.flags & LM_BUFFER_FLAG_END_OF_STREAM) && j.epoch == c->epoch) {
+        if (c->dec) c->drained = true; /* DecodeFrameNoDelay emits each picture immediately. */
+        else c->draining = true;
+      }
     } else if (j.kind == LM_JOB_RENDER) {
       struct lm_outbuf *o = &c->out[j.idx];
       if (j.epoch == c->epoch && j.sink && o->len && o->w > 0 && o->h > 0) {
@@ -1595,56 +1671,6 @@ static bool codec_thread_ensure(struct lm_codec *c)
   if (pthread_create(&c->th, NULL, codec_thread_main, c) != 0) return false;
   c->th_on = true;
   return true;
-}
-
-/* Feeds one access unit and keeps whatever picture comes out.  Returns false
- * only when the decoder itself refused the data. */
-static bool decode_au(struct lm_codec *c, const uint8_t *data, size_t len,
-                      int64_t pts_us)
-{
-  unsigned char *planes[3] = { NULL, NULL, NULL };
-  struct SBufferInfo info;
-  memset(&info, 0, sizeof info);
-  info.uiInBsTimeStamp = (unsigned long long)pts_us;
-
-  int st = (*c->dec)->DecodeFrameNoDelay(c->dec, data, (int)len, planes, &info);
-  if (st != 0) {
-    static int warned;
-    if (warned++ < 8)
-      fprintf(stderr, "[media] openh264 decode state 0x%x (%zu bytes)\n",
-              st, len);
-    /* A concealed or dropped picture is not a codec failure; the next AU
-     * usually recovers.  Only report it — unless nothing has ever decoded,
-     * in which case this is not a dropped frame, it is a stream the decoder
-     * cannot read.  See lm_codec::undecodable. */
-    if (!c->produced_picture && !c->undecodable &&
-        ++c->dec_errors >= LM_DECODE_GIVE_UP) {
-      c->undecodable = true;
-      fprintf(stderr,
-              "[media] this H.264 stream is not decodable here: %d access "
-              "units, no picture.  openh264 decodes Constrained Baseline, "
-              "and Main/High with CABAC or B-frames is not that — reporting "
-              "the stream unsupported so the caller stops waiting on it.\n",
-              c->dec_errors);
-    }
-  }
-  if (info.iBufferStatus != 1) return true;   /* nothing came out this time */
-  c->produced_picture = true;
-  c->dec_errors = 0;
-
-  const struct SSysMEMBuffer *b = &info.UsrData.sSystemBuffer;
-  int w = b->iWidth, h = b->iHeight;
-  if (w <= 0 || h <= 0 || w > 8192 || h > 8192 ||
-      b->iStride[0] < w || b->iStride[1] < w / 2 ||
-      !planes[0] || !planes[1] || !planes[2]) {
-    fprintf(stderr, "[media] openh264 handed back an unusable picture "
-                    "(%dx%d stride %d/%d) — refusing it\n",
-            w, h, b->iStride[0], b->iStride[1]);
-    return false;
-  }
-
-  int stride[3] = { b->iStride[0], b->iStride[1], b->iStride[1] };
-  return keep_picture(c, planes, stride, w, h, (int64_t)info.uiOutYuvTimeStamp);
 }
 
 /* AAC frames arrive raw, with the configuration in csd-0 (an
@@ -1856,17 +1882,21 @@ void lm_codec_audio_format(const struct lm_codec *c, int *rate, int *channels)
   if (channels) *channels = c ? c->channels : 0;
 }
 
-bool lm_codec_undecodable(const struct lm_codec *c)
+bool lm_codec_undecodable(struct lm_codec *c)
 {
-  return c && c->undecodable;
+  if (!c || !c->video) return false;
+  pthread_mutex_lock(&c->mu);
+  bool failed = c->undecodable;
+  pthread_mutex_unlock(&c->mu);
+  return failed;
 }
 
 int lm_codec_error(struct lm_codec *c)
 {
   if(!c) return 0;
-  if(c->vctx) pthread_mutex_lock(&c->mu);
+  if(c->video) pthread_mutex_lock(&c->mu);
   int error=c->error ? c->error : c->undecodable ? -1010 : 0;
-  if(c->vctx) pthread_mutex_unlock(&c->mu);
+  if(c->video) pthread_mutex_unlock(&c->mu);
   return error;
 }
 
@@ -1876,7 +1906,7 @@ bool lm_codec_is_video(const struct lm_codec *c)
 }
 bool lm_codec_image_reader_supported(const struct lm_codec *c)
 {
-  return c && c->vctx;
+  return c && c->video;
 }
 
 const char *lm_codec_mime(const struct lm_codec *c)
@@ -1892,15 +1922,12 @@ bool lm_codec_start(struct lm_codec *c)
   /* configure() collected csd-0 / csd-1; the platform feeds them at start(),
    * before any sample.  Doing it here means a caller that never queues its
    * own codec-config buffer still gets a configured decoder. */
-  if (c->vctx) {
+  if (c->video) {
     pthread_mutex_lock(&c->mu);
     c->vcsd_pending = c->ncsd > 0;
     pthread_mutex_unlock(&c->mu);
   }
-  else for (int i = 0; i < c->ncsd; ++i) {
-      if (c->video) (void)decode_au(c, c->csd[i].p, c->csd[i].len, 0);
-      else if (i == 0) aac_take_config(c, c->csd[i].p, c->csd[i].len);
-    }
+  else if (c->ncsd) aac_take_config(c, c->csd[0].p, c->csd[0].len);
   return true;
 }
 
@@ -1925,7 +1952,7 @@ static void codec_flush_locked(struct lm_codec *c)
     }
     c->in[i].queued = false;
   }
-  if (c->vctx) c->pending_decodes = inflight;
+  if (c->video) c->pending_decodes = inflight;
   for (int i = 0; i < LM_OUT_BUFS; ++i) {
     if (c->out[i].rendering) continue;
     c->out[i].busy = false;
@@ -1936,8 +1963,9 @@ static void codec_flush_locked(struct lm_codec *c)
    * sample after a seek or a loop starts from its own keyframe.  The codec
    * thread owns the context, so it does the flushing; everything it had
    * queued or in hand belongs to the old epoch and is dropped. */
-  if (c->vctx) {
+  if (c->video) {
     ++c->epoch;
+    c->vcsd_pending = c->ncsd > 0;
     for (int i = 0; i < c->job_n; ++i)
       lm_sink_free(c->jobs[(c->job_head + i) % (int)(sizeof c->jobs / sizeof c->jobs[0])].sink);
     c->job_n = 0;
@@ -1950,36 +1978,36 @@ static void codec_flush_locked(struct lm_codec *c)
 void lm_codec_flush(struct lm_codec *c)
 {
   if (!c) return;
-  if (c->vctx) pthread_mutex_lock(&c->mu);
+  if (c->video) pthread_mutex_lock(&c->mu);
   codec_flush_locked(c);
   if(c->actx) av.flush_buffers(c->actx);
   if (c->fdk_decoder) {
     (void)fdk.set(c->fdk_decoder, FDK_CLEAR_BUFFER, 1);
     c->fdk_clear_history = true;
   }
-  if (c->vctx) pthread_mutex_unlock(&c->mu);
+  if (c->video) pthread_mutex_unlock(&c->mu);
 }
 
 /* Caller holds the decoder mutex for threaded codecs. */
 static int codec_input_credit(const struct lm_codec *c)
 {
-  int credit = c->vctx ? -c->pending_decodes : 0;
+  int credit = c->video ? -c->pending_decodes : 0;
   for (int i = 0; i < LM_OUT_BUFS; ++i)
     if (!c->out[i].busy && !c->out[i].ready) ++credit;
   for (int i = 0; i < LM_IN_BUFS; ++i)
-    if (c->in[i].queued && (!c->vctx || !c->in[i].submitted)) --credit;
+    if (c->in[i].queued && (!c->video || !c->in[i].submitted)) --credit;
   return credit;
 }
 
 bool lm_codec_dequeue_ready(struct lm_codec *c, bool output)
 {
   if (!c || !c->started) return true;
-  if (c->vctx) pthread_mutex_lock(&c->mu);
+  if (c->video) pthread_mutex_lock(&c->mu);
   bool ready = c->error != 0;
   if (output) {
     ready |= !c->announced_format && (c->video ? c->width : c->rate) > 0;
     ready |= c->got_eos && !c->sent_eos &&
-             (!c->vctx || (!c->pending_decodes && c->drained)) &&
+             (!c->video || (!c->pending_decodes && c->drained)) &&
              free_outbuf(c) != NULL;
     for (int i = 0; !ready && i < LM_OUT_BUFS; ++i)
       ready = c->out[i].ready && !c->out[i].busy;
@@ -1987,48 +2015,31 @@ bool lm_codec_dequeue_ready(struct lm_codec *c, bool output)
     for (int i = 0; !ready && i < LM_IN_BUFS; ++i)
       ready = !c->in[i].queued;
   }
-  if (c->vctx) pthread_mutex_unlock(&c->mu);
+  if (c->video) pthread_mutex_unlock(&c->mu);
   return ready;
 }
 
 int lm_codec_dequeue_input(struct lm_codec *c)
 {
   if (!c || !c->started) return -1;
-  if (c->vctx) {
-    pthread_mutex_lock(&c->mu);
-    int free_out = codec_input_credit(c);
-    int got = -1;
-    if (free_out > 0)
-      for (int i = 0; i < LM_IN_BUFS && got < 0; ++i) {
-        if (c->in[i].queued) continue;
-        if (!c->in[i].p) {
-          c->in[i].p = malloc(LM_IN_CAP);
-          if (!c->in[i].p) break;
-          c->in[i].cap = LM_IN_CAP;
-        }
-        c->in[i].queued = true;
-        c->in[i].submitted = false;
-        got = i;
+  if (c->video) pthread_mutex_lock(&c->mu);
+  int got = -1;
+  if (codec_input_credit(c) > 0) {
+    for (int i = 0; i < LM_IN_BUFS; ++i) {
+      if (c->in[i].queued) continue;
+      if (!c->in[i].p) {
+        c->in[i].p = malloc(LM_IN_CAP);
+        if (!c->in[i].p) break;
+        c->in[i].cap = LM_IN_CAP;
       }
-    pthread_mutex_unlock(&c->mu);
-    return got;
-  }
-  /* Back-pressure: with every output slot spoken for there is nowhere to put
-   * the next picture, so the input side has to wait. */
-  if (codec_input_credit(c) <= 0) return -1;
-
-  for (int i = 0; i < LM_IN_BUFS; ++i) {
-    if (c->in[i].queued) continue;
-    if (!c->in[i].p) {
-      c->in[i].p = malloc(LM_IN_CAP);
-      if (!c->in[i].p) return -1;
-      c->in[i].cap = LM_IN_CAP;
+      c->in[i].queued = true;
+      c->in[i].submitted = false;
+      got = i;
+      break;
     }
-    c->in[i].queued = true;   /* held by the caller until queueInputBuffer */
-    c->in[i].submitted = false;
-    return i;
   }
-  return -1;
+  if (c->video) pthread_mutex_unlock(&c->mu);
+  return got;
 }
 
 uint8_t *lm_codec_input_buffer(struct lm_codec *c, int idx, size_t *cap)
@@ -2045,7 +2056,7 @@ bool lm_codec_queue_input(struct lm_codec *c, int idx, int offset, int size,
   if (offset < 0 || size < 0 ||
       (size_t)offset + (size_t)size > c->in[idx].cap) return false;
 
-  if (c->vctx) {
+  if (c->video) {
     pthread_mutex_lock(&c->mu);
     c->in[idx].submitted = true;
     if (flags & LM_BUFFER_FLAG_END_OF_STREAM) c->got_eos = true;
@@ -2075,9 +2086,7 @@ bool lm_codec_queue_input(struct lm_codec *c, int idx, int offset, int size,
             idx, size, (long long)pts_us, flags);
   if (size > 0) {
     bool decoded=true;
-    if (c->video)
-      decoded=decode_au(c, c->in[idx].p + offset, (size_t)size, pts_us);
-    else if (flags & LM_BUFFER_FLAG_CODEC_CONFIG)
+    if (flags & LM_BUFFER_FLAG_CODEC_CONFIG)
       aac_take_config(c, c->in[idx].p + offset, (size_t)size);
     else
       decoded=decode_aac(c, c->in[idx].p + offset, (size_t)size, pts_us);
@@ -2127,7 +2136,7 @@ static int codec_dequeue_output_locked(struct lm_codec *c, int64_t *pts_us,
   /* Pictures libavcodec holds back for B-frame reordering are pulled by the
    * codec thread once it has seen END_OF_STREAM; the stream ends only when
    * it has run out of them and nothing is still being decoded. */
-  if (c->vctx && c->got_eos && (c->pending_decodes || !c->drained))
+  if (c->video && c->got_eos && (c->pending_decodes || !c->drained))
     return LM_INFO_TRY_AGAIN_LATER;
 
   /* Everything queued has come out; only then does the stream end. */
@@ -2149,7 +2158,7 @@ static int codec_dequeue_output_locked(struct lm_codec *c, int64_t *pts_us,
 int lm_codec_dequeue_output(struct lm_codec *c, int64_t *pts_us, int *size,
                             int *flags)
 {
-  if (c && c->vctx) {
+  if (c && c->video) {
     pthread_mutex_lock(&c->mu);
     int r = codec_dequeue_output_locked(c, pts_us, size, flags);
     pthread_mutex_unlock(&c->mu);
@@ -2158,20 +2167,22 @@ int lm_codec_dequeue_output(struct lm_codec *c, int64_t *pts_us, int *size,
   return codec_dequeue_output_locked(c, pts_us, size, flags);
 }
 
-void lm_codec_output_size(const struct lm_codec *c, int *w, int *h)
+void lm_codec_output_size(struct lm_codec *c, int *w, int *h)
 {
+  if (c && c->video) pthread_mutex_lock(&c->mu);
   if (w) *w = c ? c->width : 0;
   if (h) *h = c ? c->height : 0;
+  if (c && c->video) pthread_mutex_unlock(&c->mu);
 }
 
 /* Translate libavutil's matrix and range to MediaFormat values. When the
  * stream does not specify a matrix, use Android's size-based defaults. */
 void lm_codec_output_color(struct lm_codec *c, int *standard, int *range)
 {
-  if (c->vctx) pthread_mutex_lock(&c->mu);
+  if (c->video) pthread_mutex_lock(&c->mu);
   int matrix = c->color_matrix, av_range = c->color_range;
   int w = c->width, h = c->height;
-  if (c->vctx) pthread_mutex_unlock(&c->mu);
+  if (c->video) pthread_mutex_unlock(&c->mu);
 
   *range = av_range == 2 ? 1 : 2; /* JPEG/full, MPEG/limited or unspecified */
   switch (matrix) {
@@ -2208,50 +2219,51 @@ static inline uint8_t clamp8(int v)
  * waiting on -- the arithmetic per pixel is the whole cost. */
 #if defined(__SSE2__)
 #include <emmintrin.h>
-/* Sixteen pixels a step.  The fixed-point factors are the usual BT.601 ones
- * scaled by 8192 and applied with mulhi on values shifted left 7, which leaves
- * every intermediate in 1/16 units inside a signed 16 bit lane. */
+/* Split the scalar coefficients into multiples of 256 and a remainder.
+ * With Y in [-16,239] and U,V in [-128,127], even the largest rounded
+ * remainder (42*Y - 100*U + 48*V + 128) fits in a signed 16-bit lane.
+ * The shift therefore rounds exactly as the scalar and NEON paths do. */
 static int i420_row_sse2(const uint8_t *yr, const uint8_t *ur, const uint8_t *vr,
                          uint8_t *dst, int w)
 {
   const __m128i zero = _mm_setzero_si128();
   const __m128i c16 = _mm_set1_epi16(16), c128 = _mm_set1_epi16(128);
-  const __m128i k_y = _mm_set1_epi16(9535), k_vr = _mm_set1_epi16(13074),
-                                            k_ug = _mm_set1_epi16(3203), k_vg = _mm_set1_epi16(6660),
-                                                                         k_ub = _mm_set1_epi16(16525);
   const __m128i alpha = _mm_set1_epi8((char)255);
   int x = 0;
-  for (; x + 16 <= w; x += 16) {
-    const __m128i y = _mm_loadu_si128((const __m128i *)(yr + x));
-    const __m128i u8 = _mm_loadl_epi64((const __m128i *)(ur + x / 2));
-    const __m128i v8 = _mm_loadl_epi64((const __m128i *)(vr + x / 2));
-    const __m128i u = _mm_unpacklo_epi8(u8, u8), v = _mm_unpacklo_epi8(v8, v8);   /* each chroma twice */
-    __m128i out[2][4];
-    for (int half = 0; half < 2; ++half) {
-      const __m128i yy16 = half ? _mm_unpackhi_epi8(y, zero) : _mm_unpacklo_epi8(y, zero);
-      const __m128i uu16 = half ? _mm_unpackhi_epi8(u, zero) : _mm_unpacklo_epi8(u, zero);
-      const __m128i vv16 = half ? _mm_unpackhi_epi8(v, zero) : _mm_unpacklo_epi8(v, zero);
-      const __m128i yv = _mm_mulhi_epi16(_mm_slli_epi16(_mm_sub_epi16(yy16, c16), 7), k_y);
-      const __m128i ud = _mm_slli_epi16(_mm_sub_epi16(uu16, c128), 7);
-      const __m128i vd = _mm_slli_epi16(_mm_sub_epi16(vv16, c128), 7);
-      const __m128i r = _mm_srai_epi16(_mm_add_epi16(yv, _mm_mulhi_epi16(vd, k_vr)), 4);
-      const __m128i g = _mm_srai_epi16(_mm_sub_epi16(_mm_sub_epi16(yv, _mm_mulhi_epi16(ud, k_ug)),
-                                       _mm_mulhi_epi16(vd, k_vg)), 4);
-      const __m128i b = _mm_srai_epi16(_mm_add_epi16(yv, _mm_mulhi_epi16(ud, k_ub)), 4);
-      out[half][0] = r;
-      out[half][1] = g;
-      out[half][2] = b;
+  for (; w - x >= 16; x += 16) {
+    const __m128i y = _mm_loadu_si128((const void *)(yr + x));
+    const __m128i u8 = _mm_loadl_epi64((const void *)(ur + x / 2));
+    const __m128i v8 = _mm_loadl_epi64((const void *)(vr + x / 2));
+    const __m128i u = _mm_sub_epi16(_mm_unpacklo_epi8(u8, zero), c128);
+    const __m128i v = _mm_sub_epi16(_mm_unpacklo_epi8(v8, zero), c128);
+    /* Keep even and odd luma samples in separate vectors so both can
+     * use the same eight chroma values without expanding them. */
+    const __m128i red = _mm_mullo_epi16(v, _mm_set1_epi16(-103));
+    const __m128i green = _mm_sub_epi16(_mm_mullo_epi16(v, _mm_set1_epi16(48)),
+                                        _mm_mullo_epi16(u, _mm_set1_epi16(100)));
+    const __m128i blue = _mm_slli_epi16(u, 2);
+    __m128i r[2], g[2], b[2];
+    for (int odd = 0; odd < 2; ++odd) {
+      const __m128i luma = odd ? _mm_srli_epi16(y, 8) : _mm_and_si128(y, _mm_set1_epi16(255));
+      const __m128i yy = _mm_sub_epi16(luma, c16);
+      const __m128i frac = _mm_add_epi16(_mm_mullo_epi16(yy, _mm_set1_epi16(42)), c128);
+      r[odd] = _mm_add_epi16(_mm_add_epi16(yy, _mm_slli_epi16(v, 1)),
+                             _mm_srai_epi16(_mm_add_epi16(frac, red), 8));
+      g[odd] = _mm_add_epi16(_mm_sub_epi16(yy, v),
+                             _mm_srai_epi16(_mm_add_epi16(frac, green), 8));
+      b[odd] = _mm_add_epi16(_mm_add_epi16(yy, _mm_slli_epi16(u, 1)),
+                             _mm_srai_epi16(_mm_add_epi16(frac, blue), 8));
     }
-    const __m128i r8 = _mm_packus_epi16(out[0][0], out[1][0]);
-    const __m128i g8 = _mm_packus_epi16(out[0][1], out[1][1]);
-    const __m128i b8 = _mm_packus_epi16(out[0][2], out[1][2]);
+    const __m128i r8 = _mm_packus_epi16(_mm_unpacklo_epi16(r[0], r[1]), _mm_unpackhi_epi16(r[0], r[1]));
+    const __m128i g8 = _mm_packus_epi16(_mm_unpacklo_epi16(g[0], g[1]), _mm_unpackhi_epi16(g[0], g[1]));
+    const __m128i b8 = _mm_packus_epi16(_mm_unpacklo_epi16(b[0], b[1]), _mm_unpackhi_epi16(b[0], b[1]));
     const __m128i rg_lo = _mm_unpacklo_epi8(r8, g8), rg_hi = _mm_unpackhi_epi8(r8, g8);
     const __m128i ba_lo = _mm_unpacklo_epi8(b8, alpha), ba_hi = _mm_unpackhi_epi8(b8, alpha);
     uint8_t *d = dst + (size_t)x * 4;
-    _mm_storeu_si128((__m128i *)(d +  0), _mm_unpacklo_epi16(rg_lo, ba_lo));
-    _mm_storeu_si128((__m128i *)(d + 16), _mm_unpackhi_epi16(rg_lo, ba_lo));
-    _mm_storeu_si128((__m128i *)(d + 32), _mm_unpacklo_epi16(rg_hi, ba_hi));
-    _mm_storeu_si128((__m128i *)(d + 48), _mm_unpackhi_epi16(rg_hi, ba_hi));
+    _mm_storeu_si128((void *)(d +  0), _mm_unpacklo_epi16(rg_lo, ba_lo));
+    _mm_storeu_si128((void *)(d + 16), _mm_unpackhi_epi16(rg_lo, ba_lo));
+    _mm_storeu_si128((void *)(d + 32), _mm_unpacklo_epi16(rg_hi, ba_hi));
+    _mm_storeu_si128((void *)(d + 48), _mm_unpackhi_epi16(rg_hi, ba_hi));
   }
   return x;
 }
@@ -2361,12 +2373,7 @@ static void codec_release_output(struct lm_codec *c, int idx, bool render,
                                  int64_t timestamp_ns)
 {
   if (!c || idx < 0 || idx >= LM_OUT_BUFS) return;
-  if (render && sink && sink->images && !lm_codec_image_reader_supported(c)) {
-    c->error = -1010; /* ERROR_UNSUPPORTED: this decoder has no async renderer */
-    c->out[idx].busy = c->out[idx].ready = false;
-    return;
-  }
-  if (c->vctx) {
+  if (c->video) {
     pthread_mutex_lock(&c->mu);
     if (c->out[idx].busy) {
       struct lm_job j = { .kind=LM_JOB_RENDER, .idx=idx, .sink=sink,
@@ -2386,22 +2393,8 @@ static void codec_release_output(struct lm_codec *c, int idx, bool render,
               idx, (int)render, (void *)sink);
     return;
   }
-  if (!c->out[idx].busy) return;
-  struct lm_outbuf *o = &c->out[idx];
-
-  if (render && sink && o->len && o->w > 0 && o->h > 0) {
-    uint8_t *rgba = lm_sink_begin(sink, o->w, o->h);
-    if (rgba) {
-      i420_to_rgba(o->yuv, o->w, o->h, rgba);
-      if(sink_commit(sink, o->w, o->h, update_timestamp
-                     ? timestamp_ns : (int64_t)((uint64_t)o->pts_us * 1000u),update_timestamp)) codec_record_rendered(c,o->pts_us,codec_render_clock());
-    }
-  }
-  if (trace_media())
-    fprintf(stderr, "[media] releaseOutput idx=%d render=%d sink=%p\n",
-            idx, (int)render, (void *)sink);
-  o->busy = false;
-  o->ready = false;
+  c->out[idx].busy = false;
+  c->out[idx].ready = false;
 }
 
 /* The Surface timestamp is independent of the media PTS reported by

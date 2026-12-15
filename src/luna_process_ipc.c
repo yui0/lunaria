@@ -7,7 +7,8 @@
  */
 
 /*
- * Process isolation uses exec, never fork of a live threaded VM.
+ * Resident VMs and separately spawned processes use the same IPC channels.
+ * Never fork a live threaded VM.
  */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -461,6 +462,8 @@ struct child {
   HANDLE handle;
 #else
   pid_t host_pid;
+  pthread_t thread;
+  bool resident;
 #endif
   uint32_t guest_pid;
   struct luna_process_channel *channel;
@@ -483,6 +486,8 @@ struct luna_process_pool {
   int error;
 #ifdef _WIN32
   HANDLE job;
+#else
+  luna_component_entry runtime;
 #endif
 };
 static void put32(unsigned char *p,uint32_t v)
@@ -841,6 +846,61 @@ static void environment_free(char **env)
     free(env);
   }
 }
+void luna_process_pool_set_runtime(struct luna_process_pool *pool, luna_component_entry entry)
+{
+  pool->runtime = entry;
+}
+
+struct resident_start {
+  luna_component_entry entry;
+  int fd;
+  uint32_t endpoint;
+  char **env;
+  char *apk, *profile;
+};
+
+static void *resident_main(void *arg)
+{
+  struct resident_start *s = arg;
+  int result = s->entry(s->fd, s->endpoint, s->env, s->apk, s->profile);
+  environment_free(s->env);
+  free(s->profile);
+  free(s->apk);
+  free(s);
+  return (void *)(intptr_t)result;
+}
+
+static int resident_start(struct luna_process_pool *pool, struct child *child, int fds[2])
+{
+  struct resident_start *s = calloc(1, sizeof *s);
+  if (!s) return ENOMEM;
+  s->entry = pool->runtime;
+  s->fd = fds[1];
+  s->endpoint = 0x40000000u | pool->next_pid;
+  s->env = child_environment(child->name, pool->next_pid, pool->parent_pid, pool->guest_uid, true);
+  s->apk = strdup(pool->host_apk);
+  s->profile = strdup(pool->profile ? pool->profile : "default");
+  child->host_pid = (pid_t)s->endpoint;
+  int rc = ENOMEM;
+  if (s->env && s->apk && s->profile) {
+    child->channel = luna_process_channel_open(fds[0]);
+    if (child->channel) {
+      rc = pthread_create(&child->thread, NULL, resident_main, s);
+      if (!rc) {
+        child->resident = true;
+        return 0;
+      }
+      luna_process_channel_close(child->channel);
+      fds[0] = -1;
+    }
+  }
+  environment_free(s->env);
+  free(s->profile);
+  free(s->apk);
+  free(s);
+  return rc;
+}
+
 static int spawn_child(struct luna_process_pool *pool,const char *name,struct child **out)
 {
   if(pool->next_pid>PID_LIMIT-PID_STRIDE)return -EAGAIN;
@@ -857,6 +917,22 @@ static int spawn_child(struct luna_process_pool *pool,const char *name,struct ch
     free(child->name);
     free(child);
     return -e;
+  }
+  if (pool->runtime && pool->host_apk) {
+    int error = resident_start(pool, child, fds);
+    if (error) {
+      if (fds[0] >= 0) close(fds[0]);
+      close(fds[1]);
+      free(child->name);
+      free(child);
+      return -error;
+    }
+    child->guest_pid = pool->next_pid;
+    pool->next_pid += PID_STRIDE;
+    child->next = pool->children;
+    pool->children = child;
+    *out = child;
+    return 0;
   }
   /* dup2's source must survive replacement of the protocol's fixed fd 3. */
   int source=fcntl(fds[1],F_DUPFD_CLOEXEC,4);
@@ -1008,6 +1084,14 @@ static void child_poll(struct child *child)
     child->status=GetExitCodeProcess(child->handle,&code) ? (int)code : -EIO;
   }
 #else
+  if (child->resident) {
+    void *result = NULL;
+    if (!pthread_tryjoin_np(child->thread, &result)) {
+      child->dead = true;
+      child->status = ((int)(intptr_t)result & 255) << 8;
+    }
+    return;
+  }
   int status=0;
   pid_t result;
   do {
@@ -1326,7 +1410,7 @@ void luna_process_pool_close(struct luna_process_pool *pool)
 #ifdef _WIN32
   if(pool->job)CloseHandle(pool->job);
 #else
-  for(struct child *c=pool->children; c; c=c->next)kill(c->host_pid,SIGTERM);
+  for(struct child *c=pool->children; c; c=c->next)if(!c->resident)kill(c->host_pid,SIGTERM);
   for(unsigned i=0; i<20 && pool->children; ++i) {
     reap(pool);
     if(pool->children)usleep(10000);
@@ -1339,8 +1423,13 @@ void luna_process_pool_close(struct luna_process_pool *pool)
     WaitForSingleObject(c->handle,2000);
     CloseHandle(c->handle);
 #else
-    kill(c->host_pid,SIGKILL);
-    while(waitpid(c->host_pid,NULL,0)<0 && errno==EINTR) {}
+    /* A resident shares the host address space. Its engine workers must
+     * finish before static destruction, even when VM teardown is slow. */
+    if (c->resident) pthread_join(c->thread,NULL);
+    else {
+      kill(c->host_pid,SIGKILL);
+      while(waitpid(c->host_pid,NULL,0)<0 && errno==EINTR) {}
+    }
 #endif
     free(c->name);
     free(c);

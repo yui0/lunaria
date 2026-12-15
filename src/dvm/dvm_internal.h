@@ -154,6 +154,7 @@ struct dvm_class {
   uint32_t class_def_idx;
   uint32_t static_values_off;
   dvm_ref type_parameters; /* cached TypeVariable[] for stable identity */
+  dvm_ref enum_constants;    /* shared result of values() */
   int nifields;
   int nsfields;
   int nsslots;
@@ -284,7 +285,16 @@ struct dvm_network_callback {
   dvm_ref callback, network;
   bool online;
 };
+struct dvm_app_op {
+  struct dvm_app_op *next;
+  int32_t uid;
+  unsigned active;
+  char *op;
+  char package[];
+};
+
 struct dvm {
+  struct dvm_app_op *app_ops;
   struct luna_raster_jobs *raster_jobs;
   bool raster_jobs_initialized;
   dvm_ref application_class_loader, bootstrap_class_loader;
@@ -324,6 +334,7 @@ struct dvm {
   struct rt_surface_texture *surface_textures; /* frame listeners, under GIL */
   dvm_ref content_providers; /* attached local providers, under GIL */
   bool providers_starting; /* external acquisition waits for batch publication */
+  dvm_ref active_network, network_caps, network_info;
   struct dvm_network_callback *network_callbacks;
   size_t nnetwork_callbacks;
   dvm_ref *layout_observers;
@@ -898,5 +909,7 @@ void dvm_sqlite_database_path(const char *name, char *path, size_t cap);
 /* Enumerate references stored in native collection payloads. */
 void dvm_runtime_visit_payload_refs(const struct dvm_object *object,
                                     void (*visit)(dvm_ref,void *),void *context);
+bool dvm_runtime_payload_has_external_roots(const struct dvm_object *object);
+bool dvm_runtime_enqueue_discovered_reference(struct dvm *vm, dvm_ref ref);
 
 void dvm_keep_managed(struct dvm *vm,dvm_ref ref);

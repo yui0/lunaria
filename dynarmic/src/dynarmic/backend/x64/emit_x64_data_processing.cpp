@@ -1514,7 +1514,10 @@ bool IsZeroExtendedBelow(const IR::Value& value, size_t bits) {
 
 static void EmitZeroExtendNarrow(EmitContext& ctx, IR::Inst* inst, size_t bits, BlockOfCode& code) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
-    if (IsZeroExtendedBelow(inst->GetArg(0), bits)) {
+    // A narrow spill only stores a dword. Aliasing it as U64 would
+    // make later reloads read the uninitialized upper half of the slot.
+    if (IsZeroExtendedBelow(inst->GetArg(0), bits)
+        && (inst->GetType() != IR::Type::U64 || args[0].IsImmediate() || args[0].IsInGpr())) {
         ctx.reg_alloc.DefineValue(inst, args[0]);
         return;
     }
@@ -1547,7 +1550,8 @@ void EmitX64::EmitZeroExtendHalfToLong(EmitContext& ctx, IR::Inst* inst) {
 
 void EmitX64::EmitZeroExtendWordToLong(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
-    if (IsZeroExtendedBelow(inst->GetArg(0), 32)) {
+    if (IsZeroExtendedBelow(inst->GetArg(0), 32)
+        && (args[0].IsImmediate() || args[0].IsInGpr())) {
         ctx.reg_alloc.DefineValue(inst, args[0]);
         return;
     }

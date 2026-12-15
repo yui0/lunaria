@@ -12,22 +12,20 @@ No iOS/Android system image required. ARM32 and ARM64, from the original package
 
 [Install](#install) · [Usage](#usage) · [Gallery](#gallery) · [Compatibility](COMPATIBILITY.md) · [日本語](README.ja.md)
 
-**Lunaria runs iOS/Android apps and games on the desktop without booting iOS or Android.**
-It loads the app's own package, executes its ARM32 or ARM64 code with
-[dynarmic](https://github.com/merryhime/dynarmic), and bridges JNI, EGL, OpenGL ES, MediaCodec and other
-Android services to the host. A built-in Dalvik interpreter runs the app's `classes*.dex`. For iOS IPAs,
-a host-side layer loads Mach-O binaries and supports Objective-C/Foundation, UIKit, OpenGL ES 1 and audio.
+**Run iOS and Android apps on your desktop, without booting iOS or Android.**
+Lunaria loads the original package, runs its ARM32/ARM64 code with
+[dynarmic](https://github.com/merryhime/dynarmic), and maps JNI, EGL, OpenGL ES, Vulkan, MediaCodec and other
+services to the host. A built-in Dalvik interpreter runs the app's `classes*.dex`; IPAs get a Mach-O loader with
+Objective-C/Foundation, UIKit, OpenGL ES 1 and audio.
 
-Open an `.apk`, `.apkm`, `.xapk`, `.apks`, `.aab` or `.ipa` directly; extraction, split APKs, caching and per-account
-profiles are handled for you. WebView content uses Chrome/Chromium or the bundled [luna-browser](luna-browser/).
+Open an `.apk`, `.apkm`, `.xapk`, `.apks`, `.aab` or `.ipa` directly. Splits, caching and per-account profiles are handled for you.
 
 <a id="compatibility"></a>
 
-On iOS, the unmodified **Sonic the Hedgehog 4: Episode I** IPA reaches Splash Hill Zone. On Android, Genshin Impact 7.2.0 reaches the open world and Magia Exedra 3.24.5 reaches battle. See the [gallery](#gallery) for captured frames and the [compatibility list](COMPATIBILITY.md) for per-title results.
+**Reached so far:** Sonic 4 on iOS · Genshin Impact open world · Ni no Kuni: Cross Worlds field play · Magia Exedra battles · Dungeon Slasher combat. Per-title results: [COMPATIBILITY.md](COMPATIBILITY.md).
 
 > [!IMPORTANT]
-> **Experimental software.** Lunaria is a compatibility layer, not a complete emulator.
-> Some titles reach gameplay; others stop at menus or fail to render. All screenshots are real Lunaria output.
+> **Experimental.** Lunaria is a compatibility layer, not a complete emulator: some titles reach gameplay, others stop at menus. Every screenshot is real Lunaria output.
 
 <p align="center">
   <img src="shots/genshin-mondstadt-night.png" width="100%" alt="Genshin Impact: Lumine gliding through Mondstadt at night, windmills lit below, full touch HUD">
@@ -38,12 +36,12 @@ On iOS, the unmodified **Sonic the Hedgehog 4: Episode I** IPA reaches Splash Hi
   &nbsp;
   <img src="shots/cross-worlds-portal.png" width="23%" alt="Ni no Kuni: Cross Worlds, a glowing blue portal in a golden hall with characters and a familiar">
   &nbsp;
-  <img src="shots/maple-story-m-sia-download.png" width="23%" alt="MapleStory M: Sia character screen during the 11 GB background data download">
+  <img src="shots/dungeon-slasher-combat.png" width="23%" alt="Dungeon Slasher: the hero slashes a monster in a brick dungeon, with hearts, coins and touch controls">
   &nbsp;
   <img src="shots/madoka-exedra-battle.png" width="23%" alt="Magia Exedra: Homura holds out her shield in a battle skill cut-in, with the turn order and skill buttons around her">
 </p>
 
-<p align="center"><sub>Sonic 4: Episode I · Ni no Kuni: Cross Worlds · MapleStory M · Magia Exedra</sub></p>
+<p align="center"><sub>Genshin Impact (above) · Sonic 4 (iOS) · Cross Worlds · Dungeon Slasher · Magia Exedra</sub></p>
 
 ## Install
 
@@ -223,7 +221,7 @@ See `lunaria.conf.sample` for the full set of package and service-host options.
 
 ### iOS IPAs
 
-**Sonic the Hedgehog 4: Episode I (1.5.4)** runs from the original IPA on Linux. Tap the title screen and choose **New Game** to enter **Splash Hill Zone, Act 1**. Tap the button at the lower right to jump.
+**Sonic the Hedgehog 4: Episode I (1.5.4)** runs from the original IPA on Linux. Tap the title, choose **New Game**, and play **Splash Hill Zone, Act 1**.
 
 <p align="center">
   <a href="shots/sonic-4-title.png"><img src="shots/sonic-4-title.png" width="31%" alt="Sonic gives a thumbs-up above the Episode I logo on the title screen"></a>
@@ -231,7 +229,13 @@ See `lunaria.conf.sample` for the full set of package and service-host options.
   <a href="shots/sonic-4-splash-hill.png"><img src="shots/sonic-4-splash-hill.png" width="31%" alt="Sonic in Splash Hill Zone with the timer, ring counter and touch controls visible"></a>
 </p>
 
-**Temple Run 2** opens on a stone idol with a glowing Play button. The first run takes the player out of the temple and onto a narrow bridge above the clouds. Both frames below come from the ARM64 iOS game running in Lunaria.
+<p align="center">
+  <img src="shots/sonic-4-input-sequence.jpg" width="70%" alt="Six consecutive frames of Sonic 4: the Splash Hill Zone title card, then Sonic running, jumping and spinning as the timer advances">
+</p>
+
+<p align="center"><sub>Six frames from one run: the timer advances, Sonic runs and spin-jumps</sub></p>
+
+**Temple Run 2** (ARM64 IPA): from the idol's Play button to a bridge above the clouds.
 
 <p align="center">
   <img src="shots/temple-run-2-menu.png" width="31%" alt="Temple Run 2 title screen with the golden idol and blue Play button">
@@ -249,12 +253,29 @@ See `lunaria.conf.sample` for the full set of package and service-host options.
 
 <p align="center"><sub>Ms. PAC-MAN 4.1.2 · title and stage 1</sub></p>
 
-Lunaria runs the unmodified **Ms. PAC-MAN 4.1.2** IPA. Swipe to steer through the maze and collect dots.
-The IPA uses an ARMv7 Mach-O executable, UIKit and OpenGL ES 1; the host-side iOS layer loads it without an iOS system image.
+**Ms. PAC-MAN 4.1.2** (ARMv7 IPA, UIKit, OpenGL ES 1): swipe to steer and eat dots.
+
+### Dungeon Slasher: Action RPG 0.779.1
+
+Pixel-art action RPG from an unmodified XAPK: title, winter-event lobby with Japanese UI, and live combat with the touch HUD (move stick, dash, jump, skill, attack).
+
+<p align="center">
+  <img src="shots/dungeon-slasher-heroine.png" width="48%" alt="Dungeon Slasher title art: a white-haired swordswoman in front of a misty gothic skyline, with falling snow">
+  &nbsp;
+  <img src="shots/dungeon-slasher-intro.png" width="48%" alt="Dungeon Slasher opening scene: a small white-haired girl beneath a giant thorn-wrapped tree root in a dark brick hall">
+</p>
+
+<p align="center">
+  <img src="shots/dungeon-slasher-winter-lobby.png" width="48%" alt="Dungeon Slasher winter lobby: a Christmas-decorated statue and tree, with the Japanese menu bar and Dungeon Entry prompt">
+  &nbsp;
+  <img src="shots/dungeon-slasher-combat.png" width="48%" alt="Dungeon Slasher combat: the hero slashes a toothy monster in a brick dungeon, hearts and coins at top left">
+</p>
+
+<p align="center"><sub>Title art · opening · winter lobby · combat</sub></p>
 
 ### MapleStory M 2.460.5325 (メイプルストーリーM)
 
-Nexon's Android MMORPG reaches its NEXON splash, character-introduction screens and the background data download from the unmodified XAPK. The 11,179 MB download is still in progress at the captured stages; gameplay is not claimed here.
+Reaches the NEXON splash, character introductions and the 11,179 MB data download from the unmodified XAPK. Gameplay is not reached yet.
 
 <p align="center">
   <img src="shots/maple-story-m-sia-download.png" width="48%" alt="MapleStory M: Sia, guardian of the stars, while new data downloads at 29 MB of 11,179 MB">
@@ -266,7 +287,7 @@ Nexon's Android MMORPG reaches its NEXON splash, character-introduction screens 
 
 ### Java apps: TVer plays video
 
-Lunaria runs app dex bytecode and implements Android views, layouts, text, resources and lifecycle on the host. **TVer** goes from the welcome screen through the home feed (with video tiles) into episode details, the ad break, and full-episode playback from its unmodified XAPK. The screenshots are from 6.40.0; 7.4.1 is the current test build, and its playback drove the Compose Canvas and RenderNode replay optimizations.
+Dex bytecode runs on the built-in interpreter, with Android views, layouts and lifecycle on the host. **TVer** goes from welcome screen to home feed, episode details, ad break and full-episode playback (screenshots: 6.40.0; current test build: 7.4.1).
 
 <p align="center">
   <img src="shots/tver-playback.png" width="22%" alt="TVer playing an episode of The Apothecary Diaries: the video frame above the episode title, broadcast dates, and Watch Later / Favorite buttons in Japanese">
@@ -286,15 +307,11 @@ APKPure renders its store, app details and download manager (download progress o
 
 ### Social apps: WhatsApp, LINE and TumuTumu
 
-**LINE 15.15.1** goes from the welcome screen into phone-number registration and the country-selection list
-(CollapsingToolbar + RecyclerView); scrolling, Back and edge-swipe gestures work. The news feed and official-account
-messages render as well. **WhatsApp 2.26.39.74** loads its merged native libraries and reaches the EULA and
-phone-number registration screens (+81 / 日本); indexing the APK once brought startup from 70 s to 1.4 s.
-No number or SMS was submitted in either app.
+- **LINE 15.15.1:** registration, country list, news feed and official-account messages; scrolling, Back and edge-swipe work.
+- **WhatsApp 2.26.39.74:** EULA and phone-number registration; startup 70 s → 1.4 s once the APK is indexed.
+- **TumuTumu 12.11.0** (Cocos2dx + LIAPP v5): title, terms WebView and LINE login page. Not playable yet.
 
-**TumuTumu 12.11.0** (LINE's ツムツム, LIAPP v5 + Cocos2dx) reaches its title screen. The first-run terms WebView
-and the LINE login page now open: `ACTION_VIEW https://` intents get a WebView-backed system browser, and
-`intent:` redirects return to the app. The game is not playable yet.
+No number or SMS was submitted in any of them.
 
 <p align="center">
   <img src="shots/tumutumu-title.png" width="30%" alt="TumuTumu title screen, TAP TO START over Disney artwork">
@@ -308,7 +325,7 @@ and the LINE login page now open: `ACTION_VIEW https://` intents get a WebView-b
 
 ### Blue Archive (ブルーアーカイブ)
 
-Blue Archive's story presentation renders from the unmodified XAPK through its Unity runtime: character introductions, street and classroom scenes, and dialogue with the game's own AUTO / MENU controls. Gameplay is not yet verified.
+Story scenes, character introductions and dialogue with AUTO / MENU render from the unmodified XAPK. Gameplay unverified.
 
 <p align="center">
   <img src="shots/blue-archive-character-intro.png" width="32%" alt="Blue Archive character introduction: a blue-haired girl in a white dress and black gloves before a blue background with mathematical symbols">
@@ -381,7 +398,7 @@ Unity IL2CPP, `arm64-v8a`, **1024 × 576**. Google Play billing is not supported
 
 ### Ni no Kuni: Cross Worlds
 
-Unreal Engine 4: login and server selection through character creation, the starting village, voiced cutscenes, and field gameplay, at **1024 × 576** on `arm64-v8a`.
+Unreal Engine 4, `arm64-v8a`, **1024 × 576**: login, character creation, starting village, voiced cutscenes and field play.
 
 <p align="center">
   <img src="shots/cross-worlds-peek.png" width="32%" alt="Cross Worlds: orange-haired girl and familiar peeking from behind a bush at night">
@@ -422,8 +439,7 @@ Unreal Engine 4: login and server selection through character creation, the star
 
 ### Magia Exedra (まどか☆マギカ Magia Exedra)
 
-Unity IL2CPP with CRIWARE and the SPARKGEAR SDK, `arm64-v8a`, version **3.24.5**, **1024 × 576**. The title screen, first asset download,
-opening movie, 3D field and battle scenes with the touch HUD render, and taps reach the game.
+Unity IL2CPP (CRIWARE, SPARKGEAR), `arm64-v8a`, **3.24.5**, **1024 × 576**: title, asset download, opening movie, 3D field and battles with the touch HUD.
 
 <p align="center">
   <img src="shots/madoka-exedra-title.png" width="48%" alt="Magia Exedra title screen, the pink Madoka Magica logo above TAP TO START, version 3.24.5">
@@ -439,7 +455,7 @@ opening movie, 3D field and battle scenes with the touch HUD render, and taps re
 
 <p align="center"><sub>Title · opening movie while assets download · battle skill cut-in · 3D field</sub></p>
 
-Madoka’s bow attack and Homura’s cutscene render at 1024 × 576. The post-battle Result screen shows player level 2 and 22 XP earned.
+Battles end on the Result screen (player level 2, 22 XP).
 
 <p align="center">
   <img src="shots/madoka-exedra-bow.png" width="48%" alt="Madoka draws her glowing pink bow in battle, with party portraits and skill controls visible">
@@ -455,12 +471,7 @@ Madoka’s bow attack and Homura’s cutscene render at 1024 × 576. The post-ba
 
 ### Where Winds Meet (燕雲十六声)
 
-NetEase's open-world title runs on its own **Messiah engine** (`MessiahNativeActivity`, `libGame.so`,
-`arm64-v8a`). Protected DEX loading, the game's resource check, Japanese news, the
-NetEase / Google / Guest login choice, consent and guide screens, and character creation all
-render; gameplay is not yet reached. Along the way this title drove fixes for persistent GL buffer
-mappings, Java serialization (HashMap / ArrayList / arrays), WebView `loadDataWithBaseURL`,
-NDK MediaFormat and the AAC encoder.
+NetEase's Messiah engine (`arm64-v8a`): protected DEX loading, resource check, news, login choice, consent and character creation render. Gameplay not reached yet.
 
 <p align="center">
   <img src="shots/where-winds-meet.png" width="48%" alt="Where Winds Meet character creation: a young heroine in white-and-indigo hanfu, gender selector and 次へ button">
@@ -470,8 +481,7 @@ NDK MediaFormat and the AAC encoder.
 
 ### Shironeko Project
 
-白猫プロジェクト 5.62.0 (`jp.colopl.wcat`), Unity 2022.3 IL2CPP, `armeabi-v7a`, portrait `576 × 1024`.
-The title, data-download dialog, START, prologue cutscene and first 3D stage render, and taps reach the game.
+白猫プロジェクト 5.62.0, Unity 2022.3 IL2CPP, `armeabi-v7a`, portrait `576 × 1024`: title, download, prologue and first 3D stage.
 
 <p align="center">
   <img src="shots/shironeko-prologue.png" width="26%" alt="Shironeko Project prologue cutscene, with a SKIP button and speech bubbles">

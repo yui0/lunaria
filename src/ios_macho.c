@@ -190,7 +190,7 @@ int ios_macho_map_main(const uint8_t *file, size_t size, ios_map_segment map,
 #include <stdio.h>
 #include <stdlib.h>
 #include <limits.h>
-#include <plist/plist.h>
+#include "plist_compat.h"
 static plist_t ios_main_manifest, ios_shared_preference_writes;
 #include <dirent.h>
 #include <openssl/evp.h>
@@ -208,7 +208,6 @@ extern int64_t ios_metal_call(uint64_t op, uint64_t args);
     for (unsigned i = 0; i < 16; i++) r[i] = narrow[i]; \
 }
 #include "ios_objc.h"
-extern void ios_foundation_init(void);
 extern void ios_uikit_init(void);
 static void ios_declare_absent_classes(const uint8_t *image);
 static void ios_mach_imports(void);

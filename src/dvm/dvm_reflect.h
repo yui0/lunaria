@@ -834,6 +834,7 @@ static const struct rt_field rt_executable_fields[] = {
 };
 static const struct rt_method rt_executable[]= {
   {"getName","()Ljava/lang/String;",NULL,DEX_ACC_PUBLIC|DEX_ACC_ABSTRACT},
+  {"getTypeParameters","()[Ljava/lang/reflect/TypeVariable;",NULL,DEX_ACC_PUBLIC|DEX_ACC_ABSTRACT},
   M("isSynthetic","()Z",rf_isSynthetic), M("isVarArgs","()Z",rf_isVarArgs), M_END
 };
 static const struct rt_method rt_reflect_member[]= {
@@ -885,6 +886,7 @@ static const struct rt_method rt_reflect_method[] = {
   rm_getAnnotations),
   M("getParameterAnnotations", "()[[Ljava/lang/annotation/Annotation;",
   rm_getParameterAnnotations),
+  M("getTypeParameters", "()[Ljava/lang/reflect/TypeVariable;", rm_generic),
   M("getGenericParameterTypes", "()[Ljava/lang/reflect/Type;", rm_generic),
   M("getGenericReturnType", "()Ljava/lang/reflect/Type;", rm_generic),
   M("isDefault", "()Z", rm_isDefault),
@@ -2889,13 +2891,6 @@ static bool rt_annotation_hash(struct dvm *vm,dvm_ref self,const union dvm_value
   RETI((int32_t)hash);
 }
 
-/* Java Class.isEnum excludes anonymous constant-specific subclasses. */
-static bool class_is_enum(struct dvm_class *cls)
-{
-  return cls && (cls->access & 0x4000u) && cls->super &&
-         !strcmp(cls->super->desc, "Ljava/lang/Enum;");
-}
-
 static bool cl_isEnum(struct dvm *vm, dvm_ref self,
                       const union dvm_value *args, int nargs,
                       union dvm_value *out)
@@ -2959,36 +2954,14 @@ static bool cl_getEnumConstants(struct dvm *vm, dvm_ref self,
   struct dvm_object *object = dvm__obj(vm, self);
   struct dvm_class *cls = object ? object->klass : NULL;
   if (!class_is_enum(cls)) RETL(0);
-  if (!dvm_init_class(vm, cls)) return false;
-  if (cls->dex) {
-    size_t len = strlen(cls->desc) + 4;
-    char *sig = malloc(len);
-    if (!sig) {
-      dvm__throw(vm, "java/lang/OutOfMemoryError", NULL);
-      return false;
-    }
-    snprintf(sig, len, "()[%s", cls->desc);
-    struct dvm_method *method = dvm_find_method(vm, cls, "values", sig);
-    free(sig);
-    union dvm_value value = {0};
-    if (!method || !dvm_call(vm, method, 0, NULL, 0, &value)) return false;
-    uint32_t count = dvm_array_length(vm, value.l);
-    dvm_ref array = dvm_new_array(vm, 'L', cls->desc, count);
-    if (array && count) memcpy(dvm_array_data(vm, array),
-                                 dvm_array_data(vm, value.l), count * sizeof(dvm_ref));
-    RETL(array);
-  }
-  /* Builtin constants are created in declaration order during definition. */
-  uint32_t count = 0;
-  for (int i = 0; i < cls->nsfields; ++i)
-    if (!strcmp(cls->sfields[i].type, cls->desc)) ++count;
+  dvm_ref constants;
+  if (!enum_constants_shared(vm, cls, &constants)) return false;
+  if (!constants) RETL(0);
+  uint32_t count = dvm_array_length(vm, constants);
   dvm_ref array = dvm_new_array(vm, 'L', cls->desc, count);
-  dvm_ref *data = dvm_array_data(vm, array);
-  if (!data && count) return false;
-  uint32_t index = 0;
-  for (int i = 0; i < cls->nsfields; ++i)
-    if (!strcmp(cls->sfields[i].type, cls->desc))
-      data[index++] = cls->sslots[cls->sfields[i].slot].l;
+  if (!array) return false;
+  if (count) memcpy(dvm_array_data(vm, array), dvm_array_data(vm, constants),
+                    count * sizeof(dvm_ref));
   RETL(array);
 }
 
@@ -3615,6 +3588,7 @@ struct generic_sig_parser {
   int depth;
   dvm_ref declaration;
   struct dvm_class *declaring_class;
+  dvm_ref enclosing_formals;
   char var_names[16][64];
   dvm_ref variables[16];
   int nvariables;
@@ -3685,6 +3659,53 @@ static void generic_sig_cached_formals(struct generic_sig_parser *sp)
   }
 }
 
+static dvm_ref generic_enclosing_variable(struct generic_sig_parser *sp,
+                                         const char *name, size_t len)
+{
+  if (!sp->enclosing_formals) return 0;
+  const dvm_ref *vars = dvm_array_data(sp->vm, sp->enclosing_formals);
+  uint32_t n = dvm_array_length(sp->vm, sp->enclosing_formals);
+  for (uint32_t i = 0; vars && i < n; ++i) {
+    union dvm_value field = {0};
+    (void)(dvm_get_field)(sp->vm, vars[i], "name", "Ljava/lang/String;", &field);
+    const char *var_name = field.l ? dvm_string_utf8(sp->vm, field.l) : NULL;
+    if (var_name && strlen(var_name) == len && !memcmp(var_name, name, len))
+      return vars[i];
+  }
+  return 0;
+}
+
+/* Reserve all declared names before resolving bounds. An executable's type
+ * parameter can shadow a class parameter, even in an earlier bound. */
+static void generic_sig_reserve_formals(struct generic_sig_parser *sp)
+{
+  const char *p = sp->p + 1;
+  while (*p && *p != '>') {
+    size_t len = strcspn(p, ":>");
+    if (p[len] != ':') return;
+    generic_variable_new(sp, p, len);
+    p += len;
+    while (*p == ':') {
+      ++p;
+      if (*p == ':') continue;
+      while (*p == '[') ++p;
+      if (*p != 'L' && *p != 'T') {
+        if (*p && strchr("BCDFIJSZ", *p)) ++p;
+        continue;
+      }
+      unsigned depth = 0;
+      for (; *p; ++p) {
+        if (*p == ';' && !depth) {
+          ++p;
+          break;
+        }
+        if (*p == '<') ++depth;
+        if (*p == '>' && depth) --depth;
+      }
+    }
+  }
+}
+
 /* Parse `<E:Ljava/lang/Object;T::Ljava/io/Serializable;>` and install stable
  * TypeVariable identities on the declaring Class object. */
 static void generic_sig_formals(struct generic_sig_parser *sp)
@@ -3693,6 +3714,7 @@ static void generic_sig_formals(struct generic_sig_parser *sp)
 
   /* Reuse variables created by an earlier generic reflection query. */
   generic_sig_cached_formals(sp);
+  generic_sig_reserve_formals(sp);
 
   ++sp->p;
   while (*sp->p && *sp->p != '>') {
@@ -3706,6 +3728,7 @@ static void generic_sig_formals(struct generic_sig_parser *sp)
     while (*sp->p == ':') {
       ++sp->p;
       if (*sp->p == ':') continue; /* absent class bound */
+      if (!*sp->p || *sp->p == '>') break;
       dvm_ref bound = generic_sig_type(sp);
       if (bound && nbounds < 16) bounds[nbounds++] = bound;
     }
@@ -3837,6 +3860,7 @@ static dvm_ref generic_sig_type(struct generic_sig_parser *sp)
     while (*sp->p && *sp->p != ';') ++sp->p;
     size_t len = (size_t)(sp->p - name);
     result = generic_variable_find(sp, name, len);
+    if (!result) result = generic_enclosing_variable(sp, name, len);
     if (!result) result = generic_variable_new(sp, name, len);
     if (*sp->p == ';') ++sp->p;
     break;
@@ -4131,33 +4155,38 @@ static bool rm_generic(struct dvm *vm, dvm_ref self, const union dvm_value *args
                        int nargs, union dvm_value *out)
 {
   const bool want_return = builtin_is("getGenericReturnType");
+  const bool want_formals = builtin_is("getTypeParameters");
   struct refl_decl d;
   char signature[4096];
   if (refl_decl_of(vm, self, &d) && d.cls->dex &&
       dex_method_signature(d.cls->dex, d.cls->class_def_idx, d.name, d.sig,
-                           signature, sizeof signature)) {
+                           signature, sizeof signature) &&
+      (!want_formals || signature[0] == '<')) {
     struct dvm_class *c = d.cls;
-    dvm_ref class_decl = class_object_for(vm, c);
     if (!c->type_parameters) {
       char class_signature[4096];
       if (dex_class_signature(c->dex, c->class_def_idx, class_signature,
                               sizeof class_signature)) {
         struct generic_sig_parser cp = {
-          .vm = vm, .p = class_signature, .declaration = class_decl,
+          .vm = vm, .p = class_signature, .declaration = class_object_for(vm, c),
           .declaring_class = c
         };
         generic_sig_formals(&cp);
       }
     }
     struct generic_sig_parser sp = {
-      .vm = vm, .p = signature, .declaration = class_decl,
-      .declaring_class = c
+      .vm = vm, .p = signature, .declaration = self,
+      .enclosing_formals = c->type_parameters
     };
-    generic_sig_cached_formals(&sp);
-    /* The method's own type parameters belong to the method. */
-    sp.declaring_class = NULL;
-    sp.declaration = self;
     generic_sig_formals(&sp);
+    if (want_formals) {
+      dvm_ref array = dvm_new_array(vm, 'L', "Ljava/lang/reflect/TypeVariable;",
+                                  (uint32_t)sp.nvariables);
+      dvm_ref *items = array ? dvm_array_data(vm, array) : NULL;
+      if (!items) return false;
+      memcpy(items, sp.variables, (size_t)sp.nvariables * sizeof *items);
+      RETL(array);
+    }
     if (*sp.p == '(') {
       ++sp.p;
       dvm_ref params[64];
@@ -4177,6 +4206,11 @@ static bool rm_generic(struct dvm *vm, dvm_ref self, const union dvm_value *args
         }
       }
     }
+  }
+  if (want_formals) {
+    dvm_ref array = dvm_new_array(vm, 'L', "Ljava/lang/reflect/TypeVariable;", 0);
+    if (!array) return false;
+    RETL(array);
   }
   if (want_return) return rm_getReturnType(vm, self, args, nargs, out);
   union dvm_value pt = { 0 };
@@ -4349,6 +4383,7 @@ static const struct rt_method rt_reflect_ctor[] = {
   rm_getAnnotations),
   M("getParameterAnnotations", "()[[Ljava/lang/annotation/Annotation;",
   rm_getParameterAnnotations),
+  M("getTypeParameters", "()[Ljava/lang/reflect/TypeVariable;", rm_generic),
   M("getGenericParameterTypes", "()[Ljava/lang/reflect/Type;", rm_generic),
   M_END,
 };

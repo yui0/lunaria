@@ -637,12 +637,13 @@ static const struct lunaria_device k_devices[] = {
    * The panel is the one field that is *not* the Pixel 6's, and that is the
    * honest way round.  lunaria_screen() hands the guest this panel at 1:1,
    * so DisplayMetrics, Display.getRealSize() and AConfiguration all report
-   * the surface the app is really given -- which is what an app is entitled
-   * to assume, and what a scaled-down window used to break. */
+   * the surface the app is really given. The 576-pixel short side uses
+   * DENSITY_280, the closest framework density below 320 dpi that keeps
+   * the panel above Android's 320 dp lower bound (CDD 7.1.1). */
   { "desktop", "Google", "google", "Pixel 6", "oriole", "oriole", "oriole",
     "gs101", "oriole", "SQ3A.220705.003.A1", "8672226", "2022-07-05",
     "Bosch", "LSM6DSO Accelerometer", "LSM6DSO Gyroscope", 31,
-    576, 1024, 320
+    576, 1024, 280
   },
   /* Pixel 6 Pro with its own 1440x3120 / 512 dpi panel. */
   { "pixel6pro", "Google", "google", "Pixel 6 Pro", "raven", "raven", "raven",

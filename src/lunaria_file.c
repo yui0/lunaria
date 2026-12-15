@@ -295,12 +295,13 @@ static uint64_t verdict_hash(const char *path)
 {
   uint64_t h=1469598103934665603ull;
   for (; *path; ++path) h=(h^(unsigned char)*path)*1099511628211ull;
-  return h|1;
+  return h;  /* generation zero marks unused entries. Keep all index bits. */
 }
 static int verdict_known(int kind,const char *path)
 {
-  struct verdict *v=&verdicts[kind][verdict_hash(path)%VERDICT_SLOTS];
-  return v->hash==verdict_hash(path) && v->generation==verdict_generation &&
+  uint64_t h=verdict_hash(path);
+  struct verdict *v=&verdicts[kind][h%VERDICT_SLOTS];
+  return v->hash==h && v->generation==verdict_generation &&
          verdict_now()<v->expires && !strcmp(v->path,path);
 }
 static void verdict_remember(int kind,const char *path)
@@ -531,19 +532,14 @@ static int sym_dir_has_no_links(const char *path)
 static int sym_probe(const char *path,char *metadata,char *target)
 {
   luna_file_info info;
-  if (verdict_known(1,path)) {
-    (void)sym_name(path,metadata,SYM_PATH);  /* known not to be a link */
-    return 0;
-  }
+  /* Only a positive result supplies metadata and target. */
+  if (verdict_known(1,path)) return 0;
   if (!luna_file_infoat(LUNA_AT_FDCWD,path,&info,LUNA_AT_NOFOLLOW)) {
     verdict_remember(1,path);
     return 0;
   }
   if (errno!=ENOENT && errno!=ENOTDIR) return -1;
-  if (errno==ENOENT && sym_dir_has_no_links(path)) {
-    (void)sym_name(path,metadata,SYM_PATH);
-    return 0;
-  }
+  if (errno==ENOENT && sym_dir_has_no_links(path)) return 0;
   if (sym_name(path,metadata,SYM_PATH)) return 0;
   int link=sym_text(metadata,target,SYM_PATH);
   if (link==0) verdict_remember(1,path);

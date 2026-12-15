@@ -172,8 +172,8 @@ int lm_codec_dequeue_input(struct lm_codec *c);
 bool lm_codec_dequeue_ready(struct lm_codec *c, bool output);
 /* The bytes behind input buffer `idx`, and its capacity. */
 uint8_t *lm_codec_input_buffer(struct lm_codec *c, int idx, size_t *cap);
-/* Hands the buffer to the decoder.  Decoding happens here, so that
- * dequeueOutputBuffer() only has to look at what is already done. */
+/* Hands the buffer to the decoder.  Video input remains owned by the
+ * codec until its worker has finished decoding the packet. */
 bool lm_codec_queue_input(struct lm_codec *c, int idx, int offset, int size,
                           int64_t pts_us, int flags);
 
@@ -181,7 +181,7 @@ bool lm_codec_queue_input(struct lm_codec *c, int idx, int offset, int size,
 int lm_codec_dequeue_output(struct lm_codec *c, int64_t *pts_us, int *size,
                             int *flags);
 /* Decoded picture size, valid once the first frame has been decoded. */
-void lm_codec_output_size(const struct lm_codec *c, int *w, int *h);
+void lm_codec_output_size(struct lm_codec *c, int *w, int *h);
 void lm_codec_output_color(struct lm_codec *c, int *standard, int *range);
 /* Raw output bytes for a codec configured without a surface. */
 const uint8_t *lm_codec_output_buffer(struct lm_codec *c, int idx, size_t *len);
@@ -219,7 +219,7 @@ const char *lm_codec_mime(const struct lm_codec *c);
  * to openh264's Constrained Baseline decoder, in practice.  A player must turn
  * this into an error for its listener rather than go on "playing" a movie that
  * will never produce a frame. */
-bool lm_codec_undecodable(const struct lm_codec *c);
+bool lm_codec_undecodable(struct lm_codec *c);
 /* Fatal decoder status (Android status_t), zero while usable. */
 int lm_codec_error(struct lm_codec *c);
 

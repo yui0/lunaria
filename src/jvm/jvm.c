@@ -92,9 +92,6 @@ static void jvm_meta_unlock(void)
   pthread_mutex_unlock(&g_jvm_meta_mutex);
 }
 
-void jvm_binding_collection_begin(void) { jvm_meta_lock(); }
-void jvm_binding_collection_end(void) { jvm_meta_unlock(); }
-
 static uint64_t jni_monitor_token(void)
 {
   if (arm_exec_jni_thread_token) {
@@ -335,11 +332,44 @@ jvm_index_add(struct jvm *jvm, uintptr_t i)
   jvm->intern_head[h & JVM_INTERN_MASK] = (uint32_t)(i + 1);
 }
 
+static _Thread_local unsigned jvm_collection_depth;
+static _Thread_local struct jvm *jvm_dirty_index;
+
+static void jvm_index_flush(void)
+{
+  struct jvm *jvm=jvm_dirty_index;
+  if (!jvm) return;
+  jvm_dirty_index=NULL;
+  memset(jvm->intern_head,0,sizeof jvm->intern_head);
+  for (uintptr_t i=0; i<ARRAY_SIZE(jvm->objects); ++i) jvm_index_add(jvm,i);
+}
+
+void jvm_binding_collection_begin(void)
+{
+  jvm_meta_lock();
+  ++jvm_collection_depth;
+}
+
+void jvm_binding_collection_end(void)
+{
+  if (!--jvm_collection_depth) jvm_index_flush();
+  jvm_meta_unlock();
+}
+
 static void
 jvm_index_remove(struct jvm *jvm, uintptr_t i)
 {
   if (!jvm_object_interned(&jvm->objects[i]))
     return;
+  /* During a sweep many objects occupy the same per-class bucket. Rebuild
+   * the index once instead of walking that chain separately for each slot. */
+  if (jvm_collection_depth) {
+    if (jvm_dirty_index!=jvm) {
+      jvm_index_flush();
+      jvm_dirty_index=jvm;
+    }
+    return;
+  }
   uint32_t *link = &jvm->intern_head[jvm->intern_hash[i] & JVM_INTERN_MASK];
   while (*link) {
     if (*link == (uint32_t)(i + 1)) {
@@ -368,6 +398,7 @@ jvm_find_object(struct jvm *jvm, const struct jvm_object *o)
   assert(o->type < JVM_OBJECT_LAST);
 
   if (jvm_object_interned(o)) {
+    if (jvm_dirty_index==jvm) jvm_index_flush();
     /* Duplicates can exist, and the linear scan this replaced answered with
      * the lowest slot, so keep doing that. */
     const uint32_t h = jvm_object_hash(o);
@@ -2879,19 +2910,28 @@ JNIEnv_GetStringUTFLength(JNIEnv* p0, jstring p1)
 }
 
 static jobject
-jvm_new_array(struct jvm *jvm, const size_t size, const size_t element_sz, const char *klass)
+jvm_new_array(struct jvm *jvm, jsize length, size_t element_sz, const char *klass)
 {
   assert(jvm && klass);
+  if (length < 0) {
+    jvm_throw_new(jvm, "java/lang/NegativeArraySizeException", "Negative array size");
+    return NULL;
+  }
+  size_t size = (size_t)length;
   struct jvm_object o = { .array = { .size = size, .element_sz = element_sz,
                                        .reference_elements = klass[0] == '[' && (klass[1] == 'L' || klass[1] == '[')
                                      },
                             .type = JVM_OBJECT_ARRAY
   };
   o.this_klass = jvm_make_class(jvm, klass);
-  o.array.data = calloc(size, element_sz);
-  assert(o.array.data);
+  o.array.data = o.this_klass ? calloc(size ? size : 1, element_sz) : NULL;
   /* Arrays are mutable objects: equal contents do not imply identity. */
-  return jvm_add_object(jvm, &o);
+  jobject result = o.array.data ? jvm_add_object(jvm, &o) : NULL;
+  if (!result) {
+    free(o.array.data);
+    jvm_throw_new(jvm, "java/lang/OutOfMemoryError", "Cannot allocate array");
+  }
+  return result;
 }
 
 static jsize
@@ -2925,8 +2965,7 @@ JNIEnv_NewObjectArray(JNIEnv* p0, jsize p1, jclass p2, jobject p3)
     slash[i] = '\0';
     snprintf(desc, sizeof desc, "[L%s;", slash);
   }
-  jobjectArray arr = (jobjectArray)jvm_new_array(jvm, (size_t)(p1 < 0 ? 0 : p1),
-                     sizeof(jobject), desc);
+  jobjectArray arr = jvm_new_array(jvm, p1, sizeof(jobject), desc);
   if (arr && p3 && p1 > 0) {
     for (jsize i = 0; i < p1; ++i)
       JNIEnv_SetObjectArrayElement(p0, arr, i, p3);

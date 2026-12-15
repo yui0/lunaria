@@ -36,11 +36,24 @@ guest_futex(unsigned *control,unsigned operation,unsigned value)
 
 
 #if LUNA_GUARD_OPERATION == 0
+/* A completed once needs only an acquire load. Keep the stack frame
+ * for the indirect initializer call on the slow path. */
+#if defined(__aarch64__)
+__attribute__((noinline))
+#else
+__attribute__((always_inline))
+#endif
+static int guest_once_slow(unsigned *,void (*)(void));
+
 int luna_guest_pthread_once(unsigned *control,void (*initialize)(void))
 {
-  unsigned state=__atomic_load_n(control,__ATOMIC_ACQUIRE);
+  if (__builtin_expect(__atomic_load_n(control,__ATOMIC_ACQUIRE)==2,1)) return 0;
+  return guest_once_slow(control,initialize);
+}
+
+static int guest_once_slow(unsigned *control,void (*initialize)(void))
+{
   for (;;) {
-    if (state==2) return 0;
     unsigned expected=0;
     if (__atomic_compare_exchange_n(control,&expected,1,1,
                                     __ATOMIC_ACQUIRE,__ATOMIC_ACQUIRE)) {
@@ -50,7 +63,7 @@ int luna_guest_pthread_once(unsigned *control,void (*initialize)(void))
       return 0;
     }
     if (expected==1) guest_futex(control,128,1); /* FUTEX_WAIT_PRIVATE */
-    state=__atomic_load_n(control,__ATOMIC_ACQUIRE);
+    if (__builtin_expect(__atomic_load_n(control,__ATOMIC_ACQUIRE)==2,1)) return 0;
   }
 }
 #endif
@@ -756,7 +769,8 @@ __asm__(".text\n"
  * 39 bits of user address space an Android arm64 kernel gives a process, so the base is ten hex
  * digits: keep this in step with arm.h. */
 #ifndef LUNARIA_GUEST_BASE
-#define LUNARIA_GUEST_BASE 0x7000000000ull
+/* This DSO is mapped inside its VM's aligned image window. */
+#define LUNARIA_GUEST_BASE ((uintptr_t)&raw_futex_wake & ~0xffffffffull)
 #endif
 #define LUNARIA_FUTEX_TAB ((const volatile uint32_t *)(LUNARIA_GUEST_BASE + 0x0E310000ull))
 #define LUNARIA_FUTEX_TAB_N 4096u
@@ -1721,24 +1735,27 @@ LUN_EXPORT void *memcpy(void *restrict dst, const void *restrict src, size_t cou
 {
   unsigned char *d = dst;
   const unsigned char *s = src;
-  /* Two fixed-width transfers cover the entire short range, including
-   * unaligned buffers, without accessing any byte outside it. */
-  if (count >= 16 && count <= 32) {
+  if (count > 32) return lunaria_memcpy_fallback(dst, src, count);
+  /* Fixed-width head and tail copies stay inside the range with unaligned
+   * buffers. Choose the widest transfer that fits. */
+  if (count >= 16) {
+    size_t tail = count - 16;
     __builtin_memcpy_inline(d, s, 16);
-    __builtin_memcpy_inline(d + count - 16, s + count - 16, 16);
-  } else if (count >= 8 && count < 16) {
+    __builtin_memcpy_inline(d + tail, s + tail, 16);
+  } else if (count >= 8) {
+    size_t tail = count - 8;
     __builtin_memcpy_inline(d, s, 8);
-    __builtin_memcpy_inline(d + count - 8, s + count - 8, 8);
-  } else if (count >= 4 && count < 8) {
+    __builtin_memcpy_inline(d + tail, s + tail, 8);
+  } else if (count >= 4) {
+    size_t tail = count - 4;
     __builtin_memcpy_inline(d, s, 4);
-    __builtin_memcpy_inline(d + count - 4, s + count - 4, 4);
-  } else if (count >= 2 && count < 4) {
+    __builtin_memcpy_inline(d + tail, s + tail, 4);
+  } else if (count >= 2) {
+    size_t tail = count - 2;
     __builtin_memcpy_inline(d, s, 2);
-    __builtin_memcpy_inline(d + count - 2, s + count - 2, 2);
-  } else if (count == 1) {
+    __builtin_memcpy_inline(d + tail, s + tail, 2);
+  } else if (count != 0) {
     *d = *s;
-  } else if (count > 32) {
-    return lunaria_memcpy_fallback(dst, src, count);
   }
   return dst;
 }

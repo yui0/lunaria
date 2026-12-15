@@ -629,44 +629,163 @@ static bool st_collect(struct dvm *vm, dvm_ref self, const union dvm_value *args
   RETL(container.l);
 }
 
-/* ---- IntStream (just what the sum/boxing callers need) ------------------ */
-
-static bool ist_sum(struct dvm *vm, dvm_ref self, const union dvm_value *args,
-                    int nargs, union dvm_value *out)
+/* Primitive array streams hold a slice of the original array. Creating a
+ * stream or consuming it through a primitive iterator does not box values. */
+static bool arrays_primitive_stream(struct dvm *vm,dvm_ref self,const union dvm_value *args,
+                                    int nargs,union dvm_value *out)
 {
-  (void)args; (void)nargs;
-  struct rt_list *src = st_items(vm, self);
-  int32_t sum = 0;
-  for (uint32_t i = 0; src && i < src->size; ++i) {
-    union dvm_value v = { 0 };
-    if (!am_vcall(vm, src->items[i], "intValue", "()I", NULL, 0, &v)) return false;
-    sum += v.i;
+  (void)self;
+  const struct dvm_object *array=dvm__obj(vm,ARG(0).l);
+  if (!array) {
+    dvm__throw(vm,"java/lang/NullPointerException","array");
+    return false;
   }
-  RETI(sum);
+  int64_t start=nargs==3 ? ARG(1).i : 0;
+  int64_t end=nargs==3 ? (int64_t)ARG(2).i : array->length;
+  if (start<0 || end<start || end>array->length) {
+    dvm__throw(vm,"java/lang/ArrayIndexOutOfBoundsException","stream range");
+    return false;
+  }
+  const char *cls=array->elem_kind=='I' ? "Ljava/util/stream/IntStream;" : "Ljava/util/stream/DoubleStream;";
+  dvm_ref stream=st_new(vm,cls,0);
+  if (!stream) return false;
+  (void)(dvm_set_field)(vm,stream,"array","Ljava/lang/Object;",ARG(0));
+  rt_set_int(vm,stream,"start",(int32_t)start);
+  rt_set_int(vm,stream,"end",(int32_t)end);
+  RETL(stream);
 }
 
-static bool ist_boxed(struct dvm *vm, dvm_ref self, const union dvm_value *args,
-                      int nargs, union dvm_value *out)
+struct primitive_stream_slice {
+  const struct dvm_object *array;
+  const struct rt_list *items;
+  uint32_t start,end;
+};
+
+static struct primitive_stream_slice primitive_stream_slice(struct dvm *vm,dvm_ref stream)
 {
-  (void)args; (void)nargs;
-  union dvm_value list = { 0 };
-  if (!st_to_list(vm, self, args, nargs, &list)) return false;
-  RETL(st_new(vm, "Ljava/util/stream/Stream;", list.l));
+  union dvm_value value={0};
+  (void)(dvm_get_field)(vm,stream,"array","Ljava/lang/Object;",&value);
+  const struct dvm_object *array=dvm__obj(vm,value.l);
+  if (array)
+    return (struct primitive_stream_slice){.array=array,.start=(uint32_t)rt_get_int(vm,stream,"start"),
+                                           .end=(uint32_t)rt_get_int(vm,stream,"end")};
+  const struct rt_list *list=st_items(vm,stream);
+  return (struct primitive_stream_slice){.items=list,.end=list ? list->size : 0};
 }
 
-static bool ist_to_array(struct dvm *vm, dvm_ref self, const union dvm_value *args,
-                         int nargs, union dvm_value *out)
+static bool primitive_stream_consume(struct dvm *vm,dvm_ref stream)
+{
+  if (rt_get_int(vm,stream,"consumed")) {
+    dvm__throw(vm,"java/lang/IllegalStateException","stream has already been operated upon or closed");
+    return false;
+  }
+  rt_set_int(vm,stream,"consumed",1);
+  return true;
+}
+
+static bool primitive_stream_iterator(struct dvm *vm,dvm_ref self,const union dvm_value *args,
+                                      int nargs,union dvm_value *out)
 {
   (void)args; (void)nargs;
-  struct rt_list *src = st_items(vm, self);
-  uint32_t n = src ? src->size : 0;
-  dvm_ref arr = dvm_new_array(vm, 'I', NULL, n);
-  for (uint32_t i = 0; arr && i < n; ++i) {
-    union dvm_value v = { 0 };
-    if (!am_vcall(vm, src->items[i], "intValue", "()I", NULL, 0, &v)) return false;
-    ((int32_t *)dvm_array_data(vm, arr))[i] = v.i;
+  if (!primitive_stream_consume(vm,self)) return false;
+  struct primitive_stream_slice slice=primitive_stream_slice(vm,self);
+  const char *cls=slice.array && slice.array->elem_kind=='D' ? "Llunaria/util/DoubleArrayIterator;"
+                                                          : "Llunaria/util/IntArrayIterator;";
+  dvm_ref iterator=dvm_new_object(vm,dvm__class_by_desc(vm,cls));
+  if (!iterator) return false;
+  (void)(dvm_set_field)(vm,iterator,"stream","Ljava/lang/Object;",(union dvm_value){.l=self});
+  rt_set_int(vm,iterator,"index",(int32_t)slice.start);
+  rt_set_int(vm,iterator,"end",(int32_t)slice.end);
+  RETL(iterator);
+}
+
+static bool primitive_iterator_next(struct dvm *vm,dvm_ref self,const union dvm_value *args,
+                                    int nargs,union dvm_value *out)
+{
+  (void)args; (void)nargs;
+  uint32_t index=(uint32_t)rt_get_int(vm,self,"index");
+  bool available=index<(uint32_t)rt_get_int(vm,self,"end");
+  if (builtin_is("hasNext")) RETI(available);
+  if (!available) {
+    dvm__throw(vm,"java/util/NoSuchElementException","iterator exhausted");
+    return false;
   }
-  RETL(arr);
+  union dvm_value stream={0},value={0};
+  (void)(dvm_get_field)(vm,self,"stream","Ljava/lang/Object;",&stream);
+  struct primitive_stream_slice slice=primitive_stream_slice(vm,stream.l);
+  rt_set_int(vm,self,"index",(int32_t)(index+1));
+  bool doubles=slice.array && slice.array->elem_kind=='D';
+  if (doubles) value.d=((const double *)slice.array->data)[index];
+  else if (slice.array) value.i=((const int32_t *)slice.array->data)[index];
+  else if (!am_vcall(vm,slice.items->items[index],"intValue","()I",NULL,0,&value)) return false;
+  if (builtin_is("next"))
+    RETL(box_make(vm,doubles ? "Ljava/lang/Double;" : "Ljava/lang/Integer;",value));
+  if (out) *out=value;
+  return true;
+}
+
+static const struct rt_field rt_primitive_iterator_fields[]={
+  {"stream","Ljava/lang/Object;"},{"index","I"},{"end","I"},F_END
+};
+static const struct rt_method rt_int_iterator[]={
+  M("hasNext","()Z",primitive_iterator_next),
+  M("nextInt","()I",primitive_iterator_next),
+  M("next","()Ljava/lang/Integer;",primitive_iterator_next),
+  M("next","()Ljava/lang/Object;",primitive_iterator_next),
+  M_END
+};
+static const struct rt_method rt_double_iterator[]={
+  M("hasNext","()Z",primitive_iterator_next),
+  M("nextDouble","()D",primitive_iterator_next),
+  M("next","()Ljava/lang/Double;",primitive_iterator_next),
+  M("next","()Ljava/lang/Object;",primitive_iterator_next),
+  M_END
+};
+static const char *const rt_primitive_iterator_ifaces[]={"Ljava/util/Iterator;",NULL};
+static const char *const rt_primitive_specialized_ifaces[]={"Ljava/util/PrimitiveIterator;",NULL};
+static const char *const rt_int_iterator_ifaces[]={"Ljava/util/PrimitiveIterator$OfInt;",NULL};
+static const char *const rt_double_iterator_ifaces[]={"Ljava/util/PrimitiveIterator$OfDouble;",NULL};
+
+static bool primitive_stream_terminal(struct dvm *vm,dvm_ref self,const union dvm_value *args,
+                                      int nargs,union dvm_value *out)
+{
+  (void)args; (void)nargs;
+  if (builtin_is("close")) {
+    rt_set_int(vm,self,"consumed",1);
+    RETV();
+  }
+  if (!primitive_stream_consume(vm,self)) return false;
+  struct primitive_stream_slice slice=primitive_stream_slice(vm,self);
+  uint32_t count=slice.end-slice.start;
+  if (builtin_is("count")) RETJ(count);
+  bool doubles=slice.array && slice.array->elem_kind=='D';
+  bool sum=builtin_is("sum"), boxed=builtin_is("boxed");
+  dvm_ref container=0;
+  if (!sum) {
+    container=boxed ? coll_new_list(vm,ST_LIST_DESC) : dvm_new_array(vm,doubles ? 'D' : 'I',NULL,count);
+    if (!container) return false;
+    if (!boxed && slice.array) {
+      size_t width=doubles ? sizeof(double) : sizeof(int32_t);
+      if (count) memcpy(dvm_array_data(vm,container),(const char *)slice.array->data+(size_t)slice.start*width,
+                        (size_t)count*width);
+      RETL(container);
+    }
+  }
+  uint32_t total=0;
+  for (uint32_t i=slice.start; i<slice.end; ++i) {
+    union dvm_value value={0};
+    if (doubles) value.d=((const double *)slice.array->data)[i];
+    else if (slice.array) value.i=((const int32_t *)slice.array->data)[i];
+    else if (!am_vcall(vm,slice.items->items[i],"intValue","()I",NULL,0,&value)) return false;
+    if (sum) total+=(uint32_t)value.i;
+    else if (boxed) {
+      dvm_ref item=slice.items ? slice.items->items[i] : box_make(vm,doubles ? "Ljava/lang/Double;" : "Ljava/lang/Integer;",value);
+      if (!item || !st_add(vm,container,item)) return false;
+    } else ((int32_t *)dvm_array_data(vm,container))[i-slice.start]=value.i;
+  }
+  if (sum) RETI((int32_t)total);
+  if (boxed) RETL(st_new(vm,"Ljava/util/stream/Stream;",container));
+  RETL(container);
 }
 
 static const struct rt_method rt_stream[] = {
@@ -710,11 +829,27 @@ static const struct rt_method rt_stream[] = {
 };
 
 static const struct rt_method rt_int_stream[] = {
-  M("sum", "()I", ist_sum),
-  M("count", "()J", st_count),
-  M("toArray", "()[I", ist_to_array),
-  M("boxed", "()Ljava/util/stream/Stream;", ist_boxed),
+  M("iterator","()Ljava/util/PrimitiveIterator$OfInt;",primitive_stream_iterator),
+  M("iterator","()Ljava/util/Iterator;",primitive_stream_iterator),
+  M("sum","()I",primitive_stream_terminal),
+  M("count","()J",primitive_stream_terminal),
+  M("toArray","()[I",primitive_stream_terminal),
+  M("boxed","()Ljava/util/stream/Stream;",primitive_stream_terminal),
+  M("close","()V",primitive_stream_terminal),
   M_END,
+};
+static const struct rt_method rt_double_stream[] = {
+  M("iterator","()Ljava/util/PrimitiveIterator$OfDouble;",primitive_stream_iterator),
+  M("iterator","()Ljava/util/Iterator;",primitive_stream_iterator),
+  M("count","()J",primitive_stream_terminal),
+  M("toArray","()[D",primitive_stream_terminal),
+  M("boxed","()Ljava/util/stream/Stream;",primitive_stream_terminal),
+  M("close","()V",primitive_stream_terminal),
+  M_END,
+};
+static const struct rt_field rt_primitive_stream_fields[]={
+  {"items","Ljava/util/ArrayList;"},{"array","Ljava/lang/Object;"},
+  {"start","I"},{"end","I"},{"consumed","I"},F_END
 };
 
 static const struct rt_field rt_stream_fields[] = {

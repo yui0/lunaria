@@ -2157,8 +2157,10 @@ enum SvcId : uint32_t {
   SVC_UE_NEWFILE_SKIP,
   SVC_UE_KNOWNMISSING_NOTE,
   SVC_UE_TCHAR_TO_UTF8,
-  /* Preserve the ID after the retired MultiFind hook. */
-  SVC_GL_MaxShaderCompilerThreadsKHR = SVC_UE_TCHAR_TO_UTF8 + 2,
+  SVC_UE_MULTIMAP_BATCH,
+  SVC_GL_MaxShaderCompilerThreadsKHR,
+  SVC_UE_UTF16_HANGEUL,
+  SVC_UE_UTF16_HASH,
   SVC_TRAMP_TOTAL,
 };
 

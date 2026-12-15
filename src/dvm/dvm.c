@@ -6309,6 +6309,7 @@ void dvm_gil_wait(struct dvm *vm, unsigned ms)
    * guarantees the condition never becomes true.  Give it up for the
    * duration, exactly as dvm_gil_enter_from_guest() does when GIL is
    * contended, and take it back in lock order (GIL, then AEL). */
+  arm_exec_worker_wait(1);
   unsigned ael = arm_lock_unlock_all();
   struct timespec ts;
   clock_gettime(CLOCK_REALTIME, &ts);
@@ -6326,6 +6327,7 @@ void dvm_gil_wait(struct dvm *vm, unsigned ms)
   pthread_mutex_unlock(&g_gil.m);
   dvm_gil_relock(vm, d);
   arm_lock_relock(ael);
+  arm_exec_worker_wait(0);
 }
 
 void dvm_gil_wait_for(struct dvm *vm, uintptr_t channel, unsigned ms)
@@ -6392,6 +6394,7 @@ static void gil_wait_channel(struct dvm *vm, uintptr_t channel, uint64_t ns,bool
   unsigned d = dvm_gil_unlock_all(vm);
   /* See dvm_gil_wait(): the execution lock cannot be held across a wait for
    * something that needs it to happen. */
+  arm_exec_worker_wait(1);
   unsigned ael = arm_lock_unlock_all();
   if(native_looper)arm_exec_alooper_watch_current(channel);
   struct timespec ts;
@@ -6420,6 +6423,7 @@ static void gil_wait_channel(struct dvm *vm, uintptr_t channel, uint64_t ns,bool
   if(native_looper)arm_exec_alooper_unwatch_current();
   dvm_gil_relock(vm, d);
   arm_lock_relock(ael);
+  arm_exec_worker_wait(0);
 }
 
 void dvm_gil_wait_for_ns(struct dvm *vm,uintptr_t channel,uint64_t ns)
@@ -7020,6 +7024,11 @@ void dvm_destroy(struct dvm *vm)
   for (int i = 0; i < vm->nmissing; ++i)
     free(vm->missing[i]);
   free(vm->missing);
+  while (vm->app_ops) {
+    struct dvm_app_op *op = vm->app_ops;
+    vm->app_ops = op->next;
+    free(op);
+  }
 
   if (g_gil_vm == vm) g_gil_vm = NULL;
   free(vm);

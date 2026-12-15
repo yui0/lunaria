@@ -25,7 +25,7 @@
 #include <time.h>
 #include <iconv.h>
 #include <glib.h>
-#include <plist/plist.h>
+#include "plist_compat.h"
 #include <unistd.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -33,7 +33,6 @@
 #include "ios_host.h"
 #include "ios_objc.h"
 
-#include "ios_foundation.h"
 
 static inline void *gp(ios_va va) { return ios_gp(va); }
 

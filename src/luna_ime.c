@@ -41,7 +41,7 @@
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static bool g_active;
 static int  g_input_type;
-static bool g_multiline;
+static bool g_multiline, g_direct;
 static char g_text[IME_TEXT_MAX];   /* authoritative contents */
 static int  g_events;               /* LUNA_IME_EV_*, drained by pump() */
 
@@ -78,15 +78,12 @@ static int g_field_idx = -1;
  * editor action, Shift+Enter a new line).  A field with nothing to see on screen -- a game
  * that draws its own text box and keeps a hidden EditText for the keyboard -- has no place
  * to type into, so the panel is the keyboard.  The caller decides per field. */
-static bool g_direct;
-static bool ime_direct(void)
-{
-  return g_direct;
-}
-
 int luna_ime_band_height(int surface_h)
 {
-  if (!g_active || ime_direct()) return 0;
+  pthread_mutex_lock(&g_lock);
+  bool occupies_space = g_active && !g_direct;
+  pthread_mutex_unlock(&g_lock);
+  if (!occupies_space) return 0;
   return (surface_h > 0 && surface_h < IME_BAND_H) ? surface_h : IME_BAND_H;
 }
 
@@ -147,11 +144,11 @@ static char *ime_escape(const char *s, char *out, size_t cap)
   return out;
 }
 
-/* Publishes the panel.  Called only when it comes up or goes down: the text
+/* Publishes changes to the input panel or its visibility. The text
  * itself lives in the <input> from then on, so typing does not reparse the
  * document — which would restart every animation on it and drop the focus the
  * field needs to keep. */
-static void ime_publish(bool up, int input_type, bool multiline,
+static void ime_publish(bool up, int input_type, bool multiline, bool direct,
                         const char *initial)
 {
   if (!up) {
@@ -210,7 +207,7 @@ static void ime_publish(bool up, int input_type, bool multiline,
     ".luna-ime-ok{background:#2d5c96;color:#ffffff;}"
     ".luna-ime-hint{color:#6b7fa6;font-size:14px;}";
 
-  luna_overlay_set_ime(html, ime_direct() ? css_direct : css);
+  luna_overlay_set_ime(html, direct ? css_direct : css);
 }
 
 /* ------------------------------------------------------------------------ *
@@ -219,13 +216,15 @@ static void ime_publish(bool up, int input_type, bool multiline,
 
 void luna_ime_show(const char *initial, int input_type, bool multiline, bool direct)
 {
-  g_direct = direct;
   pthread_mutex_lock(&g_lock);
+  g_direct = direct;
   g_input_type = input_type;
   g_multiline = multiline;
   snprintf(g_text, sizeof g_text, "%s", initial ? initial : "");
   g_events = 0;
   g_active = true;
+  char text[IME_TEXT_MAX];
+  memcpy(text, g_text, sizeof text);
   pthread_mutex_unlock(&g_lock);
 
   /* Keys pressed before the field existed are not its text. */
@@ -233,9 +232,25 @@ void luna_ime_show(const char *initial, int input_type, bool multiline, bool dir
   g_queue_count = 0;
   pthread_mutex_unlock(&g_queue_lock);
 
-  fprintf(stderr, "[ime] up: inputType=0x%x%s%s, seeded \"%s\"\n",
-          input_type, multiline ? ", multi-line" : "", direct ? ", direct" : "", g_text);
-  ime_publish(true, input_type, multiline, g_text);
+  fprintf(stderr, "[ime] up: inputType=0x%x%s%s\n",
+          input_type, multiline ? ", multi-line" : "", direct ? ", direct" : "");
+  ime_publish(true, input_type, multiline, direct, text);
+}
+
+void luna_ime_set_direct(bool direct)
+{
+  pthread_mutex_lock(&g_lock);
+  if (!g_active || g_direct == direct) {
+    pthread_mutex_unlock(&g_lock);
+    return;
+  }
+  g_direct = direct;
+  const int input_type = g_input_type;
+  const bool multiline = g_multiline;
+  char text[IME_TEXT_MAX];
+  memcpy(text, g_text, sizeof text);
+  pthread_mutex_unlock(&g_lock);
+  ime_publish(true, input_type, multiline, direct, text);
 }
 
 void luna_ime_hide(void)
@@ -246,7 +261,7 @@ void luna_ime_hide(void)
   pthread_mutex_unlock(&g_lock);
   if (!was) return;
   fprintf(stderr, "[ime] down\n");
-  ime_publish(false, 0, false, NULL);
+  ime_publish(false, 0, false, false, NULL);
 }
 
 bool luna_ime_active(void)
@@ -342,7 +357,7 @@ static bool ime_char_allowed(int input_type, uint32_t cp)
 void luna_ime_frame(bool document_reparsed)
 {
   pthread_mutex_lock(&g_lock);
-  bool up = g_active, ml = g_multiline;
+  bool up = g_active, ml = g_multiline, direct = g_direct;
   const int input_type = g_input_type;
   char text[IME_TEXT_MAX];
   memcpy(text, g_text, sizeof text);
@@ -393,7 +408,7 @@ void luna_ime_frame(bool document_reparsed)
      * the field is clicked — and clicking a text box to put the caret in it
      * must not submit it. */
     if ((batch[i].key == LUNA_KEY_ENTER || batch[i].key == LUNA_KEY_KP_ENTER) &&
-        (!ml || (ime_direct() && !(batch[i].mods & 1 /* GLFW_MOD_SHIFT */)))) {
+        (!ml || (direct && !(batch[i].mods & 1 /* GLFW_MOD_SHIFT */)))) {
       if (batch[i].action == LUNA_PRESS) accepted = true;
       continue;
     }

@@ -523,6 +523,8 @@ void arm_exec_alooper_mark_current_prepared(void);
 /* Nonblocking native FD delivery for Java Looper turns; call without GIL. */
 int arm_exec_alooper_dispatch_main(void);
 int arm_exec_alooper_dispatch_current(void);
+/* A VM wait inside JNI occupies the worker until its Java frame returns. */
+void arm_exec_worker_wait(int entering);
 void arm_exec_alooper_watch_current(uintptr_t channel);
 void arm_exec_alooper_unwatch_current(void);
 

@@ -167,7 +167,56 @@ static bool x_color_rgb_to_hsv(struct dvm *vm, dvm_ref self, const union dvm_val
   return color_to_hsv(vm, self, packed, 2, out);
 }
 
+static bool x_color_from_argb(struct dvm *vm,dvm_ref self,const union dvm_value *args,
+                              int nargs,union dvm_value *out)
+{
+  (void)self;
+  (void)nargs;
+  dvm_ref color=dvm_new_object(vm,dvm_find_class(vm,"android/graphics/Color"));
+  if (!color || !(dvm_set_field)(vm,color,"argb","I",ARG(0))) return false;
+  RETL(color);
+}
+
+static bool x_color_value(struct dvm *vm,dvm_ref self,const union dvm_value *args,
+                           int nargs,union dvm_value *out)
+{
+  const char *name=builtin_name();
+  const uint32_t argb=(uint32_t)rt_get_int(vm,self,"argb");
+  if (dvm_streq(name,"toArgb")) RETI((int32_t)argb);
+  if (dvm_streq(name,"getColorSpace")) RETL(color_space_named(vm,0));
+  if (dvm_streq(name,"getComponentCount")) RETI(4);
+  const unsigned shifts[]={16,8,0,24};
+  if (dvm_streq(name,"getComponents")) {
+    dvm_ref array=nargs ? ARG(0).l : 0;
+    if (array && dvm_array_length(vm,array)<4) {
+      dvm__throw(vm,"java/lang/IllegalArgumentException","Destination array is too small");
+      return false;
+    }
+    if (!array) array=dvm_new_array(vm,'F',"F",4);
+    if (!array) return false;
+    float *components=dvm_array_data(vm,array);
+    for (unsigned i=0;i<4;++i) components[i]=(float)((argb>>shifts[i])&255u)/255.f;
+    RETL(array);
+  }
+  unsigned component=dvm_streq(name,"getComponent") ? (unsigned)ARG(0).i :
+                     dvm_streq(name,"red") ? 0u : dvm_streq(name,"green") ? 1u :
+                     dvm_streq(name,"blue") ? 2u : 3u;
+  if (component>=4) {
+    dvm__throw(vm,"java/lang/ArrayIndexOutOfBoundsException","Color component index");
+    return false;
+  }
+  RETF((float)((argb>>shifts[component])&255u)/255.f);
+}
+
+static const struct rt_field rt_x_color_fields[]={{"argb","I"},F_END};
 static const struct rt_method rt_x_color[] = {
+  SM("valueOf", "(I)Landroid/graphics/Color;", x_color_from_argb),
+  M("toArgb", "()I", x_color_value),
+  M("getColorSpace", "()Landroid/graphics/ColorSpace;", x_color_value),
+  M("red", "()F", x_color_value),M("green", "()F", x_color_value),
+  M("blue", "()F", x_color_value),M("alpha", "()F", x_color_value),
+  M("getComponentCount", "()I", x_color_value),M("getComponent", "(I)F", x_color_value),
+  M("getComponents", "()[F", x_color_value),M("getComponents", "([F)[F", x_color_value),
   SM("HSVToColor", "(I[F)I", x_color_hsv_alpha),
   SM("RGBToHSV", "(III[F)V", x_color_rgb_to_hsv),
   M_END,

@@ -117,6 +117,97 @@ int32_t luna_uc_title(int32_t cp)
   return luna_uc_upper(cp);
 }
 
+static uint32_t case_next(const uint16_t *text, size_t length, size_t *at)
+{
+  uint32_t cp = text[(*at)++];
+  if (cp >= 0xd800 && cp <= 0xdbff && *at < length &&
+      text[*at] >= 0xdc00 && text[*at] <= 0xdfff)
+    cp = 0x10000 + ((cp - 0xd800) << 10) + (text[(*at)++] - 0xdc00);
+  return cp;
+}
+
+enum {
+  UC_CASED = (1u << LUNA_UC_LOWERCASE) | (1u << LUNA_UC_UPPERCASE),
+  UC_CASE_IGNORABLE = 1u << 4,
+  UC_TITLECASE_LETTER = 3,
+};
+
+static bool case_is_cased(const struct uc_range *r)
+{
+  return r && ((r->flags & UC_CASED) || r->category == UC_TITLECASE_LETTER);
+}
+
+static bool case_followed_by_cased(const uint16_t *text, size_t length, size_t at)
+{
+  while (at < length) {
+    const struct uc_range *r = property((int32_t)case_next(text, length, &at));
+    if (!r || !(r->flags & UC_CASE_IGNORABLE)) return case_is_cased(r);
+  }
+  return false;
+}
+
+/* The next class-230 mark before a starter, for More_Above and Before_Dot. */
+static uint32_t case_above_mark(const uint16_t *text, size_t length, size_t at)
+{
+  while (at < length) {
+    uint32_t cp = case_next(text, length, &at);
+    int ccc = combining(cp);
+    if (!ccc) break;
+    if (ccc == 230) return cp;
+  }
+  return 0;
+}
+
+uint16_t *luna_uc_lower_utf16(const uint16_t *text, size_t length, const char *locale, size_t *size)
+{
+  if (length > SIZE_MAX / sizeof(uint16_t) / 3u) return NULL;
+  uint16_t *result = malloc((length ? length * 3u : 1u) * sizeof *result);
+  if (!result) return NULL;
+  size_t lang = locale ? strcspn(locale, "-_") : 0;
+  bool turkic = lang == 2 && (!strncmp(locale, "tr", 2) || !strncmp(locale, "az", 2));
+  bool lithuanian = lang == 2 && !strncmp(locale, "lt", 2);
+  bool after_cased = false, after_i = false;
+  size_t out = 0;
+  for (size_t at = 0; at < length;) {
+    uint32_t cp = case_next(text, length, &at);
+    uint32_t lower = (uint32_t)luna_uc_lower((int32_t)cp);
+    /* Unicode SpecialCasing supplies the expansion of dotted I and the
+       context-sensitive mappings for Greek, Turkic and Lithuanian. */
+    if (cp == 0x03a3 && after_cased && !case_followed_by_cased(text, length, at)) {
+      lower = 0x03c2;
+    } else if (cp == 0x0130 && !turkic) {
+      result[out++] = 'i';
+      lower = 0x0307;
+    } else if (turkic && cp == 'I' && case_above_mark(text, length, at) != 0x0307) {
+      lower = 0x0131;
+    } else if (lithuanian) {
+      if ((cp == 'I' || cp == 'J' || cp == 0x012e) && case_above_mark(text, length, at)) {
+        result[out++] = (uint16_t)lower;
+        lower = 0x0307;
+      } else if (cp == 0x00cc || cp == 0x00cd || cp == 0x0128) {
+        result[out++] = 'i';
+        result[out++] = 0x0307;
+        lower = cp == 0x00cc ? 0x0300 : cp == 0x00cd ? 0x0301 : 0x0303;
+      }
+    }
+    if (!(turkic && cp == 0x0307 && after_i)) {
+      if (lower > 0xffff) {
+        result[out++] = (uint16_t)(0xd800 + ((lower - 0x10000) >> 10));
+        lower = 0xdc00 + ((lower - 0x10000) & 0x3ff);
+      }
+      result[out++] = (uint16_t)lower;
+    }
+    const struct uc_range *r = property((int32_t)cp);
+    if (!r || !(r->flags & UC_CASE_IGNORABLE)) after_cased = case_is_cased(r);
+    if (turkic) {
+      int ccc = r ? r->ccc : 0;
+      if (!ccc || ccc == 230) after_i = cp == 'I';
+    }
+  }
+  *size = out;
+  return result;
+}
+
 struct uc_subtag {
   const char *text;
   size_t size;

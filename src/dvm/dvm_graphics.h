@@ -65,6 +65,8 @@ unsigned char *stbi_write_png_to_mem(const unsigned char *pixels, int stride,
 struct rt_bitmap {
   int32_t w, h;
   uint32_t *px;            /* ARGB, row-major */
+  size_t *pixel_refs;      /* allocated when a display list shares these pixels */
+  size_t allocation_bytes; /* original allocation when larger than the image */
   int32_t density;         /* DisplayMetrics density of the pixels */
   int config_index;
   dvm_ref color_space;
@@ -79,13 +81,35 @@ struct rt_bitmap {
   bool surface_frame;      /* the picture lives in the renderer; px[] is not kept current */
 };
 
+static size_t bitmap_pixel_bytes(const struct rt_bitmap *bm)
+{
+  return bm->config_index == 0 ? 1 : bm->config_index == 1 ? 2 :
+         bm->config_index == 4 ? 8 : 4;
+}
+
+static size_t bitmap_allocation_bytes(const struct rt_bitmap *bm)
+{
+  return bm->allocation_bytes ? bm->allocation_bytes :
+         (size_t)bm->w * bm->h * bitmap_pixel_bytes(bm);
+}
+
+static void bitmap_release_pixels(struct rt_bitmap *bitmap)
+{
+  if (!bitmap->pixel_refs || --*bitmap->pixel_refs == 0) {
+    free(bitmap->px);
+    free(bitmap->pixel_refs);
+  }
+  bitmap->px=NULL;
+  bitmap->pixel_refs=NULL;
+}
+
 static void bitmap_destroy(void *data)
 {
   struct rt_bitmap *bitmap = data;
   if (!bitmap) return;
   luna_overlay_image_forget(bitmap->overlay_key);
   lm_sink_free(bitmap->native_sink);
-  free(bitmap->px);
+  bitmap_release_pixels(bitmap);
   free(bitmap);
 }
 
@@ -93,7 +117,7 @@ static struct rt_bitmap *bitmap_of(struct dvm *vm, dvm_ref b)
 {
   struct dvm_object *o = b ? dvm__obj(vm, b) : NULL;
   struct rt_bitmap *bm=o ? o->data : NULL;
-  if(bm && bm->native_sink && lm_sink_snapshot_argb(bm->native_sink,&bm->native_serial,&bm->px,&bm->w,&bm->h)) {
+  if(bm && !bm->recycled && bm->native_sink && lm_sink_snapshot_argb(bm->native_sink,&bm->native_serial,&bm->px,&bm->w,&bm->h)) {
     ++bm->gen;
     bm->overlay_gen=bm->gen;
   }
@@ -399,10 +423,16 @@ static const struct rt_field rt_bitmap_options_fields[] = {
   { "inJustDecodeBounds", "Z" }, { "inSampleSize", "I" },
   { "inScaled", "Z" }, { "inDensity", "I" }, { "inTargetDensity", "I" },
   { "inMutable", "Z" }, { "inPreferredConfig", "Landroid/graphics/Bitmap$Config;" },
+  { "inBitmap", "Landroid/graphics/Bitmap;" },
   { "outWidth", "I" }, { "outHeight", "I" },
   { "outMimeType", "Ljava/lang/String;" },
   F_END
 };
+
+static void bitmap_decode_reuse_error(struct dvm *vm)
+{
+  dvm__throw(vm,"java/lang/IllegalArgumentException","Problem decoding into existing bitmap");
+}
 
 static bool bitmap_options_init(struct dvm *vm, dvm_ref self,
                                 const union dvm_value *args, int nargs,
@@ -498,6 +528,11 @@ static dvm_ref bitmap_decode(struct dvm *vm, const uint8_t *data, size_t len,
   const char *mime = image_mime(data, len);
   const bool webp = mime && !strcmp(mime, "image/webp");
   const bool bounds_only = opts && rt_get_int(vm, opts, "inJustDecodeBounds");
+  union dvm_value reuse= {0};
+  if(opts && !bounds_only) (dvm_get_field)(vm,opts,"inBitmap","Landroid/graphics/Bitmap;",&reuse);
+  /* The stream decoder can release the interpreter lock. Keep the bitmap we
+   * read from Options alive until this call returns. */
+  dvm_pin(vm,reuse.l);
   stbi_set_flip_vertically_on_load_thread(0);
   uint8_t *rgba = NULL;
   bool decoded;
@@ -520,7 +555,8 @@ static dvm_ref bitmap_decode(struct dvm *vm, const uint8_t *data, size_t len,
       rt_set_int(vm, opts, "outWidth", -1);
       rt_set_int(vm, opts, "outHeight", -1);
     }
-    return 0;
+    if(reuse.l) bitmap_decode_reuse_error(vm);
+    goto failed;
   }
   int sample = opts ? rt_get_int(vm, opts, "inSampleSize") : 1;
   if (sample < 1) sample = 1;
@@ -546,19 +582,29 @@ static dvm_ref bitmap_decode(struct dvm *vm, const uint8_t *data, size_t len,
     if (rt_get_int(vm, opts, "inJustDecodeBounds")) {
       if (webp) free(rgba);
       else stbi_image_free(rgba);
-      return 0;
+      goto failed;
     }
   } else if (src_density > 0 && src_density != device_density_dpi()) {
     target = device_density_dpi();
     ow = (int32_t)((float)ow * (float)target / (float)src_density + 0.5f);
     oh = (int32_t)((float)oh * (float)target / (float)src_density + 0.5f);
   }
+  struct rt_bitmap *pooled=bitmap_of(vm,reuse.l);
+  size_t allocation=pooled ? bitmap_allocation_bytes(pooled) : 0;
+  size_t pixel_count=ow>0 && oh>0 ? (size_t)ow*oh : 0;
+  if(reuse.l && (!pooled || pooled->recycled || !pooled->is_mutable ||
+                 !pixel_count || pixel_count>allocation/sizeof(uint32_t))) {
+    if(webp) free(rgba);
+    else stbi_image_free(rgba);
+    bitmap_decode_reuse_error(vm);
+    goto failed;
+  }
   dvm_ref full = bitmap_new(vm, w, h);
   struct rt_bitmap *bm = bitmap_of(vm, full);
   if (!bm) {
     if (webp) free(rgba);
     else stbi_image_free(rgba);
-    return 0;
+    goto failed;
   }
   for (size_t i = 0; i < (size_t)w * (size_t)h; ++i)
     bm->px[i] = (uint32_t)rgba[i * 4 + 3] << 24 |
@@ -568,22 +614,45 @@ static dvm_ref bitmap_decode(struct dvm *vm, const uint8_t *data, size_t len,
   if (webp) free(rgba);
   else stbi_image_free(rgba);
   bm->is_mutable = opts && rt_get_int(vm, opts, "inMutable");
-  if (ow == w && oh == h) {
-    if (target > 0) bm->density = target;
-    if(!bitmap_png_ninepatch(vm,full,data,len,w,h,w,h)) return 0;
-    return full;
+  bool has_alpha=bm->has_alpha,mutable=bm->is_mutable;
+  dvm_ref r=full;
+  if(ow!=w || oh!=h) {
+    dvm_pin(vm,full);
+    r=bitmap_scaled(vm,bm,ow,oh,true);
+    dvm_unpin(vm,full);
   }
-  dvm_pin(vm, full);
-  dvm_ref r = bitmap_scaled(vm, bm, ow, oh, true);
-  dvm_unpin(vm, full);
-  struct rt_bitmap *rb = bitmap_of(vm, r);
-  if (rb) {
-    rb->has_alpha = bm->has_alpha;
-    rb->is_mutable = bm->is_mutable;
-    if (target > 0) rb->density = target;
+  struct rt_bitmap *decoded_bitmap=bitmap_of(vm,r);
+  if(!decoded_bitmap || !bitmap_png_ninepatch(vm,r,data,len,w,h,ow,oh)) goto failed;
+  decoded_bitmap->has_alpha=has_alpha;
+  decoded_bitmap->is_mutable=mutable;
+  if(target>0) decoded_bitmap->density=target;
+  if(pooled) {
+    if((pooled->pixel_refs && *pooled->pixel_refs>1) || pixel_count>(size_t)pooled->w*pooled->h) {
+      bitmap_release_pixels(pooled);
+      pooled->px=decoded_bitmap->px;
+      decoded_bitmap->px=NULL;
+    } else {
+      memcpy(pooled->px,decoded_bitmap->px,pixel_count*sizeof *pooled->px);
+    }
+    pooled->w=ow;
+    pooled->h=oh;
+    pooled->allocation_bytes=allocation;
+    pooled->config_index=decoded_bitmap->config_index;
+    pooled->color_space=decoded_bitmap->color_space;
+    pooled->has_alpha=decoded_bitmap->has_alpha;
+    pooled->unpremultiplied=decoded_bitmap->unpremultiplied;
+    pooled->density=decoded_bitmap->density;
+    ++pooled->gen;
+    union dvm_value chunk= {0};
+    (dvm_get_field)(vm,r,"ninePatchChunk","[B",&chunk);
+    (dvm_set_field)(vm,reuse.l,"ninePatchChunk","[B",chunk);
+    r=reuse.l;
   }
-  if(r && !bitmap_png_ninepatch(vm,r,data,len,w,h,ow,oh)) return 0;
+  dvm_unpin(vm,reuse.l);
   return r;
+failed:
+  dvm_unpin(vm,reuse.l);
+  return 0;
 }
 
 /* Everything left in an InputStream, through its own read([BII)I. */
@@ -842,12 +911,6 @@ static bool bm_getHeight(struct dvm *vm, dvm_ref self,
   RETI(bm ? bm->h : 0);
 }
 
-static size_t bitmap_pixel_bytes(const struct rt_bitmap *bm)
-{
-  return bm->config_index == 0 ? 1 : bm->config_index == 1 ? 2 :
-         bm->config_index == 4 ? 8 : 4;
-}
-
 static bool bm_getByteCount(struct dvm *vm, dvm_ref self,
                             const union dvm_value *args, int nargs,
                             union dvm_value *out)
@@ -856,6 +919,7 @@ static bool bm_getByteCount(struct dvm *vm, dvm_ref self,
   (void)nargs;
   struct rt_bitmap *bm = bitmap_of(vm, self);
   if (builtin_is("getRowBytes")) RETI(bm ? bm->w * bitmap_pixel_bytes(bm) : 0);
+  if (builtin_is("getAllocationByteCount")) RETI(bm && !bm->recycled ? bitmap_allocation_bytes(bm) : 0);
   RETI(bm && !bm->recycled ? bm->w * bm->h * bitmap_pixel_bytes(bm) : 0);
 }
 
@@ -1059,8 +1123,7 @@ static bool bm_recycle(struct dvm *vm, dvm_ref self,
     bm->recycled = true;
     luna_overlay_image_forget(bm->overlay_key);
     bm->overlay_key[0]=0;
-    free(bm->px);
-    bm->px = NULL;
+    bitmap_release_pixels(bm);
     if (bm->png[0]) luna_file_unlink(bm->png);
   }
   RETV();
@@ -1136,11 +1199,17 @@ static bool bm_reconfigure(struct dvm *vm, dvm_ref self,
     return false;
   }
   const size_t have = (size_t)bm->w * bm->h, want = (size_t)width * height;
+  size_t allocation=bitmap_allocation_bytes(bm);
   if (want > have) {
-    uint32_t *grown = realloc(bm->px, want * sizeof *grown);
+    bool shared=bm->pixel_refs && *bm->pixel_refs>1;
+    uint32_t *grown=shared ? malloc(want*sizeof *grown) : realloc(bm->px,want*sizeof *grown);
     if (!grown) {
       dvm__throw(vm, "java/lang/OutOfMemoryError", "Bitmap.reconfigure");
       return false;
+    }
+    if (shared) {
+      memcpy(grown,bm->px,have*sizeof *grown);
+      bitmap_release_pixels(bm);
     }
     memset(grown + have, 0, (want - have) * sizeof *grown);
     bm->px = grown;
@@ -1148,6 +1217,8 @@ static bool bm_reconfigure(struct dvm *vm, dvm_ref self,
   bm->w = width;
   bm->h = height;
   bm->config_index = ordinal.i == 2 ? 3 : ordinal.i;   /* ARGB_4444 is upgraded by Android. */
+  size_t bytes=want*bitmap_pixel_bytes(bm);
+  bm->allocation_bytes=allocation>=bytes ? allocation : bytes;
   if (ordinal.i == 1) bm->has_alpha = false;
   ++bm->gen;
   RETV();
@@ -1188,7 +1259,7 @@ static bool bm_getConfig(struct dvm *vm, dvm_ref self,
   (void)nargs;
   struct rt_bitmap *bitmap=bitmap_of(vm,self);
   if(!bitmap_live(vm,bitmap)) return false;
-  const char *names[]= {"ALPHA_8","RGB_565","ARGB_4444","ARGB_8888","RGBA_F16","HARDWARE"};
+  const char *names[]= {"ALPHA_8","RGB_565","ARGB_4444","ARGB_8888","RGBA_F16","HARDWARE","RGBA_1010102"};
   struct dvm_class *c = dvm__class_by_desc(vm, "Landroid/graphics/Bitmap$Config;");
   for (int i = 0; c && i < c->nsfields; ++i)
     if (!strcmp(c->sfields[i].name, names[bitmap->config_index])) RETL(c->sslots[i].l);
@@ -1304,20 +1375,6 @@ static bool view_transform_coordinates(struct dvm *vm, dvm_ref self,
     mat_mul(m, m, v);
   }
   RETV();
-}
-
-static inline void mat_map(const float m[9], float x, float y, float *ox, float *oy)
-{
-  /* The matrices that reach pixel loops are affine; skip the perspective
-   * divide (exactly the same result when the last row is 0 0 1). */
-  if (m[6] == 0.0f && m[7] == 0.0f && m[8] == 1.0f) {
-    *ox = m[0] * x + m[1] * y + m[2];
-    *oy = m[3] * x + m[4] * y + m[5];
-    return;
-  }
-  const float w = m[6] * x + m[7] * y + m[8];
-  *ox = (m[0] * x + m[1] * y + m[2]) / (w ? w : 1.0f);
-  *oy = (m[3] * x + m[4] * y + m[5]) / (w ? w : 1.0f);
 }
 
 /* The transform an op names, from its arguments: scale (sx, sy[, px, py]),
@@ -1621,11 +1678,17 @@ struct render_dep {
   dvm_ref ref;
   enum render_dep_kind kind;
 };
+enum render_command_kind { RENDER_CALL, RENDER_TEXT, RENDER_NODE, RENDER_CHILD, RENDER_Z_ON, RENDER_Z_OFF };
 struct render_command {
-  struct dvm_method *method; /* NULL: an immutable shaped text run. */
+  struct dvm_method *method;
   union dvm_value args[8];
+  unsigned owned_args;
   int nargs;
-  struct luna_text_run text;
+  enum render_command_kind kind;
+  union {
+    struct luna_text_run text;
+    float node_matrix[9];
+  };
 };
 struct canvas_state {
   struct render_command *commands;
@@ -1688,7 +1751,8 @@ static void canvas_destroy(void *data)
   struct canvas_state *s = data;
   if (!s) return;
   for(size_t i=0; i<s->clips; ++i) free(s->clip[i].mask);
-  for(size_t i=0; i<s->command_count; ++i) free(s->commands[i].text.glyphs);
+  for(size_t i=0; i<s->command_count; ++i)
+    if(s->commands[i].kind==RENDER_TEXT) free(s->commands[i].text.glyphs);
   free(s->commands);
   free(s->deps);
   for(size_t i=0; i<s->count; ++i) if(s->saved[i].layer) canvas_layer_free(s->saved[i].layer);
@@ -4103,7 +4167,7 @@ static bool canvas_draw_bitmap_with(struct dvm *vm, dvm_ref self, dvm_ref bitmap
   if(!canvas_paint_mode(vm,paint,&mode)) return false;
   /* Preserve the input when a Canvas draws its own backing bitmap. */
   struct rt_bitmap snapshot = *src;
-  if (src == dst) {
+  if (src->px == dst->px) {
     size_t bytes = (size_t)src->w * src->h * sizeof *src->px;
     snapshot.px = malloc(bytes);
     if (!snapshot.px) {
@@ -4246,7 +4310,7 @@ static bool canvas_text_run(struct dvm *vm,dvm_ref canvas,dvm_ref paint,
     dvm__throw(vm,"java/lang/UnsupportedOperationException","Text stroke");
     return false;
   }
-  if (!dst || !run->count || !size.f || !scale.f) RETV();
+  if (!dst || !run->count || !scale.f) RETV();
   if (!bitmap_live(vm,dst)) return false;
   int alignment=apply_align && align.l ? path_enum_ordinal(vm,align.l) : 0;
   if(alignment==1) x-=run->width*scale.f/2;
@@ -4257,20 +4321,23 @@ static bool canvas_text_run(struct dvm *vm,dvm_ref canvas,dvm_ref paint,
   for(int i=0; i<9; ++i) if(!isfinite(transform[i])) RETV();
   float raster_scale=fmaxf(hypotf(transform[0],transform[3]),hypotf(transform[1],transform[4]));
   if(!(raster_scale>0) || !isfinite(raster_scale)) RETV();
-  raster_scale=fminf(fmaxf(raster_scale,1),32768/fmaxf(size.f,1));
+  raster_scale=fmaxf(raster_scale,1);
+  const float base_raster_scale=fminf(raster_scale,32768/fmaxf(size.f,1));
   struct canvas_state *state=canvas_state(vm,canvas);
   if(!state) return false;
   int limits[4];
   canvas_clip_limits(state,dst,limits);
   for(size_t g=0; g<run->count; ++g) {
+    const float pixels = run->glyphs[g].pixel_size > 0 ? run->glyphs[g].pixel_size : size.f;
+    const float glyph_scale = pixels==size.f ? base_raster_scale : fminf(raster_scale,32768/fmaxf(pixels,1));
     struct luna_text_bitmap mask= {0};
-    if(!luna_overlay_raster_glyph(&run->glyphs[g],size.f*raster_scale,&mask)) {
+    if(!luna_overlay_raster_glyph(&run->glyphs[g],pixels*glyph_scale,&mask)) {
       dvm__throw(vm,"java/lang/RuntimeException","Glyph rasterization unavailable");
       return false;
     }
     if(!mask.coverage) continue;
-    float local[9]= {1/raster_scale,0,run->glyphs[g].x+mask.left/raster_scale,
-                     0,1/raster_scale,run->glyphs[g].y+mask.top/raster_scale,0,0,1
+    float local[9]= {1/glyph_scale,0,run->glyphs[g].x+mask.left/glyph_scale,
+                     0,1/glyph_scale,run->glyphs[g].y+mask.top/glyph_scale,0,0,1
                     },matrix[9],inverse[9];
     mat_mul(matrix,transform,local);
     if(!mat_invert(matrix,inverse)) {
@@ -4380,6 +4447,136 @@ static bool canvas_draw_text_run(struct dvm *vm,dvm_ref self,const union dvm_val
   return good;
 }
 
+struct layout_color_span {
+  int start, end;
+  dvm_ref span;
+};
+
+static int layout_glyph_offset(const struct textview_line *line, size_t glyph, int line_offset)
+{
+  size_t cluster = line->run.glyphs[glyph].cluster;
+  if (line->ellipsis_count && cluster > line->ellipsis_start) cluster += line->ellipsis_count - 1;
+  return line_offset + (int)cluster;
+}
+
+static bool layout_draw_line(struct dvm *vm, dvm_ref canvas, struct dvm_method *draw,
+                             const struct textview_layout *layout, const struct textview_line *line,
+                             float x, float baseline, union dvm_value *out)
+{
+  bool native = !draw || draw->builtin == canvas_draw_text_run;
+  size_t end = line->shaped_end;
+  const struct luna_text_run *run = &line->run;
+  if (!run->count) RETV();
+
+  dvm_ref spans = 0;
+  struct dvm_object *source = dvm__obj(vm, layout->source);
+  const int offset = layout->source_start + (int)line->start;
+  const int limit = layout->source_start + (int)end;
+  if (source && source->kind != DVM_OBJ_STRING &&
+      dvm__class_assignable(vm, source->cls, dvm_find_class(vm, "android/text/Spanned")) &&
+      !span_recipients(vm, layout->source, offset, limit, "android/text/style/ForegroundColorSpan", &spans))
+    return false;
+  uint32_t count = dvm_array_length(vm, spans);
+  if (!count && (native || !line->has_size_spans)) {
+    if (native) return canvas_text_run(vm, canvas, layout->paint, run, x, baseline, false, out);
+    union dvm_value input[] = {{.l=layout->draw_units}, {.i=(int)line->start}, {.i=(int)(end-line->start)},
+      {.i=(int)line->start}, {.i=(int)(end-line->start)}, {.f=x}, {.f=baseline},
+      {.i=line->direction==2}, {.l=layout->paint}};
+    return dvm_call(vm, draw, canvas, input, 9, out);
+  }
+
+  struct layout_color_span stack[8];
+  struct layout_color_span *colors = count <= sizeof stack / sizeof *stack ? stack : calloc(count, sizeof *colors);
+  if (!colors) {
+    dvm__throw(vm, "java/lang/OutOfMemoryError", "Text color spans");
+    return false;
+  }
+  if (spans) dvm_pin(vm, spans);
+  bool good = true;
+  unsigned used = 0;
+  for (uint32_t i = 0; good && i < count; ++i) {
+    union dvm_value span = {.l=((dvm_ref *)dvm_array_data(vm, spans))[i]}, start = {0}, stop = {0};
+    good = am_vcall(vm, layout->source, "getSpanStart", "(Ljava/lang/Object;)I", &span, 1, &start) &&
+           am_vcall(vm, layout->source, "getSpanEnd", "(Ljava/lang/Object;)I", &span, 1, &stop);
+    if (good && start.i < stop.i && start.i < limit && stop.i > offset) {
+      colors[used++] = (struct layout_color_span){start.i, stop.i, span.l};
+    }
+  }
+  dvm_ref work_paint = 0;
+  float advance = 0;
+  for (size_t first = 0; good && first < run->count;) {
+    const int position = layout_glyph_offset(line, first, offset);
+    int from = offset, to = limit;
+    dvm_ref paint = layout->paint;
+    for (unsigned i = 0; good && i < used; ++i) {
+      const struct layout_color_span *color = &colors[i];
+      if (color->end <= position) {
+        if (from < color->end) from = color->end;
+      } else if (color->start > position) {
+        if (to > color->start) to = color->start;
+      } else {
+        if (from < color->start) from = color->start;
+        if (to > color->end) to = color->end;
+        if (!work_paint) {
+          work_paint = dvm_new_object(vm, dvm_find_class(vm, "android/text/TextPaint"));
+          if (!work_paint) {
+            good = false;
+            break;
+          }
+          dvm_pin(vm, work_paint);
+        }
+        if (paint != work_paint) {
+          paint = work_paint;
+          good = paint_state(vm, paint, layout->paint);
+        }
+        union dvm_value arg = {.l=paint};
+        if (good) good = am_vcall(vm, color->span, "updateDrawState", "(Landroid/text/TextPaint;)V", &arg, 1, out);
+      }
+    }
+    size_t last = first + 1;
+    while (last < run->count) {
+      int next = layout_glyph_offset(line, last, offset);
+      if (next < from || next >= to || (!native && run->glyphs[last].pixel_size != run->glyphs[first].pixel_size)) break;
+      ++last;
+    }
+    if (good && native) {
+      struct luna_text_run group = *run;
+      group.glyphs += first;
+      group.count = last - first;
+      good = canvas_text_run(vm, canvas, paint, &group, x, baseline, false, out);
+    } else if (good) {
+      if (line->has_size_spans) {
+        if (!work_paint) {
+          work_paint = dvm_new_object(vm, dvm_find_class(vm, "android/text/TextPaint"));
+          if (work_paint) dvm_pin(vm, work_paint);
+        }
+        good = work_paint && (paint == work_paint || paint_state(vm, work_paint, paint));
+        paint = work_paint;
+        union dvm_value pixels={.f=run->glyphs[first].pixel_size};
+        if (!pixels.f) (void)(dvm_get_field)(vm, layout->paint, "textSize", "F", &pixels);
+        if (good) good = (dvm_set_field)(vm, paint, "textSize", "F", pixels);
+        if (line->direction == 2) {
+          if (first) to = layout_glyph_offset(line, first-1, offset);
+          if (last < run->count) from = layout_glyph_offset(line, last, offset)+1;
+        } else {
+          if (first) from = position;
+          if (last < run->count) to = layout_glyph_offset(line, last, offset);
+        }
+      }
+      union dvm_value input[] = {{.l=layout->draw_units}, {.i=from-layout->source_start}, {.i=to-from},
+        {.i=(int)line->start}, {.i=(int)(end-line->start)}, {.f=x+advance*layout->scale}, {.f=baseline},
+        {.i=line->direction==2}, {.l=paint}};
+      if (good) good = dvm_call(vm, draw, canvas, input, 9, out);
+      for (size_t i = first; i < last; ++i) advance += run->glyphs[i].advance;
+    }
+    first = last;
+  }
+  if (work_paint) dvm_unpin(vm, work_paint);
+  if (spans) dvm_unpin(vm, spans);
+  if (colors != stack) free(colors);
+  return good;
+}
+
 static bool layout_draw(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
   if(!ARG(0).l) {
@@ -4432,23 +4629,23 @@ static bool layout_draw(struct dvm *vm,dvm_ref self,const union dvm_value *args,
       return false;
     }
     layout->draw_units=dvm_new_array(vm,'C',NULL,(uint32_t)layout->text.length);
-    if(!layout->draw_units) return false;
-    if(layout->text.length) memcpy(dvm_array_data(vm,layout->draw_units),layout->text.data,layout->text.length*sizeof(uint16_t));
+    if(!layout->draw_units || !(dvm_set_field)(vm,self,"drawUnits","[C",
+        (union dvm_value){.l=layout->draw_units})) return false;
+    uint16_t *units = dvm_array_data(vm, layout->draw_units);
+    if(layout->text.length) memcpy(units,layout->text.data,layout->text.length*sizeof *units);
+    for (size_t i = 0; i < layout->count; ++i) {
+      const struct textview_line *line = &layout->lines[i];
+      if (!line->ellipsis_count) continue;
+      const size_t start = line->start + line->ellipsis_start;
+      units[start] = 0x2026;
+      for (size_t j = 1; j < line->ellipsis_count; ++j) units[start+j] = 0xfeff;
+    }
   }
   for(size_t i=0; i<layout->count; ++i) {
     struct textview_line *line=&layout->lines[i];
-    if(native) {
-      if(!canvas_text_run(vm,args[0].l,layout->paint,&line->run,line->left,line->baseline,false,out)) return false;
-    } else {
-      size_t end=line->end;
-      while(end>line->start && (layout->text.data[end-1]=='\n' || layout->text.data[end-1]=='\r' ||
-                                layout->text.data[end-1]==0x2028 || layout->text.data[end-1]==0x2029)) --end;
-      union dvm_value input[]= {{.l=layout->draw_units},{.i=(int32_t)line->start},{.i=(int32_t)(end-line->start)},
-        {.i=(int32_t)line->start},{.i=(int32_t)(end-line->start)},{.f=line->left},{.f=line->baseline},
-        {.i=line->direction==2},{.l=layout->paint}
-      };
-      if(!dvm_call(vm,draw,args[0].l,input,9,out)) return false;
-    }
+    float origin=line->left;
+    if (line->direction==2) origin-=(line->run.width-line->visible_width)*layout->scale;
+    if (!layout_draw_line(vm, args[0].l, draw, layout, line, origin, line->baseline, out)) return false;
   }
   RETV();
 }
@@ -4519,18 +4716,9 @@ static bool text_on_draw(struct dvm *vm,dvm_ref self,const union dvm_value *args
   }
   pad[0]+=compound.left_inset;
   pad[2]+=compound.right_inset;
-  dvm_ref content=ui_obj(vm,self,"text","Ljava/lang/CharSequence;");
-  bool hint=layout->source!=content;
-  union dvm_value color= {.i=ui_int(vm,self,hint ? "hintTextColor" : "textColor")};
+  union dvm_value color= {.i=ui_int(vm,self,layout->showing_hint ? "hintTextColor" : "textColor")};
   (void)(dvm_set_field)(vm,layout->paint,"color","I",color);
-  int gravity=ui_int(vm,self,"gravity");
-  /* CheckBox/RadioButton default to CENTER_VERTICAL|START, unlike a Button. */
-  if(!gravity) gravity=ui_is_a(vm,self,"android/widget/CompoundButton") ? 0x13 :
-                         ui_is_a(vm,self,"android/widget/Button") ? 0x11 :
-                         ui_is_a(vm,self,"android/widget/EditText") ? 0x13 : 0x33;
-  int horizontal=gravity&7,vertical=gravity&0x70;
-  if((gravity&0x800000) && ui_int(vm,self,"layoutDirection")==1)
-    horizontal=horizontal==3 ? 5 : horizontal==5 ? 3 : horizontal;
+  int gravity=textview_gravity(vm,self),vertical=gravity&0x70;
   float y=pad[1],available=height-pad[1]-pad[3];
   if(available>layout->height) {
     if(vertical==0x10) y+=floorf((available-layout->height)/2);
@@ -4545,11 +4733,10 @@ static bool text_on_draw(struct dvm *vm,dvm_ref self,const union dvm_value *args
   union dvm_value clip[]= {{.i=pad[0]+sx},{.i=pad[1]+sy},{.i=width-pad[2]+sx},{.i=height-pad[3]+sy}};
   bool good=am_vcall(vm,canvas,"clipRect","(IIII)Z",clip,4,&ignored);
   for(size_t i=0; good && i<layout->count; ++i) {
-    float x=pad[0],line_width=layout->lines[i].run.width*layout->scale;
-    if(horizontal==1) x+=(width-pad[0]-pad[2]-line_width)/2;
-    else if(horizontal==5) x+=width-pad[0]-pad[2]-line_width;
-    good=canvas_text_run(vm,canvas,layout->paint,&layout->lines[i].run,x,
-                         y+layout->lines[i].baseline,false,out);
+    const struct textview_line *line=&layout->lines[i];
+    float x=pad[0]+textview_line_left(line,layout->scale,width-pad[0]-pad[2],gravity);
+    if (line->direction==2) x-=(line->run.width-line->visible_width)*layout->scale;
+    good=layout_draw_line(vm,canvas,NULL,layout,line,x,y+line->baseline,out);
   }
   dvm_ref raised=vm->exception;
   if(raised) {
@@ -4779,6 +4966,7 @@ static const struct rt_method rt_canvas[] = {
   M("getWidth", "()I", canvas_size), M("getHeight", "()I", canvas_size),
   M("getDensity", "()I", canvas_size),
   M("isHardwareAccelerated", "()Z", canvas_is_accelerated),
+  M("enableZ", "()V", empty_void), M("disableZ", "()V", empty_void),
   M("getMatrix", "()Landroid/graphics/Matrix;", canvas_matrix),
   M("getMatrix", "(Landroid/graphics/Matrix;)V", canvas_matrix),
   M("setMatrix", "(Landroid/graphics/Matrix;)V", canvas_matrix),
@@ -4787,13 +4975,49 @@ static const struct rt_method rt_canvas[] = {
   M("drawBitmap", "(Landroid/graphics/Bitmap;Landroid/graphics/Rect;Landroid/graphics/RectF;Landroid/graphics/Paint;)V", canvas_draw_bitmap),
   M_END
 };
-/* RecordingCanvas retains immutable command arguments, while RenderNode child
- * references remain live so a parent's display list follows child updates. */
+/* The display list owns a reference to the pixels independently of Bitmap.recycle.
+ * Surface frames already have their own lifetime and follow the producer. */
+static dvm_ref recording_bitmap(struct dvm *vm,dvm_ref ref)
+{
+  struct rt_bitmap *src=bitmap_of(vm,ref);
+  if (!bitmap_live(vm,src)) return 0;
+  if (src->native_sink || src->surface_frame) return ref;
+  if (!src->pixel_refs) {
+    src->pixel_refs=malloc(sizeof *src->pixel_refs);
+    if (!src->pixel_refs) goto exhausted;
+    *src->pixel_refs=1;
+  }
+  dvm_ref result=dvm_new_object(vm,dvm_object_class(vm,ref));
+  struct dvm_object *obj=dvm__obj(vm,result);
+  if (!obj) return 0;
+  struct rt_bitmap *image=calloc(1,sizeof *image);
+  if (!image) {
+    dvm__discard_temporary(vm,result);
+    goto exhausted;
+  }
+  *image=(struct rt_bitmap){
+    .w=src->w,.h=src->h,.px=src->px,.pixel_refs=src->pixel_refs,
+    .density=src->density,.config_index=src->config_index,.color_space=src->color_space,
+    .has_alpha=src->has_alpha,.unpremultiplied=src->unpremultiplied,.gen=src->gen
+  };
+  ++*image->pixel_refs;
+  obj->data=image;
+  obj->data_destroy=bitmap_destroy;
+  if (src->is_mutable)
+    (dvm_set_field)(vm,result,"recordedSource","Landroid/graphics/Bitmap;",(union dvm_value){.l=ref});
+  return result;
+exhausted:
+  dvm__throw(vm,"java/lang/OutOfMemoryError","Recorded bitmap");
+  return 0;
+}
+
+/* Command parameters are snapshotted and RenderNode children remain live. */
 static dvm_ref recording_snapshot(struct dvm *vm,dvm_ref ref)
 {
   struct dvm_object *src=dvm__obj(vm,ref);
   if(!src) return 0;
   const char *name=src->cls->name;
+  if (!strcmp(name,"android/graphics/Bitmap")) return recording_bitmap(vm,ref);
   bool paint=false;
   for(struct dvm_class *c=src->cls; c; c=c->super)
     if(!strcmp(c->name,"android/graphics/Paint")) {
@@ -4852,12 +5076,35 @@ static bool recording_reserve(struct dvm *vm,struct canvas_state *state)
   }
   return true;
 }
+static void recording_release_args(struct dvm *vm,const struct render_command *command)
+{
+  for (size_t i=0; i<sizeof command->args/sizeof command->args[0]; ++i)
+    if (command->owned_args&(1u<<i)) dvm__discard_temporary(vm,command->args[i].l);
+}
+
+static void recording_discard(struct dvm *vm,dvm_ref canvas)
+{
+  if (!canvas) return;
+  struct canvas_state *state=canvas_state(vm,canvas);
+  if (!state) return;
+  for (size_t i=0; i<state->command_count; ++i) {
+    recording_release_args(vm,&state->commands[i]);
+    if(state->commands[i].kind==RENDER_TEXT) free(state->commands[i].text.glyphs);
+  }
+  free(state->commands);
+  state->commands=NULL;
+  state->command_count=state->command_capacity=0;
+  free(state->deps);
+  state->deps=NULL;
+  state->ndeps=0;
+}
+
 static bool recording_text_run(struct dvm *vm,dvm_ref canvas,dvm_ref paint,
                                const struct luna_text_run *run,float x,float baseline,bool apply_align,union dvm_value *out)
 {
   struct canvas_state *state=canvas_state(vm,canvas);
   if(!recording_reserve(vm,state)) return false;
-  struct render_command command= {.text=*run};
+  struct render_command command= {.kind=RENDER_TEXT,.text=*run};
   command.text.glyphs=NULL;
   if(run->count) {
     if(run->count>SIZE_MAX/sizeof(*run->glyphs) ||
@@ -4873,6 +5120,7 @@ static bool recording_text_run(struct dvm *vm,dvm_ref canvas,dvm_ref paint,
     return false;
   }
   command.args[0].l=snapshot;
+  if (snapshot!=paint) command.owned_args=1;
   command.args[1].f=x;
   command.args[2].f=baseline;
   command.args[3].i=apply_align;
@@ -4903,6 +5151,12 @@ static bool recording_canvas_call(struct dvm *vm,dvm_ref self,
   }
   if(!recording_reserve(vm,state)) return false;
   struct render_command command= {.method=method,.nargs=nargs};
+  if (dvm_streq(name,"enableZ")) command.kind=RENDER_Z_ON;
+  if (dvm_streq(name,"disableZ")) command.kind=RENDER_Z_OFF;
+  if (dvm_streq(name,"drawRenderNode")) {
+    command.kind=RENDER_NODE;
+    canvas_read_matrix(vm,self,command.node_matrix);
+  }
   memcpy(command.args,args,(size_t)nargs*sizeof(*args));
   const char *type=sig+1;
   for(int i=0; i<nargs; ++i) {
@@ -4910,9 +5164,11 @@ static bool recording_canvas_call(struct dvm *vm,dvm_ref self,
       if(args[i].l) {
         command.args[i].l=recording_snapshot(vm,args[i].l);
         if(!command.args[i].l) {
+          recording_release_args(vm,&command);
           if(!dvm_exception(vm)) dvm__throw(vm,"java/lang/OutOfMemoryError","Display list snapshot");
           return false;
         }
+        if (command.args[i].l!=args[i].l) command.owned_args|=1u<<i;
       }
       while(*type=='[') ++type;
       if(*type=='L') {
@@ -4924,7 +5180,10 @@ static bool recording_canvas_call(struct dvm *vm,dvm_ref self,
   /* Save counts and matrices are observable during recording. Raster drawing
    * waits until replay, and cannot modify a target bitmap during recording. */
   bool drawing=!strncmp(name,"draw",4);
-  if(!drawing && !dvm_call(vm,method,self,args,nargs,out)) return false;
+  if(!drawing && !dvm_call(vm,method,self,args,nargs,out)) {
+    recording_release_args(vm,&command);
+    return false;
+  }
   state->commands[state->command_count++]=command;
   if(drawing) RETV();
   return true;
@@ -4959,6 +5218,7 @@ static const struct rt_method rt_recording_canvas[] = {
   M("drawRoundRect", "(Landroid/graphics/RectF;FFLandroid/graphics/Paint;)V", recording_canvas_call),
   M("drawRoundRect", "(FFFFFFLandroid/graphics/Paint;)V", recording_canvas_call),
   M("drawRenderNode", "(Landroid/graphics/RenderNode;)V", recording_canvas_call),
+  M("enableZ", "()V", recording_canvas_call), M("disableZ", "()V", recording_canvas_call),
   M("drawText","(Ljava/lang/String;FFLandroid/graphics/Paint;)V",recording_canvas_call),
   M("drawText","(Ljava/lang/String;IIFFLandroid/graphics/Paint;)V",recording_canvas_call),
   M("drawText","(Ljava/lang/CharSequence;IIFFLandroid/graphics/Paint;)V",recording_canvas_call),
@@ -5015,7 +5275,8 @@ static const struct rt_field rt_render_node_fields[]= {
   {"recording","Landroid/graphics/RecordingCanvas;"},
   {"displayList","Landroid/graphics/RecordingCanvas;"},
   {"left","I"},{"top","I"},{"right","I"},{"bottom","I"},
-  {"translationX","F"},{"translationY","F"},{"scaleX","F"},{"scaleY","F"},
+  {"translationX","F"},{"translationY","F"},{"translationZ","F"},{"elevation","F"},
+  {"scaleX","F"},{"scaleY","F"},
   {"rotationZ","F"},{"pivotX","F"},{"pivotY","F"},{"pivotExplicit","Z"},
   {"clipToBounds","Z"},{"alpha","F"},
   {"outline","Landroid/graphics/Outline;"},{"clipToOutline","Z"},
@@ -5099,17 +5360,18 @@ static bool render_node_transform(struct dvm *vm,dvm_ref self,const union dvm_va
     });
     RETI(value.i);
   }
-  const char *properties[]= {"translationX","translationY","scaleX","scaleY","rotationZ","pivotX","pivotY"};
-  const char *suffixes[]= {"TranslationX","TranslationY","ScaleX","ScaleY","RotationZ","PivotX","PivotY"};
-  for(int i=0; i<7; ++i) if(!strcmp(name+3,suffixes[i])) {
-      if(i>=5) {
+  const char *properties[]= {"translationX","translationY","scaleX","scaleY","rotationZ","pivotX","pivotY","translationZ","elevation"};
+  const char *suffixes[]= {"TranslationX","TranslationY","ScaleX","ScaleY","RotationZ","PivotX","PivotY","TranslationZ","Elevation"};
+  for(size_t i=0; i<sizeof properties/sizeof *properties; ++i) if(!strcmp(name+3,suffixes[i])) {
+      bool pivot=i==5 || i==6;
+      if(pivot) {
         float px,py;
         render_node_pivot(vm,self,&px,&py);
       }
       float old=render_node_float(vm,self,properties[i]);
       if(name[0]=='g') RETF(old);
       bool changed=old!=args[0].f;
-      if(i>=5) {
+      if(pivot) {
         union dvm_value explicit= {0};
         (dvm_get_field)(vm,self,"pivotExplicit","Z",&explicit);
         changed=changed || !explicit.i;
@@ -5145,6 +5407,7 @@ static bool render_node_record(struct dvm *vm,dvm_ref self,const union dvm_value
     (dvm_set_field)(vm,self,"displayList","Landroid/graphics/RecordingCanvas;",(union dvm_value) {
       0
     });
+    recording_discard(vm,list.l);
     RETV();
   }
   if(dvm_streq(name,"beginRecording")) {
@@ -5175,6 +5438,7 @@ static bool render_node_record(struct dvm *vm,dvm_ref self,const union dvm_value
   (dvm_set_field)(vm,self,"recording","Landroid/graphics/RecordingCanvas;",(union dvm_value) {
     0
   });
+  recording_discard(vm,list.l);
   RETV();
 }
 static bool render_node_clip(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
@@ -5185,6 +5449,123 @@ static bool render_node_clip(struct dvm *vm,dvm_ref self,const union dvm_value *
   (dvm_set_field)(vm,self,"clipToBounds","Z",args[0]);
   RETI((old.i!=0)!=(args[0].i!=0));
 }
+static bool canvas_replay_command(struct dvm *vm,dvm_ref canvas,
+                                  const struct render_command *command,
+                                  const float base[9],int save_offset)
+{
+  union dvm_value ignored={0};
+  if (command->kind==RENDER_TEXT)
+    return canvas_text_run(vm,canvas,command->args[0].l,&command->text,
+                           command->args[1].f,command->args[2].f,command->args[3].i!=0,&ignored);
+  if (command->kind==RENDER_CHILD) {
+    union dvm_value draw[]={{.l=canvas},command->args[0],command->args[2]};
+    return vg_draw_child(vm,command->args[1].l,draw,3,&ignored);
+  }
+  if (command->kind==RENDER_Z_ON || command->kind==RENDER_Z_OFF) return true;
+  union dvm_value values[8];
+  memcpy(values,command->args,sizeof values);
+  if (dvm_streq(command->method->name,"restoreToCount")) values[0].i+=save_offset;
+  if (dvm_streq(command->method->name,"setMatrix")) {
+    const float identity[9]={1,0,0,0,1,0,0,0,1};
+    float composed[9];
+    const float *local=values[0].l ? matrix_values(vm,values[0].l) : identity;
+    if (!local) return false;
+    mat_mul(composed,base,local);
+    return canvas_write_matrix(vm,canvas,composed);
+  }
+  return dvm_call(vm,command->method,canvas,values,command->nargs,&ignored);
+}
+
+static float canvas_command_z(struct dvm *vm,const struct render_command *command)
+{
+  if (command->kind==RENDER_CHILD) return ui_view_z(vm,command->args[0].l);
+  if (command->kind==RENDER_NODE)
+    return render_node_float(vm,command->args[0].l,"elevation") +
+           render_node_float(vm,command->args[0].l,"translationZ");
+  return 0;
+}
+
+struct canvas_z_entry {
+  const struct render_command *command;
+  float z;
+};
+
+static bool canvas_replay_z_node(struct dvm *vm,dvm_ref canvas,
+                                 const struct render_command *command,const float base[9])
+{
+  float original[9],matrix[9];
+  canvas_read_matrix(vm,canvas,original);
+  mat_mul(matrix,base,command->node_matrix);
+  bool ok=canvas_write_matrix(vm,canvas,matrix) &&
+          canvas_replay_command(vm,canvas,command,base,0);
+  return canvas_write_matrix(vm,canvas,original) && ok;
+}
+
+/* A recording's Z barriers delimit the RenderNodes reordered together.
+ * Negative nodes draw at the start, positive nodes at the end. Other
+ * operations execute in place, including zero-Z child draws. */
+static bool canvas_replay_z_section(struct dvm *vm,dvm_ref canvas,
+                                    const struct render_command *begin,
+                                    const struct render_command *end,
+                                    const float base[9],int save_offset)
+{
+  struct canvas_z_entry local[16],*nodes=local;
+  size_t count=0,capacity=sizeof local/sizeof *local;
+  bool good=true;
+  for (const struct render_command *command=begin; command<end; ++command) {
+    float z=canvas_command_z(vm,command);
+    if (!(z<0.f || z>0.f)) continue;
+    if (count==capacity) {
+      size_t next=capacity*2;
+      struct canvas_z_entry *grown=next>capacity && next<=SIZE_MAX/sizeof *nodes
+                                     ? malloc(next*sizeof *nodes) : NULL;
+      if (!grown) {
+        dvm__throw(vm,"java/lang/OutOfMemoryError","Canvas Z order");
+        good=false;
+        break;
+      }
+      memcpy(grown,nodes,count*sizeof *nodes);
+      if (nodes!=local) free(nodes);
+      nodes=grown;
+      capacity=next;
+    }
+    size_t position=count++;
+    while (position>0 && nodes[position-1].z>z) {
+      nodes[position]=nodes[position-1];
+      --position;
+    }
+    nodes[position]=(struct canvas_z_entry){command,z};
+  }
+  size_t positive=0;
+  for (; good && positive<count && nodes[positive].z<0.f; ++positive)
+    good=canvas_replay_z_node(vm,canvas,nodes[positive].command,base);
+  for (const struct render_command *command=begin; good && command<end; ++command) {
+    float z=canvas_command_z(vm,command);
+    if (!(z<0.f || z>0.f)) good=canvas_replay_command(vm,canvas,command,base,save_offset);
+  }
+  for (; good && positive<count; ++positive)
+    good=canvas_replay_z_node(vm,canvas,nodes[positive].command,base);
+  if (nodes!=local) free(nodes);
+  return good;
+}
+
+static bool canvas_replay_commands(struct dvm *vm,dvm_ref canvas,const struct canvas_state *recording,
+                                   const float base[9],int save_offset)
+{
+  for (size_t i=0; i<recording->command_count; ++i) {
+    const struct render_command *command=&recording->commands[i];
+    if (command->kind!=RENDER_Z_ON) {
+      if (!canvas_replay_command(vm,canvas,command,base,save_offset)) return false;
+      continue;
+    }
+    size_t end=i+1;
+    while (end<recording->command_count && recording->commands[end].kind!=RENDER_Z_OFF) ++end;
+    if (!canvas_replay_z_section(vm,canvas,command+1,recording->commands+end,base,save_offset)) return false;
+    i=end;
+  }
+  return true;
+}
+
 static bool canvas_replay_render_node(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
   (void)nargs;
@@ -5239,28 +5620,8 @@ static bool canvas_replay_render_node(struct dvm *vm,dvm_ref self,const union dv
     };
     good=am_vcall(vm,self,"saveLayerAlpha","(FFFFI)I",layer,5,&ignored);
   }
-  for(size_t i=0; good && !invisible && i<recording->command_count; ++i) {
-    struct render_command *command=&recording->commands[i];
-    if(!command->method) {
-      good=canvas_text_run(vm,self,command->args[0].l,&command->text,
-                           command->args[1].f,command->args[2].f,command->args[3].i!=0,&ignored);
-      continue;
-    }
-    union dvm_value values[8];
-    memcpy(values,command->args,sizeof(values));
-    if(!strcmp(command->method->name,"restoreToCount")) values[0].i+=saved.i;
-    if(!strcmp(command->method->name,"setMatrix")) {
-      const float identity[9]= {1,0,0,0,1,0,0,0,1};
-      float composed[9];
-      const float *local=values[0].l ? matrix_values(vm,values[0].l) : identity;
-      if(!local) {
-        good=false;
-        break;
-      }
-      mat_mul(composed,replay_base,local);
-      good=canvas_write_matrix(vm,self,composed);
-    } else good=dvm_call(vm,command->method,self,values,command->nargs,&ignored);
-  }
+  if(good && !invisible)
+    good=canvas_replay_commands(vm,self,recording,replay_base,saved.i);
   dvm_ref raised=vm->exception;
   if(raised) dvm_clear_exception(vm);
   bool restored=am_vcall(vm,self,"restoreToCount","(I)V",&saved,1,&ignored);
@@ -5355,7 +5716,11 @@ static void render_list_scan(struct dvm *vm,struct canvas_state *list)
   list->scanned=true;
   for(size_t i=0; i<list->command_count && !list->unsafe; ++i) {
     const struct render_command *command=&list->commands[i];
-    if(!command->method) {
+    if(command->kind==RENDER_CHILD) {
+      list->unsafe=true;
+      break;
+    }
+    if(command->kind==RENDER_TEXT) {
       if(!command->args[0].l || !render_paint_deps(vm,list,command->args[0].l)) list->unsafe=true;
       continue;
     }
@@ -5395,9 +5760,9 @@ static bool render_node_sig(struct dvm *vm,dvm_ref node,int depth,uint64_t *h)
 {
   if(depth>24 || !dvm__obj(vm,node)) return false;
   static const char *const ints[]= {"left","top","right","bottom"};
-  static const char *const floats[]= {"translationX","translationY","scaleX","scaleY","rotationZ","pivotX","pivotY","alpha"};
+  static const char *const floats[]= {"translationX","translationY","translationZ","elevation","scaleX","scaleY","rotationZ","pivotX","pivotY","alpha"};
   for(int i=0; i<4; ++i) sig_mix(h,(uint32_t)rt_get_int(vm,node,ints[i]));
-  for(int i=0; i<8; ++i) sig_mix_float(h,render_node_float(vm,node,floats[i]));
+  for(size_t i=0; i<sizeof floats/sizeof *floats; ++i) sig_mix_float(h,render_node_float(vm,node,floats[i]));
   static const char *const flags[]= {"pivotExplicit","clipToBounds","clipToOutline"};
   for(int i=0; i<3; ++i) {
     union dvm_value flag= {0};
@@ -5433,6 +5798,8 @@ static bool render_node_sig(struct dvm *vm,dvm_ref node,int depth,uint64_t *h)
       if(!bitmap) return false;
       sig_mix(h,ref);
       sig_mix(h,bitmap->gen);
+      const struct rt_bitmap *source=bitmap_of(vm,ui_obj(vm,ref,"recordedSource","Landroid/graphics/Bitmap;"));
+      if (source && source->px==bitmap->px) sig_mix(h,source->gen);
       sig_mix(h,((uint64_t)(uint32_t)bitmap->w<<32)|(uint32_t)bitmap->h);
       break;
     }
@@ -5511,6 +5878,10 @@ static const struct rt_method rt_render_node[]= {
   M("getTranslationX","()F",render_node_transform),
   M("setTranslationY","(F)Z",render_node_transform),
   M("getTranslationY","()F",render_node_transform),
+  M("setTranslationZ","(F)Z",render_node_transform),
+  M("getTranslationZ","()F",render_node_transform),
+  M("setElevation","(F)Z",render_node_transform),
+  M("getElevation","()F",render_node_transform),
   M("setScaleX","(F)Z",render_node_transform),
   M("getScaleX","()F",render_node_transform),
   M("setScaleY","(F)Z",render_node_transform),
@@ -5662,6 +6033,16 @@ static bool vg_draw_child(struct dvm *vm,dvm_ref self,const union dvm_value *arg
    * whether pixels were drawn. A static child must not sustain traversal. */
   dvm_ref animation=ui_obj(vm,child,"animation","Landroid/view/animation/Animation;");
   bool more=animation && !rt_get_int(vm,animation,"ended"),visible=true;
+  struct canvas_state *state=canvas_state(vm,canvas);
+  if (!state) return false;
+  if (state->recording) {
+    if (!recording_reserve(vm,state)) return false;
+    struct render_command command={.kind=RENDER_CHILD,
+                                   .args={{.l=child},{.l=self},ARG(2)}};
+    canvas_read_matrix(vm,canvas,command.node_matrix);
+    state->commands[state->command_count++]=command;
+    RETI(more);
+  }
   union dvm_value saved= {0},ignored= {0};
   if (!am_vcall(vm,canvas,"save","()I",NULL,0,&saved)) return false;
   float original[9],matrix[9],position[9]= {1,0,0,0,1,0,0,0,1};
@@ -5678,10 +6059,10 @@ static bool vg_draw_child(struct dvm *vm,dvm_ref self,const union dvm_value *arg
     else mat_mul(matrix,matrix,values);
   }
   if (good) good=view_draw_matrix(vm,canvas,matrix);
+  int width=node ? node->w : ui_int(vm,child,"right")-ui_int(vm,child,"left");
+  int height=node ? node->h : ui_int(vm,child,"bottom")-ui_int(vm,child,"top");
   if (good && !ui_int(vm,self,"clipChildrenOff")) {
-    int w=node ? node->w : ui_int(vm,child,"right")-ui_int(vm,child,"left");
-    int h=node ? node->h : ui_int(vm,child,"bottom")-ui_int(vm,child,"top");
-    union dvm_value clip[]= {{.i=0},{.i=0},{.i=w},{.i=h}};
+    union dvm_value clip[]= {{.i=0},{.i=0},{.i=width},{.i=height}};
     good=am_vcall(vm,canvas,"clipRect","(IIII)Z",clip,4,&ignored);
     visible=ignored.i!=0;
   }
@@ -5704,12 +6085,20 @@ static bool vg_draw_child(struct dvm *vm,dvm_ref self,const union dvm_value *arg
             matrix[0],matrix[1],matrix[2],matrix[3],matrix[4],matrix[5],matrix[6],matrix[7],matrix[8],before);
   }
   union dvm_value argument= {.l=canvas};
-  if (good && (visible || more)) {
+  const float alpha=view_composite_alpha(vm,child);
+  if (good && (visible || more) && alpha>0.f) {
+    /* View alpha applies to the completed child, including overlapping
+     * background, content and descendants. The outer restore composites it. */
+    if (alpha<1.f) {
+      union dvm_value layer[]= {{.f=0},{.f=0},{.f=(float)width},{.f=(float)height},
+                                {.i=(int32_t)(alpha*255.f)}};
+      good=am_vcall(vm,canvas,"saveLayerAlpha","(FFFFI)I",layer,5,&ignored);
+    }
     /* A retained child remains a texture even when its parent interleaves it
      * with Canvas drawing. Reuse the same invalidation-based capture rather
      * than walking and drawing that child's whole app subtree again. */
     bool captured=false;
-    if (g_ui_building && !more && !canvas_state(vm,canvas)->recording && ui_capture_draws_children(vm,child)) {
+    if (good && g_ui_building && !more && ui_capture_draws_children(vm,child)) {
       const char *picture=ui_capture_custom_view(vm,child);
       if (dvm_exception(vm)) good=false;
       dvm_ref pixels=ui_obj(vm,child,"drawingBitmap","Landroid/graphics/Bitmap;");
@@ -5739,6 +6128,9 @@ static bool vg_draw_child(struct dvm *vm,dvm_ref self,const union dvm_value *arg
     dvm_unpin(vm,raised);
   }
   if (!good || !restored) return false;
+  /* The legacy animation owns its next invalidation. An override of
+   * ViewGroup.drawChild can return true without drawing the child here. */
+  if (more && !view_invalidate_frame(vm,self,NULL,0,&ignored)) return false;
   RETI(more);
 }
 
@@ -5748,8 +6140,9 @@ static bool vg_dispatch_draw(struct dvm *vm,dvm_ref self,const union dvm_value *
   (void)nargs;
   struct rt_list *list=list_of(vm,view_children(vm,self,false));
   uint32_t count=list ? list->size : 0;
-  dvm_ref *children=count ? malloc((size_t)count*sizeof *children) : NULL;
-  if (count && !children) {
+  dvm_ref local[16];
+  dvm_ref *children=count<=sizeof local/sizeof *local ? local : malloc((size_t)count*sizeof *children);
+  if (!children) {
     dvm__throw(vm,"java/lang/OutOfMemoryError","draw children");
     return false;
   }
@@ -5757,8 +6150,18 @@ static bool vg_dispatch_draw(struct dvm *vm,dvm_ref self,const union dvm_value *
     children[i]=list->items[i];
     dvm_pin(vm,children[i]);
   }
-  ui_z_sort(vm,self,children,count);
-  bool good=true,more=false;
+  dvm_ref canvas=ARG(0).l, recorder=0;
+  struct canvas_state *state=canvas_state(vm,canvas);
+  bool record=state && state->recording;
+  union dvm_value accelerated={0};
+  if (!record) {
+    (void)canvas_is_accelerated(vm,canvas,NULL,0,&accelerated);
+    if (accelerated.i) {
+      for (uint32_t i=0; i<count && !record; ++i) record=ui_view_z(vm,children[i])!=0.f;
+    }
+  }
+  if (!record && !accelerated.i) ui_z_sort(vm,self,children,count);
+  bool good=true;
   union dvm_value saved= {0},ignored= {0};
   good=am_vcall(vm,ARG(0).l,"save","()I",NULL,0,&saved);
   if (good && !ui_int(vm,self,"clipPaddingOff")) {
@@ -5775,6 +6178,20 @@ static bool vg_dispatch_draw(struct dvm *vm,dvm_ref self,const union dvm_value *
       good=am_vcall(vm,ARG(0).l,"clipRect","(IIII)Z",clip,4,&ignored);
     }
   }
+  dvm_ref draw_canvas=canvas;
+  if (good && record && !state->recording) {
+    struct rt_bitmap *target=canvas_bitmap_peek(vm,canvas);
+    recorder=dvm_new_object(vm,dvm_find_class(vm,"android/graphics/RecordingCanvas"));
+    struct canvas_state *commands=canvas_state(vm,recorder);
+    if (!commands || !target) good=false;
+    else {
+      commands->viewport_width=target->w;
+      commands->viewport_height=target->h;
+      commands->recording=commands->recording_active=true;
+      draw_canvas=recorder;
+    }
+  }
+  if (good && record) good=am_vcall(vm,draw_canvas,"enableZ","()V",NULL,0,&ignored);
   for(uint32_t i=0; good && i<count; ++i) {
     uint32_t index=i;
     if (ui_int(vm,self,"childrenDrawingOrderEnabled")) {
@@ -5789,12 +6206,23 @@ static bool vg_dispatch_draw(struct dvm *vm,dvm_ref self,const union dvm_value *
       index=(uint32_t)result.i;
     }
     if (!children[index] || ui_int(vm,children[index],"visibility")!=0) continue;
-    union dvm_value draw[]= {ARG(0),{.l=children[index]},{.j=sysclock_ms(CLOCK_MONOTONIC)}};
+    union dvm_value draw[]= {{.l=draw_canvas},{.l=children[index]},{.j=sysclock_ms(CLOCK_MONOTONIC)}};
     good=am_vcall(vm,self,"drawChild","(Landroid/graphics/Canvas;Landroid/view/View;J)Z",draw,3,&ignored);
-    if(good) more |= ignored.i!=0;
+  }
+  if (good && record) good=am_vcall(vm,draw_canvas,"disableZ","()V",NULL,0,&ignored);
+  if (recorder) {
+    struct canvas_state *commands=canvas_state(vm,recorder);
+    if (good) {
+      float base[9];
+      canvas_read_matrix(vm,canvas,base);
+      commands->recording_active=false;
+      good=canvas_replay_commands(vm,canvas,commands,base,saved.i);
+    }
+    recording_discard(vm,recorder);
+    dvm__discard_temporary(vm,recorder);
   }
   for(uint32_t i=0; i<count; ++i) dvm_unpin(vm,children[i]);
-  free(children);
+  if (children!=local) free(children);
   dvm_ref raised=vm->exception;
   if (raised) {
     dvm_pin(vm,raised);
@@ -5806,7 +6234,6 @@ static bool vg_dispatch_draw(struct dvm *vm,dvm_ref self,const union dvm_value *
     dvm_unpin(vm,raised);
   }
   if (!good || !restored) return false;
-  if(more) return view_invalidate_frame(vm,self,NULL,0,out);
   RETV();
 }
 
@@ -6086,7 +6513,7 @@ static bool vector_draw(struct dvm *vm,dvm_ref self,const union dvm_value *args,
     matrix[2]=left+width;
   }
   union dvm_value draw[]= {{.l=shown},{.l=transform},{.l=paint}};
-  return canvas_draw_bitmap(vm,ARG(0).l,draw,3,out);
+  return am_vcall(vm,ARG(0).l,"drawBitmap","(Landroid/graphics/Bitmap;Landroid/graphics/Matrix;Landroid/graphics/Paint;)V",draw,3,out);
 }
 static bool vector_constant_state(struct dvm *vm,dvm_ref self,
                                   const union dvm_value *args,int nargs,union dvm_value *out)
@@ -6297,13 +6724,15 @@ static bool image_on_draw(struct dvm *vm,dvm_ref self,const union dvm_value *arg
     union dvm_value clip[]= {{.i=x+pad[0]},{.i=y+pad[1]},{.i=x+w.i-pad[2]},{.i=y+h.i-pad[3]}};
     if (good) good=am_vcall(vm,ARG(0).l,"clipRect","(IIII)Z",clip,4,&ignored);
   }
-  float current[9],shift[9]= {1,0,0,0,1,0,0,0,1};
-  shift[2]=pad[0];
-  shift[5]=pad[1];
-  canvas_read_matrix(vm,ARG(0).l,current);
-  mat_mul(current,current,shift);
-  mat_mul(current,current,matrix);
-  if (good) good=canvas_write_matrix(vm,ARG(0).l,current);
+  if (good && (pad[0] || pad[1])) {
+    union dvm_value offset[]= {{.f=pad[0]},{.f=pad[1]}};
+    good=am_vcall(vm,ARG(0).l,"translate","(FF)V",offset,2,&ignored);
+  }
+  if (good && transformed) {
+    union dvm_value image_matrix= {0};
+    good=image_matrix_storage(vm,self,NULL,0,&image_matrix) &&
+         am_vcall(vm,ARG(0).l,"concat","(Landroid/graphics/Matrix;)V",&image_matrix,1,&ignored);
+  }
   if (good) good=am_vcall(vm,drawable,"draw","(Landroid/graphics/Canvas;)V",args,1,out);
   dvm_ref raised=vm->exception;
   if (raised) {
@@ -6317,6 +6746,53 @@ static bool image_on_draw(struct dvm *vm,dvm_ref self,const union dvm_value *arg
   }
   return good && restored;
 }
+
+/* ImageView owns its matrix and invalidates only when the values change. */
+static bool image_set_matrix(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                             int nargs, union dvm_value *out)
+{
+  (void)nargs;
+  static const float identity[9]={1,0,0,0,1,0,0,0,1};
+  union dvm_value matrix={0};
+  if (!image_matrix_storage(vm,self,NULL,0,&matrix)) return false;
+  const float *values=ARG(0).l ? matrix_values(vm,ARG(0).l) : identity;
+  float *current=matrix_values(vm,matrix.l);
+  if (!values || !current) return false;
+  if (values==current) RETV();
+  for (size_t i=0; i<9; ++i) {
+    if (values[i]==current[i]) continue;
+    memcpy(current,values,sizeof identity);
+    return am_vcall(vm,self,"invalidate","()V",NULL,0,out);
+  }
+  RETV();
+}
+
+static const struct rt_method rt_image_view[] = {
+  M("verifyDrawable","(Landroid/graphics/drawable/Drawable;)Z",image_verify_drawable),
+  M("invalidateDrawable","(Landroid/graphics/drawable/Drawable;)V",image_invalidate_drawable),
+  M("onDraw", "(Landroid/graphics/Canvas;)V", image_on_draw),
+  M("getCropToPadding", "()Z", image_crop_padding),
+  M("setCropToPadding", "(Z)V", image_crop_padding),
+  M("onMeasure", "(II)V", widget_on_measure),
+  M("<init>", "(Landroid/content/Context;Landroid/util/AttributeSet;I)V", view_init_context),
+  M("setImageMatrix", "(Landroid/graphics/Matrix;)V", image_set_matrix),
+  M("getImageMatrix", "()Landroid/graphics/Matrix;", image_get_matrix),
+  M("setAdjustViewBounds", "(Z)V", nop_void),
+  M("setScaleType", "(Landroid/widget/ImageView$ScaleType;)V",
+  image_set_scale_type),
+  M("getScaleType", "()Landroid/widget/ImageView$ScaleType;",
+  image_get_scale_type),
+  M("<init>", "(Landroid/content/Context;)V", view_init_context),
+  M("<init>", "(Landroid/content/Context;Landroid/util/AttributeSet;)V",
+  view_init_context),
+  M("setImageBitmap", "(Landroid/graphics/Bitmap;)V", image_set_bitmap),
+  M("setImageDrawable", "(Landroid/graphics/drawable/Drawable;)V", image_set_drawable),
+  M("getDrawable", "()Landroid/graphics/drawable/Drawable;", image_get_drawable),
+  M("setImageResource", "(I)V", image_set_resource),
+  M("setEnabled", "(Z)V", view_set_enabled),
+  M("isEnabled", "()Z", view_is_enabled),
+  M_END,
+};
 
 static bool progress_bar_on_draw(struct dvm *vm,dvm_ref self,
                                  const union dvm_value *args,int nargs,union dvm_value *out)
@@ -6363,13 +6839,16 @@ static const char *ui_capture_custom_view(struct dvm *vm,dvm_ref view)
   /* TextView measures shaped Layout runs. Publish that same Canvas picture:
    * emitting an HTML label would shape and wrap the text a second time. */
   const bool text_view=ui_is_a(vm,view,"android/widget/TextView");
-  bool custom=text_view;
+  dvm_ref background=ui_obj(vm,view,"background","Landroid/graphics/drawable/Drawable;");
+  /* Wrapper backgrounds use the child's Drawable bounds and draw method.
+   * Render them through Canvas so insets and guest drawing are preserved. */
+  const bool wrapped_background=background && ui_is_a(vm,background,"android/graphics/drawable/DrawableWrapper");
+  bool custom=text_view || wrapped_background;
   /* A Drawable supplied directly has no resource path for the HTML image
    * shortcut. Render non-bitmap ImageView content through onDraw, including
    * vectors, selectors and their state/tint/scale transforms. */
   if (ui_is_a(vm,view,"android/widget/ImageView")) {
     dvm_ref drawable=ui_obj(vm,view,"drawable","Landroid/graphics/drawable/Drawable;");
-    dvm_ref background=ui_obj(vm,view,"background","Landroid/graphics/drawable/Drawable;");
     if (background || (drawable && !ui_obj(vm,drawable,"bitmap","Landroid/graphics/Bitmap;"))) custom=true;
   }
   for(size_t i=0; i<sizeof hooks/sizeof *hooks; ++i) {
@@ -6387,7 +6866,7 @@ static const char *ui_capture_custom_view(struct dvm *vm,dvm_ref view)
    * changes only after invalidate(). Built-in widgets drawn through the same
    * path (ProgressBar, a video surface) change by their setters, which do not
    * all say so on the view, so they are always redrawn. */
-  bool app_draw=text_view;
+  bool app_draw=text_view || wrapped_background;
   for(size_t i=0; i<sizeof hooks/sizeof *hooks && !app_draw; ++i) {
     struct dvm_method *m=cls ? dvm_find_method(vm,cls,hooks[i],"(Landroid/graphics/Canvas;)V") : NULL;
     app_draw=m && m->has_code;
@@ -6881,7 +7360,7 @@ static bool bm_ninepatch_chunk(struct dvm *vm,dvm_ref self,const union dvm_value
   RETL(chunk.l);
 }
 static const struct rt_field rt_bitmap_fields[] = {
-  {"ninePatchChunk","[B"}, F_END
+  {"ninePatchChunk","[B"},{"recordedSource","Landroid/graphics/Bitmap;"}, F_END
 };
 static const struct rt_method rt_bitmap[] = {
   M("getNinePatchChunk","()[B",bm_ninepatch_chunk),
@@ -7014,6 +7493,7 @@ static const struct rt_field rt_bitmap_config_sfields[] = {
   { "ARGB_8888", "Landroid/graphics/Bitmap$Config;" },
   { "RGBA_F16", "Landroid/graphics/Bitmap$Config;" },
   { "HARDWARE", "Landroid/graphics/Bitmap$Config;" },
+  { "RGBA_1010102", "Landroid/graphics/Bitmap$Config;" },
   F_END
 };
 
@@ -7122,10 +7602,12 @@ static bool bd_color_filter(struct dvm *vm,dvm_ref self,const union dvm_value *a
   if(!bd_get_paint(vm,self,NULL,0,&paint))return false;
   if(builtin_name()[0]=='s') {
     filter=nargs ? ARG(0) : filter;
+    union dvm_value previous = {0};
+    (dvm_get_field)(vm,paint.l,"colorFilter","Landroid/graphics/ColorFilter;",&previous);
+    if(previous.l==filter.l) RETV();
     (dvm_set_field)(vm,paint.l,"colorFilter","Landroid/graphics/ColorFilter;",filter);
     (dvm_set_field)(vm,self,"colorFilter","Landroid/graphics/ColorFilter;",filter);
-    ui_invalidate();
-    RETV();
+    return am_vcall(vm,self,"invalidateSelf","()V",NULL,0,out);
   }
   (dvm_get_field)(vm,paint.l,"colorFilter","Landroid/graphics/ColorFilter;",&filter);
   RETL(filter.l);
@@ -7183,8 +7665,11 @@ static bool bd_property(struct dvm *vm,dvm_ref self,const union dvm_value *args,
   if (strstr(name,"Alpha")) {
     (void)(dvm_get_field)(vm,paint.l,"color","I",&value);
     if (name[0]!='s') RETI(value.u>>24);
-    value.u=(value.u&0x00ffffffu) | ((ARG(0).u&255u)<<24);
+    const uint32_t alpha=ARG(0).u&255u;
+    if ((value.u>>24)==alpha) RETV();
+    value.u=(value.u&0x00ffffffu) | (alpha<<24);
     (void)(dvm_set_field)(vm,paint.l,"color","I",value);
+    return am_vcall(vm,self,"invalidateSelf","()V",NULL,0,out);
   } else {
     int bit=strstr(name,"AntiAlias") ? 1 : strstr(name,"FilterBitmap") ? 2 : 4;
     (void)(dvm_get_field)(vm,paint.l,"flags","I",&value);
@@ -7249,7 +7734,7 @@ static bool bd_draw(struct dvm *vm,dvm_ref self,const union dvm_value *args,
   values[5]=(float)top;
   values[8]=1;
   union dvm_value draw[]= {{.l=bitmap},{.l=matrix},paint};
-  return canvas_draw_bitmap(vm,ARG(0).l,draw,3,out);
+  return am_vcall(vm,ARG(0).l,"drawBitmap","(Landroid/graphics/Bitmap;Landroid/graphics/Matrix;Landroid/graphics/Paint;)V",draw,3,out);
 }
 static const struct rt_field rt_bitmap_drawable_fields[] = {
   {"bitmap","Landroid/graphics/Bitmap;"}, {"paint","Landroid/graphics/Paint;"},
@@ -7502,7 +7987,8 @@ static bool npd_draw(struct dvm *vm,dvm_ref self,const union dvm_value *args,
       rt_set_int(vm,rects[0],edges[i],src[i]);
       (void)(dvm_set_field)(vm,rects[1],edges[i],"F",(union dvm_value){.f=dst[i]});
     }
-    if(!canvas_draw_bitmap_with(vm,ARG(0).l,bitmap,rects[0],rects[1],0,NULL,paint.l,true,out)) return false;
+    union dvm_value draw[]={{.l=bitmap},{.l=rects[0]},{.l=rects[1]},paint};
+    if(!am_vcall(vm,ARG(0).l,"drawBitmap","(Landroid/graphics/Bitmap;Landroid/graphics/Rect;Landroid/graphics/RectF;Landroid/graphics/Paint;)V",draw,4,out)) return false;
   }
   RETV();
 }
@@ -7514,6 +8000,8 @@ static const struct rt_field rt_ninepatch_drawable_fields[] = {
 };
 
 static const struct rt_method rt_ninepatch_drawable[] = {
+  M("setColorFilter","(Landroid/graphics/ColorFilter;)V",bd_color_filter),
+  M("getColorFilter","()Landroid/graphics/ColorFilter;",bd_color_filter),
   M("setDither","(Z)V",bd_property),
   M("draw","(Landroid/graphics/Canvas;)V",npd_draw),
   M("setAlpha","(I)V",bd_property), M("getAlpha","()I",bd_property),

@@ -118,7 +118,7 @@ char *lunaria_cdp_json_quote(const char *value);
 /* Decodes the unescaped base64 "data" field of Page.captureScreenshot. */
 unsigned char *lunaria_cdp_json_image(const char *json, size_t *length);
 
-/* ---- the browser process (webview_cdp_host_<os>.c) --------------------- */
+/* ---- the browser process (webview_cdp_host.c) --------------------- */
 /* An installed Chromium-family browser, connected over its private CDP pipe.
  * Browser discovery belongs to the caller; the host never uses a personal
  * browser profile.  webview_cdp.h contains the platform-independent protocol.

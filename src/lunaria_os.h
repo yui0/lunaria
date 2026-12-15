@@ -2515,6 +2515,13 @@ struct luna_process_pool *luna_process_pool_open(const char *executable,const ch
 struct luna_process_pool *luna_process_pool_open_host(const char *executable,const char *host_apk,
     uint32_t guest_uid,uint32_t parent_pid,uint32_t first_pid);
 int luna_process_pool_set_profile(struct luna_process_pool *,const char *profile);
+#ifdef __linux__
+/* A resident component VM owns its channel FD. Its Binder endpoint is
+ * distinct from both the Android PID and the shared host PID. */
+typedef int (*luna_component_entry)(int fd, uint32_t endpoint, char **env,
+                                   const char *apk, const char *profile);
+void luna_process_pool_set_runtime(struct luna_process_pool *, luna_component_entry);
+#endif
 /* Whether a host named `name` is alive in the pool (sending to it would not start one). */
 int luna_process_pool_running(struct luna_process_pool *,const char *name);
 /* Host routing identity, distinct from the guest-visible pid namespace. */

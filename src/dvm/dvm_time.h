@@ -544,6 +544,25 @@ static bool cal_zone_context(struct dvm *vm,dvm_ref zone,struct cal_zone_context
   if(!z->fixed) z->fixed=cal_fixed_id(z->id,&z->offset);
   return true;
 }
+static dvm_ref cal_zone_new(struct dvm *vm, struct dvm_class *cls, const char *id,
+                            bool fixed, int32_t offset)
+{
+  dvm_ref result=dvm_new_object(vm,cls);
+  if(!result) return 0;
+  (dvm_set_field)(vm,result,"zone","Ljava/lang/String;",(union dvm_value) {
+    .l=dvm_new_string(vm,id)
+  });
+  union dvm_value rules= {0};
+  (dvm_get_field)(vm,result,"zone","Ljava/lang/String;",&rules);
+  (dvm_set_field)(vm,result,"rules","Ljava/lang/String;",rules);
+  (dvm_set_field)(vm,result,"fixed","Z",(union dvm_value) {
+    .i=fixed
+  });
+  (dvm_set_field)(vm,result,"rawOffset","I",(union dvm_value) {
+    .i=offset
+  });
+  return result;
+}
 static dvm_ref cal_zone_make(struct dvm *vm,const char *id,bool icu)
 {
   int32_t offset=0;
@@ -569,21 +588,9 @@ static dvm_ref cal_zone_make(struct dvm *vm,const char *id,bool icu)
     offset=0;
     fixed=true;
   }
-  dvm_ref result=dvm_new_object(vm,dvm_find_class(vm,icu ? fixed ? "android/icu/util/SimpleTimeZone" : "android/icu/impl/OlsonTimeZone" : "java/util/TimeZone"));
-  if(!result) return 0;
-  (dvm_set_field)(vm,result,"zone","Ljava/lang/String;",(union dvm_value) {
-    .l=dvm_new_string(vm,id)
-  });
-  union dvm_value rules= {0};
-  (dvm_get_field)(vm,result,"zone","Ljava/lang/String;",&rules);
-  (dvm_set_field)(vm,result,"rules","Ljava/lang/String;",rules);
-  (dvm_set_field)(vm,result,"fixed","Z",(union dvm_value) {
-    .i=fixed
-  });
-  (dvm_set_field)(vm,result,"rawOffset","I",(union dvm_value) {
-    .i=offset
-  });
-  return result;
+  const char *type = icu ? (fixed ? "android/icu/util/SimpleTimeZone" : "android/icu/impl/OlsonTimeZone")
+                         : "java/util/TimeZone";
+  return cal_zone_new(vm,dvm_find_class(vm,type),id,fixed,offset);
 }
 static const struct cal_region *cal_locale_region(struct dvm *vm,dvm_ref locale)
 {
@@ -974,6 +981,11 @@ static bool cal_tz_offset(struct dvm *vm,dvm_ref self,const union dvm_value *arg
 static bool cal_tz_setID(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
   (void)nargs;
+  union dvm_value frozen = {0};
+  if ((dvm_get_field)(vm, self, "frozen", "Z", &frozen) && frozen.i) {
+    dvm__throw(vm, "java/lang/UnsupportedOperationException", "frozen time zone");
+    return false;
+  }
   if(!ARG(0).l) {
     dvm__throw(vm,"java/lang/NullPointerException","time zone ID");
     return false;
@@ -981,13 +993,46 @@ static bool cal_tz_setID(struct dvm *vm,dvm_ref self,const union dvm_value *args
   (dvm_set_field)(vm,self,"zone","Ljava/lang/String;",ARG(0));
   RETV();
 }
+static bool cal_tz_frozen(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                          int nargs, union dvm_value *out)
+{
+  (void)args;
+  (void)nargs;
+  if (builtin_is("freeze")) {
+    (void)(dvm_set_field)(vm, self, "frozen", "Z", (union dvm_value){.i=1});
+    RETL(self);
+  }
+  union dvm_value frozen = {0};
+  (void)(dvm_get_field)(vm, self, "frozen", "Z", &frozen);
+  RETI(frozen.i);
+}
+
+static bool cal_tz_clone(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                         int nargs, union dvm_value *out)
+{
+  union dvm_value frozen = {0}, copy = {0};
+  (void)(dvm_get_field)(vm, self, "frozen", "Z", &frozen);
+  if (frozen.i && builtin_is("clone")) RETL(self);
+  if (!o_clone(vm, self, args, nargs, &copy) || !copy.l) return false;
+  (void)(dvm_set_field)(vm, copy.l, "frozen", "Z", (union dvm_value){.i=0});
+  RETL(copy.l);
+}
 #undef CAL_STATE
 static const struct rt_field rt_cal_fields[]= {{"timeZone","Ljava/lang/Object;"},F_END};
-static const struct rt_field rt_cal_tz_fields[]= {{"zone","Ljava/lang/String;"},{"rules","Ljava/lang/String;"},{"fixed","Z"},{"rawOffset","I"},F_END};
+static const struct rt_field rt_cal_tz_fields[]= {
+  {"zone","Ljava/lang/String;"},{"rules","Ljava/lang/String;"},{"fixed","Z"},{"rawOffset","I"},{"frozen","Z"},F_END
+};
+static const struct rt_field rt_icu_timezone_sfields[] = {
+  {"GMT_ZONE","Landroid/icu/util/TimeZone;"},{"UNKNOWN_ZONE","Landroid/icu/util/TimeZone;"},
+  {"UNKNOWN_ZONE_ID","Ljava/lang/String;"},F_END
+};
 static const struct rt_method rt_icu_timezone[]= {
   SM("getDefault","()Landroid/icu/util/TimeZone;",cal_tz_factory),SM("getTimeZone","(Ljava/lang/String;)Landroid/icu/util/TimeZone;",cal_tz_factory),
   M("getID","()Ljava/lang/String;",tz_getID),M("setID","(Ljava/lang/String;)V",cal_tz_setID),M("getOffset","(J)I",cal_tz_offset),
-  M("getRawOffset","()I",cal_tz_offset),M("clone","()Ljava/lang/Object;",o_clone),M_END
+  M("getRawOffset","()I",cal_tz_offset),
+  M("isFrozen","()Z",cal_tz_frozen),M("freeze","()Landroid/icu/util/TimeZone;",cal_tz_frozen),
+  M("clone","()Ljava/lang/Object;",cal_tz_clone),
+  M("cloneAsThawed","()Landroid/icu/util/TimeZone;",cal_tz_clone),M_END
 };
 static const struct rt_method rt_icu_simple_timezone[]= {M("<init>","(ILjava/lang/String;)V",cal_tz_init),M_END};
 #define CAL_COMMON_METHODS \
@@ -1513,12 +1558,83 @@ static void sdf_field(struct rt_bytes *b, char c, int n, const struct tm *tm,
   bytes_append(b, buf, strlen(buf));
 }
 
+static size_t date_weekday_locale(char *id)
+{
+  for (;;) {
+    size_t lo = 0, hi = sizeof date_weekday_locales / sizeof date_weekday_locales[0];
+    while (lo < hi) {
+      size_t mid = lo + (hi - lo) / 2;
+      int cmp = strcmp(id, date_weekday_locales[mid].locale);
+      if (!cmp) return mid;
+      if (cmp < 0) hi = mid;
+      else lo = mid + 1;
+    }
+    char *end = strrchr(id, '_');
+    if (end) *end = 0;
+    else if (strcmp(id, "root")) strcpy(id, "root");
+    else return 0;
+  }
+}
+
+static const char *const *date_standalone_months(const char *locale)
+{
+  char name[256];
+  snprintf(name,sizeof name,"%s",locale);
+  for(;;) {
+    size_t lo=0,hi=sizeof date_standalone_month_locales/sizeof *date_standalone_month_locales;
+    while(lo<hi) {
+      size_t mid=lo+(hi-lo)/2;
+      int cmp=strcmp(name,date_standalone_month_locales[mid].locale);
+      if(!cmp) {
+        int row=date_standalone_month_locales[mid].row;
+        return row<0 ? date_standalone_month_rows[-row-1] : date_symbol_rows[row]+2;
+      }
+      if(cmp<0)hi=mid;
+      else lo=mid+1;
+    }
+    char *end=strrchr(name,'_');
+    if(end)*end=0;
+    else if(strcmp(name,"root"))strcpy(name,"root");
+    else return NULL;
+  }
+}
+enum { DATE_CAP_NONE, DATE_CAP_MIDDLE, DATE_CAP_BEGINNING, DATE_CAP_UI, DATE_CAP_STANDALONE };
+
+static void date_append_word(struct rt_bytes *out, const char *word, bool title)
+{
+  size_t bytes = strlen(word);
+  if (title && bytes) {
+    size_t span = 1;
+    while (span < bytes && span < 4 && ((unsigned char)word[span] & 0xc0) == 0x80) ++span;
+    uint16_t units[2];
+    size_t n = jcs_wtf8_to_utf16(word, span, units);
+    if (n == 1 && luna_uc_lowercase(units[0])) {
+      units[0] = (uint16_t)luna_uc_title(units[0]);
+      char utf8[4];
+      n = jcs_utf16_to_wtf8(units, 1, utf8);
+      bytes_append(out, utf8, n);
+      word += span;
+      bytes -= span;
+    }
+  }
+  bytes_append(out, word, bytes);
+}
+
 /* Renders a broken-down time through a date/time pattern.  java.time formats
  * the same letters as SimpleDateFormat does, so both go through here. */
 static void time_render(struct rt_bytes *b, const char *pat,
                         const struct tm *tm, int32_t sub_ms, int32_t off_secs,
-                        const char *const *symbols,unsigned zero,int era)
+                        const char *const *symbols,unsigned zero,int era, char *locale, int caps)
 {
+  bool first = true;
+  size_t weekday = 0;
+  unsigned flags = 0;
+  if (locale) {
+    char id[256];
+    snprintf(id, sizeof id, "%s", locale);
+    weekday = date_weekday_locale(id);
+    flags = date_weekday_locales[weekday].caps;
+  }
   for (const char *p = pat; p && *p;) {
     if (*p == '\'') {           /* quoted literal; '' is one quote */
       ++p;
@@ -1542,12 +1658,28 @@ static void time_render(struct rt_bytes *b, const char *pat,
     char c = *p;
     int n = 0;
     while (p[n] == c) ++n;
-    const char *word=NULL;
-    if ((c=='M' || c=='L') && n>=3) word=symbols[(n>=4 ? 2 : 15)+tm->tm_mon];
-    else if (c=='E') word=symbols[(n>=4 ? 28 : 36)+tm->tm_wday+1];
-    else if (c=='a') word=symbols[44+(tm->tm_hour>=12)];
-    else if (c=='G') word=symbols[era!=0];
-    if (word) bytes_append(b,word,strlen(word));
+    const char *word = NULL;
+    int field = -1;
+    if ((c == 'M' || c == 'L') && n >= 3) {
+      const char *const *standalone = c == 'L' && locale && n == 4 ? date_standalone_months(locale) : NULL;
+      word = standalone ? standalone[tm->tm_mon] : symbols[(n >= 4 ? 2 : 15) + tm->tm_mon];
+      if (n < 5) field = c == 'L' ? 1 : 0;
+    } else if (c == 'E' || (locale && (c == 'e' || c == 'c') && n >= 3)) {
+      if (locale) {
+        int width = (n < 4 ? 2 : n == 4 ? 0 : 4) + (c == 'c');
+        word = date_weekday_rows[date_weekday_locales[weekday].widths[width]][tm->tm_wday];
+      } else word = symbols[(n >= 4 ? 28 : 36) + tm->tm_wday + 1];
+      if (n < 5) field = c == 'c' ? 3 : 2;
+    } else if (c == 'a') word = symbols[44 + (tm->tm_hour >= 12)];
+    else if (c == 'G') {
+      word = symbols[era != 0];
+      if (n < 5) field = n == 4 ? 5 : 4;
+    }
+    if (word) {
+      bool title = first && (caps == DATE_CAP_BEGINNING ||
+        (field >= 0 && caps >= DATE_CAP_UI && (flags & (1u << (2 * field + caps - DATE_CAP_UI)))));
+      date_append_word(b, word, title);
+    }
     else if (zero=='0' || c=='z' || c=='Z' || c=='X')
       sdf_field(b,c=='L' ? 'M' : c,n,tm,sub_ms,off_secs);
     else {
@@ -1574,6 +1706,7 @@ static void time_render(struct rt_bytes *b, const char *pat,
       }
       if (field.p!=storage) free(field.p);
     }
+    first = false;
     p += n;
   }
 }
@@ -1638,11 +1771,16 @@ static bool sdf_format(struct dvm *vm, dvm_ref self,
   if (!date_locale_name(vm,locale.l,name,sizeof name)) return false;
   const struct date_symbol_locale data = dfs_locale(name);
   unsigned zero = date_pattern_rows[data.patterns].zero;
-  if (cal_icu(vm,self)) {
-    union dvm_value digits = {0};
+  bool icu = cal_icu(vm,self);
+  int caps = DATE_CAP_NONE;
+  if (icu) {
+    union dvm_value digits = {0}, context_value = {0};
     if ((dvm_get_field)(vm,self,"zero","I",&digits) && digits.u) zero = digits.u;
+    (void)(dvm_get_field)(vm,self,"capitalization","I",&context_value);
+    caps = context_value.i;
   }
-  time_render(&b,pat,&tm,sub,off,date_symbol_rows[data.symbols],zero,fields[LC_ERA]);
+  time_render(&b,pat,&tm,sub,off,date_symbol_rows[data.symbols],zero,fields[LC_ERA],
+              icu ? name : NULL,caps);
   dvm_ref s = dvm_new_string_n(vm, b.p ? (const char *)b.p : "", b.len);
   free(b.p);
   RETL(s);
@@ -2111,7 +2249,8 @@ static const struct rt_field rt_zone_offset_fields[] = {
 };
 
 static const struct rt_field rt_dtf_fields[] = {
-  { "pattern", "Ljava/lang/String;" }, F_END
+  { "pattern", "Ljava/lang/String;" }, { "locale", "Ljava/util/Locale;" },
+  { "decimalStyle", "Ljava/time/format/DecimalStyle;" }, F_END
 };
 
 static dvm_ref jt_new_parts(struct dvm *vm, const char *desc, int64_t seconds,
@@ -2188,14 +2327,60 @@ static void jt_break(struct dvm *vm, dvm_ref self, struct tm *tm,
   *off_secs = off;
 }
 
-static dvm_ref jt_render(struct dvm *vm, dvm_ref temporal, const char *pattern)
+static void jt_locale_id(struct dvm *vm, dvm_ref locale, char *id, size_t size)
 {
+  const char *language = locale ? loc_field_utf8(vm, locale, "language") : "";
+  const char *script = locale ? loc_field_utf8(vm, locale, "script") : "";
+  const char *region = locale ? loc_field_utf8(vm, locale, "country") : "";
+  snprintf(id, size, "%s%s%s%s%s", *language ? language : "root",
+           *script ? "_" : "", script, *region ? "_" : "", region);
+}
+
+static void jt_write_number(struct rt_bytes *out, const char *text, size_t size,
+                            int zero, int positive, int negative)
+{
+  if (zero == '0' && positive == '+' && negative == '-') {
+    bytes_append(out, text, size);
+    return;
+  }
+  for (size_t i = 0; i < size; ++i) {
+    unsigned char c = (unsigned char)text[i];
+    uint16_t value = c >= '0' && c <= '9' ? (uint16_t)(zero + c - '0') :
+                     c == '+' ? (uint16_t)positive : c == '-' ? (uint16_t)negative : c;
+    char utf8[4];
+    size_t n = jcs_utf16_to_wtf8(&value, 1, utf8);
+    bytes_append(out, utf8, n);
+  }
+}
+
+static dvm_ref jt_render(struct dvm *vm, dvm_ref temporal, dvm_ref formatter)
+{
+  if (!temporal || !formatter) {
+    dvm__throw(vm, "java/lang/NullPointerException", "temporal or formatter");
+    return 0;
+  }
+  union dvm_value pattern = {0}, locale = {0}, decimal = {0};
+  (void)(dvm_get_field)(vm, formatter, "pattern", "Ljava/lang/String;", &pattern);
+  (void)(dvm_get_field)(vm, formatter, "locale", "Ljava/util/Locale;", &locale);
+  (void)(dvm_get_field)(vm, formatter, "decimalStyle", "Ljava/time/format/DecimalStyle;", &decimal);
   struct tm tm;
   int32_t sub = 0, off = 0;
   jt_break(vm, temporal, &tm, &sub, &off);
-  struct rt_bytes b = { 0 };
-  const char *p = pattern ? pattern : "";
-  while (*p) {
+  int zero = '0', positive = '+', negative = '-';
+  if (decimal.l) {
+    union dvm_value digit = {0}, plus = {0}, minus = {0};
+    (void)(dvm_get_field)(vm, decimal.l, "zeroDigit", "C", &digit);
+    (void)(dvm_get_field)(vm, decimal.l, "positiveSign", "C", &plus);
+    (void)(dvm_get_field)(vm, decimal.l, "negativeSign", "C", &minus);
+    zero = digit.i;
+    positive = plus.i;
+    negative = minus.i;
+  }
+  char id[128];
+  jt_locale_id(vm, locale.l, id, sizeof id);
+  struct rt_bytes b = {0};
+  const char *p = pattern.l ? dvm_string_utf8(vm, pattern.l) : "";
+  while (p && *p) {
     if (*p == '\'') {
       ++p;
       if (*p == '\'') {
@@ -2214,7 +2399,29 @@ static dvm_ref jt_render(struct dvm *vm, dvm_ref temporal, const char *pattern)
     char c = *p;
     int n = 0;
     while (p[n] == c) ++n;
-    if (c == 'S') {
+    const char *word = NULL;
+    if ((c == 'M' || c == 'L') && n >= 3) {
+      const char *const *names = c == 'L' && n >= 4 ? date_standalone_months(id) : NULL;
+      if (!names) {
+        char key[128];
+        snprintf(key, sizeof key, "%s", id);
+        names = date_symbol_rows[dfs_locale(key).symbols] + (n >= 4 ? 2 : 15);
+      }
+      word = names[tm.tm_mon];
+    } else if (c == 'E' || ((c == 'e' || c == 'c') && n >= 3)) {
+      int style = (n < 4 ? 2 : n == 4 ? 0 : 4) + (c == 'c');
+      char key[128];
+      snprintf(key, sizeof key, "%s", id);
+      word = date_weekday_rows[date_weekday_locales[date_weekday_locale(key)].widths[style]][tm.tm_wday];
+    } else if (c == 'a' || c == 'G') {
+      char key[128];
+      snprintf(key, sizeof key, "%s", id);
+      unsigned row = dfs_locale(key).symbols;
+      word = date_symbol_rows[row][c == 'a' ? 44 + (tm.tm_hour >= 12) : (tm.tm_year + 1900 > 0)];
+    }
+
+    if (word) bytes_append(&b, word, strlen(word));
+    else if (c == 'S') {
       if (n > 9) {
         free(b.p);
         dvm__throw(vm, "java/lang/IllegalArgumentException", "fraction width");
@@ -2222,62 +2429,92 @@ static dvm_ref jt_render(struct dvm *vm, dvm_ref temporal, const char *pattern)
       }
       char fraction[16];
       snprintf(fraction, sizeof fraction, "%09d", jt_nano(vm, temporal));
-      bytes_append(&b, fraction, (size_t)n);
+      jt_write_number(&b, fraction, (size_t)n, zero, positive, negative);
     } else if (c == 'u' || c == 'y') {
       int year = tm.tm_year + 1900;
       if (c == 'y' && year <= 0) year = 1 - year;
       char text[32];
       if (n == 2) snprintf(text, sizeof text, "%02d", abs(year) % 100);
-      else snprintf(text, sizeof text, "%s%0*d", year < 0 ? "-" : (n >= 4 && year > 9999 ? "+" : ""), n > 16 ? 16 : n, abs(year));
-      bytes_append(&b, text, strlen(text));
-    } else sdf_field(&b, c, n, &tm, sub, off);
+      else {
+        unsigned width = (unsigned)n;
+        if (width > 16) width = 16;
+        snprintf(text, sizeof text, "%s%0*d",
+                 year < 0 ? "-" : (width >= 4 && year > 9999 ? "+" : ""), (int)width, abs(year));
+      }
+      jt_write_number(&b, text, strlen(text), zero, positive, negative);
+    } else if (zero == '0' || !strchr("MLdDHkhKms", c)) {
+      sdf_field(&b, c == 'L' ? 'M' : c, n, &tm, sub, off);
+    } else {
+      unsigned char storage[64];
+      struct rt_bytes field = {.p=storage,.cap=sizeof storage};
+      sdf_field(&field, c == 'L' ? 'M' : c, n, &tm, sub, off);
+      jt_write_number(&b, (const char *)field.p, field.len, zero, positive, negative);
+      if (field.p != storage) free(field.p);
+    }
     p += n;
   }
-  dvm_ref s = dvm_new_string_n(vm, b.p ? (const char *)b.p : "", b.len);
+  dvm_ref result = dvm_new_string_n(vm, b.p ? (const char *)b.p : "", b.len);
   free(b.p);
-  return s;
-}
-
-/* format() reads the pattern from whichever of the two objects is the
- * formatter: LocalDateTime.format(fmt) and fmt.format(temporal) are the same
- * operation with the receiver and the argument swapped. */
-static dvm_ref jt_pattern_of(struct dvm *vm, dvm_ref formatter)
-{
-  union dvm_value v = { 0 };
-  (void)(dvm_get_field)(vm, formatter, "pattern", "Ljava/lang/String;", &v);
-  return v.l;
+  return result;
 }
 
 static bool jt_format(struct dvm *vm, dvm_ref self, const union dvm_value *args,
                       int nargs, union dvm_value *out)
 {
-  dvm_ref fmt = nargs > 0 ? ARG(0).l : 0;
-  dvm_ref pattern = fmt ? jt_pattern_of(vm, fmt) : 0;
-  RETL(jt_render(vm, self, pattern ? dvm_string_utf8(vm, pattern) : ""));
+  (void)nargs;
+  dvm_ref text = jt_render(vm, self, ARG(0).l);
+  if (!text) return false;
+  RETL(text);
 }
 
 static bool dtf_format(struct dvm *vm, dvm_ref self,
-                       const union dvm_value *args, int nargs,
-                       union dvm_value *out)
+                       const union dvm_value *args, int nargs, union dvm_value *out)
 {
-  dvm_ref pattern = jt_pattern_of(vm, self);
-  RETL(jt_render(vm, nargs > 0 ? ARG(0).l : 0,
-                 pattern ? dvm_string_utf8(vm, pattern) : ""));
+  (void)nargs;
+  dvm_ref text = jt_render(vm, ARG(0).l, self);
+  if (!text) return false;
+  RETL(text);
 }
 
 static bool dtf_ofPattern(struct dvm *vm, dvm_ref self,
-                          const union dvm_value *args, int nargs,
-                          union dvm_value *out)
+                          const union dvm_value *args, int nargs, union dvm_value *out)
 {
   (void)self;
-  struct dvm_class *c =
-    dvm__class_by_desc(vm, "Ljava/time/format/DateTimeFormatter;");
-  dvm_ref f = c ? dvm_new_object(vm, c) : 0;
-  if (f) {
-    union dvm_value v = { .l = nargs > 0 ? ARG(0).l : 0 };
-    (void)(dvm_set_field)(vm, f, "pattern", "Ljava/lang/String;", v);
+  union dvm_value locale = {0};
+  if (nargs >= 2) locale = ARG(1);
+  else if (!loc_getDefault(vm, 0, NULL, 0, &locale)) return false;
+  if (!ARG(0).l || !locale.l) {
+    dvm__throw(vm, "java/lang/NullPointerException", "pattern or locale");
+    return false;
   }
-  RETL(f);
+  struct dvm_class *c = dvm__class_by_desc(vm, "Ljava/time/format/DateTimeFormatter;");
+  dvm_ref formatter = c ? dvm_new_object(vm, c) : 0;
+  if (!formatter) return false;
+  (void)(dvm_set_field)(vm, formatter, "pattern", "Ljava/lang/String;", ARG(0));
+  (void)(dvm_set_field)(vm, formatter, "locale", "Ljava/util/Locale;", locale);
+  RETL(formatter);
+}
+
+static bool dtf_withDecimalStyle(struct dvm *vm, dvm_ref self,
+                                 const union dvm_value *args, int nargs, union dvm_value *out)
+{
+  (void)nargs;
+  if (!ARG(0).l) {
+    dvm__throw(vm, "java/lang/NullPointerException", "decimalStyle");
+    return false;
+  }
+  union dvm_value style = {0}, pattern = {0}, locale = {0};
+  (void)(dvm_get_field)(vm, self, "decimalStyle", "Ljava/time/format/DecimalStyle;", &style);
+  if (style.l == ARG(0).l) RETL(self);
+  (void)(dvm_get_field)(vm, self, "pattern", "Ljava/lang/String;", &pattern);
+  (void)(dvm_get_field)(vm, self, "locale", "Ljava/util/Locale;", &locale);
+  struct dvm_class *c = dvm_object_class(vm, self);
+  dvm_ref formatter = c ? dvm_new_object(vm, c) : 0;
+  if (!formatter) return false;
+  (void)(dvm_set_field)(vm, formatter, "pattern", "Ljava/lang/String;", pattern);
+  (void)(dvm_set_field)(vm, formatter, "locale", "Ljava/util/Locale;", locale);
+  (void)(dvm_set_field)(vm, formatter, "decimalStyle", "Ljava/time/format/DecimalStyle;", ARG(0));
+  RETL(formatter);
 }
 
 static bool date_toInstant(struct dvm *vm, dvm_ref self,
@@ -2682,6 +2919,186 @@ static const struct rt_method rt_month[] = {
   M_END,
 };
 
+/* java.time uses ISO weekdays, Monday=1 through Sunday=7. */
+#define JT_WEEKDAYS(X) \
+  X(MONDAY) X(TUESDAY) X(WEDNESDAY) X(THURSDAY) X(FRIDAY) X(SATURDAY) X(SUNDAY)
+#define JT_WEEKDAY_FIELD(name) { #name, "Ljava/time/DayOfWeek;" },
+static const struct rt_field rt_day_of_week_sfields[] = {
+  JT_WEEKDAYS(JT_WEEKDAY_FIELD) F_END
+};
+#undef JT_WEEKDAY_FIELD
+#undef JT_WEEKDAYS
+
+#define JT_TEXT_STYLE_FIELD(name) { #name, "Ljava/time/format/TextStyle;" },
+static const struct rt_field rt_text_style_sfields[] = {
+  JT_TEXT_STYLE_FIELD(FULL) JT_TEXT_STYLE_FIELD(FULL_STANDALONE)
+  JT_TEXT_STYLE_FIELD(SHORT) JT_TEXT_STYLE_FIELD(SHORT_STANDALONE)
+  JT_TEXT_STYLE_FIELD(NARROW) JT_TEXT_STYLE_FIELD(NARROW_STANDALONE)
+  F_END
+};
+#undef JT_TEXT_STYLE_FIELD
+
+static int jt_enum_ordinal(struct dvm *vm, dvm_ref value)
+{
+  union dvm_value ordinal = {0};
+  (void)(dvm_get_field)(vm, value, "ordinal", "I", &ordinal);
+  return ordinal.i;
+}
+
+static dvm_ref day_of_week_value(struct dvm *vm, int day)
+{
+  struct dvm_class *c = dvm__class_by_desc(vm, "Ljava/time/DayOfWeek;");
+  return c && c->sslots ? c->sslots[day - 1].l : 0;
+}
+
+static bool day_of_week_of(struct dvm *vm, dvm_ref self,
+                           const union dvm_value *args, int nargs, union dvm_value *out)
+{
+  (void)self;
+  (void)nargs;
+  int day = ARG(0).i;
+  if (day < 1 || day > 7) {
+    dvm__throw(vm, "java/time/DateTimeException", "day of week out of range");
+    return false;
+  }
+  RETL(day_of_week_value(vm, day));
+}
+
+static bool day_of_week_getValue(struct dvm *vm, dvm_ref self,
+                                const union dvm_value *args, int nargs, union dvm_value *out)
+{
+  (void)args;
+  (void)nargs;
+  RETI(jt_enum_ordinal(vm, self) + 1);
+}
+
+static bool day_of_week_getDisplayName(struct dvm *vm, dvm_ref self,
+                                      const union dvm_value *args, int nargs, union dvm_value *out)
+{
+  (void)nargs;
+  dvm_ref style = ARG(0).l, locale = ARG(1).l;
+  if (!style || !locale) {
+    dvm__throw(vm, "java/lang/NullPointerException", "style or locale");
+    return false;
+  }
+  char id[128];
+  jt_locale_id(vm, locale, id, sizeof id);
+  unsigned row = date_weekday_locales[date_weekday_locale(id)].widths[jt_enum_ordinal(vm, style)];
+  int day = jt_enum_ordinal(vm, self);
+  RETL(dvm_new_string(vm, date_weekday_rows[row][(day + 1) % 7]));
+}
+
+static const struct rt_method rt_day_of_week[] = {
+  SM("of", "(I)Ljava/time/DayOfWeek;", day_of_week_of),
+  SM("values", "()[Ljava/time/DayOfWeek;", builtin_enum_values),
+  SM("valueOf", "(Ljava/lang/String;)Ljava/time/DayOfWeek;", builtin_enum_values),
+  M("getValue", "()I", day_of_week_getValue),
+  M("getDisplayName", "(Ljava/time/format/TextStyle;Ljava/util/Locale;)Ljava/lang/String;", day_of_week_getDisplayName),
+  M_END,
+};
+
+static const struct rt_method rt_text_style[] = {
+  SM("values", "()[Ljava/time/format/TextStyle;", builtin_enum_values),
+  SM("valueOf", "(Ljava/lang/String;)Ljava/time/format/TextStyle;", builtin_enum_values),
+  M_END,
+};
+
+static const struct rt_field rt_week_fields_fields[] = {
+  {"firstDayOfWeek", "Ljava/time/DayOfWeek;"}, {"minimalDays", "I"}, F_END
+};
+static const struct rt_field rt_week_fields_sfields[] = {
+  {"ISO", "Ljava/time/temporal/WeekFields;"},
+  {"SUNDAY_START", "Ljava/time/temporal/WeekFields;"},
+  {"instances", "[Ljava/time/temporal/WeekFields;"}, F_END
+};
+
+static dvm_ref week_fields_make(struct dvm *vm, struct dvm_class *c, int first, int minimal)
+{
+  dvm_ref cache = c->sslots[2].l;
+  if (!cache) return 0;
+  int index = (first - 1) * 7 + minimal - 1;
+  dvm_ref *entries = dvm_array_data(vm, cache);
+  if (entries[index]) return entries[index];
+  dvm_ref day = day_of_week_value(vm, first);
+  dvm_ref ref = dvm_new_object(vm, c);
+  if (!day || !ref) return 0;
+  (void)(dvm_set_field)(vm, ref, "firstDayOfWeek", "Ljava/time/DayOfWeek;", (union dvm_value){.l = day});
+  (void)(dvm_set_field)(vm, ref, "minimalDays", "I", (union dvm_value){.i = minimal});
+  entries = dvm_array_data(vm, cache);
+  return entries[index] = ref;
+}
+
+/* Locale.forLanguageTag preserves its source for Unicode extension lookups. */
+static int week_fields_locale_first_day(struct dvm *vm, dvm_ref locale)
+{
+  static const char names[][4] = {"mon", "tue", "wed", "thu", "fri", "sat", "sun"};
+  const char *part = loc_field_utf8(vm, locale, "languageTag");
+  bool unicode = false;
+  for (part = strchr(part, '-'); part && *++part; part = strchr(part, '-')) {
+    size_t len = strcspn(part, "-");
+    if (len == 1) {
+      if (tolower((unsigned char)*part) == 'x') break;
+      unicode = tolower((unsigned char)*part) == 'u';
+    } else if (unicode && len == 2 && !strncasecmp(part, "fw", 2)) {
+      const char *value = part + len;
+      if (*value != '-' || strcspn(++value, "-") != 3) break;
+      const char *next = value + 3;
+      if (*next && strcspn(next + 1, "-") > 2) break;
+      for (int day = 0; day < 7; ++day)
+        if (!strncasecmp(value, names[day], 3)) return day + 1;
+      break;
+    }
+  }
+  return 0;
+}
+
+static bool week_fields_of(struct dvm *vm, dvm_ref self,
+                           const union dvm_value *args, int nargs, union dvm_value *out)
+{
+  (void)self;
+  dvm_ref value = ARG(0).l;
+  if (!value) {
+    dvm__throw(vm, "java/lang/NullPointerException", "locale or first day");
+    return false;
+  }
+  int first, minimal;
+  if (nargs == 1) {
+    const struct cal_region *region = cal_locale_region(vm, value);
+    first = week_fields_locale_first_day(vm, value);
+    if (!first) first = region->first == 1 ? 7 : region->first - 1;
+    minimal = region->minimal;
+  } else {
+    first = jt_enum_ordinal(vm, value) + 1;
+    minimal = ARG(1).i;
+    if (minimal < 1 || minimal > 7) {
+      dvm__throw(vm, "java/lang/IllegalArgumentException", "minimal days out of range");
+      return false;
+    }
+  }
+  struct dvm_class *c = dvm__class_by_desc(vm, "Ljava/time/temporal/WeekFields;");
+  dvm_ref ref = c && c->sslots ? week_fields_make(vm, c, first, minimal) : 0;
+  if (!ref) return false;
+  RETL(ref);
+}
+
+static bool week_fields_get(struct dvm *vm, dvm_ref self,
+                            const union dvm_value *args, int nargs, union dvm_value *out)
+{
+  (void)args;
+  (void)nargs;
+  bool first = builtin_is("getFirstDayOfWeek");
+  return (dvm_get_field)(vm, self, first ? "firstDayOfWeek" : "minimalDays",
+                        first ? "Ljava/time/DayOfWeek;" : "I", out);
+}
+
+static const struct rt_method rt_week_fields[] = {
+  SM("of", "(Ljava/util/Locale;)Ljava/time/temporal/WeekFields;", week_fields_of),
+  SM("of", "(Ljava/time/DayOfWeek;I)Ljava/time/temporal/WeekFields;", week_fields_of),
+  M("getFirstDayOfWeek", "()Ljava/time/DayOfWeek;", week_fields_get),
+  M("getMinimalDaysInFirstWeek", "()I", week_fields_get),
+  M_END,
+};
+
 static bool ldt_getMonth(struct dvm *vm, dvm_ref self,
                          const union dvm_value *args, int nargs,
                          union dvm_value *out)
@@ -2742,9 +3159,12 @@ static dvm_ref jt_iso_string(struct dvm *vm, dvm_ref self, int kind)
   jt_break(vm, self, &tm, &sub, &off);
   int year = tm.tm_year + 1900, nano = jt_nano(vm, self);
   char text[128], fraction[16], zone[20] = "";
-  int length = snprintf(text, sizeof text, "%s%04d-%02d-%02dT%02d:%02d",
-                        year < 0 ? "-" : year > 9999 ? "+" : "", abs(year),
-                        tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min);
+  int length = 0;
+  if (kind != 3)
+    length = snprintf(text, sizeof text, "%s%04d-%02d-%02dT",
+                      year < 0 ? "-" : year > 9999 ? "+" : "", abs(year),
+                      tm.tm_mon + 1, tm.tm_mday);
+  length += snprintf(text + length, sizeof text - (size_t)length, "%02d:%02d", tm.tm_hour, tm.tm_min);
   if (kind == 0 || tm.tm_sec || nano)
     length += snprintf(text + length, sizeof text - (size_t)length, ":%02d", tm.tm_sec);
   if (nano) {
@@ -2788,6 +3208,46 @@ static bool odt_toString(struct dvm *vm, dvm_ref self,
   (void)nargs;
   RETL(jt_iso_string(vm, self, 2));
 }
+
+static const struct rt_field rt_local_time_sfields[] = {
+  {"MIN", "Ljava/time/LocalTime;"}, {"MAX", "Ljava/time/LocalTime;"},
+  {"MIDNIGHT", "Ljava/time/LocalTime;"}, {"NOON", "Ljava/time/LocalTime;"}, F_END
+};
+
+static bool lt_of(struct dvm *vm, dvm_ref self,
+                  const union dvm_value *args, int nargs, union dvm_value *out)
+{
+  (void)self;
+  int hour = ARG(0).i, minute = ARG(1).i;
+  int second = nargs >= 3 ? ARG(2).i : 0;
+  int nano = nargs >= 4 ? ARG(3).i : 0;
+  if ((unsigned)hour >= 24 || (unsigned)minute >= 60 || (unsigned)second >= 60 ||
+      (unsigned)nano >= 1000000000) {
+    dvm__throw(vm, "java/time/DateTimeException", "invalid local time");
+    return false;
+  }
+  RETL(jt_new_parts(vm, "Ljava/time/LocalTime;", hour * 3600 + minute * 60 + second, nano, 0));
+}
+
+static bool lt_toString(struct dvm *vm, dvm_ref self,
+                        const union dvm_value *args, int nargs, union dvm_value *out)
+{
+  (void)args;
+  (void)nargs;
+  RETL(jt_iso_string(vm, self, 3));
+}
+
+static const struct rt_method rt_local_time[] = {
+  SM("of", "(II)Ljava/time/LocalTime;", lt_of),
+  SM("of", "(III)Ljava/time/LocalTime;", lt_of),
+  SM("of", "(IIII)Ljava/time/LocalTime;", lt_of),
+  M("getHour", "()I", ldt_getHour),
+  M("getMinute", "()I", ldt_getMinute),
+  M("getSecond", "()I", ldt_getSecond),
+  M("getNano", "()I", jt_getNano),
+  M("toString", "()Ljava/lang/String;", lt_toString),
+  M_END,
+};
 
 /* LocalDate stores normalized local midnight in the shared temporal fields.
  * No host timezone or millisecond conversion participates in extraction. */
@@ -2928,16 +3388,84 @@ static bool ld_hashCode(struct dvm *vm,dvm_ref self,
   RETI((int32_t)((y&0xfffff800u)^(y<<11)^((uint32_t)(tm.tm_mon+1)<<6)^(uint32_t)tm.tm_mday));
 }
 
+static bool ld_getDayOfWeek(struct dvm *vm, dvm_ref self,
+                            const union dvm_value *args, int nargs, union dvm_value *out)
+{
+  (void)args;
+  (void)nargs;
+  int64_t shifted = jt_seconds(vm, self) / 86400 + 3;
+  int day = (int)(shifted - lc_floor(shifted, 7) * 7) + 1;
+  RETL(day_of_week_value(vm, day));
+}
+
+static bool ld_lengthOfMonth(struct dvm *vm, dvm_ref self,
+                              const union dvm_value *args, int nargs, union dvm_value *out)
+{
+  (void)args;
+  (void)nargs;
+  struct tm tm;
+  int32_t sub, off;
+  jt_break(vm, self, &tm, &sub, &off);
+  int64_t year = tm.tm_year + 1900;
+  RETI(lc_civil_day(year + (tm.tm_mon == 11), (unsigned)(tm.tm_mon + 1) % 12 + 1, 1, true) -
+       lc_civil_day(year, (unsigned)tm.tm_mon + 1, 1, true));
+}
+
+static bool ld_plusMonths(struct dvm *vm, dvm_ref self,
+                          const union dvm_value *args, int nargs, union dvm_value *out)
+{
+  (void)nargs;
+  int64_t amount = ARG(0).j;
+  if (!amount) RETL(self);
+  struct tm tm;
+  int32_t sub, off;
+  jt_break(vm, self, &tm, &sub, &off);
+  int64_t month = (int64_t)(tm.tm_year + 1900) * 12 + tm.tm_mon;
+  const int64_t first = INT64_C(-999999999) * 12;
+  const int64_t last = INT64_C(999999999) * 12 + 11;
+  if (amount < first - month || amount > last - month) {
+    dvm__throw(vm, "java/time/DateTimeException", "year out of range");
+    return false;
+  }
+  month += amount;
+  int64_t year = lc_floor(month, 12);
+  unsigned month_of_year = (unsigned)(month - year * 12) + 1;
+  int64_t begin = lc_civil_day(year, month_of_year, 1, true);
+  int64_t end = lc_civil_day(year + (month_of_year == 12), month_of_year % 12 + 1, 1, true);
+  int64_t day = begin + tm.tm_mday - 1;
+  dvm_ref date = ld_new_day(vm, (day < end ? day : end - 1) - LC_EPOCH_JD);
+  if (!date) return false;
+  RETL(date);
+}
+
+static bool ld_atTime(struct dvm *vm, dvm_ref self,
+                      const union dvm_value *args, int nargs, union dvm_value *out)
+{
+  dvm_ref time = nargs ? ARG(0).l : 0;
+  if (nargs && !time) {
+    dvm__throw(vm, "java/lang/NullPointerException", "time");
+    return false;
+  }
+  int64_t seconds = jt_seconds(vm, self);
+  if (time) seconds += jt_seconds(vm, time);
+  RETL(jt_new_parts(vm, "Ljava/time/LocalDateTime;", seconds, time ? jt_nano(vm, time) : 0, 0));
+}
+
 static const struct rt_method rt_local_date[]= {
   SM("now","()Ljava/time/LocalDate;",ld_now),
   SM("of","(III)Ljava/time/LocalDate;",ld_of),
   SM("ofEpochDay","(J)Ljava/time/LocalDate;",ld_ofEpochDay),
   M("toEpochDay","()J",ld_toEpochDay),
+  M("plusMonths","(J)Ljava/time/LocalDate;",ld_plusMonths),
+  M("atStartOfDay","()Ljava/time/LocalDateTime;",ld_atTime),
+  M("atTime","(Ljava/time/LocalTime;)Ljava/time/LocalDateTime;",ld_atTime),
   M("plusDays","(J)Ljava/time/LocalDate;",ld_plusDays),
   M("minusDays","(J)Ljava/time/LocalDate;",ld_minusDays),
   M("getYear","()I",ldt_getYear),
   M("getMonthValue","()I",ldt_getMonthValue),
   M("getMonth","()Ljava/time/Month;",ldt_getMonth),
+  M("getDayOfWeek","()Ljava/time/DayOfWeek;",ld_getDayOfWeek),
+  M("lengthOfMonth","()I",ld_lengthOfMonth),
   M("getDayOfMonth","()I",ldt_getDayOfMonth),
   M("format","(Ljava/time/format/DateTimeFormatter;)Ljava/lang/String;",jt_format),
   M("compareTo","(Ljava/time/chrono/ChronoLocalDate;)I",jt_compareTo),
@@ -2948,24 +3476,6 @@ static const struct rt_method rt_local_date[]= {
   M("equals","(Ljava/lang/Object;)Z",ld_equals),
   M("hashCode","()I",ld_hashCode),
   M("toString","()Ljava/lang/String;",ld_toString),
-  M_END,
-};
-
-static const struct rt_method rt_instant[] = {
-  SM("now", "()Ljava/time/Instant;", instant_now),
-  SM("ofEpochMilli", "(J)Ljava/time/Instant;", instant_ofEpochMilli),
-  SM("ofEpochSecond", "(J)Ljava/time/Instant;", instant_ofEpochSecond),
-  SM("ofEpochSecond", "(JJ)Ljava/time/Instant;", instant_ofEpochSecond),
-  M("toEpochMilli", "()J", jt_toEpochMilli),
-  M("getEpochSecond", "()J", jt_getEpochSecond),
-  M("getNano", "()I", jt_getNano),
-  M("atOffset", "(Ljava/time/ZoneOffset;)Ljava/time/OffsetDateTime;",
-  instant_atOffset),
-  M("compareTo", "(Ljava/time/Instant;)I", jt_compareTo),
-  M("compareTo", "(Ljava/lang/Object;)I", jt_compareTo),
-  M("isBefore", "(Ljava/time/Instant;)Z", jt_isBefore),
-  M("isAfter", "(Ljava/time/Instant;)Z", jt_isAfter),
-  M("toString", "()Ljava/lang/String;", instant_toString),
   M_END,
 };
 
@@ -3311,79 +3821,117 @@ static bool zoneid_getId(struct dvm *vm, dvm_ref self, const union dvm_value *ar
   RETL(dvm_new_string(vm, zone_id_text(vm, self, buf)));
 }
 
+static bool jt_zone_offset_at(struct dvm *vm, dvm_ref zone, const char *id,
+                              int64_t seconds, int32_t *offset)
+{
+  struct dvm_class *cls = dvm_object_class(vm, zone);
+  if (dvm__class_assignable(vm, cls, dvm_find_class(vm, "java/time/ZoneOffset"))) {
+    *offset = zone_offset_seconds(vm, zone);
+    return true;
+  }
+  int32_t fixed;
+  if (cal_fixed_id(id, &fixed)) {
+    *offset = fixed / 1000;
+    return true;
+  }
+#ifdef _WIN32
+  if (seconds >= INT64_MIN / 1000 && seconds <= INT64_MAX / 1000) {
+    *offset = time_offset(seconds * 1000, id);
+    return true;
+  }
+#else
+  time_t epoch = (time_t)seconds;
+  struct tm local;
+  arm_exec_timezone_lock();
+  const char *old = getenv("TZ");
+  char *saved = old ? strdup(old) : NULL;
+  if (old && !saved) {
+    arm_exec_timezone_unlock();
+    dvm__throw(vm, "java/lang/OutOfMemoryError", "timezone");
+    return false;
+  }
+  setenv("TZ", id, 1);
+  tzset();
+  bool valid = (int64_t)epoch == seconds && localtime_r(&epoch, &local) != NULL;
+  if (saved) { setenv("TZ", saved, 1); free(saved); }
+  else unsetenv("TZ");
+  tzset();
+  arm_exec_timezone_unlock();
+  if (valid) {
+    *offset = (int32_t)local.tm_gmtoff;
+    return true;
+  }
+#endif
+  dvm__throw(vm, "java/time/DateTimeException", "instant outside host zone database range");
+  return false;
+}
+
 static bool ldt_ofInstant(struct dvm *vm, dvm_ref self, const union dvm_value *args,
                           int nargs, union dvm_value *out)
 {
-  (void)self; (void)nargs;
-  if (!ARG(0).l || !ARG(1).l) {
+  (void)self;
+  (void)nargs;
+  dvm_ref instant = ARG(0).l, zone = ARG(1).l;
+  if (!instant || !zone) {
     dvm__throw(vm, "java/lang/NullPointerException", "instant and zone are required");
     return false;
   }
-  int64_t seconds = jt_seconds(vm, ARG(0).l);
+  int64_t seconds = jt_seconds(vm, instant);
   int32_t offset;
-  struct dvm_class *cls = dvm_object_class(vm, ARG(1).l);
-  if (dvm__class_assignable(vm, cls, dvm_find_class(vm, "java/time/ZoneOffset"))) {
-    offset = zone_offset_seconds(vm, ARG(1).l);
-  } else {
-    char zone[64];
-    zone_id_text(vm, ARG(1).l, zone);
-#ifdef _WIN32
-    if (seconds > INT64_MAX / 1000 || seconds < INT64_MIN / 1000) {
-      dvm__throw(vm, "java/time/DateTimeException", "instant outside host zone database range");
-      return false;
-    }
-    offset = time_offset(seconds * 1000, zone);
-#else
-    time_t epoch = (time_t)seconds;
-    struct tm local;
-    arm_exec_timezone_lock();
-    const char *old = getenv("TZ");
-    char *saved = old ? strdup(old) : NULL;
-    if (old && !saved) {
-      arm_exec_timezone_unlock();
-      dvm__throw(vm, "java/lang/OutOfMemoryError", "timezone");
-      return false;
-    }
-    setenv("TZ", zone, 1);
-    tzset();
-    bool valid = localtime_r(&epoch, &local) != NULL;
-    if (saved) { setenv("TZ", saved, 1); free(saved); }
-    else unsetenv("TZ");
-    tzset();
-    arm_exec_timezone_unlock();
-    if (!valid) {
-      dvm__throw(vm, "java/time/DateTimeException", "instant outside host zone database range");
-      return false;
-    }
-    offset = (int32_t)local.tm_gmtoff;
-#endif
-  }
-  if (!jt_local_range(vm, seconds, offset)) return false;
-  RETL(jt_new_parts(vm, "Ljava/time/LocalDateTime;", seconds, jt_nano(vm, ARG(0).l), offset));
+  char id[64];
+  zone_id_text(vm, zone, id);
+  if (!jt_zone_offset_at(vm, zone, id, seconds, &offset) ||
+      !jt_local_range(vm, seconds, offset)) return false;
+  RETL(jt_new_parts(vm, "Ljava/time/LocalDateTime;", seconds, jt_nano(vm, instant), offset));
 }
 
-/* withZoneSameInstant(zone): same instant, the offset that zone has then. */
+static dvm_ref zdt_make(struct dvm *vm, int64_t seconds, int nano, int32_t offset, const char *id)
+{
+  if (!jt_local_range(vm, seconds, offset)) return 0;
+  dvm_ref ref = jt_new_parts(vm, "Ljava/time/ZonedDateTime;", seconds, nano, offset);
+  if (ref) (void)(dvm_set_field)(vm, ref, "zone", "Ljava/lang/String;",
+                               (union dvm_value){.l = dvm_new_string(vm, id)});
+  return ref;
+}
+
+/* Instant.atZone and ZonedDateTime.withZoneSameInstant share the same rules. */
 static bool zdt_withZoneSameInstant(struct dvm *vm, dvm_ref self, const union dvm_value *args,
                                     int nargs, union dvm_value *out)
 {
   (void)nargs;
-  if (!ARG(0).l) {
+  dvm_ref zone = ARG(0).l;
+  if (!zone) {
     dvm__throw(vm, "java/lang/NullPointerException", "zone");
     return false;
   }
-  char buf[64];
-  const char *id = zone_id_text(vm, ARG(0).l, buf);
+  char id[64];
+  zone_id_text(vm, zone, id);
   int64_t seconds = jt_seconds(vm, self);
-  struct dvm_class *c = dvm_object_class(vm, ARG(0).l), *off = dvm__class_by_desc(vm, "Ljava/time/ZoneOffset;");
-  int32_t offset = c && off && dvm__class_assignable(vm, c, off) ? zone_offset_seconds(vm, ARG(0).l)
-                   : time_offset(seconds * 1000, id);
-  dvm_ref r = jt_new_parts(vm, "Ljava/time/ZonedDateTime;", seconds, jt_nano(vm, self), offset);
-  if (!r) return false;
-  (void)(dvm_set_field)(vm, r, "zone", "Ljava/lang/String;", (union dvm_value) {
-    .l = dvm_new_string(vm, id)
-  });
-  RETL(r);
+  int32_t offset;
+  if (!jt_zone_offset_at(vm, zone, id, seconds, &offset)) return false;
+  dvm_ref ref = zdt_make(vm, seconds, jt_nano(vm, self), offset, id);
+  if (!ref) return false;
+  RETL(ref);
 }
+
+static const struct rt_method rt_instant[] = {
+  SM("now", "()Ljava/time/Instant;", instant_now),
+  SM("ofEpochMilli", "(J)Ljava/time/Instant;", instant_ofEpochMilli),
+  SM("ofEpochSecond", "(J)Ljava/time/Instant;", instant_ofEpochSecond),
+  SM("ofEpochSecond", "(JJ)Ljava/time/Instant;", instant_ofEpochSecond),
+  M("toEpochMilli", "()J", jt_toEpochMilli),
+  M("getEpochSecond", "()J", jt_getEpochSecond),
+  M("getNano", "()I", jt_getNano),
+  M("atZone", "(Ljava/time/ZoneId;)Ljava/time/ZonedDateTime;", zdt_withZoneSameInstant),
+  M("atOffset", "(Ljava/time/ZoneOffset;)Ljava/time/OffsetDateTime;",
+  instant_atOffset),
+  M("compareTo", "(Ljava/time/Instant;)I", jt_compareTo),
+  M("compareTo", "(Ljava/lang/Object;)I", jt_compareTo),
+  M("isBefore", "(Ljava/time/Instant;)Z", jt_isBefore),
+  M("isAfter", "(Ljava/time/Instant;)Z", jt_isAfter),
+  M("toString", "()Ljava/lang/String;", instant_toString),
+  M_END,
+};
 
 static bool zdt_getZone(struct dvm *vm, dvm_ref self, const union dvm_value *args, int nargs,
                         union dvm_value *out)
@@ -3545,56 +4093,96 @@ static const struct rt_method rt_offset_date_time[] = {
 static const struct rt_field rt_zoned_fields[] = {
   { "seconds", "J" }, { "nano", "I" }, { "offset", "I" }, { "zone", "Ljava/lang/String;" }, F_END
 };
+static dvm_ref zdt_resolve_local(struct dvm *vm, int64_t wall, int nano, const char *id,
+                                 const int32_t *preferred)
+{
+  if (!strcmp(id, "Z")) return zdt_make(vm, wall, nano, 0, id);
+  if (*id == '+' || *id == '-') {
+    const char *p = id + 1;
+    int h, m, sec = 0;
+    bool valid = iso_digits(&p, 2, &h) && *p++ == ':' && iso_digits(&p, 2, &m);
+    if (valid && *p == ':') {
+      ++p;
+      valid = iso_digits(&p, 2, &sec);
+    }
+    if (valid && !*p) {
+      int32_t offset = (h * 3600 + m * 60 + sec) * (*id == '-' ? -1 : 1);
+      return zdt_make(vm, wall - offset, nano, offset, id);
+    }
+    dvm__throw(vm, "java/time/DateTimeException", "invalid zone offset");
+    return 0;
+  }
+  struct cal_zone_context zone = {0};
+  snprintf(zone.id, sizeof zone.id, "%s", id);
+  if (cal_fixed_id(zone.id, &zone.offset)) {
+    int32_t offset = zone.offset / 1000;
+    return zdt_make(vm, wall - offset, nano, offset, id);
+  }
+  if (wall < INT64_MIN / 1000 + 172800 || wall > INT64_MAX / 1000 - 172800) {
+    dvm__throw(vm, "java/time/DateTimeException", "local time outside host zone database range");
+    return 0;
+  }
+  int32_t raw, dst;
+  if (preferred) {
+    int64_t millis = (wall - *preferred) * 1000;
+    if (cal_host_offset(&zone, millis, &raw, &dst) && raw + dst == *preferred * 1000)
+      return zdt_make(vm, wall - *preferred, nano, *preferred, id);
+  }
+  /* Earlier valid offset in overlaps. Move forward by the duration of a gap. */
+  int64_t millis;
+  if (!cal_host_resolve(&zone, wall * 1000, 1, 0, true, &millis) ||
+      !cal_host_offset(&zone, millis, &raw, &dst)) {
+    dvm__throw(vm, "java/time/DateTimeException", "cannot resolve local time in zone");
+    return 0;
+  }
+  return zdt_make(vm, lc_floor(millis, 1000), nano, (raw + dst) / 1000, id);
+}
+
 static bool zdt_of(struct dvm *vm,dvm_ref self,const union dvm_value *args,
                     int nargs,union dvm_value *out)
 {
-  (void)self; (void)nargs;
+  (void)self;
+  (void)nargs;
   if (!ARG(7).l) {
-    dvm__throw(vm,"java/lang/NullPointerException","zone"); return false;
+    dvm__throw(vm, "java/lang/NullPointerException", "zone");
+    return false;
   }
-  if (ARG(3).i<0 || ARG(3).i>23 || ARG(4).i<0 || ARG(4).i>59 ||
-      ARG(5).i<0 || ARG(5).i>59 || ARG(6).i<0 || ARG(6).i>999999999) {
-    dvm__throw(vm,"java/time/DateTimeException","invalid local time"); return false;
+  if ((unsigned)ARG(3).i >= 24 || (unsigned)ARG(4).i >= 60 ||
+      (unsigned)ARG(5).i >= 60 || (unsigned)ARG(6).i >= 1000000000) {
+    dvm__throw(vm, "java/time/DateTimeException", "invalid local time");
+    return false;
   }
-  union dvm_value date={0};
-  if (!ld_of(vm,0,args,3,&date)) return false;
-  int64_t wall=jt_seconds(vm,date.l)+(int64_t)ARG(3).i*3600+ARG(4).i*60+ARG(5).i;
-  int64_t seconds;
-  int32_t offset;
+  union dvm_value date = {0};
+  if (!ld_of(vm, 0, args, 3, &date)) return false;
+  int64_t wall = jt_seconds(vm, date.l) + ARG(3).i * 3600 + ARG(4).i * 60 + ARG(5).i;
   char id[64];
-  zone_id_text(vm,ARG(7).l,id);
-  struct dvm_class *zone_class=dvm_object_class(vm,ARG(7).l);
-  if (dvm__class_assignable(vm,zone_class,dvm_find_class(vm,"java/time/ZoneOffset"))) {
-    offset=zone_offset_seconds(vm,ARG(7).l);
-    seconds=wall-offset;
-  } else {
-    struct cal_zone_context zone={0};
-    snprintf(zone.id,sizeof zone.id,"%s",id);
-    zone.fixed=cal_fixed_id(zone.id,&zone.offset);
-    if (zone.fixed) {
-      offset=zone.offset/1000;
-      seconds=wall-offset;
-    } else {
-      /* Calendar's common zone resolver selects the earlier instant in an
-       * overlap and preserves minutes by shifting forward across a gap. */
-      if (wall<INT64_MIN/1000+172800 || wall>INT64_MAX/1000-172800) {
-        dvm__throw(vm,"java/time/DateTimeException","local time outside host zone database range"); return false;
-      }
-      int64_t millis;
-      int32_t raw,dst;
-      if (!cal_host_resolve(&zone,wall*1000,1,0,true,&millis) ||
-          !cal_host_offset(&zone,millis,&raw,&dst)) {
-        dvm__throw(vm,"java/time/DateTimeException","cannot resolve local time in zone"); return false;
-      }
-      seconds=lc_floor(millis,1000);
-      offset=(raw+dst)/1000;
-    }
-  }
-  if (!jt_local_range(vm,seconds,offset)) return false;
-  dvm_ref value=jt_new_parts(vm,"Ljava/time/ZonedDateTime;",seconds,ARG(6).i,offset);
-  if (!value) return false;
-  (dvm_set_field)(vm,value,"zone","Ljava/lang/String;",(union dvm_value){.l=dvm_new_string(vm,id)});
-  RETL(value);
+  zone_id_text(vm, ARG(7).l, id);
+  dvm_ref ref = zdt_resolve_local(vm, wall, ARG(6).i, id, NULL);
+  if (!ref) return false;
+  RETL(ref);
+}
+
+static bool zdt_withDayOfMonth(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                              int nargs, union dvm_value *out)
+{
+  (void)nargs;
+  struct tm tm;
+  int32_t sub, offset;
+  jt_break(vm, self, &tm, &sub, &offset);
+  int day = ARG(0).i;
+  if (day == tm.tm_mday) RETL(self);
+  union dvm_value fields[3] = {{.i=tm.tm_year + 1900}, {.i=tm.tm_mon + 1}, {.i=day}};
+  union dvm_value date = {0}, zone = {0};
+  if (!ld_of(vm, 0, fields, 3, &date)) return false;
+  (void)(dvm_get_field)(vm, self, "zone", "Ljava/lang/String;", &zone);
+  const char *id = zone.l ? dvm_string_utf8(vm, zone.l) : NULL;
+  char id_copy[64];
+  if (id) snprintf(id_copy, sizeof id_copy, "%s", id);
+  else jt_offset_text(id_copy, sizeof id_copy, offset);
+  int64_t wall = jt_seconds(vm, date.l) + tm.tm_hour * 3600 + tm.tm_min * 60 + tm.tm_sec;
+  dvm_ref ref = zdt_resolve_local(vm, wall, jt_nano(vm, self), id_copy, &offset);
+  if (!ref) return false;
+  RETL(ref);
 }
 
 static bool ldt_atZone(struct dvm *vm,dvm_ref self,const union dvm_value *args,
@@ -3634,6 +4222,7 @@ static const struct rt_method rt_zoned_date_time[] = {
   SM("now", "()Ljava/time/ZonedDateTime;", zdt_now),
   SM("parse", "(Ljava/lang/CharSequence;)Ljava/time/ZonedDateTime;", zdt_parse),
   M("withZoneSameInstant", "(Ljava/time/ZoneId;)Ljava/time/ZonedDateTime;", zdt_withZoneSameInstant),
+  M("withDayOfMonth", "(I)Ljava/time/ZonedDateTime;", zdt_withDayOfMonth),
   M("getZone", "()Ljava/time/ZoneId;", zdt_getZone),
   M("toOffsetDateTime", "()Ljava/time/OffsetDateTime;", zdt_toOffsetDateTime),
   M("toInstant", "()Ljava/time/Instant;", odt_toInstant),
@@ -3683,6 +4272,7 @@ static const struct rt_method rt_local_date_time[] = {
 };
 
 static const struct rt_method rt_date_time_formatter[] = {
+  M("withDecimalStyle", "(Ljava/time/format/DecimalStyle;)Ljava/time/format/DateTimeFormatter;", dtf_withDecimalStyle),
   SM("ofPattern", "(Ljava/lang/String;)Ljava/time/format/DateTimeFormatter;",
   dtf_ofPattern),
   SM("ofPattern",
@@ -3915,28 +4505,6 @@ struct android_time_format {
   char locale[256];
   unsigned zero;
 };
-static const char *const *android_time_standalone(const char *locale)
-{
-  char name[256];
-  snprintf(name,sizeof name,"%s",locale);
-  for(;;) {
-    size_t lo=0,hi=sizeof date_standalone_month_locales/sizeof *date_standalone_month_locales;
-    while(lo<hi) {
-      size_t mid=lo+(hi-lo)/2;
-      int cmp=strcmp(name,date_standalone_month_locales[mid].locale);
-      if(!cmp) {
-        int row=date_standalone_month_locales[mid].row;
-        return row<0 ? date_standalone_month_rows[-row-1] : date_symbol_rows[row]+2;
-      }
-      if(cmp<0)hi=mid;
-      else lo=mid+1;
-    }
-    char *end=strrchr(name,'_');
-    if(end)*end=0;
-    else if(strcmp(name,"root"))strcpy(name,"root");
-    else return NULL;
-  }
-}
 static const char *android_time_pattern(const char *locale,unsigned kind)
 {
   char name[256];
@@ -4254,7 +4822,7 @@ static bool android_time_format(struct dvm *vm,dvm_ref self,const union dvm_valu
   snprintf(name,sizeof name,"%s",f.locale);
   const struct date_symbol_locale data=dfs_locale(name);
   f.symbols=date_symbol_rows[data.symbols];
-  f.standalone=android_time_standalone(f.locale);
+  f.standalone=date_standalone_months(f.locale);
   f.zero=date_pattern_rows[data.patterns].zero;
   const char *pattern=ARG(0).l ? dvm_string_utf8(vm,ARG(0).l) : "%c";
   size_t length=ARG(0).l ? dvm__obj(vm,ARG(0).l)->utf8_len : 2;

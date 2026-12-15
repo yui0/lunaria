@@ -220,10 +220,9 @@ static bool shared_system_apk(const char *guest_path, const char *host)
  * reader in agreement with `pm list packages -f`, which is the disagreement
  * this exists to avoid.  It is deliberately not a fabricated manifest: a file
  * that claims to be a signed Google APK and is not would be a worse lie than
- * an empty one. */
-static void ledger_materialise(const char *guest_path)
+ * an empty one. Returns true when the resulting path contains a real APK. */
+static bool ledger_materialise(const char *guest_path, char host[PATH_MAX])
 {
-  char host[PATH_MAX];
   char dir[PATH_MAX];
   struct stat st;
   char *slash;
@@ -233,31 +232,30 @@ static void ledger_materialise(const char *guest_path)
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0
   };
 
-  if (!guest_path || guest_path[0] != '/') return;
-  if ((size_t)snprintf(host, sizeof host, "%s%s", guest_root(), guest_path)
-      >= sizeof host)
-    return;
+  if (!guest_path || guest_path[0] != '/') return false;
+  if ((size_t)snprintf(host, PATH_MAX, "%s%s", guest_root(), guest_path) >= PATH_MAX)
+    return false;
   if (stat(host, &st) == 0 && st.st_size > 0) {
     /* A stub left by an earlier run gives way to the real APK once it is
      * installed in the shared system image. */
-    if (st.st_size > 22 || !shared_system_apk(guest_path, host)) return;
-    return;
+    return st.st_size > 22 || shared_system_apk(guest_path, host);
   }
 
   snprintf(dir, sizeof dir, "%s", host);
   slash = strrchr(dir, '/');
-  if (!slash || slash == dir) return;
+  if (!slash || slash == dir) return false;
   *slash = '\0';
   mkdir_p(dir);
 
-  if (shared_system_apk(guest_path, host)) return;
+  if (shared_system_apk(guest_path, host)) return true;
   f = fopen(host, "wb");
   if (!f) {
     fprintf(stderr, "[pm] cannot materialise %s: %s\n", host, strerror(errno));
-    return;
+    return false;
   }
   (void)fwrite(eocd, 1, sizeof eocd, f);
   (void)fclose(f);
+  return false;
 }
 
 /* /system/build.prop: the device's build properties as a file, from the same
@@ -471,13 +469,20 @@ static void ledger_add_line(const char *line, size_t len, struct ledger_uid_look
     snprintf(lib, sizeof lib, "/data/app/%s-1/lib/arm64", name);
 
   if (!row_reserve()) return;
+  char host[PATH_MAX], manifest_version[256];
+  const char *version_name = version;
+  int min_sdk = 1, target_sdk = lunaria_sdk_int();
+  if (ledger_materialise(apk, host) && (flags & AI_FLAG_SYSTEM) &&
+      luna_apk_package_version(host, name, &version_code, manifest_version,
+                               sizeof manifest_version, &min_sdk, &target_sdk) > 0)
+    version_name = manifest_version;
   struct ledger_row *row = &g_rows[g_nrows];
   memset(row, 0, sizeof *row);
   row->name = dup_range(name, strlen(name));
   row->source_dir = dup_range(apk, strlen(apk));
   row->data_dir = dup_range(data, strlen(data));
   row->lib_dir = dup_range(lib, strlen(lib));
-  row->version_name = dup_range(version, strlen(version));
+  row->version_name = dup_range(version_name, strlen(version_name));
   row->shared_user = shared ? dup_range(shared, shared_length) : NULL;
   if (!row->name || !row->source_dir || !row->data_dir || !row->lib_dir ||
       !row->version_name || (shared && !row->shared_user)) {
@@ -496,14 +501,11 @@ static void ledger_add_line(const char *line, size_t len, struct ledger_uid_look
   row->record.lib_dir = row->lib_dir;
   row->record.uid = uid;
   row->record.flags = flags;
-  row->record.version_name = row->version_name;
+  row->record.version_name = *row->version_name ? row->version_name : NULL;
   row->record.version_code = version_code;
-  /* A platform package targets the platform it shipped with. */
-  row->record.min_sdk = 1;
-  row->record.target_sdk = lunaria_sdk_int();
+  row->record.min_sdk = min_sdk;
+  row->record.target_sdk = target_sdk;
   ++g_nrows;
-
-  ledger_materialise(row->source_dir);
 }
 
 static void ledger_add_text(const char *text, struct ledger_uid_lookup *lookup)
@@ -673,10 +675,11 @@ static void ledger_build(void)
 
   if (getenv("LUNARIA_TRACE_PM")) {
     for (size_t i = 0; i < g_nrows; ++i)
-      fprintf(stderr, "[pm] ledger %zu: %s uid=%d flags=0x%x%s %s\n",
+      fprintf(stderr, "[pm] ledger %zu: %s uid=%d flags=0x%x%s versionCode=%d %s\n",
               i, g_rows[i].record.name, g_rows[i].record.uid,
               g_rows[i].record.flags,
               g_rows[i].force_queryable ? " queryable" : "",
+              g_rows[i].record.version_code,
               g_rows[i].record.source_dir);
   }
 }

@@ -644,10 +644,11 @@ static bool aa_transport_onTransact(struct dvm *vm, dvm_ref self, const union dv
     const char *type = aa_parcel_get_string(vm, data), *token_type = aa_parcel_get_string(vm, data);
     call[1].l = type ? dvm_new_string(vm, type) : 0;
     call[2].l = token_type ? dvm_new_string(vm, token_type) : 0;
-    if (parcel_readStringArray(vm, data, NULL, 0, &strings)) call[3].l = strings.l;
+    ok = parcel_createStringArray(vm, data, NULL, 0, &strings);
+    call[3].l = strings.l;
     if (getenv("LUNARIA_TRACE_ACCOUNTS"))
       fprintf(stderr, "[accounts] addAccount(type=%s, tokenType=%s)\n", type ? type : "(null)", token_type ? token_type : "(null)");
-    ok = aa_parcel_get_bundle(vm, data, &call[4].l) &&
+    ok = ok && aa_parcel_get_bundle(vm, data, &call[4].l) &&
          am_vcall(vm, auth, "addAccount",
                   "(Landroid/accounts/AccountAuthenticatorResponse;Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;Landroid/os/Bundle;)Landroid/os/Bundle;",
                   call, 5, &result);

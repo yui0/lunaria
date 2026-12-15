@@ -287,12 +287,19 @@ static bool icu_date_factory(struct dvm *vm, dvm_ref self, const union dvm_value
                             int nargs, union dvm_value *out)
 {
   (void)self;
-  const bool skeleton = builtin_is("getPatternInstance");
+  const bool java_locale = builtin_is("getInstanceForSkeleton");
+  const bool skeleton = java_locale || builtin_is("getPatternInstance");
   const bool time_only = builtin_is("getTimeInstance");
   const bool date_time = builtin_is("getDateTimeInstance");
   const dvm_ref ulocale = args[nargs - 1].l;
   union dvm_value locale = {0};
-  if (!cal_java_locale(vm, ulocale, &locale)) return false;
+  if (java_locale) {
+    if (!ulocale) {
+      dvm__throw(vm, "java/lang/NullPointerException", "locale");
+      return false;
+    }
+    locale.l = ulocale;
+  } else if (!cal_java_locale(vm, ulocale, &locale)) return false;
   char name[256], lookup[256];
   icu_date_locale_name(vm, locale.l, name);
   snprintf(lookup, sizeof lookup, "%s", name);
@@ -335,15 +342,87 @@ static bool icu_date_factory(struct dvm *vm, dvm_ref self, const union dvm_value
   RETL(formatter);
 }
 
+#define DISPLAY_CONTEXT(name) {#name, "Landroid/icu/text/DisplayContext;"},
+static const struct rt_field rt_icu_display_context_sfields[] = {
+  DISPLAY_CONTEXT(STANDARD_NAMES) DISPLAY_CONTEXT(DIALECT_NAMES)
+  DISPLAY_CONTEXT(CAPITALIZATION_NONE) DISPLAY_CONTEXT(CAPITALIZATION_FOR_MIDDLE_OF_SENTENCE)
+  DISPLAY_CONTEXT(CAPITALIZATION_FOR_BEGINNING_OF_SENTENCE)
+  DISPLAY_CONTEXT(CAPITALIZATION_FOR_UI_LIST_OR_MENU) DISPLAY_CONTEXT(CAPITALIZATION_FOR_STANDALONE)
+  DISPLAY_CONTEXT(LENGTH_FULL) DISPLAY_CONTEXT(LENGTH_SHORT)
+  DISPLAY_CONTEXT(SUBSTITUTE) DISPLAY_CONTEXT(NO_SUBSTITUTE)
+  F_END
+};
+#undef DISPLAY_CONTEXT
+static const struct rt_field rt_icu_display_context_type_sfields[] = {
+  {"DIALECT_HANDLING","Landroid/icu/text/DisplayContext$Type;"},
+  {"CAPITALIZATION","Landroid/icu/text/DisplayContext$Type;"},
+  {"DISPLAY_LENGTH","Landroid/icu/text/DisplayContext$Type;"},
+  {"SUBSTITUTE_HANDLING","Landroid/icu/text/DisplayContext$Type;"},
+  F_END
+};
+
+static bool icu_display_context_property(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                                          int nargs, union dvm_value *out)
+{
+  (void)args;
+  (void)nargs;
+  int ordinal = jt_enum_ordinal(vm, self);
+  int group = ordinal < 2 ? 0 : ordinal < 7 ? 1 : ordinal < 9 ? 2 : 3;
+  static const int starts[] = {0, 2, 7, 9};
+  if (builtin_is("value")) RETI(ordinal - starts[group]);
+  struct dvm_class *c = dvm__class_by_desc(vm, "Landroid/icu/text/DisplayContext$Type;");
+  RETL(c && c->sslots ? c->sslots[group].l : 0);
+}
+
+static const struct rt_method rt_icu_display_context[] = {
+  SM("values","()[Landroid/icu/text/DisplayContext;",builtin_enum_values),
+  SM("valueOf","(Ljava/lang/String;)Landroid/icu/text/DisplayContext;",builtin_enum_values),
+  M("type","()Landroid/icu/text/DisplayContext$Type;",icu_display_context_property),
+  M("value","()I",icu_display_context_property),
+  M_END
+};
+BUILTIN_ENUM_TABLE(rt_icu_display_context_type, "Landroid/icu/text/DisplayContext$Type;")
+
+static bool icu_date_setContext(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                                int nargs, union dvm_value *out)
+{
+  (void)nargs;
+  if (!ARG(0).l) {
+    dvm__throw(vm, "java/lang/NullPointerException", "context");
+    return false;
+  }
+  int index = jt_enum_ordinal(vm, ARG(0).l) - 2;
+  if (index >= DATE_CAP_NONE && index <= DATE_CAP_STANDALONE)
+    (void)(dvm_set_field)(vm, self, "capitalization", "I", (union dvm_value){.i=index});
+  RETV();
+}
+
+static bool icu_date_getContext(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                                int nargs, union dvm_value *out)
+{
+  (void)nargs;
+  int context = DATE_CAP_NONE;
+  if (ARG(0).l && jt_enum_ordinal(vm, ARG(0).l) == 1) {
+    union dvm_value v = {0};
+    (void)(dvm_get_field)(vm, self, "capitalization", "I", &v);
+    context = v.i;
+  }
+  struct dvm_class *c = dvm__class_by_desc(vm, "Landroid/icu/text/DisplayContext;");
+  RETL(c && c->sslots ? c->sslots[context + 2].l : 0);
+}
+
 static const struct rt_field rt_icu_date_fields[] = {
   {"pattern", "Ljava/lang/String;"}, {"calendar", "Landroid/icu/util/Calendar;"},
-  {"locale", "Ljava/util/Locale;"}, {"zero", "I"}, F_END
+  {"locale", "Ljava/util/Locale;"}, {"zero", "I"}, {"capitalization", "I"}, F_END
 };
 static const struct rt_method rt_icu_date_format[] = {
   SM("getDateInstance", "(ILandroid/icu/util/ULocale;)Landroid/icu/text/DateFormat;", icu_date_factory),
   SM("getTimeInstance", "(ILandroid/icu/util/ULocale;)Landroid/icu/text/DateFormat;", icu_date_factory),
   SM("getDateTimeInstance", "(IILandroid/icu/util/ULocale;)Landroid/icu/text/DateFormat;", icu_date_factory),
   SM("getPatternInstance", "(Ljava/lang/String;Landroid/icu/util/ULocale;)Landroid/icu/text/DateFormat;", icu_date_factory),
+  SM("getInstanceForSkeleton", "(Ljava/lang/String;Ljava/util/Locale;)Landroid/icu/text/DateFormat;", icu_date_factory),
+  M("setContext", "(Landroid/icu/text/DisplayContext;)V", icu_date_setContext),
+  M("getContext", "(Landroid/icu/text/DisplayContext$Type;)Landroid/icu/text/DisplayContext;", icu_date_getContext),
   SM("getPatternInstance", "(Landroid/icu/util/Calendar;Ljava/lang/String;Landroid/icu/util/ULocale;)Landroid/icu/text/DateFormat;", icu_date_factory),
   M("getCalendar", "()Landroid/icu/util/Calendar;", sdf_calendar),
   M("setTimeZone", "(Landroid/icu/util/TimeZone;)V", sdf_setTimeZone),

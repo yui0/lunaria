@@ -28,6 +28,8 @@ int32_t luna_uc_numeric_value(int32_t cp);
 int32_t luna_uc_upper(int32_t cp);
 int32_t luna_uc_lower(int32_t cp);
 int32_t luna_uc_title(int32_t cp);
+/* Full lowercase mapping for a BCP 47 locale. The caller frees the result. */
+uint16_t *luna_uc_lower_utf16(const uint16_t *text, size_t length, const char *locale, size_t *size);
 /* Canonical BCP 47 spelling of a language tag. The caller frees the result.
  * On invalid input, error is the byte index. SIZE_MAX indicates allocation failure. */
 char *luna_uc_language_tag(const char *tag, size_t *error);

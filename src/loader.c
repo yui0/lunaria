@@ -20,6 +20,10 @@
 #include <libgen.h>
 #ifndef _WIN32
 #include <dlfcn.h>
+#ifdef __linux__
+#include <sys/mman.h>
+#include <sys/sendfile.h>
+#endif
 #endif
 #include <elf.h>
 #ifndef _WIN32
@@ -1187,6 +1191,55 @@ static struct {
   char process[512];
   struct luna_process_pool *pool;
 } g_package_pools[PACKAGE_POOL_MAX];
+#if defined(__GLIBC__) && defined(__linux__)
+/* dlopen reuses an image by inode. Give each Android process a private
+ * instance of the component library, while sharing the host's libc, TLS,
+ * graphics drivers and pthread runtime. No guest code is loaded here. */
+static int resident_component(int fd, uint32_t endpoint, char **env,
+                              const char *apk, const char *profile)
+{
+  Dl_info info;
+  char path[PATH_MAX];
+  int source = -1, image = -1;
+  if (!dladdr(dlsym(RTLD_DEFAULT, "luna_process_pool_set_runtime"), &info)) goto fail;
+  const char *slash = strrchr(info.dli_fname, '/');
+  if (!slash || snprintf(path, sizeof path, "%.*s/liblunaria_component.so",
+      (int)(slash-info.dli_fname), info.dli_fname) >= (int)sizeof path) goto fail;
+  source = open(path, O_RDONLY | O_CLOEXEC);
+  if (source < 0) goto fail;
+  image = memfd_create("lunaria-component", MFD_CLOEXEC);
+  if (image < 0) goto fail;
+  for (;;) {
+    ssize_t n = sendfile(image, source, NULL, 1u << 24);
+    if (!n) break;
+    if (n < 0 && errno != EINTR) goto fail;
+  }
+  close(source);
+  source = -1;
+  snprintf(path, sizeof path, "/proc/self/fd/%d", image);
+  void *module = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+  int (*entry)(int, uint32_t, char **, const char *, const char *, void *) = NULL;
+  if (module) {
+    void *symbol = dlsym(module, "luna_component_main");
+    memcpy(&entry, &symbol, sizeof entry);
+  }
+  if (!entry) {
+    fprintf(stderr, "[component] load: %s\n", dlerror());
+    if (module) dlclose(module);
+    goto fail;
+  }
+  /* Keep the image descriptor unique while the dynamic linker caches
+   * its path. JNI workers can outlive the service main Looper. */
+  return entry(fd, endpoint, env, apk, profile, module);
+fail:
+  fprintf(stderr, "[component] cannot start VM: %s\n", strerror(errno));
+  if (source >= 0) close(source);
+  if (image >= 0) close(image);
+  close(fd);
+  return EXIT_FAILURE;
+}
+#endif
+
 static struct luna_process_pool *package_pool(const char *package)
 {
   if(g_service_channel)return NULL;   /* only the owner of the pools starts hosts */
@@ -1227,6 +1280,11 @@ static struct luna_process_pool *package_pool(const char *package)
     luna_process_pool_close(pool);
     return NULL;
   }
+#if defined(__GLIBC__) && defined(__linux__)
+  if (luna_streq(package,"com.google.android.gms") || luna_streq(package,"com.google.android.gsf") ||
+      luna_streq(package,"com.android.vending"))
+    luna_process_pool_set_runtime(pool, resident_component);
+#endif
   g_package_pools[slot].services=services;
   g_package_pools[slot].providers=providers;
   snprintf(g_package_pools[slot].process,sizeof g_package_pools[slot].process,"%s",process);
@@ -2534,7 +2592,11 @@ static int run_service_process(struct jvm *jvm,int is_a64,int control_fd)
   }
   fprintf(stderr,"[service-process] ready: %s pid=%d\n",
           getenv("ANDROID_PROCESS_NAME") ? getenv("ANDROID_PROCESS_NAME") : "?",arm_exec_guest_pid());
+  /* Application.onCreate may already have started Java workers. Receiver
+   * allocation and handler enqueue both mutate the shared VM heap. */
+  dvm_gil_acquire(process.vm);
   dvm_deliver_boot_completed(process.vm);
+  dvm_gil_release(process.vm);
   void (*run_threads)(void)=is_a64 ? arm64_exec_run_pending_threads : arm_exec_run_pending_threads;
   result=EXIT_SUCCESS;
   while(!process.fatal) {
@@ -2966,6 +3028,38 @@ void luna_archive_show_failure(void);
 int luna_apk_prepare(int *argc, const char ***argv);
 
 #ifndef _WIN32
+#ifdef __linux__
+/* A tracer can itself be terminated with the foreground process group.
+ * Use only async-signal-safe calls and preserve normal SIGTERM termination. */
+static void host_term_report(int sig, siginfo_t *info, void *context)
+{
+  (void)context;
+  char path[48] = "/proc/", line[96] = "[host-term] sender=";
+  size_t n = sizeof "[host-term] sender=" - 1;
+  unsigned pid = (unsigned)info->si_pid;
+  char digits[16];
+  size_t used = 0;
+  do {
+    digits[used++] = (char)('0' + pid % 10);
+    pid /= 10;
+  } while (pid);
+  size_t pos = sizeof "/proc/" - 1;
+  while (used) path[pos++] = line[n++] = digits[--used];
+  memcpy(path + pos, "/comm", sizeof "/comm");
+  int fd = open(path, O_RDONLY | O_CLOEXEC);
+  if (fd >= 0) {
+    line[n++] = ' ';
+    ssize_t len = read(fd, line + n, sizeof line - n - 1);
+    close(fd);
+    if (len > 0) n += (size_t)len;
+  }
+  if (line[n - 1] != '\n') line[n++] = '\n';
+  ssize_t written = write(STDERR_FILENO, line, n);
+  (void)written;
+  raise(sig);
+}
+#endif
+
 /* A heap check that fails inside libc ("realloc(): invalid next size") aborts with
  * one line of text and nothing about who was running.  The thread that detects the
  * corruption is rarely the one that caused it, but its stack still names the
@@ -2979,6 +3073,97 @@ host_abort_report(int sig)
   luna_os_backtrace_print(frames, n);
   signal(sig, SIG_DFL);
   raise(sig);
+}
+#endif
+
+static int run_android_vm(int is_a64, int control_fd)
+{
+  const bool service_process = control_fd >= 0;
+  const char *libdir = getenv("ANDROID_NATIVE_LIB_DIR");
+  if (!libdir || !*libdir) {
+    fprintf(stderr, "[loader] missing ANDROID_NATIVE_LIB_DIR\n");
+    if (service_process) close(control_fd);
+    return EXIT_FAILURE;
+  }
+
+  static struct jvm jvm;
+  jvm_init(&jvm);
+  int init_ok = is_a64 ? arm64_exec_context_init(&jvm)
+                : arm_exec_context_init(&jvm);
+  if (init_ok < 0) {
+    fprintf(stderr, "[loader] %s context init failed\n", is_a64 ? "arm64" : "arm32");
+    if (service_process) close(control_fd);
+    return EXIT_FAILURE;
+  }
+  const char *data_root=getenv("LUNARIA_DATA_ROOT");
+  const char *gms_profile=getenv("LUNARIA_GMS_PROFILE");
+  char state_root[4096],state_dir[4096];
+  if (data_root && luna_google_accounts_directory(data_root,
+      gms_profile && *gms_profile ? gms_profile : "default",
+      state_root,sizeof state_root)==0 &&
+      snprintf(state_dir,sizeof state_dir,"%s/processes",state_root)<(int)sizeof state_dir) {
+    int state_error=luna_process_state_open(state_dir);
+    if (state_error) fprintf(stderr,"[loader] process registry: %s\n",strerror(-state_error));
+  }
+  arm_exec_set_main_lib_dir(libdir);
+  if (!service_process && !arm_exec_host_egl_init())
+    fprintf(stderr, "[loader] early APK-process host EGL init failed\n");
+  /* Same platform images a device maps before zygote forks the app. */
+  if (is_a64)
+    a64_preload_platform_libs();
+
+  if(!service_process)component_pool_install(dvm_jni_vm(),is_a64);
+  int ret = service_process ? run_service_process(&jvm,is_a64,control_fd) : run_dex_activity(&jvm, is_a64);
+  if(g_component_pool)dvm_service_set_submit(dvm_jni_vm(),NULL,NULL);
+  (void)process_exit_status(&ret);
+  luna_comp_stop();
+  arm_exec_begin_shutdown();
+  dvm_jni_shutdown();
+  /* Close and reap every owned process before the host display goes away.
+   * Stopping the VM first prevents workers from entering a closing pool. */
+  for(int i=0;i<PACKAGE_POOL_MAX;++i) {
+    if(g_package_pools[i].pool)luna_process_pool_close(g_package_pools[i].pool);
+    free(g_package_pools[i].package);free(g_package_pools[i].services);free(g_package_pools[i].providers);
+    memset(&g_package_pools[i],0,sizeof g_package_pools[i]);
+  }
+  if(g_component_pool) {luna_process_pool_close(g_component_pool);g_component_pool=NULL;}
+  arm_exec_shutdown_engines();
+  jvm_release(&jvm);
+  printf("exiting\n");
+  return ret;
+}
+
+#ifdef LUNARIA_COMPONENT
+int luna_component_main(int fd, uint32_t endpoint, char **env, const char *apk, const char *profile,
+                        void *module)
+{
+  extern void *luna_component_image;
+  luna_component_image = module;
+  /* Copy the launch snapshot into the VM-local environment. */
+  for (size_t i = 0; env[i]; ++i) {
+    char *sep = strchr(env[i], '=');
+    if (!sep) continue;
+    *sep = 0;
+    int rc = setenv(env[i], sep + 1, 1);
+    *sep = '=';
+    if (rc) goto fail;
+  }
+  char id[32];
+  snprintf(id, sizeof id, "%u", endpoint);
+  if (setenv("LUNARIA_BINDER_ENDPOINT", id, 1)) goto fail;
+  const char *args[] = {"lunaria", "--service-host", "--profile", profile, apk, NULL};
+  const char **argv = args;
+  int argc = 5;
+  if (luna_apk_prepare(&argc, &argv) || argc != 3 ||
+      (strcmp(argv[1], "--service-process-arm64") && strcmp(argv[1], "--service-process-arm32"))) goto fail;
+  fprintf(stderr, "[component] %s host=%ld endpoint=%u\n", getenv("ANDROID_PROCESS_NAME"),
+          (long)getpid(), endpoint);
+  const char *engine = getenv("LUNARIA_THREADS_RUN_ENGINE");
+  arm64_exec_threads_run_engine(!(engine && engine[0] == '0'));
+  return run_android_vm(!strcmp(argv[1], "--service-process-arm64"), fd);
+fail:
+  close(fd);
+  return EXIT_FAILURE;
 }
 #endif
 
@@ -3010,6 +3195,15 @@ main(int argc, const char *argv[])
       luna_os_setenv("LUNARIA_UI_TAP_TRIGGER", trigger, 0);
   }
 #ifndef _WIN32
+#ifdef __linux__
+  if (getenv("LUNARIA_TRACE_SIGTERM") && !strcmp(getenv("LUNARIA_TRACE_SIGTERM"), "1")) {
+    struct sigaction action = {0};
+    action.sa_sigaction = host_term_report;
+    action.sa_flags = SA_SIGINFO | SA_RESETHAND;
+    sigemptyset(&action.sa_mask);
+    if (sigaction(SIGTERM, &action, NULL)) perror("SIGTERM diagnostic handler");
+  }
+#endif
   signal(SIGABRT, host_abort_report);
   /* Register before selecting a launch path, including DEX/NativeActivity. */
   struct sigaction dump_action;
@@ -3124,53 +3318,7 @@ main(int argc, const char *argv[])
     const int is_a64 = luna_streq(argv[1], "--apk-process-arm64") || luna_streq(argv[1], "--service-process-arm64");
     if(service_process && (argc!=3 || strcmp(argv[2],"3")))
       errx(EXIT_FAILURE,"component process requires control descriptor 3");
-    const char *libdir = getenv("ANDROID_NATIVE_LIB_DIR");
-    if (!libdir || !*libdir)
-      errx(EXIT_FAILURE, "ANDROID_NATIVE_LIB_DIR is required for APK process startup");
-
-    static struct jvm jvm;
-    jvm_init(&jvm);
-    int init_ok = is_a64 ? arm64_exec_context_init(&jvm)
-                  : arm_exec_context_init(&jvm);
-    if (init_ok < 0)
-      errx(EXIT_FAILURE, "%s context init failed",
-           is_a64 ? "arm64" : "arm32");
-    const char *data_root=getenv("LUNARIA_DATA_ROOT");
-    const char *gms_profile=getenv("LUNARIA_GMS_PROFILE");
-    char state_root[4096],state_dir[4096];
-    if (data_root && luna_google_accounts_directory(data_root,
-        gms_profile && *gms_profile ? gms_profile : "default",
-        state_root,sizeof state_root)==0 &&
-        snprintf(state_dir,sizeof state_dir,"%s/processes",state_root)<(int)sizeof state_dir) {
-      int state_error=luna_process_state_open(state_dir);
-      if (state_error) fprintf(stderr,"[loader] process registry: %s\n",strerror(-state_error));
-    }
-    arm_exec_set_main_lib_dir(libdir);
-    if (!service_process && !arm_exec_host_egl_init())
-      fprintf(stderr, "[loader] early APK-process host EGL init failed\n");
-    /* Same platform images a device maps before zygote forks the app. */
-    if (is_a64)
-      a64_preload_platform_libs();
-
-    if(!service_process)component_pool_install(dvm_jni_vm(),is_a64);
-    int ret = service_process ? run_service_process(&jvm,is_a64,3) : run_dex_activity(&jvm, is_a64);
-    if(g_component_pool)dvm_service_set_submit(dvm_jni_vm(),NULL,NULL);
-    (void)process_exit_status(&ret);
-    luna_comp_stop();
-    arm_exec_begin_shutdown();
-    dvm_jni_shutdown();
-    /* Close and reap every owned process before the host display goes away.
-     * Stopping the VM first prevents workers from entering a closing pool. */
-    for(int i=0;i<PACKAGE_POOL_MAX;++i) {
-      if(g_package_pools[i].pool)luna_process_pool_close(g_package_pools[i].pool);
-      free(g_package_pools[i].package);free(g_package_pools[i].services);free(g_package_pools[i].providers);
-      memset(&g_package_pools[i],0,sizeof g_package_pools[i]);
-    }
-    if(g_component_pool) {luna_process_pool_close(g_component_pool);g_component_pool=NULL;}
-    arm_exec_shutdown_engines();
-    jvm_release(&jvm);
-    printf("exiting\n");
-    return ret;
+    return run_android_vm(is_a64, service_process ? 3 : -1);
   }
 
   /* ARM64 ELF: use A64 dynarmic emulation path */

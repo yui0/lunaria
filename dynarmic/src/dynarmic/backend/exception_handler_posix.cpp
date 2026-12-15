@@ -184,6 +184,15 @@ void SigHandler::RemoveCodeBlock(u64 host_pc) {
 
 void SigHandler::SigAction(int sig, siginfo_t* info, void* raw_context) {
     ASSERT(sig == SIGSEGV || sig == SIGBUS);
+    struct sigaction* retry_sa = sig == SIGSEGV ? &sig_handler->old_sa_segv : &sig_handler->old_sa_bus;
+    // Another runtime may own the faulting JIT block. Forward misses
+    // before logging or unwinding a perfectly valid fastmem access.
+    const auto forward = [&] {
+        if (!(retry_sa->sa_flags & SA_SIGINFO)) return false;
+        retry_sa->sa_sigaction(sig, info, raw_context);
+        return true;
+    };
+
 
 #ifndef MCL_ARCHITECTURE_RISCV
     ucontext_t* ucontext = reinterpret_cast<ucontext_t*>(raw_context);
@@ -228,6 +237,7 @@ void SigHandler::SigAction(int sig, siginfo_t* info, void* raw_context) {
         }
     }
 
+    if (forward()) return;
     fmt::print(stderr, "Unhandled {} at rip {:#018x}\n", sig == SIGSEGV ? "SIGSEGV" : "SIGBUS", CTX_RIP);
 #    if defined(__linux__)
     /* backtrace() is not signal-safe and, when RIP itself was loaded from a
@@ -318,6 +328,7 @@ void SigHandler::SigAction(int sig, siginfo_t* info, void* raw_context) {
         }
     }
 
+    if (forward()) return;
     fmt::print(stderr, "Unhandled {} at pc {:#018x}\n", sig == SIGSEGV ? "SIGSEGV" : "SIGBUS", CTX_PC);
 
 #elif defined(MCL_ARCHITECTURE_RISCV)
@@ -344,11 +355,6 @@ void SigHandler::SigAction(int sig, siginfo_t* info, void* raw_context) {
         backtrace_symbols_fd(frames, n, 2);
     }
 
-    struct sigaction* retry_sa = sig == SIGSEGV ? &sig_handler->old_sa_segv : &sig_handler->old_sa_bus;
-    if (retry_sa->sa_flags & SA_SIGINFO) {
-        retry_sa->sa_sigaction(sig, info, raw_context);
-        return;
-    }
     if (retry_sa->sa_handler == SIG_DFL) {
         signal(sig, SIG_DFL);
         return;
