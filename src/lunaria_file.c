@@ -278,7 +278,16 @@ void luna_file_set_credentials(unsigned uid,unsigned gid,luna_file_inode_mapper 
 #define VERDICT_TTL_NS 1000000000ull
 struct verdict {
   uint64_t hash, expires, generation;
-  char path[SYM_PATH];
+  size_t length;
+  union {
+    char path[160];
+    char *long_path;
+  };
+};
+struct verdict_key {
+  const char *path;
+  size_t length;
+  uint64_t hash;
 };
 static struct verdict verdicts[3][VERDICT_SLOTS];
 static void verdicts_changed(void) {
@@ -291,28 +300,42 @@ static uint64_t verdict_now(void)
   clock_gettime(CLOCK_MONOTONIC,&t);
   return (uint64_t)t.tv_sec*1000000000ull+(uint64_t)t.tv_nsec;
 }
-static uint64_t verdict_hash(const char *path)
+/* Carry the lookup hash and length through a miss to insertion. */
+static struct verdict_key verdict_key(const char *path)
 {
   uint64_t h=1469598103934665603ull;
-  for (; *path; ++path) h=(h^(unsigned char)*path)*1099511628211ull;
-  return h;  /* generation zero marks unused entries. Keep all index bits. */
+  const char *p=path;
+  for (; *p; ++p) h=(h^(unsigned char)*p)*1099511628211ull;
+  return (struct verdict_key){path,(size_t)(p-path),h};
 }
-static int verdict_known(int kind,const char *path)
+static int verdict_known(int kind,struct verdict_key key)
 {
-  uint64_t h=verdict_hash(path);
-  struct verdict *v=&verdicts[kind][h%VERDICT_SLOTS];
-  return v->hash==h && v->generation==verdict_generation &&
-         verdict_now()<v->expires && !strcmp(v->path,path);
+  const struct verdict *v=&verdicts[kind][key.hash%VERDICT_SLOTS];
+  return v->hash==key.hash && v->generation==verdict_generation &&
+         v->length==key.length && verdict_now()<v->expires &&
+         !memcmp(v->length<sizeof v->path ? v->path : v->long_path,key.path,key.length);
 }
-static void verdict_remember(int kind,const char *path)
+static void verdict_remember(int kind,struct verdict_key key)
 {
-  if (strlen(path)>=SYM_PATH) return;
-  uint64_t h=verdict_hash(path);
-  struct verdict *v=&verdicts[kind][h%VERDICT_SLOTS];
-  v->hash=h;
+  if (key.length>=SYM_PATH) return;
+  struct verdict *v=&verdicts[kind][key.hash%VERDICT_SLOTS];
+  char *old=v->length<sizeof v->path ? NULL : v->long_path;
+  if (key.length<sizeof v->path) {
+    free(old);
+    memcpy(v->path,key.path,key.length+1);
+  } else {
+    /* Allocation failure only skips caching. Preserve the caller's errno. */
+    int saved=errno;
+    char *path=realloc(old,key.length+1);
+    errno=saved;
+    if (!path) return;
+    v->long_path=path;
+    memcpy(path,key.path,key.length+1);
+  }
+  v->length=key.length;
+  v->hash=key.hash;
   v->generation=verdict_generation;
   v->expires=verdict_now()+VERDICT_TTL_NS;
-  strcpy(v->path,path);
 }
 /* Ownership follows the inode, including paths containing parent components.
  * Search checks still run on the original components before normalization. */
@@ -363,9 +386,11 @@ static int sym_permission(const char *path,int mode,int directory)
 {
   if (!inode_mapper) return 0;
   const int searchable=directory && mode==1;   /* the check made for every path component */
-  if (searchable && verdict_known(0,path)) return 0;
+  if (!searchable) return sym_permission_uncached(path,mode,directory);
+  struct verdict_key key=verdict_key(path);
+  if (verdict_known(0,key)) return 0;
   int r=sym_permission_uncached(path,mode,directory);
-  if (searchable && !r) verdict_remember(0,path);
+  if (!r) verdict_remember(0,key);
   return r;
 }
 static int sym_permission_uncached(const char *path,int mode,int directory)
@@ -508,7 +533,8 @@ static int sym_dir_has_no_links(const char *path)
   char dirpath[SYM_PATH];
   memcpy(dirpath,path,(size_t)(slash-path));
   dirpath[slash-path]=0;
-  if (verdict_known(2,dirpath)) return 1;
+  struct verdict_key key=verdict_key(dirpath);
+  if (verdict_known(2,key)) return 1;
   luna_directory *dir=luna_directory_open(dirpath);
   if (!dir) return 0;
   int complete=1,found=0;
@@ -526,23 +552,24 @@ static int sym_dir_has_no_links(const char *path)
   }
   luna_directory_close(dir);
   if (!complete || found) return 0;
-  verdict_remember(2,dirpath);
+  verdict_remember(2,key);
   return 1;
 }
 static int sym_probe(const char *path,char *metadata,char *target)
 {
   luna_file_info info;
   /* Only a positive result supplies metadata and target. */
-  if (verdict_known(1,path)) return 0;
+  struct verdict_key key=verdict_key(path);
+  if (verdict_known(1,key)) return 0;
   if (!luna_file_infoat(LUNA_AT_FDCWD,path,&info,LUNA_AT_NOFOLLOW)) {
-    verdict_remember(1,path);
+    verdict_remember(1,key);
     return 0;
   }
   if (errno!=ENOENT && errno!=ENOTDIR) return -1;
   if (errno==ENOENT && sym_dir_has_no_links(path)) return 0;
   if (sym_name(path,metadata,SYM_PATH)) return 0;
   int link=sym_text(metadata,target,SYM_PATH);
-  if (link==0) verdict_remember(1,path);
+  if (link==0) verdict_remember(1,key);
   return link;
 }
 static int sym_hidden(const char *path)

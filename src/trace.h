@@ -8,8 +8,10 @@
 
 #pragma once
 
+#include <errno.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 
 #ifdef VERBOSE_FUNCTIONS
 #include <pthread.h>
@@ -87,4 +89,46 @@ static inline void android_pixels_rgba(uint8_t *out, const uint8_t *in,
     }
     out[3] = format == 1 ? in[3] : 255;
   }
+}
+
+/* Per-thread SVC history. */
+enum { SVC_HISTORY_SIZE = 2048, SVC_HISTORY_BLOCK = 128 };
+
+/* The enclosing slot already identifies the thread. */
+struct svc_event {
+  uint32_t svc, lr, r0, raw;
+  uint64_t ns;
+};
+
+struct svc_history {
+  uint64_t written;
+  struct svc_event *blocks[SVC_HISTORY_SIZE / SVC_HISTORY_BLOCK];
+};
+
+static inline void svc_history_reset(struct svc_history *history)
+{
+  /* Reuse allocated blocks. Only entries written since reset are visible. */
+  history->written=0;
+}
+
+static inline void svc_history_push(struct svc_history *history,struct svc_event event)
+{
+  unsigned index=history->written%SVC_HISTORY_SIZE;
+  struct svc_event **block=&history->blocks[index/SVC_HISTORY_BLOCK];
+  if (!*block) {
+    int saved=errno;
+    *block=(struct svc_event *)malloc(SVC_HISTORY_BLOCK*sizeof **block);
+    errno=saved;
+    if (!*block) return;
+  }
+  (*block)[index%SVC_HISTORY_BLOCK]=event;
+  ++history->written;
+}
+
+/* Sequence numbers in [max(0,written-SVC_HISTORY_SIZE),written) are valid. */
+static inline const struct svc_event *svc_history_at(const struct svc_history *history,
+                                                     uint64_t sequence)
+{
+  unsigned index=sequence%SVC_HISTORY_SIZE;
+  return &history->blocks[index/SVC_HISTORY_BLOCK][index%SVC_HISTORY_BLOCK];
 }

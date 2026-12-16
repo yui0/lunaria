@@ -10,6 +10,7 @@
 #define _DEFAULT_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #include <stddef.h>
+#include "lunaria_file.h"
 #include <fcntl.h>
 #include <pwd.h>
 #include <grp.h>
@@ -215,12 +216,6 @@ extern void ios_gles1_init(void);
 extern void ios_audio_register(void);
 extern uint32_t ios_uikit_orientation(void);
 extern void ios_uikit_set_bundle(const char *, plist_t);
-
-struct zip;
-extern struct zip *luna_archive_open(const char *);
-extern void luna_archive_close(struct zip *);
-extern const char *luna_archive_name(const struct zip *, size_t);
-extern unsigned char *luna_archive_read(struct zip *, const char *, size_t *);
 
 extern int arm_exec_a32_image_init(int (*)(uint32_t, uint32_t *, uint32_t *));
 extern int arm_exec_a32_image_call(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, int *);
@@ -5786,10 +5781,20 @@ static int ios_segmap_off(const struct ios_segmap *map, uint64_t vm, uint64_t le
     return 0;
 }
 
-static uint8_t *ios_unchain64(uint8_t *file, size_t *size)
+static bool ios_needs_fixups(const uint8_t *data, size_t length, uint64_t total)
 {
+    /* A short first inflate block cannot rule out an ARM64 header. */
+    return total >= 32 && (length < 8 ||
+           (read_le32(data) == 0xfeedfacf && read_le32(data + 4) == 0x0100000c));
+}
+
+/* Return an owned member, converting chained ARM64 fixups once. */
+static uint8_t *ios_read_member(struct zip *archive, const char *name, size_t *size)
+{
+    uint8_t *file = luna_archive_read(archive, name, size);
+    if (!file) goto invalid;
     size_t n = *size;
-    if (n < 32 || read_le32(file) != 0xfeedfacf || read_le32(file+4) != 0x0100000c) return file;
+    if (!ios_needs_fixups(file, n, n)) return file;
     uint32_t ncmds = read_le32(file+16), sizeofcmds = read_le32(file+20);
     if (sizeofcmds > n-32) return file;
     uint8_t *cmds = file+32, *end = cmds+sizeofcmds, *chained = NULL, *trie = NULL;
@@ -5802,13 +5807,13 @@ static uint8_t *ios_unchain64(uint8_t *file, size_t *size)
     uint8_t dylib_weak[256] = {0};
     uint8_t *cmd = cmds;
     for (uint32_t i = 0; i < ncmds; i++) {
-        if (end-cmd < 8 || read_le32(cmd+4) < 8 || read_le32(cmd+4) > (size_t)(end-cmd)) return NULL;
+        if (end-cmd < 8 || read_le32(cmd+4) < 8 || read_le32(cmd+4) > (size_t)(end-cmd)) goto invalid;
         uint32_t type = read_le32(cmd), len = read_le32(cmd+4);
         if (type == 0x80000034) chained = cmd;
         else if (type == 0x80000033) trie = cmd;
         else if (type == 0x22 || type == 0x80000022) classic = 1;
         else if (type == 0x19) {
-            if (len < 72 || segs == 32) return NULL;
+            if (len < 72 || segs == 32) goto invalid;
             if (!read_le64(cmd+40) && read_le64(cmd+48)) base = read_le64(cmd+24);
             if (!strncmp((const char *)cmd+8, "__LINKEDIT", 16)) has_linkedit = 1;
             seg_cmd[segs] = cmd;
@@ -5832,17 +5837,17 @@ static uint8_t *ios_unchain64(uint8_t *file, size_t *size)
         if (dylib_name[i] && dylib_name[i][0] == '/' && !dylib_weak[i]) ios_stub_note(dylib_name[i], NULL);
     if (!chained || classic) return file;
     ios_compat_load();
-    if (!has_linkedit || base == UINT64_MAX || read_le32(chained+4) != 16) return NULL;
+    if (!has_linkedit || base == UINT64_MAX || read_le32(chained+4) != 16) goto invalid;
     uint64_t cf_off = read_le32(chained+8), cf_size = read_le32(chained+12);
-    if (cf_off > n || cf_size > n-cf_off || cf_size < 28) return NULL;
+    if (cf_off > n || cf_size > n-cf_off || cf_size < 28) goto invalid;
     const uint8_t *cf = file+cf_off;
     uint32_t starts = read_le32(cf+4), imports = read_le32(cf+8), symbols = read_le32(cf+12),
              count = read_le32(cf+16), format = read_le32(cf+20);
     if (starts > cf_size-4 || imports > cf_size || symbols > cf_size || (format != 1 && format != 2) ||
-        count > (cf_size-imports)/(format == 1 ? 4 : 8)) return NULL;
+        count > (cf_size-imports)/(format == 1 ? 4 : 8)) goto invalid;
     /* the load command area must fit one 48-byte command in place of 16 (+16 if the trie is moved) */
     uint32_t remove_bytes = 16 + (trie ? 16 : 0);
-    if (32u+sizeofcmds-remove_bytes+48+72 > first_data) return NULL;
+    if (32u+sizeofcmds-remove_bytes+48+72 > first_data) goto invalid;
 
     struct ios_fix *fix = NULL;
     size_t nfix = 0, capfix = 0;
@@ -6045,20 +6050,20 @@ static uint8_t *ios_unchain64(uint8_t *file, size_t *size)
         fail |= ios_buf_u8(&bind, 0);
     }
     free(rb); free(fix);
-    if (fail) { free(rebase.p); free(bind.p); free(lists.p); free(moves); return NULL; }
+    if (fail) goto fail_lists;
 
     /* The lists' segment sits in the file just before __LINKEDIT (which dyld wants last, in the file as in
      * memory), so __LINKEDIT and everything that points into it moves up by the segment's size. */
     size_t list_size = nmoves ? (lists.n+16383) & ~(size_t)16383 : 0, delta = list_size;
     uint32_t trie_off = trie ? read_le32(trie+8) : 0, trie_len = trie ? read_le32(trie+12) : 0;
-    if (trie_off > n || trie_len > n-trie_off || linkedit_off > n) { free(rebase.p); free(bind.p); free(lists.p); free(moves); return NULL; }
+    if (trie_off > n || trie_len > n-trie_off || linkedit_off > n) goto fail_lists;
     size_t at = (n+delta+7) & ~(size_t)7, rebase_at = at, bind_at = (at+rebase.n+7) & ~(size_t)7;
     size_t trie_at = (bind_at+bind.n+7) & ~(size_t)7;     /* dyld expects rebase, bind, weak, lazy, export in order */
     size_t total = trie_at+trie_len;
     size_t link_vsize = (total-(linkedit_off+delta)+16383) & ~(size_t)16383;
     uint64_t list_vm = linkedit_vm;
     uint8_t *grown = realloc(file, total);
-    if (!grown) { free(rebase.p); free(bind.p); free(lists.p); free(moves); return NULL; }
+    if (!grown) goto fail_lists;
     file = grown;
     cmds = file+32; end = cmds+sizeofcmds;
     memmove(file+linkedit_off+delta, file+linkedit_off, n-linkedit_off);
@@ -6077,7 +6082,7 @@ static uint8_t *ios_unchain64(uint8_t *file, size_t *size)
     size_t list_off = linkedit_off;
     /* rewalk commands against the reallocated buffer */
     uint8_t *old_cmds = malloc(sizeofcmds ? sizeofcmds : 1);
-    if (!old_cmds) { free(rebase.p); free(bind.p); free(file); return NULL; }
+    if (!old_cmds) goto fail_bind;
     memcpy(old_cmds, cmds, sizeofcmds); /* the rebuilt list can outgrow the old one: read from a copy */
     uint8_t *w = old_cmds, *out = cmds;
     uint32_t kept = 0;
@@ -6086,7 +6091,7 @@ static uint8_t *ios_unchain64(uint8_t *file, size_t *size)
         if (type == 0x80000034) { w += len; continue; }
         if (type == 0x80000033) { w += len; continue; }
         uint8_t held[8192];
-        if (len > sizeof held) { free(old_cmds); free(rebase.p); free(bind.p); free(file); return NULL; }
+        if (len > sizeof held) { free(old_cmds); goto fail_bind; }
         memcpy(held, w, len);
         /* offsets into __LINKEDIT follow it */
         static const struct { uint32_t type; unsigned fields[6]; } relocated[] = {
@@ -6132,6 +6137,17 @@ static uint8_t *ios_unchain64(uint8_t *file, size_t *size)
     free(rebase.p); free(bind.p);
     *size = total;
     return file;
+
+fail_lists:
+    free(lists.p);
+    free(moves);
+fail_bind:
+    free(rebase.p);
+    free(bind.p);
+invalid:
+    free(file);
+    *size = 0;
+    return NULL;
 }
 
 /* Host mode: unpack the IPA once into a per-app directory and publish the
@@ -6193,7 +6209,33 @@ done:
     return result;
 }
 
-static int ios_host_unpack(struct zip *archive, const char *identifier)
+static int ios_make_parents(char *path, size_t start)
+{
+    for (char *p = path + start; *p; ++p) {
+        if (*p != '/') continue;
+        *p = 0;
+        int failed = mkdir(path, 0755) && errno != EEXIST;
+        *p = '/';
+        if (failed) return -1;
+    }
+    return 0;
+}
+
+static int ios_copy_asset(struct zip *archive, const char *name, FILE *out)
+{
+    int result = luna_archive_copy(archive, name, out, ios_needs_fixups);
+    if (result != LUNA_ARCHIVE_BUFFER) return result;
+
+    size_t size;
+    uint8_t *data = ios_read_member(archive, name, &size);
+    if (!data) return -1;
+    int failed = fwrite(data, 1, size, out) != size;
+    free(data);
+    return failed;
+}
+
+static int ios_host_unpack(struct zip *archive, const char *identifier,
+                           const char *member, const uint8_t *image, size_t image_size)
 {
     const char *home = getenv("HOME");
     char base[1024], path[2048], marker[1100];
@@ -6206,38 +6248,29 @@ static int ios_host_unpack(struct zip *archive, const char *identifier)
                      use_cache ? "" : "/.cache", identifier);
     if (n < 0 || (size_t)n >= sizeof base) return -1;
     snprintf(marker, sizeof marker, "%s/.unpacked", base);
-    for (char *p = base + 1; ; p++) {            /* mkdir -p */
-        if (*p == '/' || !*p) {
-            char c = *p;
-            *p = 0;
-            if (mkdir(base, 0755) && errno != EEXIST) return -1;
-            *p = c;
-            if (!c) break;
-        }
-    }
     if (access(marker, F_OK)) {
+        if (ios_make_parents(marker, 1)) return -1;
+        const char *previous = "";
         for (size_t i = 0; ; i++) {
             const char *name = luna_archive_name(archive, i);
             if (!name) break;
             if (strncmp(name, "Payload/", 8) || strstr(name, "..")) continue;
             if (snprintf(path, sizeof path, "%s/%s", base, name) >= (int)sizeof path) return -1;
-            for (char *p = path + strlen(base) + 1; *p; p++) {
-                if (*p != '/') continue;
-                *p = 0;
-                if (mkdir(path, 0755) && errno != EEXIST) return -1;
-                *p = '/';
-            }
-            if (name[strlen(name) - 1] == '/') continue;
-            size_t size;
-            unsigned char *data = luna_archive_read(archive, name, &size);
-            if (!data) return -1;
-            data = ios_unchain64(data, &size);
-            if (!data) return -1;
+            /* Adjacent assets often share every parent directory. */
+            const char *leaf = strrchr(name, '/') + 1;
+            if (strncmp(previous, name, (size_t)(leaf - name)) &&
+                ios_make_parents(path, (size_t)n + 1)) return -1;
+            previous = name;
+            if (!*leaf) continue;
             FILE *f = fopen(path, "wb");
-            int failed = !f || fwrite(data, 1, size, f) != size;
-            if (f && fclose(f)) failed = 1;
-            free(data);
-            if (failed) return -1;
+            if (!f) return -1;
+            /* The launch image has already been checked and converted. */
+            int failed = strcmp(name, member) ? ios_copy_asset(archive, name, f)
+                : !image || fwrite(image, 1, image_size, f) != image_size;
+            if (fclose(f) || failed) {
+                unlink(path);
+                return -1;
+            }
         }
         FILE *m = fopen(marker, "wb");
         if (!m) return -1;
@@ -14865,13 +14898,16 @@ int luna_ios_launch(const char *path)
         if (member) {
             memcpy(member, manifest, prefix);
             strcpy(member + prefix, (const char *)name);
-            data = luna_archive_read(archive, member, &size);
-            if (data) data = ios_unchain64(data, &size);
+            data = ios_read_member(archive, member, &size);
             snprintf(ios_proc_comm, sizeof ios_proc_comm, "%s", name);
             uint32_t entry;
             size_t wide_size = 0;
             const uint8_t *wide = ios_arm64_slice(data, size, &wide_size);
-            if ((wide || !getenv("LUNARIA_IOS_SHARED_CACHE")) && ios_host_unpack(archive, identifier)) {
+            int unpack_failed = (wide || !getenv("LUNARIA_IOS_SHARED_CACHE")) &&
+                ios_host_unpack(archive, identifier, member, data, size);
+            luna_archive_close(archive);
+            archive = NULL;
+            if (unpack_failed) {
                 fprintf(stderr, "[ios] cannot unpack the app bundle\n");
             } else if (wide) {
                 ios_entitlements = NULL;
@@ -15062,6 +15098,6 @@ int luna_ios_launch(const char *path)
         ios_fd_guards[i] = (struct ios_fd_guard){0};
         ios_fd_cloexec[i] = 0;
     }
-    luna_archive_close(archive);
+    if (archive) luna_archive_close(archive);
     return result;
 }

@@ -1529,7 +1529,7 @@ enum SvcId : uint32_t {
    * 0-4, 5-12, 13-24 and >24 bytes, including a >64-byte string that loops the
    * main round more than once). */
   SVC_CITYHASH32,
-  /* Host Ogg Vorbis decode via stb_vorbis (src/lib/stb_vorbis.c), for
+  /* Host Ogg Vorbis decode via cats_vorbis (src/thirdparty/cats_vorbis.h), for
    * FVorbisAudioInfo::ReadCompressedInfo/ReadCompressedData/StreamCompressedData.
    * Profiling the post-title-load stall (2026-09-04) found libvorbis itself
    * (mdct_backward, floor1_encode, oggpack_look, ...) dominating the guest's
@@ -1540,7 +1540,7 @@ enum SvcId : uint32_t {
    * and the guest's own ReadCompressedInfo executes unmodified, so
    * FSoundQualityInfo — whose field layout this file has no source for — is
    * filled by the game itself, not guessed at here.  This SVC only opens a
-   * parallel, independent stb_vorbis decoder from the same compressed bytes,
+   * parallel, independent cats_vorbis decoder from the same compressed bytes,
    * keyed by the `this` pointer, entirely separate from whatever internal
    * state FVorbisAudioInfo keeps (also not this file's business, for the same
    * reason).
@@ -2131,7 +2131,7 @@ enum SvcId : uint32_t {
   SVC_SYSLOG_NOP,
   SVC_SYSLOG,
   /* lunaria_gl_call(svc, a0..a5): run one SVC now, with the guest's arguments
-   * shifted down a slot -- the guest's queued GL calls (lib/gl_batch.h) use it
+   * shifted down a slot -- the guest's queued GL calls (lib/guest.c) use it
    * for the call they cannot queue.  lunaria_gl_flush(): nothing but the replay
    * every SVC begins with. */
   SVC_LUNA_GL_CALL,

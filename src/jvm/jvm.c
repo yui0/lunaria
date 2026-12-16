@@ -341,7 +341,7 @@ static void jvm_index_flush(void)
   if (!jvm) return;
   jvm_dirty_index=NULL;
   memset(jvm->intern_head,0,sizeof jvm->intern_head);
-  for (uintptr_t i=0; i<ARRAY_SIZE(jvm->objects); ++i) jvm_index_add(jvm,i);
+  for (uintptr_t i=0; i<jvm->object_limit; ++i) jvm_index_add(jvm,i);
 }
 
 void jvm_binding_collection_begin(void)
@@ -413,7 +413,7 @@ jvm_find_object(struct jvm *jvm, const struct jvm_object *o)
     return (jobject)best;
   }
 
-  for (uintptr_t i = 0; i < ARRAY_SIZE(jvm->objects); ++i) {
+  for (uintptr_t i = 0; i < jvm->object_limit; ++i) {
     if (o->type != jvm->objects[i].type)
       continue;
     if (comparator[o->type](o, &jvm->objects[i]))
@@ -503,6 +503,7 @@ jvm_add_object(struct jvm *jvm, const struct jvm_object *o)
     return NULL;
   }
   jvm->next_object = i + 1;
+  if (i >= jvm->object_limit) jvm->object_limit = i + 1;
   jvm->objects[i] = *o;
   jvm_slot_trace("ALLOC", i, o);
   ++jvm->live_objects;
@@ -702,7 +703,7 @@ void jvm_report_live_classes(struct jvm *jvm)
         unsigned long long refs, globals;
       } tally[256] = {0};
       size_t ntally = 0;
-      for (size_t k = 0; k < ARRAY_SIZE(jvm->objects); ++k) {
+      for (size_t k = 0; k < jvm->object_limit; ++k) {
         if (jvm->objects[k].type != JVM_OBJECT_OPAQUE) continue;
         struct jvm_object *ko =
           jvm_get_object(jvm, jvm->objects[k].this_klass);
@@ -3998,7 +3999,8 @@ jvm_release(struct jvm *jvm)
   }
 
 
-  for (size_t i = 0; i < ARRAY_SIZE(jvm->objects); ++i)
+  const size_t limit = jvm->object_limit;
+  for (size_t i = 0; i < limit; ++i)
     jvm_object_release(&jvm->objects[i]);
   free(jvm->weak_refs);
 
@@ -4007,23 +4009,46 @@ jvm_release(struct jvm *jvm)
     jvm_string_release(&jvm->methods[i].method.signature);
   }
 
-  /* Avoid a JVM-sized temporary on the host stack in debug builds. */
-  memset(jvm, 0, sizeof *jvm);
+  /* Only allocated slots can have metadata. Every nonempty bucket has
+   * at least one slot with its hash, even when several keys collide. */
+  if (limit < ARRAY_SIZE(jvm->intern_head) / 16) {
+    for (size_t i = 0; i < limit; ++i)
+      jvm->intern_head[jvm->intern_hash[i] & JVM_INTERN_MASK] = 0;
+  } else {
+    memset(jvm->intern_head, 0, sizeof jvm->intern_head);
+  }
+  memset(jvm->intern_hash, 0, limit * sizeof *jvm->intern_hash);
+  memset(jvm->intern_next, 0, limit * sizeof *jvm->intern_next);
+  memset(jvm->object_generation, 0, limit * sizeof *jvm->object_generation);
+  memset(jvm->object_weak_refs, 0, limit * sizeof *jvm->object_weak_refs);
+  memset(jvm->wrap_cache, 0, limit * sizeof *jvm->wrap_cache);
+  memset(jvm->wrap_cached, 0, limit * sizeof *jvm->wrap_cached);
+  jvm->wrap_epoch = 0;
+  jvm->object_limit = 0;
+  memset(jvm, 0, offsetof(struct jvm, objects));
+  memset((unsigned char *)jvm + offsetof(struct jvm, weak_refs), 0,
+         offsetof(struct jvm, wrap_cache) - offsetof(struct jvm, weak_refs));
 }
 
 void
-jvm_init(struct jvm *jvm)
+jvm_init_zeroed(struct jvm *jvm)
 {
   assert(jvm);
   for (size_t i = 0; i < ARRAY_SIZE(g_guest_jni_exceptions); ++i)
     if (g_guest_jni_exceptions[i].owner == jvm)
       memset(&g_guest_jni_exceptions[i], 0, sizeof g_guest_jni_exceptions[i]);
   if (g_jni_exception.owner == jvm) memset(&g_jni_exception, 0, sizeof g_jni_exception);
-  /* Avoid a JVM-sized temporary on the host stack in debug builds. */
-  memset(jvm, 0, sizeof *jvm);
   vm_init(&jvm->vm, &jvm->invoke);
   env_init(&jvm->env, &jvm->native);
   jvm_make_class(jvm, "java/lang/Class");
+}
+
+void
+jvm_init(struct jvm *jvm)
+{
+  assert(jvm);
+  memset(jvm, 0, sizeof *jvm);
+  jvm_init_zeroed(jvm);
 }
 
 /* ---- Process Application startup ---- */

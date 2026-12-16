@@ -68,7 +68,10 @@ if [ "$os" = linux ]; then
     [ -f systemd/lunaria@.service ] && cp -p systemd/lunaria@.service "$stage/systemd/"
 fi
 mkdir -p "$stage/licenses"
-cp -p src/lib/musl/COPYRIGHT "$stage/licenses/musl.txt"
+# The macOS and Windows builds fetch musl ELF ABI headers.
+if [ "$os" = macos ] || [ "$os" = windows ]; then
+    cp -p LICENSE.musl "$stage/licenses/musl.txt"
+fi
 cp -p LICENSE.unicode "$stage/licenses/unicode.txt"
 if [ "$os" = macos ]; then
     [ -s "${MAC_DEPS:-.deps}/lib/harfbuzz-LICENSE.txt" ] || err 'missing HarfBuzz license; run make macos-deps'

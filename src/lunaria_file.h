@@ -9,6 +9,7 @@
 /* Host file management: process scratch files and persistent guest links. */
 #ifndef LUNARIA_FILE_H
 #define LUNARIA_FILE_H
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -19,6 +20,19 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+/* ZIP reader shared by APK and IPA loading (apk.c). */
+struct zip;
+struct zip *luna_archive_open(const char *);
+void luna_archive_close(struct zip *);
+const char *luna_archive_name(const struct zip *, size_t);
+unsigned char *luna_archive_read(struct zip *, const char *, size_t *);
+
+/* Return true to stop before writing and read the member in memory instead. */
+typedef bool (*luna_archive_probe)(const uint8_t *first, size_t length, uint64_t total);
+enum { LUNA_ARCHIVE_BUFFER = 1 };
+int luna_archive_copy(struct zip *, const char *, FILE *, luna_archive_probe);
+
 struct luna_cookie_io {
   ptrdiff_t (*read)(void *,void *,size_t);
   ptrdiff_t (*write)(void *,const void *,size_t);

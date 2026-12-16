@@ -31,6 +31,55 @@
 
 #include "ios_host.h"
 
+/* Write a GLES framebuffer as a top-down binary RGB PPM. */
+int ios_gles_snapshot_ppm(const char *path, int w, int h, GLuint fbo)
+{
+    enum { STRIP = 64 };
+    if (w <= 0 || h <= 0 || (size_t)w > SIZE_MAX / 4 / STRIP) return -1;
+    size_t stride = (size_t)w * 4;
+    uint8_t *pixels = calloc(h < STRIP ? h : STRIP, stride);
+    if (!pixels) return -1;
+    FILE *file = fopen(path, "wb");
+    if (!file) { free(pixels); return -1; }
+
+    /* Guest row strides, skips and buffer bindings must not affect host memory. */
+    const GLenum pack[] = {GL_PACK_ALIGNMENT, GL_PACK_ROW_LENGTH, GL_PACK_SKIP_ROWS, GL_PACK_SKIP_PIXELS};
+    GLint saved[4], read_fbo, buffer, source;
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read_fbo);
+    glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &buffer);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
+    glGetIntegerv(GL_READ_BUFFER, &source);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    for (int i = 0; i < 4; ++i) {
+        glGetIntegerv(pack[i], &saved[i]);
+        glPixelStorei(pack[i], i == 0 ? 4 : 0);
+    }
+
+    int ok = source != GL_NONE && glCheckFramebufferStatus(GL_READ_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE &&
+             fprintf(file, "P6\n%d %d\n255\n", w, h) > 0;
+    while (ok && h) {
+        int rows = h < STRIP ? h : STRIP;
+        h -= rows;
+        glReadPixels(0, h, w, rows, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+        while (ok && rows) {
+            uint8_t *row = pixels + --rows * stride;
+            /* Compact RGBA to RGB in place. The write cursor never overtakes the read cursor. */
+            uint8_t *dst = row;
+            for (const uint8_t *src = row; src < row + stride; src += 4) {
+                *dst++ = src[0];
+                *dst++ = src[1];
+                *dst++ = src[2];
+            }
+            ok = fwrite(row, 3, w, file) == (size_t)w;
+        }
+    }
+    for (int i = 0; i < 4; ++i) glPixelStorei(pack[i], saved[i]);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, (GLuint)buffer);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)read_fbo);
+    free(pixels);
+    return fclose(file) == 0 && ok ? 0 : -1;
+}
+
 extern int arm_exec_host_egl_init(void);
 extern int arm_exec_host_egl_handles(void **display, void **config);
 extern bool luna_comp_submit_framebuffer(int w, int h, int swap_interval, unsigned int framebuffer, bool top_first);
@@ -323,25 +372,10 @@ static void dump_frame(const struct surface *s, int frame)
     static long every = -1;
     if (every < 0) { const char *e = getenv("LUNARIA_SCREENSHOT_EVERY"); every = e ? atol(e) : 0; }
     if (every <= 0 || frame % every) return;
-    size_t bytes = (size_t)s->width * s->height * 4;
-    uint8_t *pixels = malloc(bytes);
     const char *dir = getenv("LUNARIA_DUMP_DIR");
     char path[1024];
     snprintf(path, sizeof path, "%s/ios_%06d.ppm", dir && *dir ? dir : "/tmp", frame);
-    FILE *f = pixels ? fopen(path, "wb") : NULL;
-    if (f) {
-        GLint framebuffer;
-        glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &framebuffer);
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, s->fbo);
-        glPixelStorei(GL_PACK_ALIGNMENT, 1);
-        glReadPixels(0, 0, s->width, s->height, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)framebuffer);
-        fprintf(f, "P6\n%u %u\n255\n", s->width, s->height);
-        for (unsigned y = s->height; y--;)
-            for (unsigned x = 0; x < s->width; x++) fwrite(pixels + ((size_t)y * s->width + x) * 4, 1, 3, f);
-        fclose(f);
-    }
-    free(pixels);
+    (void)ios_gles_snapshot_ppm(path, s->width, s->height, s->fbo);
 }
 static void egl_swap_buffers(ios_reg *r)
 {

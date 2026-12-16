@@ -485,7 +485,6 @@ extern "C" {
 #include "dvm/dvm.h"
 #include "dvm/dvm_media.h"
 #include "dvm/dvm_net.h"
-#include "lib/stb_vorbis.h"
   void android_view_Display_fillMetrics(JNIEnv *e, jobject out);
 }
 #include "arm.h"
@@ -12641,9 +12640,7 @@ static uint32_t    g_svc_ring_main_pos = 0;
 /* Security/integrity workers often perform hundreds of allocator calls while
  * assembling one report.  Keep enough history that the syscall which caused
  * the report is not overwritten by that formatting work. */
-enum { SVC_TID_RING = 2048 };
-static SvcTraceEnt g_svc_ring_by_tid[THREAD_TID_MAX][SVC_TID_RING];
-static uint32_t    g_svc_ring_by_tid_pos[THREAD_TID_MAX];
+static struct svc_history g_svc_ring_by_tid[THREAD_TID_MAX];
 /* Per-SVC call counts.  A slow guest is usually a guest that leaves the JIT too
  * often, and the ring only shows the last 1024 calls — the histogram says which
  * entry points are actually worth turning into guest-side code. */
@@ -12925,11 +12922,8 @@ static void svc_ring_record(uint32_t svc, uint32_t lr, uint32_t r0,
   g_svc_ring[g_svc_ring_pos++ & 1023] = {svc, lr, r0, g_current_tid, raw, now};
   if (g_current_tid == 0)
     g_svc_ring_main[g_svc_ring_main_pos++ & 255] = {svc, lr, r0, 0, raw, now};
-  if (g_current_tid < THREAD_TID_MAX) {
-    const uint32_t t = g_current_tid;
-    g_svc_ring_by_tid[t][g_svc_ring_by_tid_pos[t]++ & (SVC_TID_RING - 1)] =
-    {svc, lr, r0, t, raw, now};
-  }
+  if (g_current_tid < THREAD_TID_MAX)
+    svc_history_push(&g_svc_ring_by_tid[g_current_tid], {svc, lr, r0, raw, now});
 }
 
 /* A tid is a slot, and slots are recycled. The per-tid ring has to start
@@ -12937,22 +12931,22 @@ static void svc_ring_record(uint32_t svc, uint32_t lr, uint32_t r0,
  * lifetimes. */
 static void svc_ring_reset_tid(uint32_t tid) {
   if (tid >= THREAD_TID_MAX || !svc_ring_enabled()) return;
-  std::memset(g_svc_ring_by_tid[tid], 0, sizeof g_svc_ring_by_tid[tid]);
-  g_svc_ring_by_tid_pos[tid] = 0;
+  svc_history_reset(&g_svc_ring_by_tid[tid]);
 }
 
 static void svc_ring_dump_tid(uint32_t tid) {
   if (tid >= THREAD_TID_MAX || !svc_ring_enabled()) return;
   fprintf(stderr, "[arm_exec] last SVCs of tid=%u (%s), oldest first:\n",
           tid, thread_name_of(tid));
-  const uint32_t pos = g_svc_ring_by_tid_pos[tid];
-  /* Times are milliseconds before the newest entry, so the bottom of the
-   * dump reads 0 and the gaps above it are the waits. */
-  const uint64_t last =
-    g_svc_ring_by_tid[tid][(pos - 1u) & (SVC_TID_RING - 1)].ns;
+  const struct svc_history *history = &g_svc_ring_by_tid[tid];
+  const uint64_t end = history->written;
+  if (!end) return;
+  const uint64_t begin = end > SVC_HISTORY_SIZE ? end - SVC_HISTORY_SIZE : 0;
+  /* Report times relative to the newest entry. */
+  const uint64_t last = svc_history_at(history, end - 1)->ns;
   unsigned shown = 0;
-  for (uint32_t i = 0; i < SVC_TID_RING; ++i) {
-    const SvcTraceEnt &e = g_svc_ring_by_tid[tid][(pos + i) & (SVC_TID_RING - 1)];
+  for (uint64_t i = begin; i < end; ++i) {
+    const struct svc_event &e = *svc_history_at(history, i);
     if (!e.svc && !e.lr && !e.raw) continue;
     /* Allocation mechanics drown the Android-facing observations this
      * diagnostic exists to expose.  They remain in the ring and global
@@ -33393,7 +33387,7 @@ enum : uint8_t {
   SVCF_GL       = 1u << 1,  /* binds GL: pins the thread to the pump       */
   SVCF_WAIT     = 1u << 2,  /* blocks: feeds the A64 slice heuristic      */
   SVCF_A64_HOOK = 1u << 3,  /* host version of a guest function (UE hooks,
-                               * stb_vorbis), handled before the dispatcher */
+                               * cats_vorbis), handled before the dispatcher */
   SVCF_RET_F32  = 1u << 4,  /* kMath* float bank: result in s0 and x0     */
   SVCF_RET_F64  = 1u << 5,  /* kMath* double bank: result in d0 and x0    */
 };
@@ -73117,22 +73111,16 @@ static constexpr uint32_t TRAMP64_RET = 0xD65F03C0u;
 static const bool g_svc_time = LUNARIA_ENV("LUNARIA_SVC_TIME") != nullptr;
 static std::atomic<uint64_t> g_svc_ns{0}, g_svc_lock_ns{0}, g_svc_count{0};
 
+#include "thirdparty/cats_vorbis.h"
+
 extern "C" int arm_exec_vorbis_decode(const unsigned char *data, size_t len,
-                                      int *channels, int *rate, short **pcm,
-                                      size_t *frames) {
-  if (!data || len < 4 || len > INT32_MAX || memcmp(data, "OggS", 4)) return 0;
-  const int n = stb_vorbis_decode_memory(data, (int)len, channels, rate, pcm);
-  if (n <= 0 || !*pcm || *channels < 1 || *channels > 8) {
-    free(*pcm);
-    *pcm = nullptr;
-    return 0;
-  }
-  *frames = (size_t)n;
-  return 1;
+                                      int *channels, int *rate, short **pcm, size_t *frames) {
+  return cats_vorbis_decode_s16_ogg(data, len, INT32_MAX, CATS_VORBIS_NATIVE_ORDER,
+                                    pcm, frames, channels, rate) == CATS_OK;
 }
 
-/* Host Ogg Vorbis decode (stb_vorbis.c) for FVorbisAudioInfo — see
- * SVC_STB_VORBIS_INFO / SVC_STB_VORBIS_READ in arm.h for the design (an
+/* Host Ogg Vorbis decode (cats_vorbis.h) for FVorbisAudioInfo — see
+ * SVC_STB_VORBIS_INFO / SVC_STB_VORBIS_READ in svc_ids.h for the design (an
  * independent host decoder over the same compressed bytes, never touching
  * the guest object's own fields).  Keyed by the guest `this` pointer;
  * FVorbisAudioInfo instances are reused across sounds, so a second
@@ -73141,14 +73129,14 @@ extern "C" int arm_exec_vorbis_decode(const unsigned char *data, size_t len,
  * whichever engine hit the detour, SVC_STB_VORBIS_READ from whichever engine
  * hit the (possibly different) reader thread — never the execution lock's
  * job, since this state is this bridge's alone. */
-struct StbVorbisDecoder {
-  stb_vorbis *v = nullptr;
+struct VorbisDecoder {
+  cats_vorbis_stream *v = nullptr;
   int channels = 0;
 };
-static std::mutex g_stbv_mu;
-static std::unordered_map<uint64_t, StbVorbisDecoder> g_stbv_by_this;
+static std::mutex g_vorbis_mu;
+static std::unordered_map<uint64_t, VorbisDecoder> g_vorbis_by_this;
 
-static void stbv_on_read_compressed_info(ArmExecCtx &ctx, uint64_t this_va,
+static void vorbis_on_read_compressed_info(ArmExecCtx &ctx, uint64_t this_va,
     uint64_t src_va, uint32_t buf_size) {
   if (!this_va || !src_va || !buf_size) return;
   const unsigned char *src = nullptr;
@@ -73162,26 +73150,25 @@ static void stbv_on_read_compressed_info(ArmExecCtx &ctx, uint64_t this_va,
     else
       src = (const unsigned char *)src_va; /* mmap arena: guest VA == host VA */
   }
-  int error = 0;
-  stb_vorbis *v = stb_vorbis_open_memory(src, (int)buf_size, &error, nullptr);
-  std::lock_guard<std::mutex> lk(g_stbv_mu);
-  auto it = g_stbv_by_this.find(this_va);
-  if (it != g_stbv_by_this.end()) {
-    if (it->second.v) stb_vorbis_close(it->second.v);
-    g_stbv_by_this.erase(it);
+  auto *v = cats_vorbis_stream_open(src, buf_size, nullptr);
+  std::lock_guard<std::mutex> lk(g_vorbis_mu);
+  auto it = g_vorbis_by_this.find(this_va);
+  if (it != g_vorbis_by_this.end()) {
+    if (it->second.v) cats_vorbis_stream_close(it->second.v);
+    g_vorbis_by_this.erase(it);
   }
   if (!v) {
     static int nfail = 0;
     if (nfail++ < 16)
-      fprintf(stderr, "[vorbis] stb_vorbis_open_memory failed: error=%d "
-                      "this=0x%llx size=%u\n", error,
+      fprintf(stderr, "[vorbis] open failed: "
+                      "this=0x%llx size=%u\n",
               (unsigned long long)this_va, buf_size);
     return;
   }
-  StbVorbisDecoder d;
+  VorbisDecoder d;
   d.v = v;
-  d.channels = stb_vorbis_get_info(v).channels;
-  g_stbv_by_this[this_va] = d;
+  d.channels = (int)v->ch;
+  g_vorbis_by_this[this_va] = d;
   static int nok = 0;
   if (nok++ < 16)
     fprintf(stderr, "[vorbis] host decoder ready this=0x%llx size=%u "
@@ -74269,12 +74256,11 @@ template <class J> static void a64_trace_abort_entry(const char *site, J &jit) {
   backtrace_symbols_fd(frames, n, 2);
 #endif
 }
-/* ---- the guest's queued GL calls (lib/gl_batch.h, guest.c) ---------------
+/* ---- the guest's queued GL calls (lib/guest.c) ---------------
  *
  * Every call into the host starts by replaying what this thread queued, in the
  * order it was queued, so a draw or a query sees every earlier state change as
  * if each had trapped.  A replay is the same dispatch the trap would have run. */
-#include "lib/gl_batch.h"
 
 static const char *const g_glq_names[] = {
 #define LUN_X(n, a) #n,
@@ -77152,7 +77138,7 @@ public:
      * still fills FSoundQualityInfo and its private decoder state. */
     if (svc_no == SVC_STB_VORBIS_INFO) {
       const uint32_t site = a64_canon_va(jit64->GetPC() - 4u);
-      stbv_on_read_compressed_info(*ctx, jit64->GetRegister(0),
+      vorbis_on_read_compressed_info(*ctx, jit64->GetRegister(0),
                                    jit64->GetRegister(1),
                                    (uint32_t)jit64->GetRegister(2));
       auto rs = g_ue_replace_resume.find(site);
@@ -77167,7 +77153,7 @@ public:
       return;
     }
 
-    /* Host Ogg Vorbis decode via stb_vorbis — see SVC_STB_VORBIS_READ in
+    /* Host Ogg Vorbis decode via cats_vorbis — see SVC_STB_VORBIS_READ in
      * arm.h.  FVorbisAudioInfo::ReadCompressedData/StreamCompressedData
      * share one signature: (uint8* Destination, bool bLooping,
      * uint32 BufferSize), fill Destination with 16-bit PCM and answer
@@ -77182,10 +77168,10 @@ public:
       const uint32_t want    = (uint32_t)jit64->GetRegister(3);
       bool finished = true;
       uint8_t *dst = dst_va ? (uint8_t *)ctx->mem.ptr((GuestVA)dst_va) : nullptr;
-      std::unique_lock<std::mutex> lk(g_stbv_mu);
-      auto it = g_stbv_by_this.find(this_va);
-      StbVorbisDecoder *d =
-        it != g_stbv_by_this.end() && it->second.v ? &it->second : nullptr;
+      std::unique_lock<std::mutex> lk(g_vorbis_mu);
+      auto it = g_vorbis_by_this.find(this_va);
+      VorbisDecoder *d =
+        it != g_vorbis_by_this.end() && it->second.v ? &it->second : nullptr;
       if (!d || !dst || !want) {
         lk.unlock();
         auto rs = g_ue_replace_resume.find(site);
@@ -77205,32 +77191,15 @@ public:
         return;
       }
       {
-        const int channels = d->channels > 0 ? d->channels : 1;
-        uint32_t filled = 0;
-        const uint32_t want_shorts = want / 2u;
-        int guard = 0; /* a stream shorter than one BufferSize must not loop forever */
-        while (filled < want_shorts && guard++ < 4) {
-          const int got = stb_vorbis_get_samples_short_interleaved(
-                            d->v, channels, (short *)(dst + filled * 2u),
-                            (int)(want_shorts - filled));
-          if (got <= 0) {
-            if (!looping) break;
-            stb_vorbis_seek_start(d->v);
-            continue;
-          }
-          filled += (uint32_t)got * (uint32_t)channels;
-        }
-        if (filled < want_shorts)
-          memset(dst + filled * 2u, 0, (want_shorts - filled) * 2u);
-        /* "Finished" is only meaningful for a non-looping sound that
-         * could not fill the request — a looping one never ends. */
-        finished = !looping && (filled < want_shorts);
+        const unsigned flags = CATS_VORBIS_NATIVE_ORDER | (looping ? CATS_VORBIS_LOOP : 0);
+        const uint32_t filled = (uint32_t)cats_vorbis_stream_read_s16_bytes(d->v, dst, want, flags);
+        finished = !looping && filled < want;
         static int nlog = 0;
         if (nlog++ < 16)
           fprintf(stderr, "[vorbis] read this=0x%llx want=%u got=%u%s "
                           "looping=%d finished=%d\n",
-                  (unsigned long long)this_va, want, filled * 2u,
-                  filled < want_shorts ? " (short — padded with silence)" : "",
+                  (unsigned long long)this_va, want, filled,
+                  filled < want ? " (short — padded with silence)" : "",
                   (int)looping, (int)finished);
       }
       jit64->SetRegister(0, finished ? 1u : 0u);
@@ -77248,7 +77217,7 @@ a64_hooks_done:
        * right after this, unmodified.  This is the one label the SVC
        * dispatcher itself acts on instead of only logging. */
       if (g_detour_names[n] && luna_streq(g_detour_names[n], "stb_vorbis_open_info"))
-        stbv_on_read_compressed_info(*ctx, jit64->GetRegister(0),
+        vorbis_on_read_compressed_info(*ctx, jit64->GetRegister(0),
                                      jit64->GetRegister(1),
                                      (uint32_t)jit64->GetRegister(2));
       a64_detour_log(*ctx, *jit64, n);
@@ -84242,9 +84211,7 @@ static bool dvm_call_guest_native(const char *klass, const char *method,
    * hundreds of unrelated UE calls made earlier on the same DVM worker. */
   if (luna_streq(klass, "nmss/app/NmssSa") && luna_streq(method, "nmssNativeRun") &&
       g_current_tid < THREAD_TID_MAX) {
-    memset(g_svc_ring_by_tid[g_current_tid], 0,
-           sizeof g_svc_ring_by_tid[g_current_tid]);
-    g_svc_ring_by_tid_pos[g_current_tid] = 0;
+    svc_ring_reset_tid(g_current_tid);
     fprintf(stderr, "[detect] syscall window begins at nmssNativeRun tid=%u\n",
             g_current_tid);
     if (nargs > 0 && args[0].l) {

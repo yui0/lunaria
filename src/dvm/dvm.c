@@ -4677,7 +4677,8 @@ exception:
 #undef REQ
 #undef THROW_AND_DISPATCH
 }
-static _Thread_local struct dvm_method *g_builtin_method;
+static _Thread_local struct dvm_method *g_builtin_method
+    __attribute__((tls_model("global-dynamic")));
 
 static bool annotation_value_to_dvm(struct dvm *vm, struct dex_file *dex,
                                     const struct dex_value *value,
@@ -4993,7 +4994,9 @@ bool dvm__monitor_state(struct dvm *vm, dvm_ref ref, bool current,
   return !current || o->monitor_owner == monitor_thread_token(vm);
 }
 
-struct dvm_method *dvm__builtin_method(void) {
+/* noinline: under -flto, inlining this TLS read into other TUs makes GCC (x86_64 cross)
+ * ICE with "'%&' used without any local dynamic TLS references". */
+__attribute__((noinline)) struct dvm_method *dvm__builtin_method(void) {
   return g_builtin_method;
 }
 

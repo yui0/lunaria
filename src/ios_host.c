@@ -229,16 +229,52 @@ struct host_symbol {
     host_fn fn;
 };
 
-static struct {
-    char *name;
+struct host_slot {
+    const char *name;
     host_fn fn;
     ios_va address;
-    int data;
+    void *host;                     /* host library function for a passthrough import */
     uint32_t native;
-    unsigned next_native;
-    void *host;                     /* a C library function of this machine that serves the import as it is */
-} slots[MAX_SYMBOLS];
+    uint16_t next;
+    uint8_t data, native_stub;
+};
+static struct host_slot slots[MAX_SYMBOLS];
 static unsigned slot_count;
+_Static_assert(MAX_SYMBOLS <= UINT16_MAX, "slot links store index + 1");
+enum { SYMBOL_BUCKETS = 2048 };
+static uint16_t slot_heads[SYMBOL_BUCKETS];
+
+static unsigned symbol_bucket(const char *name)
+{
+    uint32_t hash = 5381;
+    while (*name) hash = hash * 33 + (uint8_t)*name++;
+    return (hash ^ (hash >> 16)) & (SYMBOL_BUCKETS - 1);
+}
+
+/* A native stub may share its name with an import. Ordinary lookups keep
+ * the earliest registration, while native calls only use explicit stubs. */
+static const struct host_slot *slot_find(const char *name, int native_only)
+{
+    const struct host_slot *found = NULL;
+    for (unsigned link = slot_heads[symbol_bucket(name)]; link;) {
+        const struct host_slot *slot = &slots[link - 1];
+        if ((!native_only || slot->native_stub) && !strcmp(slot->name, name)) found = slot;
+        link = slot->next;
+    }
+    return found;
+}
+
+static unsigned slot_add(const char *name, int native_stub)
+{
+    unsigned n = slot_count++;
+    uint16_t *head = &slot_heads[symbol_bucket(name)];
+    slots[n].name = name;
+    slots[n].native_stub = native_stub;
+    slots[n].next = *head;
+    *head = n + 1;
+    return n;
+}
+
 static uint32_t data_top = DATA_BASE;
 static int mapped;
 
@@ -671,91 +707,101 @@ void ios_host_set_object_formatter(int (*fn)(ios_va, char *, size_t)) { object_f
 static int guest_format(char *out, size_t cap, const char *fmt, struct va *a)
 {
     size_t n = 0;
-    char *tmp = NULL;
-    size_t total = 0;
-#define EMIT(buf, len) do { size_t l_ = (len); \
-        if (n < cap) memcpy(out + n, (buf), l_ < cap - n ? l_ : cap - n); n += l_; } while (0)
-    for (; *fmt; fmt++) {
-        if (*fmt != '%') { EMIT(fmt, 1); continue; }
-        char spec[32];
-        unsigned k = 0;
-        spec[k++] = *fmt++;
-        int longs = 0, star;
-        while (*fmt && strchr("-+ #0", *fmt) && k < 24) spec[k++] = *fmt++;
-        for (star = 0; star < 2; star++) {
-            if (*fmt == '*') {
-                k += (unsigned)snprintf(spec + k, 8, "%d", (int)va_word(a));
-                fmt++;
-            } else while (*fmt >= '0' && *fmt <= '9' && k < 24) spec[k++] = *fmt++;
-            if (star == 0 && *fmt == '.') spec[k++] = *fmt++; else break;
+    while (*fmt) {
+        size_t room = n < cap ? cap - n : 0;
+        char *dst = room ? out + n : NULL;
+        if (*fmt != '%') {
+            size_t run = strcspn(fmt, "%");
+            if (room) memcpy(dst, fmt, run < room ? run : room - 1);
+            n += run;
+            fmt += run;
+            continue;
         }
-        while (*fmt && strchr("hlqjzt", *fmt)) { if (*fmt == 'l' || *fmt == 'q' || *fmt == 'j') longs++; fmt++; }
-        char c = *fmt;
-        if (!c) break;
-        char buf[512];
-        int len = 0;
-        if (c == '%') { EMIT("%", 1); continue; }
-        if (strchr("di", c)) {
-            spec[k++] = 'l'; spec[k++] = 'l'; spec[k++] = c; spec[k] = 0;
-            long long v = longs ? (long long)va_dword(a) : (long long)(int32_t)va_word(a);
-            len = snprintf(buf, sizeof buf, spec, v);
+
+        /* Leave room for two expanded int arguments and the "ll" suffix. */
+        char spec[64] = "%";
+        unsigned k = 1;
+        ++fmt;
+        while (*fmt && strchr("-+ #0", *fmt) && k < 24) spec[k++] = *fmt++;
+        for (int precision = 0; precision < 2; ++precision) {
+            if (*fmt == '*') {
+                int value = (int)va_word(a);
+                if (precision && value < 0) --k; /* omit the decimal point */
+                else k += (unsigned)snprintf(spec + k, sizeof spec - k, "%d", value);
+                ++fmt;
+            } else {
+                while (*fmt >= '0' && *fmt <= '9' && k < 48) spec[k++] = *fmt++;
+            }
+            if (precision || *fmt != '.') break;
+            spec[k++] = *fmt++;
+        }
+        int longs = 0;
+        while (*fmt && strchr("hlqjzt", *fmt)) {
+            if (*fmt == 'l' || *fmt == 'q' || *fmt == 'j') ++longs;
+            ++fmt;
+        }
+        if (!*fmt) break;
+        char c = *fmt++;
+        if (strchr("diuxXo", c)) {
+            spec[k++] = 'l';
+            spec[k++] = 'l';
+        }
+        spec[k++] = c;
+        spec[k] = 0;
+        int len;
+        if (c == 'd' || c == 'i') {
+            long long v = longs ? (long long)va_dword(a) : (int32_t)va_word(a);
+            len = snprintf(dst, room, spec, v);
         } else if (strchr("uxXo", c)) {
-            spec[k++] = 'l'; spec[k++] = 'l'; spec[k++] = c; spec[k] = 0;
             unsigned long long v = longs ? va_dword(a) : va_word(a);
-            len = snprintf(buf, sizeof buf, spec, v);
+            len = snprintf(dst, room, spec, v);
         } else if (strchr("fFeEgGaA", c)) {
-            spec[k++] = c; spec[k] = 0;
             uint64_t bits = va_dword(a);
             double d;
-            memcpy(&d, &bits, 8);
-            len = snprintf(buf, sizeof buf, spec, d);
-        } else if (c == 'c') {
-            buf[0] = (char)va_word(a); len = 1;
+            memcpy(&d, &bits, sizeof d);
+            len = snprintf(dst, room, spec, d);
         } else if (c == 'p') {
-            len = snprintf(buf, sizeof buf, "0x%llx", (unsigned long long)va_word(a));
+            len = snprintf(dst, room, "0x%llx", (unsigned long long)va_word(a));
         } else if (c == 's') {
             ios_va sv = va_word(a);
-            spec[k++] = 's'; spec[k] = 0;
             const char *str = sv ? gp(sv) : "(null)";
-            size_t need = strlen(str) + 64;
-            if (need > total) { tmp = realloc(tmp, need); total = need; }
-            len = snprintf(tmp, total, spec, str);
-            EMIT(tmp, (size_t)len);
-            continue;
+            if (k == 2) {
+                size_t size = strlen(str);
+                if (room) memcpy(dst, str, size < room ? size : room - 1);
+                n += size;
+                continue;
+            }
+            len = snprintf(dst, room, spec, str);
         } else if (c == '@') {
-{
             ios_va obj = va_word(a);
-            len = object_formatter ? object_formatter(obj, buf, sizeof buf) : snprintf(buf, sizeof buf, "<object %#llx>", (unsigned long long)obj);
-            if (len >= (int)sizeof buf) len = (int)sizeof buf - 1;
-        }
+            len = object_formatter ? object_formatter(obj, dst, room)
+                                   : snprintf(dst, room, "<object %#llx>", (unsigned long long)obj);
         } else {
-            buf[0] = '%'; buf[1] = c; len = 2;
+            if (c == 'c') c = (char)va_word(a);
+            else if (c != '%') {
+                if (room > 1) *dst++ = '%';
+                if (room) --room;
+                ++n;
+            }
+            if (room > 1) *dst = c;
+            len = 1;
         }
-        EMIT(buf, (size_t)len);
+        if (len < 0) break;
+        n += (size_t)len;
     }
-    free(tmp);
     if (cap) out[n < cap ? n : cap - 1] = 0;
-    return (int)n;
-#undef EMIT
+    return n > INT32_MAX ? INT32_MAX : (int)n;
 }
 
-/* Format into guest memory; returns the length the full output needs. */
+/* Stage the result so overlapping guest arguments and failed oversized
+ * writes leave the input intact. sprintf's sentinel cap is not a size. */
 static int format_to_guest(ios_va dst, ios_va cap, const char *fmt, struct va *a)
 {
-    size_t size = cap ? cap : 1;
-    char *tmp = malloc(size < 4096 ? 4096 : size);
-    char *buf = tmp;
-    int n = guest_format(buf, 4096, fmt, a);
-    if (n >= 4096) { /* re-run with a big enough buffer */
-        free(tmp);
-        return -1;
-    }
-    if (cap) {
-        ios_va copy = (ios_va)n < cap - 1 ? (ios_va)n : cap - 1;
-        memcpy(gp(dst), buf, copy);
-        ((char *)gp(dst))[copy] = 0;
-    }
-    free(tmp);
+    char buf[4096];
+    size_t room = cap < sizeof buf ? (size_t)cap : sizeof buf;
+    int n = guest_format(buf, room, fmt, a);
+    if (n >= (int)sizeof buf) return -1;
+    if (room) memcpy(gp(dst), buf, (size_t)n < room ? (size_t)n + 1 : room);
     return n;
 }
 
@@ -763,7 +809,7 @@ static void sprintf_common(ios_reg *r, ios_va dst, ios_va cap, ios_va fmt, struc
 {
     int n = format_to_guest(dst, cap, gp(fmt), &a);
     if (n < 0) n = 0;
-    if (getenv("LUNARIA_TRACE_IOS_FORMAT")) fprintf(stderr, "[format] \"%s\" -> \"%s\"\n", (char *)gp(fmt), (char *)gp(dst));
+    if (cap && getenv("LUNARIA_TRACE_IOS_FORMAT")) fprintf(stderr, "[format] \"%s\" -> \"%s\"\n", (char *)gp(fmt), (char *)gp(dst));
     r[0] = (ios_va)n;
 }
 static void h_snprintf(ios_reg *r)
@@ -2512,8 +2558,8 @@ static void h_NSGetEnviron(ios_reg *r)
 
 static ios_va slot_address_of(const char *name)
 {
-    for (unsigned i = 0; i < slot_count; i++) if (slots[i].name && !strcmp(slots[i].name, name)) return slots[i].address;
-    return 0;
+    const struct host_slot *slot = slot_find(name, 0);
+    return slot ? slot->address : 0;
 }
 /* ---- std::ostream: output goes to the host's stdout/stderr ------------------------------------------------- */
 static FILE *ostream_file(ios_va stream) { return stream == slot_address_of("__ZNSt3__14cerrE") ? stderr : stdout; }
@@ -3006,26 +3052,53 @@ static int is_data_symbol(const char *s)
 }
 
 /* Extra C functions registered by other host modules (Foundation, UIKit, ...). */
-static struct { const char *name; host_fn fn; } *extra;
+struct extra_symbol {
+    const char *name;
+    host_fn fn;
+    size_t next;
+};
+static struct extra_symbol *extra;
 static size_t extra_count, extra_cap;
+static size_t extra_heads[SYMBOL_BUCKETS];
+
 void ios_host_add_functions(const char *const *names, const void *fns, size_t count)
 {
     const host_fn *f = fns;
-    for (size_t i = 0; i < count; i++) {
-        if (extra_count == extra_cap) {
-            extra_cap = extra_cap ? extra_cap * 2 : 64;
-            extra = realloc(extra, extra_cap * sizeof *extra);
-        }
-        extra[extra_count].name = names[i];
-        extra[extra_count++].fn = f[i];
+    if (count > SIZE_MAX / sizeof *extra - extra_count) return;
+    if (extra_count + count > extra_cap) {
+        size_t cap = extra_count + count;
+        if (cap < extra_cap + extra_cap / 2) cap = extra_cap + extra_cap / 2;
+        if (cap > SIZE_MAX / sizeof *extra) return;
+        struct extra_symbol *grown = realloc(extra, cap * sizeof *extra);
+        if (!grown) return;
+        extra = grown;
+        extra_cap = cap;
     }
+    for (size_t i = 0; i < count; ++i) {
+        size_t *head = &extra_heads[symbol_bucket(names[i])];
+        extra[extra_count] = (struct extra_symbol){names[i], f[i], *head};
+        *head = ++extra_count;
+    }
+}
+
+/* ARM64 overrides use the last registration. ARMv7 keeps the first. */
+static const struct extra_symbol *extra_find(const char *name, int latest)
+{
+    const struct extra_symbol *found = NULL;
+    for (size_t link = extra_heads[symbol_bucket(name)]; link; link = extra[link - 1].next) {
+        const struct extra_symbol *entry = &extra[link - 1];
+        if (strcmp(entry->name, name)) continue;
+        if (!found || entry->fn) found = entry;
+        if (latest) break;
+    }
+    return found;
 }
 
 /* dlsym: only symbols this host really implements resolve; the rest are absent, as an optional API would be. */
 static int has_handler(const char *name)
 {
     for (size_t i = 0; i < sizeof table / sizeof *table; i++) if (!strcmp(table[i].name, name)) return 1;
-    for (size_t i = 0; i < extra_count; i++) if (!strcmp(extra[i].name, name)) return 1;
+    if (extra_find(name, 1)) return 1;
     return ios_objc_function(name) != NULL || !strncmp(name, "_gl", 3);
 }
 static void dump_slots(void)
@@ -3234,11 +3307,15 @@ int ios_host_resolve(const char *name, ios_va *address)
 {
     static int registered;
     if (!registered && getenv("LUNARIA_TRACE_IOS_SLOTS")) { registered = 1; atexit(dump_slots); }
-    for (unsigned i = 0; i < slot_count; i++)
-        if (!strcmp(slots[i].name, name)) { *address = slots[i].address; return 1; }
+    const struct host_slot *slot = slot_find(name, 0);
+    if (slot) { *address = slot->address; return 1; }
     if ((!ios_guest64 && map_regions()) || slot_count >= MAX_SYMBOLS) return 0;
-    unsigned n = slot_count++;
-    slots[n].name = strdup(name);
+    const struct extra_symbol *entry = extra_find(name, ios_guest64);
+    /* Registered names already have process lifetime. Other names may
+     * point into a temporary guest string or the loader's scratch buffer. */
+    const char *stable = entry ? entry->name : strdup(name);
+    if (!stable) return 0;
+    unsigned n = slot_add(stable, 0);
     int number;
     if (ios_guest64 && kernel_call_number(name, &number)) {
         slots[n].address = kernel_stub(number);
@@ -3247,13 +3324,14 @@ int ios_host_resolve(const char *name, ios_va *address)
         *address = slots[n].address;
         return 1;
     }
-    for (size_t i = 0; ios_guest64 && i < extra_count; i++)
-        if (!strcmp(extra[i].name, name)) slots[n].fn = extra[i].fn;
+    if (ios_guest64 && entry) slots[n].fn = entry->fn;
     for (size_t i = 0; !slots[n].fn && i < sizeof table / sizeof *table; i++)
         if (!strcmp(table[i].name, name)) slots[n].fn = table[i].fn;
     if (!slots[n].fn) slots[n].fn = ios_objc_function(name);
-    for (size_t i = 0; !slots[n].fn && i < extra_count; i++)
-        if (!strcmp(extra[i].name, name)) slots[n].fn = extra[i].fn;
+    if (!slots[n].fn && entry) {
+        if (ios_guest64 && !entry->fn) entry = extra_find(name, 0);
+        slots[n].fn = entry->fn;
+    }
     if (!slots[n].fn) slots[n].host = passthrough_symbol(name);
     if (luna_streq(name, "___CFConstantStringClassReference") || luna_streq(name, "__NSConcreteStackBlock") ||
         luna_streq(name, "__NSConcreteGlobalBlock")) {
@@ -3368,8 +3446,7 @@ ios_va ios_host_make_stub(host_fn fn)
     for (unsigned i = 0; i < slot_count; i++)
         if (slots[i].fn == fn && !slots[i].data) return slots[i].address;
     if ((!ios_guest64 && map_regions()) || slot_count >= MAX_SYMBOLS) return 0;
-    unsigned n = slot_count++;
-    slots[n].name = strdup("<imp>");
+    unsigned n = slot_add("<imp>", 0);
     slots[n].fn = fn;
     slots[n].address = slot_stub(n, 0);
     return slots[n].address;
@@ -3471,16 +3548,13 @@ int ios_host_svc64(uint64_t *x)
 /* A stub that traps into emulator service `svc` (for a host method that hands over to it). */
 ios_va ios_host_native_stub(const char *symbol)
 {
-    static unsigned head;
-    for (unsigned link = head; link; link = slots[link - 1].next_native) {
-        if (!strcmp(slots[link - 1].name, symbol)) return slots[link - 1].address;
-    }
+    const struct host_slot *slot = slot_find(symbol, 1);
+    if (slot) return slot->address;
     ios_va svc = arm_exec_svc_for_symbol(symbol);
     if (svc == UINT32_MAX || map_regions() || slot_count >= MAX_SYMBOLS) return 0;
-    unsigned n = slot_count++;
-    slots[n].next_native = head;
-    head = n + 1;
-    slots[n].name = strdup(symbol);
+    char *copy = strdup(symbol);
+    if (!copy) return 0;
+    unsigned n = slot_add(copy, 1);
     slots[n].native = IOS_NATIVE_SVC + svc;
     slots[n].address = STUB_BASE + 8 * n;
     ios_wr32(slots[n].address, 0xef000000u | slots[n].native);

@@ -22,6 +22,7 @@ int ios_host_resolve(const char *symbol, ios_va *address);
 /* Run the stub's handler on the guest registers; nonzero stops the process. */
 int ios_host_svc(uint32_t immediate, uint32_t *regs);
 void ios_host64_init(void);
+int ios_gles_snapshot_ppm(const char *path, int w, int h, unsigned int fbo);
 void ios_gles_init(void);                      /* OpenGL ES and EGL on the host's GL (ios_gles.c) */
 int ios_gles_owns(const char *symbol);         /* whether the host serves this GL or EGL import in place of the guest's */                   /* register the handlers only a 64-bit guest needs */
 int ios_host_svc64(uint64_t *x);               /* x17 = slot; returns 0 to resume, -1 to stop */

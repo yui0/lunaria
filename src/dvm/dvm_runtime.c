@@ -1051,21 +1051,20 @@ static bool s_init_hibyte(struct dvm *vm, dvm_ref self,
   RETV();
 }
 
+static unsigned utf8_sequence_width(unsigned char c)
+{
+  return c < 0x80 ? 1 : (c & 0xe0) == 0xc0 ? 2 : (c & 0xf0) == 0xe0 ? 3 : 4;
+}
+
 static int32_t s_utf16_len(const char *s, size_t len)
 {
-  int32_t n = 0;
-  for (size_t i = 0; i < len; ) {
-    unsigned char c = (unsigned char)s[i];
-    if (c < 0x80) i += 1;
-    else if ((c & 0xe0) == 0xc0) i += 2;
-    else if ((c & 0xf0) == 0xe0) i += 3;
-    else {
-      i += 4;
-      ++n;
-    }
-    ++n;
+  int32_t units = 0;
+  for (size_t i = 0; i < len;) {
+    unsigned width = utf8_sequence_width(s[i]);
+    i += width;
+    units += width == 4 ? 2 : 1;
   }
-  return n;
+  return units;
 }
 
 static bool s_length(struct dvm *vm, dvm_ref self, const union dvm_value *args,
@@ -1084,27 +1083,7 @@ static bool s_length(struct dvm *vm, dvm_ref self, const union dvm_value *args,
     if (!string_index(vm, o)) return false;
     RETI((int32_t)o->string_length);
   }
-  int32_t n = 0;
-  for (size_t i = 0; i < len; ) {
-    unsigned char c = (unsigned char)s[i];
-    if (c < 0x80) {
-      ++i;
-      ++n;
-    }
-    else if ((c & 0xe0) == 0xc0) {
-      i += 2;
-      ++n;
-    }
-    else if ((c & 0xf0) == 0xe0) {
-      i += 3;
-      ++n;
-    }
-    else {
-      i += 4;
-      n += 2;
-    }
-  }
-  RETI(n);
+  RETI(s_utf16_len(s, len));
 }
 
 /* Byte offset of UTF-16 index `idx` within `len` bytes. */
@@ -1113,15 +1092,9 @@ static size_t utf16_to_byte_n(const char *s, size_t len, int32_t idx)
   size_t i = 0;
   int32_t n = 0;
   while (i < len && n < idx) {
-    unsigned char c = (unsigned char)s[i];
-    if (c < 0x80) ++i;
-    else if ((c & 0xe0) == 0xc0) i += 2;
-    else if ((c & 0xf0) == 0xe0) i += 3;
-    else {
-      i += 4;
-      ++n;
-    }
-    ++n;
+    unsigned width = utf8_sequence_width(s[i]);
+    i += width;
+    n += width == 4 ? 2 : 1;
   }
   return i < len ? i : len;
 }
@@ -2669,14 +2642,7 @@ static bool sb_lastIndexOf(struct dvm *vm, dvm_ref self,
   int32_t from = nargs > 1 ? ARG(1).i : INT32_MAX;
   if (from < 0) RETI(-1);
   if (!nl) {
-    int32_t length = 0;
-    for (size_t i = 0; i < len;) {
-      unsigned char ch = (unsigned char)s[i];
-      size_t width = ch < 0x80 ? 1 : (ch & 0xe0) == 0xc0 ? 2 :
-                     (ch & 0xf0) == 0xe0 ? 3 : 4;
-      i += width;
-      length += width == 4 ? 2 : 1;
-    }
+    int32_t length = s_utf16_len(s, len);
     RETI(from < length ? from : length);
   }
   /* Lone surrogate needles can match either half of a supplementary
@@ -2700,9 +2666,7 @@ static bool sb_lastIndexOf(struct dvm *vm, dvm_ref self,
   for (size_t i = 0; i <= len && units <= from;) {
     if (nl <= len - i && !memcmp(s + i, needle, nl)) best = units;
     if (i == len) break;
-    unsigned char ch = (unsigned char)s[i];
-    size_t width = ch < 0x80 ? 1 : (ch & 0xe0) == 0xc0 ? 2 :
-                   (ch & 0xf0) == 0xe0 ? 3 : 4;
+    unsigned width = utf8_sequence_width(s[i]);
     i += width;
     units += width == 4 ? 2 : 1;
   }
@@ -2883,29 +2847,51 @@ static bool sb_setLength(struct dvm *vm, dvm_ref self, const union dvm_value *ar
     return false;
   }
   if (!o) RETV();
-  /* n is in UTF-16 units.  Shorter truncates at that character; longer pads
-   * with U+0000, as AbstractStringBuilder.setLength does. */
-  union dvm_value cur = { 0 };
-  if (!sb_length(vm, self, NULL, 0, &cur)) return false;
-  if (n <= cur.i) {
-    if (o->utf8) {
-      size_t b = utf16_to_byte_n(o->utf8, o->utf8_len, n);
-      uint16_t high, low;
-      if (n > 0 && n < cur.i &&
-          utf16_unit_at(o->utf8,o->utf8_len,n-1,&high) && high>=0xd800 && high<=0xdbff &&
-          utf16_unit_at(o->utf8,o->utf8_len,n,&low) && low>=0xdc00 && low<=0xdfff) {
-        b-=4;
-        b+=utf8_put_unit(o->utf8+b,high);
-      }
-      o->utf8[b] = '\0';
-      o->utf8_len = (uint32_t)b;
+  /* Stop at the requested UTF-16 boundary, including inside a pair. */
+  size_t len = o->utf8 ? o->utf8_len : 0;
+  size_t i = 0;
+  while (i < len && n > 0) {
+    unsigned width = utf8_sequence_width(o->utf8[i]);
+    if (width > len - i) width = len - i;
+    if (width == 4 && n == 1) {
+      uint16_t high;
+      if (utf16_unit_at(o->utf8 + i, width, 0, &high) &&
+          high >= 0xd800 && high <= 0xdbff)
+        i += utf8_put_unit(o->utf8 + i, high);
+      else
+        i += width;
+      n = 0;
+      break;
     }
-  } else {
-    static const char zeros[64];
-    for (int32_t k = n - cur.i; k > 0; k -= 64)
-      sb_append(vm, self, zeros, (size_t)(k < 64 ? k : 64));
+    i += width;
+    n -= width == 4 ? 2 : 1;
   }
+  if (n > 0) {
+    if ((size_t)n >= UINT32_MAX - i) {
+      dvm__throw(vm, "java/lang/OutOfMemoryError", "builder capacity");
+      return false;
+    }
+    if (!sb_reserve(vm, o, i + n)) return false;
+    /* Keep freshly extended text in cache even for multi-MiB builders. */
+    while (n > 0) {
+      int32_t chunk = n < 65536 ? n : 65536;
+      memset(o->utf8 + i, 0, chunk);
+      i += chunk;
+      n -= chunk;
+    }
+  }
+  if (o->utf8) o->utf8[i] = 0;
+  o->utf8_len = (uint32_t)i;
   RETV();
+}
+
+static void reverse_bytes(char *s, size_t len)
+{
+  for (size_t i = 0; i < len / 2; ++i) {
+    char tmp = s[i];
+    s[i] = s[len - 1 - i];
+    s[len - 1 - i] = tmp;
+  }
 }
 
 static bool sb_reverse(struct dvm *vm, dvm_ref self, const union dvm_value *args,
@@ -2913,26 +2899,18 @@ static bool sb_reverse(struct dvm *vm, dvm_ref self, const union dvm_value *args
 {
   (void)args;
   (void)nargs;
-  /* By character: a surrogate pair stays a pair (AbstractStringBuilder
-   * reverses code units and then swaps each pair back), which on UTF-8 is
-   * reversing the order of the byte sequences while keeping each intact.
-   * Reversing the bytes themselves broke every non-ASCII character. */
   struct dvm_object *o = dvm__obj(vm, self);
   if (!o || !o->utf8 || o->utf8_len < 2) RETL(self);
-  const uint32_t len = o->utf8_len;
-  char *rev = malloc(len + 1);
-  if (!rev) RETL(self);
-  uint32_t i = 0;
-  while (i < len) {
-    unsigned char c = (unsigned char)o->utf8[i];
-    uint32_t w = c < 0x80 ? 1 : (c & 0xe0) == 0xc0 ? 2 : (c & 0xf0) == 0xe0 ? 3 : 4;
-    if (i + w > len) w = len - i;
-    memcpy(rev + (len - i - w), o->utf8 + i, w);
-    i += w;
+  /* Reversing each multibyte character first keeps its bytes in order
+   * when the whole buffer is reversed. Embedded NULs count as bytes. */
+  size_t len = o->utf8_len;
+  for (size_t i = 0; i < len;) {
+    unsigned width = utf8_sequence_width(o->utf8[i]);
+    if (width > len - i) width = len - i;
+    if (width > 1) reverse_bytes(o->utf8 + i, width);
+    i += width;
   }
-  rev[len] = '\0';
-  memcpy(o->utf8, rev, len + 1);
-  free(rev);
+  reverse_bytes(o->utf8, len);
   RETL(self);
 }
 

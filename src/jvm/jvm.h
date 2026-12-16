@@ -420,6 +420,7 @@ struct jvm {
   uint32_t intern_head[1u << 17];
   uint32_t intern_next[65536];
   uint32_t intern_hash[65536];
+  size_t object_limit; /* One past the highest slot ever allocated. */
 };
 
 /* Raise a JNI exception of `class_name` ("java/lang/ClassNotFoundException")
@@ -487,6 +488,9 @@ bool jvm_bridge_take_pending(struct jvm *jvm, jobject object);
 
 void
 jvm_init(struct jvm *jvm);
+
+/* For static storage, either fresh or reset by jvm_release(). */
+void jvm_init_zeroed(struct jvm *jvm);
 
 /* Immutable Android MotionEvent payload.  Each injected touch gets its own
  * JVM_OBJECT_MOTION instance; getters read only that object, never global

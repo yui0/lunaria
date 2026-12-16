@@ -448,52 +448,90 @@ static void pvrtc_unpack(struct pvrtc_block *block, const uint8_t *src, unsigned
     }
 }
 
-static unsigned pvrtc_sample(const struct pvrtc_block *blocks, unsigned nx, unsigned ny, unsigned x, unsigned y)
+/* Both interpolation and 2bpp modulation use only the two block rows
+ * bracketing this scanline. Even and odd rows alternate, also at the wrap. */
+struct pvrtc_column {
+    struct pvrtc_block row[2];
+    uint8_t vertical[2][4];
+};
+
+static unsigned pvrtc_sample(const struct pvrtc_column *columns, unsigned nx, unsigned x, unsigned y)
 {
-    return blocks[((y/4) & (ny-1))*nx + ((x/8) & (nx-1))].weight[(y&3)*8 + (x&7)];
+    const struct pvrtc_block *b = &columns[(x / 8) & (nx - 1)].row[(y / 4) & 1];
+    return b->weight[(y & 3) * 8 + (x & 7)];
+}
+
+static unsigned pvrtc_weight(const struct pvrtc_column *columns, unsigned nx,
+                             unsigned log_width, unsigned x, unsigned y)
+{
+    unsigned width = 1u << log_width;
+    const struct pvrtc_block *b = &columns[x >> log_width].row[(y / 4) & 1];
+    if (width == 4 || !b->mode || !((x ^ y) & 1))
+        return b->weight[(y & 3) * width + (x & (width - 1))];
+
+    unsigned h = 0, v = 0;
+    if (b->mode != 3)
+        h = pvrtc_sample(columns, nx, x - 1, y) + pvrtc_sample(columns, nx, x + 1, y);
+    if (b->mode != 2)
+        v = pvrtc_sample(columns, nx, x, y - 1) + pvrtc_sample(columns, nx, x, y + 1);
+    return b->mode == 1 ? (h + v + 2) / 4 : (h + v + 1) / 2;
+}
+
+/* Expand RGB from five bits and alpha from four only after interpolation. */
+static inline uint8_t pvrtc_component(const struct pvrtc_column *a, const struct pvrtc_column *b,
+                                      unsigned width, unsigned fx, unsigned weight, unsigned c)
+{
+    unsigned shift = (width == 8) + (c != 3);
+    unsigned bits = c == 3 ? 4 : 5;
+    unsigned v[2];
+    for (unsigned e = 0; e < 2; ++e) {
+        unsigned n = (a->vertical[e][c] * (width - fx) + b->vertical[e][c] * fx) >> shift;
+        v[e] = n + (n >> bits);
+    }
+    return (v[0] * (8 - weight) + v[1] * weight) / 8;
 }
 
 int ios_pvrtc_decode(const uint8_t *data, unsigned w, unsigned h, unsigned width, unsigned channels, int opaque, uint8_t *out)
 {
     if (!data || !out || !w || !h || (w & (w-1)) || (h & (h-1)) || (width != 4 && width != 8) || (channels != 3 && channels != 4)) return 0;
     unsigned nx = w/width < 2 ? 2 : w/width, ny = h/4 < 2 ? 2 : h/4;
-    if ((size_t)nx > SIZE_MAX/ny/sizeof(struct pvrtc_block)) return 0;
-    struct pvrtc_block *blocks = malloc((size_t)nx*ny*sizeof *blocks);
-    if (!blocks) return 0;
-    for (unsigned y = 0; y < ny; y++)
-        for (unsigned x = 0; x < nx; x++)
-            pvrtc_unpack(&blocks[(size_t)y*nx+x],data+8ull*pvrtc_twiddle(ny,nx,y,x),width);
-    for (unsigned y = 0; y < h; y++) {
-        unsigned top = ((y-2)/4) & (ny-1), fy = (y-2) & 3;
-        for (unsigned x = 0; x < w; x++) {
-            unsigned left = ((x-width/2)/width) & (nx-1), fx = (x-width/2) & (width-1);
-            const struct pvrtc_block *p = blocks + top*nx, *q = blocks + ((top+1)&(ny-1))*nx;
-            const struct pvrtc_block *own = blocks + (y/4)*nx + x/width;
-            unsigned right = (left+1)&(nx-1), weight;
-            if (width == 8 && own->mode && ((x^y)&1)) {
-                unsigned sum = 0, count = 0;
-                if (own->mode != 3) { sum += pvrtc_sample(blocks,nx,ny,x-1,y) + pvrtc_sample(blocks,nx,ny,x+1,y); count += 2; }
-                if (own->mode != 2) { sum += pvrtc_sample(blocks,nx,ny,x,y-1) + pvrtc_sample(blocks,nx,ny,x,y+1); count += 2; }
-                weight = (sum + count/2)/count;
-            } else weight = own->weight[(y&3)*width + (x&(width-1))];
-            int transparent = weight == 12;
+    struct pvrtc_column *columns = calloc(nx, sizeof *columns);
+    if (!columns) return 0;
+    unsigned loaded[2] = {UINT32_MAX, UINT32_MAX};
+    unsigned log_width = width == 8 ? 3 : 2;
+    for (unsigned y = 0; y < h; ++y) {
+        unsigned top = ((y - 2) / 4) & (ny - 1), fy = (y - 2) & 3;
+        for (unsigned i = 0; i < 2; ++i) {
+            unsigned row = (top + i) & (ny - 1), slot = row & 1;
+            if (loaded[slot] == row) continue;
+            for (unsigned x = 0; x < nx; ++x)
+                pvrtc_unpack(&columns[x].row[slot], data + 8ull * pvrtc_twiddle(ny, nx, row, x), width);
+            loaded[slot] = row;
+        }
+        /* Interpolate vertically once for all pixels sharing a column.
+         * The largest value is 31 * 4, so no rounding is needed here. */
+        for (unsigned x = 0; x < nx; ++x) {
+            struct pvrtc_column *col = &columns[x];
+            const struct pvrtc_block *a = &col->row[top & 1], *b = &col->row[(top + 1) & 1];
+            for (unsigned e = 0; e < 2; ++e)
+                for (unsigned c = 0; c < 4; ++c)
+                    col->vertical[e][c] = a->endpoint[e][c] * (4 - fy) + b->endpoint[e][c] * fy;
+        }
+        for (unsigned x = 0; x < w; ++x) {
+            unsigned dx = x - width / 2, fx = dx & (width - 1);
+            unsigned left = (dx >> log_width) & (nx - 1);
+            const struct pvrtc_column *a = &columns[left], *b = &columns[(left + 1) & (nx - 1)];
+            unsigned weight = pvrtc_weight(columns, nx, log_width, x, y);
+            bool transparent = weight == 12;
             if (transparent) weight = 4;
-            uint8_t *pixel = out + channels*((size_t)y*w+x);
-            for (unsigned c = 0; c < channels; c++) {
-                unsigned v[2];
-                for (unsigned e = 0; e < 2; e++) {
-                    unsigned t = p[left].endpoint[e][c]*(width-fx) + p[right].endpoint[e][c]*fx;
-                    unsigned b = q[left].endpoint[e][c]*(width-fx) + q[right].endpoint[e][c]*fx;
-                    unsigned n = t*(4-fy) + b*fy;
-                    unsigned shift = (width == 8) + (c != 3);
-                    v[e] = (n >> shift) + (n >> (shift + (c == 3 ? 4 : 5)));
-                }
-                pixel[c] = (v[0]*(8-weight) + v[1]*weight)/8;
-            }
-            if (channels == 4 && (opaque || transparent)) pixel[3] = opaque ? 255 : 0;
+            for (unsigned c = 0; c < 3; ++c)
+                out[c] = pvrtc_component(a, b, width, fx, weight, c);
+            if (channels == 4)
+                out[3] = opaque ? 255 : transparent ? 0 : pvrtc_component(a, b, width, fx, weight, 3);
+            out += channels;
         }
     }
-    free(blocks);
+    free(columns);
     return 1;
 }
 
@@ -546,56 +584,94 @@ static int upload_etc2(struct texture *t, const struct io_args *a)
     return 0;
 }
 
+static void upload_region(struct texture *t, const struct io_args *a, GLenum format,
+                          GLenum type, const void *data)
+{
+    if (t->target == GL_TEXTURE_2D || t->target == GL_TEXTURE_CUBE_MAP)
+        glTexSubImage2D(face_target(t, a->slice), a->level, a->x, a->y, a->w, a->h, format, type, data);
+    else {
+        bool volume = t->target == GL_TEXTURE_3D;
+        glTexSubImage3D(t->target, a->level, a->x, a->y, volume ? a->z : a->slice,
+                        a->w, a->h, volume && a->d ? a->d : 1, format, type, data);
+    }
+}
+
+/* Convert only active pixels. Metal row and image padding need not be present
+ * after the last row, and need not be a whole number of pixels or rows. */
+static int upload_converted(struct texture *t, const struct io_args *a)
+{
+    const bool stencil = t->format == 253;
+    const size_t depth = t->target == GL_TEXTURE_3D && a->d ? a->d : 1;
+    if (!a->data || !a->w || !a->h || a->w > t->width || a->h > t->height ||
+        a->w > SIZE_MAX / 8) return -1;
+    size_t row = a->w * t->bytes_per_pixel;
+    size_t stride = a->row ? a->row : row;
+    if (stride < row || a->h > SIZE_MAX / stride) return -1;
+    size_t image = a->image ? a->image : stride * a->h;
+    if (depth > 1 && (image < (a->h - 1) * stride + row || depth > SIZE_MAX / image)) return -1;
+
+    size_t pitch = a->w * (stencil ? 8 : 4);
+    size_t rows = (256 * 1024) / pitch;
+    if (!rows) rows = 1;
+    if (rows > a->h) rows = a->h;
+    uint8_t *block = malloc(rows * pitch);
+    if (!block) return -1;
+
+    struct io_args part = *a;
+    part.d = 1;
+    for (size_t z = 0; z < depth; ++z) {
+        part.z = a->z + z;
+        for (size_t y = 0; y < a->h; y += rows) {
+            part.y = a->y + y;
+            part.h = a->h - y < rows ? a->h - y : rows;
+            for (size_t i = 0; i < part.h; ++i) {
+                const uint8_t *src = a->data + z * image + (y + i) * stride;
+                uint8_t *dst = block + i * pitch;
+                if (stencil) {
+                    uint32_t *words = (uint32_t *)dst;
+                    for (size_t x = 0; x < a->w; ++x) {
+                        words[2*x] = 0;
+                        words[2*x+1] = src[x];
+                    }
+                } else {
+                    swap_rb_copy(dst, src, a->w);
+                }
+            }
+            upload_region(t, &part, stencil ? GL_DEPTH_STENCIL : t->pixel_format,
+                          stencil ? GL_FLOAT_32_UNSIGNED_INT_24_8_REV : t->pixel_type, block);
+        }
+    }
+    free(block);
+    return 0;
+}
+
 static int job_texture_upload(void *p)
 {
     struct io_args *a = p;
     struct texture *t = texture_of(a->id);
     if (!t) return -1;
     if (t->block_bytes && !t->bytes_per_pixel) return upload_etc2(t, a);
-    size_t pixels = (size_t)a->w * a->h * (a->d ? a->d : 1);
-    uint8_t *swapped = NULL;
-    const uint8_t *data = a->data;
-    unsigned long row_pixels = t->bytes_per_pixel ? a->row / t->bytes_per_pixel : 0;
-    GLenum format=t->pixel_format, type=t->pixel_type;
-    if (t->format==253) {
-        if (pixels>SIZE_MAX/8) return -1;
-        swapped=calloc(pixels,8);
-        if (!swapped) return -1;
-        size_t stride=a->row ? a->row : a->w;
-        size_t image=a->image ? a->image : stride*a->h;
-        for (size_t z=0;z<(a->d?a->d:1);z++)
-            for (size_t y=0;y<a->h;y++)
-                for (size_t x=0;x<a->w;x++)
-                    ((uint32_t *)swapped)[2*((z*a->h+y)*a->w+x)+1]=data[z*image+y*stride+x];
-        data=swapped;
-        row_pixels=a->w;
-        format=GL_DEPTH_STENCIL;
-        type=GL_FLOAT_32_UNSIGNED_INT_24_8_REV;
-    } else if (t->block_bytes) {
-        swapped = malloc((size_t)a->w * a->h * 4 + 16);
-        if (!swapped) return -1;
-        if (!ios_pvrtc_decode(data, (unsigned)a->w, (unsigned)a->h, 4, 4, t->format < 164, swapped)) { free(swapped); return -1; }
-        data = swapped;
-        row_pixels = a->w;
-    } else if (t->swap_rb && t->bytes_per_pixel == 4) {
-        swapped = malloc(a->row * a->h * (a->d ? a->d : 1) + 16);
-        if (!swapped) return -1;
-        swap_rb_copy(swapped, data, (a->row / 4) * a->h * (a->d ? a->d : 1));
-        data = swapped;
-    }
     glBindTexture(t->target, t->gl);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-    glPixelStorei(GL_UNPACK_ROW_LENGTH, (GLint)(row_pixels == a->w ? 0 : row_pixels));
-    glPixelStorei(GL_UNPACK_IMAGE_HEIGHT, t->format!=253 && a->row && a->image ? (GLint)(a->image / a->row) : 0);
-    if (t->target == GL_TEXTURE_2D || t->target == GL_TEXTURE_CUBE_MAP)
-        glTexSubImage2D(face_target(t, a->slice), a->level, a->x, a->y, a->w, a->h, format, type, data);
-    else if (t->target == GL_TEXTURE_3D)
-        glTexSubImage3D(t->target, a->level, a->x, a->y, a->z, a->w, a->h, a->d ? a->d : 1, format, type, data);
-    else
-        glTexSubImage3D(t->target, a->level, a->x, a->y, a->slice, a->w, a->h, 1, format, type, data);
-    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
-    glPixelStorei(GL_UNPACK_IMAGE_HEIGHT, 0);
-    free(swapped);
+    bool packed = t->format == 253 || t->swap_rb || t->block_bytes;
+    size_t row = !packed && t->bytes_per_pixel ? a->row / t->bytes_per_pixel : 0;
+    size_t height = !packed && a->row ? a->image / a->row : 0;
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, row == a->w ? 0 : row);
+    glPixelStorei(GL_UNPACK_IMAGE_HEIGHT, height);
+    if (t->format == 253 || t->swap_rb) return upload_converted(t, a);
+    if (t->block_bytes) {
+        if (!a->w || !a->h || a->w > t->width || a->h > t->height ||
+            (t->target == GL_TEXTURE_3D && a->d > 1) || a->w > SIZE_MAX / 4 / a->h) return -1;
+        uint8_t *rgba = malloc(a->w * a->h * 4);
+        if (!rgba) return -1;
+        int ok = ios_pvrtc_decode(a->data, a->w, a->h, 4, 4, t->format < 164, rgba);
+        if (ok) upload_region(t, a, t->pixel_format, t->pixel_type, rgba);
+        free(rgba);
+        return ok ? 0 : -1;
+    }
+    upload_region(t, a, t->pixel_format, t->pixel_type, a->data);
+    if (row && row != a->w) glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    if (height) glPixelStorei(GL_UNPACK_IMAGE_HEIGHT, 0);
     return 0;
 }
 
@@ -616,13 +692,21 @@ static int job_texture_read(void *p)
     struct io_args *a = p;
     struct texture *t = texture_of(a->id);
     if (!t || t->is_depth || t->has_stencil || t->block_bytes || t->target == GL_TEXTURE_3D) return -1;
+    if (t->swap_rb && (a->w > t->width || a->h > t->height ||
+                       (a->row && (a->row % 4 || a->row / 4 < a->w)))) return -1;
     glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
     attach_texture(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, t, (unsigned)a->level, (unsigned)a->slice);
     glPixelStorei(GL_PACK_ALIGNMENT, 1);
     glPixelStorei(GL_PACK_ROW_LENGTH, t->bytes_per_pixel ? (GLint)(a->row / t->bytes_per_pixel) : 0);
     glReadPixels(a->x, a->y, a->w, a->h, t->pixel_format, t->pixel_type, a->data);
     glPixelStorei(GL_PACK_ROW_LENGTH, 0);
-    if (t->swap_rb && t->bytes_per_pixel == 4) swap_rb_copy(a->data, a->data, (a->row / 4) * a->h);
+    if (t->swap_rb) {
+        size_t stride = a->row ? a->row : a->w * 4;
+        for (size_t y = 0; y < a->h; ++y) {
+            uint8_t *row = a->data + y * stride;
+            swap_rb_copy(row, row, a->w);
+        }
+    }
     return 0;
 }
 

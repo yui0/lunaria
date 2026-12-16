@@ -100,11 +100,24 @@ extern void arm64_exec_svc_ring_dump(void);
  * dependency such as libunity.so -> libmain.so was silently left unresolved.
  * Android system libraries are provided by Lunaria's SVC/runtime bridge and
  * therefore deliberately have no guest ELF beside the APK libraries. */
-static int elf_dep_seen(const char *name, char seen[][LUNA_GUEST_NAME_MAX + 1], size_t n)
+struct elf_deps {
+  const char *dir, *root;
+  bool elf64;
+  size_t count;
+  char *seen[128];
+};
+
+static void elf_deps_clear(struct elf_deps *deps)
 {
-  for (size_t i = 0; i < n; ++i)
-    if (!strcmp(name, seen[i])) return 1;
-  return 0;
+  while (deps->count) free(deps->seen[--deps->count]);
+}
+
+static bool elf_dep_seen(const struct elf_deps *deps, const char *name)
+{
+  if (deps->root && !strcmp(name, deps->root)) return true;
+  for (size_t i = 0; i < deps->count; ++i)
+    if (!strcmp(name, deps->seen[i])) return true;
+  return false;
 }
 
 static int elf_vaddr_to_offset(const Elf64_Phdr *ph, size_t n,
@@ -120,28 +133,39 @@ static int elf_vaddr_to_offset(const Elf64_Phdr *ph, size_t n,
   return 0;
 }
 
-static size_t elf_read_needed(const char *path,
-                              char names[][LUNA_GUEST_NAME_MAX + 1], size_t cap)
+/* Check the ABI and keep the stream for the dependency walk. */
+static FILE *elf_open(const char *path, bool elf64)
 {
   FILE *f = fopen(path, "rb");
+  if (!f) return NULL;
+  /* Both ELF classes share the prefix through e_machine. */
+  Elf32_Ehdr h;
+  if (fread(&h, offsetof(Elf32_Ehdr, e_version), 1, f) == 1 &&
+      !memcmp(h.e_ident, ELFMAG, SELFMAG) && h.e_ident[EI_DATA] == ELFDATA2LSB &&
+      h.e_ident[EI_CLASS] == (elf64 ? ELFCLASS64 : ELFCLASS32) &&
+      h.e_machine == (elf64 ? EM_AARCH64 : EM_ARM)) {
+    rewind(f);
+    return f;
+  }
+  fclose(f);
+  return NULL;
+}
+
+/* Consume and close the stream before descending into child libraries. */
+static size_t elf_read_needed(FILE *f, bool elf32,
+                              char names[][LUNA_GUEST_NAME_MAX + 1], size_t cap)
+{
   Elf64_Ehdr eh = {0};
   Elf64_Phdr *ph = NULL;
   size_t count = 0;
-  unsigned char ident[EI_NIDENT];
-  if (!f || fread(ident, sizeof ident, 1, f) != 1 ||
-      memcmp(ident, ELFMAG, SELFMAG) || ident[EI_DATA] != ELFDATA2LSB)
-    goto out;
-  const bool elf32 = ident[EI_CLASS] == ELFCLASS32;
-  if (ident[EI_CLASS] != ELFCLASS32 && ident[EI_CLASS] != ELFCLASS64) goto out;
-  rewind(f);
   if (elf32) {
     Elf32_Ehdr h;
-    if (fread(&h, sizeof h, 1, f) != 1 || h.e_machine != EM_ARM ||
+    if (fread(&h, sizeof h, 1, f) != 1 ||
         h.e_phentsize != sizeof(Elf32_Phdr)) goto out;
     eh.e_phnum = h.e_phnum;
     eh.e_phoff = h.e_phoff;
   } else {
-    if (fread(&eh, sizeof eh, 1, f) != 1 || eh.e_machine != EM_AARCH64 ||
+    if (fread(&eh, sizeof eh, 1, f) != 1 ||
         eh.e_phentsize != sizeof(Elf64_Phdr)) goto out;
   }
   if (!eh.e_phnum) goto out;
@@ -152,9 +176,8 @@ static size_t elf_read_needed(const char *path,
       Elf32_Phdr h;
       if (fread(&h, sizeof h, 1, f) != 1) goto out;
       ph[i] = (Elf64_Phdr) {
-        .p_type=h.p_type, .p_flags=h.p_flags,
-                          .p_offset=h.p_offset, .p_vaddr=h.p_vaddr, .p_paddr=h.p_paddr,
-                                                                    .p_filesz=h.p_filesz, .p_memsz=h.p_memsz, .p_align=h.p_align
+        .p_type=h.p_type, .p_offset=h.p_offset,
+        .p_vaddr=h.p_vaddr, .p_filesz=h.p_filesz
       };
     } else if (fread(&ph[i], sizeof ph[i], 1, f) != 1) goto out;
   }
@@ -210,7 +233,7 @@ static size_t elf_read_needed(const char *path,
   free(dyn);
 out:
   free(ph);
-  if (f) fclose(f);
+  fclose(f);
   return count;
 }
 
@@ -346,59 +369,43 @@ static void a64_preload_platform_libs(void)
   }
 }
 
-static bool elf_matches(const char *path, bool elf64)
+static bool elf_preload_needed(FILE *file, struct elf_deps *deps)
 {
-  unsigned char ident[EI_NIDENT];
-  uint16_t type, machine;
-  FILE *f = fopen(path, "rb");
-  if (!f) return false;
-  bool ok = fread(ident, sizeof ident, 1, f) == 1 &&
-            fread(&type, sizeof type, 1, f) == 1 && fread(&machine, sizeof machine, 1, f) == 1 &&
-            !memcmp(ident, ELFMAG, SELFMAG) && ident[EI_DATA] == ELFDATA2LSB &&
-            ident[EI_CLASS] == (elf64 ? ELFCLASS64 : ELFCLASS32) &&
-            machine == (elf64 ? EM_AARCH64 : EM_ARM);
-  fclose(f);
-  return ok;
-}
-
-static bool elf_preload_needed(const char *path, const char *dir,
-                               char seen[][LUNA_GUEST_NAME_MAX + 1], size_t *seen_n, bool elf64)
-{
+  const bool elf64 = deps->elf64;
+  const char *dir = deps->dir;
+  if (!file) return true;
   char needed[64][LUNA_GUEST_NAME_MAX + 1];
-  size_t n = elf_read_needed(path, needed, 64);
+  size_t n = elf_read_needed(file, !elf64, needed, 64);
+  const size_t dir_len = strlen(dir);
   for (size_t i = 0; i < n; ++i) {
     /* A64 libc is already in the process namespace. Its native ABI goes
      * through the runtime and its stateless exports use the preloaded image. */
     if (elf64 && luna_streq(needed[i], "libc.so")) continue;
     char dep_path[PATH_MAX];
-    struct stat st;
-    if (elf_dep_seen(needed[i], seen, *seen_n)) continue;
-    if (*seen_n < 128) {
-      memcpy(seen[*seen_n], needed[i], LUNA_GUEST_NAME_MAX + 1);
-      seen[*seen_n][LUNA_GUEST_NAME_MAX] = '\0';
-      ++*seen_n;
+    if (elf_dep_seen(deps, needed[i])) continue;
+    size_t name_len = strlen(needed[i]);
+    if (deps->count < sizeof deps->seen / sizeof deps->seen[0]) {
+      char *name = strdup(needed[i]);
+      if (!name) return false;
+      deps->seen[deps->count++] = name;
     }
-    size_t dir_len = strlen(dir), name_len = strnlen(needed[i], LUNA_GUEST_NAME_MAX + 1);
     if (dir_len + name_len + 1 > sizeof dep_path) {
       warnx("AArch64 dependency path too long: %s", needed[i]);
       continue;
     }
     memcpy(dep_path, dir, dir_len);
     memcpy(dep_path + dir_len, needed[i], name_len + 1);
-    if (stat(dep_path, &st) != 0 || !elf_matches(dep_path, elf64)) {
+    FILE *child = elf_open(dep_path, elf64);
+    if (!child) {
       /* Not beside the APK's libraries.  Before handing it to the SVC
        * bridge, look for the real thing among the platform libraries. */
       const char *sys = elf64 ? a64_syslib_dir() : NULL;
-      if (sys) {
-        char cand[PATH_MAX];
-        if (a64_platform_image_path(cand, sizeof cand, sys, needed[i])) {
-          if (arm_exec_link_library(cand) < 0)
-            warnx("failed to load platform library %s", cand);
-        }
-      }
+      if (sys && a64_platform_image_path(dep_path, sizeof dep_path, sys, needed[i]) &&
+          arm_exec_link_library(dep_path) < 0)
+        warnx("failed to load platform library %s", dep_path);
       continue;
     }
-    if (!elf_preload_needed(dep_path, dir, seen, seen_n, elf64)) return false;
+    if (!elf_preload_needed(child, deps)) return false;
     if (arm_exec_link_library(dep_path) < 0) {
       warnx("failed to load ELF dependency %s", dep_path);
       return false;
@@ -407,20 +414,27 @@ static bool elf_preload_needed(const char *path, const char *dir,
   return true;
 }
 
+static size_t elf_directory(char dir[PATH_MAX], const char *path)
+{
+  const char *slash = strrchr(path, '/');
+  size_t n = slash ? (size_t)(slash - path) + 1 : 0;
+  if (n >= PATH_MAX) return PATH_MAX;
+  memcpy(dir, path, n);
+  dir[n] = 0;
+  return n;
+}
+
 bool arm_loader_load_needed(const char *path, bool elf64)
 {
   char dir[PATH_MAX];
-  char seen[128][LUNA_GUEST_NAME_MAX + 1];
-  size_t seen_n = 0;
-  const char *slash = path ? strrchr(path, '/') : NULL;
-  size_t n = slash ? (size_t)(slash - path) + 1u : 0u;
-  if (!path || n >= sizeof dir) return false;
-  memcpy(dir, path, n);
-  dir[n] = '\0';
+  if (!path) return false;
+  size_t prefix = elf_directory(dir, path);
+  if (prefix == PATH_MAX) return false;
   /* Do not revisit the root through a dependency cycle. */
-  const char *leaf = slash ? slash + 1 : path;
-  snprintf(seen[seen_n++], sizeof seen[0], "%s", leaf);
-  return elf_preload_needed(path, dir, seen, &seen_n, elf64);
+  struct elf_deps deps = {.dir=dir, .root=path + prefix, .elf64=elf64};
+  bool ok = elf_preload_needed(elf_open(path, elf64), &deps);
+  elf_deps_clear(&deps);
+  return ok;
 }
 
 void arm64_loader_load_needed(const char *path)
@@ -428,10 +442,57 @@ void arm64_loader_load_needed(const char *path)
   (void)arm_loader_load_needed(path, true);
 }
 
-static void a64_preload_needed(const char *path, const char *dir,
-                               char seen[][LUNA_GUEST_NAME_MAX + 1], size_t *seen_n)
+/* Mono must precede Unity on ARM32. Both ABIs bind libc++ before IL2CPP
+ * and Swappy, then load their respective Unreal companion libraries. */
+static void preload_companions(const char *path, bool elf64)
 {
-  (void)elf_preload_needed(path, dir, seen, seen_n, true);
+  static const char *const names64[] = {
+    "libc++_shared.so", "libil2cpp.so", "libswappywrapper.so",
+    "libpsoservice.so", "libhwcpipe.so", NULL
+  };
+  static const char *const names32[] = {
+    "libc++_shared.so", "libil2cpp.so", "libswappywrapper.so",
+    "libplaycore.so", "libhwcpipe.so", "libtry-alloc-lib.so",
+    "libOVRPlugin.so", "libvrapi.so", NULL
+  };
+  char dir[PATH_MAX], libpath[PATH_MAX];
+  size_t prefix = elf_directory(dir, path);
+  if (prefix == PATH_MAX) return;
+  memcpy(libpath, dir, prefix);
+
+  if (elf64) {
+    a64_preload_platform_libs();
+  } else {
+    const char *mono[] = {"libmono.so", "libmonobdwgc-2.0.so", NULL};
+    for (int i = 0; mono[i]; ++i) {
+      if (prefix + strlen(mono[i]) >= sizeof libpath) continue;
+      strcpy(libpath + prefix, mono[i]);
+      if (!arm_elf_is_arm32(libpath)) continue;
+      printf("preloading mono: %s at base 0x20000000\n", libpath);
+      arm_exec_load_library(libpath, 0x20000000u);
+      break;
+    }
+  }
+
+  struct elf_deps deps = {.dir=dir, .elf64=elf64};
+  const char *const *libs = elf64 ? names64 : names32;
+  for (int i = 0; libs[i]; ++i) {
+    size_t len = strlen(libs[i]);
+    if (prefix + len >= sizeof libpath) continue;
+    memcpy(libpath + prefix, libs[i], len + 1);
+    /* Avoid guest path resolution for absent optional libraries. */
+    struct stat st;
+    if (elf64 ? (stat(libpath, &st) || !arm64_elf_is_arm64(libpath))
+              : !arm_elf_is_arm32(libpath)) continue;
+    /* Resolve libc++ imports against platform libc before binding pthreads. */
+    if (elf64 && i == 0)
+      elf_preload_needed(elf_open(libpath, true), &deps);
+    printf("preloading %s dep: %s\n", elf64 ? "arm64" : "arm32", libpath);
+    if (elf64) arm64_exec_load_library(libpath, 0);
+    else arm_exec_load_library(libpath, 0);
+  }
+  if (elf64) elf_preload_needed(elf_open(path, true), &deps);
+  elf_deps_clear(&deps);
 }
 
 /* LUNARIA_TOUCH_FIFO — taps arriving while the emulator is already running.
@@ -3074,6 +3135,18 @@ host_abort_report(int sig)
 }
 #endif
 
+/* APK and ELF launches are mutually exclusive within each loader image. */
+static struct jvm launch_jvm;
+
+static void shutdown_elf_vm(void)
+{
+  luna_comp_stop();
+  arm_exec_begin_shutdown();
+  dvm_jni_shutdown();
+  arm_exec_shutdown_engines();
+  jvm_release(&launch_jvm);
+}
+
 static int run_android_vm(int is_a64, int control_fd)
 {
   const bool service_process = control_fd >= 0;
@@ -3084,10 +3157,9 @@ static int run_android_vm(int is_a64, int control_fd)
     return EXIT_FAILURE;
   }
 
-  static struct jvm jvm;
-  jvm_init(&jvm);
-  int init_ok = is_a64 ? arm64_exec_context_init(&jvm)
-                : arm_exec_context_init(&jvm);
+  jvm_init_zeroed(&launch_jvm);
+  int init_ok = is_a64 ? arm64_exec_context_init(&launch_jvm)
+                : arm_exec_context_init(&launch_jvm);
   if (init_ok < 0) {
     fprintf(stderr, "[loader] %s context init failed\n", is_a64 ? "arm64" : "arm32");
     if (service_process) close(control_fd);
@@ -3111,7 +3183,7 @@ static int run_android_vm(int is_a64, int control_fd)
     a64_preload_platform_libs();
 
   if(!service_process)component_pool_install(dvm_jni_vm(),is_a64);
-  int ret = service_process ? run_service_process(&jvm,is_a64,control_fd) : run_dex_activity(&jvm, is_a64);
+  int ret = service_process ? run_service_process(&launch_jvm,is_a64,control_fd) : run_dex_activity(&launch_jvm, is_a64);
   if(g_component_pool)dvm_service_set_submit(dvm_jni_vm(),NULL,NULL);
   (void)process_exit_status(&ret);
   luna_comp_stop();
@@ -3126,7 +3198,7 @@ static int run_android_vm(int is_a64, int control_fd)
   }
   if(g_component_pool) {luna_process_pool_close(g_component_pool);g_component_pool=NULL;}
   arm_exec_shutdown_engines();
-  jvm_release(&jvm);
+  jvm_release(&launch_jvm);
   printf("exiting\n");
   return ret;
 }
@@ -3319,210 +3391,44 @@ main(int argc, const char *argv[])
     return run_android_vm(is_a64, service_process ? 3 : -1);
   }
 
-  /* ARM64 ELF: use A64 dynarmic emulation path */
-  if (arm64_elf_is_arm64(argv[1])) {
-    printf("detected ARM64 ELF — using A64 dynarmic emulation\n");
-    luna_os_setenv("GC_DONT_GC", "1", 0);
-    luna_os_setenv("GC_MAXIMUM_HEAP_SIZE", "268435456", 0);
-    luna_os_setenv("GC_INITIAL_HEAP_SIZE", "67108864",  0);
-    static struct jvm jvm;
-    jvm_init(&jvm);
-
-    if (arm64_exec_context_init(&jvm) < 0)
-      errx(EXIT_FAILURE, "arm64_exec_context_init failed");
-
-    /* Pre-load companion libraries from the same directory */
-    {
-      char dir[4096], libpath[4096];
-      char dep_seen[128][LUNA_GUEST_NAME_MAX + 1] = {{0}};
-      size_t dep_seen_n = 0;
-      struct stat stbuf;
-      snprintf(dir, sizeof(dir), "%s", argv[1]);
-      char *slash = strrchr(dir, '/');
-      if (slash) *(slash + 1) = '\0';
-      else dir[0] = '\0';
-
-      /* Map Android libc's code image only as a pure-code provider.  A
-       * process libc is not an ordinary dlopen dependency: bionic's linker
-       * bootstraps its main-thread TLS, auxv, allocator and libc globals as
-       * one operation before running application constructors.  Running
-       * libc.so's constructors here without that bootstrap produced a
-       * half-initialised libc (Cross Worlds reached a NULL JavaVM call in
-       * UE's fourth constructor).  arm_exec therefore exposes only the
-       * audited stateless routines from this image until that process
-       * bootstrap exists.  Shared with the APK-process entry. */
-      a64_preload_platform_libs();
-
-      /* Relocate dependencies before their consumer, as the Android
-       * dynamic linker does.  Loading libc++ directly used to bind its
-       * pthread imports to emulator SVC thunks because the platform libc
-       * had not entered the ELF global scope yet.  Later DSOs then bound
-       * the same names to bionic, producing two incompatible pthread
-       * implementations in one process. */
-      snprintf(libpath, sizeof(libpath), "%s%s", dir, "libc++_shared.so");
-      if (stat(libpath, &stbuf) == 0 && arm64_elf_is_arm64(libpath)) {
-        a64_preload_needed(libpath, dir, dep_seen, &dep_seen_n);
-        printf("preloading arm64 libc++_shared after dependencies: %s\n",
-               libpath);
-        arm64_exec_load_library(libpath, 0);
-      }
-      /* Unity IL2CPP + Frame Pacing (must precede libunity PLT bind) */
-      static const char *unity_deps[] = {
-        "libil2cpp.so", "libswappywrapper.so", NULL
-      };
-      for (int k = 0; unity_deps[k]; k++) {
-        snprintf(libpath, sizeof(libpath), "%s%s", dir, unity_deps[k]);
-        if (stat(libpath, &stbuf) == 0 && arm64_elf_is_arm64(libpath)) {
-          printf("preloading arm64 dep: %s\n", libpath);
-          arm64_exec_load_library(libpath, 0);
-        }
-      }
-      /* libpsoservice.so and other UE companion libs */
-      static const char *ue_deps[] = {
-        "libpsoservice.so", "libhwcpipe.so", NULL
-      };
-      for (int k = 0; ue_deps[k]; k++) {
-        snprintf(libpath, sizeof(libpath), "%s%s", dir, ue_deps[k]);
-        if (stat(libpath, &stbuf) == 0 && arm64_elf_is_arm64(libpath)) {
-          printf("preloading arm64 dep: %s\n", libpath);
-          arm64_exec_load_library(libpath, 0);
-        }
-      }
-
-      /* Finally follow the main ELF's actual dependency graph.  This
-       * catches APK-private libraries without title-specific name lists. */
-      a64_preload_needed(argv[1], dir, dep_seen, &dep_seen_n);
-    }
-
-    if (!arm64_exec_host_egl_init())
-      fprintf(stderr, "[loader] early arm64 host EGL init failed\n");
-
-    int jni_ver = arm64_exec_jni_onload(argv[1], &jvm);
-    int ret=0;
-    if (!process_exit_status(&ret)) {
-      if (jni_ver < 0) warnx("arm64_exec_jni_onload failed");
-      ret=jni_ver < 0 ? EXIT_FAILURE : run_jni_game_arm64(&jvm);
-      (void)process_exit_status(&ret);
-    }
-    luna_comp_stop();
-    arm_exec_begin_shutdown();
-    dvm_jni_shutdown();
-    arm_exec_shutdown_engines();
-    jvm_release(&jvm);
-    printf("exiting\n");
-    return ret;
-  }
-
-  /* ARM 32-bit ELF: use dynarmic emulation path */
-  if (arm_elf_is_arm32(argv[1])) {
-    printf("detected ARM32 ELF — using dynarmic emulation\n");
-    /* Boehm GC の stop-the-world はシグナルでスレッドを止めるが、協調
-     * スレッドモデルではシグナル配送がなく suspend ack を永遠に待って
-     * ハングする。bdwgc が GC_init で参照する GC_DONT_GC で抑止する
-     * (環境変数で明示指定されていれば尊重する)。
-     * LUNARIA_GC_ENABLE=1 のときは回収を有効化する（リーク抑止の実験/本対応）。
-     * 注意: bdwgc は GC_DONT_GC の「存在」で判定するため、有効化時は
-     * setenv せず unsetenv しておく。 */
-    if (getenv("LUNARIA_GC_ENABLE"))
+  const bool arm64 = arm64_elf_is_arm64(argv[1]);
+  if (arm64 || arm_elf_is_arm32(argv[1])) {
+    const char *abi = arm64 ? "arm64" : "arm";
+    printf("detected ARM%d ELF — using %s emulation\n",
+           arm64 ? 64 : 32, arm64 ? "A64 dynarmic" : "dynarmic");
+    /* Boehm's stop-the-world can hang on cooperative threads. Only
+     * ARM32 supports opting back in. Cap its address-space-based heap. */
+    if (!arm64 && getenv("LUNARIA_GC_ENABLE"))
       luna_os_unsetenv("GC_DONT_GC");
     else
       luna_os_setenv("GC_DONT_GC", "1", 0);
-    /* Boehm GC computes max_heap_size from the 32-bit address space (~4 GB),
-     * producing requests of ~3.7 GB which our mmap bump allocator must reject.
-     * With zero heap the GC calls GC_scratch_alloc(0) -> ABORT("Bad GET_MEM arg").
-     * Cap the heap to 256 MB so the GC gets usable memory without flooding. */
-    luna_os_setenv("GC_MAXIMUM_HEAP_SIZE", "268435456", 0); /* 256 MB */
-    luna_os_setenv("GC_INITIAL_HEAP_SIZE", "67108864",  0); /* 64 MB */
-    static struct jvm jvm;
-    jvm_init(&jvm);
+    luna_os_setenv("GC_MAXIMUM_HEAP_SIZE", "268435456", 0);
+    luna_os_setenv("GC_INITIAL_HEAP_SIZE", "67108864", 0);
 
-    /* ARM context を先に初期化して依存ライブラリをプリロードする。
-     * libmono.so のエクスポートシンボルを libunity.so のパッチより先に収集する。 */
-    if (arm_exec_context_init(&jvm) < 0)
-      errx(EXIT_FAILURE, "arm_exec_context_init failed");
+    jvm_init_zeroed(&launch_jvm);
+    int init = arm64 ? arm64_exec_context_init(&launch_jvm)
+                     : arm_exec_context_init(&launch_jvm);
+    if (init < 0)
+      errx(EXIT_FAILURE, "%s_exec_context_init failed", abi);
 
-    /* 依存ライブラリを引数より同一ディレクトリから探してロードする */
-    {
-      char dir[4096], libpath[4096];
-      struct stat stbuf;
-      snprintf(dir, sizeof(dir), "%s", argv[1]);
-      /* dirname相当 (末尾スラッシュまで) */
-      char *slash = strrchr(dir, '/');
-      if (slash) *(slash + 1) = '\0';
-      else dir[0] = '\0';
+    /* Resolve companion exports and provide EGL before guest constructors. */
+    preload_companions(argv[1], arm64);
+    if (!(arm64 ? arm64_exec_host_egl_init() : arm_exec_host_egl_init()))
+      fprintf(stderr, "[loader] early %s host EGL init failed\n", abi);
 
-      /* libmono.so または libmonobdwgc-2.0.so を探してロード */
-      static const char *mono_candidates[] = {
-        "libmono.so", "libmonobdwgc-2.0.so", NULL
-      };
-      for (int k = 0; mono_candidates[k]; k++) {
-        snprintf(libpath, sizeof(libpath), "%s%s", dir, mono_candidates[k]);
-        if (stat(libpath, &stbuf) == 0 && arm_elf_is_arm32(libpath)) {
-          printf("preloading mono: %s at base 0x20000000\n", libpath);
-          arm_exec_load_library(libpath, 0x20000000u);
-          break;
-        }
-      }
-      /* libmain.so はロードしない: 中身は Java の NativeLoader 経由で
-       * libunity.so を dlopen するだけのスタブで、エミュレーション環境では
-       * NativeLoader 待ちでハングする */
-
-      /* libc++_shared.so -> libil2cpp.so の順 (IL2CPP ゲーム対応) */
-      snprintf(libpath, sizeof(libpath), "%s%s", dir, "libc++_shared.so");
-      if (stat(libpath, &stbuf) == 0 && arm_elf_is_arm32(libpath)) {
-        printf("preloading libc++_shared: %s\n", libpath);
-        arm_exec_load_library(libpath, 0);
-      }
-
-      /* libil2cpp.so: libunity.so より先にシンボルテーブルへ登録 */
-      snprintf(libpath, sizeof(libpath), "%s%s", dir, "libil2cpp.so");
-      if (stat(libpath, &stbuf) == 0 && arm_elf_is_arm32(libpath)) {
-        printf("preloading il2cpp: %s\n", libpath);
-        arm_exec_load_library(libpath, 0);
-      }
-
-      /* libswappywrapper.so (Android Frame Pacing): libunity.so が SwappyGL_* を
-       * 呼ぶため、先にロードして PLT を解決しておかないと NULL 呼び出しになる */
-      snprintf(libpath, sizeof(libpath), "%s%s", dir, "libswappywrapper.so");
-      if (stat(libpath, &stbuf) == 0 && arm_elf_is_arm32(libpath)) {
-        printf("preloading swappywrapper: %s\n", libpath);
-        arm_exec_load_library(libpath, 0);
-      }
-
-      /* UE4 companion libs (DT_NEEDED of libUE4.so / optional plugins) */
-      static const char *ue4_deps[] = {
-        "libplaycore.so", "libhwcpipe.so", "libtry-alloc-lib.so",
-        "libOVRPlugin.so", "libvrapi.so", NULL
-      };
-      for (int k = 0; ue4_deps[k]; k++) {
-        snprintf(libpath, sizeof(libpath), "%s%s", dir, ue4_deps[k]);
-        if (stat(libpath, &stbuf) == 0 && arm_elf_is_arm32(libpath)) {
-          printf("preloading UE4 dep: %s\n", libpath);
-          arm_exec_load_library(libpath, 0);
-        }
-      }
-    }
-
-    /* ホスト側 EGL/GLES2 コンテキストを libunity.so の INIT_ARRAY / JNI_OnLoad よりも
-     * 前に作成する。Unity の INIT_ARRAY コンストラクタが eglGetCurrentContext() を
-     * チェックして EGL 準備済みなら eglGetProcAddress() で GL 関数ポインタを取得する
-     * ため、ここで初期化しておく必要がある。 */
-    if (!arm_exec_host_egl_init())
-      fprintf(stderr, "[loader] early host EGL init failed\n");
-
-    /* メインライブラリ (libunity.so) をロード & JNI_OnLoad 実行 */
-    int jni_ver = arm_exec_jni_onload(argv[1], &jvm);
-    int ret=0;
+    int jni_ver = arm64 ? arm64_exec_jni_onload(argv[1], &launch_jvm)
+                        : arm_exec_jni_onload(argv[1], &launch_jvm);
+    int ret = 0;
     if (!process_exit_status(&ret)) {
-      if (jni_ver < 0) warnx("arm_exec_jni_onload failed");
-      ret=jni_ver < 0 ? EXIT_FAILURE : run_jni_game_arm(&jvm);
+      if (jni_ver < 0) {
+        warnx("%s_exec_jni_onload failed", abi);
+        ret = EXIT_FAILURE;
+      } else {
+        ret = arm64 ? run_jni_game_arm64(&launch_jvm) : run_jni_game_arm(&launch_jvm);
+      }
       (void)process_exit_status(&ret);
     }
-    luna_comp_stop();
-    arm_exec_begin_shutdown();
-    dvm_jni_shutdown();
-    arm_exec_shutdown_engines();
-    jvm_release(&jvm);
+    shutdown_elf_vm();
     printf("exiting\n");
     return ret;
   }
@@ -3576,15 +3482,10 @@ main(int argc, const char *argv[])
     printf("jumping to %p\n", entry.start.ptr);
     raw_start(entry.start.ptr, argc - 1, &argv[1]);
   } else if ((entry.JNI_OnLoad.ptr = bionic_dlsym(handle, "JNI_OnLoad"))) {
-    static struct jvm jvm;
-    jvm_init(&jvm);
-    entry.JNI_OnLoad.fun(&jvm.vm, NULL);
-    ret = run_jni_game(&jvm);
-    luna_comp_stop();
-    arm_exec_begin_shutdown();
-    dvm_jni_shutdown();
-    arm_exec_shutdown_engines();
-    jvm_release(&jvm);
+    jvm_init_zeroed(&launch_jvm);
+    entry.JNI_OnLoad.fun(&launch_jvm.vm, NULL);
+    ret = run_jni_game(&launch_jvm);
+    shutdown_elf_vm();
   } else {
     warnx("no entrypoint found in %s", argv[1]);
   }

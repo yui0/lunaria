@@ -678,12 +678,12 @@ libdl.so: runtime/libdl.so
 libpthread.so: runtime/libpthread.so
 	ln -sfn runtime/libpthread.so $@
 
-$(BUILD_DIR)/luna_fnmatch.o: src/lib/musl/fnmatch.c src/lunaria_os.h src/luna_unicode.h | $(BUILD_DIR)
+$(BUILD_DIR)/luna_fnmatch.o: src/luna_fnmatch.c src/lunaria_os.h src/luna_unicode.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(CPPFLAGS) -D_GNU_SOURCE -c $< -o $@
 
 # arm_exec.o: compiled with C++20 and dynarmic headers; linked into lunaria
 $(BUILD_DIR)/arm_exec.o: | $(BUILD_DIR)
-$(BUILD_DIR)/arm_exec.o: src/arm_exec.cpp src/luna_util.h src/arm_exec.h src/luna_media_codec.h src/lunaria_os.h src/luna_boot.h src/arm.h src/svc_ids.h src/lib/guest.c src/jvm/jvm.h src/binary128.h src/linker64.h src/trace.h $(DYNARMIC_LIB)
+$(BUILD_DIR)/arm_exec.o: src/arm_exec.cpp src/thirdparty/cats_vorbis.h src/luna_util.h src/arm_exec.h src/luna_media_codec.h src/lunaria_os.h src/luna_boot.h src/arm.h src/svc_ids.h src/lib/guest.c src/jvm/jvm.h src/binary128.h src/linker64.h src/trace.h $(DYNARMIC_LIB)
 	$(CXX) -std=c++20 $(OPTFLAGS) -fPIC \
 	    $(SANITIZE) \
 	    $(DYNARMIC_INCS) \
@@ -743,17 +743,6 @@ $(BUILD_DIR)/arm.o: src/arm.c src/arm.h src/lunaria_os.h
 guest-rx-test: test/guest_rx_test.c src/arm.h | $(BUILD_DIR)
 	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -pthread $< -o $(BUILD_DIR)/guest_rx_test
 	$(BUILD_DIR)/guest_rx_test
-
-# stb_vorbis.c: Sean Barrett's single-file Ogg Vorbis decoder (public domain /
-# MIT, vendored verbatim — see the file's own header for the license text).
-# Host decode for FVorbisAudioInfo::ReadCompressedData/StreamCompressedData —
-# see the SVC_STB_VORBIS_* block in arm_exec.cpp for why.  Its own warnings
-# are not this build's to fix (upstream, unmodified).
-$(BUILD_DIR)/stb_vorbis.o: | $(BUILD_DIR)
-$(BUILD_DIR)/stb_vorbis.o: src/lib/stb_vorbis.c
-	$(CC) -std=c11 $(OPTFLAGS) -fPIC $(CPPFLAGS) -D_GNU_SOURCE \
-	    -Wno-unused-function -Wno-unused-variable -Wno-sign-compare \
-	    -c src/lib/stb_vorbis.c -o $@
 
 # The Vulkan bridge (luna_vulkan.c): the host's libvulkan is opened at run
 # time, so nothing links against it.  The command table is generated from
@@ -906,7 +895,7 @@ $(BUILD_DIR)/ios_libcpp64.inc: src/ios_libcpp64.c | $(BUILD_DIR)
 	od -An -v -tu1 $(BUILD_DIR)/ios_libcpp64.dylib | awk '{for (i=1; i<=NF; i++) printf "%s,", $$i; print ""}' > $@.tmp
 	mv $@.tmp $@
 $(BUILD_DIR)/ios_macho.o: CPPFLAGS += -I$(BUILD_DIR)
-$(BUILD_DIR)/ios_macho.o: src/ios_macho.c src/lunaria_os.h $(BUILD_DIR)/ios_libcpp64.inc | $(BUILD_DIR)
+$(BUILD_DIR)/ios_macho.o: src/ios_macho.c src/lunaria_file.h src/lunaria_os.h $(BUILD_DIR)/ios_libcpp64.inc | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(CPPFLAGS) $(IOS_PLIST_COMPAT_FLAGS) $(IOS_CPPFLAGS) -c $< -o $@
 $(BUILD_DIR)/ios_host.o: src/ios_host.c src/lunaria_os.h src/ios_host.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(CPPFLAGS) -c $< -o $@
@@ -947,7 +936,7 @@ $(IOS_METAL): src/ios_metal.c src/ios_metal.h | $(BUILD_DIR)
 	-$(LD64_LLD) -arch arm64 -platform_version ios 10.0 10.0 -dylib -undefined dynamic_lookup -install_name /usr/lib/libMetalHost.dylib $(BUILD_DIR)/ios_metal_guest.o $(BUILD_DIR)/Metal.tbd -o $@
 host-all: $(IOS_METAL)
 endif
-LUNARIA_OBJECTS = $(IOS_OBJ) $(BUILD_DIR)/apk.o $(BUILD_DIR)/loader.o $(BUILD_DIR)/arm_exec.o $(BUILD_DIR)/luna_vulkan.o $(BUILD_DIR)/luna_media_codec.o $(BUILD_DIR)/luna_qfkey.o $(BUILD_DIR)/binary128.o $(BUILD_DIR)/linker64.o $(BUILD_DIR)/arm.o $(BUILD_DIR)/stb_vorbis.o $(BUILD_DIR)/luna_host.o $(LUNA_OS_OBJ) $(LUNA_FNM_OBJ)
+LUNARIA_OBJECTS = $(IOS_OBJ) $(BUILD_DIR)/apk.o $(BUILD_DIR)/loader.o $(BUILD_DIR)/arm_exec.o $(BUILD_DIR)/luna_vulkan.o $(BUILD_DIR)/luna_media_codec.o $(BUILD_DIR)/luna_qfkey.o $(BUILD_DIR)/binary128.o $(BUILD_DIR)/linker64.o $(BUILD_DIR)/arm.o $(BUILD_DIR)/luna_host.o $(LUNA_OS_OBJ) $(LUNA_FNM_OBJ)
 ifeq ($(LUNA_OS_NAME),Linux)
 # A resident Android process has a private link map. Reuse the executable's
 # PIC objects and its Java runtime, omitting the host launcher and iOS.
@@ -1013,7 +1002,7 @@ $(LUNARIA_BIN): $(LUNARIA_OBJECTS) $(HOST_LINK_ALIASES) $(libs)
 	$(CXX) -std=c++20 $(WINDOWS_CRT_FLAGS) $(WINDOWS_ENTRY_FLAGS) $(OPTFLAGS) $(HOST_EXPORT) \
 	    $(SANITIZE) \
 	    $(LUNARIA_LIBDIRS) $(HOST_RPATH) $(LDFLAGS) \
-	    $(IOS_OBJ) $(IOS_LIBS) $(BUILD_DIR)/apk.o $(BUILD_DIR)/loader.o $(BUILD_DIR)/arm_exec.o $(BUILD_DIR)/luna_vulkan.o $(BUILD_DIR)/luna_media_codec.o $(BUILD_DIR)/luna_qfkey.o $(BUILD_DIR)/binary128.o $(BUILD_DIR)/linker64.o $(BUILD_DIR)/arm.o $(BUILD_DIR)/stb_vorbis.o $(BUILD_DIR)/luna_host.o $(LUNA_OS_OBJ) $(LUNA_FNM_OBJ) \
+	    $(IOS_OBJ) $(IOS_LIBS) $(BUILD_DIR)/apk.o $(BUILD_DIR)/loader.o $(BUILD_DIR)/arm_exec.o $(BUILD_DIR)/luna_vulkan.o $(BUILD_DIR)/luna_media_codec.o $(BUILD_DIR)/luna_qfkey.o $(BUILD_DIR)/binary128.o $(BUILD_DIR)/linker64.o $(BUILD_DIR)/arm.o $(BUILD_DIR)/luna_host.o $(LUNA_OS_OBJ) $(LUNA_FNM_OBJ) \
 	    $(DYNARMIC_LIBS) \
 	    $(WINDOWS_STUB_OBJECTS) \
 	    $(HOST_DL_LIBS) -lpthread $(HOST_JVM_LIB) \
@@ -1059,7 +1048,7 @@ HOST_ELF_REGRESSION = $(if $(filter Darwin,$(LUNA_OS_NAME)),,host-elf-test)
 test-host:
 	$(MAKE) message-pattern-test
 	$(MAKE) app-sdk-test
-	$(MAKE) apk-launcher-test unity-reflection-test host-memory-test host-file-test host-socket-test host-timer-test host-pattern-test des-cbc-test utf16-compare-test csv-field-test scan-bytes-test $(HOST_ELF_REGRESSION) run-queue-test deadline-heap-test heap-core-test pixels-test charset-test unicode-test regex-test dex-reader-test dvm-test pcm-queue-test webview-cdp-test file-read-cache-test
+	$(MAKE) apk-launcher-test unity-reflection-test host-memory-test host-file-test host-socket-test host-timer-test host-pattern-test des-cbc-test utf16-compare-test csv-field-test scan-bytes-test $(HOST_ELF_REGRESSION) svc-history-test run-queue-test deadline-heap-test heap-core-test pixels-test charset-test unicode-test regex-test dex-reader-test dvm-test pcm-queue-test $(if $(filter Linux,$(LUNA_OS_NAME)),ios-mixer-test) webview-cdp-test file-read-cache-test
 
 test-sync:
 	@set -e; for target in sleep-test futex-test mutex-test mutex-wake-test cond-timeout-test timerfd-test guest-signal-test thread-start-test lock-test gil-test sched-test sched-fair-test primary-mutex-test icache-sync-test atfork-test; do \
@@ -2672,9 +2661,9 @@ session-test: lunaria test/libsession64.so test/libsession32.so
 	    ./lunaria $$so > "$$log" 2>&1 || rc=$$?; test $$rc -le 1; \
 	    grep 'RESULT PASS' "$$log"; ! grep 'FAIL:' "$$log"; done
 .PHONY: session-test
-test/test_motion_event: test/motion_event_test.c test/dvm_host_fixture.c runtime/libjvm.so $(LUNA_OS_OBJ)
+test/test_motion_event: test/motion_event_test.c test/dvm_host_fixture.c runtime/libjvm.so $(LUNA_OS_OBJ) $(LUNA_FNM_OBJ)
 	$(CC) -std=c11 -g -O1 -D_GNU_SOURCE $(CPPFLAGS) -Isrc $(HOST_EXPORT) \
-	    test/motion_event_test.c test/dvm_host_fixture.c runtime/libjvm.so $(LUNA_OS_OBJ) \
+	    test/motion_event_test.c test/dvm_host_fixture.c runtime/libjvm.so $(LUNA_OS_OBJ) $(LUNA_FNM_OBJ) \
 	    -Wl,-rpath,'$$ORIGIN/../runtime' $(HOST_WINDOW_LIBS) $(HOST_AUDIO_LIBS) $(HOST_SYSTEM_DL_LIBS) -o $@
 test/abi_pkg/classes2.dex: test/dvm_test.dex
 	@mkdir -p test/abi_pkg
@@ -2694,6 +2683,39 @@ keymap-smoke-test: lunaria test/libkeymapguest.so test/libkeymapndk.so
 
 
 ifeq ($(LUNA_OS_NAME),Linux)
+.PHONY: ios-format-test
+ios-format-test: test/ios_format_test.c src/ios_host.c src/ios_host.h src/ios_objc.h src/lunaria_os.h | $(BUILD_DIR)
+	$(CC) -std=c11 $(OPTFLAGS) -ffunction-sections -fdata-sections -Isrc $< $(UNITY_TEST_GC) -lm -o $(BUILD_DIR)/ios_format_test
+	$(BUILD_DIR)/ios_format_test
+
+.PHONY: ios-string-test
+ios-string-test: test/ios_string_test.c src/ios_foundation.c src/ios_host.h src/ios_objc.h src/lunaria_os.h | $(BUILD_DIR)
+	$(CC) -std=c11 $(OPTFLAGS) -ffunction-sections -fdata-sections -Isrc $(IOS_PLIST_DATE_FLAGS) $(IOS_PLIST_COMPAT_FLAGS) $(IOS_CPPFLAGS) $< $(UNITY_TEST_GC) $(IOS_LIBS) -o $(BUILD_DIR)/ios_string_test
+	$(BUILD_DIR)/ios_string_test 32
+	$(BUILD_DIR)/ios_string_test 64
+
+.PHONY: ios-objc-test
+ios-objc-test: test/ios_objc_test.c src/ios_objc.c src/ios_objc.h src/ios_host.h | $(BUILD_DIR)
+	$(CC) -std=c11 $(OPTFLAGS) -ffunction-sections -fdata-sections -Isrc $< $(UNITY_TEST_GC) -o $(BUILD_DIR)/ios_objc_test
+	$(BUILD_DIR)/ios_objc_test 32
+	$(BUILD_DIR)/ios_objc_test 64
+
+.PHONY: ios-texture-test
+ios-texture-test: test/ios_texture_test.c src/ios_metal_gl.c src/ios_metal.h src/lunaria_os.h | $(BUILD_DIR)
+	$(CC) -std=c11 $(OPTFLAGS) -ffunction-sections -fdata-sections -Isrc $< -Wl,--gc-sections -lEGL -lGLESv2 -lm -o $(BUILD_DIR)/ios_texture_test
+	EGL_PLATFORM=surfaceless $(BUILD_DIR)/ios_texture_test
+
+.PHONY: gl-snapshot-test
+gl-snapshot-test: test/gl_snapshot_test.c src/ios_gles.c src/ios_host.h src/ios_gles_table.h | $(BUILD_DIR)
+	$(CC) -std=c11 $(OPTFLAGS) -ffunction-sections -fdata-sections -c src/ios_gles.c -o $(BUILD_DIR)/gl_snapshot_gles.o
+	$(CC) -std=c11 $(OPTFLAGS) -Wall -Wextra -Werror $< $(BUILD_DIR)/gl_snapshot_gles.o $(UNITY_TEST_GC) -lEGL -lGLESv2 -o $(BUILD_DIR)/gl_snapshot_test
+	EGL_PLATFORM=surfaceless $(BUILD_DIR)/gl_snapshot_test $(BUILD_DIR)/snapshot.ppm
+
+.PHONY: ios-mixer-test
+ios-mixer-test: test/ios_mixer_test.c src/ios_audio.c src/ios_host.h src/ios_objc.h src/thirdparty/cats_mpeg_audio.h | $(BUILD_DIR)
+	$(CC) -std=c11 $(OPTFLAGS) -ffunction-sections -fdata-sections -Isrc $< -Wl,--gc-sections -lm -o $(BUILD_DIR)/ios_mixer_test
+	$(BUILD_DIR)/ios_mixer_test
+
 .PHONY: audio-clock-test
 test/test_audio_clock: test/audio_clock_test.c $(LUNA_OS_OBJ) src/lunaria_os.h
 	$(CC) -std=c11 $(OPTFLAGS) $(CPPFLAGS) test/audio_clock_test.c $(LUNA_OS_OBJ) \
@@ -2776,6 +2798,11 @@ fd-monitor-test: test/test_fd_monitor
 test/test_fd_monitor: test/fd_monitor_test.c src/luna_host.c src/lunaria_os.h
 	$(CC) -std=c11 $(OPTFLAGS) -D_GNU_SOURCE $(CPPFLAGS) -Isrc test/fd_monitor_test.c src/luna_host.c $(HOST_GL_LIBS) -pthread -o $@
 
+.PHONY: svc-history-test
+svc-history-test: test/svc_history_test.c src/trace.h | $(BUILD_DIR)
+	$(CC) -std=c11 $(OPTFLAGS) -Wall -Wextra -Werror -Isrc $< -o $(BUILD_DIR)/svc_history_test
+	$(BUILD_DIR)/svc_history_test
+
 .PHONY: run-queue-test
 run-queue-test: test/test_run_queue
 	./test/test_run_queue
@@ -2819,13 +2846,13 @@ utf16-compare-test: $(UTF16_COMPARE_TEST)
 .PHONY: utf16-compare-test
 
 HOST_PATTERN_TEST = $(BUILD_DIR)/test_host_pattern$(HOST_TEST_EXE_SUFFIX)
-$(HOST_PATTERN_TEST): test/host_pattern_test.c src/lunaria_os.h $(LUNA_FNM_OBJ) | $(BUILD_DIR)
+$(HOST_PATTERN_TEST): test/host_pattern_test.c src/lunaria_os.h src/luna_unicode.c $(LUNA_FNM_OBJ) | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(CPPFLAGS) -D_GNU_SOURCE $< $(LUNA_FNM_OBJ) src/luna_unicode.c $(HOST_CHARSET_LIBS) -o $@
 host-pattern-test: $(HOST_PATTERN_TEST)
 	$(HOST_PATTERN_TEST)
 .PHONY: host-pattern-test
 
-$(BUILD_DIR)/apk.o: src/apk.c src/luna_boot.h src/lunaria_os.h src/dvm/dvm_lib.h | $(BUILD_DIR)
+$(BUILD_DIR)/apk.o: src/apk.c src/lunaria_file.h src/luna_boot.h src/lunaria_os.h src/dvm/dvm_lib.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(CPPFLAGS) -D_GNU_SOURCE -c $< -o $@
 
 .PHONY: unicode-test apk-launcher-test
@@ -2846,6 +2873,10 @@ calendar-test: $(BUILD_DIR)/test_calendar
 .PHONY: calendar-test
 apk-launcher-test: $(LUNARIA_BIN)
 	python3 test/apk_launcher_test.py ./$(LUNARIA_BIN)
+
+.PHONY: ipa-unpack-test
+ipa-unpack-test: $(LUNARIA_BIN)
+	python3 test/ipa_unpack_test.py ./$(LUNARIA_BIN)
 
 .PHONY: cross-worlds-default-test
 cross-worlds-default-test: $(LUNARIA_BIN)
@@ -3344,7 +3375,7 @@ KILL_PROCESS_FIXTURES += $(BUILD_DIR)/kill_process_worker32.so $(BUILD_DIR)/kill
 kill-process-test: lunaria $(KILL_PROCESS_FIXTURES)
 	@python3 test/run_kill_process_test.py $(KILL_PROCESS_FIXTURES)
 
-$(BUILD_DIR)/apk_service_manifest_probe: test/apk_service_manifest_probe.c src/apk.c src/dvm/charset.c src/lunaria_file.c | $(BUILD_DIR)
+$(BUILD_DIR)/apk_service_manifest_probe: test/apk_service_manifest_probe.c src/apk.c src/lunaria_file.h src/dvm/charset.c src/lunaria_file.c | $(BUILD_DIR)
 	$(CC) -std=c11 -D_GNU_SOURCE -O1 -ffunction-sections -fdata-sections $(CPPFLAGS) -Isrc test/apk_service_manifest_probe.c src/dvm/charset.c src/lunaria_file.c $(UNITY_TEST_GC) -lz -lpthread -o $@
 .PHONY: apk-service-manifest-test
 apk-service-manifest-test: $(BUILD_DIR)/apk_service_manifest_probe
@@ -4137,3 +4168,8 @@ $(eval $(call GUEST_ABI_TEST,guest-inotify,test/guest_inotify_test.c,$(ABI32_CC)
 .PHONY: guest-inotify-test
 guest-inotify-test: lunaria $(BUILD_DIR)/guest-inotify32.so $(BUILD_DIR)/guest-inotify64.so
 	@python3 test/run_guest_results.py $(BUILD_DIR)/guest-inotify32.so $(BUILD_DIR)/guest-inotify64.so
+
+.PHONY: vorbis-test
+vorbis-test: test/vorbis_test.c src/thirdparty/cats_vorbis.h | $(BUILD_DIR)
+	$(CC) -std=c11 $(OPTFLAGS) $(CPPFLAGS) -D_GNU_SOURCE $< -lm -o $(BUILD_DIR)/vorbis_test
+	$(BUILD_DIR)/vorbis_test

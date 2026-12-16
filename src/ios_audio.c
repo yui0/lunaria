@@ -261,15 +261,21 @@ enum { AL_BUFFER_PARAM = 0x1009, AL_LOOPING_PARAM = 0x1007, AL_GAIN_PARAM = 0x10
 #define AL_MAX_BUFFERS 4096
 #define AL_MAX_SOURCES 256
 #define AL_QUEUE 64
-struct al_buffer { int used, channels, frames, freq; int16_t *pcm; };
+struct al_buffer {
+    int frames, freq;
+    uint8_t used, channels, bytes;
+    void *pcm; /* Original U8 or native S16 samples. NULL represents silence. */
+};
 struct al_source {
-    int used, state, looping, relative, queued, processed;
+    uint16_t state;
+    uint8_t used, looping, relative, head, queued, processed;
     float gain, pitch, x, y, z;
     unsigned queue[AL_QUEUE];
-    double position;                      /* frames into queue[processed] */
+    double position;                      /* frames into the current buffer */
 };
 static struct al_buffer al_buffers[AL_MAX_BUFFERS];
 static struct al_source al_sources[AL_MAX_SOURCES];
+static unsigned al_last_source;
 static float al_listener_gain = 1;
 static snd_pcm_t *al_pcm;
 static int al_pcm_state;                  /* 0 unopened, 1 ready, -1 unavailable */
@@ -330,12 +336,12 @@ static void al_error_get(ios_reg *r) { r[0] = al_error; al_error = 0; }
 static void al_gen_buffers(ios_reg *r)             /* (n, ALuint *ids) */
 {
     unsigned *ids = gp(r[1]);
+    unsigned id = 1;
     for (int i = 0; i < (int)r[0]; i++) {
-        unsigned id = 1;
         while (id < AL_MAX_BUFFERS && al_buffers[id].used) id++;
         if (id == AL_MAX_BUFFERS) { al_error = 0xA005; return; }
         al_buffers[id] = (struct al_buffer){ .used = 1, .channels = 1, .freq = AL_RATE };
-        ids[i] = id;
+        ids[i] = id++;
     }
 }
 static void al_delete_buffers(ios_reg *r)
@@ -351,20 +357,36 @@ static void al_buffer_data(ios_reg *r)             /* (buffer, format, data, siz
 {
     struct al_buffer *b = al_buffer_of((unsigned)r[0]);
     if (!b) { al_error = 0xA001; return; }
-    int fmt = (int)r[1], channels = (fmt == 0x1100 || fmt == 0x1101) ? 1 : (fmt == 0x1102 || fmt == 0x1103) ? 2 : 0;
-    int bits = (fmt == 0x1101 || fmt == 0x1103) ? 16 : 8;
-    unsigned size = (unsigned)r[3];
-    if (!channels) { al_error = 0xA002; return; }
-    int frames = (int)(size / (unsigned)(channels * bits / 8));
-    int16_t *pcm = malloc((size_t)(frames ? frames : 1) * channels * sizeof *pcm);
-    if (!pcm) { al_error = 0xA005; return; }
-    if (r[2]) {
-        const uint8_t *src = gp(r[2]);
-        for (int i = 0; i < frames * channels; i++)
-            pcm[i] = bits == 16 ? (int16_t)(src[2*i] | src[2*i+1] << 8) : (int16_t)((src[i] - 128) << 8);
+    int fmt = (int)r[1], size = (int)r[3];
+    if (fmt < 0x1100 || fmt > 0x1103) { al_error = 0xA002; return; }
+    if (size < 0) { al_error = 0xA003; return; }
+    int channels = fmt < 0x1102 ? 1 : 2;
+    int bytes = (fmt & 1) + 1;
+    int frames = size / (channels * bytes);
+    size_t length = (size_t)frames * channels * bytes;
+    const uint8_t *src = length && r[2] ? gp(r[2]) : NULL;
+    void *pcm = b->pcm;
+    if (!src) {
+        free(pcm);
+        pcm = NULL;
+    } else {
+        if (!pcm || length != (size_t)b->frames * b->channels * b->bytes) {
+            pcm = realloc(pcm, length);
+            if (!pcm) { al_error = 0xA005; return; }
+        }
+#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+        if (bytes == 2) {
+            for (size_t i = 0; i < length; i += 2)
+                ((int16_t *)pcm)[i / 2] = (int16_t)(src[i] | src[i + 1] << 8);
+        } else
+#endif
+        memcpy(pcm, src, length);
     }
-    free(b->pcm);
-    b->pcm = pcm; b->channels = channels; b->frames = frames; b->freq = (int)r[4] > 0 ? (int)r[4] : AL_RATE;
+    b->pcm = pcm;
+    b->bytes = bytes;
+    b->channels = channels;
+    b->frames = frames;
+    b->freq = (int)r[4] > 0 ? (int)r[4] : AL_RATE;
 }
 static void al_buffer_noop(ios_reg *r) { (void)r; }
 static void al_get_bufferi(ios_reg *r)             /* (buffer, param, int *value) */
@@ -384,23 +406,28 @@ static void al_get_bufferi(ios_reg *r)             /* (buffer, param, int *value
 static void al_gen_sources(ios_reg *r)
 {
     unsigned *ids = gp(r[1]);
+    unsigned id = 1;
     for (int i = 0; i < (int)r[0]; i++) {
-        unsigned id = 1;
         while (id < AL_MAX_SOURCES && al_sources[id].used) id++;
         if (id == AL_MAX_SOURCES) { al_error = 0xA005; return; }
         al_sources[id] = (struct al_source){ .used = 1, .state = AL_INITIAL, .gain = 1, .pitch = 1 };
-        ids[i] = id;
+        if (id > al_last_source) al_last_source = id;
+        ids[i] = id++;
     }
 }
 static void al_delete_sources(ios_reg *r)
 {
     unsigned *ids = gp(r[1]);
-    for (int i = 0; i < (int)r[0]; i++) if (al_source_of(ids[i])) al_sources[ids[i]] = (struct al_source){0};
+    for (int i = 0; i < (int)r[0]; i++) if (al_source_of(ids[i])) al_sources[ids[i]].used = 0;
+    while (al_last_source && !al_sources[al_last_source].used) --al_last_source;
 }
 static void al_is_source(ios_reg *r) { r[0] = al_source_of((unsigned)r[0]) != NULL; }
 static void source_set_buffer(struct al_source *s, unsigned buffer)
 {
-    s->queued = buffer ? 1 : 0; s->processed = 0; s->position = 0; s->queue[0] = buffer;
+    s->head = s->processed = 0;
+    s->queued = buffer != 0;
+    s->position = 0;
+    s->queue[0] = buffer;
     if (s->state != AL_PLAYING && s->state != AL_PAUSED) s->state = AL_INITIAL;
 }
 static void al_sourcei(ios_reg *r)                 /* (source, param, value) */
@@ -438,6 +465,10 @@ static void al_sourcefv(ios_reg *r)                /* (source, param, const floa
     if ((int)r[1] == AL_POSITION_PARAM) { s->x = v[0]; s->y = v[1]; s->z = v[2]; }
     else source_set_float(s, (int)r[1], v[0]);
 }
+static unsigned al_current_buffer(const struct al_source *s)
+{
+    return s->processed < s->queued ? s->queue[(s->head + s->processed) % AL_QUEUE] : 0;
+}
 static void al_get_sourcei(ios_reg *r)             /* (source, param, int *value) */
 {
     struct al_source *s = al_source_of((unsigned)r[0]);
@@ -447,7 +478,7 @@ static void al_get_sourcei(ios_reg *r)             /* (source, param, int *value
     case AL_SOURCE_STATE_PARAM: *out = s->state; break;
     case AL_BUFFERS_QUEUED_PARAM: *out = s->queued; break;
     case AL_BUFFERS_PROCESSED_PARAM: *out = s->processed; break;
-    case AL_BUFFER_PARAM: *out = s->processed < s->queued ? (int)s->queue[s->processed] : 0; break;
+    case AL_BUFFER_PARAM: *out = (int)al_current_buffer(s); break;
     case AL_LOOPING_PARAM: *out = s->looping; break;
     case AL_SAMPLE_OFFSET_PARAM: *out = (int)s->position; break;
     default: *out = 0;
@@ -458,7 +489,7 @@ static void al_get_sourcef(ios_reg *r)             /* (source, param, float *val
     struct al_source *s = al_source_of((unsigned)r[0]);
     if (!s || !r[2]) return;
     float *out = gp(r[2]);
-    struct al_buffer *b = s->processed < s->queued ? al_buffer_of(s->queue[s->processed]) : NULL;
+    struct al_buffer *b = al_buffer_of(al_current_buffer(s));
     switch (r[1]) {
     case AL_GAIN_PARAM: *out = s->gain; break;
     case AL_PITCH_PARAM: *out = s->pitch; break;
@@ -491,19 +522,40 @@ static void al_listenerfv(ios_reg *r) { if ((int)r[0] == AL_GAIN_PARAM && r[1]) 
 static void source_play(struct al_source *s)
 {
     if (s->state == AL_PLAYING) return;
-    if (s->state == AL_STOPPED || s->state == AL_INITIAL) { s->processed = s->state == AL_STOPPED ? 0 : s->processed; if (s->state == AL_STOPPED) s->position = 0; }
+    if (s->state == AL_STOPPED) { s->processed = 0; s->position = 0; }
     if (s->queued) s->state = AL_PLAYING;
 }
-static void al_source_play(ios_reg *r) { struct al_source *s = al_source_of((unsigned)r[0]); if (s) source_play(s); }
-static void al_source_playv(ios_reg *r) { unsigned *ids = gp(r[1]); for (int i = 0; i < (int)r[0]; i++) { struct al_source *s = al_source_of(ids[i]); if (s) source_play(s); } }
-static void al_source_pause(ios_reg *r) { struct al_source *s = al_source_of((unsigned)r[0]); if (s && s->state == AL_PLAYING) s->state = AL_PAUSED; }
-static void al_source_pausev(ios_reg *r) { unsigned *ids = gp(r[1]); for (int i = 0; i < (int)r[0]; i++) { struct al_source *s = al_source_of(ids[i]); if (s && s->state == AL_PLAYING) s->state = AL_PAUSED; } }
+static void source_pause(struct al_source *s) { if (s->state == AL_PLAYING) s->state = AL_PAUSED; }
 static void source_stop(struct al_source *s) { if (s->state != AL_INITIAL) s->state = AL_STOPPED; }
-static void al_source_stop(ios_reg *r) { struct al_source *s = al_source_of((unsigned)r[0]); if (s) source_stop(s); }
-static void al_source_stopv(ios_reg *r) { unsigned *ids = gp(r[1]); for (int i = 0; i < (int)r[0]; i++) { struct al_source *s = al_source_of(ids[i]); if (s) source_stop(s); } }
 static void source_rewind(struct al_source *s) { s->state = AL_INITIAL; s->processed = 0; s->position = 0; }
-static void al_source_rewind(ios_reg *r) { struct al_source *s = al_source_of((unsigned)r[0]); if (s) source_rewind(s); }
-static void al_source_rewindv(ios_reg *r) { unsigned *ids = gp(r[1]); for (int i = 0; i < (int)r[0]; i++) { struct al_source *s = al_source_of(ids[i]); if (s) source_rewind(s); } }
+
+static void al_apply(unsigned id, void (*action)(struct al_source *))
+{
+    struct al_source *s = al_source_of(id);
+    if (s) action(s);
+}
+
+static void al_apply_many(ios_reg *r, void (*action)(struct al_source *))
+{
+    const unsigned *ids = gp(r[1]);
+    for (int i = 0; i < (int)r[0]; ++i) al_apply(ids[i], action);
+}
+
+static void al_source_play(ios_reg *r) { al_apply((unsigned)r[0], source_play); }
+static void al_source_playv(ios_reg *r) { al_apply_many(r, source_play); }
+static void al_source_pause(ios_reg *r) { al_apply((unsigned)r[0], source_pause); }
+static void al_source_pausev(ios_reg *r) { al_apply_many(r, source_pause); }
+static void al_source_stop(ios_reg *r) { al_apply((unsigned)r[0], source_stop); }
+static void al_source_stopv(ios_reg *r) { al_apply_many(r, source_stop); }
+static void al_source_rewind(ios_reg *r) { al_apply((unsigned)r[0], source_rewind); }
+static void al_source_rewindv(ios_reg *r) { al_apply_many(r, source_rewind); }
+
+static void al_drop_buffers(struct al_source *s, unsigned n)
+{
+    s->head = (s->head + n) % AL_QUEUE;
+    s->queued -= n;
+    s->processed -= n;
+}
 static void al_queue_buffers(ios_reg *r)           /* (source, n, const ALuint *) */
 {
     struct al_source *s = al_source_of((unsigned)r[0]);
@@ -511,11 +563,11 @@ static void al_queue_buffers(ios_reg *r)           /* (source, n, const ALuint *
     if (!s) { al_error = 0xA001; return; }
     for (int i = 0; i < (int)r[1]; i++) {
         if (s->queued == AL_QUEUE) {
-            memmove(s->queue, s->queue + s->processed, (size_t)(s->queued - s->processed) * sizeof *s->queue);
-            s->queued -= s->processed; s->processed = 0;
-            if (s->queued == AL_QUEUE) { al_error = 0xA004; return; }
+            if (!s->processed) { al_error = 0xA004; return; }
+            al_drop_buffers(s, s->processed);
         }
-        s->queue[s->queued++] = ids[i];
+        s->queue[(s->head + s->queued) % AL_QUEUE] = ids[i];
+        ++s->queued;
     }
 }
 static void al_unqueue_buffers(ios_reg *r)         /* (source, n, ALuint *) */
@@ -523,67 +575,127 @@ static void al_unqueue_buffers(ios_reg *r)         /* (source, n, ALuint *) */
     struct al_source *s = al_source_of((unsigned)r[0]);
     unsigned *ids = gp(r[2]);
     int n = (int)r[1];
-    if (!s || n > s->processed) { al_error = 0xA004; return; }
-    for (int i = 0; i < n; i++) ids[i] = s->queue[i];
-    memmove(s->queue, s->queue + n, (size_t)(s->queued - n) * sizeof *s->queue);
-    s->queued -= n; s->processed -= n;
+    if (!s || n < 0 || n > s->processed) { al_error = 0xA004; return; }
+    for (int i = 0; i < n; i++) ids[i] = s->queue[(s->head + i) % AL_QUEUE];
+    al_drop_buffers(s, n);
 }
 
-/* Mix `frames` stereo frames of every playing source into `out`. */
-static void al_mix(int16_t *out, int frames)
+static inline void al_mix_frame(int32_t *out, const struct al_buffer *b,
+                                int offset, float left, float right)
 {
-    int32_t *sum = calloc((size_t)frames * 2, sizeof *sum);
-    if (!sum) return;
-    for (unsigned id = 1; id < AL_MAX_SOURCES; id++) {
+    int first = offset * b->channels;
+    int last = first + b->channels - 1;
+    int l, r;
+    if (b->bytes == 1) {
+        const uint8_t *pcm = b->pcm;
+        l = pcm[first] - 128;
+        r = pcm[last] - 128;
+    } else {
+        const int16_t *pcm = b->pcm;
+        l = pcm[first];
+        r = pcm[last];
+    }
+    out[0] += (int32_t)(l * left);
+    out[1] += (int32_t)(r * right);
+}
+
+/* Return the number of output frames consumed from one source buffer. */
+static int al_mix_buffer(const struct al_buffer *b, struct al_source *s, int32_t *out,
+                         int frames, float left, float right)
+{
+    double position = s->position;
+    const double step = (double)b->freq * s->pitch / AL_RATE;
+    if (!b->pcm || (!left && !right)) out = NULL;
+    /* Scale gain once instead of expanding U8 samples on upload. */
+    if (b->bytes == 1) { left *= 256; right *= 256; }
+
+    int start = (int)position;
+    if (step == 1 && position == start) {
+        int n = b->frames - start;
+        if (n > frames) n = frames;
+        if (out && b->bytes == 2 && b->channels == 2 && left == 1 && right == 1) {
+            const int16_t *pcm = (const int16_t *)b->pcm + 2 * start;
+            for (int i = 0; i < 2 * n; ++i) out[i] += pcm[i];
+        } else if (out) {
+            for (int i = 0; i < n; ++i)
+                al_mix_frame(out + 2 * i, b, start + i, left, right);
+        }
+        s->position += n;
+        return n;
+    }
+    int n = 0;
+    while (n < frames && position < b->frames) {
+        if (out) al_mix_frame(out + 2 * n, b, (int)position, left, right);
+        position += step;
+        ++n;
+    }
+    s->position = position;
+    return n;
+}
+
+/* A NULL accumulator advances playback without reading or mixing samples. */
+static void al_advance(int32_t *sum, int frames)
+{
+    for (unsigned id = 1; id <= al_last_source; id++) {
         struct al_source *s = &al_sources[id];
         if (!s->used || s->state != AL_PLAYING) continue;
         float left = s->gain * al_listener_gain, right = left;
-        if (!s->relative || s->x || s->z) {                           /* a source to one side is panned */
+        if (sum && (!s->relative || s->x || s->z)) {
             float pan = s->x / (fabsf(s->x) + fabsf(s->z) + 1e-6f);
             if (pan > 0) left *= 1 - pan; else right *= 1 + pan;
         }
-        for (int f = 0; f < frames && s->state == AL_PLAYING; f++) {
-            struct al_buffer *b = s->processed < s->queued ? al_buffer_of(s->queue[s->processed]) : NULL;
-            if (!b || !b->frames || (int)s->position >= b->frames) {
-                if (b && s->processed + 1 >= s->queued && s->looping) { s->position = 0; s->processed = 0; if (!b->frames) break; continue; }
-                s->processed++; s->position = 0;
-                if (s->processed >= s->queued) { s->state = AL_STOPPED; break; }
-                continue;
+        int f = 0;
+        while (f < frames) {
+            const struct al_buffer *b = al_buffer_of(al_current_buffer(s));
+            if (b && s->position < b->frames) {
+                f += al_mix_buffer(b, s, sum ? sum + 2 * f : NULL, frames - f, left, right);
+                if (f == frames) break;
             }
-            int i = (int)s->position;
-            int l = b->pcm[i * b->channels], rr = b->pcm[i * b->channels + (b->channels - 1)];
-            sum[2 * f] += (int32_t)(l * left); sum[2 * f + 1] += (int32_t)(rr * right);
-            s->position += (double)b->freq * s->pitch / AL_RATE;
+            /* A queue transition consumes one silent frame, as before. */
+            ++f;
+            s->position = 0;
+            if (s->processed < s->queued) ++s->processed;
+            if (s->processed < s->queued) continue;
+            if (!b || !s->looping) { s->state = AL_STOPPED; break; }
+            s->processed = 0;
+            if (!b->frames) break;
         }
     }
-    for (int i = 0; i < frames * 2; i++) out[i] = (int16_t)(sum[i] > 32767 ? 32767 : sum[i] < -32768 ? -32768 : sum[i]);
-    free(sum);
+}
+
+/* ALSA requests at most FRAMES stereo frames. Clip only after summing. */
+static void al_mix(int16_t *out, int frames)
+{
+    int32_t sum[FRAMES * 2];
+    memset(sum, 0, (size_t)frames * 2 * sizeof *sum);
+    al_advance(sum, frames);
+    for (int i = 0; i < frames * 2; i++)
+        out[i] = (int16_t)(sum[i] > 32767 ? 32767 : sum[i] < -32768 ? -32768 : sum[i]);
 }
 static int al_active(void)
 {
-    for (unsigned id = 1; id < AL_MAX_SOURCES; id++) if (al_sources[id].used && al_sources[id].state == AL_PLAYING) return 1;
+    for (unsigned id = 1; id <= al_last_source; id++) if (al_sources[id].used && al_sources[id].state == AL_PLAYING) return 1;
     return 0;
 }
 static void al_pump(void)
 {
-    if (al_pcm_state == -1 && al_active()) {                      /* no sound device: sources still play out in real time */
+    if (!al_pcm_state || !al_active()) return;
+    if (al_pcm_state == -1) {                      /* no sound device: sources still play out in real time */
         static double last;
         double now = now_s();
         int frames = last ? (int)((now - last) * AL_RATE) : 0;
         if (frames > 2048) frames = 2048;
         if (frames > 0 || !last) {
-            int16_t sink[2048 * 2];
-            if (frames > 0) al_mix(sink, frames);
+            if (frames > 0) al_advance(NULL, frames);
             last = now;
         }
         return;
     }
-    if (al_pcm_state != 1 || !al_active()) return;
     snd_pcm_sframes_t room = snd_pcm_avail_update(al_pcm);
     if (room < 0) { snd_pcm_recover(al_pcm, (int)room, 1); return; }
-    if (room > 1024) room = 1024;
+    if (room > FRAMES) room = FRAMES;
     if (room < 64) return;
-    int16_t out[1024 * 2];
+    int16_t out[FRAMES * 2];
     al_mix(out, (int)room);
     snd_pcm_sframes_t n = snd_pcm_writei(al_pcm, out, (snd_pcm_uframes_t)room);
     if (n < 0 && n != -EAGAIN) snd_pcm_recover(al_pcm, (int)n, 1);
@@ -1302,8 +1414,7 @@ void ios_audio_pump(void)
             if (!frames) {
                 int finished = p->decoder->stream->at_end;
                 cats_mpeg_audio_mp3_stream_rewind(p->decoder->stream);
-                int rewound = 1;
-                if (finished && rewound && p->remaining) {
+                if (finished && p->remaining) {
                     if (p->remaining > 0) p->remaining--;
                     continue;
                 }
