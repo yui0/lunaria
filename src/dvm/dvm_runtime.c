@@ -15632,6 +15632,42 @@ static bool bigint_init_bytes(struct dvm *vm, dvm_ref self,
   return true;
 }
 
+/* BigInteger(int numBits, Random rnd): a uniformly random positive value
+ * with exactly numBits bits (the highest bit set), drawn from the given
+ * Random via nextBytes so a seeded Random stays deterministic. */
+static bool bigint_init_random(struct dvm *vm, dvm_ref self,
+                               const union dvm_value *args, int nargs,
+                               union dvm_value *out)
+{
+  (void)nargs;
+  (void)out;
+  int32_t numBits = ARG(0).i;
+  if (numBits < 0) {
+    dvm__throw(vm, "java/lang/NumberFormatException", "numBits must be positive");
+    return false;
+  }
+  if (!numBits) {
+    bigint_store_mag(vm, self, 0, NULL, 0);
+    return true;
+  }
+  if (!ARG(1).l) {
+    dvm__throw(vm, "java/lang/NullPointerException", "rnd");
+    return false;
+  }
+  uint32_t numBytes = (uint32_t)((numBits + 7) / 8);
+  dvm_ref arr = dvm_new_array(vm, 'B', "B", numBytes);
+  if (!arr) return false;
+  union dvm_value a = { .l = arr }, ignored = { 0 };
+  if (!am_vcall(vm, ARG(1).l, "nextBytes", "([B)V", &a, 1, &ignored)) return false;
+  uint8_t *b = (uint8_t *)dvm_array_data(vm, arr);
+  if (!b) return false;
+  int32_t excess = (int32_t)(numBytes * 8) - numBits;
+  b[0] &= (uint8_t)((1u << (8 - excess)) - 1);
+  b[0] |= (uint8_t)(1u << (7 - excess));
+  bigint_store_mag(vm, self, 1, b, numBytes);
+  return true;
+}
+
 /* The magnitude in `radix`, most significant digit first: repeated division of
  * the byte array by the radix, taking the remainder as the next digit. */
 static char *bigint_mag_to_string(const uint8_t *mag, uint32_t n, int radix)
@@ -17487,6 +17523,7 @@ static const struct rt_method rt_bigint[] = {
   SM("valueOf", "(J)Ljava/math/BigInteger;", bigint_valueOf),
   M("<init>", "(I[B)V", bigint_init_signum_mag),
   M("<init>", "([B)V", bigint_init_bytes),
+  M("<init>", "(ILjava/util/Random;)V", bigint_init_random),
   M("toString", "()Ljava/lang/String;", bigint_toString),
   M("toString", "(I)Ljava/lang/String;", bigint_toString),
   M("signum", "()I", bigint_signum),
