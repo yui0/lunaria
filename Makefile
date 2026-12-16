@@ -894,7 +894,7 @@ $(BUILD_DIR)/ios_libcpp64.inc: src/ios_libcpp64.c | $(BUILD_DIR)
 	$(LD64_LLD) -arch arm64 -platform_version ios 10.0 10.0 -dylib -install_name /usr/lib/libc++.1.dylib $(BUILD_DIR)/ios_libcpp64.o -o $(BUILD_DIR)/ios_libcpp64.dylib
 	od -An -v -tu1 $(BUILD_DIR)/ios_libcpp64.dylib | awk '{for (i=1; i<=NF; i++) printf "%s,", $$i; print ""}' > $@.tmp
 	mv $@.tmp $@
-$(BUILD_DIR)/ios_macho.o: CPPFLAGS += -I$(BUILD_DIR)
+$(BUILD_DIR)/ios_macho.o: override CPPFLAGS += -I$(BUILD_DIR)
 $(BUILD_DIR)/ios_macho.o: src/ios_macho.c src/lunaria_file.h src/lunaria_os.h $(BUILD_DIR)/ios_libcpp64.inc | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(CPPFLAGS) $(IOS_PLIST_COMPAT_FLAGS) $(IOS_CPPFLAGS) -c $< -o $@
 $(BUILD_DIR)/ios_host.o: src/ios_host.c src/lunaria_os.h src/ios_host.h | $(BUILD_DIR)
@@ -924,7 +924,7 @@ $(BUILD_DIR)/ios_metal_gl.o: src/ios_metal_gl.c src/lunaria_os.h src/ios_metal.h
 $(BUILD_DIR)/ios_macho.o: src/ios_metal.h
 $(BUILD_DIR)/ios_host.o: src/ios_objc.h
 $(BUILD_DIR)/ios_macho.o: src/ios_host.h src/ios_objc.h
-$(BUILD_DIR)/loader.o $(BUILD_DIR)/luna_boot.o: CPPFLAGS += -DLUNARIA_IOS
+$(BUILD_DIR)/loader.o $(BUILD_DIR)/luna_boot.o: override CPPFLAGS += -DLUNARIA_IOS
 
 # Host Metal runs inside the ARM64 iOS guest: a dylib built with clang and ld64.lld, which dyld
 # inserts (DYLD_INSERT_LIBRARIES) into the app and which replaces the system's Metal device.
