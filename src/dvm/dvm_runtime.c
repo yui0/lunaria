@@ -48678,7 +48678,13 @@ static bool cm_registerCallback(struct dvm *vm, dvm_ref self,
                                 union dvm_value *out)
 {
   (void)self;
-  dvm_ref cb = (nargs >= 2) ? ARG(1).l : ARG(0).l;
+  /* The callback is argument 1 in the (NetworkRequest, callback, ...)
+   * overloads and argument 0 in the default-network ones. */
+  const char *sig = builtin_sig();
+  static const char request_prefix[] = "(Landroid/net/NetworkRequest;";
+  dvm_ref cb = sig && !strncmp(sig, request_prefix, sizeof request_prefix - 1)
+                   ? ARG(1).l
+                   : ARG(0).l;
   if (out) memset(out, 0, sizeof *out);
   if (!cb) return true;
   for (size_t i = 0; i < vm->nnetwork_callbacks; ++i)
@@ -48745,8 +48751,26 @@ static const struct rt_method rt_conn_manager[] = {
   M("registerNetworkCallback",
   "(Landroid/net/NetworkRequest;Landroid/net/ConnectivityManager$NetworkCallback;)V",
   cm_registerCallback),
+  M("registerNetworkCallback",
+  "(Landroid/net/NetworkRequest;Landroid/net/ConnectivityManager$NetworkCallback;Landroid/os/Handler;)V",
+  cm_registerCallback),
   M("registerDefaultNetworkCallback",
   "(Landroid/net/ConnectivityManager$NetworkCallback;)V", cm_registerCallback),
+  M("registerDefaultNetworkCallback",
+  "(Landroid/net/ConnectivityManager$NetworkCallback;Landroid/os/Handler;)V",
+  cm_registerCallback),
+  /* requestNetwork asks for a network matching the request; the emulated
+   * link always matches, so it registers exactly like registerNetworkCallback
+   * (onAvailable is delivered by the tick at the end of registration). */
+  M("requestNetwork",
+  "(Landroid/net/NetworkRequest;Landroid/net/ConnectivityManager$NetworkCallback;)V",
+  cm_registerCallback),
+  M("requestNetwork",
+  "(Landroid/net/NetworkRequest;Landroid/net/ConnectivityManager$NetworkCallback;I)V",
+  cm_registerCallback),
+  M("requestNetwork",
+  "(Landroid/net/NetworkRequest;Landroid/net/ConnectivityManager$NetworkCallback;Landroid/os/Handler;)V",
+  cm_registerCallback),
   M("unregisterNetworkCallback",
   "(Landroid/net/ConnectivityManager$NetworkCallback;)V", cm_unregisterCallback),
   M_END,
