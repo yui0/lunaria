@@ -4096,6 +4096,7 @@ struct rt_regex_pattern {
 
 struct rt_regex_matcher {
   struct rt_regex_pattern *pattern;
+  dvm_ref pattern_ref; /* the Pattern object behind `pattern`, for Matcher.pattern() */
   char *input;
   size_t inlen;
   int *caps;
@@ -4295,6 +4296,7 @@ static bool regex_matcher(struct dvm *vm, dvm_ref self,
     RETL(0);
   }
   m->pattern = p;
+  m->pattern_ref = self;
   m->input = malloc(n + 1);
   m->ncaps = 2 * (rx_group_count(p->re) + 1);
   m->caps = calloc((size_t)m->ncaps, sizeof *m->caps);
@@ -8913,7 +8915,17 @@ static const struct rt_method rt_regex_pattern[] = {
   M_END,
 };
 
+static bool matcher_pattern(struct dvm *vm, dvm_ref self, const union dvm_value *args, int nargs,
+                            union dvm_value *out)
+{
+  (void)args;
+  (void)nargs;
+  struct rt_regex_matcher *m = matcher_of(vm, self);
+  RETL(m ? m->pattern_ref : 0);
+}
+
 static const struct rt_method rt_regex_matcher[] = {
+  M("pattern", "()Ljava/util/regex/Pattern;", matcher_pattern),
   SM("quoteReplacement", "(Ljava/lang/String;)Ljava/lang/String;", regex_quote_replacement),
   M("appendReplacement", "(Ljava/lang/StringBuffer;Ljava/lang/String;)Ljava/util/regex/Matcher;", regex_append_replacement),
   M("appendTail", "(Ljava/lang/StringBuffer;)Ljava/lang/StringBuffer;", regex_append_tail),
