@@ -937,12 +937,44 @@ static bool filter_mime_match(const char *want, const char *have)
   const char *ws = strchr(want, '/'), *hs = strchr(have, '/');
   return ws && hs && !strcmp(ws, "/*") && (size_t)(ws - want) == (size_t)(hs - have) && !strncmp(want, have, (size_t)(ws - want));
 }
+/* One authority surveyed from the <data> elements: a host (with its port)
+ * plus the paths declared with it.  Manifest merging commonly emits scheme,
+ * host and path in *separate* <data> elements for one filter (EDEKA's
+ * MainActivity declares dozens of scheme-only and host-only elements), and
+ * Android attaches a path element to the authority it follows.  Matching
+ * paths globally instead fails every host that carries no path of its own
+ * (edeka://privacy_consent against a filter that also lists
+ * <data android:path="/selfscanning"/> for a different host). */
+struct filter_auth_group {
+  char *host;
+  char *port;
+  struct { int kind; char *val; } *paths; /* 0 exact, 1 prefix, 2 suffix, 3 glob */
+  size_t npaths, cap_paths;
+};
+
+static bool filter_group_add_path(struct filter_auth_group *g, int kind, char *val)
+{
+  if (g->npaths == g->cap_paths) {
+    size_t cap = g->cap_paths ? 2 * g->cap_paths : 4;
+    void *grown = realloc(g->paths, cap * sizeof *g->paths);
+    if (!grown) return false;
+    g->paths = grown;
+    g->cap_paths = cap;
+  }
+  g->paths[g->npaths].kind = kind;
+  g->paths[g->npaths].val = val;
+  ++g->npaths;
+  return true;
+}
+
 static bool filter_data_matches(struct dvm *vm, const char *specs, dvm_ref data, const char *type)
 {
-  bool any_scheme = false, any_auth = false, any_path = false, any_type = false;
-  bool scheme_ok = false, auth_ok = false, path_ok = false, type_ok = false;
+  bool any_scheme = false, any_auth = false, any_type = false;
+  bool scheme_ok = false, auth_ok = false, type_ok = false;
   char *scheme = NULL, *host = NULL, *path = NULL;
   int port = -1;
+  struct filter_auth_group *groups = NULL;
+  size_t ngroups = 0, cap_groups = 0;
   if (data) {
     union dvm_value v = { 0 };
     if (am_vcall(vm, data, "getScheme", "()Ljava/lang/String;", NULL, 0, &v) && v.l) scheme = strdup(dvm_string_utf8(vm, v.l));
@@ -958,6 +990,8 @@ static bool filter_data_matches(struct dvm *vm, const char *specs, dvm_ref data,
     const char *end = strchr(e, ';');
     size_t len = end ? (size_t)(end - e) : strlen(e);
     char *fh = NULL, *fp = NULL;
+    struct { int kind; char *val; } *elem_paths = NULL;
+    size_t nelem_paths = 0, cap_elem_paths = 0;
     for (const char *kv = e; kv < e + len; ) {
       const char *comma = memchr(kv, ',', (size_t)(e + len - kv));
       size_t klen = comma ? (size_t)(comma - kv) : (size_t)(e + len - kv);
@@ -983,22 +1017,27 @@ static bool filter_data_matches(struct dvm *vm, const char *specs, dvm_ref data,
             fp = val;
             val = NULL;
           }
-          else if (!strcmp(key, "path")) {
-            any_path = true;
-            path_ok |= path && !strcmp(path, val);
-          }
-          else if (!strcmp(key, "pathPrefix")) {
-            any_path = true;
-            path_ok |= path && !strncmp(path, val, strlen(val));
-          }
-          else if (!strcmp(key, "pathSuffix")) {
-            any_path = true;
-            size_t pl = path ? strlen(path) : 0, vl = strlen(val);
-            path_ok |= path && pl >= vl && !strcmp(path + pl - vl, val);
-          }
-          else if (!strcmp(key, "pathPattern") || !strcmp(key, "pathAdvancedPattern")) {
-            any_path = true;
-            path_ok |= path && filter_glob(val, path);
+          else {
+            int kind = !strcmp(key, "path") ? 0
+                     : !strcmp(key, "pathPrefix") ? 1
+                     : !strcmp(key, "pathSuffix") ? 2
+                     : (!strcmp(key, "pathPattern") || !strcmp(key, "pathAdvancedPattern")) ? 3 : -1;
+            if (kind >= 0) {
+              if (nelem_paths == cap_elem_paths) {
+                size_t cap = cap_elem_paths ? 2 * cap_elem_paths : 4;
+                void *grown = realloc(elem_paths, cap * sizeof *elem_paths);
+                if (grown) {
+                  elem_paths = grown;
+                  cap_elem_paths = cap;
+                }
+              }
+              if (nelem_paths < cap_elem_paths) {
+                elem_paths[nelem_paths].kind = kind;
+                elem_paths[nelem_paths].val = val;
+                ++nelem_paths;
+                val = NULL;
+              }
+            }
           }
         }
         free(key);
@@ -1006,17 +1045,85 @@ static bool filter_data_matches(struct dvm *vm, const char *specs, dvm_ref data,
       }
       kv = comma ? comma + 1 : e + len;
     }
+    struct filter_auth_group *group = NULL;
     if (fh) {
       any_auth = true;
-      bool host_ok = host && (!strcmp(fh, "*") || (fh[0] == '*' && fh[1] == '.' ? strlen(host) > strlen(fh) - 1 &&
-                              !strcasecmp(host + strlen(host) - (strlen(fh) - 1), fh + 1) : !strcasecmp(fh, host)));
-      bool port_ok = !fp || (port >= 0 && port == atoi(fp));
-      auth_ok |= host_ok && port_ok;
+      for (size_t i = 0; i < ngroups && !group; ++i)
+        if (groups[i].host && !strcmp(groups[i].host, fh) &&
+            ((groups[i].port && fp && !strcmp(groups[i].port, fp)) ||
+             (!groups[i].port && !fp)))
+          group = &groups[i];
+      if (!group && ngroups == cap_groups) {
+        size_t cap = cap_groups ? 2 * cap_groups : 8;
+        void *grown = realloc(groups, cap * sizeof *groups);
+        if (grown) {
+          groups = grown;
+          cap_groups = cap;
+        }
+      }
+      if (!group && ngroups < cap_groups) {
+        group = &groups[ngroups++];
+        memset(group, 0, sizeof *group);
+        group->host = fh;
+        group->port = fp;
+        fh = fp = NULL;
+      }
+    } else if (nelem_paths) {
+      group = ngroups ? &groups[ngroups - 1] : NULL;
+      if (!group && ngroups == cap_groups) {
+        size_t cap = cap_groups ? 2 * cap_groups : 8;
+        void *grown = realloc(groups, cap * sizeof *groups);
+        if (grown) {
+          groups = grown;
+          cap_groups = cap;
+        }
+      }
+      if (!group && ngroups < cap_groups) {
+        group = &groups[ngroups++];
+        memset(group, 0, sizeof *group);
+      }
     }
+    if (group) {
+      for (size_t i = 0; i < nelem_paths; ++i)
+        if (!filter_group_add_path(group, elem_paths[i].kind, elem_paths[i].val))
+          free(elem_paths[i].val);
+    } else {
+      for (size_t i = 0; i < nelem_paths; ++i) free(elem_paths[i].val);
+    }
+    free(elem_paths);
     free(fh);
     free(fp);
     e = end ? end + 1 : NULL;
   }
+  for (size_t i = 0; i < ngroups && !auth_ok; ++i) {
+    struct filter_auth_group *g = &groups[i];
+    bool host_ok = !g->host || (host && (!strcmp(g->host, "*") || (g->host[0] == '*' && g->host[1] == '.' ? strlen(host) > strlen(g->host) - 1 &&
+                              !strcasecmp(host + strlen(host) - (strlen(g->host) - 1), g->host + 1) : !strcasecmp(g->host, host))));
+    bool port_ok = !g->port || (port >= 0 && port == atoi(g->port));
+    if (!host_ok || !port_ok) continue;
+    bool path_ok = g->npaths == 0;
+    for (size_t j = 0; j < g->npaths && !path_ok; ++j) {
+      const char *val = g->paths[j].val;
+      switch (g->paths[j].kind) {
+        case 0: path_ok = path && !strcmp(path, val); break;
+        case 1: path_ok = path && !strncmp(path, val, strlen(val)); break;
+        case 2: {
+          size_t pl = path ? strlen(path) : 0, vl = strlen(val);
+          path_ok = path && pl >= vl && !strcmp(path + pl - vl, val);
+          break;
+        }
+        default: path_ok = path && filter_glob(val, path); break;
+      }
+    }
+    auth_ok = path_ok;
+  }
+  for (size_t i = 0; i < ngroups; ++i) {
+    free(groups[i].host);
+    free(groups[i].port);
+    for (size_t j = 0; j < groups[i].npaths; ++j) free(groups[i].paths[j].val);
+    free(groups[i].paths);
+  }
+  free(groups);
   free(scheme);
   free(host);
   free(path);
@@ -1024,8 +1131,6 @@ static bool filter_data_matches(struct dvm *vm, const char *specs, dvm_ref data,
   if (any_scheme) {
     if (!scheme_ok) return false;
     if (any_auth && !auth_ok) return false;
-    /* Paths are looked at only under an authority (IntentFilter.matchData). */
-    if (any_auth && any_path && !path_ok) return false;
   } else if (data) {
     /* Only types: the data must be absent or a content:/file: uri. */
     union dvm_value v = { 0 };
