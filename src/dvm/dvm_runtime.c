@@ -104221,6 +104221,7 @@ static const struct rt_class rt_classes[] = {
     rt_temporal_fields, NULL
   },
   { "Ljava/time/ZoneId;", "Ljava/lang/Object;", rt_zone_id, rt_zone_id_fields, NULL },
+  { "Ljava/time/zone/ZoneRules;", "Ljava/lang/Object;", rt_zone_rules, rt_zone_rules_fields, NULL },
   { "Ljava/time/ZoneOffset;", "Ljava/time/ZoneId;", rt_zone_offset,
     rt_zone_offset_fields, NULL
   },

@@ -3963,10 +3963,95 @@ static bool zdt_now(struct dvm *vm, dvm_ref self, const union dvm_value *args, i
   RETL(jt_new(vm, "Ljava/time/ZonedDateTime;", ms, time_offset(ms, "")));
 }
 
+/* java.time.zone.ZoneRules, backed by the same host-tzset offset lookup the
+ * rest of the time classes use (jt_zone_offset_at).  isFixedOffset probes
+ * representative instants (winter/summer across 1900..2100); getOffset is
+ * the exact lookup at the given instant. */
+static bool zone_rules_offset_at(struct dvm *vm, dvm_ref self, int64_t seconds, int32_t *offset)
+{
+  union dvm_value zone = { 0 };
+  if (!(dvm_get_field)(vm, self, "zone", "Ljava/time/ZoneId;", &zone)) return false;
+  char id[64];
+  zone_id_text(vm, zone.l, id);
+  return jt_zone_offset_at(vm, zone.l, id, seconds, offset);
+}
+
+static dvm_ref zone_rules_new(struct dvm *vm, dvm_ref zone)
+{
+  struct dvm_class *cls = dvm__class_by_desc(vm, "Ljava/time/zone/ZoneRules;");
+  dvm_ref rules = cls ? dvm_new_object(vm, cls) : 0;
+  if (rules) {
+    union dvm_value v = { .l = zone };
+    (void)(dvm_set_field)(vm, rules, "zone", "Ljava/time/ZoneId;", v);
+  }
+  return rules;
+}
+
+static bool zoneid_getRules(struct dvm *vm, dvm_ref self, const union dvm_value *args, int nargs,
+                            union dvm_value *out)
+{
+  (void)args;
+  (void)nargs;
+  dvm_ref rules = zone_rules_new(vm, self);
+  if (!rules) return false;
+  RETL(rules);
+}
+
+static bool zone_rules_isFixedOffset(struct dvm *vm, dvm_ref self, const union dvm_value *args, int nargs,
+                                     union dvm_value *out)
+{
+  (void)args;
+  (void)nargs;
+  static const int64_t probes[] = {
+    -2208988800LL, 15638400LL, 946684800LL, 962409600LL,
+    1735689600LL, 1751328000LL, 4102444800LL, 4118112000LL,
+  };
+  int32_t first = 0;
+  for (size_t i = 0; i < sizeof probes / sizeof probes[0]; ++i) {
+    int32_t offset = 0;
+    if (!zone_rules_offset_at(vm, self, probes[i], &offset)) return false;
+    if (i == 0) first = offset;
+    else if (offset != first) RETI(0);
+  }
+  RETI(1);
+}
+
+static bool zone_rules_getOffset(struct dvm *vm, dvm_ref self, const union dvm_value *args, int nargs,
+                                 union dvm_value *out)
+{
+  (void)nargs;
+  int32_t offset = 0;
+  if (!zone_rules_offset_at(vm, self, jt_seconds(vm, ARG(0).l), &offset)) return false;
+  dvm_ref z = zone_offset_new(vm, offset);
+  if (!z) return false;
+  RETL(z);
+}
+
+static bool zone_rules_toString(struct dvm *vm, dvm_ref self, const union dvm_value *args, int nargs,
+                                union dvm_value *out)
+{
+  (void)args;
+  (void)nargs;
+  union dvm_value zone = { 0 };
+  if (!(dvm_get_field)(vm, self, "zone", "Ljava/time/ZoneId;", &zone)) return false;
+  char id[64];
+  zone_id_text(vm, zone.l, id);
+  RETL(dvm_new_string(vm, id));
+}
+
+static const struct rt_field rt_zone_rules_fields[] = { { "zone", "Ljava/time/ZoneId;" }, F_END };
+static const struct rt_method rt_zone_rules[] = {
+  M("isFixedOffset", "()Z", zone_rules_isFixedOffset),
+  M("getOffset", "(Ljava/time/Instant;)Ljava/time/ZoneOffset;", zone_rules_getOffset),
+  M("toString", "()Ljava/lang/String;", zone_rules_toString),
+  M_END,
+};
+
 static const struct rt_method rt_zone_id[] = {
   SM("of", "(Ljava/lang/String;)Ljava/time/ZoneId;", zoneid_of),
   SM("systemDefault", "()Ljava/time/ZoneId;", zoneid_systemDefault),
   M("getId", "()Ljava/lang/String;", zoneid_getId),
+  M("getRules", "()Ljava/time/zone/ZoneRules;", zoneid_getRules),
   M("toString", "()Ljava/lang/String;", zoneid_getId),
   M_END,
 };
