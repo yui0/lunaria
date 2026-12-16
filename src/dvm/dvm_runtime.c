@@ -15961,6 +15961,50 @@ static bool decimal_new(struct dvm *vm, dvm_ref integer, int scale, union dvm_va
   return true;
 }
 
+/* BigDecimal(double): the exact decimal value of the binary double, unlike
+ * valueOf(double) which goes through Double.toString.  Decompose the double
+ * as m * 2^exp with an integer mantissa m (at most 2^53): for exp < 0 the
+ * unscaled value is m * 5^-exp at scale -exp, trailing decimal zeros then
+ * stripped while the scale stays positive (2.0 -> 2, 0.5 -> 0.5). */
+static bool decimal_init_double(struct dvm *vm, dvm_ref self,
+                                const union dvm_value *args, int nargs, union dvm_value *out)
+{
+  (void)nargs;
+  (void)out;
+  double val = ARG(0).d;
+  if (!isfinite(val)) {
+    dvm__throw(vm, "java/lang/NumberFormatException", "Infinite or NaN");
+    return false;
+  }
+  const bool negative = signbit(val) != 0;
+  int e = 0;
+  double f = frexp(fabs(val), &e);
+  uint64_t m = (uint64_t)ldexp(f, 53);
+  const int exp = e - 53;
+  BIGNUM *bn = BN_new();
+  if (!bn) {
+    dvm__throw(vm, "java/lang/OutOfMemoryError", "BigDecimal");
+    return false;
+  }
+  BN_set_word(bn, (BN_ULONG)m);
+  int scale = 0;
+  if (exp >= 0) {
+    BN_lshift(bn, bn, exp);
+  } else {
+    scale = -exp;
+    for (int i = 0; i < scale; ++i) BN_mul_word(bn, 5);
+    while (scale > 0 && BN_mod_word(bn, 10) == 0) {
+      BN_div_word(bn, 10);
+      --scale;
+    }
+  }
+  if (negative && !BN_is_zero(bn)) BN_set_negative(bn, 1);
+  union dvm_value integer = { 0 };
+  bool good = bigint_bn_result(vm, bn, &integer) && decimal_store(vm, self, integer.l, scale);
+  BN_free(bn);
+  return good;
+}
+
 static bool decimal_init_long(struct dvm *vm,dvm_ref self,
                               const union dvm_value *args,int nargs,union dvm_value *out)
 {
@@ -16807,6 +16851,7 @@ static bool decimal_hashCode(struct dvm *vm, dvm_ref self, const union dvm_value
 
 static const struct rt_method rt_decimal[] = {
   M("<init>", "(Ljava/lang/String;)V", decimal_init_string),
+  M("<init>", "(D)V", decimal_init_double),
   M("<init>", "(J)V", decimal_init_long),
   M("<init>", "(I)V", decimal_init_long),
   M("<init>", "(Ljava/math/BigInteger;)V", decimal_init_integer),
