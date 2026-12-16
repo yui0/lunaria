@@ -190,14 +190,13 @@ int ios_macho_map_main(const uint8_t *file, size_t size, ios_map_segment map,
 #include <stdio.h>
 #include <stdlib.h>
 #include <limits.h>
-#include "plist_compat.h"
+#include "ios_host.h"
 static plist_t ios_main_manifest, ios_shared_preference_writes;
 #include <dirent.h>
 #include <openssl/evp.h>
 #include "lunaria_os.h"
 #include "ios_metal.h"
 extern int64_t ios_metal_call(uint64_t op, uint64_t args);
-#include "ios_host.h"
 
 /* Handlers written against ARMv7 registers, offered to the host-function table (which passes ios_reg). */
 #define IOS_NARROW(name) static void name##_wide(ios_reg *r) \

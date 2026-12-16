@@ -1651,7 +1651,8 @@ static bool lang_parse_unsigned(struct dvm *vm, dvm_ref self, const union dvm_va
                                 int nargs, union dvm_value *out)
 {
   (void)self;
-  const bool wide = builtin_sig()[strlen(builtin_sig()) - 1] == 'J';
+  const char *sig = builtin_sig();
+  const bool wide = sig[strlen(sig) - 1] == 'J';
   const char *s = args[0].l ? dvm_string_utf8(vm, args[0].l) : NULL;
   const int radix = nargs > 1 ? args[1].i : 10;
   char *end = NULL;

@@ -125,7 +125,7 @@ static const uint32_t cxa_guard_abort_code64[] = {
 #define OPENSSL_SUPPRESS_DEPRECATED
 #include <openssl/aes.h>
 #include <openssl/evp.h>
-#include "des_cbc.h"
+#include "luna_util.h"
 #include <openssl/sha.h>
 #include <ctype.h>
 #include <wchar.h>
@@ -476,9 +476,6 @@ extern "C" void dynarmic_a64_set_progress_hook(void (*fn)(uint64_t compiles,
 
 extern "C" {
 #include "luna_media_codec.h"
-#include "luna_utf16.h"
-#include "text_scan.h"
-#include "hash_tables.h"
 #include "arm_exec.h"
 #include "aaudio_stream.h"
 #include "luna_qfkey.h"
@@ -795,6 +792,7 @@ static const std::pair<const char *, uint32_t> kSymbolSvcMap[] = {
   },
   {"pthread_cond_timedwait",      SVC_PTHREAD_COND_TIMEDWAIT},
   {"pthread_cond_timedwait_relative_np", SVC_PTHREAD_COND_TIMEDWAIT_RELATIVE_NP},
+  {"pthread_cond_timedwait_monotonic_np", SVC_PTHREAD_COND_TIMEDWAIT_MONOTONIC_NP},
   {"pthread_cond_signal",         SVC_PTHREAD_COND_SIGNAL},
   {"pthread_cond_broadcast",      SVC_PTHREAD_COND_BROADCAST},
   /* libc++'s condition_variable::notify_one()/notify_all(): the same "this IS the
@@ -10418,6 +10416,7 @@ static inline bool a64_is_wait_svc(uint32_t svc) {
   case SVC_PTHREAD_COND_WAIT:
   case SVC_PTHREAD_COND_TIMEDWAIT:
   case SVC_PTHREAD_COND_TIMEDWAIT_RELATIVE_NP:
+  case SVC_PTHREAD_COND_TIMEDWAIT_MONOTONIC_NP:
   case SVC_FSYNC:
   case SVC_FDATASYNC:
   case SVC_SYSCALL: /* futex */
@@ -41102,18 +41101,6 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
       RET_OBJ(pad_stub);
       break;
     }
-    if (mname && luna_streq(mname, "instance") && msig &&
-        strstr(msig, "IUnityCallback")) {
-      static jobject iap_stub = nullptr;
-      if (!iap_stub)
-        iap_stub = jvm->native.AllocObject(env,
-                                           jvm->native.FindClass(env,
-                                             "com/unity/purchasing/googleplay/GooglePlayPurchasing"));
-      fprintf(stderr, "[iap] GooglePlayPurchasing.instance -> stub 0x%x\n",
-              (uint32_t)(uintptr_t)iap_stub);
-      RET_OBJ(iap_stub);
-      break;
-    }
     if (mname && (luna_streq(mname, "getFieldID") || luna_streq(mname, "getMethodID"))) {
       jvalue host_args[LUNARIA_JNI_MAX_ARGS];
       int nargs = jni_marshal_jvalues(ctx, regs, (int)svc_no - 114, msig,
@@ -59837,6 +59824,7 @@ fputws_done:
   }
   case SVC_PTHREAD_COND_WAIT:
   case SVC_PTHREAD_COND_TIMEDWAIT_RELATIVE_NP:
+  case SVC_PTHREAD_COND_TIMEDWAIT_MONOTONIC_NP:
   case SVC_PTHREAD_COND_TIMEDWAIT: {
     /* bionic's pthread_cond_wait, with the park done by this emulator's
      * futex table instead of the kernel's:
@@ -59864,7 +59852,10 @@ fputws_done:
      * says which half this entry is. */
     /* Legacy ARM32 bionic accepts NULL for an unbounded relative wait. */
     const bool relative = svc_no == SVC_PTHREAD_COND_TIMEDWAIT_RELATIVE_NP;
-    const bool timed = svc_no == SVC_PTHREAD_COND_TIMEDWAIT ||
+    /* _monotonic_np: absolute deadline on CLOCK_MONOTONIC whatever clock
+     * the condvar was initialised with. */
+    const bool mono_abs = svc_no == SVC_PTHREAD_COND_TIMEDWAIT_MONOTONIC_NP;
+    const bool timed = svc_no == SVC_PTHREAD_COND_TIMEDWAIT || mono_abs ||
                        (relative && argp(2) != 0);
     const GuestVA cond  = argp(0);
     const GuestVA mutex = argp(1);
@@ -59930,7 +59921,8 @@ fputws_done:
           ++sec;
         }
       } else {
-        clock_gettime((clockid_t)cond_clock_of_state(seq), &now_c);
+        clock_gettime(mono_abs ? CLOCK_MONOTONIC
+                               : (clockid_t)cond_clock_of_state(seq), &now_c);
       }
       if (nsec < 0 || nsec >= 1000000000LL) {
         ret32(22u);

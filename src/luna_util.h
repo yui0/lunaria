@@ -1,10 +1,275 @@
-#ifndef LUNA_UTF16_H
-#define LUNA_UTF16_H
+/* SPDX-License-Identifier: MPL-2.0 */
+/* Small header-only helpers shared by arm_exec.cpp and the host tests:
+ * DES-CBC parts, code-hook tables, scanf-style text scanning, UTF-16. */
+#ifndef LUNA_UTIL_H
+#define LUNA_UTIL_H
 
+#include <ctype.h>
+#include <pthread.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
+#ifndef OPENSSL_SUPPRESS_DEPRECATED
+#define OPENSSL_SUPPRESS_DEPRECATED
+#endif
+#include <openssl/des.h>
 
+/* ---- DES-CBC parallel decryption ---- */
+enum { LUNA_DES_MIN_PART = 65536 };
+
+struct luna_des_part {
+  const unsigned char *in;
+  unsigned char *out;
+  DES_key_schedule *key;
+  long len;
+  DES_cblock iv;
+};
+
+static inline void *luna_des_decrypt_part(void *arg)
+{
+  struct luna_des_part *part = (struct luna_des_part *)arg;
+  DES_ncbc_encrypt(part->in, part->out, part->len, part->key, &part->iv, DES_DECRYPT);
+  return NULL;
+}
+
+/* CBC decryption needs only the preceding ciphertext block at each split.
+ * Snapshot all IVs before starting any in-place writes. Only the last part
+ * may end on a partial block and its final IV belongs to the caller. */
+static inline void luna_des_cbc(const unsigned char *in, unsigned char *out,
+                                long len, DES_key_schedule *key, DES_cblock *iv,
+                                int enc, int cpus)
+{
+  enum { MAX_PARTS = 4 };
+  const uintptr_t a = (uintptr_t)in, b = (uintptr_t)out;
+  if (enc || len < 2 * LUNA_DES_MIN_PART || cpus < 2 ||
+      (a != b && (a > b ? a - b : b - a) < (((size_t)len + 7u) & ~(size_t)7u))) {
+    DES_ncbc_encrypt(in, out, len, key, iv, enc);
+    return;
+  }
+  int count = cpus < MAX_PARTS ? cpus : MAX_PARTS;
+  if (len / LUNA_DES_MIN_PART < count) count = (int)(len / LUNA_DES_MIN_PART);
+  const long stride = (len / count) & ~63L;
+  struct luna_des_part parts[MAX_PARTS];
+  pthread_t threads[MAX_PARTS - 1];
+  int started = 0;
+  for (int i = 0; i < count; ++i) {
+    const long offset = i * stride;
+    parts[i].in = in + offset;
+    parts[i].out = out + offset;
+    parts[i].key = key;
+    parts[i].len = i + 1 == count ? len - offset : stride;
+    memcpy(parts[i].iv, i ? in + offset - 8 : *iv, 8);
+  }
+  while (started < count - 1 &&
+         !pthread_create(&threads[started], NULL, luna_des_decrypt_part, &parts[started]))
+    ++started;
+  for (int i = started; i < count; ++i) luna_des_decrypt_part(&parts[i]);
+  for (int i = 0; i < started; ++i) pthread_join(threads[i], NULL);
+  memcpy(*iv, parts[count - 1].iv, 8);
+}
+
+/* ---- Code-hook index and multimap tables ---- */
+/* A64 instruction addresses are four-byte aligned. Mix the instruction
+ * number so functions with the same page offset use different slots. */
+enum { LUNA_HOOK_BITS = 10, LUNA_HOOK_SLOTS = 1u << LUNA_HOOK_BITS };
+
+struct luna_hook_index {
+  uint64_t entries[LUNA_HOOK_SLOTS];
+};
+
+static inline unsigned luna_hook_bucket(uint32_t pc)
+{
+  return ((pc >> 2) * UINT32_C(0x9e3779b1)) >> (32 - LUNA_HOOK_BITS);
+}
+
+/* Entries are never removed. The first empty slot ends a lookup, even
+ * when another thread is registering a newly loaded library. */
+static inline uint32_t luna_hook_lookup(const struct luna_hook_index *index, uint32_t pc)
+{
+  unsigned slot = luna_hook_bucket(pc);
+  for (unsigned n = 0; n < LUNA_HOOK_SLOTS; ++n) {
+    uint64_t entry = __atomic_load_n(&index->entries[slot], __ATOMIC_ACQUIRE);
+    if (!entry) return 0;
+    if ((uint32_t)entry == pc) return (uint32_t)(entry >> 32);
+    slot = (slot + 1) & (LUNA_HOOK_SLOTS - 1);
+  }
+  return 0;
+}
+
+/* Publish the address and handler together, after the site's metadata.
+ * Aliases keep the handler installed by the first definition. */
+static inline int luna_hook_insert(struct luna_hook_index *index, uint32_t pc, uint32_t handler)
+{
+  if (!pc || !handler) return 0;
+  const uint64_t entry = ((uint64_t)handler << 32) | pc;
+  unsigned slot = luna_hook_bucket(pc);
+  for (unsigned n = 0; n < LUNA_HOOK_SLOTS; ++n) {
+    uint64_t prev = 0;
+    if (__atomic_compare_exchange_n(&index->entries[slot], &prev, entry, 0,
+                                    __ATOMIC_RELEASE, __ATOMIC_RELAXED)) return 1;
+    if ((uint32_t)prev == pc) return 0;
+    slot = (slot + 1) & (LUNA_HOOK_SLOTS - 1);
+  }
+  return 0;
+}
+
+/* Each sparse map entry has a four-byte key, value, next index and bucket.
+ * Stage one batch before writing guest memory. A full batch leaves the
+ * first unvisited node for the next iteration or guest array growth. */
+static inline int luna_chain_collect(const uint8_t *nodes, uint32_t count,
+                                     uint32_t *cursor, uint32_t key,
+                                     uint32_t *values, int room)
+{
+  uint32_t node = *cursor;
+  int used = 0;
+  for (uint32_t visited = 0; node != UINT32_MAX && used < room; ++visited) {
+    if (node >= count || visited >= count) return -1;
+    const uint8_t *entry = nodes + (size_t)node * 16;
+    uint32_t k;
+    memcpy(&k, entry, 4);
+    if (k == key) memcpy(values + used++, entry + 4, 4);
+    memcpy(&node, entry + 8, 4);
+  }
+  *cursor = node;
+  return used;
+}
+
+/* ---- Narrow scanf conversions ---- */
+/* Narrow scanf conversions. Return the matched input span, excluding any
+ * skipped whitespace. Leave the format cursor on the final conversion byte. */
+static inline size_t luna_scan_bytes(const char **input, const char **format, size_t width)
+{
+  const char *s = *input, *p = *format;
+  size_t n = 0;
+  if (*p == 'c') {
+    if (!width) width = 1;
+    while (n < width && s[n]) ++n;
+    return n;
+  }
+  if (!width) width = SIZE_MAX;
+  if (*p == 's') {
+    while (isspace((unsigned char)*s)) ++s;
+    *input = s;
+    while (n < width && s[n] && !isspace((unsigned char)s[n])) ++n;
+    return n;
+  }
+  if (*p != '[') return 0;
+  ++p;
+  const int invert = *p == '^';
+  if (invert) ++p;
+  unsigned char set[256] = {0};
+  /* A closing bracket at the start of the set denotes itself. */
+  if (!*p) return 0;
+  unsigned prev = (unsigned char)*p++;
+  set[prev] = 1;
+  while (*p && *p != ']') {
+    unsigned c = (unsigned char)*p++;
+    if (c == '-' && *p && *p != ']' && (unsigned char)*p > prev) {
+      c = (unsigned char)*p++;
+      memset(set + prev, 1, c - prev + 1);
+    } else {
+      set[c] = 1;
+    }
+    prev = c;
+  }
+  if (!*p) return 0;
+  *format = p;
+  while (n < width && s[n] && set[(unsigned char)s[n]] != invert) ++n;
+  return n;
+}
+
+struct CsvField {
+  uint8_t *p;
+  const uint8_t *span;
+  uint8_t *long_data;
+  size_t n, cap;
+};
+
+/* Borrow the first run. Only decoded fields with gaps need scratch space.
+ * Runs are disjoint parts of one input buffer, so their sum fits size_t. */
+static inline int luna_csv_run(struct CsvField *f, const uint8_t *src, size_t n)
+{
+  if (!n) return 1;
+  if (!f->n) {
+    f->span = src;
+    f->n = n;
+    return 1;
+  }
+  size_t need = f->n + n;
+  if (need > f->cap) {
+    size_t cap = need < 32 ? 32 : need;
+    if (f->cap <= SIZE_MAX / 2 && cap < f->cap * 2) cap = f->cap * 2;
+    uint8_t *p = (uint8_t *)realloc(f->p, cap);
+    if (!p) return 0;
+    f->p = p;
+    f->cap = cap;
+  }
+  if (f->span) {
+    memcpy(f->p, f->span, f->n);
+    f->span = NULL;
+  }
+  memcpy(f->p + f->n, src, n);
+  f->n = need;
+  return 1;
+}
+
+/* UxCsv drops CR even in quoted fields. A doubled quote contributes its
+ * second byte to the next run. Leave the guest cursor untouched on error. */
+static inline int luna_csv_field(struct CsvField *f, const uint8_t *src,
+                                 size_t size, size_t *pos)
+{
+  size_t i = *pos;
+  if (i >= size) return 0;
+  const int quoted = src[i] == '"';
+  if (!quoted) {
+    const size_t first = i;
+    uint8_t ch;
+    do {
+      ch = src[i++];
+    } while (ch != ',' && ch != '\n' && ch != '\r' && i < size);
+    f->span = src + first;
+    f->n = i - first - (ch == ',' || ch == '\n' || ch == '\r');
+    if (ch != '\r' || i == size || src[i] == '\n') {
+      *pos = i + (ch == '\r' && i < size);
+      return 1;
+    }
+  } else {
+    ++i;
+    f->n = 0;
+    f->span = NULL;
+  }
+  size_t start = i;
+  for (;;) {
+    if (quoted) {
+      while (i < size && src[i] != '"' && src[i] != '\r') ++i;
+    } else {
+      while (i < size && src[i] != ',' && src[i] != '\n' && src[i] != '\r') ++i;
+    }
+    if (!luna_csv_run(f, src + start, i - start)) return 0;
+    if (i == size) {
+      if (quoted) return 0;
+      break;
+    }
+    if (src[i++] == '\r') {
+      start = i;
+      continue;
+    }
+    if (!quoted || i == size) break;
+    if (src[i] == '"') {
+      start = i++;
+      continue;
+    }
+    if (src[i] == '\r') ++i;
+    if (i == size || (src[i] != ',' && src[i] != '\n')) return 0;
+    ++i;
+    break;
+  }
+  *pos = i;
+  return 1;
+}
+
+/* ---- UTF-16 comparison and hashing ---- */
 static inline uint16_t luna_utf16_load(const uint8_t *p)
 {
   uint16_t value;

@@ -58,13 +58,38 @@
 #include <pthread.h>
 
 /* WebP, which stb_image does not read (Bing's picture of the day, among others). */
-#define SIMPLEWEBP_DISABLE_STDIO
-#define SIMPLEWEBP_IMPLEMENTATION
-#include "simplewebp.h"
+#include "thirdparty/cats_webp.h"
 
 static int is_webp(const unsigned char *b, size_t n)
 {
   return n > 12 && !memcmp(b, "RIFF", 4) && !memcmp(b + 8, "WEBP", 4);
+}
+
+/* Bundled WebP decoder: VP8 (lossy, with ALPH) first, then VP8L (lossless).
+ * Returns malloc'd RGBA, or NULL when the image is unsupported or too large. */
+static unsigned char *lb_webp_rgba(const unsigned char *bytes, size_t len, unsigned *w, unsigned *h)
+{
+  uint8_t *rgba = NULL;
+  int alpha = 0;
+  *w = *h = 0;
+  if (cats_webp_lossy_decode(bytes, len, &rgba, w, h, &alpha) != 0 || !rgba) {
+    free(rgba);
+    rgba = NULL;
+    size_t rgba_bytes = 0;
+    cats_webp_info info;
+    if (cats_webp_decode(bytes, len, &rgba, &rgba_bytes, &info) != 0 || !rgba) {
+      free(rgba);
+      return NULL;
+    }
+    *w = info.width;
+    *h = info.height;
+  }
+  if (!*w || !*h || *w > 16384 || *h > 16384 || (size_t)*w * *h > ((size_t)1 << 27)) {
+    free(rgba);
+    *w = *h = 0;
+    return NULL;
+  }
+  return rgba;
 }
 
 static pthread_once_t g_webp_once = PTHREAD_ONCE_INIT;
@@ -106,19 +131,8 @@ static unsigned char *lb_decode_webp(const unsigned char *bytes, size_t len, int
     }
     free(pixels);
   }
-  simplewebp *dec = NULL;
-  if (simplewebp_load_from_memory((void *)bytes, len, NULL, &dec) != SIMPLEWEBP_NO_ERROR) return NULL;
-  size_t pw = 0, ph = 0;
-  simplewebp_get_dimensions(dec, &pw, &ph);
-  unsigned char *rgba = NULL;
-  if (pw && ph && pw <= 16384 && ph <= 16384 && pw * ph <= ((size_t)1 << 27)) {
-    rgba = malloc(pw * ph * 4);
-    if (rgba && simplewebp_decode(dec, rgba, NULL) != SIMPLEWEBP_NO_ERROR) {
-      free(rgba);
-      rgba = NULL;
-    }
-  }
-  simplewebp_unload(dec);
+  unsigned pw = 0, ph = 0;
+  unsigned char *rgba = lb_webp_rgba(bytes, len, &pw, &ph);
   if (rgba) {
     *w = (int)pw;
     *h = (int)ph;
@@ -3411,16 +3425,13 @@ static JSValue lb_image_size(JSContext *ctx, JSValueConst this_val, int argc, JS
   int w = 0, h = 0, comp = 0;
   int ok = stbi_info_from_memory(data, (int)n, &w, &h, &comp);
   if (!ok && is_webp(data, n)) {
-    simplewebp *dec = NULL;
-    size_t pw = 0, ph = 0;
-    if (simplewebp_load_from_memory((void *)data, n, NULL, &dec) == SIMPLEWEBP_NO_ERROR) {
-      simplewebp_get_dimensions(dec, &pw, &ph);
-      simplewebp_unload(dec);
-      if (pw && ph) {
-        w = (int)pw;
-        h = (int)ph;
-        ok = 1;
-      }
+    unsigned pw = 0, ph = 0;
+    unsigned char *rgba = lb_webp_rgba(data, n, &pw, &ph);
+    if (rgba) {
+      free(rgba);
+      w = (int)pw;
+      h = (int)ph;
+      ok = 1;
     }
   }
   if (!ok && n > 4 && (memmem(data, n < 512 ? n : 512, "<svg", 4) != NULL)) {

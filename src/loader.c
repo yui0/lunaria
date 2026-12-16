@@ -37,7 +37,6 @@
 #include <time.h>
 #include "lunaria_os.h"
 #ifdef _WIN32
-#include "lunaria_vpn.h"
 #include <pthread.h>
 #endif
 /* The bionic-compatible dlfcn entry points (src/linker/dlfcn.c). */
@@ -50,7 +49,6 @@ int bionic_dlclose(void *handle);
 #include "jvm/jvm.h"
 #include "arm_exec.h"
 #include "luna_boot.h"
-#include "luna_google.h"
 #include "dvm/dvm.h"
 
 #ifdef _WIN32

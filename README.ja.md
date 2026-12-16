@@ -128,7 +128,7 @@ make syslib                # 任意：AArch64のlibm／libc／libzをゲスト�
 make guestlib              # 任意：liblunaria_guest.so（待ち時間0のnanosleepをホストへ戻さず処理）
 ```
 
-OpenH264は`runtime/`へ自動取得されます（更新は`make fetch-openh264`）。WebPは同梱の[simplewebp](https://github.com/MikuAuahDark/simplewebp/blob/main/simplewebp.h)（`LICENSE.simplewebp`）、Unicodeは組み込みテーブルを使うため、**ICUは不要**です。
+OpenH264は`runtime/`へ自動取得されます（更新は`make fetch-openh264`）。WebP（`src/thirdparty/cats_webp.h`）とMP3（`src/thirdparty/cats_mpeg_audio.h`）は同梱のcats-codecヘッダを使い、Unicodeは組み込みテーブルを使うため、**ICUは不要**です。
 
 **3. Androidフレームワークリソース**
 

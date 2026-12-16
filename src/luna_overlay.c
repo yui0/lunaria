@@ -32,7 +32,6 @@
 #include "luna-window.h"
 
 #include "luna_boot.h"
-#include "luna_google.h"
 #include <sys/stat.h>
 #include <dirent.h>
 #include <stdarg.h>

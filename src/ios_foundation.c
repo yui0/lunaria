@@ -25,7 +25,6 @@
 #include <time.h>
 #include <iconv.h>
 #include <glib.h>
-#include "plist_compat.h"
 #include <unistd.h>
 #include <sys/stat.h>
 #include <sys/time.h>

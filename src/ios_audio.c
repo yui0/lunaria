@@ -32,10 +32,7 @@
 #include "ios_host.h"
 #include "ios_objc.h"
 
-#define DR_MP3_IMPLEMENTATION
-#define DR_MP3_ONLY_MP3
-#define DRMP3_API static __attribute__((unused))
-#include "thirdparty/dr_mp3.h"
+#include "thirdparty/cats_mpeg_audio.h"
 
 extern void arm_exec_a32_image_yield(void);
 
@@ -765,10 +762,51 @@ static void file_packets(ios_reg *r, int bounded)
 static void file_read(ios_reg *r) { file_packets(r,0); }
 static void file_read_data(ios_reg *r) { file_packets(r,1); }
 
+/* Layer III decoding on cats_mpeg_audio.h: S16 frames for the audio queue,
+ * and a gapless stream (encoder delay and padding trimmed) for the file player. */
+static int mp3_decode_s16(cats_mpeg_audio_mp3_decoder *dec, const uint8_t *packet, size_t bytes,
+                          int16_t *out, cats_mpeg_audio_mp3_info *info)
+{
+    double pcm[2 * 1152];
+    size_t written = 0;
+    if (cats_mpeg_audio_mp3_decode_frame(dec, packet, bytes, pcm, sizeof pcm / sizeof *pcm, &written, info))
+        return -1;
+    for (size_t i = 0; i < written; i++) out[i] = cats_mpeg_audio__mp3_stream_s16(pcm[i]);
+    return 0;
+}
+
+/* The file player streams from a memory copy of the file. */
+struct mp3_file {
+    uint8_t *data;
+    cats_mpeg_audio_mp3_stream *stream;
+};
+static void mp3_file_close(struct mp3_file *m)
+{
+    if (!m) return;
+    cats_mpeg_audio_mp3_stream_close(m->stream); free(m->data); free(m);
+}
+static struct mp3_file *mp3_file_open(const char *path)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    struct mp3_file *m = calloc(1, sizeof *m);
+    long size = 0;
+    if (m && !fseek(f, 0, SEEK_END)) size = ftell(f);
+    if (m && size > 0 && size < (1l << 29) && !fseek(f, 0, SEEK_SET) &&
+        (m->data = malloc(size)) && fread(m->data, 1, size, f) == (size_t)size &&
+        (m->stream = cats_mpeg_audio_mp3_stream_open(m->data, size))) {
+        fclose(f);
+        return m;
+    }
+    fclose(f);
+    mp3_file_close(m);
+    return NULL;
+}
+
 /* One maximum-sized MPEG Layer III packet, including padding. */
 #define MP3_PACKET_MAX 1441
 struct mp3_feed {
-    drmp3dec decoder;
+    cats_mpeg_audio_mp3_decoder decoder;
     size_t pending, tag_remaining;
     uint8_t tail[MP3_PACKET_MAX];
 };
@@ -958,7 +996,7 @@ static void queue_new(ios_reg *r)
         }
         q->decoder = calloc(1, sizeof *q->decoder);
         if (!q->decoder) { ios_free(q->ref); free(q); r[0] = -108; return; }
-        drmp3dec_init(&q->decoder->decoder);
+        cats_mpeg_audio_mp3_decoder_init(&q->decoder->decoder);
     }
     q->volume = 1; q->format = format;
     q->callback = r[1]; q->user = r[2]; q->rate = rate; q->stride = stride; q->channels = channels;
@@ -1026,9 +1064,8 @@ static uint32_t queue_decode_mp3(struct output_queue *q, struct aq_buffer *b,
                 if (!data) return -108;
                 b->decoded = data; b->capacity = capacity;
             }
-            drmp3dec_frame_info info = {0};
-            int decoded = drmp3dec_decode_frame(&feed.decoder, packet, bytes, b->decoded + used, &info);
-            used += decoded * q->stride;
+            if (!mp3_decode_s16(&feed.decoder, packet, bytes, (int16_t *)(b->decoded + used), NULL))
+                used += needed;
             pos += bytes;
         }
         feed.pending -= pos;
@@ -1089,7 +1126,7 @@ static void queue_clear(struct output_queue *q)
     q->submitted = 0;
     q->head = q->tail = NULL;
     if (q->decoder) {
-        drmp3dec_init(&q->decoder->decoder);
+        cats_mpeg_audio_mp3_decoder_init(&q->decoder->decoder);
         q->decoder->pending = q->decoder->tag_remaining = 0;
     }
     if (q->device) { snd_pcm_drop(q->device); snd_pcm_prepare(q->device); }
@@ -1135,9 +1172,7 @@ static void queue_dispose(ios_reg *r)
 struct player {
     struct player *next;
     uint32_t object, delegate, url;
-    drmp3 decoder;
-    uint64_t duration_frames;
-    int duration_known;
+    struct mp3_file *decoder;
     snd_pcm_t *pcm;
     long rate;
     int channels, playing, loops, remaining, prepared;
@@ -1158,11 +1193,12 @@ static void player_init(ios_reg *r)
     uint32_t path = ios_objc_send(r[2], "path", 0, 0, 0);
     char host[2048], *name = path ? ns_utf8(path) : NULL;
     struct player *p = calloc(1, sizeof *p);
-    if (!p || !name || !drmp3_init_file(&p->decoder, ios_host_path(name, host, sizeof host), NULL)) {
+    if (p && name) p->decoder = mp3_file_open(ios_host_path(name, host, sizeof host));
+    if (!p || !name || !p->decoder) {
         free(p); free(name); r[0] = 0; return;
     }
-    p->rate = p->decoder.sampleRate;
-    p->channels = p->decoder.channels;
+    p->rate = p->decoder->stream->rate;
+    p->channels = p->decoder->stream->channels;
     free(name);
     p->object = r[0]; p->url = ios_objc_retain(r[2]); p->volume = 1;
     p->next = players; players = p;
@@ -1206,7 +1242,7 @@ static void player_dealloc(ios_reg *r)
         struct player *p = *link;
         *link = p->next;
         if (p->pcm) snd_pcm_close(p->pcm);
-        drmp3_uninit(&p->decoder); ios_objc_release(NULL,p->url); free(p);
+        mp3_file_close(p->decoder); ios_objc_release(NULL,p->url); free(p);
     }
     ios_free(r[0]-8);
 }
@@ -1217,14 +1253,10 @@ static void player_time(ios_reg *r)
     if (p) {
         uint64_t frame;
         if (r[1] == ios_objc_sel("duration")) {
-            if (!p->duration_known) {
-                p->duration_frames = drmp3_get_pcm_frame_count(&p->decoder);
-                p->duration_known = 1;
-            }
-            frame = p->duration_frames;
+            frame = p->decoder->stream->total_frames;
         } else {
-            uint64_t skipped = p->decoder.delayInPCMFrames + (p->count - p->offset) / p->channels;
-            frame = p->decoder.currentPCMFrame > skipped ? p->decoder.currentPCMFrame - skipped : 0;
+            uint64_t queued = (p->count - p->offset) / p->channels;
+            frame = p->decoder->stream->position > queued ? p->decoder->stream->position - queued : 0;
         }
         t = (double)frame / p->rate;
     }
@@ -1236,9 +1268,9 @@ static void player_seek(ios_reg *r)
     double t;
     memcpy(&t,r+2,8);
     double target = p ? fmax(0, t) * p->rate : 0;
-    if (p && isfinite(t) && target < 0x1p64 && drmp3_seek_to_pcm_frame(&p->decoder, 0)) {
-        /* Read past encoder delay in the same way as normal playback. */
-        drmp3_read_pcm_frames_s16(&p->decoder, (uint64_t)target, NULL);
+    if (p && isfinite(t) && target < 0x1p64) {
+        /* Decode up to the target; the delay is dropped as in playback. */
+        cats_mpeg_audio_mp3_stream_seek(p->decoder->stream, (uint64_t)target);
         p->count = p->offset = 0; p->deadline = now_s();
         if (p->pcm) { snd_pcm_drop(p->pcm); snd_pcm_prepare(p->pcm); }
     }
@@ -1264,13 +1296,13 @@ void ios_audio_pump(void)
     for (struct player *p = players; p; p = p->next) {
         if (!p->playing || (!p->pcm && now < p->deadline)) continue;
         if (p->offset == p->count) {
-            size_t frames = drmp3_read_pcm_frames_s16(&p->decoder,
+            size_t frames = cats_mpeg_audio_mp3_stream_read_s16(p->decoder->stream,
                 sizeof p->samples / sizeof *p->samples / p->channels, p->samples);
             p->count = frames * p->channels; p->offset = 0;
             if (!frames) {
-                int finished = p->decoder.atEnd ||
-                    p->decoder.currentPCMFrame >= p->decoder.totalPCMFrameCount - p->decoder.paddingInPCMFrames;
-                int rewound = drmp3_seek_to_pcm_frame(&p->decoder, 0);
+                int finished = p->decoder->stream->at_end;
+                cats_mpeg_audio_mp3_stream_rewind(p->decoder->stream);
+                int rewound = 1;
                 if (finished && rewound && p->remaining) {
                     if (p->remaining > 0) p->remaining--;
                     continue;

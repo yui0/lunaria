@@ -380,41 +380,72 @@ static bool texture_view_get_bitmap(struct dvm *vm,dvm_ref self,
 }
 
 /* Dependency-free WebP support belongs to the BitmapFactory decoder. */
-#define SIMPLEWEBP_DISABLE_STDIO
-#define SIMPLEWEBP_IMPLEMENTATION
-#include "simplewebp.h"
+#include "thirdparty/cats_webp.h"
+
+/* Canvas size and alpha from the RIFF headers, so bounds queries decode nothing. */
+static bool bitmap_webp_probe(const uint8_t *d, size_t n, size_t *w, size_t *h, bool *alpha)
+{
+  if (n < 20 || memcmp(d, "RIFF", 4) || memcmp(d + 8, "WEBP", 4)) return false;
+  bool found = false, has_alph = false, vp8x_alpha = false;
+  for (size_t off = 12; off + 8 <= n;) {
+    const uint8_t *c = d + off;
+    size_t len = (size_t)c[4] | (size_t)c[5] << 8 | (size_t)c[6] << 16 | (size_t)c[7] << 24;
+    const uint8_t *body = c + 8;
+    size_t avail = n - off - 8;
+    if (len > avail) len = avail;
+    if (!memcmp(c, "VP8X", 4) && len >= 10) {
+      vp8x_alpha = body[0] & 0x10;
+      *w = 1u + (body[4] | body[5] << 8 | body[6] << 16);
+      *h = 1u + (body[7] | body[8] << 8 | body[9] << 16);
+      found = true;
+    } else if (!memcmp(c, "ALPH", 4)) {
+      has_alph = true;
+    } else if (!memcmp(c, "VP8 ", 4) && len >= 10 && !found) {
+      *w = (body[6] | body[7] << 8) & 0x3fff;
+      *h = (body[8] | body[9] << 8) & 0x3fff;
+      found = true;
+    } else if (!memcmp(c, "VP8L", 4) && len >= 5 && body[0] == 0x2f && !found) {
+      uint32_t bits = body[1] | body[2] << 8 | body[3] << 16 | (uint32_t)body[4] << 24;
+      *w = (bits & 0x3fff) + 1u;
+      *h = ((bits >> 14) & 0x3fff) + 1u;
+      vp8x_alpha = bits >> 28 & 1;
+      found = true;
+    }
+    off += 8 + len + (len & 1);
+  }
+  *alpha = vp8x_alpha || has_alph;
+  return found && *w && *h;
+}
 
 static bool bitmap_decode_webp(const uint8_t *data, size_t length, bool bounds_only,
                                int *width, int *height, int *components, uint8_t **rgba)
 {
   *rgba = NULL;
   if (!data || !length) return false;
-  simplewebp *decoder = NULL;
-  if (simplewebp_load_from_memory((void *)data, length, NULL, &decoder) != SIMPLEWEBP_NO_ERROR)
-    return false;
   size_t w = 0, h = 0;
-  simplewebp_get_dimensions(decoder, &w, &h);
-  if (!w || !h || w > (1u << 28) / h) {
-    simplewebp_unload(decoder);
-    return false;
-  }
-  /* The upstream API exposes dimensions but not alpha metadata. Read its
-   * already-parsed flags instead of parsing the image header twice. */
-  const bool alpha = simplewebp_is_lossless(decoder) ?
-                     decoder->decoder.vp8l.has_alpha : decoder->alph_input.userdata != NULL;
+  bool alpha = false;
+  if (!bitmap_webp_probe(data, length, &w, &h, &alpha) || w > (1u << 28) / h) return false;
   if (!bounds_only) {
-    *rgba = malloc(w * h * 4);
-    if (!*rgba || simplewebp_decode(decoder, *rgba, NULL) != SIMPLEWEBP_NO_ERROR) {
-      free(*rgba);
-      *rgba = NULL;
-      simplewebp_unload(decoder);
-      return false;
+    unsigned dw = 0, dh = 0;
+    int has_alpha = 0;
+    uint8_t *pixels = NULL;
+    if (cats_webp_lossy_decode(data, length, &pixels, &dw, &dh, &has_alpha) != 0 || !pixels) {
+      free(pixels);
+      pixels = NULL;
+      size_t bytes = 0;
+      cats_webp_info info;
+      if (cats_webp_decode(data, length, &pixels, &bytes, &info) != 0 || !pixels) {
+        free(pixels);
+        return false;
+      }
+      dw = info.width; dh = info.height;
     }
+    if (dw != w || dh != h) { free(pixels); return false; }
+    *rgba = pixels;
   }
   *width = (int)w;
   *height = (int)h;
   *components = alpha ? 4 : 3;
-  simplewebp_unload(decoder);
   return true;
 }
 

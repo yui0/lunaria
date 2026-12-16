@@ -683,7 +683,7 @@ $(BUILD_DIR)/luna_fnmatch.o: src/lib/musl/fnmatch.c src/lunaria_os.h src/luna_un
 
 # arm_exec.o: compiled with C++20 and dynarmic headers; linked into lunaria
 $(BUILD_DIR)/arm_exec.o: | $(BUILD_DIR)
-$(BUILD_DIR)/arm_exec.o: src/arm_exec.cpp src/text_scan.h src/luna_utf16.h src/hash_tables.h src/des_cbc.h src/arm_exec.h src/luna_media_codec.h src/lunaria_os.h src/luna_boot.h src/arm.h src/svc_ids.h src/lib/guest.c src/jvm/jvm.h src/binary128.h src/linker64.h src/trace.h $(DYNARMIC_LIB)
+$(BUILD_DIR)/arm_exec.o: src/arm_exec.cpp src/luna_util.h src/arm_exec.h src/luna_media_codec.h src/lunaria_os.h src/luna_boot.h src/arm.h src/svc_ids.h src/lib/guest.c src/jvm/jvm.h src/binary128.h src/linker64.h src/trace.h $(DYNARMIC_LIB)
 	$(CXX) -std=c++20 $(OPTFLAGS) -fPIC \
 	    $(SANITIZE) \
 	    $(DYNARMIC_INCS) \
@@ -800,7 +800,7 @@ $(BUILD_DIR)/luna_ime.o: src/luna_ime.c src/luna_boot.h $(LUNA_UI_DIR)/luna-ui.h
 $(BUILD_DIR)/luna_input.o: src/luna_input.c src/luna_boot.h | $(BUILD_DIR)
 	$(CC) -std=c11 $(OPTFLAGS) -fPIC $(CPPFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/loader.o: src/luna_boot.h src/lunaria_vpn.h
+$(BUILD_DIR)/loader.o: src/luna_boot.h
 
 # The window's compositor (luna_boot.h): in libjvm.so beside the
 # overlay it draws, so both sides reach one instance of it.
@@ -821,7 +821,6 @@ $(BUILD_DIR)/lunaria_os.o: $(LUNA_OS_SRC) src/lunaria_os.h src/alsa.h
 	$(CC) $(CFLAGS) $(CPPFLAGS) \
 	    -c $(LUNA_OS_SRC) -o $@
 ifneq (,$(filter src/lunaria_windows.c,$(LUNA_OS_SRC)))
-$(BUILD_DIR)/lunaria_os.o: src/lunaria_windows_poll.h
 endif
 
 $(BUILD_DIR)/lunaria_file.o: src/lunaria_file.c src/lunaria_file.h src/lunaria_os.h | $(BUILD_DIR)
@@ -915,13 +914,13 @@ $(BUILD_DIR)/ios_objc.o: src/ios_objc.c src/ios_objc.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(CPPFLAGS) -c $< -o $@
 # Probe the target headers, including when pkg-config uses a cross sysroot.
 # libplist before 2.3 (Ubuntu 22.04 has 2.2.0) lacks plist_mem_free, PLIST_INT, ...;
-# src/plist_compat.h maps the 2.3 calls onto it.
+# src/ios_host.h maps the 2.3 calls onto it.
 IOS_PLIST_COMPAT_FLAGS = $(shell printf '%s\n' '#include <plist/plist.h>' 'void probe(void) { (void)plist_mem_free; (void)plist_read_from_file; }' | $(CC) $(CFLAGS) $(CPPFLAGS) $(IOS_CPPFLAGS) -x c -fsyntax-only - >/dev/null 2>&1 || echo -DLUNARIA_LEGACY_PLIST)
 IOS_PLIST_DATE_FLAGS = $(shell printf '%s\n' '#include <plist/plist.h>' 'void probe(void) { (void)plist_new_unix_date; (void)plist_get_unix_date_val; }' | $(CC) $(CFLAGS) $(CPPFLAGS) $(IOS_CPPFLAGS) -x c -fsyntax-only - >/dev/null 2>&1 || echo -DLUNARIA_LEGACY_PLIST_DATE)
 
 $(BUILD_DIR)/ios_foundation.o: src/ios_foundation.c src/ios_host.h src/lunaria_os.h src/ios_objc.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(CPPFLAGS) $(IOS_PLIST_DATE_FLAGS) $(IOS_PLIST_COMPAT_FLAGS) $(IOS_CPPFLAGS) -c $< -o $@
-$(BUILD_DIR)/ios_audio.o: src/ios_audio.c src/ios_host.h src/thirdparty/dr_mp3.h | $(BUILD_DIR)
+$(BUILD_DIR)/ios_audio.o: src/ios_audio.c src/ios_host.h src/thirdparty/cats_mpeg_audio.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(CPPFLAGS) -c $< -o $@
 $(BUILD_DIR)/ios_gles1.o: src/ios_gles1.c src/ios_host.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(CPPFLAGS) -c $< -o $@
@@ -1002,7 +1001,7 @@ $(BUILD_DIR)/wj_$(subst /,_,$(patsubst %.c,%.o,$(1))): $(1) $$(DVM_HDR) src/jvm/
 	$$(CC) $$(CFLAGS) $$(CPPFLAGS) -D_GNU_SOURCE -Wno-pedantic -c $(1) -o $$@
 endef
 $(foreach s,$(WINDOWS_JVM_SRC),$(eval $(call WINDOWS_JVM_COMPILE,$(s))))
-$(BUILD_DIR)/wj_src_luna_process_ipc.o: src/luna_process_ipc_windows.h src/lunaria_os.h src/luna_google.h
+$(BUILD_DIR)/wj_src_luna_process_ipc.o: src/lunaria_os.h
 HOST_DL_LIBS = $(WINDOWS_DL_OBJS)
 HOST_JVM_LIB = $(WINDOWS_JVM_OBJS) $(WINDOWS_JVM_UI)
 $(HOST_EXPORT): scripts/windows-exports.py $(LUNARIA_OBJECTS) $(HOST_DL_LIBS) $(HOST_JVM_LIB) $(WINDOWS_STUB_OBJECTS)
@@ -1205,7 +1204,7 @@ google-service-help-test: test/test_boot_card
 google-services-menu-test: test/test_boot_card
 	./test/test_boot_card --google-menu-test
 
-$(BUILD_DIR)/test_google_services: test/google_services_test.c src/apk.c src/lunaria_file.c src/lunaria_file.h src/lunaria_os.h src/luna_boot.h src/luna_google.h | $(BUILD_DIR)
+$(BUILD_DIR)/test_google_services: test/google_services_test.c src/apk.c src/lunaria_file.c src/lunaria_file.h src/lunaria_os.h src/luna_boot.h | $(BUILD_DIR)
 	$(CC) -std=c11 -D_GNU_SOURCE -O1 -g -Wall -Wextra -Wno-unused-function \
 	    -ffunction-sections -fdata-sections $(CPPFLAGS) \
 	    test/google_services_test.c src/lunaria_file.c $(UNITY_TEST_GC) -lpthread -o $@
@@ -2593,14 +2592,14 @@ $(BUILD_DIR)/uecompare-functions.so: test/ue_compare_test.c src/jvm/jni.h | $(BU
 	$(ABI64_CC) -Wl,--no-relax -DUE_COMPARE_LIBRARY $< -o $@
 $(BUILD_DIR)/uecompare-test.so: test/ue_compare_test.c src/jvm/jni.h | $(BUILD_DIR)
 	$(ABI64_CC) -DUE_COMPARE_LIBRARY_PATH='"$(BUILD_DIR)/uecompare-functions.so"' $< -o $@
-$(BUILD_DIR)/code-hook-index-test: test/code_hook_index_test.c src/hash_tables.h | $(BUILD_DIR)
+$(BUILD_DIR)/code-hook-index-test: test/code_hook_index_test.c src/luna_util.h | $(BUILD_DIR)
 	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -Isrc $< -pthread -o $@
 
 .PHONY: code-hook-index-test
 code-hook-index-test: $(BUILD_DIR)/code-hook-index-test
 	$<
 
-$(BUILD_DIR)/multimap-chain-test: test/multimap_chain_test.c src/hash_tables.h | $(BUILD_DIR)
+$(BUILD_DIR)/multimap-chain-test: test/multimap_chain_test.c src/luna_util.h | $(BUILD_DIR)
 	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -Isrc $< -o $@
 .PHONY: multimap-chain-test
 multimap-chain-test: $(BUILD_DIR)/multimap-chain-test
@@ -2792,28 +2791,28 @@ test/test_deadline_heap: test/deadline_heap_test.c src/lunaria_os.h
 	$(CC) -std=c11 -D_GNU_SOURCE -O2 -Wall -Wextra -Werror -Isrc $< -o $@
 
 DES_CBC_TEST = $(BUILD_DIR)/test_des_cbc$(HOST_TEST_EXE_SUFFIX)
-$(DES_CBC_TEST): test/des_cbc_test.c src/des_cbc.h | $(BUILD_DIR)
+$(DES_CBC_TEST): test/des_cbc_test.c src/luna_util.h | $(BUILD_DIR)
 	$(CC) -std=c11 -O2 -Wall -Wextra -Werror $(CPPFLAGS) $< -pthread $(HOST_CRYPTO_LIBS) -o $@
 .PHONY: des-cbc-test
 des-cbc-test: $(DES_CBC_TEST)
 	$(DES_CBC_TEST)
 
 CSV_FIELD_TEST = $(BUILD_DIR)/test_csv_field$(HOST_TEST_EXE_SUFFIX)
-$(CSV_FIELD_TEST): test/csv_field_test.c src/text_scan.h | $(BUILD_DIR)
+$(CSV_FIELD_TEST): test/csv_field_test.c src/luna_util.h | $(BUILD_DIR)
 	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -Isrc $< -o $@
 csv-field-test: $(CSV_FIELD_TEST)
 	$(CSV_FIELD_TEST)
 .PHONY: csv-field-test
 
 SCAN_BYTES_TEST = $(BUILD_DIR)/test_scan_bytes$(HOST_TEST_EXE_SUFFIX)
-$(SCAN_BYTES_TEST): test/scan_bytes_test.c src/text_scan.h | $(BUILD_DIR)
+$(SCAN_BYTES_TEST): test/scan_bytes_test.c src/luna_util.h | $(BUILD_DIR)
 	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -Isrc $< -o $@
 scan-bytes-test: $(SCAN_BYTES_TEST)
 	$(SCAN_BYTES_TEST)
 .PHONY: scan-bytes-test
 
 UTF16_COMPARE_TEST = $(BUILD_DIR)/test_utf16_compare$(HOST_TEST_EXE_SUFFIX)
-$(UTF16_COMPARE_TEST): test/utf16_compare_test.c src/luna_utf16.h | $(BUILD_DIR)
+$(UTF16_COMPARE_TEST): test/utf16_compare_test.c src/luna_util.h | $(BUILD_DIR)
 	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -Isrc $< -o $@
 utf16-compare-test: $(UTF16_COMPARE_TEST)
 	$(UTF16_COMPARE_TEST)
@@ -3359,7 +3358,7 @@ service-context-test: test/test_dvm
 inflater-prefix-test: test/test_dvm
 	./test/test_dvm --inflater-prefix-test
 
-$(BUILD_DIR)/process_ipc_test: test/process_ipc_test.c src/luna_process_ipc.c src/lunaria_os.h src/luna_google.h | $(BUILD_DIR)
+$(BUILD_DIR)/process_ipc_test: test/process_ipc_test.c src/luna_process_ipc.c src/lunaria_os.h | $(BUILD_DIR)
 	$(CC) -std=c11 -g -O1 -Wall -Wextra $(DVM_TEST_SAN) -Isrc test/process_ipc_test.c src/luna_process_ipc.c -lpthread -o $@
 .PHONY: process-ipc-test
 process-ipc-test: $(BUILD_DIR)/process_ipc_test

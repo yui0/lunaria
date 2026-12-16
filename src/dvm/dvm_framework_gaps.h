@@ -4652,7 +4652,8 @@ static bool x_collator_compare(struct dvm *vm, dvm_ref self, const union dvm_val
     return false;
   }
   union dvm_value sa = ARG(0), sb = ARG(1);
-  if (builtin_sig()[1] == 'L' && builtin_sig()[2] == 'j' && strstr(builtin_sig(), "Object")) {
+  const char *sig = builtin_sig();
+  if (sig[1] == 'L' && sig[2] == 'j' && strstr(sig, "Object")) {
     union dvm_value in = ARG(0);
     if (!am_vcall(vm, in.l, "toString", "()Ljava/lang/String;", NULL, 0, &sa)) return false;
     in = ARG(1);

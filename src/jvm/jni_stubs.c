@@ -3983,19 +3983,6 @@ com_unity3d_player_PlayAssetDeliveryUnityWrapper_playCoreApiMissing(JNIEnv *env,
   return 1;
 }
 
-/* Unity IAP: GooglePlayPurchasing.instance(IUnityCallback) — no Play Billing in
- * the emulator, but returning null makes AndroidJavaObject throw and a later
- * jproxy Runnable.run blows up mid-nativeRender.  Hand back a singleton stub.
- * Called via CallStaticObjectMethodA (jvalue*); values may be NULL. */
-jobject
-com_unity_purchasing_googleplay_GooglePlayPurchasing_instance(JNIEnv *env, jclass clazz, jvalue *values)
-{
-  (void)clazz;
-  (void)values;
-  static jobject sv;
-  return jvm_cached_object(env, &sv, "com/unity/purchasing/googleplay/GooglePlayPurchasing");
-}
-
 jstring
 com_blizzard_wtcg_hearthstone_DeviceSettings_GetModelNumber(JNIEnv *env, jobject object)
 {

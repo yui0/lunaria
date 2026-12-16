@@ -867,7 +867,8 @@ static bool bic_answer(struct dvm *vm,dvm_ref self,const union dvm_value *args,i
 static bool bic_zero(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
   (void)vm; (void)self; (void)args; (void)nargs;
-  if(builtin_sig()[strlen(builtin_sig())-1]=='I') RETI(0);
+  const char *sig=builtin_sig();
+  if(sig[strlen(sig)-1]=='I') RETI(0);
   RETL(0);
 }
 static bool editor_info_init(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)

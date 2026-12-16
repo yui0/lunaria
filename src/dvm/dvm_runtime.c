@@ -35,9 +35,7 @@
 #include "luna_boot.h"
 #include "lunaria_os.h"
 #ifdef _WIN32
-#include "lunaria_vpn.h"
 #endif
-#include "luna_google.h"
 #ifdef __APPLE__
 #define DVM_OPTIONAL_SYMBOL __attribute__((weak_import))
 #else
@@ -41568,7 +41566,8 @@ static bool ce_bytes_per_char(struct dvm *vm,dvm_ref self,const union dvm_value 
 }
 static bool ce_policy(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
-  const char *field=(strstr(builtin_name(),"Malformed") || strstr(builtin_name(),"malformed")) ? "malformed" : "unmappable";
+  const char *policy_name=builtin_name();
+  const char *field=(strstr(policy_name,"Malformed") || strstr(policy_name,"malformed")) ? "malformed" : "unmappable";
   union dvm_value policy= {0};
   if(nargs) {
     if(!args[0].l)return sb_fail(vm,"java/lang/IllegalArgumentException");
@@ -67871,8 +67870,9 @@ static bool vto_listener_change(struct dvm *vm,dvm_ref self,const union dvm_valu
   (void)out;
   /* OnDrawListener runs once per frame after the pre-draw listeners; it has
    * no "current listener" mirror field, unlike the other two kinds. */
-  const bool draw=strstr(builtin_name(),"OnDrawListener")!=NULL;
-  bool pre=strstr(builtin_name(),"PreDraw")!=NULL,remove=!strncmp(builtin_name(),"remove",6);
+  const char *listener_name=builtin_name();
+  const bool draw=strstr(listener_name,"OnDrawListener")!=NULL;
+  bool pre=strstr(listener_name,"PreDraw")!=NULL,remove=!strncmp(listener_name,"remove",6);
   const char *field=draw ? "drawListeners" : pre ? "preDrawListeners" : "globalLayoutListeners";
   const char *single=draw ? NULL : pre ? "preDrawListener" : "globalLayoutListener";
   const char *type=pre ? "Landroid/view/ViewTreeObserver$OnPreDrawListener;" : "Landroid/view/ViewTreeObserver$OnGlobalLayoutListener;";
@@ -101184,6 +101184,66 @@ static bool motion_set_location(struct dvm *vm,dvm_ref self,const union dvm_valu
                             {.f=ARG(1).f-luna_event_y(&event,0)}};
   return motion_offset_location(vm,self,delta,2,out);
 }
+/* MotionEvent.obtain(downTime, eventTime, action, pointerCount, int[] ids,
+ * PointerCoords[] coords, metaState, xPrecision, yPrecision, deviceId,
+ * edgeFlags, source, flags): what UnityPlayer uses to rebuild a native touch
+ * for its Java views.  Every pointer carries its own id and position. */
+static bool motion_obtain_pointers(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
+{
+  (void)self;
+  if (nargs < 13) RETL(0);
+  dvm_ref ids = ARG(4).l, coords = ARG(5).l;
+  if (!ids || !coords) {
+    dvm__throw(vm, "java/lang/IllegalArgumentException", "pointerIds and pointerCoords must not be null");
+    return false;
+  }
+  int count = ARG(3).i;
+  if (count < 1 || count > LUNA_TOUCH_MAX ||
+      (uint32_t)count > dvm_array_length(vm, ids) || (uint32_t)count > dvm_array_length(vm, coords)) {
+    dvm__throw(vm, "java/lang/IllegalArgumentException", "pointerCount is out of range");
+    return false;
+  }
+  luna_touch_event sample = {0};
+  sample.down_ms = ARG(0).j;
+  sample.event_ms = ARG(1).j;
+  sample.action = ARG(2).i;
+  sample.pointer_count = count;
+  for (int i = 0; i < count; ++i) {
+    dvm_ref c = ((dvm_ref *)dvm_array_data(vm, coords))[i];
+    if (!c) {
+      dvm__throw(vm, "java/lang/NullPointerException", "pointerCoords[i]");
+      return false;
+    }
+    sample.pointers[i] = (luna_touch_point) {
+      .id = ((int *)dvm_array_data(vm, ids))[i],
+      .x = ui_float(vm, c, "x"), .y = ui_float(vm, c, "y")
+    };
+  }
+  sample.x = sample.pointers[0].x;
+  sample.y = sample.pointers[0].y;
+  dvm_ref event = dvm_motion_event_new(vm, &sample);
+  if (event) {
+    (void)(dvm_set_field)(vm, event, "metaState", "I", ARG(6));
+    (void)(dvm_set_field)(vm, event, "edgeFlags", "I", ARG(10));
+    (void)(dvm_set_field)(vm, event, "flags", "I", ARG(12));
+  }
+  RETL(event);
+}
+static bool motion_coords_init(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
+{
+  (void)vm;
+  (void)self;
+  (void)args;
+  (void)nargs;
+  RETV();
+}
+static const struct rt_field rt_motion_coords_fields[]= {
+  {"x","F"},{"y","F"},{"pressure","F"},{"size","F"},{"touchMajor","F"},{"touchMinor","F"},
+  {"toolMajor","F"},{"toolMinor","F"},{"orientation","F"},F_END
+};
+static const struct rt_method rt_motion_coords[]= {
+  M("<init>","()V",motion_coords_init),M_END
+};
 static const struct rt_field rt_motion_fields[]= {
   {"x","F"},{"y","F"},{"action","I"},{"downTime","J"},{"eventTime","J"},{"metaState","I"},{"motionPayload","[B"},
   {"rawX","F"},{"rawY","F"},{"rawSet","Z"},
@@ -101312,6 +101372,7 @@ static const struct rt_method rt_motion[]= {
   SM("obtain","(Landroid/view/MotionEvent;)Landroid/view/MotionEvent;",motion_obtain),
   SM("obtainNoHistory","(Landroid/view/MotionEvent;)Landroid/view/MotionEvent;",motion_obtain),
   SM("obtain","(JJIFFI)Landroid/view/MotionEvent;",motion_obtain),
+  SM("obtain","(JJII[I[Landroid/view/MotionEvent$PointerCoords;IFFIIII)Landroid/view/MotionEvent;",motion_obtain_pointers),
   M("getMetaState","()I",motion_meta),
   M("getAction","()I",motion_action),M("getActionMasked","()I",motion_action),
   M("getActionIndex","()I",motion_action_index),
@@ -102611,6 +102672,7 @@ static const struct rt_class rt_classes[] = {
   },
   { "Landroid/view/InputEvent;", "Ljava/lang/Object;", NULL, NULL, NULL },
   { "Landroid/view/MotionEvent;", "Landroid/view/InputEvent;", rt_motion, rt_motion_fields, NULL },
+  { "Landroid/view/MotionEvent$PointerCoords;", "Ljava/lang/Object;", rt_motion_coords, rt_motion_coords_fields, NULL },
   { "Landroid/telephony/cdma/CdmaCellLocation;", "Landroid/telephony/CellLocation;",
     rt_cdma_cell_location, NULL, NULL },
   { "Landroid/media/MediaDrm;", "Ljava/lang/Object;", rt_media_drm, rt_media_drm_fields, NULL },

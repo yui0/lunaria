@@ -125,7 +125,7 @@ make syslib                # optional: AArch64 libm/libc/libz run as guest code 
 make guestlib              # optional: liblunaria_guest.so (zero-time nanosleep without a host trap)
 ```
 
-OpenH264 is fetched into `runtime/` automatically (`make fetch-openh264` refreshes it). WebP uses the bundled [simplewebp](https://github.com/MikuAuahDark/simplewebp/blob/main/simplewebp.h) (`LICENSE.simplewebp`), and Unicode tables are embedded, so **ICU is not required**.
+OpenH264 is fetched into `runtime/` automatically (`make fetch-openh264` refreshes it). WebP (`src/thirdparty/cats_webp.h`) and MP3 (`src/thirdparty/cats_mpeg_audio.h`) use the bundled cats-codec headers, and Unicode tables are embedded, so **ICU is not required**.
 
 **3. Android framework resources**
 

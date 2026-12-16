@@ -1,6 +1,5 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include "lunaria_os.h"
-#include "lunaria_vpn.h"
 
 #include <errno.h>
 #include <iphlpapi.h>

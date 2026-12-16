@@ -1586,6 +1586,17 @@ int luna_android_fs_prepare(const char *root)
     }
     if (luna_android_fs_directory(path,android_fs_dirs[i].mode)) return -1;
   }
+  /* The root of an Android device carries /etc -> /system/etc; libraries such as
+   * Unity's font engine open /etc/fonts.xml through it. */
+  char link[4096];
+  luna_file_info info;
+  int n=snprintf(link,sizeof link,"%s/etc",root);
+  if (n<0 || (size_t)n>=sizeof link) {
+    errno=ENAMETOOLONG;
+    return -1;
+  }
+  if (luna_symlink_infoat(LUNA_AT_FDCWD,link,&info,LUNA_AT_NOFOLLOW) &&
+      luna_symlink_create("/system/etc",link) && errno!=EEXIST) return -1;
   /* /data/user/0 is a bind alias of /data/data. The path mapper implements
    * that binding, including the parent directory and not only app children. */
   return 0;
