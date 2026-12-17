@@ -80333,6 +80333,20 @@ static bool ctw_get_system_service(struct dvm *vm, dvm_ref self,
     if (!li_clone(vm, inflater.l, &context, 1, &inflater)) return false;
     (void)(dvm_set_field)(vm, self, "layoutInflater", "Landroid/view/LayoutInflater;", inflater);
   }
+  /* Activity.attach() calls getLayoutInflater().setPrivateFactory(this);
+   * the private factory is how FragmentActivity.onCreateView() sees
+   * <fragment> tags and hands them to FragmentManager. */
+  if (inflater.l && ui_is_a(vm, self, "android/app/Activity")) {
+    union dvm_value private_factory = { 0 }, ignored = { 0 };
+    (void)(dvm_get_field)(vm, inflater.l, "mPrivateFactory",
+                          "Landroid/view/LayoutInflater$Factory2;", &private_factory);
+    if (private_factory.l != self) {
+      union dvm_value context = { .l = self };
+      if (!am_vcall(vm, inflater.l, "setPrivateFactory",
+                    "(Landroid/view/LayoutInflater$Factory2;)V", &context, 1, &ignored))
+        return false;
+    }
+  }
   RETL(inflater.l);
 }
 
