@@ -162,10 +162,14 @@
             buildPhase = ''
               runHook preBuild
 
-              make -j"$NPROC" ${hostTarget} \
+              jobs="''${NIX_BUILD_CORES:-2}"
+              case "$jobs" in ""|0|*[!0-9]*) jobs=2 ;; esac
+              if [ "$jobs" -gt 2 ]; then jobs=2; fi
+              make -j"$jobs" ${hostTarget} \
                 PREFIX="$out" \
                 SYSLIB_GUEST= \
-                IOS_METAL=
+                IOS_METAL= \
+                DYNARMIC_JOBS="$jobs"
 
               runHook postBuild
             '';
