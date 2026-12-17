@@ -102713,6 +102713,7 @@ static const struct rt_class rt_classes[] = {
   { "Ljava/security/BasicPermission;", "Ljava/security/Permission;", rt_basic_permission, NULL, NULL },
   { "Landroid/app/job/JobWorkItem;", "Ljava/lang/Object;", rt_job_work_item, rt_job_work_item_fields, NULL },
   { "Landroid/content/pm/PackageManager$PackageInfoFlags;", "Ljava/lang/Object;", rt_pm_flags, rt_pm_flags_fields, NULL },
+  { "Landroid/content/pm/PackageManager$ApplicationInfoFlags;", "Ljava/lang/Object;", rt_pm_app_flags, rt_pm_flags_fields, NULL },
   { "Landroid/content/pm/PackageInstaller;", "Ljava/lang/Object;", rt_package_installer, NULL, NULL },
   { "Landroid/content/ContextParams;", "Ljava/lang/Object;", rt_context_params, rt_context_params_fields, NULL },
   { "Landroid/content/AttributionSource$Builder;", "Ljava/lang/Object;", rt_attribution_builder, rt_attribution_fields, NULL },
