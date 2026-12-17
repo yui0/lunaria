@@ -131,11 +131,6 @@
               "format"
             ];
 
-            # Remove once the upstream Makefile fix lands (yui0/lunaria#19).
-            postPatch = ''
-              sed -i 's/: CPPFLAGS +=/: override CPPFLAGS +=/g' Makefile
-            '';
-
             preBuild = ''
               rm -rf src/luna-ui
               mkdir -p src/luna-ui
