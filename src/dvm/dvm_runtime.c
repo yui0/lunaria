@@ -105809,6 +105809,12 @@ static const struct rt_class rt_classes[] = {
   { "Landroid/widget/ProgressBar;", "Landroid/view/View;", rt_progress_bar,
     rt_progress_bar_fields, NULL
   },
+  { "Landroid/widget/Toolbar;", "Landroid/view/ViewGroup;", rt_toolbar,
+    rt_toolbar_fields, NULL
+  },
+  { "Landroid/widget/Toolbar$LayoutParams;", "Landroid/view/ViewGroup$MarginLayoutParams;",
+    rt_toolbar_params, rt_toolbar_params_fields, NULL
+  },
   { "Landroid/widget/Space;", "Landroid/view/View;", rt_view,
     NULL, NULL
   },

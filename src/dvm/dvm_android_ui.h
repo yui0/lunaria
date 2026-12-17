@@ -18103,6 +18103,43 @@ static void ui_layout_frame(struct dvm *vm, dvm_ref view, struct ui_node *n)
   }
 }
 
+/* Toolbar lays its children out in three groups: start-gravity from the left,
+ * end-gravity from the right, and center-horizontal centered in the bar; all
+ * are centered vertically unless they ask for top or bottom. */
+static void ui_layout_toolbar(struct dvm *vm, dvm_ref view, struct ui_node *n)
+{
+  int32_t pad[4];
+  ui_pad(vm, view, pad);
+  dvm_ref kids[UI_MAX_KIDS];
+  const uint32_t nk = ui_children(vm, view, kids, UI_MAX_KIDS);
+  const int32_t sh = n->h - pad[1] - pad[3];
+  int32_t left = pad[0], right = n->w - pad[2];
+  for (uint32_t i = 0; i < nk; ++i) {
+    struct ui_node *c = ui_node(vm, kids[i]);
+    if (!c || ui_gone(vm, kids[i])) continue;
+    struct ui_lp lp;
+    ui_read_lp(vm, kids[i], &lp);
+    int32_t gravity = lp.gravity > 0 ? lp.gravity : (0x00800003 | 0x10);
+    const int32_t vg = gravity & 0x70;
+    c->y = vg == 0x30 ? pad[1] + lp.mt
+           : vg == 0x50 ? n->h - pad[3] - c->h - lp.mb
+           : pad[1] + (sh - c->h) / 2 + lp.mt - lp.mb;
+    const int32_t hg = gravity & 0x07;
+    if (hg == 0x05) {
+      right -= lp.mr;
+      c->x = right - c->w;
+      right = c->x - lp.ml;
+    } else if (hg == 0x01) {
+      c->x = pad[0] + (n->w - pad[0] - pad[2] - c->w) / 2;
+      if (c->x < left) c->x = left;
+    } else {
+      left += lp.ml;
+      c->x = left;
+      left += c->w + lp.mr;
+    }
+  }
+}
+
 /* The sibling a RelativeLayout rule names, skipping over GONE anchors the
  * way getRelatedView() does. */
 static int ui_rl_anchor(struct dvm *vm, dvm_ref *kids, struct ui_lp *lps,
@@ -18858,6 +18895,8 @@ static void ui_layout(struct dvm *vm, dvm_ref view, unsigned depth)
   if(!n) return;
   if (ui_is_a(vm, view, "android/widget/LinearLayout"))
     ui_layout_linear(vm, view, n);
+  else if (ui_is_a(vm, view, "android/widget/Toolbar"))
+    ui_layout_toolbar(vm, view, n);
   else if (ui_is_a(vm, view, "android/widget/RelativeLayout") ||
            ui_is_a(vm, view, "android/widget/AbsListView"))
     ;
@@ -19015,6 +19054,8 @@ static bool widget_on_layout(struct dvm *vm, dvm_ref self,
   if (!n) RETV();
   if (ui_is_a(vm, self, "android/widget/LinearLayout"))
     ui_layout_linear(vm, self, n);
+  else if (ui_is_a(vm, self, "android/widget/Toolbar"))
+    ui_layout_toolbar(vm, self, n);
   else if (!ui_is_a(vm, self, "android/widget/RelativeLayout") &&
            !ui_is_a(vm, self, "android/widget/AbsListView"))
     ui_layout_frame(vm, self, n);   /* a RelativeLayout's rules placed its children in measure */
@@ -21158,4 +21199,94 @@ static bool list_view_touch(struct dvm *vm,dvm_ref self,const union dvm_value *a
 }
 static const struct rt_method rt_item_click_listener[]= {
   {"onItemClick","(Landroid/widget/AdapterView;Landroid/view/View;IJ)V",NULL,DEX_ACC_PUBLIC|DEX_ACC_ABSTRACT},M_END
+};
+
+/* android.widget.Toolbar is a ViewGroup with ActionBar-style layout params
+ * and its own child arrangement. */
+static const struct rt_field rt_toolbar_params_fields[] = {
+  { "gravity", "I" }, F_END
+};
+static const struct rt_method rt_toolbar_params[] = {
+  M("<init>", "(Landroid/content/Context;Landroid/util/AttributeSet;)V", frame_params_init),
+  M("<init>", "(II)V", frame_params_init),
+  M("<init>", "(Landroid/view/ViewGroup$LayoutParams;)V", frame_params_init),
+  M("<init>", "(Landroid/view/ViewGroup$MarginLayoutParams;)V", frame_params_init),
+  M_END
+};
+static bool toolbar_generate_params(struct dvm *vm, dvm_ref self,
+                                    const union dvm_value *args, int nargs,
+                                    union dvm_value *out)
+{
+  struct dvm_class *c = dvm__class_by_desc(vm, "Landroid/widget/Toolbar$LayoutParams;");
+  dvm_ref params = c ? dvm_new_object(vm, c) : 0;
+  if (!params) RETL(0);
+  union dvm_value a[2] = { { .i = -2 }, { .i = -2 } }, ignored = { 0 };
+  int count = 2;
+  const char *sig = builtin_sig();
+  if (nargs && sig && strstr(sig, "AttributeSet;")) {
+    (void)(dvm_get_field)(vm, self, "context", "Landroid/content/Context;", &a[0]);
+    a[1] = ARG(0);
+    count = 2;
+  } else if (nargs) {
+    a[0] = ARG(0);
+    count = 1;
+  }
+  if (!frame_params_init(vm, params, a, count, &ignored)) return false;
+  RETL(params);
+}
+static const struct rt_field rt_toolbar_fields[] = {
+  { "navigationContentDescription", "Ljava/lang/CharSequence;" },
+  { "navigationIcon", "Landroid/graphics/drawable/Drawable;" },
+  { "navigationOnClickListener", "Landroid/view/View$OnClickListener;" },
+  F_END
+};
+static bool toolbar_reference(struct dvm *vm, dvm_ref self,
+                              const union dvm_value *args, int nargs,
+                              union dvm_value *out)
+{
+  (void)nargs;
+  const char *name = builtin_name();
+  const char *field;
+  const char *type;
+  if (!strcmp(name, "setNavigationContentDescription") ||
+      !strcmp(name, "getNavigationContentDescription")) {
+    field = "navigationContentDescription";
+    type = "Ljava/lang/CharSequence;";
+  } else if (!strcmp(name, "setNavigationOnClickListener") ||
+             !strcmp(name, "getNavigationOnClickListener")) {
+    field = "navigationOnClickListener";
+    type = "Landroid/view/View$OnClickListener;";
+  } else {
+    field = "navigationIcon";
+    type = "Landroid/graphics/drawable/Drawable;";
+  }
+  if (name[0] == 'g') {
+    union dvm_value value = { 0 };
+    (void)(dvm_get_field)(vm, self, field, type, &value);
+    RETL(value.l);
+  }
+  if (nargs > 0) {
+    union dvm_value value = { .l = ARG(0).l };
+    (void)(dvm_set_field)(vm, self, field, type, value);
+  }
+  RETV();
+}
+static const struct rt_method rt_toolbar[] = {
+  M("<init>", "(Landroid/content/Context;)V", view_init_context),
+  M("<init>", "(Landroid/content/Context;Landroid/util/AttributeSet;)V", view_init_context),
+  M("<init>", "(Landroid/content/Context;Landroid/util/AttributeSet;I)V", view_init_context),
+  M("onLayout", "(ZIIII)V", widget_on_layout),
+  M("onMeasure", "(II)V", widget_on_measure),
+  M("generateDefaultLayoutParams", "()Landroid/view/ViewGroup$LayoutParams;", toolbar_generate_params),
+  M("generateLayoutParams", "(Landroid/util/AttributeSet;)Landroid/view/ViewGroup$LayoutParams;", toolbar_generate_params),
+  M("generateLayoutParams", "(Landroid/view/ViewGroup$LayoutParams;)Landroid/view/ViewGroup$LayoutParams;", toolbar_generate_params),
+  M("setNavigationIcon", "(Landroid/graphics/drawable/Drawable;)V", toolbar_reference),
+  M("getNavigationIcon", "()Landroid/graphics/drawable/Drawable;", toolbar_reference),
+  M("setNavigationIcon", "(I)V", empty_void),
+  M("setNavigationContentDescription", "(Ljava/lang/CharSequence;)V", toolbar_reference),
+  M("getNavigationContentDescription", "()Ljava/lang/CharSequence;", toolbar_reference),
+  M("setNavigationContentDescription", "(I)V", empty_void),
+  M("setNavigationOnClickListener", "(Landroid/view/View$OnClickListener;)V", toolbar_reference),
+  M("getNavigationOnClickListener", "()Landroid/view/View$OnClickListener;", toolbar_reference),
+  M_END
 };
