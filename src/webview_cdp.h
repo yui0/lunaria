@@ -21,7 +21,7 @@ struct lunaria_cdp {
   lunaria_cdp_read_fn read;
   lunaria_cdp_write_fn write;
   unsigned char *buffer;
-  size_t used, capacity;
+  size_t used, capacity, scanned; /* bytes already checked for NUL */
 };
 
 /* The caller owns the returned NUL-terminated JSON message and frees it. */
@@ -34,7 +34,6 @@ int lunaria_cdp_send(struct lunaria_cdp *cdp, const char *json);
 void lunaria_cdp_close(struct lunaria_cdp *cdp);
 
 /* ---- one page over the pipe ------------------------------------------ */
-#include <stddef.h>
 
 struct lunaria_cdp_page {
   struct lunaria_cdp *transport;

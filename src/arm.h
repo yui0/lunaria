@@ -111,6 +111,9 @@ int guest_stack_build(void *memory,size_t capacity,uint64_t guest_top,
 void arm_lock_acquire(void);
 void arm_lock_release(void);
 
+/* In the child of a host fork(): forget every other thread's hold on, and queue for, the lock. */
+void arm_lock_fork_child(void);
+
 /* True when this host thread holds the lock. */
 bool arm_lock_held(void);
 

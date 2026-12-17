@@ -25,6 +25,7 @@
 #include <stdint.h>
 #include "lunaria_os.h"
 #include <stdio.h>
+#include "lib/luna_rgb.h"
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
@@ -1424,12 +1425,7 @@ static int job_submit(void *p)
                         const char *dir = getenv("LUNARIA_DUMP_DIR");
                         char path[1024];
                         snprintf(path, sizeof path, "%s/ios_%06d.ppm", dir && *dir ? dir : "/tmp", frames);
-                        FILE *f = fopen(path, "wb");
-                        if (f) {
-                            fprintf(f, "P6\n%u %u\n255\n", t->width, t->height);
-                            for (size_t k = 0; k < bytes; k += 4) fwrite(pixels + k, 1, 3, f);
-                            fclose(f);
-                        }
+                        luna_ppm_save_in_place(path, t->width, t->height, pixels, false);
                     }
                 }
                 static struct timespec report;

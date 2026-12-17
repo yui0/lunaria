@@ -14,6 +14,7 @@
 #define _FILE_OFFSET_BITS 64
 #endif
 #include "lunaria_os.h"
+#include "luna_vm.h"
 #include "arm_exec.h"
 #include "lunaria_file.h"
 #include "dvm/dvm_lib.h"
@@ -39,6 +40,7 @@
 #include <sys/wait.h>
 extern char **environ;
 #endif
+#include "luna_vm.h"
 #define APK_PATH 4096
 #define APK_META 65536
 #define APK_MAX_MANIFEST (16u*1024u*1024u)
@@ -1761,8 +1763,33 @@ struct registered_cache {
   unsigned sdk;
   struct registered_entry *entries;
 };
-static pthread_mutex_t registered_lock = PTHREAD_MUTEX_INITIALIZER;
-static struct registered_cache *registered_caches;
+/* Per-VM state of this module (see luna_vm.h). */
+struct apk_vm_state {
+  pthread_mutex_t registered_lock;
+  struct registered_cache *registered_caches;
+  pthread_mutex_t component_manifest_lock;
+  struct component_manifest_cache *component_manifests;
+  int google_sign_in_lock;
+  atomic_bool google_window_open;
+};
+static void apk_vm_init(void *p)
+{
+  struct apk_vm_state *s = p;
+  (void)s;
+  { static pthread_mutex_t tmp_registered_lock = PTHREAD_MUTEX_INITIALIZER; memcpy(&s->registered_lock, &tmp_registered_lock, sizeof tmp_registered_lock); }
+  { static pthread_mutex_t tmp_component_manifest_lock = PTHREAD_MUTEX_INITIALIZER; memcpy(&s->component_manifest_lock, &tmp_component_manifest_lock, sizeof tmp_component_manifest_lock); }
+  { static int tmp_google_sign_in_lock = -1; memcpy(&s->google_sign_in_lock, &tmp_google_sign_in_lock, sizeof tmp_google_sign_in_lock); }
+}
+static inline struct apk_vm_state *apk_vmst(void)
+{
+  return luna_vm_module(LUNA_VM_APK, sizeof(struct apk_vm_state), apk_vm_init);
+}
+#define registered_lock (apk_vmst()->registered_lock)
+#define registered_caches (apk_vmst()->registered_caches)
+#define component_manifest_lock (apk_vmst()->component_manifest_lock)
+#define component_manifests (apk_vmst()->component_manifests)
+#define google_sign_in_lock (apk_vmst()->google_sign_in_lock)
+#define google_window_open (apk_vmst()->google_window_open)
 static void registered_entries_free(struct registered_entry *e)
 {
   while (e) {
@@ -1855,8 +1882,6 @@ struct component_manifest_cache {
   unsigned sdk;
   bool loaded, valid;
 };
-static pthread_mutex_t component_manifest_lock = PTHREAD_MUTEX_INITIALIZER;
-static struct component_manifest_cache *component_manifests;
 static int component_manifest(const char *apk, const char *package,
                               char **activities, char **filters, char **providers)
 {
@@ -2762,7 +2787,6 @@ int luna_apk_google_profile_create(char *out, size_t cap)
 }
 /* Separate processes must not open the same environment's sign-in flow twice.
  * Component hosts keep running normally: only the explicit account UI locks. */
-static int google_sign_in_lock = -1;
 static int google_sign_in_enter(const char *root, const char *profile)
 {
   char dir[APK_PATH], path[APK_PATH];
@@ -4342,7 +4366,6 @@ int luna_apk_restart_device(const char *name)
 
 /* Launch a setup/account window without replacing the running application or
  * leaking its Android paths, profile, Binder sockets, or activity overrides. */
-static atomic_bool google_window_open;
 struct google_window_job {
   char executable[APK_PATH], root[APK_PATH], conf[APK_PATH], archive[APK_PATH];
   char profile[65];

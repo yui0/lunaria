@@ -80,7 +80,7 @@ static inline uint32_t luna_prng31_next(struct luna_prng31 *s)
 
 /* ---- OpenSL PCM queues --------------------------------------------------
  * Borrowed buffers remain queued until the host accepts their mixed frames.
- * Render a queue copy first, then advance the original by accepted frames.
+ * Preview with a local cursor, then advance by the accepted frame count.
  * NULL mix advances without copying; OpenSL results are 0, 2 and 7. */
 
 #define LUNA_PCM_BUFFERS 64
@@ -112,55 +112,72 @@ static inline int luna_pcm_enqueue(struct luna_pcm_queue *q, const void *data, u
   return 0;
 }
 
-static inline void luna_pcm_advance_source(struct luna_pcm_queue *q, unsigned output_rate)
+/* Preview and playback share the same resampling cursor. Only playback
+ * commits positions, including frames skipped across buffer boundaries. */
+static inline unsigned luna_pcm_render(struct luna_pcm_queue *q, int32_t *mix, unsigned frames,
+                                       unsigned output_rate, unsigned output_channels,
+                                       float volume, int commit)
 {
-  while (q->phase >= output_rate && q->count) {
-    struct luna_pcm_buffer *b = &q->buffers[q->head];
-    q->phase -= output_rate;
-    if (++b->position == b->frames) {
-      q->head = (q->head + 1) % LUNA_PCM_BUFFERS;
-      --q->count;
-      ++q->retired;
+  if (!output_rate || !output_channels || !q->rate || !q->channels) return 0;
+  unsigned produced = 0, phase = q->phase, head = q->head, count = q->count;
+  while (count) {
+    struct luna_pcm_buffer *b = &q->buffers[head];
+    unsigned pos = b->position;
+    while (pos < b->frames) {
+      if (phase >= output_rate) {
+        phase -= output_rate;
+        ++pos;
+        continue;
+      }
+      if (produced == frames) break;
+      if (!mix && q->rate == output_rate && !phase) {
+        unsigned n = b->frames - pos;
+        if (n > frames - produced) n = frames - produced;
+        produced += n;
+        pos += n;
+        continue;
+      }
+      if (mix) {
+        const uint8_t *src = b->data + (size_t)pos * q->channels * sizeof(int16_t);
+        for (unsigned c = 0; c < output_channels; ++c) {
+          int32_t sample = 0;
+          if (output_channels == 1 && q->channels > 1) {
+            for (unsigned j = 0; j < q->channels; ++j) {
+              int16_t v;
+              memcpy(&v, src + j * sizeof v, sizeof v);
+              sample += v;
+            }
+            sample /= (int32_t)q->channels;
+          } else {
+            int16_t v;
+            unsigned channel = c < q->channels ? c : c % q->channels;
+            memcpy(&v, src + channel * sizeof v, sizeof v);
+            sample = v;
+          }
+          mix[produced * output_channels + c] += (int32_t)(sample * volume);
+        }
+      }
+      ++produced;
+      phase += q->rate;
     }
+    if (commit) b->position = pos;
+    if (pos < b->frames) break;
+    head = (head + 1) % LUNA_PCM_BUFFERS;
+    --count;
   }
+  if (commit) {
+    q->retired += q->count - count;
+    q->count = count;
+    q->head = head;
+    q->phase = phase;
+  }
+  return produced;
 }
 
 static inline unsigned luna_pcm_mix(struct luna_pcm_queue *q, int32_t *mix, unsigned frames,
                                     unsigned output_rate, unsigned output_channels)
 {
-  if (!output_rate || !output_channels || !q->rate || !q->channels) return 0;
-  unsigned produced = 0;
-  /* Keep fractional phase across enqueue boundaries, including source
-   * frames skipped by the last accepted output frame of a downsample. */
-  luna_pcm_advance_source(q, output_rate);
-  while (produced < frames && q->count) {
-    struct luna_pcm_buffer *b = &q->buffers[q->head];
-    if (mix) {
-      const uint8_t *src = b->data + b->position * q->channels * sizeof(int16_t);
-      for (unsigned c = 0; c < output_channels; ++c) {
-        int32_t sample;
-        if (output_channels == 1 && q->channels > 1) {
-          sample = 0;
-          for (unsigned j = 0; j < q->channels; ++j) {
-            int16_t v;
-            memcpy(&v, src + j * sizeof v, sizeof v);
-            sample += v;
-          }
-          sample /= (int32_t)q->channels;
-        } else {
-          int16_t v;
-          unsigned channel = q->channels == 1 ? 0 : c % q->channels;
-          memcpy(&v, src + channel * sizeof v, sizeof v);
-          sample = v;
-        }
-        mix[produced * output_channels + c] += sample;
-      }
-    }
-    ++produced;
-    q->phase += q->rate;
-    luna_pcm_advance_source(q, output_rate);
-  }
-  return produced;
+  return luna_pcm_render(q, mix, frames, output_rate, output_channels, 1.0f, 1);
 }
 
 /* ---- guest RAM profile -------------------------------------------------- *
@@ -1013,6 +1030,8 @@ int arm64_elf_is_arm64(const char *path);
 /* Initialize the ARM64 execution context (JNI tables, stack, heap).
  * Must be called before arm64_exec_load_library or arm64_exec_jni_onload. */
 int arm64_exec_context_init(struct jvm *jvm);
+int arm64_exec_zygote_init(struct jvm *jvm);     /* package-independent part only; see arm64_exec_zygote_specialize */
+int arm64_exec_zygote_specialize(void);          /* in the forked child, after its env names the package */
 
 /* Load an additional ARM64 ELF shared library into the current A64 context.
  * `base_addr` == 0 → auto-place after previously loaded libraries. */

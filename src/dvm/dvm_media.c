@@ -29,11 +29,17 @@
 
 #if defined(__SSE2__)
 #include <emmintrin.h>
+#if defined(__GNUC__) && (defined(__i386__) || defined(__x86_64__))
+#include <tmmintrin.h>
+#define LM_SSSE3 1
+#endif
 #endif
 
 struct liq_image {
-  struct liq_image *next;
-  struct liq_queue *queue;
+  union {
+    struct liq_image *next;  /* queued */
+    struct liq_queue *queue; /* acquired */
+  };
   uint8_t *pixels;
   unsigned width, height;
   int64_t timestamp;
@@ -53,6 +59,14 @@ static void image_free(struct liq_image *image)
 {
   free(image->pixels);
   free(image);
+}
+static void discard_images(struct liq_image *image, const struct liq_image *stop)
+{
+  while (image != stop) {
+    struct liq_image *next = image->next;
+    image_free(image);
+    image = next;
+  }
 }
 struct liq_queue *liq_new(unsigned max_images, unsigned capacity)
 {
@@ -80,12 +94,7 @@ void liq_ref(struct liq_queue *queue)
 void liq_unref(struct liq_queue *queue)
 {
   if (!queue || atomic_fetch_sub_explicit(&queue->refs, 1, memory_order_acq_rel) != 1) return;
-  struct liq_image *image = queue->head;
-  while (image) {
-    struct liq_image *next = image->next;
-    image_free(image);
-    image = next;
-  }
+  discard_images(queue->head, NULL);
   pthread_mutex_destroy(&queue->mutex);
   pthread_cond_destroy(&queue->changed);
   free(queue);
@@ -105,11 +114,7 @@ void liq_close(struct liq_queue *queue)
   pthread_cond_broadcast(&queue->changed);
   if (queue->notify) queue->notify(queue->notify_context, queue->sequence, true);
   pthread_mutex_unlock(&queue->mutex);
-  while (image) {
-    struct liq_image *next = image->next;
-    image_free(image);
-    image = next;
-  }
+  discard_images(image, NULL);
 }
 int liq_submit(struct liq_queue *queue, uint8_t **pixels, size_t bytes,
                unsigned width, unsigned height, int64_t timestamp_ns)
@@ -119,10 +124,10 @@ int liq_submit(struct liq_queue *queue, uint8_t **pixels, size_t bytes,
       bytes < (size_t)width * height * 4u) return LIQ_INVALID_PARAMETER;
   pthread_mutex_lock(&queue->mutex);
   int status = queue->closed ? LIQ_INVALID_OBJECT : queue->buffers >= queue->capacity ? LIQ_WOULD_BLOCK : LIQ_OK;
-  struct liq_image *image = status == LIQ_OK ? calloc(1, sizeof *image) : NULL;
+  struct liq_image *image = status == LIQ_OK ? malloc(sizeof *image) : NULL;
   if (status == LIQ_OK && !image) status = LIQ_NO_MEMORY;
   if (status == LIQ_OK) {
-    image->queue = queue;
+    image->next = NULL;
     image->pixels = *pixels;
     image->width = width;
     image->height = height;
@@ -145,27 +150,27 @@ int liq_acquire(struct liq_queue *queue, bool latest, struct liq_image **out)
   if (!queue) return LIQ_INVALID_OBJECT;
   pthread_mutex_lock(&queue->mutex);
   int status = queue->closed ? LIQ_INVALID_OBJECT : queue->acquired >= queue->max_images ? LIQ_MAX_ACQUIRED : !queue->head ? LIQ_NO_BUFFER : LIQ_OK;
-  if (status == LIQ_OK) {
-    /* acquireLatest needs room to temporarily acquire two images. With
-     * less margin, Android cannot discard the older image for a newer one. */
-    if (latest && queue->max_images - queue->acquired >= 2) {
-      while (queue->head->next) {
-        struct liq_image *old = queue->head;
-        queue->head = old->next;
-        --queue->buffers;
-        image_free(old);
-        pthread_cond_broadcast(&queue->changed);
-      }
-    }
-    struct liq_image *image = queue->head;
-    queue->head = image->next;
-    if (!queue->head) queue->tail = NULL;
-    image->next = NULL;
-    ++queue->acquired;
-    liq_ref(queue);
-    *out = image;
+  if (status != LIQ_OK) {
+    pthread_mutex_unlock(&queue->mutex);
+    return status;
   }
+  struct liq_image *first = queue->head;
+  struct liq_image *image = first;
+  /* acquireLatest needs room to temporarily acquire two images. */
+  if (latest && first != queue->tail && queue->max_images - queue->acquired >= 2) {
+    image = queue->tail;
+    queue->buffers = queue->acquired + 1;
+    pthread_cond_broadcast(&queue->changed);
+  }
+  queue->head = image->next;
+  if (!queue->head) queue->tail = NULL;
+  image->queue = queue;
+  ++queue->acquired;
+  liq_ref(queue);
   pthread_mutex_unlock(&queue->mutex);
+
+  discard_images(first, image);
+  *out = image;
   return status;
 }
 void liq_release(struct liq_image *image)
@@ -668,23 +673,41 @@ void lm_sink_free(struct lm_sink *s)
   free(s);
 }
 
+static bool reserve_bytes(uint8_t **buf, size_t *cap, size_t need)
+{
+  if (need <= *cap) return true;
+  uint8_t *grown = realloc(*buf, need);
+  if (!grown) return false;
+  *buf = grown;
+  *cap = need;
+  return true;
+}
+
+static void swap_sinkbuf(struct lm_sinkbuf *a, struct lm_sinkbuf *b)
+{
+  struct lm_sinkbuf tmp=*a;
+  *a=*b;
+  *b=tmp;
+}
+
 uint8_t *lm_sink_begin(struct lm_sink *s, int w, int h)
 {
-  if (!s || w <= 0 || h <= 0) return NULL;
-  pthread_mutex_lock(&s->mu);
-  bool abandoned=s->abandoned;
-  pthread_mutex_unlock(&s->mu);
-  if(abandoned) return NULL;
-  if ((size_t)w > SIZE_MAX / 4u / (size_t)h) return NULL;
+  if (!s || w <= 0 || h <= 0 || (size_t)w > SIZE_MAX / 4u / (size_t)h) return NULL;
   size_t need = (size_t)w * (size_t)h * 4u;
   struct lm_sinkbuf *b = &s->back;
-  if (need > b->cap) {
-    uint8_t *p = realloc(b->rgba, need);
-    if (!p) return NULL;
-    b->rgba = p;
-    b->cap = need;
+  pthread_mutex_lock(&s->mu);
+  if (s->abandoned) {
+    pthread_mutex_unlock(&s->mu);
+    return NULL;
   }
-  return b->rgba;
+  /* take() leaves the previous front in a vacant queue slot. Reuse it
+   * before growing the producer buffer, never touching pending frames. */
+  for (unsigned i=s->count; b->cap<need && i<LM_SINK_QUEUE_CAP; ++i) {
+    struct lm_sinkbuf *spare=&s->queued[(s->head+i)%LM_SINK_QUEUE_CAP];
+    if (spare->cap>=need) swap_sinkbuf(b,spare);
+  }
+  pthread_mutex_unlock(&s->mu);
+  return reserve_bytes(&b->rgba,&b->cap,need) ? b->rgba : NULL;
 }
 
 static bool sink_commit(struct lm_sink *s,int w,int h,int64_t timestamp_ns,bool timed)
@@ -724,9 +747,7 @@ static bool sink_commit(struct lm_sink *s,int w,int h,int64_t timestamp_ns,bool 
     pthread_mutex_unlock(&s->mu);
     return false;
   }
-  struct lm_sinkbuf t=s->queued[tail];
-  s->queued[tail]=s->back;
-  s->back=t;
+  swap_sinkbuf(&s->queued[tail],&s->back);
   if (!replace) ++s->count;
   s->ts_ns=timestamp_ns;
   ++s->commit_id;
@@ -827,9 +848,7 @@ bool lm_sink_take_at(struct lm_sink *s,int64_t expected_present_ns,const uint8_t
         (uint64_t)first->due_ns-(uint64_t)expected_present_ns<=1000000000u) have=false;
   }
   if (have) {
-    struct lm_sinkbuf t=s->front;
-    s->front=s->queued[s->head];
-    s->queued[s->head]=t;
+    swap_sinkbuf(&s->front,&s->queued[s->head]);
     ++s->front_serial;
     s->head=(s->head+1)%LM_SINK_QUEUE_CAP;
     --s->count;
@@ -849,9 +868,26 @@ bool lm_sink_take(struct lm_sink *s,const uint8_t **rgba,int *w,int *h)
   return lm_sink_take_at(s,0,rgba,w,h);
 }
 
+#ifdef LM_SSSE3
+__attribute__((target("ssse3")))
+static size_t shuffle_argb(uint32_t *dst,const uint8_t *src,size_t count)
+{
+  const __m128i order=_mm_setr_epi8(2,1,0,3, 6,5,4,7, 10,9,8,11, 14,13,12,15);
+  size_t i=0;
+  for (; count-i>=4; i+=4) {
+    __m128i rgba=_mm_loadu_si128((const __m128i *)(src+4*i));
+    _mm_storeu_si128((__m128i *)(dst+i),_mm_shuffle_epi8(rgba,order));
+  }
+  return i;
+}
+#endif
+
 void lm_rgba_to_argb(uint32_t *dst,const uint8_t *src,size_t count)
 {
   size_t i=0;
+#ifdef LM_SSSE3
+  if (count>=4 && __builtin_cpu_supports("ssse3")) i=shuffle_argb(dst,src,count);
+#endif
 #if defined(__SSE2__)
   const __m128i green_alpha=_mm_set1_epi32((int)0xff00ff00u);
   const __m128i low_byte=_mm_set1_epi32(0xff);
@@ -878,13 +914,12 @@ bool lm_sink_snapshot_argb(struct lm_sink *s,uint64_t *serial,uint32_t **pixels,
   if(changed) {
     size_t count=(size_t)front->w*front->h;
     uint32_t *dst=*pixels;
-    if(!dst || *w!=front->w || *h!=front->h) {
-      dst=malloc(count*sizeof *dst);
+    if(!dst || *w<=0 || *h<=0 || (size_t)(*w)*(size_t)(*h)!=count) {
+      dst=realloc(dst,count*sizeof *dst);
       if(!dst) {
         pthread_mutex_unlock(&s->mu);
         return false;
       }
-      free(*pixels);
       *pixels=dst;
     }
     lm_rgba_to_argb(dst,front->rgba,count);
@@ -956,8 +991,8 @@ struct lm_codec {
   bool started;
   ISVCDecoder *dec;        /* openh264, when libavcodec has no h264 */
   void *vctx, *vframe;     /* libavcodec video (h264 or vp9) */
-  uint8_t *vpad;           /* input copy with the padding libavcodec reads */
-  size_t vpad_cap;
+  uint8_t *packet_buf;           /* input copy with the padding libavcodec reads */
+  size_t packet_buf_cap;
   bool vcsd_pending;       /* csd-0/1 still to go in front of the next AU */
   bool prepend_csd;        /* prefix decoder configuration to the first access unit */
   char mime[48];
@@ -967,7 +1002,7 @@ struct lm_codec {
    * whole H.264 decode and colour conversion of a background movie on
    * whichever guest thread drove the player -- the frame pump, which is also
    * where UE's game thread runs.  Everything below `mu` is shared with it;
-   * dec/vctx/vframe/vpad are the thread's alone. */
+   * dec/vctx/vframe/packet_buf are the thread's alone. */
   pthread_t th;
   bool th_on, th_stop;
   pthread_mutex_t mu;
@@ -1213,7 +1248,7 @@ void lm_codec_free(struct lm_codec *c)
     av.free(c->vctx);
   }
   if (c->vframe) av.frame_free(&c->vframe);
-  free(c->vpad);
+  free(c->packet_buf);
   for (int i = 0; i < LM_IN_BUFS; ++i) free(c->in[i].p);
   for (int i = 0; i < LM_OUT_BUFS; ++i) free(c->out[i].yuv);
   for (int i = 0; i < c->ncsd; ++i) free(c->csd[i].p);
@@ -1264,6 +1299,17 @@ static struct lm_outbuf *free_outbuf(struct lm_codec *c)
   return NULL;
 }
 
+static void copy_plane(uint8_t *dst, const uint8_t *src, size_t stride,
+                       size_t width, size_t rows)
+{
+  if (stride == width) {
+    memcpy(dst, src, width * rows);
+    return;
+  }
+  for (size_t y = 0; y < rows; ++y)
+    memcpy(dst + y * width, src + y * stride, width);
+}
+
 /* Copies one decoded I420 picture into a free output slot. */
 static bool keep_picture(struct lm_codec *c, uint8_t *const planes[3],
                          const int stride[3], int w, int h, int64_t pts_us)
@@ -1277,22 +1323,23 @@ static bool keep_picture(struct lm_codec *c, uint8_t *const planes[3],
   }
   int cw = (w + 1) / 2, ch = (h + 1) / 2;
   size_t need = (size_t)w * (size_t)h + 2u * (size_t)cw * (size_t)ch;
-  if (need > o->cap) {
-    uint8_t *p = realloc(o->yuv, need);
-    if (!p) return false;
-    o->yuv = p;
-    o->cap = need;
+  if (c->width != w || c->height != h) {
+    fprintf(stderr, "[media] %s picture %dx%d\n", c->mime, w, h);
+    /* A smaller stream should not retain a pool of full-resolution frames. */
+    for (int i = 0; i < LM_OUT_BUFS; ++i) {
+      struct lm_outbuf *slot = &c->out[i];
+      if (slot->cap > need && !slot->busy && !slot->ready && !slot->rendering) {
+        free(slot->yuv);
+        *slot = (struct lm_outbuf){0};
+      }
+    }
   }
-  for (int y = 0; y < h; ++y)
-    memcpy(o->yuv + (size_t)y * w, planes[0] + (size_t)y * stride[0], (size_t)w);
+  if (!reserve_bytes(&o->yuv, &o->cap, need)) return false;
   uint8_t *u = o->yuv + (size_t)w * h;
   uint8_t *v = u + (size_t)cw * ch;
-  for (int y = 0; y < ch; ++y) {
-    memcpy(u + (size_t)y * cw, planes[1] + (size_t)y * stride[1], (size_t)cw);
-    memcpy(v + (size_t)y * cw, planes[2] + (size_t)y * stride[2], (size_t)cw);
-  }
-  if (c->width != w || c->height != h)
-    fprintf(stderr, "[media] %s picture %dx%d\n", c->mime, w, h);
+  copy_plane(o->yuv, planes[0], stride[0], w, h);
+  copy_plane(u, planes[1], stride[1], cw, ch);
+  copy_plane(v, planes[2], stride[2], cw, ch);
   o->len = need;
   o->w = w;
   o->h = h;
@@ -1305,13 +1352,24 @@ static bool keep_picture(struct lm_codec *c, uint8_t *const planes[3],
   return true;
 }
 
+static uint8_t *padded_packet(struct lm_codec *c, size_t prefix,
+                              const uint8_t *data, size_t len)
+{
+  enum { PAD = 64 };
+  if (prefix > INT32_MAX || len > INT32_MAX - prefix) return NULL;
+  if (!reserve_bytes(&c->packet_buf, &c->packet_buf_cap, prefix + len + PAD))
+    return NULL;
+  memcpy(c->packet_buf + prefix, data, len);
+  memset(c->packet_buf + prefix + len, 0, PAD);
+  return c->packet_buf;
+}
+
 /* libavcodec h264, on the codec thread.  `data == NULL` drains a picture held
  * back for reordering (B-frames): that is how the end of stream gets its last
  * frames out.  Returns whether a picture came out into c->vframe. */
 static bool avcodec_decode_packet(struct lm_codec *c, const uint8_t *data,
                                   size_t len, int64_t pts_us, bool with_csd)
 {
-  enum { PAD = 64 };   /* FF_INPUT_BUFFER_PADDING_SIZE is 16 in lavc 55 */
   unsigned char pkt[AVPKT_BYTES];
   memset(pkt, 0, sizeof pkt);
   av.init_packet(pkt);
@@ -1323,21 +1381,14 @@ static bool avcodec_decode_packet(struct lm_codec *c, const uint8_t *data,
     size_t pre = 0;
     if (with_csd && c->prepend_csd)
       for (int i = 0; i < c->ncsd; ++i) pre += c->csd[i].len;
-    if (pre + len + PAD > c->vpad_cap) {
-      uint8_t *p = realloc(c->vpad, pre + len + PAD);
-      if (!p) return false;
-      c->vpad = p;
-      c->vpad_cap = pre + len + PAD;
-    }
+    pdata = padded_packet(c, pre, data, len);
+    if (!pdata) return false;
     size_t at = 0;
     if (with_csd && c->prepend_csd)
       for (int i = 0; i < c->ncsd; ++i) {
-        memcpy(c->vpad + at, c->csd[i].p, c->csd[i].len);
+        memcpy(pdata + at, c->csd[i].p, c->csd[i].len);
         at += c->csd[i].len;
       }
-    memcpy(c->vpad + at, data, len);
-    memset(c->vpad + at + len, 0, PAD);
-    pdata = c->vpad;
     psize = (int32_t)(at + len);
   }
   memcpy(pkt + AVPKT_DATA_OFF, &pdata, sizeof pdata);
@@ -1538,8 +1589,29 @@ static bool openh264_decode_locked(struct lm_codec *c, const uint8_t *data, size
   return keep_picture(c, planes, stride, w, h, (int64_t)info.uiOutYuvTimeStamp);
 }
 
+struct media_timing {
+  int64_t elapsed, second;
+  uint64_t count;
+};
+
+static void record_media_time(struct media_timing *t, int64_t start,
+                              const char *stage, const char *unit)
+{
+  int64_t now = codec_render_clock();
+  int64_t second = now / 1000000000;
+  t->elapsed += now - start;
+  ++t->count;
+  if (second == t->second) return;
+  if (t->second)
+    fprintf(stderr, "[media-time] %s %.2f ms avg over %llu %s\n", stage,
+            t->elapsed / 1e6 / t->count, (unsigned long long)t->count, unit);
+  *t = (struct media_timing){ .second = second };
+}
+
 static void *codec_thread_main(void *arg)
 {
+  const bool timing = getenv("LUNARIA_TRACE_MEDIA_TIME") != NULL;
+  struct media_timing decode = {0}, convert = {0};
   struct lm_codec *c = arg;
   pthread_mutex_lock(&c->mu);
   for (;;) {
@@ -1590,23 +1662,10 @@ static void *codec_thread_main(void *arg)
           c->error = INT32_MIN;
       } else {
         pthread_mutex_unlock(&c->mu);
-        struct timespec dt0;
-        clock_gettime(CLOCK_MONOTONIC, &dt0);
+        int64_t start = timing ? codec_render_clock() : 0;
         const bool got = avcodec_decode_packet(c, c->in[j.idx].p + j.off, (size_t)j.size,
                                                j.pts, with_csd);
-        {
-          static __thread uint64_t sum, n;
-          static __thread time_t last;
-          struct timespec dt1;
-          clock_gettime(CLOCK_MONOTONIC, &dt1);
-          sum += (uint64_t)((dt1.tv_sec - dt0.tv_sec) * 1000000000LL + (dt1.tv_nsec - dt0.tv_nsec));
-          ++n;
-          if (dt1.tv_sec != last && getenv("LUNARIA_TRACE_MEDIA_TIME")) {
-            if (last) fprintf(stderr, "[media-time] decode %.2f ms avg over %llu packets\n", sum / 1e6 / (double)n, (unsigned long long)n);
-            last = dt1.tv_sec;
-            sum = n = 0;
-          }
-        }
+        if (timing) record_media_time(&decode, start, "decode", "packets");
         pthread_mutex_lock(&c->mu);
         if (got && j.epoch == c->epoch) (void)avcodec_keep_frame(c);
       }
@@ -1626,22 +1685,9 @@ static void *codec_thread_main(void *arg)
         uint8_t *rgba = lm_sink_begin(j.sink, o->w, o->h);
         int64_t rendered_ns=0;
         if (rgba) {
-          struct timespec rt0;
-          clock_gettime(CLOCK_MONOTONIC, &rt0);
+          int64_t start = timing ? codec_render_clock() : 0;
           i420_to_rgba(o->yuv, o->w, o->h, rgba);
-          {
-            static __thread uint64_t sum, n;
-            static __thread time_t last;
-            struct timespec rt1;
-            clock_gettime(CLOCK_MONOTONIC, &rt1);
-            sum += (uint64_t)((rt1.tv_sec - rt0.tv_sec) * 1000000000LL + (rt1.tv_nsec - rt0.tv_nsec));
-            ++n;
-            if (rt1.tv_sec != last && getenv("LUNARIA_TRACE_MEDIA_TIME")) {
-              if (last) fprintf(stderr, "[media-time] convert %.2f ms avg over %llu frames\n", sum / 1e6 / (double)n, (unsigned long long)n);
-              last = rt1.tv_sec;
-              sum = n = 0;
-            }
-          }
+          if (timing) record_media_time(&convert, start, "convert", "frames");
           /* releaseOutputBuffer(index, releaseTimeNs): the frame belongs on the
            * screen at that time, not whenever the decoder was done with it.
            * Showing it as soon as it was ready put frames on screen early by
@@ -1751,12 +1797,7 @@ static bool decode_fdk_aac(struct lm_codec *c, const uint8_t *data, size_t len, 
   if (!o || len > UINT_MAX) return false;
   enum { PCM_CAPACITY = 4096 * LM_AAC_MAX_CHANNELS };
   const size_t capacity = PCM_CAPACITY * sizeof(int16_t);
-  if (o->cap < capacity) {
-    uint8_t *pixels = realloc(o->yuv, capacity);
-    if (!pixels) return false;
-    o->yuv = pixels;
-    o->cap = capacity;
-  }
+  if (!reserve_bytes(&o->yuv, &o->cap, capacity)) return false;
   uint8_t *input = (uint8_t *)data;
   const unsigned size = (unsigned)len;
   unsigned valid = size;
@@ -1798,17 +1839,14 @@ static bool decode_aac(struct lm_codec *c, const uint8_t *data, size_t len,
 
   /* One ADTS frame: header + payload, in a buffer libavcodec may read a
    * little past (it wants FF_INPUT_BUFFER_PADDING_SIZE of slack). */
-  size_t total = len + 7;
-  uint8_t *buf = calloc(total + 64, 1);
-  if (!buf) return false;
-  aac_write_adts(c, buf, len);
-  memcpy(buf + 7, data, len);
+  uint8_t *pdata = padded_packet(c, 7, data, len);
+  if (!pdata) return false;
+  aac_write_adts(c, pdata, len);
 
   unsigned char pkt[AVPKT_BYTES];
   memset(pkt, 0, sizeof pkt);
   av.init_packet(pkt);
-  uint8_t *pdata = buf;
-  int32_t psize = (int32_t)total;
+  int32_t psize = (int32_t)(len + 7);
   memcpy(pkt + AVPKT_DATA_OFF, &pdata, sizeof pdata);
   memcpy(pkt + AVPKT_SIZE_OFF, &psize, 4);
 
@@ -1818,7 +1856,6 @@ static bool decode_aac(struct lm_codec *c, const uint8_t *data, size_t len,
     static int warned;
     if (used < 0 && warned++ < 8)
       fprintf(stderr, "[media] AAC decode failed (%d) on %zu bytes\n", used, len);
-    free(buf);
     if(used<0) c->error=-1007; /* ERROR_MALFORMED */
     return used>=0;
   }
@@ -1834,33 +1871,20 @@ static bool decode_aac(struct lm_codec *c, const uint8_t *data, size_t len,
     fprintf(stderr, "[media] libavcodec AVFrame does not match the layout this "
                     "build assumes (%d samples, %d ch, %d Hz) — dropping audio\n",
             nb, ch, rate);
-    free(buf);
     return false;
   }
 
   struct lm_outbuf *o = free_outbuf(c);
-  if (!o) {
-    free(buf);
-    return true;
-  }
+  if (!o) return true;
 
   size_t need = (size_t)nb * ch * 2;
-  if (need > o->cap) {
-    uint8_t *p = realloc(o->yuv, need);
-    if (!p) {
-      free(buf);
-      return false;
-    }
-    o->yuv = p;
-    o->cap = need;
-  }
+  if (!reserve_bytes(&o->yuv, &o->cap, need)) return false;
   o->len = aac_pack_s16(fmt, ch, nb, planes, (int16_t *)o->yuv);
   if (!o->len) {
     static int warned;
     if (warned++ < 4)
       fprintf(stderr, "[media] AAC sample format %d is not one this build "
                       "converts\n", fmt);
-    free(buf);
     return true;
   }
   o->w = o->h = 0;
@@ -1872,7 +1896,6 @@ static bool decode_aac(struct lm_codec *c, const uint8_t *data, size_t len,
     fprintf(stderr, "[media] AAC %d Hz, %d channel(s)\n", rate, ch);
   c->rate = rate;
   c->channels = ch;
-  free(buf);
   return true;
 }
 
@@ -2218,7 +2241,6 @@ static inline uint8_t clamp8(int v)
  * this runs 921,600 times a frame, at video rate, on the thread the guest is
  * waiting on -- the arithmetic per pixel is the whole cost. */
 #if defined(__SSE2__)
-#include <emmintrin.h>
 /* Split the scalar coefficients into multiples of 256 and a remainder.
  * With Y in [-16,239] and U,V in [-128,127], even the largest rounded
  * remainder (42*Y - 100*U + 48*V + 128) fits in a signed 16-bit lane.
@@ -2426,9 +2448,7 @@ void lm_codec_release_output_at(struct lm_codec *c, int idx,
 
 struct lm_mp4_sample {
   int64_t  offset;
-  uint32_t size;
   int64_t  pts_us;
-  bool     sync;
 };
 
 struct lm_mp4_track {
@@ -2442,6 +2462,10 @@ struct lm_mp4_track {
   int      nal_len;                 /* AVC/HEVC length-prefix width */
   struct lm_mp4_sample *s;
   int      ns;
+  uint32_t fixed_size;
+  uint32_t *sizes;        /* absent for fixed-size samples */
+  uint8_t  *sync;         /* absent when every sample is sync */
+  bool     ordered_sync;  /* all samples sync, nondecreasing PTS */
 };
 
 struct lm_mp4 {
@@ -2523,76 +2547,67 @@ struct lm_stbl {
   bool co64;
 };
 
-static void lm_avcc_to_csd(struct lm_mp4_track *tr, const uint8_t *p, size_t len)
+/* Both configuration records contain arrays of length-prefixed NALs.
+ * A NULL destination measures the Annex B output without writing it. */
+static inline bool config_nals(const uint8_t *p, size_t len, bool hevc,
+                               uint8_t *dst, size_t *size)
 {
-  if (len < 7) return;
-  tr->nal_len = (p[4] & 3) + 1;
-  size_t off = 5;
-  uint8_t *out = NULL;
-  size_t used = 0;
-  int nsets = p[off++] & 0x1f;                    /* SPS */
-  for (int round = 0; round < 2; ++round) {
-    for (int i = 0; i < nsets && off + 2 <= len; ++i) {
+  size_t off = hevc ? 23 : 5, used = 0;
+  unsigned arrays = hevc ? p[22] : 2;
+  for (unsigned i = 0; i < arrays; ++i) {
+    unsigned count;
+    if (hevc) {
+      if (len - off < 3) return false;
+      count = rd16(p + off + 1);
+      off += 3;
+    } else {
+      if (off == len) return false;
+      count = p[off++];
+      if (!i) count &= 31;  /* SPS count has three reserved bits. */
+    }
+    for (unsigned j = 0; j < count; ++j) {
+      if (len - off < 2) return false;
       size_t n = rd16(p + off);
       off += 2;
-      if (off + n > len) return;
-      uint8_t *grown = realloc(out, used + 4 + n);
-      if (!grown) {
-        free(out);
-        return;
+      if (n > len - off || (hevc && n < 2)) return false;
+      if (dst) {
+        /* A malformed record can claim more array headers than it contains. */
+        if (used + 4 + n > *size) return false;
+        memcpy(dst + used, "\0\0\0\1", 4);
+        memcpy(dst + used + 4, p + off, n);
       }
-      out = grown;
-      out[used] = 0;
-      out[used + 1] = 0;
-      out[used + 2] = 0;
-      out[used + 3] = 1;
-      memcpy(out + used + 4, p + off, n);
-      used += 4 + n;
       off += n;
-    }
-    if (round == 0) {
-      if (off >= len) break;
-      nsets = p[off++];                          /* PPS */
+      used += 4 + n;
     }
   }
-  free(tr->csd);
-  tr->csd = out;
-  tr->csd_len = used;
+  *size = used;
+  /* AVC may carry profile extensions after the PPS array. */
+  return !hevc || (off == len && used);
 }
 
-static void lm_hvcc_to_csd(struct lm_mp4_track *tr, const uint8_t *p, size_t len)
+static inline void video_config(struct lm_mp4_track *tr, const uint8_t *p, size_t len, bool hevc)
 {
-  if (len < 23 || p[0] != 1) return;
-  /* Each array carries two bytes of length per NAL. Converting to
-   * four-byte start codes grows the data by at most the input length. */
-  if (len > SIZE_MAX / 2) return;
-  uint8_t *out = malloc(len * 2);
-  if (!out) return;
-  size_t off = 23, used = 0;
-  for (unsigned array = 0; array < p[22]; ++array) {
-    if (len - off < 3) goto invalid;
-    unsigned count = rd16(p + off + 1);
-    off += 3;
-    for (unsigned i = 0; i < count; ++i) {
-      if (len - off < 2) goto invalid;
-      size_t n = rd16(p + off);
-      off += 2;
-      if (n < 2 || n > len - off) goto invalid;
-      memcpy(out + used, "\0\0\0\1", 4);
-      memcpy(out + used + 4, p + off, n);
-      used += 4 + n;
-      off += n;
-    }
+  if (len < (hevc ? 30u : 7u) || len > SIZE_MAX / 2) return;
+  size_t size;
+  if (hevc) {
+    if (p[0] != 1 || !p[22]) return;
+    /* Each array has a 3-byte header. Each NAL adds two bytes to
+     * at least four input bytes when replacing its length. */
+    size_t headers = 23 + 3u * p[22];
+    if (headers >= len) return;
+    size = len - headers;
+    size += size / 2;
+  } else if (!config_nals(p, len, false, NULL, &size)) return;
+  uint8_t *out = size ? malloc(size) : NULL;
+  if (size && !out) return;
+  if (size && !config_nals(p, len, hevc, out, &size)) {
+    free(out);
+    return;
   }
-  if (off != len || !used) goto invalid;
   free(tr->csd);
   tr->csd = out;
-  tr->csd_len = used;
-  tr->nal_len = (p[21] & 3) + 1;
-  return;
-
-invalid:
-  free(out);
+  tr->csd_len = size;
+  tr->nal_len = (p[hevc ? 21 : 4] & 3) + 1;
 }
 
 /* Extract DecoderSpecificInfo (tag 0x05) from an esds box. */
@@ -2633,8 +2648,8 @@ static void lm_stsd_child(void *ctx, const char *type, const uint8_t *body,
                           size_t len)
 {
   struct lm_mp4_track *tr = ctx;
-  if (!strcmp(type, "avcC")) lm_avcc_to_csd(tr, body, len);
-  else if (!strcmp(type, "hvcC")) lm_hvcc_to_csd(tr, body, len);
+  if (!strcmp(type, "avcC")) video_config(tr, body, len, false);
+  else if (!strcmp(type, "hvcC")) video_config(tr, body, len, true);
   else if (!strcmp(type, "esds")) lm_esds_to_csd(tr, body, len);
 }
 
@@ -2717,9 +2732,13 @@ static void lm_stbl_build(struct lm_stbl *st)
     for (uint32_t i = 0; i < st->stts_n; ++i)
       n += rd32(st->stts + i * 8);
   }
-  if (!n || !st->stco_n || !st->stsc_n) return;
-  struct lm_mp4_sample *s = calloc(n, sizeof *s);
+  if (!n || n > INT_MAX || !st->stco_n || !st->stsc_n) return;
+  /* Keep the optional tables after the timestamps in one allocation. */
+  size_t size_bytes = st->stsz_fixed ? 0 : sizeof(uint32_t);
+  struct lm_mp4_sample *s = calloc(n, sizeof *s + size_bytes + (st->stss != NULL));
   if (!s) return;
+  uint32_t *sizes = st->stsz_fixed ? NULL : (uint32_t *)(s + n);
+  uint8_t *sync = st->stss ? (uint8_t *)(s + n) + n * size_bytes : NULL;
 
   /* offsets: walk chunks, taking samples-per-chunk from stsc */
   uint32_t sample = 0, entry = 0;
@@ -2738,7 +2757,7 @@ static void lm_stbl_build(struct lm_stbl *st)
         return;
       }
       s[sample].offset = (int64_t)off;
-      s[sample].size   = size;
+      if (sizes) sizes[sample] = size;
       off += size;
       ++sample;
     }
@@ -2764,23 +2783,31 @@ static void lm_stbl_build(struct lm_stbl *st)
       uint32_t cnt = rd32(st->ctts + i * 8);
       int64_t coff = st->ctts_ver ? (int32_t)rd32(st->ctts + i * 8 + 4)
                      : (int64_t)rd32(st->ctts + i * 8 + 4);
-      for (uint32_t k = 0; k < cnt && sample < count; ++k) {
-        s[sample].pts_us += (int64_t)((double)coff * 1000000.0 / (double)ts);
-        ++sample;
-      }
+      int64_t shift = (int64_t)((double)coff * 1000000.0 / (double)ts);
+      for (uint32_t k = 0; k < cnt && sample < count; ++k)
+        s[sample++].pts_us += shift;
     }
   }
 
   /* stss lists the sync samples; without it every sample is one */
+  tr->ordered_sync = !st->stss;
   if (st->stss) {
     for (uint32_t i = 0; i < st->stss_n; ++i) {
       uint32_t idx = rd32(st->stss + i * 4);
-      if (idx >= 1 && idx <= count) s[idx - 1].sync = true;
+      if (idx >= 1 && idx <= count) sync[idx - 1] = 1;
     }
   } else {
-    for (uint32_t i = 0; i < count; ++i) s[i].sync = true;
+    for (uint32_t i = 1; i < count; ++i) {
+      if (s[i].pts_us < s[i - 1].pts_us) {
+        tr->ordered_sync = false;
+        break;
+      }
+    }
   }
 
+  tr->fixed_size = st->stsz_fixed;
+  tr->sizes = sizes;
+  tr->sync = sync;
   tr->s = s;
   tr->ns = (int)count;
 }
@@ -3000,104 +3027,110 @@ int lm_mp4_samples(const struct lm_mp4 *m, int t)
   return tr ? tr->ns : 0;
 }
 
+static size_t nal_size(const uint8_t *p, size_t width)
+{
+  if (width == 1) return p[0];
+  if (width == 2) return rd16(p);
+  return ((size_t)p[0] << 16) | rd16(p + 1);
+}
+
+/* Shift the sample right by the total prefix growth. Each forward move
+ * consumes part of that gap, so the next unread NAL stays intact. */
+static bool expand_nals(struct lm_mp4 *m, size_t width, size_t *len)
+{
+  size_t growth = 0;
+  for (size_t off = 0; off < *len; ) {
+    if (*len - off < width) return false;
+    size_t n = nal_size(m->buf + off, width);
+    off += width;
+    if (n > *len - off || SIZE_MAX - *len - growth < 4 - width) return false;
+    off += n;
+    growth += 4 - width;
+  }
+  if (!growth) return true;
+  if (!reserve_bytes(&m->buf, &m->buf_cap, *len + growth)) return false;
+  *len += growth;
+  memmove(m->buf + growth, m->buf, *len - growth);
+  for (size_t src = growth, dst = 0; src < *len; ) {
+    size_t n = nal_size(m->buf + src, width);
+    src += width;
+    memcpy(m->buf + dst, "\0\0\0\1", 4);
+    memmove(m->buf + dst + 4, m->buf + src, n);
+    src += n;
+    dst += 4 + n;
+  }
+  return true;
+}
+
+static bool sample_is_sync(const struct lm_mp4_track *tr, int i)
+{
+  return !tr->sync || tr->sync[i];
+}
+
 const uint8_t *lm_mp4_sample(struct lm_mp4 *m, int t, int i, size_t *len,
                              int64_t *pts_us, bool *sync)
 {
   const struct lm_mp4_track *tr = track_of(m, t);
   if (!tr || i < 0 || i >= tr->ns) return NULL;
   const struct lm_mp4_sample *s = &tr->s[i];
+  size_t need = tr->sizes ? tr->sizes[i] : tr->fixed_size;
   if (s->offset < 0 || s->offset > m->length ||
-      s->size > (uint64_t)(m->length - s->offset)) return NULL;
+      need > (uint64_t)(m->length - s->offset)) return NULL;
   if (pts_us) *pts_us = s->pts_us;
-  if (sync) *sync = s->sync;
+  if (sync) *sync = sample_is_sync(tr, i);
 
-  size_t need = s->size;
-  if (need > m->buf_cap) {
-    uint8_t *grown = realloc(m->buf, need);
-    if (!grown) return NULL;
-    m->buf = grown;
-    m->buf_cap = need;
-  }
+  if (!reserve_bytes(&m->buf, &m->buf_cap, need)) return NULL;
   /* stco/co64 count from the start of the MP4, not of the file holding it:
    * a movie inside an OBB zip is handed over as (fd, offset, length), the
    * same DataSource window stagefright reads through. */
   if (!lm_read_at(m, m->base + s->offset, m->buf, need)) return NULL;
 
-  /* AVC and HEVC in MP4 prefix each NAL with its length. A decoder wants Annex-B
-   * start codes.  The 4-byte case is a rewrite in place; narrower prefixes
-   * change the size, so those are expanded into the same buffer only when it
-   * is big enough to hold the growth. */
-  if (tr->nal_len > 0 && tr->nal_len <= 4) {
-    int nl = tr->nal_len;
-    if (nl == 4) {
-      size_t off = 0;
-      while (off + 4 <= need) {
-        uint32_t n = rd32(m->buf + off);
-        m->buf[off] = 0;
-        m->buf[off + 1] = 0;
-        m->buf[off + 2] = 0;
-        m->buf[off + 3] = 1;
-        if (n > need - off - 4) break;
-        off += 4 + n;
-      }
-    } else {
-      /* count NALs to size the expansion */
-      size_t off = 0, nnal = 0;
-      while (off + (size_t)nl <= need) {
-        uint32_t n = 0;
-        for (int k = 0; k < nl; ++k) n = (n << 8) | m->buf[off + k];
-        ++nnal;
-        if (n > need - off - (size_t)nl) break;
-        off += (size_t)nl + n;
-      }
-      size_t grow = need + nnal * (size_t)(4 - nl);
-      if (grow > m->buf_cap) {
-        uint8_t *grown = realloc(m->buf, grow);
-        if (!grown) return NULL;
-        m->buf = grown;
-        m->buf_cap = grow;
-      }
-      /* rewrite from the back so the moves do not overlap destructively */
-      size_t src = need, dst = grow;
-      /* walk forward once to record the NAL starts */
-      size_t starts[512];
-      size_t sizes[512];
-      size_t count = 0;
-      off = 0;
-      while (off + (size_t)nl <= need && count < 512) {
-        uint32_t n = 0;
-        for (int k = 0; k < nl; ++k) n = (n << 8) | m->buf[off + k];
-        if (n > need - off - (size_t)nl) break;
-        starts[count] = off + (size_t)nl;
-        sizes[count] = n;
-        ++count;
-        off += (size_t)nl + n;
-      }
-      for (size_t k = count; k-- > 0; ) {
-        dst -= sizes[k];
-        memmove(m->buf + dst, m->buf + starts[k], sizes[k]);
-        dst -= 4;
-        m->buf[dst] = 0;
-        m->buf[dst + 1] = 0;
-        m->buf[dst + 2] = 0;
-        m->buf[dst + 3] = 1;
-      }
-      (void)src;
-      need = grow - dst;
-      if (dst) memmove(m->buf, m->buf + dst, need);
+  /* Convert MP4 length prefixes to Annex B start codes. */
+  if (tr->nal_len == 4) {
+    for (size_t off = 0; need - off >= 4; ) {
+      size_t n = rd32(m->buf + off);
+      memcpy(m->buf + off, "\0\0\0\1", 4);
+      if (n > need - off - 4) break;
+      off += 4 + n;
     }
+  } else if (tr->nal_len > 0 && tr->nal_len < 4) {
+    if (!expand_nals(m, tr->nal_len, &need)) return NULL;
   }
   if (len) *len = need;
   return m->buf;
+}
+
+/* Lower bound for the extractor, upper bound for the player. */
+static int pts_bound(const struct lm_mp4_track *tr, int64_t us, bool upper)
+{
+  int lo = 0, hi = tr->ns;
+  while (lo < hi) {
+    int mid = lo + (hi - lo) / 2;
+    int64_t pts = tr->s[mid].pts_us;
+    if (pts < us || (upper && pts == us)) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+/* Scan the compact flags without loading timestamps for non-sync frames. */
+static int next_sync(const struct lm_mp4_track *tr, int i)
+{
+  if (!tr->sync || i >= tr->ns || tr->sync[i]) return i;
+  const uint8_t *p = memchr(tr->sync + i, 1, tr->ns - i);
+  return p ? (int)(p - tr->sync) : tr->ns;
 }
 
 int lm_mp4_sync_sample_at(const struct lm_mp4 *m, int t, int64_t us)
 {
   const struct lm_mp4_track *tr = track_of(m, t);
   if (!tr || tr->ns <= 0) return 0;
+  if (tr->ordered_sync) {
+    int prev = pts_bound(tr, us, true) - 1;
+    return prev < 0 ? 0 : prev;
+  }
   int best = 0;
-  for (int i = 0; i < tr->ns; ++i) {
-    if (!tr->s[i].sync) continue;
+  for (int i = next_sync(tr, 0); i < tr->ns; i = next_sync(tr, i + 1)) {
     if (tr->s[i].pts_us <= us) best = i;
     else break;
   }
@@ -3194,52 +3227,69 @@ unsigned luna_at_space(struct luna_audio_track *t)
   pthread_mutex_unlock(&tracks_mutex);
   return n;
 }
-unsigned luna_at_write(struct luna_audio_track *t, const int16_t *data, unsigned frames)
+static unsigned write_pcm(struct luna_audio_track *t, const int16_t *data, unsigned frames,
+                          int16_t **owned, bool ahead, uint64_t *drain_ns)
 {
   if (!t || !data || !frames) return 0;
   pthread_mutex_lock(&tracks_mutex);
-  unsigned n=t->queued>=t->capacity ? 0 : t->capacity-t->queued;
-  if (getenv("LUNARIA_TRACE_AUDIO_CLOCK")) {
+  unsigned n=frames;
+  if (!ahead) {
+    unsigned space=t->queued>=t->capacity ? 0 : t->capacity-t->queued;
+    if (n>space) n=space;
+  }
+  if (t->pcm.count==LUNA_PCM_BUFFERS || n>UINT_MAX-t->queued ||
+      n>UINT_MAX/sizeof(int16_t)/t->pcm.channels) n=0;
+  if (!ahead && getenv("LUNARIA_TRACE_AUDIO_CLOCK")) {
     static uint64_t asked, took, calls, last_ns;
     const uint64_t now=now_ns();
     asked+=frames;
     ++calls;
-    if (n<frames) took+=n;
-    else took+=frames;
+    took+=n;
     if (now-last_ns>=1000000000ull) {
       if (last_ns) fprintf(stderr,"[audio-write] %llu frames offered, %llu fit (queued %u of %u), %llu calls in %.2f s\n",(unsigned long long)asked,(unsigned long long)took,t->queued,t->capacity,(unsigned long long)calls,(now-last_ns)/1e9);
       last_ns=now;
       asked=took=calls=0;
     }
   }
-  if (n>frames) n=frames;
-  if (t->pcm.count==LUNA_PCM_BUFFERS) n=0;
+  if (!n) goto done;
   unsigned bytes=n*t->pcm.channels*sizeof(int16_t);
-  int16_t *copy=n ? malloc(bytes) : NULL;
-  if (copy) {
-    memcpy(copy,data,bytes);
-    if (luna_pcm_enqueue(&t->pcm,copy,bytes)) {
-      free(copy);
-      n=0;
+  bool transfer=owned && n==frames;
+  int16_t *buf=transfer ? *owned : malloc(bytes);
+  if (!buf || luna_pcm_enqueue(&t->pcm,buf,bytes)) {
+    if (!transfer) free(buf);
+    n=0;
+    goto done;
+  }
+  if (transfer) *owned=NULL;
+  else memcpy(buf,data,bytes);
+  t->queued+=n;
+  if (drain_ns && t->queued>t->capacity)
+    *drain_ns=(uint64_t)(t->queued-t->capacity)*1000000000ull/t->pcm.rate;
+  if (!ahead && !t->logged) {
+    unsigned peak=0;
+    for (unsigned i=0; i<n*t->pcm.channels; ++i) {
+      unsigned value=(unsigned)abs(buf[i]);
+      if (value>peak) peak=value;
     }
-    else {
-      t->queued+=n;
-      if (!t->logged) {
-        unsigned peak=0;
-        for (unsigned i=0; i<n*t->pcm.channels; ++i) {
-          unsigned value=(unsigned)(data[i]<0 ? -(int)data[i] : data[i]);
-          if (value>peak) peak=value;
-        }
-        if (peak) {
-          t->logged=1;
-          fprintf(stderr,"[audiotrack] PCM queued: %u Hz, %u channels, %u frames, peak=%u\n",
-                  t->pcm.rate,t->pcm.channels,n,peak);
-        }
-      }
+    if (peak) {
+      t->logged=1;
+      fprintf(stderr,"[audiotrack] PCM queued: %u Hz, %u channels, %u frames, peak=%u\n",
+              t->pcm.rate,t->pcm.channels,n,peak);
     }
-  } else n=0;
+  }
+done:
   pthread_mutex_unlock(&tracks_mutex);
   return n;
+}
+
+unsigned luna_at_write(struct luna_audio_track *t, const int16_t *data, unsigned frames)
+{
+  return write_pcm(t,data,frames,NULL,false,NULL);
+}
+
+unsigned luna_at_write_owned(struct luna_audio_track *t, int16_t **pcm, unsigned frames)
+{
+  return pcm ? write_pcm(t,*pcm,frames,pcm,false,NULL) : 0;
 }
 /* Accept the whole write at once, even past the track's capacity, and say how
  * long the output needs to drain the overflow.  A writer that can park (a guest
@@ -3252,22 +3302,7 @@ unsigned luna_at_write_ahead(struct luna_audio_track *t, const int16_t *data,
                              unsigned frames, uint64_t *drain_ns)
 {
   if (drain_ns) *drain_ns=0;
-  if (!t || !data || !frames) return 0;
-  const unsigned bytes=frames*t->pcm.channels*(unsigned)sizeof(int16_t);
-  int16_t *copy=malloc(bytes);
-  if (!copy) return 0;
-  memcpy(copy,data,bytes);
-  pthread_mutex_lock(&tracks_mutex);
-  unsigned n=0;
-  if (t->pcm.count<LUNA_PCM_BUFFERS && !luna_pcm_enqueue(&t->pcm,copy,bytes)) {
-    t->queued+=frames;
-    n=frames;
-    if (drain_ns && t->queued>t->capacity && t->pcm.rate)
-      *drain_ns=(uint64_t)(t->queued-t->capacity)*1000000000ull/t->pcm.rate;
-  }
-  pthread_mutex_unlock(&tracks_mutex);
-  if (!n) free(copy);
-  return n;
+  return write_pcm(t,data,frames,NULL,true,drain_ns);
 }
 uint64_t luna_at_played(struct luna_audio_track *t)
 {
@@ -3296,11 +3331,7 @@ unsigned luna_at_mix(int32_t *mix, unsigned frames, unsigned rate, unsigned chan
   unsigned produced=0;
   for (struct luna_audio_track *t=tracks; t; t=t->next) {
     if (!t->playing) continue;
-    struct luna_pcm_queue preview=t->pcm;
-    int32_t samples[256*2]= {0};
-    unsigned n=luna_pcm_mix(&preview,samples,frames,rate,channels);
-    for (unsigned i=0; i<n*channels; ++i)
-      mix[i]+=(int32_t)(samples[i]*t->volume);
+    unsigned n=luna_pcm_render(&t->pcm,mix,frames,rate,channels,t->volume,0);
     if (n>produced) produced=n;
   }
   pthread_mutex_unlock(&tracks_mutex);
@@ -3469,7 +3500,7 @@ int64_t lm_extractor_time(const struct lm_extractor *e)
 int lm_extractor_flags(const struct lm_extractor *e)
 {
   int t = lm_extractor_track(e);
-  return t < 0 ? -1 : e->movie->t[t].s[e->cursor[t]].sync;
+  return t < 0 ? -1 : sample_is_sync(&e->movie->t[t], e->cursor[t]);
 }
 
 const uint8_t *lm_extractor_sample(struct lm_extractor *e, size_t *length)
@@ -3493,11 +3524,19 @@ bool lm_extractor_seek(struct lm_extractor *e, int64_t time, unsigned mode)
     if (!(e->selected & (1u << t))) continue;
     const struct lm_mp4_track *tr = &e->movie->t[t];
     int prev = -1, next = -1;
-    for (int i = 0; i < tr->ns; ++i) {
-      if (!tr->s[i].sync) continue;
-      int64_t pts = tr->s[i].pts_us;
-      if (pts <= time && (prev < 0 || pts > tr->s[prev].pts_us)) prev = i;
-      if (pts >= time && (next < 0 || pts < tr->s[next].pts_us)) next = i;
+    if (tr->ordered_sync) {
+      int i = pts_bound(tr, time, false);
+      if (i < tr->ns) next = i;
+      prev = i < tr->ns && tr->s[i].pts_us == time ? i : i - 1;
+      /* For equal timestamps the extractor always selects the first. */
+      if (prev > 0 && tr->s[prev - 1].pts_us == tr->s[prev].pts_us)
+        prev = pts_bound(tr, tr->s[prev].pts_us, false);
+    } else {
+      for (int i = next_sync(tr, 0); i < tr->ns; i = next_sync(tr, i + 1)) {
+        int64_t pts = tr->s[i].pts_us;
+        if (pts <= time && (prev < 0 || pts > tr->s[prev].pts_us)) prev = i;
+        if (pts >= time && (next < 0 || pts < tr->s[next].pts_us)) next = i;
+      }
     }
     int sample = mode == 0 ? prev : next;
     if (mode == 2 && prev >= 0 && (next < 0 ||

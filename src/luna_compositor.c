@@ -18,10 +18,12 @@
 #include <GLES3/gl3.h>
 #include <GLES2/gl2ext.h>
 #include <errno.h>
+#include <limits.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
+#include "lib/luna_rgb.h"
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -428,58 +430,77 @@ static void reset_state(int w, int h)
   glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
 }
 
-/* An 8-bit RGB PNG from RGBA pixels.  A screenshot that needs converting
- * before anyone can look at it does not get looked at; zlib is already linked
- * for the guest's inflate, so this is a header, one deflate and three CRCs. */
+static void png_u32(uint8_t *out, uint32_t value)
+{
+  out[0] = (uint8_t)(value >> 24);
+  out[1] = (uint8_t)(value >> 16);
+  out[2] = (uint8_t)(value >> 8);
+  out[3] = (uint8_t)value;
+}
+
+static bool png_chunk(FILE *fp, const char *tag, const uint8_t *data, unsigned n)
+{
+  uint8_t head[8], tail[4];
+  png_u32(head, n);
+  memcpy(head + 4, tag, 4);
+  uLong crc = crc32(0, head + 4, 4);
+  if (n) crc = crc32(crc, data, n);
+  png_u32(tail, (uint32_t)crc);
+  return fwrite(head, 1, sizeof head, fp) == sizeof head &&
+         (!n || fwrite(data, 1, n, fp) == n) &&
+         fwrite(tail, 1, sizeof tail, fp) == sizeof tail;
+}
+
+/* Stream a single zlib stream across IDAT chunks. Only one RGB scanline
+ * and a fixed output buffer are needed, independent of frame height. */
 bool luna_png_write_rgba(const char *path, int w, int h, const uint8_t *rgba, bool bottom_up)
 {
-  if (!path || w <= 0 || h <= 0 || !rgba) return false;
-  const size_t stride = 1u + (size_t)w * 3u;
-  uint8_t *raw = malloc(stride * (size_t)h);
-  if (!raw) return false;
-  for (int y = 0; y < h; ++y) {
-    uint8_t *out = raw + (size_t)y * stride;
-    const uint8_t *in = rgba + (size_t)(bottom_up ? h - 1 - y : y) * (size_t)w * 4u;
-    *out++ = 0;   /* filter: none */
-    for (int x = 0; x < w; ++x, in += 4, out += 3) {
-      out[0] = in[0];
-      out[1] = in[1];
-      out[2] = in[2];
-    }
+  enum { chunk_size = 32768 };
+  if (!path || !rgba || w <= 0 || h <= 0 || (size_t)w > SIZE_MAX / 4 / (size_t)h ||
+      (unsigned)w > (UINT_MAX - chunk_size - 1) / 3) return false;
+  const unsigned stride = 1 + (unsigned)w * 3;
+  uint8_t *row = malloc((size_t)stride + chunk_size);
+  if (!row) return false;
+  uint8_t *out = row + stride;
+  z_stream z = {0};
+  if (deflateInit(&z, 6) != Z_OK) {
+    free(row);
+    return false;
   }
-  uLongf zlen = compressBound((uLong)(stride * (size_t)h));
-  uint8_t *z = malloc(zlen);
-  FILE *fp = z ? fopen(path, "wb") : NULL;
-  bool ok = fp && compress2(z, &zlen, raw, (uLong)(stride * (size_t)h), 6) == Z_OK;
-  if (ok) {
-    static const uint8_t sig[8] = { 137, 'P', 'N', 'G', 13, 10, 26, 10 };
-    uint8_t ihdr[13] = { (uint8_t)(w >> 24), (uint8_t)(w >> 16), (uint8_t)(w >> 8), (uint8_t)w,
-                         (uint8_t)(h >> 24), (uint8_t)(h >> 16), (uint8_t)(h >> 8), (uint8_t)h,
-                         8, 2, 0, 0, 0
-                       };
-    struct {
-      const char *tag;
-      const uint8_t *data;
-      size_t n;
-    } chunks[3] = {
-      { "IHDR", ihdr, sizeof ihdr }, { "IDAT", z, zlen }, { "IEND", NULL, 0 }
-    };
-    fwrite(sig, 1, 8, fp);
-    for (int i = 0; i < 3; ++i) {
-      const size_t n = chunks[i].n;
-      uint8_t head[8] = { (uint8_t)(n >> 24), (uint8_t)(n >> 16), (uint8_t)(n >> 8), (uint8_t)n };
-      memcpy(head + 4, chunks[i].tag, 4);
-      uLong crc = crc32(crc32(0L, Z_NULL, 0), head + 4, 4);
-      if (n) crc = crc32(crc, chunks[i].data, (uInt)n);
-      const uint8_t tail[4] = { (uint8_t)(crc >> 24), (uint8_t)(crc >> 16), (uint8_t)(crc >> 8), (uint8_t)crc };
-      fwrite(head, 1, 8, fp);
-      if (n) fwrite(chunks[i].data, 1, n, fp);
-      fwrite(tail, 1, 4, fp);
-    }
+  FILE *fp = fopen(path, "wb");
+  static const uint8_t sig[] = { 137, 'P', 'N', 'G', 13, 10, 26, 10 };
+  uint8_t ihdr[13] = { [8] = 8, [9] = 2 };
+  png_u32(ihdr, (unsigned)w);
+  png_u32(ihdr + 4, (unsigned)h);
+  bool ok = fp && fwrite(sig, 1, sizeof sig, fp) == sizeof sig &&
+            png_chunk(fp, "IHDR", ihdr, sizeof ihdr);
+  row[0] = 0; /* no filter */
+  z.next_out = out;
+  z.avail_out = chunk_size;
+  for (int y = 0; ok && y < h; ++y) {
+    const size_t offset = (size_t)(bottom_up ? h - 1 - y : y) * (size_t)w * 4;
+    luna_rgb_row(row + 1, rgba + offset, (size_t)w);
+    z.next_in = row;
+    z.avail_in = stride;
+    const int flush = y == h - 1 ? Z_FINISH : Z_NO_FLUSH;
+    do {
+      int rc = deflate(&z, flush);
+      if (rc != Z_OK && rc != Z_STREAM_END) {
+        ok = false;
+        break;
+      }
+      if (!z.avail_out || rc == Z_STREAM_END) {
+        ok = png_chunk(fp, "IDAT", out, chunk_size - z.avail_out);
+        z.next_out = out;
+        z.avail_out = chunk_size;
+      }
+      if (rc == Z_STREAM_END) break;
+    } while (ok && (z.avail_in || flush == Z_FINISH));
   }
-  if (fp) fclose(fp);
-  free(z);
-  free(raw);
+  if (ok) ok = png_chunk(fp, "IEND", NULL, 0);
+  if (fp && fclose(fp)) ok = false;
+  deflateEnd(&z);
+  free(row);
   return ok;
 }
 
@@ -495,27 +516,10 @@ bool luna_comp_shot(const char *path)
   if (!path || !*path || !atomic_load(&g_active)) return false;
   pthread_mutex_lock(&g_shot_lock);
   snprintf(g_shot_path, sizeof g_shot_path, "%s", path);
-  pthread_mutex_unlock(&g_shot_lock);
   atomic_store(&g_shot_requested, true);
+  pthread_mutex_unlock(&g_shot_lock);
   luna_comp_wake();   /* an idle screen presents nothing, and the picture is taken on a present */
   return true;
-}
-
-static void comp_take_shot(int w, int h)
-{
-  char path[sizeof g_shot_path];
-  pthread_mutex_lock(&g_shot_lock);
-  snprintf(path, sizeof path, "%s", g_shot_path);
-  pthread_mutex_unlock(&g_shot_lock);
-  uint8_t *px = malloc((size_t)w * (size_t)h * 4u);
-  if (!px) return;
-  glPixelStorei(GL_PACK_ALIGNMENT, 1);
-  glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, px);
-  const size_t n = strlen(path);
-  const bool ok = n > 4 && !strcmp(path + n - 4, ".png") && luna_png_write_rgba(path, w, h, px, true);
-  fprintf(stderr, "[compositor] screenshot %s -> %s (%dx%d)\n", ok ? "saved" : "FAILED", path, w, h);
-  free(px);
-  luna_overlay_screenshot_taken();
 }
 
 /* LUNARIA_COMP_SHOT_S=<seconds>: every that many seconds, write what the
@@ -536,28 +540,36 @@ static void comp_maybe_dump(int w, int h)
     every_ns = s > 0.0 ? (uint64_t)(s * 1e9) : 0u;
     next_ns = now_ns() + every_ns;
   }
-  if (w > 0 && h > 0 && atomic_exchange(&g_shot_requested, false)) comp_take_shot(w, h);
-  if (!every_ns || w <= 0 || h <= 0) return;
-  const uint64_t t = now_ns();
-  if (t < next_ns) return;
-  next_ns = t + every_ns;
-  const size_t row = (size_t)w * 4u;
-  uint8_t *px = malloc(row * (size_t)h);
+  if (w <= 0 || h <= 0 || (size_t)w > SIZE_MAX / 4 / (size_t)h) return;
+  const uint64_t t = every_ns ? now_ns() : 0;
+  const bool dump = every_ns && t >= next_ns;
+  const bool shot = atomic_load(&g_shot_requested);
+  if (!shot && !dump) return;
+
+  /* Both outputs use the same frame. PPM compacts it in place, so run it last. */
+  uint8_t *px = malloc((size_t)w * (size_t)h * 4);
   if (!px) return;
+  char path[sizeof g_shot_path];
+  if (shot) {
+    pthread_mutex_lock(&g_shot_lock);
+    snprintf(path, sizeof path, "%s", g_shot_path);
+    atomic_store(&g_shot_requested, false);
+    pthread_mutex_unlock(&g_shot_lock);
+  }
   glPixelStorei(GL_PACK_ALIGNMENT, 1);
   glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, px);
-  const char *dir = getenv("LUNARIA_DUMP_DIR");
-  char path[1024];
-  snprintf(path, sizeof path, "%s/comp_%04u.ppm", dir && *dir ? dir : "/tmp",
-           seq++);
-  FILE *f = fopen(path, "wb");
-  if (f) {
-    fprintf(f, "P6\n%d %d\n255\n", w, h);
-    for (int y = h - 1; y >= 0; --y)
-      for (int x = 0; x < w; ++x)
-        fwrite(px + (size_t)y * row + (size_t)x * 4u, 1, 3, f);
-    fclose(f);
-    fprintf(stderr, "[compositor] shot -> %s\n", path);
+  if (shot) {
+    const size_t n = strlen(path);
+    const bool ok = n > 4 && !strcmp(path + n - 4, ".png") && luna_png_write_rgba(path, w, h, px, true);
+    fprintf(stderr, "[compositor] screenshot %s -> %s (%dx%d)\n", ok ? "saved" : "FAILED", path, w, h);
+    luna_overlay_screenshot_taken();
+  }
+  if (dump) {
+    next_ns = t + every_ns;
+    const char *dir = getenv("LUNARIA_DUMP_DIR");
+    snprintf(path, sizeof path, "%s/comp_%04u.ppm", dir && *dir ? dir : "/tmp", seq++);
+    if (luna_ppm_save_in_place(path, w, h, px, true))
+      fprintf(stderr, "[compositor] shot -> %s\n", path);
   }
   free(px);
 }

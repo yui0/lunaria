@@ -26,6 +26,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "luna_vm.h"
 
 #ifndef DT_GNU_HASH
 #define DT_GNU_HASH 0x6ffffef5
@@ -35,7 +36,34 @@
 #define LN64_VER_LOCAL     0u
 #define LN64_VER_GLOBAL    1u
 
-static _Atomic uint32_t image_end;
+/* Per-VM state of this module (see luna_vm.h). */
+struct linker64_vm_state {
+  _Atomic uint32_t image_end;
+  ln64_ptr_fn g_ptr;
+  void *g_ptr_user;
+  struct ln64_module **g_mods;
+  size_t g_mods_n;
+  size_t g_mods_cap;
+  struct ln64_module **g_bfs;
+  size_t g_bfs_cap;
+};
+static void linker64_vm_init(void *p)
+{
+  struct linker64_vm_state *s = p;
+  (void)s;
+}
+static inline struct linker64_vm_state *linker64_vm(void)
+{
+  return luna_vm_module(LUNA_VM_LINKER64, sizeof(struct linker64_vm_state), linker64_vm_init);
+}
+#define image_end (linker64_vm()->image_end)
+#define g_ptr (linker64_vm()->g_ptr)
+#define g_ptr_user (linker64_vm()->g_ptr_user)
+#define g_mods (linker64_vm()->g_mods)
+#define g_mods_n (linker64_vm()->g_mods_n)
+#define g_mods_cap (linker64_vm()->g_mods_cap)
+#define g_bfs (linker64_vm()->g_bfs)
+#define g_bfs_cap (linker64_vm()->g_bfs_cap)
 
 uint32_t ln64_reserve_image(uint64_t requested, uint32_t span,
                             uint32_t floor, uint32_t limit)
@@ -216,17 +244,11 @@ struct ln64_module {
   size_t      deps_n;
 };
 
-static ln64_ptr_fn  g_ptr;
-static void        *g_ptr_user;
 
-static struct ln64_module **g_mods;
-static size_t               g_mods_n, g_mods_cap;
 
 /* Scratch used to walk a local group breadth-first without allocating on the
  * lookup path.  A lookup is not re-entrant and not called from two threads at
  * once (relocation happens on the loading thread), so one buffer is enough. */
-static struct ln64_module **g_bfs;
-static size_t               g_bfs_cap;
 
 void ln64_init(ln64_ptr_fn ptr, void *user)
 {

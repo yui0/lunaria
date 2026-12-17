@@ -370,9 +370,13 @@ struct buf {
 
 static bool buf_add(struct buf *b, const void *data, size_t n)
 {
+  if (n >= SIZE_MAX - b->len) return false;
   if (b->len + n + 1 > b->cap) {
     size_t cap = b->cap ? b->cap : 4096;
-    while (cap < b->len + n + 1) cap *= 2;
+    while (cap < b->len + n + 1) {
+      if (cap > SIZE_MAX / 2) { cap = b->len + n + 1; break; }
+      cap *= 2;
+    }
     uint8_t *np = realloc(b->p, cap);
     if (!np) return false;
     b->p = np;
@@ -529,101 +533,76 @@ static const char *header_get(const struct dvm_http_response *r,
   return NULL;
 }
 
-/* Decode the chunked transfer coding.  stop_at identifies the byte at which
- * framing is incomplete or invalid.
- *
- * The size line is parsed here rather than with strtoul(): `src` is a length-
- * counted buffer with no NUL, which strtoul() may read past, and its answer
- * for a line that holds no digits at all is 0 — the same answer as the
- * last-chunk marker.  A body whose framing went wrong therefore used to decode
- * as a short but perfectly valid one, with nothing said about it. */
-/* 1: complete body; 0: need another read; -1: invalid framing. */
-static int dechunk(const uint8_t *src, size_t len, struct buf *out,
-                   size_t *stop_at)
+/* Keep only framing state between reads. Payload goes straight into the
+ * response buffer, even when a size line, CRLF or trailer spans reads. */
+struct chunk_decoder {
+  enum { CH_SIZE, CH_EXT, CH_SIZE_LF, CH_DATA, CH_CR, CH_LF,
+         CH_TRAILER, CH_TRAILER_LF } state;
+  size_t remaining, offset, line;
+};
+
+/* 1 complete, 0 incomplete, -1 malformed, -2 allocation failure. */
+static int dechunk(struct chunk_decoder *d, const uint8_t *src, size_t len,
+                   struct buf *out)
 {
-  size_t p = 0;
-  for (;;) {
-    /* chunk-size [;ext] CRLF */
-    size_t line = p;
-    while (p < len && src[p] != '\r') ++p;
-    if (p >= len) {
-      *stop_at = line;
-      return 0;
+  while (len) {
+    if (d->state == CH_DATA) {
+      size_t n = d->remaining < len ? d->remaining : len;
+      if (!buf_add(out, src, n)) return -2;
+      src += n;
+      len -= n;
+      d->offset += n;
+      d->remaining -= n;
+      if (!d->remaining) d->state = CH_CR;
+      continue;
     }
-    if (p + 1 >= len) {
-      *stop_at = line;
-      return 0;
+    unsigned c = *src++;
+    --len;
+    switch (d->state) {
+    case CH_SIZE: {
+      unsigned digit;
+      if (c >= '0' && c <= '9') digit = c - '0';
+      else if (c >= 'a' && c <= 'f') digit = c - 'a' + 10;
+      else if (c >= 'A' && c <= 'F') digit = c - 'A' + 10;
+      else if (d->offset == d->line) return -1;
+      else if (c == '\r') { d->state = CH_SIZE_LF; break; }
+      else if (c == ';' || c == ' ' || c == '\t') { d->state = CH_EXT; break; }
+      else return -1;
+      if (d->remaining > (SIZE_MAX - digit) / 16) return -1;
+      d->remaining = d->remaining * 16 + digit;
+      break;
     }
-    if (src[p + 1] != '\n') {
-      *stop_at = p;
-      return -1;
+    case CH_EXT:
+      if (c == '\r') d->state = CH_SIZE_LF;
+      break;
+    case CH_SIZE_LF:
+      if (c != '\n') return -1;
+      d->state = d->remaining ? CH_DATA : CH_TRAILER;
+      d->line = d->offset + 1;
+      break;
+    case CH_CR:
+      if (c != '\r') return -1;
+      d->state = CH_LF;
+      break;
+    case CH_LF:
+      if (c != '\n') return -1;
+      d->state = CH_SIZE;
+      d->line = d->offset + 1;
+      break;
+    case CH_TRAILER:
+      if (c == '\r') d->state = CH_TRAILER_LF;
+      break;
+    case CH_TRAILER_LF:
+      if (c != '\n') return -1;
+      if (d->offset == d->line + 1) return 1;
+      d->line = d->offset + 1;
+      d->state = CH_TRAILER;
+      break;
+    case CH_DATA: break; /* handled in bulk above */
     }
-    size_t sz = 0;
-    int digits = 0;
-    bool extension = false;
-    for (size_t q = line; q < p; ++q) {
-      unsigned c = src[q], d;
-      if (extension) continue;
-      if (c >= '0' && c <= '9')      d = c - '0';
-      else if (c >= 'a' && c <= 'f') d = c - 'a' + 10;
-      else if (c >= 'A' && c <= 'F') d = c - 'A' + 10;
-      else if (digits && (c == ';' || c == ' ' || c == '\t')) {
-        extension = true;
-        continue;
-      } else {
-        *stop_at = q;
-        return -1;
-      }
-      if (sz > (SIZE_MAX - d) / 16) {
-        *stop_at = line;
-        return -1;
-      }
-      sz = sz * 16 + d;
-      ++digits;
-    }
-    if (!digits) {
-      *stop_at = line;
-      return -1;
-    }
-    p += 2;
-    if (!sz) {
-      for (;;) {
-        size_t trailer = p;
-        while (p < len && src[p] != '\r') ++p;
-        if (p + 1 >= len) {
-          *stop_at = trailer;
-          return 0;
-        }
-        if (src[p + 1] != '\n') {
-          *stop_at = p;
-          return -1;
-        }
-        p += 2;
-        if (p == trailer + 2) {
-          *stop_at = p;
-          return 1;
-        }
-      }
-    }
-    if (sz > len - p) {
-      *stop_at = p;
-      return 0;
-    }
-    if (!buf_add(out, src + p, sz)) {
-      *stop_at = p;
-      return -1;
-    }
-    p += sz;
-    if (p + 1 >= len) {
-      *stop_at = p;
-      return 0;
-    }
-    if (src[p] != '\r' || src[p + 1] != '\n') {
-      *stop_at = p;
-      return -1;
-    }
-    p += 2;
+    ++d->offset;
   }
+  return 0;
 }
 
 /* ------------------------------------------------------------------------ *
@@ -631,6 +610,37 @@ static int dechunk(const uint8_t *src, size_t len, struct buf *out,
  * ------------------------------------------------------------------------ */
 
 static void http_stream_done(struct dvm_http_response *r);
+
+static bool request_headers(struct buf *req, const char *method, const struct url *u,
+                            const struct dvm_http_header *headers, int nheaders,
+                            const uint8_t *body, size_t body_len)
+{
+  if (!buf_str(req, method) || !buf_str(req, " ") || !buf_str(req, u->path) ||
+      !buf_str(req, " HTTP/1.1\r\nHost: ") || !buf_str(req, u->host)) return false;
+  if (strcmp(u->port, u->tls ? "443" : "80") &&
+      (!buf_str(req, ":") || !buf_str(req, u->port))) return false;
+  if (!buf_str(req, "\r\nConnection: close\r\n")) return false;
+
+  bool have_accept_encoding = false, have_ua = false;
+  for (int i = 0; i < nheaders; ++i) {
+    const char *n = headers[i].name, *v = headers[i].value;
+    if (!n || !v || !strcasecmp(n, "Host") || !strcasecmp(n, "Connection") ||
+        !strcasecmp(n, "Content-Length") || !strcasecmp(n, "Transfer-Encoding"))
+      continue;
+    if (!strcasecmp(n, "Accept-Encoding")) have_accept_encoding = true;
+    if (!strcasecmp(n, "User-Agent")) have_ua = true;
+    if (!buf_str(req, n) || !buf_str(req, ": ") || !buf_str(req, v) ||
+        !buf_str(req, "\r\n")) return false;
+  }
+  if (!have_accept_encoding && !buf_str(req, "Accept-Encoding: identity\r\n")) return false;
+  if (!have_ua && !buf_str(req, "User-Agent: Dalvik/2.1.0 (Linux; Android 11)\r\n")) return false;
+  if (body) {
+    char line[64];
+    snprintf(line, sizeof line, "Content-Length: %zu\r\n", body_len);
+    if (!buf_str(req, line)) return false;
+  }
+  return buf_str(req, "\r\n");
+}
 
 static bool exchange(void **transport, const char *method, const struct url *u,
                      const struct dvm_http_header *headers, int nheaders,
@@ -646,44 +656,22 @@ static bool exchange(void **transport, const char *method, const struct url *u,
     return false;
 
   struct buf req = { 0 };
-  char line[4352];
-  if (!buf_str(&req, method) || !buf_str(&req, " ") || !buf_str(&req, u->path) ||
-      !buf_str(&req, " HTTP/1.1\r\n")) {
+  if (!request_headers(&req, method, u, headers, nheaders, body, body_len)) {
+    snprintf(out->error, sizeof out->error, "Could not allocate HTTP request headers");
     free(req.p);
     stream_close(&s);
-    snprintf(out->error, sizeof out->error, "Could not allocate HTTP request line");
     return false;
   }
-  snprintf(line, sizeof line, "Host: %s%s%s\r\n", u->host,
-           strcmp(u->port, u->tls ? "443" : "80") ? ":" : "",
-           strcmp(u->port, u->tls ? "443" : "80") ? u->port : "");
-  buf_str(&req, line);
-  buf_str(&req, "Connection: close\r\n");
-  /* No transparent decompression here, so do not let the server pick one. */
-  bool have_accept_encoding = false, have_ua = false;
-  for (int i = 0; i < nheaders; ++i) {
-    const char *n = headers[i].name;
-    if (!n || !headers[i].value) continue;
-    if (!strcasecmp(n, "Host") || !strcasecmp(n, "Connection") ||
-        !strcasecmp(n, "Content-Length") ||
-        !strcasecmp(n, "Transfer-Encoding"))
-      continue;
-    if (!strcasecmp(n, "Accept-Encoding")) have_accept_encoding = true;
-    if (!strcasecmp(n, "User-Agent")) have_ua = true;
-    snprintf(line, sizeof line, "%s: %s\r\n", n, headers[i].value);
-    buf_str(&req, line);
+  /* Keep one write for small requests without growing the header buffer
+   * to hold a second copy of a large upload. */
+  if (body && body_len && body_len <= req.cap - req.len) {
+    memcpy(req.p + req.len, body, body_len);
+    req.len += body_len;
+    body_len = 0;
   }
-  if (!have_accept_encoding) buf_str(&req, "Accept-Encoding: identity\r\n");
-  if (!have_ua) buf_str(&req, "User-Agent: Dalvik/2.1.0 (Linux; Android 11)\r\n");
-  if (body) {
-    snprintf(line, sizeof line, "Content-Length: %zu\r\n", body_len);
-    buf_str(&req, line);
-  }
-  buf_str(&req, "\r\n");
-  if (body && body_len) buf_add(&req, body, body_len);
-
   bool ok = stream_write(&s, req.p, req.len) >= 0;
   free(req.p);
+  if (ok && body && body_len) ok = stream_write(&s, body, body_len) >= 0;
   if (!ok) {
     snprintf(out->error, sizeof out->error, "send to %s failed: %s", u->host,
              strerror(errno));
@@ -834,6 +822,21 @@ static void http_stream_done(struct dvm_http_response *r)
   r->stream = NULL;
 }
 
+static void http_clear_readahead(struct dvm_http_response *r)
+{
+  free(r->ra);
+  r->ra = NULL;
+  r->ra_len = r->ra_pos = r->ra_cap = 0;
+}
+
+static size_t http_body_limit(const struct dvm_http_response *r, size_t n)
+{
+  if (r->chunked || r->content_length < 0) return n;
+  long long left = r->content_length - r->body_read;
+  if (left <= 0) return 0;
+  return (uint64_t)left < n ? (size_t)left : n;
+}
+
 size_t dvm_http_avail(const struct dvm_http_response *r)
 {
   if (!r) return 0;
@@ -845,7 +848,7 @@ size_t dvm_http_avail(const struct dvm_http_response *r)
   size_t n = 0;
   if (r->pre_pos < r->pre_len) n += r->pre_len - r->pre_pos;
   if (r->ra_pos < r->ra_len)   n += r->ra_len - r->ra_pos;
-  return n;
+  return http_body_limit(r, n);
 }
 
 long dvm_http_read(struct dvm_http_response *r, void *buf, size_t n)
@@ -865,16 +868,51 @@ long dvm_http_read(struct dvm_http_response *r, void *buf, size_t n)
     return (long)n;
   }
 
-  size_t done = 0;
-  /* Bytes that arrived in the same read as the headers come first. */
-  if (r->pre_pos < r->pre_len) {
-    size_t take = r->pre_len - r->pre_pos;
-    if (take > n) take = n;
-    memcpy(buf, r->pre + r->pre_pos, take);
-    r->pre_pos += take;
-    done += take;
+  /* Never read past Content-Length, including bytes received with headers. */
+  bool bounded = r->content_length >= 0;
+  n = http_body_limit(r, n);
+  if (!n) {
+    http_stream_done(r);
+    return 0;
   }
-  /* Then whatever the last socket read pulled ahead of what was asked for. */
+
+  size_t done = 0;
+  if (r->pre_pos < r->pre_len) {
+    done = r->pre_len - r->pre_pos;
+    if (done > n) done = n;
+    memcpy(buf, r->pre + r->pre_pos, done);
+    r->pre_pos += done;
+  }
+  if (!done && r->ra_pos == r->ra_len && r->stream) {
+    /* Only allocate when a later read can use the extra bytes. */
+    size_t fill = bounded ? http_body_limit(r, 8u << 20) : 0;
+    if (n < fill && !r->ra) {
+      r->ra = malloc(fill);
+      if (r->ra) r->ra_cap = fill;
+    }
+    if (fill > r->ra_cap) fill = r->ra_cap;
+    bool ahead = n < fill;
+    uint8_t *dst = ahead ? r->ra : buf;
+    size_t limit = ahead ? fill : n;
+    size_t used = 0;
+    do {
+      ssize_t got = stream_read(r->stream, dst + used, limit - used);
+      if (got < 0) {
+        snprintf(r->error, sizeof r->error, "read failed: %s", strerror(errno));
+        http_stream_done(r);
+        return -1;
+      }
+      if (!got) {
+        http_stream_done(r);
+        break;
+      }
+      used += (size_t)got;
+    } while (ahead && used < limit && stream_ready(r->stream));
+    if (ahead) {
+      r->ra_pos = 0;
+      r->ra_len = used;
+    } else done = used;
+  }
   if (done < n && r->ra_pos < r->ra_len) {
     size_t take = r->ra_len - r->ra_pos;
     if (take > n - done) take = n - done;
@@ -882,66 +920,11 @@ long dvm_http_read(struct dvm_http_response *r, void *buf, size_t n)
     r->ra_pos += take;
     done += take;
   }
-  /* A streaming read may return as soon as body bytes are available. */
-  if (!done && r->stream &&
-      (r->content_length < 0 || r->body_read < r->content_length)) {
-    size_t want = n;
-    if (r->content_length >= 0) {
-      long long left = r->content_length - r->body_read;
-      if ((long long)want > left) want = (size_t)left;
-    }
-    /* Read into the read-ahead buffer whenever the caller's request is
-     * smaller than it, so one socket read covers many of them.  A big
-     * request goes straight into the caller's buffer — nothing to gain by
-     * copying it twice. */
-    if (!r->ra_cap) {
-      r->ra_cap = 8u << 20;
-      r->ra = malloc(r->ra_cap);
-      if (!r->ra) r->ra_cap = 0;
-    }
-    if (r->ra_cap && want < r->ra_cap && r->content_length >= 0) {
-      size_t fill = r->ra_cap;
-      long long left = r->content_length - r->body_read;
-      if ((long long)fill > left) fill = (size_t)left;
-      /* Read ahead while data is already available, up to Content-Length. */
-      r->ra_len = 0;
-      r->ra_pos = 0;
-      bool closed = false;
-      while (r->ra_len < fill) {
-        if (r->ra_len > 0 && !stream_ready((struct stream *)r->stream)) break;
-        ssize_t got = stream_read((struct stream *)r->stream,
-                                  r->ra + r->ra_len, fill - r->ra_len);
-        if (got < 0) {
-          snprintf(r->error, sizeof r->error, "read failed: %s",
-                   strerror(errno));
-          http_stream_done(r);
-          return -1;
-        }
-        if (got == 0) {
-          closed = true;
-          break;
-        }
-        r->ra_len += (size_t)got;
-      }
-      size_t take = r->ra_len < want ? r->ra_len : want;
-      memcpy(buf, r->ra, take);
-      r->ra_pos = take;
-      done = take;
-      if (closed) http_stream_done(r);
-    } else {
-      ssize_t got = stream_read((struct stream *)r->stream, buf, want);
-      if (got < 0) {
-        snprintf(r->error, sizeof r->error, "read failed: %s", strerror(errno));
-        http_stream_done(r);
-        return -1;
-      }
-      if (!got) http_stream_done(r);
-      done = (size_t)got;
-    }
-  }
   r->body_read += (long long)done;
-  if (r->content_length >= 0 && r->body_read >= r->content_length)
+  if (bounded && r->body_read == r->content_length) {
     http_stream_done(r);
+    http_clear_readahead(r);
+  }
   /* Short of what the headers promised, with the connection gone: the body is
    * truncated.  Saying "end of stream" here would hand the caller a partial
    * file it believes is complete — which is what a download does with it. */
@@ -961,90 +944,58 @@ bool dvm_http_slurp(struct dvm_http_response *r)
   if (r->body) return true;
 
   struct buf all = { 0 };
-  /* Chunked framing is collected until its final chunk, independent of when
-   * the server decides to close the HTTP/1.1 connection. */
-  if (r->pre_pos < r->pre_len &&
-      !buf_add(&all, r->pre + r->pre_pos, r->pre_len - r->pre_pos)) {
-    free(all.p);
-    return false;
-  }
-  r->pre_pos = r->pre_len;
+  struct chunk_decoder decoder = { 0 };
   uint8_t chunk[16384];
-  bool complete = false;
-  bool eof = false;
-  while (r->stream) {
-    if (r->chunked) {
-      struct buf decoded = { 0 };
-      size_t stop = 0;
-      int state = dechunk(all.p, all.len, &decoded, &stop);
-      if (state == 1) {
-        if (!decoded.p) {
-          decoded.p = malloc(1);
-          if (!decoded.p) {
-            snprintf(r->error, sizeof r->error, "out of memory");
-            http_stream_done(r);
-            free(all.p);
-            return false;
-          }
-          decoded.p[0] = '\0';
-        }
-        r->body = decoded.p;
-        r->body_len = decoded.len;
-        complete = true;
-        break;
+  while (r->chunked || r->content_length < 0 || (long long)all.len < r->content_length) {
+    const uint8_t *data;
+    size_t len;
+    if (r->pre_pos < r->pre_len) {
+      data = r->pre + r->pre_pos;
+      len = r->pre_len - r->pre_pos;
+      r->pre_pos = r->pre_len;
+    } else {
+      ssize_t got = r->stream ? stream_read(r->stream, chunk, sizeof chunk) : 0;
+      if (got < 0) {
+        snprintf(r->error, sizeof r->error, "read failed: %s", strerror(errno));
+        goto fail;
       }
-      free(decoded.p);
+      if (!got) {
+        if (!r->chunked) break;
+        snprintf(r->error, sizeof r->error, "%s before final HTTP chunk",
+                 r->stream ? "EOF" : "read ended");
+        goto fail;
+      }
+      data = chunk;
+      len = (size_t)got;
+    }
+    if (r->chunked) {
+      int state = dechunk(&decoder, data, len, &all);
+      if (state == 1) break;
+      if (state == -2) goto oom;
       if (state < 0) {
         snprintf(r->error, sizeof r->error,
-                 "malformed chunked body at byte %zu", stop);
-        http_stream_done(r);
-        free(all.p);
-        return false;
+                 "malformed chunked body at byte %zu", decoder.offset);
+        goto fail;
       }
-    }
-    if (!r->chunked && r->content_length >= 0 &&
-        (long long)all.len >= r->content_length)
-      break;
-    ssize_t got = stream_read((struct stream *)r->stream, chunk, sizeof chunk);
-    if (got < 0) {
-      snprintf(r->error, sizeof r->error, "read failed: %s",
-               strerror(errno));
-      http_stream_done(r);
-      free(all.p);
-      return false;
-    }
-    if (got == 0) {
-      eof = true;
-      http_stream_done(r);
-      break;
-    }
-    if (!buf_add(&all, chunk, (size_t)got)) {
-      http_stream_done(r);
-      free(all.p);
-      return false;
+    } else {
+      if (r->content_length >= 0 && r->content_length - (long long)all.len < (long long)len)
+        len = (size_t)(r->content_length - (long long)all.len);
+      if (!buf_add(&all, data, len)) goto oom;
     }
   }
+  if (!all.p && !(all.p = malloc(1))) goto oom;
+  all.p[all.len] = 0;
+  r->body = all.p;
+  r->body_len = all.len;
   http_stream_done(r);
-
-  if (r->chunked) {
-    free(all.p);
-    if (!complete) {
-      snprintf(r->error, sizeof r->error,
-               "%s before final HTTP chunk", eof ? "EOF" : "read ended");
-      return false;
-    }
-  } else {
-    if (r->content_length >= 0 && (long long)all.len > r->content_length)
-      all.len = (size_t)r->content_length;
-    r->body = all.p;
-    r->body_len = all.len;
-  }
-  if (!r->body) {
-    r->body = malloc(1);
-    if (r->body) r->body[0] = '\0';
-    r->body_len = 0;
-  }
   return true;
+
+oom:
+  snprintf(r->error, sizeof r->error, "out of memory");
+fail:
+  http_stream_done(r);
+  free(all.p);
+  return false;
 }
 
 /* ------------------------------------------------------------------------ *
@@ -1208,9 +1159,7 @@ void dvm_http_response_free(struct dvm_http_response *r)
   free(r->pre);
   r->pre = NULL;
   r->pre_len = r->pre_pos = 0;
-  free(r->ra);
-  r->ra = NULL;
-  r->ra_len = r->ra_pos = r->ra_cap = 0;
+  http_clear_readahead(r);
   headers_free(r->headers, r->nheaders);
   r->headers = NULL;
   r->nheaders = 0;

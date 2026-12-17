@@ -12,6 +12,7 @@
  */
 
 #include "dvm/dvm_internal.h"
+#include "luna_vm.h"
 #include "dvm/platform_classes.h"
 #include "luna_boot.h"
 #include "arm_exec.h"
@@ -20,6 +21,7 @@
 
 #include <errno.h>
 #include <math.h>
+#include <limits.h>
 #include <sys/stat.h>
 #include <pthread.h>
 #include <signal.h>
@@ -269,17 +271,10 @@ struct dvm_object *obj_fast(struct dvm *vm, dvm_ref ref)
 
 static dvm_ref heap_alloc(struct dvm *vm)
 {
-  if (vm->free_head) {
-    dvm_ref r = vm->free_head;
-    struct dvm_object *o = heap_slot(vm, r);
-    vm->free_head = o->next_free;
-    memset(o, 0, sizeof *o);
-    o->live = true;
-    if (vm->invoke_frame && vm->invoke_frame->method && vm->invoke_frame->method->builtin)
-      o->builtin_frame = vm->invoke_frame->serial;
-    return r;
-  }
-  if (vm->heap_size == vm->heap_cap) {
+  /* New blocks come from calloc. Recycled slots were cleared by heap_free
+   * except for the free-list link, which shares storage with pins. */
+  if (!vm->free_head && vm->heap_size == vm->heap_cap) {
+    if (vm->heap_cap > UINT32_MAX - DVM_HEAP_BLOCK) return 0;
     struct dvm_object **t =
       realloc(vm->heap_blocks, (size_t)(vm->heap_nblocks + 1) * sizeof *t);
     if (!t) return 0;
@@ -289,8 +284,12 @@ static dvm_ref heap_alloc(struct dvm *vm)
     vm->heap_blocks[vm->heap_nblocks++] = blk;
     vm->heap_cap += DVM_HEAP_BLOCK;
   }
-  dvm_ref r = ++vm->heap_size;
+  dvm_ref r = vm->free_head ? vm->free_head : ++vm->heap_size;
   struct dvm_object *o = heap_slot(vm, r);
+  if (vm->free_head) {
+    vm->free_head = o->next_free;
+    o->pins = 0;
+  }
   o->live = true;
   if (vm->invoke_frame && vm->invoke_frame->method && vm->invoke_frame->method->builtin)
     o->builtin_frame = vm->invoke_frame->serial;
@@ -322,23 +321,20 @@ void dvm_unpin(struct dvm *vm, dvm_ref ref)
  * would free objects the game still holds.  Objects are reclaimed only where
  * the VM can prove it: string temporaries created and dropped inside one
  * builtin. */
-static void object_data_destroy(struct dvm_object *o)
+static void object_release(struct dvm_object *o)
 {
+  free(o->utf8);
+  free(o->string_units);
   if (o->data_destroy) o->data_destroy(o->data_owner ? o->data_owner : o->data);
   else free(o->data);
-  o->data = NULL;
-  o->data_destroy = NULL;
-  o->data_owner = NULL;
+  free(o->slots);
 }
 
 static void heap_free(struct dvm *vm, dvm_ref ref)
 {
   struct dvm_object *o = dvm__obj(vm, ref);
   if (!o || o->pins || o->managed_retained) return;
-  free(o->utf8);
-  free(o->string_units);
-  object_data_destroy(o);
-  free(o->slots);
+  object_release(o);
   memset(o, 0, sizeof *o);
   o->next_free = vm->free_head;
   vm->free_head = ref;
@@ -367,21 +363,23 @@ dvm_ref dvm_new_object(struct dvm *vm, struct dvm_class *cls)
   return r;
 }
 
-dvm_ref dvm_new_string_n(struct dvm *vm, const char *utf8, size_t len)
+dvm_ref dvm__take_string(struct dvm *vm, char *bytes, size_t len)
 {
+  if (!bytes || len > UINT32_MAX || len == SIZE_MAX) {
+    free(bytes);
+    return 0;
+  }
   struct dvm_class *cls = dvm__class_by_desc(vm, "Ljava/lang/String;");
   dvm_ref r = heap_alloc(vm);
-  if (!r) return 0;
+  if (!r) {
+    free(bytes);
+    return 0;
+  }
   struct dvm_object *o = heap_slot(vm, r);
   o->cls = cls;
   o->kind = DVM_OBJ_STRING;
-  o->utf8 = malloc(len + 1);
-  if (!o->utf8) {
-    heap_free(vm, r);
-    return 0;
-  }
-  if (len) memcpy(o->utf8, utf8, len);
-  o->utf8[len] = '\0';
+  bytes[len] = 0;
+  o->utf8 = bytes;
   o->utf8_len = (uint32_t)len;
   {
     const char *want = dvm__env_strwatch();
@@ -392,6 +390,15 @@ dvm_ref dvm_new_string_n(struct dvm *vm, const char *utf8, size_t len)
               vm->cur_method ? vm->cur_method->name : "?");
   }
   return r;
+}
+
+dvm_ref dvm_new_string_n(struct dvm *vm, const char *utf8, size_t len)
+{
+  if (len > UINT32_MAX || len == SIZE_MAX) return 0;
+  char *bytes = malloc(len + 1);
+  if (!bytes) return 0;
+  if (len) memcpy(bytes, utf8, len);
+  return dvm__take_string(vm, bytes, len);
 }
 
 dvm_ref dvm_new_string(struct dvm *vm, const char *utf8)
@@ -1224,6 +1231,38 @@ struct field_hit {
   bool missing;
   char miss_name[48], miss_type[16];
 };
+/* Per-VM state of this module (see luna_vm.h). */
+struct dvm_vm_state {
+  unsigned long long g_throws;
+  bool g_throw_want_stack;
+  pthread_mutex_t g_pump_mu;
+  pthread_cond_t g_pump_cv;
+  pthread_once_t g_pump_once;
+  bool g_pump_woken;
+  clockid_t g_pump_clock;
+  atomic_uint g_dex_epoch;
+};
+static void dvm_vm_init(void *p)
+{
+  struct dvm_vm_state *s = p;
+  (void)s;
+  { static pthread_mutex_t tmp_g_pump_mu = PTHREAD_MUTEX_INITIALIZER; memcpy(&s->g_pump_mu, &tmp_g_pump_mu, sizeof tmp_g_pump_mu); }
+  { static pthread_once_t tmp_g_pump_once = PTHREAD_ONCE_INIT; memcpy(&s->g_pump_once, &tmp_g_pump_once, sizeof tmp_g_pump_once); }
+  { static clockid_t tmp_g_pump_clock = CLOCK_REALTIME; memcpy(&s->g_pump_clock, &tmp_g_pump_clock, sizeof tmp_g_pump_clock); }
+}
+static inline struct dvm_vm_state *dvm_vmst(void)
+{
+  return luna_vm_module(LUNA_VM_DVM, sizeof(struct dvm_vm_state), dvm_vm_init);
+}
+#define g_throws (dvm_vmst()->g_throws)
+#define g_throw_want_stack (dvm_vmst()->g_throw_want_stack)
+#define g_pump_mu (dvm_vmst()->g_pump_mu)
+#define g_pump_cv (dvm_vmst()->g_pump_cv)
+#define g_pump_once (dvm_vmst()->g_pump_once)
+#define g_pump_woken (dvm_vmst()->g_pump_woken)
+#define g_pump_clock (dvm_vmst()->g_pump_clock)
+#define g_dex_epoch (dvm_vmst()->g_dex_epoch)
+
 static _Atomic uint64_t field_cache_generation = 1;
 
 static struct dvm_field *class_find_field(struct dvm *vm, struct dvm_class *cls,
@@ -1276,7 +1315,6 @@ static struct dvm_field *class_find_field(struct dvm *vm, struct dvm_class *cls,
 /* How many exceptions the VM has raised.  A library that probes for something
  * optional throws once; one that is stuck in a retry loop throws thousands of
  * times a second, and the two are indistinguishable from a profile alone. */
-static unsigned long long g_throws;
 
 /* And what they are.  The class alone is not enough — a NullPointerException
  * says nothing about which of the app's methods keeps hitting it — so the
@@ -1327,7 +1365,6 @@ static void throw_tally(struct dvm *vm, const char *class_name)
  * LUNARIA_DVM_THROWS=1 prints every throw instead, for when the summary has
  * named the culprit and the detail is what is wanted. */
 /* Set by the storm report, consumed by the next throw. */
-static bool g_throw_want_stack;
 
 static void throw_storm_watch(void)
 {
@@ -5691,14 +5728,9 @@ int dvm__drain_for_wait(struct dvm *vm) {
  * only delays work the Java side could be doing. */
 /* The frame pump sleeps between frames; user input wakes it so a tap is handled
  * when it arrives, not at the end of the sleep. */
-static pthread_mutex_t g_pump_mu = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t g_pump_cv;
-static pthread_once_t g_pump_once = PTHREAD_ONCE_INIT;
-static bool g_pump_woken;
 /* The clock is the one the condvar was created with: monotonic where the
  * condattr supports it (Linux), realtime elsewhere (macOS has no
  * pthread_condattr_setclock).  dvm_pump_wait_us reads the same clock. */
-static clockid_t g_pump_clock = CLOCK_REALTIME;
 static void pump_cv_init(void)
 {
   pthread_condattr_t at;
@@ -6953,6 +6985,21 @@ struct dvm *dvm_create(const struct dvm_hooks *hooks)
   return vm;
 }
 
+static void dex_destroy(struct dvm_dex *dd)
+{
+  free(dd->type_cache);
+  free(dd->method_cache);
+  if (dd->proto_cache)
+    for (uint32_t j = 0; j < dd->file.proto_ids_size; ++j)
+      free(dd->proto_cache[j]);
+  free(dd->proto_cache);
+  free(dd->field_cache);
+  free(dd->field_miss);
+  free(dd->string_cache);
+  dex_close(&dd->file);
+  free(dd);
+}
+
 void dvm_destroy(struct dvm *vm)
 {
   if (!vm) return;
@@ -6982,10 +7029,7 @@ void dvm_destroy(struct dvm *vm)
 
   for (uint32_t i = 0; i < vm->heap_size; ++i) {
     struct dvm_object *o = heap_slot(vm, i + 1u);
-    free(o->utf8);
-    free(o->string_units);
-    object_data_destroy(o);
-    free(o->slots);
+    if (o->live) object_release(o);
   }
   for (uint32_t b = 0; b < vm->heap_nblocks; ++b) free(vm->heap_blocks[b]);
   free(vm->heap_blocks);
@@ -7006,19 +7050,8 @@ void dvm_destroy(struct dvm *vm)
   }
   free(vm->classes);
 
-  for (int i = 0; i < vm->ndexes; ++i) {
-    free(vm->dexes[i]->type_cache);
-    free(vm->dexes[i]->method_cache);
-    if (vm->dexes[i]->proto_cache)
-      for (uint32_t j = 0; j < vm->dexes[i]->file.proto_ids_size; ++j)
-        free(vm->dexes[i]->proto_cache[j]);
-    free(vm->dexes[i]->proto_cache);
-    free(vm->dexes[i]->field_cache);
-    free(vm->dexes[i]->field_miss);
-    free(vm->dexes[i]->string_cache);
-    dex_close(&vm->dexes[i]->file);
-    free(vm->dexes[i]);
-  }
+  for (int i = 0; i < vm->ndexes; ++i)
+    dex_destroy(vm->dexes[i]);
   free(vm->dexes);
 
   /* intern keys alias their pinned String objects' utf8 storage. */
@@ -7037,96 +7070,87 @@ void dvm_destroy(struct dvm *vm)
   free(vm);
 }
 
-bool dvm_add_dex(struct dvm *vm, const char *path)
-{
-  if (vm->ndexes == vm->dexes_cap) {
-    int cap = vm->dexes_cap ? vm->dexes_cap * 2 : 8;
-    struct dvm_dex **n = realloc(vm->dexes, (size_t)cap * sizeof *n);
-    if (!n) return false;
-    vm->dexes = n;
-    vm->dexes_cap = cap;
-  }
-  struct dvm_dex *dd = calloc(1, sizeof *dd);
-  if (!dd) return false;
-  if (!dex_open(&dd->file, path)) {
-    free(dd);
-    return false;
-  }
-
-  dd->type_cache   = calloc(dd->file.type_ids_size + 1u, sizeof *dd->type_cache);
-  dd->method_cache = calloc(dd->file.method_ids_size + 1u, sizeof *dd->method_cache);
-  dd->proto_cache = calloc(dd->file.proto_ids_size + 1u, sizeof *dd->proto_cache);
-  dd->field_cache  = calloc(dd->file.field_ids_size + 1u, sizeof *dd->field_cache);
-  dd->string_cache = calloc(dd->file.string_ids_size + 1u, sizeof *dd->string_cache);
-
-  vm->dexes[vm->ndexes++] = dd;
-  fprintf(stderr, "[dvm] loaded %s: %u classes, %u methods\n",
-          path, dd->file.class_defs_size, dd->file.method_ids_size);
-  /* The boot card's only phase with a real denominator.  Reported after the
-   * parse, because that is the work the person watching was waiting on. */
-  {
-    struct stat st;
-    luna_boot_dex_loaded(path, dd->file.class_defs_size,
-                         dd->file.method_ids_size,
-                         stat(path, &st) == 0 ? (uint64_t)st.st_size : 0);
-    (void)arm_exec_boot_present();
-  }
-  return true;
-}
-
 /* Invalidate JNI method resolution caches when a new DEX is published. */
-static atomic_uint g_dex_epoch;
 
 unsigned dvm_jni_dex_epoch(void)
 {
   return atomic_load_explicit(&g_dex_epoch, memory_order_relaxed);
 }
 
-bool dvm_add_dex_memory(struct dvm *vm, const void *data, size_t len,
-                        const char *name)
+/* Consume the opened file on both success and failure. Only publish a DEX
+ * once all its resolution tables are usable. */
+static bool dex_publish(struct dvm *vm, struct dex_file file)
 {
-  if (!vm || !data || len < 112u /* dex header */) return false;
-  if (memcmp(data, "dex\n", 4) != 0) {
-    fprintf(stderr, "[dvm] %s: not a dex (magic %.4s)\n",
-            name ? name : "in-memory dex", (const char *)data);
-    return false;
-  }
   if (vm->ndexes == vm->dexes_cap) {
+    if (vm->dexes_cap > INT_MAX / 2) goto fail;
     int cap = vm->dexes_cap ? vm->dexes_cap * 2 : 8;
+    if ((size_t)cap > SIZE_MAX / sizeof *vm->dexes) goto fail;
     struct dvm_dex **n = realloc(vm->dexes, (size_t)cap * sizeof *n);
-    if (!n) return false;
+    if (!n) goto fail;
     vm->dexes = n;
     vm->dexes_cap = cap;
   }
   struct dvm_dex *dd = calloc(1, sizeof *dd);
-  if (!dd) return false;
-  /* The buffer belongs to whoever handed it over (guest memory, for an
-   * InMemoryDexClassLoader), so keep our own copy for dex_close() to free. */
-  uint8_t *copy = malloc(len);
-  if (!copy) {
-    free(dd);
+  if (!dd) goto fail;
+  dd->file = file;
+  dd->type_cache = calloc((size_t)file.type_ids_size + 1, sizeof *dd->type_cache);
+  dd->method_cache = calloc((size_t)file.method_ids_size + 1, sizeof *dd->method_cache);
+  dd->proto_cache = calloc((size_t)file.proto_ids_size + 1, sizeof *dd->proto_cache);
+  dd->field_cache = calloc((size_t)file.field_ids_size + 1, sizeof *dd->field_cache);
+  dd->string_cache = calloc((size_t)file.string_ids_size + 1, sizeof *dd->string_cache);
+  if (!dd->type_cache || !dd->method_cache || !dd->proto_cache ||
+      !dd->field_cache || !dd->string_cache) {
+    dex_destroy(dd);
     return false;
   }
-  memcpy(copy, data, len);
-  if (!dex_open_memory(&dd->file, copy, len, name ? name : "in-memory dex")) {
-    free(copy);
-    free(dd);
-    return false;
-  }
-  dd->file.owned = copy;
-
-  dd->type_cache   = calloc(dd->file.type_ids_size + 1u, sizeof *dd->type_cache);
-  dd->method_cache = calloc(dd->file.method_ids_size + 1u, sizeof *dd->method_cache);
-  dd->proto_cache = calloc(dd->file.proto_ids_size + 1u, sizeof *dd->proto_cache);
-  dd->field_cache  = calloc(dd->file.field_ids_size + 1u, sizeof *dd->field_cache);
-  dd->string_cache = calloc(dd->file.string_ids_size + 1u, sizeof *dd->string_cache);
-
   vm->dexes[vm->ndexes++] = dd;
   atomic_fetch_add_explicit(&g_dex_epoch, 1, memory_order_relaxed);
-  fprintf(stderr, "[dvm] loaded %s (%zu bytes): %u classes, %u methods\n",
-          name ? name : "in-memory dex", len,
-          dd->file.class_defs_size, dd->file.method_ids_size);
   return true;
+
+fail:
+  dex_close(&file);
+  return false;
+}
+
+bool dvm_add_dex(struct dvm *vm, const char *path)
+{
+  struct dex_file file;
+  if (!vm || !path || !dex_open(&file, path) || !dex_publish(vm, file)) return false;
+  fprintf(stderr, "[dvm] loaded %s: %u classes, %u methods\n",
+          path, file.class_defs_size, file.method_ids_size);
+  luna_boot_dex_loaded(path, file.class_defs_size, file.method_ids_size, file.len);
+  (void)arm_exec_boot_present();
+  return true;
+}
+
+/* The archive reader already returns an owned buffer. Guest ByteBuffers,
+ * in contrast, may be reused as soon as the class loader returns. */
+static bool dex_add_owned(struct dvm *vm, uint8_t *data, size_t len, const char *name)
+{
+  struct dex_file file;
+  if (!vm || !dex_open_memory(&file, data, len, name)) {
+    free(data);
+    return false;
+  }
+  file.owned = data;
+  if (!dex_publish(vm, file)) return false;
+  fprintf(stderr, "[dvm] loaded %s (%zu bytes): %u classes, %u methods\n",
+          name, len, file.class_defs_size, file.method_ids_size);
+  return true;
+}
+
+bool dvm_add_dex_memory(struct dvm *vm, const void *data, size_t len, const char *name)
+{
+  if (!vm || !data || len < 112u) return false;
+  if (!name) name = "in-memory dex";
+  if (memcmp(data, "dex\n", 4) != 0) {
+    fprintf(stderr, "[dvm] %s: not a dex (magic %.4s)\n", name, (const char *)data);
+    return false;
+  }
+  uint8_t *copy = malloc(len);
+  if (!copy) return false;
+  memcpy(copy, data, len);
+  return dex_add_owned(vm, copy, len, name);
 }
 
 /* Preserve the Android archive origin of every DEX. Flattening split DEXes
@@ -7151,9 +7175,8 @@ int dvm_add_apk_archive(struct dvm *vm, const char *host_path, const char *guest
       return -1;
     }
     snprintf(origin, length, "%s!%s", guest_path, entry);
-    bool ok = dvm_add_dex_memory(vm, data, size, origin);
+    bool ok = dex_add_owned(vm, data, size, origin);
     free(origin);
-    free(data);
     if (!ok) return -1;
     ++loaded;
   }

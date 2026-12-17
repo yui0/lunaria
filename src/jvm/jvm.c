@@ -21,6 +21,7 @@
 #include "dvm/dvm.h"
 #include "dvm/dvm_lib.h"
 #include "arm.h"
+#include "luna_vm.h"
 
 _Static_assert(sizeof(jclass) == sizeof(jobject), "We assume jclass and jobject are both same internally for the call methods");
 
@@ -33,9 +34,27 @@ _Static_assert(sizeof(jclass) == sizeof(jobject), "We assume jclass and jobject 
       fprintf(stderr, "[jvm] unimplemented JNI entry: %s\n", __func__);      \
 } while (0)
 
-static pthread_mutex_t g_jni_monitor_mutex = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t  g_jni_monitor_cond  = PTHREAD_COND_INITIALIZER;
-static _Atomic uint64_t g_next_jni_monitor_token = 1;
+/* Per-VM state of this module (see luna_vm.h). */
+struct jvm_vm_state {
+  pthread_mutex_t g_jni_monitor_mutex;
+  _Atomic uint64_t g_next_jni_monitor_token;
+  pthread_cond_t g_jni_monitor_cond;
+};
+static void jvm_vm_init(void *p)
+{
+  struct jvm_vm_state *s = p;
+  (void)s;
+  { static pthread_mutex_t tmp_g_jni_monitor_mutex = PTHREAD_MUTEX_INITIALIZER; memcpy(&s->g_jni_monitor_mutex, &tmp_g_jni_monitor_mutex, sizeof tmp_g_jni_monitor_mutex); }
+  { static pthread_cond_t tmp_g_jni_monitor_cond = PTHREAD_COND_INITIALIZER; memcpy(&s->g_jni_monitor_cond, &tmp_g_jni_monitor_cond, sizeof tmp_g_jni_monitor_cond); }
+  { static _Atomic uint64_t tmp_g_next_jni_monitor_token = 1; memcpy(&s->g_next_jni_monitor_token, &tmp_g_next_jni_monitor_token, sizeof tmp_g_next_jni_monitor_token); }
+}
+static inline struct jvm_vm_state *jvm_vm(void)
+{
+  return luna_vm_module(LUNA_VM_JVM, sizeof(struct jvm_vm_state), jvm_vm_init);
+}
+#define g_jni_monitor_mutex (jvm_vm()->g_jni_monitor_mutex)
+#define g_next_jni_monitor_token (jvm_vm()->g_next_jni_monitor_token)
+#define g_jni_monitor_cond (jvm_vm()->g_jni_monitor_cond)
 static _Thread_local uint64_t g_jni_monitor_token;
 
 /* Pending exceptions belong to the attached thread, even though VM object
@@ -511,10 +530,6 @@ jvm_add_object(struct jvm *jvm, const struct jvm_object *o)
   ++jvm->object_generation[i];
   jvm->object_weak_refs[i] = 0;
   jvm->objects[i].refs = 1;
-  /* Slots are recycled, so a stale stub pointer from the previous tenant
-   * would otherwise be handed to a different method. */
-  jvm->wrap_cached[i] = false;
-  jvm->wrap_cache[i] = NULL;
   jvm_index_add(jvm, i);
 
   if (!jvm->objects[i].this_klass)
@@ -798,8 +813,6 @@ jvm_release_bridge_local(struct jvm *jvm, jobject object)
   jvm_array_release_refs(jvm, o);
   jvm_object_release(o);
   --jvm->live_objects;
-  jvm->wrap_cached[idx] = false;
-  jvm->wrap_cache[idx] = NULL;
   if (idx < jvm->next_object) jvm->next_object = idx;
   jvm_meta_unlock();
   return true;
@@ -1883,11 +1896,10 @@ jstring java_lang_StringBuilder_toString(JNIEnv *env, jobject obj, va_list args)
 }
 
 static void
-jvm_form_symbol(struct jvm *jvm, const struct jvm_method *method, char *symbol, const size_t symbol_sz)
+jvm_form_symbol(const char *klass, const struct jvm_method *method, char *symbol, size_t symbol_sz)
 {
-  assert(jvm && method);
-  verbose("%s::%s::%s", jvm_get_object_of_type(jvm, method->klass, JVM_OBJECT_CLASS)->klass.name.data, method->name.data, method->signature.data);
-  snprintf(symbol, symbol_sz, "%s_%s", jvm_get_object_of_type(jvm, method->klass, JVM_OBJECT_CLASS)->klass.name.data, method->name.data);
+  verbose("%s::%s::%s", klass, method->name.data, method->signature.data);
+  snprintf(symbol, symbol_sz, "%s_%s", klass, method->name.data);
   cstr_replace(symbol, "./$", '_');
 }
 
@@ -1928,17 +1940,9 @@ jvm_framework_super(const char *name)
     { "java/lang/Double",                 "java/lang/Number" },
     { "java/lang/Number",                 "java/lang/Object" },
   };
-  /* jvm_make_class() stores names dotted, the dex and this table use slashes;
-   * compare with both separators treated as the same character. */
-  for (size_t i = 0; i < sizeof chain / sizeof chain[0]; ++i) {
-    const char *a = name, *b = chain[i].cls;
-    for (; *a && *b; ++a, ++b) {
-      char ca = (*a == '.') ? '/' : *a;
-      if (ca != *b) break;
-    }
-    if (!*a && !*b)
+  for (size_t i = 0; i < ARRAY_SIZE(chain); ++i)
+    if (jvm_name_eq(name, chain[i].cls))
       return chain[i].super;
-  }
   return NULL;
 }
 
@@ -1974,57 +1978,34 @@ static void*
 jvm_wrap_method_uncached(struct jvm *jvm, jmethodID method_id)
 {
   char symbol[255];
-  {
-    struct jvm_object *mo = jvm_get_object(jvm, method_id);
-    if (!mo || mo->type != JVM_OBJECT_METHOD)
-      fprintf(stderr, "[jvm] DIAG method id %p is type %d\n", (void*)method_id, mo ? (int)mo->type : -1);
-  }
-  struct jvm_method method = jvm_get_object_of_type(jvm, method_id, JVM_OBJECT_METHOD)->method;
-  struct jvm_object *owner = jvm_get_object_of_type(jvm, method.klass, JVM_OBJECT_CLASS);
+  const struct jvm_object *mo = jvm_get_object(jvm, method_id);
+  if (!mo || mo->type != JVM_OBJECT_METHOD) return NULL;
+  const struct jvm_method *method = &mo->method;
+  const struct jvm_object *owner = jvm_get_object_of_type(jvm, method->klass, JVM_OBJECT_CLASS);
   /* A host fallback must not replace Java supplied by the application.
    * Cache this decision with the DEX epoch, including the NULL result, so
    * JNI dispatch reaches bytecode without repeating hierarchy searches. */
-  if (owner && method.name.data && method.signature.data &&
-      dvm_jni_method_in_dex(owner->klass.name.data, method.name.data,
-                            method.signature.data))
+  if (!owner || !owner->klass.name.data || !method->name.data || !method->signature.data)
     return NULL;
-  jvm_form_symbol(jvm, &method, symbol, sizeof(symbol));
+  const char *name = owner->klass.name.data;
+  if (dvm_jni_method_in_dex(name, method->name.data, method->signature.data))
+    return NULL;
 
-  void *sym;
-  if ((sym=jvm_host_overload(symbol,method.signature.data))) return sym;
-  if ((sym = wrapper_create(symbol, luna_os_library_symbol(NULL, symbol))))
-    return sym;
-
-  /* Walk up to the class that declares the method. */
-  {
-    struct jvm_object *ko =
-      jvm_get_object_of_type(jvm, method.klass, JVM_OBJECT_CLASS);
-    const char *name = ko ? ko->klass.name.data : NULL;
-    for (int hops = 0; name && hops < 16; ++hops) {
-      const char *super = dvm_jni_super_name(name);
-      if (!super)
-        super = jvm_framework_super(name);
-      if (!super || !strcmp(super, "java/lang/Object"))
-        break;
-      method.klass = jvm_make_class(jvm, super);
-      jvm_form_symbol(jvm, &method, symbol, sizeof(symbol));
-      if ((sym=jvm_host_overload(symbol,method.signature.data))) return sym;
-      if ((sym = wrapper_create(symbol, luna_os_library_symbol(NULL, symbol))))
-        return sym;
-      name = super;
-    }
+  /* Symbol lookup only needs names. Avoid interning every superclass. */
+  for (int hops = 0; name && hops <= 16; ++hops) {
+    jvm_form_symbol(name, method, symbol, sizeof symbol);
+    void *sym = jvm_host_overload(symbol, method->signature.data);
+    if (sym) return sym;
+    sym = wrapper_create(symbol, luna_os_library_symbol(NULL, symbol));
+    if (sym) return sym;
+    if (hops == 16) break;
+    const char *super = dvm_jni_super_name(name);
+    name = super ? super : jvm_framework_super(name);
+    if (name && !strcmp(name, "java/lang/Object")) break;
   }
 
-  method.klass = jvm_make_class(jvm, "java/lang/Object");
-  jvm_form_symbol(jvm, &method, symbol, sizeof(symbol));
-
-  if ((sym = wrapper_create(symbol, luna_os_library_symbol(NULL, symbol))))
-    return sym;
-
-  /* Class methods belong to Class instances, not arbitrary receivers that
-   * happen to use the same method name. An unrelated getName(), for example
-   * HttpCookie.getName(), must reach its own VM implementation. */
-  return NULL;
+  jvm_form_symbol("java/lang/Object", method, symbol, sizeof symbol);
+  return wrapper_create(symbol, luna_os_library_symbol(NULL, symbol));
 }
 
 /* How much work the cache is saving: resolves that actually ran, the time they
@@ -2048,7 +2029,6 @@ static unsigned long long wrap_now_ns(void)
   return (unsigned long long)t.tv_sec * 1000000000ull + (unsigned long long)t.tv_nsec;
 }
 
-/* See jvm::wrap_cache. */
 static void*
 jvm_wrap_method(struct jvm *jvm, jmethodID method_id)
 {
@@ -2061,19 +2041,16 @@ jvm_wrap_method(struct jvm *jvm, jmethodID method_id)
     const char *e = getenv("LUNARIA_JNI_WRAP_CACHE");
     off = (e && (e[0] == '0' || e[0] == 'n' || e[0] == 'N')) ? 1 : 0;
   }
-  const bool cacheable = !off && jvm && idx > 0 && idx <= ARRAY_SIZE(jvm->objects);
-  const unsigned epoch = cacheable ? dvm_jni_dex_epoch() : 0;
-  if (cacheable) {
-    if (jvm->wrap_epoch != epoch) {
-      memset(jvm->wrap_cached, 0, sizeof jvm->wrap_cached);
-      jvm->wrap_epoch = epoch;
-    }
-    if (jvm->wrap_cached[idx - 1]) {
-      ++g_wrap_hits;
-      void *r = jvm->wrap_cache[idx - 1];
-      jvm_meta_unlock();
-      return r;
-    }
+  struct jvm_method *cache = NULL;
+  if (!off && jvm && idx && idx <= ARRAY_SIZE(jvm->objects) &&
+      jvm->objects[idx - 1].type == JVM_OBJECT_METHOD)
+    cache = &jvm->objects[idx - 1].method;
+  const unsigned epoch = cache ? dvm_jni_dex_epoch() : 0;
+  if (cache && cache->resolved && cache->stub_epoch == epoch) {
+    ++g_wrap_hits;
+    void *r = cache->stub;
+    jvm_meta_unlock();
+    return r;
   }
   /* Resolution walks the dex hierarchy and therefore takes the DVM GIL.
    * Do not hold the metadata lock across it: bytecode threads may already
@@ -2086,9 +2063,10 @@ jvm_wrap_method(struct jvm *jvm, jmethodID method_id)
   jvm_meta_lock();
   g_wrap_resolve_ns += wrap_now_ns() - t0;
   ++g_wrap_resolves;
-  if (cacheable && jvm->wrap_epoch == epoch && dvm_jni_dex_epoch() == epoch) {
-    jvm->wrap_cache[idx - 1] = r;
-    jvm->wrap_cached[idx - 1] = true;
+  if (cache && dvm_jni_dex_epoch() == epoch) {
+    cache->stub = r;
+    cache->stub_epoch = epoch;
+    cache->resolved = true;
   }
   jvm_meta_unlock();
   return r;
@@ -2481,8 +2459,22 @@ struct jvm_stored_field {
   jfieldID field;
   uint64_t bits;
 };
-static struct jvm_stored_field stored_fields[1024];
-static size_t stored_field_count;
+/* Per-VM state of this module (see luna_vm.h). */
+struct jvm_fields_vm_state {
+  struct jvm_stored_field stored_fields[1024];
+  size_t stored_field_count;
+};
+static void jvm_fields_vm_init(void *p)
+{
+  struct jvm_fields_vm_state *s = p;
+  (void)s;
+}
+static inline struct jvm_fields_vm_state *jvm_fields_vmst(void)
+{
+  return luna_vm_module(LUNA_VM_JVM_FIELDS, sizeof(struct jvm_fields_vm_state), jvm_fields_vm_init);
+}
+#define stored_fields (jvm_fields_vmst()->stored_fields)
+#define stored_field_count (jvm_fields_vmst()->stored_field_count)
 
 static bool
 jvm_get_field_bits(struct jvm *jvm, jobject object, jfieldID field, uint64_t *bits)
@@ -4021,13 +4013,10 @@ jvm_release(struct jvm *jvm)
   memset(jvm->intern_next, 0, limit * sizeof *jvm->intern_next);
   memset(jvm->object_generation, 0, limit * sizeof *jvm->object_generation);
   memset(jvm->object_weak_refs, 0, limit * sizeof *jvm->object_weak_refs);
-  memset(jvm->wrap_cache, 0, limit * sizeof *jvm->wrap_cache);
-  memset(jvm->wrap_cached, 0, limit * sizeof *jvm->wrap_cached);
-  jvm->wrap_epoch = 0;
   jvm->object_limit = 0;
   memset(jvm, 0, offsetof(struct jvm, objects));
   memset((unsigned char *)jvm + offsetof(struct jvm, weak_refs), 0,
-         offsetof(struct jvm, wrap_cache) - offsetof(struct jvm, weak_refs));
+         offsetof(struct jvm, intern_head) - offsetof(struct jvm, weak_refs));
 }
 
 void

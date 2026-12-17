@@ -461,8 +461,7 @@ struct child {
   HANDLE handle;
 #else
   pid_t host_pid;
-  pthread_t thread;
-  bool resident;
+  bool zygoted;   /* a child of the zygote, not of this process: its exit comes over the zygote socket */
 #endif
   uint32_t guest_pid;
   struct luna_process_channel *channel;
@@ -485,8 +484,6 @@ struct luna_process_pool {
   int error;
 #ifdef _WIN32
   HANDLE job;
-#else
-  luna_component_entry runtime;
 #endif
 };
 static void put32(unsigned char *p,uint32_t v)
@@ -1426,59 +1423,203 @@ static void environment_free(char **env)
     free(env);
   }
 }
-void luna_process_pool_set_runtime(struct luna_process_pool *pool, luna_component_entry entry)
-{
-  pool->runtime = entry;
-}
 
-struct resident_start {
-  luna_component_entry entry;
-  int fd;
-  uint32_t endpoint;
-  char **env;
-  char *apk, *profile;
-};
+/* ── zygote client ───────────────────────────────────────────────────────────────────────────────────────
+ * One zygote per process (see zygote_serve in loader.c) holds an arm64 guest built up to the point where the
+ * package matters, and forks a component host from it in a few milliseconds instead of building it again.
+ * It is optional: any failure here falls back to posix_spawn of the executable. */
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0   /* macOS: SIGPIPE is ignored instead; it has no AF_UNIX SOCK_SEQPACKET either, so the zygote stays off there */
+#endif
+struct zygote_reply { char type; int32_t a, b; };
+static struct {
+  pthread_mutex_t lock;
+  pid_t pid;
+  int sock;
+  bool failed;
+  struct { pid_t pid; int status; } exits[256];
+  unsigned exit_count;
+} g_zy = {PTHREAD_MUTEX_INITIALIZER, 0, -1, false, {{0,0}}, 0};
 
-static void *resident_main(void *arg)
+static void zy_note_exit(pid_t pid,int status)
 {
-  struct resident_start *s = arg;
-  int result = s->entry(s->fd, s->endpoint, s->env, s->apk, s->profile);
-  environment_free(s->env);
-  free(s->profile);
-  free(s->apk);
-  free(s);
-  return (void *)(intptr_t)result;
-}
-
-static int resident_start(struct luna_process_pool *pool, struct child *child, int fds[2])
-{
-  struct resident_start *s = calloc(1, sizeof *s);
-  if (!s) return ENOMEM;
-  s->entry = pool->runtime;
-  s->fd = fds[1];
-  s->endpoint = 0x40000000u | pool->next_pid;
-  s->env = child_environment(child->name, pool->next_pid, pool->parent_pid, pool->guest_uid, true);
-  s->apk = strdup(pool->host_apk);
-  s->profile = strdup(pool->profile ? pool->profile : "default");
-  child->host_pid = (pid_t)s->endpoint;
-  int rc = ENOMEM;
-  if (s->env && s->apk && s->profile) {
-    child->channel = luna_process_channel_open(fds[0]);
-    if (child->channel) {
-      rc = pthread_create(&child->thread, NULL, resident_main, s);
-      if (!rc) {
-        child->resident = true;
-        return 0;
-      }
-      luna_process_channel_close(child->channel);
-      fds[0] = -1;
-    }
+  if(g_zy.exit_count==sizeof g_zy.exits/sizeof g_zy.exits[0]) {
+    memmove(g_zy.exits,g_zy.exits+1,sizeof g_zy.exits-sizeof g_zy.exits[0]);
+    --g_zy.exit_count;
   }
-  environment_free(s->env);
-  free(s->profile);
-  free(s->apk);
-  free(s);
+  g_zy.exits[g_zy.exit_count].pid=pid;
+  g_zy.exits[g_zy.exit_count++].status=status;
+}
+/* Read one reply, waiting up to timeout_ms.  Returns 1 on a message, 0 on timeout, -1 on EOF/error. */
+static int zy_read(struct zygote_reply *r,int timeout_ms)
+{
+  struct pollfd pfd={g_zy.sock,POLLIN,0};
+  int n;
+  do n=poll(&pfd,1,timeout_ms); while(n<0 && errno==EINTR);
+  if(n<=0)return n;
+  /* A byte stream (macOS has no AF_UNIX SOCK_SEQPACKET): replies are fixed-size and sent whole. */
+  size_t have=0;
+  while(have<sizeof *r) {
+    ssize_t got=recv(g_zy.sock,(char *)r+have,sizeof *r-have,0);
+    if(got<0 && errno==EINTR)continue;
+    if(got<=0)return -1;
+    have+=(size_t)got;
+  }
+  return 1;
+}
+static void zy_drain(void)
+{
+  struct zygote_reply r;
+  int n;
+  while(g_zy.sock>=0 && (n=zy_read(&r,0))>0)
+    if(r.type=='X')zy_note_exit((pid_t)r.a,r.b);
+}
+static void zy_disable(void)
+{
+  if(g_zy.sock>=0)close(g_zy.sock);
+  g_zy.sock=-1;
+  g_zy.failed=true;
+}
+static bool zy_env_skipped(const char *e)
+{
+  /* The zygote must not learn about any package: that is what its children are told. */
+  return !strncmp(e,"ANDROID_",8) || !strncmp(e,"LUNARIA_GUEST_",14);
+}
+/* Start the zygote on first use.  Caller holds g_zy.lock. */
+static bool zy_ensure(const char *exe)
+{
+  if(g_zy.sock>=0)return true;
+  if(g_zy.failed || getenv("LUNARIA_NO_ZYGOTE"))return false;
+  int sv[2];
+  if(socketpair(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0,sv)<0) {
+    g_zy.failed=true;
+    return false;
+  }
+  posix_spawn_file_actions_t actions;
+  bool ok=posix_spawn_file_actions_init(&actions)==0;
+  size_t n=0;
+  while(environ[n])++n;
+  char **env=calloc(n+1,sizeof *env);
+  char sock_fd[]="3";
+  char *args[]={(char *)exe,"--zygote-arm64",sock_fd,NULL};
+  if(ok && env) {
+    size_t at=0;
+    for(size_t i=0; i<n; ++i)if(!zy_env_skipped(environ[i]))env[at++]=environ[i];
+    int source=fcntl(sv[1],F_DUPFD_CLOEXEC,4);
+    ok=source>=0 && !posix_spawn_file_actions_adddup2(&actions,source,3);
+    if(ok)ok=!posix_spawn(&g_zy.pid,exe,&actions,NULL,args,env);
+    if(source>=0)close(source);
+  } else ok=false;
+  free(env);
+  posix_spawn_file_actions_destroy(&actions);
+  close(sv[1]);
+  if(!ok) {
+    close(sv[0]);
+    g_zy.failed=true;
+    return false;
+  }
+  g_zy.sock=sv[0];
+  struct zygote_reply r;
+  int got;
+  do got=zy_read(&r,60000); while(got>0 && r.type!='R');
+  if(got<=0) {
+    kill(g_zy.pid,SIGKILL);
+    waitpid(g_zy.pid,NULL,0);
+    zy_disable();
+    return false;
+  }
+  return true;
+}
+/* Fork a host from the zygote.  `argv`/`env` are NULL-terminated; `control` is the child's descriptor 3. */
+static int zy_spawn(const char *exe,char *const *argv,char *const *env,int control,pid_t *pid)
+{
+  pthread_mutex_lock(&g_zy.lock);
+  int rc=ENOTSUP;
+  char *buffer=NULL;
+  if(!zy_ensure(exe))goto out;
+  size_t argc=0,envc=0,size=12;
+  while(argv[argc])size+=strlen(argv[argc++])+1;
+  while(env[envc])size+=strlen(env[envc++])+1;
+  buffer=malloc(size);
+  if(!buffer) {
+    rc=ENOMEM;
+    goto out;
+  }
+  uint32_t counts[3]={(uint32_t)(size-4),(uint32_t)argc,(uint32_t)envc};   /* length of what follows, then counts */
+  memcpy(buffer,counts,12);
+  char *at=buffer+12;
+  for(size_t i=0; i<argc+envc; ++i) {
+    const char *text=i<argc ? argv[i] : env[i-argc];
+    size_t len=strlen(text)+1;
+    memcpy(at,text,len);
+    at+=len;
+  }
+  char control_buffer[CMSG_SPACE(sizeof(int))];
+  memset(control_buffer,0,sizeof control_buffer);
+  struct iovec iov={buffer,size};
+  struct msghdr msg={0};
+  msg.msg_iov=&iov;
+  msg.msg_iovlen=1;
+  msg.msg_control=control_buffer;
+  msg.msg_controllen=sizeof control_buffer;
+  struct cmsghdr *c=CMSG_FIRSTHDR(&msg);
+  c->cmsg_level=SOL_SOCKET;
+  c->cmsg_type=SCM_RIGHTS;
+  c->cmsg_len=CMSG_LEN(sizeof control);
+  memcpy(CMSG_DATA(c),&control,sizeof control);
+  /* The descriptor travels with the first byte; the rest of a long request follows as plain data. */
+  ssize_t sent;
+  size_t done=0;
+  do sent=sendmsg(g_zy.sock,&msg,MSG_NOSIGNAL); while(sent<0 && errno==EINTR);
+  while(sent>0 && (done+=(size_t)sent)<size) {
+    do sent=send(g_zy.sock,buffer+done,size-done,MSG_NOSIGNAL); while(sent<0 && errno==EINTR);
+  }
+  if(sent<=0) {
+    zy_disable();
+    goto out;
+  }
+  struct zygote_reply r;
+  int got;
+  do {
+    got=zy_read(&r,10000);
+    if(got>0 && r.type=='X')zy_note_exit((pid_t)r.a,r.b);
+  } while(got>0 && r.type!='P');
+  if(got<=0) {
+    zy_disable();
+    goto out;
+  }
+  if(r.a<0) {
+    rc=-r.a;
+    goto out;
+  }
+  *pid=(pid_t)r.a;
+  rc=0;
+out:
+  free(buffer);
+  pthread_mutex_unlock(&g_zy.lock);
   return rc;
+}
+/* The exit status of a zygote child once reported; false while it runs. */
+static bool zy_exit(pid_t pid,int *status)
+{
+  pthread_mutex_lock(&g_zy.lock);
+  zy_drain();
+  bool found=false;
+  for(unsigned i=0; i<g_zy.exit_count; ++i) {
+    if(g_zy.exits[i].pid!=pid)continue;
+    *status=g_zy.exits[i].status;
+    memmove(g_zy.exits+i,g_zy.exits+i+1,(g_zy.exit_count-i-1)*sizeof g_zy.exits[0]);
+    --g_zy.exit_count;
+    found=true;
+    break;
+  }
+  /* A zygote that is gone reports nothing more; its children are then judged by whether they still exist. */
+  if(!found && g_zy.sock<0 && kill(pid,0)<0 && errno==ESRCH) {
+    *status=0;
+    found=true;
+  }
+  pthread_mutex_unlock(&g_zy.lock);
+  return found;
 }
 
 static int spawn_child(struct luna_process_pool *pool,const char *name,struct child **out)
@@ -1497,22 +1638,6 @@ static int spawn_child(struct luna_process_pool *pool,const char *name,struct ch
     free(child->name);
     free(child);
     return -e;
-  }
-  if (pool->runtime && pool->host_apk) {
-    int error = resident_start(pool, child, fds);
-    if (error) {
-      if (fds[0] >= 0) close(fds[0]);
-      close(fds[1]);
-      free(child->name);
-      free(child);
-      return -error;
-    }
-    child->guest_pid = pool->next_pid;
-    pool->next_pid += PID_STRIDE;
-    child->next = pool->children;
-    pool->children = child;
-    *out = child;
-    return 0;
   }
   /* dup2's source must survive replacement of the protocol's fixed fd 3. */
   int source=fcntl(fds[1],F_DUPFD_CLOEXEC,4);
@@ -1554,7 +1679,16 @@ static int spawn_child(struct luna_process_pool *pool,const char *name,struct ch
   char *module_args[]= {pool->executable,pool->mode,"3",NULL};
   char *host_args[]= {pool->executable,"--service-host","--profile",(char *)profile,pool->host_apk,NULL};
   char **args=pool->host_apk ? host_args : module_args;
-  if(!rc)rc=posix_spawn(&child->host_pid,pool->executable,&actions,NULL,args,env);
+  /* A host's architecture is only known once its APK is read, so every host may start from the zygote (an
+   * arm32 one re-executes itself); a module process names its architecture. */
+  if(!rc && env && (pool->host_apk || strstr(pool->mode,"arm64"))) {
+    pid_t forked=0;
+    if(zy_spawn(pool->executable,args,env,source,&forked)==0) {
+      child->host_pid=forked;
+      child->zygoted=true;
+    }
+  }
+  if(!rc && !child->zygoted)rc=posix_spawn(&child->host_pid,pool->executable,&actions,NULL,args,env);
   if(initialized)posix_spawn_file_actions_destroy(&actions);
   environment_free(env);
   close(source);
@@ -1571,7 +1705,7 @@ static int spawn_child(struct luna_process_pool *pool,const char *name,struct ch
   if(!child->channel) {
     int e=errno;
     kill(child->host_pid,SIGKILL);
-    while(waitpid(child->host_pid,NULL,0)<0 && errno==EINTR) {}
+    if(!child->zygoted)while(waitpid(child->host_pid,NULL,0)<0 && errno==EINTR) {}
     free(child->name);
     free(child);
     return -e;
@@ -1664,11 +1798,11 @@ static void child_poll(struct child *child)
     child->status=GetExitCodeProcess(child->handle,&code) ? (int)code : -EIO;
   }
 #else
-  if (child->resident) {
-    void *result = NULL;
-    if (!pthread_tryjoin_np(child->thread, &result)) {
-      child->dead = true;
-      child->status = ((int)(intptr_t)result & 255) << 8;
+  if(child->zygoted) {
+    int zstatus=0;
+    if(zy_exit(child->host_pid,&zstatus)) {
+      child->dead=true;
+      child->status=zstatus;
     }
     return;
   }
@@ -1990,7 +2124,7 @@ void luna_process_pool_close(struct luna_process_pool *pool)
 #ifdef _WIN32
   if(pool->job)CloseHandle(pool->job);
 #else
-  for(struct child *c=pool->children; c; c=c->next)if(!c->resident)kill(c->host_pid,SIGTERM);
+  for(struct child *c=pool->children; c; c=c->next)kill(c->host_pid,SIGTERM);
   for(unsigned i=0; i<20 && pool->children; ++i) {
     reap(pool);
     if(pool->children)usleep(10000);
@@ -2003,13 +2137,11 @@ void luna_process_pool_close(struct luna_process_pool *pool)
     WaitForSingleObject(c->handle,2000);
     CloseHandle(c->handle);
 #else
-    /* A resident shares the host address space. Its engine workers must
-     * finish before static destruction, even when VM teardown is slow. */
-    if (c->resident) pthread_join(c->thread,NULL);
-    else {
-      kill(c->host_pid,SIGKILL);
-      while(waitpid(c->host_pid,NULL,0)<0 && errno==EINTR) {}
-    }
+    kill(c->host_pid,SIGKILL);
+    if(c->zygoted) {
+      int zstatus;
+      for(unsigned i=0; i<100 && !zy_exit(c->host_pid,&zstatus); ++i)usleep(10000);
+    } else while(waitpid(c->host_pid,NULL,0)<0 && errno==EINTR) {}
 #endif
     free(c->name);
     free(c);

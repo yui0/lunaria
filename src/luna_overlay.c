@@ -46,6 +46,7 @@
 #include <EGL/egl.h>
 #include <GLES2/gl2.h>
 #include <stdio.h>
+#include "lib/luna_rgb.h"
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -311,19 +312,29 @@ bool luna_overlay_image_rgba(const char *key,int width,int height,const uint8_t 
   for(int y=0; y<height; ++y) memcpy(rgba+row*(size_t)(height-1-y),rgba_top_down+row*(size_t)y,row);
   return overlay_queue_image(key,width,height,rgba);
 }
-bool luna_overlay_image_argb(const char *key,int width,int height,const uint32_t *pixels)
+static void overlay_convert_argb(unsigned char *rgba,const uint32_t *pixels,int width,int height,
+                                 int x0,int y0,int x1,int y1)
 {
-  if(width<=0 || height<=0 || !pixels || (size_t)width>SIZE_MAX/4/(size_t)height) return false;
-  unsigned char *rgba=malloc((size_t)width*height*4);
-  if(!rgba) return false;
-  for(int y=0; y<height; ++y) for(int x=0; x<width; ++x) {
-      uint32_t p=pixels[(size_t)y*width+x];
-      unsigned char *q=rgba+4*((size_t)(height-1-y)*width+x);
+  for(int y=y0; y<y1; ++y) {
+    const uint32_t *src=pixels+(size_t)y*width;
+    unsigned char *row=rgba+4*(size_t)(height-1-y)*width;
+    for(int x=x0; x<x1; ++x) {
+      uint32_t p=src[x];
+      unsigned char *q=row+4*(size_t)x;
       q[0]=(unsigned char)(p>>16);
       q[1]=(unsigned char)(p>>8);
       q[2]=(unsigned char)p;
       q[3]=(unsigned char)(p>>24);
     }
+  }
+}
+
+bool luna_overlay_image_argb(const char *key,int width,int height,const uint32_t *pixels)
+{
+  if(width<=0 || height<=0 || !pixels || (size_t)width>SIZE_MAX/4/(size_t)height) return false;
+  unsigned char *rgba=malloc((size_t)width*height*4);
+  if(!rgba) return false;
+  overlay_convert_argb(rgba,pixels,width,height,0,0,width,height);
   return overlay_queue_image(key,width,height,rgba);
 }
 /* Source lifetime is serialized with acquisition, separately from the document
@@ -496,8 +507,8 @@ static void overlay_restore_images(void)
 /* The picture under `key` changed only inside x0..x1, y0..y1 (rows from the top,
  * as `pixels` has them).  Only that part is converted and uploaded -- a
  * screen-sized raster repainted in a corner used to be converted and sent whole
- * every frame.  Falls back to the whole picture when there is no earlier copy of
- * the same size to patch, or a whole-picture upload is still waiting. */
+ * every frame.  Falls back to the whole picture when neither the queue nor the store
+ * has a matching picture to patch. */
 bool luna_overlay_image_argb_rect(const char *key,int width,int height,const uint32_t *pixels,
                                   int x0,int y0,int x1,int y1)
 {
@@ -508,22 +519,24 @@ bool luna_overlay_image_argb_rect(const char *key,int width,int height,const uin
   if(y1>height) y1=height;
   if(x1<=x0 || y1<=y0) return true;
   pthread_mutex_lock(&g_doc_lock);
-  struct overlay_image_store *st=g_image_store;
-  while(st && strcmp(st->key,key)) st=st->next;
   struct overlay_image_update *pending=g_image_updates;
   while(pending && strcmp(pending->key,key)) pending=pending->next;
-  if(!st || !st->rgba || st->width!=width || st->height!=height || (pending && !pending->refresh)) {
+  /* A queued replacement supersedes the store, even when it is a deletion. */
+  if(pending && !pending->refresh) {
+    bool patch=pending->rgba && pending->width==width && pending->height==height;
+    if(patch) overlay_convert_argb(pending->rgba,pixels,width,height,x0,y0,x1,y1);
+    pthread_mutex_unlock(&g_doc_lock);
+    if(!patch) return luna_overlay_image_argb(key,width,height,pixels);
+    luna_overlay_wake();
+    return true;
+  }
+  struct overlay_image_store *st=g_image_store;
+  while(st && strcmp(st->key,key)) st=st->next;
+  if(!st || !st->rgba || st->width!=width || st->height!=height) {
     pthread_mutex_unlock(&g_doc_lock);
     return luna_overlay_image_argb(key,width,height,pixels);
   }
-  for(int y=y0; y<y1; ++y) for(int x=x0; x<x1; ++x) {
-      uint32_t p=pixels[(size_t)y*width+x];
-      unsigned char *q=st->rgba+4*((size_t)(height-1-y)*width+x);
-      q[0]=(unsigned char)(p>>16);
-      q[1]=(unsigned char)(p>>8);
-      q[2]=(unsigned char)p;
-      q[3]=(unsigned char)(p>>24);
-    }
+  overlay_convert_argb(st->rgba,pixels,width,height,x0,y0,x1,y1);
   const int sy0=height-y1,sy1=height-y0;       /* the stored picture is upside down */
   if(!pending) {
     pending=calloc(1,sizeof *pending);
@@ -718,16 +731,7 @@ static void overlay_maybe_dump_boot(int w, int h, bool status_only)
   glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, px);
   char path[512];
   snprintf(path, sizeof path, "%s/boot_%04d.ppm", dir, frame_no++);
-  FILE *f = fopen(path, "wb");
-  if (f) {
-    fprintf(f, "P6\n%d %d\n255\n", w, h);
-    for (int y = h - 1; y >= 0; --y)
-      for (int x = 0; x < w; ++x) {
-        unsigned char *p = px + ((size_t)y * (size_t)w + (size_t)x) * 4u;
-        fwrite(p, 1, 3, f);
-      }
-    fclose(f);
-  }
+  luna_ppm_save_in_place(path, w, h, px, true);
   free(px);
 }
 

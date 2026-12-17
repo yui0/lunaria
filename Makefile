@@ -722,8 +722,13 @@ opensles-queue-test32: lunaria test/libslqueuetest32.so
 	@rg -q 'RESULT PASS' .slqueuetest32.out && ! rg -q 'slqueuetest.*FAIL|NoExecuteFault' .slqueuetest32.out
 
 .PHONY: opensles-queue-test
-opensles-queue-test: lunaria test/libslqueuetest.so
-	LD_LIBRARY_PATH="$(CURDIR):$(CURDIR)/runtime" LUNARIA_ALSA_DEVICE=null LUNARIA_MAX_FRAMES=120 ./lunaria test/libslqueuetest.so > .slqueuetest.out 2>&1
+$(BUILD_DIR)/opensles64/libmain.so: test/libslqueuetest.so
+	mkdir -p $(@D)
+	cp $< $@
+
+opensles-queue-test: lunaria $(BUILD_DIR)/opensles64/libmain.so $(BUILD_DIR)/native-activity/classes.dex
+	ANDROID_PACKAGE_CODE_PATH="$(BUILD_DIR)/native-activity" ANDROID_LAUNCH_ACTIVITY=test.NativeActivityFixture \
+	    LD_LIBRARY_PATH="$(CURDIR):$(CURDIR)/runtime" LUNARIA_ALSA_DEVICE=null LUNARIA_MAX_FRAMES=120 ./lunaria $(BUILD_DIR)/opensles64/libmain.so > .slqueuetest.out 2>&1
 	@rg 'slqueuetest' .slqueuetest.out
 	@rg -q 'RESULT PASS' .slqueuetest.out && ! rg -q 'slqueuetest.*FAIL|NoExecuteFault' .slqueuetest.out
 
@@ -764,7 +769,7 @@ $(BUILD_DIR)/luna_vulkan.o: src/luna_vulkan.c src/luna_vulkan_cmds.h src/arm_exe
 
 # loader.o: compiled as C11 (arm_exec.h is C-compatible)
 $(BUILD_DIR)/loader.o: | $(BUILD_DIR)
-$(BUILD_DIR)/loader.o: src/loader.c src/lunaria_os.h src/arm_exec.h src/arm.h src/jvm/jvm.h src/jvm/jni.h
+$(BUILD_DIR)/loader.o: src/loader.c src/lunaria_os.h src/arm_exec.h src/arm.h src/jvm/jvm.h src/jvm/jni.h src/luna_vm.h
 	$(CC) $(CFLAGS) $(CPPFLAGS) -D_GNU_SOURCE -c src/loader.c -o $@
 
 # luna_overlay.o: the emulator's own UI surface, backed by luna-ui.  Built with
@@ -772,7 +777,7 @@ $(BUILD_DIR)/loader.o: src/loader.c src/lunaria_os.h src/arm_exec.h src/arm.h sr
 # library from another tree, and its diagnostics are not this build's to fix.
 LUNA_UI_DIR ?= src/luna-ui
 $(BUILD_DIR)/luna_overlay.o: | $(BUILD_DIR)
-$(BUILD_DIR)/luna_overlay.o: src/luna_overlay.c src/luna_boot.h src/lunaria_os.h src/arm_exec.h src/dvm/dvm.h $(LUNA_UI_DIR)/luna-ui.h $(LUNA_UI_DIR)/luna-window.h
+$(BUILD_DIR)/luna_overlay.o: src/luna_overlay.c src/lib/luna_rgb.h src/luna_boot.h src/lunaria_os.h src/arm_exec.h src/dvm/dvm.h $(LUNA_UI_DIR)/luna-ui.h $(LUNA_UI_DIR)/luna-window.h
 	$(CC) -std=c11 $(OPTFLAGS) -fPIC $(CPPFLAGS) -I$(LUNA_UI_DIR) -D_GNU_SOURCE \
 	    -Wno-unused-function -Wno-unused-variable -Wno-sign-compare \
 	    -c src/luna_overlay.c -o $@
@@ -794,7 +799,7 @@ $(BUILD_DIR)/loader.o: src/luna_boot.h
 # The window's compositor (luna_boot.h): in libjvm.so beside the
 # overlay it draws, so both sides reach one instance of it.
 $(BUILD_DIR)/luna_compositor.o: | $(BUILD_DIR)
-$(BUILD_DIR)/luna_compositor.o: src/luna_compositor.c src/luna_boot.h
+$(BUILD_DIR)/luna_compositor.o: src/luna_compositor.c src/lib/luna_rgb.h src/luna_boot.h
 	$(CC) -std=c11 $(OPTFLAGS) -fPIC $(CPPFLAGS) -D_GNU_SOURCE -Wall -Wextra \
 	    -c src/luna_compositor.c -o $@
 
@@ -919,7 +924,7 @@ $(BUILD_DIR)/ios_uikit.o: src/ios_uikit.c src/ios_host.h src/ios_objc.h | $(BUIL
 	$(CC) $(CFLAGS) $(CPPFLAGS) $(IOS_PLIST_DATE_FLAGS) $(IOS_PLIST_COMPAT_FLAGS) $(IOS_CPPFLAGS) -c $< -o $@
 $(BUILD_DIR)/ios_cxx.o: src/ios_cxx.c src/ios_host.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(CPPFLAGS) -c $< -o $@
-$(BUILD_DIR)/ios_metal_gl.o: src/ios_metal_gl.c src/lunaria_os.h src/ios_metal.h | $(BUILD_DIR)
+$(BUILD_DIR)/ios_metal_gl.o: src/ios_metal_gl.c src/lib/luna_rgb.h src/lunaria_os.h src/ios_metal.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(CPPFLAGS) -c $< -o $@
 $(BUILD_DIR)/ios_macho.o: src/ios_metal.h
 $(BUILD_DIR)/ios_host.o: src/ios_objc.h
@@ -937,28 +942,6 @@ $(IOS_METAL): src/ios_metal.c src/ios_metal.h | $(BUILD_DIR)
 host-all: $(IOS_METAL)
 endif
 LUNARIA_OBJECTS = $(IOS_OBJ) $(BUILD_DIR)/apk.o $(BUILD_DIR)/loader.o $(BUILD_DIR)/arm_exec.o $(BUILD_DIR)/luna_vulkan.o $(BUILD_DIR)/luna_media_codec.o $(BUILD_DIR)/luna_qfkey.o $(BUILD_DIR)/binary128.o $(BUILD_DIR)/linker64.o $(BUILD_DIR)/arm.o $(BUILD_DIR)/luna_host.o $(LUNA_OS_OBJ) $(LUNA_FNM_OBJ)
-ifeq ($(LUNA_OS_NAME),Linux)
-# A resident Android process has a private link map. Reuse the executable's
-# PIC objects and its Java runtime, omitting the host launcher and iOS.
-DYNARMIC_BUILD ?= $(BUILD_DIR)/dynarmic-pic
-DYNARMIC_CMAKE_FLAGS += -DCMAKE_POSITION_INDEPENDENT_CODE=ON
-COMPONENT_OBJS = $(filter-out $(IOS_OBJ) $(BUILD_DIR)/loader.o,$(LUNARIA_OBJECTS))
-COMPONENT_C_OBJS = $(addprefix $(BUILD_DIR)/,apk.o arm.o luna_vulkan.o luna_media_codec.o luna_qfkey.o lunaria_os.o lunaria_file.o luna_fnmatch.o)
-$(COMPONENT_C_OBJS): private CFLAGS += -fPIC
-$(COMPONENT_C_OBJS): Makefile
-$(BUILD_DIR)/component_loader.o: src/loader.c src/lunaria_os.h src/arm_exec.h src/arm.h src/jvm/jvm.h src/jvm/jni.h src/luna_boot.h | $(BUILD_DIR)
-	$(CC) $(CFLAGS) $(CPPFLAGS) -fPIC -D_GNU_SOURCE -DLUNARIA_COMPONENT -c $< -o $@
-libs += runtime/liblunaria_component.so
-$(BUILD_DIR)/component_env.o: src/component_env.c | $(BUILD_DIR)
-	$(CC) $(CFLAGS) -fPIC -D_GNU_SOURCE -c $< -o $@
-runtime/liblunaria_component.so: $(COMPONENT_OBJS) $(BUILD_DIR)/component_loader.o $(BUILD_DIR)/component_env.o $(HOST_LINK_ALIASES) $(JVM_INPUTS) $(JVM_UI) src/component.map
-	$(CXX) -shared -s -Wl,-z,defs,-Bsymbolic,--version-script=src/component.map \
-	    -Wl,--wrap=getenv,--wrap=setenv,--wrap=unsetenv,--wrap=luna_os_library_symbol $(LUNARIA_LIBDIRS) $(LDFLAGS) \
-	    $(COMPONENT_OBJS) $(BUILD_DIR)/component_loader.o $(DYNARMIC_LIBS) \
-	    $(BUILD_DIR)/component_env.o $(JVM_INPUTS) $(JVM_UI) $(HOST_DL_LIBS) -lpthread $(HOST_WINDOW_LIBS) $(HOST_GL_LIBS) \
-	    $(HOST_Z_LIBS) $(HOST_CRYPTO_LIBS) $(HOST_CHARSET_LIBS) $(HOST_AUDIO_LIBS) $(HOST_NATIVE_LIBS) -o $@.tmp
-	mv -f $@.tmp $@
-endif
 ifneq (,$(filter src/lunaria_windows.c,$(LUNA_OS_SRC)))
 WINDOWS_STUBS = ANDROID LOG OPENSLES MEDIANDK
 WINDOWS_STUB_OBJECTS = $(addprefix $(BUILD_DIR)/stub_,$(addsuffix .o,$(WINDOWS_STUBS)))
@@ -1105,9 +1088,9 @@ DVM_TEST_SAN ?= -fsanitize=address,undefined
 apk-signers-test: $(BUILD_DIR)/test_apk_signers
 	$(BUILD_DIR)/test_apk_signers
 
-$(BUILD_DIR)/test_apk_signers: test/apk_signers_test.c test/apk_signers_fixture.h src/dvm/apk_signers.c src/dvm/dvm.h src/lunaria_os.h | $(BUILD_DIR)
+$(BUILD_DIR)/test_apk_signers: test/apk_signers_test.c test/apk_signers_fixture.h src/dvm/apk_signers.c src/dvm/dvm.h src/lunaria_os.h src/lunaria_file.c src/lunaria_file.h | $(BUILD_DIR)
 	$(CC) -std=c11 -D_GNU_SOURCE -O1 -g -Wall -Wextra -Isrc $(DVM_TEST_SAN) \
-	    test/apk_signers_test.c src/dvm/apk_signers.c $(HOST_CRYPTO_LIBS) -o $@
+	    test/apk_signers_test.c src/dvm/apk_signers.c src/lunaria_file.c $(HOST_CRYPTO_LIBS) -lpthread -lz -o $@
 .PHONY: dex-reader-test
 dex-reader-test: $(BUILD_DIR)/test_dex_reader test/dvm_test.dex
 	$(BUILD_DIR)/test_dex_reader test/dvm_test.dex
@@ -1307,7 +1290,7 @@ native-surface-queue-test: test/test_dvm
 $(BUILD_DIR)/overlay_image_source_test: test/overlay_image_source_test.c src/luna_overlay.c src/luna_boot.h | $(BUILD_DIR)
 	$(CC) -std=c11 -D_GNU_SOURCE -O0 -g $(CPPFLAGS) -Isrc -Isrc/luna-ui \
 	    -ffunction-sections -fdata-sections $(DVM_TEST_SAN) \
-	    test/overlay_image_source_test.c src/luna_overlay.c -Wl,--gc-sections -pthread -lm -o $@
+	    test/overlay_image_source_test.c -Wl,--gc-sections -pthread -lm -o $@
 
 overlay-image-source-test: $(BUILD_DIR)/overlay_image_source_test
 	$(BUILD_DIR)/overlay_image_source_test
@@ -2530,9 +2513,6 @@ os-event-test: test/test_os_event
 # binary.  This has to sit below the DYNARMIC_LIBS definition — make expands
 # prerequisites as it reads the rule.
 $(LUNARIA_BIN): $(DYNARMIC_LIBS)
-ifeq ($(LUNA_OS_NAME),Linux)
-runtime/liblunaria_component.so: $(DYNARMIC_LIBS)
-endif
 
 dynarmic-build: $(DYNARMIC_LIB)
 

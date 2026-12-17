@@ -1,4 +1,0 @@
-{
-  global: luna_component_main; android_*; java_*; com_*; jnienv_*; jvm_*;
-  local: *;
-};

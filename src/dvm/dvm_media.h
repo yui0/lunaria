@@ -285,6 +285,8 @@ void luna_at_play(struct luna_audio_track *track, int playing);
 void luna_at_flush(struct luna_audio_track *track);
 void luna_at_volume(struct luna_audio_track *track, float volume);
 unsigned luna_at_write(struct luna_audio_track *track, const int16_t *pcm, unsigned frames);
+/* Takes ownership and clears *pcm only when the entire write fits. */
+unsigned luna_at_write_owned(struct luna_audio_track *track, int16_t **pcm, unsigned frames);
 void luna_at_wait_space(struct luna_audio_track *track);
 unsigned luna_at_space(struct luna_audio_track *track);
 unsigned luna_at_write_ahead(struct luna_audio_track *track, const int16_t *pcm, unsigned frames, uint64_t *drain_ns);

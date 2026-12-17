@@ -74,6 +74,7 @@ int luna_uc_type(int32_t cp)
 }
 static int combining(uint32_t cp)
 {
+  if (cp < 0x300) return 0;  /* First combining mark is U+0300. */
   const struct uc_range *r = property((int32_t)cp);
   return r ? r->ccc : 0;
 }
@@ -161,11 +162,34 @@ static uint32_t case_above_mark(const uint16_t *text, size_t length, size_t at)
 uint16_t *luna_uc_lower_utf16(const uint16_t *text, size_t length, const char *locale, size_t *size)
 {
   if (length > SIZE_MAX / sizeof(uint16_t) / 3u) return NULL;
-  uint16_t *result = malloc((length ? length * 3u : 1u) * sizeof *result);
-  if (!result) return NULL;
   size_t lang = locale ? strcspn(locale, "-_") : 0;
   bool turkic = lang == 2 && (!strncmp(locale, "tr", 2) || !strncmp(locale, "az", 2));
   bool lithuanian = lang == 2 && !strncmp(locale, "lt", 2);
+  /* Only final sigma needs preceding case context. Dotted I expands
+   * outside Turkic locales, and Lithuanian accents can add two units. */
+  bool sigma = false, ascii = true;
+  size_t capacity = length;
+  for (size_t i = 0; i < length; ++i) {
+    ascii &= text[i] < 128;
+    sigma |= text[i] == 0x03a3;
+    if (!turkic && text[i] == 0x0130) ++capacity;
+    if (lithuanian) {
+      switch (text[i]) {
+      case 'I': case 'J': case 0x012e: ++capacity; break;
+      case 0x00cc: case 0x00cd: case 0x0128: capacity += 2; break;
+      }
+    }
+  }
+  uint16_t *result = malloc((capacity ? capacity : 1) * sizeof *result);
+  if (!result) return NULL;
+  if (ascii && !turkic) {
+    for (size_t i = 0; i < length; ++i) {
+      uint16_t c = text[i];
+      result[i] = c >= 'A' && c <= 'Z' ? c + 32 : c;
+    }
+    *size = length;
+    return result;
+  }
   bool after_cased = false, after_i = false;
   size_t out = 0;
   for (size_t at = 0; at < length;) {
@@ -197,6 +221,7 @@ uint16_t *luna_uc_lower_utf16(const uint16_t *text, size_t length, const char *l
       }
       result[out++] = (uint16_t)lower;
     }
+    if (!sigma && !turkic) continue;
     const struct uc_range *r = property((int32_t)cp);
     if (!r || !(r->flags & UC_CASE_IGNORABLE)) after_cased = case_is_cased(r);
     if (turkic) {
@@ -252,7 +277,39 @@ static size_t tag_write(char *dest, size_t pos, struct uc_subtag sub, bool upper
   return pos;
 }
 
-static const char *const tag_keys = "0123456789abcdefghijklmnopqrstuvwxyz";
+/* Extension keys sort as digits then letters. Private use always comes last.
+ * Keep only the first span for each key, and only allocate this stack frame
+ * for tags with extensions. */
+static const char *tag_extensions(char *dest, size_t *pos, struct uc_subtag sub)
+{
+  enum { PRIVATE_INDEX = 36 };
+  struct { const char *text; size_t size; } spans[PRIVATE_INDEX + 1] = {0};
+  while (sub.size == 1 && sub.alnum) {
+    const char *start = sub.text;
+    unsigned key = tag_lower((unsigned char)*start);
+    bool private_use = key == 'x';
+    if (!private_use && !*pos) return start;
+    unsigned index = private_use ? PRIVATE_INDEX : key <= '9' ? key - '0' : key - 'a' + 10;
+    const char *finish = start;
+    sub = tag_next(sub);
+    while (sub.size >= (private_use ? 1u : 2u) && sub.size <= 8 && sub.alnum) {
+      finish = sub.text + sub.size;
+      sub = tag_next(sub);
+    }
+    if (finish == start) return start;
+    if (!spans[index].text) {
+      spans[index].text = start;
+      spans[index].size = (size_t)(finish - start);
+    }
+  }
+  for (unsigned i = 0; i <= PRIVATE_INDEX; ++i) {
+    if (!spans[i].text) continue;
+    if (i == PRIVATE_INDEX && *pos == 3 && !memcmp(dest, "und", 3)) *pos = 0;
+    struct uc_subtag part = { .text = spans[i].text, .size = spans[i].size };
+    *pos = tag_write(dest, *pos, part, false, false);
+  }
+  return sub.text;
+}
 
 char *luna_uc_language_tag(const char *tag, size_t *error)
 {
@@ -271,25 +328,31 @@ char *luna_uc_language_tag(const char *tag, size_t *error)
   };
   *error = SIZE_MAX;
   if (!*tag) return strdup("und");
-  const size_t len = strlen(tag);
-  if (len > SIZE_MAX - 16) return NULL;
-  char *canonical = malloc(len + 16);
-  if (!canonical) return NULL;
+  size_t len = strlen(tag);
   const char *input = tag;
   char *expanded = NULL;
-  for (size_t i = 0; i < COUNT(legacy); ++i) {
-    const size_t n = strlen(legacy[i].tag);
+  unsigned char initial = tag_lower((unsigned char)*tag);
+  for (size_t i = 0; len >= 5 && i < COUNT(legacy); ++i) {
+    if (legacy[i].tag[0] != initial) continue;
+    size_t n = strlen(legacy[i].tag);
     if (len < n || (tag[n] && tag[n] != '-') ||
         strncasecmp(tag, legacy[i].tag, n)) continue;
-    expanded = malloc(len + 16);
-    if (!expanded) { free(canonical); return NULL; }
-    snprintf(expanded, len + 16, "%s%s", legacy[i].preferred, tag + n);
+    size_t prefix = strlen(legacy[i].preferred);
+    if (len - n >= SIZE_MAX - prefix) return NULL;
+    expanded = malloc((len - n) + prefix + 1);
+    if (!expanded) return NULL;
+    memcpy(expanded, legacy[i].preferred, prefix);
+    memcpy(expanded + prefix, tag + n, len - n + 1);
+    len = len - n + prefix;
     input = expanded;
     break;
   }
-  const char *end = input + strlen(input);
+  char *canonical = malloc(len + 1);
+  if (!canonical) {
+    free(expanded);
+    return NULL;
+  }
   struct uc_subtag sub = tag_scan(input);
-  struct uc_subtag extensions[36] = {{0}}, private_use = {0};
   size_t pos = 0;
   if (sub.alpha && sub.size >= 2 && sub.size <= 8) {
     struct uc_subtag language = sub;
@@ -331,53 +394,19 @@ char *luna_uc_language_tag(const char *tag, size_t *error)
       if (!duplicate) pos = tag_write(canonical, pos, sub, false, false);
       sub = tag_next(sub);
     }
-    while (sub.size == 1 && sub.alnum && tag_lower((unsigned char)*sub.text) != 'x') {
-      const char *start = sub.text;
-      size_t index = (size_t)(strchr(tag_keys, tag_lower((unsigned char)*start)) - tag_keys);
-      sub = tag_next(sub);
-      if (sub.size < 2 || sub.size > 8 || !sub.alnum) {
-        sub.text = start;
-        goto invalid;
-      }
-      const char *finish;
-      do {
-        finish = sub.text + sub.size;
-        sub = tag_next(sub);
-      } while (sub.size >= 2 && sub.size <= 8 && sub.alnum);
-      if (!extensions[index].size)
-        extensions[index] = (struct uc_subtag){.text = start, .size = (size_t)(finish - start)};
-    }
   }
-  if (sub.size == 1 && tag_lower((unsigned char)*sub.text) == 'x') {
-    const char *start = sub.text;
-    sub = tag_next(sub);
-    if (!sub.size || sub.size > 8 || !sub.alnum) {
-      sub.text = start;
-      goto invalid;
-    }
-    const char *finish;
-    do {
-      finish = sub.text + sub.size;
-      sub = tag_next(sub);
-    } while (sub.size && sub.size <= 8 && sub.alnum);
-    private_use = (struct uc_subtag){.text = start, .size = (size_t)(finish - start)};
+  const char *rest = sub.text;
+  if (sub.size == 1 && sub.alnum)
+    rest = tag_extensions(canonical, &pos, sub);
+  if (*rest || input[len - 1] == '-') {
+    *error = expanded ? 0 : (size_t)(rest - input);
+    free(canonical);
+    canonical = NULL;
+  } else {
+    canonical[pos] = 0;
   }
-  if (sub.text != end || end[-1] == '-') goto invalid;
-  for (size_t i = 0; i < COUNT(extensions); ++i)
-    if (extensions[i].size) pos = tag_write(canonical, pos, extensions[i], false, false);
-  if (private_use.size) {
-    if (pos == 3 && !memcmp(canonical, "und", 3)) pos = 0;
-    pos = tag_write(canonical, pos, private_use, false, false);
-  }
-  canonical[pos] = 0;
   free(expanded);
   return canonical;
-
-invalid:
-  *error = expanded ? 0 : (size_t)(sub.text - input);
-  free(expanded);
-  free(canonical);
-  return NULL;
 }
 
 bool luna_uc_property(int32_t cp, int p)
@@ -470,45 +499,11 @@ static bool push(struct points *v, uint32_t cp)
   v->p[v->n++] = cp;
   return true;
 }
-static bool decode(const char *s, struct points *v)
+/* Each scalar occupies four bytes and emits at most four UTF-8 bytes.
+ * Consume the array in place without overwriting the next scalar. */
+static char *take_utf8(struct points *v)
 {
-  const unsigned char *p = (const unsigned char *)s;
-  while (*p) {
-    uint32_t cp = *p++;
-    unsigned n = 0;
-    uint32_t min = 0;
-    if (cp >= 0xc2 && cp <= 0xdf) {
-      cp &= 31;
-      n = 1;
-      min = 0x80;
-    } else if (cp >= 0xe0 && cp <= 0xef) {
-      cp &= 15;
-      n = 2;
-      min = 0x800;
-    } else if (cp >= 0xf0 && cp <= 0xf4) {
-      cp &= 7;
-      n = 3;
-      min = 0x10000;
-    } else if (cp >= 0x80)
-      return false;
-    for (unsigned k = 0; k < n; k++) {
-      if ((*p & 0xc0) != 0x80)
-        return false;
-      cp = (cp << 6) | (*p++ & 63);
-    }
-    /* WTF-8 lone surrogates are preserved for Java strings. */
-    if (cp < min || cp > 0x10ffff || !push(v, cp))
-      return false;
-  }
-  return true;
-}
-static char *encode(const struct points *v)
-{
-  if (v->n > (SIZE_MAX - 1) / 4)
-    return NULL;
-  char *s = malloc(v->n * 4 + 1);
-  if (!s)
-    return NULL;
+  char *s = (char *)v->p;
   size_t w = 0;
   for (size_t i = 0; i < v->n; i++) {
     uint32_t cp = v->p[i];
@@ -528,8 +523,11 @@ static char *encode(const struct points *v)
       s[w++] = (char)(0x80 | (cp & 63));
     }
   }
-  s[w] = 0;
-  return s;
+  *v = (struct points){0};
+  char *result = realloc(s, w + 1);
+  if (result) result[w] = 0;
+  else free(s);
+  return result;
 }
 static unsigned prep_flags(uint32_t cp)
 {
@@ -545,6 +543,7 @@ static unsigned prep_flags(uint32_t cp)
 }
 static bool decompose(struct points *v, uint32_t cp, bool compat, bool legacy)
 {
+  if (cp < 128) return push(v, cp);
   if (legacy) {
     if (prep_flags(cp) & 1)
       return push(v, cp);
@@ -579,6 +578,37 @@ static bool decompose(struct points *v, uint32_t cp, bool compat, bool legacy)
   }
   return push(v, cp);
 }
+static int32_t next_utf8(const char **cursor)
+{
+  const unsigned char *p = (const unsigned char *)*cursor;
+  uint32_t cp = *p++;
+  unsigned n = 0;
+  uint32_t min = 0;
+  if (cp >= 0xc2 && cp <= 0xdf) {
+    cp &= 31;
+    n = 1;
+    min = 0x80;
+  } else if (cp >= 0xe0 && cp <= 0xef) {
+    cp &= 15;
+    n = 2;
+    min = 0x800;
+  } else if (cp >= 0xf0 && cp <= 0xf4) {
+    cp &= 7;
+    n = 3;
+    min = 0x10000;
+  } else if (cp >= 0x80)
+    return -1;
+  for (unsigned k = 0; k < n; k++) {
+    if ((*p & 0xc0) != 0x80)
+      return -1;
+    cp = (cp << 6) | (*p++ & 63);
+  }
+  /* WTF-8 lone surrogates are preserved for Java strings. */
+  if (cp < min || cp > 0x10ffff) return -1;
+  *cursor = (const char *)p;
+  return (int32_t)cp;
+}
+
 int32_t luna_uc_compose(int32_t a, int32_t b)
 {
   if (a >= 0x1100 && a < 0x1113 && b >= 0x1161 && b < 0x1176)
@@ -596,61 +626,58 @@ int32_t luna_uc_compose(int32_t a, int32_t b)
   }
   return lo < COUNT(uc_pairs) && uc_pairs[lo].first == (uint32_t)a && uc_pairs[lo].second == (uint32_t)b ? (int32_t)uc_pairs[lo].composed : -1;
 }
-static bool normalize_points(struct points *v, int form, bool legacy)
+static void order_and_compose(struct points *v, bool compose)
 {
-  struct points d = {0};
-  for (size_t i = 0; i < v->n; i++)
-    if (!decompose(&d, v->p[i], form >= 2, legacy)) {
-      free(d.p);
-      return false;
-    }
-  for (size_t i = 1; i < d.n; i++) {
-    int c = combining(d.p[i]);
+  for (size_t i = 1; i < v->n; i++) {
+    int c = combining(v->p[i]);
     if (!c)
       continue;
-    uint32_t cp = d.p[i];
+    uint32_t cp = v->p[i];
     size_t j = i;
-    while (j && combining(d.p[j - 1]) > c) {
-      d.p[j] = d.p[j - 1];
+    while (j && combining(v->p[j - 1]) > c) {
+      v->p[j] = v->p[j - 1];
       j--;
     }
-    d.p[j] = cp;
+    v->p[j] = cp;
   }
-  if (form == 1 || form == 3) {
+  if (compose) {
     size_t w = 0, start = 0;
     int last = 0;
-    for (size_t i = 0; i < d.n; i++) {
-      uint32_t cp = d.p[i];
+    for (size_t i = 0; i < v->n; i++) {
+      uint32_t cp = v->p[i];
       int c = combining(cp);
-      int32_t composed = w && (!last || last < c) ? luna_uc_compose((int32_t)d.p[start], (int32_t)cp) : -1;
+      /* No composition pair has a second scalar below U+0300. */
+      int32_t composed = w && cp >= 0x300 && (!last || last < c)
+                         ? luna_uc_compose((int32_t)v->p[start], (int32_t)cp) : -1;
       if (composed >= 0)
-        d.p[start] = (uint32_t)composed;
+        v->p[start] = (uint32_t)composed;
       else {
         if (!c)
           start = w;
-        d.p[w++] = cp;
+        v->p[w++] = cp;
         last = c;
       }
     }
-    d.n = w;
+    v->n = w;
   }
-  free(v->p);
-  *v = d;
-  return true;
 }
+
 char *luna_unicode_normalize(const char *s, int form)
 {
-  if (s && form >= 0 && form <= 3) {
-    const unsigned char *p = (const unsigned char *)s;
-    while (*p && *p < 128) p++;
-    if (!*p) return strdup(s);
-  }
+  if (!s || form < 0 || form > 3) return NULL;
+  const unsigned char *p = (const unsigned char *)s;
+  while (*p && *p < 128) ++p;
+  if (!*p) return strdup(s);
   struct points v = {0};
-  char *r = NULL;
-  if (s && form >= 0 && form <= 3 && decode(s, &v) && normalize_points(&v, form, false))
-    r = encode(&v);
-  free(v.p);
-  return r;
+  while (*s) {
+    int32_t cp = next_utf8(&s);
+    if (cp < 0 || !decompose(&v, cp, form >= 2, false)) {
+      free(v.p);
+      return NULL;
+    }
+  }
+  order_and_compose(&v, form == 1 || form == 3);
+  return take_utf8(&v);
 }
 static bool nameprep(struct points *v, unsigned flags)
 {
@@ -668,13 +695,13 @@ static bool nameprep(struct points *v, unsigned flags)
     if (lo < COUNT(prep_maps) && prep_maps[lo].cp == cp) {
       const struct prep_map *m = prep_maps + lo;
       for (unsigned k = 0; k < m->length; k++)
-        if (!push(&d, prep_data[m->offset + k]))
+        if (!decompose(&d, prep_data[m->offset + k], true, true))
           goto fail;
-    } else if (!push(&d, cp))
+    } else if (!decompose(&d, cp, true, true))
       goto fail;
   }
-  if (!normalize_points(&d, 3, true) || !d.n)
-    goto fail;
+  if (!d.n) goto fail;
+  order_and_compose(&d, true);
   bool randal = false, left = false;
   for (size_t i = 0; i < d.n; i++) {
     unsigned f = prep_flags(d.p[i]);
@@ -768,12 +795,11 @@ static char *puny_encode(const struct points *v)
   out[w] = 0;
   return strdup(out);
 }
-static bool puny_decode(const char *s, struct points *v)
+static bool puny_decode(const char *s, size_t len, struct points *v)
 {
-  size_t len = strlen(s), start = 0;
-  const char *dash = strrchr(s, '-');
-  if (dash) {
-    start = (size_t)(dash - s) +1;
+  size_t start = len;
+  while (start && s[start - 1] != '-') --start;
+  if (start) {
     for (size_t k = 0; k < start - 1; k++)
       if ((unsigned char)s[k] >= 128 || !push(v, (unsigned char)s[k]))
         return false;
@@ -807,22 +833,30 @@ static bool puny_decode(const char *s, struct points *v)
   }
   return true;
 }
-static char *label_ascii(const char *label, unsigned flags)
+static bool label_char(unsigned c)
+{
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+         (c >= '0' && c <= '9') || c == '-';
+}
+
+static char *label_ascii(const char *label, const char *end, unsigned flags)
 {
   struct points v = {0};
   char *r = NULL;
   bool nonascii = false;
-  if (!decode(label, &v) || !v.n)
-    goto done;
-  for (size_t i = 0; i < v.n; i++)
-    nonascii |= v.p[i] >= 128;
+  while (label < end) {
+    int32_t cp = next_utf8(&label);
+    if (cp < 0 || !push(&v, cp)) goto done;
+    nonascii |= cp >= 128;
+  }
+  if (!v.n) goto done;
   if (nonascii && !nameprep(&v, flags))
     goto done;
   nonascii = false;
   for (size_t i = 0; i < v.n; i++) {
     uint32_t c = v.p[i];
     nonascii |= c >= 128;
-    if ((flags & 2) && c < 128 && !((c >= 'a' && c <= 'z')||(c>='A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-'))
+    if ((flags & 2) && c < 128 && !label_char(c))
       goto done;
   }
   if ((flags & 2) && (v.p[0] == '-' || v.p[v.n - 1] == '-'))
@@ -832,7 +866,7 @@ static char *label_ascii(const char *label, unsigned flags)
       goto done;
     r = puny_encode(&v);
   } else
-    r = encode(&v);
+    r = take_utf8(&v);
   if (r && (strlen(r) < 1 || strlen(r) > 63)) {
     free(r);
     r = NULL;
@@ -841,92 +875,88 @@ done:
   free(v.p);
   return r;
 }
+/* Only accept an ACE label if encoding it again gives the same name. */
+static char *decode_label(const char *label, size_t len, unsigned flags)
+{
+  struct points v = {0};
+  if (!puny_decode(label + 4, len - 4, &v)) {
+    free(v.p);
+    return NULL;
+  }
+  char *decoded = take_utf8(&v);
+  char *check = decoded ? label_ascii(decoded, decoded + strlen(decoded), flags) : NULL;
+  if (!check || strlen(check) != len || strncasecmp(check, label, len)) {
+    free(decoded);
+    decoded = NULL;
+  }
+  free(check);
+  return decoded;
+}
+
 char *luna_idn_convert(const char *input, unsigned flags, bool ascii)
 {
-  if (!input || flags & ~3u)
-    return NULL;
-  if (!*input)
-    return strdup("");
-  if (!strcmp(input, ".") || !strcmp(input, "\xe3\x80\x82") || !strcmp(input, "\xef\xbc\x8e") || !strcmp(input, "\xef\xbd\xa1"))
-    return strdup(".");
-  struct points all = {0};
-  if (!decode(input, &all)) {
-    free(all.p);
-    return NULL;
-  }
-  for (size_t i = 0; i < all.n; i++)
-    if (all.p[i] == 0x3002 || all.p[i] == 0xff0e || all.p[i] == 0xff61)
-      all.p[i] = '.';
-  char *s = encode(&all);
-  free(all.p);
-  if (!s)
-    return NULL;
-  size_t length = strlen(s);
-  if (length > (SIZE_MAX - 256) / 4) {
-    free(s);
-    return NULL;
-  }
-  size_t cap = length * 4 + 256, w = 0;
+  if (!input || flags & ~3u) return NULL;
+  size_t cap = strlen(input) + 1, used = 0;
   char *out = malloc(cap);
-  if (!out) {
-    free(s);
-    return NULL;
-  }
-  char *p = s;
-  for (;;) {
-    char *dot = strchr(p, '.');
-    if (dot)
-      * dot = 0;
-    char *label = NULL;
-    if (ascii)
-      label = label_ascii(p, flags);
-    else if (strlen(p) > 4 && !strncasecmp(p, "xn--", 4)) {
-      struct points v = {0};
-      if (puny_decode(p + 4, &v)) {
-        char *decoded = encode(&v);
-        char *check = decoded ? label_ascii(decoded, flags) : NULL;
-        if (check && !strcasecmp(check, p))
-          label = decoded;
-        else
-          free(decoded);
-        free(check);
+  if (!out) return NULL;
+
+  for (const char *p = input; *p;) {
+    const char *start = p, *end = p;
+    bool plain = true, valid = true;
+    while (*p) {
+      unsigned char ch = (unsigned char)*p;
+      if (ch < 128) {
+        ++p;
+        if (ch == '.') break;
+        if ((flags & 2) && !label_char(ch)) valid = false;
+      } else {
+        int32_t cp = next_utf8(&p);
+        if (cp < 0) goto fail;
+        if (cp == 0x3002 || cp == 0xff0e || cp == 0xff61) break;
+        plain = false;
       }
-      free(v.p);
-      if (!label)
-        label = strdup(p);
-    } else
-      label = strdup(p);
-    if (!label) {
-      free(s);
-      free(out);
-      return NULL;
+      end = p;
     }
-    size_t n = strlen(label);
-    if (w + n + 2 > cap) {
-      size_t next = w + n + 256;
-      char *grown = realloc(out, next);
+    size_t n = (size_t)(end - start);
+    bool dot = end != p;
+    if (ascii && plain) {
+      if (!n && (start != input || *p)) goto fail;
+      if (n > 63 || !valid || (n && (flags & 2) && (*start == '-' || end[-1] == '-')))
+        goto fail;
+    }
+    char *converted = NULL;
+    if (ascii && !plain) {
+      converted = label_ascii(start, end, flags);
+      if (!converted) goto fail;
+    } else if (!ascii && n > 4 && !strncasecmp(start, "xn--", 4)) {
+      converted = decode_label(start, n, flags);
+    }
+    if (converted) n = strlen(converted);
+    if (n >= cap - used - dot) {
+      if (n > SIZE_MAX - used - 1 - dot) {
+        free(converted);
+        goto fail;
+      }
+      size_t need = used + n + dot + 1;
+      if (cap <= SIZE_MAX / 2 && need < cap * 2) need = cap * 2;
+      char *grown = realloc(out, need);
       if (!grown) {
-        free(label);
-        free(s);
-        free(out);
-        return NULL;
+        free(converted);
+        goto fail;
       }
       out = grown;
-      cap = next;
+      cap = need;
     }
-    memcpy(out + w, label, n);
-    w += n;
-    free(label);
-    if (!dot)
-      break;
-    out[w++] = '.';
-    p = dot + 1;
-    if (!*p)
-      break;
+    memcpy(out + used, converted ? converted : start, n);
+    free(converted);
+    used += n;
+    if (dot) out[used++] = '.';
   }
-  out[w] = 0;
-  free(s);
+  out[used] = 0;
   return out;
+fail:
+  free(out);
+  return NULL;
 }
 
 #include "unicode/breaks.h"

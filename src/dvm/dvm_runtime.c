@@ -21,6 +21,7 @@
  */
 
 #include "dvm/dvm_internal.h"
+#include "luna_vm.h"
 #include "dvm/dvm_media.h"
 #include "dvm/framework.h"
 #include "lunaria_file.h"
@@ -154,10 +155,39 @@ struct ui_damage {
   bool full, any;
   int32_t l, t, r, b;
 };
-static struct ui_damage g_ui_damage = { .full = true };
-static struct ui_damage g_ui_frame_damage = { .full = true };  /* this rebuild's */
-static uint32_t g_ui_build_seq;
-static uint64_t g_ui_draw_epoch=1;
+/* Per-VM state of this module (see luna_vm.h). */
+struct dvm_rt0_vm_state {
+  struct ui_damage g_ui_damage;
+  struct ui_damage g_ui_frame_damage; /* this rebuild's */
+  uint32_t g_ui_build_seq;
+  uint64_t g_ui_draw_epoch;
+  bool g_ui_building;
+  bool g_layout_pass_pending;
+  unsigned g_lp_sites[1024];
+  bool g_in_layout_pass;
+  int g_layout_repeat;
+};
+static void dvm_rt0_vm_init(void *p)
+{
+  struct dvm_rt0_vm_state *s = p;
+  (void)s;
+  { static struct ui_damage tmp_g_ui_damage = { .full = true }; memcpy(&s->g_ui_damage, &tmp_g_ui_damage, sizeof tmp_g_ui_damage); }
+  { static struct ui_damage tmp_g_ui_frame_damage = { .full = true }; memcpy(&s->g_ui_frame_damage, &tmp_g_ui_frame_damage, sizeof tmp_g_ui_frame_damage); }
+  { static uint64_t tmp_g_ui_draw_epoch = 1; memcpy(&s->g_ui_draw_epoch, &tmp_g_ui_draw_epoch, sizeof tmp_g_ui_draw_epoch); }
+}
+static inline struct dvm_rt0_vm_state *dvm_rt0_vmst(void)
+{
+  return luna_vm_module(LUNA_VM_DVM_RT0, sizeof(struct dvm_rt0_vm_state), dvm_rt0_vm_init);
+}
+#define g_ui_damage (dvm_rt0_vmst()->g_ui_damage)
+#define g_ui_frame_damage (dvm_rt0_vmst()->g_ui_frame_damage)
+#define g_ui_build_seq (dvm_rt0_vmst()->g_ui_build_seq)
+#define g_ui_draw_epoch (dvm_rt0_vmst()->g_ui_draw_epoch)
+#define g_ui_building (dvm_rt0_vmst()->g_ui_building)
+#define g_layout_pass_pending (dvm_rt0_vmst()->g_layout_pass_pending)
+#define g_lp_sites (dvm_rt0_vmst()->g_lp_sites)
+#define g_in_layout_pass (dvm_rt0_vmst()->g_in_layout_pass)
+#define g_layout_repeat (dvm_rt0_vmst()->g_layout_repeat)
 
 static void ui_damage_full(void) {
   g_ui_damage.full = true;
@@ -192,7 +222,6 @@ static void ui_measure_cache_clear(struct dvm *,dvm_ref);
 static void ui_view_layout_changed_at(struct dvm *,dvm_ref,const char *,int,bool);
 #define ui_view_layout_changed(vm, view) ui_view_layout_changed_at((vm), (view), __FILE__, __LINE__, false)
 static void ui_offset_position(dvm_ref view, int32_t offset, bool vertical);
-static bool g_ui_building;
 static bool ui_move_view(struct dvm *vm, dvm_ref view);
 static bool ui_scrolled_moves(struct dvm *vm, dvm_ref view);
 /* Defined with the widget accessors, below the View tables that name them. */
@@ -259,8 +288,6 @@ static bool view_cancel_child_touch(struct dvm *vm, dvm_ref self, dvm_ref child)
 /* Every ViewTreeObserver an app hung a global-layout listener on.  A layout
  * pass is what tells an application its window changed shape, and the input
  * method coming up is the one thing in this emulator that changes it. */
-static bool g_layout_pass_pending;
-static unsigned g_lp_sites[1024];
 static inline void lp_set(int site, int line)
 {
   (void)line;
@@ -269,8 +296,6 @@ static inline void lp_set(int site, int line)
 }
 /* A layout pass is running right now, and how many passes the listeners it
  * ran have asked for from inside it.  See view_request_layout(). */
-static bool g_in_layout_pass;
-static int  g_layout_repeat;
 
 /* Defined with the rest of the platform pieces, near the class table. */
 static void rt_set_int(struct dvm *vm, dvm_ref obj, const char *name,
@@ -636,13 +661,14 @@ static bool o_hashCode(struct dvm *vm, dvm_ref self, const union dvm_value *args
     /* String.hashCode is specified over UTF-16 code units, and app code stores
      * it in tables.  A String is immutable, so the value is kept. */
     if (!o->string_hash_ready) {
-      if (!string_index(vm, o)) return false;
-      uint32_t h = 0;
-      if (o->string_units)
+      if (o->string_units) {
+        uint32_t h = 0;
         for (uint32_t i = 0; i < o->string_length; ++i) h = h * 31u + o->string_units[i];
-      else
-        for (uint32_t i = 0; i < o->utf8_len; ++i) h = h * 31u + (unsigned char)o->utf8[i];
-      o->string_hash = (int32_t)h;
+        o->string_hash = (int32_t)h;
+      } else {
+        /* Hash-only keys never need a persistent UTF-16 index. */
+        o->string_hash = jcs_wtf8_hash(o->utf8, o->utf8_len);
+      }
       o->string_hash_ready = true;
     }
     RETI(o->string_hash);
@@ -917,12 +943,8 @@ static bool bytes_printf(struct rt_bytes *buffer, const char *format, ...)
  * java.lang.String
  * ------------------------------------------------------------------------ */
 
-static bool s_init(struct dvm *vm, dvm_ref self, const union dvm_value *args,
-                   int nargs, union dvm_value *out)
+static void string_reset(struct dvm_object *o)
 {
-  (void)out;
-  struct dvm_object *o = dvm__obj(vm, self);
-  if (!o) RETV();
   o->kind = DVM_OBJ_STRING;
   free(o->utf8);
   free(o->string_units);
@@ -931,6 +953,15 @@ static bool s_init(struct dvm *vm, dvm_ref self, const union dvm_value *args,
   o->string_hash_ready = false;
   o->utf8 = NULL;
   o->utf8_len = 0;
+}
+
+static bool s_init(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                   int nargs, union dvm_value *out)
+{
+  (void)out;
+  struct dvm_object *o = dvm__obj(vm, self);
+  if (!o) RETV();
+  string_reset(o);
 
   if (nargs >= 1) {
     size_t slen = 0;
@@ -1013,14 +1044,7 @@ static bool s_init_hibyte(struct dvm *vm, dvm_ref self,
   struct dvm_object *o = dvm__obj(vm, self);
   struct dvm_object *a = ARG(0).l ? dvm__obj(vm, ARG(0).l) : NULL;
   if (!o) RETV();
-  o->kind = DVM_OBJ_STRING;
-  free(o->utf8);
-  free(o->string_units);
-  o->string_units = NULL;
-  o->string_index_ready = false;
-  o->string_hash_ready = false;
-  o->utf8 = NULL;
-  o->utf8_len = 0;
+  string_reset(o);
   if (!a || a->kind != DVM_OBJ_ARRAY || !a->data) {
     o->utf8 = strdup("");
     RETV();
@@ -1403,196 +1427,152 @@ static size_t utf8_encode_char(unsigned ch, char out[5])
   return n;
 }
 
-/* First index >= from at which needle[0..nn) occurs in hay[0..hn), or -1.  The
- * first unit is found with a scan, the rest compared in place, so a loop that
- * walks a document with indexOf(x, from) costs the document once, not once
- * per call. */
-#define INDEX_OF_SEARCH(name, T) \
-static int32_t name(const T *hay, size_t hn, const T *needle, size_t nn, size_t from) \
-{ \
-   if (nn == 0) return (int32_t)(from < hn ? from : hn); \
-   if (nn > hn) return -1; \
-   for (size_t i = from; i + nn <= hn; ++i) { \
-      if (hay[i] != needle[0]) continue; \
-      size_t k = 1; \
-      while (k < nn && hay[i + k] == needle[k]) ++k; \
-      if (k == nn) return (int32_t)i; \
-   } \
-   return -1; \
-}
-INDEX_OF_SEARCH(index_of_bytes, unsigned char)
-INDEX_OF_SEARCH(index_of_units, uint16_t)
-#undef INDEX_OF_SEARCH
+/* The UTF-16 units of an immutable String through its cached index: ASCII text
+ * is its own unit sequence, anything else has its units decoded once.  Lets
+ * startsWith(prefix, from) and regionMatches() cost the region compared rather
+ * than a rescan of the whole string per call. */
+struct ustr {
+  const uint16_t *units;
+  const unsigned char *ascii;
+  uint32_t length;
+};
 
-/* String.indexOf over UTF-16 units, through the string's cached index: an
- * ASCII string is its own unit sequence, any other has its units decoded once. */
-static bool s_indexOf_impl(struct dvm *vm, dvm_ref self,
-                           const union dvm_value *args, int nargs,
-                           union dvm_value *out, bool by_char)
+/* 1 and *u filled for an immutable String, 0 for anything else, -1 with an
+ * exception pending. */
+static int ustr_of(struct dvm *vm, dvm_ref ref, struct ustr *u)
 {
-  struct dvm_object *o = dvm__obj(vm, self);
-  if (!o || o->kind != DVM_OBJ_STRING || !o->utf8) RETI(-1);
-  if (!string_index(vm, o)) return false;
-  uint16_t unit[2];
-  size_t nn;
-  const char *needle_bytes = NULL;
-  size_t needle_len = 0;
+  struct dvm_object *o = ref ? dvm__obj(vm, ref) : NULL;
+  if (!o || o->kind != DVM_OBJ_STRING || o->builder_capacity || !o->utf8) return 0;
+  if (!string_index(vm, o)) return -1;
+  u->units = o->string_units;
+  u->ascii = (const unsigned char *)o->utf8;
+  u->length = o->string_length;
+  return 1;
+}
+
+static inline unsigned ustr_at(const struct ustr *u, uint32_t i)
+{
+  return u->units ? u->units[i] : u->ascii[i];
+}
+
+/* The caller has checked that the entire needle fits at pos. */
+static bool ustr_matches(const struct ustr *text, uint32_t pos, const struct ustr *needle)
+{
+  if (!text->units && !needle->units)
+    return !memcmp(text->ascii + pos, needle->ascii, needle->length);
+  if (text->units && needle->units)
+    return !memcmp(text->units + pos, needle->units, needle->length * sizeof(uint16_t));
+  for (uint32_t i = 0; i < needle->length; ++i)
+    if (ustr_at(text, pos + i) != ustr_at(needle, i)) return false;
+  return true;
+}
+
+/* Both directions bound the start of a match, in Java UTF-16 units. */
+static int32_t ustr_find(const struct ustr *text, const struct ustr *needle,
+                         int32_t from, bool reverse)
+{
+  if (reverse && from < 0) return -1;
+  uint32_t pos = from > 0 ? (uint32_t)from : 0;
+  if (!needle->length) return (int32_t)(pos < text->length ? pos : text->length);
+  if (needle->length > text->length) return -1;
+  const uint32_t last = text->length - needle->length;
+  const unsigned first = ustr_at(needle, 0);
+  if (!text->units && first >= 128) return -1;
+  if (reverse) {
+    if (pos > last) pos = last;
+    for (;;) {
+      if (ustr_at(text, pos) == first && (needle->length == 1 || ustr_matches(text, pos, needle)))
+        return (int32_t)pos;
+      if (!pos) return -1;
+      --pos;
+    }
+  }
+  while (pos <= last) {
+    if (!text->units) {
+      const unsigned char *hit = memchr(text->ascii + pos, first, last - pos + 1);
+      if (!hit) return -1;
+      pos = (uint32_t)(hit - text->ascii);
+    } else {
+      while (pos <= last && text->units[pos] != first) ++pos;
+      if (pos > last) return -1;
+    }
+    if (needle->length == 1 || ustr_matches(text, pos, needle)) return (int32_t)pos;
+    ++pos;
+  }
+  return -1;
+}
+
+static bool s_find(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                   int nargs, union dvm_value *out, bool by_char, bool reverse)
+{
+  struct ustr text, needle;
+  int status = ustr_of(vm, self, &text);
+  if (status < 0) return false;
+  if (!status) RETI(-1);
+  uint16_t units[2];
   if (by_char) {
     uint32_t ch = (uint32_t)ARG(0).i;
     if (ch > 0x10ffffu) RETI(-1);
-    if (ch >= 0x10000u) {
-      ch -= 0x10000u;
-      unit[0] = (uint16_t)(0xd800 | (ch >> 10));
-      unit[1] = (uint16_t)(0xdc00 | (ch & 0x3ff));
-      nn = 2;
+    needle = (struct ustr){ .units = units, .length = 1 };
+    if (ch < 0x10000u) {
+      units[0] = (uint16_t)ch;
     } else {
-      unit[0] = (uint16_t)ch;
-      nn = 1;
+      ch -= 0x10000u;
+      units[0] = (uint16_t)(0xd800u | (ch >> 10));
+      units[1] = (uint16_t)(0xdc00u | (ch & 0x3ff));
+      needle.length = 2;
     }
   } else {
     if (!ARG(0).l) {
       dvm__throw(vm, "java/lang/NullPointerException", "string == null");
       return false;
     }
-    needle_bytes = sdata(vm, ARG(0).l, &needle_len);
-    if (!needle_bytes) RETI(-1);
-    nn = 0;
+    status = ustr_of(vm, ARG(0).l, &needle);
+    if (status < 0) return false;
+    if (!status) RETI(-1);
   }
-  const int32_t start = nargs >= 2 && ARG(1).i > 0 ? ARG(1).i : 0;
-  if ((uint32_t)start > o->string_length) {
-    RETI(by_char || needle_len ? -1 : (int32_t)o->string_length);
-  }
-  if (!o->string_units) {
-    /* ASCII haystack: a needle with any other byte cannot occur in it. */
-    unsigned char ascii[8], *needle = ascii;
-    if (by_char) {
-      if (nn != 1 || unit[0] >= 0x80) RETI(-1);
-      ascii[0] = (unsigned char)unit[0];
-    } else {
-      nn = needle_len;
-      needle = (unsigned char *)needle_bytes;
-      for (size_t i = 0; i < nn; ++i) if (needle[i] >= 0x80) RETI(-1);
-    }
-    RETI(index_of_bytes((const unsigned char *)o->utf8, o->string_length, needle, nn, (size_t)start));
-  }
-  uint16_t *needle_units = unit;
-  if (!by_char) {
-    nn = jcs_wtf8_to_utf16(needle_bytes, needle_len, NULL);
-    needle_units = nn ? malloc(nn * sizeof *needle_units) : unit;
-    if (!needle_units) {
-      dvm__throw(vm, "java/lang/OutOfMemoryError", "String.indexOf");
-      return false;
-    }
-    if (nn) (void)jcs_wtf8_to_utf16(needle_bytes, needle_len, needle_units);
-  }
-  int32_t r = index_of_units(o->string_units, o->string_length, needle_units, nn, (size_t)start);
-  if (needle_units != unit) free(needle_units);
-  RETI(r);
-}
-
-static bool s_lastIndexOf_impl(struct dvm *vm, dvm_ref self,
-                               const union dvm_value *args, int nargs,
-                               union dvm_value *out, bool by_char)
-{
-  size_t len = 0;
-  const char *s = sdata(vm, self, &len);
-  if (!s) RETI(-1);
-
-  /* lastIndexOf(int ch) / lastIndexOf(int ch, int fromIndex) /
-   * lastIndexOf(String) / lastIndexOf(String, int fromIndex). */
-  char one[5] = { 0 };
-  const char *needle;
-  size_t nl;
-  if (by_char) {
-    nl = utf8_encode_char((unsigned)ARG(0).i, one);
-    needle = one;
-  } else {
-    needle = sdata(vm, ARG(0).l, &nl);
-    if (!needle) RETI(-1);
-  }
-
-  size_t from_byte = len;
-  if (nargs >= 2) {
-    int32_t from = ARG(1).i;
-    if (from < 0) RETI(-1);
-    from_byte = utf16_to_byte_n(s, len, from + 1);
-    if (from_byte > len) from_byte = len;
-  }
-  if (!nl) {
-    /* Empty needle: index is the fromIndex (clamped), as UTF-16 chars. */
-    if (nargs >= 2) {
-      int32_t from = ARG(1).i;
-      int32_t nchars = 0;
-      for (size_t i = 0; i < len; ) {
-        if ((unsigned char)s[i] < 0x80) ++i;
-        else if (((unsigned char)s[i] & 0xe0) == 0xc0) i += 2;
-        else if (((unsigned char)s[i] & 0xf0) == 0xe0) i += 3;
-        else {
-          i += 4;
-          ++nchars;
-        }
-        ++nchars;
-      }
-      RETI(from > nchars ? nchars : from);
-    }
-    int32_t nchars = 0;
-    for (size_t i = 0; i < len; ) {
-      if ((unsigned char)s[i] < 0x80) ++i;
-      else if (((unsigned char)s[i] & 0xe0) == 0xc0) i += 2;
-      else if (((unsigned char)s[i] & 0xf0) == 0xe0) i += 3;
-      else {
-        i += 4;
-        ++nchars;
-      }
-      ++nchars;
-    }
-    RETI(nchars);
-  }
-
-  const char *best = NULL;
-  for (size_t i = 0; i + nl <= from_byte; ++i) {
-    if (!memcmp(s + i, needle, nl)) best = s + i;
-  }
-  if (!best) RETI(-1);
-  /* Convert byte offset to UTF-16 index. */
-  int32_t idx = 0;
-  for (const char *p = s; p < best; ) {
-    unsigned char c = (unsigned char)*p;
-    if (c < 0x80) ++p;
-    else if ((c & 0xe0) == 0xc0) p += 2;
-    else if ((c & 0xf0) == 0xe0) p += 3;
-    else {
-      p += 4;
-      ++idx;
-    }
-    ++idx;
-  }
-  RETI(idx);
+  int32_t from = nargs >= 2 ? ARG(1).i : (reverse ? INT32_MAX : 0);
+  RETI(ustr_find(&text, &needle, from, reverse));
 }
 
 static bool s_indexOf_char(struct dvm *vm, dvm_ref self,
                            const union dvm_value *args, int nargs,
                            union dvm_value *out)
 {
-  return s_indexOf_impl(vm, self, args, nargs, out, true);
+  return s_find(vm, self, args, nargs, out, true, false);
 }
 static bool s_indexOf_str(struct dvm *vm, dvm_ref self,
                           const union dvm_value *args, int nargs,
                           union dvm_value *out)
 {
-  return s_indexOf_impl(vm, self, args, nargs, out, false);
+  return s_find(vm, self, args, nargs, out, false, false);
 }
 static bool s_lastIndexOf_char(struct dvm *vm, dvm_ref self,
                                const union dvm_value *args, int nargs,
                                union dvm_value *out)
 {
-  return s_lastIndexOf_impl(vm, self, args, nargs, out, true);
+  return s_find(vm, self, args, nargs, out, true, true);
 }
 static bool s_lastIndexOf_str(struct dvm *vm, dvm_ref self,
                               const union dvm_value *args, int nargs,
                               union dvm_value *out)
 {
-  return s_lastIndexOf_impl(vm, self, args, nargs, out, false);
+  return s_find(vm, self, args, nargs, out, false, true);
+}
+
+/* Keep only the encoded bytes when a mostly ASCII result leaves slack. */
+static dvm_ref string_from_units(struct dvm *vm, const uint16_t *units, size_t count)
+{
+  if (count > (SIZE_MAX - 1) / 3) return 0;
+  size_t capacity = count * 3 + 1;
+  char *bytes = malloc(capacity);
+  if (!bytes) return 0;
+  size_t len = jcs_utf16_to_wtf8(units, count, bytes);
+  if (capacity - len > 32) {
+    char *smaller = realloc(bytes, len + 1);
+    if (smaller) bytes = smaller;
+  }
+  return dvm__take_string(vm, bytes, len);
 }
 
 static bool s_substring(struct dvm *vm, dvm_ref self, const union dvm_value *args,
@@ -1615,18 +1595,11 @@ static bool s_substring(struct dvm *vm, dvm_ref self, const union dvm_value *arg
     size_t count = (size_t)(end - begin);
     if (!o->string_units) RETL(dvm_new_string_n(vm, s + begin, count));
     if (!count) RETL(dvm_new_string(vm, ""));
-    if (count > SIZE_MAX / 3u) {
+    dvm_ref result = string_from_units(vm, o->string_units + begin, count);
+    if (!result) {
       dvm__throw(vm, "java/lang/OutOfMemoryError", "String substring");
       return false;
     }
-    char *bytes = malloc(count * 3u);
-    if (!bytes) {
-      dvm__throw(vm, "java/lang/OutOfMemoryError", "String substring");
-      return false;
-    }
-    size_t size = jcs_utf16_to_wtf8(o->string_units + begin, count, bytes);
-    dvm_ref result = dvm_new_string_n(vm, bytes, size);
-    free(bytes);
     RETL(result);
   }
   int32_t b = ARG(0).i;
@@ -1656,14 +1629,12 @@ static bool s_concat(struct dvm *vm, dvm_ref self, const union dvm_value *args,
     b = "null";
     lb = 4;
   }
+  if (la >= SIZE_MAX - lb || la + lb > UINT32_MAX) RETL(self);
   char *buf = malloc(la + lb + 1);
   if (!buf) RETL(self);
   memcpy(buf, a, la);
   memcpy(buf + la, b, lb);
-  buf[la + lb] = '\0';
-  dvm_ref r = dvm_new_string_n(vm, buf, la + lb);
-  free(buf);
-  RETL(r);
+  RETL(dvm__take_string(vm, buf, la + lb));
 }
 
 static bool s_trim(struct dvm *vm, dvm_ref self, const union dvm_value *args,
@@ -1703,10 +1674,7 @@ static bool s_case(struct dvm *vm, dvm_ref self, const union dvm_value *args,
     else if (!upper && c >= 'A' && c <= 'Z') c = (char)(c + 32);
     buf[i] = c;
   }
-  buf[n] = '\0';
-  dvm_ref r = dvm_new_string_n(vm, buf, n);
-  free(buf);
-  RETL(r);
+  RETL(dvm__take_string(vm, buf, n));
 }
 
 static bool s_toLowerCase(struct dvm *vm, dvm_ref self, const union dvm_value *args,
@@ -1721,34 +1689,6 @@ static bool s_toUpperCase(struct dvm *vm, dvm_ref self, const union dvm_value *a
   return s_case(vm, self, args, nargs, out, true);
 }
 
-/* The UTF-16 units of an immutable String through its cached index: ASCII text
- * is its own unit sequence, anything else has its units decoded once.  Lets
- * startsWith(prefix, from) and regionMatches() cost the region compared rather
- * than a rescan of the whole string per call. */
-struct ustr {
-  const uint16_t *units;
-  const unsigned char *ascii;
-  uint32_t length;
-};
-
-/* 1 and *u filled for an immutable String, 0 for anything else, -1 with an
- * exception pending. */
-static int ustr_of(struct dvm *vm, dvm_ref ref, struct ustr *u)
-{
-  struct dvm_object *o = ref ? dvm__obj(vm, ref) : NULL;
-  if (!o || o->kind != DVM_OBJ_STRING || o->builder_capacity || !o->utf8) return 0;
-  if (!string_index(vm, o)) return -1;
-  u->units = o->string_units;
-  u->ascii = (const unsigned char *)o->utf8;
-  u->length = o->string_length;
-  return 1;
-}
-
-static inline unsigned ustr_at(const struct ustr *u, uint32_t i)
-{
-  return u->units ? u->units[i] : u->ascii[i];
-}
-
 static bool s_startsWith(struct dvm *vm, dvm_ref self, const union dvm_value *args,
                          int nargs, union dvm_value *out)
 {
@@ -1758,10 +1698,7 @@ static bool s_startsWith(struct dvm *vm, dvm_ref self, const union dvm_value *ar
   if (sk && pk) {
     const int32_t from = nargs > 1 ? ARG(1).i : 0;
     if (from < 0 || (uint32_t)from > su.length || pu.length > su.length - (uint32_t)from) RETI(0);
-    if (!su.units && !pu.units) RETI(!memcmp(su.ascii + from, pu.ascii, pu.length));
-    for (uint32_t i = 0; i < pu.length; ++i)
-      if (ustr_at(&su, (uint32_t)from + i) != ustr_at(&pu, i)) RETI(0);
-    RETI(1);
+    RETI(ustr_matches(&su, (uint32_t)from, &pu));
   }
   const char *s = sref(vm, self), *p = sref(vm, ARG(0).l);
   int32_t offset = nargs > 1 ? ARG(1).i : 0;
@@ -1839,6 +1776,19 @@ static bool s_replace_char(struct dvm *vm, dvm_ref self, const union dvm_value *
   size_t bytes = dvm_string_utf8_length(vm, self);
   uint16_t old = (uint16_t)ARG(0).i, replacement = (uint16_t)ARG(1).i;
   if (!source || old == replacement) RETL(self);
+  if (old < 128 && replacement < 128) {
+    const char *hit = memchr(source, old, bytes);
+    if (!hit) RETL(self);
+    char *copy = malloc(bytes + 1);
+    if (!copy) {
+      dvm__throw(vm, "java/lang/OutOfMemoryError", "String.replace");
+      return false;
+    }
+    memcpy(copy, source, bytes);
+    for (size_t i = (size_t)(hit - source); i < bytes; ++i)
+      if (copy[i] == old) copy[i] = (char)replacement;
+    RETL(dvm__take_string(vm, copy, bytes));
+  }
   uint16_t *units = malloc((bytes + 1) * sizeof *units);
   if (!units) {
     dvm__throw(vm, "java/lang/OutOfMemoryError", "String.replace");
@@ -1855,16 +1805,12 @@ static bool s_replace_char(struct dvm *vm, dvm_ref self, const union dvm_value *
     free(units);
     RETL(self);
   }
-  char *text = malloc(count * 3 + 1);
-  if (!text) {
-    free(units);
+  dvm_ref result = string_from_units(vm, units, count);
+  free(units);
+  if (!result) {
     dvm__throw(vm, "java/lang/OutOfMemoryError", "String.replace");
     return false;
   }
-  size_t length = jcs_utf16_to_wtf8(units, count, text);
-  dvm_ref result = dvm_new_string_n(vm, text, length);
-  free(text);
-  free(units);
   RETL(result);
 }
 
@@ -6683,7 +6629,26 @@ static void thread_native_publish(struct dvm *vm, dvm_ref self, int runnable, bo
  * lock is held, so a plain int is enough — and it is the answer to "could
  * anything other than the pending queue still produce a result?", which the
  * blocking primitives below have to ask before they give up waiting. */
-static int g_live_bytecode_threads;
+/* Per-VM state of this module (see luna_vm.h). */
+struct dvm_rt1_vm_state {
+  int g_live_bytecode_threads;
+  dvm_ref g_default_uncaught_handler;
+  dvm_ref g_default_locale;
+  dvm_ref default_locale_list;
+};
+static void dvm_rt1_vm_init(void *p)
+{
+  struct dvm_rt1_vm_state *s = p;
+  (void)s;
+}
+static inline struct dvm_rt1_vm_state *dvm_rt1_vmst(void)
+{
+  return luna_vm_module(LUNA_VM_DVM_RT1, sizeof(struct dvm_rt1_vm_state), dvm_rt1_vm_init);
+}
+#define g_live_bytecode_threads (dvm_rt1_vmst()->g_live_bytecode_threads)
+#define g_default_uncaught_handler (dvm_rt1_vmst()->g_default_uncaught_handler)
+#define g_default_locale (dvm_rt1_vmst()->g_default_locale)
+#define default_locale_list (dvm_rt1_vmst()->default_locale_list)
 
 bool dvm__other_threads_live(void)
 {
@@ -7085,7 +7050,6 @@ static bool t_join(struct dvm *vm, dvm_ref self, const union dvm_value *args,
   RETV();
 }
 
-static dvm_ref g_default_uncaught_handler;
 
 static bool t_setDefaultUncaughtExceptionHandler(struct dvm *vm, dvm_ref self,
     const union dvm_value *args,
@@ -11330,7 +11294,6 @@ static bool loc_toLanguageTag(struct dvm *vm, dvm_ref self,
 /* Locale.setDefault() really does change what getDefault() answers — a game
  * that switches language sets it once and then formats everything through the
  * default. */
-static dvm_ref g_default_locale;
 
 static bool loc_getDefault(struct dvm *vm, dvm_ref self, const union dvm_value *args,
                            int nargs, union dvm_value *out)
@@ -12137,7 +12100,6 @@ static const struct rt_method rt_currency[] = {
   M_END
 };
 
-static dvm_ref default_locale_list;
 
 static dvm_ref locale_list_default(struct dvm *vm)
 {
@@ -37622,12 +37584,40 @@ struct rt_prefs_file {
   struct prefs_disk_state *disk;
 };
 
-static struct rt_prefs_file *g_prefs;
-static int g_nprefs;
+/* Per-VM state of this module (see luna_vm.h). */
+struct dvm_rt2_vm_state {
+  struct rt_prefs_file *g_prefs;
+  int g_nprefs;
+  atomic_bool g_prefs_any_dirty;
+  pthread_mutex_t g_prefs_write_lock;
+  pthread_cond_t g_prefs_write_cv;
+  struct prefs_write *g_prefs_write_head, *g_prefs_write_tail;
+  unsigned g_prefs_write_pending;
+  bool g_prefs_writer_ready;
+};
+static void dvm_rt2_vm_init(void *p)
+{
+  struct dvm_rt2_vm_state *s = p;
+  (void)s;
+  { static pthread_mutex_t tmp_g_prefs_write_lock = PTHREAD_MUTEX_INITIALIZER; memcpy(&s->g_prefs_write_lock, &tmp_g_prefs_write_lock, sizeof tmp_g_prefs_write_lock); }
+  { static pthread_cond_t tmp_g_prefs_write_cv = PTHREAD_COND_INITIALIZER; memcpy(&s->g_prefs_write_cv, &tmp_g_prefs_write_cv, sizeof tmp_g_prefs_write_cv); }
+}
+static inline struct dvm_rt2_vm_state *dvm_rt2_vmst(void)
+{
+  return luna_vm_module(LUNA_VM_DVM_RT2, sizeof(struct dvm_rt2_vm_state), dvm_rt2_vm_init);
+}
+#define g_prefs (dvm_rt2_vmst()->g_prefs)
+#define g_nprefs (dvm_rt2_vmst()->g_nprefs)
+#define g_prefs_any_dirty (dvm_rt2_vmst()->g_prefs_any_dirty)
+#define g_prefs_write_lock (dvm_rt2_vmst()->g_prefs_write_lock)
+#define g_prefs_write_cv (dvm_rt2_vmst()->g_prefs_write_cv)
+#define g_prefs_write_tail (dvm_rt2_vmst()->g_prefs_write_tail)
+#define g_prefs_write_pending (dvm_rt2_vmst()->g_prefs_write_pending)
+#define g_prefs_writer_ready (dvm_rt2_vmst()->g_prefs_writer_ready)
+#define g_prefs_write_head (dvm_rt2_vmst()->g_prefs_write_head)
 /* Lock-free hint used by the per-frame pump.  The table itself remains under
  * the interpreter lock; reading its count/pointer as an optimistic fast path
  * was a C data race whenever a Java thread grew it. */
-static atomic_bool g_prefs_any_dirty;
 
 struct prefs_write {
   struct prefs_write *next;
@@ -37637,12 +37627,7 @@ struct prefs_write {
   size_t length;
   char dir[DVM_PATH_MAX - 300], path[DVM_PATH_MAX], tmp[DVM_PATH_MAX + 8];
 };
-static pthread_mutex_t g_prefs_write_lock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t g_prefs_write_cv = PTHREAD_COND_INITIALIZER;
 static pthread_once_t g_prefs_writer_once = PTHREAD_ONCE_INIT;
-static struct prefs_write *g_prefs_write_head, *g_prefs_write_tail;
-static unsigned g_prefs_write_pending;
-static bool g_prefs_writer_ready;
 
 /* mkdir -p: the preferences directory is created on first write, the way the
  * framework creates it on first commit. */
@@ -43769,8 +43754,31 @@ static bool mc_queueInput(struct dvm *vm, dvm_ref self,
  * A fixed-size recent list would lose holders retained for more than a few
  * frames. Java-owned references remain valid after the JNI binding is freed. */
 struct mc_info_ref { dvm_ref ref; uint32_t host; struct mc_info_ref *next; };
-static struct mc_info_ref *g_mc_infos;
-static struct dvm *g_mc_info_vm;
+/* Per-VM state of this module (see luna_vm.h). */
+struct dvm_rt3_vm_state {
+  struct mc_info_ref *g_mc_infos;
+  struct dvm *g_mc_info_vm;
+  struct rt_player *g_mp_all; /* guarded by the interpreter lock */
+  int g_nmp_active, g_mp_active_cap;
+  int g_negl_objs;
+  struct dvm *g_egl_objs_vm;
+};
+static void dvm_rt3_vm_init(void *p)
+{
+  struct dvm_rt3_vm_state *s = p;
+  (void)s;
+}
+static inline struct dvm_rt3_vm_state *dvm_rt3_vmst(void)
+{
+  return luna_vm_module(LUNA_VM_DVM_RT3, sizeof(struct dvm_rt3_vm_state), dvm_rt3_vm_init);
+}
+#define g_mc_infos (dvm_rt3_vmst()->g_mc_infos)
+#define g_mc_info_vm (dvm_rt3_vmst()->g_mc_info_vm)
+#define g_mp_all (dvm_rt3_vmst()->g_mp_all)
+#define g_mp_active_cap (dvm_rt3_vmst()->g_mp_active_cap)
+#define g_negl_objs (dvm_rt3_vmst()->g_negl_objs)
+#define g_egl_objs_vm (dvm_rt3_vmst()->g_egl_objs_vm)
+#define g_nmp_active (dvm_rt3_vmst()->g_nmp_active)
 static void mc_release_idle_infos(struct dvm *vm,dvm_ref current)
 {
   if (g_mc_info_vm!=vm) {
@@ -45543,7 +45551,6 @@ struct rt_player {
   struct rt_player *all_prev, *all_next;   /* every live player, released or not */
 };
 
-static struct rt_player *g_mp_all;   /* guarded by the interpreter lock */
 
 static void player_all_add(struct dvm *vm, struct rt_player *p)
 {
@@ -45575,7 +45582,6 @@ static struct mp_active_entry {
   struct dvm *vm;
   dvm_ref     self;
 } *g_mp_active;
-static int g_nmp_active, g_mp_active_cap;
 
 static bool player_register_active(struct dvm *vm, dvm_ref self)
 {
@@ -47559,8 +47565,6 @@ static struct {
   uint32_t handle;
   dvm_ref ref;
 } g_egl_objs[64];
-static int g_negl_objs;
-static struct dvm *g_egl_objs_vm;
 
 static dvm_ref egl_obj(struct dvm *vm, const char *desc, uint32_t handle)
 {
@@ -50113,13 +50117,55 @@ struct cookie_jar {
 /* Android keeps the WebView's jar and java.net's jar apart: a cookie a
  * WebView was given is not sent on an HttpURLConnection and the other way
  * round.  Two jars, same code. */
-static struct cookie_jar g_webview_jar;
+/* Per-VM state of this module (see luna_vm.h). */
+struct dvm_rt4_vm_state {
+  struct cookie_jar g_webview_jar;
+  unsigned g_webview_cookie_seq;
+  bool g_webview_cookie_pulling;
+  dvm_ref g_acct_listeners[16];
+  int g_nacct_listeners;
+  _Atomic int g_webview_zoom_milli;
+  _Atomic int g_webview_reload_req, g_webview_restart_req;
+  _Atomic int g_webview_engine_menu; /* index into webview_engines */
+  bool g_ui_dirty;
+  bool g_ui_document_dirty;
+  unsigned g_js_iface_seq;
+  struct bridge_done *g_bridge_done;
+  pthread_mutex_t g_bridge_lock;
+  dvm_ref g_bridge_worker;
+};
+static void dvm_rt4_vm_init(void *p)
+{
+  struct dvm_rt4_vm_state *s = p;
+  (void)s;
+  { static unsigned tmp_g_webview_cookie_seq = 1; memcpy(&s->g_webview_cookie_seq, &tmp_g_webview_cookie_seq, sizeof tmp_g_webview_cookie_seq); }
+  { static _Atomic int tmp_g_webview_engine_menu = -1; memcpy(&s->g_webview_engine_menu, &tmp_g_webview_engine_menu, sizeof tmp_g_webview_engine_menu); }
+  { static unsigned tmp_g_js_iface_seq = 1; memcpy(&s->g_js_iface_seq, &tmp_g_js_iface_seq, sizeof tmp_g_js_iface_seq); }
+  { static pthread_mutex_t tmp_g_bridge_lock = PTHREAD_MUTEX_INITIALIZER; memcpy(&s->g_bridge_lock, &tmp_g_bridge_lock, sizeof tmp_g_bridge_lock); }
+}
+static inline struct dvm_rt4_vm_state *dvm_rt4_vmst(void)
+{
+  return luna_vm_module(LUNA_VM_DVM_RT4, sizeof(struct dvm_rt4_vm_state), dvm_rt4_vm_init);
+}
+#define g_webview_jar (dvm_rt4_vmst()->g_webview_jar)
+#define g_webview_cookie_seq (dvm_rt4_vmst()->g_webview_cookie_seq)
+#define g_webview_cookie_pulling (dvm_rt4_vmst()->g_webview_cookie_pulling)
+#define g_acct_listeners (dvm_rt4_vmst()->g_acct_listeners)
+#define g_nacct_listeners (dvm_rt4_vmst()->g_nacct_listeners)
+#define g_webview_zoom_milli (dvm_rt4_vmst()->g_webview_zoom_milli)
+#define g_webview_restart_req (dvm_rt4_vmst()->g_webview_restart_req)
+#define g_webview_engine_menu (dvm_rt4_vmst()->g_webview_engine_menu)
+#define g_ui_dirty (dvm_rt4_vmst()->g_ui_dirty)
+#define g_ui_document_dirty (dvm_rt4_vmst()->g_ui_document_dirty)
+#define g_js_iface_seq (dvm_rt4_vmst()->g_js_iface_seq)
+#define g_bridge_done (dvm_rt4_vmst()->g_bridge_done)
+#define g_bridge_lock (dvm_rt4_vmst()->g_bridge_lock)
+#define g_bridge_worker (dvm_rt4_vmst()->g_bridge_worker)
+#define g_webview_reload_req (dvm_rt4_vmst()->g_webview_reload_req)
 struct cookie_jar g_net_jar;
 /* The WebView jar is also the web engine's: a change here is pushed to each
  * page's browser, and what a page set is read back when it finishes loading
  * (then without counting as a change to push). */
-static unsigned g_webview_cookie_seq = 1;
-static bool g_webview_cookie_pulling;
 
 /* Host part of a URL, without scheme, port, path or a leading dot.  Callers
  * pass anything from "https://host/path" to a bare ".example.com". */
@@ -53648,8 +53694,6 @@ static const struct rt_method rt_account[] = {
 
 /* Accounts changed: each registered listener hears the new list, the way the
  * AccountManager posts it to the handler's looper. */
-static dvm_ref g_acct_listeners[16];
-static int g_nacct_listeners;
 
 static dvm_ref accman_list(struct dvm *vm, const char *only_type)
 {
@@ -59602,10 +59646,27 @@ static bool at_run(struct dvm *vm, dvm_ref self, const union dvm_value *args,
  * one's bytes — the file on disk was correct and the title rejected it as
  * ErrorMD5Mismatch.  So keep a queue and one worker that drains it. */
 #define AT_QUEUE_MAX 256
-static dvm_ref g_at_queue[AT_QUEUE_MAX];
-static bool g_at_runnable[AT_QUEUE_MAX];   /* entry is a Runnable, not an AsyncTask instance */
-static int g_at_head, g_at_tail;
-static bool g_at_worker;
+/* Per-VM state of this module (see luna_vm.h). */
+struct dvm_rt6_vm_state {
+  dvm_ref g_at_queue[AT_QUEUE_MAX];
+  bool g_at_runnable[AT_QUEUE_MAX]; /* entry is a Runnable, not an AsyncTask instance */
+  int g_at_head, g_at_tail;
+  bool g_at_worker;
+};
+static void dvm_rt6_vm_init(void *p)
+{
+  struct dvm_rt6_vm_state *s = p;
+  (void)s;
+}
+static inline struct dvm_rt6_vm_state *dvm_rt6_vmst(void)
+{
+  return luna_vm_module(LUNA_VM_DVM_RT6, sizeof(struct dvm_rt6_vm_state), dvm_rt6_vm_init);
+}
+#define g_at_queue (dvm_rt6_vmst()->g_at_queue)
+#define g_at_runnable (dvm_rt6_vmst()->g_at_runnable)
+#define g_at_head (dvm_rt6_vmst()->g_at_head)
+#define g_at_tail (dvm_rt6_vmst()->g_at_tail)
+#define g_at_worker (dvm_rt6_vmst()->g_at_worker)
 
 /* AsyncTask.execute(Runnable): the Runnable's run(), as the executor's thread does. */
 static bool at_run_runnable(struct dvm *vm, dvm_ref task)
@@ -60804,9 +60865,25 @@ struct signer_cache_entry {
   int modern;
   STACK_OF(X509) *certs, *past;
 };
-static struct signer_cache_entry g_signer_cache[16];
-static int g_signer_cache_n;
-static pthread_mutex_t g_signer_cache_lock = PTHREAD_MUTEX_INITIALIZER;
+/* Per-VM state of this module (see luna_vm.h). */
+struct dvm_rt7_vm_state {
+  struct signer_cache_entry g_signer_cache[16];
+  int g_signer_cache_n;
+  pthread_mutex_t g_signer_cache_lock;
+};
+static void dvm_rt7_vm_init(void *p)
+{
+  struct dvm_rt7_vm_state *s = p;
+  (void)s;
+  { static pthread_mutex_t tmp_g_signer_cache_lock = PTHREAD_MUTEX_INITIALIZER; memcpy(&s->g_signer_cache_lock, &tmp_g_signer_cache_lock, sizeof tmp_g_signer_cache_lock); }
+}
+static inline struct dvm_rt7_vm_state *dvm_rt7_vmst(void)
+{
+  return luna_vm_module(LUNA_VM_DVM_RT7, sizeof(struct dvm_rt7_vm_state), dvm_rt7_vm_init);
+}
+#define g_signer_cache (dvm_rt7_vmst()->g_signer_cache)
+#define g_signer_cache_n (dvm_rt7_vmst()->g_signer_cache_n)
+#define g_signer_cache_lock (dvm_rt7_vmst()->g_signer_cache_lock)
 
 static STACK_OF(X509) *signer_stack_copy(STACK_OF(X509) *src)
 {
@@ -62913,7 +62990,6 @@ struct webview_host_view {
   bool scripted_eval_done;
   time_t scripted_eval_at;
 };
-static struct webview_host_view g_webviews[WEBVIEW_HOST_MAX];
 static void webview_inline_clear(struct webview_host_view *slot)
 {
   free(slot->inline_body);
@@ -62955,31 +63031,48 @@ static bool webview_fetch_asset(struct webview_host_view *slot,const char *id,co
 
 /* The emulator menu's WebView controls, applied on the main looper.
  * zoom 0 means the device's own density. */
-static _Atomic int g_webview_zoom_milli;
-static _Atomic int g_webview_reload_req, g_webview_restart_req;
-static _Atomic int g_webview_engine_menu = -1;   /* index into webview_engines */
 static const char *const webview_engines[] = { "auto", "chrome", "luna", "off" };
-static bool g_ui_dirty;
 /* The pending traversal must update the view document as well as its pictures. */
-static bool g_ui_document_dirty;
 static void view_touch_from_overlay(struct dvm *vm, dvm_ref view, int x, int y, int action,long long event_ms);
 struct webview_pointer_event {
   dvm_ref view;
   int x, y, action;
   long long event_ms;
 };
-static struct webview_pointer_event g_webview_pointers[32];
-static int g_webview_npointers;
-static pthread_mutex_t g_webview_pointer_lock = PTHREAD_MUTEX_INITIALIZER;
 struct webview_text_event {
   dvm_ref view;
   uint32_t codepoint;
   int key, action, mods;
   char *text;
 };
-static struct webview_text_event g_webview_text[64];
-static int g_webview_ntext;
-static pthread_mutex_t g_webview_text_lock = PTHREAD_MUTEX_INITIALIZER;
+/* Per-VM state of this module (see luna_vm.h). */
+struct dvm_rt8_vm_state {
+  struct webview_host_view g_webviews[WEBVIEW_HOST_MAX];
+  struct webview_pointer_event g_webview_pointers[32];
+  int g_webview_npointers;
+  pthread_mutex_t g_webview_pointer_lock;
+  struct webview_text_event g_webview_text[64];
+  int g_webview_ntext;
+  pthread_mutex_t g_webview_text_lock;
+};
+static void dvm_rt8_vm_init(void *p)
+{
+  struct dvm_rt8_vm_state *s = p;
+  (void)s;
+  { static pthread_mutex_t tmp_g_webview_pointer_lock = PTHREAD_MUTEX_INITIALIZER; memcpy(&s->g_webview_pointer_lock, &tmp_g_webview_pointer_lock, sizeof tmp_g_webview_pointer_lock); }
+  { static pthread_mutex_t tmp_g_webview_text_lock = PTHREAD_MUTEX_INITIALIZER; memcpy(&s->g_webview_text_lock, &tmp_g_webview_text_lock, sizeof tmp_g_webview_text_lock); }
+}
+static inline struct dvm_rt8_vm_state *dvm_rt8_vmst(void)
+{
+  return luna_vm_module(LUNA_VM_DVM_RT8, sizeof(struct dvm_rt8_vm_state), dvm_rt8_vm_init);
+}
+#define g_webviews (dvm_rt8_vmst()->g_webviews)
+#define g_webview_pointers (dvm_rt8_vmst()->g_webview_pointers)
+#define g_webview_npointers (dvm_rt8_vmst()->g_webview_npointers)
+#define g_webview_pointer_lock (dvm_rt8_vmst()->g_webview_pointer_lock)
+#define g_webview_text (dvm_rt8_vmst()->g_webview_text)
+#define g_webview_ntext (dvm_rt8_vmst()->g_webview_ntext)
+#define g_webview_text_lock (dvm_rt8_vmst()->g_webview_text_lock)
 
 static dvm_ref webview_id_ref(const char *id)
 {
@@ -63196,7 +63289,6 @@ static struct {
   dvm_ref view, obj;
   char name[64];
 } g_js_ifaces[WEBVIEW_JS_IFACES];
-static unsigned g_js_iface_seq = 1;
 
 static void ui_report_exception(struct dvm *vm, const char *what);
 
@@ -64155,15 +64247,12 @@ struct bridge_done {
   char request_id[128];
   char *answer;
 };
-static struct bridge_done *g_bridge_done;
-static pthread_mutex_t g_bridge_lock = PTHREAD_MUTEX_INITIALIZER;
 struct bridge_job {
   dvm_ref view;
   char request_id[128];
   char *payload;
 };
 static const struct rt_field rt_bridge_job_fields[] = { { "job", "J" }, F_END };
-static dvm_ref g_bridge_worker;
 
 static bool bridge_job_run(struct dvm *vm, dvm_ref self, const union dvm_value *args,
                            int nargs, union dvm_value *out)
@@ -65269,7 +65358,45 @@ static bool view_is_attached(struct dvm *vm, dvm_ref self,
 
 static bool radio_group_before_add(struct dvm *,dvm_ref,dvm_ref);
 static bool radio_group_hierarchy(struct dvm *,dvm_ref,dvm_ref,bool);
-static uint32_t g_next_view_id=1;
+/* Per-VM state of this module (see luna_vm.h). */
+struct dvm_rt5_vm_state {
+  uint32_t g_next_view_id;
+  int g_ime_band;
+  bool g_ui_frame_requested;
+  unsigned g_ime_show_flags;
+  dvm_ref g_ime_connection, g_ime_editor_info;
+  dvm_ref g_focus_view; /* the one view the window's focus is on */
+  struct surface_view_state *surface_views;
+  bool surface_dispatching;
+  struct texture_view_state *texture_views;
+  unsigned g_prof_samples, g_prof_idle;
+  dvm_ref g_toast_current;
+  int32_t g_toast_seq;
+};
+static void dvm_rt5_vm_init(void *p)
+{
+  struct dvm_rt5_vm_state *s = p;
+  (void)s;
+  { static uint32_t tmp_g_next_view_id = 1; memcpy(&s->g_next_view_id, &tmp_g_next_view_id, sizeof tmp_g_next_view_id); }
+}
+static inline struct dvm_rt5_vm_state *dvm_rt5_vmst(void)
+{
+  return luna_vm_module(LUNA_VM_DVM_RT5, sizeof(struct dvm_rt5_vm_state), dvm_rt5_vm_init);
+}
+#define g_next_view_id (dvm_rt5_vmst()->g_next_view_id)
+#define g_ime_band (dvm_rt5_vmst()->g_ime_band)
+#define g_ui_frame_requested (dvm_rt5_vmst()->g_ui_frame_requested)
+#define g_ime_show_flags (dvm_rt5_vmst()->g_ime_show_flags)
+#define g_ime_editor_info (dvm_rt5_vmst()->g_ime_editor_info)
+#define g_focus_view (dvm_rt5_vmst()->g_focus_view)
+#define surface_views (dvm_rt5_vmst()->surface_views)
+#define surface_dispatching (dvm_rt5_vmst()->surface_dispatching)
+#define texture_views (dvm_rt5_vmst()->texture_views)
+#define g_prof_idle (dvm_rt5_vmst()->g_prof_idle)
+#define g_toast_current (dvm_rt5_vmst()->g_toast_current)
+#define g_toast_seq (dvm_rt5_vmst()->g_toast_seq)
+#define g_ime_connection (dvm_rt5_vmst()->g_ime_connection)
+#define g_prof_samples (dvm_rt5_vmst()->g_prof_samples)
 static int32_t view_new_id(void)
 {
   uint32_t id=g_next_view_id++;
@@ -65861,8 +65988,22 @@ struct rt_property_animation {
   int64_t start_ms;
   bool started;
 };
-static struct rt_property_animation g_property_animations[RT_MAX_PROPERTY_ANIMATIONS];
-static int g_nproperty_animations;
+/* Per-VM state of this module (see luna_vm.h). */
+struct dvm_rt9_vm_state {
+  struct rt_property_animation g_property_animations[RT_MAX_PROPERTY_ANIMATIONS];
+  int g_nproperty_animations;
+};
+static void dvm_rt9_vm_init(void *p)
+{
+  struct dvm_rt9_vm_state *s = p;
+  (void)s;
+}
+static inline struct dvm_rt9_vm_state *dvm_rt9_vmst(void)
+{
+  return luna_vm_module(LUNA_VM_DVM_RT9, sizeof(struct dvm_rt9_vm_state), dvm_rt9_vm_init);
+}
+#define g_property_animations (dvm_rt9_vmst()->g_property_animations)
+#define g_nproperty_animations (dvm_rt9_vmst()->g_nproperty_animations)
 
 static int64_t vpa_now_ms(void)
 {
@@ -69112,7 +69253,6 @@ static const struct rt_method rt_window_insets_controller[] = {
 
 /* The input panel is a display inset source. The root owns a snapshot
  * relative to its window frame, and attached descendants see that same geometry. */
-static int g_ime_band;
 
 static dvm_ref view_window_insets_snapshot(struct dvm *vm, dvm_ref root)
 {
@@ -70248,7 +70388,6 @@ static const struct rt_method rt_view_group_overlay[] = {
 /* Explicit invalidation may happen during drawing (e.g. computeScroll).
  * Retain that request for the next frame even while document construction
  * suppresses incidental property updates. */
-static bool g_ui_frame_requested;
 
 static bool view_verify_drawable(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
@@ -74837,10 +74976,8 @@ static bool view_has_window_root(struct dvm *vm,dvm_ref view)
 #define RT_IME_FIELD_H 52
 
 static dvm_ref g_ime_view;    /* the View showSoftInput() was called on */
-static unsigned g_ime_show_flags;
 enum { IME_SHOW_IMPLICIT = 1, IME_SHOW_FORCED = 2 };
 enum { IME_HIDE_IMPLICIT_ONLY = 1, IME_HIDE_NOT_ALWAYS = 2 };
-static dvm_ref g_ime_connection,g_ime_editor_info;
 static void ime_disconnect(struct dvm *vm);
 
 static int rt_surface_w(void) {
@@ -74943,7 +75080,6 @@ static bool text_set_width(struct dvm *vm, dvm_ref self,
  * was editing is no longer the one receiving text — the point at which it
  * commits the edit, hides its own chrome, or (GameActivity) closes the input
  * method.  Only a real change is reported, as the framework does. */
-static dvm_ref g_focus_view;   /* the one view the window's focus is on */
 
 static void view_dispatch_focus_change(struct dvm *vm, dvm_ref self, bool gained)
 {
@@ -75742,8 +75878,6 @@ struct surface_view_state {
   int width, height, format;
   bool seen;
 };
-static struct surface_view_state *surface_views;
-static bool surface_dispatching;
 
 struct texture_view_state {
   struct texture_view_state *next;
@@ -75751,7 +75885,6 @@ struct texture_view_state {
   dvm_ref view;
   int width,height;
 };
-static struct texture_view_state *texture_views;
 
 static bool texture_view_detached(struct dvm *vm,dvm_ref view)
 {
@@ -76695,7 +76828,6 @@ static struct {
   const struct dvm_method *m;
   unsigned self, incl;
 } g_prof[PROF_SLOTS];
-static unsigned g_prof_samples, g_prof_idle;
 
 static void prof_count(const struct dvm_method *m, bool self)
 {
@@ -78026,8 +78158,6 @@ static bool toast_get_view(struct dvm *vm, dvm_ref self,
 
 /* The toast on screen, and which show() put it there: a newer toast
  * replaces it, and the hide scheduled for an older one then does nothing. */
-static dvm_ref g_toast_current;
-static int32_t g_toast_seq;
 
 static const struct rt_field rt_toast_hide_fields[] = {
   { "seq", "I" }, F_END
@@ -88899,23 +89029,32 @@ static bool audiotrack_write(struct dvm *vm, dvm_ref self,
   const uint8_t *src=dvm_array_data(vm,arr);
   if (!src) RETI(AT_ERROR_BAD_VALUE);
   src+=(size_t)(unsigned)offset*(unsigned)unit;
-  int16_t *pcm=malloc((size_t)frames*channels*sizeof *pcm);
+  struct luna_audio_track *track=audiotrack_data(vm,self);
+  bool nonblocking=nargs>3 && ARG(3).i==1;
+  if (nonblocking) {
+    unsigned space=luna_at_space(track);
+    if (frames>space) frames=space;
+    if (!frames) RETI(0);
+  }
+  size_t samples=(size_t)frames*channels;
+  int16_t *pcm=malloc(samples*sizeof *pcm);
   if (!pcm) RETI(AT_ERROR);
-  for (size_t i=0; i<(size_t)frames*channels; ++i) {
-    if (encoding==AT_ENCODING_PCM_8BIT) pcm[i]=(int16_t)(((int)src[i]-128)*256);
-    else if (encoding==AT_ENCODING_PCM_FLOAT) {
+  if (encoding==AT_ENCODING_PCM_8BIT) {
+    for (size_t i=0; i<samples; ++i) pcm[i]=(int16_t)(((int)src[i]-128)*256);
+  } else if (encoding==AT_ENCODING_PCM_FLOAT) {
+    for (size_t i=0; i<samples; ++i) {
       float v;
       memcpy(&v,src+i*4,4);
       pcm[i]=!isfinite(v) ? 0 : v<=-1.0f ? -32768 : v>=1.0f ? 32767 : (int16_t)(v*32767.0f);
-    } else memcpy(&pcm[i],src+i*2,2);
-  }
-  struct luna_audio_track *track=audiotrack_data(vm,self);
+    }
+  } else memcpy(pcm,src,samples*sizeof *pcm);
   unsigned written=0;
   while (written<frames) {
-    unsigned n=luna_at_write(track,pcm+(size_t)written*channels,frames-written);
+    unsigned n=written ? luna_at_write(track,pcm+(size_t)written*channels,frames-written)
+                       : luna_at_write_owned(track,&pcm,frames);
     written+=n;
     if (!n && luna_at_space(track)) break; /* allocation failed, not backpressure */
-    if (written==frames || (nargs>3 && ARG(3).i==1)) break;
+    if (written==frames || nonblocking) break;
     if (!rt_get_int(vm,self,"mPlaying") || dvm_is_stopping(vm)) break;
     /* A guest thread does not wait for the output with its engine: it hands
      * the rest over and sleeps, parked, for as long as the output needs. */

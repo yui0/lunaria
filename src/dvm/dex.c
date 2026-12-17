@@ -131,8 +131,7 @@ bool dex_open_memory(struct dex_file *d, const uint8_t *data, size_t len,
     return false;
   }
   d->strings = calloc(d->string_ids_size ? d->string_ids_size : 1, sizeof *d->strings);
-  d->fixups  = calloc(d->string_ids_size ? d->string_ids_size : 1, sizeof *d->fixups);
-  if (!d->strings || !d->fixups) {
+  if (!d->strings) {
     dex_close(d);
     return false;
   }
@@ -173,13 +172,18 @@ bool dex_open(struct dex_file *d, const char *path)
   return true;
 }
 
+struct dex_fixup {
+  struct dex_fixup *next;
+  char text[];
+};
+
 void dex_close(struct dex_file *d)
 {
   if (!d) return;
-  if (d->fixups) {
-    for (uint32_t i = 0; i < d->string_ids_size; ++i)
-      free(d->fixups[i]);
+  while (d->fixups) {
+    struct dex_fixup *next = d->fixups->next;
     free(d->fixups);
+    d->fixups = next;
   }
   free(d->strings);
   free(d->cls_hash);
@@ -190,35 +194,40 @@ void dex_close(struct dex_file *d)
 
 /* --- strings ------------------------------------------------------------ */
 
-/* MUTF-8 differs from UTF-8 in two ways: NUL is encoded as C0 80, and code
- * points above the BMP are encoded as a surrogate pair of three-byte
- * sequences.  Both forms are rejected by anything expecting plain UTF-8, so we
- * normalise them into a private copy the first time such a string is read. */
-static bool mutf8_needs_fixup(const uint8_t *s, const uint8_t *end)
+/* Fold six-byte MUTF-8 surrogate pairs into four-byte UTF-8. Leave
+ * ordinary strings and isolated surrogates in the original mapping. */
+static bool mutf8_pair(const uint8_t *s)
 {
-  /* c0 80 (the MUTF-8 spelling of U+0000) is left alone: it is already safe
-   * to carry in a C string, and it keeps the character count right.  Only
-   * surrogate pairs have to be folded into real UTF-8. */
-  while ((s = memchr(s, 0xed, (size_t)(end - s))) != NULL) {
-    if (end - s >= 2 && (s[1] & 0xf0) == 0xa0) return true;
-    ++s;
-  }
-  return false;
+  return s[0] == 0xed && (s[1] & 0xf0) == 0xa0 &&
+         s[3] == 0xed && (s[4] & 0xf0) == 0xb0;
 }
 
-static char *mutf8_to_utf8(const uint8_t *s, const uint8_t *end)
+static const char *dex_decode_string(struct dex_file *d, const uint8_t *raw, const uint8_t *end)
 {
-  size_t n = (size_t)(end - s);
-  char *out = malloc(n + 1);
-  if (!out) return NULL;
-  char *w = out;
-  while (*s) {
+  const uint8_t *s = raw;
+  while (end - s >= 6) {
+    s = memchr(s, 0xed, (size_t)(end - s) - 5);
+    if (!s) return (const char *)raw;
+    if (mutf8_pair(s)) break;
+    ++s;
+  }
+  if (end - s < 6) return (const char *)raw;
+
+  size_t n = (size_t)(end - raw);
+  if (n > SIZE_MAX - sizeof(struct dex_fixup) - 1) return NULL;
+  struct dex_fixup *copy = malloc(sizeof *copy + n + 1);
+  if (!copy) return NULL;
+  copy->next = d->fixups;
+  d->fixups = copy;
+  size_t prefix = (size_t)(s - raw);
+  memcpy(copy->text, raw, prefix);
+  char *w = copy->text + prefix;
+  while (s < end) {
     /* c0 80 falls through untouched: dropping it silently shortened the
      * string by a character, which broke length checks on binary payloads
      * carried as strings (Play services stores its signing certificates
      * that way). */
-    if (end - s >= 6 && s[0] == 0xed && (s[1] & 0xf0) == 0xa0 &&
-        s[3] == 0xed && (s[4] & 0xf0) == 0xb0) {
+    if (end - s >= 6 && mutf8_pair(s)) {
       uint32_t hi = 0xd800u | (uint32_t)(s[1] & 0x0f) << 6 | (s[2] & 0x3f);
       uint32_t lo = 0xdc00u | (uint32_t)(s[4] & 0x0f) << 6 | (s[5] & 0x3f);
       uint32_t cp = 0x10000u + ((hi - 0xd800u) << 10) + (lo - 0xdc00u);
@@ -232,7 +241,7 @@ static char *mutf8_to_utf8(const uint8_t *s, const uint8_t *end)
     *w++ = (char)*s++;
   }
   *w = '\0';
-  return out;
+  return copy->text;
 }
 
 const char *dex_string(struct dex_file *d, uint32_t idx)
@@ -250,15 +259,7 @@ const char *dex_string(struct dex_file *d, uint32_t idx)
   const uint8_t *end = memchr(d->p + p, 0, d->len - p);
   if (!end) return NULL;
 
-  const uint8_t *raw = d->p + p;
-  if (mutf8_needs_fixup(raw, end)) {
-    char *fixed = mutf8_to_utf8(raw, end);
-    if (!fixed) return NULL;
-    d->fixups[idx] = fixed;
-    d->strings[idx] = fixed;
-  } else {
-    d->strings[idx] = (const char *)raw;
-  }
+  d->strings[idx] = dex_decode_string(d, d->p + p, end);
   return d->strings[idx];
 }
 

@@ -37,35 +37,8 @@ int lunaria_cdp_send(struct lunaria_cdp *cdp, const char *json)
 
 char *lunaria_cdp_receive(struct lunaria_cdp *cdp)
 {
-  if (!cdp || !cdp->read) return NULL;
-  for (;;) {
-    const unsigned char *end = cdp->buffer
-                               ? memchr(cdp->buffer, 0, cdp->used) : NULL;
-    if (end) {
-      const size_t length = (size_t)(end - cdp->buffer);
-      char *message = malloc(length + 1);
-      if (!message) return NULL;
-      memcpy(message, cdp->buffer, length + 1);
-      const size_t consumed = length + 1;
-      cdp->used -= consumed;
-      memmove(cdp->buffer, cdp->buffer + consumed, cdp->used);
-      return message;
-    }
-    if (cdp->used >= CDP_MAX_MESSAGE) return NULL;
-    if (cdp->capacity - cdp->used < 4096) {
-      size_t next = cdp->capacity ? cdp->capacity * 2 : 4096;
-      if (next > CDP_MAX_MESSAGE) next = CDP_MAX_MESSAGE;
-      unsigned char *grown = realloc(cdp->buffer, next);
-      if (!grown) return NULL;
-      cdp->buffer = grown;
-      cdp->capacity = next;
-    }
-    const ptrdiff_t n = cdp->read(cdp->context,
-                                  cdp->buffer + cdp->used,
-                                  cdp->capacity - cdp->used);
-    if (n <= 0 || (size_t)n > cdp->capacity - cdp->used) return NULL;
-    cdp->used += (size_t)n;
-  }
+  int status;
+  return lunaria_cdp_try_receive(cdp, &status);
 }
 
 char *lunaria_cdp_try_receive(struct lunaria_cdp *cdp, int *status)
@@ -73,21 +46,30 @@ char *lunaria_cdp_try_receive(struct lunaria_cdp *cdp, int *status)
   if (status) *status = -1;
   if (!cdp || !cdp->read || !status) return NULL;
   for (;;) {
-    const unsigned char *end = cdp->buffer
-                               ? memchr(cdp->buffer, 0, cdp->used) : NULL;
+    const unsigned char *end = cdp->used > cdp->scanned
+        ? memchr(cdp->buffer + cdp->scanned, 0, cdp->used - cdp->scanned) : NULL;
     if (end) {
-      const size_t length = (size_t)(end - cdp->buffer);
-      char *message = malloc(length + 1);
-      if (!message) return NULL;
-      memcpy(message, cdp->buffer, length + 1);
-      const size_t consumed = length + 1;
-      cdp->used -= consumed;
-      memmove(cdp->buffer, cdp->buffer + consumed, cdp->used);
+      const size_t consumed = (size_t)(end - cdp->buffer) + 1;
+      char *message;
+      /* Hand off complete large frames. Keep small buffers for control traffic. */
+      if (consumed == cdp->used && consumed > 4096) {
+        message = (char *)cdp->buffer;
+        cdp->buffer = NULL;
+        cdp->capacity = cdp->used = 0;
+      } else {
+        message = malloc(consumed);
+        if (!message) return NULL;
+        memcpy(message, cdp->buffer, consumed);
+        cdp->used -= consumed;
+        memmove(cdp->buffer, cdp->buffer + consumed, cdp->used);
+      }
+      cdp->scanned = 0;
       *status = 1;
       return message;
     }
+    cdp->scanned = cdp->used;
     if (cdp->used >= CDP_MAX_MESSAGE) return NULL;
-    if (cdp->capacity - cdp->used < 4096) {
+    if (cdp->used == cdp->capacity) {
       size_t next = cdp->capacity ? cdp->capacity * 2 : 4096;
       if (next > CDP_MAX_MESSAGE) next = CDP_MAX_MESSAGE;
       unsigned char *grown = realloc(cdp->buffer, next);
@@ -112,7 +94,7 @@ void lunaria_cdp_close(struct lunaria_cdp *cdp)
   if (!cdp) return;
   free(cdp->buffer);
   cdp->buffer = NULL;
-  cdp->used = cdp->capacity = 0;
+  cdp->scanned = cdp->used = cdp->capacity = 0;
 }
 
 /* ---- one page over the pipe ------------------------------------------ */

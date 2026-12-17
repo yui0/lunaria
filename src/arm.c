@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include "luna_vm.h"
 
 /* The lock is handed out in the order it was asked for.
  *
@@ -58,7 +59,36 @@ static inline void arm_cpu_relax(void)
 #endif
 }
 
-static pthread_mutex_t g_m = PTHREAD_MUTEX_INITIALIZER;
+/* Per-VM state of this module (see luna_vm.h). */
+struct arm_vm_state {
+  pthread_mutex_t g_m;
+  struct timespec g_held_since;
+  _Atomic unsigned long long g_tag_ns[ARM_LOCK_TAG_MAX];
+  _Atomic unsigned long long g_max_hold_ns;
+  _Atomic unsigned g_max_hold_tag;
+  bool g_parallel;
+};
+static void arm_vm_init(void *p)
+{
+  struct arm_vm_state *s = p;
+  (void)s;
+  { static pthread_mutex_t tmp_g_m = PTHREAD_MUTEX_INITIALIZER; memcpy(&s->g_m, &tmp_g_m, sizeof tmp_g_m); }
+}
+/* The lookup arm_exec.cpp (C++) uses; see luna_vm.h. */
+void *luna_vm_module_ext(int id, size_t size, void (*init)(void *))
+{
+  return luna_vm_module(id, size, init);
+}
+static inline struct arm_vm_state *arm_vm(void)
+{
+  return luna_vm_module(LUNA_VM_ARM, sizeof(struct arm_vm_state), arm_vm_init);
+}
+#define g_m (arm_vm()->g_m)
+#define g_held_since (arm_vm()->g_held_since)
+#define g_tag_ns (arm_vm()->g_tag_ns)
+#define g_max_hold_ns (arm_vm()->g_max_hold_ns)
+#define g_max_hold_tag (arm_vm()->g_max_hold_tag)
+#define g_parallel (arm_vm()->g_parallel)
 static bool            g_locked;   /* someone owns it */
 /* Read without the mutex by arm_lock_yield() on the hot path, so it is an
  * atomic rather than a plain counter: a relaxed load is the same instruction
@@ -93,18 +123,14 @@ static __thread bool                   t_waiter_ready;
  * g_m; the reporting thread reads them without it, so they are atomics — a
  * relaxed load and store, and a counter that is never torn. */
 static _Atomic unsigned long long g_held_ns, g_wait_ns, g_max_wait_ns;
-static struct timespec    g_held_since;
 
 /* Hold time charged to the label the owner set (see arm_lock_tag).  The table
  * is fixed and indexed directly: a label is an SVC number or one of the few
  * reserved ids below it, so there is nothing to allocate and nothing to lock. */
-static _Atomic unsigned long long g_tag_ns[ARM_LOCK_TAG_MAX];
 /* The longest single hold, and whose it was.  The summed table says which
  * label costs the most in total; it cannot say which one stopped everything
  * else for forty milliseconds in one go, and that is the number a guest with
  * a periodic thread actually feels. */
-static _Atomic unsigned long long g_max_hold_ns;
-static _Atomic unsigned          g_max_hold_tag;
 static __thread unsigned t_tag;
 static __thread unsigned t_tag_saved;
 
@@ -158,6 +184,18 @@ unsigned long long arm_lock_max_hold_ns(unsigned *tag_out)
   if (tag_out)
     *tag_out = atomic_load_explicit(&g_max_hold_tag, memory_order_relaxed);
   return atomic_exchange_explicit(&g_max_hold_ns, 0ull, memory_order_relaxed);
+}
+
+/* After fork() the child has only the calling thread.  The lock's owner and every thread queued on it belonged
+ * to the parent's other threads, so what they held is never handed back; keep only what the caller itself holds. */
+void arm_lock_fork_child(void)
+{
+  static const pthread_mutex_t fresh = PTHREAD_MUTEX_INITIALIZER;
+  memcpy(&g_m, &fresh, sizeof g_m);
+  g_head = g_tail = NULL;
+  atomic_store_explicit(&g_waiters, 0u, memory_order_relaxed);
+  g_locked = t_depth != 0;
+  t_waiter_ready = false;
 }
 
 void arm_lock_acquire(void)
@@ -330,7 +368,6 @@ unsigned arm_lock_waiters(void)
   return atomic_load_explicit(&g_waiters, memory_order_relaxed);
 }
 
-static bool g_parallel;
 bool arm_parallel_engines(void) {
   return g_parallel;
 }

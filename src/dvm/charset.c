@@ -216,6 +216,29 @@ size_t jcs_wtf8_to_utf16(const char *s, size_t n, uint16_t *out)
   return k;
 }
 
+int32_t jcs_wtf8_hash(const char *s, size_t n)
+{
+  const unsigned char *p = (const unsigned char *)s;
+  uint32_t hash = 0;
+  for (size_t i = 0; i < n;) {
+    uint32_t cp = p[i];
+    if (cp < 0x80) {
+      ++i;
+    } else {
+      size_t width;
+      cp = wtf8_cp(p + i, n - i, &width);
+      i += width;
+      if (cp >= 0x10000) {
+        cp -= 0x10000;
+        hash = hash * 31u + (0xd800u + (cp >> 10));
+        cp = 0xdc00u + (cp & 0x3ffu);
+      }
+    }
+    hash = hash * 31u + cp;
+  }
+  return (int32_t)hash;
+}
+
 /* --- UTF-8, the maximal-subpart way -------------------------------------- */
 
 /* For a lead byte: how many continuation bytes follow, and the range the
@@ -250,13 +273,14 @@ static int utf8_lead(unsigned b, unsigned *lo, unsigned *hi)
 
 static char *utf8_decode(const uint8_t *in, size_t n, size_t *out_len)
 {
-  char *out = malloc(n * 3 + 1);
-  if (!out) return NULL;
-  size_t i = 0, w = 0;
+  /* Valid UTF-8 is already the target representation. Copy whole runs,
+   * reserving expansion space only after the first malformed sequence. */
+  char *out = NULL;
+  size_t i = 0, start = 0, w = 0;
+  if (n == SIZE_MAX) return NULL;
   while (i < n) {
     unsigned b = in[i];
     if (b < 0x80) {
-      out[w++] = (char)b;
       ++i;
       continue;
     }
@@ -270,22 +294,36 @@ static char *utf8_decode(const uint8_t *in, size_t n, size_t *out_len)
       lo = 0x80;
       hi = 0xbf;
     }
-    if (need && got == need) {
-      memcpy(out + w, in + i, j - i);
-      w += j - i;
-    } else {
-      /* The lead and the valid continuation bytes after it are one
-       * maximal ill-formed subpart; the byte that broke it starts over. */
+    if (!need || got != need) {
+      if (!out) {
+        if (n - i > (SIZE_MAX - i - 1) / 3) return NULL;
+        out = malloc(i + (n - i) * 3 + 1);
+        if (!out) return NULL;
+      }
+      memcpy(out + w, in + start, i - start);
+      w += i - start;
       w += put_cp(out + w, JCS_FFFD);
+      start = j;
     }
     i = j;
   }
+  if (!out) {
+    out = malloc(n + 1);
+    if (!out) return NULL;
+  }
+  if (n > start) memcpy(out + w, in + start, n - start);
+  w += n - start;
   out[w] = '\0';
   *out_len = w;
   return out;
 }
 
 /* --- UTF-16 --------------------------------------------------------------- */
+
+static uint16_t read_unit(const uint8_t *p, bool little)
+{
+  return little ? (uint16_t)(p[0] | p[1] << 8) : (uint16_t)(p[0] << 8 | p[1]);
+}
 
 static char *utf16_decode(const struct jcs *cs, const uint8_t *in, size_t n,
                           size_t *out_len)
@@ -299,31 +337,30 @@ static char *utf16_decode(const struct jcs *cs, const uint8_t *in, size_t n,
       little = true;
     }
   }
-  size_t units = (n - i) / 2 + 1;
-  uint16_t *u = malloc(units * sizeof *u);
-  char *out = malloc(units * 3 + 4);
-  if (!u || !out) {
-    free(u);
-    free(out);
-    return NULL;
-  }
-  size_t k = 0;
-  for (; i + 1 < n; i += 2)
-    u[k++] = little ? (uint16_t)(in[i] | in[i + 1] << 8)
-             : (uint16_t)(in[i] << 8 | in[i + 1]);
-  /* A surrogate that is not half of a pair is malformed input. */
-  for (size_t j = 0; j < k; ++j) {
-    const uint16_t c = u[j];
-    if (c >= 0xd800 && c <= 0xdbff && j + 1 < k && u[j + 1] >= 0xdc00 &&
-        u[j + 1] <= 0xdfff) {
-      ++j;
+  const size_t units = (n - i) / 2 + (n & 1);
+  if (units > (SIZE_MAX - 1) / 3) return NULL;
+  char *out = malloc(units * 3 + 1);
+  if (!out) return NULL;
+  size_t w = 0;
+  while (i + 1 < n) {
+    uint32_t c = read_unit(in + i, little);
+    i += 2;
+    if (c < 0x80) {
+      out[w++] = (char)c;
       continue;
     }
-    if (c >= 0xd800 && c <= 0xdfff) u[j] = JCS_FFFD;
+    if (c >= 0xd800 && c <= 0xdfff) {
+      uint16_t next = i + 1 < n ? read_unit(in + i, little) : 0;
+      if (c <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) {
+        c = 0x10000u + ((c - 0xd800u) << 10) + (next - 0xdc00u);
+        i += 2;
+      } else {
+        c = JCS_FFFD;
+      }
+    }
+    w += put_cp(out + w, c);
   }
-  if (i < n) u[k++] = JCS_FFFD;   /* an odd trailing byte */
-  size_t w = jcs_utf16_to_wtf8(u, k, out);
-  free(u);
+  if (i < n) w += put_cp(out + w, JCS_FFFD);
   out[w] = '\0';
   *out_len = w;
   return out;
@@ -571,22 +608,30 @@ uint8_t *jcs_encode(const struct jcs *cs, const char *wtf8, size_t n,
                     size_t *out_len)
 {
   const unsigned char *p = (const unsigned char *)wtf8;
+  if (n == SIZE_MAX) return NULL;
   if (cs->kind == JCS_UTF8) {
     /* Our storage is UTF-8 already, except that a lone surrogate is not
      * encodable: it becomes '?'. */
     uint8_t *out = malloc(n + 1);
     if (!out) return NULL;
-    size_t i = 0, w = 0;
-    while (i < n) {
+    size_t start = 0, w = 0;
+    for (size_t i = 0; i < n;) {
+      if (p[i] < 0x80) {
+        ++i;
+        continue;
+      }
       size_t len;
       uint32_t cp = wtf8_cp(p + i, n - i, &len);
-      if (cp >= 0xd800 && cp <= 0xdfff) out[w++] = '?';
-      else {
-        memcpy(out + w, p + i, len);
-        w += len;
+      if (cp >= 0xd800 && cp <= 0xdfff) {
+        memcpy(out + w, p + start, i - start);
+        w += i - start;
+        out[w++] = '?';
+        start = i + len;
       }
       i += len;
     }
+    if (n > start) memcpy(out + w, p + start, n - start);
+    w += n - start;
     *out_len = w;
     return out;
   }
@@ -604,47 +649,32 @@ uint8_t *jcs_encode(const struct jcs *cs, const char *wtf8, size_t n,
     *out_len = w;
     return out;
   }
+  /* Reuse the UTF-16 conversion buffer for the requested byte order. */
+  if (n >= SIZE_MAX / sizeof(uint16_t)) return NULL;
   uint16_t *u = malloc((n + 1) * sizeof *u);
   if (!u) return NULL;
-  size_t k = jcs_wtf8_to_utf16(wtf8, n, u);
-  uint8_t *out = NULL;
-  if (cs->kind != JCS_NATIVE) {
-    /* UTF-16 family.  "UTF-16" writes a big-endian byte-order mark; an
-     * unpaired surrogate is unmappable and becomes '?'. */
-    const bool little = cs->kind == JCS_UTF16LE;
-    const bool bom = cs->kind == JCS_UTF16;
-    out = malloc(k * 2 + 2);
-    if (out) {
-      size_t w = 0;
-      if (bom) {
-        out[w++] = 0xfe;
-        out[w++] = 0xff;
-      }
-      for (size_t i = 0; i < k; ++i) {
-        uint16_t c = u[i];
-        const bool paired =
-          (c >= 0xd800 && c <= 0xdbff && i + 1 < k && u[i + 1] >= 0xdc00 &&
-           u[i + 1] <= 0xdfff) ||
-          (c >= 0xdc00 && c <= 0xdfff && i > 0 && u[i - 1] >= 0xd800 &&
-           u[i - 1] <= 0xdbff);
-        if (c >= 0xd800 && c <= 0xdfff && !paired) c = '?';
-        out[w++] = little ? (uint8_t)c : (uint8_t)(c >> 8);
-        out[w++] = little ? (uint8_t)(c >> 8) : (uint8_t)c;
-      }
-      *out_len = w;
-    }
-    free(u);
-    return out;
-  }
+  size_t bom = cs->kind == JCS_UTF16;
+  if (bom) u[0] = 0xfeff;
+  size_t k = bom + jcs_wtf8_to_utf16(wtf8, n, u + bom);
   for (size_t i = 0; i < k; i++) {
     if (u[i] >= 0xd800 && u[i] <= 0xdbff) {
       if (i + 1 < k && u[i + 1] >= 0xdc00 && u[i + 1] <= 0xdfff) i++;
       else u[i] = '?';
     } else if (u[i] >= 0xdc00 && u[i] <= 0xdfff) u[i] = '?';
   }
-  out = native_encode(cs->name, u, k, out_len);
-  free(u);
-  return out;
+  if (cs->kind == JCS_NATIVE) {
+    uint8_t *out = native_encode(cs->name, u, k, out_len);
+    free(u);
+    return out;
+  }
+  const uint16_t one = 1;
+  const bool little = *(const uint8_t *)&one != 0;
+  if (little != (cs->kind == JCS_UTF16LE)) {
+    for (size_t i = 0; i < k; ++i)
+      u[i] = (uint16_t)((u[i] >> 8) | (u[i] << 8));
+  }
+  *out_len = k * sizeof *u;
+  return (uint8_t *)u;
 }
 
 /* --- streaming decoder ---------------------------------------------------- */
@@ -901,7 +931,7 @@ struct jcs_coder_progress jcs_encoder_encode(struct jcs_encoder *e,
       bytes[n++]=(uint8_t)cp;
       break;
     case JCS_UTF8:
-      n=jcs_utf16_to_wtf8(input+r.consumed,width,(char *)bytes);
+      n=put_cp((char *)bytes,cp);
       break;
     case JCS_UTF16: case JCS_UTF16BE: case JCS_UTF16LE:
       for(size_t j=0; j<width; ++j) {

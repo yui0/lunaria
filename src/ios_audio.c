@@ -775,6 +775,21 @@ static int file_index_mp3(struct audio_file *f)
     f->offset[f->count] = (uint32_t)pos;
     return 1;
 }
+static size_t audio_file_size(int fd, size_t limit)
+{
+    struct stat st;
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
+        (uint64_t)st.st_size > limit) return 0;
+    return (size_t)st.st_size;
+}
+
+static uint8_t *audio_map(int fd, size_t size)
+{
+    if (!size) return NULL;
+    void *data = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
+    return data == MAP_FAILED ? NULL : data;
+}
+
 static void file_open_url(ios_reg *r)
 {
     if (!r[0] || !r[3]) { r[0] = -50; return; }
@@ -787,12 +802,10 @@ static void file_open_url(ios_reg *r)
         fprintf(stderr, "[audio] AudioFileOpenURL %s fd=%d\n", name ? name : "(null)", fd);
     free(name);
     if (fd < 0) { r[0] = -43; return; }
-    struct stat st;
     struct audio_file *f = calloc(1, sizeof *f);
-    if (f && !fstat(fd,&st) && S_ISREG(st.st_mode) && st.st_size > 0 && st.st_size <= UINT32_MAX) {
-        f->size = st.st_size;
-        f->data = mmap(NULL,f->size,PROT_READ,MAP_PRIVATE,fd,0);
-        if (f->data == MAP_FAILED) f->data = NULL;
+    if (f) {
+        f->size = audio_file_size(fd, UINT32_MAX);
+        f->data = audio_map(fd, f->size);
     }
     close(fd);
     if (!f || !f->data || !file_index_mp3(f)) {
@@ -887,29 +900,37 @@ static int mp3_decode_s16(cats_mpeg_audio_mp3_decoder *dec, const uint8_t *packe
     return 0;
 }
 
-/* The file player streams from a memory copy of the file. */
+/* The decoder borrows its input until close. Map bundled tracks, but keep
+ * a snapshot of writable files that may be truncated during playback. */
 struct mp3_file {
     uint8_t *data;
+    size_t mapped_size;
     cats_mpeg_audio_mp3_stream *stream;
 };
 static void mp3_file_close(struct mp3_file *m)
 {
     if (!m) return;
-    cats_mpeg_audio_mp3_stream_close(m->stream); free(m->data); free(m);
+    cats_mpeg_audio_mp3_stream_close(m->stream);
+    if (m->mapped_size) munmap(m->data, m->mapped_size);
+    else free(m->data);
+    free(m);
 }
-static struct mp3_file *mp3_file_open(const char *path)
+static struct mp3_file *mp3_file_open(const char *path, int bundled)
 {
     FILE *f = fopen(path, "rb");
     if (!f) return NULL;
-    struct mp3_file *m = calloc(1, sizeof *m);
-    long size = 0;
-    if (m && !fseek(f, 0, SEEK_END)) size = ftell(f);
-    if (m && size > 0 && size < (1l << 29) && !fseek(f, 0, SEEK_SET) &&
-        (m->data = malloc(size)) && fread(m->data, 1, size, f) == (size_t)size &&
-        (m->stream = cats_mpeg_audio_mp3_stream_open(m->data, size))) {
-        fclose(f);
-        return m;
+    size_t size = audio_file_size(fileno(f), (1u << 29) - 1);
+    struct mp3_file *m = size ? calloc(1, sizeof *m) : NULL;
+    if (!m) { fclose(f); return NULL; }
+    if (bundled) m->data = audio_map(fileno(f), size);
+    if (m->data) m->mapped_size = size;
+    else {
+        m->data = malloc(size);
+        if (!m->data || fread(m->data, 1, size, f) != size) goto failed;
     }
+    m->stream = cats_mpeg_audio_mp3_stream_open(m->data, size);
+    if (m->stream) { fclose(f); return m; }
+failed:
     fclose(f);
     mp3_file_close(m);
     return NULL;
@@ -1305,7 +1326,13 @@ static void player_init(ios_reg *r)
     uint32_t path = ios_objc_send(r[2], "path", 0, 0, 0);
     char host[2048], *name = path ? ns_utf8(path) : NULL;
     struct player *p = calloc(1, sizeof *p);
-    if (p && name) p->decoder = mp3_file_open(ios_host_path(name, host, sizeof host));
+    char absolute[1024];
+    if (p && name && !ios_host_absolute(name, absolute)) {
+        const char *bundle = ios_host_bundle_virtual();
+        size_t n = strlen(bundle);
+        int bundled = !strncmp(absolute, bundle, n) && absolute[n] == '/';
+        p->decoder = mp3_file_open(ios_host_path(absolute, host, sizeof host), bundled);
+    }
     if (!p || !name || !p->decoder) {
         free(p); free(name); r[0] = 0; return;
     }

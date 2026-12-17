@@ -1652,12 +1652,14 @@ static uint32_t cp_before(const struct rx_ctx *c, size_t pos)
 }
 
 /* Match exactly one instance of an atom that consumes a single code point. */
-static bool atom_step(struct rx_ctx *c, const struct rx_node *n, size_t pos,
+static inline bool atom_step(struct rx_ctx *c, const struct rx_node *n, size_t pos,
                       size_t *out)
 {
   if (pos >= c->len) return false;
   size_t i = pos;
-  uint32_t cp = rx_u8(c->in, c->len, &i);
+  uint32_t cp = (unsigned char)c->in[pos];
+  if (cp < 128) ++i;
+  else cp = rx_u8(c->in, c->len, &i);
   switch (n->op) {
   case OP_CHAR:
     if (!rx_cp_eq(cp, n->ch, n->icase)) return false;
@@ -1680,54 +1682,45 @@ static bool atom_is_simple(const struct rx_node *n)
   return n->op == OP_CHAR || n->op == OP_ANY || n->op == OP_CLASS;
 }
 
-/* A quantified single-code-point atom, matched iteratively: one stack frame
- * however long the run is, which is what keeps `.*` over a large string from
- * being a recursion as deep as the string. */
+/* Reverse one atom_step without storing a position for every character.
+ * Stray continuation bytes and truncated sequences consume one byte in
+ * rx_u8. Only accept a multibyte boundary if decoding ends at pos. */
+static size_t previous_atom(const char *s, size_t start, size_t pos)
+{
+  if (((unsigned char)s[pos - 1] & 0xc0) != 0x80) return pos - 1;
+  size_t candidate = rx_u8_prev(s, pos);
+  if (candidate < start) return pos - 1;
+  size_t end = candidate;
+  rx_u8(s, pos, &end);
+  return end == pos ? candidate : pos - 1;
+}
+
 static bool m_rep_simple(struct rx_ctx *c, struct rx_node *n,
                          struct rx_cont *k, size_t pos)
 {
-  size_t small[64];
-  size_t *stops = small;
-  int cap = (int)(sizeof small / sizeof small[0]);
-  int cnt = 0;
-  stops[0] = pos;
-  size_t cur = pos;
-  while (n->max < 0 || cnt < n->max) {
-    size_t nx;
-    if (!atom_step(c, n, cur, &nx)) break;
-    if (cnt + 2 > cap) {
-      int c2 = cap * 2;
-      size_t *p = stops == small ? malloc((size_t)c2 * sizeof *p)
-                  : realloc(stops, (size_t)c2 * sizeof *p);
-      if (!p) break;
-      if (stops == small) memcpy(p, small, (size_t)cap * sizeof *p);
-      stops = p;
-      cap = c2;
-    }
-    ++cnt;
-    stops[cnt] = nx;
-    cur = nx;
+  size_t count = 0, cur = pos;
+  while (count < (size_t)n->min) {
+    if (!atom_step(c, n, cur, &cur)) return false;
+    ++count;
   }
-  bool r = false;
-  if (cnt >= n->min) {
-    if (n->quant == Q_RELUCTANT) {
-      for (int i = n->min; i <= cnt; ++i)
-        if (m_cont(c, k, stops[i])) {
-          r = true;
-          break;
-        }
-    } else if (n->quant == Q_POSSESSIVE) {
-      r = m_cont(c, k, stops[cnt]);
-    } else {
-      for (int i = cnt; i >= n->min; --i)
-        if (m_cont(c, k, stops[i])) {
-          r = true;
-          break;
-        }
+  const size_t minimum = cur;
+  const size_t limit = n->max < 0 ? SIZE_MAX : (size_t)n->max;
+  if (n->quant == Q_RELUCTANT) {
+    for (;;) {
+      if (m_cont(c, k, cur)) return true;
+      if (count == limit || c->steps > RX_STEP_MAX || !atom_step(c, n, cur, &cur))
+        return false;
+      ++count;
     }
   }
-  if (stops != small) free(stops);
-  return r;
+  while (count < limit && atom_step(c, n, cur, &cur)) ++count;
+  if (n->quant == Q_POSSESSIVE) return m_cont(c, k, cur);
+  while (cur > minimum) {
+    if (m_cont(c, k, cur)) return true;
+    if (c->steps > RX_STEP_MAX) return false;
+    cur = previous_atom(c->in, minimum, cur);
+  }
+  return m_cont(c, k, minimum);
 }
 
 static bool m_rep(struct rx_ctx *c, struct rx_node *n, int count,
@@ -1813,6 +1806,29 @@ static bool m_node(struct rx_ctx *c, struct rx_node *n, struct rx_cont *k,
            : m_rep(c, n, 0, &kk, pos);
   --c->depth;
   return r;
+}
+
+static bool m_lookaround(struct rx_ctx *c, struct rx_node *n, struct rx_cont *k,
+                         size_t pos)
+{
+  int save_s[RX_MAX_GROUPS + 1], save_e[RX_MAX_GROUPS + 1];
+  size_t bytes = (size_t)(c->ngroups + 1) * sizeof *save_s;
+  memcpy(save_s, c->gs, bytes);
+  memcpy(save_e, c->ge, bytes);
+  bool behind = n->op == OP_LOOKBEHIND;
+  size_t end = pos, start = pos;
+  struct rx_cont stop = { .kind = behind ? K_ENDAT : K_STOP, .at = pos, .out = &end };
+  bool hit = false;
+  for (int steps = 0; steps <= RX_LOOKBEHIND_MAX; ++steps) {
+    for (int i = 0; i < n->nalts && !hit; ++i)
+      hit = m_node(c, n->alts[i], &stop, start);
+    if (!behind || hit || !start) break;
+    start = rx_u8_prev(c->in, start);
+  }
+  if (!n->negate && hit && m_cont(c, k, pos)) return true;
+  memcpy(c->gs, save_s, bytes);
+  memcpy(c->ge, save_e, bytes);
+  return n->negate && !hit && m_cont(c, k, pos);
 }
 
 static bool m_atom(struct rx_ctx *c, struct rx_node *n, struct rx_cont *k,
@@ -1918,61 +1934,9 @@ static bool m_atom(struct rx_ctx *c, struct rx_node *n, struct rx_cont *k,
     return false;
   }
 
-  case OP_LOOKAHEAD: {
-    int save_s[RX_MAX_GROUPS + 1], save_e[RX_MAX_GROUPS + 1];
-    memcpy(save_s, c->gs, sizeof save_s);
-    memcpy(save_e, c->ge, sizeof save_e);
-    size_t end = pos;
-    struct rx_cont stop = { .kind = K_STOP, .out = &end };
-    bool hit = false;
-    for (int i = 0; i < n->nalts && !hit; ++i)
-      hit = m_node(c, n->alts[i], &stop, pos);
-    if (n->negate) {
-      memcpy(c->gs, save_s, sizeof save_s);
-      memcpy(c->ge, save_e, sizeof save_e);
-      if (hit) return false;
-      return m_cont(c, k, pos);
-    }
-    if (!hit) {
-      memcpy(c->gs, save_s, sizeof save_s);
-      memcpy(c->ge, save_e, sizeof save_e);
-      return false;
-    }
-    if (m_cont(c, k, pos)) return true;
-    memcpy(c->gs, save_s, sizeof save_s);
-    memcpy(c->ge, save_e, sizeof save_e);
-    return false;
-  }
-
-  case OP_LOOKBEHIND: {
-    int save_s[RX_MAX_GROUPS + 1], save_e[RX_MAX_GROUPS + 1];
-    memcpy(save_s, c->gs, sizeof save_s);
-    memcpy(save_e, c->ge, sizeof save_e);
-    struct rx_cont endat = { .kind = K_ENDAT, .at = pos };
-    bool hit = false;
-    size_t s = pos;
-    for (int steps = 0; steps <= RX_LOOKBEHIND_MAX; ++steps) {
-      for (int i = 0; i < n->nalts && !hit; ++i)
-        hit = m_node(c, n->alts[i], &endat, s);
-      if (hit || s == 0) break;
-      s = rx_u8_prev(c->in, s);
-    }
-    if (n->negate) {
-      memcpy(c->gs, save_s, sizeof save_s);
-      memcpy(c->ge, save_e, sizeof save_e);
-      if (hit) return false;
-      return m_cont(c, k, pos);
-    }
-    if (!hit) {
-      memcpy(c->gs, save_s, sizeof save_s);
-      memcpy(c->ge, save_e, sizeof save_e);
-      return false;
-    }
-    if (m_cont(c, k, pos)) return true;
-    memcpy(c->gs, save_s, sizeof save_s);
-    memcpy(c->ge, save_e, sizeof save_e);
-    return false;
-  }
+  case OP_LOOKAHEAD:
+  case OP_LOOKBEHIND:
+    return m_lookaround(c, n, k, pos);
 
   default:
     return false;

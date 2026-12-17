@@ -83,6 +83,9 @@ size_t jcs_utf16_to_wtf8(const uint16_t *u, size_t n, char *out);
 /* WTF-8 to UTF-16 code units. `out` needs n units, or may be NULL to count. */
 size_t jcs_wtf8_to_utf16(const char *s, size_t n, uint16_t *out);
 
+/* Java String.hashCode over the UTF-16 units represented by WTF-8. */
+int32_t jcs_wtf8_hash(const char *s, size_t n);
+
 /* A decoder for a byte stream (InputStreamReader): bytes are pulled from
  * the caller one at a time and UTF-16 units come out in order. */
 struct jcs_decoder;

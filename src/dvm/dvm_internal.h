@@ -194,7 +194,7 @@ enum dvm_obj_kind {
 };
 
 /* Fields are ordered by size (8-byte, then 4-byte, then 1-byte) so the struct
- * carries no interior padding: 168 bytes became 152 per object, and every
+ * carries no interior padding: 168 bytes became 144 per object, and every
  * object in a 4096-slot heap block pays it.  Keep new fields in their size
  * group; the assertion below catches a layout that reintroduces padding. */
 struct dvm_object {
@@ -228,7 +228,10 @@ struct dvm_object {
 
   /* 4-byte */
   enum dvm_obj_kind kind;
-  uint32_t pins;
+  union {
+    uint32_t pins;       /* live slots */
+    dvm_ref next_free;   /* dead slots only */
+  };
   uint32_t host_handle;   /* jobject, for DVM_OBJ_EXTERNAL and lazily bound */
   uint32_t utf8_len;
   uint32_t builder_capacity; /* bytes including NUL; mutable builders only */
@@ -237,8 +240,6 @@ struct dvm_object {
   uint32_t length;           /* arrays */
   uint32_t annotation_off;
   uint32_t monitor_depth;
-  /* Free-list link; also marks a dead slot when `cls` is NULL. */
-  uint32_t next_free;
 
   /* 1-byte */
   bool managed_retained;   /* managed edges protect temporary storage, not GC roots */
@@ -248,7 +249,7 @@ struct dvm_object {
   char elem_kind;
   bool live;
 };
-_Static_assert(sizeof(struct dvm_object) <= 152 || sizeof(void *) != 8,
+_Static_assert(sizeof(struct dvm_object) <= 144 || sizeof(void *) != 8,
                "struct dvm_object grew: keep fields grouped by size");
 
 /* Objects per heap block.  Big enough that growth is rare, small enough that
@@ -525,6 +526,8 @@ void dvm__throwable_capture(struct dvm *vm, dvm_ref throwable);
 /* A non-escaping builtin may discard its newly imported JNI copies. */
 bool dvm__builtin_borrows_jni_payloads(const struct dvm_method *method);
 void dvm__discard_temporary(struct dvm *vm,dvm_ref ref);
+/* Consume a malloc buffer with room for a terminator, even on failure. */
+dvm_ref dvm__take_string(struct dvm *vm, char *bytes, size_t len);
 /* Drop the JNI bridge's wrapper for a native-made object once native code has let go of it. */
 bool dvm_jni_release_idle_wrapper(struct dvm *vm, dvm_ref ref, uint32_t host);
 void dvm__throw(struct dvm *vm, const char *class_name, const char *fmt, ...);

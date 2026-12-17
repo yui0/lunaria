@@ -19202,9 +19202,7 @@ static void ui_emit_view(struct dvm *vm, struct ui_buf *b, struct ui_buf *css,
 #define UI_MAX_WINDOWS 8
 static dvm_ref g_ui_windows[UI_MAX_WINDOWS];
 static int g_ui_nwindows;
-static bool g_ui_dirty;
 
-static bool g_ui_building;
 static bool g_ui_repainting;
 static dvm_ref g_ui_active_capture;
 

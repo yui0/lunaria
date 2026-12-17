@@ -558,12 +558,10 @@ struct dex_file {
   uint32_t method_ids_size, method_ids_off;
   uint32_t class_defs_size, class_defs_off;
 
-  /* Decoded string pool: one pointer per string_id, filled lazily.  The
-   * pointers alias the mapping (MUTF-8 is NUL-terminated in the file), except
-   * where a string contains an encoded surrogate pair or an embedded NUL, in
-   * which case the entry owns a converted copy (see `fixups`). */
+  /* Cached strings alias the DEX except for converted surrogate pairs.
+   * Only converted strings need storage and cleanup. */
   const char **strings;
-  char **fixups;
+  struct dex_fixup *fixups;
 
   /* descriptor → class_def index, built on the first lookup.  Without it
    * dex_find_class() is a strcmp against every class in the file, and

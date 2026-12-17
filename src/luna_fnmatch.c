@@ -65,7 +65,7 @@ static bool bracket(const char **cursor, int c, int alt)
       const char *name = p + 2, *end = strstr(name, close);
       if (!end) return false;
       if (p[1] == ':')
-        hit |= in_class(name, end - name, c) || in_class(name, end - name, alt);
+        hit |= in_class(name, end - name, c) || (alt != c && in_class(name, end - name, alt));
       p = end + 2;
       continue;
     }
@@ -87,6 +87,17 @@ static bool match_one(const char **pattern, int c, int flags)
 {
   const char *p = *pattern;
   bool separator = c == '/' && (flags & LUNA_FNM_PATHNAME);
+  if (*p == '?') {
+    ++*pattern;
+    return !separator;
+  }
+  if (!*p) return false;
+  if (c < 128 && *p != '[' && *p != '\\') {
+    ++*pattern;
+    if (*p == c) return true;
+    return (flags & LUNA_FNM_CASEFOLD) && (c | 32) >= 'a' && (c | 32) <= 'z' &&
+           (*p ^ c) == 32;
+  }
   int alt = c;
   if (flags & LUNA_FNM_CASEFOLD) {
     alt = luna_uc_upper(c);
@@ -95,10 +106,6 @@ static bool match_one(const char **pattern, int c, int flags)
   if (*p == '[') {
     bool hit = bracket(pattern, c, alt);
     if (*pattern != p) return hit && !separator;
-  }
-  if (*p == '?') {
-    ++*pattern;
-    return !separator;
   }
   if (*p == '\\' && p[1] && !(flags & LUNA_FNM_NOESCAPE)) ++p;
   int literal = scalar(&p);
@@ -132,7 +139,9 @@ int luna_fnmatch(const char *pattern, const char *text, int flags)
     } else {
       if (!resume || ((flags & LUNA_FNM_PATHNAME) && *retry == '/'))
         return LUNA_FNM_NOMATCH;
-      if (scalar(&retry) <= 0) return LUNA_FNM_NOMATCH;
+      /* The first failed candidate after '*' was just decoded. */
+      if (retry == text) retry = next;
+      else if (scalar(&retry) <= 0) return LUNA_FNM_NOMATCH;
       text = retry;
       pattern = resume;
       start = false;

@@ -190,6 +190,40 @@ bad:
   return -1;
 }
 
+static unsigned le16(const unsigned char *p)
+{
+  return (unsigned)p[0] | (unsigned)p[1] << 8;
+}
+
+/* Most APKs have no ZIP comment. Only search the full comment range
+ * when the final 22 bytes are not the end-of-central-directory record. */
+static bool zip_end(int fd, unsigned char end[22], uint64_t *offset)
+{
+  luna_file_info info;
+  if (luna_file_fd_info(fd, &info) || info.size < 22) return false;
+  *offset = info.size - 22;
+  if (!read_at(fd, end, 22, *offset)) return false;
+  if (le32(end) == 0x06054b50u && !le16(end + 20)) return true;
+
+  size_t n = info.size < 65557 ? (size_t)info.size : 65557;
+  unsigned char *tail = malloc(n);
+  if (!tail) return false;
+  bool found = false;
+  if (read_at(fd, tail, n, info.size - n)) {
+    for (size_t comment = 1; comment <= n - 22; ++comment) {
+      const unsigned char *p = tail + n - 22 - comment;
+      if (le32(p) == 0x06054b50u && le16(p + 20) == comment) {
+        memcpy(end, p, 22);
+        *offset -= comment;
+        found = true;
+        break;
+      }
+    }
+  }
+  free(tail);
+  return found;
+}
+
 int dvm_apk_signers_read(const char *path, unsigned sdk,
                          STACK_OF(X509) **current, STACK_OF(X509) **history)
 {
@@ -200,22 +234,10 @@ int dvm_apk_signers_read(const char *path, unsigned sdk,
   int fd = luna_file_open(path, O_RDONLY | LUNA_FILE_CLOEXEC, 0);
   if (fd < 0) return -1;
   int result = -1;
-  unsigned char *tail = NULL, *value = NULL;
-  luna_file_info info;
-  if (luna_file_fd_info(fd, &info) || info.size < 22) goto done;
-  size_t n = info.size < 65557 ? (size_t)info.size : 65557;
-  tail = malloc(n);
-  if (!tail || !read_at(fd, tail, n, (uint64_t)info.size - n)) goto done;
-  size_t eocd;
-  for (eocd = n - 22; ; --eocd) {
-    if (le32(tail + eocd) == 0x06054b50u &&
-        eocd + 22u + ((uint32_t)tail[eocd + 20] | (uint32_t)tail[eocd + 21] << 8) == n)
-      break;
-    if (!eocd) goto done;
-  }
-  const unsigned char *end = tail + eocd;
+  unsigned char end[22], *value = NULL;
+  uint64_t end_offset;
+  if (!zip_end(fd, end, &end_offset)) goto done;
   uint64_t cd = le32(end + 16), cd_size = le32(end + 12);
-  uint64_t end_offset = (uint64_t)info.size - n + eocd;
   /* Android APKs use a single-disk ZIP, with central directory adjacent to EOCD. */
   if (end[4] || end[5] || end[6] || end[7] ||
       end[8] != end[10] || end[9] != end[11] || cd + cd_size != end_offset) goto done;
@@ -259,14 +281,8 @@ int dvm_apk_signers_read(const char *path, unsigned sdk,
   }
 done:
   free(value);
-  free(tail);
   luna_fd_close(fd);
   return result;
-}
-
-static unsigned le16(const unsigned char *p)
-{
-  return (unsigned)p[0] | (unsigned)p[1] << 8;
 }
 
 /* A META-INF signature block: META-INF/<name>.RSA, .DSA or .EC, directly in
@@ -293,31 +309,30 @@ STACK_OF(X509) *dvm_apk_v1_signers_read(const char *path)
   if (!path || !*path) return NULL;
   int fd = luna_file_open(path, O_RDONLY | LUNA_FILE_CLOEXEC, 0);
   if (fd < 0) return NULL;
-  unsigned char *tail = NULL, *dir = NULL, *raw = NULL, *blob = NULL;
+  unsigned char end[22], *dir = NULL, *raw = NULL;
   STACK_OF(X509) *result = NULL;
-  luna_file_info info;
-  if (luna_file_fd_info(fd, &info) || info.size < 22) goto done;
-  size_t n = info.size < 65557 ? (size_t)info.size : 65557;
-  tail = malloc(n);
-  if (!tail || !read_at(fd, tail, n, (uint64_t)info.size - n)) goto done;
-  size_t eocd;
-  for (eocd = n - 22; ; --eocd) {
-    if (le32(tail + eocd) == 0x06054b50u &&
-        eocd + 22u + le16(tail + eocd + 20) == n)
-      break;
-    if (!eocd) goto done;
-  }
-  const unsigned char *end = tail + eocd;
+  uint64_t end_offset;
+  if (!zip_end(fd, end, &end_offset)) goto done;
   uint64_t cd = le32(end + 16), cd_size = le32(end + 12);
   unsigned entries = le16(end + 10);
-  if (cd_size > 64u * 1024 * 1024 || cd + cd_size > (uint64_t)info.size) goto done;
-  dir = malloc(cd_size ? (size_t)cd_size : 1);
-  if (!dir || !read_at(fd, dir, (size_t)cd_size, cd)) goto done;
+  if (!entries || cd_size > 64u * 1024 * 1024 || cd + cd_size > end_offset) goto done;
 
-  size_t pos = 0;
+  /* One window fits even the longest ZIP name. Skip extras and comments
+   * by offset, refilling only when a header or name crosses the window. */
+  const size_t window = 46 + UINT16_MAX;
+  dir = malloc(cd_size < window ? (size_t)cd_size : window);
+  if (!dir) goto done;
+  size_t pos = 0, start = 0, limit = 0;
   for (unsigned i = 0; i < entries && !result; ++i) {
-    if (cd_size - pos < 46 || le32(dir + pos) != 0x02014b50u) break;
-    const unsigned char *h = dir + pos;
+    if (cd_size - pos < 46) break;
+    if (pos + 46 > limit || pos + 46 + le16(dir + (pos - start) + 28) > limit) {
+      start = pos;
+      size_t count = cd_size - pos < window ? (size_t)(cd_size - pos) : window;
+      if (!read_at(fd, dir, count, cd + pos)) goto done;
+      limit = pos + count;
+    }
+    const unsigned char *h = dir + (pos - start);
+    if (le32(h) != 0x02014b50u) break;
     unsigned method = le16(h + 10);
     uint32_t csize = le32(h + 20), usize = le32(h + 24);
     unsigned nlen = le16(h + 28), xlen = le16(h + 30), clen = le16(h + 32);
@@ -332,15 +347,15 @@ STACK_OF(X509) *dvm_apk_v1_signers_read(const char *path)
     unsigned char lh[30];
     if (!read_at(fd, lh, sizeof lh, local) || le32(lh) != 0x04034b50u) continue;
     uint64_t data = (uint64_t)local + 30u + le16(lh + 26) + le16(lh + 28);
-    raw = malloc(csize ? csize : 1);
+    /* Both sizes are capped above. Keep compressed input and output together. */
+    size_t capacity = (size_t)csize + (method == 8 ? usize : 0);
+    raw = malloc(capacity ? capacity : 1);
     if (!raw || !read_at(fd, raw, csize, data)) goto done;
     const unsigned char *der = raw;
     size_t der_len = csize;
     if (method == 8) {
-      blob = malloc(usize);
-      if (!blob) goto done;
-      z_stream zs;
-      memset(&zs, 0, sizeof zs);
+      unsigned char *blob = raw + csize;
+      z_stream zs = {0};
       if (inflateInit2(&zs, -MAX_WBITS) != Z_OK) goto done;
       zs.next_in = raw;
       zs.avail_in = csize;
@@ -350,8 +365,6 @@ STACK_OF(X509) *dvm_apk_v1_signers_read(const char *path)
       size_t got = zs.total_out;
       inflateEnd(&zs);
       if (rc != Z_STREAM_END) {
-        free(blob);
-        blob = NULL;
         free(raw);
         raw = NULL;
         continue;
@@ -369,16 +382,12 @@ STACK_OF(X509) *dvm_apk_v1_signers_read(const char *path)
       else sk_X509_pop_free(signers, X509_free);
       PKCS7_free(p7);
     }
-    free(blob);
-    blob = NULL;
     free(raw);
     raw = NULL;
   }
 done:
-  free(blob);
   free(raw);
   free(dir);
-  free(tail);
   luna_fd_close(fd);
   return result;
 }

@@ -38,6 +38,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include "luna_vm.h"
 
 #ifdef _WIN32
 #include <direct.h>
@@ -1849,9 +1850,25 @@ static const char *const k_conflict[] = {
 
 /* Platform settings use one host database for the virtual device environment,
  * shared by app processes. No app's guest filesystem mapping owns this file. */
-static pthread_mutex_t settings_mutex = PTHREAD_MUTEX_INITIALIZER;
-static struct sq_db settings_db;
-static char settings_path[1024];
+/* Per-VM state of this module (see luna_vm.h). */
+struct dvm_sqlite_vm_state {
+  pthread_mutex_t settings_mutex;
+  struct sq_db settings_db;
+  char settings_path[1024];
+};
+static void dvm_sqlite_vm_init(void *p)
+{
+  struct dvm_sqlite_vm_state *s = p;
+  (void)s;
+  { static pthread_mutex_t tmp_settings_mutex = PTHREAD_MUTEX_INITIALIZER; memcpy(&s->settings_mutex, &tmp_settings_mutex, sizeof tmp_settings_mutex); }
+}
+static inline struct dvm_sqlite_vm_state *dvm_sqlite_vm(void)
+{
+  return luna_vm_module(LUNA_VM_DVM_SQLITE, sizeof(struct dvm_sqlite_vm_state), dvm_sqlite_vm_init);
+}
+#define settings_mutex (dvm_sqlite_vm()->settings_mutex)
+#define settings_db (dvm_sqlite_vm()->settings_db)
+#define settings_path (dvm_sqlite_vm()->settings_path)
 
 static bool settings_failure(struct dvm *vm, sqlite3 *db, int rc)
 {
