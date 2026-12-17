@@ -17125,6 +17125,7 @@ static void ui_read_lp(struct dvm *vm, dvm_ref view, struct ui_lp *lp)
   dvm_ref o = ui_obj(vm, view, "layoutParams",
                      "Landroid/view/ViewGroup$LayoutParams;");
   if (o) {
+    margin_resolve_pending(vm, o);
     lp->w = ui_int(vm, o, "width");
     lp->h = ui_int(vm, o, "height");
     lp->ml = ui_int(vm, o, "leftMargin");
