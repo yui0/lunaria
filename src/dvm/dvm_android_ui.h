@@ -13190,6 +13190,30 @@ static bool layer_access(struct dvm *vm,dvm_ref self,const union dvm_value *args
   if (builtin_is("getId")) RETI(layer_int(vm,item,"id"));
   RETL(layer_ref(vm,item,"drawable","Landroid/graphics/drawable/Drawable;"));
 }
+static bool layer_intrinsic(struct dvm *vm,dvm_ref self,const union dvm_value *args,
+                            int nargs,union dvm_value *out)
+{
+  (void)args;
+  (void)nargs;
+  const bool width=strstr(builtin_name(),"Width")!=NULL;
+  struct rt_list *list=list_of(vm,layer_list(vm,self));
+  int32_t max=-1;
+  for (uint32_t i=0; list && i<list->size; ++i) {
+    dvm_ref item=list->items[i];
+    dvm_ref child=layer_ref(vm,item,"drawable","Landroid/graphics/drawable/Drawable;");
+    if (!child) continue;
+    union dvm_value child_size= {0};
+    if (!am_vcall(vm,child,width ? "getIntrinsicWidth" : "getIntrinsicHeight",
+                  "()I",NULL,0,&child_size)) return false;
+    int32_t explicit_size=layer_int(vm,item,width ? "width" : "height");
+    int32_t size=explicit_size>=0 ? explicit_size : child_size.i;
+    if (size<0) continue;
+    size=gravity_add(size,gravity_add(layer_int(vm,item,width ? "left" : "top"),
+                                       layer_int(vm,item,width ? "right" : "bottom")));
+    if (size>max) max=size;
+  }
+  RETI(max);
+}
 static bool layer_bounds(struct dvm *vm,dvm_ref self,const union dvm_value *args,
                          int nargs,union dvm_value *out)
 {
@@ -13306,6 +13330,8 @@ static const struct rt_method rt_layer_drawable[]= {
   M("getDrawable","(I)Landroid/graphics/drawable/Drawable;",layer_access),
   M("getId","(I)I",layer_access), M("setId","(II)V",layer_access),
   M("findDrawableByLayerId","(I)Landroid/graphics/drawable/Drawable;",layer_access),
+  M("getIntrinsicWidth","()I",layer_intrinsic),
+  M("getIntrinsicHeight","()I",layer_intrinsic),
   M("setLayerInset","(IIIII)V",layer_inset),
   M("onBoundsChange","(Landroid/graphics/Rect;)V",layer_bounds),
   M("invalidateDrawable","(Landroid/graphics/drawable/Drawable;)V",drawable_child_callback),
