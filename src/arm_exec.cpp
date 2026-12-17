@@ -2303,6 +2303,7 @@ static const std::pair<const char *, uint32_t> kSymbolSvcMap[] = {
   {"setrlimit",      SVC_SETRLIMIT},
   {"fdatasync",      SVC_FDATASYNC},
   {"compress2",      SVC_COMPRESS2},
+  {"uncompress",     SVC_UNCOMPRESS},
   {"compressBound",    SVC_Z_COMPRESSBOUND},
   {"deflateBound",     SVC_Z_DEFLATEBOUND},
   {"islower",        SVC_ISLOWER},
@@ -2832,9 +2833,9 @@ static bool svc_prefers_guest_export(const char *name, uint32_t svc) {
      * inflate() call decodes a whole buffer at host speed.
      * Consistency is preserved by coverage: libUE4.so and libnmsssa.so import exactly
      * zlibVersion, inflateInit_/inflateInit2_/inflate/inflateReset/inflateEnd,
-     * deflateInit2_/deflate/deflateReset/deflateEnd, compress2, compressBound and
-     * crc32, and every one of those has a host handler, so no z_stream is ever
-     * half-owned. */
+     * deflateInit2_/deflate/deflateReset/deflateEnd, compress2, compressBound,
+     * uncompress and crc32, and every one of those has a host handler, so no
+     * z_stream is ever half-owned. */
     return true;
   default:
     return false;
@@ -65026,6 +65027,25 @@ mbsrtowcs_done:
     uLongf dlen = ctx.is_arm64 ? (uLongf)ctx.mem.read64(dlen_va)
                   : (uLongf)ctx.mem.read32((uint32_t)dlen_va);
     int z = compress2(dst, &dlen, src, srcLen, level);
+    if (ctx.is_arm64) ctx.mem.write64(dlen_va, (uint64_t)dlen);
+    else              ctx.mem.write32((uint32_t)dlen_va, (uint32_t)dlen);
+    ret32((uint32_t)z);
+    break;
+  }
+  case SVC_UNCOMPRESS: {
+    // uncompress(dest, destLen*, source, sourceLen)
+    uint8_t *dst = argp(0) ? ctx.mem.ptr(argp(0)) : nullptr;
+    GuestVA dlen_va = argp(1);
+    const uint8_t *src = argp(2) ? ctx.mem.ptr(argp(2)) : nullptr;
+    uLong srcLen = ctx.is_arm64 ? (uLong)g_svc_args64[3] : (uLong)r3;
+    if (!dst || !dlen_va || !src) {
+      ret32((uint32_t)Z_MEM_ERROR);
+      break;
+    }
+    // uLongf is 32-bit on LP32 and 64-bit on LP64 guests.
+    uLongf dlen = ctx.is_arm64 ? (uLongf)ctx.mem.read64(dlen_va)
+                  : (uLongf)ctx.mem.read32((uint32_t)dlen_va);
+    int z = uncompress(dst, &dlen, src, srcLen);
     if (ctx.is_arm64) ctx.mem.write64(dlen_va, (uint64_t)dlen);
     else              ctx.mem.write32((uint32_t)dlen_va, (uint32_t)dlen);
     ret32((uint32_t)z);
