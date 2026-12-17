@@ -996,6 +996,18 @@ static bool manifest_string_attribute(const char *key)
   for(size_t i=0; i<sizeof names/sizeof *names; ++i)if(!strcmp(key,names[i]))return true;
   return false;
 }
+/* <data> attributes are commonly @string references.  Resolve them like the
+ * component identities above, but keep the numeric text when a reference
+ * does not resolve (e.g. a framework string) instead of failing the whole
+ * manifest parse. */
+static bool manifest_data_attribute(const char *key)
+{
+  static const char *const names[]= {"scheme","host","port","path","pathPrefix","pathSuffix",
+                                     "pathPattern","pathAdvancedPattern","mimeType"
+                                    };
+  for(size_t i=0; i<sizeof names/sizeof *names; ++i)if(!strcmp(key,names[i]))return true;
+  return false;
+}
 static bool manifest_boolean_attribute(const char *key)
 {
   static const char *const names[]= {"enabled","exported","directBootAware","grantUriPermissions",
@@ -1073,6 +1085,9 @@ static int parse_manifest_events(const unsigned char *data, size_t size, struct 
         if(manifest_string_attribute(a[i].key)) {
           a[i].text=manifest_resource_string(&resources,a[i].value);
           if(!a[i].text)goto done;
+        } else if(manifest_data_attribute(a[i].key)) {
+          const char *resolved=manifest_resource_string(&resources,a[i].value);
+          if(resolved)a[i].text=resolved;
         } else if(manifest_boolean_attribute(a[i].key)) {
           struct registered_value value;
           if(!manifest_resource_value(&resources,a[i].value,&value) || value.type<16 || value.type>31)goto done;
