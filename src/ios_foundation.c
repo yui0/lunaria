@@ -138,30 +138,62 @@ static struct str_view str_view_of(ios_va s)
     return (struct str_view){.bytes = data};
 }
 
-/* A NULL destination counts bytes. The caller owns any trailing NUL. */
+struct str_reader {
+    struct str_view view;
+    size_t index, length;
+};
+
+static struct str_reader str_reader(ios_va s)
+{
+    static const uint8_t missing[] = "(null)";
+    if (!s) return (struct str_reader){.view.bytes = missing, .length = sizeof missing - 1};
+    struct str_reader reader = {.length = str_length(s)};
+    if (reader.length) reader.view = str_view_of(s);
+    return reader;
+}
+
+static inline uint32_t str_decode_pair(uint32_t c, struct str_reader *reader)
+{
+    if (c >= 0xd800 && c < 0xdc00 && reader->index < reader->length) {
+        uint32_t low = reader->view.units[reader->index];
+        if (low >= 0xdc00 && low < 0xe000) {
+            ++reader->index;
+            return 0x10000 + ((c - 0xd800) << 10) + low - 0xdc00;
+        }
+    }
+    return c;
+}
+
+static inline uint32_t str_read_codepoint(struct str_reader *reader)
+{
+    if (reader->index == reader->length) return 0;
+    size_t i = reader->index++;
+    if (reader->view.bytes) return reader->view.bytes[i];
+    return str_decode_pair(reader->view.units[i], reader);
+}
+
+/* The caller owns any trailing NUL. */
 static size_t str_encode_utf8(ios_va s, char *out, size_t capacity)
 {
-    size_t n = str_length(s), used = 0;
-    if (!n) return 0;
-    struct str_view v = str_view_of(s);
-    for (size_t i = 0; i < n; ++i) {
-        uint32_t c = v.units ? v.units[i] : v.bytes[i];
+    struct str_reader reader = str_reader(s);
+    size_t used = 0;
+    while (reader.index < reader.length) {
+        size_t i = reader.index++;
+        uint32_t c = reader.view.units ? reader.view.units[i] : reader.view.bytes[i];
         if (c < 0x80) {
             if (used == capacity) break;
-            if (out) out[used] = (char)c;
-            ++used;
+            out[used++] = (char)c;
             continue;
         }
-        if (c >= 0xd800 && c < 0xdc00 && i + 1 < n) {
-            uint32_t low = v.units[i + 1];
-            if (low >= 0xdc00 && low < 0xe000) {
-                c = 0x10000 + ((c - 0xd800) << 10) + low - 0xdc00;
-                ++i;
-            }
-        }
+        c = str_decode_pair(c, &reader);
         size_t width = 2 + (c >= 0x800) + (c >= 0x10000);
         if (width > capacity - used) break;
-        if (out) g_unichar_to_utf8(c, out + used);
+        static const uint8_t lead[] = {0, 0, 0xc0, 0xe0, 0xf0};
+        for (size_t j = width - 1; j; --j) {
+            out[used + j] = (char)(0x80 | (c & 63));
+            c >>= 6;
+        }
+        out[used] = (char)(lead[width] | c);
         used += width;
     }
     return used;
@@ -169,7 +201,20 @@ static size_t str_encode_utf8(ios_va s, char *out, size_t capacity)
 
 static size_t str_utf8_length(ios_va s)
 {
-    return str_encode_utf8(s, NULL, SIZE_MAX);
+    size_t n = str_length(s), bytes = n;
+    if (!n) return 0;
+    struct str_view v = str_view_of(s);
+    if (v.bytes) {
+        for (size_t i = 0; i < n; ++i) bytes += v.bytes[i] >= 0x80;
+    } else {
+        for (size_t i = 0; i < n; ++i) {
+            uint16_t c = v.units[i];
+            bytes += (c >= 0x80) + (c >= 0x800);
+            /* A pair takes four bytes instead of two three-byte units. */
+            if ((c & 0xfc00) == 0xdc00 && i && (v.units[i-1] & 0xfc00) == 0xd800) bytes -= 2;
+        }
+    }
+    return bytes;
 }
 
 char *ns_utf8(ios_va s)
@@ -220,36 +265,96 @@ static uint16_t *str_reserve(ios_va s, ios_va prefix, ios_va extra)
     return (uint16_t *)gp(buf) + prefix;
 }
 
-static void str_write_utf8(ios_va s, ios_va prefix, const char *u, size_t len)
+/* A truncated sequence still emits a single unit. Only a complete
+ * four-byte sequence whose value reaches U+10000 needs a surrogate pair. */
+static size_t str_decoded_length(const uint8_t *src, size_t len)
 {
-    /* Input may alias the old guest buffer. Decode before growing it. */
-    uint16_t local[STR_LOCAL_UNITS];
-    if (!s || len > SIZE_MAX / sizeof *local) return;
-    uint16_t *tmp = len <= STR_LOCAL_UNITS ? local : malloc(len * sizeof *tmp);
-    if (!tmp) return;
-    ios_va n = 0;
-    for (size_t i = 0; i < len;) {
-        uint8_t b = (uint8_t)u[i];
-        ios_va c, extra;
-        if (b < 0x80) { c = b; extra = 0; }
-        else if (b >= 0xf0) { c = b & 7; extra = 3; }
-        else if (b >= 0xe0) { c = b & 15; extra = 2; }
-        else if (b >= 0xc0) { c = b & 31; extra = 1; }
-        else { c = 0xfffd; extra = 0; }
-        i++;
-        while (extra-- && i < len) c = c << 6 | ((uint8_t)u[i++] & 63);
+    size_t n = 0;
+    for (size_t i = 0; i < len; ++n) {
+        uint8_t c = src[i];
+        if (c < 0xc0) ++i;
+        else if (c < 0xe0) i += 2;
+        else if (c < 0xf0) i += 3;
+        else {
+            if (len - i >= 4 && ((c & 7) || (src[i + 1] & 0x30))) ++n;
+            i += 4;
+        }
+    }
+    return n;
+}
+
+static size_t str_decode_utf8(const uint8_t *src, size_t len, uint16_t *out, size_t capacity)
+{
+    size_t n = 0;
+    for (size_t i = 0; i < len && n < capacity;) {
+        uint32_t c = src[i++];
+        if (c < 0x80) { out[n++] = (uint16_t)c; continue; }
+        if (c < 0xc0) c = 0xfffd;
+        else {
+            uint8_t lead = c;
+            c &= lead < 0xe0 ? 31 : lead < 0xf0 ? 15 : 7;
+            if (i < len) c = (c << 6) | (src[i++] & 63);
+            if (lead >= 0xe0 && i < len) c = (c << 6) | (src[i++] & 63);
+            if (lead >= 0xf0 && i < len) c = (c << 6) | (src[i++] & 63);
+        }
         if (c >= 0x10000) {
-            tmp[n++] = (uint16_t)(0xd800 + ((c - 0x10000) >> 10));
-            tmp[n++] = (uint16_t)(0xdc00 + ((c - 0x10000) & 1023));
-        } else tmp[n++] = (uint16_t)c;
+            if (capacity - n < 2) break;
+            out[n++] = (uint16_t)(0xd800 + ((c - 0x10000) >> 10));
+            c = 0xdc00 + (c & 1023);
+        }
+        out[n++] = (uint16_t)c;
     }
-    uint16_t *out = str_reserve(s, prefix, n);
-    if (out) {
-        memcpy(out, tmp, n * sizeof *out);
-        out[n] = 0;
-        ios_wr32(s + F3, prefix + n);
+    return n;
+}
+
+static size_t ascii_prefix(const uint8_t *src, size_t len)
+{
+    size_t i = 0;
+    while (len - i >= sizeof(uint64_t)) {
+        uint64_t word;
+        memcpy(&word, src + i, sizeof word);
+        if (word & UINT64_C(0x8080808080808080)) break;
+        i += sizeof word;
     }
-    if (tmp != local) free(tmp);
+    while (i < len && src[i] < 128) ++i;
+    return i;
+}
+
+static int str_write_utf8(ios_va s, ios_va prefix, const char *u, size_t len)
+{
+    if (!s || len > SIZE_MAX / 2) return 0;
+    const uint8_t *src = (const uint8_t *)u;
+    uint16_t *out;
+    size_t n;
+    if (len <= STR_LOCAL_UNITS) {
+        uint16_t local[STR_LOCAL_UNITS];
+        n = str_decode_utf8(src, len, local, len);
+        out = str_reserve(s, prefix, n);
+        if (!out) return 0;
+        memcpy(out, local, n * sizeof *out);
+    } else {
+        /* A mutable string may borrow input from its own allocation.
+         * Preserve that input before str_reserve can move or overwrite it. */
+        uint8_t *copy = NULL;
+        ios_va old = (ios_rd32(s + F1) & 0x1000) ? ios_rdp(s + F2) : 0;
+        if (old && (uintptr_t)src - (uintptr_t)gp(old) < ios_usable_size(old)) {
+            copy = malloc(len);
+            if (!copy) return 0;
+            src = memcpy(copy, src, len);
+        }
+        size_t ascii = ascii_prefix(src, len);
+        n = ascii + str_decoded_length(src + ascii, len - ascii);
+        out = str_reserve(s, prefix, n);
+        if (out) {
+            str_copy_bytes(out, src, ascii);
+            n = ascii + str_decode_utf8(src + ascii, len - ascii, out + ascii, n - ascii);
+        }
+        free(copy);
+        if (!out) return 0;
+    }
+    out[n] = 0;
+    ios_wr32(s + F3, prefix + n);
+    return 1;
 }
 
 static void str_set_utf8(ios_va s, const char *u, size_t len)
@@ -271,24 +376,11 @@ static ios_va str_alloc_units(ios_va cls, ios_va n)
 
 static ios_va str_new(const char *u, size_t len, ios_va cls)
 {
-    /* ASCII has exactly one UTF-16 unit per byte, including embedded NULs. */
-    if (len > STR_LOCAL_UNITS && len <= STR_MAX_UNITS) {
-        size_t i = 0;
-        while (len - i >= sizeof(uint64_t)) {
-            uint64_t word;
-            memcpy(&word, u + i, sizeof word);
-            if (word & UINT64_C(0x8080808080808080)) break;
-            i += sizeof word;
-        }
-        while (i < len && (uint8_t)u[i] < 128) ++i;
-        if (i == len) {
-            ios_va obj = str_alloc_units(cls, len);
-            if (obj) str_copy_bytes(gp(ios_rdp(obj + F2)), (const uint8_t *)u, len);
-            return obj;
-        }
-    }
     ios_va s = ios_objc_new_object(cls, 0);
-    str_set_utf8(s, u, len);
+    if (s && !str_write_utf8(s, 0, u, len)) {
+        ios_objc_release(NULL, s);
+        return 0;
+    }
     return s;
 }
 
@@ -1192,12 +1284,16 @@ static void s_dataUsingEncoding(ios_reg *r)
     if (n) h->u.data.n = str_encode_utf8(r[0], (char *)h->u.data.p, n);
     r[0] = ios_objc_autorelease(d);
 }
+/* UTF-8 byte order follows code point order. Keep strcmp's NUL boundary. */
 static void s_compare(ios_reg *r)
 {
-    char *a = ns_utf8(r[0]), *b = ns_utf8(r[2]);
-    int c = strcmp(a, b);
-    free(a); free(b);
-    r[0] = (ios_va)(c < 0 ? -1 : c > 0);
+    struct str_reader a = str_reader(r[0]), b = str_reader(r[2]);
+    uint32_t x, y;
+    do {
+        x = str_read_codepoint(&a);
+        y = str_read_codepoint(&b);
+    } while (x && x == y);
+    r[0] = (ios_va)((x > y) - (x < y));
 }
 static void s_copy(ios_reg *r)
 {
@@ -1290,14 +1386,18 @@ static void a_arrayWithObject(ios_reg *r)
     arr_add(H(a), r[2]);
     r[0] = ios_objc_autorelease(a);
 }
-static void a_arrayWithObjects(ios_reg *r)  /* nil-terminated */
+static void arr_arguments(struct hobj *h, const ios_reg *r)
+{
+    for (unsigned i = 2; h; ++i) {
+        ios_va v = ios_arg(r, i);
+        if (!v || !arr_add(h, v)) break;
+    }
+}
+static void a_initWithObjects(ios_reg *r) { arr_arguments(arr_of(r[0]), r); }
+static void a_arrayWithObjects(ios_reg *r)
 {
     ios_va a = arr_new(r[0]);
-    for (ios_va i = 2;; i++) {
-        ios_va v = ios_arg(r, i);
-        if (!v) break;
-        arr_add(H(a), v);
-    }
+    arr_arguments(H(a), r);
     r[0] = ios_objc_autorelease(a);
 }
 static void a_arrayWithObjectsCount(ios_reg *r)
@@ -1431,9 +1531,12 @@ static void d_withObjectForKey(ios_reg *r)
 static void d_withObjectsForKeysCount(ios_reg *r)
 {
     ios_va d = hobj_new(K_DICT, r[0]);
-    ios_va count = ios_arg(r, 4);                          /* dictionaryWithObjects:forKeys:count: */
-    for (ios_va i = 0; i < count; i++)
-        dict_set(H(d), ios_rdp(r[3] + W * i), ios_rdp(r[2] + W * i));
+    struct hobj *h = H(d);
+    ios_va count = ios_arg(r, 4);
+    if (h && count <= INT32_MAX && dict_reserve(h, count)) {
+        for (ios_va i = 0; i < count; ++i)
+            dict_set(h, ios_rdp(r[3] + W * i), ios_rdp(r[2] + W * i));
+    }
     r[0] = ios_objc_autorelease(d);
 }
 static void d_objectForKey(ios_reg *r)
@@ -1518,17 +1621,24 @@ static gint dict_compare_values(gconstpointer a, gconstpointer b, gpointer conte
 }
 static void d_sorted_keys(ios_reg *r)
 {
-    struct sort_keys_context c={dict_of(r[0]), r[2]};
-    ios_va result=arr_new(cls_array);
-    if (c.dict && c.dict->u.dict.n) {
-        ios_va n=c.dict->u.dict.n;
-        GArray *indices=g_array_sized_new(FALSE,FALSE,sizeof(ios_va),n);
-        for (ios_va i=0; i<n; i++) g_array_append_val(indices,i);
-        g_array_sort_with_data(indices,dict_compare_values,&c);
-        for (ios_va i=0; i<n; i++) arr_add(H(result),c.dict->u.dict.key[g_array_index(indices,ios_va,i)]);
-        g_array_free(indices,TRUE);
+    struct sort_keys_context c = {dict_of(r[0]), r[2]};
+    ios_va result = arr_new(cls_array);
+    struct hobj *dst = H(result);
+    uint32_t n = c.dict ? c.dict->u.dict.n : 0;
+    if (n && arr_reserve(dst, n)) {
+        /* Sort indices in the result storage before publishing any keys. */
+        ios_va *items = dst->u.arr.item;
+        for (uint32_t i = 0; i < n; ++i) items[i] = i;
+#if GLIB_CHECK_VERSION(2, 82, 0)
+        g_sort_array(items, n, sizeof *items, dict_compare_values, &c);
+#else
+        g_qsort_with_data(items, n, sizeof *items, dict_compare_values, &c);
+#endif
+        for (uint32_t i = 0; i < n; ++i)
+            items[i] = ios_objc_retain(c.dict->u.dict.key[items[i]]);
+        dst->u.arr.n = n;
     }
-    r[0]=ios_objc_autorelease(result);
+    r[0] = ios_objc_autorelease(result);
 }
 static void n_compare(ios_reg *r)
 {
@@ -2098,7 +2208,6 @@ static void alloc_data(ios_reg *r) { r[0] = hobj_new(K_DATA, r[0]); }
 static void alloc_number(ios_reg *r) { r[0] = hobj_new(K_NUMBER, r[0]); }
 static void alloc_date(ios_reg *r) { r[0] = hobj_new(K_DATE, r[0]); H(r[0])->u.date = now_seconds(); }
 
-static ios_va va_obj(const ios_reg *r, ios_va i) { return ios_arg(r, i); }
 static void d_withDictionary(ios_reg *r)
 {
     ios_va d = hobj_new(K_DICT, r[0]);
@@ -2114,15 +2223,6 @@ static void d_copy(ios_reg *r)
     r[0] = d;
 }
 static void d_mutableCopy(ios_reg *r) { d_copy(r); ios_wrp(r[0], cls_mdict); }
-static void a_initWithObjects(ios_reg *r)
-{
-    struct hobj *h = arr_of(r[0]);
-    for (ios_va i = 2; h; i++) {
-        ios_va v = va_obj(r, i);
-        if (!v) break;
-        arr_add(h, v);
-    }
-}
 static void a_initWithObjectsCount(ios_reg *r)
 {
     struct hobj *h = arr_of(r[0]);
@@ -2259,10 +2359,12 @@ static void s_substringWithRange(ios_reg *r) { s_substring(r, r[2], r[3]); }
 static void s_longLongValue(ios_reg *r) { char *a = ns_utf8(r[0]); r[0] = (ios_va)strtoll(a, NULL, 10); free(a); }
 static void s_boolValue(ios_reg *r)
 {
-    char *a = ns_utf8(r[0]);
-    const char *p = a + strspn(a, " \t\n");
-    r[0] = *p == 'Y' || *p == 'y' || *p == 'T' || *p == 't' || (*p >= '1' && *p <= '9');
-    free(a);
+    struct str_reader reader = str_reader(r[0]);
+    uint32_t c;
+    do {
+        c = str_read_codepoint(&reader);
+    } while (c == ' ' || c == '\t' || c == '\n');
+    r[0] = c == 'Y' || c == 'y' || c == 'T' || c == 't' || (c >= '1' && c <= '9');
 }
 static void s_isEqual(ios_reg *r) { r[0] = obj_equal(r[0], r[2]); }
 static void s_hash(ios_reg *r) { r[0] = str_hash(r[0]); }
@@ -2623,8 +2725,10 @@ static void s_withCharacters(ios_reg *r)
 }
 static void s_getCharactersRange(ios_reg *r)        /* -getCharacters:range: (buffer, NSRange) */
 {
-    uint16_t *out = gp(r[2]);
-    for (ios_va i = 0; i < r[4] && r[3] + i < str_length(r[0]); i++) out[i] = (uint16_t)str_char(r[0], r[3] + i);
+    ios_va len = str_length(r[0]), start = r[3];
+    if (start >= len || !r[4]) return;
+    ios_va n = len - start;
+    str_copy_units(gp(r[2]), r[0], start, n < r[4] ? n : r[4]);
 }
 static void s_getCharacters(ios_reg *r)
 {

@@ -247,7 +247,6 @@ static GLuint fbo, resolve_fbo_read, resolve_fbo_draw, vao, ring_buffer;
 static GLuint packed_ds, aspect_fbo;
 static unsigned packed_width, packed_height, packed_samples;
 static size_t ring_size, ring_head;
-static unsigned commit_stamp;
 
 #define RING_BYTES (16u << 20)
 
@@ -298,36 +297,42 @@ static size_t ring_put(const void *data, size_t size)
     return at;
 }
 
-/* Large vertex and index buffers are uploaded once per commit and reused by every draw in it. */
-struct mirror { const void *contents; GLuint gl; size_t size, capacity; unsigned stamp; };
+/* Only addresses from the current submission identify uploaded data.
+ * Reuse GL names by upload order, even when the guest moves its buffers. */
+struct mirror { const void *contents; size_t size; GLuint gl; };
 static struct mirror *mirrors;
-static size_t mirror_count;
+static size_t mirror_count, mirror_capacity;
 
-static struct mirror *mirror_for(const void *contents, size_t size)
+static struct mirror *mirror_slot(const void *contents)
 {
-    struct mirror *m = NULL;
-    for (size_t i = 0; i < mirror_count; i++) if (mirrors[i].contents == contents) { m = &mirrors[i]; break; }
-    if (!m) {
-        struct mirror *grown = realloc(mirrors, (mirror_count + 1) * sizeof *grown);
+    /* Adjacent attributes usually share the most recent upload. */
+    for (size_t i = mirror_count; i; --i)
+        if (mirrors[i - 1].contents == contents) return &mirrors[i - 1];
+
+    if (mirror_count == mirror_capacity) {
+        size_t cap = mirror_capacity ? mirror_capacity * 2 : 16;
+        struct mirror *grown = realloc(mirrors, cap * sizeof *grown);
         if (!grown) return NULL;
+        memset(grown + mirror_capacity, 0, (cap - mirror_capacity) * sizeof *grown);
         mirrors = grown;
-        m = &mirrors[mirror_count++];
-        memset(m, 0, sizeof *m);
-        m->contents = contents;
-        glGenBuffers(1, &m->gl);
+        mirror_capacity = cap;
     }
-    if (m->stamp != commit_stamp || m->size < size) {
-        glBindBuffer(GL_COPY_WRITE_BUFFER, m->gl);
-        if (m->capacity < size) {
-            glBufferData(GL_COPY_WRITE_BUFFER, size, contents, GL_STREAM_DRAW);
-            m->capacity = size;
-        } else {
-            glBufferSubData(GL_COPY_WRITE_BUFFER, 0, size, contents);
-        }
-        m->size = size;
-        m->stamp = commit_stamp;
-    }
+    struct mirror *m = &mirrors[mirror_count++];
+    m->contents = contents;
+    m->size = 0;
     return m;
+}
+
+static GLuint mirror_for(const void *contents, size_t size)
+{
+    struct mirror *m = mirror_slot(contents);
+    if (!m) return 0;
+    if (m->size >= size) return m->gl;
+    if (!m->gl) glGenBuffers(1, &m->gl);
+    glBindBuffer(GL_COPY_WRITE_BUFFER, m->gl);
+    glBufferData(GL_COPY_WRITE_BUFFER, size, contents, GL_STREAM_DRAW);
+    m->size = size;
+    return m->gl;
 }
 
 /* ---- texture, sampler, library, pipeline, depth-stencil creation --------------------------------------------- */
@@ -1068,9 +1073,9 @@ static unsigned vertex_format_bytes(unsigned format)
     return (t == GL_INT_2_10_10_10_REV || t == GL_UNSIGNED_INT_2_10_10_10_REV) ? 4 : each * size;
 }
 
-static void bind_vertices(struct pipeline *pl, unsigned base_instance, unsigned long vertex_extent)
+static void bind_vertices(struct pipeline *pl, unsigned base_instance)
 {
-    (void)vertex_extent;
+    GLuint bound = 0;
     const struct ios_metal_pipeline *d = &pl->desc;
     glBindVertexArray(vao);
     for (unsigned a = 0; a < 16; a++) {
@@ -1082,19 +1087,24 @@ static void bind_vertices(struct pipeline *pl, unsigned base_instance, unsigned 
         int size, normalized, integer;
         GLenum type = vertex_type(attr->format, &size, &normalized, &integer);
         size_t length = vb->length > vb->offset ? vb->length - vb->offset : 0;
-        struct mirror *m = mirror_for(vb->contents, vb->length);
-        if (!m || !length) { glDisableVertexAttribArray(a); continue; }
-        glBindBuffer(GL_ARRAY_BUFFER, m->gl);
+        if (attr->offset >= length) { glDisableVertexAttribArray(a); continue; }
         size_t offset = vb->offset + attr->offset;
-        glEnableVertexAttribArray(a);
-        if (lay->step_function == 0) { /* constant: the first element for every vertex */
+        if (lay->step_function == 0) {
             glDisableVertexAttribArray(a);
-            const uint8_t *p = (const uint8_t *)vb->contents + offset;
             float v[4] = {0, 0, 0, 1};
-            if (type == GL_FLOAT) for (int k = 0; k < size && k < 4; k++) memcpy(&v[k], p + 4*k, 4);
+            size_t bytes = size * sizeof(float);
+            if (type == GL_FLOAT && bytes <= length - attr->offset)
+                memcpy(v, (const uint8_t *)vb->contents + offset, bytes);
             glVertexAttrib4fv(a, v);
             continue;
         }
+        GLuint buffer = mirror_for(vb->contents, vb->length);
+        if (!buffer) { glDisableVertexAttribArray(a); continue; }
+        if (bound != buffer) {
+            glBindBuffer(GL_ARRAY_BUFFER, buffer);
+            bound = buffer;
+        }
+        glEnableVertexAttribArray(a);
         unsigned stride = lay->stride ? lay->stride : vertex_format_bytes(attr->format);
         if (lay->step_function == 2) {
             unsigned rate = lay->step_rate ? lay->step_rate : 1;
@@ -1113,7 +1123,7 @@ static void exec_draw(const uint64_t *w)
     apply_draw_state(pl);
     bind_stage_buffers(pl);
     bind_textures(pl);
-    bind_vertices(pl, (unsigned)w[4], 0);
+    bind_vertices(pl, (unsigned)w[4]);
     if (w[3] > 1 || w[4]) glDrawArraysInstanced(primitive((unsigned)w[0]), (GLint)w[1], (GLsizei)w[2], (GLsizei)w[3]);
     else glDrawArrays(primitive((unsigned)w[0]), (GLint)w[1], (GLsizei)w[2]);
 }
@@ -1125,7 +1135,7 @@ static void exec_draw_indexed(const uint64_t *w)
     apply_draw_state(pl);
     bind_stage_buffers(pl);
     bind_textures(pl);
-    bind_vertices(pl, (unsigned)w[7], 0);
+    bind_vertices(pl, (unsigned)w[7]);
     size_t index_bytes = w[2] ? 4 : 2;
     const uint8_t *indices = (const uint8_t *)w[3] + w[4];
     size_t at = ring_put(indices, index_bytes * w[1]);
@@ -1190,7 +1200,7 @@ struct submit_args { const uint64_t *words; size_t count; unsigned long present;
 static int job_submit(void *p)
 {
     struct submit_args *a = p;
-    commit_stamp++;
+    mirror_count = 0;
     memset(&cs, 0, sizeof cs);
     TRACE("submit: %zu words, present texture %lu\n", a->count, a->present);
     for (size_t i = 0; i < a->count;) {

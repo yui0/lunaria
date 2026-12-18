@@ -688,12 +688,18 @@ static int al_mix_buffer(const struct al_buffer *b, struct al_source *s, int32_t
     return n;
 }
 
+static unsigned al_next_playing(unsigned id)
+{
+    while (++id <= al_last_source)
+        if (al_sources[id].used && al_sources[id].state == AL_PLAYING) return id;
+    return 0;
+}
+
 /* A NULL accumulator advances playback without reading or mixing samples. */
 static void al_advance(int32_t *sum, int frames)
 {
-    for (unsigned id = 1; id <= al_last_source; id++) {
+    for (unsigned id = al_next_playing(0); id; id = al_next_playing(id)) {
         struct al_source *s = &al_sources[id];
-        if (!s->used || s->state != AL_PLAYING) continue;
         float left = s->gain * al_listener_gain, right = left;
         if (sum && (!s->relative || s->x || s->z)) {
             float pan = s->x / (fabsf(s->x) + fabsf(s->z) + 1e-6f);
@@ -727,14 +733,34 @@ static void al_mix(int16_t *out, int frames)
     for (int i = 0; i < frames * 2; i++)
         out[i] = (int16_t)(sum[i] > 32767 ? 32767 : sum[i] < -32768 ? -32768 : sum[i]);
 }
-static int al_active(void)
+/* ALSA can read a single unmodified stereo span directly from the buffer.
+ * Leave queue transitions, panning, resampling and clipping to the mixer. */
+static const int16_t *al_direct_pcm(unsigned id, int frames)
 {
-    for (unsigned id = 1; id <= al_last_source; id++) if (al_sources[id].used && al_sources[id].state == AL_PLAYING) return 1;
-    return 0;
+    struct al_source *s = &al_sources[id];
+    if (s->gain != 1 || al_listener_gain != 1 || s->pitch != 1 || s->x)
+        return NULL;
+    const struct al_buffer *b = al_buffer_of(al_current_buffer(s));
+    if (!b || !b->pcm || b->bytes != 2 || b->channels != 2 || b->freq != AL_RATE ||
+        s->position > b->frames - frames || s->position != (int)s->position || al_next_playing(id))
+        return NULL;
+    const int16_t *pcm = (const int16_t *)b->pcm + 2 * (int)s->position;
+    s->position += frames;
+    return pcm;
 }
+/* Keep both scratch arrays off the direct playback stack. */
+static __attribute__((noinline)) snd_pcm_sframes_t al_write_mixed(int frames)
+{
+    int16_t out[FRAMES * 2];
+    al_mix(out, frames);
+    return snd_pcm_writei(al_pcm, out, (snd_pcm_uframes_t)frames);
+}
+
 static void al_pump(void)
 {
-    if (!al_pcm_state || !al_active()) return;
+    if (!al_pcm_state) return;
+    unsigned first = al_next_playing(0);
+    if (!first) return;
     if (al_pcm_state == -1) {                      /* no sound device: sources still play out in real time */
         static double last;
         double now = now_s();
@@ -750,9 +776,9 @@ static void al_pump(void)
     if (room < 0) { snd_pcm_recover(al_pcm, (int)room, 1); return; }
     if (room > FRAMES) room = FRAMES;
     if (room < 64) return;
-    int16_t out[FRAMES * 2];
-    al_mix(out, (int)room);
-    snd_pcm_sframes_t n = snd_pcm_writei(al_pcm, out, (snd_pcm_uframes_t)room);
+    const int16_t *samples = al_direct_pcm(first, (int)room);
+    snd_pcm_sframes_t n = samples ? snd_pcm_writei(al_pcm, samples, (snd_pcm_uframes_t)room)
+                                 : al_write_mixed((int)room);
     if (n < 0 && n != -EAGAIN) snd_pcm_recover(al_pcm, (int)n, 1);
 }
 

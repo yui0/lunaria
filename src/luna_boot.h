@@ -598,20 +598,23 @@ static inline unsigned android_pixel_bytes(unsigned format)
 static inline void android_pixels_rgba(uint8_t *out, const uint8_t *in,
                                        size_t count, unsigned format)
 {
-  size_t i;
-  unsigned bytes = android_pixel_bytes(format);
-  for (i = 0; i < count; ++i, in += bytes, out += 4) {
-    if (format == 4) {
+  if (format == 4) {
+    for (size_t i = 0; i < count; ++i, in += 2, out += 4) {
       unsigned pixel = in[0] | ((unsigned)in[1] << 8);
-      unsigned r = (pixel >> 11) & 31, g = (pixel >> 5) & 63, b = pixel & 31;
+      unsigned r = pixel >> 11, g = (pixel >> 5) & 63, b = pixel & 31;
       out[0] = (uint8_t)((r << 3) | (r >> 2));
       out[1] = (uint8_t)((g << 2) | (g >> 4));
       out[2] = (uint8_t)((b << 3) | (b >> 2));
-    } else {
-      out[0] = in[0];
-      out[1] = in[1];
-      out[2] = in[2];
+      out[3] = 255;
     }
+    return;
+  }
+  unsigned bytes = android_pixel_bytes(format);
+  if (!bytes) return;
+  for (size_t i = 0; i < count; ++i, in += bytes, out += 4) {
+    out[0] = in[0];
+    out[1] = in[1];
+    out[2] = in[2];
     out[3] = format == 1 ? in[3] : 255;
   }
 }
@@ -626,14 +629,22 @@ static inline void android_pixels_rgba(uint8_t *out, const uint8_t *in,
 #include "lunaria_os.h"
 #endif
 
-/* Forward traversal also permits compacting a disposable RGBA row in place. */
-static inline void luna_rgb_row(uint8_t *dst, const uint8_t *src, size_t width)
+/* Prefix an RGB row with the PNG filter byte. With in-place GL input,
+ * shifting the first pixel right makes the remaining writes safe. */
+static inline void snapshot_rgb_row(uint8_t *dst, const uint8_t *src, size_t width)
 {
-  for (size_t x = 0; x < width; ++x, src += 4, dst += 3) {
-    dst[0] = src[0];
-    dst[1] = src[1];
-    dst[2] = src[2];
+  memmove(dst + 1, src, 3);
+  dst[0] = 0;
+  dst += 4;
+  src += 4;
+  --width;
+  /* The next pixel overwrites the fourth byte. Never write beyond RGB. */
+  for (; width > 1; --width, src += 4, dst += 3) {
+    uint32_t pixel;
+    memcpy(&pixel, src, sizeof pixel);
+    memcpy(dst, &pixel, sizeof pixel);
   }
+  if (width) memmove(dst, src, 3);
 }
 
 static inline FILE *luna_snapshot_open(const char *path)
@@ -745,11 +756,10 @@ static inline struct luna_snapshot_result snapshot_write_rows(int w, int h, cons
       (size_t)w > SIZE_MAX / 4 / (size_t)h || (unsigned)w > (UINT_MAX - 1) / 3) return ok;
   size_t stride = (size_t)w * 4;
   unsigned rgb = (unsigned)w * 3;
-  uint8_t *pixels = rgba ? NULL : calloc(h < STRIP ? h : STRIP, stride);
-  if (!rgba && !pixels) return ok;
-  uint8_t *row = malloc((size_t)rgb + 1);
-  if (!row) { free(pixels); return ok; }
-  row[0] = 0; /* PNG filter byte; PPM starts at row + 1. */
+  /* A GL row has room for the PNG filter and RGB bytes even at width 1.
+   * Only caller-owned input needs a separate output row. */
+  uint8_t *scratch = rgba ? malloc((size_t)rgb + 1) : calloc(h < STRIP ? h : STRIP, stride);
+  if (!scratch) return ok;
 
   struct snapshot_output outputs[2] = {0};
   bool same = shot && dump && !strcmp(shot, dump);
@@ -759,12 +769,11 @@ static inline struct luna_snapshot_result snapshot_write_rows(int w, int h, cons
   for (int y = 0; y < h && (outputs[0].ok || outputs[1].ok);) {
     int count = h - y < STRIP ? h - y : STRIP;
     int first = bottom_up ? h - y - count : y;
-    const uint8_t *base = pixels;
-    if (rgba) base = rgba + (size_t)first * stride;
-    else glReadPixels(0, first, w, count, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+    if (!rgba) glReadPixels(0, first, w, count, GL_RGBA, GL_UNSIGNED_BYTE, scratch);
     for (int i = 0; i < count; ++i, ++y) {
       int index = bottom_up ? count - 1 - i : i;
-      const uint8_t *src = base + (size_t)index * stride;
+      uint8_t *row = rgba ? scratch : scratch + (size_t)index * stride;
+      const uint8_t *src = rgba ? rgba + (size_t)(first + index) * stride : row;
       if (stats) {
         if (first + index == h / 2)
           memcpy(stats->center, src + (size_t)(w / 2) * 4, 4);
@@ -775,7 +784,7 @@ static inline struct luna_snapshot_result snapshot_write_rows(int w, int h, cons
           if (sum > stats->max_sum) stats->max_sum = sum;
         }
       }
-      luna_rgb_row(row + 1, src, (size_t)w);
+      snapshot_rgb_row(row, src, w);
       for (int k = 0; k < 2; ++k) {
         struct snapshot_output *out = &outputs[k];
         if (!out->ok) continue;
@@ -787,8 +796,7 @@ static inline struct luna_snapshot_result snapshot_write_rows(int w, int h, cons
   }
   ok.shot = snapshot_end(&outputs[0]);
   ok.dump = same ? ok.shot : snapshot_end(&outputs[1]);
-  free(row);
-  free(pixels);
+  free(scratch);
   return ok;
 }
 

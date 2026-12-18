@@ -26,10 +26,19 @@ static char temp_root[4096];
 static long temp_owner;
 static int temp_registered;
 
-static size_t append_path(char *out,size_t used,const char *path)
+static size_t append_path(char *out,size_t used,const char *path,size_t length)
 {
-  for(; *path; ++path)
-    if(*path!='/' || !used || out[used-1]!='/')out[used++]=*path;
+  /* A nonempty parent already ends in a separator. */
+  while (used && *path=='/') {
+    ++path;
+    --length;
+  }
+  if (!strstr(path,"//")) {
+    memcpy(out+used,path,length);
+    return used+length;
+  }
+  for (; *path; ++path)
+    if (*path!='/' || !used || out[used-1]!='/') out[used++]=*path;
   return used;
 }
 
@@ -49,11 +58,11 @@ char *luna_java_file_resolve(const char *parent,const char *child)
 
   size_t used=0;
   if(parent) {
-    used=append_path(out,0,parent);
+    used=append_path(out,0,parent,pn);
     /* An empty parent denotes the root. */
     if(!used || out[used-1]!='/')out[used++]='/';
   }
-  used=append_path(out,used,child);
+  used=append_path(out,used,child,cn);
   if(used>1 && out[used-1]=='/')--used;
   out[used]=0;
   return out;
@@ -381,30 +390,15 @@ void luna_file_set_namespace_root(const char *root)
   snprintf(namespace_root,sizeof namespace_root,"%s",root ? root : "");
   sym_leave();
 }
-static int sym_above_namespace(const char *prefix)
+/* Only paths inside the namespace may skip its host-side ancestors. */
+static size_t sym_namespace_length(const char *path)
 {
-  const size_t n=strlen(prefix),r=strlen(namespace_root);
-  return r>n && !strncmp(namespace_root,prefix,n) && (n==1 || namespace_root[n]=='/');
+  size_t n=strlen(namespace_root);
+  return n && !strncmp(path,namespace_root,n) && (!path[n] || path[n]=='/') ? n : 0;
 }
-static int sym_inside_namespace(const char *path)
-{
-  const size_t r=strlen(namespace_root);
-  return r && !strncmp(path,namespace_root,r) && (!path[r] || path[r]=='/');
-}
-static int sym_permission_uncached(const char *path,int mode,int directory);
 static int sym_permission(const char *path,int mode,int directory)
 {
   if (!inode_mapper) return 0;
-  const int searchable=directory && mode==1;   /* the check made for every path component */
-  if (!searchable) return sym_permission_uncached(path,mode,directory);
-  struct verdict_key key=verdict_key(path,strlen(path));
-  if (verdict_known(0,key)) return 0;
-  int r=sym_permission_uncached(path,mode,directory);
-  if (!r) verdict_remember(0,key);
-  return r;
-}
-static int sym_permission_uncached(const char *path,int mode,int directory)
-{
   luna_file_info info;
   if (luna_file_infoat(LUNA_AT_FDCWD,path,&info,0)) return -1;
   if (directory && (info.mode&0170000)!=0040000) {
@@ -412,6 +406,22 @@ static int sym_permission_uncached(const char *path,int mode,int directory)
     return -1;
   }
   return sym_check_permission(path,mode,&info);
+}
+/* Only a miss needs a NUL-terminated copy of a path component. */
+static int sym_search_miss(struct verdict_key key)
+{
+  char prefix[SYM_PATH];
+  memcpy(prefix,key.path,key.length);
+  prefix[key.length]=0;
+  if (sym_permission(prefix,1,1)) return -1;
+  verdict_remember(0,key);
+  return 0;
+}
+static int sym_search(const char *path,size_t length)
+{
+  if (!inode_mapper) return 0;
+  struct verdict_key key=verdict_key(path,length);
+  return verdict_known(0,key) ? 0 : sym_search_miss(key);
 }
 static int sym_parent_permission(const char *path,int mode)
 {
@@ -631,7 +641,7 @@ restart_namespace:
         errno=ENOTDIR;
         goto done;
       }
-      if (sym_permission(physical,1,1)) goto done;
+      if (sym_check_permission(physical,1,&info)) goto done;
       if (length==2 && used>1) {
         while (used>1 && prefix[used-1]!='/') --used;
         if (used>1) --used;
@@ -683,6 +693,69 @@ done:
   sym_leave();
   return result;
 }
+/* Keep per-link scratch buffers off the ordinary file lookup stack. */
+static int sym_walk_links(const char *path,char *out,size_t cap,int follow)
+{
+  char work[SYM_PATH];
+  if (sym_copy(work,sizeof work,path)) return -1;
+  size_t root=sym_namespace_length(path);
+  unsigned hops=0;
+restart:
+  for (size_t i=0;; ++i) {
+    if (work[i] && work[i]!='/') continue;
+    if (!i || (i && work[i-1]=='/')) {
+      if (!work[i]) break;
+      continue;
+    }
+    char prefix[SYM_PATH],scratch[SYM_PATH],target[SYM_PATH];
+    memcpy(prefix,work,i);
+    prefix[i]=0;
+    int hidden=sym_hidden(prefix);
+    if (hidden<0) return -1;
+    if (hidden) {
+      errno=ENOENT;
+      return -1;
+    }
+    int link=sym_probe(prefix,scratch,target);
+    if (link<0) return -1;
+    if (!link && work[i]) {
+      int above=i<root && (i==1 || namespace_root[i]=='/') && !memcmp(prefix,namespace_root,i);
+      if (!above && sym_search(prefix,i)) return -1;
+    }
+    if (link && (follow || work[i])) {
+      if (++hops>40) {
+        errno=ELOOP;
+        return -1;
+      }
+      /* The probe's metadata path is no longer needed. Reuse its space
+       * for mapped paths, keeping the unresolved suffix in work intact. */
+      char next[SYM_PATH];
+      int n;
+      bool remap=false;
+      if (target[0]=='/' || (target[0] && target[1]==':')) {
+        const char *dest=path_mapper ? path_mapper(target,scratch,sizeof scratch) : target;
+        if (!dest) return -1;
+        n=snprintf(next,sizeof next,"%s%s",dest,work+i);
+      } else {
+        const char *anchor=reverse_mapper ? reverse_mapper(prefix,scratch,sizeof scratch) : prefix;
+        if (!anchor) return -1;
+        const char *slash=strrchr(anchor,'/');
+        size_t parent=slash ? (size_t)(slash-anchor+1) : 0;
+        n=snprintf(next,sizeof next,"%.*s%s%s",(int)parent,anchor,target,work+i);
+        remap=path_mapper && anchor!=prefix;
+      }
+      if (n<0 || (size_t)n>=sizeof next) {
+        errno=ENAMETOOLONG;
+        return -1;
+      }
+      const char *dest=remap ? path_mapper(next,scratch,sizeof scratch) : next;
+      if (!dest || sym_copy(work,sizeof work,dest)) return -1;
+      goto restart;
+    }
+    if (!work[i]) break;
+  }
+  return sym_copy(out,cap,work);
+}
 /* Return 1 if the lookup that resolved the path also supplies the requested
  * stat, 0 if only the path is ready, and -1 on error. */
 static int sym_resolve_info(const char *path,char *out,size_t cap,int follow,
@@ -702,14 +775,16 @@ static int sym_resolve_info(const char *path,char *out,size_t cap,int follow,
       !luna_file_infoat(LUNA_AT_FDCWD,path,&existing,
                         LUNA_AT_NOFOLLOW | (flags & LUNA_AT_NO_AUTOMOUNT))) {
     if (inode_mapper) {
-      char prefix[SYM_PATH];
-      if (sym_copy(prefix,sizeof prefix,path)) return -1;
-      for (size_t i=1; prefix[i]; ++i) if (prefix[i]=='/' && prefix[i-1]!='/') {
-          prefix[i]=0;
-          int r=sym_above_namespace(prefix) && sym_inside_namespace(path) ? 0 : sym_permission(prefix,1,1);
-          prefix[i]='/';
-          if (r) return -1;
-        }
+      if (strlen(path)>=SYM_PATH) {
+        errno=ENAMETOOLONG;
+        return -1;
+      }
+      size_t root=sym_namespace_length(path);
+      const char *slash=path+(root ? root : 1);
+      while ((slash=strchr(slash,'/'))) {
+        if (slash[-1]!='/' && sym_search(path,(size_t)(slash-path))) return -1;
+        ++slash;
+      }
     }
     if (sym_copy(out,cap,path)) return -1;
     /* A native link still needs a following lookup. On Windows a reparse
@@ -724,73 +799,7 @@ static int sym_resolve_info(const char *path,char *out,size_t cap,int follow,
     }
     return 0;
   }
-  char work[SYM_PATH];
-  if (sym_copy(work,sizeof work,path)) return -1;
-  unsigned hops=0;
-restart:
-  for (size_t i=0;; ++i) {
-    if (work[i] && work[i]!='/') continue;
-    if (!i || (i && work[i-1]=='/')) {
-      if (!work[i]) break;
-      continue;
-    }
-    char prefix[SYM_PATH],metadata[SYM_PATH],target[SYM_PATH];
-    memcpy(prefix,work,i);
-    prefix[i]=0;
-    int hidden=sym_hidden(prefix);
-    if (hidden<0) return -1;
-    if (hidden) {
-      errno=ENOENT;
-      return -1;
-    }
-    int link=sym_probe(prefix,metadata,target);
-    if (link<0) return -1;
-    if (!link && work[i] && !(sym_above_namespace(prefix) && sym_inside_namespace(path)) &&
-        sym_permission(prefix,1,1)) return -1;
-    if (link && (follow || work[i])) {
-      if (++hops>40) {
-        errno=ELOOP;
-        return -1;
-      }
-      char next[SYM_PATH],mapped[SYM_PATH];
-      const char *dest=target;
-      int absolute=target[0]=='/' || (target[0] && target[1]==':');
-      if (absolute && path_mapper) {
-        dest=path_mapper(target,mapped,sizeof mapped);
-        if (!dest) return -1;
-      }
-      int n;
-      if (absolute) n=snprintf(next,sizeof next,"%s%s",dest,work+i);
-      else {
-        char guest[SYM_PATH],logical[SYM_PATH];
-        const char *anchor=prefix;
-        if (reverse_mapper) {
-          anchor=reverse_mapper(prefix,guest,sizeof guest);
-          if (!anchor) return -1;
-        }
-        const char *slash=strrchr(anchor,'/');
-        size_t parent=slash ? (size_t)(slash-anchor+1) : 0;
-        n=snprintf(logical,sizeof logical,"%.*s%s%s",(int)parent,anchor,target,work+i);
-        if (n<0 || (size_t)n>=sizeof logical) {
-          errno=ENAMETOOLONG;
-          return -1;
-        }
-        if (path_mapper && anchor!=prefix) {
-          dest=path_mapper(logical,mapped,sizeof mapped);
-          if (!dest) return -1;
-          n=snprintf(next,sizeof next,"%s",dest);
-        } else n=snprintf(next,sizeof next,"%s",logical);
-      }
-      if (n<0 || (size_t)n>=sizeof next) {
-        errno=ENAMETOOLONG;
-        return -1;
-      }
-      strcpy(work,next);
-      goto restart;
-    }
-    if (!work[i]) break;
-  }
-  return sym_copy(out,cap,work);
+  return sym_walk_links(path,out,cap,follow);
 }
 static int sym_resolve(const char *path,char *out,size_t cap,int follow)
 {

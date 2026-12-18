@@ -1166,7 +1166,7 @@ static int parse_manifest_events(const unsigned char *data, size_t size, struct 
       if (stride < 20 || count > 1024 || start > len || count > (len - start) / stride)
         goto done;
       struct attr a[1024];
-      char numbers[1024][32];
+      char numbers[1024][sizeof "4294967295"];
       for (size_t i = 0; i < count; i++) {
         const unsigned char *v = p + start + i * stride;
         uint32_t key = le32(v + 4), raw = le32(v + 8), value = le32(v + 16);
@@ -1557,18 +1557,61 @@ static void put32(unsigned char *p, uint32_t v)
 {
   for (unsigned i = 0; i < 4; i++) p[i] = v >> (8 * i);
 }
-static int bundle_event(struct bundle_xml *b, const unsigned char *p, size_t n)
+/* Append a zeroed record. Growth can move earlier records. */
+static unsigned char *bundle_event(struct bundle_xml *b, size_t n)
 {
-  if (n > APK_MAX_MANIFEST - b->size) return -1;
-  if (b->size + n > b->cap) {
-    size_t cap = (b->size + n) * 2;
+  if (n > APK_MAX_MANIFEST - b->size) return NULL;
+  size_t need = b->size + n;
+  if (need > b->cap) {
+    size_t cap = need > APK_MAX_MANIFEST / 2 ? APK_MAX_MANIFEST : need * 2;
     unsigned char *events = realloc(b->events, cap);
-    if (!events) return -1;
+    if (!events) return NULL;
     b->events = events;
     b->cap = cap;
   }
-  memcpy(b->events + b->size, p, n);
-  b->size += n;
+  unsigned char *record = b->events + b->size;
+  memset(record, 0, n);
+  b->size = need;
+  return record;
+}
+static int bundle_attribute(struct bundle_xml *b, struct pb attr)
+{
+  struct pb key = {0}, text = {(const unsigned char *)"", 0}, item = {0};
+  while (attr.n) {
+    struct pb_field a;
+    if (pb_next(&attr, &a)) return -1;
+    if (a.wire != 2) continue;
+    if (a.number == 2) key = a.bytes;
+    if (a.number == 3) text = a.bytes;
+    if (a.number == 6) item = a.bytes;
+  }
+  if (!key.p) return -1;
+  uint32_t ki, vi;
+  if (bundle_string(b, key, &ki) || bundle_string(b, text, &vi)) return -1;
+  unsigned char *a = bundle_event(b, 20);
+  if (!a) return -1;
+  put32(a, UINT32_MAX);
+  put32(a + 4, ki);
+  put32(a + 8, vi);
+  a[12] = 8;
+  a[15] = 3;
+  put32(a + 16, vi);
+  /* Compiled references and enum/integer primitives override raw text. */
+  while (item.n) {
+    struct pb_field v;
+    if (pb_next(&item, &v)) return -1;
+    if (v.wire != 2 || (v.number != 1 && v.number != 7)) continue;
+    struct pb value = v.bytes;
+    while (value.n) {
+      struct pb_field number;
+      if (pb_next(&value, &number)) return -1;
+      if (number.wire == 0 && ((v.number == 1 && number.number == 2) ||
+                               (v.number == 7 && (number.number == 6 || number.number == 7 || number.number == 8)))) {
+        a[15] = v.number == 1 ? 1 : 0x10;
+        put32(a + 16, (uint32_t)number.value);
+      }
+    }
+  }
   return 0;
 }
 static int bundle_node(struct bundle_xml *b, struct pb node, unsigned depth)
@@ -1581,71 +1624,42 @@ static int bundle_node(struct bundle_xml *b, struct pb node, unsigned depth)
     if (f.number == 1 && f.wire == 2) element = f.bytes;
   }
   if (!element.p) return 0; /* Text and source positions. */
-  struct pb scan = element;
+  struct pb scan = element, children = {0};
   uint32_t name = UINT32_MAX;
-  unsigned char start[36 + 1024 * 20] = {0};
+  size_t offset = b->size;
+  if (!bundle_event(b, 36)) return -1;
   size_t count = 0;
   while (scan.n) {
+    struct pb field = scan;
     if (pb_next(&scan, &f)) return -1;
     if (f.number == 3 && f.wire == 2) {
       if (bundle_string(b, f.bytes, &name)) return -1;
     } else if (f.number == 4 && f.wire == 2) {
-      if (count >= 1024) return -1;
-      struct pb attr = f.bytes, key = {0}, text = {(const unsigned char *)"", 0}, item = {0};
-      while (attr.n) {
-        struct pb_field a;
-        if (pb_next(&attr, &a)) return -1;
-        if (a.wire != 2) continue;
-        if (a.number == 2) key = a.bytes;
-        if (a.number == 3) text = a.bytes;
-        if (a.number == 6) item = a.bytes;
-      }
-      if (!key.p) return -1;
-      uint32_t ki, vi;
-      if (bundle_string(b, key, &ki) || bundle_string(b, text, &vi)) return -1;
-      unsigned char *a = start + 36 + count++ * 20;
-      put32(a, UINT32_MAX);
-      put32(a + 4, ki);
-      put32(a + 8, vi);
-      a[12] = 8;
-      a[15] = 3;
-      put32(a + 16, vi);
-      /* Compiled references and enum/integer primitives override raw text. */
-      while (item.n) {
-        struct pb_field v;
-        if (pb_next(&item, &v)) return -1;
-        if (v.wire != 2 || (v.number != 1 && v.number != 7)) continue;
-        struct pb value = v.bytes;
-        while (value.n) {
-          struct pb_field number;
-          if (pb_next(&value, &number)) return -1;
-          if (number.wire == 0 && ((v.number == 1 && number.number == 2) ||
-                                   (v.number == 7 && (number.number == 6 || number.number == 7 || number.number == 8)))) {
-            a[15] = v.number == 1 ? 1 : 0x10;
-            put32(a + 16, (uint32_t)number.value);
-          }
-        }
-      }
+      if (count >= 1024 || bundle_attribute(b, f.bytes)) return -1;
+      ++count;
+    } else if (f.number == 5 && f.wire == 2 && !children.p) {
+      children = field;
     }
   }
   if (name == UINT32_MAX) return -1;
-  start[0] = 2;
-  start[1] = 1;
-  start[2] = 16;
-  put32(start + 4, 36 + count * 20);
+  unsigned char *start = b->events + offset;
+  put32(start, 0x00100102); /* RES_XML_START_ELEMENT_TYPE, 16-byte header */
+  put32(start + 4, b->size - offset);
   put32(start + 20, name);
   start[24] = start[26] = 20;
   start[28] = count;
   start[29] = count >> 8;
-  if (bundle_event(b, start, 36 + count * 20)) return -1;
-  scan = element;
-  while (scan.n) {
-    if (pb_next(&scan, &f)) return -1;
+  /* Children may precede attributes. Replay only from the first child. */
+  while (children.n) {
+    if (pb_next(&children, &f)) return -1;
     if (f.number == 5 && f.wire == 2 && bundle_node(b, f.bytes, depth + 1)) return -1;
   }
-  unsigned char end[24] = {3, 1, 16, 0, 24};
+  unsigned char *end = bundle_event(b, 24);
+  if (!end) return -1;
+  put32(end, 0x00100103); /* RES_XML_END_ELEMENT_TYPE, 16-byte header */
+  put32(end + 4, 24);
   put32(end + 20, name);
-  return bundle_event(b, end, sizeof end);
+  return 0;
 }
 static int parse_manifest_with_zip(const unsigned char *data, size_t size, struct manifest *m, struct zip *zip)
 {

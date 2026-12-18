@@ -41,11 +41,10 @@ struct linker64_vm_state {
   _Atomic uint32_t image_end;
   ln64_ptr_fn g_ptr;
   void *g_ptr_user;
-  struct ln64_module **g_mods;
-  size_t g_mods_n;
-  size_t g_mods_cap;
-  struct ln64_module **g_bfs;
-  size_t g_bfs_cap;
+  struct ln64_module **mods;
+  size_t mods_n;
+  size_t mods_cap;
+  struct ln64_module *scope_root;
 };
 static void linker64_vm_init(void *p)
 {
@@ -59,11 +58,6 @@ static inline struct linker64_vm_state *linker64_vm(void)
 #define image_end (linker64_vm()->image_end)
 #define g_ptr (linker64_vm()->g_ptr)
 #define g_ptr_user (linker64_vm()->g_ptr_user)
-#define g_mods (linker64_vm()->g_mods)
-#define g_mods_n (linker64_vm()->g_mods_n)
-#define g_mods_cap (linker64_vm()->g_mods_cap)
-#define g_bfs (linker64_vm()->g_bfs)
-#define g_bfs_cap (linker64_vm()->g_bfs_cap)
 
 uint32_t ln64_reserve_image(uint64_t requested, uint32_t span,
                             uint32_t floor, uint32_t limit)
@@ -238,17 +232,13 @@ struct ln64_module {
   uint32_t        verdefnum, verneednum;
 
   /* DT_NEEDED, as strtab offsets, resolved to modules by ln64_link_deps() */
-  uint64_t   *needed_off;
-  size_t      needed_n;
-  struct ln64_module **deps;
-  size_t      deps_n;
+  struct ln64_dependency {
+    uint64_t offset;
+    struct ln64_module *module;
+  } *needed;
+  size_t needed_n;
+  struct ln64_module *scope_next;
 };
-
-
-
-/* Scratch used to walk a local group breadth-first without allocating on the
- * lookup path.  A lookup is not re-entrant and not called from two threads at
- * once (relocation happens on the loading thread), so one buffer is enough. */
 
 void ln64_init(ln64_ptr_fn ptr, void *user)
 {
@@ -462,14 +452,15 @@ static const Elf64_Sym *mod_find(const struct ln64_module *m, const char *name,
 
 static bool mods_push(struct ln64_module *m)
 {
-  if (g_mods_n == g_mods_cap) {
-    size_t cap = g_mods_cap ? g_mods_cap * 2 : 16;
-    struct ln64_module **v = realloc(g_mods, cap * sizeof *v);
+  struct linker64_vm_state *vm = linker64_vm();
+  if (vm->mods_n == vm->mods_cap) {
+    size_t cap = vm->mods_cap ? vm->mods_cap * 2 : 16;
+    struct ln64_module **v = realloc(vm->mods, cap * sizeof *v);
     if (!v) return false;
-    g_mods = v;
-    g_mods_cap = cap;
+    vm->mods = v;
+    vm->mods_cap = cap;
   }
-  g_mods[g_mods_n++] = m;
+  vm->mods[vm->mods_n++] = m;
   return true;
 }
 
@@ -493,6 +484,7 @@ struct ln64_module *ln64_add_elf(const char *path, uint32_t load_bias,
   struct ln64_module *m = calloc(1, sizeof *m);
   if (!m) return NULL;
   m->path = strdup(path);
+  if (!m->path) goto fail;
   m->bias = load_bias;
   m->elf32 = elf32;
   m->is_global = is_global;
@@ -567,13 +559,13 @@ struct ln64_module *ln64_add_elf(const char *path, uint32_t load_bias,
       break;
     case DT_NEEDED:
       if (m->needed_n == needed_cap) {
-        size_t cap = needed_cap ? needed_cap * 2 : 8;
-        uint64_t *v = realloc(m->needed_off, cap * sizeof *v);
-        if (!v) break;
-        m->needed_off = v;
+        size_t cap = needed_cap ? needed_cap * 2 : 2;
+        struct ln64_dependency *v = realloc(m->needed, cap * sizeof *v);
+        if (!v) goto fail;
+        m->needed = v;
         needed_cap = cap;
       }
-      m->needed_off[m->needed_n++] = e->d_un.d_val;
+      m->needed[m->needed_n++] = (struct ln64_dependency){.offset = e->d_un.d_val};
       break;
     default:
       break;
@@ -633,13 +625,12 @@ struct ln64_module *ln64_add_elf(const char *path, uint32_t load_bias,
             m->bucket != NULL, m->gnu_bucket != NULL);
   }
 
-  if (!mods_push(m)) {
-    free(m->needed_off);
-    free(m->path);
-    free(m);
-    return NULL;
-  }
-  return m;
+  if (mods_push(m)) return m;
+fail:
+  free(m->needed);
+  free(m->path);
+  free(m);
+  return NULL;
 }
 
 struct ln64_module *ln64_add(const char *path, uint32_t load_bias,
@@ -650,43 +641,40 @@ struct ln64_module *ln64_add(const char *path, uint32_t load_bias,
 
 void ln64_link_deps(void)
 {
-  for (size_t i = 0; i < g_mods_n; ++i) {
-    struct ln64_module *m = g_mods[i];
-    if (!m->needed_n || !m->strtab) continue;
-    free(m->deps);
-    m->deps = NULL;
-    m->deps = calloc(m->needed_n, sizeof *m->deps);
-    if (!m->deps) continue;
-    m->deps_n = 0;
+  struct linker64_vm_state *vm = linker64_vm();
+  /* A relink may follow removal. Discard the old order without following
+   * links through the removed image. */
+  vm->scope_root = NULL;
+  for (size_t i = 0; i < vm->mods_n; ++i) {
+    struct ln64_module *m = vm->mods[i];
+    m->scope_next = NULL;
+    if (!m->strtab) continue;
     for (size_t k = 0; k < m->needed_n; ++k) {
-      const char *want = m->strtab + m->needed_off[k];
-      for (size_t j = 0; j < g_mods_n; ++j) {
-        if (strcmp(g_mods[j]->soname, want) == 0 ||
-            strcmp(basename_of(g_mods[j]->path), want) == 0) {
-          m->deps[m->deps_n++] = g_mods[j];
+      struct ln64_dependency *dep = &m->needed[k];
+      const char *want = m->strtab + dep->offset;
+      /* Platform libraries supplied by the host can remain unresolved. */
+      dep->module = NULL;
+      for (size_t j = 0; j < vm->mods_n; ++j) {
+        struct ln64_module *candidate = vm->mods[j];
+        if (!strcmp(candidate->soname, want) || !strcmp(basename_of(candidate->path), want)) {
+          dep->module = candidate;
           break;
         }
       }
-    }
-    /* An unresolved DT_NEEDED is not an error here: the emulator answers
-     * the Android platform libraries itself, so they are never mapped. */
-    if (m->deps_n == 0) {
-      free(m->deps);
-      m->deps = NULL;
     }
   }
 }
 
 void ln64_remove(struct ln64_module *module)
 {
+  struct linker64_vm_state *vm = linker64_vm();
   if (!module) return;
-  for (size_t i = 0; i < g_mods_n; ++i) {
-    if (g_mods[i] != module) continue;
-    memmove(g_mods + i, g_mods + i + 1,
-            (g_mods_n - i - 1) * sizeof *g_mods);
-    --g_mods_n;
-    free(module->deps);
-    free(module->needed_off);
+  for (size_t i = 0; i < vm->mods_n; ++i) {
+    if (vm->mods[i] != module) continue;
+    memmove(vm->mods + i, vm->mods + i + 1,
+            (vm->mods_n - i - 1) * sizeof *vm->mods);
+    --vm->mods_n;
+    free(module->needed);
     free(module->path);
     free(module);
     ln64_link_deps();
@@ -743,16 +731,53 @@ static bool take(const struct ln64_module *m, const Elf64_Sym *s,
   return true;
 }
 
-static bool bfs_reserve(size_t n)
+/* Relocations repeatedly search from the same image. Cache only the
+ * breadth-first order, never the contents of the live symbol tables.
+ * As with relocation itself, the loading thread owns this per-VM list. */
+static struct ln64_module *scope_after(struct ln64_module *root, struct ln64_module *current)
 {
-  if (g_bfs_cap >= n) return true;
-  size_t cap = g_bfs_cap ? g_bfs_cap : 16;
-  while (cap < n) cap *= 2;
-  struct ln64_module **v = realloc(g_bfs, cap * sizeof *v);
-  if (!v) return false;
-  g_bfs = v;
-  g_bfs_cap = cap;
-  return true;
+  /* A hit in the root needs no traversal or change of cached scope. */
+  if (current != root) return current->scope_next;
+  if (!root->needed_n) return NULL;
+  struct linker64_vm_state *vm = linker64_vm();
+  if (vm->scope_root == root) return root->scope_next;
+  while (vm->scope_root) {
+    struct ln64_module *m = vm->scope_root;
+    vm->scope_root = m->scope_next;
+    m->scope_next = NULL;
+  }
+  vm->scope_root = root;
+  struct ln64_module *tail = root;
+  for (struct ln64_module *m = root; m; m = m->scope_next) {
+    for (size_t i = 0; i < m->needed_n; ++i) {
+      struct ln64_module *dep = m->needed[i].module;
+      /* Every queued image except the tail already has a successor. */
+      if (!dep || dep == tail || dep->scope_next) continue;
+      tail->scope_next = dep;
+      tail = dep;
+    }
+  }
+  return root->scope_next;
+}
+
+/* Main executable first, then the remaining globals in load order.
+ * A whole-process lookup also searches local images in a final pass. */
+static bool search_registry(const char *name, struct ln64_lookup_hashes *hashes,
+                            const char *version, bool include_local, struct ln64_sym *out)
+{
+  struct linker64_vm_state *vm = linker64_vm();
+  Elf64_Sym converted;
+  uint32_t idx;
+  for (int pass = 0; pass < (include_local ? 3 : 2); ++pass) {
+    for (size_t i = 0; i < vm->mods_n; ++i) {
+      struct ln64_module *m = vm->mods[i];
+      if (m->is_global != (pass < 2)) continue;
+      if (m->is_global && m->is_main != (pass == 0)) continue;
+      const Elf64_Sym *s = mod_find(m, name, hashes, version, &idx, &converted);
+      if (s) return take(m, s, name, out);
+    }
+  }
+  return false;
 }
 
 bool ln64_lookup(struct ln64_module *ref, const char *name,
@@ -770,37 +795,14 @@ bool ln64_lookup(struct ln64_module *ref, const char *name,
     if (s) return take(ref, s, name, out);
   }
 
-  /* 2. The global group.  Android places the executable/main object at its
-   * head even though its dependencies necessarily had to be mapped first. */
-  for (int main_pass = 1; main_pass >= 0; --main_pass)
-    for (size_t i = 0; i < g_mods_n; ++i) {
-      if (!g_mods[i]->is_global || g_mods[i]->is_main != (main_pass != 0))
-        continue;
-      const Elf64_Sym *s = mod_find(g_mods[i], name, &hashes, want, &idx, &converted);
-      if (s) return take(g_mods[i], s, name, out);
-    }
+  /* 2. The global group. */
+  if (search_registry(name, &hashes, want, false, out)) return true;
 
   /* 3. The referring object's local group, breadth-first from itself. */
-  if (ref && bfs_reserve(g_mods_n + 1)) {
-    size_t head = 0, tail = 0;
-    g_bfs[tail++] = ref;
-    while (head < tail) {
-      struct ln64_module *m = g_bfs[head++];
-      if (!m->is_global) {   /* globals were searched above */
-        const Elf64_Sym *s = mod_find(m, name, &hashes, want, &idx, &converted);
-        if (s) return take(m, s, name, out);
-      }
-      for (size_t k = 0; k < m->deps_n; ++k) {
-        struct ln64_module *d = m->deps[k];
-        bool seen = false;
-        for (size_t q = 0; q < tail; ++q)
-          if (g_bfs[q] == d) {
-            seen = true;
-            break;
-          }
-        if (!seen && tail < g_mods_n + 1) g_bfs[tail++] = d;
-      }
-    }
+  for (struct ln64_module *m = ref; m; m = scope_after(ref, m)) {
+    if (m->is_global) continue;
+    const Elf64_Sym *s = mod_find(m, name, &hashes, want, &idx, &converted);
+    if (s) return take(m, s, name, out);
   }
   return false;
 }
@@ -811,24 +813,10 @@ bool ln64_lookup_in(struct ln64_module *mod, const char *name,
   Elf64_Sym converted;
   if (!mod || !name || !out) return false;
   struct ln64_lookup_hashes hashes = {0};
-  if (!bfs_reserve(g_mods_n + 1)) return false;
-  size_t head = 0, tail = 0;
-  g_bfs[tail++] = mod;
-  while (head < tail) {
-    struct ln64_module *m = g_bfs[head++];
+  for (struct ln64_module *m = mod; m; m = scope_after(mod, m)) {
     uint32_t idx;
     const Elf64_Sym *s = mod_find(m, name, &hashes, NULL, &idx, &converted);
     if (s) return take(m, s, name, out);
-    for (size_t k = 0; k < m->deps_n; ++k) {
-      struct ln64_module *d = m->deps[k];
-      bool seen = false;
-      for (size_t q = 0; q < tail; ++q)
-        if (g_bfs[q] == d) {
-          seen = true;
-          break;
-        }
-      if (!seen && tail < g_mods_n + 1) g_bfs[tail++] = d;
-    }
   }
   return false;
 }
@@ -870,19 +858,9 @@ void ln64_diagnose(struct ln64_module *m, const char *name)
 
 bool ln64_lookup_global(const char *name, struct ln64_sym *out)
 {
-  Elf64_Sym converted;
   if (!name || !out) return false;
   struct ln64_lookup_hashes hashes = {0};
-  uint32_t idx;
-  for (int pass = 0; pass < 3; ++pass)
-    for (size_t i = 0; i < g_mods_n; ++i) {
-      const bool wanted = pass < 2;
-      if (g_mods[i]->is_global != wanted) continue;
-      if (wanted && g_mods[i]->is_main != (pass == 0)) continue;
-      const Elf64_Sym *s = mod_find(g_mods[i], name, &hashes, NULL, &idx, &converted);
-      if (s) return take(g_mods[i], s, name, out);
-    }
-  return false;
+  return search_registry(name, &hashes, NULL, true, out);
 }
 
 const char *ln64_module_path(const struct ln64_module *m)
@@ -900,69 +878,67 @@ uint32_t ln64_module_bias(const struct ln64_module *m)
 
 struct ln64_module *ln64_module_by_path(const char *path)
 {
+  struct linker64_vm_state *vm = linker64_vm();
   if (!path) return NULL;
-  for (size_t i = 0; i < g_mods_n; ++i)
-    if (strcmp(g_mods[i]->path, path) == 0) return g_mods[i];
+  for (size_t i = 0; i < vm->mods_n; ++i)
+    if (strcmp(vm->mods[i]->path, path) == 0) return vm->mods[i];
   return NULL;
 }
 
 struct ln64_module *ln64_module_by_soname(const char *soname)
 {
+  struct linker64_vm_state *vm = linker64_vm();
   if (!soname || !*soname) return NULL;
-  for (size_t i = 0; i < g_mods_n; ++i)
-    if (!strcmp(g_mods[i]->soname, soname)) return g_mods[i];
+  for (size_t i = 0; i < vm->mods_n; ++i)
+    if (!strcmp(vm->mods[i]->soname, soname)) return vm->mods[i];
   return NULL;
 }
 
 struct ln64_module *ln64_module_by_address(uint32_t address)
 {
+  struct linker64_vm_state *vm = linker64_vm();
   struct ln64_module *best = NULL;
-  for (size_t i = 0; i < g_mods_n; ++i)
-    if (g_mods[i]->bias <= address && (!best || best->bias < g_mods[i]->bias))
-      best = g_mods[i];
+  for (size_t i = 0; i < vm->mods_n; ++i)
+    if (vm->mods[i]->bias <= address && (!best || best->bias < vm->mods[i]->bias))
+      best = vm->mods[i];
   return best;
 }
 
 bool ln64_lookup_next(struct ln64_module *caller, const char *name, struct ln64_sym *out)
 {
+  struct linker64_vm_state *vm = linker64_vm();
   Elf64_Sym converted;
   bool after = false;
   if (!caller || !name || !out) return false;
   struct ln64_lookup_hashes hashes = {0};
-  for (size_t i = 0; i < g_mods_n; ++i) {
+  for (size_t i = 0; i < vm->mods_n; ++i) {
     uint32_t index;
     if (after) {
-      const Elf64_Sym *symbol = mod_find(g_mods[i], name, &hashes, NULL, &index, &converted);
-      if (symbol) return take(g_mods[i], symbol, name, out);
+      const Elf64_Sym *symbol = mod_find(vm->mods[i], name, &hashes, NULL, &index, &converted);
+      if (symbol) return take(vm->mods[i], symbol, name, out);
     }
-    if (g_mods[i] == caller) after = true;
+    if (vm->mods[i] == caller) after = true;
   }
   return false;
 }
 
 bool ln64_depends_on(struct ln64_module *module, const char *soname)
 {
-  if (!module || !soname || !bfs_reserve(g_mods_n + 1)) return false;
-  size_t head = 0, tail = 0;
-  g_bfs[tail++] = module;
-  while (head < tail) {
-    struct ln64_module *m = g_bfs[head++];
+  if (!module || !soname) return false;
+  for (struct ln64_module *m = module; m; m = scope_after(module, m)) {
     if (!strcmp(m->soname, soname)) return true;
+    if (!m->strtab) continue;
     for (size_t k = 0; k < m->needed_n; ++k)
-      if (!strcmp(m->strtab + m->needed_off[k], soname)) return true;
-    for (size_t k = 0; k < m->deps_n; ++k) {
-      bool seen = false;
-      for (size_t q = 0; q < tail; ++q) if (g_bfs[q] == m->deps[k]) seen = true;
-      if (!seen && tail < g_mods_n + 1) g_bfs[tail++] = m->deps[k];
-    }
+      if (!strcmp(m->strtab + m->needed[k].offset, soname)) return true;
   }
   return false;
 }
 
 void ln64_dump(void)
 {
-  for (size_t i = 0; i < g_mods_n; ++i) {
-    const struct ln64_module *m = g_mods[i];
+  struct linker64_vm_state *vm = linker64_vm();
+  for (size_t i = 0; i < vm->mods_n; ++i) {
+    const struct ln64_module *m = vm->mods[i];
     fprintf(stderr, "[ln64] %-28s base=0x%08x %s hash=%s%s%s ver=%s "
                     "needed=%zu\n",
             m->soname, m->bias, m->is_main ? "main  " :
@@ -984,8 +960,10 @@ bool ln64_call_init(struct ln64_module *m, ln64_init_fn call, void *user)
   if (!m || !call) return false;
   if (m->init_called) return true;
   m->init_called = true; /* guard recursive dlopen/constructor dependencies */
-  for (size_t i = 0; i < m->deps_n; ++i)
-    if (!ln64_call_init(m->deps[i], call, user)) return false;
+  for (size_t i = 0; i < m->needed_n; ++i) {
+    struct ln64_module *dep = m->needed[i].module;
+    if (dep && !ln64_call_init(dep, call, user)) return false;
+  }
   if (m->init_fn && !call(m->init_fn, user)) return false;
   const size_t stride = m->elf32 ? 4u : 8u;
   if (!m->init_array) return true;

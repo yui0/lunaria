@@ -23,309 +23,250 @@
 #endif
 
 /* ---- fd readiness monitor ---- */
-#ifdef __linux__
-#include <pthread.h>
-#include <sys/epoll.h>
-#include <sys/eventfd.h>
-#include <time.h>
+#if defined(__linux__) || defined(__APPLE__)
 #include <limits.h>
+#include <time.h>
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_t thread;
-static int epfd = -1, wakefd = -1, stopping;
-static struct pollfd *watched;
-static size_t watched_count;
+static int monitor_fd = -1, stopping;
 static int64_t deadline = INT64_MAX;
 static void (*on_ready)(void);
+enum { LOCAL_WATCHES = 16 };
+static struct pollfd local_watches[LOCAL_WATCHES], *watched = local_watches;
+static size_t watched_count;
+
+static void clear_watches(void) {
+  if (watched != local_watches) free(watched);
+  watched = local_watches;
+  watched_count = 0;
+}
+static int64_t now_ms(void) {
+  struct timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
+#ifdef __linux__
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
+static int wakefd = -1;
 static void notify(void) {
   uint64_t one = 1;
   ssize_t _wr = write(wakefd, &one, sizeof one);
   (void)_wr;
 }
-static int64_t now_ms(void) {
-  struct timespec t;
-  clock_gettime(CLOCK_MONOTONIC, &t);
-  return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+static void remove_watch(int fd) {
+  (void)epoll_ctl(monitor_fd, EPOLL_CTL_DEL, fd, NULL);
 }
-static void *run(void *unused) {
-  (void)unused;
-  for (;;) {
-    int timeout = -1;
-    pthread_mutex_lock(&lock);
-    int stop = stopping;
-    if (deadline != INT64_MAX) {
-      int64_t left = deadline - now_ms();
-      timeout = left <= 0 ? 0 : left > INT_MAX ? INT_MAX : (int)left;
-    }
-    pthread_mutex_unlock(&lock);
-    if (stop) break;
-    struct epoll_event events[16];
-    int n = epoll_wait(epfd, events, 16, timeout);
-    if (n < 0) {
-      if (errno == EINTR) continue;
-      break;
-    }
-    int ready = 0;
-    for (int i = 0; i < n; ++i) {
-      if (events[i].data.fd == wakefd) {
-        uint64_t value;
-        while (read(wakefd, &value, sizeof value) > 0) {}
-      } else ready = 1;
-    }
-    /* Consume the current deadline under the update lock. The timeout
-     * passed to epoll_wait may belong to a replaced deadline (or be
-     * capped at INT_MAX). Only the current expired deadline may fire.
-     * Disarm before notifying, just as EPOLLONESHOT disarms descriptors;
-     * the scheduler re-arms after inspecting its waiters. */
-    pthread_mutex_lock(&lock);
-    if (deadline != INT64_MAX && deadline <= now_ms()) {
-      deadline = INT64_MAX;
-      ready = 1;
-    }
-    stop = stopping;
-    pthread_mutex_unlock(&lock);
-    if (ready && !stop) on_ready();
-  }
-  return NULL;
+static int arm_watch(int fd, short events) {
+  struct epoll_event event = {.events = (uint16_t)events | EPOLLONESHOT, .data.fd = fd};
+  return epoll_ctl(monitor_fd, EPOLL_CTL_MOD, fd, &event) &&
+         epoll_ctl(monitor_fd, EPOLL_CTL_ADD, fd, &event);
 }
-int luna_fd_monitor_start(void (*ready)(void)) {
-  if (epfd >= 0) return 0;
-  epfd = epoll_create1(EPOLL_CLOEXEC);
-  wakefd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-  if (epfd < 0 || wakefd < 0) goto fail;
-  struct epoll_event event = {.events = EPOLLIN, .data.fd = wakefd};
-  if (epoll_ctl(epfd, EPOLL_CTL_ADD, wakefd, &event)) goto fail;
-  stopping = 0;
-  deadline = INT64_MAX;
-  on_ready = ready;
-  int error = pthread_create(&thread, NULL, run, NULL);
-  if (error) {
-    errno = error;
-    goto fail;
-  }
-  return 0;
-fail:
-  { int error = errno;
-    if (epfd >= 0) close(epfd);
-    if (wakefd >= 0) close(wakefd);
-    epfd = wakefd = -1;
-    errno = error;
-    return -1;
-  }
-}
-int luna_fd_monitor_update(const struct pollfd *fds, size_t count, int64_t due) {
-  if (epfd < 0) {
-    errno = ENOSYS;
-    return -1;
-  }
-  struct pollfd *next = count ? malloc(count * sizeof *next) : NULL;
-  if (count && !next) return -1;
-  size_t n = 0;
-  for (size_t i = 0; i < count; ++i) {
-    if (fds[i].fd < 0) continue;
-    size_t j;
-    for (j = 0; j < n && next[j].fd != fds[i].fd; ++j) {}
-    if (j == n) {
-      next[n] = fds[i];
-      next[n++].revents = 0;
-    }
-    else next[j].events |= fds[i].events;
-  }
-  pthread_mutex_lock(&lock);
-  for (size_t i = 0; i < watched_count; ++i) {
-    size_t j;
-    for (j = 0; j < n && next[j].fd != watched[i].fd; ++j) {}
-    if (j == n) (void)epoll_ctl(epfd, EPOLL_CTL_DEL, watched[i].fd, NULL);
-  }
-  int failed = 0;
-  for (size_t i = 0; i < n; ++i) {
-    struct epoll_event event = {.events = (uint16_t)next[i].events | EPOLLONESHOT,
-                                  .data.fd = next[i].fd
-    };
-    if (epoll_ctl(epfd, EPOLL_CTL_MOD, next[i].fd, &event) &&
-        epoll_ctl(epfd, EPOLL_CTL_ADD, next[i].fd, &event)) failed = 1;
-  }
-  free(watched);
-  watched = next;
-  watched_count = n;
-  /* epoll_ctl already wakes epoll_wait when a descriptor is ready.
-   * An earlier deadline must interrupt the old timeout. A later one is
-   * checked against the current deadline when the old timeout expires. */
-  int earlier = due < deadline;
-  deadline = due;
-  if (earlier) notify();
-  pthread_mutex_unlock(&lock);
-  return failed ? -1 : 0;
-}
-void luna_fd_monitor_stop(void) {
-  if (epfd < 0) return;
-  pthread_mutex_lock(&lock);
-  stopping = 1;
-  notify();
-  pthread_mutex_unlock(&lock);
-  pthread_join(thread, NULL);
-  close(epfd);
-  close(wakefd);
-  epfd = wakefd = -1;
-  free(watched);
-  watched = NULL;
-  watched_count = 0;
-}
-#elif defined(__APPLE__)
-#include <limits.h>
-#include <pthread.h>
+#else
 #include <sys/event.h>
-#include <time.h>
-/* The same contract as the epoll monitor above, on kqueue: every watched
- * descriptor is armed one-shot, and the scheduler re-arms after it has looked
- * at its waiters.  A kqueue descriptor (a guest epoll instance here) is
- * itself readable when it has events pending, so it is watched like any
- * other. */
 enum { WAKE_IDENT = 1 };
-static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_t thread;
-static int kq = -1, stopping;
-static struct pollfd *watched;
-static size_t watched_count;
-static int64_t deadline = INT64_MAX;
-static void (*on_ready)(void);
 static void notify(void) {
   struct kevent k;
   EV_SET(&k, WAKE_IDENT, EVFILT_USER, 0, NOTE_TRIGGER, 0, NULL);
-  (void)kevent(kq, &k, 1, NULL, 0, NULL);
-}
-static int64_t now_ms(void) {
-  struct timespec t;
-  clock_gettime(CLOCK_MONOTONIC, &t);
-  return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
-}
-static void *run(void *unused) {
-  (void)unused;
-  for (;;) {
-    struct timespec wait, *timeout = NULL;
-    pthread_mutex_lock(&lock);
-    int stop = stopping;
-    if (deadline != INT64_MAX) {
-      int64_t left = deadline - now_ms();
-      if (left < 0) left = 0;
-      wait.tv_sec = (time_t)(left / 1000);
-      wait.tv_nsec = (long)(left % 1000) * 1000000L;
-      timeout = &wait;
-    }
-    pthread_mutex_unlock(&lock);
-    if (stop) break;
-    struct kevent events[16];
-    int n = kevent(kq, NULL, 0, events, 16, timeout);
-    if (n < 0) {
-      if (errno == EINTR) continue;
-      break;
-    }
-    int ready = 0;
-    for (int i = 0; i < n; ++i)
-      if (events[i].filter != EVFILT_USER) ready = 1;
-    /* Only the current, expired deadline may fire; disarm it before
-     * notifying, as the one-shot descriptors are. */
-    pthread_mutex_lock(&lock);
-    if (deadline != INT64_MAX && deadline <= now_ms()) {
-      deadline = INT64_MAX;
-      ready = 1;
-    }
-    stop = stopping;
-    pthread_mutex_unlock(&lock);
-    if (ready && !stop) on_ready();
-  }
-  return NULL;
-}
-int luna_fd_monitor_start(void (*ready)(void)) {
-  if (kq >= 0) return 0;
-  kq = kqueue();
-  if (kq < 0) return -1;
-  struct kevent k;
-  EV_SET(&k, WAKE_IDENT, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, NULL);
-  stopping = 0;
-  deadline = INT64_MAX;
-  on_ready = ready;
-  if (kevent(kq, &k, 1, NULL, 0, NULL) < 0) goto fail;
-  int error = pthread_create(&thread, NULL, run, NULL);
-  if (error) {
-    errno = error;
-    goto fail;
-  }
-  return 0;
-fail:
-  {
-    int error = errno;
-    close(kq);
-    kq = -1;
-    errno = error;
-    return -1;
-  }
+  (void)kevent(monitor_fd, &k, 1, NULL, 0, NULL);
 }
 static void watch_change(struct kevent *k, int fd, short filter, unsigned short flags) {
   EV_SET(k, (uintptr_t)fd, filter, flags, 0, 0, NULL);
 }
-int luna_fd_monitor_update(const struct pollfd *fds, size_t count, int64_t due) {
-  if (kq < 0) {
-    errno = ENOSYS;
-    return -1;
-  }
-  struct pollfd *next = count ? malloc(count * sizeof *next) : NULL;
-  if (count && !next) return -1;
-  size_t n = 0;
-  for (size_t i = 0; i < count; ++i) {
-    if (fds[i].fd < 0) continue;
-    size_t j;
-    for (j = 0; j < n && next[j].fd != fds[i].fd; ++j) {}
-    if (j == n) {
-      next[n] = fds[i];
-      next[n++].revents = 0;
-    }
-    else next[j].events |= fds[i].events;
-  }
-  pthread_mutex_lock(&lock);
+static void remove_watch(int fd) {
+  /* Already-fired one-shot filters are gone, so ENOENT is normal. */
+  struct kevent k;
+  watch_change(&k, fd, EVFILT_READ, EV_DELETE);
+  (void)kevent(monitor_fd, &k, 1, NULL, 0, NULL);
+  watch_change(&k, fd, EVFILT_WRITE, EV_DELETE);
+  (void)kevent(monitor_fd, &k, 1, NULL, 0, NULL);
+}
+static int arm_watch(int fd, short events) {
   int failed = 0;
-  /* A descriptor no longer waited on is dropped; a one-shot that already
-   * fired is gone, so ENOENT is the normal answer. */
-  for (size_t i = 0; i < watched_count; ++i) {
-    size_t j;
-    for (j = 0; j < n && next[j].fd != watched[i].fd; ++j) {}
-    if (j != n) continue;
-    struct kevent k[2];
-    watch_change(&k[0], watched[i].fd, EVFILT_READ, EV_DELETE);
-    watch_change(&k[1], watched[i].fd, EVFILT_WRITE, EV_DELETE);
-    for (int f = 0; f < 2; ++f) (void)kevent(kq, &k[f], 1, NULL, 0, NULL);
+  struct kevent k;
+  if (events & (POLLIN | POLLPRI)) {
+    watch_change(&k, fd, EVFILT_READ, EV_ADD | EV_ONESHOT);
+    if (kevent(monitor_fd, &k, 1, NULL, 0, NULL) < 0) failed = 1;
   }
-  for (size_t i = 0; i < n; ++i) {
-    const short ev = next[i].events;
-    struct kevent k;
-    if (ev & (POLLIN | POLLPRI)) {
-      watch_change(&k, next[i].fd, EVFILT_READ, EV_ADD | EV_ONESHOT);
-      if (kevent(kq, &k, 1, NULL, 0, NULL) < 0) failed = 1;
-    }
-    if (ev & POLLOUT) {
-      watch_change(&k, next[i].fd, EVFILT_WRITE, EV_ADD | EV_ONESHOT);
-      if (kevent(kq, &k, 1, NULL, 0, NULL) < 0) failed = 1;
-    }
+  if (events & POLLOUT) {
+    watch_change(&k, fd, EVFILT_WRITE, EV_ADD | EV_ONESHOT);
+    if (kevent(monitor_fd, &k, 1, NULL, 0, NULL) < 0) failed = 1;
   }
-  free(watched);
-  watched = next;
-  watched_count = n;
-  deadline = due;
-  notify();
-  pthread_mutex_unlock(&lock);
-  return failed ? -1 : 0;
+  return failed;
+}
+#endif
+
+static void close_monitor(void) {
+  if (monitor_fd >= 0) close(monitor_fd);
+  monitor_fd = -1;
+#ifdef __linux__
+  if (wakefd >= 0) close(wakefd);
+  wakefd = -1;
+#endif
+}
+
+static int wait_for_watches(int timeout) {
+#ifdef __linux__
+  struct epoll_event events[16];
+  int n = epoll_wait(monitor_fd, events, 16, timeout);
+  if (n < 0) return -1;
+  int ready = 0;
+  for (int i = 0; i < n; ++i) {
+    if (events[i].data.fd == wakefd) {
+      uint64_t value;
+      while (read(wakefd, &value, sizeof value) > 0) {}
+    } else ready = 1;
+  }
+  return ready;
+#else
+  struct kevent events[16];
+  struct timespec wait = {0};
+  if (timeout >= 0) {
+    wait.tv_sec = timeout / 1000;
+    wait.tv_nsec = (timeout % 1000) * 1000000L;
+  }
+  int n = kevent(monitor_fd, NULL, 0, events, 16, timeout < 0 ? NULL : &wait);
+  if (n < 0) return -1;
+  for (int i = 0; i < n; ++i)
+    if (events[i].filter != EVFILT_USER) return 1;
+  return 0;
+#endif
+}
+
+static void *run(void *unused) {
+  (void)unused;
+  for (;;) {
+    pthread_mutex_lock(&lock);
+    int stop = stopping;
+    int64_t due = deadline;
+    pthread_mutex_unlock(&lock);
+    if (stop) break;
+
+    int timeout = -1;
+    if (due != INT64_MAX) {
+      int64_t now = now_ms();
+      timeout = due <= now ? 0 : due - now > INT_MAX ? INT_MAX : (int)(due - now);
+    }
+    int ready = wait_for_watches(timeout);
+    if (ready < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+    /* The deadline may have changed while waiting. Disarm it before
+     * notifying so the callback can safely re-arm it. */
+    pthread_mutex_lock(&lock);
+    if (deadline != INT64_MAX && deadline <= now_ms()) {
+      deadline = INT64_MAX;
+      ready = 1;
+    }
+    stop = stopping;
+    pthread_mutex_unlock(&lock);
+    if (ready && !stop) on_ready();
+  }
+  return NULL;
+}
+
+int luna_fd_monitor_start(void (*ready)(void)) {
+  if (monitor_fd >= 0) return 0;
+#ifdef __linux__
+  monitor_fd = epoll_create1(EPOLL_CLOEXEC);
+  wakefd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+  if (monitor_fd < 0 || wakefd < 0) goto fail;
+  struct epoll_event event = {.events = EPOLLIN, .data.fd = wakefd};
+  if (epoll_ctl(monitor_fd, EPOLL_CTL_ADD, wakefd, &event)) goto fail;
+#else
+  monitor_fd = kqueue();
+  if (monitor_fd < 0) return -1;
+  struct kevent k;
+  EV_SET(&k, WAKE_IDENT, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, NULL);
+  if (kevent(monitor_fd, &k, 1, NULL, 0, NULL) < 0) goto fail;
+#endif
+  stopping = 0;
+  deadline = INT64_MAX;
+  on_ready = ready;
+  int error = pthread_create(&thread, NULL, run, NULL);
+  if (error) {
+    errno = error;
+    goto fail;
+  }
+  return 0;
+fail:
+  error = errno;
+  close_monitor();
+  errno = error;
+  return -1;
 }
 void luna_fd_monitor_stop(void) {
-  if (kq < 0) return;
+  if (monitor_fd < 0) return;
   pthread_mutex_lock(&lock);
   stopping = 1;
   notify();
   pthread_mutex_unlock(&lock);
   pthread_join(thread, NULL);
-  close(kq);
-  kq = -1;
-  free(watched);
-  watched = NULL;
-  watched_count = 0;
+  close_monitor();
+  clear_watches();
+}
+
+static int compare_watch(const void *a, const void *b) {
+  /* Negative descriptors have already been discarded. */
+  return ((const struct pollfd *)a)->fd - ((const struct pollfd *)b)->fd;
+}
+
+int luna_fd_monitor_update(const struct pollfd *fds, size_t count, int64_t due) {
+  if (monitor_fd < 0) {
+    errno = ENOSYS;
+    return -1;
+  }
+  struct pollfd local[LOCAL_WATCHES], *next = local;
+  if (count > SIZE_MAX / sizeof *next) {
+    errno = ENOMEM;
+    return -1;
+  }
+  if (count > LOCAL_WATCHES && !(next = malloc(count * sizeof *next))) return -1;
+
+  size_t n = 0;
+  int sorted = 1;
+  for (size_t i = 0; i < count; ++i) {
+    if (fds[i].fd < 0) continue;
+    if (n && next[n-1].fd > fds[i].fd) sorted = 0;
+    next[n++] = fds[i];
+  }
+  if (!sorted) qsort(next, n, sizeof *next, compare_watch);
+  size_t unique = 0;
+  for (size_t i = 0; i < n; ++i) {
+    if (unique && next[unique-1].fd == next[i].fd)
+      next[unique-1].events |= next[i].events;
+    else next[unique++] = next[i];
+  }
+
+  pthread_mutex_lock(&lock);
+  /* Both lists are sorted. Walk each once to drop obsolete watches. */
+  size_t j = 0;
+  for (size_t i = 0; i < watched_count; ++i) {
+    int fd = watched[i].fd;
+    while (j < unique && next[j].fd < fd) ++j;
+    if (j == unique || next[j].fd != fd) remove_watch(fd);
+  }
+  int failed = 0;
+  for (size_t i = 0; i < unique; ++i)
+    failed |= arm_watch(next[i].fd, next[i].events);
+
+  clear_watches();
+  if (unique <= LOCAL_WATCHES) {
+    if (unique) memcpy(watched, next, unique * sizeof *next);
+    if (next != local) free(next);
+  } else watched = next;
+  watched_count = unique;
+#ifdef __linux__
+  /* epoll_ctl wakes ready descriptors. Only earlier deadlines need a wake. */
+  if (due < deadline) notify();
+#else
+  notify();
+#endif
+  deadline = due;
+  pthread_mutex_unlock(&lock);
+  return failed ? -1 : 0;
 }
 #else
 int luna_fd_monitor_start(void (*ready)(void)) {

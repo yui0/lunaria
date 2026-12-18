@@ -747,9 +747,12 @@ struct stream { unsigned long *words; unsigned long count, capacity; };
 
 static unsigned long *stream_reserve(struct stream *s, unsigned long n)
 {
-    if (s->count + n > s->capacity) {
-        unsigned long capacity = s->capacity ? s->capacity * 2 : 1024;
-        while (capacity < s->count + n) capacity *= 2;
+    const size_t limit = SIZE_MAX / sizeof *s->words;
+    if (n > limit - s->count) return 0;
+    size_t needed = s->count + n;
+    if (needed > s->capacity) {
+        size_t capacity = s->capacity ? s->capacity : 128;
+        while (capacity < needed) capacity = capacity > limit / 2 ? needed : capacity * 2;
         unsigned long *words = realloc(s->words, capacity * sizeof *words);
         if (!words) return 0;
         s->words = words;
@@ -760,15 +763,11 @@ static unsigned long *stream_reserve(struct stream *s, unsigned long n)
     return out;
 }
 
-static void emit(struct stream *s, unsigned long op, unsigned long n, const unsigned long *args)
-{
-    unsigned long *out = stream_reserve(s, n + 1);
-    if (!out) return;
-    out[0] = op;
-    for (unsigned long i = 0; i < n; i++) out[i+1] = args[i];
-}
-
-#define EMIT(s, op, ...) do { unsigned long a_[] = {__VA_ARGS__}; emit((s), (op), sizeof a_ / sizeof *a_, a_); } while (0)
+#define EMIT(s, ...) do { \
+    const unsigned long words_[] = {__VA_ARGS__}; \
+    unsigned long *out_ = stream_reserve((s), sizeof words_ / sizeof *words_); \
+    if (out_) __builtin_memcpy(out_, words_, sizeof words_); \
+} while (0)
 
 static unsigned long double_bits(double v)
 {
@@ -777,43 +776,67 @@ static unsigned long double_bits(double v)
 }
 
 /* MTLCommandBuffer and MTLCommandQueue. */
+struct handlers {
+    struct block *first, **items;
+    size_t count, capacity;
+};
+
 struct command_buffer {
     struct stream stream;
     id drawable;
-    id *completed, *scheduled;
-    unsigned long completed_count, scheduled_count, status;
+    struct handlers completed, scheduled;
+    unsigned long status;
 };
 static Class command_buffer_class, queue_class, render_class, blit_class;
 
-static void handlers_add(id **list, unsigned long *count, struct block *handler)
+static void handlers_add(struct handlers *list, struct block *handler)
 {
-    id *grown = realloc(*list, (*count + 1) * sizeof *grown);
-    if (!grown) return;
-    *list = grown;
-    grown[(*count)++] = (id)_Block_copy(handler);
+    if (!list->count) {
+        list->items = &list->first;
+        list->capacity = 1;
+    } else if (list->count == list->capacity) {
+        size_t cap = list->capacity * 2;
+        struct block **items = realloc(list->capacity == 1 ? 0 : list->items, cap * sizeof *items);
+        if (!items) return;
+        if (list->capacity == 1) items[0] = list->first;
+        list->items = items;
+        list->capacity = cap;
+    }
+    list->items[list->count++] = _Block_copy(handler);
 }
 
 static void command_buffer_add_completed(id self, SEL cmd, struct block *handler)
 {
     (void)cmd;
     struct command_buffer *c = state(self);
-    handlers_add(&c->completed, &c->completed_count, handler);
+    handlers_add(&c->completed, handler);
 }
 
 static void command_buffer_add_scheduled(id self, SEL cmd, struct block *handler)
 {
     (void)cmd;
     struct command_buffer *c = state(self);
-    handlers_add(&c->scheduled, &c->scheduled_count, handler);
+    handlers_add(&c->scheduled, handler);
 }
 
-static void run_handlers(id self, id *list, unsigned long count)
+static void handlers_finish(struct handlers *list, id sender)
 {
-    for (unsigned long i = 0; i < count; i++) {
-        struct block *h = (struct block *)list[i];
-        if (h && h->invoke) h->invoke(h, self);
+    for (size_t i = 0; i < list->count; ++i) {
+        struct block *h = list->items[i];
+        if (sender && h && h->invoke) h->invoke(h, sender);
         _Block_release(h);
     }
+    if (list->capacity > 1) free(list->items);
+    *list = (struct handlers){0};
+}
+
+static void command_buffer_clear(struct command_buffer *c, id sender)
+{
+    handlers_finish(&c->scheduled, sender);
+    handlers_finish(&c->completed, sender);
+    free(c->stream.words);
+    c->stream = (struct stream){0};
+    if (c->drawable) { ask_id(c->drawable, "release"); c->drawable = 0; }
 }
 
 static void command_buffer_present(id self, SEL cmd, id drawable)
@@ -842,15 +865,7 @@ static void command_buffer_commit(id self, SEL cmd)
     unsigned long args[3] = {(unsigned long)c->stream.words, c->stream.count, present};
     host(MTL_SUBMIT, args);
     c->status = 4; /* completed */
-    run_handlers(self, c->scheduled, c->scheduled_count);
-    run_handlers(self, c->completed, c->completed_count);
-    free(c->scheduled); free(c->completed);
-    c->scheduled = c->completed = 0;
-    c->scheduled_count = c->completed_count = 0;
-    free(c->stream.words);
-    c->stream.words = 0;
-    c->stream.count = c->stream.capacity = 0;
-    if (c->drawable) { ask_id(c->drawable, "release"); c->drawable = 0; }
+    command_buffer_clear(c, self);
 }
 
 static unsigned long command_buffer_status(id self, SEL cmd)
@@ -862,9 +877,7 @@ static unsigned long command_buffer_status(id self, SEL cmd)
 static void command_buffer_dealloc(id self, SEL cmd)
 {
     (void)cmd;
-    struct command_buffer *c = state(self);
-    free(c->stream.words);
-    if (c->drawable) ask_id(c->drawable, "release");
+    command_buffer_clear(state(self), 0);
     struct objc_super sup = {self, class_getSuperclass(object_getClass(self))};
     objc_msgSendSuper(&sup, sel_registerName("dealloc"));
 }
@@ -909,36 +922,36 @@ static void render_set_fragment_buffers(id self, SEL cmd, id const *buffers, con
     (void)cmd;
     for (unsigned long i = 0; i < r.length; i++) set_buffer(self, 1, buffers[i], offsets[i], r.location + i);
 }
+static void set_resources(id self, unsigned long op, unsigned long stage, id const *objects, struct nsrange r)
+{
+    if (!r.length || r.length > SIZE_MAX / 4) return;
+    unsigned long *out = stream_reserve(encoder_stream(self), 4 * r.length);
+    if (!out) return;
+    for (unsigned long i = 0; i < r.length; ++i) {
+        *out++ = op;
+        *out++ = stage;
+        *out++ = r.location + i;
+        *out++ = resource_id(objects[i]);
+    }
+}
 static void render_set_fragment_textures(id self, SEL cmd, id const *textures, struct nsrange r)
-{
-    (void)cmd;
-    for (unsigned long i = 0; i < r.length; i++) EMIT(encoder_stream(self), MC_TEXTURE, 1, r.location + i, resource_id(textures[i]));
-}
+{ (void)cmd; set_resources(self, MC_TEXTURE, 1, textures, r); }
 static void render_set_vertex_textures(id self, SEL cmd, id const *textures, struct nsrange r)
-{
-    (void)cmd;
-    for (unsigned long i = 0; i < r.length; i++) EMIT(encoder_stream(self), MC_TEXTURE, 0, r.location + i, resource_id(textures[i]));
-}
+{ (void)cmd; set_resources(self, MC_TEXTURE, 0, textures, r); }
 static void render_set_fragment_samplers(id self, SEL cmd, id const *samplers, struct nsrange r)
-{
-    (void)cmd;
-    for (unsigned long i = 0; i < r.length; i++) EMIT(encoder_stream(self), MC_SAMPLER, 1, r.location + i, resource_id(samplers[i]));
-}
+{ (void)cmd; set_resources(self, MC_SAMPLER, 1, samplers, r); }
 static void render_set_vertex_samplers(id self, SEL cmd, id const *samplers, struct nsrange r)
-{
-    (void)cmd;
-    for (unsigned long i = 0; i < r.length; i++) EMIT(encoder_stream(self), MC_SAMPLER, 0, r.location + i, resource_id(samplers[i]));
-}
+{ (void)cmd; set_resources(self, MC_SAMPLER, 0, samplers, r); }
 
 static void set_bytes(id self, unsigned long stage, const void *bytes, unsigned long length, unsigned long index)
 {
     struct stream *s = encoder_stream(self);
-    unsigned long words = (length + 7) / 8;
+    unsigned long words = length / 8 + (length % 8 != 0);
     unsigned long *out = stream_reserve(s, 4 + words);
     if (!out) return;
     out[0] = MC_BYTES; out[1] = stage; out[2] = index; out[3] = length;
-    out[3 + words] = 0;
-    memcpy(out + 4, bytes, length);
+    if (length % 8) out[3 + words] = 0;
+    if (length) memcpy(out + 4, bytes, length);
 }
 
 static void render_set_vertex_bytes(id self, SEL cmd, const void *bytes, unsigned long length, unsigned long index)

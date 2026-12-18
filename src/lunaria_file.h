@@ -133,7 +133,7 @@ int luna_certs_make_hash_cache(FILE *source,const char *directory);
 struct luna_read_cache {
   unsigned char *bytes;
   uint64_t offset;
-  size_t valid;
+  uint32_t valid, capacity;
 };
 typedef ptrdiff_t (*luna_read_at_fn)(void *, void *, size_t, uint64_t);
 #define LUNA_READ_CACHE_BYTES (64u * 1024u)
@@ -151,24 +151,37 @@ static inline ptrdiff_t luna_read_cache_read(struct luna_read_cache *cache,
   if (remaining < count) count = (size_t)remaining;
   if (count >= LUNA_READ_CACHE_BYTES)
     return reader(context, destination, count, offset);
-  if (!cache->bytes) cache->bytes = (unsigned char *)malloc(LUNA_READ_CACHE_BYTES);
-  if (!cache->bytes) return reader(context, destination, count, offset);
+
   size_t done = 0;
   while (done < count) {
-    if (offset < cache->offset || offset - cache->offset >= cache->valid) {
+    uint64_t index = offset - cache->offset;
+    if (offset < cache->offset || index >= cache->valid) {
       size_t request = length - offset < LUNA_READ_CACHE_BYTES
                        ? (size_t)(length - offset) : LUNA_READ_CACHE_BYTES;
+      if (request > cache->capacity) {
+        /* Start with just the remaining window. Grow at most once on a
+         * backward seek, never beyond the immutable asset's length. */
+        uint64_t wanted = cache->bytes ? length : request;
+        size_t capacity = wanted < LUNA_READ_CACHE_BYTES ? (size_t)wanted : LUNA_READ_CACHE_BYTES;
+        unsigned char *bytes = (unsigned char *)malloc(capacity);
+        if (!bytes) return done ? (ptrdiff_t)done : reader(context, destination, count, offset);
+        free(cache->bytes);
+        cache->bytes = bytes;
+        cache->capacity = (uint32_t)capacity;
+      }
       ptrdiff_t received = reader(context, cache->bytes, request, offset);
       /* The reader may overwrite the old bytes before returning an error. */
       cache->valid = 0;
       if (received <= 0) return done ? (ptrdiff_t)done : received;
       cache->offset = offset;
-      cache->valid = (size_t)received;
+      cache->valid = (uint32_t)received;
+      index = 0;
     }
-    size_t index = (size_t)(offset - cache->offset);
-    size_t available = cache->valid - index;
+    size_t available = cache->valid - (size_t)index;
     size_t take = count - done < available ? count - done : available;
-    memcpy((unsigned char *)destination + done, cache->bytes + index, take);
+    unsigned char *out = (unsigned char *)destination + done;
+    if (take == 1) *out = cache->bytes[index];
+    else memcpy(out, cache->bytes + index, take);
     offset += take;
     done += take;
   }

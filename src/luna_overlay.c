@@ -79,8 +79,8 @@ struct overlay_image_update {
   char key[OVERLAY_IMAGE_KEY_SIZE];
   int width,height;
   unsigned char *rgba;
-  struct overlay_image_store *store; /* Pinned until the full upload finishes. */
-  bool refresh;          /* upload x0..x1 / y0..y1 of the stored picture instead of rgba */
+  struct overlay_image_store *store; /* Borrowed while queued, pinned during upload. */
+  bool refresh;          /* Upload only the dirty rectangle. */
   int x0,y0,x1,y1;
 };
 static struct overlay_image_update *g_image_updates;
@@ -226,51 +226,25 @@ static void overlay_render_windows(int w, int h)
 static pthread_mutex_t g_doc_lock = PTHREAD_MUTEX_INITIALIZER;
 static bool g_native_input_focus;
 
-/* Sizes of the pictures queued under a key, readable at once: the layout pass
- * wants a bitmap's intrinsic size long before the presenting thread uploads it. */
-struct overlay_image_size {
+/* luna_reset_document() frees every texture, host-uploaded ones included, and
+ * a guest bitmap is only queued again when its pixels change.  Without a copy
+ * here, the first republish after the upload (a dialog's second pass, the
+ * input method, a toast) left a RecyclerView raster with no picture. */
+struct overlay_image_store {
   char key[OVERLAY_IMAGE_KEY_SIZE];
   int width,height;
-  struct overlay_image_size *next;
+  bool uploading;
+  unsigned char *rgba;
+  struct overlay_image_store *next;
 };
-static struct overlay_image_size *g_image_sizes;
+static struct overlay_image_store *g_image_store;
 
-static void overlay_note_image_size(const char *key,int width,int height)
+/* Caller holds g_doc_lock. The presenter alone removes stored images. */
+static struct overlay_image_store **overlay_store_link(const char *key)
 {
-  struct overlay_image_size **link=&g_image_sizes;
+  struct overlay_image_store **link=&g_image_store;
   while(*link && strcmp((*link)->key,key)) link=&(*link)->next;
-  struct overlay_image_size *e=*link;
-  if(!width || !height) {
-    if(e) {
-      *link=e->next;
-      free(e);
-    }
-    return;
-  }
-  if(!e) {
-    e=calloc(1,sizeof *e);
-    if(!e) return;
-    snprintf(e->key,sizeof e->key,"%s",key);
-    e->next=g_image_sizes;
-    g_image_sizes=e;
-  }
-  e->width=width;
-  e->height=height;
-}
-
-bool luna_overlay_image_size(const char *key,int *width,int *height)
-{
-  bool found=false;
-  pthread_mutex_lock(&g_doc_lock);
-  for(struct overlay_image_size *e=g_image_sizes; e; e=e->next)
-    if(!strcmp(e->key,key)) {
-      *width=e->width;
-      *height=e->height;
-      found=true;
-      break;
-    }
-  pthread_mutex_unlock(&g_doc_lock);
-  return found;
+  return link;
 }
 
 static void overlay_convert_argb(unsigned char *restrict rgba,const uint32_t *pixels,int width,int height,
@@ -279,7 +253,18 @@ static void overlay_convert_argb(unsigned char *restrict rgba,const uint32_t *pi
   for(int y=y0; y<y1; ++y) {
     const uint32_t *src=pixels+(size_t)y*width;
     unsigned char *row=rgba+4*(size_t)(height-1-y)*width;
-    for(int x=x0; x<x1; ++x) {
+    int x=x0;
+#if defined(__GNUC__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    /* Four BGRA pixels per vector, including unaligned rectangles. */
+    typedef uint32_t pixels4 __attribute__((vector_size(16)));
+    for(; x1-x>=4; x+=4) {
+      pixels4 v;
+      memcpy(&v,src+x,sizeof v);
+      v=(v&0xff00ff00u)|((v&0xffu)<<16)|((v>>16)&0xffu);
+      memcpy(row+4*(size_t)x,&v,sizeof v);
+    }
+#endif
+    for(; x<x1; ++x) {
       uint32_t p=src[x];
       unsigned char *q=row+4*(size_t)x;
       q[0]=(unsigned char)(p>>16);
@@ -295,6 +280,33 @@ static struct overlay_image_update *overlay_pending_image(const char *key)
 {
   struct overlay_image_update *u=g_image_updates;
   while(u && strcmp(u->key,key)) u=u->next;
+  return u;
+}
+
+/* Layout must see queued resizes and deletions before the next presentation. */
+bool luna_overlay_image_size(const char *key,int *width,int *height)
+{
+  pthread_mutex_lock(&g_doc_lock);
+  struct overlay_image_update *u=overlay_pending_image(key);
+  struct overlay_image_store *st=u ? NULL : *overlay_store_link(key);
+  bool found=u ? u->width>0 : st!=NULL;
+  if(found) {
+    *width=u ? u->width : st->width;
+    *height=u ? u->height : st->height;
+  }
+  pthread_mutex_unlock(&g_doc_lock);
+  return found;
+}
+
+static struct overlay_image_update *overlay_new_update(const char *key,int width,int height)
+{
+  struct overlay_image_update *u=calloc(1,sizeof *u);
+  if(!u) return NULL;
+  strcpy(u->key,key);
+  u->width=width;
+  u->height=height;
+  u->next=g_image_updates;
+  g_image_updates=u;
   return u;
 }
 
@@ -315,12 +327,19 @@ static bool overlay_queue_image(const char *key,int width,int height,const void 
   if(src && (width<=0 || height<=0 || (size_t)width>SIZE_MAX/4/(size_t)height)) return false;
   pthread_mutex_lock(&g_doc_lock);
   struct overlay_image_update *entry=overlay_pending_image(key);
-  if(src && entry && entry->rgba && entry->width==width && entry->height==height) {
-    overlay_fill_image(entry->rgba,width,height,src,argb);
+  /* Reuse the last frame only when GL has finished reading it. A queued
+   * replacement owns its own pixels and takes precedence over the store. */
+  struct overlay_image_store *st=src && !entry ? *overlay_store_link(key) : NULL;
+  if(st && !st->uploading && st->width==width && st->height==height) {
+    entry=overlay_new_update(key,width,height);
+    if(entry) entry->store=st;
+  }
+  if(src && entry && entry->width==width && entry->height==height) {
+    overlay_fill_image(entry->store ? entry->store->rgba : entry->rgba,width,height,src,argb);
+    entry->refresh=false;
   } else {
     unsigned char *rgba=NULL;
     if(src) {
-      /* For a new frame keep allocation and conversion off the presenter lock. */
       pthread_mutex_unlock(&g_doc_lock);
       rgba=malloc((size_t)width*height*4);
       if(!rgba) return false;
@@ -328,23 +347,18 @@ static bool overlay_queue_image(const char *key,int width,int height,const void 
       pthread_mutex_lock(&g_doc_lock);
       entry=overlay_pending_image(key);
     }
+    if(!entry) entry=overlay_new_update(key,width,height);
     if(!entry) {
-      entry=calloc(1,sizeof *entry);
-      if(!entry) {
-        pthread_mutex_unlock(&g_doc_lock);
-        free(rgba);
-        return false;
-      }
-      strcpy(entry->key,key);
-      entry->next=g_image_updates;
-      g_image_updates=entry;
+      pthread_mutex_unlock(&g_doc_lock);
+      free(rgba);
+      return false;
     }
     free(entry->rgba);
+    entry->store=NULL;
     entry->rgba=rgba;
     entry->width=width;
     entry->height=height;
     entry->refresh=false;
-    overlay_note_image_size(key,width,height);
   }
   pthread_mutex_unlock(&g_doc_lock);
   luna_overlay_wake();
@@ -446,25 +460,16 @@ void luna_overlay_image_forget(const char *key)
   }
 }
 
-/* luna_reset_document() frees every texture, host-uploaded ones included, and
- * a guest bitmap is only queued again when its pixels change.  Without a copy
- * here, the first republish after the upload (a dialog's second pass, the
- * input method, a toast) left a RecyclerView raster with no picture. */
-struct overlay_image_store {
-  char key[OVERLAY_IMAGE_KEY_SIZE];
-  int width,height;
-  bool uploading;
-  unsigned char *rgba;
-  struct overlay_image_store *next;
-};
-static struct overlay_image_store *g_image_store;
-
 /* The presenter serializes store replacement. Producers may patch the
  * stored pixels under g_doc_lock while GL reads the original unlocked. */
 static void overlay_store_image(struct overlay_image_update *u)
 {
-  struct overlay_image_store **link=&g_image_store;
-  while(*link && strcmp((*link)->key,u->key)) link=&(*link)->next;
+  if(u->store) {
+    u->rgba=u->store->rgba;
+    u->store->uploading=true;
+    return;
+  }
+  struct overlay_image_store **link=overlay_store_link(u->key);
   struct overlay_image_store *entry=*link;
   if(!u->rgba) {
     if(entry) {
@@ -508,17 +513,10 @@ static void overlay_upload_image_list(struct overlay_image_update *list)
   while(list) {
     struct overlay_image_update *entry=list;
     list=entry->next;
-    if(entry->refresh) {
-      pthread_mutex_lock(&g_doc_lock);
-      for(struct overlay_image_store *st=g_image_store; st; st=st->next)
-        if(!strcmp(st->key,entry->key) && st->rgba)
-          (void)luna_update_texture_rgba_rect(st->key,st->width,st->height,st->rgba,
-                                              entry->x0,entry->y0,entry->x1-entry->x0,entry->y1-entry->y0);
-      pthread_mutex_unlock(&g_doc_lock);
-      free(entry);
-      continue;
-    }
-    if(entry->rgba) (void)luna_update_texture_rgba(entry->key,entry->width,entry->height,entry->rgba);
+    if(entry->refresh)
+      (void)luna_update_texture_rgba_rect(entry->key,entry->width,entry->height,entry->rgba,
+                                         entry->x0,entry->y0,entry->x1-entry->x0,entry->y1-entry->y0);
+    else if(entry->rgba) (void)luna_update_texture_rgba(entry->key,entry->width,entry->height,entry->rgba);
     else luna_invalidate_texture(entry->key);
     overlay_finish_image(entry);
   }
@@ -551,7 +549,7 @@ bool luna_overlay_image_argb_rect(const char *key,int width,int height,const uin
   pthread_mutex_lock(&g_doc_lock);
   struct overlay_image_update *pending=overlay_pending_image(key);
   /* A queued replacement supersedes the store, even when it is a deletion. */
-  if(pending && !pending->refresh) {
+  if(pending && !pending->store) {
     bool patch=pending->rgba && pending->width==width && pending->height==height;
     if(patch) overlay_convert_argb(pending->rgba,pixels,width,height,x0,y0,x1,y1);
     pthread_mutex_unlock(&g_doc_lock);
@@ -559,8 +557,7 @@ bool luna_overlay_image_argb_rect(const char *key,int width,int height,const uin
     luna_overlay_wake();
     return true;
   }
-  struct overlay_image_store *st=g_image_store;
-  while(st && strcmp(st->key,key)) st=st->next;
+  struct overlay_image_store *st=pending ? pending->store : *overlay_store_link(key);
   if(!st || !st->rgba || st->width!=width || st->height!=height) {
     pthread_mutex_unlock(&g_doc_lock);
     return luna_overlay_image_argb(key,width,height,pixels);
@@ -580,22 +577,18 @@ bool luna_overlay_image_argb_rect(const char *key,int width,int height,const uin
   overlay_convert_argb(st->rgba,pixels,width,height,x0,y0,x1,y1);
   const int sy0=height-y1,sy1=height-y0;       /* the stored picture is upside down */
   if(!pending) {
-    pending=calloc(1,sizeof *pending);
+    pending=overlay_new_update(key,width,height);
     if(!pending) {
       pthread_mutex_unlock(&g_doc_lock);
       return luna_overlay_image_argb(key,width,height,pixels);
     }
-    strcpy(pending->key,key);
+    pending->store=st;
     pending->refresh=true;
-    pending->width=width;
-    pending->height=height;
     pending->x0=x0;
     pending->x1=x1;
     pending->y0=sy0;
     pending->y1=sy1;
-    pending->next=g_image_updates;
-    g_image_updates=pending;
-  } else {
+  } else if(pending->refresh) {
     if(x0<pending->x0) pending->x0=x0;
     if(x1>pending->x1) pending->x1=x1;
     if(sy0<pending->y0) pending->y0=sy0;
@@ -1922,7 +1915,7 @@ bound:
     /* The store is what a partial update patches, so it takes the new
      * picture while the lock is held; only the GL upload runs unlocked. */
     for (struct overlay_image_update *u = image_updates; u; u = u->next)
-      if (!u->refresh) overlay_store_image(u);
+      overlay_store_image(u);
     pthread_mutex_unlock(&g_doc_lock);
     if (reparsed) {
       /* parse_html() appends, so the previous document has to be dropped
@@ -2224,11 +2217,6 @@ static void overlay_clear_images(void)
     struct overlay_image_store *entry=g_image_store;
     g_image_store=entry->next;
     free(entry->rgba);
-    free(entry);
-  }
-  while(g_image_sizes) {
-    struct overlay_image_size *entry=g_image_sizes;
-    g_image_sizes=entry->next;
     free(entry);
   }
 }
