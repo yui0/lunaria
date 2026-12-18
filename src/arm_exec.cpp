@@ -28185,6 +28185,24 @@ static int guest_mkdirat_path(int dirfd, const char *path, unsigned mode) {
   return luna_symlink_mkdirat(dirfd, path, mode);
 }
 
+static int guest_mknodat_path(int dirfd, const char *path, unsigned mode, dev_t dev) {
+  if (!path) {
+    errno = EFAULT;
+    return -1;
+  }
+  if (!*path) { errno = ENOENT; return -1; }
+  char mapped[PATH_MAX];
+  if (dirfd == LUNA_AT_FDCWD || path[0] == '/') {
+    path = map_guest_path(path, mapped, sizeof mapped);
+    if (!path) return -1;
+    if (proc_is_host(path)) {
+      errno = EACCES;
+      return -1;
+    }
+  }
+  return mknodat(dirfd, path, (mode_t)mode, dev);
+}
+
 static int guest_unlinkat_path(int dirfd, const char *path, int flags) {
   if (!path) {
     errno = EFAULT;
@@ -38015,6 +38033,15 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
         rv = n < 0 ? guest_syscall_errno(errno) : (int64_t)n;
       }
       ret64((uint64_t)rv);
+      break;
+    }
+    case 33: { /* AArch64 __NR_mknodat(dfd, path, mode, dev) */
+      if (!canon) { ret64((uint64_t)-(int64_t)ENOSYS); break; }
+      int rc = guest_mknodat_path((int32_t)g_svc_args64[0],
+                                  ctx.mem.cstr(g_svc_args64[1]),
+                                  (unsigned)g_svc_args64[2],
+                                  (dev_t)g_svc_args64[3]);
+      ret64(rc < 0 ? (uint64_t)guest_syscall_errno(errno) : 0);
       break;
     }
     case 34: { /* AArch64 __NR_mkdirat(dfd, path, mode) */
