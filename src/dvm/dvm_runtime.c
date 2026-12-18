@@ -55684,8 +55684,28 @@ static bool abstract_list_sublist(struct dvm *vm,dvm_ref self,const union dvm_va
   if(!good) return false;
   RETL(copy);
 }
+/* java.util.AbstractList.add(E): appends through the subclass's own add(int, E).
+ * Letting it fall through to the List builtin would write into a VM-side list
+ * the guest subclass never reads, so an item added to a managed collection
+ * would vanish. */
+static bool abstract_list_add_append(struct dvm *vm, dvm_ref self,
+                                     const union dvm_value *args, int nargs,
+                                     union dvm_value *out)
+{
+  (void)nargs;
+  (void)out;
+  union dvm_value size = { 0 };
+  if (!list_virtual(vm, self, "size", "()I", NULL, 0, &size)) return false;
+  union dvm_value a[2] = { { .i = size.i }, { .l = ARG(0).l } };
+  union dvm_value ignored = { 0 };
+  if (!list_virtual(vm, self, "add", "(ILjava/lang/Object;)V", a, 2, &ignored))
+    return false;
+  RETI(1);
+}
+
 static const struct rt_method rt_abstract_list_iterator_methods[] = {
   M("<init>", "()V", empty_void),
+  M("add", "(Ljava/lang/Object;)Z", abstract_list_add_append),
   M("listIterator", "()Ljava/util/ListIterator;", list_listIterator),
   M("listIterator", "(I)Ljava/util/ListIterator;", list_listIterator),
   M("subList", "(II)Ljava/util/List;", abstract_list_sublist), M_END,
