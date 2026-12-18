@@ -446,6 +446,9 @@ void     arm_exec_upload_texture_rgba(int tex, const uint8_t *rgba, int w, int h
  * APKs, OBB and the staged files tree. */
 void arm_exec_audio_service(void);
 unsigned char *arm_exec_asset_read(const char *name, size_t *len);
+/* Read a classpath resource from the package root.  Unlike the asset helper
+ * this does not prepend assets/ or search OBB/files trees. */
+unsigned char *arm_exec_class_resource_read(const char *name, size_t *len);
 /* Caller owns the descriptor. Compressed package members have no FD span. */
 int arm_exec_asset_open_fd(const char *name,int64_t *start,int64_t *length);
 /* Decode a whole Ogg Vorbis stream to interleaved 16-bit PCM.  On success
