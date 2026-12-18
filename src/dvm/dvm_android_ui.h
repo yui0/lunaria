@@ -4256,6 +4256,29 @@ static bool text_set_editor_action(struct dvm *vm, dvm_ref self,
   }
   RETV();
 }
+/* TextView.onEditorAction(actionCode): forward the IME action to the
+ * registered EditorActionListener (EditorInfo action ids come from the
+ * field's imeOptions). */
+static bool text_on_editor_action(struct dvm *vm, dvm_ref self,
+                                  const union dvm_value *args, int nargs,
+                                  union dvm_value *out)
+{
+  (void)out;
+  if (!nargs) RETV();
+  union dvm_value listener = { 0 };
+  (void)(dvm_get_field)(vm, self, "editorActionListener",
+                      "Landroid/widget/TextView$OnEditorActionListener;", &listener);
+  if (listener.l) {
+    struct dvm_method *m = dvm_find_method(vm, dvm_object_class(vm, listener.l),
+                           "onEditorAction",
+                           "(Landroid/widget/TextView;ILandroid/view/KeyEvent;)Z");
+    if (m) {
+      union dvm_value a[3] = { { .l = self }, { .i = ARG(0).i }, { .l = 0 } }, ret = { 0 };
+      if (!dvm_call(vm, m, listener.l, a, 3, &ret)) return false;
+    }
+  }
+  RETV();
+}
 TEXT_SET_REF(text_set_key_listener, "keyListener",
              "Landroid/text/method/KeyListener;")
 TEXT_SET_REF(text_set_editable_factory, "editableFactory",
@@ -4784,6 +4807,7 @@ static const struct rt_method rt_text_view[] = {
   M("setOnEditorActionListener",
   "(Landroid/widget/TextView$OnEditorActionListener;)V",
   text_set_editor_action),
+  M("onEditorAction", "(I)V", text_on_editor_action),
   M("setKeyListener", "(Landroid/text/method/KeyListener;)V",
   text_set_key_listener),
   M("getKeyListener", "()Landroid/text/method/KeyListener;",
