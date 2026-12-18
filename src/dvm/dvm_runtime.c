@@ -62797,6 +62797,33 @@ static const char *webview_chrome_binary(void)
 #endif
   for (int i = 0; candidates[i]; ++i)
     if (luna_file_access(candidates[i], X_OK) == 0) return candidates[i];
+#if !defined(__APPLE__)
+  /* Distributions also install the launcher on PATH, not only at the
+   * Debian/Fedora locations above (NixOS, for one). */
+  static const char *names[] = {
+    "chromium", "chromium-browser", "google-chrome",
+    "google-chrome-stable", NULL,
+  };
+  static char found[DVM_PATH_MAX];
+  const char *path = getenv("PATH");
+  for (const char *dir = path; dir && *dir; ) {
+    const char *end = strchr(dir, ':');
+    const size_t dlen = end ? (size_t)(end - dir) : strlen(dir);
+    if (dlen) {
+      for (int i = 0; names[i]; ++i) {
+        const int length = snprintf(found, sizeof found, "%.*s/%s",
+                                    (int)dlen, dir, names[i]);
+        struct stat st;
+        if (length <= 0 || (size_t)length >= sizeof found) continue;
+        if (luna_file_access(found, X_OK) == 0 &&
+            luna_file_stat_follow(found, &st) == 0 && S_ISREG(st.st_mode))
+          return found;
+      }
+    }
+    if (!end) break;
+    dir = end + 1;
+  }
+#endif
   return NULL;
 }
 
