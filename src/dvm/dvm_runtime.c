@@ -4050,6 +4050,8 @@ struct rt_regex_matcher {
   bool matched;
   size_t region_start;    /* inclusive Java Matcher region */
   size_t region_end;      /* exclusive */
+  bool transparent_bounds;
+  bool anchoring_bounds;
   size_t next_from;      /* where the following find() starts */
   size_t append_pos;     /* how much appendReplacement has consumed */
   /* The input is kept as UTF-8 and every offset inside the matcher is a byte
@@ -4256,6 +4258,7 @@ static bool regex_matcher(struct dvm *vm, dvm_ref self,
   m->input[n] = '\0';
   m->inlen = n;
   matcher_index_reset(m);
+  m->anchoring_bounds = true;
   m->region_start = 0;
   m->region_end = n;
   m->next_from = 0;
@@ -4359,6 +4362,22 @@ static bool regex_reset(struct dvm *vm, dvm_ref self,
   m->append_pos = 0;
   for (int i = 0; i < m->ncaps; ++i) m->caps[i] = -1;
   RETL(self);
+}
+
+static bool regex_bounds(struct dvm *vm, dvm_ref self,
+                         const union dvm_value *args, int nargs,
+                         union dvm_value *out)
+{
+  struct rt_regex_matcher *m = matcher_of(vm, self);
+  if (!m) RETI(0);
+  const char *name = builtin_name();
+  const bool transparent = strstr(name, "Transparent") != NULL;
+  bool *field = transparent ? &m->transparent_bounds : &m->anchoring_bounds;
+  if (name[0] == 'u' && nargs > 0) {
+    *field = ARG(0).i != 0;
+    RETL(self);
+  }
+  RETI(*field ? 1 : 0);
 }
 
 static bool regex_region(struct dvm *vm, dvm_ref self,
@@ -8914,6 +8933,10 @@ static const struct rt_method rt_regex_matcher[] = {
   M("region", "(II)Ljava/util/regex/Matcher;", regex_region),
   M("regionStart", "()I", regex_region_bound),
   M("regionEnd", "()I", regex_region_bound),
+  M("useAnchoringBounds", "(Z)Ljava/util/regex/Matcher;", regex_bounds),
+  M("useTransparentBounds", "(Z)Ljava/util/regex/Matcher;", regex_bounds),
+  M("hasAnchoringBounds", "()Z", regex_bounds),
+  M("hasTransparentBounds", "()Z", regex_bounds),
   M("hitEnd", "()Z", regex_hitEnd),
   M("replaceAll", "(Ljava/lang/String;)Ljava/lang/String;", regex_replaceAll),
   M("replaceFirst", "(Ljava/lang/String;)Ljava/lang/String;", regex_replaceFirst),
