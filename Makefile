@@ -112,7 +112,6 @@ endif
 # Intermediate objects and scratch space live outside the source tree.
 BUILD_DIR ?= /tmp/lunaria-build
 LUNA_OS_OBJ = $(BUILD_DIR)/lunaria_os.o $(BUILD_DIR)/lunaria_file.o
-LUNA_FNM_OBJ = $(BUILD_DIR)/luna_fnmatch.o
 
 # The dynarmic sub-build's driver.  Only the macOS branch below used to set
 # this, so `make dynarmic-build` on a Linux host ran an empty command and
@@ -556,7 +555,7 @@ runtime/libpthread.so: $(PTHREAD_SRC)
 	$(CC) $(CFLAGS) -fPIC $(CPPFLAGS) -D_GNU_SOURCE $(LDFLAGS) \
 	    $(HOST_SO_LDFLAGS) -shared $(PTHREAD_CPPFLAGS) $(PTHREAD_SRC) -lpthread $(HOST_RT_LIBS) -o $@
 
-runtime/libdl.so: src/trace.h src/linker/linker.h src/linker/linker_debug.h src/linker/dlfcn.c src/linker/linker.c
+runtime/libdl.so: src/linker/linker.h src/linker/linker_debug.h src/linker/dlfcn.c src/linker/linker.c
 	mkdir -p runtime
 	$(CC) $(CFLAGS) -fPIC $(CPPFLAGS) -D_GNU_SOURCE -DLINKER_DEBUG=1 -DRUNTIMEPATH='"$(PREFIX)$(LIBDIR)$(RUNTIMEDIR)"' \
 	    -Wno-pedantic -Wno-variadic-macros -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast -Wno-incompatible-pointer-types \
@@ -564,7 +563,7 @@ runtime/libdl.so: src/trace.h src/linker/linker.h src/linker/linker_debug.h src/
 	    src/linker/dlfcn.c src/linker/linker.c \
 	    $(HOST_SYSTEM_DL_LIBS) -lpthread -o $@
 
-runtime/libc.so: src/trace.h $(LIBC_SRC)
+runtime/libc.so: src/linker/linker_debug.h $(LIBC_SRC)
 	mkdir -p runtime
 	$(CC) $(CFLAGS) -fPIC -Wno-deprecated-declarations $(CPPFLAGS) -D_GNU_SOURCE \
 	    $(HOST_LIBC_LDFLAGS) $(LDFLAGS) $(HOST_SO_LDFLAGS) -shared \
@@ -606,7 +605,7 @@ runtime/libEGL.so:
 	mkdir -p runtime
 	$(STUB_SO) -DLUNARIA_STUB_EGL -D_GNU_SOURCE -o $@ $(HOST_GL_LIBS) $(HOST_WINDOW_LIBS) $(HOST_NATIVE_LIBS)
 
-runtime/libOpenSLES.so: src/trace.h
+runtime/libOpenSLES.so: src/linker/linker_debug.h
 	mkdir -p runtime
 	$(CC) $(CFLAGS) -Wno-pedantic -fPIC $(CPPFLAGS) $(LDFLAGS) $(HOST_SO_LDFLAGS) -Isrc/lib -shared \
 	    src/lib/stub.c -DLUNARIA_STUB_OPENSLES -o $@
@@ -618,15 +617,14 @@ runtime/libOpenSLES.so: src/trace.h
 # IMPORTANT: The user requires ICU-independent number formatting. Do not add
 # ICU compile/link flags or an ICU package dependency to implement DVM APIs.
 PATH_GEOMETRY_SRC = src/dvm/dvm_path.c
-PATH_GEOMETRY_HDR = src/luna_poly_ops.h
 DVM_SRC = src/apkpure.c src/dvm/calendar.c $(PATH_GEOMETRY_SRC) src/luna_unicode.c src/dvm/dex.c src/dvm/dvm.c src/dvm/dvm_runtime.c src/dvm/dvm_jni.c \
           src/dvm/dvm_net.c src/dvm/dvm_media.c src/dvm/regex.c src/dvm/charset.c src/dvm/apk_signers.c src/dvm/dvm_sqlite.c \
-          src/webview_cdp.c src/webview_cdp_host.c
+          src/webview_cdp.c
 DVM_SRC += src/luna_process_ipc.c src/luna_certs.c
 # Every header under src/ is an input of the emulator: dvm_runtime.c is a unity
 # build that #includes the dvm_*.h family, so a hand-kept list silently misses new
 # ones (an edited header then did not rebuild libjvm.so).  Track them all.
-DVM_HDR = $(wildcard src/*.h src/dvm/*.h src/jvm/*.h src/unicode/*.h) $(PATH_GEOMETRY_HDR)
+DVM_HDR = $(wildcard src/*.h src/dvm/*.h src/jvm/*.h src/unicode/*.h)
 # The Dalvik bytecode emulator lives in libjvm.so: it is reached from jvm.c
 # (a JNI call with no host stub) and it calls back out through the same JNI
 # table, so the two have to be in one object.
@@ -640,6 +638,7 @@ ifeq ($(LUNA_OS_NAME),Linux)
 # Both hosts link the same PIC implementation. Keep the component VM's
 # globals local to its image, but use one host allocator and pthread runtime.
 JVM_INPUTS = $(patsubst src/%.c,$(BUILD_DIR)/jvm/%.o,$(JVM_SOURCES))
+$(BUILD_DIR)/jvm/jvm/jvm.o: src/linker/linker_debug.h
 $(BUILD_DIR)/jvm/%.o: src/%.c $(DVM_HDR)
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS) $(SANITIZE) -fPIC $(CPPFLAGS) -D_GNU_SOURCE -Wno-pedantic -c $< -o $@
@@ -647,7 +646,7 @@ else
 JVM_INPUTS = $(JVM_SOURCES)
 endif
 JVM_UI = $(BUILD_DIR)/luna_overlay.o $(BUILD_DIR)/luna_boot.o $(BUILD_DIR)/luna_ime.o $(BUILD_DIR)/luna_compositor.o $(BUILD_DIR)/luna_input.o
-runtime/libjvm.so: $(JVM_INPUTS) $(DVM_HDR) $(JVM_UI)
+runtime/libjvm.so: src/linker/linker_debug.h $(JVM_INPUTS) $(DVM_HDR) $(JVM_UI)
 	mkdir -p runtime
 	$(CC) $(CFLAGS) $(SANITIZE) -fPIC $(CPPFLAGS) -D_GNU_SOURCE -Wno-pedantic $(LDFLAGS) $(HOST_SO_LDFLAGS) -shared \
 	    $(JVM_INPUTS) $(JVM_UI) \
@@ -678,12 +677,9 @@ libdl.so: runtime/libdl.so
 libpthread.so: runtime/libpthread.so
 	ln -sfn runtime/libpthread.so $@
 
-$(BUILD_DIR)/luna_fnmatch.o: src/luna_fnmatch.c src/lunaria_os.h src/luna_unicode.h | $(BUILD_DIR)
-	$(CC) $(CFLAGS) $(CPPFLAGS) -D_GNU_SOURCE -c $< -o $@
-
 # arm_exec.o: compiled with C++20 and dynarmic headers; linked into lunaria
 $(BUILD_DIR)/arm_exec.o: | $(BUILD_DIR)
-$(BUILD_DIR)/arm_exec.o: src/arm_exec.cpp src/thirdparty/cats_vorbis.h src/luna_util.h src/arm_exec.h src/luna_media_codec.h src/lunaria_os.h src/luna_boot.h src/arm.h src/svc_ids.h src/lib/guest.c src/jvm/jvm.h src/binary128.h src/linker64.h src/trace.h $(DYNARMIC_LIB)
+$(BUILD_DIR)/arm_exec.o: src/arm_exec.cpp src/thirdparty/cats_vorbis.h src/luna_util.h src/arm_exec.h src/luna_media_codec.h src/lunaria_os.h src/luna_boot.h src/arm.h src/svc_ids.h src/lib/guest.c src/jvm/jvm.h src/binary128.h src/linker64.h $(DYNARMIC_LIB)
 	$(CXX) -std=c++20 $(OPTFLAGS) -fPIC \
 	    $(SANITIZE) \
 	    $(DYNARMIC_INCS) \
@@ -769,7 +765,7 @@ $(BUILD_DIR)/luna_vulkan.o: src/luna_vulkan.c src/luna_vulkan_cmds.h src/arm_exe
 
 # loader.o: compiled as C11 (arm_exec.h is C-compatible)
 $(BUILD_DIR)/loader.o: | $(BUILD_DIR)
-$(BUILD_DIR)/loader.o: src/loader.c src/lunaria_os.h src/arm_exec.h src/arm.h src/jvm/jvm.h src/jvm/jni.h src/luna_vm.h
+$(BUILD_DIR)/loader.o: src/loader.c src/linker64.h src/lunaria_os.h src/arm_exec.h src/arm.h src/jvm/jvm.h src/jvm/jni.h src/luna_vm.h
 	$(CC) $(CFLAGS) $(CPPFLAGS) -D_GNU_SOURCE -c src/loader.c -o $@
 
 # luna_overlay.o: the emulator's own UI surface, backed by luna-ui.  Built with
@@ -777,7 +773,7 @@ $(BUILD_DIR)/loader.o: src/loader.c src/lunaria_os.h src/arm_exec.h src/arm.h sr
 # library from another tree, and its diagnostics are not this build's to fix.
 LUNA_UI_DIR ?= src/luna-ui
 $(BUILD_DIR)/luna_overlay.o: | $(BUILD_DIR)
-$(BUILD_DIR)/luna_overlay.o: src/luna_overlay.c src/lib/luna_rgb.h src/luna_boot.h src/lunaria_os.h src/arm_exec.h src/dvm/dvm.h $(LUNA_UI_DIR)/luna-ui.h $(LUNA_UI_DIR)/luna-window.h
+$(BUILD_DIR)/luna_overlay.o: src/luna_overlay.c src/luna_boot.h src/lunaria_os.h src/arm_exec.h src/dvm/dvm.h $(LUNA_UI_DIR)/luna-ui.h $(LUNA_UI_DIR)/luna-window.h
 	$(CC) -std=c11 $(OPTFLAGS) -fPIC $(CPPFLAGS) -I$(LUNA_UI_DIR) -D_GNU_SOURCE \
 	    -Wno-unused-function -Wno-unused-variable -Wno-sign-compare \
 	    -c src/luna_overlay.c -o $@
@@ -799,7 +795,7 @@ $(BUILD_DIR)/loader.o: src/luna_boot.h
 # The window's compositor (luna_boot.h): in libjvm.so beside the
 # overlay it draws, so both sides reach one instance of it.
 $(BUILD_DIR)/luna_compositor.o: | $(BUILD_DIR)
-$(BUILD_DIR)/luna_compositor.o: src/luna_compositor.c src/lib/luna_rgb.h src/luna_boot.h
+$(BUILD_DIR)/luna_compositor.o: src/luna_compositor.c src/luna_boot.h
 	$(CC) -std=c11 $(OPTFLAGS) -fPIC $(CPPFLAGS) -D_GNU_SOURCE -Wall -Wextra \
 	    -c src/luna_compositor.c -o $@
 
@@ -826,17 +822,17 @@ temp-cleanup-test: test/temp_cleanup_test.c src/lunaria_file.c src/lunaria_file.
 	$(BUILD_DIR)/temp_cleanup_test
 
 .PHONY: poly-ops-test
-poly-ops-test: test/poly_ops_test.c src/luna_poly_ops.h | $(BUILD_DIR)
+poly-ops-test: test/poly_ops_test.c $(PATH_GEOMETRY_SRC) | $(BUILD_DIR)
 	$(CC) -std=c11 -g -O1 -Wall -Wextra -Wpedantic -Werror $(DVM_TEST_SAN) $< -lm -o $(BUILD_DIR)/poly_ops_test
 	ASAN_OPTIONS=detect_leaks=0 $(BUILD_DIR)/poly_ops_test
 
 .PHONY: path-geometry-test
-path-geometry-test: test/path_geometry_test.c $(PATH_GEOMETRY_SRC) $(PATH_GEOMETRY_HDR) src/dvm/dvm_lib.h | $(BUILD_DIR)
+path-geometry-test: test/path_geometry_test.c $(PATH_GEOMETRY_SRC) src/dvm/dvm_lib.h | $(BUILD_DIR)
 	$(CC) -std=c11 -g -O1 -Wall -Wextra $(DVM_TEST_SAN) -Isrc test/path_geometry_test.c $(PATH_GEOMETRY_SRC) -lm -o $(BUILD_DIR)/path_geometry_test
 	ASAN_OPTIONS=detect_leaks=0 $(BUILD_DIR)/path_geometry_test
 
 .PHONY: path-boolean-alloc-test
-path-boolean-alloc-test: test/path_boolean_alloc_test.c $(PATH_GEOMETRY_SRC) $(PATH_GEOMETRY_HDR) src/dvm/dvm_lib.h | $(BUILD_DIR)
+path-boolean-alloc-test: test/path_boolean_alloc_test.c $(PATH_GEOMETRY_SRC) src/dvm/dvm_lib.h | $(BUILD_DIR)
 	$(CC) -std=c11 -g -O1 -Wall -Wextra $(DVM_TEST_SAN) -Isrc test/path_boolean_alloc_test.c $(PATH_GEOMETRY_SRC) -Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc -lm -o $(BUILD_DIR)/path_boolean_alloc_test
 	ASAN_OPTIONS=detect_leaks=0 $(BUILD_DIR)/path_boolean_alloc_test
 
@@ -916,15 +912,15 @@ $(BUILD_DIR)/ios_foundation.o: src/ios_foundation.c src/ios_host.h src/lunaria_o
 	$(CC) $(CFLAGS) $(CPPFLAGS) $(IOS_PLIST_DATE_FLAGS) $(IOS_PLIST_COMPAT_FLAGS) $(IOS_CPPFLAGS) -c $< -o $@
 $(BUILD_DIR)/ios_audio.o: src/ios_audio.c src/ios_host.h src/thirdparty/cats_mpeg_audio.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(CPPFLAGS) -c $< -o $@
-$(BUILD_DIR)/ios_gles1.o: src/ios_gles1.c src/ios_host.h | $(BUILD_DIR)
+$(BUILD_DIR)/ios_gles1.o: src/ios_gles1.c src/ios_host.h src/ios_metal.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(CPPFLAGS) -c $< -o $@
-$(BUILD_DIR)/ios_gles.o: src/ios_gles.c src/ios_gles_table.h src/ios_host.h | $(BUILD_DIR)
+$(BUILD_DIR)/ios_gles.o: src/ios_gles.c src/luna_boot.h src/ios_gles_table.h src/ios_host.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(CPPFLAGS) -c $< -o $@
 $(BUILD_DIR)/ios_uikit.o: src/ios_uikit.c src/ios_host.h src/ios_objc.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(CPPFLAGS) $(IOS_PLIST_DATE_FLAGS) $(IOS_PLIST_COMPAT_FLAGS) $(IOS_CPPFLAGS) -c $< -o $@
 $(BUILD_DIR)/ios_cxx.o: src/ios_cxx.c src/ios_host.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(CPPFLAGS) -c $< -o $@
-$(BUILD_DIR)/ios_metal_gl.o: src/ios_metal_gl.c src/lib/luna_rgb.h src/lunaria_os.h src/ios_metal.h | $(BUILD_DIR)
+$(BUILD_DIR)/ios_metal_gl.o: src/ios_metal_gl.c src/luna_boot.h src/lunaria_os.h src/ios_metal.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(CPPFLAGS) -c $< -o $@
 $(BUILD_DIR)/ios_macho.o: src/ios_metal.h
 $(BUILD_DIR)/ios_host.o: src/ios_objc.h
@@ -941,7 +937,7 @@ $(IOS_METAL): src/ios_metal.c src/ios_metal.h | $(BUILD_DIR)
 	-$(LD64_LLD) -arch arm64 -platform_version ios 10.0 10.0 -dylib -undefined dynamic_lookup -install_name /usr/lib/libMetalHost.dylib $(BUILD_DIR)/ios_metal_guest.o $(BUILD_DIR)/Metal.tbd -o $@
 host-all: $(IOS_METAL)
 endif
-LUNARIA_OBJECTS = $(IOS_OBJ) $(BUILD_DIR)/apk.o $(BUILD_DIR)/loader.o $(BUILD_DIR)/arm_exec.o $(BUILD_DIR)/luna_vulkan.o $(BUILD_DIR)/luna_media_codec.o $(BUILD_DIR)/luna_qfkey.o $(BUILD_DIR)/binary128.o $(BUILD_DIR)/linker64.o $(BUILD_DIR)/arm.o $(BUILD_DIR)/luna_host.o $(LUNA_OS_OBJ) $(LUNA_FNM_OBJ)
+LUNARIA_OBJECTS = $(IOS_OBJ) $(BUILD_DIR)/apk.o $(BUILD_DIR)/loader.o $(BUILD_DIR)/arm_exec.o $(BUILD_DIR)/luna_vulkan.o $(BUILD_DIR)/luna_media_codec.o $(BUILD_DIR)/luna_qfkey.o $(BUILD_DIR)/binary128.o $(BUILD_DIR)/linker64.o $(BUILD_DIR)/arm.o $(BUILD_DIR)/luna_host.o $(LUNA_OS_OBJ)
 ifneq (,$(filter src/lunaria_windows.c,$(LUNA_OS_SRC)))
 WINDOWS_STUBS = ANDROID LOG OPENSLES MEDIANDK
 WINDOWS_STUB_OBJECTS = $(addprefix $(BUILD_DIR)/stub_,$(addsuffix .o,$(WINDOWS_STUBS)))
@@ -954,7 +950,7 @@ $(BUILD_DIR)/stub_MEDIANDK.o: src/lib/inc/mediandk.c
 $(BUILD_DIR)/stub_MEDIANDK.o: src/lib/stub.c | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(CPPFLAGS) -Isrc/lib -DLUNARIA_STUB_MEDIANDK \
 	    -DLUNARIA_MEDIA_FORMAT_HOST -c src/lib/stub.c -o $@
-$(WINDOWS_STUB_OBJECTS): src/trace.h src/lunaria_os.h
+$(WINDOWS_STUB_OBJECTS): src/linker/linker_debug.h src/lunaria_os.h
 $(BUILD_DIR)/stub_%.o: src/lib/stub.c | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(CPPFLAGS) -Isrc/lib -DLUNARIA_STUB_$* -c src/lib/stub.c -o $@
 # Per-file objects instead of `$(CC) -r`: GNU ld accepts COFF relocatable
@@ -985,7 +981,7 @@ $(LUNARIA_BIN): $(LUNARIA_OBJECTS) $(HOST_LINK_ALIASES) $(libs)
 	$(CXX) -std=c++20 $(WINDOWS_CRT_FLAGS) $(WINDOWS_ENTRY_FLAGS) $(OPTFLAGS) $(HOST_EXPORT) \
 	    $(SANITIZE) \
 	    $(LUNARIA_LIBDIRS) $(HOST_RPATH) $(LDFLAGS) \
-	    $(IOS_OBJ) $(IOS_LIBS) $(BUILD_DIR)/apk.o $(BUILD_DIR)/loader.o $(BUILD_DIR)/arm_exec.o $(BUILD_DIR)/luna_vulkan.o $(BUILD_DIR)/luna_media_codec.o $(BUILD_DIR)/luna_qfkey.o $(BUILD_DIR)/binary128.o $(BUILD_DIR)/linker64.o $(BUILD_DIR)/arm.o $(BUILD_DIR)/luna_host.o $(LUNA_OS_OBJ) $(LUNA_FNM_OBJ) \
+	    $(IOS_OBJ) $(IOS_LIBS) $(BUILD_DIR)/apk.o $(BUILD_DIR)/loader.o $(BUILD_DIR)/arm_exec.o $(BUILD_DIR)/luna_vulkan.o $(BUILD_DIR)/luna_media_codec.o $(BUILD_DIR)/luna_qfkey.o $(BUILD_DIR)/binary128.o $(BUILD_DIR)/linker64.o $(BUILD_DIR)/arm.o $(BUILD_DIR)/luna_host.o $(LUNA_OS_OBJ) \
 	    $(DYNARMIC_LIBS) \
 	    $(WINDOWS_STUB_OBJECTS) \
 	    $(HOST_DL_LIBS) -lpthread $(HOST_JVM_LIB) \
@@ -1031,7 +1027,7 @@ HOST_ELF_REGRESSION = $(if $(filter Darwin,$(LUNA_OS_NAME)),,host-elf-test)
 test-host:
 	$(MAKE) message-pattern-test
 	$(MAKE) app-sdk-test
-	$(MAKE) apk-launcher-test unity-reflection-test host-memory-test host-file-test host-socket-test host-timer-test host-pattern-test des-cbc-test utf16-compare-test csv-field-test scan-bytes-test $(HOST_ELF_REGRESSION) svc-history-test run-queue-test deadline-heap-test heap-core-test pixels-test charset-test unicode-test regex-test dex-reader-test dvm-test pcm-queue-test $(if $(filter Linux,$(LUNA_OS_NAME)),ios-mixer-test) webview-cdp-test file-read-cache-test
+	$(MAKE) apk-launcher-test unity-reflection-test host-memory-test host-file-test host-socket-test host-timer-test host-pattern-test des-cbc-test utf16-compare-test csv-field-test scan-bytes-test $(HOST_ELF_REGRESSION) elf-needed-test svc-history-test run-queue-test deadline-heap-test heap-core-test pixels-test charset-test unicode-test regex-test dex-reader-test dvm-test pcm-queue-test $(if $(filter Linux,$(LUNA_OS_NAME)),ios-mixer-test ios-layout-test ios-msl-test) webview-cdp-test file-read-cache-test
 
 test-sync:
 	@set -e; for target in sleep-test futex-test mutex-test mutex-wake-test cond-timeout-test timerfd-test guest-signal-test thread-start-test lock-test gil-test sched-test sched-fair-test primary-mutex-test icache-sync-test atfork-test; do \
@@ -1099,11 +1095,11 @@ $(BUILD_DIR)/test_dex_reader: test/dex_reader_test.c src/dvm/dex.c src/dvm/dvm.h
 	$(CC) -std=c11 -D_GNU_SOURCE -O2 -g -Wall -Wextra -Isrc $(DVM_TEST_SAN) \
 	    test/dex_reader_test.c src/dvm/dex.c -o $@
 
-test/test_dvm: test/declared_click_tests.h test/locale_iso_tests.h test/sonic_apk_probe.h test/short_buffer_tests.h test/int_animator_tests.h test/class_initialization_tests.h test/runtime_shutdown_tests.h test/vector_fixture.h test/dvm_test.c test/dvm_host_fixture.c src/jvm/packages.c $(DVM_SRC) $(DVM_HDR) $(LUNA_OS_OBJ) $(LUNA_FNM_OBJ) $(BUILD_DIR)/luna_input.o $(BUILD_DIR)/luna_overlay.o $(BUILD_DIR)/luna_boot.o
+test/test_dvm: test/declared_click_tests.h test/locale_iso_tests.h test/sonic_apk_probe.h test/short_buffer_tests.h test/int_animator_tests.h test/class_initialization_tests.h test/runtime_shutdown_tests.h test/vector_fixture.h test/dvm_test.c test/dvm_host_fixture.c src/jvm/packages.c $(DVM_SRC) $(DVM_HDR) $(LUNA_OS_OBJ) $(BUILD_DIR)/luna_input.o $(BUILD_DIR)/luna_overlay.o $(BUILD_DIR)/luna_boot.o
 	$(CC) -std=c11 -g -O1 -Wall -Wextra -Wno-unused-parameter -D_GNU_SOURCE -Isrc \
 	    $(CPPFLAGS) $(HOST_TEST_RPATH) \
 	    $(DVM_TEST_SAN) \
-	    test/dvm_test.c test/dvm_host_fixture.c src/jvm/packages.c $(DVM_SRC:src/dvm/dvm_jni.c=) $(LUNA_OS_OBJ) $(LUNA_FNM_OBJ) $(BUILD_DIR)/luna_input.o $(BUILD_DIR)/luna_overlay.o $(BUILD_DIR)/luna_boot.o \
+	    test/dvm_test.c test/dvm_host_fixture.c src/jvm/packages.c $(DVM_SRC:src/dvm/dvm_jni.c=) $(LUNA_OS_OBJ) $(BUILD_DIR)/luna_input.o $(BUILD_DIR)/luna_overlay.o $(BUILD_DIR)/luna_boot.o \
 	    -lm $(HOST_WINDOW_LIBS) $(HOST_AUDIO_LIBS) $(HOST_CRYPTO_LIBS) $(HOST_CHARSET_LIBS) $(HOST_Z_LIBS) $(HOST_SYSTEM_DL_LIBS) $(HOST_GL_LIBS) -o $@
 
 .PHONY: runtime-shutdown-test
@@ -1154,7 +1150,7 @@ test/test_boot_card: test/boot_card_test.c src/apkpure.c src/dvm/dvm_net.c src/l
                      src/luna_boot.h
 	$(CC) -std=c11 -O2 -g $(CPPFLAGS) -D_GNU_SOURCE $(HOST_TEST_RPATH) \
 	    test/boot_card_test.c src/apkpure.c src/dvm/dvm_net.c src/luna_unicode.c $(LUNA_OS_OBJ) $(BUILD_DIR)/luna_input.o $(BUILD_DIR)/luna_overlay.o $(BUILD_DIR)/luna_boot.o $(BUILD_DIR)/luna_ime.o $(BUILD_DIR)/luna_qfkey.o \
-	    $(HOST_GL_LIBS) $(HOST_WINDOW_LIBS) $(HOST_AUDIO_LIBS) $(HOST_CRYPTO_LIBS) $(HOST_SYSTEM_DL_LIBS) -lm -o $@
+	    $(HOST_GL_LIBS) $(HOST_WINDOW_LIBS) $(HOST_AUDIO_LIBS) $(HOST_CRYPTO_LIBS) $(HOST_SYSTEM_DL_LIBS) $(HOST_Z_LIBS) -lm -o $@
 
 boot-card-test: test/test_boot_card
 	mkdir -p /tmp/lunaria-boot
@@ -1274,7 +1270,7 @@ image-queue-test: $(BUILD_DIR)/image_queue_test
 	$(BUILD_DIR)/image_queue_test
 
 .PHONY: decoder-image-queue-test
-$(BUILD_DIR)/media_image_queue_test: test/media_image_queue_test.c test/video_fixture.h src/dvm/dvm_media.c src/dvm/dvm_media.h | $(BUILD_DIR)
+$(BUILD_DIR)/media_image_queue_test: test/media_image_queue_test.c test/video_fixture.h src/dvm/dvm_media.c src/dvm/dvm_media.h src/luna_media_codec.h | $(BUILD_DIR)
 	$(CC) -std=c11 -g -O1 -Wall -Wextra -Werror $(CPPFLAGS) -D_GNU_SOURCE \
 	    -ffunction-sections -fdata-sections -Wl,--gc-sections -fsanitize=address,undefined \
 	    test/media_image_queue_test.c src/dvm/dvm_media.c -pthread -ldl -lm -o $@
@@ -1439,7 +1435,7 @@ test/libnettest.so: test/net_test.c
 # The CPU-window pixel conversions are ordinary C with no guest side, so they
 # are checked on the host, under ASan/UBSan: a format's stride and the widened
 # bytes are exactly what ANativeWindow_lock promised the guest.
-pixels-test: test/android_pixels_test.c src/trace.h | $(BUILD_DIR)
+pixels-test: test/android_pixels_test.c src/luna_boot.h | $(BUILD_DIR)
 	@set -e; \
 	out=$(BUILD_DIR)/android_pixels_test; \
 	flags="-std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror -O1 -g"; \
@@ -2489,10 +2485,9 @@ webview-cdp-test: test/test_webview_cdp
 webview-navigation-test: lunaria
 	python3 test/webview_navigation_test.py $(BUILD_DIR)
 
-test/test_webview_cdp_host: test/test_webview_cdp_host.c src/webview_cdp_host.c src/webview_cdp.c src/webview_cdp.h
+test/test_webview_cdp_host: test/test_webview_cdp_host.c src/webview_cdp.c src/webview_cdp.h
 	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -Isrc \
-	    test/test_webview_cdp_host.c src/webview_cdp_host.c \
-	    src/webview_cdp.c -o $@
+	    test/test_webview_cdp_host.c src/webview_cdp.c -o $@
 
 test/test_binary128: test/binary128_test.cpp src/binary128.c src/binary128.h
 	$(CC) -std=c11 -O2 -g -Isrc -c src/binary128.c -o test/binary128_c.o
@@ -2641,9 +2636,9 @@ session-test: lunaria test/libsession64.so test/libsession32.so
 	    ./lunaria $$so > "$$log" 2>&1 || rc=$$?; test $$rc -le 1; \
 	    grep 'RESULT PASS' "$$log"; ! grep 'FAIL:' "$$log"; done
 .PHONY: session-test
-test/test_motion_event: test/motion_event_test.c test/dvm_host_fixture.c runtime/libjvm.so $(LUNA_OS_OBJ) $(LUNA_FNM_OBJ)
+test/test_motion_event: test/motion_event_test.c test/dvm_host_fixture.c runtime/libjvm.so $(LUNA_OS_OBJ)
 	$(CC) -std=c11 -g -O1 -D_GNU_SOURCE $(CPPFLAGS) -Isrc $(HOST_EXPORT) \
-	    test/motion_event_test.c test/dvm_host_fixture.c runtime/libjvm.so $(LUNA_OS_OBJ) $(LUNA_FNM_OBJ) \
+	    test/motion_event_test.c test/dvm_host_fixture.c runtime/libjvm.so $(LUNA_OS_OBJ) \
 	    -Wl,-rpath,'$$ORIGIN/../runtime' $(HOST_WINDOW_LIBS) $(HOST_AUDIO_LIBS) $(HOST_SYSTEM_DL_LIBS) -o $@
 test/abi_pkg/classes2.dex: test/dvm_test.dex
 	@mkdir -p test/abi_pkg
@@ -2680,20 +2675,40 @@ ios-objc-test: test/ios_objc_test.c src/ios_objc.c src/ios_objc.h src/ios_host.h
 	$(BUILD_DIR)/ios_objc_test 32
 	$(BUILD_DIR)/ios_objc_test 64
 
+.PHONY: ios-msl-test
+ios-msl-test: test/ios_msl_test.c src/ios_metal_gl.c src/ios_metal.h src/luna_boot.h src/lunaria_os.h | $(BUILD_DIR)
+	$(CC) -std=c11 $(OPTFLAGS) -ffunction-sections -fdata-sections -Isrc $< $(UNITY_TEST_GC) -lm -o $(BUILD_DIR)/ios_msl_test
+	$(BUILD_DIR)/ios_msl_test
+
+.PHONY: ios-pvrtc-test
+ios-pvrtc-test: test/ios_pvrtc_test.c src/ios_metal.h | $(BUILD_DIR)
+	$(CC) -std=c11 $(OPTFLAGS) -Isrc $< -lm -o $(BUILD_DIR)/ios_pvrtc_test
+	$(BUILD_DIR)/ios_pvrtc_test
+
 .PHONY: ios-texture-test
-ios-texture-test: test/ios_texture_test.c src/ios_metal_gl.c src/ios_metal.h src/lunaria_os.h | $(BUILD_DIR)
+ios-texture-test: test/ios_texture_test.c src/ios_metal_gl.c src/ios_metal.h src/luna_boot.h src/lunaria_os.h | $(BUILD_DIR)
 	$(CC) -std=c11 $(OPTFLAGS) -ffunction-sections -fdata-sections -Isrc $< -Wl,--gc-sections -lEGL -lGLESv2 -lm -o $(BUILD_DIR)/ios_texture_test
 	EGL_PLATFORM=surfaceless $(BUILD_DIR)/ios_texture_test
 
+.PHONY: compositor-pixels-test
+compositor-pixels-test: test/compositor_pixels_test.c src/luna_compositor.c src/luna_boot.h | $(BUILD_DIR)
+	$(CC) -std=c11 $(OPTFLAGS) -D_GNU_SOURCE -ffunction-sections -fdata-sections -Isrc $< $(UNITY_TEST_GC) -lEGL -lGLESv2 -lpthread -o $(BUILD_DIR)/compositor_pixels_test
+	EGL_PLATFORM=surfaceless $(BUILD_DIR)/compositor_pixels_test
+
 .PHONY: gl-snapshot-test
-gl-snapshot-test: test/gl_snapshot_test.c src/ios_gles.c src/ios_host.h src/ios_gles_table.h | $(BUILD_DIR)
+gl-snapshot-test: test/gl_snapshot_test.c src/ios_gles.c src/luna_boot.h src/ios_host.h src/ios_gles_table.h | $(BUILD_DIR)
 	$(CC) -std=c11 $(OPTFLAGS) -ffunction-sections -fdata-sections -c src/ios_gles.c -o $(BUILD_DIR)/gl_snapshot_gles.o
-	$(CC) -std=c11 $(OPTFLAGS) -Wall -Wextra -Werror $< $(BUILD_DIR)/gl_snapshot_gles.o $(UNITY_TEST_GC) -lEGL -lGLESv2 -o $(BUILD_DIR)/gl_snapshot_test
+	$(CC) -std=c11 $(OPTFLAGS) -Wall -Wextra -Werror $< $(BUILD_DIR)/gl_snapshot_gles.o $(UNITY_TEST_GC) -lEGL -lGLESv2 -lz -o $(BUILD_DIR)/gl_snapshot_test
 	EGL_PLATFORM=surfaceless $(BUILD_DIR)/gl_snapshot_test $(BUILD_DIR)/snapshot.ppm
+
+.PHONY: ios-layout-test
+ios-layout-test: test/ios_layout_test.c src/ios_uikit.c src/ios_host.h src/ios_objc.h | $(BUILD_DIR)
+	$(CC) -std=c11 $(OPTFLAGS) -ffunction-sections -fdata-sections -Isrc $(IOS_PLIST_DATE_FLAGS) $(IOS_PLIST_COMPAT_FLAGS) $(IOS_CPPFLAGS) $< $(UNITY_TEST_GC) -lm -o $(BUILD_DIR)/ios_layout_test
+	$(BUILD_DIR)/ios_layout_test
 
 .PHONY: ios-mixer-test
 ios-mixer-test: test/ios_mixer_test.c src/ios_audio.c src/ios_host.h src/ios_objc.h src/thirdparty/cats_mpeg_audio.h | $(BUILD_DIR)
-	$(CC) -std=c11 $(OPTFLAGS) -ffunction-sections -fdata-sections -Isrc $< -Wl,--gc-sections -lm -o $(BUILD_DIR)/ios_mixer_test
+	$(CC) -std=c11 $(OPTFLAGS) -ffunction-sections -fdata-sections -Isrc $< -Wl,--gc-sections -lm $(HOST_AUDIO_LIBS) -o $(BUILD_DIR)/ios_mixer_test
 	$(BUILD_DIR)/ios_mixer_test
 
 .PHONY: audio-clock-test
@@ -2778,8 +2793,13 @@ fd-monitor-test: test/test_fd_monitor
 test/test_fd_monitor: test/fd_monitor_test.c src/luna_host.c src/lunaria_os.h
 	$(CC) -std=c11 $(OPTFLAGS) -D_GNU_SOURCE $(CPPFLAGS) -Isrc test/fd_monitor_test.c src/luna_host.c $(HOST_GL_LIBS) -pthread -o $@
 
+.PHONY: elf-needed-test
+elf-needed-test: test/elf_needed_test.c src/linker64.h | $(BUILD_DIR)
+	$(CC) -std=c11 -D_GNU_SOURCE $(OPTFLAGS) $(CPPFLAGS) -Isrc $< -o $(BUILD_DIR)/elf_needed_test
+	$(BUILD_DIR)/elf_needed_test
+
 .PHONY: svc-history-test
-svc-history-test: test/svc_history_test.c src/trace.h | $(BUILD_DIR)
+svc-history-test: test/svc_history_test.c src/arm.h | $(BUILD_DIR)
 	$(CC) -std=c11 $(OPTFLAGS) -Wall -Wextra -Werror -Isrc $< -o $(BUILD_DIR)/svc_history_test
 	$(BUILD_DIR)/svc_history_test
 
@@ -2826,8 +2846,8 @@ utf16-compare-test: $(UTF16_COMPARE_TEST)
 .PHONY: utf16-compare-test
 
 HOST_PATTERN_TEST = $(BUILD_DIR)/test_host_pattern$(HOST_TEST_EXE_SUFFIX)
-$(HOST_PATTERN_TEST): test/host_pattern_test.c src/lunaria_os.h src/luna_unicode.c $(LUNA_FNM_OBJ) | $(BUILD_DIR)
-	$(CC) $(CFLAGS) $(CPPFLAGS) -D_GNU_SOURCE $< $(LUNA_FNM_OBJ) src/luna_unicode.c $(HOST_CHARSET_LIBS) -o $@
+$(HOST_PATTERN_TEST): test/host_pattern_test.c src/lunaria_os.h src/luna_unicode.c | $(BUILD_DIR)
+	$(CC) $(CFLAGS) $(CPPFLAGS) -D_GNU_SOURCE $< src/luna_unicode.c $(HOST_CHARSET_LIBS) -o $@
 host-pattern-test: $(HOST_PATTERN_TEST)
 	$(HOST_PATTERN_TEST)
 .PHONY: host-pattern-test
@@ -2836,11 +2856,11 @@ $(BUILD_DIR)/apk.o: src/apk.c src/lunaria_file.h src/luna_boot.h src/lunaria_os.
 	$(CC) $(CFLAGS) $(CPPFLAGS) -D_GNU_SOURCE -c $< -o $@
 
 .PHONY: unicode-test apk-launcher-test
-$(BUILD_DIR)/test_unicode: test/unicode_test.c src/luna_unicode.c src/luna_unicode.h src/unicode/character_data.h src/unicode/bidi_data.h src/unicode/breaks.h src/unicode/break_data.h | $(BUILD_DIR)
+$(BUILD_DIR)/test_unicode: test/unicode_test.c src/luna_unicode.c src/luna_unicode.h src/lunaria_os.h src/unicode/character_data.h src/unicode/bidi_data.h src/unicode/break_data.h | $(BUILD_DIR)
 	$(CC) -std=c11 -D_GNU_SOURCE $(CPPFLAGS) test/unicode_test.c src/luna_unicode.c -o $@
 unicode-test: $(BUILD_DIR)/test_unicode
 	$(BUILD_DIR)/test_unicode
-$(BUILD_DIR)/test_unicode_breaks: test/unicode_break_test.c src/luna_unicode.c src/luna_unicode.h src/unicode/character_data.h src/unicode/bidi_data.h src/unicode/breaks.h src/unicode/break_data.h | $(BUILD_DIR)
+$(BUILD_DIR)/test_unicode_breaks: test/unicode_break_test.c src/luna_unicode.c src/luna_unicode.h src/lunaria_os.h src/unicode/character_data.h src/unicode/bidi_data.h src/unicode/break_data.h | $(BUILD_DIR)
 	$(CC) -std=c11 -g -O1 -Wall -Wextra -D_GNU_SOURCE $(CPPFLAGS) $(DVM_TEST_SAN) test/unicode_break_test.c src/luna_unicode.c -o $@
 unicode-break-test: $(BUILD_DIR)/test_unicode_breaks
 	$(BUILD_DIR)/test_unicode_breaks
@@ -2851,6 +2871,11 @@ calendar-test: $(BUILD_DIR)/test_calendar
 	python3 test/calendar_oracle.py $(BUILD_DIR)/calendar-oracle.txt
 	$(BUILD_DIR)/test_calendar $(BUILD_DIR)/calendar-oracle.txt
 .PHONY: calendar-test
+.PHONY: launcher-config-test
+launcher-config-test: | $(BUILD_DIR)
+	$(CC) -std=c11 -D_GNU_SOURCE -O1 -ffunction-sections -fdata-sections $(CPPFLAGS) -Isrc test/launcher_config_test.c src/lunaria_file.c $(UNITY_TEST_GC) -o $(BUILD_DIR)/launcher_config_test
+	$(BUILD_DIR)/launcher_config_test
+
 apk-launcher-test: $(LUNARIA_BIN)
 	python3 test/apk_launcher_test.py ./$(LUNARIA_BIN)
 
@@ -2870,10 +2895,10 @@ apkpure-test: $(BUILD_DIR)/test_apkpure
 	python3 test/apkpure_test.py $(BUILD_DIR)/test_apkpure
 
 # Optional UI fixture: run with --launcher <private cache directory> under Xvfb.
-test/test_apkpure_launcher: test/boot_card_test.c test/apkpure_launcher_transport.c src/apkpure.c $(BUILD_DIR)/luna_boot.o $(BUILD_DIR)/luna_overlay.o $(BUILD_DIR)/luna_input.o $(BUILD_DIR)/luna_ime.o $(BUILD_DIR)/luna_qfkey.o $(LUNA_OS_OBJ)
+test/test_apkpure_launcher: test/boot_card_test.c test/apkpure_launcher_transport.c src/apkpure.c src/luna_unicode.c $(BUILD_DIR)/luna_boot.o $(BUILD_DIR)/luna_overlay.o $(BUILD_DIR)/luna_input.o $(BUILD_DIR)/luna_ime.o $(BUILD_DIR)/luna_qfkey.o $(LUNA_OS_OBJ)
 	$(CC) -std=c11 -D_GNU_SOURCE -O1 -g $(CPPFLAGS) -Isrc test/boot_card_test.c test/apkpure_launcher_transport.c src/apkpure.c src/luna_unicode.c \
 	    $(BUILD_DIR)/luna_boot.o $(BUILD_DIR)/luna_overlay.o $(BUILD_DIR)/luna_input.o $(BUILD_DIR)/luna_ime.o $(BUILD_DIR)/luna_qfkey.o $(LUNA_OS_OBJ) \
-	    $(HOST_GL_LIBS) $(HOST_WINDOW_LIBS) $(HOST_AUDIO_LIBS) $(HOST_SYSTEM_DL_LIBS) -lm -o $@
+	    $(HOST_GL_LIBS) $(HOST_WINDOW_LIBS) $(HOST_AUDIO_LIBS) $(HOST_SYSTEM_DL_LIBS) $(HOST_Z_LIBS) -lm -o $@
 
 .PHONY: wformat-test
 $(eval $(call GUEST_ABI_TEST,asprintf,test/asprintf_test.c,$(ABI32_CC)))
@@ -3386,7 +3411,7 @@ $(BUILD_DIR)/provider_plan_test: test/provider_plan_test.c src/jvm/jvm.h src/jvm
 provider-plan-test: $(BUILD_DIR)/provider_plan_test
 	$<
 
-$(BUILD_DIR)/application_bootstrap_test: test/application_bootstrap_test.c src/jvm/jvm.h src/jvm/jvm.c | $(BUILD_DIR)
+$(BUILD_DIR)/application_bootstrap_test: test/application_bootstrap_test.c src/jvm/jvm.h src/jvm/jvm.c src/linker/linker_debug.h | $(BUILD_DIR)
 	$(CC) -std=c11 -D_GNU_SOURCE -g -O1 -Wall -Wextra $(DVM_TEST_SAN) -ffunction-sections -fdata-sections -Isrc $< src/jvm/jvm.c -Wl,--gc-sections -o $@
 .PHONY: application-bootstrap-test
 application-bootstrap-test: $(BUILD_DIR)/application_bootstrap_test
@@ -3709,6 +3734,34 @@ OPENH264_VERSION = 2.5.1
 
 fetch-openh264: $(OPENH264_SO)
 	@printf 'openh264 ready: $(OPENH264_SO)\n'
+
+ifeq ($(LUNA_OS_NAME),Linux)
+# Optional MediaCodec backend. An existing PIC FFmpeg build may be supplied.
+VIDEO_FFMPEG ?= $(BUILD_DIR)/ffmpeg-8.0.1
+.PHONY: fetch-video video-decoder-test
+fetch-video: runtime/liblunaria_video.so
+
+video-decoder-test: $(BUILD_DIR)/media_image_queue_test
+	LD_LIBRARY_PATH="$(abspath runtime)$${LD_LIBRARY_PATH:+:$$LD_LIBRARY_PATH}" $(BUILD_DIR)/media_image_queue_test --hevc
+
+VIDEO_LIBS := $(VIDEO_FFMPEG)/libavcodec/libavcodec.a $(VIDEO_FFMPEG)/libavutil/libavutil.a
+$(VIDEO_LIBS) &:
+	@mkdir -p "$(VIDEO_FFMPEG)"
+	curl -fLsS --retry 3 --retry-all-errors https://ffmpeg.org/releases/ffmpeg-8.0.1.tar.xz -o "$(VIDEO_FFMPEG)/source.tar.xz"
+	cd "$(VIDEO_FFMPEG)" && echo '05ee0b03119b45c0bdb4df654b96802e909e0a752f72e4fe3794f487229e5a41  source.tar.xz' | sha256sum -c -
+	cd "$(VIDEO_FFMPEG)" && tar --no-same-owner --strip-components=1 -xf source.tar.xz
+	cd "$(VIDEO_FFMPEG)" && ./configure --disable-everything --disable-programs --disable-doc --disable-network \
+	    --disable-avdevice --disable-avfilter --disable-avformat --disable-swresample --disable-swscale \
+	    --disable-autodetect --enable-pic --disable-debug --enable-decoder=hevc,h264,vp9,mpeg4 \
+	    --enable-parser=hevc,h264,vp9,mpeg4video
+	$(MAKE) -C "$(VIDEO_FFMPEG)"
+
+runtime/liblunaria_video.so: src/luna_media_codec.h $(VIDEO_LIBS)
+	@mkdir -p runtime
+	$(CC) -std=c11 -O2 -fPIC -shared -I"$(VIDEO_FFMPEG)" -DLUNA_VIDEO_IMPLEMENTATION -x c $< -x none -Wl,--exclude-libs,ALL -Wl,-z,defs \
+	    $(VIDEO_LIBS) -lm -lpthread -o $@.tmp
+	mv -f $@.tmp $@
+endif
 
 OPENH264_DOWNLOAD_SO = $(OPENH264_SO)
 ifeq ($(OPENH264_SO),runtime/libopenh264.so)

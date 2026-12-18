@@ -2491,6 +2491,9 @@ int luna_process_channel_send(struct luna_process_channel *,const void *,size_t)
 /* Queued sends own CLOEXEC duplicates. Received FDs are borrowed until the
  * channel/pool callback returns; duplicate any FD that must outlive it. */
 int luna_process_channel_send_fds(struct luna_process_channel *,const void *,size_t,const int *,size_t);
+/* Prefix and payload are copied into a single queued message. */
+int luna_process_channel_send_prefixed(struct luna_process_channel *,const void *,size_t,
+                                       const void *,size_t,const int *,size_t);
 const int *luna_process_message_fds(size_t *count);
 /* Origin of a pool callback, retained even after its process was reaped. */
 uint32_t luna_process_message_host_pid(void);

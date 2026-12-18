@@ -619,29 +619,37 @@ static bool o_init(struct dvm *vm, dvm_ref self, const union dvm_value *args,
   RETV();
 }
 
-/* String is immutable: decode once rather than rewalking a JSON document
- * for every length/charAt query. Mutable CharSequences keep their own path. */
+/* A nonempty WTF-8 string always has at least one UTF-16 unit. Cache the
+ * count independently so length-only callers never need a second copy. */
+static uint32_t string_measure(struct dvm_object *o)
+{
+  if (o->string_length || o->string_index_ready) return o->string_length;
+  uint32_t prefix = 0;
+  while (o->utf8_len - prefix >= 8) {
+    uint64_t word;
+    memcpy(&word, o->utf8 + prefix, sizeof word);
+    if (word & UINT64_C(0x8080808080808080)) break;
+    prefix += 8;
+  }
+  while (prefix < o->utf8_len && (unsigned char)o->utf8[prefix] < 128) ++prefix;
+  o->string_index_ready = prefix == o->utf8_len; /* ASCII indexes its own bytes. */
+  o->string_length = prefix;
+  if (!o->string_index_ready)
+    o->string_length += jcs_wtf8_to_utf16(o->utf8 + prefix, o->utf8_len - prefix, NULL);
+  return o->string_length;
+}
+
 static bool string_index(struct dvm *vm, struct dvm_object *o)
 {
+  size_t count = string_measure(o);
   if (o->string_index_ready) return true;
-  bool ascii = true;
-  for (uint32_t i = 0; i < o->utf8_len; ++i)
-    if ((unsigned char)o->utf8[i] >= 128) {
-      ascii = false;
-      break;
-    }
-  size_t count = ascii ? o->utf8_len : jcs_wtf8_to_utf16(o->utf8, o->utf8_len, NULL);
-  uint16_t *units = NULL;
-  if (!ascii && count) {
-    units = malloc(count * sizeof *units);
-    if (!units) {
-      dvm__throw(vm, "java/lang/OutOfMemoryError", "String UTF-16 index");
-      return false;
-    }
-    (void)jcs_wtf8_to_utf16(o->utf8, o->utf8_len, units);
+  uint16_t *units = malloc(count * sizeof *units);
+  if (!units) {
+    dvm__throw(vm, "java/lang/OutOfMemoryError", "String UTF-16 index");
+    return false;
   }
+  (void)jcs_wtf8_to_utf16(o->utf8, o->utf8_len, units);
   o->string_units = units;
-  o->string_length = (uint32_t)count;
   o->string_index_ready = true;
   return true;
 }
@@ -949,6 +957,7 @@ static void string_reset(struct dvm_object *o)
   free(o->utf8);
   free(o->string_units);
   o->string_units = NULL;
+  o->string_length = 0;
   o->string_index_ready = false;
   o->string_hash_ready = false;
   o->utf8 = NULL;
@@ -1096,18 +1105,11 @@ static bool s_length(struct dvm *vm, dvm_ref self, const union dvm_value *args,
 {
   (void)args;
   (void)nargs;
-  /* Java counts UTF-16 units.  Everything an APK's glue code passes around is
-   * ASCII in practice, but count properly so an accented path name does not
-   * make a substring() land mid-character. */
+  struct dvm_object *o = dvm__obj(vm, self);
+  if (o && o->kind == DVM_OBJ_STRING && o->utf8) RETI((int32_t)string_measure(o));
   size_t len = 0;
   const char *s = sdata(vm, self, &len);
-  if (!s) RETI(0);
-  struct dvm_object *o = dvm__obj(vm, self);
-  if (o && o->kind == DVM_OBJ_STRING) {
-    if (!string_index(vm, o)) return false;
-    RETI((int32_t)o->string_length);
-  }
-  RETI(s_utf16_len(s, len));
+  RETI(s ? s_utf16_len(s, len) : 0);
 }
 
 /* Byte offset of UTF-16 index `idx` within `len` bytes. */
@@ -1209,11 +1211,11 @@ static bool s_charAt(struct dvm *vm, dvm_ref self, const union dvm_value *args,
   uint16_t u;
   struct dvm_object *o = dvm__obj(vm, self);
   if (s && o && o->kind == DVM_OBJ_STRING) {
-    if (!string_index(vm, o)) return false;
-    if (i < 0 || (uint32_t)i >= o->string_length) {
+    if (i < 0 || (uint32_t)i >= string_measure(o)) {
       dvm__throw(vm, "java/lang/StringIndexOutOfBoundsException", "index %d", i);
       return false;
     }
+    if (!o->string_index_ready && !string_index(vm, o)) return false;
     RETI(o->string_units ? o->string_units[i] : (unsigned char)s[i]);
   }
   if (!s || !utf16_unit_at(s, len, i, &u)) {
@@ -1583,7 +1585,7 @@ static bool s_substring(struct dvm *vm, dvm_ref self, const union dvm_value *arg
   if (!s) RETL(dvm_new_string(vm, ""));
   struct dvm_object *o = dvm__obj(vm, self);
   if (o && o->kind == DVM_OBJ_STRING) {
-    if (!string_index(vm, o)) return false;
+    string_measure(o);
     int32_t begin = ARG(0).i;
     int32_t end = nargs >= 2 ? ARG(1).i : (int32_t)o->string_length;
     if (begin < 0 || end < begin || (uint32_t)end > o->string_length) {
@@ -1593,8 +1595,9 @@ static bool s_substring(struct dvm *vm, dvm_ref self, const union dvm_value *arg
     }
     if (!begin && (uint32_t)end == o->string_length) RETL(self);
     size_t count = (size_t)(end - begin);
-    if (!o->string_units) RETL(dvm_new_string_n(vm, s + begin, count));
     if (!count) RETL(dvm_new_string(vm, ""));
+    if (!string_index(vm, o)) return false;
+    if (!o->string_units) RETL(dvm_new_string_n(vm, s + begin, count));
     dvm_ref result = string_from_units(vm, o->string_units + begin, count);
     if (!result) {
       dvm__throw(vm, "java/lang/OutOfMemoryError", "String substring");
@@ -41896,8 +41899,6 @@ static const struct rt_field rt_coding_action_sfields[]= {
 };
 static const struct rt_method rt_coding_action[]= {M("toString","()Ljava/lang/String;",cs_name),M_END};
 
-#include "dvm_print_stream.h"
-
 static bool bb_compareTo(struct dvm *vm, dvm_ref self, const union dvm_value *args,
                          int nargs, union dvm_value *out)
 {
@@ -55126,6 +55127,10 @@ static const char *const rt_iface_list[]       = { "Ljava/util/List;",
                                                    "Ljava/util/Collection;",
                                                    "Ljava/lang/Iterable;", NULL
                                                  };
+static const char *const rt_iface_linked_list[] = {
+  "Ljava/util/List;", "Ljava/util/Deque;", "Ljava/lang/Cloneable;",
+  "Ljava/io/Serializable;", NULL
+};
 static const char *const rt_iface_array_list[] = {
   "Ljava/util/List;", "Ljava/util/RandomAccess;", "Ljava/lang/Cloneable;",
   "Ljava/io/Serializable;", NULL
@@ -55754,544 +55759,7 @@ static const struct rt_method rt_abstract_list[] = {
 
 
 #include "dvm_vector.h"
-#include "dvm_array_queue.h"
-
-/* Included after collection/comparison helpers. Storage is a binary min-heap,
- * shared with the collection readers, never with their list mutators. */
-static bool pq_is_a(struct dvm *vm,dvm_ref ref,const char *desc)
-{
-  struct dvm_class *actual=dvm_object_class(vm,ref);
-  struct dvm_class *type=dvm__class_by_desc(vm,desc);
-  return actual && type && dvm__class_assignable(vm,actual,type);
-}
-static bool pq_compare(struct dvm *vm,dvm_ref self,dvm_ref a,dvm_ref b,int32_t *order)
-{
-  union dvm_value cmp= {0},result= {0};
-  (void)(dvm_get_field)(vm,self,"comparator","Ljava/util/Comparator;",&cmp);
-  uint32_t expected=list_of(vm,self)->mod_count;
-  dvm_ref receiver=cmp.l ? cmp.l : a;
-  struct dvm_class *cls=dvm_object_class(vm,receiver);
-  struct dvm_method *method=cls ? dvm_find_method(vm,cls,cmp.l ? "compare" : "compareTo",
-                            cmp.l ? "(Ljava/lang/Object;Ljava/lang/Object;)I" : "(Ljava/lang/Object;)I") : NULL;
-  if(!method) {
-    dvm__throw(vm,"java/lang/ClassCastException","queue element is not Comparable");
-    return false;
-  }
-  union dvm_value args[]= {{.l=cmp.l ? a : b},{.l=b}};
-  if(!dvm_call(vm,method,receiver,args,cmp.l ? 2 : 1,&result)) return false;
-  *order=result.i;
-  if(list_of(vm,self)->mod_count!=expected) {
-    dvm__throw(vm,"java/util/ConcurrentModificationException",NULL);
-    return false;
-  }
-  return true;
-}
-/* Compute a sift path before modifying storage. Comparisons may execute Java,
- * throw, or reenter the queue; none may leave a partially moved heap behind. */
-static bool pq_path(struct dvm *vm,dvm_ref self,uint32_t start,dvm_ref value,
-                    uint32_t size,bool down,uint32_t *path,unsigned *count)
-{
-  uint32_t at=start;
-  *count=0;
-  int32_t order=0;
-  if(down) while(at<size/2) {
-      struct rt_list *q=list_of(vm,self);
-      uint32_t child=at*2+1;
-      if(child+1<size) {
-        if(!pq_compare(vm,self,q->items[child],q->items[child+1],&order)) return false;
-        if(order>0) ++child;
-      }
-      q=list_of(vm,self);
-      if(!pq_compare(vm,self,value,q->items[child],&order)) return false;
-      if(order<=0) break;
-      path[(*count)++]=child;
-      at=child;
-    }
-  else while(at) {
-      uint32_t parent=(at-1)/2;
-      struct rt_list *q=list_of(vm,self);
-      if(!pq_compare(vm,self,value,q->items[parent],&order)) return false;
-      if(order>=0) break;
-      path[(*count)++]=parent;
-      at=parent;
-    }
-  return true;
-}
-static void pq_move(struct rt_list *q,uint32_t at,dvm_ref value,const uint32_t *path,unsigned count)
-{
-  for(unsigned i=0; i<count; ++i) {
-    q->items[at]=q->items[path[i]];
-    at=path[i];
-  }
-  q->items[at]=value;
-}
-static bool pq_offer(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
-{
-  (void)nargs;
-  dvm_ref value=ARG(0).l;
-  if(!value) {
-    dvm__throw(vm,"java/lang/NullPointerException","queue element");
-    return false;
-  }
-  union dvm_value cmp= {0};
-  (void)(dvm_get_field)(vm,self,"comparator","Ljava/util/Comparator;",&cmp);
-  /* Android 12 permits any non-null first element; comparisons (and the
-   * Comparable cast) start only when a second element is offered. */
-  if(!cmp.l && list_of(vm,self)->size && !pq_is_a(vm,value,"Ljava/lang/Comparable;")) {
-    dvm__throw(vm,"java/lang/ClassCastException","queue element is not Comparable");
-    return false;
-  }
-  struct rt_list *q=list_of(vm,self);
-  if(q->size>=INT32_MAX) {
-    dvm__throw(vm,"java/lang/OutOfMemoryError","queue capacity");
-    return false;
-  }
-  if(q->size==q->cap) {
-    uint64_t cap=q->cap<64 ? (uint64_t)q->cap*2+2 : (uint64_t)q->cap+q->cap/2;
-    if(cap>INT32_MAX) cap=INT32_MAX;
-    struct rt_list *grown=list_resize(dvm__obj(vm,self),q,(uint32_t)cap);
-    if(!grown) {
-      dvm__throw(vm,"java/lang/OutOfMemoryError","queue capacity");
-      return false;
-    }
-    q=grown;
-  }
-  uint32_t path[32];
-  unsigned count=0;
-  uint32_t size=q->size;
-  if(!pq_path(vm,self,size,value,size,false,path,&count)) return false;
-  q=list_of(vm,self);
-  pq_move(q,size,value,path,count);
-  ++q->size;
-  ++q->mod_count;
-  RETI(1);
-}
-static bool pq_remove_at(struct dvm *vm,dvm_ref self,uint32_t at,dvm_ref *moved)
-{
-  struct rt_list *q=list_of(vm,self);
-  uint32_t size=q->size-1;
-  *moved=0;
-  if(at!=size) {
-    dvm_ref value=q->items[size];
-    uint32_t path[32];
-    unsigned count=0;
-    if(!pq_path(vm,self,at,value,size,true,path,&count)) return false;
-    if(!count && !pq_path(vm,self,at,value,size,false,path,&count)) return false;
-    q=list_of(vm,self);
-    pq_move(q,at,value,path,count);
-    if(count && path[count-1]<at) *moved=value;
-  }
-  q->items[size]=0;
-  q->size=size;
-  ++q->mod_count;
-  return true;
-}
-static bool pq_head(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
-{
-  (void)args;
-  (void)nargs;
-  struct rt_list *q=list_of(vm,self);
-  const char *name=builtin_name();
-  if(!q->size) {
-    if(dvm_streq(name,"remove") || dvm_streq(name,"element")) {
-      dvm__throw(vm,"java/util/NoSuchElementException",NULL);
-      return false;
-    }
-    RETL(0);
-  }
-  dvm_ref value=q->items[0],moved=0;
-  if((dvm_streq(name,"poll") || dvm_streq(name,"remove") || dvm_streq(name,"take")) && !pq_remove_at(vm,self,0,&moved)) return false;
-  RETL(value);
-}
-static bool pq_find(struct dvm *vm,dvm_ref self,dvm_ref value,int32_t *index)
-{
-  *index=-1;
-  if(!value) return true;
-  struct rt_list *q=list_of(vm,self);
-  uint32_t expected=q->mod_count;
-  for(uint32_t i=0; i<q->size; ++i) {
-    bool equal=key_eq(vm,value,q->items[i]);
-    if(dvm_exception(vm)) return false;
-    q=list_of(vm,self);
-    if(q->mod_count!=expected) {
-      dvm__throw(vm,"java/util/ConcurrentModificationException",NULL);
-      return false;
-    }
-    if(equal) {
-      *index=(int32_t)i;
-      break;
-    }
-  }
-  return true;
-}
-static bool pq_remove_object(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
-{
-  (void)nargs;
-  int32_t index=-1;
-  if(!pq_find(vm,self,ARG(0).l,&index)) return false;
-  if(index<0) RETI(0);
-  dvm_ref moved=0;
-  if(!pq_remove_at(vm,self,(uint32_t)index,&moved)) return false;
-  RETI(1);
-}
-static bool pq_contains(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
-{
-  (void)nargs;
-  int32_t index=-1;
-  if(!pq_find(vm,self,ARG(0).l,&index)) return false;
-  RETI(index>=0);
-}
-static bool pq_clear(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
-{
-  (void)args;
-  (void)nargs;
-  struct rt_list *q=list_of(vm,self);
-  memset(q->items,0,(size_t)q->size*sizeof *q->items);
-  q->size=0;
-  ++q->mod_count;
-  RETV();
-}
-static bool pq_comparator(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
-{
-  (void)args;
-  (void)nargs;
-  union dvm_value cmp= {0};
-  (void)(dvm_get_field)(vm,self,"comparator","Ljava/util/Comparator;",&cmp);
-  RETL(cmp.l);
-}
-static bool pq_init(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
-{
-  const char *sig=dvm__builtin_method()->sig;
-  uint32_t capacity=11;
-  dvm_ref collection=0,comparator=0;
-  if(sig[1]=='I') {
-    if(ARG(0).i<1) {
-      dvm__throw(vm,"java/lang/IllegalArgumentException","initialCapacity < 1");
-      return false;
-    }
-    capacity=(uint32_t)ARG(0).i;
-    if(nargs>1) comparator=ARG(1).l;
-  } else if(nargs && !strcmp(sig,"(Ljava/util/Comparator;)V")) comparator=ARG(0).l;
-  else if(nargs) {
-    collection=ARG(0).l;
-    if(!collection) {
-      dvm__throw(vm,"java/lang/NullPointerException","collection");
-      return false;
-    }
-    if(pq_is_a(vm,collection,"Ljava/util/PriorityQueue;") || pq_is_a(vm,collection,"Ljava/util/SortedSet;")) {
-      union dvm_value cmp= {0};
-      if(!am_vcall(vm,collection,"comparator","()Ljava/util/Comparator;",NULL,0,&cmp)) return false;
-      comparator=cmp.l;
-    }
-  }
-  struct rt_list *q=list_alloc(dvm__obj(vm,self),capacity);
-  if(!q) {
-    dvm__throw(vm,"java/lang/OutOfMemoryError","queue capacity");
-    return false;
-  }
-  (void)(dvm_set_field)(vm,self,"comparator","Ljava/util/Comparator;",(union dvm_value) {
-    .l=comparator
-  });
-  if(collection) {
-    union dvm_value values= {0};
-    if(!am_vcall(vm,collection,"toArray","()[Ljava/lang/Object;",NULL,0,&values)) return false;
-    q=list_of(vm,self);
-    dvm_pin(vm,values.l);
-    struct dvm_object *array=dvm__obj(vm,values.l);
-    bool good=true;
-    if(!array || array->kind!=DVM_OBJ_ARRAY || array->elem_kind!='L' || array->length>INT32_MAX) {
-      dvm__throw(vm,"java/lang/IllegalArgumentException","collection.toArray");
-      good=false;
-    }
-    if(good && array->length>q->cap) {
-      struct rt_list *grown=list_resize(dvm__obj(vm,self),q,array->length);
-      if(!grown) {
-        dvm__throw(vm,"java/lang/OutOfMemoryError","queue capacity");
-        good=false;
-      } else {
-        q=grown;
-      }
-    }
-    if(good) {
-      q->size=array->length;
-      if(q->size) memcpy(q->items,array->data,(size_t)q->size*sizeof *q->items);
-      for(uint32_t i=0; i<q->size; ++i) if(!q->items[i]) {
-          dvm__throw(vm,"java/lang/NullPointerException","collection contains null");
-          good=false;
-          break;
-        }
-      /* Bottom-up heap construction is O(n), including unsorted input. */
-      bool ordered=pq_is_a(vm,collection,"Ljava/util/SortedSet;") ||
-                   !strcmp(dvm_object_class(vm,collection)->name,"java/util/PriorityQueue");
-      for(uint32_t i=ordered ? 0 : q->size/2; good && i>0;) {
-        --i;
-        dvm_ref value=q->items[i];
-        uint32_t path[32];
-        unsigned count=0;
-        good=pq_path(vm,self,i,value,q->size,true,path,&count);
-        q=list_of(vm,self);
-        if(good) pq_move(q,i,value,path,count);
-      }
-    }
-    dvm_unpin(vm,values.l);
-    if(!good) return false;
-  }
-  RETV();
-}
-static bool pq_add_all(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
-{
-  (void)nargs;
-  if(!ARG(0).l) {
-    dvm__throw(vm,"java/lang/NullPointerException","collection");
-    return false;
-  }
-  if(ARG(0).l==self) {
-    dvm__throw(vm,"java/lang/IllegalArgumentException","queue.addAll(queue)");
-    return false;
-  }
-  union dvm_value it= {0},has= {0},item= {0},ignored= {0};
-  if(!am_vcall(vm,ARG(0).l,"iterator","()Ljava/util/Iterator;",NULL,0,&it)) return false;
-  dvm_pin(vm,it.l);
-  bool good=true,changed=false;
-  while(good) {
-    good=am_vcall(vm,it.l,"hasNext","()Z",NULL,0,&has);
-    if(!good || !has.i) break;
-    good=am_vcall(vm,it.l,"next","()Ljava/lang/Object;",NULL,0,&item) && pq_offer(vm,self,&item,1,&ignored);
-    changed=true;
-  }
-  dvm_unpin(vm,it.l);
-  if(!good) return false;
-  RETI(changed);
-}
-static bool pq_iter_check(struct dvm *vm,dvm_ref self,dvm_ref *owner)
-{
-  union dvm_value ref= {0},expected= {0};
-  (dvm_get_field)(vm,self,"owner","Ljava/util/PriorityQueue;",&ref);
-  *owner=ref.l;
-  (dvm_get_field)(vm,self,"expected","I",&expected);
-  if((uint32_t)expected.i!=list_of(vm,*owner)->mod_count) {
-    dvm__throw(vm,"java/util/ConcurrentModificationException",NULL);
-    return false;
-  }
-  return true;
-}
-static bool pq_iterator(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
-{
-  (void)args;
-  (void)nargs;
-  dvm_ref it=dvm_new_object(vm,dvm_find_class(vm,"java/util/PriorityQueue$Itr"));
-  if(!it) return false;
-  (dvm_set_field)(vm,it,"owner","Ljava/util/PriorityQueue;",(union dvm_value) {
-    .l=self
-  });
-  rt_set_int(vm,it,"expected",(int32_t)list_of(vm,self)->mod_count);
-  rt_set_int(vm,it,"last",-1);
-  RETL(it);
-}
-static bool pq_iter_has(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
-{
-  (void)args;
-  (void)nargs;
-  union dvm_value owner= {0},forget= {0};
-  (dvm_get_field)(vm,self,"owner","Ljava/util/PriorityQueue;",&owner);
-  (dvm_get_field)(vm,self,"forget","Ljava/util/ArrayList;",&forget);
-  struct rt_list *pending=forget.l ? list_of(vm,forget.l) : NULL;
-  RETI((uint32_t)rt_get_int(vm,self,"cursor")<list_of(vm,owner.l)->size ||
-       (pending && (uint32_t)rt_get_int(vm,self,"forgotten")<pending->size));
-}
-static bool pq_iter_next(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
-{
-  (void)args;
-  (void)nargs;
-  dvm_ref owner=0;
-  if(!pq_iter_check(vm,self,&owner)) return false;
-  struct rt_list *q=list_of(vm,owner);
-  uint32_t cursor=(uint32_t)rt_get_int(vm,self,"cursor");
-  if(cursor<q->size) {
-    dvm_ref item=q->items[cursor];
-    rt_set_int(vm,self,"last",(int32_t)cursor);
-    rt_set_int(vm,self,"cursor",(int32_t)cursor+1);
-    RETL(item);
-  }
-  union dvm_value forget= {0};
-  (dvm_get_field)(vm,self,"forget","Ljava/util/ArrayList;",&forget);
-  struct rt_list *pending=forget.l ? list_of(vm,forget.l) : NULL;
-  uint32_t i=(uint32_t)rt_get_int(vm,self,"forgotten");
-  if(!pending || i>=pending->size) {
-    dvm__throw(vm,"java/util/NoSuchElementException",NULL);
-    return false;
-  }
-  union dvm_value item= {.l=pending->items[i]};
-  rt_set_int(vm,self,"forgotten",(int32_t)i+1);
-  rt_set_int(vm,self,"last",-1);
-  (dvm_set_field)(vm,self,"lastItem","Ljava/lang/Object;",item);
-  RETL(item.l);
-}
-static bool pq_iter_remove(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
-{
-  (void)args;
-  (void)nargs;
-  dvm_ref owner=0;
-  if(!pq_iter_check(vm,self,&owner)) return false;
-  int32_t last=rt_get_int(vm,self,"last");
-  dvm_ref moved=0;
-  if(last>=0) {
-    if(!pq_remove_at(vm,owner,(uint32_t)last,&moved)) return false;
-    rt_set_int(vm,self,"last",-1);
-    if(!moved) rt_set_int(vm,self,"cursor",rt_get_int(vm,self,"cursor")-1);
-    else {
-      union dvm_value forget= {0},item= {.l=moved},ignored= {0};
-      (dvm_get_field)(vm,self,"forget","Ljava/util/ArrayList;",&forget);
-      if(!forget.l) {
-        forget.l=coll_new_list(vm,"Ljava/util/ArrayList;");
-        if(!forget.l) return false;
-        (dvm_set_field)(vm,self,"forget","Ljava/util/ArrayList;",forget);
-      }
-      if(!list_add(vm,forget.l,&item,1,&ignored)) return false;
-      if(!ignored.i) {
-        dvm__throw(vm,"java/lang/OutOfMemoryError","queue iterator");
-        return false;
-      }
-    }
-  } else {
-    union dvm_value item= {0};
-    (dvm_get_field)(vm,self,"lastItem","Ljava/lang/Object;",&item);
-    if(!item.l) {
-      dvm__throw(vm,"java/lang/IllegalStateException",NULL);
-      return false;
-    }
-    struct rt_list *q=list_of(vm,owner);
-    for(uint32_t i=0; i<q->size; ++i) if(q->items[i]==item.l) {
-        if(!pq_remove_at(vm,owner,i,&moved)) return false;
-        break;
-      }
-    (dvm_set_field)(vm,self,"lastItem","Ljava/lang/Object;",(union dvm_value) {
-      0
-    });
-  }
-  rt_set_int(vm,self,"expected",(int32_t)list_of(vm,owner)->mod_count);
-  RETV();
-}
-static const char *const rt_pq_iter_ifaces[]= {"Ljava/util/Iterator;",NULL};
-static const struct rt_field rt_pq_fields[]= {{"comparator","Ljava/util/Comparator;"},F_END};
-static const struct rt_field rt_pq_iter_fields[]= {
-  {"owner","Ljava/util/PriorityQueue;"},{"forget","Ljava/util/ArrayList;"},{"lastItem","Ljava/lang/Object;"},
-  {"cursor","I"},{"last","I"},{"expected","I"},{"forgotten","I"},F_END
-};
-static const struct rt_method rt_pq_iter[]= {
-  M("hasNext","()Z",pq_iter_has),M("next","()Ljava/lang/Object;",pq_iter_next),M("remove","()V",pq_iter_remove),M_END
-};
-static const struct rt_method rt_priority_queue[]= {
-  M("<init>","()V",pq_init),M("<init>","(I)V",pq_init),
-  M("<init>","(Ljava/util/Comparator;)V",pq_init),M("<init>","(ILjava/util/Comparator;)V",pq_init),
-  M("<init>","(Ljava/util/Collection;)V",pq_init),M("<init>","(Ljava/util/PriorityQueue;)V",pq_init),M("<init>","(Ljava/util/SortedSet;)V",pq_init),
-  M("offer","(Ljava/lang/Object;)Z",pq_offer),M("add","(Ljava/lang/Object;)Z",pq_offer),
-  M("addAll","(Ljava/util/Collection;)Z",pq_add_all),M("poll","()Ljava/lang/Object;",pq_head),
-  M("remove","()Ljava/lang/Object;",pq_head),M("peek","()Ljava/lang/Object;",pq_head),M("element","()Ljava/lang/Object;",pq_head),
-  M("remove","(Ljava/lang/Object;)Z",pq_remove_object),M("contains","(Ljava/lang/Object;)Z",pq_contains),
-  M("size","()I",list_size),M("isEmpty","()Z",list_isEmpty),M("clear","()V",pq_clear),
-  M("comparator","()Ljava/util/Comparator;",pq_comparator),M("iterator","()Ljava/util/Iterator;",pq_iterator),
-  M("toArray","()[Ljava/lang/Object;",list_toArray),M("toArray","([Ljava/lang/Object;)[Ljava/lang/Object;",list_toArray),M_END
-};
-
-/* ---- java.util.concurrent.PriorityBlockingQueue ----------------------------
- *
- * The same heap as PriorityQueue (so elements come out in Comparator order,
- * not arrival order) with the blocking half of BlockingQueue on top.  It stays
- * a subclass of this VM's BlockingQueue so a cast to it holds; the heap
- * operations are the PriorityQueue builtins.  Unbounded, so put() and offer()
- * never wait. */
-static bool pbq_put(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
-{
-  union dvm_value accepted= {0};
-  if(!pq_offer(vm,self,args,1,&accepted)) return false;
-  (void)nargs;
-  dvm_gil_notify_for(self);
-  if(builtin_is("put")) RETV();
-  RETI(1);
-}
-
-/* Waits until an element is queued or `wait_ms` has passed (negative: as long
- * as a blocking call may).  False when the VM is stopping. */
-static bool pbq_wait(struct dvm *vm,dvm_ref self,int64_t wait_ms)
-{
-  struct rt_list *q=list_of(vm,self);
-  if((q && q->size) || !dvm_on_bytecode_thread()) return true;
-  const uint64_t deadline=dvm__now_ms()+(wait_ms<0 ? DVM_BLOCK_MAX_MS : (uint64_t)wait_ms);
-  for(uint64_t now=dvm__now_ms(); now<deadline; now=dvm__now_ms()) {
-    if(dvm_is_stopping(vm)) return false;
-    dvm_ref thread=dvm__current_thread(vm);
-    dvm__thread_set_state(vm,thread,wait_ms<0 ? DVM_THREAD_WAITING : DVM_THREAD_TIMED_WAITING);
-    dvm_gil_wait_for(vm,self,(unsigned)(deadline-now));
-    dvm__thread_set_state(vm,thread,DVM_THREAD_RUNNABLE);
-    q=list_of(vm,self);
-    if(q && q->size) break;
-  }
-  return true;
-}
-static bool pbq_take(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
-{
-  if(!pbq_wait(vm,self,-1)) return false;
-  struct rt_list *q=list_of(vm,self);
-  if(!q || !q->size) {
-    /* Same as BlockingQueue.take(): a thread with nothing to wait on parks. */
-    dvm__throw(vm,"java/lang/InterruptedException","queue is empty");
-    vm->parked=true;
-    return false;
-  }
-  return pq_head(vm,self,args,nargs,out);
-}
-static bool pbq_poll_timed(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
-{
-  if(nargs>=2 && !pbq_wait(vm,self,latch_timeout_ms(vm,args))) return false;
-  return pq_head(vm,self,args,nargs,out);
-}
-static bool pbq_drain(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
-{
-  dvm_ref destination=ARG(0).l;
-  if(!destination || destination==self) {
-    dvm__throw(vm,"java/lang/IllegalArgumentException","drainTo destination must be a different collection");
-    return false;
-  }
-  uint32_t limit=nargs>1 && ARG(1).i>=0 ? (uint32_t)ARG(1).i : UINT32_MAX;
-  struct dvm_class *dc=dvm_object_class(vm,destination);
-  struct dvm_method *add=dc ? dvm_find_method(vm,dc,"add","(Ljava/lang/Object;)Z") : NULL;
-  uint32_t moved=0;
-  for(struct rt_list *q=list_of(vm,self); add && q && q->size && moved<limit; q=list_of(vm,self)) {
-    union dvm_value item= {.l=q->items[0]},accepted= {0};
-    dvm_ref head=item.l,unused=0;
-    dvm_pin(vm,head);
-    bool good=dvm_call(vm,add,destination,&item,1,&accepted) && pq_remove_at(vm,self,0,&unused);
-    dvm_unpin(vm,head);
-    if(!good) return false;
-    ++moved;
-  }
-  RETI((int32_t)moved);
-}
-static bool pbq_remaining(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
-{
-  (void)vm;
-  (void)self;
-  (void)args;
-  (void)nargs;
-  RETI(INT32_MAX);
-}
-static const struct rt_method rt_priority_blocking_queue[]= {
-  M("<init>","()V",pq_init),M("<init>","(I)V",pq_init),M("<init>","(ILjava/util/Comparator;)V",pq_init),
-  M("<init>","(Ljava/util/Collection;)V",pq_init),
-  M("offer","(Ljava/lang/Object;)Z",pbq_put),M("add","(Ljava/lang/Object;)Z",pbq_put),M("put","(Ljava/lang/Object;)V",pbq_put),
-  M("offer","(Ljava/lang/Object;JLjava/util/concurrent/TimeUnit;)Z",pbq_put),
-  M("addAll","(Ljava/util/Collection;)Z",pq_add_all),
-  M("poll","()Ljava/lang/Object;",pq_head),M("poll","(JLjava/util/concurrent/TimeUnit;)Ljava/lang/Object;",pbq_poll_timed),
-  M("take","()Ljava/lang/Object;",pbq_take),M("remove","()Ljava/lang/Object;",pq_head),
-  M("peek","()Ljava/lang/Object;",pq_head),M("element","()Ljava/lang/Object;",pq_head),
-  M("remove","(Ljava/lang/Object;)Z",pq_remove_object),M("contains","(Ljava/lang/Object;)Z",pq_contains),
-  M("clear","()V",pq_clear),M("comparator","()Ljava/util/Comparator;",pq_comparator),
-  M("iterator","()Ljava/util/Iterator;",pq_iterator),
-  M("drainTo","(Ljava/util/Collection;)I",pbq_drain),M("drainTo","(Ljava/util/Collection;I)I",pbq_drain),
-  M("remainingCapacity","()I",pbq_remaining),
-  M_END
-};
+#include "dvm_queues.h"
 
 /* ---- java.util.AbstractMap -------------------------------------------------
  *
@@ -99286,278 +98754,7 @@ static bool view_clearAnimation(struct dvm *vm, dvm_ref self,
   RETV();
 }
 
-/* --- java.io.PrintWriter ------------------------------------------------- */
-
-/* Characters go to the Writer or OutputStream it was built on, through that
- * object's own write — a StringWriter collects them, a FileWriter writes a
- * file, an app's Writer does whatever it does.  print* never throw; a failed
- * write sets the flag checkError() reports. */
-static const struct rt_field rt_print_writer_fields[] = {
-  { "target", "Ljava/lang/Object;" }, { "autoFlush", "Z" },
-  { "error", "Z" }, F_END
-};
-
-static bool pw_init(struct dvm *vm, dvm_ref self,
-                    const union dvm_value *args, int nargs,
-                    union dvm_value *out)
-{
-  (void)out;
-  if (!ARG(0).l) {
-    dvm__throw(vm, "java/lang/NullPointerException", "out");
-    return false;
-  }
-  const char *sig = builtin_sig();
-  union dvm_value t = ARG(0);
-  if (sig && !strncmp(sig, "(Ljava/lang/String;", 19)) {   /* file name */
-    struct dvm_class *fc = dvm__class_by_desc(vm, "Ljava/io/FileOutputStream;");
-    struct dvm_method *ctor = fc ? dvm_find_method(vm, fc, "<init>",
-                              "(Ljava/lang/String;)V") : NULL;
-    dvm_ref fos = fc ? dvm_new_object(vm, fc) : 0;
-    union dvm_value a[1] = { ARG(0) }, ign;
-    if (!fos || !ctor || !dvm_call(vm, ctor, fos, a, 1, &ign)) return false;
-    t.l = fos;
-  }
-  (void)(dvm_set_field)(vm, self, "target", "Ljava/lang/Object;", t);
-  rt_set_int(vm, self, "autoFlush", nargs >= 2 && ARG(1).i);
-  RETV();
-}
-
-/* Sends UTF-8 text to the target.  False with an exception pending when the
- * target's write threw. */
-static bool pw_emit(struct dvm *vm, dvm_ref self, const char *text, size_t len)
-{
-  union dvm_value t = { 0 };
-  (void)(dvm_get_field)(vm, self, "target", "Ljava/lang/Object;", &t);
-  if (!t.l) {
-    rt_set_int(vm, self, "error", 1);
-    return true;
-  }
-  struct dvm_class *tc = dvm_object_class(vm, t.l);
-  struct dvm_method *w = tc ? dvm_find_method(vm, tc, "write",
-                         "(Ljava/lang/String;)V") : NULL;
-  union dvm_value a[1], ign;
-  if (w) {
-    char *copy = malloc(len + 1);
-    if (!copy) return true;
-    memcpy(copy, text, len);
-    copy[len] = '\0';
-    a[0].l = dvm_new_string(vm, copy);
-    free(copy);
-  } else {
-    w = tc ? dvm_find_method(vm, tc, "write", "([B)V") : NULL;
-    dvm_ref arr = dvm_new_array(vm, 'B', "B", (uint32_t)len);
-    if (arr && len) memcpy(dvm_array_data(vm, arr), text, len);
-    a[0].l = arr;
-  }
-  if (!w || !dvm_call(vm, w, t.l, a, 1, &ign)) {
-    /* PrintWriter swallows the IOException and remembers it. */
-    dvm_clear_exception(vm);
-    rt_set_int(vm, self, "error", 1);
-  }
-  return true;
-}
-
-static bool pw_flush_target(struct dvm *vm, dvm_ref self)
-{
-  union dvm_value t = { 0 };
-  (void)(dvm_get_field)(vm, self, "target", "Ljava/lang/Object;", &t);
-  struct dvm_class *tc = t.l ? dvm_object_class(vm, t.l) : NULL;
-  struct dvm_method *f = tc ? dvm_find_method(vm, tc, "flush", "()V") : NULL;
-  union dvm_value ign;
-  if (f && !dvm_call(vm, f, t.l, NULL, 0, &ign)) {
-    dvm_clear_exception(vm);
-    rt_set_int(vm, self, "error", 1);
-  }
-  return true;
-}
-
-/* String.valueOf(x) for the argument print/println was given. */
-static char *pw_text_of(struct dvm *vm, const union dvm_value *args, int nargs,
-                        const char *sig)
-{
-  char buf[64];
-  if (!nargs || !sig) return strdup("");
-  switch (sig[1]) {
-  case 'Z':
-    return strdup(ARG(0).i ? "true" : "false");
-  case 'C': {
-    char u[8];
-    size_t n = utf8_encode(u, (uint32_t)(ARG(0).i & 0xffff));
-    u[n] = '\0';
-    return strdup(u);
-  }
-  case 'I':
-    snprintf(buf, sizeof buf, "%d", ARG(0).i);
-    return strdup(buf);
-  case 'J':
-    snprintf(buf, sizeof buf, "%lld", (long long)ARG(0).j);
-    return strdup(buf);
-  case 'F':
-  case 'D': {
-    union dvm_value r = { 0 };
-    union dvm_value a[1] = { ARG(0) };
-    if (sig[1] == 'F') (void)f_toString(vm, 0, a, 1, &r);
-    else (void)d_toString(vm, 0, a, 1, &r);
-    const char *s = r.l ? dvm_string_utf8(vm, r.l) : NULL;
-    return strdup(s ? s : "0.0");
-  }
-  case '[': {                                   /* char[] */
-    struct dvm_object *a = ARG(0).l ? dvm__obj(vm, ARG(0).l) : NULL;
-    if (!a) return strdup("null");
-    char *outp = malloc((size_t)a->length * 3 + 1);
-    size_t k = 0;
-    for (uint32_t i = 0; outp && i < a->length; ++i)
-      k += utf8_encode(outp + k, ((uint16_t *)a->data)[i]);
-    if (outp) outp[k] = '\0';
-    return outp;
-  }
-  default: {
-    if (!ARG(0).l) return strdup("null");
-    struct dvm_object *o = dvm__obj(vm, ARG(0).l);
-    if (o && o->kind == DVM_OBJ_STRING)
-      return strdup(dvm_string_utf8(vm, ARG(0).l) ?: "");
-    struct dvm_class *c = dvm_object_class(vm, ARG(0).l);
-    struct dvm_method *ts = c ? dvm_find_method(vm, c, "toString",
-                            "()Ljava/lang/String;") : NULL;
-    union dvm_value r = { 0 };
-    if (!ts || !dvm_call(vm, ts, ARG(0).l, NULL, 0, &r)) return NULL;
-    return strdup(r.l ? (dvm_string_utf8(vm, r.l) ?: "") : "null");
-  }
-  }
-}
-
-static bool pw_print(struct dvm *vm, dvm_ref self,
-                     const union dvm_value *args, int nargs,
-                     union dvm_value *out)
-{
-  const char *n = builtin_name();
-  const char *sig = builtin_sig();
-  char *text = pw_text_of(vm, args, nargs, sig);
-  if (!text) return false;                      /* toString() threw */
-  const bool ln = dvm_streq(n,"println");
-  const bool ok = pw_emit(vm, self, text, strlen(text)) &&
-                  (!ln || pw_emit(vm, self, "\n", 1));
-  free(text);
-  if (!ok) return false;
-  if (ln && rt_get_int(vm, self, "autoFlush")) (void)pw_flush_target(vm, self);
-  if (dvm_streq(n,"append")) RETL(self);
-  RETV();
-}
-
-/* write(int c) / write(String[, off, len]) / write(char[][, off, len]). */
-static bool pw_write(struct dvm *vm, dvm_ref self,
-                     const union dvm_value *args, int nargs,
-                     union dvm_value *out)
-{
-  (void)out;
-  const char *sig = builtin_sig();
-  if (sig && sig[1] == 'I') {
-    char u[8];
-    size_t k = utf8_encode(u, (uint32_t)(ARG(0).i & 0xffff));
-    (void)pw_emit(vm, self, u, k);
-    RETV();
-  }
-  char *text = pw_text_of(vm, args, 1, sig);
-  if (!text) return false;
-  if (nargs >= 3) {
-    /* A sub-range, counted in UTF-16 units from the start. */
-    const size_t b0 = utf16_to_byte(text, ARG(1).i);
-    const size_t b1 = utf16_to_byte(text, ARG(1).i + ARG(2).i);
-    (void)pw_emit(vm, self, text + b0, b1 > b0 ? b1 - b0 : 0);
-  } else {
-    (void)pw_emit(vm, self, text, strlen(text));
-  }
-  free(text);
-  RETV();
-}
-
-/* printf / format: String.format, then print. */
-static bool pw_format(struct dvm *vm, dvm_ref self,
-                      const union dvm_value *args, int nargs,
-                      union dvm_value *out)
-{
-  union dvm_value r = { 0 };
-  if (!s_format(vm, 0, args, nargs, &r)) return false;
-  const char *s = r.l ? dvm_string_utf8(vm, r.l) : "";
-  (void)pw_emit(vm, self, s ? s : "", s ? strlen(s) : 0);
-  if (rt_get_int(vm, self, "autoFlush")) (void)pw_flush_target(vm, self);
-  RETL(self);
-}
-
-static bool pw_flush(struct dvm *vm, dvm_ref self,
-                     const union dvm_value *args, int nargs,
-                     union dvm_value *out)
-{
-  (void)args;
-  (void)nargs;
-  (void)out;
-  (void)pw_flush_target(vm, self);
-  RETV();
-}
-
-static bool pw_close(struct dvm *vm, dvm_ref self,
-                     const union dvm_value *args, int nargs,
-                     union dvm_value *out)
-{
-  (void)args;
-  (void)nargs;
-  (void)out;
-  union dvm_value t = { 0 };
-  (void)(dvm_get_field)(vm, self, "target", "Ljava/lang/Object;", &t);
-  struct dvm_class *tc = t.l ? dvm_object_class(vm, t.l) : NULL;
-  struct dvm_method *c = tc ? dvm_find_method(vm, tc, "close", "()V") : NULL;
-  union dvm_value ign;
-  if (c && !dvm_call(vm, c, t.l, NULL, 0, &ign)) dvm_clear_exception(vm);
-  t.l = 0;
-  (void)(dvm_set_field)(vm, self, "target", "Ljava/lang/Object;", t);
-  RETV();
-}
-
-static bool pw_checkError(struct dvm *vm, dvm_ref self,
-                          const union dvm_value *args, int nargs,
-                          union dvm_value *out)
-{
-  (void)args;
-  (void)nargs;
-  (void)pw_flush_target(vm, self);
-  RETI(rt_get_int(vm, self, "error") != 0);
-}
-
-static const struct rt_method rt_print_writer[] = {
-  M("<init>", "(Ljava/io/Writer;)V", pw_init),
-  M("<init>", "(Ljava/io/Writer;Z)V", pw_init),
-  M("<init>", "(Ljava/io/OutputStream;)V", pw_init),
-  M("<init>", "(Ljava/io/OutputStream;Z)V", pw_init),
-  M("<init>", "(Ljava/lang/String;)V", pw_init),
-  M("print", "(Ljava/lang/String;)V", pw_print),
-  M("print", "(Ljava/lang/Object;)V", pw_print),
-  M("print", "(Z)V", pw_print), M("print", "(C)V", pw_print),
-  M("print", "(I)V", pw_print), M("print", "(J)V", pw_print),
-  M("print", "(F)V", pw_print), M("print", "(D)V", pw_print),
-  M("print", "([C)V", pw_print),
-  M("println", "()V", pw_print),
-  M("println", "(Ljava/lang/String;)V", pw_print),
-  M("println", "(Ljava/lang/Object;)V", pw_print),
-  M("println", "(Z)V", pw_print), M("println", "(C)V", pw_print),
-  M("println", "(I)V", pw_print), M("println", "(J)V", pw_print),
-  M("println", "(F)V", pw_print), M("println", "(D)V", pw_print),
-  M("println", "([C)V", pw_print),
-  M("append", "(Ljava/lang/CharSequence;)Ljava/io/PrintWriter;", pw_print),
-  M("append", "(C)Ljava/io/PrintWriter;", pw_print),
-  M("write", "(I)V", pw_write),
-  M("write", "(Ljava/lang/String;)V", pw_write),
-  M("write", "(Ljava/lang/String;II)V", pw_write),
-  M("write", "([C)V", pw_write),
-  M("write", "([CII)V", pw_write),
-  M("printf", "(Ljava/lang/String;[Ljava/lang/Object;)Ljava/io/PrintWriter;",
-  pw_format),
-  M("format", "(Ljava/lang/String;[Ljava/lang/Object;)Ljava/io/PrintWriter;",
-  pw_format),
-  M("flush", "()V", pw_flush),
-  M("close", "()V", pw_close),
-  M("checkError", "()Z", pw_checkError),
-  M_END,
-};
+#include "dvm_print.h"
 
 /* Throwable.printStackTrace(PrintWriter | PrintStream): the JDK's layout —
  * "Class: message", one "\tat frame" per element, then each cause as
@@ -102371,7 +101568,7 @@ static const char *const rt_iface_runnable_scheduled[]= {"Ljava/util/concurrent/
 #include "dvm_extras_more.h"
 #include "dvm_unicode_set.h"
 #include "dvm_framework_gaps.h"
-#include "dvm_installer.h"
+#include "dvm_package_manager.h"
 
 /* Methods a class gains beyond its own table; merged ahead of it when the class
  * is defined, so an entry here also replaces a same-signature builtin. */
@@ -103954,8 +103151,8 @@ static const struct rt_class rt_classes[] = {
   /* Queue and Deque are interfaces the queue classes implement, not classes
    * above them: as siblings under BlockingQueue a cast between the two would
    * fail, which is exactly what a check-cast to Queue does. */
-  { "Ljava/util/Queue;", "Ljava/lang/Object;", NULL, NULL, NULL },
-  { "Ljava/util/Deque;", "Ljava/lang/Object;", rt_deque_interface, NULL, NULL },
+  { "Ljava/util/Queue;", "Ljava/lang/Object;", NULL, NULL, rt_iface_collection, NULL, true },
+  { "Ljava/util/Deque;", "Ljava/lang/Object;", rt_deque_interface, NULL, rt_iface_abstract_queue, NULL, true },
   { "Ljava/util/ArrayDeque;", "Ljava/util/ArrayList;",
     rt_deque_methods, NULL, rt_iface_queue
   },
@@ -103968,7 +103165,7 @@ static const struct rt_class rt_classes[] = {
     rt_deque_methods, NULL, rt_iface_queue
   },
   { "Ljava/util/LinkedList;", "Ljava/util/ArrayList;",
-    rt_deque_methods, NULL, rt_iface_list, NULL, false,
+    rt_deque_methods, NULL, rt_iface_linked_list, NULL, false,
     "<E:Ljava/lang/Object;>Ljava/lang/Object;Ljava/util/List<TE;>;Ljava/util/Deque<TE;>;Ljava/lang/Cloneable;Ljava/io/Serializable;"
   },
   /* java.io streams and java.net.  HttpsURLConnection only differs in the

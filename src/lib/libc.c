@@ -23,7 +23,7 @@
 #include <sys/syscall.h>
 #include <sys/user.h> /* may define PAGE_SIZE on x86; aarch64 glibc omits it */
 #include <netdb.h> // h_errno
-#include "trace.h"
+#include "linker/linker_debug.h"
 
 /* Bionic guests and linker.h use a fixed 4 KiB page. Do not inherit the host
  * PAGE_SIZE: aarch64 glibc leaves it undefined (variable page size), and a

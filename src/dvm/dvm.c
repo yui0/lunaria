@@ -638,6 +638,15 @@ struct dvm_class *dvm__define_primitive(struct dvm *vm, const char *desc)
   return c;
 }
 
+/* A prototype belongs to its DEX, including when several classes declare it. */
+static char *method_signature(struct dvm_dex *dd, uint32_t proto)
+{
+  if (proto >= dd->file.proto_ids_size || !dd->proto_cache) return NULL;
+  char **slot = &dd->proto_cache[proto];
+  if (!*slot) *slot = dex_proto_signature_alloc(&dd->file, proto);
+  return *slot;
+}
+
 static bool class_load_from_dex(struct dvm *vm, struct dvm_class *c,
                                 struct dvm_dex *dd, uint32_t class_def_idx);
 
@@ -976,9 +985,10 @@ static bool class_load_from_dex(struct dvm *vm, struct dvm_class *c,
       m->shorty = dex_proto_shorty(d, mid.proto_idx);
       m->access = list[i].access_flags;
       m->dex = d;
+      m->dd_cache = dd;
       m->dex_method_index = list[i].method_idx;
       m->dex_code_offset = list[i].code_off;
-      m->sig = dex_proto_signature_alloc(d, mid.proto_idx);
+      m->sig = method_signature(dd, mid.proto_idx);
       if (!m->sig) continue;
       if (list[i].code_off && dex_code(d, list[i].code_off, &m->code))
         m->has_code = true;
@@ -2348,9 +2358,7 @@ static struct dvm_method *resolve_method_slow(struct dvm *vm, struct dvm_dex *dd
     dvm__throw(vm, "java/lang/VerifyError", "invalid method prototype");
     return NULL;
   }
-  if (!dd->proto_cache[mid.proto_idx])
-    dd->proto_cache[mid.proto_idx] = dex_proto_signature_alloc(&dd->file, mid.proto_idx);
-  *out_sig = dd->proto_cache[mid.proto_idx];
+  *out_sig = method_signature(dd, mid.proto_idx);
   if (!*out_sig) {
     *out_sig = "";
     dvm__throw(vm, "java/lang/VerifyError", "cannot read method descriptor");
@@ -7037,7 +7045,7 @@ void dvm_destroy(struct dvm *vm)
   for (int i = 0; i < vm->nclasses; ++i) {
     struct dvm_class *c = vm->classes[i];
     for (int k = 0; k < c->nmethods; ++k)
-      free(c->methods[k].sig);
+      if (!c->methods[k].dex) free(c->methods[k].sig);
     free(c->methods);
     free(c->mcache);
     free(c->ifields);

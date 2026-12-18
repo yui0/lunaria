@@ -12,6 +12,7 @@
 
 #include "dvm/dvm_media.h"
 #include "lunaria_os.h"
+#include "luna_media_codec.h"
 #include "arm_exec.h"
 #include <math.h>
 #include <time.h>
@@ -568,12 +569,34 @@ static bool fdk_ready(void)
   return fdk.open != NULL;
 }
 
+/* The optional host module uses its own FFmpeg headers, so no AVFrame
+ * layout or library version crosses the module boundary. */
+static const struct luna_video_api *video_api;
+static pthread_once_t video_once = PTHREAD_ONCE_INIT;
+
+static void load_video_api(void)
+{
+#ifdef __linux__
+  void *lib = luna_os_library_open_local("liblunaria_video.so");
+  if (!lib) return;
+  video_api = luna_os_library_symbol(lib, "luna_video_v1");
+  if (!video_api) luna_os_library_close(lib);
+#endif
+}
+
+static bool host_video_ready(const char *name)
+{
+  pthread_once(&video_once, load_video_api);
+  return video_api && video_api->supports(name);
+}
+
 /* A device's MediaCodec decodes every H.264 profile a movie is mastered in —
  * Main and High with CABAC and B-frames included.  openh264 only reads
  * Constrained Baseline, so it is the decoder of last resort: libavcodec's
  * h264 is used whenever it is present. */
 static bool avcodec_video_ready(const char *name)
 {
+  if (host_video_ready(name)) return true;
   return avcodec_ready() && av.decode_video2 && av.frame_best_effort_ts &&
          av.flush_buffers && av.find_decoder_by_name(name);
 }
@@ -990,6 +1013,8 @@ struct lm_codec {
   bool video;
   bool started;
   ISVCDecoder *dec;        /* openh264, when libavcodec has no h264 */
+  void *host_video;
+  struct luna_picture picture;
   void *vctx, *vframe;     /* libavcodec video (h264 or vp9) */
   uint8_t *packet_buf;           /* input copy with the padding libavcodec reads */
   size_t packet_buf_cap;
@@ -1145,18 +1170,23 @@ static struct lm_codec *aac_codec_new(void)
  * access unit. VP9 frames do not need a separate configuration prefix. */
 static bool av_video_open(struct lm_codec *c, const char *decoder, bool prepend_csd)
 {
-  void *codec = av.find_decoder_by_name(decoder);
-  c->vctx = codec ? av.alloc_context3(codec) : NULL;
-  c->vframe = c->vctx ? av.frame_alloc() : NULL;
-  if (!c->vframe || av.open2(c->vctx, codec, NULL) < 0) {
-    fprintf(stderr, "[media] libavcodec could not open the %s decoder\n", decoder);
-    if (c->vframe) av.frame_free(&c->vframe);
-    if (c->vctx) {
-      av.close(c->vctx);
-      av.free(c->vctx);
-      c->vctx = NULL;
+  if (host_video_ready(decoder)) {
+    c->host_video = video_api->open(decoder);
+    if (!c->host_video) return false;
+  } else {
+    void *codec = av.find_decoder_by_name(decoder);
+    c->vctx = codec ? av.alloc_context3(codec) : NULL;
+    c->vframe = c->vctx ? av.frame_alloc() : NULL;
+    if (!c->vframe || av.open2(c->vctx, codec, NULL) < 0) {
+      fprintf(stderr, "[media] libavcodec could not open the %s decoder\n", decoder);
+      if (c->vframe) av.frame_free(&c->vframe);
+      if (c->vctx) {
+        av.close(c->vctx);
+        av.free(c->vctx);
+        c->vctx = NULL;
+      }
+      return false;
     }
-    return false;
   }
   c->prepend_csd = prepend_csd;
   pthread_mutex_init(&c->mu, NULL);
@@ -1243,6 +1273,7 @@ void lm_codec_free(struct lm_codec *c)
   }
   if (c->aframe) av.frame_free(&c->aframe);
   if (c->fdk_decoder) fdk.close(c->fdk_decoder);
+  if (c->host_video) video_api->close(c->host_video);
   if (c->vctx) {
     av.close(c->vctx);
     av.free(c->vctx);
@@ -1370,9 +1401,6 @@ static uint8_t *padded_packet(struct lm_codec *c, size_t prefix,
 static bool avcodec_decode_packet(struct lm_codec *c, const uint8_t *data,
                                   size_t len, int64_t pts_us, bool with_csd)
 {
-  unsigned char pkt[AVPKT_BYTES];
-  memset(pkt, 0, sizeof pkt);
-  av.init_packet(pkt);
   uint8_t *pdata = NULL;
   int32_t psize = 0;
   if (data && len) {
@@ -1391,6 +1419,15 @@ static bool avcodec_decode_packet(struct lm_codec *c, const uint8_t *data,
       }
     psize = (int32_t)(at + len);
   }
+  if (c->host_video) {
+    int rc = video_api->send(c->host_video, pdata, psize, pts_us);
+    if (rc >= 0) rc = video_api->receive(c->host_video, &c->picture);
+    if (rc < 0) fprintf(stderr, "[media] %s decode failed (%d)\n", c->mime, rc);
+    return rc > 0;
+  }
+  unsigned char pkt[AVPKT_BYTES];
+  memset(pkt, 0, sizeof pkt);
+  av.init_packet(pkt);
   memcpy(pkt + AVPKT_DATA_OFF, &pdata, sizeof pdata);
   memcpy(pkt + AVPKT_SIZE_OFF, &psize, 4);
   /* MediaCodec supplies presentation time only. For reordered streams
@@ -1412,36 +1449,29 @@ static bool avcodec_decode_packet(struct lm_codec *c, const uint8_t *data,
 /* Moves the picture in c->vframe into a free output slot.  Caller holds mu. */
 static bool avcodec_keep_frame(struct lm_codec *c)
 {
-  const uint8_t *f = (const uint8_t *)c->vframe;
-  uint8_t *planes[3];
-  int32_t ls[3], w, h, fmt;
-  memcpy(planes, f + AVFRAME_DATA_OFF, sizeof planes);
-  memcpy(ls, f + AVFRAME_LINESIZE_OFF, sizeof ls);
-  memcpy(&w, f + AVFRAME_WIDTH_OFF, 4);
-  memcpy(&h, f + AVFRAME_HEIGHT_OFF, 4);
-  memcpy(&fmt, f + AVFRAME_FORMAT_OFF, 4);
-  if (fmt != AV_PIX_FMT_YUV420P && fmt != AV_PIX_FMT_YUVJ420P) {
-    static int warned;
-    if (warned++ < 4)
-      fprintf(stderr, "[media] %s pixel format %d is not 4:2:0 — "
-                      "this build converts only I420\n",
-              c->mime, fmt);
-    return false;
+  struct luna_picture *p = &c->picture;
+  if (!c->host_video) {
+    const uint8_t *f = c->vframe;
+    int32_t fmt;
+    memcpy(p->planes, f + AVFRAME_DATA_OFF, sizeof p->planes);
+    memcpy(p->stride, f + AVFRAME_LINESIZE_OFF, sizeof p->stride);
+    memcpy(&p->width, f + AVFRAME_WIDTH_OFF, 4);
+    memcpy(&p->height, f + AVFRAME_HEIGHT_OFF, 4);
+    memcpy(&fmt, f + AVFRAME_FORMAT_OFF, 4);
+    if (fmt != AV_PIX_FMT_YUV420P && fmt != AV_PIX_FMT_YUVJ420P) return false;
+    p->matrix = av.frame_colorspace ? av.frame_colorspace(c->vframe) : 2;
+    p->range = av.frame_color_range ? av.frame_color_range(c->vframe) : 0;
+    if (!p->range && fmt == AV_PIX_FMT_YUVJ420P) p->range = 2;
+    p->pts_us = av.frame_best_effort_ts(c->vframe);
   }
-  if (w <= 0 || h <= 0 || w > 8192 || h > 8192 || ls[0] < w ||
-      ls[1] < (w + 1) / 2 || ls[2] < (w + 1) / 2 ||
-      !planes[0] || !planes[1] || !planes[2]) {
-    fprintf(stderr, "[media] libavcodec AVFrame does not match the layout this "
-                    "build assumes (%dx%d linesize %d/%d/%d) — refusing it\n",
-            w, h, ls[0], ls[1], ls[2]);
-    return false;
-  }
+  int w = p->width, h = p->height;
+  if (w <= 0 || h <= 0 || w > 8192 || h > 8192 || p->stride[0] < w ||
+      p->stride[1] < (w + 1) / 2 || p->stride[2] < (w + 1) / 2 ||
+      !p->planes[0] || !p->planes[1] || !p->planes[2]) return false;
   c->produced_picture = true;
-  c->color_matrix = av.frame_colorspace ? av.frame_colorspace(c->vframe) : 2;
-  c->color_range = av.frame_color_range ? av.frame_color_range(c->vframe) : 0;
-  if (!c->color_range && fmt == AV_PIX_FMT_YUVJ420P) c->color_range = 2;
-  int stride[3] = { ls[0], ls[1], ls[2] };
-  return keep_picture(c, planes, stride, w, h, av.frame_best_effort_ts(c->vframe));
+  c->color_matrix = p->matrix;
+  c->color_range = p->range;
+  return keep_picture(c, p->planes, p->stride, w, h, p->pts_us);
 }
 
 
@@ -1628,7 +1658,8 @@ static void *codec_thread_main(void *arg)
       if (c->dec) {
         (*c->dec)->Uninitialize(c->dec);
         ok = openh264_init(c);
-      } else av.flush_buffers(c->vctx);
+      } else if (c->host_video) video_api->flush(c->host_video);
+      else av.flush_buffers(c->vctx);
       pthread_mutex_lock(&c->mu);
       if (!ok) c->error = INT32_MIN;
       continue;
@@ -2464,8 +2495,8 @@ struct lm_mp4_track {
   int      ns;
   uint32_t fixed_size;
   uint32_t *sizes;        /* absent for fixed-size samples */
-  uint8_t  *sync;         /* absent when every sample is sync */
-  bool     ordered_sync;  /* all samples sync, nondecreasing PTS */
+  uint32_t *sync;         /* one bit per sample, NULL means all sync */
+  bool     ordered_pts;   /* nondecreasing presentation timestamps */
 };
 
 struct lm_mp4 {
@@ -2735,10 +2766,13 @@ static void lm_stbl_build(struct lm_stbl *st)
   if (!n || n > INT_MAX || !st->stco_n || !st->stsc_n) return;
   /* Keep the optional tables after the timestamps in one allocation. */
   size_t size_bytes = st->stsz_fixed ? 0 : sizeof(uint32_t);
-  struct lm_mp4_sample *s = calloc(n, sizeof *s + size_bytes + (st->stss != NULL));
+  size_t stride = sizeof(struct lm_mp4_sample) + size_bytes;
+  size_t sync_bytes = st->stss ? ((n + 31u) / 32u) * sizeof(uint32_t) : 0;
+  if (n > (SIZE_MAX - sync_bytes) / stride) return;
+  struct lm_mp4_sample *s = calloc(1, n * stride + sync_bytes);
   if (!s) return;
   uint32_t *sizes = st->stsz_fixed ? NULL : (uint32_t *)(s + n);
-  uint8_t *sync = st->stss ? (uint8_t *)(s + n) + n * size_bytes : NULL;
+  uint32_t *sync = st->stss ? (uint32_t *)((uint8_t *)s + n * stride) : NULL;
 
   /* offsets: walk chunks, taking samples-per-chunk from stsc */
   uint32_t sample = 0, entry = 0;
@@ -2790,18 +2824,17 @@ static void lm_stbl_build(struct lm_stbl *st)
   }
 
   /* stss lists the sync samples; without it every sample is one */
-  tr->ordered_sync = !st->stss;
-  if (st->stss) {
+  if (sync) {
     for (uint32_t i = 0; i < st->stss_n; ++i) {
-      uint32_t idx = rd32(st->stss + i * 4);
-      if (idx >= 1 && idx <= count) sync[idx - 1] = 1;
+      uint32_t idx = rd32(st->stss + i * 4) - 1;
+      if (idx < count) sync[idx / 32] |= UINT32_C(1) << (idx % 32);
     }
-  } else {
-    for (uint32_t i = 1; i < count; ++i) {
-      if (s[i].pts_us < s[i - 1].pts_us) {
-        tr->ordered_sync = false;
-        break;
-      }
+  }
+  tr->ordered_pts = true;
+  for (uint32_t i = 1; i < count; ++i) {
+    if (s[i].pts_us < s[i - 1].pts_us) {
+      tr->ordered_pts = false;
+      break;
     }
   }
 
@@ -3034,12 +3067,16 @@ static size_t nal_size(const uint8_t *p, size_t width)
   return ((size_t)p[0] << 16) | rd16(p + 1);
 }
 
-/* Shift the sample right by the total prefix growth. Each forward move
- * consumes part of that gap, so the next unread NAL stays intact. */
+/* The read left room for the first start code. Only shift the remaining
+ * NALs, consuming the gap as their short prefixes expand to four bytes. */
 static bool expand_nals(struct lm_mp4 *m, size_t width, size_t *len)
 {
-  size_t growth = 0;
-  for (size_t off = 0; off < *len; ) {
+  if (*len < 4) return false;
+  size_t first = nal_size(m->buf + 4 - width, width);
+  if (first > *len - 4) return false;
+  memcpy(m->buf, "\0\0\0\1", 4);
+  size_t start = 4 + first, growth = 0;
+  for (size_t off = start; off < *len; ) {
     if (*len - off < width) return false;
     size_t n = nal_size(m->buf + off, width);
     off += width;
@@ -3049,9 +3086,9 @@ static bool expand_nals(struct lm_mp4 *m, size_t width, size_t *len)
   }
   if (!growth) return true;
   if (!reserve_bytes(&m->buf, &m->buf_cap, *len + growth)) return false;
+  memmove(m->buf + start + growth, m->buf + start, *len - start);
   *len += growth;
-  memmove(m->buf + growth, m->buf, *len - growth);
-  for (size_t src = growth, dst = 0; src < *len; ) {
+  for (size_t src = start + growth, dst = start; src < *len; ) {
     size_t n = nal_size(m->buf + src, width);
     src += width;
     memcpy(m->buf + dst, "\0\0\0\1", 4);
@@ -3064,7 +3101,7 @@ static bool expand_nals(struct lm_mp4 *m, size_t width, size_t *len)
 
 static bool sample_is_sync(const struct lm_mp4_track *tr, int i)
 {
-  return !tr->sync || tr->sync[i];
+  return !tr->sync || ((tr->sync[i / 32] >> (i % 32)) & 1u);
 }
 
 const uint8_t *lm_mp4_sample(struct lm_mp4 *m, int t, int i, size_t *len,
@@ -3079,11 +3116,13 @@ const uint8_t *lm_mp4_sample(struct lm_mp4 *m, int t, int i, size_t *len,
   if (pts_us) *pts_us = s->pts_us;
   if (sync) *sync = sample_is_sync(tr, i);
 
-  if (!reserve_bytes(&m->buf, &m->buf_cap, need)) return NULL;
+  size_t pad = need && tr->nal_len ? 4 - tr->nal_len : 0;
+  if (need > SIZE_MAX - pad || !reserve_bytes(&m->buf, &m->buf_cap, need + pad)) return NULL;
   /* stco/co64 count from the start of the MP4, not of the file holding it:
    * a movie inside an OBB zip is handed over as (fd, offset, length), the
    * same DataSource window stagefright reads through. */
-  if (!lm_read_at(m, m->base + s->offset, m->buf, need)) return NULL;
+  if (need && !lm_read_at(m, m->base + s->offset, m->buf + pad, need)) return NULL;
+  need += pad;
 
   /* Convert MP4 length prefixes to Annex B start codes. */
   if (tr->nal_len == 4) {
@@ -3093,9 +3132,7 @@ const uint8_t *lm_mp4_sample(struct lm_mp4 *m, int t, int i, size_t *len,
       if (n > need - off - 4) break;
       off += 4 + n;
     }
-  } else if (tr->nal_len > 0 && tr->nal_len < 4) {
-    if (!expand_nals(m, tr->nal_len, &need)) return NULL;
-  }
+  } else if (pad && !expand_nals(m, tr->nal_len, &need)) return NULL;
   if (len) *len = need;
   return m->buf;
 }
@@ -3113,20 +3150,37 @@ static int pts_bound(const struct lm_mp4_track *tr, int64_t us, bool upper)
   return lo;
 }
 
-/* Scan the compact flags without loading timestamps for non-sync frames. */
+/* Padding bits in the last word are zero. Return ns or -1 at the ends. */
 static int next_sync(const struct lm_mp4_track *tr, int i)
 {
-  if (!tr->sync || i >= tr->ns || tr->sync[i]) return i;
-  const uint8_t *p = memchr(tr->sync + i, 1, tr->ns - i);
-  return p ? (int)(p - tr->sync) : tr->ns;
+  if (!tr->sync || i >= tr->ns) return i;
+  int word = i / 32;
+  uint32_t bits = tr->sync[word] & (UINT32_MAX << (i % 32));
+  while (!bits) {
+    if (++word > (tr->ns - 1) / 32) return tr->ns;
+    bits = tr->sync[word];
+  }
+  return word * 32 + __builtin_ctz(bits);
+}
+
+static int prev_sync(const struct lm_mp4_track *tr, int i)
+{
+  if (!tr->sync || i < 0) return i;
+  int word = i / 32;
+  uint32_t bits = tr->sync[word] & (UINT32_MAX >> (31 - i % 32));
+  while (!bits) {
+    if (--word < 0) return -1;
+    bits = tr->sync[word];
+  }
+  return word * 32 + 31 - __builtin_clz(bits);
 }
 
 int lm_mp4_sync_sample_at(const struct lm_mp4 *m, int t, int64_t us)
 {
   const struct lm_mp4_track *tr = track_of(m, t);
   if (!tr || tr->ns <= 0) return 0;
-  if (tr->ordered_sync) {
-    int prev = pts_bound(tr, us, true) - 1;
+  if (tr->ordered_pts) {
+    int prev = prev_sync(tr, pts_bound(tr, us, true) - 1);
     return prev < 0 ? 0 : prev;
   }
   int best = 0;
@@ -3524,13 +3578,14 @@ bool lm_extractor_seek(struct lm_extractor *e, int64_t time, unsigned mode)
     if (!(e->selected & (1u << t))) continue;
     const struct lm_mp4_track *tr = &e->movie->t[t];
     int prev = -1, next = -1;
-    if (tr->ordered_sync) {
+    if (tr->ordered_pts) {
       int i = pts_bound(tr, time, false);
-      if (i < tr->ns) next = i;
-      prev = i < tr->ns && tr->s[i].pts_us == time ? i : i - 1;
-      /* For equal timestamps the extractor always selects the first. */
+      int after = next_sync(tr, i);
+      if (after < tr->ns) next = after;
+      prev = next >= 0 && tr->s[next].pts_us == time ? next : prev_sync(tr, i - 1);
+      /* For equal timestamps the extractor always selects the first sync frame. */
       if (prev > 0 && tr->s[prev - 1].pts_us == tr->s[prev].pts_us)
-        prev = pts_bound(tr, tr->s[prev].pts_us, false);
+        prev = next_sync(tr, pts_bound(tr, tr->s[prev].pts_us, false));
     } else {
       for (int i = next_sync(tr, 0); i < tr->ns; i = next_sync(tr, i + 1)) {
         int64_t pts = tr->s[i].pts_us;

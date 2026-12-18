@@ -26,20 +26,11 @@ static char temp_root[4096];
 static long temp_owner;
 static int temp_registered;
 
-char *luna_java_file_normalize(const char *path)
+static size_t append_path(char *out,size_t used,const char *path)
 {
-  if(!path) {
-    errno=EINVAL;
-    return NULL;
-  }
-  size_t n=strlen(path),used=0;
-  char *out=malloc(n+1);
-  if(!out)return NULL;
-  for(size_t i=0; i<n; ++i)
-    if(path[i]!='/' || !used || out[used-1]!='/')out[used++]=path[i];
-  if(used>1 && out[used-1]=='/')--used;
-  out[used]=0;
-  return out;
+  for(; *path; ++path)
+    if(*path!='/' || !used || out[used-1]!='/')out[used++]=*path;
+  return used;
 }
 
 char *luna_java_file_resolve(const char *parent,const char *child)
@@ -48,34 +39,34 @@ char *luna_java_file_resolve(const char *parent,const char *child)
     errno=EINVAL;
     return NULL;
   }
-  if(!parent)return luna_java_file_normalize(child);
-  char *p=luna_java_file_normalize(*parent ? parent : "/");
-  char *c=luna_java_file_normalize(child);
-  if(!p || !c) {
-    free(p);
-    free(c);
-    return NULL;
-  }
-  size_t pn=strlen(p),cn=strlen(c);
+  size_t pn=parent ? strlen(parent) : 0,cn=strlen(child);
   if(pn>SIZE_MAX-cn-2) {
-    free(p);
-    free(c);
     errno=ENOMEM;
     return NULL;
   }
-  char *out=malloc(pn+cn+2);
-  if(out) {
-    const char *tail=c[0]=='/' ? c+1 : c;
-    snprintf(out,pn+cn+2,"%s%s%s",p,*tail && p[pn-1]!='/' ? "/" : "",tail);
+  char *out=malloc(pn+cn+(parent ? 2 : 1));
+  if(!out)return NULL;
+
+  size_t used=0;
+  if(parent) {
+    used=append_path(out,0,parent);
+    /* An empty parent denotes the root. */
+    if(!used || out[used-1]!='/')out[used++]='/';
   }
-  free(p);
-  free(c);
+  used=append_path(out,used,child);
+  if(used>1 && out[used-1]=='/')--used;
+  out[used]=0;
   return out;
+}
+
+char *luna_java_file_normalize(const char *path)
+{
+  return luna_java_file_resolve(NULL,path);
 }
 
 /* Never follow a link out of our private namespace. Only this process's
  * mkdtemp directory is visited, never a glob of other Lunaria executions. */
-static void temp_remove(const char *path)
+static void temp_remove(char *path, size_t capacity)
 {
   luna_file_info info;
   if (luna_file_infoat(LUNA_AT_FDCWD, path, &info, LUNA_AT_NOFOLLOW)) return;
@@ -86,15 +77,25 @@ static void temp_remove(const char *path)
   (void)luna_file_chmodat(LUNA_AT_FDCWD, path, 0700, 0);
   luna_directory *dir = luna_directory_open(path);
   if (!dir) return;
+  const size_t base = strlen(path);
   luna_directory_entry *entry;
   while ((entry = luna_directory_read(dir))) {
     if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
-    size_t length = strlen(path) + strlen(entry->d_name) + 2;
-    char *child = malloc(length);
-    if (!child) continue;
-    snprintf(child, length, "%s/%s", path, entry->d_name);
-    temp_remove(child);
-    free(child);
+    /* Reuse the private root buffer throughout the walk. */
+    size_t name = strlen(entry->d_name);
+    if (base > SIZE_MAX - name - 2) continue;
+    size_t need = base + name + 2;
+    char *child = path;
+    if (need > capacity) {
+      child = malloc(need);
+      if (!child) continue;
+      memcpy(child, path, base);
+    }
+    child[base] = '/';
+    memcpy(child + base + 1, entry->d_name, name + 1);
+    temp_remove(child, child == path ? capacity : need);
+    if (child != path) free(child);
+    path[base] = 0;
   }
   luna_directory_close(dir);
   (void)luna_file_unlinkat(LUNA_AT_FDCWD, path, LUNA_AT_REMOVEDIR);
@@ -105,7 +106,7 @@ static void temp_finish(void)
   /* fork children inherit atexit handlers but do not own the parent's files. */
   if (temp_owner != (long)getpid()) return;
   pthread_mutex_lock(&temp_lock);
-  if (temp_root[0]) temp_remove(temp_root);
+  if (temp_root[0]) temp_remove(temp_root, sizeof temp_root);
   temp_root[0] = 0;
   pthread_mutex_unlock(&temp_lock);
 }
@@ -131,7 +132,7 @@ int luna_temp_path(char *path, size_t capacity, const char *name)
     temp_owner = (long)getpid();
     if (!temp_registered) {
       if (atexit(temp_finish)) {
-        temp_remove(temp_root);
+        temp_remove(temp_root, sizeof temp_root);
         temp_root[0] = 0;
         pthread_mutex_unlock(&temp_lock);
         errno = ENOMEM;
@@ -277,8 +278,8 @@ void luna_file_set_credentials(unsigned uid,unsigned gid,luna_file_inode_mapper 
 #define VERDICT_SLOTS 512
 #define VERDICT_TTL_NS 1000000000ull
 struct verdict {
-  uint64_t hash, expires, generation;
-  size_t length;
+  uint64_t expires, generation;
+  uint32_t hash, length;
   union {
     char path[160];
     char *long_path;
@@ -287,7 +288,7 @@ struct verdict {
 struct verdict_key {
   const char *path;
   size_t length;
-  uint64_t hash;
+  uint32_t hash;
 };
 static struct verdict verdicts[3][VERDICT_SLOTS];
 static void verdicts_changed(void) {
@@ -301,38 +302,47 @@ static uint64_t verdict_now(void)
   return (uint64_t)t.tv_sec*1000000000ull+(uint64_t)t.tv_nsec;
 }
 /* Carry the lookup hash and length through a miss to insertion. */
-static struct verdict_key verdict_key(const char *path)
+static struct verdict_key verdict_key(const char *path, size_t length)
 {
-  uint64_t h=1469598103934665603ull;
-  const char *p=path;
-  for (; *p; ++p) h=(h^(unsigned char)*p)*1099511628211ull;
-  return (struct verdict_key){path,(size_t)(p-path),h};
+  /* Keys are local to this process. Compare the full bytes on every hit. */
+  uint64_t h = length;
+  size_t i = 0;
+  for (; length - i >= 8; i += 8) {
+    uint64_t word;
+    memcpy(&word, path + i, sizeof word);
+    h = (h ^ word) * UINT64_C(0x9e3779b97f4a7c15);
+  }
+  for (; i < length; ++i) h = (h ^ (unsigned char)path[i]) * 1099511628211ull;
+  h ^= h >> 32;
+  h *= UINT64_C(0x9e3779b97f4a7c15);
+  return (struct verdict_key){path, length, (uint32_t)(h >> 32)};
 }
 static int verdict_known(int kind,struct verdict_key key)
 {
   const struct verdict *v=&verdicts[kind][key.hash%VERDICT_SLOTS];
   return v->hash==key.hash && v->generation==verdict_generation &&
          v->length==key.length && verdict_now()<v->expires &&
-         !memcmp(v->length<sizeof v->path ? v->path : v->long_path,key.path,key.length);
+         !memcmp(v->length<=sizeof v->path ? v->path : v->long_path,key.path,key.length);
 }
 static void verdict_remember(int kind,struct verdict_key key)
 {
   if (key.length>=SYM_PATH) return;
   struct verdict *v=&verdicts[kind][key.hash%VERDICT_SLOTS];
-  char *old=v->length<sizeof v->path ? NULL : v->long_path;
-  if (key.length<sizeof v->path) {
+  char *old=v->length<=sizeof v->path ? NULL : v->long_path;
+  char *dest=v->path;
+  if (key.length<=sizeof v->path) {
     free(old);
-    memcpy(v->path,key.path,key.length+1);
   } else {
     /* Allocation failure only skips caching. Preserve the caller's errno. */
     int saved=errno;
-    char *path=realloc(old,key.length+1);
+    dest=realloc(old,key.length);
     errno=saved;
-    if (!path) return;
-    v->long_path=path;
-    memcpy(path,key.path,key.length+1);
+    if (!dest) return;
+    v->long_path=dest;
   }
-  v->length=key.length;
+  /* A directory key can be a prefix ending just before a slash. */
+  memcpy(dest,key.path,key.length);
+  v->length=(uint32_t)key.length;
   v->hash=key.hash;
   v->generation=verdict_generation;
   v->expires=verdict_now()+VERDICT_TTL_NS;
@@ -387,7 +397,7 @@ static int sym_permission(const char *path,int mode,int directory)
   if (!inode_mapper) return 0;
   const int searchable=directory && mode==1;   /* the check made for every path component */
   if (!searchable) return sym_permission_uncached(path,mode,directory);
-  struct verdict_key key=verdict_key(path);
+  struct verdict_key key=verdict_key(path,strlen(path));
   if (verdict_known(0,key)) return 0;
   int r=sym_permission_uncached(path,mode,directory);
   if (!r) verdict_remember(0,key);
@@ -530,11 +540,11 @@ static int sym_dir_has_no_links(const char *path)
   if (verdict_dirty) return 0;
   const char *slash=strrchr(path,'/');
   if (!slash || slash==path || (size_t)(slash-path)>=SYM_PATH) return 0;
-  char dirpath[SYM_PATH];
-  memcpy(dirpath,path,(size_t)(slash-path));
-  dirpath[slash-path]=0;
-  struct verdict_key key=verdict_key(dirpath);
+  struct verdict_key key=verdict_key(path,(size_t)(slash-path));
   if (verdict_known(2,key)) return 1;
+  char dirpath[SYM_PATH];
+  memcpy(dirpath,path,key.length);
+  dirpath[key.length]=0;
   luna_directory *dir=luna_directory_open(dirpath);
   if (!dir) return 0;
   int complete=1,found=0;
@@ -559,7 +569,7 @@ static int sym_probe(const char *path,char *metadata,char *target)
 {
   luna_file_info info;
   /* Only a positive result supplies metadata and target. */
-  struct verdict_key key=verdict_key(path);
+  struct verdict_key key=verdict_key(path,strlen(path));
   if (verdict_known(1,key)) return 0;
   if (!luna_file_infoat(LUNA_AT_FDCWD,path,&info,LUNA_AT_NOFOLLOW)) {
     verdict_remember(1,key);

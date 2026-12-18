@@ -35,6 +35,8 @@
 #include <EGL/egl.h>
 
 #include "ios_host.h"
+#define IOS_PVRTC_DECODE
+#include "ios_metal.h"
 #include "ios_objc.h"
 
 
@@ -1010,8 +1012,6 @@ static void *buffer_pointer(uint32_t address, GLenum binding)
     return buffer ? (void *)(uintptr_t)address : address ? gp(address) : NULL;
 }
 
-extern int ios_pvrtc_decode(const uint8_t *, unsigned, unsigned, unsigned, unsigned, int, uint8_t *);
-
 static uint32_t guest_gl_string(GLenum name, const GLubyte *str)
 {
     static uint32_t strings[4];
@@ -1110,17 +1110,9 @@ static void guest_glCompressedTexImage2D(ios_reg *r)
         uint64_t bytes = 8ull * (w/width < 2 ? 2 : w/width) * (h/4 < 2 ? 2 : h/4);
         if (bytes == args[2] && (size_t)w <= SIZE_MAX/4/h && args[1] == 0) {
             int opaque = format < GL_COMPRESSED_RGBA_PVRTC_4BPPV1_IMG;
-            unsigned channels = opaque ? 3 : 4;
-            uint8_t *pixels = args[3] ? malloc((size_t)w*h*channels) : NULL;
-            if (!args[3] || (pixels && ios_pvrtc_decode(gp(args[3]), w, h, width, channels, opaque, pixels))) {
-                GLint alignment;
-                glGetIntegerv(GL_UNPACK_ALIGNMENT, &alignment);
-                glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-                GLenum base = opaque ? GL_RGB : GL_RGBA;
-                glTexImage2D(r[0], r[1], base, w, h, 0, base, GL_UNSIGNED_BYTE, pixels);
-                glPixelStorei(GL_UNPACK_ALIGNMENT, alignment);
-            }
-            free(pixels);
+            const uint8_t *data = args[3] ? gp(args[3]) : NULL;
+            if (!args[3] || data)
+                pvrtc_tex_image(r[0], r[1], w, h, width, opaque, data);
             return;
         }
     }

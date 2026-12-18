@@ -43,7 +43,6 @@ typedef struct {
 } Dl_info;
 #endif
 
-#include "trace.h"
 #include "linker_debug.h"
 
 #ifdef APKENV_DEBUG

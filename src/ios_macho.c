@@ -5789,9 +5789,8 @@ static bool ios_needs_fixups(const uint8_t *data, size_t length, uint64_t total)
 }
 
 /* Return an owned member, converting chained ARM64 fixups once. */
-static uint8_t *ios_read_member(struct zip *archive, const char *name, size_t *size)
+static uint8_t *ios_convert_member(uint8_t *file, size_t *size)
 {
-    uint8_t *file = luna_archive_read(archive, name, size);
     if (!file) goto invalid;
     size_t n = *size;
     if (!ios_needs_fixups(file, n, n)) return file;
@@ -6221,13 +6220,13 @@ static int ios_make_parents(char *path, size_t start)
     return 0;
 }
 
-static int ios_copy_asset(struct zip *archive, const char *name, FILE *out)
+static int ios_copy_asset(struct zip *archive, size_t index, FILE *out)
 {
-    int result = luna_archive_copy(archive, name, out, ios_needs_fixups);
+    int result = luna_archive_copy_at(archive, index, out, ios_needs_fixups);
     if (result != LUNA_ARCHIVE_BUFFER) return result;
 
     size_t size;
-    uint8_t *data = ios_read_member(archive, name, &size);
+    uint8_t *data = ios_convert_member(luna_archive_read_at(archive, index, &size), &size);
     if (!data) return -1;
     int failed = fwrite(data, 1, size, out) != size;
     free(data);
@@ -6249,7 +6248,7 @@ static int ios_host_unpack(struct zip *archive, const char *identifier,
     if (n < 0 || (size_t)n >= sizeof base) return -1;
     snprintf(marker, sizeof marker, "%s/.unpacked", base);
     if (access(marker, F_OK)) {
-        if (ios_make_parents(marker, 1)) return -1;
+        if (luna_archive_unique(archive) || ios_make_parents(marker, 1)) return -1;
         const char *previous = "";
         for (size_t i = 0; ; i++) {
             const char *name = luna_archive_name(archive, i);
@@ -6265,7 +6264,7 @@ static int ios_host_unpack(struct zip *archive, const char *identifier,
             FILE *f = fopen(path, "wb");
             if (!f) return -1;
             /* The launch image has already been checked and converted. */
-            int failed = strcmp(name, member) ? ios_copy_asset(archive, name, f)
+            int failed = strcmp(name, member) ? ios_copy_asset(archive, i, f)
                 : !image || fwrite(image, 1, image_size, f) != image_size;
             if (fclose(f) || failed) {
                 unlink(path);
@@ -14864,6 +14863,7 @@ int luna_ios_launch(const char *path)
     if (!archive) return EXIT_FAILURE;
     ios_init_standard_fds();
     const char *manifest = NULL;
+    size_t manifest_index = 0;
     for (size_t i = 0; ; i++) {
         const char *name = luna_archive_name(archive, i);
         if (!name) break;
@@ -14873,10 +14873,11 @@ int luna_ios_launch(const char *path)
             luna_streq(slash, "/Info.plist")) {
             if (manifest) { manifest = NULL; break; }
             manifest = name;
+            manifest_index = i;
         }
     }
     size_t size = 0;
-    unsigned char *data = manifest ? luna_archive_read(archive, manifest, &size) : NULL;
+    unsigned char *data = manifest ? luna_archive_read_at(archive, manifest_index, &size) : NULL;
     plist_t doc = NULL;
     if (data && size <= UINT32_MAX)
         plist_from_memory((const char *)data, (uint32_t)size, &doc, NULL);
@@ -14898,7 +14899,7 @@ int luna_ios_launch(const char *path)
         if (member) {
             memcpy(member, manifest, prefix);
             strcpy(member + prefix, (const char *)name);
-            data = ios_read_member(archive, member, &size);
+            data = ios_convert_member(luna_archive_read(archive, member, &size), &size);
             snprintf(ios_proc_comm, sizeof ios_proc_comm, "%s", name);
             uint32_t entry;
             size_t wide_size = 0;

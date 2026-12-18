@@ -39,9 +39,51 @@
 
 #include <stdio.h>
 
-#ifndef LINKER_DEBUG
-#error LINKER_DEBUG should be defined to either 1 or 0 in Android.mk
+#include <errno.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+
+#ifdef VERBOSE_FUNCTIONS
+#include <pthread.h>
+#include <stdarg.h>
+#include <stdio.h>
+
+/* One line per call, prefixed by the host thread that made it.  The lock is
+ * per translation unit: a line is formatted into a local buffer and written
+ * with one fprintf. */
+static inline void verbose_log(const char *fmt, ...)
+{
+  static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
+  char buf[1024];
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(buf, sizeof buf, fmt, ap);
+  va_end(ap);
+  pthread_mutex_lock(&mutex);
+  fprintf(stderr, "%lu: %s\n", (unsigned long)pthread_self(), buf);
+  pthread_mutex_unlock(&mutex);
+}
+#  define verbose verbose_log
+#else
+#  define verbose(...) ((void)0)
 #endif
+
+/* Identity passthrough — no mmap/asm trampolines in the default build. */
+static inline void *
+wrapper_create(const char *symbol, void *function)
+{
+  (void)symbol;
+  return function;
+}
+
+static inline void
+wrapper_set_cpp_demangler(void *function)
+{
+  (void)function;
+}
+
+#ifdef LINKER_DEBUG
 
 /* set LINKER_DEBUG_TO_LOG to 1 to send the logs to logcat,
  * or 0 to use stdout instead.
@@ -175,4 +217,5 @@ extern unsigned apkenv_bitmask[];
         DEBUG("\t\tphdr->p_align  = 0x%08x\n", (unsigned)((phdr)->p_align));  \
     } while (0)
 
+#endif /* LINKER_DEBUG */
 #endif /* _LINKER_DEBUG_H_ */

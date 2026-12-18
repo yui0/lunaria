@@ -13,13 +13,12 @@
  *
  * View state lives in the guest object itself, after the isa, so an app
  * subclass (whose ivars the runtime slides past the host class's size) and
- * the host agree on one object:
- *   +4 frame {x,y,w,h}  +20 superview  +24 layer  +28 scale  +32 subviews
- *   +36 hidden/flags    +40 tag
+ * the host agree on one object.
  */
 
 #define _GNU_SOURCE
 #include <stdint.h>
+#include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -345,8 +344,9 @@ static void str_compare_options(ios_reg *r)           /* compare:options: numeri
 struct view_state {
     double x, y, w, h, scale;
     ios_va superview, layer, subviews;
-    uint32_t flags, mask;
-    int autoresizes;
+    uint8_t flags, autoresizes;
+    uint32_t mask;
+    ios_va next_layout;
 };
 #define VS(v) ((struct view_state *)gp((v) + STATE_AT))
 #define VIEW_SIZE (STATE_AT + sizeof(struct view_state))
@@ -404,7 +404,20 @@ static void resize_axis(double old, double size, ios_va mask, double *pos, doubl
     if (mask & 1) *pos += delta * (total ? lengths[0] / total : 1.0 / count);
     if (mask & 2) *extent += delta * (total ? lengths[1] / total : 1.0 / count);
 }
-static void queue_layout(ios_va view);
+/* Circular FIFO: a queued view always has a successor, even when alone. */
+static ios_va layout_tail;
+static void queue_layout(ios_va view)
+{
+    if (!view) return;
+    struct view_state *s = VS(view);
+    if (s->next_layout) return;
+    if (layout_tail) {
+        struct view_state *tail = VS(layout_tail);
+        s->next_layout = tail->next_layout;
+        tail->next_layout = view;
+    } else s->next_layout = view;
+    layout_tail = ios_objc_retain(view);
+}
 
 static void resize_frame(ios_va view, double x, double y, double w, double h)
 {
@@ -736,18 +749,6 @@ static void layer_class_eagl(ios_reg *r) { r[0] = ios_objc_class("CAEAGLLayer");
 
 
 /* ---- layout: a view added to a visible window is laid out before the next frame ------------------------------- */
-static ios_va *layout_queue;
-static ios_va layout_count, layout_cap;
-static void queue_layout(ios_va view)
-{
-    if (!view) return;
-    for (ios_va i = 0; i < layout_count; i++) if (layout_queue[i] == view) return;
-    if (layout_count == layout_cap) {
-        layout_cap = layout_cap ? layout_cap * 2 : 16;
-        layout_queue = realloc(layout_queue, layout_cap * sizeof *layout_queue);
-    }
-    layout_queue[layout_count++] = ios_objc_retain(view);
-}
 static int attached_to_window(ios_va view)
 {
     for (int depth = 0; view && depth < 64; depth++) {
@@ -764,9 +765,13 @@ static void queue_tree(ios_va view)
 }
 static void run_layout(void)
 {
-    while (layout_count) {
-        ios_va view = layout_queue[0];
-        memmove(layout_queue, layout_queue + 1, --layout_count * sizeof *layout_queue);
+    while (layout_tail) {
+        struct view_state *tail = VS(layout_tail);
+        ios_va view = tail->next_layout;
+        struct view_state *s = VS(view);
+        if (view == layout_tail) layout_tail = 0;
+        else tail->next_layout = s->next_layout;
+        s->next_layout = 0;  /* A callback may enqueue the same view again. */
         if (attached_to_window(view)) defer_send(view, "layoutSubviews", 0, 0);
         ios_objc_release(NULL, view);
     }
@@ -888,8 +893,7 @@ static ios_va bundle_value(plist_t value)
     case PLIST_REAL: {
         double number;
         plist_get_real_val(value, &number);
-        ios_va bits[2]; memcpy(bits, &number, sizeof bits);
-        return ios_objc_send(ios_objc_class("NSNumber"), "numberWithDouble:", bits[0], bits[1], 0);
+        return ns_number_double(number);
     }
     case PLIST_DATA: {
         uint64_t length;
@@ -1702,7 +1706,8 @@ static void cg_image_create(ios_reg *r)
         r[0] = 0; return;
     }
     if (getenv("LUNARIA_TRACE_IOS_DRAW"))
-        fprintf(stderr, "[cg] image %ux%u, component %u pixel %u stride %u bitmap %#x\n",
+        fprintf(stderr, "[cg] image %" PRIu64 "x%" PRIu64 ", component %" PRIu64 " pixel %" PRIu64
+                        " stride %" PRIu64 " bitmap %#" PRIx64 "\n",
                 r[0], r[1], r[2], r[3], stride, bitmap);
     ios_va obj = ios_objc_new_object(ios_objc_class("CGImage"), 0);
     if (obj) {
@@ -2040,7 +2045,7 @@ static void dispatch_pointers(void)
     float x, y;
     int fw = 0, fh = 0;
     while (arm_exec_touch_poll(&action, &x, &y) || scripted_pointer(&action, &x, &y)) {
-        if (getenv("LUNARIA_TRACE_IOS_TOUCH")) fprintf(stderr,"[touch] action=%d x=%g y=%g window=%#x\n",action,x,y,the_window);
+        if (getenv("LUNARIA_TRACE_IOS_TOUCH")) fprintf(stderr,"[touch] action=%d x=%g y=%g window=%#" PRIx64 "\n",action,x,y,the_window);
         if (!the_window) continue;
         arm_exec_host_fb_size(&fw, &fh);
         float px = fw ? x * SCREEN_W / (float)fw : x, py = fh ? y * SCREEN_H / (float)fh : y;
@@ -2343,7 +2348,6 @@ static void connection_dealloc(ios_reg *r)
     ios_objc_release(NULL,c->request); ios_objc_release(NULL,c->delegate);
     ios_free(r[0]-8);
 }
-extern ios_va ns_date(double seconds);
 static void fm_attributes(ios_reg *r)             /* -attributesOfItemAtPath:error: */
 {
     char *path=ns_utf8(r[2]), host[2048];

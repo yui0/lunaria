@@ -45,16 +45,6 @@
  * lookbehind; this is the bound, in code points. */
 #define RX_LOOKBEHIND_MAX 1000
 
-/* strdup() is POSIX, not C11, and this file is compiled with -std=c11 in the
- * standalone test build as well as inside the VM. */
-static char *rx_strdup(const char *s)
-{
-  size_t n = strlen(s) + 1;
-  char *p = malloc(n);
-  if (p) memcpy(p, s, n);
-  return p;
-}
-
 /* ------------------------------------------------------------------ UTF-8 */
 
 /* Decode the code point at *i, advancing it.  A byte that is not part of a
@@ -158,6 +148,7 @@ struct rx_range {
 };
 
 struct rx_cls {
+  struct rx_cls *next;
   struct rx_range *r;
   int n, cap;
   unsigned char negate;
@@ -486,12 +477,15 @@ struct rx_node {
   unsigned char op, quant, negate;
   unsigned char icase, dotall, multiline, unixlines;
   int min, max;                 /* max < 0: unbounded */
-  uint32_t ch;                  /* OP_CHAR */
-  struct rx_cls *cls;           /* OP_CLASS */
-  struct rx_node **alts;        /* OP_GROUP / OP_ATOMIC / lookaround */
-  int nalts;
-  int group;                    /* >0: capturing index */
-  int ref;                      /* OP_BACKREF */
+  union {
+    uint32_t ch;                /* OP_CHAR */
+    struct rx_cls *cls;         /* OP_CLASS */
+    int ref;                    /* OP_BACKREF */
+    struct {                    /* groups and lookaround */
+      struct rx_node **alts;
+      int nalts, group;
+    };
+  };
   struct rx_node *next;
 };
 
@@ -500,40 +494,41 @@ struct rx_name {
   int idx;
 };
 
+/* Nodes never move once linked. Grow in small blocks, capping unused space
+ * for long patterns without allocating a pointer per node. */
+struct rx_block {
+  struct rx_block *next;
+  unsigned used, capacity;
+  struct rx_node nodes[];
+};
+
 struct rx {
   struct rx_node **alts;
   int nalts;
   int ngroups;
   int flags;
-  char *src;
+  struct rx_cache_ent *cache;
   struct rx_name *names;
   int nnames;
-  /* Everything the parser allocated, so rx_free() is a walk of two arrays
-   * instead of a tree traversal that has to agree with the parser about
-   * ownership. */
-  struct rx_node **pool;
-  int npool, poolcap;
-  struct rx_cls **clspool;
-  int ncls, clscap;
+  struct rx_block *blocks;
+  struct rx_cls *classes;
   struct rx_node ***altpool;
   int naltp, altpcap;
+  char src[];
 };
 
 static struct rx_node *node_new(struct rx *re, int op)
 {
-  struct rx_node *n = calloc(1, sizeof *n);
-  if (!n) return NULL;
-  if (re->npool == re->poolcap) {
-    int cap = re->poolcap ? re->poolcap * 2 : 32;
-    struct rx_node **p = realloc(re->pool, (size_t)cap * sizeof *p);
-    if (!p) {
-      free(n);
-      return NULL;
-    }
-    re->pool = p;
-    re->poolcap = cap;
+  struct rx_block *b = re->blocks;
+  if (!b || b->used == b->capacity) {
+    unsigned cap = !b ? 4 : b->capacity < 64 ? b->capacity * 2 : 64;
+    b = calloc(1, sizeof *b + cap * sizeof *b->nodes);
+    if (!b) return NULL;
+    b->capacity = cap;
+    b->next = re->blocks;
+    re->blocks = b;
   }
-  re->pool[re->npool++] = n;
+  struct rx_node *n = &b->nodes[b->used++];
   n->op = (unsigned char)op;
   n->min = n->max = 1;
   n->quant = Q_GREEDY;
@@ -544,17 +539,8 @@ static struct rx_cls *cls_new(struct rx *re)
 {
   struct rx_cls *c = calloc(1, sizeof *c);
   if (!c) return NULL;
-  if (re->ncls == re->clscap) {
-    int cap = re->clscap ? re->clscap * 2 : 16;
-    struct rx_cls **p = realloc(re->clspool, (size_t)cap * sizeof *p);
-    if (!p) {
-      free(c);
-      return NULL;
-    }
-    re->clspool = p;
-    re->clscap = cap;
-  }
-  re->clspool[re->ncls++] = c;
+  c->next = re->classes;
+  re->classes = c;
   return c;
 }
 
@@ -574,18 +560,21 @@ static bool alts_track(struct rx *re, struct rx_node **a)
 void rx_free(struct rx *re)
 {
   if (!re) return;
-  for (int i = 0; i < re->npool; ++i) free(re->pool[i]);
-  for (int i = 0; i < re->ncls; ++i) {
-    free(re->clspool[i]->r);
-    free(re->clspool[i]);
+  while (re->blocks) {
+    struct rx_block *b = re->blocks;
+    re->blocks = b->next;
+    free(b);
+  }
+  while (re->classes) {
+    struct rx_cls *c = re->classes;
+    re->classes = c->next;
+    free(c->r);
+    free(c);
   }
   for (int i = 0; i < re->naltp; ++i) free(re->altpool[i]);
   for (int i = 0; i < re->nnames; ++i) free(re->names[i].name);
-  free(re->pool);
-  free(re->clspool);
   free(re->altpool);
   free(re->names);
-  free(re->src);
   free(re);
 }
 
@@ -605,7 +594,7 @@ static void fail(struct rxp *ps, const char *what)
   if (ps->failed) return;
   ps->failed = true;
   snprintf(ps->err, sizeof ps->err, "%s near index %d",
-           what, (int)(ps->p - (ps->re->src ? ps->re->src : ps->p)));
+           what, (int)(ps->p - ps->re->src));
 }
 
 static bool at_end(const struct rxp *ps) {
@@ -1514,14 +1503,12 @@ struct rx *rx_compile(const char *pattern, int flags, char **err)
   if (err) *err = NULL;
   if (!pattern) pattern = "";
 
-  struct rx *re = calloc(1, sizeof *re);
+  size_t len = strlen(pattern);
+  if (len >= SIZE_MAX - sizeof(struct rx)) return NULL;
+  struct rx *re = calloc(1, sizeof *re + len + 1);
   if (!re) return NULL;
-  re->src = rx_strdup(pattern);
+  memcpy(re->src, pattern, len + 1);
   re->flags = flags;
-  if (!re->src) {
-    rx_free(re);
-    return NULL;
-  }
 
   if (flags & RX_LITERAL) {
     /* Pattern.LITERAL: the whole string is one literal run. */
@@ -1532,7 +1519,7 @@ struct rx *rx_compile(const char *pattern, int flags, char **err)
       return NULL;
     }
     struct rx_node *head = NULL, *last = NULL;
-    size_t len = strlen(pattern), i = 0;
+    size_t i = 0;
     while (i < len) {
       uint32_t cp = rx_u8(pattern, len, &i);
       struct rx_node *n = node_new(re, OP_CHAR);
@@ -1554,7 +1541,7 @@ struct rx *rx_compile(const char *pattern, int flags, char **err)
 
   struct rxp ps = { 0 };
   ps.p = re->src;
-  ps.e = re->src + strlen(re->src);
+  ps.e = re->src + len;
   ps.re = re;
   ps.flags = flags;
 
@@ -1994,16 +1981,12 @@ bool rx_search(const struct rx *re, const char *text, size_t len, size_t from,
  * Entries are reference counted so an eviction can never free a pattern a
  * matcher is still walking: rx_cached() hands out a reference, the caller
  * gives it back with rx_cached_release(), and only an entry at zero can be
- * evicted.  A pattern the table had no room for is released by the same call —
- * release frees whatever it cannot find in the table — so callers do not have
- * to know whether their pattern was cached. */
+ * evicted. The slot remains stable until the last reference is released. */
 
 #define RX_CACHE_MAX 128
 
 static pthread_mutex_t g_cache_mu = PTHREAD_MUTEX_INITIALIZER;
 static struct rx_cache_ent {
-  char *pat;
-  int flags;
   struct rx *re;
   unsigned long used;
   int refs;
@@ -2011,41 +1994,44 @@ static struct rx_cache_ent {
 static int g_cache_n;
 static unsigned long g_cache_clock;
 
+/* Caller holds g_cache_mu. Repeated String.matches calls hit the first probe. */
+static int g_recent;
+static struct rx *cache_find(const char *pattern, int flags)
+{
+  int i = g_recent;
+  for (int left = g_cache_n; left; --left) {
+    struct rx_cache_ent *entry = &g_cache[i];
+    if (entry->re->flags == flags && !strcmp(entry->re->src, pattern)) {
+      g_recent = i;
+      entry->used = ++g_cache_clock;
+      ++entry->refs;
+      return entry->re;
+    }
+    if (++i == g_cache_n) i = 0;
+  }
+  return NULL;
+}
+
 const struct rx *rx_cached(const char *pattern, int flags, char **err)
 {
   if (err) *err = NULL;
   if (!pattern) return NULL;
 
   pthread_mutex_lock(&g_cache_mu);
-  for (int i = 0; i < g_cache_n; ++i) {
-    if (g_cache[i].flags == flags && !strcmp(g_cache[i].pat, pattern)) {
-      g_cache[i].used = ++g_cache_clock;
-      ++g_cache[i].refs;
-      struct rx *hit = g_cache[i].re;
-      pthread_mutex_unlock(&g_cache_mu);
-      return hit;
-    }
-  }
+  struct rx *hit = cache_find(pattern, flags);
   pthread_mutex_unlock(&g_cache_mu);
+  if (hit) return hit;
 
   struct rx *re = rx_compile(pattern, flags, err);
   if (!re) return NULL;
 
-  char *key = rx_strdup(pattern);
-  if (!key) return re;                 /* uncached; release() will free it */
-
   pthread_mutex_lock(&g_cache_mu);
   /* Another thread may have compiled the same pattern meanwhile. */
-  for (int i = 0; i < g_cache_n; ++i) {
-    if (g_cache[i].flags == flags && !strcmp(g_cache[i].pat, pattern)) {
-      g_cache[i].used = ++g_cache_clock;
-      ++g_cache[i].refs;
-      struct rx *hit = g_cache[i].re;
-      pthread_mutex_unlock(&g_cache_mu);
-      free(key);
-      rx_free(re);
-      return hit;
-    }
+  hit = cache_find(pattern, flags);
+  if (hit) {
+    pthread_mutex_unlock(&g_cache_mu);
+    rx_free(re);
+    return hit;
   }
   int slot = -1;
   if (g_cache_n < RX_CACHE_MAX) {
@@ -2055,36 +2041,27 @@ const struct rx *rx_cached(const char *pattern, int flags, char **err)
       if (g_cache[i].refs) continue;
       if (slot < 0 || g_cache[i].used < g_cache[slot].used) slot = i;
     }
-    if (slot >= 0) {
-      free(g_cache[slot].pat);
-      rx_free(g_cache[slot].re);
-    }
   }
-  if (slot < 0) {                      /* every entry is in use right now */
-    pthread_mutex_unlock(&g_cache_mu);
-    free(key);
-    return re;                        /* uncached; release() will free it */
+  struct rx *evicted = NULL;
+  if (slot >= 0) {
+    evicted = g_cache[slot].re;
+    re->cache = &g_cache[slot];
+    g_cache[slot] = (struct rx_cache_ent){re, ++g_cache_clock, 1};
+    g_recent = slot;
   }
-  g_cache[slot].pat = key;
-  g_cache[slot].flags = flags;
-  g_cache[slot].re = re;
-  g_cache[slot].used = ++g_cache_clock;
-  g_cache[slot].refs = 1;
   pthread_mutex_unlock(&g_cache_mu);
+  rx_free(evicted);
   return re;
 }
 
 void rx_cached_release(const struct rx *re)
 {
   if (!re) return;
-  pthread_mutex_lock(&g_cache_mu);
-  for (int i = 0; i < g_cache_n; ++i) {
-    if (g_cache[i].re == re) {
-      if (g_cache[i].refs > 0) --g_cache[i].refs;
-      pthread_mutex_unlock(&g_cache_mu);
-      return;
-    }
+  if (!re->cache) {
+    rx_free((struct rx *)re);  /* All slots were in use. */
+    return;
   }
+  pthread_mutex_lock(&g_cache_mu);
+  --re->cache->refs;
   pthread_mutex_unlock(&g_cache_mu);
-  rx_free((struct rx *)re);            /* it never made it into the table */
 }

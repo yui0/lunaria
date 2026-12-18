@@ -5540,49 +5540,6 @@ static const struct rt_method rt_gap_socket_address[] = {
   M("<init>", "()V", empty_void), M_END,                       /* SocketAddress() has an empty body */
 };
 
-/* ---- PackageManager.PackageInfoFlags / PackageInstaller --------------------------------------------------------- */
-static const struct rt_field rt_pm_flags_fields[] = { { "value", "J" }, F_END };
-static bool x_pm_flags(struct dvm *vm, dvm_ref self, const union dvm_value *args, int nargs, union dvm_value *out)
-{
-  (void)nargs;
-  if (builtin_is("getValue")) return (dvm_get_field)(vm, self, "value", "J", out);
-  dvm_ref f = dvm_new_object(vm, dvm_find_class(vm, "android/content/pm/PackageManager$PackageInfoFlags"));
-  if (!f) return false;
-  (void)(dvm_set_field)(vm, f, "value", "J", ARG(0));
-  RETL(f);
-}
-static const struct rt_method rt_pm_flags[] = {
-  SM("of", "(J)Landroid/content/pm/PackageManager$PackageInfoFlags;", x_pm_flags), M("getValue", "()J", x_pm_flags), M_END,
-};
-/* PackageManager.ApplicationInfoFlags (API 33): Scandit's loader builds one
- * with of(...) in a ContentProvider.onCreate; with the class missing the
- * FindClass fails with NoClassDefFoundError and the provider (and with it
- * the app's Application.onCreate) dies before any activity runs.  Apps
- * compiled against newer stubs call of(long)/getFlags()J, older ones
- * of(int)/getFlags()I; the stored value is the same either way. */
-static bool x_pm_app_flags(struct dvm *vm, dvm_ref self, const union dvm_value *args, int nargs, union dvm_value *out)
-{
-  (void)nargs;
-  if (!builtin_is("of")) {
-    union dvm_value v = { 0 };
-    if (!(dvm_get_field)(vm, self, "value", "J", &v)) return false;
-    RETJ(v.j);
-  }
-  dvm_ref f = dvm_new_object(vm, dvm_find_class(vm, "android/content/pm/PackageManager$ApplicationInfoFlags"));
-  if (!f) return false;
-  const char *sig = dvm__builtin_method()->sig;
-  union dvm_value v = { .j = sig && sig[1] == 'I' ? (int64_t)ARG(0).i : ARG(0).j };
-  (void)(dvm_set_field)(vm, f, "value", "J", v);
-  RETL(f);
-}
-static const struct rt_method rt_pm_app_flags[] = {
-  SM("of", "(I)Landroid/content/pm/PackageManager$ApplicationInfoFlags;", x_pm_app_flags),
-  SM("of", "(J)Landroid/content/pm/PackageManager$ApplicationInfoFlags;", x_pm_app_flags),
-  M("getFlags", "()I", x_pm_app_flags),
-  M("getFlags", "()J", x_pm_app_flags),
-  M("getValue", "()J", x_pm_app_flags),
-  M_END,
-};
 /* ---- java.io.PipedInputStream / PipedOutputStream --------------------------------------------------------------- */
 /* A bounded ring buffer between a reader thread and a writer thread; either side blocks, as Java's does. */
 static const struct rt_field rt_piped_in_fields[] = {

@@ -30,54 +30,13 @@
 #include <GLES2/gl2ext.h>
 
 #include "ios_host.h"
+#define LUNA_GL_SNAPSHOT
+#include "luna_boot.h"
 
 /* Write a GLES framebuffer as a top-down binary RGB PPM. */
 int ios_gles_snapshot_ppm(const char *path, int w, int h, GLuint fbo)
 {
-    enum { STRIP = 64 };
-    if (w <= 0 || h <= 0 || (size_t)w > SIZE_MAX / 4 / STRIP) return -1;
-    size_t stride = (size_t)w * 4;
-    uint8_t *pixels = calloc(h < STRIP ? h : STRIP, stride);
-    if (!pixels) return -1;
-    FILE *file = fopen(path, "wb");
-    if (!file) { free(pixels); return -1; }
-
-    /* Guest row strides, skips and buffer bindings must not affect host memory. */
-    const GLenum pack[] = {GL_PACK_ALIGNMENT, GL_PACK_ROW_LENGTH, GL_PACK_SKIP_ROWS, GL_PACK_SKIP_PIXELS};
-    GLint saved[4], read_fbo, buffer, source;
-    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read_fbo);
-    glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &buffer);
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
-    glGetIntegerv(GL_READ_BUFFER, &source);
-    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
-    for (int i = 0; i < 4; ++i) {
-        glGetIntegerv(pack[i], &saved[i]);
-        glPixelStorei(pack[i], i == 0 ? 4 : 0);
-    }
-
-    int ok = source != GL_NONE && glCheckFramebufferStatus(GL_READ_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE &&
-             fprintf(file, "P6\n%d %d\n255\n", w, h) > 0;
-    while (ok && h) {
-        int rows = h < STRIP ? h : STRIP;
-        h -= rows;
-        glReadPixels(0, h, w, rows, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
-        while (ok && rows) {
-            uint8_t *row = pixels + --rows * stride;
-            /* Compact RGBA to RGB in place. The write cursor never overtakes the read cursor. */
-            uint8_t *dst = row;
-            for (const uint8_t *src = row; src < row + stride; src += 4) {
-                *dst++ = src[0];
-                *dst++ = src[1];
-                *dst++ = src[2];
-            }
-            ok = fwrite(row, 3, w, file) == (size_t)w;
-        }
-    }
-    for (int i = 0; i < 4; ++i) glPixelStorei(pack[i], saved[i]);
-    glBindBuffer(GL_PIXEL_PACK_BUFFER, (GLuint)buffer);
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)read_fbo);
-    free(pixels);
-    return fclose(file) == 0 && ok ? 0 : -1;
+    return snapshot_framebuffer(path, w, h, fbo, false) ? 0 : -1;
 }
 
 extern int arm_exec_host_egl_init(void);
@@ -89,7 +48,7 @@ extern void luna_touch_test_tick(int frame_count);
 
 /* A signature: the result's letter, then the argument's: v void, i 32-bit integer, b boolean, p pointer or 64-bit
  * integer, f float. */
-struct gl_entry { const char *name, *sig; void *host; int resolved; };
+struct gl_entry { const char *symbol, *sig; void *host; int resolved; };
 static struct gl_entry gl_entries[] = {
 #include "ios_gles_table.h"
 };
@@ -97,7 +56,7 @@ static struct gl_entry gl_entries[] = {
 
 static int entry_compare(const void *key, const void *entry)
 {
-    return strcmp(key, ((const struct gl_entry *)entry)->name);
+    return strcmp(key, ((const struct gl_entry *)entry)->symbol + 1);
 }
 static struct gl_entry *entry_named(const char *name)
 {
@@ -109,16 +68,17 @@ static struct gl_entry *entry_named(const char *name)
 static void *host_function(const struct gl_entry *e)
 {
     static const char *const vendors[] = { "OES", "EXT", "ANGLE", "KHR", "NV", "IMG", "APPLE", "QCOM", "ARM", "MESA" };
-    size_t n = strlen(e->name);
+    const char *name = e->symbol + 1;
+    size_t n = strlen(name);
     for (unsigned i = 0; i < sizeof vendors / sizeof *vendors; i++) {
         size_t v = strlen(vendors[i]);
         char core[128];
-        if (n <= v + 2 || strcmp(e->name + n - v, vendors[i]) || n - v >= sizeof core) continue;
-        memcpy(core, e->name, n - v);
+        if (n <= v + 2 || strcmp(name + n - v, vendors[i]) || n - v >= sizeof core) continue;
+        memcpy(core, name, n - v);
         core[n - v] = 0;
         if (entry_named(core)) return (void *)eglGetProcAddress(core);
     }
-    return (void *)eglGetProcAddress(e->name);
+    return (void *)eglGetProcAddress(name);
 }
 
 /* Darwin packs an argument that does not fit the registers at its own alignment on the stack. */
@@ -270,32 +230,15 @@ static void gl_framebuffer_texture_multisample(ios_reg *r)
 }
 static void gl_nothing(ios_reg *r) { (void)r; }
 
-static void (*special_function(const char *name))(ios_reg *)
-{
-    static const struct { const char *name; void (*fn)(ios_reg *); } specials[] = {
-        { "glGetString", gl_get_string }, { "glGetStringi", gl_get_stringi },
-        { "glBindFramebuffer", gl_bind_framebuffer }, { "glGetIntegerv", gl_get_integerv },
-        { "glDrawBuffers", gl_draw_buffers }, { "glDrawBuffersEXT", gl_draw_buffers }, { "glReadBuffer", gl_read_buffer },
-        { "glFramebufferTexture2DMultisampleEXT", gl_framebuffer_texture_multisample },
-        { "glFramebufferTexture2DMultisampleIMG", gl_framebuffer_texture_multisample },
-        { "glDiscardFramebufferEXT", gl_nothing },
-    };
-    for (unsigned i = 0; i < sizeof specials / sizeof *specials; i++)
-        if (!strcmp(specials[i].name, name)) return specials[i].fn;
-    return NULL;
-}
-
-/* One handler serves every OpenGL ES import; the stub it was entered through says which. */
+/* One handler serves the remaining OpenGL ES imports; the stub it was entered through says which. */
 static void gl_dispatch(ios_reg *r)
 {
     const char *symbol = ios_host_stub_symbol();
     struct gl_entry *e = entry_named(symbol + 1);
     if (!e) { fprintf(stderr, "[gles] %s is not an OpenGL ES entry point\n", symbol); r[0] = 0; return; }
-    void (*special)(ios_reg *) = special_function(e->name);
-    if (special) { special(r); return; }
     if (!e->resolved) { e->host = host_function(e); e->resolved = 1; }
     if (!e->host) {
-        fprintf(stderr, "[gles] the host has no %s\n", e->name);
+        fprintf(stderr, "[gles] the host has no %s\n", symbol + 1);
         r[0] = 0;
         return;
     }
@@ -449,22 +392,32 @@ int ios_gles_owns(const char *symbol)
 
 void ios_gles_init(void)
 {
-    size_t count = GL_ENTRY_COUNT + sizeof egl_functions / sizeof *egl_functions, n = 0;
-    const char **names = malloc(count * sizeof *names);
-    ios_host_fn_t *fns = malloc(count * sizeof *fns);
-    if (!names || !fns) return;
+    static const struct { const char *name; void (*fn)(ios_reg *); } specials[] = {
+        { "glGetString", gl_get_string }, { "glGetStringi", gl_get_stringi },
+        { "glBindFramebuffer", gl_bind_framebuffer }, { "glGetIntegerv", gl_get_integerv },
+        { "glDrawBuffers", gl_draw_buffers }, { "glDrawBuffersEXT", gl_draw_buffers }, { "glReadBuffer", gl_read_buffer },
+        { "glFramebufferTexture2DMultisampleEXT", gl_framebuffer_texture_multisample },
+        { "glFramebufferTexture2DMultisampleIMG", gl_framebuffer_texture_multisample },
+        { "glDiscardFramebufferEXT", gl_nothing },
+    };
+    enum { count = GL_ENTRY_COUNT + sizeof egl_functions / sizeof *egl_functions };
+    struct registration {
+        const char *names[count];
+        ios_host_fn_t fns[count];
+    } *reg = malloc(sizeof *reg);
+    if (!reg) return;
     for (size_t i = 0; i < GL_ENTRY_COUNT; i++) {
-        char *symbol = malloc(strlen(gl_entries[i].name) + 2);
-        if (!symbol) return;
-        sprintf(symbol, "_%s", gl_entries[i].name);
-        names[n] = symbol;
-        fns[n++] = gl_dispatch;
+        reg->names[i] = gl_entries[i].symbol;
+        reg->fns[i] = gl_dispatch;
     }
-    for (unsigned i = 0; i < sizeof egl_functions / sizeof *egl_functions; i++) {
-        names[n] = egl_functions[i].name;
-        fns[n++] = egl_functions[i].fn;
+    for (size_t i = 0; i < sizeof specials / sizeof *specials; i++) {
+        struct gl_entry *entry = entry_named(specials[i].name);
+        if (entry) reg->fns[entry - gl_entries] = specials[i].fn;
     }
-    ios_host_add_functions(names, fns, n);
-    free(names);
-    free(fns);
+    for (size_t i = GL_ENTRY_COUNT; i < count; i++) {
+        reg->names[i] = egl_functions[i - GL_ENTRY_COUNT].name;
+        reg->fns[i] = egl_functions[i - GL_ENTRY_COUNT].fn;
+    }
+    ios_host_add_functions(reg->names, reg->fns, count);
+    free(reg);
 }

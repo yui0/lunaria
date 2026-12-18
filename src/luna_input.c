@@ -290,32 +290,54 @@ void luna_input_set_clock(long long (*now_ms)(void)) {
   clock_fn = now_ms;
 }
 
-static int queue_put(luna_keymap *m, long long at, int id, int action, float x, float y, int macro)
+/* pending counts contacts, so a cursor with work left always reaches a tap. */
+static void macro_skip_waits(luna_macro_cursor *c, const luna_macro *mc)
 {
-  m->queue[m->nqueue++] = (luna_timed) {
-    at, id, action, macro, x, y
-  };
-  return 1;
+  while (!mc->steps[c->step].npoints)
+    c->at_ms += mc->steps[c->step++].wait_ms;
 }
-/* Lays a macro's whole timeline down at once; nothing is queued unless it fits. */
+
 static void macro_start(luna_keymap *m, int index, long long now)
 {
   luna_macro *mc = &m->macros[index];
   int need = 0;
   for (int i = 0; i < mc->nsteps; ++i) need += 2 * mc->steps[i].npoints;
   if (!need || m->nqueue + need > LUNA_TIMED_MAX) return;
-  long long t = now;
-  for (int i = 0; i < mc->nsteps; ++i) {
-    const luna_macro_step *st = &mc->steps[i];
-    if (!st->npoints) {
-      t += st->wait_ms;
-      continue;
-    }
-    for (int p = 0; p < st->npoints; ++p) queue_put(m, t, mc->id + p, 0, st->x[p], st->y[p], index);
-    t += st->hold_ms;
-    for (int p = st->npoints - 1; p >= 0; --p) queue_put(m, t, mc->id + p, 1, st->x[p], st->y[p], index);
-  }
   mc->pending = need;
+  m->nqueue += need;
+  luna_macro_cursor *c = &m->active[m->active_count++];
+  *c = (luna_macro_cursor){ .at_ms = now, .macro = index };
+  macro_skip_waits(c, mc);
+}
+
+static void macro_tick(luna_keymap *m, long long now, float w, float h, luna_keymap_emit emit, void *ctx)
+{
+  while (m->active_count) {
+    int best = 0;
+    for (int i = 1; i < m->active_count; ++i)
+      if (m->active[i].at_ms < m->active[best].at_ms) best = i;
+    luna_macro_cursor *c = &m->active[best];
+    if (c->at_ms > now) break;
+    luna_macro *mc = &m->macros[c->macro];
+    const luna_macro_step *st = &mc->steps[c->step];
+    /* Press in declaration order, release in reverse. */
+    int up = c->offset >= st->npoints;
+    int p = up ? 2 * st->npoints - 1 - c->offset : c->offset;
+    if (up) mc->down &= ~(1u << p);
+    else mc->down |= 1u << p;
+    --m->nqueue;
+    if (!--mc->pending) {
+      --m->active_count;
+      memmove(c, c + 1, (m->active_count - best) * sizeof *c);
+    } else if (++c->offset == st->npoints) {
+      c->at_ms += st->hold_ms;
+    } else if (c->offset == 2 * st->npoints) {
+      c->offset = 0;
+      ++c->step;
+      macro_skip_waits(c, mc);
+    }
+    emit(ctx, mc->id + p, up, st->x[p] * w, st->y[p] * h);
+  }
 }
 static void stick_event(luna_keymap *m, float w, float h, luna_keymap_emit emit, void *ctx)
 {
@@ -410,7 +432,7 @@ void luna_keymap_release(luna_keymap *m, float w, float h, luna_keymap_emit emit
     mc->held = 0;
     mc->pending = 0;
   }
-  m->nqueue = 0;
+  m->active_count = m->nqueue = 0;
 }
 
 
@@ -596,20 +618,7 @@ void luna_input_tick(luna_keymap *m, float w, float h, luna_keymap_emit emit, vo
         b->phase = 1;
       }
     }
-    for (;;) {
-      int best = -1;
-      for (int i = 0; i < m->nqueue; ++i)
-        if (m->queue[i].at_ms <= now && (best < 0 || m->queue[i].at_ms < m->queue[best].at_ms)) best = i;
-      if (best < 0) break;
-      luna_timed e = m->queue[best];
-      memmove(&m->queue[best], &m->queue[best + 1], (size_t)(--m->nqueue - best) * sizeof e);
-      luna_macro *mc = &m->macros[e.macro];
-      unsigned bit = 1u << (e.id - mc->id);
-      if (e.action == 0) mc->down |= bit;
-      else mc->down &= ~bit;
-      --mc->pending;
-      emit(ctx, e.id, e.action, e.x * w, e.y * h);
-    }
+    macro_tick(m, now, w, h, emit, ctx);
     for (int i = 0; i < m->nmacros; ++i)
       if (m->macros[i].loop && m->macros[i].held && !m->macros[i].pending) macro_start(m, i, now);
   }

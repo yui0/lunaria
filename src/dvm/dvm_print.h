@@ -349,3 +349,276 @@ static const struct rt_method rt_printstream[]={
 };
 #undef PS_PRINT_PAIR
 static const char *const rt_printstream_ifaces[]={"Ljava/lang/Appendable;","Ljava/io/Closeable;",NULL};
+
+/* --- java.io.PrintWriter ------------------------------------------------- */
+
+/* Characters go to the Writer or OutputStream it was built on, through that
+ * object's own write — a StringWriter collects them, a FileWriter writes a
+ * file, an app's Writer does whatever it does.  print* never throw; a failed
+ * write sets the flag checkError() reports. */
+static const struct rt_field rt_print_writer_fields[] = {
+  { "target", "Ljava/lang/Object;" }, { "autoFlush", "Z" },
+  { "error", "Z" }, F_END
+};
+
+static bool pw_init(struct dvm *vm, dvm_ref self,
+                    const union dvm_value *args, int nargs,
+                    union dvm_value *out)
+{
+  (void)out;
+  if (!ARG(0).l) {
+    dvm__throw(vm, "java/lang/NullPointerException", "out");
+    return false;
+  }
+  const char *sig = builtin_sig();
+  union dvm_value t = ARG(0);
+  if (sig && !strncmp(sig, "(Ljava/lang/String;", 19)) {   /* file name */
+    struct dvm_class *fc = dvm__class_by_desc(vm, "Ljava/io/FileOutputStream;");
+    struct dvm_method *ctor = fc ? dvm_find_method(vm, fc, "<init>",
+                              "(Ljava/lang/String;)V") : NULL;
+    dvm_ref fos = fc ? dvm_new_object(vm, fc) : 0;
+    union dvm_value a[1] = { ARG(0) }, ign;
+    if (!fos || !ctor || !dvm_call(vm, ctor, fos, a, 1, &ign)) return false;
+    t.l = fos;
+  }
+  (void)(dvm_set_field)(vm, self, "target", "Ljava/lang/Object;", t);
+  rt_set_int(vm, self, "autoFlush", nargs >= 2 && ARG(1).i);
+  RETV();
+}
+
+/* Sends UTF-8 text to the target.  False with an exception pending when the
+ * target's write threw. */
+static bool pw_emit(struct dvm *vm, dvm_ref self, const char *text, size_t len)
+{
+  union dvm_value t = { 0 };
+  (void)(dvm_get_field)(vm, self, "target", "Ljava/lang/Object;", &t);
+  if (!t.l) {
+    rt_set_int(vm, self, "error", 1);
+    return true;
+  }
+  struct dvm_class *tc = dvm_object_class(vm, t.l);
+  struct dvm_method *w = tc ? dvm_find_method(vm, tc, "write",
+                         "(Ljava/lang/String;)V") : NULL;
+  union dvm_value a[1], ign;
+  if (w) {
+    char *copy = malloc(len + 1);
+    if (!copy) return true;
+    memcpy(copy, text, len);
+    copy[len] = '\0';
+    a[0].l = dvm_new_string(vm, copy);
+    free(copy);
+  } else {
+    w = tc ? dvm_find_method(vm, tc, "write", "([B)V") : NULL;
+    dvm_ref arr = dvm_new_array(vm, 'B', "B", (uint32_t)len);
+    if (arr && len) memcpy(dvm_array_data(vm, arr), text, len);
+    a[0].l = arr;
+  }
+  if (!w || !dvm_call(vm, w, t.l, a, 1, &ign)) {
+    /* PrintWriter swallows the IOException and remembers it. */
+    dvm_clear_exception(vm);
+    rt_set_int(vm, self, "error", 1);
+  }
+  return true;
+}
+
+static bool pw_flush_target(struct dvm *vm, dvm_ref self)
+{
+  union dvm_value t = { 0 };
+  (void)(dvm_get_field)(vm, self, "target", "Ljava/lang/Object;", &t);
+  struct dvm_class *tc = t.l ? dvm_object_class(vm, t.l) : NULL;
+  struct dvm_method *f = tc ? dvm_find_method(vm, tc, "flush", "()V") : NULL;
+  union dvm_value ign;
+  if (f && !dvm_call(vm, f, t.l, NULL, 0, &ign)) {
+    dvm_clear_exception(vm);
+    rt_set_int(vm, self, "error", 1);
+  }
+  return true;
+}
+
+/* String.valueOf(x) for the argument print/println was given. */
+static char *pw_text_of(struct dvm *vm, const union dvm_value *args, int nargs,
+                        const char *sig)
+{
+  char buf[64];
+  if (!nargs || !sig) return strdup("");
+  switch (sig[1]) {
+  case 'Z':
+    return strdup(ARG(0).i ? "true" : "false");
+  case 'C': {
+    char u[8];
+    size_t n = utf8_encode(u, (uint32_t)(ARG(0).i & 0xffff));
+    u[n] = '\0';
+    return strdup(u);
+  }
+  case 'I':
+    snprintf(buf, sizeof buf, "%d", ARG(0).i);
+    return strdup(buf);
+  case 'J':
+    snprintf(buf, sizeof buf, "%lld", (long long)ARG(0).j);
+    return strdup(buf);
+  case 'F':
+  case 'D': {
+    union dvm_value r = { 0 };
+    union dvm_value a[1] = { ARG(0) };
+    if (sig[1] == 'F') (void)f_toString(vm, 0, a, 1, &r);
+    else (void)d_toString(vm, 0, a, 1, &r);
+    const char *s = r.l ? dvm_string_utf8(vm, r.l) : NULL;
+    return strdup(s ? s : "0.0");
+  }
+  case '[': {                                   /* char[] */
+    struct dvm_object *a = ARG(0).l ? dvm__obj(vm, ARG(0).l) : NULL;
+    if (!a) return strdup("null");
+    char *outp = malloc((size_t)a->length * 3 + 1);
+    size_t k = 0;
+    for (uint32_t i = 0; outp && i < a->length; ++i)
+      k += utf8_encode(outp + k, ((uint16_t *)a->data)[i]);
+    if (outp) outp[k] = '\0';
+    return outp;
+  }
+  default: {
+    if (!ARG(0).l) return strdup("null");
+    struct dvm_object *o = dvm__obj(vm, ARG(0).l);
+    if (o && o->kind == DVM_OBJ_STRING)
+      return strdup(dvm_string_utf8(vm, ARG(0).l) ?: "");
+    struct dvm_class *c = dvm_object_class(vm, ARG(0).l);
+    struct dvm_method *ts = c ? dvm_find_method(vm, c, "toString",
+                            "()Ljava/lang/String;") : NULL;
+    union dvm_value r = { 0 };
+    if (!ts || !dvm_call(vm, ts, ARG(0).l, NULL, 0, &r)) return NULL;
+    return strdup(r.l ? (dvm_string_utf8(vm, r.l) ?: "") : "null");
+  }
+  }
+}
+
+static bool pw_print(struct dvm *vm, dvm_ref self,
+                     const union dvm_value *args, int nargs,
+                     union dvm_value *out)
+{
+  const char *n = builtin_name();
+  const char *sig = builtin_sig();
+  char *text = pw_text_of(vm, args, nargs, sig);
+  if (!text) return false;                      /* toString() threw */
+  const bool ln = dvm_streq(n,"println");
+  const bool ok = pw_emit(vm, self, text, strlen(text)) &&
+                  (!ln || pw_emit(vm, self, "\n", 1));
+  free(text);
+  if (!ok) return false;
+  if (ln && rt_get_int(vm, self, "autoFlush")) (void)pw_flush_target(vm, self);
+  if (dvm_streq(n,"append")) RETL(self);
+  RETV();
+}
+
+/* write(int c) / write(String[, off, len]) / write(char[][, off, len]). */
+static bool pw_write(struct dvm *vm, dvm_ref self,
+                     const union dvm_value *args, int nargs,
+                     union dvm_value *out)
+{
+  (void)out;
+  const char *sig = builtin_sig();
+  if (sig && sig[1] == 'I') {
+    char u[8];
+    size_t k = utf8_encode(u, (uint32_t)(ARG(0).i & 0xffff));
+    (void)pw_emit(vm, self, u, k);
+    RETV();
+  }
+  char *text = pw_text_of(vm, args, 1, sig);
+  if (!text) return false;
+  if (nargs >= 3) {
+    /* A sub-range, counted in UTF-16 units from the start. */
+    const size_t b0 = utf16_to_byte(text, ARG(1).i);
+    const size_t b1 = utf16_to_byte(text, ARG(1).i + ARG(2).i);
+    (void)pw_emit(vm, self, text + b0, b1 > b0 ? b1 - b0 : 0);
+  } else {
+    (void)pw_emit(vm, self, text, strlen(text));
+  }
+  free(text);
+  RETV();
+}
+
+/* printf / format: String.format, then print. */
+static bool pw_format(struct dvm *vm, dvm_ref self,
+                      const union dvm_value *args, int nargs,
+                      union dvm_value *out)
+{
+  union dvm_value r = { 0 };
+  if (!s_format(vm, 0, args, nargs, &r)) return false;
+  const char *s = r.l ? dvm_string_utf8(vm, r.l) : "";
+  (void)pw_emit(vm, self, s ? s : "", s ? strlen(s) : 0);
+  if (rt_get_int(vm, self, "autoFlush")) (void)pw_flush_target(vm, self);
+  RETL(self);
+}
+
+static bool pw_flush(struct dvm *vm, dvm_ref self,
+                     const union dvm_value *args, int nargs,
+                     union dvm_value *out)
+{
+  (void)args;
+  (void)nargs;
+  (void)out;
+  (void)pw_flush_target(vm, self);
+  RETV();
+}
+
+static bool pw_close(struct dvm *vm, dvm_ref self,
+                     const union dvm_value *args, int nargs,
+                     union dvm_value *out)
+{
+  (void)args;
+  (void)nargs;
+  (void)out;
+  union dvm_value t = { 0 };
+  (void)(dvm_get_field)(vm, self, "target", "Ljava/lang/Object;", &t);
+  struct dvm_class *tc = t.l ? dvm_object_class(vm, t.l) : NULL;
+  struct dvm_method *c = tc ? dvm_find_method(vm, tc, "close", "()V") : NULL;
+  union dvm_value ign;
+  if (c && !dvm_call(vm, c, t.l, NULL, 0, &ign)) dvm_clear_exception(vm);
+  t.l = 0;
+  (void)(dvm_set_field)(vm, self, "target", "Ljava/lang/Object;", t);
+  RETV();
+}
+
+static bool pw_checkError(struct dvm *vm, dvm_ref self,
+                          const union dvm_value *args, int nargs,
+                          union dvm_value *out)
+{
+  (void)args;
+  (void)nargs;
+  (void)pw_flush_target(vm, self);
+  RETI(rt_get_int(vm, self, "error") != 0);
+}
+
+static const struct rt_method rt_print_writer[] = {
+  M("<init>", "(Ljava/io/Writer;)V", pw_init),
+  M("<init>", "(Ljava/io/Writer;Z)V", pw_init),
+  M("<init>", "(Ljava/io/OutputStream;)V", pw_init),
+  M("<init>", "(Ljava/io/OutputStream;Z)V", pw_init),
+  M("<init>", "(Ljava/lang/String;)V", pw_init),
+  M("print", "(Ljava/lang/String;)V", pw_print),
+  M("print", "(Ljava/lang/Object;)V", pw_print),
+  M("print", "(Z)V", pw_print), M("print", "(C)V", pw_print),
+  M("print", "(I)V", pw_print), M("print", "(J)V", pw_print),
+  M("print", "(F)V", pw_print), M("print", "(D)V", pw_print),
+  M("print", "([C)V", pw_print),
+  M("println", "()V", pw_print),
+  M("println", "(Ljava/lang/String;)V", pw_print),
+  M("println", "(Ljava/lang/Object;)V", pw_print),
+  M("println", "(Z)V", pw_print), M("println", "(C)V", pw_print),
+  M("println", "(I)V", pw_print), M("println", "(J)V", pw_print),
+  M("println", "(F)V", pw_print), M("println", "(D)V", pw_print),
+  M("println", "([C)V", pw_print),
+  M("append", "(Ljava/lang/CharSequence;)Ljava/io/PrintWriter;", pw_print),
+  M("append", "(C)Ljava/io/PrintWriter;", pw_print),
+  M("write", "(I)V", pw_write),
+  M("write", "(Ljava/lang/String;)V", pw_write),
+  M("write", "(Ljava/lang/String;II)V", pw_write),
+  M("write", "([C)V", pw_write),
+  M("write", "([CII)V", pw_write),
+  M("printf", "(Ljava/lang/String;[Ljava/lang/Object;)Ljava/io/PrintWriter;",
+  pw_format),
+  M("format", "(Ljava/lang/String;[Ljava/lang/Object;)Ljava/io/PrintWriter;",
+  pw_format),
+  M("flush", "()V", pw_flush),
+  M("close", "()V", pw_close),
+  M("checkError", "()Z", pw_checkError),
+  M_END,
+};

@@ -46,11 +46,12 @@ static inline const char *gstr(ios_va va) { return va ? ios_gp(va) : ""; }
 
 /* ---- selectors ----------------------------------------------------------- */
 
-struct sel_entry { char *name; ios_va guest; };
-static struct sel_entry *sels;           /* id-1 */
-static ios_va sel_count, sel_cap;
-static uint32_t *sel_hash;               /* open addressing over ids */
-static ios_va sel_hash_cap;
+struct sel_entry { const char *name; ios_va guest; };
+static struct sel_entry *sels;
+static size_t sel_count, sel_cap;
+static uint32_t *sel_hash;               /* 2 * sel_cap slots, zero means empty */
+static char *sel_names;
+static size_t sel_left;
 static struct { ios_va ptr, id; } sel_ptr_cache[4096];
 
 static uint32_t str_hash(const char *s)
@@ -60,35 +61,50 @@ static uint32_t str_hash(const char *s)
     return h;
 }
 
+static size_t sel_empty_slot(uint32_t hash)
+{
+    size_t mask = 2 * sel_cap - 1;
+    size_t i = hash & mask;
+    while (sel_hash[i]) i = (i + 1) & mask;
+    return i;
+}
+
 static ios_va sel_intern(const char *name, ios_va guest)
 {
-    if (sel_count * 2 >= sel_hash_cap) {
-        ios_va cap = sel_hash_cap ? sel_hash_cap * 2 : 4096;
-        uint32_t *table = calloc(cap, sizeof *table);
-        for (ios_va id = 1; id <= sel_count; id++) {
-            ios_va i = str_hash(sels[id - 1].name) & (cap - 1);
-            while (table[i]) i = (i + 1) & (cap - 1);
-            table[i] = id;
+    uint32_t hash = str_hash(name);
+    size_t mask = 2 * sel_cap - 1;
+    size_t slot = hash & mask;
+    while (sel_cap && sel_hash[slot]) {
+        uint32_t id = sel_hash[slot];
+        struct sel_entry *entry = &sels[id - 1];
+        if (!strcmp(entry->name, name)) {
+            if (guest && !entry->guest) entry->guest = guest;
+            return id;
         }
-        free(sel_hash);
-        sel_hash = table;
-        sel_hash_cap = cap;
-    }
-    ios_va i = str_hash(name) & (sel_hash_cap - 1);
-    while (sel_hash[i]) {
-        if (!strcmp(sels[sel_hash[i] - 1].name, name)) {
-            if (guest && !sels[sel_hash[i] - 1].guest) sels[sel_hash[i] - 1].guest = guest;
-            return sel_hash[i];
-        }
-        i = (i + 1) & (sel_hash_cap - 1);
+        slot = (slot + 1) & mask;
     }
     if (sel_count == sel_cap) {
-        sel_cap = sel_cap ? sel_cap * 2 : 4096;
+        sel_cap = sel_cap ? sel_cap * 2 : 256;
         sels = realloc(sels, sel_cap * sizeof *sels);
+        free(sel_hash);
+        sel_hash = calloc(2 * sel_cap, sizeof *sel_hash);
+        for (size_t i = 0; i < sel_count; i++)
+            sel_hash[sel_empty_slot(str_hash(sels[i].name))] = i + 1;
+        slot = sel_empty_slot(hash);
     }
-    sels[sel_count].name = strdup(name);
-    sels[sel_count].guest = guest;
-    sel_hash[i] = ++sel_count;
+    size_t len = strlen(name) + 1;
+    /* Names live as long as the runtime. Existing entries retain older blocks. */
+    /* Keep frequent strcmp reads aligned even for odd-length names. */
+    size_t stride = (len + 7) & ~(size_t)7;
+    if (stride > sel_left) {
+        sel_left = stride > 16384 ? stride : 16384;
+        sel_names = malloc(sel_left);
+    }
+    memcpy(sel_names, name, len);
+    sels[sel_count] = (struct sel_entry){sel_names, guest};
+    sel_names += stride;
+    sel_left -= stride;
+    sel_hash[slot] = ++sel_count;
     return sel_count;
 }
 
@@ -526,25 +542,24 @@ ios_va ios_objc_send_sel(ios_va obj, ios_va sel, ios_va a, ios_va b)
 static ios_va *pending;
 static ios_va pending_count, pending_cap;
 
-ios_va ios_objc_autorelease(ios_va obj)
+static void pending_push(ios_va value)
 {
-    if (!is_heap_object(obj)) return obj;
     if (pending_count == pending_cap) {
-        pending_cap = pending_cap ? pending_cap * 2 : 1024;
+        pending_cap = pending_cap ? pending_cap * 2 : 64;
         pending = realloc(pending, pending_cap * sizeof *pending);
     }
-    pending[pending_count++] = obj;
+    pending[pending_count++] = value;
+}
+
+ios_va ios_objc_autorelease(ios_va obj)
+{
+    if (is_heap_object(obj)) pending_push(obj);
     return obj;
 }
 
 void ios_objc_autorelease_raw(ios_va buffer)
 {
-    if (!buffer) return;
-    if (pending_count == pending_cap) {
-        pending_cap = pending_cap ? pending_cap * 2 : 1024;
-        pending = realloc(pending, pending_cap * sizeof *pending);
-    }
-    pending[pending_count++] = buffer | 1;
+    if (buffer) pending_push(buffer | 1);
 }
 
 static ios_va pool_push(void) { return pending_count; }

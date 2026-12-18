@@ -190,7 +190,6 @@ template <class V, int ID> inline typename V::type &vmv_get()
 #include <netinet/tcp.h>
 #include <netdb.h>
 #endif
-#include "trace.h"
 #ifndef _WIN32
 #include <net/if.h>
 #else
@@ -2416,7 +2415,7 @@ static const std::pair<const char *, uint32_t> kSymbolSvcMap[] = {
    * that believes it reads the output parameter the call never wrote.  The
    * entries that stay at 0 either return void or return a pointer/count,
    * where 0 is the honest "nothing". */
-  {"AImage_getHardwareBuffer",              SVC_MEDIA_UNSUPPORTED},
+  {"AImage_getHardwareBuffer",              SVC_IMAGE_HARDWARE_BUFFER},
   {"AImage_delete",                         SVC_IMAGE_DELETE},
   {"AImage_deleteAsync",                    SVC_RET0},
   {"AImage_getWidth",                       SVC_IMAGE_WIDTH},
@@ -4395,6 +4394,9 @@ static size_t guest_a32_span(uint32_t va) {
   if (va >= HEAP_BASE && va < HEAP_BASE + g_heap_size)
     return HEAP_BASE + g_heap_size - va;
   if (va >= MMAP_BASE && va < MMAP_END) return MMAP_END - va;
+  /* The secondary arena is contiguous too. Its end can be 2^32. */
+  if (va >= MMAP2_BASE && va < mmap2_end_excl())
+    return (size_t)(mmap2_end_excl() - va);
   /* A Java/Mono method name can straddle a page on either guest stack.
    * Treat the complete mapped stack as contiguous, as for heap and mmap. */
   if (va >= STACK_BASE && va < STACK_BASE + STACK_SIZE)
@@ -6957,36 +6959,42 @@ static const char *synth_guest_proc_root(void);
  * a SIGSEGV. */
 enum { SYNTH_TMP_PATH = 1024 };
 
+/* Publish only complete snapshots. Existing descriptors retain the old inode. */
+static const char *synth_proc_replace(char *slot, size_t slot_size,
+                                      const char *tag, const char *body, size_t n)
+{
+  char buf[SYNTH_TMP_PATH];
+  snprintf(buf, sizeof buf, "/tmp/lunaria-proc-%s-XXXXXX", tag);
+  int fd = luna_temp_mkstemp(buf, sizeof buf);
+  if (fd < 0) return NULL;
+  int error = 0;
+  while (n) {
+    ptrdiff_t written = luna_fd_write(fd, body, n);
+    if (written < 0 && errno == EINTR) continue;
+    if (written <= 0) {
+      error = written < 0 ? errno : EIO;
+      break;
+    }
+    body += written;
+    n -= (size_t)written;
+  }
+  if (luna_fd_close(fd) < 0 && !error) error = errno;
+  if (error) {
+    luna_file_unlink(buf);
+    errno = error;
+    return NULL;
+  }
+  if (slot[0]) luna_file_unlink(slot);
+  snprintf(slot, slot_size, "%s", buf);
+  return slot;
+}
+
 /* A small constant /proc file, written once to a temporary file and handed
  * out by name.  `slot` is the caller's own static buffer. */
 static const char *synth_proc_constant(char *slot, size_t slot_size,
                                        const char *tag, const char *body, size_t n)
 {
-  if (!slot[0]) {
-    char buf[SYNTH_TMP_PATH];
-    snprintf(buf, sizeof buf, "/tmp/lunaria-proc-%s-XXXXXX", tag);
-    int fd = luna_temp_mkstemp(buf, sizeof buf);
-    if (fd < 0) return nullptr;
-    int error = 0;
-    while (n) {
-      ptrdiff_t written = luna_fd_write(fd, body, n);
-      if (written < 0 && errno == EINTR) continue;
-      if (written <= 0) {
-        error = written < 0 ? errno : EIO;
-        break;
-      }
-      body += written;
-      n -= (size_t)written;
-    }
-    if (luna_fd_close(fd) < 0 && !error) error = errno;
-    if (error) {
-      luna_file_unlink(buf);
-      errno = error;
-      return nullptr;
-    }
-    snprintf(slot, slot_size, "%s", buf);
-  }
-  return slot;
+  return slot[0] ? slot : synth_proc_replace(slot, slot_size, tag, body, n);
 }
 
 // Synthetic /proc/self/maps.
@@ -8801,7 +8809,7 @@ static void maps_file_identity(const char *host_path, const char *name, uint64_t
  * have changed; this is the same statement made cheaply: every input the
  * text is built from, digested. Same inputs, same bytes, so a reader that
  * sees the cached file sees exactly what a fresh render would have produced. */
-static uint64_t guest_maps_key(void)
+static uint64_t guest_maps_key(uint32_t heap_top)
 {
   uint64_t h = 1469598103934665603ull;          /* FNV-1a, 64-bit */
   auto mix = [&h](uint64_t v) {
@@ -8813,7 +8821,7 @@ static uint64_t guest_maps_key(void)
   mix(g_guest_proc_arm64 ? 1u : 0u);
   mix(guest_pid());
   mix(g_heap_size);
-  mix(g_small_mmap_top);
+  mix(heap_top);
   mix(g_mmap_next);
   mix(g_mmap2_base);
   mix(g_mmap2_next);
@@ -8947,14 +8955,15 @@ static const char *synth_guest_maps(void) {
   /* Re-render only when an input changed (see guest_maps_key()); otherwise the file this
    * thread already holds is the answer. */
   static thread_local uint64_t cached_key = 0;
-  const uint64_t key = guest_maps_key();
+  /* A32 reserves the entire malloc window in the host. Only pages up to
+   * the allocator break belong to the guest heap. Top-down mmap allocations
+   * have their own VMAs. Use one snapshot for both the key and the text. */
+  const uint32_t heap_top = g_guest_proc_arm64
+      ? (g_small_mmap_top ? g_small_mmap_top : HEAP_BASE + g_heap_size)
+      : HEAP_BASE + ((arm_exec_heap_used() + 4095u) & ~4095u);
+  const uint64_t key = guest_maps_key(heap_top);
   if (file[0] && key == cached_key)
     return file;
-  char buf[SYNTH_TMP_PATH];
-  strcpy(buf, "/tmp/lunaria-maps-XXXXXX");
-  const int fd = luna_temp_mkstemp(buf, sizeof buf);
-  if (fd < 0) return file[0] ? file : nullptr;
-  cached_key = key;
   /* Linux lists mappings in address order, each address once.  Entries are collected
    * whole and written after clipping: the emulator tracks some regions twice (a stack
    * pool and the stacks inside it, the heap arena and the mmap area that contains it),
@@ -9091,9 +9100,6 @@ static const char *synth_guest_maps(void) {
       emit_a32((uint32_t)a->lo, (uint32_t)a->hi, "r--p", 0, maj, min, ino, a->guest.c_str());
     }
   }
-  /* The shared arena above the heap limit belongs to mmap, not both. */
-  const uint32_t heap_top = g_small_mmap_top ? g_small_mmap_top
-                            : HEAP_BASE + g_heap_size;
   /* Image-window heap + mmap bump arenas (backing offsets). */
   if (g_guest_proc_arm64) {
     /* Android's allocator never uses brk: its arenas are anonymous mappings the allocator names itself
@@ -9367,11 +9373,8 @@ static const char *synth_guest_maps(void) {
   }
   if (LUNARIA_ENV("LUNARIA_TRACE_MAPS"))
     fprintf(stderr, "[maps] tid=%u rendered:\n%s", g_current_tid, out.c_str());
-  if (luna_fd_write(fd, out.data(), out.size()) < 0) { /* best effort */ }
-  luna_fd_close(fd);
-  if (file[0]) luna_file_unlink(file);
-  strncpy(file, buf, sizeof file - 1);
-  file[sizeof file - 1] = '\0';
+  if (!synth_proc_replace(file, sizeof file, "maps", out.data(), out.size())) return NULL;
+  cached_key = key;
   return file;
 }
 
@@ -9451,16 +9454,7 @@ static const char *synth_guest_smaps(void)
       size_kb, rss, rss, rss - dirty, dirty, rss, anon, flags);
     out += block;
   }
-  char buf[SYNTH_TMP_PATH];
-  strcpy(buf, "/tmp/lunaria-smaps-XXXXXX");
-  int fd = luna_temp_mkstemp(buf, sizeof buf);
-  if (fd < 0) return file[0] ? file : nullptr;
-  if (luna_fd_write(fd, out.data(), out.size()) < 0) { /* best effort */ }
-  luna_fd_close(fd);
-  if (file[0]) luna_file_unlink(file);
-  strncpy(file, buf, sizeof file - 1);
-  file[sizeof file - 1] = '\0';
-  return file;
+  return synth_proc_replace(file, sizeof file, "smaps", out.data(), out.size());
 }
 
 /* Retire the slot a joined thread leaves behind.  Erasing it would move every
@@ -9607,6 +9601,13 @@ static bool guest_task_visible(uint32_t pid, uint32_t tid)
 /* Which of a task directory's three files to produce. */
 enum SynthTaskFile { SYNTH_TASK_COMM, SYNTH_TASK_STAT, SYNTH_TASK_STATUS };
 
+static const char *guest_task_comm(uint32_t pid, uint32_t sched_tid)
+{
+  if (sched_tid && guest_tid_of(sched_tid) != pid && thread_name_is_set(sched_tid))
+    return thread_name_of(sched_tid);
+  return guest_process_comm(pid);
+}
+
 /* Format one task file into the caller's buffer.
  *
  * The bytes are the same whether they end up in a file under the synthetic
@@ -9623,18 +9624,8 @@ static int synth_guest_task_format(char *text, size_t capacity, uint32_t target_
   const ArmThread *self = thread_slot_by_tid(sched_tid);
   const uint32_t tid = sched_tid ? guest_tid_of(sched_tid) : target_pid;
   const uint32_t parent = self ? self->process_ppid : GUEST_PPID;
-  /* comm is the thread's name on a device: the one pthread_setname_np set,
-   * which is also what this emulator shows in its own dumps. Writing "lunaria"
-   * into every entry would make a process whose threads are all called the
-   * same thing, which no UE title has. */
-  const char *nm = thread_name_of(sched_tid);
   char comm[16];
-  if (tid == target_pid)
-    snprintf(comm, sizeof comm, "%s", guest_process_comm(target_pid));
-  else if (!thread_name_is_set(sched_tid))
-    snprintf(comm, sizeof comm, "%s", guest_process_comm(target_pid));
-  else
-    snprintf(comm, sizeof comm, "%s", nm);
+  snprintf(comm, sizeof comm, "%s", guest_task_comm(target_pid, sched_tid));
   if (which == SYNTH_TASK_COMM) return snprintf(text, capacity, "%s\n", comm);
   /* What the thread is actually doing. A parked thread is `S` (interruptible
    * sleep), a running one is `R`, and a finished-but-unjoined one is not
@@ -9875,6 +9866,7 @@ static unsigned guest_live_threads(void) {
  * through to its existing handling. */
 /* Every number synth_guest_task_format() builds a file from, folded into one. */
 struct SynthTaskText {
+  char comm[16] = {};
   uint64_t digest = 0;
   uint64_t stamp_ns = 0;   /* when digest was last confirmed against the live thread */
   std::string text;
@@ -10073,6 +10065,14 @@ static bool synth_guest_task_bytes(const char *path, char **out_buf,
   const uint32_t sched_tid = sched_of_linux_tid(tid);
   if (!guest_task_visible(pid, sched_tid)) return false;
 
+  /* A rename is visible on the next open, even within a sampling interval. */
+  const char *comm = guest_task_comm(pid, sched_tid);
+  if (which == SYNTH_TASK_COMM) {
+    char line[17];
+    int n = snprintf(line, sizeof line, "%.15s\n", comm);
+    return n >= 0 && synth_task_copy(line, (size_t)n, buffer, capacity, out_buf, out_len);
+  }
+
   /* procfs formats these per read, but what it formats changes only when the thread's state
    * does.  The security module reads each thread's status thousands of times a second, so the
    * text is kept and re-rendered only when one of the numbers it is built from has moved. */
@@ -10084,6 +10084,7 @@ static bool synth_guest_task_bytes(const char *path, char **out_buf,
     std::lock_guard<std::mutex> lk(g_synth_task_cache_mu);
     auto it = g_synth_task_cache.find(slot);
     if (it != g_synth_task_cache.end() && it->second.stamp_ns &&
+        !strncmp(it->second.comm, comm, 15) &&
         (status ? now_ns / ttl == it->second.stamp_ns / ttl
                 : now_ns - it->second.stamp_ns < ttl))
       return synth_task_copy(it->second.text.c_str(), it->second.text.size(), buffer, capacity, out_buf, out_len);
@@ -10106,6 +10107,7 @@ static bool synth_guest_task_bytes(const char *path, char **out_buf,
   if (!status || ttl) {
     std::lock_guard<std::mutex> lk(g_synth_task_cache_mu);
     SynthTaskText &e = g_synth_task_cache[slot];
+    snprintf(e.comm, sizeof e.comm, "%.15s", comm);
     e.digest = digest;
     e.stamp_ns = now_ns;
     e.text.assign(text, len);
@@ -11738,10 +11740,14 @@ static void thread_sched_update(ArmThread &t)
               : -1.0);
     if (due)
       sleep_heap_push(t.id, due);
-  } else if (thread_sleeping(t))
+  } else if (thread_sleeping(t)) {
     sleep_heap_push(t.id, t.sleep_until_ns);
-  else
+  } else {
+    /* A short sleep can expire before the slice is handed back. Its
+     * timer was removed above, so no later wake will clear this deadline. */
+    t.sleep_until_ns = 0;
     thread_mark_ready(t.id);
+  }
 }
 
 /* Only a thread that is still running. */
@@ -15269,10 +15275,10 @@ static void shot_default_path(char *out, size_t cap) {
   snprintf(out, cap, "%s/lunaria_%04u.png", dir, shot_n++);
 }
 
-/* Dump the window colour buffer to a PPM.  Always read framebuffer 0 with the
+/* Save the window colour buffer.  Always read framebuffer 0 with the
  * window surface current — a bound FBO / surfaceless context otherwise yields
  * a black shot even when the backbuffer has content. */
-static int dump_framebuffer_ppm(const char *path_hint, char *path_out, size_t path_out_sz) {
+static int dump_framebuffer(const char *path_hint) {
   if (g_egl_dpy == EGL_NO_DISPLAY || g_egl_surf == EGL_NO_SURFACE)
     return 0;
   egl_ensure_window_surface_current();
@@ -15281,55 +15287,10 @@ static int dump_framebuffer_ppm(const char *path_hint, char *path_out, size_t pa
   eglQuerySurface(g_egl_dpy, g_egl_surf, EGL_HEIGHT, &h);
   if (w <= 0 || h <= 0) return 0;
 
-  GLint prev_draw = 0, prev_read = 0;
-  glGetIntegerv(0x8CA6 /* GL_FRAMEBUFFER_BINDING */, &prev_draw);
-  glGetIntegerv(0x8CAA /* GL_READ_FRAMEBUFFER_BINDING */, &prev_read);
-  uint8_t sample_prev[4] = {}, sample0[4] = {};
-  glReadPixels(w / 2, h / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, sample_prev);
-  glBindFramebuffer(0x8CA9 /* GL_DRAW_FRAMEBUFFER */, 0);
-  glBindFramebuffer(0x8CA8 /* GL_READ_FRAMEBUFFER */, 0);
-  glReadPixels(w / 2, h / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, sample0);
-
-  std::vector<uint8_t> px((size_t)w * (size_t)h * 4u);
-  glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
-
-  uint32_t nonzero = 0, maxc = 0;
-  for (size_t i = 0; i < px.size(); i += 4) {
-    uint32_t c = (uint32_t)px[i] + px[i + 1] + px[i + 2];
-    if (c) {
-      ++nonzero;
-      if (c > maxc) maxc = c;
-    }
-  }
-
-  glBindFramebuffer(0x8CA9 /* GL_DRAW_FRAMEBUFFER */, (GLuint)prev_draw);
-  glBindFramebuffer(0x8CA8 /* GL_READ_FRAMEBUFFER */, (GLuint)prev_read);
-
   char path[512];
   if (path_hint && path_hint[0]) snprintf(path, sizeof path, "%s", path_hint);
   else shot_default_path(path, sizeof path);
-  const size_t plen = strlen(path);
-  const bool as_png = plen > 4 && !strcmp(path + plen - 4, ".png");
-  if (as_png) {
-    if (!luna_png_write_rgba(path, w, h, px.data(), true)) return 0;
-  } else {
-    FILE *fp = luna_file_fopen(path, "wb");
-    if (!fp) return 0;
-    fprintf(fp, "P6\n%d %d\n255\n", w, h);
-    for (int y = h - 1; y >= 0; --y)
-      for (int x = 0; x < w; ++x)
-        fwrite(&px[((size_t)y * (size_t)w + (size_t)x) * 4u], 1, 3, fp);
-    fclose(fp);
-  }
-  fprintf(stderr, "[egl] screenshot -> %s (%dx%d) fb_draw=%d fb_read=%d "
-                  "c_prev=%u,%u,%u,%u c0=%u,%u,%u,%u nz=%u maxsum=%u\n",
-          path, w, h, prev_draw, prev_read,
-          sample_prev[0], sample_prev[1], sample_prev[2], sample_prev[3],
-          sample0[0], sample0[1], sample0[2], sample0[3],
-          nonzero, maxc);
-  if (path_out && path_out_sz)
-    snprintf(path_out, path_out_sz, "%s", path);
-  return 1;
+  return luna_snapshot_save_window(path, w, h);
 }
 
 static void gl_dump_textures(uint64_t swap_index);   /* LUNARIA_TEX_DUMP */
@@ -15509,7 +15470,7 @@ static void maybe_dump_screenshot(uint64_t swap_index, bool from_swap) {
   }
 
   if (want) {
-    dump_framebuffer_ppm(forced[0] ? forced : nullptr, nullptr, 0);
+    dump_framebuffer(forced);
     luna_overlay_screenshot_taken();
   }
   if (from_swap)
@@ -16122,6 +16083,48 @@ static struct AhbBuffer *ahb_find(uint64_t handle) {
   for (b = g_ahb_list; b; b = b->next)
     if ((uint64_t)b->handle == handle) return b;
   return NULL;
+}
+
+static struct AhbBuffer *ahb_create(ArmExecCtx &ctx, uint32_t width, uint32_t height,
+    uint32_t layers, uint32_t format, uint32_t stride, uint64_t usage, uint32_t bytes,
+    const void *pixels)
+{
+  struct AhbBuffer *b = (struct AhbBuffer *)calloc(1,sizeof *b);
+  if (!b) return NULL;
+  b->handle = arm_malloc(ctx,16);
+  if (b->handle) b->backing = arm_malloc(ctx,bytes);
+  if (!b->backing) {
+    if (b->handle) arm_free(ctx,b->handle);
+    free(b);
+    return NULL;
+  }
+  b->bytes = bytes;
+  b->width = width;
+  b->height = height;
+  b->layers = layers;
+  b->format = format;
+  b->stride = stride;
+  b->usage = usage;
+  b->id = g_ahb_next_id++;
+  b->references = 1;
+  if (pixels) memcpy(ctx.mem.ptr(b->backing),pixels,bytes);
+  else memset(ctx.mem.ptr(b->backing),0,bytes);
+  memset(ctx.mem.ptr(b->handle),0,16);
+  ctx.mem.write64(ctx.is_arm64 ? a64_guest_va(b->handle) : b->handle,b->id);
+  b->next = g_ahb_list;
+  g_ahb_list = b;
+  return b;
+}
+
+static void ahb_release(ArmExecCtx &ctx, struct AhbBuffer *b)
+{
+  if (!b || --b->references) return;
+  struct AhbBuffer **link = &g_ahb_list;
+  while (*link && *link != b) link = &(*link)->next;
+  if (*link) *link = b->next;
+  arm_free(ctx,b->backing);
+  arm_free(ctx,b->handle);
+  free(b);
 }
 
 /* The bytes one buffer of this description needs, and its stride, or 0 when
@@ -17554,6 +17557,7 @@ struct GuestEglImage {
   GLenum egl_target = 0;
   GLuint tex = 0;
   int w = 0, h = 0;
+  struct AhbBuffer *buffer = NULL;
   uint64_t native_key = 0; /* guest AHardwareBuffer / ANativeWindowBuffer */
 };
 static std::vector<GuestEglImage> g_egl_images; /* index 0 unused; handle = i */
@@ -17587,7 +17591,7 @@ static uint32_t egl_image_alloc(GuestEglImage img) {
 
 static void egl_image_free(uint32_t h);                 /* needs pfn_gl* */
 static uint32_t ncb_for_guest(uint64_t guest_buf, int w, int h);
-static void egl_image_attach_to_bound(GLuint src_tex, int w, int h);
+
 
 static GuestNativeClientBuf *ncb_lookup(uint32_t h) {
   if (!h || h > g_native_client_bufs.size()) return nullptr;
@@ -18411,8 +18415,10 @@ static uint32_t ncb_for_guest(uint64_t guest_buf, int w, int h) {
 /* OES_EGL_image: the bound texture name takes the image's storage.  With no
  * dma-buf import the image *is* a 2D texture, so copy that into the bound name
  * (or apply the external-texture defaults when they already share storage). */
-static void egl_image_attach_to_bound(GLuint src_tex, int w, int h) {
-  if (!src_tex || !pfn_glBindTexture) return;
+static void egl_image_attach_to_bound(ArmExecCtx &ctx, const GuestEglImage *im) {
+  GLuint src_tex = im->tex;
+  int w = im->w, h = im->h;
+  if (!pfn_glBindTexture) return;
   GLint dst = 0;
   if (pfn_glGetIntegerv) pfn_glGetIntegerv(0x8069 /*BINDING_2D*/, &dst);
   if (dst <= 0) return;
@@ -18423,6 +18429,24 @@ static void egl_image_attach_to_bound(GLuint src_tex, int w, int h) {
     pfn_glTexParameteri(0x0DE1u, 0x2802, 0x812F);
     pfn_glTexParameteri(0x0DE1u, 0x2803, 0x812F);
   };
+  if (im->buffer) {
+    /* Client memory must not inherit the guest's PBO or subrectangle. */
+    if (!pfn_glTexImage2D || !pfn_glPixelStorei || !pfn_glBindBuffer) return;
+    const GLenum keys[] = {0x0cf5, 0x0cf2, 0x0cf3, 0x0cf4};
+    GLint saved[4], pbo = 0;
+    pfn_glGetIntegerv(0x88ef, &pbo);
+    if (pbo) pfn_glBindBuffer(0x88ec, 0);
+    for (int i=0; i<4; ++i) {
+      pfn_glGetIntegerv(keys[i], &saved[i]);
+      pfn_glPixelStorei(keys[i], i ? 0 : 4);
+    }
+    pfn_glTexImage2D(0x0de1,0,0x1908,w,h,0,0x1908,0x1401,ctx.mem.ptr(im->buffer->backing));
+    for (int i=0; i<4; ++i) pfn_glPixelStorei(keys[i],saved[i]);
+    if (pbo) pfn_glBindBuffer(0x88ec,(GLuint)pbo);
+    g_gl_tex_size[(GLuint)dst] = {w,h};
+    apply_ext_defaults();
+    return;
+  }
   if ((GLuint)dst == src_tex) {
     apply_ext_defaults();
     return;
@@ -20885,6 +20909,8 @@ struct NativeReader {
   struct NativeImageEvent *events, *tail;
   int wake[2];
   uint32_t worker, arguments;
+  uint32_t format;
+  uint64_t usage;
   bool closed;
 };
 struct NativeImage {
@@ -20892,7 +20918,7 @@ struct NativeImage {
   struct NativeReader *reader;
   struct liq_image *image;
   uint32_t handle;
-  uint32_t pixels;
+  struct AhbBuffer *buffer;
 };
 struct g_image_readers_vmv { using type = struct NativeReader *; static void init(void *p) { new (p) type(); } };
 #define g_image_readers (vmv_get<g_image_readers_vmv, LUNA_VM_ARMX_BASE + 343>())
@@ -20958,13 +20984,27 @@ extern "C" void arm_exec_native_window_ref(uint64_t window, int delta) {
   }
   arm_lock_release();
 }
+/* AImage owns one reference. Both CPU planes and GPU imports see the same
+ * decoded RGBA storage. PRIVATE hides the plane from the NDK consumer. */
+static struct AhbBuffer *reader_image_buffer(ArmExecCtx &ctx, struct NativeImage *image)
+{
+  if (!image->buffer) {
+    const uint32_t w = liq_width(image->image), h = liq_height(image->image);
+    const uint64_t bytes = (uint64_t)w*h*4;
+    if (!bytes || bytes > INT32_MAX) return NULL;
+    image->buffer = ahb_create(ctx,w,h,1,1,w,image->reader->usage,(uint32_t)bytes,
+                               liq_pixels(image->image));
+  }
+  return image->buffer;
+}
+
 static void reader_image_delete(ArmExecCtx &ctx, struct NativeImage *image) {
   if (!image) return;
   struct NativeImage **link=&g_reader_images;
   while (*link && *link!=image) link=&(*link)->next;
   if (*link) *link=image->next;
   liq_release(image->image);
-  if (image->pixels) arm_free(ctx,image->pixels);
+  ahb_release(ctx,image->buffer);
   arm_free(ctx,image->handle);
   free(image);
 }
@@ -22651,19 +22691,22 @@ extern "C" int arm_exec_egl_present_surface(uint32_t handle) {
     if (version < 3) {
       /* ES1/2 have no core framebuffer blit. Transfer the actual pixels
        * without submitting ES3 commands to the application's context. */
-      static thread_local std::vector<uint8_t> pixels;
-      size_t stride = (size_t)width * 4u;
-      pixels.resize(stride * (size_t)height);
+      uint8_t *pixels;
+      {
+        ArmLockDropped unlocked;
+        pixels = luna_comp_begin_readback(width, height, 1);
+      }
+      if (!pixels) return EGL_FALSE;
       GLint alignment = 4;
       pfn_glGetIntegerv(GL_PACK_ALIGNMENT, &alignment);
       pfn_glPixelStorei(GL_PACK_ALIGNMENT, 4);
-      pfn_glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+      pfn_glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
       pfn_glPixelStorei(GL_PACK_ALIGNMENT, alignment);
       if (LUNARIA_ENV("LUNARIA_TRACE_EGL")) {
         static unsigned n;
         if ((n++ % 120u) == 0u) {
           size_t nz = 0;
-          for (size_t i = 0; i < stride * (size_t)height; i += 4)
+          for (size_t i = 0; i < (size_t)width * height * 4; i += 4)
             nz += (pixels[i] | pixels[i + 1] | pixels[i + 2]) != 0;
           GLint rfb = -1;
           /* ES1 has no framebuffer-binding query; a diagnostic
@@ -22674,7 +22717,7 @@ extern "C" int arm_exec_egl_present_surface(uint32_t handle) {
         }
       }
       ArmLockDropped unlocked;
-      luna_comp_submit_pixels_bottom_up(width, height, pixels.data(), (int)stride, false, 1);
+      luna_comp_end_readback(width, height, pixels, false);
     } else {
       ArmLockDropped unlocked;
       luna_comp_submit(width, height, 1);
@@ -25344,9 +25387,8 @@ struct g_obb_tried_vmv { using type = bool; static void init(void *p) { new (p) 
 #define g_obb_tried (vmv_get<g_obb_tried_vmv, LUNA_VM_ARMX_BASE + 381>())
 [[maybe_unused]] static const int g_obb_tried_vmv_made = ((void)vmv_get<g_obb_tried_vmv, LUNA_VM_ARMX_BASE + 381>(), 0);   /* same moment the static would have been constructed */
 
-/* Reads the central directory.  `*valid` says the archive is a zip at all; the
- * directory may well be empty (an empty zip is a legal archive). */
-static bool zip_read_directory(FILE *fp, std::map<std::string, ZipEntry> &dir) {
+/* Persistent OBB index. Empty archives have no usable assets. */
+static bool zip_index_file(FILE *fp, std::map<std::string, ZipEntry> &dir) {
   if (!fp) return false;
   fseek(fp, 0, SEEK_END);
   long fsz = ftell(fp);
@@ -25392,11 +25434,7 @@ static bool zip_read_directory(FILE *fp, std::map<std::string, ZipEntry> &dir) {
     if (elen + clen) fseek(fp, elen + clen, SEEK_CUR);
     dir.emplace(std::move(name), ze);
   }
-  return true;
-}
-
-static bool zip_index_file(FILE *fp, std::map<std::string, ZipEntry> &dir) {
-  return zip_read_directory(fp, dir) && !dir.empty();
+  return !dir.empty();
 }
 
 static bool zip_read_entry(FILE *fp, const ZipEntry &e, const std::string &name,
@@ -26717,6 +26755,9 @@ static const char *unmap_guest_package_file(const char *path,char *buf,size_t ca
 
 static const char *unmap_guest_file(const char *path,char *buf,size_t capacity)
 {
+  /* Preloaded platform images have no app namespace yet. Let the caller
+   * resolve their platform names without caching the parent's empty paths. */
+  if (g_zygote_unspecialized) return path;
   if (const char *package=unmap_guest_package_file(path,buf,capacity)) return package;
   const char *pkg=LUNARIA_ENV("ANDROID_PACKAGE_NAME");
   if (!pkg || !*pkg) pkg="com.lunaria.app";
@@ -28569,9 +28610,8 @@ extern "C" char **arm_exec_asset_list(const char *name, size_t *count) {
   return names;
 }
 
-/* java.util.zip.ZipFile's host bridge.  Package archives reuse the index that
- * AssetManager already owns; other guest-visible archives get a short-lived
- * local index, so Java's ZipFile is not secretly tied to the current APK. */
+/* Package archives reuse AssetManager's index. One-off ZIP reads stream
+ * directly into the caller's malloc-owned buffer. */
 extern "C" unsigned char *arm_exec_zip_read(const char *archive,
     const char *name, size_t *len) {
   if (!archive || !*archive || !name || !*name) return nullptr;
@@ -28590,15 +28630,7 @@ extern "C" unsigned char *arm_exec_zip_read(const char *archive,
       std::string path = std::string(host) + "/" + name;
       if (!asset_bridge::read_host_regular(path, data)) return nullptr;
     } else {
-      FILE *fp = luna_file_fopen(host, "rb");
-      if (!fp) return nullptr;
-      std::map<std::string, asset_bridge::ZipEntry> dir;
-      bool ok = asset_bridge::zip_index_file(fp, dir);
-      auto it = dir.find(name);
-      ok = ok && it != dir.end() &&
-           asset_bridge::zip_read_entry(fp, it->second, name, data);
-      fclose(fp);
-      if (!ok) return nullptr;
+      return luna_archive_read_path(host, name, len);
     }
   }
   unsigned char *buf = (unsigned char *)malloc(data.empty() ? 1 : data.size());
@@ -28606,35 +28638,6 @@ extern "C" unsigned char *arm_exec_zip_read(const char *archive,
   if (!data.empty()) memcpy(buf, data.data(), data.size());
   if (len) *len = data.size();
   return buf;
-}
-
-/* The member names of a zip/jar/apk (or of a directory standing in for one), in
- * archive order.  Both the array and its names are malloc'd; the caller frees. */
-extern "C" char **arm_exec_zip_list(const char *archive, size_t *count) {
-  if (count) *count = 0;
-  if (!archive || !*archive) return nullptr;
-  char mapped[PATH_MAX];
-  const char *host = map_guest_path(archive, mapped, sizeof mapped);
-  FILE *fp = luna_file_fopen(host, "rb");
-  if (!fp) return nullptr;
-  std::map<std::string, asset_bridge::ZipEntry> dir;
-  const bool ok = asset_bridge::zip_read_directory(fp, dir);
-  fclose(fp);
-  if (!ok) return nullptr;
-  char **names = (char **)calloc(dir.size() + 1, sizeof *names);
-  if (!names) return nullptr;
-  size_t n = 0;
-  for (const auto &entry : dir) {
-    names[n] = strdup(entry.first.c_str());
-    if (!names[n]) {
-      while (n) free(names[--n]);
-      free(names);
-      return nullptr;
-    }
-    ++n;
-  }
-  if (count) *count = n;
-  return names;
 }
 
 // AAPCS64 va_list (Android/bionic): x3 points at.
@@ -44276,37 +44279,11 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
         ret32((GuestVA)(int64_t)-EINVAL);
         break;
       }
-      struct AhbBuffer *b = (struct AhbBuffer *)calloc(1, sizeof *b);
+      struct AhbBuffer *b = ahb_create(ctx,width,height,layers,format,stride,usage,(uint32_t)bytes,NULL);
       if (!b) {
         ret32((GuestVA)(int64_t)-ENOMEM);
         break;
       }
-      /* The handle block is the guest's view of the object.  Nothing in
-       * it is documented, so it holds only what makes a stray read
-       * harmless: the emulator's own id. */
-      b->handle = arm_malloc(ctx, 16u);
-      b->backing = b->handle ? arm_malloc(ctx, (uint32_t)bytes) : 0;
-      if (!b->handle || !b->backing) {
-        if (b->backing) arm_free(ctx, b->backing);
-        if (b->handle) arm_free(ctx, b->handle);
-        free(b);
-        ret32((GuestVA)(int64_t)-ENOMEM);
-        break;
-      }
-      b->bytes = (uint32_t)bytes;
-      b->width = width;
-      b->height = height;
-      b->layers = layers;
-      b->format = format;
-      b->stride = stride;
-      b->usage = usage;
-      b->id = g_ahb_next_id++;
-      b->references = 1;
-      std::memset(ctx.mem.ptr(b->backing), 0, b->bytes);
-      std::memset(ctx.mem.ptr(b->handle), 0, 16u);
-      ctx.mem.write64(guest_ptr(b->handle), b->id);
-      b->next = g_ahb_list;
-      g_ahb_list = b;
       const GuestVA h = guest_ptr(b->handle);
       if (a64) ctx.mem.write64(out, h);
       else     ctx.mem.write32(out, (uint32_t)h);
@@ -44322,14 +44299,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
     case SVC_AHB_RELEASE: {
       const uint32_t handle = handle_of(argp(0));
       struct AhbBuffer *b = ahb_find(handle);
-      if (b && --b->references == 0u) {
-        struct AhbBuffer **pp = &g_ahb_list;
-        while (*pp && *pp != b) pp = &(*pp)->next;
-        if (*pp) *pp = b->next;
-        arm_free(ctx, b->backing);
-        arm_free(ctx, b->handle);
-        free(b);
-      }
+      ahb_release(ctx,b);
       ret32(0u);   /* void */
       break;
     }
@@ -53309,10 +53279,10 @@ sigmask_done:
     }
     if (ctx.is_arm64)ctx.mem.write64(output,0);
     else ctx.mem.write32(output,0);
-    /* CPU-readable RGBA is implemented here. PRIVATE/GPU usages need
-     * gralloc/EGL producer/import support before they can be advertised. */
-    if (width<=0 || height<=0 || max_images<=0 || format!=1 ||
-        (usage & ~UINT64_C(3)) || usage==1) {
+    const uint64_t sampled = UINT64_C(1) << 8;
+    const bool supported = (format==1 && !(usage & ~(sampled|3)) && (usage & 3)!=1)
+                        || (format==0x22 && usage==sampled);
+    if (width<=0 || height<=0 || max_images<=0 || !supported) {
       ret32((uint32_t)-10004);
       break;
     }
@@ -53321,6 +53291,8 @@ sigmask_done:
       ret32((uint32_t)-10000);
       break;
     }
+    reader->format=format;
+    reader->usage=usage;
     GuestVA pointer=native_pointer(ctx,reader->handle);
     if (ctx.is_arm64)ctx.mem.write64(output,pointer);
     else ctx.mem.write32(output,(uint32_t)pointer);
@@ -53501,6 +53473,19 @@ sigmask_done:
     ret32(0);
     break;
   }
+  case SVC_IMAGE_HARDWARE_BUFFER: {
+    struct NativeImage *image=reader_image_find(ctx,argp(0));
+    GuestVA out=argp(1);
+    if (!image || !out || !ctx.mem.try_ptr(out,ctx.is_arm64 ? 8 : 4)) {
+      ret32((uint32_t)-10004);
+      break;
+    }
+    struct AhbBuffer *b=reader_image_buffer(ctx,image);
+    if (ctx.is_arm64) ctx.mem.write64(out,b ? native_pointer(ctx,b->handle) : 0);
+    else ctx.mem.write32(out,b ? b->handle : 0);
+    ret32(b ? 0 : (uint32_t)-10000);
+    break;
+  }
   case SVC_IMAGE_WIDTH:
   case SVC_IMAGE_HEIGHT:
   case SVC_IMAGE_TIMESTAMP:
@@ -53520,7 +53505,8 @@ sigmask_done:
       ctx.mem.write32(output+4,0);
       ctx.mem.write32(output+8,liq_width(image->image));
       ctx.mem.write32(output+12,liq_height(image->image));
-    } else ctx.mem.write32(output,svc_no==SVC_IMAGE_FORMAT || svc_no==SVC_IMAGE_PLANES ? 1 :
+    } else ctx.mem.write32(output,svc_no==SVC_IMAGE_FORMAT ? image->reader->format :
+                             svc_no==SVC_IMAGE_PLANES ? (image->reader->format==0x22 ? 0 : 1) :
                              svc_no==SVC_IMAGE_WIDTH ? liq_width(image->image) : liq_height(image->image));
     ret32(0);
     break;
@@ -53531,7 +53517,7 @@ sigmask_done:
     struct NativeImage *image=reader_image_find(ctx,argp(0));
     GuestVA output=argp(2);
     unsigned word=svc_no==SVC_IMAGE_PLANE_DATA && ctx.is_arm64 ? 8 : 4;
-    if (!image || arg32(1)!=0 || !output || !ctx.mem.try_ptr(output,word)) {
+    if (!image || image->reader->format==0x22 || arg32(1)!=0 || !output || !ctx.mem.try_ptr(output,word)) {
       ret32((uint32_t)-10004);
       break;
     }
@@ -53546,15 +53532,12 @@ sigmask_done:
       ret32((uint32_t)-10004);
       break;
     }
-    if (!image->pixels) {
-      image->pixels=arm_malloc(ctx,(uint32_t)bytes);
-      if (!image->pixels) {
-        ret32((uint32_t)-10000);
-        break;
-      }
-      memcpy(ctx.mem.ptr(image->pixels),liq_pixels(image->image),(size_t)bytes);
+    struct AhbBuffer *b=reader_image_buffer(ctx,image);
+    if (!b) {
+      ret32((uint32_t)-10000);
+      break;
     }
-    GuestVA pointer=native_pointer(ctx,image->pixels);
+    GuestVA pointer=native_pointer(ctx,b->backing);
     if (ctx.is_arm64)ctx.mem.write64(output,pointer);
     else ctx.mem.write32(output,(uint32_t)pointer);
     ctx.mem.write32(length,(uint32_t)bytes);
@@ -54248,7 +54231,7 @@ fputws_done:
     GuestVA attribs = 0;
     if (ctx.is_arm64) {
       buffer = g_svc_args64[3];
-      attribs = (GuestVA)ctx.mem.read64((GuestVA)regs[13]);
+      attribs = g_svc_args64[4];
     } else {
       buffer = (uint64_t)r3;
       attribs = (GuestVA)ctx.mem.read32(regs[13]);
@@ -54294,6 +54277,15 @@ fputws_done:
         g_gl_tex_size[img.tex] = { img.w, img.h };
         pfn_glBindTexture(0x0DE1u, (GLuint)prev);
       }
+    } else if (target == 0x3140u && (img.buffer = ahb_find(native_handle(ctx,buffer)))) {
+      if (img.buffer->format != 1 || img.buffer->layers != 1 ||
+          img.buffer->references == UINT32_MAX) {
+        ret32(0);
+        break;
+      }
+      ++img.buffer->references;
+      img.w = img.buffer->width;
+      img.h = img.buffer->height;
     } else if (target == 0x3140u /* ANDROID native buffer */) {
       /* buffer is an EGLClientBuffer from GetNativeClientBufferANDROID
        * (our handle) or a raw ANativeWindowBuffer* guest pointer. */
@@ -54317,7 +54309,7 @@ fputws_done:
       ret32(0);
       break;
     }
-    if (!img.tex) {
+    if (!img.tex && !img.buffer) {
       static int miss = 0;
       if (miss++ < 8)
         fprintf(stderr, "[egl] CreateImage: no texture for target 0x%x "
@@ -54337,6 +54329,8 @@ fputws_done:
   }
   case SVC_EGL_DESTROY_IMAGE: {
     uint32_t h = (uint32_t)(ctx.is_arm64 ? g_svc_args64[1] : (uint64_t)r1);
+    GuestEglImage *im = egl_image_lookup(h);
+    if (im) ahb_release(ctx,im->buffer);
     egl_image_free(h);
     ret32(EGL_TRUE);
     break;
@@ -54346,6 +54340,10 @@ fputws_done:
     uint64_t ahb = ctx.is_arm64 ? g_svc_args64[0] : (uint64_t)r0;
     if (!ahb) {
       ret32(0);
+      break;
+    }
+    if (ahb_find(native_handle(ctx,ahb))) {
+      ret32(ahb);
       break;
     }
     uint32_t h = ncb_for_guest(ahb, 0, 0);
@@ -54380,7 +54378,7 @@ fputws_done:
       (void)host_tgt;
       (void)bound;
     }
-    egl_image_attach_to_bound(im->tex, im->w, im->h);
+    egl_image_attach_to_bound(ctx,im);
     break;
   }
   case SVC_GL_EGLImageTargetTexStorageEXT: {
@@ -54394,7 +54392,7 @@ fputws_done:
       fprintf(stderr, "[gl] EGLImageTargetTexStorageEXT(tgt=0x%" PRIx64 " image=%u "
                       "tex=%u) tid=%u\n",
               r0, image, im ? im->tex : 0, g_current_tid);
-    if (im) egl_image_attach_to_bound(im->tex, im->w, im->h);
+    if (im) egl_image_attach_to_bound(ctx,im);
     break;
   }
 
@@ -69096,6 +69094,9 @@ static void schedule_threads(uint64_t slice) {
     cb.ticks_limit = diagnostic_ticks;
     jit.ClearHalt(HR::MemoryAbort | HR::UserDefined1 | HR::UserDefined2 |
                   HR::UserDefined3 | HR::UserDefined4 | HR::Step);
+    /* An exclusive reservation belongs to the executing context. A32
+     * reuses this engine across tasks, just as the A64 scheduler does. */
+    jit.ClearExclusiveState();
     jit.Regs()    = t.regs;
     jit.ExtRegs() = t.ext;
     jit.SetCpsr(t.cpsr);
@@ -69566,6 +69567,7 @@ static void call_guest_abi32(ArmExecCtx &ctx, uint32_t fn_va, const GuestArg *ar
                 HR::UserDefined3 | HR::UserDefined4 | HR::Step);
 
   bool is_thumb = (fn_va & 1u) != 0;
+  jit.ClearExclusiveState();
   auto &regs = jit.Regs();
   regs.fill(0);
   uint32_t core[4] = { 0, 0, 0, 0 };
@@ -70421,9 +70423,10 @@ static void build_misc_data_page(ArmExecCtx &ctx) {
    * child normally inherits. */
   guest_env_publish(ctx);
   {
-    char name[MISC_PROGNAME_MAX];
-    snprintf(name, sizeof name, "%s", guest_process_name());
-    memcpy(ctx.mem.ptr(misc_progname_str()), name, strlen(name) + 1);
+    /* AppRuntime overwrites argv[0] only after fork. Do not cache an
+     * absent ANDROID_PACKAGE_NAME in the shared zygote environment. */
+    snprintf((char *)ctx.mem.ptr(misc_progname_str()), MISC_PROGNAME_MAX, "%s",
+             g_zygote_unspecialized ? "zygote64" : guest_process_name());
     if (ctx.is_arm64) ctx.mem.write64(misc_progname(), a64_guest_va(misc_progname_str()));
     else              ctx.mem.write32(misc_progname(), misc_progname_str());
   }
@@ -71822,6 +71825,7 @@ static int run_arm(ArmExecCtx &ctx, uint32_t entry_va,
   cb.trace_svc_count = 0;
   cb.trace_blocks = env_ticks("LUNARIA_TRACE_BLOCKS", 0);
 
+  ctx.jit->ClearExclusiveState();
   auto &regs=ctx.jit->Regs();
   regs.fill(0);
   regs[0]=r0_arg;
@@ -73373,7 +73377,7 @@ extern "C" int arm_exec_il2cpp_symbols(const char *path) {
 }
 
 extern "C" int arm_exec_screenshot(const char *path) {
-  return dump_framebuffer_ppm(path, nullptr, 0);
+  return dump_framebuffer(path);
 }
 
 /* The guest asked to be shut down (AndroidThunkJava_ForceQuit).  Honoured the
@@ -80878,7 +80882,7 @@ static void sched64_run_thread(ArmExecCtx &ctx, ArmThread &t, uint64_t slice, ui
   if (g_lh.ctl) {
     for (;;) {
       if (t.finished || g_process_stopping.load(std::memory_order_relaxed)) break;
-      if (thread_has_sync_wait(t) || t.sleep_until_ns) break;
+      if (thread_needs_poll(t)) break;
       const uint64_t pc_now = j64.GetPC();
       if (pc_in_sentinel((uint32_t)pc_now) || pc_now < 0x1000u) break;
       const uint64_t owner = g_lh.ctl->owner;
@@ -81251,7 +81255,7 @@ static bool a64_worker_runnable(const ArmThread &t, bool lock_owner = false) {
    * asked for one millisecond wake at the next frame instead (thirty times too
    * late), which the title's own security module measures and treats as a
    * tampered clock. */
-  if (t.sleep_until_ns && host_mono_ns() < t.sleep_until_ns) return false;
+  if (thread_sleeping(t)) return false;
   /* A lock owner may run ordinary code on a worker even when it used GL
    * earlier.  Its next context-dependent SVC still rewinds and hands it
    * back to the pump; excluding it here deadlocks when the pump is inside a
@@ -81891,7 +81895,7 @@ static void heap_boost_owner(uint64_t owner) {
         fprintf(stderr, "[heap] the heap lock names owner 0x%llx, "
                         "which is not a live guest thread — nothing can "
                         "release it\n", (unsigned long long)owner);
-      else if (thread_has_sync_wait(*found) || found->sleep_until_ns)
+      else if (thread_needs_poll(*found))
         fprintf(stderr, "[heap] the heap lock is held by tid=%u (%s), "
                         "which is itself parked (cond=0x%llx mutex=0x%llx "
                         "futex=0x%llx sem=0x%llx sleep=%d) — it cannot "
@@ -85803,6 +85807,7 @@ extern "C" int arm64_exec_zygote_specialize(void) {
     fprintf(stderr, "arm_exec: invalid broker process identity\n");
     return -1;
   }
+  snprintf((char *)g_ctx->mem.ptr(misc_progname_str()), MISC_PROGNAME_MAX, "%s", guest_process_name());
   arm64_map_package_apks();
   guest_runtime_tasks_start();
   return 0;
@@ -86311,6 +86316,8 @@ extern "C" int arm64_exec_map_image(const char *path) {
 }
 extern "C" int arm64_exec_map_interpreter(void) {
   if (!g_ctx || !g_ctx->is_arm64) return -1;
+  /* The linker and app_process images live under the child's device root. */
+  if (g_zygote_unspecialized) return 0;
   ArmLockGuard linker_lock;
   if (g_ctx->interpreter_base) return 0;
   const char *root = LUNARIA_ENV("LUNARIA_GUEST_ROOT");

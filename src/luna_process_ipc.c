@@ -447,7 +447,7 @@ struct luna_process_channel {
 #else
   int fd;
   unsigned char header[8];
-  size_t header_size,received;
+  size_t header_size;
   struct packet *incoming;
   int incoming_fds[LUNA_PROCESS_FD_MAX];
   size_t incoming_nfds;
@@ -546,6 +546,39 @@ static void packets_free(struct packet *p)
     packet_free(p);
     p=next;
   }
+}
+/* Pop just one message at a time: a nested Binder pump must still see
+ * the rest of this batch. The consumer takes ownership of each packet. */
+typedef void (*packet_consumer)(void *,struct packet *);
+static int dispatch_packets(struct luna_process_channel *c,packet_consumer consume,void *user)
+{
+  int count=0;
+  while(count<32) {
+    pthread_mutex_lock(&c->lock);
+    struct packet *p=c->ready_head;
+    if(p) {
+      c->ready_head=p->next;
+      if(!c->ready_head)c->ready_tail=NULL;
+    }
+    pthread_mutex_unlock(&c->lock);
+    if(!p)break;
+    consume(user,p);
+    ++count;
+  }
+  return count;
+}
+static void fill_payload(unsigned char *dst,const void *prefix,size_t prefix_size,
+                         const void *data,size_t size)
+{
+  if(prefix_size)memcpy(dst,prefix,prefix_size);
+  if(size)memcpy(dst+prefix_size,data,size);
+}
+static void enqueue_packet(struct luna_process_channel *c,struct packet *p)
+{
+  if(c->tail)c->tail->next=p;
+  else c->head=p;
+  c->tail=p;
+  c->queued+=p->size;
 }
 #ifdef _WIN32
 /* SPDX-License-Identifier: MPL-2.0 */
@@ -744,12 +777,11 @@ static int win_flush(struct luna_process_channel *c)
   return 0;
 }
 
-int luna_process_channel_send_fds(struct luna_process_channel *c,const void *data,size_t size,
-                                 const int *fds,size_t nfds)
+static int channel_send(struct luna_process_channel *c,const void *prefix,size_t prefix_size,
+                        const void *data,size_t size,const int *fds,size_t nfds)
 {
-  if(!c || (!data && size) || (nfds && !fds) || nfds>LUNA_PROCESS_FD_MAX)return -EINVAL;
-  if(size>LUNA_PROCESS_MESSAGE_MAX)return -EMSGSIZE;
-  size_t wire_size=WIN_IPC_HEADER+nfds*sizeof(struct win_ipc_attachment)+size;
+  size_t payload=prefix_size+size;
+  size_t wire_size=WIN_IPC_HEADER+nfds*sizeof(struct win_ipc_attachment)+payload;
   pthread_mutex_lock(&c->lock);
   int rc=c->error ? -c->error : 0;
   if(!rc && c->queued+wire_size>QUEUE_MAX)rc=-ENOBUFS;
@@ -762,7 +794,7 @@ int luna_process_channel_send_fds(struct luna_process_channel *c,const void *dat
     p->size=wire_size;
     p->sequence=nfds ? c->sequence+1 : 0;
     memcpy(p->wire,"LSP2",4);
-    put32(p->wire+4,(uint32_t)size);
+    put32(p->wire+4,(uint32_t)payload);
     put32(p->wire+8,(uint32_t)nfds);
     put32(p->wire+12,p->sequence);
     for(size_t i=0; i<nfds && !rc; ++i) {
@@ -773,11 +805,8 @@ int luna_process_channel_send_fds(struct luna_process_channel *c,const void *dat
   }
   if(!rc) {
     if(nfds)c->sequence=p->sequence;
-    if(size)memcpy(p->wire+wire_size-size,data,size);
-    if(c->tail)c->tail->next=p;
-    else c->head=p;
-    c->tail=p;
-    c->queued+=wire_size;
+    fill_payload(p->wire+wire_size-payload,prefix,prefix_size,data,size);
+    enqueue_packet(c,p);
     rc=win_flush(c);
     if(rc)win_channel_fail(c,rc);
   } else {
@@ -785,11 +814,6 @@ int luna_process_channel_send_fds(struct luna_process_channel *c,const void *dat
   }
   pthread_mutex_unlock(&c->lock);
   return rc;
-}
-
-int luna_process_channel_send(struct luna_process_channel *c,const void *data,size_t size)
-{
-  return luna_process_channel_send_fds(c,data,size,NULL,0);
 }
 
 static int win_read_packet(struct luna_process_channel *c)
@@ -851,7 +875,7 @@ static int win_read_packet(struct luna_process_channel *c)
   return rc;
 }
 
-int luna_process_channel_tick(struct luna_process_channel *c,luna_process_message_fn callback,void *user)
+static int channel_tick(struct luna_process_channel *c,packet_consumer consume,void *user)
 {
   if(!c)return -EINVAL;
   pthread_mutex_lock(&c->lock);
@@ -867,23 +891,7 @@ int luna_process_channel_tick(struct luna_process_channel *c,luna_process_messag
   if(rc)win_channel_fail(c,rc);
   pthread_mutex_unlock(&c->lock);
 
-  int count=0;
-  while(count<32) {
-    pthread_mutex_lock(&c->lock);
-    struct packet *p=c->ready_head;
-    if(p) {
-      c->ready_head=p->next;
-      if(!c->ready_head)c->ready_tail=NULL;
-    }
-    pthread_mutex_unlock(&c->lock);
-    if(!p)break;
-    struct fd_scope saved=current_fds;
-    current_fds=(struct fd_scope){p->fds,p->nfds};
-    if(callback)callback(user,p->bytes,p->size);
-    current_fds=saved;
-    packet_free(p);
-    ++count;
-  }
+  int count=dispatch_packets(c,consume,user);
   return rc ? rc : count;
 }
 
@@ -1200,49 +1208,34 @@ static int flush(struct luna_process_channel *c)
   }
   return 0;
 }
-int luna_process_channel_send_fds(struct luna_process_channel *c,const void *data,size_t size,const int *fds,size_t nfds)
+static int channel_send(struct luna_process_channel *c,const void *prefix,size_t prefix_size,
+                        const void *data,size_t size,const int *fds,size_t nfds)
 {
-  if(!c || (!data && size) || (nfds && !fds) || nfds>LUNA_PROCESS_FD_MAX)return -EINVAL;
-  if(size>LUNA_PROCESS_MESSAGE_MAX)return -EMSGSIZE;
+  size_t payload=prefix_size+size;
   pthread_mutex_lock(&c->lock);
   int rc=c->error ? -c->error : 0;
-  if(!rc && c->queued+size+8>QUEUE_MAX)rc=-ENOBUFS;
-  struct packet *p=rc ? NULL : malloc(sizeof *p+size+8);
+  if(!rc && c->queued+payload+8>QUEUE_MAX)rc=-ENOBUFS;
+  struct packet *p=rc ? NULL : malloc(sizeof *p+payload+8);
   if(!rc && !p)rc=-ENOMEM;
   if(!rc) {
-    p->fds=NULL;
-    p->nfds=0;
+    *p=(struct packet){.size=payload+8,.nfds=nfds};
     rc=fds_copy(fds,nfds,&p->fds);
-    if(rc) {
-      free(p);
-      pthread_mutex_unlock(&c->lock);
-      return rc;
+    if(rc)free(p);
+    else {
+      memcpy(p->bytes,"LSP1",4);
+      put32(p->bytes+4,(uint32_t)payload);
+      fill_payload(p->bytes+8,prefix,prefix_size,data,size);
+      enqueue_packet(c,p);
+      rc=flush(c);
+      if(rc)c->error=-rc;
     }
-    p->nfds=nfds;
-    p->next=NULL;
-    p->offset=0;
-    p->size=size+8;
-    memcpy(p->bytes,"LSP1",4);
-    put32(p->bytes+4,(uint32_t)size);
-    if(size)memcpy(p->bytes+8,data,size);
-    if(c->tail)c->tail->next=p;
-    else c->head=p;
-    c->tail=p;
-    c->queued+=p->size;
-    rc=flush(c);
-    if(rc)c->error=-rc;
   }
   pthread_mutex_unlock(&c->lock);
   return rc;
 }
-int luna_process_channel_send(struct luna_process_channel *c,const void *data,size_t size)
-{
-  return luna_process_channel_send_fds(c,data,size,NULL,0);
-}
-int luna_process_channel_tick(struct luna_process_channel *c,luna_process_message_fn callback,void *user)
+static int channel_tick(struct luna_process_channel *c,packet_consumer consume,void *user)
 {
   if(!c)return -EINVAL;
-  struct packet *head=NULL,*tail=NULL;
   int count=0;
   pthread_mutex_lock(&c->lock);
   int rc=c->error ? -c->error : flush(c);
@@ -1260,11 +1253,12 @@ int luna_process_channel_tick(struct luna_process_channel *c,luna_process_messag
           rc=-EPROTO;
           break;
         }
-        c->incoming=calloc(1,sizeof *c->incoming+size);
+        c->incoming=malloc(sizeof *c->incoming+size);
         if(!c->incoming) {
           rc=-ENOMEM;
           break;
         }
+        *c->incoming=(struct packet){.size=size};
         if(c->incoming_nfds) {
           c->incoming->fds=malloc(c->incoming_nfds*sizeof(int));
           if(!c->incoming->fds) {
@@ -1275,17 +1269,13 @@ int luna_process_channel_tick(struct luna_process_channel *c,luna_process_messag
           c->incoming->nfds=c->incoming_nfds;
           c->incoming_nfds=0;
         }
-        c->incoming->next=NULL;
-        c->incoming->size=size;
-        c->incoming->offset=0;
-        c->received=0;
       }
-      to=c->incoming->bytes+c->received;
-      left=c->incoming->size-c->received;
+      to=c->incoming->bytes+c->incoming->offset;
+      left=c->incoming->size-c->incoming->offset;
       if(!left) {
-        if(tail)tail->next=c->incoming;
-        else head=c->incoming;
-        tail=c->incoming;
+        if(c->ready_tail)c->ready_tail->next=c->incoming;
+        else c->ready_head=c->incoming;
+        c->ready_tail=c->incoming;
         c->incoming=NULL;
         c->header_size=0;
         ++count;
@@ -1333,34 +1323,11 @@ int luna_process_channel_tick(struct luna_process_channel *c,luna_process_messag
       break;
     }
     if(c->header_size<8)c->header_size+=(size_t)n;
-    else c->received+=(size_t)n;
+    else c->incoming->offset+=(size_t)n;
   }
   if(rc)c->error=-rc;
-  /* Keep unread callbacks on the channel, not on this stack. A callback
-   * may pump this channel again while waiting for a synchronous Binder reply. */
-  if(head) {
-    if(c->ready_tail)c->ready_tail->next=head;
-    else c->ready_head=head;
-    c->ready_tail=tail;
-  }
   pthread_mutex_unlock(&c->lock);
-  for(unsigned delivered=0; delivered<32; ++delivered) {
-    pthread_mutex_lock(&c->lock);
-    struct packet *p=c->ready_head;
-    if(p) {
-      c->ready_head=p->next;
-      if(!c->ready_head)c->ready_tail=NULL;
-    }
-    pthread_mutex_unlock(&c->lock);
-    if(!p)break;
-    struct fd_scope saved=current_fds;
-    current_fds=(struct fd_scope) {
-      p->fds,p->nfds
-    };
-    if(callback)callback(user,p->bytes,p->size);
-    current_fds=saved;
-    packet_free(p);
-  }
+  dispatch_packets(c,consume,user);
   return rc ? rc : count;
 }
 void luna_process_channel_close(struct luna_process_channel *c)
@@ -1379,49 +1346,64 @@ static bool env_key(const char *entry,const char *name)
   size_t n=strlen(name);
   return !strncmp(entry,name,n) && entry[n]=='=';
 }
-static char **child_environment(const char *name,uint32_t pid,uint32_t parent,uint32_t uid,bool host)
+/* The fallback envp points into the same packed strings sent to the zygote. */
+struct spawn_request {
+  char *data;
+  size_t size;
+  char *env[];
+};
+static struct spawn_request *spawn_request(char *const *args,const char *name,uint32_t pid,
+                                           uint32_t parent,uint32_t uid,bool host)
 {
-  size_t n=0;
-  while(environ[n])++n;
-  char **result=calloc(n+5,sizeof *result);
-  if(!result)return NULL;
-  size_t at=0;
+  size_t argc=0,n=0,bytes=0;
+  while(args[argc]) {
+    if(__builtin_add_overflow(bytes,strlen(args[argc++])+1,&bytes))return NULL;
+  }
+  while(environ[n]) {
+    if(__builtin_add_overflow(bytes,strlen(environ[n++])+1,&bytes))return NULL;
+  }
+  /* Header, process name and three decimal uint32_t assignments. */
+  size_t total=sizeof(struct spawn_request)+12+sizeof "ANDROID_PROCESS_NAME="+3*64;
+  if(__builtin_add_overflow(total,strlen(name),&total) ||
+     __builtin_add_overflow(total,bytes,&total) ||
+     (n+5)>(SIZE_MAX-total)/sizeof(char *))return NULL;
+  struct spawn_request *r=malloc(total+(n+5)*sizeof(char *));
+  if(!r)return NULL;
+  r->data=(char *)(r->env+n+5);
+  char *at=r->data+12;
+  for(size_t i=0; i<argc; ++i)at=stpcpy(at,args[i])+1;
+  size_t count=0;
   for(size_t i=0; i<n; ++i) {
-    if(host && (env_key(environ[i],"LUNARIA_LAUNCH_ACTIVITY") || env_key(environ[i],"LUNARIA_TOUCH_TEST") ||
-                env_key(environ[i],"LUNARIA_TOUCH_FIFO") || env_key(environ[i],"LUNARIA_PLAY")))continue;
-    if(env_key(environ[i],"ANDROID_PROCESS_NAME") || env_key(environ[i],"LUNARIA_GUEST_TID_BASE") ||
-        env_key(environ[i],"LUNARIA_GUEST_PPID") || env_key(environ[i],"LUNARIA_GUEST_UID"))continue;
-    result[at]=strdup(environ[i]);
-    if(!result[at++])goto fail;
+    const char *entry=environ[i];
+    if(!entry)break;
+    if(host && (env_key(entry,"LUNARIA_LAUNCH_ACTIVITY") || env_key(entry,"LUNARIA_TOUCH_TEST") ||
+                env_key(entry,"LUNARIA_TOUCH_FIFO") || env_key(entry,"LUNARIA_PLAY")))continue;
+    if(env_key(entry,"ANDROID_PROCESS_NAME") || env_key(entry,"LUNARIA_GUEST_TID_BASE") ||
+        env_key(entry,"LUNARIA_GUEST_PPID") || env_key(entry,"LUNARIA_GUEST_UID"))continue;
+    r->env[count++]=at;
+    size_t len=strlen(entry)+1;
+    if(len>bytes-(size_t)(at-(r->data+12))) {
+      free(r);
+      return NULL;
+    }
+    memcpy(at,entry,len);
+    at+=len;
   }
-  size_t len=strlen(name)+sizeof "ANDROID_PROCESS_NAME=";
-  result[at]=malloc(len);
-  if(!result[at])goto fail;
-  snprintf(result[at++],len,"ANDROID_PROCESS_NAME=%s",name);
-  char text[64];
-  snprintf(text,sizeof text,"LUNARIA_GUEST_TID_BASE=%u",pid);
-  result[at]=strdup(text);
-  if(!result[at++])goto fail;
-  snprintf(text,sizeof text,"LUNARIA_GUEST_PPID=%u",parent);
-  result[at]=strdup(text);
-  if(!result[at++])goto fail;
+  r->env[count++]=at;
+  at=stpcpy(stpcpy(at,"ANDROID_PROCESS_NAME="),name)+1;
+  r->env[count++]=at;
+  at+=snprintf(at,64,"LUNARIA_GUEST_TID_BASE=%u",pid)+1;
+  r->env[count++]=at;
+  at+=snprintf(at,64,"LUNARIA_GUEST_PPID=%u",parent)+1;
   if(uid) {
-    snprintf(text,sizeof text,"LUNARIA_GUEST_UID=%u",uid);
-    result[at]=strdup(text);
-    if(!result[at++])goto fail;
+    r->env[count++]=at;
+    at+=snprintf(at,64,"LUNARIA_GUEST_UID=%u",uid)+1;
   }
-  return result;
-fail:
-  for(size_t i=0; i<at; ++i)free(result[i]);
-  free(result);
-  return NULL;
-}
-static void environment_free(char **env)
-{
-  if(env) {
-    for(size_t i=0; env[i]; ++i)free(env[i]);
-    free(env);
-  }
+  r->env[count]=NULL;
+  r->size=(size_t)(at-r->data);
+  uint32_t header[3]={(uint32_t)(r->size-4),(uint32_t)argc,(uint32_t)count};
+  memcpy(r->data,header,sizeof header);
+  return r;
 }
 
 /* ── zygote client ───────────────────────────────────────────────────────────────────────────────────────
@@ -1530,30 +1512,14 @@ static bool zy_ensure(const char *exe)
   }
   return true;
 }
-/* Fork a host from the zygote.  `argv`/`env` are NULL-terminated; `control` is the child's descriptor 3. */
-static int zy_spawn(const char *exe,char *const *argv,char *const *env,int control,pid_t *pid)
+/* The descriptor becomes the child's control fd 3. */
+static int zy_spawn(const char *exe,const struct spawn_request *request,int control,pid_t *pid)
 {
   pthread_mutex_lock(&g_zy.lock);
   int rc=ENOTSUP;
-  char *buffer=NULL;
-  if(!zy_ensure(exe))goto out;
-  size_t argc=0,envc=0,size=12;
-  while(argv[argc])size+=strlen(argv[argc++])+1;
-  while(env[envc])size+=strlen(env[envc++])+1;
-  buffer=malloc(size);
-  if(!buffer) {
-    rc=ENOMEM;
-    goto out;
-  }
-  uint32_t counts[3]={(uint32_t)(size-4),(uint32_t)argc,(uint32_t)envc};   /* length of what follows, then counts */
-  memcpy(buffer,counts,12);
-  char *at=buffer+12;
-  for(size_t i=0; i<argc+envc; ++i) {
-    const char *text=i<argc ? argv[i] : env[i-argc];
-    size_t len=strlen(text)+1;
-    memcpy(at,text,len);
-    at+=len;
-  }
+  if(request->size-4 >= (1u<<18) || !zy_ensure(exe))goto out;
+  char *buffer=request->data;
+  size_t size=request->size;
   char control_buffer[CMSG_SPACE(sizeof(int))];
   memset(control_buffer,0,sizeof control_buffer);
   struct iovec iov={buffer,size};
@@ -1595,7 +1561,6 @@ static int zy_spawn(const char *exe,char *const *argv,char *const *env,int contr
   *pid=(pid_t)r.a;
   rc=0;
 out:
-  free(buffer);
   pthread_mutex_unlock(&g_zy.lock);
   return rc;
 }
@@ -1664,8 +1629,6 @@ static int spawn_child(struct luna_process_pool *pool,const char *name,struct ch
   /* This path must not leak the live VM's files/sockets into another VM. */
   if(!rc)rc=ENOTSUP;
 #endif
-  char **env=child_environment(name,pool->next_pid,pool->parent_pid,pool->guest_uid,pool->host_apk!=NULL);
-  if(!env && !rc)rc=ENOMEM;
   const char *owner=getenv("ANDROID_PACKAGE_NAME"),*profile="default";
   /* A peer system package owns its own app data, rather than another game's
    * account profile. This package's own secondary processes still share it. */
@@ -1679,18 +1642,21 @@ static int spawn_child(struct luna_process_pool *pool,const char *name,struct ch
   char *module_args[]= {pool->executable,pool->mode,"3",NULL};
   char *host_args[]= {pool->executable,"--service-host","--profile",(char *)profile,pool->host_apk,NULL};
   char **args=pool->host_apk ? host_args : module_args;
+  struct spawn_request *request=rc ? NULL : spawn_request(args,name,pool->next_pid,pool->parent_pid,
+                                                         pool->guest_uid,pool->host_apk!=NULL);
+  if(!request && !rc)rc=ENOMEM;
   /* A host's architecture is only known once its APK is read, so every host may start from the zygote (an
    * arm32 one re-executes itself); a module process names its architecture. */
-  if(!rc && env && (pool->host_apk || strstr(pool->mode,"arm64"))) {
+  if(!rc && (pool->host_apk || strstr(pool->mode,"arm64"))) {
     pid_t forked=0;
-    if(zy_spawn(pool->executable,args,env,source,&forked)==0) {
+    if(zy_spawn(pool->executable,request,source,&forked)==0) {
       child->host_pid=forked;
       child->zygoted=true;
     }
   }
-  if(!rc && !child->zygoted)rc=posix_spawn(&child->host_pid,pool->executable,&actions,NULL,args,env);
+  if(!rc && !child->zygoted)rc=posix_spawn(&child->host_pid,pool->executable,&actions,NULL,args,request->env);
   if(initialized)posix_spawn_file_actions_destroy(&actions);
-  environment_free(env);
+  free(request);
   close(source);
   close(fds[1]);
   if(rc) {
@@ -1716,6 +1682,41 @@ static int spawn_child(struct luna_process_pool *pool,const char *name,struct ch
   return 0;
 }
 #endif
+
+int luna_process_channel_send_prefixed(struct luna_process_channel *c,const void *prefix,size_t prefix_size,
+                                       const void *data,size_t size,const int *fds,size_t nfds)
+{
+  if(!c || (!prefix && prefix_size) || (!data && size) || (nfds && !fds) || nfds>LUNA_PROCESS_FD_MAX)return -EINVAL;
+  if(prefix_size>LUNA_PROCESS_MESSAGE_MAX || size>LUNA_PROCESS_MESSAGE_MAX-prefix_size)return -EMSGSIZE;
+  return channel_send(c,prefix,prefix_size,data,size,fds,nfds);
+}
+int luna_process_channel_send_fds(struct luna_process_channel *c,const void *data,size_t size,const int *fds,size_t nfds)
+{
+  return luna_process_channel_send_prefixed(c,NULL,0,data,size,fds,nfds);
+}
+int luna_process_channel_send(struct luna_process_channel *c,const void *data,size_t size)
+{
+  return luna_process_channel_send_fds(c,data,size,NULL,0);
+}
+
+struct channel_callback {
+  luna_process_message_fn fn;
+  void *user;
+};
+static void deliver_message(void *user,struct packet *p)
+{
+  struct channel_callback *cb=user;
+  struct fd_scope saved=current_fds;
+  current_fds=(struct fd_scope){p->fds,p->nfds};
+  if(cb->fn)cb->fn(cb->user,p->bytes,p->size);
+  current_fds=saved;
+  packet_free(p);
+}
+int luna_process_channel_tick(struct luna_process_channel *c,luna_process_message_fn callback,void *user)
+{
+  struct channel_callback cb={callback,user};
+  return channel_tick(c,deliver_message,&cb);
+}
 
 struct luna_process_pool *luna_process_pool_open(const char *exe,const char *mode,uint32_t parent,uint32_t first)
 {
@@ -1950,57 +1951,46 @@ int luna_process_pool_publish(struct luna_process_pool *pool,uint32_t exclude,co
 }
 struct reply {
   struct reply *next;
-  char *name;
+  struct packet *packet;
   uint32_t pid,host_pid;
-  size_t size,nfds;
-  int *fds;
-  unsigned char data[];
+  char name[];
 };
 struct replies {
-  struct reply *head,*tail;
+  struct luna_process_pool *pool;
   struct child *child;
   int error;
 };
-static void collect_reply(void *user,const void *data,size_t size)
+static void collect_reply(void *user,struct packet *packet)
 {
   struct replies *r=user;
-  struct reply *p=malloc(sizeof *p+size);
+  /* Reaping can destroy the child before delivery. Only its identity
+   * needs copying; the packet already owns the payload and descriptors. */
+  size_t len=strlen(r->child->name)+1;
+  struct reply *p=malloc(sizeof *p+len);
   if(!p) {
+    packet_free(packet);
     r->error=ENOMEM;
-    return;
-  }
-  p->name=strdup(r->child->name);
-  if(!p->name) {
-    free(p);
-    r->error=ENOMEM;
-    return;
-  }
-  const int *fds=luna_process_message_fds(&p->nfds);
-  int rc=fds_copy(fds,p->nfds,&p->fds);
-  if(rc) {
-    free(p->name);
-    free(p);
-    r->error=-rc;
     return;
   }
   p->next=NULL;
+  p->packet=packet;
   p->pid=r->child->guest_pid;
   p->host_pid=(uint32_t)r->child->host_pid;
-  p->size=size;
-  if(size)memcpy(p->data,data,size);
-  if(r->tail)r->tail->next=p;
-  else r->head=p;
-  r->tail=p;
+  memcpy(p->name,r->child->name,len);
+  /* The caller holds the pool lock. Publish the whole batch before callbacks. */
+  if(r->pool->ready_tail)r->pool->ready_tail->next=p;
+  else r->pool->ready_head=p;
+  r->pool->ready_tail=p;
 }
 int luna_process_pool_tick(struct luna_process_pool *pool,luna_process_reply_fn callback,void *user)
 {
   if(!pool)return -EINVAL;
-  struct replies replies= {0};
+  struct replies replies= {.pool=pool};
   int count=0,error=0;
   pthread_mutex_lock(&pool->lock);
   for(struct child *child=pool->children; child; child=child->next) {
     replies.child=child;
-    int n=luna_process_channel_tick(child->channel,collect_reply,&replies);
+    int n=channel_tick(child->channel,collect_reply,&replies);
     if(n>0)count+=n;
     if(n<0 && !child->drained) {
       child->drained=true;
@@ -2010,13 +2000,6 @@ int luna_process_pool_tick(struct luna_process_pool *pool,luna_process_reply_fn 
   reap(pool);
   if(pool->error && !error)error=pool->error;
   pool->error=0;
-  /* The pool also batches channel callbacks; expose its pending replies to
-   * a nested pool tick before invoking any potentially blocking callback. */
-  if(replies.head) {
-    if(pool->ready_tail)pool->ready_tail->next=replies.head;
-    else pool->ready_head=replies.head;
-    pool->ready_tail=replies.tail;
-  }
   pthread_mutex_unlock(&pool->lock);
   for(;;) {
     pthread_mutex_lock(&pool->lock);
@@ -2028,16 +2011,13 @@ int luna_process_pool_tick(struct luna_process_pool *pool,luna_process_reply_fn 
     pthread_mutex_unlock(&pool->lock);
     if(!p)break;
     struct fd_scope saved=current_fds;
-    current_fds=(struct fd_scope) {
-      p->fds,p->nfds
-    };
+    current_fds=(struct fd_scope){p->packet->fds,p->packet->nfds};
     uint32_t saved_host=current_message_host;
     current_message_host=p->host_pid;
-    if(callback)callback(user,p->name,p->pid,p->data,p->size);
+    if(callback)callback(user,p->name,p->pid,p->packet->bytes,p->packet->size);
     current_message_host=saved_host;
     current_fds=saved;
-    fds_free(p->fds,p->nfds);
-    free(p->name);
+    packet_free(p->packet);
     free(p);
   }
   return replies.error ? -replies.error : error ? -error : count;
@@ -2108,8 +2088,7 @@ void luna_process_pool_close(struct luna_process_pool *pool)
   while(pool->ready_head) {
     struct reply *p=pool->ready_head;
     pool->ready_head=p->next;
-    fds_free(p->fds,p->nfds);
-    free(p->name);
+    packet_free(p->packet);
     free(p);
   }
   for(struct child *c=pool->children; c; c=c->next) {
@@ -2223,6 +2202,13 @@ int luna_process_channel_send_fds(struct luna_process_channel *c,const void *p,s
   (void)f;
   (void)nf;
   return -ENOSYS;
+}
+int luna_process_channel_send_prefixed(struct luna_process_channel *c,const void *prefix,size_t prefix_size,
+                                       const void *data,size_t size,const int *fds,size_t nfds)
+{
+  (void)prefix;
+  (void)prefix_size;
+  return luna_process_channel_send_fds(c,data,size,fds,nfds);
 }
 uint32_t luna_process_message_host_pid(void) { return 0; }
 const int *luna_process_message_fds(size_t *count)

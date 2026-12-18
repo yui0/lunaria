@@ -157,4 +157,134 @@ void ln64_diagnose(struct ln64_module *module, const char *name);
 }
 #endif
 
+#ifdef LUNA_ELF_NEEDED
+#include <elf.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* Android library leaves are bounded independently of the host filesystem. */
+#define LUNA_GUEST_NAME_MAX 255
+#define LUNA_NEEDED_MAX 64
+
+/* Read each table once without widening 32-bit entries in memory. */
+static void *elf_read_table(FILE *f, uint64_t offset, size_t count, size_t stride)
+{
+  if (!count || count > PTRDIFF_MAX / stride || offset > INT64_MAX) return NULL;
+  size_t bytes = count * stride;
+  if (bytes > 65536) {
+    if (fseeko(f, 0, SEEK_END)) return NULL;
+    off_t end = ftello(f);
+    if (end < 0 || offset > (uint64_t)end || bytes > (uint64_t)end - offset) return NULL;
+  }
+  if (fseeko(f, (off_t)offset, SEEK_SET)) return NULL;
+  void *table = malloc(bytes);
+  if (table && fread(table, stride, count, f) != count) {
+    free(table);
+    return NULL;
+  }
+  return table;
+}
+
+static Elf64_Phdr elf_program_at(const void *table, bool elf32, size_t i)
+{
+  if (!elf32) return ((const Elf64_Phdr *)table)[i];
+  const Elf32_Phdr *p = (const Elf32_Phdr *)table + i;
+  return (Elf64_Phdr){ .p_type=p->p_type, .p_offset=p->p_offset,
+                       .p_vaddr=p->p_vaddr, .p_filesz=p->p_filesz };
+}
+
+static Elf64_Dyn elf_dynamic_at(const void *table, bool elf32, size_t i)
+{
+  if (!elf32) return ((const Elf64_Dyn *)table)[i];
+  const Elf32_Dyn *d = (const Elf32_Dyn *)table + i;
+  return (Elf64_Dyn){ .d_tag = d->d_tag, .d_un.d_val = d->d_un.d_val };
+}
+
+/* Consume and close the stream before descending into child libraries. */
+static int elf_read_needed(FILE *f, bool elf32, char *names[LUNA_NEEDED_MAX])
+{
+  Elf64_Ehdr eh = {0};
+  void *ph = NULL;
+  void *dyn = NULL;
+  int count = 0;
+  if (elf32) {
+    Elf32_Ehdr h;
+    if (fread(&h, sizeof h, 1, f) != 1 ||
+        h.e_phentsize != sizeof(Elf32_Phdr)) goto out;
+    eh.e_phnum = h.e_phnum;
+    eh.e_phoff = h.e_phoff;
+  } else {
+    if (fread(&eh, sizeof eh, 1, f) != 1 ||
+        eh.e_phentsize != sizeof(Elf64_Phdr)) goto out;
+  }
+  ph = elf_read_table(f, eh.e_phoff, eh.e_phnum, elf32 ? sizeof(Elf32_Phdr) : sizeof(Elf64_Phdr));
+  if (!ph) goto out;
+  size_t dyn_size = elf32 ? sizeof(Elf32_Dyn) : sizeof(Elf64_Dyn);
+  size_t ndyn = 0;
+  for (size_t i = 0; i < eh.e_phnum; ++i) {
+    Elf64_Phdr p = elf_program_at(ph, elf32, i);
+    if (p.p_type != PT_DYNAMIC) continue;
+    if (p.p_filesz > PTRDIFF_MAX) goto out;
+    ndyn = p.p_filesz / dyn_size;
+    dyn = elf_read_table(f, p.p_offset, ndyn, dyn_size);
+    break;
+  }
+  if (!dyn) goto out;
+  Elf64_Addr strtab_va = 0;
+  for (size_t i = 0; i < ndyn; ++i) {
+    Elf64_Dyn d = elf_dynamic_at(dyn, elf32, i);
+    if (d.d_tag == DT_NULL) { ndyn = i; break; }
+    if (d.d_tag == DT_STRTAB) strtab_va = d.d_un.d_ptr;
+  }
+  if (!strtab_va) goto out;
+  Elf64_Off strtab_off = UINT64_MAX;
+  for (size_t i = 0; i < eh.e_phnum; ++i) {
+    Elf64_Phdr p = elf_program_at(ph, elf32, i);
+    if (p.p_type != PT_LOAD || strtab_va < p.p_vaddr) continue;
+    Elf64_Off delta = strtab_va - p.p_vaddr;
+    if (delta >= p.p_filesz || delta > INT64_MAX || p.p_offset > INT64_MAX - delta) continue;
+    strtab_off = p.p_offset + delta;
+    break;
+  }
+  if (strtab_off == UINT64_MAX) goto out;
+  /* Linkers usually place several dependency names next to one another. */
+  char window[512];
+  uint64_t start = 0;
+  size_t available = 0;
+  for (size_t i = 0; i < ndyn && count < LUNA_NEEDED_MAX; ++i) {
+    Elf64_Dyn d = elf_dynamic_at(dyn, elf32, i);
+    if (d.d_tag != DT_NEEDED || d.d_un.d_val > INT64_MAX - strtab_off) continue;
+    uint64_t pos = strtab_off + d.d_un.d_val;
+    if (pos < start || pos - start + LUNA_GUEST_NAME_MAX > available) {
+      if (fseeko(f, (off_t)pos, SEEK_SET)) continue;
+      start = pos;
+      available = fread(window, 1, sizeof window, f);
+    }
+    size_t offset = pos - start;
+    const char *name = window + offset;
+    size_t limit = available - offset;
+    if (limit > LUNA_GUEST_NAME_MAX) limit = LUNA_GUEST_NAME_MAX;
+    size_t len = strnlen(name, limit);
+    if (!len || (len == limit && limit < LUNA_GUEST_NAME_MAX)) continue;
+    names[count] = malloc(len + 1);
+    if (!names[count]) {
+      while (count) free(names[--count]);
+      count = -1;
+      break;
+    }
+    memcpy(names[count], name, len);
+    names[count][len] = 0;
+    ++count;
+  }
+out:
+  free(dyn);
+  free(ph);
+  fclose(f);
+  return count;
+}
+#endif /* LUNA_ELF_NEEDED */
+
 #endif /* LUNARIA_LINKER64_H */

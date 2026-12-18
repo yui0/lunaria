@@ -17,7 +17,7 @@
 #include <stdatomic.h>
 #include "lunaria_os.h"
 #include "jvm.h"
-#include "trace.h"
+#include "linker/linker_debug.h"
 #include "dvm/dvm.h"
 #include "dvm/dvm_lib.h"
 #include "arm.h"

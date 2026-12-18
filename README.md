@@ -127,6 +127,8 @@ make guestlib              # optional: liblunaria_guest.so (zero-time nanosleep 
 
 OpenH264 is fetched into `runtime/` automatically (`make fetch-openh264` refreshes it). WebP (`src/thirdparty/cats_webp.h`) and MP3 (`src/thirdparty/cats_mpeg_audio.h`) use the bundled cats-codec headers, and Unicode tables are embedded, so **ICU is not required**.
 
+On Linux, run `make -j4 fetch-video` to build the optional HEVC, H.264, VP9 and MPEG-4 decoder in `runtime/liblunaria_video.so`. This downloads and verifies FFmpeg 8.0.1 and requires curl, sha256sum, tar, xz and, on x86, NASM. Run `make video-decoder-test` to check decoding, timestamps and flushing. Lunaria loads the library at startup without changing the system FFmpeg installation.
+
 **3. Android framework resources**
 
 Themes and resource inheritance use SDK Platform 31 resources:

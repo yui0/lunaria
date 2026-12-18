@@ -52,7 +52,8 @@ void luna_qfkey_wait(unsigned timeout_ms);
  * host handlers (if set) or the emulator's own queues. */
 void luna_qfkey_pump_input(void);
 
-/* Publish a finished frame: top row first, 4 bytes/pixel, stride in bytes. */
+/* Publish a finished frame: pixels points to the top row, 4 bytes/pixel.
+ * The byte stride to the next row may be negative for bottom-up storage. */
 void luna_qfkey_publish(const void *pixels, int w, int h, int stride, bool bgra);
 /* Present thread, before swap: capture the composed default framebuffer.
  * Does no readback unless subscribed; preserves the context's read/pack state. */

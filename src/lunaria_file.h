@@ -27,11 +27,14 @@ struct zip *luna_archive_open(const char *);
 void luna_archive_close(struct zip *);
 const char *luna_archive_name(const struct zip *, size_t);
 unsigned char *luna_archive_read(struct zip *, const char *, size_t *);
+unsigned char *luna_archive_read_path(const char *, const char *, size_t *);
 
 /* Return true to stop before writing and read the member in memory instead. */
 typedef bool (*luna_archive_probe)(const uint8_t *first, size_t length, uint64_t total);
 enum { LUNA_ARCHIVE_BUFFER = 1 };
-int luna_archive_copy(struct zip *, const char *, FILE *, luna_archive_probe);
+int luna_archive_unique(struct zip *);
+unsigned char *luna_archive_read_at(struct zip *, size_t, size_t *);
+int luna_archive_copy_at(struct zip *, size_t, FILE *, luna_archive_probe);
 
 struct luna_cookie_io {
   ptrdiff_t (*read)(void *,void *,size_t);

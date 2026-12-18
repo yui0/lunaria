@@ -130,6 +130,8 @@ make guestlib              # 任意：liblunaria_guest.so（待ち時間0のnano
 
 OpenH264は`runtime/`へ自動取得されます（更新は`make fetch-openh264`）。WebP（`src/thirdparty/cats_webp.h`）とMP3（`src/thirdparty/cats_mpeg_audio.h`）は同梱のcats-codecヘッダを使い、Unicodeは組み込みテーブルを使うため、**ICUは不要**です。
 
+Linuxでは `make -j4 fetch-video` でHEVC、H.264、VP9、MPEG-4用のデコーダーを `runtime/liblunaria_video.so` に追加できます。FFmpeg 8.0.1をダウンロードしてハッシュを検証するため、curl、sha256sum、tar、xzと、x86ではNASMが必要です。`make video-decoder-test` でデコード、タイムスタンプ、フラッシュを確認できます。Lunariaが自動で読み込むため、システムのFFmpegを変更する必要はありません。
+
 **3. Androidフレームワークリソース**
 
 テーマやリソースの継承にはSDK Platform 31のリソースを使います。

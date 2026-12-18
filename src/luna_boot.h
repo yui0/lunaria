@@ -117,7 +117,8 @@ int luna_apk_system_archive(const char *package, char *out, size_t cap);
 /* Caller owns the returned manifest service table. */
 int luna_apk_service_manifest(const char *apk, char **services, char **providers, char *process, size_t cap);
 int luna_apk_provider_manifest(const char *apk, const char *package, char **providers);
-/* Cached installed-APK activity metadata. Caller owns both returned tables.
+/* Cached installed-APK activity metadata. Caller owns the returned tables.
+ * Pass NULL for filters when only activity rows are needed.
  * Rows: name|targetActivity|enabled|exported|processName|permission. */
 int luna_apk_activity_manifest(const char *apk, const char *package,
                                char **activities, char **filters);
@@ -180,11 +181,12 @@ typedef struct luna_macro {
   unsigned down;                 /* contacts currently pressed, by offset */
   luna_macro_step steps[LUNA_MACRO_STEPS];
 } luna_macro;
-typedef struct luna_timed {
+/* One cursor per running macro, kept in start order for equal deadlines. */
+typedef struct luna_macro_cursor {
   long long at_ms;
-  int id, action, macro;
-  float x, y;
-} luna_timed;
+  int macro;
+  uint16_t step, offset;
+} luna_macro_cursor;
 typedef struct luna_keymap {
   int enabled, direction[4], stick_down, count, nmacros, nqueue;
   float stick_x, stick_y, radius;
@@ -192,7 +194,8 @@ typedef struct luna_keymap {
   float walk_radius;
   luna_key_binding buttons[LUNA_KEYMAP_BUTTONS];
   luna_macro macros[LUNA_KEYMAP_MACROS];
-  luna_timed queue[LUNA_TIMED_MAX];
+  int active_count;
+  luna_macro_cursor active[LUNA_KEYMAP_MACROS];
 } luna_keymap;
 typedef void (*luna_keymap_emit)(void *, int id, int action, float x, float y);
 /* Selection can come from the menu thread. The input pump takes a validated
@@ -540,9 +543,8 @@ bool luna_comp_active(void);
  * written on the compositor's next present.  False when not running. */
 bool luna_comp_shot(const char *path);
 
-/* An 8-bit RGB PNG from `w` x `h` RGBA pixels; `bottom_up` for glReadPixels
- * order.  False on any failure. */
-bool luna_png_write_rgba(const char *path, int w, int h, const uint8_t *rgba, bool bottom_up);
+/* Capture the current window, preserving guest framebuffer and pack state. */
+bool luna_snapshot_save_window(const char *path, int w, int h);
 
 /* Guest side, on the thread and context that just finished the frame, with
  * the frame in the default framebuffer of the current draw surface (w x h).
@@ -559,10 +561,10 @@ bool luna_comp_submit_framebuffer(int w, int h, int swap_interval, unsigned int 
 void luna_comp_submit_pixels(int w, int h, const void *pixels, int stride,
                              bool bgra, int swap_interval);
 
-/* The same, for rows bottom row first (what glReadPixels returns): the pixels
- * are already in the compositor's texture order, so nothing is flipped. */
-void luna_comp_submit_pixels_bottom_up(int w, int h, const void *pixels,
-                                       int stride, bool bgra, int swap_interval);
+/* Acquire tightly packed RGBA storage for GL readback. The producer owns
+ * the returned buffer until it submits it, even if the compositor stops. */
+uint8_t *luna_comp_begin_readback(int w, int h, int swap_interval);
+void luna_comp_end_readback(int w, int h, uint8_t *pixels, bool top_first);
 
 /* Something the compositor draws besides the guest's frame changed (a
  * document, a keystroke, a pointer event): draw a frame soon. */
@@ -574,3 +576,271 @@ unsigned long long luna_comp_frames(void);
 #ifdef __cplusplus
 }
 #endif
+
+/* AHardwareBuffer_Format sizes for ANativeWindow CPU buffers.  Zero means
+ * this build cannot hand out a buffer for that format. */
+static inline unsigned android_pixel_bytes(unsigned format)
+{
+  switch (format) {
+  case 1:
+  case 2:
+    return 4; /* RGBA_8888, RGBX_8888 */
+  case 3:
+    return 3; /* RGB_888 */
+  case 4:
+    return 2; /* RGB_565 */
+  default:
+    return 0;
+  }
+}
+
+/* Widen `count` pixels to the RGBA8888 the host texture upload wants. */
+static inline void android_pixels_rgba(uint8_t *out, const uint8_t *in,
+                                       size_t count, unsigned format)
+{
+  size_t i;
+  unsigned bytes = android_pixel_bytes(format);
+  for (i = 0; i < count; ++i, in += bytes, out += 4) {
+    if (format == 4) {
+      unsigned pixel = in[0] | ((unsigned)in[1] << 8);
+      unsigned r = (pixel >> 11) & 31, g = (pixel >> 5) & 63, b = pixel & 31;
+      out[0] = (uint8_t)((r << 3) | (r >> 2));
+      out[1] = (uint8_t)((g << 2) | (g >> 4));
+      out[2] = (uint8_t)((b << 3) | (b >> 2));
+    } else {
+      out[0] = in[0];
+      out[1] = in[1];
+      out[2] = in[2];
+    }
+    out[3] = format == 1 ? in[3] : 255;
+  }
+}
+
+#ifdef LUNA_GL_SNAPSHOT
+#include <stdio.h>
+#include <limits.h>
+#include <stdlib.h>
+#include <string.h>
+#include <zlib.h>
+#ifdef _WIN32
+#include "lunaria_os.h"
+#endif
+
+/* Forward traversal also permits compacting a disposable RGBA row in place. */
+static inline void luna_rgb_row(uint8_t *dst, const uint8_t *src, size_t width)
+{
+  for (size_t x = 0; x < width; ++x, src += 4, dst += 3) {
+    dst[0] = src[0];
+    dst[1] = src[1];
+    dst[2] = src[2];
+  }
+}
+
+static inline FILE *luna_snapshot_open(const char *path)
+{
+#ifdef _WIN32
+  return luna_file_fopen(path, "wb");
+#else
+  return fopen(path, "wb");
+#endif
+}
+
+static inline void png_u32(uint8_t *out, uint32_t value)
+{
+  out[0] = (uint8_t)(value >> 24);
+  out[1] = (uint8_t)(value >> 16);
+  out[2] = (uint8_t)(value >> 8);
+  out[3] = (uint8_t)value;
+}
+
+static inline bool png_chunk(FILE *fp, const char *tag, const uint8_t *data, unsigned n)
+{
+  uint8_t head[8], tail[4];
+  png_u32(head, n);
+  memcpy(head + 4, tag, 4);
+  uLong crc = crc32(0, head + 4, 4);
+  if (n) crc = crc32(crc, data, n);
+  png_u32(tail, (uint32_t)crc);
+  return fwrite(head, 1, sizeof head, fp) == sizeof head &&
+         (!n || fwrite(data, 1, n, fp) == n) &&
+         fwrite(tail, 1, sizeof tail, fp) == sizeof tail;
+}
+
+enum { LUNA_PNG_CHUNK = 32768 };
+
+static inline bool luna_png_begin(FILE *fp, int w, int h)
+{
+  static const uint8_t sig[] = { 137, 'P', 'N', 'G', 13, 10, 26, 10 };
+  uint8_t ihdr[13] = { [8] = 8, [9] = 2 };
+  png_u32(ihdr, (unsigned)w);
+  png_u32(ihdr + 4, (unsigned)h);
+  return fwrite(sig, 1, sizeof sig, fp) == sizeof sig && png_chunk(fp, "IHDR", ihdr, sizeof ihdr);
+}
+
+/* Keep one deflate stream across all scanlines and IDAT chunks. */
+static inline bool luna_png_row(FILE *fp, z_stream *z, uint8_t *out, uint8_t *row, unsigned size, bool last)
+{
+  z->next_in = row;
+  z->avail_in = size;
+  do {
+    int rc = deflate(z, last ? Z_FINISH : Z_NO_FLUSH);
+    if (rc != Z_OK && rc != Z_STREAM_END) return false;
+    if (!z->avail_out || rc == Z_STREAM_END) {
+      if (!png_chunk(fp, "IDAT", out, LUNA_PNG_CHUNK - z->avail_out)) return false;
+      z->next_out = out;
+      z->avail_out = LUNA_PNG_CHUNK;
+    }
+    if (rc == Z_STREAM_END) return png_chunk(fp, "IEND", NULL, 0);
+  } while (z->avail_in || last);
+  return true;
+}
+
+struct luna_snapshot_result { bool shot, dump; };
+
+struct snapshot_output {
+  FILE *file;
+  z_stream z;
+  uint8_t *compressed;
+  bool ok;
+};
+
+static inline void snapshot_begin(struct snapshot_output *out, const char *path, int w, int h)
+{
+  if (!path) return;
+  const char *ext = strrchr(path, '.');
+  if (ext && !strcmp(ext, ".png")) {
+    out->compressed = malloc(LUNA_PNG_CHUNK);
+    if (!out->compressed || deflateInit(&out->z, 6) != Z_OK) return;
+    out->z.next_out = out->compressed;
+    out->z.avail_out = LUNA_PNG_CHUNK;
+    out->file = luna_snapshot_open(path);
+    out->ok = out->file && luna_png_begin(out->file, w, h);
+  } else {
+    out->file = luna_snapshot_open(path);
+    out->ok = out->file && fprintf(out->file, "P6\n%d %d\n255\n", w, h) > 0;
+  }
+}
+
+static inline bool snapshot_end(struct snapshot_output *out)
+{
+  if (out->file && fclose(out->file)) out->ok = false;
+  if (out->z.state) deflateEnd(&out->z);
+  free(out->compressed);
+  return out->ok;
+}
+
+struct snapshot_stats {
+  uint8_t center[4];
+  unsigned nonzero, max_sum;
+};
+
+/* A NULL source reads the current framebuffer with tight RGBA packing.
+ * Both writers consume the same top-down RGB row, independently of errors. */
+static inline struct luna_snapshot_result snapshot_write_rows(int w, int h, const uint8_t *rgba,
+    bool bottom_up, const char *shot, const char *dump, struct snapshot_stats *stats)
+{
+  enum { STRIP = 64 };
+  struct luna_snapshot_result ok = {0};
+  if ((!shot && !dump) || w <= 0 || h <= 0 ||
+      (size_t)w > SIZE_MAX / 4 / (size_t)h || (unsigned)w > (UINT_MAX - 1) / 3) return ok;
+  size_t stride = (size_t)w * 4;
+  unsigned rgb = (unsigned)w * 3;
+  uint8_t *pixels = rgba ? NULL : calloc(h < STRIP ? h : STRIP, stride);
+  if (!rgba && !pixels) return ok;
+  uint8_t *row = malloc((size_t)rgb + 1);
+  if (!row) { free(pixels); return ok; }
+  row[0] = 0; /* PNG filter byte; PPM starts at row + 1. */
+
+  struct snapshot_output outputs[2] = {0};
+  bool same = shot && dump && !strcmp(shot, dump);
+  snapshot_begin(&outputs[0], shot, w, h);
+  if (!same) snapshot_begin(&outputs[1], dump, w, h);
+
+  for (int y = 0; y < h && (outputs[0].ok || outputs[1].ok);) {
+    int count = h - y < STRIP ? h - y : STRIP;
+    int first = bottom_up ? h - y - count : y;
+    const uint8_t *base = pixels;
+    if (rgba) base = rgba + (size_t)first * stride;
+    else glReadPixels(0, first, w, count, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+    for (int i = 0; i < count; ++i, ++y) {
+      int index = bottom_up ? count - 1 - i : i;
+      const uint8_t *src = base + (size_t)index * stride;
+      if (stats) {
+        if (first + index == h / 2)
+          memcpy(stats->center, src + (size_t)(w / 2) * 4, 4);
+        for (int x = 0; x < w; ++x) {
+          const uint8_t *p = src + (size_t)x * 4;
+          unsigned sum = p[0] + p[1] + p[2];
+          stats->nonzero += sum != 0;
+          if (sum > stats->max_sum) stats->max_sum = sum;
+        }
+      }
+      luna_rgb_row(row + 1, src, (size_t)w);
+      for (int k = 0; k < 2; ++k) {
+        struct snapshot_output *out = &outputs[k];
+        if (!out->ok) continue;
+        out->ok = out->compressed
+            ? luna_png_row(out->file, &out->z, out->compressed, row, rgb + 1, y == h - 1)
+            : fwrite(row + 1, 1, rgb, out->file) == rgb;
+      }
+    }
+  }
+  ok.shot = snapshot_end(&outputs[0]);
+  ok.dump = same ? ok.shot : snapshot_end(&outputs[1]);
+  free(row);
+  free(pixels);
+  return ok;
+}
+
+static inline struct luna_snapshot_result luna_snapshot_write(int w, int h, const uint8_t *rgba,
+    bool bottom_up, const char *shot, const char *dump)
+{
+  return snapshot_write_rows(w, h, rgba, bottom_up, shot, dump, NULL);
+}
+
+#ifdef GL_ES_VERSION_3_0
+/* The guest may have left a PBO bound or requested padding/skips. */
+static inline bool snapshot_framebuffer(const char *path, int w, int h, GLuint fbo, bool diagnostics)
+{
+  if (!path || w <= 0 || h <= 0) return false;
+  const char *version = (const char *)glGetString(GL_VERSION);
+  bool es2 = version && !strncmp(version, "OpenGL ES 2.", 12);
+  GLenum target = es2 ? GL_FRAMEBUFFER : GL_READ_FRAMEBUFFER;
+  const GLenum pack[] = {GL_PACK_ALIGNMENT, GL_PACK_ROW_LENGTH, GL_PACK_SKIP_ROWS, GL_PACK_SKIP_PIXELS};
+  GLint saved[4], read, draw = 0, buffer = 0, source = GL_BACK;
+  glGetIntegerv(es2 ? GL_FRAMEBUFFER_BINDING : GL_READ_FRAMEBUFFER_BINDING, &read);
+  if (!es2) {
+    glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &buffer);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+  }
+  int n = es2 ? 1 : 4;
+  for (int i = 0; i < n; ++i) {
+    glGetIntegerv(pack[i], &saved[i]);
+    glPixelStorei(pack[i], i ? 0 : 4);
+  }
+  uint8_t prev[4] = {0};
+  if (diagnostics) {
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &draw);
+    if ((GLuint)read != fbo)
+      glReadPixels(w / 2, h / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, prev);
+  }
+  glBindFramebuffer(target, fbo);
+  if (!es2) glGetIntegerv(GL_READ_BUFFER, &source);
+  struct snapshot_stats stats = {0};
+  bool ok = source != GL_NONE && glCheckFramebufferStatus(target) == GL_FRAMEBUFFER_COMPLETE &&
+      snapshot_write_rows(w, h, NULL, true, path, NULL, diagnostics ? &stats : NULL).shot;
+  glBindFramebuffer(target, (GLuint)read);
+  for (int i = 0; i < n; ++i) glPixelStorei(pack[i], saved[i]);
+  if (!es2) glBindBuffer(GL_PIXEL_PACK_BUFFER, (GLuint)buffer);
+  if (diagnostics && ok) {
+    const uint8_t *c = stats.center;
+    if ((GLuint)read == fbo) memcpy(prev, c, 4);
+    fprintf(stderr, "[egl] screenshot -> %s (%dx%d) fb_draw=%d fb_read=%d "
+                    "c_prev=%u,%u,%u,%u c0=%u,%u,%u,%u nz=%u maxsum=%u\n",
+            path, w, h, draw, read, prev[0], prev[1], prev[2], prev[3],
+            c[0], c[1], c[2], c[3], stats.nonzero, stats.max_sum);
+  }
+  return ok;
+}
+#endif
+#endif /* LUNA_GL_SNAPSHOT */

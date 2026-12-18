@@ -80,6 +80,9 @@ uint8_t *jcs_encode(const struct jcs *cs, const char *wtf8, size_t n,
  * bytes written (no terminator). */
 size_t jcs_utf16_to_wtf8(const uint16_t *u, size_t n, char *out);
 
+/* Decode n little-endian bytes to owned, terminated WTF-8, preserving lone surrogates. */
+char *jcs_utf16le_string(const uint8_t *in, size_t n);
+
 /* WTF-8 to UTF-16 code units. `out` needs n units, or may be NULL to count. */
 size_t jcs_wtf8_to_utf16(const char *s, size_t n, uint16_t *out);
 

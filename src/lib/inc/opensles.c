@@ -7,7 +7,7 @@
  */
 
 #include <stdint.h>
-#include "trace.h"
+#include "linker/linker_debug.h"
 
 // https://developer.android.com/ndk/guides/audio/opensl/opensl-for-android
 // https://www.khronos.org/registry/OpenSL-ES/specs/OpenSL_ES_Specification_1.1.pdf

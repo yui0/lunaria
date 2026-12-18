@@ -25,7 +25,6 @@
 #include <stdint.h>
 #include "lunaria_os.h"
 #include <stdio.h>
-#include "lib/luna_rgb.h"
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
@@ -37,7 +36,10 @@
 #include <GLES3/gl32.h>
 #include <GLES2/gl2ext.h>
 
+#define IOS_PVRTC_DECODE
 #include "ios_metal.h"
+#define LUNA_GL_SNAPSHOT
+#include "luna_boot.h"
 
 /* The result of translating one MSL entry point (see the translator at the end of this file). */
 struct msl_tex { char name[48]; int index, sampler; GLenum target; };
@@ -55,10 +57,7 @@ void msl_stage_free(struct msl_stage *stage);
 extern int arm_exec_host_egl_init(void);
 extern int arm_exec_host_egl_handles(void **display, void **config);
 extern void *arm_exec_a64_image_pointer(uint64_t address, size_t size, unsigned prot);
-extern bool luna_comp_active(void);
 extern void luna_touch_test_tick(int frame_count);
-extern bool luna_comp_submit_framebuffer(int w, int h, int swap_interval, unsigned int framebuffer, bool top_first);
-extern void luna_comp_submit_pixels(int w, int h, const void *pixels, int stride, bool bgra, int swap_interval);
 
 static int trace_enabled;
 #define TRACE(...) do { if (trace_enabled) fprintf(stderr, "[metal-gl] " __VA_ARGS__); } while (0)
@@ -389,153 +388,6 @@ static int job_texture_create(void *p)
     return 0;
 }
 
-/* PVRTC1 4 bits per pixel to RGBA8. Each 8-byte block holds 32 bits of modulation (two bits per pixel)
- * and two 16-bit colours A and B. A and B are low resolution images with one sample per block, centred
- * in it; a pixel bilinearly interpolates both from the four nearest blocks and then mixes them by its
- * modulation. Blocks are stored in Morton order, wrapping at the edges. */
-static unsigned pvrtc_twiddle(unsigned ysize, unsigned xsize, unsigned y, unsigned x)
-{
-    unsigned min_dim = ysize < xsize ? ysize : xsize, max_value = ysize < xsize ? x : y;
-    unsigned twiddled = 0, src = 1, dst = 1, shift = 0;
-    while (src < min_dim) {
-        if (y & src) twiddled |= dst;
-        if (x & src) twiddled |= dst << 1;
-        src <<= 1; dst <<= 2; shift++;
-    }
-    return twiddled | ((max_value >> shift) << (2 * shift));
-}
-
-/* Decode endpoint colours once per word in their native 5:5:5:4 precision.
- * The bilinear interpolation takes place before expansion to eight bits. */
-struct pvrtc_block {
-    uint8_t endpoint[2][4], weight[32], mode;
-};
-
-static void pvrtc_endpoint(unsigned v, int second, uint8_t c[4])
-{
-    if (v & 0x8000) {
-        c[0] = v >> 10 & 31; c[1] = v >> 5 & 31;
-        c[2] = second ? v & 31 : (v & 30) | ((v >> 4) & 1);
-        c[3] = 15;
-    } else {
-        unsigned r = v >> 8 & 15, g = v >> 4 & 15, b = v & 15;
-        c[0] = r * 2 + (r >> 3); c[1] = g * 2 + (g >> 3);
-        c[2] = second ? b * 2 + (b >> 3) : (b & 14) * 2 + (b >> 2);
-        c[3] = (v >> 11) & 14;
-    }
-}
-
-static void pvrtc_unpack(struct pvrtc_block *block, const uint8_t *src, unsigned width)
-{
-    static const uint8_t weights[] = {0,3,5,8}, punch[] = {0,4,12,8};
-    uint32_t bits = (uint32_t)src[3]<<24 | src[2]<<16 | src[1]<<8 | src[0];
-    pvrtc_endpoint(src[4] | src[5]<<8, 0, block->endpoint[0]);
-    pvrtc_endpoint(src[6] | src[7]<<8, 1, block->endpoint[1]);
-    block->mode = src[4] & 1;
-    if (width == 4) {
-        const uint8_t *table = block->mode ? punch : weights;
-        for (unsigned i = 0; i < 16; i++, bits >>= 2) block->weight[i] = table[bits & 3];
-    } else if (!block->mode) {
-        for (unsigned i = 0; i < 32; i++, bits >>= 1) block->weight[i] = (bits & 1) * 8;
-    } else {
-        if (bits & 1) {
-            block->mode = 2 + ((bits >> 20) & 1);
-            bits = (bits & ~(1u<<20)) | ((bits >> 1) & (1u<<20));
-        }
-        bits = (bits & ~1u) | ((bits >> 1) & 1);
-        for (unsigned y = 0; y < 4; y++)
-            for (unsigned x = y & 1; x < 8; x += 2, bits >>= 2)
-                block->weight[y*8+x] = weights[bits & 3];
-    }
-}
-
-/* Both interpolation and 2bpp modulation use only the two block rows
- * bracketing this scanline. Even and odd rows alternate, also at the wrap. */
-struct pvrtc_column {
-    struct pvrtc_block row[2];
-    uint8_t vertical[2][4];
-};
-
-static unsigned pvrtc_sample(const struct pvrtc_column *columns, unsigned nx, unsigned x, unsigned y)
-{
-    const struct pvrtc_block *b = &columns[(x / 8) & (nx - 1)].row[(y / 4) & 1];
-    return b->weight[(y & 3) * 8 + (x & 7)];
-}
-
-static unsigned pvrtc_weight(const struct pvrtc_column *columns, unsigned nx,
-                             unsigned log_width, unsigned x, unsigned y)
-{
-    unsigned width = 1u << log_width;
-    const struct pvrtc_block *b = &columns[x >> log_width].row[(y / 4) & 1];
-    if (width == 4 || !b->mode || !((x ^ y) & 1))
-        return b->weight[(y & 3) * width + (x & (width - 1))];
-
-    unsigned h = 0, v = 0;
-    if (b->mode != 3)
-        h = pvrtc_sample(columns, nx, x - 1, y) + pvrtc_sample(columns, nx, x + 1, y);
-    if (b->mode != 2)
-        v = pvrtc_sample(columns, nx, x, y - 1) + pvrtc_sample(columns, nx, x, y + 1);
-    return b->mode == 1 ? (h + v + 2) / 4 : (h + v + 1) / 2;
-}
-
-/* Expand RGB from five bits and alpha from four only after interpolation. */
-static inline uint8_t pvrtc_component(const struct pvrtc_column *a, const struct pvrtc_column *b,
-                                      unsigned width, unsigned fx, unsigned weight, unsigned c)
-{
-    unsigned shift = (width == 8) + (c != 3);
-    unsigned bits = c == 3 ? 4 : 5;
-    unsigned v[2];
-    for (unsigned e = 0; e < 2; ++e) {
-        unsigned n = (a->vertical[e][c] * (width - fx) + b->vertical[e][c] * fx) >> shift;
-        v[e] = n + (n >> bits);
-    }
-    return (v[0] * (8 - weight) + v[1] * weight) / 8;
-}
-
-int ios_pvrtc_decode(const uint8_t *data, unsigned w, unsigned h, unsigned width, unsigned channels, int opaque, uint8_t *out)
-{
-    if (!data || !out || !w || !h || (w & (w-1)) || (h & (h-1)) || (width != 4 && width != 8) || (channels != 3 && channels != 4)) return 0;
-    unsigned nx = w/width < 2 ? 2 : w/width, ny = h/4 < 2 ? 2 : h/4;
-    struct pvrtc_column *columns = calloc(nx, sizeof *columns);
-    if (!columns) return 0;
-    unsigned loaded[2] = {UINT32_MAX, UINT32_MAX};
-    unsigned log_width = width == 8 ? 3 : 2;
-    for (unsigned y = 0; y < h; ++y) {
-        unsigned top = ((y - 2) / 4) & (ny - 1), fy = (y - 2) & 3;
-        for (unsigned i = 0; i < 2; ++i) {
-            unsigned row = (top + i) & (ny - 1), slot = row & 1;
-            if (loaded[slot] == row) continue;
-            for (unsigned x = 0; x < nx; ++x)
-                pvrtc_unpack(&columns[x].row[slot], data + 8ull * pvrtc_twiddle(ny, nx, row, x), width);
-            loaded[slot] = row;
-        }
-        /* Interpolate vertically once for all pixels sharing a column.
-         * The largest value is 31 * 4, so no rounding is needed here. */
-        for (unsigned x = 0; x < nx; ++x) {
-            struct pvrtc_column *col = &columns[x];
-            const struct pvrtc_block *a = &col->row[top & 1], *b = &col->row[(top + 1) & 1];
-            for (unsigned e = 0; e < 2; ++e)
-                for (unsigned c = 0; c < 4; ++c)
-                    col->vertical[e][c] = a->endpoint[e][c] * (4 - fy) + b->endpoint[e][c] * fy;
-        }
-        for (unsigned x = 0; x < w; ++x) {
-            unsigned dx = x - width / 2, fx = dx & (width - 1);
-            unsigned left = (dx >> log_width) & (nx - 1);
-            const struct pvrtc_column *a = &columns[left], *b = &columns[(left + 1) & (nx - 1)];
-            unsigned weight = pvrtc_weight(columns, nx, log_width, x, y);
-            bool transparent = weight == 12;
-            if (transparent) weight = 4;
-            for (unsigned c = 0; c < 3; ++c)
-                out[c] = pvrtc_component(a, b, width, fx, weight, c);
-            if (channels == 4)
-                out[3] = opaque ? 255 : transparent ? 0 : pvrtc_component(a, b, width, fx, weight, 3);
-            out += channels;
-        }
-    }
-    free(columns);
-    return 1;
-}
-
 struct io_args {
     unsigned long id, level, slice, x, y, z, w, h, d, row, image;
     uint8_t *data;
@@ -597,6 +449,30 @@ static void upload_region(struct texture *t, const struct io_args *a, GLenum for
     }
 }
 
+struct pvrtc_region {
+    struct texture *texture;
+    struct io_args part;
+    unsigned long y;
+};
+
+static void upload_pvrtc_strip(void *ctx, unsigned y, unsigned rows, const uint8_t *pixels)
+{
+    struct pvrtc_region *r = ctx;
+    struct texture *t = r->texture;
+    r->part.y = r->y + y;
+    r->part.h = rows;
+    upload_region(t, &r->part, t->pixel_format, t->pixel_type, pixels);
+}
+
+static int upload_pvrtc(struct texture *t, const struct io_args *a)
+{
+    if (a->w > t->width || a->h > t->height ||
+        (t->target == GL_TEXTURE_3D && a->d > 1)) return -1;
+    struct pvrtc_region region = {t, *a, a->y};
+    return pvrtc_upload(a->data, a->w, a->h, 4, 4, t->format < 164,
+                        upload_pvrtc_strip, &region) ? 0 : -1;
+}
+
 /* Convert only active pixels. Metal row and image padding need not be present
  * after the last row, and need not be a whole number of pixels or rows. */
 static int upload_converted(struct texture *t, const struct io_args *a)
@@ -612,9 +488,7 @@ static int upload_converted(struct texture *t, const struct io_args *a)
     if (depth > 1 && (image < (a->h - 1) * stride + row || depth > SIZE_MAX / image)) return -1;
 
     size_t pitch = a->w * (stencil ? 8 : 4);
-    size_t rows = (256 * 1024) / pitch;
-    if (!rows) rows = 1;
-    if (rows > a->h) rows = a->h;
+    size_t rows = upload_rows(pitch, a->h);
     uint8_t *block = malloc(rows * pitch);
     if (!block) return -1;
 
@@ -660,16 +534,7 @@ static int job_texture_upload(void *p)
     glPixelStorei(GL_UNPACK_ROW_LENGTH, row == a->w ? 0 : row);
     glPixelStorei(GL_UNPACK_IMAGE_HEIGHT, height);
     if (t->format == 253 || t->swap_rb) return upload_converted(t, a);
-    if (t->block_bytes) {
-        if (!a->w || !a->h || a->w > t->width || a->h > t->height ||
-            (t->target == GL_TEXTURE_3D && a->d > 1) || a->w > SIZE_MAX / 4 / a->h) return -1;
-        uint8_t *rgba = malloc(a->w * a->h * 4);
-        if (!rgba) return -1;
-        int ok = ios_pvrtc_decode(a->data, a->w, a->h, 4, 4, t->format < 164, rgba);
-        if (ok) upload_region(t, a, t->pixel_format, t->pixel_type, rgba);
-        free(rgba);
-        return ok ? 0 : -1;
-    }
+    if (t->block_bytes) return upload_pvrtc(t, a);
     upload_region(t, a, t->pixel_format, t->pixel_type, a->data);
     if (row && row != a->w) glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
     if (height) glPixelStorei(GL_UNPACK_IMAGE_HEIGHT, 0);
@@ -1391,8 +1256,6 @@ static int job_submit(void *p)
         struct texture *t = texture_of(a->present);
         if (t) {
             size_t bytes = (size_t)t->width * t->height * 4;
-            static uint8_t *pixels;
-            static size_t capacity;
             if (bytes) {
                 static int frames;
                 static long every = -1;
@@ -1405,29 +1268,31 @@ static int job_submit(void *p)
                 attach_texture(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, t, 0, 0);
                 glReadBuffer(GL_COLOR_ATTACHMENT0);
                 bool shared = luna_comp_submit_framebuffer(t->width, t->height, 1, resolve_fbo_read, true);
-                if (!shared || trace_enabled || snapshot) {
-                    if (bytes > capacity) {
-                        uint8_t *next = realloc(pixels, bytes);
-                        if (!next) return -1;
-                        pixels = next;
-                        capacity = bytes;
-                    }
-                    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+                uint8_t *frame = shared ? NULL : luna_comp_begin_readback(t->width, t->height, 1);
+                /* Only tracing needs a CPU copy when the shared texture is available. */
+                uint8_t *pixels = frame;
+                if (!pixels && trace_enabled) {
+                    pixels = malloc(bytes);
+                    if (!pixels) return -1;
+                }
+                if (pixels || snapshot) glPixelStorei(GL_PACK_ALIGNMENT, 1);
+                if (pixels) {
                     glReadPixels(0, 0, t->width, t->height, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
-                    if (!shared)
-                        luna_comp_submit_pixels(t->width, t->height, pixels, t->width * 4, false, 1);
                     if (trace_enabled) {
                         size_t lit = 0;
                         for (size_t k = 0; k < bytes; k += 4) lit += pixels[k] | pixels[k+1] | pixels[k+2];
                         fprintf(stderr, "[metal-gl] present %ux%u, pixel sum %zu, compositor %d\n", t->width, t->height, lit, (int)luna_comp_active());
                     }
-                    if (snapshot) {
-                        const char *dir = getenv("LUNARIA_DUMP_DIR");
-                        char path[1024];
-                        snprintf(path, sizeof path, "%s/ios_%06d.ppm", dir && *dir ? dir : "/tmp", frames);
-                        luna_ppm_save_in_place(path, t->width, t->height, pixels, false);
-                    }
                 }
+                if (snapshot) {
+                    const char *dir = getenv("LUNARIA_DUMP_DIR");
+                    char path[1024];
+                    snprintf(path, sizeof path, "%s/ios_%06d.ppm", dir && *dir ? dir : "/tmp", frames);
+                    /* Metal stores the top row at GL y=0. Reuse a CPU frame only if already read. */
+                    luna_snapshot_write(t->width, t->height, pixels, false, path, NULL);
+                }
+                if (frame) luna_comp_end_readback(t->width, t->height, frame, true);
+                else free(pixels);
                 static struct timespec report;
                 struct timespec now_ts;
                 clock_gettime(CLOCK_MONOTONIC, &now_ts);
@@ -1551,22 +1416,49 @@ struct tok { int kind; char *s; };
 
 struct lexer { struct tok *t; size_t n, cap; };
 
-static void lex_push(struct lexer *l, int kind, const char *s, size_t n)
-{
-    if (l->n == l->cap) {
-        l->cap = l->cap ? l->cap * 2 : 1024;
-        l->t = realloc(l->t, l->cap * sizeof *l->t);
-    }
-    l->t[l->n].kind = kind;
-    l->t[l->n].s = strndup(s, n);
-    l->n++;
-}
-
+/* Macro expansions and expressions keep stable pointers until translation ends. */
+struct string_block { struct string_block *next; size_t left; char data[]; };
 struct macro { char *name; struct lexer body; };
 struct pp {
     struct macro *m; size_t nm;
     int stack[32], depth;   /* 1 = active, 0 = skipping this branch, 2 = branch already taken */
+    struct string_block *strings;
+    jmp_buf jb;
 };
+
+static char *string_space(struct pp *pp, size_t n)
+{
+    struct string_block *b = pp->strings;
+    if (!b || n > b->left) {
+        size_t size = n > 4096 ? n : 4096;
+        if (size > SIZE_MAX - sizeof *b || !(b = malloc(sizeof *b + size))) longjmp(pp->jb, 2);
+        b->next = pp->strings;
+        b->left = size;
+        pp->strings = b;
+    }
+    b->left -= n;
+    return b->data + b->left;
+}
+
+static char *save_text(struct pp *pp, const char *s, size_t n)
+{
+    char *text = string_space(pp, n + 1);
+    memcpy(text, s, n);
+    text[n] = 0;
+    return text;
+}
+
+static void lex_push(struct pp *pp, struct lexer *l, struct tok token)
+{
+    if (l->n == l->cap) {
+        size_t cap = l->cap ? l->cap * 2 : 4;
+        struct tok *tokens = realloc(l->t, cap * sizeof *tokens);
+        if (!tokens) longjmp(pp->jb, 2);
+        l->t = tokens;
+        l->cap = cap;
+    }
+    l->t[l->n++] = token;
+}
 
 static struct macro *macro_find(struct pp *pp, const char *name, size_t n)
 {
@@ -1645,7 +1537,7 @@ static long cond_or(struct cond *c)
 
 static void lex_text(struct lexer *l, const char *text, size_t length, struct pp *pp, int expand);
 
-static void pp_directive(struct lexer *l, struct pp *pp, const char *line, size_t n)
+static void pp_directive(struct pp *pp, const char *line, size_t n)
 {
     char buf[1024];
     if (n >= sizeof buf) n = sizeof buf - 1;
@@ -1685,11 +1577,13 @@ static void pp_directive(struct lexer *l, struct pp *pp, const char *line, size_
         if (*p == '(') return; /* function-like macros are not used by the generated shaders */
         struct macro *m = macro_find(pp, t, nn);
         if (!m) {
-            pp->m = realloc(pp->m, (pp->nm + 1) * sizeof *pp->m);
+            struct macro *grown = realloc(pp->m, (pp->nm + 1) * sizeof *pp->m);
+            if (!grown) longjmp(pp->jb, 2);
+            pp->m = grown;
             m = &pp->m[pp->nm++];
-            m->name = strndup(t, nn);
-        } else { for (size_t i = 0; i < m->body.n; i++) free(m->body.t[i].s); free(m->body.t); }
-        memset(&m->body, 0, sizeof m->body);
+            *m = (struct macro){0};
+            m->name = save_text(pp, t, nn);
+        } else m->body.n = 0;
         lex_text(&m->body, p, strlen(p), pp, 0);
     } else if (pp_active(pp) && IS("undef")) {
         const char *t = p;
@@ -1698,7 +1592,6 @@ static void pp_directive(struct lexer *l, struct pp *pp, const char *line, size_
         if (m) m->name[0] = '!'; /* hidden */
     }
     #undef IS
-    (void)l;
 }
 
 static const char *const puncts[] = {"<<=", ">>=", "<<", ">>", "<=", ">=", "==", "!=", "&&", "||", "++", "--",
@@ -1719,7 +1612,7 @@ static void lex_text(struct lexer *l, const char *text, size_t length, struct pp
                 if (*e == '\\' && e + 1 < end && e[1] == '\n') e++;
                 e++;
             }
-            if (expand) pp_directive(l, pp, p, e - p);
+            if (expand) pp_directive(pp, p, e - p);
             p = e;
             continue;
         }
@@ -1730,14 +1623,17 @@ static void lex_text(struct lexer *l, const char *text, size_t length, struct pp
             while (p < end && (isalnum((unsigned char)*p) || *p == '_')) p++;
             size_t n = p - s;
             struct macro *m = expand ? macro_find(pp, s, n) : NULL;
-            if (m) { for (size_t i = 0; i < m->body.n; i++) lex_push(l, m->body.t[i].kind, m->body.t[i].s, strlen(m->body.t[i].s)); continue; }
+            if (m) {
+                for (size_t i = 0; i < m->body.n; i++) lex_push(pp, l, m->body.t[i]);
+                continue;
+            }
             /* Namespaces are dropped: metal::, fast::, precise::. */
             if ((n == 5 && !memcmp(s, "metal", 5)) || (n == 4 && !memcmp(s, "fast", 4)) || (n == 7 && !memcmp(s, "precise", 7))) {
                 const char *q = p;
                 while (q < end && (*q == ' ' || *q == '\t')) q++;
                 if (q + 1 < end && q[0] == ':' && q[1] == ':') { p = q + 2; continue; }
             }
-            lex_push(l, TK_ID, s, n);
+            lex_push(pp, l, (struct tok){TK_ID, save_text(pp, s, n)});
             continue;
         }
         if (isdigit((unsigned char)*p) || (*p == '.' && p + 1 < end && isdigit((unsigned char)p[1]))) {
@@ -1748,16 +1644,21 @@ static void lex_text(struct lexer *l, const char *text, size_t length, struct pp
                 if (p < end && (*p == 'e' || *p == 'E')) { p++; if (p < end && (*p == '+' || *p == '-')) p++; while (p < end && isdigit((unsigned char)*p)) p++; }
             }
             while (p < end && (*p == 'f' || *p == 'h' || *p == 'u' || *p == 'U' || *p == 'F' || *p == 'H')) p++;
-            lex_push(l, TK_NUM, s, p - s);
+            lex_push(pp, l, (struct tok){TK_NUM, save_text(pp, s, p - s)});
             continue;
         }
         int matched = 0;
         for (int i = 0; puncts[i]; i++) {
             size_t pn = strlen(puncts[i]);
-            if ((size_t)(end - p) >= pn && !memcmp(p, puncts[i], pn)) { lex_push(l, TK_PUNCT, p, pn); p += pn; matched = 1; break; }
+            if ((size_t)(end - p) >= pn && !memcmp(p, puncts[i], pn)) {
+                lex_push(pp, l, (struct tok){TK_PUNCT, save_text(pp, p, pn)});
+                p += pn;
+                matched = 1;
+                break;
+            }
         }
         if (matched) continue;
-        lex_push(l, TK_PUNCT, p, 1);
+        lex_push(pp, l, (struct tok){TK_PUNCT, save_text(pp, p, 1)});
         p++;
     }
 }
@@ -1802,18 +1703,15 @@ struct tr {
     struct sym syms[512]; int nsyms;
     int scope[64], nscope;
     struct func funcs[64]; int nfuncs;
-    char **arena; size_t narena, carena;
-    jmp_buf jb;
     char *err; size_t err_size;
     int vertex;
-    struct sb globals, helpers, body;
+    struct sb globals, helpers, main_body, final;
     struct msl_stage *st;
     int buf_used[32];
     unsigned buf_size[32];
     int in_used[96];
     int out_sidx, in_sidx;
-    int tex_shadow[16], tex_sampler[16], tex_used[16], tex_kind[16];
-    char tex_name[16][48];
+    int tex_shadow[16], tex_sampler[16], tex_kind[16];
     const struct ios_metal_constants *constants;       /* the function constants the entry point is specialised with */
     int in_main;
     int ret_plain;
@@ -1828,11 +1726,12 @@ static char *xs(struct tr *t, const char *fmt, ...)
     va_start(ap, fmt);
     int n = vsnprintf(tmp, sizeof tmp, fmt, ap);
     va_end(ap);
-    char *s;
-    if (n < (int)sizeof tmp) s = strdup(tmp);
-    else { s = malloc(n + 1); va_start(ap, fmt); vsnprintf(s, n + 1, fmt, ap); va_end(ap); }
-    if (t->narena == t->carena) { t->carena = t->carena ? t->carena * 2 : 1024; t->arena = realloc(t->arena, t->carena * sizeof *t->arena); }
-    t->arena[t->narena++] = s;
+    if (n < 0) longjmp(t->pp.jb, 2);
+    if (n < (int)sizeof tmp) return save_text(&t->pp, tmp, n);
+    char *s = string_space(&t->pp, (size_t)n + 1);
+    va_start(ap, fmt);
+    vsnprintf(s, (size_t)n + 1, fmt, ap);
+    va_end(ap);
     return s;
 }
 
@@ -1846,7 +1745,7 @@ static void fail(struct tr *t, const char *fmt, ...)
     va_end(ap);
     const char *near = t->pos < t->lx.n ? t->lx.t[t->pos].s : "<end>";
     snprintf(t->err, t->err_size, "%s (near '%s', token %zu)", msg, near, t->pos);
-    longjmp(t->jb, 1);
+    longjmp(t->pp.jb, 1);
 }
 
 /* ---- token access ---- */
@@ -2364,11 +2263,6 @@ static struct ex parse_primary(struct tr *t)
             if (s->kind == S_BUFPTR) e.t.arr = -1;
             return e;
         }
-        case S_TEX: case S_SAMPLER: {
-            struct ex e = ev(xs(t, "%s", s->glsl), s->t);
-            e.sym = (int)(s - t->syms);
-            return e;
-        }
         default: {
             struct ex e = ev(xs(t, "%s", s->glsl), s->t);
             e.sym = (int)(s - t->syms);
@@ -2638,9 +2532,10 @@ static struct ex parse_texture_method(struct tr *t, struct ex tex, const char *m
     struct ex a[8];
     int n;
     parse_args_list(t, a, &n, 8);
-    t->tex_used[ti] = 1;
+    struct msl_tex *binding = &t->st->tex[ti];
+    if (!binding->name[0])
+        snprintf(binding->name, sizeof binding->name, "%.*s", (int)sizeof binding->name - 1, ts->glsl);
     t->tex_kind[ti] = kind;
-    snprintf(t->tex_name[ti], sizeof t->tex_name[ti], "%s", ts->glsl);
     int depth = kind == TX_DEPTH2D || kind == TX_DEPTHCUBE || kind == TX_DEPTH2DARRAY;
     int array = kind == TX_2DARRAY || kind == TX_DEPTH2DARRAY;
     int dims = (kind == TX_3D || kind == TX_CUBE || kind == TX_DEPTHCUBE) ? 3 : 2;
@@ -3164,9 +3059,7 @@ static void parse_params(struct tr *t, int entry, struct sb *decl_params)
                 s = sym_add(t, name, ty, ptr ? S_BUFPTR : S_BUFSTRUCT);
                 s->idx = at.bind;
                 t->buf_used[at.bind] = 1;
-                if (ty.base == B_STRUCT) t->buf_size[at.bind] = t->structs[ty.sidx].size;
-                else t->buf_size[at.bind] = 0;
-                if (ptr) t->buf_size[at.bind] = 0;
+                t->buf_size[at.bind] = !ptr && ty.base == B_STRUCT ? t->structs[ty.sidx].size : 0;
                 break;
             }
             case A_TEXTURE:
@@ -3212,10 +3105,11 @@ static void finish_stage(struct tr *t, struct sb *out, struct sdef *in_def, stru
         st->nbuf++;
     }
     for (int i = 0; i < 16; i++) {
-        if (!t->tex_used[i]) continue;
-        sb_printf(out, "uniform highp %s %s;\n", sampler_type(t->tex_kind[i], t->tex_shadow[i]), t->tex_name[i]);
+        /* Compact active bindings in slot order. The destination never exceeds i. */
+        if (!st->tex[i].name[0]) continue;
         struct msl_tex *x = &st->tex[st->ntex++];
-        snprintf(x->name, sizeof x->name, "%s", t->tex_name[i]);
+        if (x != &st->tex[i]) *x = st->tex[i];
+        sb_printf(out, "uniform highp %s %s;\n", sampler_type(t->tex_kind[i], t->tex_shadow[i]), x->name);
         x->index = i;
         x->sampler = t->tex_sampler[i] ? t->tex_sampler[i] - 1 : i;
         x->target = sampler_target(t->tex_kind[i]);
@@ -3231,18 +3125,16 @@ static void finish_stage(struct tr *t, struct sb *out, struct sdef *in_def, stru
 
 static void free_translator(struct tr *t)
 {
-    for (size_t i = 0; i < t->lx.n; i++) free(t->lx.t[i].s);
     free(t->lx.t);
-    for (size_t i = 0; i < t->narena; i++) free(t->arena[i]);
-    free(t->arena);
-    for (size_t i = 0; i < t->pp.nm; i++) {
-        free(t->pp.m[i].name);
-        for (size_t k = 0; k < t->pp.m[i].body.n; k++) free(t->pp.m[i].body.t[k].s);
-        free(t->pp.m[i].body.t);
+    while (t->pp.strings) {
+        struct string_block *b = t->pp.strings;
+        t->pp.strings = b->next;
+        free(b);
     }
+    for (size_t i = 0; i < t->pp.nm; i++) free(t->pp.m[i].body.t);
     free(t->pp.m);
     free(t->structs);
-    free(t->globals.p); free(t->helpers.p); free(t->body.p);
+    free(t->globals.p); free(t->helpers.p);
 }
 
 void msl_stage_free(struct msl_stage *stage)
@@ -3264,19 +3156,15 @@ int msl_translate(const char *source, const char *entry, int vertex, const struc
     t->out_sidx = -1;
     t->in_sidx = -1;
     memset(out, 0, sizeof *out);
-    /* Predefined macros of the Metal compiler for this device. */
-    static const char *const defs[][2] = {{"__HAVE_FMA__", "1"}, {"__METAL_VERSION__", "120"}, {"__METAL_IOS__", "1"}};
-    for (unsigned i = 0; i < 3; i++) {
-        t->pp.m = realloc(t->pp.m, (t->pp.nm + 1) * sizeof *t->pp.m);
-        struct macro *m = &t->pp.m[t->pp.nm++];
-        m->name = strdup(defs[i][0]);
-        memset(&m->body, 0, sizeof m->body);
-        lex_push(&m->body, TK_NUM, defs[i][1], strlen(defs[i][1]));
-    }
-    lex_text(&t->lx, source, strlen(source), &t->pp, 1);
     int result = -1;
-    struct sb final = {0}, main_body = {0};
-    if (setjmp(t->jb)) goto done;
+    switch (setjmp(t->pp.jb)) {
+    case 2: snprintf(error, error_size, "shader translation buffer failed"); goto done;
+    case 1: goto done;
+    }
+    /* Predefined macros of the Metal compiler for this device. */
+    static const char defs[] = "#define __HAVE_FMA__ 1\n#define __METAL_VERSION__ 120\n#define __METAL_IOS__ 1\n";
+    lex_text(&t->lx, defs, sizeof defs - 1, &t->pp, 1);
+    lex_text(&t->lx, source, strlen(source), &t->pp, 1);
     t->nsyms = 0;
     while (t->pos < t->lx.n) {
         skip_gnu_attributes(t);
@@ -3310,10 +3198,10 @@ int msl_translate(const char *source, const char *entry, int vertex, const struc
             struct attrs at;
             parse_attrs(t, &at);
             t->in_main = 1;
-            stmt(t, &main_body);
+            stmt(t, &t->main_body);
             t->in_main = 0;
             scope_pop(t);
-            finish_stage(t, &final, t->in_sidx >= 0 ? &t->structs[t->in_sidx] : NULL, ret, &main_body);
+            finish_stage(t, &t->final, t->in_sidx >= 0 ? &t->structs[t->in_sidx] : NULL, ret, &t->main_body);
             result = 0;
             goto done;
         }
@@ -3334,9 +3222,9 @@ int msl_translate(const char *source, const char *entry, int vertex, const struc
     }
     snprintf(error, error_size, "entry point '%s' not found", entry);
 done:
-    if (result == 0) { out->glsl = final.p; final.p = NULL; }
-    free(final.p);
-    free(main_body.p);
+    if (result == 0) { out->glsl = t->final.p; t->final.p = NULL; }
+    free(t->final.p);
+    free(t->main_body.p);
     free_translator(t);
     free(t);
     return result;

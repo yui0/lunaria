@@ -113,7 +113,7 @@ bool jcs_lookup(const char *name, struct jcs *out)
 
 /* --- WTF-8 <-> UTF-16 ---------------------------------------------------- */
 
-static size_t put_cp(char *o, uint32_t cp)
+static inline size_t put_cp(char *o, uint32_t cp)
 {
   if (cp < 0x80) {
     o[0] = (char)cp;
@@ -137,19 +137,73 @@ static size_t put_cp(char *o, uint32_t cp)
   return 4;
 }
 
-size_t jcs_utf16_to_wtf8(const uint16_t *u, size_t n, char *out)
+static uint16_t read_unit(const uint8_t *p, bool little)
+{
+  return little ? (uint16_t)(p[0] | p[1] << 8) : (uint16_t)(p[0] << 8 | p[1]);
+}
+
+/* Read unaligned AXML directly, and native strings in host byte order. */
+static inline size_t utf16_to_wtf8(const uint8_t *p, size_t n, char *out, bool little, bool replace)
 {
   size_t w = 0;
   for (size_t i = 0; i < n; ++i) {
-    uint32_t c = u[i];
-    if (c >= 0xd800 && c <= 0xdbff && i + 1 < n &&
-        u[i + 1] >= 0xdc00 && u[i + 1] <= 0xdfff) {
-      c = 0x10000u + ((c - 0xd800u) << 10) + (u[i + 1] - 0xdc00u);
-      ++i;
+    uint32_t c = read_unit(p + 2 * i, little);
+    if (c < 0x80) {
+      out[w++] = (char)c;
+      continue;
+    }
+    if (c >= 0xd800 && c <= 0xdfff) {
+      uint16_t next = i + 1 < n ? read_unit(p + 2 * (i + 1), little) : 0;
+      if (c <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) {
+        c = 0x10000u + ((c - 0xd800u) << 10) + (next - 0xdc00u);
+        ++i;
+      } else if (replace) c = JCS_FFFD;
     }
     w += put_cp(out + w, c);
   }
   return w;
+}
+
+size_t jcs_utf16_to_wtf8(const uint16_t *u, size_t n, char *out)
+{
+  const uint16_t one = 1;
+  return utf16_to_wtf8((const uint8_t *)u, n, out, *(const uint8_t *)&one != 0, false);
+}
+
+/* The ASCII prefix needs one byte per unit, even for unaligned AXML.
+ * Inspect four units at once without assuming host byte order or alignment. */
+static char *utf16_string(const uint8_t *in, size_t bytes, bool little,
+                          bool replace, size_t *out_len)
+{
+  const size_t units = bytes / 2;
+  const size_t tail = (bytes & 1) ? 3 : 0;
+  if (units > (SIZE_MAX - tail - 1) / 3) return NULL;
+  const uint16_t one = 1;
+  const bool native = read_unit((const uint8_t *)&one, little) == 1;
+  const uint64_t mask = native ? UINT64_C(0xff80ff80ff80ff80) : UINT64_C(0x80ff80ff80ff80ff);
+  size_t prefix = 0;
+  while (units - prefix >= 4) {
+    uint64_t word;
+    memcpy(&word, in + 2 * prefix, sizeof word);
+    if (word & mask) break;
+    prefix += 4;
+  }
+  while (prefix < units && read_unit(in + 2 * prefix, little) < 128) ++prefix;
+  char *out = malloc(prefix + (units - prefix) * 3 + tail + 1);
+  if (!out) return NULL;
+  for (size_t i = 0; i < prefix; ++i) out[i] = (char)in[2 * i + !little];
+  size_t w = prefix;
+  if (prefix < units)
+    w += utf16_to_wtf8(in + 2 * prefix, units - prefix, out + prefix, little, replace);
+  if (tail) w += put_cp(out + w, JCS_FFFD);
+  out[w] = 0;
+  if (out_len) *out_len = w;
+  return out;
+}
+
+char *jcs_utf16le_string(const uint8_t *in, size_t n)
+{
+  return n % 2 ? NULL : utf16_string(in, n, true, false, NULL);
 }
 
 /* One code point of WTF-8 at s (at most n bytes): the code point, and the
@@ -320,50 +374,19 @@ static char *utf8_decode(const uint8_t *in, size_t n, size_t *out_len)
 
 /* --- UTF-16 --------------------------------------------------------------- */
 
-static uint16_t read_unit(const uint8_t *p, bool little)
-{
-  return little ? (uint16_t)(p[0] | p[1] << 8) : (uint16_t)(p[0] << 8 | p[1]);
-}
-
 static char *utf16_decode(const struct jcs *cs, const uint8_t *in, size_t n,
                           size_t *out_len)
 {
   bool little = cs->kind == JCS_UTF16LE;
-  size_t i = 0;
   if (cs->kind == JCS_UTF16 && n >= 2) {
-    if (in[0] == 0xfe && in[1] == 0xff) i = 2;
-    else if (in[0] == 0xff && in[1] == 0xfe) {
-      i = 2;
-      little = true;
+    uint16_t bom = read_unit(in, false);
+    if (bom == 0xfeff || bom == 0xfffe) {
+      little = bom == 0xfffe;
+      in += 2;
+      n -= 2;
     }
   }
-  const size_t units = (n - i) / 2 + (n & 1);
-  if (units > (SIZE_MAX - 1) / 3) return NULL;
-  char *out = malloc(units * 3 + 1);
-  if (!out) return NULL;
-  size_t w = 0;
-  while (i + 1 < n) {
-    uint32_t c = read_unit(in + i, little);
-    i += 2;
-    if (c < 0x80) {
-      out[w++] = (char)c;
-      continue;
-    }
-    if (c >= 0xd800 && c <= 0xdfff) {
-      uint16_t next = i + 1 < n ? read_unit(in + i, little) : 0;
-      if (c <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) {
-        c = 0x10000u + ((c - 0xd800u) << 10) + (next - 0xdc00u);
-        i += 2;
-      } else {
-        c = JCS_FFFD;
-      }
-    }
-    w += put_cp(out + w, c);
-  }
-  if (i < n) w += put_cp(out + w, JCS_FFFD);
-  out[w] = '\0';
-  *out_len = w;
-  return out;
+  return utf16_string(in, n, little, true, out_len);
 }
 
 /* Platform converters only handle charsets outside the built-in UTF family. */
@@ -476,7 +499,7 @@ static size_t native_byte(struct native_converter *c,int byte,uint16_t out[16])
   size_t left=c->count,space=32;
   errno=0;
   size_t result=iconv(c->handle,&src,&left,&dst,&space);
-  size_t consumed=c->count-left,w=(32-space)/2;
+  size_t w=(32-space)/2;
   memmove(c->pending,src,left);
   c->count=left;
   if(result==(size_t)-1&&errno!=E2BIG&&!(errno==EINVAL&&byte>=0)) {
@@ -485,10 +508,32 @@ static size_t native_byte(struct native_converter *c,int byte,uint16_t out[16])
       out[w++]=JCS_FFFD;
     }
   }
-  (void)consumed;
   return w;
 #endif
 }
+#ifndef _WIN32
+/* Valid, representable UTF-8 can go straight to the destination charset.
+ * Leave malformed input, replacements and expanding encodings to the
+ * UTF-16 path, which also understands adjacent WTF-8 surrogate halves. */
+static uint8_t *encode_direct(const char *name, const char *text, size_t n, size_t *len)
+{
+  iconv_t cd = iconv_open(name, "UTF-8");
+  if (cd == (iconv_t)-1) return NULL;
+  size_t cap = n + 32, left = n, room = cap;
+  uint8_t *out = malloc(cap);
+  char *src = (char *)text, *dst = (char *)out;
+  if (out && (!n || iconv(cd, &src, &left, &dst, &room) != (size_t)-1) &&
+      !left && iconv(cd, NULL, NULL, &dst, &room) != (size_t)-1) {
+    *len = cap - room;
+  } else {
+    free(out);
+    out = NULL;
+  }
+  iconv_close(cd);
+  return out;
+}
+#endif
+
 static uint8_t *native_encode(const char *name,const uint16_t *u,size_t n,size_t *len)
 {
   if(n>(SIZE_MAX-32)/8)return NULL;
@@ -511,19 +556,24 @@ static uint8_t *native_encode(const char *name,const uint16_t *u,size_t n,size_t
   char *src=(char *)u,*dst=(char *)out;
   size_t left=n*2,space=cap;
   while(left) {
-    errno=0;
-    size_t r=iconv(c->handle,&src,&left,&dst,&space);
-    if(r!=(size_t)-1)break;
+    /* Bound retries when a long run of characters cannot be represented. */
+    size_t chunk = left > 512 ? 512 : left;
+    if (chunk < left) {
+      uint16_t last = read_unit((const uint8_t *)src + chunk - 2, true);
+      if (last >= 0xd800 && last <= 0xdbff) chunk -= 2;
+    }
+    size_t pending = chunk;
+    size_t r = iconv(c->handle, &src, &pending, &dst, &space);
+    left -= chunk - pending;
+    if (r != (size_t)-1) continue;
     if(errno!=EILSEQ&&errno!=EINVAL) {
       free(out);
       out=NULL;
       break;
     }
-    size_t skip=left>=2?2:left;
-    if(left>=4) {
-      uint16_t hi=(unsigned char)src[0]|((unsigned char)src[1]<<8),lo=(unsigned char)src[2]|((unsigned char)src[3]<<8);
-      if(hi>=0xd800&&hi<=0xdbff&&lo>=0xdc00&&lo<=0xdfff)skip=4;
-    }
+    /* Input has already been sanitized, so a high surrogate starts a pair. */
+    uint16_t unit = read_unit((const uint8_t *)src, true);
+    size_t skip = left >= 4 && unit >= 0xd800 && unit <= 0xdbff ? 4 : 2;
     src+=skip;
     left-=skip;
     char repl[2]= {'?',0},*rptr=repl;
@@ -544,6 +594,7 @@ static uint8_t *native_encode(const char *name,const uint16_t *u,size_t n,size_t
 }
 static char *native_decode(const struct jcs *cs,const uint8_t *in,size_t n,size_t *len)
 {
+#ifdef _WIN32
   struct native_converter *c=native_open(cs->name,true);
   if(!c)return NULL;
   if(n>(SIZE_MAX-4)/6) {
@@ -553,21 +604,54 @@ static char *native_decode(const struct jcs *cs,const uint8_t *in,size_t n,size_
   char *s=malloc(n*6+4);
   size_t w=0;
   if(s) {
-    for(size_t i=0; i<n; i++) {
+    size_t i = 0;
+    while (i < n || c->count) {
       uint16_t u[16];
-      size_t k=native_byte(c,in[i],u);
-      w+=jcs_utf16_to_wtf8(u,k,s+w);
-    }
-    while(c->count) {
-      uint16_t u[16];
-      size_t k=native_byte(c,-1,u);
-      w+=jcs_utf16_to_wtf8(u,k,s+w);
+      size_t k = native_byte(c, i < n ? in[i++] : -1, u);
+      w += jcs_utf16_to_wtf8(u, k, s + w);
     }
     s[w]=0;
     *len=w;
   }
   native_close(c);
   return s;
+#else
+  /* Bulk input needs no UTF-16 staging or per-byte decoder state. */
+  if (n > (SIZE_MAX - 1) / 2) return NULL;
+  iconv_t cd = iconv_open("UTF-8", cs->name);
+  if (cd == (iconv_t)-1) return NULL;
+  size_t cap = n + n / 2, used = 0, left = n;
+  char *out = malloc(cap + 1), *src = (char *)in;
+  while (out && left) {
+    char *dst = out + used;
+    size_t space = cap - used;
+    size_t rc = iconv(cd, &src, &left, &dst, &space);
+    used = cap - space;
+    if (rc != (size_t)-1) break;
+    if (errno == EILSEQ || errno == EINVAL) {
+      /* Match native_byte: replace one bad byte and retry the remainder. */
+      if (space >= 3) {
+        used += put_cp(out + used, JCS_FFFD);
+        ++src;
+        --left;
+        continue;
+      }
+    } else if (errno != E2BIG) break;
+    if (cap > (SIZE_MAX - 17) / 2) break;
+    cap = cap * 2 + 16;
+    char *grown = realloc(out, cap + 1);
+    if (!grown) break;
+    out = grown;
+  }
+  iconv_close(cd);
+  if (!out || left) {
+    free(out);
+    return NULL;
+  }
+  out[used] = 0;
+  *len = used;
+  return out;
+#endif
 }
 
 char *jcs_decode(const struct jcs *cs, const uint8_t *in, size_t n,
@@ -578,10 +662,16 @@ char *jcs_decode(const struct jcs *cs, const uint8_t *in, size_t n,
     return utf8_decode(in, n, out_len);
   case JCS_LATIN1:
   case JCS_ASCII: {
-    char *out = malloc(n * 3 + 1);
+    if (n == SIZE_MAX) return NULL;
+    size_t prefix = 0;
+    while (prefix < n && in[prefix] < 0x80) ++prefix;
+    size_t scale = cs->kind == JCS_ASCII ? 3 : 2;
+    if (n - prefix > (SIZE_MAX - prefix - 1) / scale) return NULL;
+    char *out = malloc(prefix + (n - prefix) * scale + 1);
     if (!out) return NULL;
-    size_t w = 0;
-    for (size_t i = 0; i < n; ++i) {
+    if (prefix) memcpy(out, in, prefix);
+    size_t w = prefix;
+    for (size_t i = prefix; i < n; ++i) {
       uint32_t c = in[i];
       if (cs->kind == JCS_ASCII && c >= 0x80) c = JCS_FFFD;
       w += put_cp(out + w, c);
@@ -616,7 +706,9 @@ uint8_t *jcs_encode(const struct jcs *cs, const char *wtf8, size_t n,
     if (!out) return NULL;
     size_t start = 0, w = 0;
     for (size_t i = 0; i < n;) {
-      if (p[i] < 0x80) {
+      /* Only ED can introduce a surrogate in WTF-8. Keep the original
+       * handling of noncanonical four-byte input beginning with F0 too. */
+      if (p[i] != 0xed && p[i] != 0xf0) {
         ++i;
         continue;
       }
@@ -639,7 +731,10 @@ uint8_t *jcs_encode(const struct jcs *cs, const char *wtf8, size_t n,
     const uint32_t max = cs->kind == JCS_ASCII ? 0x7f : 0xff;
     uint8_t *out = malloc(n + 1);
     if (!out) return NULL;
-    size_t i = 0, w = 0;
+    size_t i = 0;
+    while (i < n && p[i] < 0x80) ++i;
+    if (i) memcpy(out, p, i);
+    size_t w = i;
     while (i < n) {
       size_t len;
       uint32_t cp = wtf8_cp(p + i, n - i, &len);
@@ -649,8 +744,13 @@ uint8_t *jcs_encode(const struct jcs *cs, const char *wtf8, size_t n,
     *out_len = w;
     return out;
   }
-  /* Reuse the UTF-16 conversion buffer for the requested byte order. */
   if (n >= SIZE_MAX / sizeof(uint16_t)) return NULL;
+#ifndef _WIN32
+  if (cs->kind == JCS_NATIVE && n >= 64) {
+    uint8_t *direct = encode_direct(cs->name, wtf8, n, out_len);
+    if (direct) return direct;
+  }
+#endif
   uint16_t *u = malloc((n + 1) * sizeof *u);
   if (!u) return NULL;
   size_t bom = cs->kind == JCS_UTF16;

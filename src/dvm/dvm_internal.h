@@ -81,7 +81,7 @@ struct dvm_method {
   /* 8-byte */
   struct dvm_class *cls;
   const char *name;
-  char *sig;          /* owned */
+  char *sig;          /* borrowed from dex proto_cache, owned if dex is NULL */
   const char *shorty; /* into the dex mapping, or NULL for builtins */
   struct dex_file *dex;
   dvm_builtin_fn builtin;

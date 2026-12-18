@@ -10,7 +10,6 @@
  * See luna_boot.h for what this is and why it exists.
  */
 
-#include "luna_boot.h"
 #include "luna_qfkey.h"
 
 #include <EGL/egl.h>
@@ -23,11 +22,11 @@
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
-#include "lib/luna_rgb.h"
+#define LUNA_GL_SNAPSHOT
+#include "luna_boot.h"
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-#include <zlib.h>
 
 #define SLOTS 3
 
@@ -82,13 +81,17 @@ static int g_nretired;
 
 static PFNGLEGLIMAGETARGETTEXTURE2DOESPROC p_glEGLImageTargetTexture2DOES;
 
-/* Frames that arrive as pixels (a Vulkan swapchain read back to host memory)
- * rather than in a GL context.  One pending buffer, under g_mu; the
+/* CPU frames from Vulkan, ES1/2 and the Metal readback fallback.
+ * One pending buffer, under g_mu; the
  * compositor uploads it to a texture of its own and shows that until the next
  * frame of either kind arrives. */
-static uint8_t *g_px_buf;          /* pending frame, RGBA, bottom row first */
+struct pixel_layout {
+  int w, h;
+  bool top_first, bgra;
+};
+static uint8_t *g_px_buf;
 static size_t   g_px_cap;
-static int      g_px_w, g_px_h;
+static struct pixel_layout g_px_layout;
 static bool     g_px_pending;
 
 static uint64_t now_ns(void)
@@ -158,6 +161,24 @@ static struct comp_source *source_for(EGLContext ctx, int w, int h)
   return src;
 }
 
+/* Called under g_mu. A stopped compositor must never hold up a producer. */
+static bool wait_for_frame_slot(int swap_interval, bool pixels)
+{
+  if (swap_interval > 0 && (pixels ? g_px_pending : g_queued >= 0)) {
+    struct timespec until;
+    clock_gettime(CLOCK_REALTIME, &until);
+    until.tv_nsec += 100000000;
+    if (until.tv_nsec >= 1000000000) {
+      ++until.tv_sec;
+      until.tv_nsec -= 1000000000;
+    }
+    while (atomic_load(&g_active) && (pixels ? g_px_pending : g_queued >= 0) &&
+           pthread_cond_timedwait(&g_cv_guest, &g_mu, &until) != ETIMEDOUT) {
+    }
+  }
+  return atomic_load(&g_active);
+}
+
 bool luna_comp_submit_framebuffer(int w, int h, int swap_interval, unsigned int framebuffer, bool top_first)
 {
   if (!atomic_load_explicit(&g_active, memory_order_acquire) || w <= 0 || h <= 0)
@@ -166,20 +187,9 @@ bool luna_comp_submit_framebuffer(int w, int h, int swap_interval, unsigned int 
   if (ctx == EGL_NO_CONTEXT) return false;
 
   pthread_mutex_lock(&g_mu);
-  /* A device's BufferQueue: with vsync on, a frame that is still queued
-   * holds the producer until the consumer takes it.  Bounded, so a
-   * compositor that has stopped cannot hang the guest. */
-  if (swap_interval > 0 && g_queued >= 0) {
-    struct timespec until;
-    clock_gettime(CLOCK_REALTIME, &until);
-    until.tv_nsec += 100 * 1000 * 1000;
-    if (until.tv_nsec >= 1000000000) {
-      until.tv_sec += 1;
-      until.tv_nsec -= 1000000000;
-    }
-    while (atomic_load(&g_active) && g_queued >= 0 &&
-           pthread_cond_timedwait(&g_cv_guest, &g_mu, &until) != ETIMEDOUT) {
-    }
+  if (!wait_for_frame_slot(swap_interval, false)) {
+    pthread_mutex_unlock(&g_mu);
+    return false;
   }
   int slot = 0;
   while (slot == g_shown || slot == g_queued) ++slot;
@@ -237,70 +247,79 @@ void luna_comp_submit(int w, int h, int swap_interval)
   luna_comp_submit_framebuffer(w, h, swap_interval, 0, false);
 }
 
-static void submit_pixels(int w, int h, const void *pixels, int stride,
-                          bool bgra, int swap_interval, bool bottom_up)
+/* Detach idle storage so a slow GPU read never holds the compositor lock.
+ * If another producer is still filling a frame, each owns its own buffer. */
+uint8_t *luna_comp_begin_readback(int w, int h, int swap_interval)
 {
-  if (!atomic_load_explicit(&g_active, memory_order_acquire) || w <= 0 ||
-      h <= 0 || !pixels)
-    return;
-  const size_t row = (size_t)w * 4u, need = row * (size_t)h;
+  if (w <= 0 || h <= 0 || (size_t)w > SIZE_MAX / 4 / (size_t)h) return NULL;
+  const size_t need = (size_t)w * h * 4;
   pthread_mutex_lock(&g_mu);
-  if (swap_interval > 0 && g_px_pending) {
-    struct timespec until;
-    clock_gettime(CLOCK_REALTIME, &until);
-    until.tv_nsec += 100 * 1000 * 1000;
-    if (until.tv_nsec >= 1000000000) {
-      until.tv_sec += 1;
-      until.tv_nsec -= 1000000000;
-    }
-    while (g_px_pending &&
-           pthread_cond_timedwait(&g_cv_guest, &g_mu, &until) != ETIMEDOUT) {
-    }
+  bool active = wait_for_frame_slot(swap_interval, true);
+  uint8_t *pixels = NULL;
+  if (active && !g_px_pending && g_px_cap == need) {
+    pixels = g_px_buf;
+    g_px_buf = NULL;
+    g_px_cap = 0;
   }
-  if (g_px_cap < need) {
-    uint8_t *nb = realloc(g_px_buf, need);
-    if (!nb) {
-      pthread_mutex_unlock(&g_mu);
-      return;
-    }
-    g_px_buf = nb;
-    g_px_cap = need;
-  }
-  /* GL's texture rows run bottom-up; a top-down frame is flipped on the way
-   * in, a glReadPixels result is already in texture order. */
-  if (bottom_up && !bgra && (size_t)stride == row) {
-    memcpy(g_px_buf, pixels, need);
-  } else for (int y = 0; y < h; ++y) {
-      const uint8_t *src = (const uint8_t *)pixels + (size_t)y * (size_t)stride;
-      uint8_t *dst = g_px_buf + (size_t)(bottom_up ? y : h - 1 - y) * row;
-      if (!bgra) {
-        memcpy(dst, src, row);
-        continue;
-      }
-      for (int x = 0; x < w; ++x) {
-        dst[4 * x + 0] = src[4 * x + 2];
-        dst[4 * x + 1] = src[4 * x + 1];
-        dst[4 * x + 2] = src[4 * x + 0];
-        dst[4 * x + 3] = src[4 * x + 3];
-      }
-    }
-  g_px_w = w;
-  g_px_h = h;
+  pthread_mutex_unlock(&g_mu);
+  if (!active) return NULL;
+  return pixels ? pixels : calloc(1, need);
+}
+
+/* Caller holds g_mu. */
+static void queue_pixels(struct pixel_layout layout)
+{
+  g_px_layout = layout;
   g_px_pending = true;
   pthread_cond_signal(&g_cv_comp);
+}
+
+void luna_comp_end_readback(int w, int h, uint8_t *pixels, bool top_first)
+{
+  if (!pixels) return;
+  pthread_mutex_lock(&g_mu);
+  if (atomic_load(&g_active)) {
+    uint8_t *old = g_px_buf;
+    g_px_buf = pixels;
+    g_px_cap = (size_t)w * h * 4;
+    pixels = old;
+    queue_pixels((struct pixel_layout){w, h, top_first, false});
+  }
   pthread_mutex_unlock(&g_mu);
+  free(pixels);
 }
 
 void luna_comp_submit_pixels(int w, int h, const void *pixels, int stride,
                              bool bgra, int swap_interval)
 {
-  submit_pixels(w, h, pixels, stride, bgra, swap_interval, false);
-}
-
-void luna_comp_submit_pixels_bottom_up(int w, int h, const void *pixels,
-                                       int stride, bool bgra, int swap_interval)
-{
-  submit_pixels(w, h, pixels, stride, bgra, swap_interval, true);
+  if (!atomic_load_explicit(&g_active, memory_order_acquire) || !pixels ||
+      w <= 0 || h <= 0 || stride / 4 < w || (size_t)stride > SIZE_MAX / (size_t)h) return;
+  const size_t row = (size_t)w * 4, need = row * (size_t)h;
+  pthread_mutex_lock(&g_mu);
+  if (!wait_for_frame_slot(swap_interval, true)) {
+    pthread_mutex_unlock(&g_mu);
+    return;
+  }
+  /* Retain capacity across small size changes, but release large old frames. */
+  if (need > g_px_cap || need <= g_px_cap / 2) {
+    uint8_t *buf = malloc(need);
+    if (buf) {
+      free(g_px_buf);
+      g_px_buf = buf;
+      g_px_cap = need;
+    } else if (need > g_px_cap) {
+      pthread_mutex_unlock(&g_mu);
+      return;
+    }
+  }
+  /* Keep the source order. The texture handles BGRA and the quad handles Y. */
+  if ((size_t)stride == row)
+    memcpy(g_px_buf, pixels, need);
+  else
+    for (int y = 0; y < h; ++y)
+      memcpy(g_px_buf + (size_t)y * row, (const uint8_t *)pixels + (size_t)y * stride, row);
+  queue_pixels((struct pixel_layout){w, h, true, bgra});
+  pthread_mutex_unlock(&g_mu);
 }
 
 void luna_comp_wake(void)
@@ -328,7 +347,7 @@ static GLuint g_prog, g_vbo, g_vao;
 static GLint  g_u_tex, g_u_y_scale;
 static GLuint g_comp_tex[SLOTS];      /* the compositor's view of each slot */
 static GLuint g_px_tex;               /* the last frame submitted as pixels */
-static int g_px_tex_w, g_px_tex_h;
+static struct pixel_layout g_px_uploaded;
 static bool g_px_shown;               /* g_px_tex is what is on screen */
 static EGLImage g_comp_img[SLOTS];    /* the image bound to it */
 
@@ -372,6 +391,12 @@ static bool gl_setup(void)
   static const float quad[] = { -1, -1, 1, -1, -1, 1, 1, 1 };
   glGenTextures(SLOTS, g_comp_tex);
   glGenTextures(1, &g_px_tex);
+  g_px_uploaded = (struct pixel_layout){0};
+  glBindTexture(GL_TEXTURE_2D, g_px_tex);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
   p_glEGLImageTargetTexture2DOES = (PFNGLEGLIMAGETARGETTEXTURE2DOESPROC)
                                    eglGetProcAddress("glEGLImageTargetTexture2DOES");
   if (!p_glEGLImageTargetTexture2DOES) return false;
@@ -388,6 +413,23 @@ static bool gl_setup(void)
   glBindVertexArray(0);
   glBindBuffer(GL_ARRAY_BUFFER, 0);
   return true;
+}
+
+/* Keep the displayed layout separate: the producer can queue another frame
+ * as soon as this upload releases g_mu, before draw_texture runs. */
+static void upload_pixels(void)
+{
+  const struct pixel_layout p = g_px_layout;
+  glBindTexture(GL_TEXTURE_2D, g_px_tex);
+  if (p.bgra != g_px_uploaded.bgra) {
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_R, p.bgra ? GL_BLUE : GL_RED);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_B, p.bgra ? GL_RED : GL_BLUE);
+  }
+  if (p.w != g_px_uploaded.w || p.h != g_px_uploaded.h)
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, p.w, p.h, 0, GL_RGBA, GL_UNSIGNED_BYTE, g_px_buf);
+  else
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, p.w, p.h, GL_RGBA, GL_UNSIGNED_BYTE, g_px_buf);
+  g_px_uploaded = p;
 }
 
 static void draw_texture(GLuint tex, int fw, int fh, int win_w, int win_h, bool top_first)
@@ -430,78 +472,9 @@ static void reset_state(int w, int h)
   glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
 }
 
-static void png_u32(uint8_t *out, uint32_t value)
+bool luna_snapshot_save_window(const char *path, int w, int h)
 {
-  out[0] = (uint8_t)(value >> 24);
-  out[1] = (uint8_t)(value >> 16);
-  out[2] = (uint8_t)(value >> 8);
-  out[3] = (uint8_t)value;
-}
-
-static bool png_chunk(FILE *fp, const char *tag, const uint8_t *data, unsigned n)
-{
-  uint8_t head[8], tail[4];
-  png_u32(head, n);
-  memcpy(head + 4, tag, 4);
-  uLong crc = crc32(0, head + 4, 4);
-  if (n) crc = crc32(crc, data, n);
-  png_u32(tail, (uint32_t)crc);
-  return fwrite(head, 1, sizeof head, fp) == sizeof head &&
-         (!n || fwrite(data, 1, n, fp) == n) &&
-         fwrite(tail, 1, sizeof tail, fp) == sizeof tail;
-}
-
-/* Stream a single zlib stream across IDAT chunks. Only one RGB scanline
- * and a fixed output buffer are needed, independent of frame height. */
-bool luna_png_write_rgba(const char *path, int w, int h, const uint8_t *rgba, bool bottom_up)
-{
-  enum { chunk_size = 32768 };
-  if (!path || !rgba || w <= 0 || h <= 0 || (size_t)w > SIZE_MAX / 4 / (size_t)h ||
-      (unsigned)w > (UINT_MAX - chunk_size - 1) / 3) return false;
-  const unsigned stride = 1 + (unsigned)w * 3;
-  uint8_t *row = malloc((size_t)stride + chunk_size);
-  if (!row) return false;
-  uint8_t *out = row + stride;
-  z_stream z = {0};
-  if (deflateInit(&z, 6) != Z_OK) {
-    free(row);
-    return false;
-  }
-  FILE *fp = fopen(path, "wb");
-  static const uint8_t sig[] = { 137, 'P', 'N', 'G', 13, 10, 26, 10 };
-  uint8_t ihdr[13] = { [8] = 8, [9] = 2 };
-  png_u32(ihdr, (unsigned)w);
-  png_u32(ihdr + 4, (unsigned)h);
-  bool ok = fp && fwrite(sig, 1, sizeof sig, fp) == sizeof sig &&
-            png_chunk(fp, "IHDR", ihdr, sizeof ihdr);
-  row[0] = 0; /* no filter */
-  z.next_out = out;
-  z.avail_out = chunk_size;
-  for (int y = 0; ok && y < h; ++y) {
-    const size_t offset = (size_t)(bottom_up ? h - 1 - y : y) * (size_t)w * 4;
-    luna_rgb_row(row + 1, rgba + offset, (size_t)w);
-    z.next_in = row;
-    z.avail_in = stride;
-    const int flush = y == h - 1 ? Z_FINISH : Z_NO_FLUSH;
-    do {
-      int rc = deflate(&z, flush);
-      if (rc != Z_OK && rc != Z_STREAM_END) {
-        ok = false;
-        break;
-      }
-      if (!z.avail_out || rc == Z_STREAM_END) {
-        ok = png_chunk(fp, "IDAT", out, chunk_size - z.avail_out);
-        z.next_out = out;
-        z.avail_out = chunk_size;
-      }
-      if (rc == Z_STREAM_END) break;
-    } while (ok && (z.avail_in || flush == Z_FINISH));
-  }
-  if (ok) ok = png_chunk(fp, "IEND", NULL, 0);
-  if (fp && fclose(fp)) ok = false;
-  deflateEnd(&z);
-  free(row);
-  return ok;
+  return snapshot_framebuffer(path, w, h, 0, true);
 }
 
 /* A picture of what the compositor puts on screen, asked for from any thread
@@ -538,7 +511,8 @@ static void comp_maybe_dump(int w, int h)
     const char *e = getenv("LUNARIA_COMP_SHOT_S");
     const double s = e ? atof(e) : 0.0;
     every_ns = s > 0.0 ? (uint64_t)(s * 1e9) : 0u;
-    next_ns = now_ns() + every_ns;
+    /* Capture the first present too. A static window may never redraw. */
+    next_ns = 0;
   }
   if (w <= 0 || h <= 0 || (size_t)w > SIZE_MAX / 4 / (size_t)h) return;
   const uint64_t t = every_ns ? now_ns() : 0;
@@ -546,32 +520,25 @@ static void comp_maybe_dump(int w, int h)
   const bool shot = atomic_load(&g_shot_requested);
   if (!shot && !dump) return;
 
-  /* Both outputs use the same frame. PPM compacts it in place, so run it last. */
-  uint8_t *px = malloc((size_t)w * (size_t)h * 4);
-  if (!px) return;
-  char path[sizeof g_shot_path];
+  char path[sizeof g_shot_path], ppm[sizeof g_shot_path];
   if (shot) {
     pthread_mutex_lock(&g_shot_lock);
     snprintf(path, sizeof path, "%s", g_shot_path);
     atomic_store(&g_shot_requested, false);
     pthread_mutex_unlock(&g_shot_lock);
   }
-  glPixelStorei(GL_PACK_ALIGNMENT, 1);
-  glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, px);
-  if (shot) {
-    const size_t n = strlen(path);
-    const bool ok = n > 4 && !strcmp(path + n - 4, ".png") && luna_png_write_rgba(path, w, h, px, true);
-    fprintf(stderr, "[compositor] screenshot %s -> %s (%dx%d)\n", ok ? "saved" : "FAILED", path, w, h);
-    luna_overlay_screenshot_taken();
-  }
   if (dump) {
     next_ns = t + every_ns;
     const char *dir = getenv("LUNARIA_DUMP_DIR");
-    snprintf(path, sizeof path, "%s/comp_%04u.ppm", dir && *dir ? dir : "/tmp", seq++);
-    if (luna_ppm_save_in_place(path, w, h, px, true))
-      fprintf(stderr, "[compositor] shot -> %s\n", path);
+    snprintf(ppm, sizeof ppm, "%s/comp_%04u.ppm", dir && *dir ? dir : "/tmp", seq++);
   }
-  free(px);
+  glPixelStorei(GL_PACK_ALIGNMENT, 1);
+  struct luna_snapshot_result saved = luna_snapshot_write(w, h, NULL, true, shot ? path : NULL, dump ? ppm : NULL);
+  if (shot) {
+    fprintf(stderr, "[compositor] screenshot %s -> %s (%dx%d)\n", saved.shot ? "saved" : "FAILED", path, w, h);
+    luna_overlay_screenshot_taken();
+  }
+  if (saved.dump) fprintf(stderr, "[compositor] shot -> %s\n", ppm);
 }
 
 static void *comp_main(void *arg)
@@ -670,20 +637,7 @@ static void *comp_main(void *arg)
     if (g_px_pending) {
       /* Uploaded under the lock: the buffer is the submitter's to refill
        * as soon as it is released. */
-      glBindTexture(GL_TEXTURE_2D, g_px_tex);
-      if (g_px_tex_w != g_px_w || g_px_tex_h != g_px_h) {
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, g_px_w, g_px_h, 0, GL_RGBA,
-                     GL_UNSIGNED_BYTE, g_px_buf);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        g_px_tex_w = g_px_w;
-        g_px_tex_h = g_px_h;
-      } else {
-        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, g_px_w, g_px_h, GL_RGBA,
-                        GL_UNSIGNED_BYTE, g_px_buf);
-      }
+      upload_pixels();
       g_px_pending = false;
       g_px_shown = true;
       have_frame = true;
@@ -737,7 +691,7 @@ static void *comp_main(void *arg)
     glClearColor(0.f, 0.f, 0.f, 1.f);
     glClear(GL_COLOR_BUFFER_BIT);
     if (have_frame && g_px_shown)
-      draw_texture(g_px_tex, g_px_tex_w, g_px_tex_h, w, h, false);
+      draw_texture(g_px_tex, g_px_uploaded.w, g_px_uploaded.h, w, h, g_px_uploaded.top_first);
     else if (have_frame && shown >= 0)
       draw_texture(g_comp_tex[shown], g_frame_w[shown], g_frame_h[shown], w, h, g_top_first[shown]);
 
@@ -766,6 +720,10 @@ void luna_comp_stop(void)
   atomic_store(&g_active, false);
   pthread_mutex_lock(&g_mu);
   g_wake = true;
+  free(g_px_buf);
+  g_px_buf = NULL;
+  g_px_cap = 0;
+  g_px_pending = false;
   pthread_cond_broadcast(&g_cv_comp);
   pthread_cond_broadcast(&g_cv_guest);
   pthread_mutex_unlock(&g_mu);

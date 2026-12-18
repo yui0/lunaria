@@ -1049,29 +1049,32 @@ static jobject to_jobject(struct dvm *vm, JNIEnv *env, dvm_ref r)
      * compare against (wrapper_current takes it as current).  If native code freed this object's handle and the
      * slot became a Class, answering with it would hand native code a jclass for an instance: Unity's
      * AndroidJavaObject then reflects on java.lang.Class and every method it asks for is "missing". */
-    const bool slot_is_class = jvm_described_class_name(jnienv_get_jvm(env), (jobject)(uintptr_t)host) != NULL;
-    struct dvm_class *own = dvm_object_class(vm, r);
-    const bool is_class_obj = own && own->name && !strcmp(own->name, "java/lang/Class");
-    /* The same for an array: a slot that now holds some other object, or an array of another size, is not this
-     * array's.  (The region copy below would run off the end of it.) */
-    bool slot_matches_array = true;
-    if (!slot_is_class) {
-      struct dvm_object *ao = dvm__obj(vm, r);
-      const char *hc = class_name_of(env, (jobject)(uintptr_t)host);
-      const bool host_array = hc && hc[0] == '[';
-      if (ao && ao->kind == DVM_OBJ_ARRAY)
-        slot_matches_array = host_array && (uint32_t)(*env)->GetArrayLength(env, (jobject)(uintptr_t)host) == ao->length;
-      else
-        slot_matches_array = !host_array;
-    }
-    if (jvm_bridge_ref_count(jnienv_get_jvm(env), (jobject)(uintptr_t)host) > 0 &&
-        (!slot_is_class || is_class_obj) && slot_matches_array && wrapper_current(env, host, r)) {
-      struct dvm_object *object = dvm__obj(vm, r);
-      if (object && object->kind == DVM_OBJ_ARRAY && object->elem_kind != 'L' &&
-          object->length && object->data)
-        ARRAY_REGION(env, Set, object->elem_kind, (jobject)(uintptr_t)host,
-                     (jsize)object->length, object->data);
-      return (*env)->NewLocalRef(env, (jobject)(uintptr_t)host);
+    /* A managed array can outlive its last JNI local reference. Never
+     * query the class or length of a released slot. */
+    if (jvm_bridge_ref_count(jnienv_get_jvm(env), (jobject)(uintptr_t)host) > 0) {
+      const bool slot_is_class = jvm_described_class_name(jnienv_get_jvm(env), (jobject)(uintptr_t)host) != NULL;
+      struct dvm_class *own = dvm_object_class(vm, r);
+      const bool is_class_obj = own && own->name && !strcmp(own->name, "java/lang/Class");
+      /* The same for an array: a slot that now holds some other object, or an array of another size, is not this
+       * array's.  (The region copy below would run off the end of it.) */
+      bool slot_matches_array = true;
+      if (!slot_is_class) {
+        struct dvm_object *ao = dvm__obj(vm, r);
+        const char *hc = class_name_of(env, (jobject)(uintptr_t)host);
+        const bool host_array = hc && hc[0] == '[';
+        if (ao && ao->kind == DVM_OBJ_ARRAY)
+          slot_matches_array = host_array && (uint32_t)(*env)->GetArrayLength(env, (jobject)(uintptr_t)host) == ao->length;
+        else
+          slot_matches_array = !host_array;
+      }
+      if ((!slot_is_class || is_class_obj) && slot_matches_array && wrapper_current(env, host, r)) {
+        struct dvm_object *object = dvm__obj(vm, r);
+        if (object && object->kind == DVM_OBJ_ARRAY && object->elem_kind != 'L' &&
+            object->length && object->data)
+          ARRAY_REGION(env, Set, object->elem_kind, (jobject)(uintptr_t)host,
+                       (jsize)object->length, object->data);
+        return (*env)->NewLocalRef(env, (jobject)(uintptr_t)host);
+      }
     }
     struct dvm_object *stale = dvm__obj(vm, r);
     if (stale) stale->host_handle = 0;

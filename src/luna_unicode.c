@@ -10,6 +10,7 @@
  * Unicode normalization (UAX #15) and IDNA2003 (RFC 3490-3492).
  * * Unicode tables are compiled into this file; no external Unicode library.
  */
+#include "lunaria_os.h"
 #include "luna_unicode.h"
 #include <ctype.h>
 #include <stdio.h>
@@ -118,7 +119,7 @@ int32_t luna_uc_title(int32_t cp)
   return luna_uc_upper(cp);
 }
 
-static uint32_t case_next(const uint16_t *text, size_t length, size_t *at)
+static uint32_t utf16_next(const uint16_t *text, size_t length, size_t *at)
 {
   uint32_t cp = text[(*at)++];
   if (cp >= 0xd800 && cp <= 0xdbff && *at < length &&
@@ -141,7 +142,7 @@ static bool case_is_cased(const struct uc_range *r)
 static bool case_followed_by_cased(const uint16_t *text, size_t length, size_t at)
 {
   while (at < length) {
-    const struct uc_range *r = property((int32_t)case_next(text, length, &at));
+    const struct uc_range *r = property((int32_t)utf16_next(text, length, &at));
     if (!r || !(r->flags & UC_CASE_IGNORABLE)) return case_is_cased(r);
   }
   return false;
@@ -151,7 +152,7 @@ static bool case_followed_by_cased(const uint16_t *text, size_t length, size_t a
 static uint32_t case_above_mark(const uint16_t *text, size_t length, size_t at)
 {
   while (at < length) {
-    uint32_t cp = case_next(text, length, &at);
+    uint32_t cp = utf16_next(text, length, &at);
     int ccc = combining(cp);
     if (!ccc) break;
     if (ccc == 230) return cp;
@@ -193,7 +194,7 @@ uint16_t *luna_uc_lower_utf16(const uint16_t *text, size_t length, const char *l
   bool after_cased = false, after_i = false;
   size_t out = 0;
   for (size_t at = 0; at < length;) {
-    uint32_t cp = case_next(text, length, &at);
+    uint32_t cp = utf16_next(text, length, &at);
     uint32_t lower = (uint32_t)luna_uc_lower((int32_t)cp);
     /* Unicode SpecialCasing supplies the expansion of dotted I and the
        context-sensitive mappings for Greek, Turkic and Lithuanian. */
@@ -501,7 +502,7 @@ static bool push(struct points *v, uint32_t cp)
 }
 /* Each scalar occupies four bytes and emits at most four UTF-8 bytes.
  * Consume the array in place without overwriting the next scalar. */
-static char *take_utf8(struct points *v)
+static char *take_utf8(struct points *v, const char *prefix, size_t before, const char *suffix)
 {
   char *s = (char *)v->p;
   size_t w = 0;
@@ -524,9 +525,19 @@ static char *take_utf8(struct points *v)
     }
   }
   *v = (struct points){0};
-  char *result = realloc(s, w + 1);
-  if (result) result[w] = 0;
-  else free(s);
+  size_t after = strlen(suffix);
+  char *result = NULL;
+  if (before < SIZE_MAX - after && w < SIZE_MAX - after - before)
+    result = realloc(s, before + w + after + 1);
+  if (!result) {
+    free(s);
+    return NULL;
+  }
+  if (before) {
+    memmove(result + before, result, w);
+    memcpy(result, prefix, before);
+  }
+  memcpy(result + before + w, suffix, after + 1);
   return result;
 }
 static unsigned prep_flags(uint32_t cp)
@@ -668,22 +679,30 @@ char *luna_unicode_normalize(const char *s, int form)
   const unsigned char *p = (const unsigned char *)s;
   while (*p && *p < 128) ++p;
   if (!*p) return strdup(s);
+  /* A leading combining mark can compose with the last ASCII starter.
+   * An ASCII suffix always starts a new combining sequence. */
+  const char *first = (const char *)p;
+  const char *middle = first - (first != s);
+  const char *end = first + strlen(first);
+  while ((unsigned char)end[-1] < 128) --end;
   struct points v = {0};
-  while (*s) {
-    int32_t cp = next_utf8(&s);
+  const char *cursor = middle;
+  while (cursor < end) {
+    int32_t cp = next_utf8(&cursor);
     if (cp < 0 || !decompose(&v, cp, form >= 2, false)) {
       free(v.p);
       return NULL;
     }
   }
   order_and_compose(&v, form == 1 || form == 3);
-  return take_utf8(&v);
+  return take_utf8(&v, s, (size_t)(middle - s), end);
 }
-static bool nameprep(struct points *v, unsigned flags)
+static bool nameprep(struct points *v, const char *label, const char *end, unsigned flags)
 {
-  struct points d = {0};
-  for (size_t i = 0; i < v->n; i++) {
-    uint32_t cp = v->p[i];
+  while (label < end) {
+    int32_t decoded = next_utf8(&label);
+    if (decoded < 0) return false;
+    uint32_t cp = (uint32_t)decoded;
     size_t lo = 0, hi = COUNT(prep_maps);
     while (lo < hi) {
       size_t m = lo + (hi - lo) / 2;
@@ -695,29 +714,24 @@ static bool nameprep(struct points *v, unsigned flags)
     if (lo < COUNT(prep_maps) && prep_maps[lo].cp == cp) {
       const struct prep_map *m = prep_maps + lo;
       for (unsigned k = 0; k < m->length; k++)
-        if (!decompose(&d, prep_data[m->offset + k], true, true))
-          goto fail;
-    } else if (!decompose(&d, cp, true, true))
-      goto fail;
+        if (!decompose(v, prep_data[m->offset + k], true, true))
+          return false;
+    } else if (!decompose(v, cp, true, true))
+      return false;
   }
-  if (!d.n) goto fail;
-  order_and_compose(&d, true);
+  if (!v->n) return false;
+  order_and_compose(v, true);
   bool randal = false, left = false;
-  for (size_t i = 0; i < d.n; i++) {
-    unsigned f = prep_flags(d.p[i]);
+  for (size_t i = 0; i < v->n; i++) {
+    unsigned f = prep_flags(v->p[i]);
     if ((f & 2) || ((f & 1) && !(flags & 1)))
-      goto fail;
+      return false;
     randal |= !!(f & 4);
     left |= !!(f & 8);
   }
-  if (randal && (left || !(prep_flags(d.p[0]) & 4) || !(prep_flags(d.p[d.n - 1]) & 4)))
-    goto fail;
-  free(v->p);
-  *v = d;
+  if (randal && (left || !(prep_flags(v->p[0]) & 4) || !(prep_flags(v->p[v->n - 1]) & 4)))
+    return false;
   return true;
-fail:
-  free(d.p);
-  return false;
 }
 static unsigned adapt(uint64_t delta, unsigned count, bool first)
 {
@@ -844,15 +858,7 @@ static char *label_ascii(const char *label, const char *end, unsigned flags)
   struct points v = {0};
   char *r = NULL;
   bool nonascii = false;
-  while (label < end) {
-    int32_t cp = next_utf8(&label);
-    if (cp < 0 || !push(&v, cp)) goto done;
-    nonascii |= cp >= 128;
-  }
-  if (!v.n) goto done;
-  if (nonascii && !nameprep(&v, flags))
-    goto done;
-  nonascii = false;
+  if (!nameprep(&v, label, end, flags)) goto done;
   for (size_t i = 0; i < v.n; i++) {
     uint32_t c = v.p[i];
     nonascii |= c >= 128;
@@ -866,7 +872,7 @@ static char *label_ascii(const char *label, const char *end, unsigned flags)
       goto done;
     r = puny_encode(&v);
   } else
-    r = take_utf8(&v);
+    r = take_utf8(&v, NULL, 0, "");
   if (r && (strlen(r) < 1 || strlen(r) > 63)) {
     free(r);
     r = NULL;
@@ -883,7 +889,7 @@ static char *decode_label(const char *label, size_t len, unsigned flags)
     free(v.p);
     return NULL;
   }
-  char *decoded = take_utf8(&v);
+  char *decoded = take_utf8(&v, NULL, 0, "");
   char *check = decoded ? label_ascii(decoded, decoded + strlen(decoded), flags) : NULL;
   if (!check || strlen(check) != len || strncasecmp(check, label, len)) {
     free(decoded);
@@ -959,7 +965,152 @@ fail:
   return NULL;
 }
 
-#include "unicode/breaks.h"
+/* Unicode 15.0 UAX #14 (numeric-expression tailoring) and UAX #29. */
+#include "unicode/break_data.h"
+/* Keep the LB9 base and its left context across combining marks. */
+struct uc_boundary {
+   uint32_t base_cp;
+   uint8_t lb, raw, gb, flags, base_flags, before_base, nonspace;
+   bool attached, numeric, before_numeric, odd_ri;
+};
+static const struct uc_break_range *uc_break_property(uint32_t cp)
+{
+   if(cp<128) return uc_break_ascii+cp;
+   size_t lo=0, hi=COUNT(uc_break_ranges);
+   while(lo<hi) {size_t mid=lo+(hi-lo)/2;if(uc_break_ranges[mid].last<cp) lo=mid+1;else hi=mid;}
+   return &uc_break_ranges[lo];
+}
+static bool uc_hard(unsigned lb)
+{ return lb==LB_BK || lb==LB_CR || lb==LB_LF || lb==LB_NL; }
+static bool uc_alpha(unsigned lb) {return lb==LB_AL || lb==LB_HL;}
+static bool uc_hangul(unsigned lb)
+{return lb==LB_JL || lb==LB_JV || lb==LB_JT || lb==LB_H2 || lb==LB_H3;}
+static bool uc_control(unsigned gb)
+{return gb==GB_CR || gb==GB_LF || gb==GB_Control;}
+static bool uc_grapheme(const struct uc_boundary *a,const struct uc_boundary *b,unsigned ep_state,unsigned ri)
+{
+   unsigned l=a->gb,r=b->gb;
+   if(l==GB_CR && r==GB_LF) return false; /* GB3 */
+   if(uc_control(l) || uc_control(r)) return true; /* GB4/5 */
+   if(l==GB_L && (r==GB_L || r==GB_V || r==GB_LV || r==GB_LVT)) return false;
+   if((l==GB_LV || l==GB_V) && (r==GB_V || r==GB_T)) return false;
+   if((l==GB_LVT || l==GB_T) && r==GB_T) return false;
+   if(r==GB_Extend || r==GB_ZWJ || r==GB_SpacingMark || l==GB_Prepend) return false;
+   if(ep_state==2 && (b->flags&1)) return false; /* GB11 */
+   if(l==GB_Regional_Indicator && r==GB_Regional_Indicator && (ri&1)) return false;
+   return true;
+}
+static unsigned uc_resolve_lb(uint32_t cp, unsigned lb)
+{
+   if(lb==LB_AI || lb==LB_SG || lb==LB_XX) return LB_AL;
+   if(lb==LB_CJ) return LB_NS;
+   if(lb==LB_SA) {
+      int type=luna_uc_type((int32_t)cp);
+      return type==6 || type==8 ? LB_CM : LB_AL;
+   }
+   return lb;
+}
+
+/* Only a numeric prefix followed by OP/HY needs lookahead. */
+static bool uc_number_follows(const uint16_t *text,size_t length,size_t pos)
+{
+   while(pos<length) {
+      uint32_t cp=utf16_next(text,length,&pos);
+      unsigned lb=uc_resolve_lb(cp,uc_break_property(cp)->lb);
+      if(lb!=LB_CM && lb!=LB_ZWJ) return lb==LB_NU;
+   }
+   return false;
+}
+
+static unsigned uc_line(const struct uc_boundary *a,const struct uc_boundary *b,
+                        const uint16_t *text,size_t length,size_t pos)
+{
+   unsigned l=a->lb,r=b->lb;
+   if(uc_alpha(l) && uc_alpha(r)) return 0; /* LB28 */
+   if(a->raw==LB_CR && b->raw==LB_LF) return 0;
+   if(uc_hard(a->raw)) return 5; /* LB4/5 */
+   if(uc_hard(b->raw) || r==LB_SP || r==LB_ZW) return 0; /* LB6/7 */
+   unsigned ns=a->nonspace;
+   if(ns==LB_ZW) return 1; /* LB8 */
+   if(a->raw==LB_ZWJ) return 0;
+   if(b->attached) return 0; /* LB9 */
+   if(l==LB_WJ || r==LB_WJ || l==LB_GL) return 0;
+   if(r==LB_GL && l!=LB_SP && l!=LB_BA && l!=LB_HY) return 0;
+   /* LB13, tailored for numeric expressions. */
+   if(r==LB_EX || (l!=LB_NU && (r==LB_CL || r==LB_CP || r==LB_IS || r==LB_SY))) return 0;
+   if(ns==LB_OP || (ns==LB_QU && r==LB_OP) || ((ns==LB_CL || ns==LB_CP) && r==LB_NS) ||
+      (ns==LB_B2 && r==LB_B2)) return 0;
+   if(l==LB_SP) return 1;
+   if(l==LB_QU || r==LB_QU) return 0;
+   if(l==LB_CB || r==LB_CB) return 1;
+   if(r==LB_BA || r==LB_HY || r==LB_NS || l==LB_BB) return 0;
+   if((l==LB_HY || l==LB_BA) && a->before_base==LB_HL) return 0;
+   if(l==LB_SY && r==LB_HL) return 0;
+   if(r==LB_IN) return 0;
+   if((uc_alpha(l) && r==LB_NU) || (l==LB_NU && uc_alpha(r))) return 0;
+   if((l==LB_PR && (r==LB_ID || r==LB_EB || r==LB_EM)) ||
+      ((l==LB_ID || l==LB_EB || l==LB_EM) && r==LB_PO)) return 0;
+   if(((l==LB_PR || l==LB_PO) && uc_alpha(r)) || (uc_alpha(l) && (r==LB_PR || r==LB_PO))) return 0;
+   /* UAX #14 §8.2 example 7: contextual numbers, not all punctuation pairs. */
+   if(l==LB_PR || l==LB_PO) {
+      if(r==LB_NU) return 0;
+      if((r==LB_OP || r==LB_HY) && uc_number_follows(text,length,pos)) return 0;
+   }
+   if((l==LB_OP || l==LB_HY) && r==LB_NU) return 0;
+   if(a->numeric && (r==LB_NU || r==LB_SY || r==LB_IS || r==LB_CL || r==LB_CP || r==LB_PO || r==LB_PR)) return 0;
+   if((l==LB_CL || l==LB_CP) && a->before_numeric && (r==LB_PO || r==LB_PR)) return 0;
+   if(l==LB_JL && (r==LB_JL || r==LB_JV || r==LB_H2 || r==LB_H3)) return 0;
+   if((l==LB_JV || l==LB_H2) && (r==LB_JV || r==LB_JT)) return 0;
+   if((l==LB_JT || l==LB_H3) && r==LB_JT) return 0;
+   if((uc_hangul(l) && r==LB_PO) || (l==LB_PR && uc_hangul(r))) return 0;
+   if(l==LB_IS && uc_alpha(r)) return 0;
+   if((uc_alpha(l) || l==LB_NU) && r==LB_OP && !(b->flags&2)) return 0;
+   if(l==LB_CP && !(a->base_flags&2) && (uc_alpha(r) || r==LB_NU)) return 0;
+   if(l==LB_RI && r==LB_RI && a->odd_ri) return 0;
+   if(r==LB_EM && (l==LB_EB || ((a->base_flags&1) && luna_uc_type((int32_t)a->base_cp)==0))) return 0;
+   return 1;
+}
+bool luna_uc_breaks_utf16(const uint16_t *text,size_t length,unsigned char *breaks)
+{
+   if(!breaks || (!text && length) || length>INT32_MAX) return false;
+   struct uc_boundary prev={.lb=LB_XX};
+   const struct uc_break_range *range=uc_break_ranges;
+   unsigned ep_state=0,ri=0;
+   for(size_t pos=0;pos<length;) {
+      size_t start=pos;
+      uint32_t cp=utf16_next(text,length,&pos);
+      if(cp>=128 && (cp<range->first || cp>range->last)) range=uc_break_property(cp);
+      const struct uc_break_range *p=cp<128 ? uc_break_ascii+cp : range;
+      struct uc_boundary cur={
+         .raw=p->lb, .lb=uc_resolve_lb(cp,p->lb), .gb=p->gb, .flags=p->flags,
+         .base_cp=cp, .base_flags=p->flags, .before_base=prev.lb, .before_numeric=prev.numeric
+      };
+      if(cur.lb==LB_CM || cur.lb==LB_ZWJ) {
+         if(start && !uc_hard(prev.lb) && prev.lb!=LB_SP && prev.lb!=LB_ZW) {
+            cur.attached=true;
+            cur.lb=prev.lb;
+            cur.base_cp=prev.base_cp;
+            cur.base_flags=prev.base_flags;
+            cur.before_base=prev.before_base;
+            cur.before_numeric=prev.before_numeric;
+         } else cur.lb=LB_AL;
+      }
+      cur.nonspace=cur.lb==LB_SP && start ? prev.nonspace : cur.lb;
+      cur.odd_ri=cur.lb==LB_RI && (cur.attached ? prev.odd_ri : !prev.odd_ri);
+      cur.numeric=cur.lb==LB_NU || ((cur.lb==LB_SY || cur.lb==LB_IS) && prev.numeric);
+
+      breaks[start]=start ? uc_line(&prev,&cur,text,length,pos) |
+                            (uc_grapheme(&prev,&cur,ep_state,ri) ? 2 : 0) : 2;
+      if(pos-start==2) breaks[start+1]=0;
+      if(cur.flags&1) ep_state=1;
+      else if(cur.gb==GB_ZWJ && ep_state==1) ep_state=2;
+      else if(cur.gb!=GB_Extend || ep_state!=1) ep_state=0;
+      ri=cur.gb==GB_Regional_Indicator ? ri+1 : 0;
+      prev=cur;
+   }
+   breaks[length]=7;
+   return true;
+}
 
 const char *luna_uc_grapheme_break(int32_t cp)
 {
@@ -992,4 +1143,146 @@ bool luna_uc_block(const char *name, int32_t *first, int32_t *last)
     return true;
   }
   return false;
+}
+
+/* Android filename patterns */
+/* Read one scalar from a NUL-terminated guest string, independent of locale. */
+static int scalar(const char **cursor)
+{
+  const unsigned char *p = (const unsigned char *)*cursor;
+  unsigned lead = *p++;
+  if (!lead) return 0;
+  if (lead < 128) {
+    ++*cursor;
+    return (int)lead;
+  }
+  if (lead < 0xc2 || lead > 0xf4) return -1;
+  unsigned extra = lead < 0xe0 ? 1 : lead < 0xf0 ? 2 : 3;
+  unsigned cp = lead & (0x3f >> extra);
+  for (unsigned i = 0; i < extra; ++i) {
+    if ((*p & 0xc0) != 0x80) return -1;
+    cp = cp * 64 + (*p++ & 63);
+  }
+  if ((extra == 2 && cp < 0x800) || (extra == 3 && cp < 0x10000) ||
+      (cp >= 0xd800 && cp <= 0xdfff) || cp > 0x10ffff) return -1;
+  *cursor = (const char *)p;
+  return (int)cp;
+}
+
+static bool in_class(const char *name, size_t len, int c)
+{
+  if (len != 5 && len != 6) return false;
+  if (len == 6) return !memcmp(name, "xdigit", 6) && luna_uc_xdigit(c);
+  if (!memcmp(name, "alnum", 5)) return luna_uc_property(c, LUNA_UC_ALNUM);
+  if (!memcmp(name, "alpha", 5)) return luna_uc_property(c, LUNA_UC_ALPHABETIC);
+  if (!memcmp(name, "lower", 5)) return luna_uc_property(c, LUNA_UC_LOWERCASE);
+  if (!memcmp(name, "upper", 5)) return luna_uc_property(c, LUNA_UC_UPPERCASE);
+  if (!memcmp(name, "blank", 5)) return luna_uc_blank(c);
+  if (!memcmp(name, "cntrl", 5)) return luna_uc_control(c);
+  if (!memcmp(name, "digit", 5)) return luna_uc_digit(c);
+  if (!memcmp(name, "graph", 5)) return luna_uc_graph(c);
+  if (!memcmp(name, "print", 5)) return luna_uc_print(c);
+  if (!memcmp(name, "space", 5)) return luna_uc_space(c);
+  if (!memcmp(name, "punct", 5))
+    return c < 128 ? luna_uc_graph(c) && !luna_uc_alnum(c) : luna_uc_punct(c);
+  return false;
+}
+
+/* Leave the cursor at '[' if there is no closing bracket. */
+static bool bracket(const char **cursor, int c, int alt)
+{
+  const char *p = *cursor + 1;
+  bool negate = *p == '!' || *p == '^';
+  if (negate) ++p;
+  bool hit = false;
+  do {
+    if (*p == '[' && (p[1] == ':' || p[1] == '=' || p[1] == '.')) {
+      char close[] = {p[1], ']', 0};
+      const char *name = p + 2, *end = strstr(name, close);
+      if (!end) return false;
+      if (p[1] == ':')
+        hit |= in_class(name, end - name, c) || (alt != c && in_class(name, end - name, alt));
+      p = end + 2;
+      continue;
+    }
+    int lo = scalar(&p);
+    if (lo <= 0) return false;
+    hit |= lo == c || lo == alt;
+    if (*p == '-' && p[1] && p[1] != ']') {
+      ++p;
+      int hi = scalar(&p);
+      if (hi < 0) return false;
+      hit |= (lo <= c && c <= hi) || (lo <= alt && alt <= hi);
+    }
+  } while (*p != ']');
+  *cursor = p + 1;
+  return hit != negate;
+}
+
+static bool match_one(const char **pattern, int c, int flags)
+{
+  const char *p = *pattern;
+  bool separator = c == '/' && (flags & LUNA_FNM_PATHNAME);
+  if (*p == '?') {
+    ++*pattern;
+    return !separator;
+  }
+  if (!*p) return false;
+  if (c < 128 && *p != '[' && *p != '\\') {
+    ++*pattern;
+    if (*p == c) return true;
+    return (flags & LUNA_FNM_CASEFOLD) && (c | 32) >= 'a' && (c | 32) <= 'z' &&
+           (*p ^ c) == 32;
+  }
+  int alt = c;
+  if (flags & LUNA_FNM_CASEFOLD) {
+    alt = luna_uc_upper(c);
+    if (alt == c) alt = luna_uc_lower(c);
+  }
+  if (*p == '[') {
+    bool hit = bracket(pattern, c, alt);
+    if (*pattern != p) return hit && !separator;
+  }
+  if (*p == '\\' && p[1] && !(flags & LUNA_FNM_NOESCAPE)) ++p;
+  int literal = scalar(&p);
+  *pattern = p;
+  return literal == c || literal == alt;
+}
+
+int luna_fnmatch(const char *pattern, const char *text, int flags)
+{
+  /* Only the most recent star needs a retry position. It can absorb any
+   * additional characters an earlier star could have consumed on this path. */
+  const char *resume = NULL, *retry = NULL;
+  bool start = true;
+  while (*text) {
+    if (!*pattern && *text == '/' && (flags & LUNA_FNM_LEADING_DIR)) return 0;
+    if (start && (flags & LUNA_FNM_PERIOD) && *text == '.' && *pattern != '.')
+      return LUNA_FNM_NOMATCH;
+    if (*pattern == '*') {
+      do ++pattern; while (*pattern == '*');
+      resume = pattern;
+      retry = text;
+      continue;
+    }
+    const char *next = text;
+    int c = scalar(&next);
+    if (c < 0) return LUNA_FNM_NOMATCH;
+    if (match_one(&pattern, c, flags)) {
+      text = next;
+      start = c == '/' && (flags & LUNA_FNM_PATHNAME);
+      if (start) resume = NULL;
+    } else {
+      if (!resume || ((flags & LUNA_FNM_PATHNAME) && *retry == '/'))
+        return LUNA_FNM_NOMATCH;
+      /* The first failed candidate after '*' was just decoded. */
+      if (retry == text) retry = next;
+      else if (scalar(&retry) <= 0) return LUNA_FNM_NOMATCH;
+      text = retry;
+      pattern = resume;
+      start = false;
+    }
+  }
+  while (*pattern == '*') ++pattern;
+  return *pattern ? LUNA_FNM_NOMATCH : 0;
 }

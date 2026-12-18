@@ -2,7 +2,8 @@
 /*
  * Native media codec support in one file: the NDK AMediaFormat key/value store
  * and its key names, the encoder that the NDK's AMediaCodec calls reach, and the
- * FDK AAC encoder behind it.
+ * FDK AAC encoder behind it. LUNA_VIDEO_IMPLEMENTATION builds the optional
+ * host video decoder separately so only that library needs FFmpeg.
  *
  * The declarations are what every includer sees -- the emulator, and the guest
  * test libraries, which are built freestanding and read nothing else.  The
@@ -18,6 +19,23 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+/* MediaCodec queues one compressed access unit at a time. The I420 planes
+ * remain valid until the next receive, flush or close. */
+struct luna_picture {
+  uint8_t *planes[3];
+  int stride[3], width, height, matrix, range;
+  int64_t pts_us;
+};
+
+struct luna_video_api {
+  int (*supports)(const char *name);
+  void *(*open)(const char *name);
+  void (*close)(void *decoder);
+  void (*flush)(void *decoder);
+  int (*send)(void *decoder, uint8_t *data, int size, int64_t pts_us);
+  int (*receive)(void *decoder, struct luna_picture *picture);
+};
 
 /* ---- AMediaFormat ---- */
 
@@ -231,6 +249,84 @@ int luna_aac_encode(struct luna_aac *,const int16_t *,int samples,
 #ifdef __cplusplus
 }
 #endif
+#ifdef LUNA_VIDEO_IMPLEMENTATION
+/* Keep the FFmpeg ABI private to this optional host library. */
+#include <libavcodec/avcodec.h>
+#include <stdlib.h>
+
+struct decoder {
+  AVCodecContext *ctx;
+  AVFrame *frame;
+};
+
+static int supports(const char *name)
+{
+  return avcodec_find_decoder_by_name(name) != NULL;
+}
+
+static void close_decoder(void *opaque)
+{
+  struct decoder *d = opaque;
+  av_frame_free(&d->frame);
+  avcodec_free_context(&d->ctx);
+  free(d);
+}
+
+static void *open_decoder(const char *name)
+{
+  const AVCodec *codec = avcodec_find_decoder_by_name(name);
+  if (!codec) return NULL;
+  struct decoder *d = calloc(1, sizeof *d);
+  if (!d) return NULL;
+  d->ctx = avcodec_alloc_context3(codec);
+  d->frame = av_frame_alloc();
+  if (!d->ctx || !d->frame || avcodec_open2(d->ctx, codec, NULL) < 0) {
+    close_decoder(d);
+    return NULL;
+  }
+  return d;
+}
+
+static void flush(void *opaque)
+{
+  struct decoder *d = opaque;
+  av_frame_unref(d->frame);
+  avcodec_flush_buffers(d->ctx);
+}
+
+static int send_packet(void *opaque, uint8_t *data, int size, int64_t pts_us)
+{
+  struct decoder *d = opaque;
+  AVPacket packet = {.data = data, .size = size, .pts = pts_us,
+                     .dts = AV_NOPTS_VALUE, .pos = -1};
+  int rc = avcodec_send_packet(d->ctx, size ? &packet : NULL);
+  /* MediaCodec drains one output slot at a time after sending EOS. */
+  return !size && rc == AVERROR_EOF ? 0 : rc;
+}
+
+static int receive(void *opaque, struct luna_picture *picture)
+{
+  struct decoder *d = opaque;
+  AVFrame *f = d->frame;
+  int rc = avcodec_receive_frame(d->ctx, f);
+  if (rc == AVERROR(EAGAIN) || rc == AVERROR_EOF) return 0;
+  if (rc < 0) return rc;
+  if (f->format != AV_PIX_FMT_YUV420P && f->format != AV_PIX_FMT_YUVJ420P)
+    return AVERROR(ENOTSUP);
+  *picture = (struct luna_picture){
+    .planes = {f->data[0], f->data[1], f->data[2]},
+    .stride = {f->linesize[0], f->linesize[1], f->linesize[2]},
+    .width = f->width, .height = f->height, .matrix = f->colorspace,
+    .range = f->format == AV_PIX_FMT_YUVJ420P ? AVCOL_RANGE_JPEG : f->color_range,
+    .pts_us = f->best_effort_timestamp
+  };
+  return 1;
+}
+
+const struct luna_video_api luna_video_v1 = {
+  supports, open_decoder, close_decoder, flush, send_packet, receive
+};
+#endif /* LUNA_VIDEO_IMPLEMENTATION */
 #endif /* LUNA_MEDIA_CODEC_H */
 
 #ifdef LUNA_MEDIA_CODEC_IMPLEMENTATION
@@ -246,7 +342,6 @@ int luna_aac_encode(struct luna_aac *,const int16_t *,int samples,
 #include <inttypes.h>
 #include <limits.h>
 #include <pthread.h>
-#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -417,12 +512,8 @@ static void mf_value_clear(struct mf_entry *e)
   memset(&e->value,0,sizeof e->value);
   e->kind=MFK_NONE;
 }
-static struct mf_entry *mf_find(AMediaFormat *f,const char *name,bool create)
+static struct mf_entry *mf_add(AMediaFormat *f,const char *name)
 {
-  if (!f || !name) return NULL;
-  for (size_t i=0;i<f->count;++i)
-    if (!strcmp(f->entries[i].name,name)) return &f->entries[i];
-  if (!create) return NULL;
   if (f->count==f->capacity) {
     size_t capacity=f->capacity ? f->capacity*2 : 8;
     if (capacity<f->capacity || capacity>SIZE_MAX/sizeof *f->entries) return NULL;
@@ -435,6 +526,13 @@ static struct mf_entry *mf_find(AMediaFormat *f,const char *name,bool create)
   struct mf_entry *e=&f->entries[f->count++];
   memset(e,0,sizeof *e); e->name=key;
   return e;
+}
+static struct mf_entry *mf_find(AMediaFormat *f,const char *name,bool create)
+{
+  if (!f || !name) return NULL;
+  for (size_t i=0;i<f->count;++i)
+    if (!strcmp(f->entries[i].name,name)) return &f->entries[i];
+  return create ? mf_add(f,name) : NULL;
 }
 AMediaFormat *luna_media_format_new(const struct luna_mf_allocator *allocator)
 {
@@ -505,11 +603,16 @@ bool AMediaFormat_getString(AMediaFormat *f,const char *key,const char **out)
 {
   struct mf_entry *e=mf_find(f,key,false);
   if (!e) return false;
-  mf_release(&f->allocator,&e->cache);
-  if (e->kind!=MFK_STRING || !out) return false;
+  if (e->kind!=MFK_STRING || !out) {
+    mf_release(&f->allocator,&e->cache);
+    return false;
+  }
   size_t size=strlen(e->value.string)+1;
-  e->cache=mf_allocate(&f->allocator,size);
-  if (!e->cache.data) return false;
+  if (e->cache.size!=size) {
+    mf_release(&f->allocator,&e->cache);
+    e->cache=mf_allocate(&f->allocator,size);
+    if (!e->cache.data) return false;
+  }
   memcpy(e->cache.data,e->value.string,size);
   *out=e->cache.data;
   return true;
@@ -537,11 +640,13 @@ bool AMediaFormat_getBuffer(AMediaFormat *f,const char *key,void **data,size_t *
 media_status_t AMediaFormat_copy(AMediaFormat *to,AMediaFormat *from)
 {
   if (!to || !from) return -10004;
+  /* Source keys are unique. A fresh destination needs no duplicate checks. */
+  bool fresh=!to->count;
   AMediaFormat_clear(to);
   for (size_t i=0;i<from->count;++i) {
     const struct mf_entry *src=&from->entries[i];
     if (src->kind==MFK_NONE) continue;
-    struct mf_entry *dst=mf_find(to,src->name,true);
+    struct mf_entry *dst=fresh ? mf_add(to,src->name) : mf_find(to,src->name,true);
     if (!dst) return -10000;
     if (src->kind==MFK_STRING) {
       char *copy=mf_string(src->value.string);
@@ -555,53 +660,53 @@ media_status_t AMediaFormat_copy(AMediaFormat *to,AMediaFormat *from)
   }
   return 0;
 }
-struct mf_text { char *p; size_t length; };
-static bool mf_append(struct mf_text *text,const char *format,...)
+static int mf_print_entry(const struct mf_entry *e,const char *sep,char *p,size_t size)
 {
-  va_list args,copy;
-  va_start(args,format); va_copy(copy,args);
-  int count=vsnprintf(NULL,0,format,copy); va_end(copy);
-  if (count<0 || (size_t)count>SIZE_MAX-text->length-1) { va_end(args); return false; }
-  size_t size=text->length+(size_t)count+1;
-  char *p=realloc(text->p,size);
-  if (!p) { va_end(args); return false; }
-  text->p=p;
-  vsnprintf(p+text->length,(size_t)count+1,format,args); va_end(args);
-  text->length+=(size_t)count;
-  return true;
+  switch (e->kind) {
+  case MFK_I32: return snprintf(p,size,"%s%s: int32(%" PRId32 ")",sep,e->name,e->value.i32);
+  case MFK_I64: return snprintf(p,size,"%s%s: int64(%" PRId64 ")",sep,e->name,e->value.i64);
+  case MFK_FLOAT: return snprintf(p,size,"%s%s: float(%f)",sep,e->name,(double)e->value.f);
+  case MFK_DOUBLE: return snprintf(p,size,"%s%s: double(%f)",sep,e->name,e->value.d);
+  case MFK_SIZE: return snprintf(p,size,"%s%s: size_t(%zu)",sep,e->name,e->value.size);
+  case MFK_RECT: return snprintf(p,size,"%s%s: Rect(%" PRId32 ", %" PRId32 ", %" PRId32 ", %" PRId32 ")",sep,e->name,
+                                 e->value.rect[0],e->value.rect[1],e->value.rect[2],e->value.rect[3]);
+  case MFK_STRING: return snprintf(p,size,"%s%s: string(%s)",sep,e->name,e->value.string);
+  case MFK_BUFFER: return snprintf(p,size,"%s%s: data",sep,e->name);
+  default: return -1;
+  }
+}
+
+/* Like snprintf, count the full result even after the destination fills. */
+static size_t mf_render(const AMediaFormat *f,char *p,size_t size)
+{
+  size_t used=0;
+  for (size_t i=0;i<f->count;++i) {
+    const struct mf_entry *e=&f->entries[i];
+    if (e->kind==MFK_NONE) continue;
+    int n=mf_print_entry(e,used ? ", " : "",p,size);
+    if (n<0 || (size_t)n>SIZE_MAX-used) return 0;
+    used+=n;
+    if ((size_t)n<size) { p+=n; size-=n; } else size=0;
+  }
+  if (size>=2) memcpy(p,"}",2);
+  return used<=SIZE_MAX-2 ? used+2 : 0;
 }
 const char *AMediaFormat_toString(AMediaFormat *f)
 {
   if (!f) return NULL;
-  struct mf_text text={0};
-  bool ok=true,first=true;
-  for (size_t i=0;ok && i<f->count;++i) {
-    struct mf_entry *e=&f->entries[i];
-    if (e->kind==MFK_NONE) continue;
-    ok=mf_append(&text,"%s%s: ",first ? "" : ", ",e->name); first=false;
-    if (!ok) break;
-    switch (e->kind) {
-    case MFK_I32: ok=mf_append(&text,"int32(%" PRId32 ")",e->value.i32); break;
-    case MFK_I64: ok=mf_append(&text,"int64(%" PRId64 ")",e->value.i64); break;
-    case MFK_FLOAT: ok=mf_append(&text,"float(%f)",(double)e->value.f); break;
-    case MFK_DOUBLE: ok=mf_append(&text,"double(%f)",e->value.d); break;
-    case MFK_SIZE: ok=mf_append(&text,"size_t(%zu)",e->value.size); break;
-    case MFK_RECT: ok=mf_append(&text,"Rect(%" PRId32 ", %" PRId32 ", %" PRId32 ", %" PRId32 ")",e->value.rect[0],e->value.rect[1],e->value.rect[2],e->value.rect[3]); break;
-    case MFK_STRING: ok=mf_append(&text,"string(%s)",e->value.string); break;
-    case MFK_BUFFER: ok=mf_append(&text,"data"); break;
-    default: break;
-    }
+  char local[512];
+  size_t size=mf_render(f,local,sizeof local);
+  if (!size) return NULL;
+  struct mf_bytes bytes=mf_allocate(&f->allocator,size);
+  if (!bytes.data) return NULL;
+  if (size<=sizeof local) memcpy(bytes.data,local,size);
+  else if (mf_render(f,bytes.data,size)!=size) {
+    mf_release(&f->allocator,&bytes);
+    return NULL;
   }
-  if (ok) ok=mf_append(&text,"}");
-  if (ok) {
-    struct mf_bytes bytes=mf_allocate(&f->allocator,text.length+1);
-    if (bytes.data) {
-      memcpy(bytes.data,text.p,text.length+1);
-      mf_release(&f->allocator,&f->debug); f->debug=bytes;
-    } else ok=false;
-  }
-  free(text.p);
-  return ok ? f->debug.data : NULL;
+  mf_release(&f->allocator,&f->debug);
+  f->debug=bytes;
+  return bytes.data;
 }
 uintptr_t luna_media_format_address(const AMediaFormat *f,const void *p)
 {

@@ -10,6 +10,7 @@
 #include "arm_exec.h"
 
 #include <stdatomic.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -74,39 +75,20 @@ bool luna_qfkey_wants_frame(void) {
   return atomic_load_explicit(&g_sub, memory_order_relaxed) != 0;
 }
 
-static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-static uint8_t *pixels;
-static size_t capacity;
-static void release_capture_buffer(void) {
-  pthread_mutex_lock(&lock);
-  free(pixels);
-  pixels = NULL;
-  capacity = 0;
-  pthread_mutex_unlock(&lock);
+static pthread_mutex_t frame_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void unsubscribe(void)
+{
+  atomic_store(&g_sub, 0);
+  /* Drain any in-flight publisher before closing the control channel. */
+  pthread_mutex_lock(&frame_lock);
+  pthread_mutex_unlock(&frame_lock);
+  luna_qfkey_wake();
+  atomic_store(&g_hdr->subscribed, 0);
 }
 
-void luna_qfkey_capture_gl(int w, int h)
+static void capture_gl(uint8_t *dst, int w, int h)
 {
-  luna_qfkey_start("lunaria", w, h);
-  if (w <= 0 || h <= 0 || w > QK_MAX_W || h > QK_MAX_H) return;
-  pthread_mutex_lock(&lock);
-  if (!luna_qfkey_wants_frame()) {
-    free(pixels);
-    pixels = NULL;
-    capacity = 0;
-    pthread_mutex_unlock(&lock);
-    return;
-  }
-  const size_t stride = (size_t)w * 4u, bytes = stride * (size_t)h;
-  if (capacity < bytes + stride) {
-    uint8_t *next = realloc(pixels, bytes + stride);
-    if (!next) {
-      pthread_mutex_unlock(&lock);
-      return;
-    }
-    pixels = next;
-    capacity = bytes + stride;
-  }
   int major = 0;
   const char *version = (const char *)glGetString(GL_VERSION);
   if (version) (void)sscanf(version, "OpenGL ES %d", &major);
@@ -130,7 +112,19 @@ void luna_qfkey_capture_gl(int w, int h)
     glGetIntegerv(GL_FRAMEBUFFER_BINDING, &framebuffer);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
   }
-  glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+  /* Keep the bottom-up readback in cache and copy straight to the back plane. */
+  static uint8_t strip[256 * 1024];
+  const size_t row = (size_t)w * 4;
+  const int rows = (int)(sizeof strip / row);
+  while (h > 0) {
+    int n = h < rows ? h : rows;
+    h -= n;
+    glReadPixels(0, h, w, n, GL_RGBA, GL_UNSIGNED_BYTE, strip);
+    while (n > 0) {
+      memcpy(dst, strip + (size_t)--n * row, row);
+      dst += row;
+    }
+  }
   glPixelStorei(GL_PACK_ALIGNMENT, alignment);
   if (major >= 3) {
     glPixelStorei(GL_PACK_ROW_LENGTH, row_length);
@@ -140,16 +134,6 @@ void luna_qfkey_capture_gl(int w, int h)
     glReadBuffer((GLenum)read_buffer);
     glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)framebuffer);
   } else if (major >= 2) glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)framebuffer);
-  uint8_t *row = pixels + bytes;
-  for (int y = 0; y < h / 2; ++y) {
-    uint8_t *lo = pixels + stride * (size_t)y;
-    uint8_t *hi = pixels + stride * (size_t)(h - 1 - y);
-    memcpy(row, lo, stride);
-    memcpy(lo, hi, stride);
-    memcpy(hi, row, stride);
-  }
-  luna_qfkey_publish(pixels, w, h, (int)stride, false);
-  pthread_mutex_unlock(&lock);
 }
 
 /* ---- platform layer ------------------------------------------------------
@@ -651,10 +635,7 @@ static void session(void)
       atomic_store(&g_hdr->subscribed, 1);
       break;
     case M_UNSUBSCRIBE:
-      atomic_store(&g_sub, 0);
-      release_capture_buffer();
-      luna_qfkey_wake();
-      atomic_store(&g_hdr->subscribed, 0);
+      unsubscribe();
       break;
     case M_TOUCH:
       on_touch(pay, len);
@@ -676,10 +657,7 @@ static void session(void)
     }
   }
   atomic_store(&g_connected, 0);
-  atomic_store(&g_sub, 0);
-  release_capture_buffer();
-  luna_qfkey_wake();
-  atomic_store(&g_hdr->subscribed, 0);
+  unsubscribe();
   io_close();
   fprintf(stderr, "[qfkey] disconnected, retrying\n");
 }
@@ -735,16 +713,24 @@ void luna_qfkey_start(const char *title, int width, int height)
   if (start_thread() != 0) fprintf(stderr, "[qfkey] cannot start connector thread\n");
 }
 
-void luna_qfkey_publish(const void *pixels, int w, int h, int stride, bool bgra)
+static void publish_frame(const void *pixels, int w, int h, int stride, bool bgra)
 {
-  if (!g_hdr || !luna_qfkey_wants_frame() || !pixels || w <= 0 || h <= 0 ||
-      w > QK_MAX_W || h > QK_MAX_H)
+  if (!luna_qfkey_wants_frame() || w <= 0 || h <= 0 || w > QK_MAX_W || h > QK_MAX_H)
     return;
+  pthread_mutex_lock(&frame_lock);
+  if (!luna_qfkey_wants_frame()) goto done;
   uint32_t back = atomic_load_explicit(&g_hdr->front, memory_order_relaxed) ^ 1u;
   uint8_t *dst = g_planes + (size_t)back * QK_PLANE_SIZE;
   const size_t row = (size_t)w * 4u;
-  for (int y = 0; y < h; ++y)
-    memcpy(dst + (size_t)y * row, (const uint8_t *)pixels + (size_t)y * (size_t)stride, row);
+  if (!pixels) {
+    capture_gl(dst, w, h);
+  } else if (stride == (int)row) {
+    memcpy(dst, pixels, row * (size_t)h);
+  } else {
+    for (int y = 0; y < h; ++y)
+      memcpy(dst + (size_t)y * row, (const uint8_t *)pixels + (ptrdiff_t)y * stride, row);
+  }
+  if (!luna_qfkey_wants_frame()) goto done;
   g_hdr->width = (uint32_t)w;
   g_hdr->height = (uint32_t)h;
   g_hdr->stride = (uint32_t)row;
@@ -759,4 +745,17 @@ void luna_qfkey_publish(const void *pixels, int w, int h, int stride, bool bgra)
       send_msg(M_RESIZE, d, 8);
     }
   }
+done:
+  pthread_mutex_unlock(&frame_lock);
+}
+
+void luna_qfkey_publish(const void *pixels, int w, int h, int stride, bool bgra)
+{
+  if (pixels) publish_frame(pixels, w, h, stride, bgra);
+}
+
+void luna_qfkey_capture_gl(int w, int h)
+{
+  luna_qfkey_start("lunaria", w, h);
+  publish_frame(NULL, w, h, 0, false);
 }

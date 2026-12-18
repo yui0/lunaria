@@ -332,52 +332,44 @@ int dex_proto_params(struct dex_file *d, uint32_t proto_idx,
   return (int)n;
 }
 
-bool dex_proto_signature(struct dex_file *d, uint32_t proto_idx,
-                         char *buf, size_t buf_sz)
+/* Resolve parameter types once for both caller-provided and owned strings. */
+static char *build_signature(struct dex_file *d, uint32_t proto, char *buf, size_t capacity)
 {
   const char *params[256];
-  int n = dex_proto_params(d, proto_idx, params, 256);
-  if (n < 0 || n > 256) return false;
-  const char *ret = dex_proto_return(d, proto_idx);
-  if (!ret) return false;
-  const size_t rl = strlen(ret);
-
-  size_t used = 0;
-  if (buf_sz < 3) return false;
-  buf[used++] = '(';
-  for (int i = 0; i < n; ++i) {
-    if (!params[i]) return false;
-    size_t l = strlen(params[i]);
-    if (used + l + 2 + rl > buf_sz) return false;
-    memcpy(buf + used, params[i], l);
-    used += l;
-  }
-  buf[used++] = ')';
-  if (used + rl + 1 > buf_sz) return false;
-  memcpy(buf + used, ret, rl);
-  buf[used + rl] = '\0';
-  return true;
-}
-
-char *dex_proto_signature_alloc(struct dex_file *d, uint32_t proto_idx)
-{
-  const char *params[256];
-  int n = dex_proto_params(d, proto_idx, params, 256);
-  const char *ret = dex_proto_return(d, proto_idx);
-  if (n < 0 || n > 256 || !ret) return NULL;
-  size_t size = strlen(ret) + 3u;
+  int n = dex_proto_params(d, proto, params, 256);
+  if (n < 0 || n > 256) return NULL;
+  const char *ret = dex_proto_return(d, proto);
+  if (!ret) return NULL;
+  size_t size = strlen(ret) + 3; /* parentheses and terminator */
   for (int i = 0; i < n; ++i) {
     if (!params[i]) return NULL;
     size_t len = strlen(params[i]);
     if (len > SIZE_MAX - size) return NULL;
     size += len;
   }
-  char *sig = malloc(size);
-  if (sig && !dex_proto_signature(d, proto_idx, sig, size)) {
-    free(sig);
-    return NULL;
+  if (size > capacity) return NULL;
+  if (!buf && !(buf = malloc(size))) return NULL;
+  char *p = buf;
+  *p++ = '(';
+  for (int i = 0; i < n; ++i) {
+    size_t len = strlen(params[i]);
+    memcpy(p, params[i], len);
+    p += len;
   }
-  return sig;
+  *p++ = ')';
+  strcpy(p, ret);
+  return buf;
+}
+
+bool dex_proto_signature(struct dex_file *d, uint32_t proto_idx,
+                         char *buf, size_t buf_sz)
+{
+  return buf && build_signature(d, proto_idx, buf, buf_sz);
+}
+
+char *dex_proto_signature_alloc(struct dex_file *d, uint32_t proto_idx)
+{
+  return build_signature(d, proto_idx, NULL, SIZE_MAX);
 }
 
 static const char *dex_class_desc(struct dex_file *d, uint32_t i)

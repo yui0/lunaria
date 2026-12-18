@@ -179,7 +179,6 @@ __END_DECLS
 #endif /* _SYS_TLS_H */
 
 
-#include "trace.h"
 
 #include "linker.h"
 #include "lunaria_os.h"

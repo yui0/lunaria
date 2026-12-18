@@ -145,6 +145,7 @@ ios_va ns_array_at(ios_va array, ios_va index);
 ios_va ns_dict(void);                    /* autoreleased NSMutableDictionary */
 void ns_dict_set(ios_va dict, ios_va key, ios_va value);
 ios_va ns_dict_get(ios_va dict, ios_va key);
+ios_va ns_number_double(double value);   /* autoreleased NSNumber */
 ios_va ns_number_int(int64_t value);     /* autoreleased NSNumber */
 int ns_is_string(ios_va object);
 ios_va ns_data(const void *bytes, uint32_t length);   /* autoreleased NSData */

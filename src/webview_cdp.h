@@ -21,7 +21,8 @@ struct lunaria_cdp {
   lunaria_cdp_read_fn read;
   lunaria_cdp_write_fn write;
   unsigned char *buffer;
-  size_t used, capacity, scanned; /* bytes already checked for NUL */
+  size_t used, capacity, scanned; /* unread bytes, allocation, checked prefix */
+  size_t head; /* offset of the first unread byte */
 };
 
 /* The caller owns the returned NUL-terminated JSON message and frees it. */
