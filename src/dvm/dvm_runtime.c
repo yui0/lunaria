@@ -47850,6 +47850,20 @@ static bool egl_true(struct dvm *vm, dvm_ref self,
   RETI(1);
 }
 
+static bool egl_swap_buffers(struct dvm *vm, dvm_ref self,
+                             const union dvm_value *args, int nargs,
+                             union dvm_value *out)
+{
+  (void)self;
+  (void)nargs;
+  uint32_t surface = nargs > 1 ? egl_handle(vm, ARG(1).l) : 0;
+  if (!surface) RETI(0);
+  unsigned depth = dvm_gil_unlock_all(vm);
+  int ok = arm_exec_egl_present_surface(surface);
+  dvm_gil_relock(vm, depth);
+  RETI(ok ? 1 : 0);
+}
+
 static bool egl_getError(struct dvm *vm, dvm_ref self,
                          const union dvm_value *args, int nargs,
                          union dvm_value *out)
@@ -47922,6 +47936,8 @@ static const struct rt_method rt_egl14[] = {
   "(Landroid/opengl/EGLDisplay;Landroid/opengl/EGLSurface;"
   "Landroid/opengl/EGLSurface;Landroid/opengl/EGLContext;)Z",
   egl_makeCurrent),
+  SM("eglSwapBuffers",
+  "(Landroid/opengl/EGLDisplay;Landroid/opengl/EGLSurface;)Z", egl_swap_buffers),
   SM("eglQueryString", "(Landroid/opengl/EGLDisplay;I)Ljava/lang/String;",
   egl_queryString),
   SM("eglQueryContext", "(Landroid/opengl/EGLDisplay;Landroid/opengl/EGLContext;I[II)Z",
@@ -48102,6 +48118,7 @@ static const struct rt_method rt_egl10[] = {
   M("eglCreatePbufferSurface", "(" EGL10_DISPLAY EGL10_CONFIG "[I)" EGL10_SURFACE, egl10_create),
   M("eglCreateWindowSurface", "(" EGL10_DISPLAY EGL10_CONFIG "Ljava/lang/Object;[I)" EGL10_SURFACE, egl10_create),
   M("eglMakeCurrent", "(" EGL10_DISPLAY EGL10_SURFACE EGL10_SURFACE EGL10_CONTEXT ")Z", egl_makeCurrent),
+  M("eglSwapBuffers", "(" EGL10_DISPLAY EGL10_SURFACE ")Z", egl_swap_buffers),
   M("eglDestroyContext", "(" EGL10_DISPLAY EGL10_CONTEXT ")Z", egl_destroyContext),
   M("eglDestroySurface", "(" EGL10_DISPLAY EGL10_SURFACE ")Z", egl_destroy_surface),
   M("eglQueryString", "(" EGL10_DISPLAY "I)Ljava/lang/String;", egl_queryString),
