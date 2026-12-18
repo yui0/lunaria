@@ -538,8 +538,9 @@ static void touch_fifo_line(const char *line, int frame_count)
     return;
   }
   /* "text <chars>" types into the on-screen field the way the host keyboard does
-   * (GLFW's char callback -> luna_ime_char); "enter" is the Return key.  Both
-   * are ignored while no field has the keyboard, as a physical key would be. */
+   * (GLFW's char callback -> overlay/WebView input, else luna_ime_char); "enter"
+   * is the Return key.  Both are ignored while no field has the keyboard, as a
+   * physical key would be. */
   if (!strncmp(line, "text ", 5)) {
     const unsigned char *u = (const unsigned char *)line + 5;
     while (*u && *u != '\n') {
@@ -548,14 +549,20 @@ static void touch_fifo_line(const char *line, int frame_count)
       if (extra) cp &= 0x3f >> extra;
       ++u;
       for (; extra && (*u & 0xc0) == 0x80; --extra, ++u) cp = (cp << 6) | (*u & 0x3f);
+      if (luna_overlay_host_char(cp)) continue;
+      if (luna_overlay_web_char(cp)) continue;
       luna_ime_char(cp);
     }
     fprintf(stderr, "[loader] TOUCH_FIFO text frame %d\n", frame_count);
     return;
   }
   if (!strncmp(line, "enter", 5)) {
-    luna_ime_key(257 /* GLFW_KEY_ENTER */, 0, 1, 0);
-    luna_ime_key(257, 0, 0, 0);
+    if (luna_overlay_web_key(257 /* GLFW_KEY_ENTER */, 1, 0)) {
+      (void)luna_overlay_web_key(257, 0, 0);
+    } else {
+      luna_ime_key(257, 0, 1, 0);
+      luna_ime_key(257, 0, 0, 0);
+    }
     fprintf(stderr, "[loader] TOUCH_FIFO enter frame %d\n", frame_count);
     return;
   }
