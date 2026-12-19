@@ -14,9 +14,24 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdbool.h>
+#include <string.h>
 #ifdef __cplusplus
 extern "C" {
 #endif
+/* Bounded byte span, including embedded NULs. No alignment required. */
+static inline size_t luna_ascii_prefix(const uint8_t *src, size_t len)
+{
+    size_t i = 0;
+    while (len - i >= sizeof(uint64_t)) {
+        uint64_t word;
+        memcpy(&word, src + i, sizeof word);
+        if (word & UINT64_C(0x8080808080808080)) break;
+        i += sizeof word;
+    }
+    while (i < len && src[i] < 128) ++i;
+    return i;
+}
+
 /* Forms match java.text.Normalizer.Form ordinals: NFD, NFC, NFKD, NFKC. */
 char *luna_unicode_normalize(const char *utf8, int form);
 char *luna_idn_convert(const char *utf8, unsigned flags, bool to_ascii);

@@ -11,13 +11,12 @@ case "$MAC_TARGET_ARCH" in arm64|x86_64) ;; *) fail "unsupported MAC_TARGET_ARCH
 export MAC_TARGET_ARCH
 source scripts/setup-macos-cross.sh
 SDKROOT=$(realpath -e "$SDKROOT")
-MAC_OPENSSL=$(realpath -e "$MAC_OPENSSL")
 # An explicit prefix supplies prebuilt dependencies. Otherwise build a separate
 # dependency tree with the target compilers and the Linux host's CMake.
 prepared=${MAC_DEPS:-}
 MAC_DEPS=$(realpath -m "${MAC_DEPS:-.deps-cross-macos-$MAC_TARGET_ARCH}")
-export SDKROOT MAC_OPENSSL MAC_DEPS OSXCROSS_SDKROOT="$SDKROOT"
-for path in "$SDKROOT/usr/lib/libz.tbd" "$MAC_OPENSSL/include/openssl/ssl.h"; do
+export SDKROOT MAC_DEPS OSXCROSS_SDKROOT="$SDKROOT"
+for path in "$SDKROOT/usr/lib/libz.tbd"; do
     [[ -s "$path" ]] || fail "missing $path"
 done
 cc=$(command -v "${MAC_CC:-oa64-clang}") || fail 'missing osxcross oa64-clang'
@@ -48,4 +47,4 @@ if [[ -z "$prepared" ]]; then
 fi
 make -j"$2" dist "DIST_NAME=$1" "DIST_ARCH=$MAC_TARGET_ARCH" LUNA_OS_NAME=Darwin \
     LB_ICU=0 CMAKE=cmake MACOS_CROSS=1 "CC=$cc" "CXX=$cxx" "MAC_SDK=$SDKROOT" \
-    "MAC_DEPS=$MAC_DEPS" "MAC_OPENSSL=$MAC_OPENSSL" OPENH264_SO=runtime/libopenh264.dylib
+    "MAC_DEPS=$MAC_DEPS" OPENH264_SO=runtime/libopenh264.dylib

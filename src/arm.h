@@ -463,7 +463,7 @@ struct A64MappedSpan {
 };
 /* Keep alternating source/table lookups in one cache line even when
  * their virtual addresses select the same set. */
-alignas(64) inline thread_local A64MappedSpan t_a64_span_cache[8][2];
+alignas(64) inline thread_local A64MappedSpan t_a64_span_cache[8][2] = {};
 
 // Caller holds g_a64_maps_mu (either way).
 inline const A64Mapping *a64_find_locked(GuestVA va) {

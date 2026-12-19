@@ -2303,52 +2303,8 @@ static struct dvm_dex *dex_of(struct dvm *vm, struct dex_file *f)
 
 static struct dvm_method *resolve_method_slow(struct dvm *vm, struct dvm_dex *dd,
     uint32_t idx, struct dvm_class **out_cls,
-    const char **out_name, const char **out_sig);
-
-/* The constant-pool entry is almost always already resolved: answer from the
- * per-dex table without a call, and leave the descriptor work to the slow path. */
-static inline __attribute__((always_inline))
-struct dvm_method *resolve_method(struct dvm *vm, struct dvm_dex *dd,
-                                  uint32_t idx, struct dvm_class **out_cls,
-                                  const char **out_name, const char **out_sig)
-{
-  if (__builtin_expect(dd->method_cache && idx < dd->file.method_ids_size, 1)) {
-    struct dvm_method *m = dd->method_cache[idx];
-    if (__builtin_expect(m != NULL, 1)) {
-      *out_cls  = m->cls;
-      *out_name = m->name;
-      *out_sig = m->sig ? m->sig : "";
-      return m;
-    }
-  }
-  return resolve_method_slow(vm, dd, idx, out_cls, out_name, out_sig);
-}
-
-static struct dvm_method *resolve_method_slow(struct dvm *vm, struct dvm_dex *dd,
-    uint32_t idx, struct dvm_class **out_cls,
     const char **out_name, const char **out_sig)
 {
-  /* The cache is consulted first, because everything below it is the
-   * expensive half: dex_proto_signature() builds the descriptor string out of
-   * the proto's parameter type ids, and dvm__class_by_desc() hashes and
-   * compares the class descriptor.  Both used to run on every single invoke
-   * instruction and only then was the cached answer returned, so the cache
-   * saved the lookup and paid for the parsing — profiles of a Cross Worlds
-   * load screen sat in dex_proto_signature() through the interpreter.
-   *
-   * A resolved method already knows the three things the caller wanted out of
-   * the constant pool: its class, its name and its signature.  The referenced
-   * class may be a subclass of the declaring one, which is what the caller
-   * wants anyway — dispatch is on the receiver and the error messages name
-   * the method that was actually found. */
-  if (dd->method_cache && idx < dd->file.method_ids_size && dd->method_cache[idx]) {
-    struct dvm_method *m = dd->method_cache[idx];
-    *out_cls  = m->cls;
-    *out_name = m->name;
-    *out_sig = m->sig ? m->sig : "";
-    return m;
-  }
-
   struct dex_method_id mid;
   if (!dex_method_id(&dd->file, idx, &mid)) return NULL;
   const char *cd = dex_type(&dd->file, mid.class_idx);
@@ -2376,27 +2332,23 @@ static struct dvm_method *resolve_method_slow(struct dvm *vm, struct dvm_dex *dd
   return m;
 }
 
-static struct dvm_field *resolve_field_slow(struct dvm *vm, struct dvm_dex *dd,
-    uint32_t idx, bool statics,
-    struct dvm_class **out_cls,
-    const char **out_name, const char **out_type);
-
+/* The constant-pool entry is almost always already resolved: answer from the
+ * per-dex table without a call, and leave the descriptor work to the slow path. */
 static inline __attribute__((always_inline))
-struct dvm_field *resolve_field(struct dvm *vm, struct dvm_dex *dd,
-                                uint32_t idx, bool statics,
-                                struct dvm_class **out_cls,
-                                const char **out_name, const char **out_type)
+struct dvm_method *resolve_method(struct dvm *vm, struct dvm_dex *dd,
+                                  uint32_t idx, struct dvm_class **out_cls,
+                                  const char **out_name, const char **out_sig)
 {
-  if (__builtin_expect(dd->field_cache && idx < dd->file.field_ids_size, 1)) {
-    struct dvm_field *f = dd->field_cache[idx];
-    if (__builtin_expect(f != NULL, 1)) {
-      *out_cls = f->cls;
-      *out_name = f->name;
-      *out_type = f->type;
-      return f->slot == DVM_FIELD_MISSING ? NULL : f;
+  if (__builtin_expect(dd->method_cache && idx < dd->file.method_ids_size, 1)) {
+    struct dvm_method *m = dd->method_cache[idx];
+    if (__builtin_expect(m != NULL, 1)) {
+      *out_cls  = m->cls;
+      *out_name = m->name;
+      *out_sig = m->sig ? m->sig : "";
+      return m;
     }
   }
-  return resolve_field_slow(vm, dd, idx, statics, out_cls, out_name, out_type);
+  return resolve_method_slow(vm, dd, idx, out_cls, out_name, out_sig);
 }
 
 static struct dvm_field *resolve_field_slow(struct dvm *vm, struct dvm_dex *dd,
@@ -2404,13 +2356,6 @@ static struct dvm_field *resolve_field_slow(struct dvm *vm, struct dvm_dex *dd,
     struct dvm_class **out_cls,
     const char **out_name, const char **out_type)
 {
-  if (dd->field_cache && idx < dd->file.field_ids_size && dd->field_cache[idx]) {
-    struct dvm_field *f = dd->field_cache[idx];
-    *out_cls = f->cls;
-    *out_name = f->name;
-    *out_type = f->type;
-    return f->slot == DVM_FIELD_MISSING ? NULL : f;
-  }
   struct dex_field_id fid;
   if (!dex_field_id(&dd->file, idx, &fid)) return NULL;
   const char *cd = dex_type(&dd->file, fid.class_idx);
@@ -2440,6 +2385,24 @@ static struct dvm_field *resolve_field_slow(struct dvm *vm, struct dvm_dex *dd,
     }
   }
   return f;
+}
+
+static inline __attribute__((always_inline))
+struct dvm_field *resolve_field(struct dvm *vm, struct dvm_dex *dd,
+                                uint32_t idx, bool statics,
+                                struct dvm_class **out_cls,
+                                const char **out_name, const char **out_type)
+{
+  if (__builtin_expect(dd->field_cache && idx < dd->file.field_ids_size, 1)) {
+    struct dvm_field *f = dd->field_cache[idx];
+    if (__builtin_expect(f != NULL, 1)) {
+      *out_cls = f->cls;
+      *out_name = f->name;
+      *out_type = f->type;
+      return f->slot == DVM_FIELD_MISSING ? NULL : f;
+    }
+  }
+  return resolve_field_slow(vm, dd, idx, statics, out_cls, out_name, out_type);
 }
 
 static int dex_index(struct dvm *vm, struct dvm_dex *dd)

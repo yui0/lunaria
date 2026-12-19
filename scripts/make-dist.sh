@@ -16,7 +16,7 @@
 #   runtime/    the Android shim libraries.  They are loaded by name, and the
 #               launcher puts the bundle's own directory first.
 #   lib/        the host libraries the executable and the shims were linked
-#               against — GLFW, EGL/GLESv2, OpenSSL, ALSA and so on.  The
+#               against — GLFW, EGL/GLESv2, ALSA and so on.  The
 #               C library itself is deliberately *not* bundled: a libc from
 #               the build machine cannot be mixed with the loader on the
 #               running one, so the bundle asks for a distribution no older
@@ -84,6 +84,17 @@ if [ "$os" = windows ]; then
 else
     cp -p runtime/*.so "$stage/runtime/" 2>/dev/null || true
     cp -p runtime/*.dylib "$stage/runtime/" 2>/dev/null || true
+    # A Linux build leaves ELF libraries (liblunaria_video.so, libopenh264.so)
+    # in runtime/; a macOS bundle may only carry Mach-O ones.
+    if [ "$os" = macos ]; then
+        for _f in "$stage"/runtime/*.so; do
+            [ -e "$_f" ] || continue
+            case $(od -An -tx1 -N4 "$_f" | tr -d ' \n') in
+                cffaedfe|cafebabe|feedfacf) ;;
+                *) rm -f "$_f" ;;
+            esac
+        done
+    fi
 fi
 [ -z "$decoder" ] || cp -p "$decoder" "$stage/runtime/"
 # Android framework resources (scripts/install-framework.py): the emulator reads them from

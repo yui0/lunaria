@@ -290,7 +290,7 @@ struct verdict {
   uint64_t expires, generation;
   uint32_t hash, length;
   union {
-    char path[160];
+    char path[72]; /* Keep the whole slot within 96 bytes. */
     char *long_path;
   };
 };
@@ -410,17 +410,19 @@ static int sym_permission(const char *path,int mode,int directory)
 /* Only a miss needs a NUL-terminated copy of a path component. */
 static int sym_search_miss(struct verdict_key key)
 {
+  const char *path=key.path;
   char prefix[SYM_PATH];
-  memcpy(prefix,key.path,key.length);
-  prefix[key.length]=0;
-  if (sym_permission(prefix,1,1)) return -1;
+  if (path[key.length]) {
+    memcpy(prefix,path,key.length);
+    prefix[key.length]=0;
+    path=prefix;
+  }
+  if (sym_permission(path,1,1)) return -1;
   verdict_remember(0,key);
   return 0;
 }
-static int sym_search(const char *path,size_t length)
+static int sym_search(struct verdict_key key)
 {
-  if (!inode_mapper) return 0;
-  struct verdict_key key=verdict_key(path,length);
   return verdict_known(0,key) ? 0 : sym_search_miss(key);
 }
 static int sym_parent_permission(const char *path,int mode)
@@ -575,11 +577,11 @@ static int sym_dir_has_no_links(const char *path)
   verdict_remember(2,key);
   return 1;
 }
-static int sym_probe(const char *path,char *metadata,char *target)
+static int sym_probe_key(struct verdict_key key,char *metadata,char *target)
 {
+  const char *path=key.path;
   luna_file_info info;
   /* Only a positive result supplies metadata and target. */
-  struct verdict_key key=verdict_key(path,strlen(path));
   if (verdict_known(1,key)) return 0;
   if (!luna_file_infoat(LUNA_AT_FDCWD,path,&info,LUNA_AT_NOFOLLOW)) {
     verdict_remember(1,key);
@@ -592,13 +594,14 @@ static int sym_probe(const char *path,char *metadata,char *target)
   if (link==0) verdict_remember(1,key);
   return link;
 }
-static int sym_hidden(const char *path)
+static int sym_probe(const char *path,char *metadata,char *target)
 {
-  const char *leaf=strrchr(path,'/');
-  leaf=leaf ? leaf+1 : path;
+  return sym_probe_key(verdict_key(path,strlen(path)),metadata,target);
+}
+static int sym_hidden(const char *path,const char *leaf,char *target)
+{
   if (strncmp(leaf,".sym.",5) && strncmp(leaf,".sym-stage-",11)) return 0;
-  char target[SYM_PATH];
-  int text=sym_text(path,target,sizeof target);
+  int text=sym_text(path,target,SYM_PATH);
   if (text!=1) return text;
   if (!strncmp(leaf,".sym-stage-",11)) return 1;
   char logical[SYM_PATH];
@@ -701,28 +704,32 @@ static int sym_walk_links(const char *path,char *out,size_t cap,int follow)
   size_t root=sym_namespace_length(path);
   unsigned hops=0;
 restart:
-  for (size_t i=0;; ++i) {
-    if (work[i] && work[i]!='/') continue;
-    if (!i || (i && work[i-1]=='/')) {
-      if (!work[i]) break;
-      continue;
+  for (size_t start=0;;) {
+    while (work[start]=='/') ++start;
+    if (!work[start]) break;
+    size_t i=start;
+    while (work[i] && work[i]!='/') ++i;
+    /* Terminate the component in place. Restore the suffix before expanding
+     * a link, or before continuing to the next component. */
+    char separator=work[i];
+    work[i]=0;
+    char scratch[SYM_PATH],target[SYM_PATH];
+    if (work[start]=='.') {
+      int hidden=sym_hidden(work,work+start,target);
+      if (hidden<0) return -1;
+      if (hidden) {
+        errno=ENOENT;
+        return -1;
+      }
     }
-    char prefix[SYM_PATH],scratch[SYM_PATH],target[SYM_PATH];
-    memcpy(prefix,work,i);
-    prefix[i]=0;
-    int hidden=sym_hidden(prefix);
-    if (hidden<0) return -1;
-    if (hidden) {
-      errno=ENOENT;
-      return -1;
-    }
-    int link=sym_probe(prefix,scratch,target);
+    struct verdict_key key=verdict_key(work,i);
+    int link=sym_probe_key(key,scratch,target);
     if (link<0) return -1;
-    if (!link && work[i]) {
-      int above=i<root && (i==1 || namespace_root[i]=='/') && !memcmp(prefix,namespace_root,i);
-      if (!above && sym_search(prefix,i)) return -1;
+    if (!link && separator && inode_mapper) {
+      int above=i<root && (i==1 || namespace_root[i]=='/') && !memcmp(work,namespace_root,i);
+      if (!above && sym_search(key)) return -1;
     }
-    if (link && (follow || work[i])) {
+    if (link && (follow || separator)) {
       if (++hops>40) {
         errno=ELOOP;
         return -1;
@@ -730,29 +737,31 @@ restart:
       /* The probe's metadata path is no longer needed. Reuse its space
        * for mapped paths, keeping the unresolved suffix in work intact. */
       char next[SYM_PATH];
-      int n;
+      const char *anchor="",*dest=target;
+      size_t parent=0;
       bool remap=false;
       if (target[0]=='/' || (target[0] && target[1]==':')) {
-        const char *dest=path_mapper ? path_mapper(target,scratch,sizeof scratch) : target;
+        if (path_mapper) dest=path_mapper(target,scratch,sizeof scratch);
         if (!dest) return -1;
-        n=snprintf(next,sizeof next,"%s%s",dest,work+i);
       } else {
-        const char *anchor=reverse_mapper ? reverse_mapper(prefix,scratch,sizeof scratch) : prefix;
+        anchor=reverse_mapper ? reverse_mapper(work,scratch,sizeof scratch) : work;
         if (!anchor) return -1;
         const char *slash=strrchr(anchor,'/');
-        size_t parent=slash ? (size_t)(slash-anchor+1) : 0;
-        n=snprintf(next,sizeof next,"%.*s%s%s",(int)parent,anchor,target,work+i);
-        remap=path_mapper && anchor!=prefix;
+        if (slash) parent=(size_t)(slash-anchor+1);
+        remap=path_mapper && anchor!=work;
       }
+      work[i]=separator;
+      int n=snprintf(next,sizeof next,"%.*s%s%s",(int)parent,anchor,dest,work+i);
       if (n<0 || (size_t)n>=sizeof next) {
         errno=ENAMETOOLONG;
         return -1;
       }
-      const char *dest=remap ? path_mapper(next,scratch,sizeof scratch) : next;
+      dest=remap ? path_mapper(next,scratch,sizeof scratch) : next;
       if (!dest || sym_copy(work,sizeof work,dest)) return -1;
       goto restart;
     }
-    if (!work[i]) break;
+    work[i]=separator;
+    start=i;
   }
   return sym_copy(out,cap,work);
 }
@@ -782,7 +791,7 @@ static int sym_resolve_info(const char *path,char *out,size_t cap,int follow,
       size_t root=sym_namespace_length(path);
       const char *slash=path+(root ? root : 1);
       while ((slash=strchr(slash,'/'))) {
-        if (slash[-1]!='/' && sym_search(path,(size_t)(slash-path))) return -1;
+        if (slash[-1]!='/' && sym_search(verdict_key(path,(size_t)(slash-path)))) return -1;
         ++slash;
       }
     }

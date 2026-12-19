@@ -79,10 +79,18 @@ static int combining(uint32_t cp)
   const struct uc_range *r = property((int32_t)cp);
   return r ? r->ccc : 0;
 }
+/* CJK punctuation, kana, ideographs and Hangul syllables have no case
+ * mappings. Keep fullwidth Latin and surrogate pairs on the general path. */
+static bool uncased_east_asian(uint32_t cp)
+{
+  return (cp >= 0x3000 && cp <= 0x9fff) || (cp >= 0xac00 && cp <= 0xd7a3);
+}
+
 static int32_t change_case(int32_t cp, bool upper)
 {
   if (cp >= 0 && cp < 128)
     return upper ? (cp >= 'a' && cp <= 'z' ? cp - 32 : cp) : (cp >= 'A' && cp <= 'Z' ? cp + 32 : cp);
+  if (uncased_east_asian(cp)) return cp;
   size_t lo = 0, hi = COUNT(uc_cases);
   while (lo < hi) {
     size_t m = lo + (hi - lo) / 2;
@@ -168,25 +176,33 @@ uint16_t *luna_uc_lower_utf16(const uint16_t *text, size_t length, const char *l
   bool lithuanian = lang == 2 && !strncmp(locale, "lt", 2);
   /* Only final sigma needs preceding case context. Dotted I expands
    * outside Turkic locales, and Lithuanian accents can add two units. */
-  bool sigma = false, ascii = true;
+  size_t prefix = 0;
+  while (prefix < length && (text[prefix] < 128 || uncased_east_asian(text[prefix]))) ++prefix;
+  /* A later Lithuanian accent can modify an I or J in the simple prefix. */
+  size_t first = lithuanian && prefix < length ? 0 : prefix;
+  bool sigma = false;
   size_t capacity = length;
-  for (size_t i = 0; i < length; ++i) {
-    ascii &= text[i] < 128;
-    sigma |= text[i] == 0x03a3;
-    if (!turkic && text[i] == 0x0130) ++capacity;
+  for (size_t i = first; i < length; ++i) {
+    uint16_t c = text[i];
+    sigma |= c == 0x03a3;
+    if (!turkic && c == 0x0130) ++capacity;
     if (lithuanian) {
-      switch (text[i]) {
-      case 'I': case 'J': case 0x012e: ++capacity; break;
+      switch (c) {
+      case 'I': case 'J': case 0x012e:
+        if (case_above_mark(text, length, i + 1)) ++capacity;
+        break;
       case 0x00cc: case 0x00cd: case 0x0128: capacity += 2; break;
       }
     }
   }
   uint16_t *result = malloc((capacity ? capacity : 1) * sizeof *result);
   if (!result) return NULL;
-  if (ascii && !turkic) {
+  if (prefix == length) {
     for (size_t i = 0; i < length; ++i) {
       uint16_t c = text[i];
-      result[i] = c >= 'A' && c <= 'Z' ? c + 32 : c;
+      if (turkic && c == 'I') c = 0x0131;
+      else if (c >= 'A' && c <= 'Z') c += 32;
+      result[i] = c;
     }
     *size = length;
     return result;
@@ -319,7 +335,7 @@ char *luna_uc_language_tag(const char *tag, size_t *error)
   static const struct { const char *tag, *preferred; } legacy[] = {
     {"zh-min-nan", "nan"}, {"art-lojban", "jbo"}, {"cel-gaulish", "xtg"},
     {"en-gb-oed", "en-GB-x-oed"}, {"i-ami", "ami"}, {"i-bnn", "bnn"},
-    {"i-default", "en-x-i-default"}, {"i-enochian", "und-x-i-enochian"},
+    {"i-default", "en-x-i-default"}, {"i-enochian", "x-i-enochian"},
     {"i-hak", "hak"}, {"i-klingon", "tlh"}, {"i-lux", "lb"},
     {"i-mingo", "see-x-i-mingo"}, {"i-navajo", "nv"}, {"i-pwn", "pwn"},
     {"i-tao", "tao"}, {"i-tay", "tay"}, {"i-tsu", "tsu"}, {"no-bok", "nb"},
@@ -333,11 +349,15 @@ char *luna_uc_language_tag(const char *tag, size_t *error)
   const char *input = tag;
   char *expanded = NULL;
   unsigned char initial = tag_lower((unsigned char)*tag);
-  for (size_t i = 0; len >= 5 && i < COUNT(legacy); ++i) {
+  /* Only i-... legacy tags are as short as a language-region pair. */
+  size_t min_legacy = initial == 'i' ? 5 : 6;
+  for (size_t i = 0; len >= min_legacy && i < COUNT(legacy); ++i) {
     if (legacy[i].tag[0] != initial) continue;
     size_t n = strlen(legacy[i].tag);
     if (len < n || (tag[n] && tag[n] != '-') ||
         strncasecmp(tag, legacy[i].tag, n)) continue;
+    /* Preferred spellings are already canonical. Only a suffix needs parsing. */
+    if (len == n) return strdup(legacy[i].preferred);
     size_t prefix = strlen(legacy[i].preferred);
     if (len - n >= SIZE_MAX - prefix) return NULL;
     expanded = malloc((len - n) + prefix + 1);
@@ -413,7 +433,10 @@ char *luna_uc_language_tag(const char *tag, size_t *error)
 bool luna_uc_property(int32_t cp, int p)
 {
   const struct uc_range *r = property(cp);
-  return p == LUNA_UC_ALNUM ? (luna_uc_property(cp, LUNA_UC_ALPHABETIC) || luna_uc_digit(cp)) : r && p >= 0 && p < 4 && (r->flags & (1u << p));
+  if (!r) return false;
+  if (p == LUNA_UC_ALNUM)
+    return (r->flags & (1u << LUNA_UC_ALPHABETIC)) || r->category == 9;
+  return p >= 0 && p < 4 && (r->flags & (1u << p));
 }
 bool luna_uc_uppercase(int32_t cp)
 {
@@ -434,7 +457,8 @@ bool luna_uc_alpha(int32_t cp)
 }
 bool luna_uc_alnum(int32_t cp)
 {
-  return luna_uc_alpha(cp) || luna_uc_digit(cp);
+  int t = luna_uc_type(cp);
+  return (t >= 1 && t <= 5) || t == 9;
 }
 bool luna_uc_defined(int32_t cp)
 {
@@ -460,7 +484,7 @@ bool luna_uc_blank(int32_t cp)
 bool luna_uc_control(int32_t cp)
 {
   int t = luna_uc_type(cp);
-  return t == 15 || t == 16 || t == 13 || t == 14;
+  return t >= 13 && t <= 16;
 }
 bool luna_uc_graph(int32_t cp)
 {
@@ -502,7 +526,7 @@ static bool push(struct points *v, uint32_t cp)
 }
 /* Each scalar occupies four bytes and emits at most four UTF-8 bytes.
  * Consume the array in place without overwriting the next scalar. */
-static char *take_utf8(struct points *v, const char *prefix, size_t before, const char *suffix)
+static size_t encode_utf8(struct points *v)
 {
   char *s = (char *)v->p;
   size_t w = 0;
@@ -524,20 +548,17 @@ static char *take_utf8(struct points *v, const char *prefix, size_t before, cons
       s[w++] = (char)(0x80 | (cp & 63));
     }
   }
+  v->n = 0;
+  return w;
+}
+
+static char *take_utf8(struct points *v)
+{
+  size_t n = encode_utf8(v);
+  char *result = realloc(v->p, n + 1);
+  if (result) result[n] = 0;
+  else free(v->p);
   *v = (struct points){0};
-  size_t after = strlen(suffix);
-  char *result = NULL;
-  if (before < SIZE_MAX - after && w < SIZE_MAX - after - before)
-    result = realloc(s, before + w + after + 1);
-  if (!result) {
-    free(s);
-    return NULL;
-  }
-  if (before) {
-    memmove(result + before, result, w);
-    memcpy(result, prefix, before);
-  }
-  memcpy(result + before + w, suffix, after + 1);
   return result;
 }
 static unsigned prep_flags(uint32_t cp)
@@ -673,29 +694,87 @@ static void order_and_compose(struct points *v, bool compose)
   }
 }
 
+/* These starters are unchanged in all four forms, or (for precomposed
+ * kana and Hangul) in NFC and NFKC. None is the second half of a pair.
+ * Combining marks, Jamo and compatibility characters use the tables. */
+static bool normalized_starter(uint32_t cp, bool compose)
+{
+  if ((cp >= 0x3400 && cp <= 0x9fff) || (cp >= 0x3001 && cp <= 0x3029))
+    return true;
+  return compose && ((cp >= 0x3041 && cp <= 0x3096) ||
+                     (cp >= 0x30a1 && cp <= 0x30fe) ||
+                     (cp >= 0xac00 && cp <= 0xd7a3));
+}
+
 char *luna_unicode_normalize(const char *s, int form)
 {
   if (!s || form < 0 || form > 3) return NULL;
-  const unsigned char *p = (const unsigned char *)s;
-  while (*p && *p < 128) ++p;
-  if (!*p) return strdup(s);
-  /* A leading combining mark can compose with the last ASCII starter.
-   * An ASCII suffix always starts a new combining sequence. */
-  const char *first = (const char *)p;
-  const char *middle = first - (first != s);
-  const char *end = first + strlen(first);
-  while ((unsigned char)end[-1] < 128) --end;
+  bool compose = form == 1 || form == 3;
+  const char *end = s + strlen(s), *p = s, *plain = s, *last = s;
+  size_t capacity = 0, used = 0;
+  uint32_t starter = 0;
   struct points v = {0};
-  const char *cursor = middle;
-  while (cursor < end) {
-    int32_t cp = next_utf8(&cursor);
-    if (cp < 0 || !decompose(&v, cp, form >= 2, false)) {
-      free(v.p);
-      return NULL;
+  char *out = NULL;
+  while (p < end) {
+    const char *start = p;
+    int32_t cp = next_utf8(&p);
+    if (cp < 0) goto fail;
+    if (cp < 128 || normalized_starter(cp, compose)) {
+      /* Save the last starter: the following mark may combine with it. */
+      if (cp < 128) {
+        p += luna_ascii_prefix((const uint8_t *)p, (size_t)(end - p));
+        last = p - 1;
+        starter = (unsigned char)*last;
+      } else {
+        last = start;
+        starter = (uint32_t)cp;
+      }
+      continue;
     }
+    /* Split only before an unchanged starter, never inside a combining sequence. */
+    if (start != plain && !decompose(&v, starter, form >= 2, false)) goto fail;
+    if (!decompose(&v, cp, form >= 2, false)) goto fail;
+    while (p < end && (unsigned char)*p >= 128) {
+      const char *next = p;
+      cp = next_utf8(&next);
+      if (cp < 0) goto fail;
+      if (normalized_starter(cp, compose)) break;
+      if (!decompose(&v, cp, form >= 2, false)) goto fail;
+      p = next;
+    }
+    order_and_compose(&v, compose);
+    size_t before = (size_t)(last - plain);
+    if (!out && !before && p == end) return take_utf8(&v);
+    size_t n = encode_utf8(&v);
+    /* Reserve room for the untouched tail, including the terminator. */
+    size_t need = used + before + (size_t)(end - p) + 1;
+    if (n > SIZE_MAX - need) goto fail;
+    need += n;
+    if (need > capacity) {
+      if (capacity <= SIZE_MAX / 2 && need < capacity * 2) need = capacity * 2;
+      capacity = need;
+      char *grown = realloc(out, capacity);
+      if (!grown) goto fail;
+      out = grown;
+    }
+    memcpy(out + used, plain, before);
+    memcpy(out + used + before, v.p, n);
+    used += before + n;
+    plain = last = p;
   }
-  order_and_compose(&v, form == 1 || form == 3);
-  return take_utf8(&v, s, (size_t)(middle - s), end);
+  if (!out) return strdup(s);
+  size_t tail = (size_t)(end - plain) + 1;
+  memcpy(out + used, plain, tail);
+  free(v.p);
+  if (capacity > used + tail) {
+    char *trimmed = realloc(out, used + tail);
+    if (trimmed) return trimmed;
+  }
+  return out;
+fail:
+  free(out);
+  free(v.p);
+  return NULL;
 }
 static bool nameprep(struct points *v, const char *label, const char *end, unsigned flags)
 {
@@ -872,7 +951,7 @@ static char *label_ascii(const char *label, const char *end, unsigned flags)
       goto done;
     r = puny_encode(&v);
   } else
-    r = take_utf8(&v, NULL, 0, "");
+    r = take_utf8(&v);
   if (r && (strlen(r) < 1 || strlen(r) > 63)) {
     free(r);
     r = NULL;
@@ -889,7 +968,7 @@ static char *decode_label(const char *label, size_t len, unsigned flags)
     free(v.p);
     return NULL;
   }
-  char *decoded = take_utf8(&v, NULL, 0, "");
+  char *decoded = take_utf8(&v);
   char *check = decoded ? label_ascii(decoded, decoded + strlen(decoded), flags) : NULL;
   if (!check || strlen(check) != len || strncasecmp(check, label, len)) {
     free(decoded);

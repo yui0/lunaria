@@ -31,13 +31,13 @@
 #       syslib-arm64/ は ARM64 ゲスト用でアーキ非依存のため両方で共用する。
 #
 # macOS について:
-#   Linux は SDK・署名ツール・OpenSSL を自動取得する。既存環境を使う場合の指定例。
+#   Linux は SDK・署名ツールを自動取得する。既存環境を使う場合の指定例。
 #   SDKROOT=/path/to/MacOSX.sdk (macOS 13 以降)
 #   MAC_DEPS=/path/to/.deps (任意。省略時は各アーキ用の依存をクロスビルド)
-#   MAC_OPENSSL=/path/to/openssl (対象アーキ用 include/ と lib/。Intel 用は MAC_OPENSSL_X64 / MAC_DEPS_X64 / ANGLE_LIB_DIR_X64)
+#   (Intel 用は MAC_DEPS_X64 / ANGLE_LIB_DIR_X64)
 #   Intel (x86_64) の ANGLE は Electron 35 (darwin-x64) から自動取得する。差し替える場合は
 #   ANGLE_LIB_DIR=/path/to/x64/angle (x86_64 版 libEGL.dylib / libGLESv2.dylib のあるディレクトリ)。
-#   MAC_DEPS / MAC_OPENSSL / SDKROOT を指定する場合、Intel 用は arm64 と別の依存を用意すること
+#   MAC_DEPS / SDKROOT を指定する場合、Intel 用は arm64 と別の依存を用意すること
 #   (MAC_DEPS は Intel 時 .deps-cross-macos-x86_64 が既定)。SDK は共用できる。
 #   MACOS_PKG=/path/to/archive を指定すると、作成済みの配布物を使う。
 #
@@ -146,7 +146,7 @@ fi
 
 # クロスアーキ用の -dev パッケージ (Makefile が -lglfw -lEGL -lGLESv2 -lasound -lbsd -lunwind -lssl -lz を使う)
 CROSS_DEV_PKGS=(libglfw3-dev libegl-dev libgles-dev libasound2-dev libbsd-dev
-                libunwind-dev libssl-dev zlib1g-dev libplist-dev libglib2.0-dev)
+                libunwind-dev zlib1g-dev libplist-dev libglib2.0-dev)
 # libEGL/libGLESv2 の DT_NEEDED。-dev 依存の再帰取得が欠けることがあるので明示する。
 CROSS_RUNTIME_PKGS=(libglvnd0 libegl1 libgles2)
 # panfork 等のカスタム Mesa がある board では Multi-Arch:same の Mesa が
@@ -282,7 +282,7 @@ ensure_sysroot_glvnd() {
 if [[ "$HOST_OS" == "Linux" ]] && command -v apt-get &>/dev/null; then
   APT_PKGS=(
     build-essential nasm cmake ninja-build clang lld libclang-dev pkg-config
-    libboost-dev libssl-dev libglfw3-dev libgles2-mesa-dev libegl1-mesa-dev
+    libboost-dev libglfw3-dev libgles2-mesa-dev libegl1-mesa-dev
     libasound2-dev libbsd-dev libunwind-dev zlib1g-dev libvulkan-dev libplist-dev libglib2.0-dev
     libxcb1-dev libxcb-shm0-dev libxcb-randr0-dev
     python3 curl jq zip unzip bzip2 xz-utils zstd git
@@ -698,10 +698,10 @@ if [[ ( "$BUILD_MACOS" == true || "$BUILD_MACOS_INTEL" == true ) && "$HOST_OS" =
       NAME="lunaria-$DIST_DATE-macos-$mac_arch"
       info "ビルド中: $NAME.tar.gz (クロス) ..."
       reset_tree
-      # 依存 (MAC_DEPS) / MAC_OPENSSL / ANGLE_LIB_DIR はアーキ別。arm64 用の指定を Intel に流用しない。
+      # 依存 (MAC_DEPS) / ANGLE_LIB_DIR はアーキ別。arm64 用の指定を Intel に流用しない。
       if [[ "$mac_arch" == x86_64 ]]; then
         # ANGLE_LIB_DIR(_X64) 未指定なら fetch-macos-deps.sh が x86_64 版 ANGLE を自動取得する (Electron 35 同梱)
-        MAC_TARGET_ARCH=x86_64 ANGLE_LIB_DIR="${ANGLE_LIB_DIR_X64:-${ANGLE_LIB_DIR:-}}" MAC_DEPS="${MAC_DEPS_X64:-}" MAC_OPENSSL="${MAC_OPENSSL_X64:-}" \
+        MAC_TARGET_ARCH=x86_64 ANGLE_LIB_DIR="${ANGLE_LIB_DIR_X64:-${ANGLE_LIB_DIR:-}}" MAC_DEPS="${MAC_DEPS_X64:-}" \
           build_package "$NAME" bash scripts/dist-cross-macos.sh "$NAME" "$JOBS"
       else
         MAC_TARGET_ARCH=arm64 build_package "$NAME" bash scripts/dist-cross-macos.sh "$NAME" "$JOBS"

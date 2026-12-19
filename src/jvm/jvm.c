@@ -347,57 +347,35 @@ jvm_index_add(struct jvm *jvm, uintptr_t i)
     return;
   const uint32_t h = jvm_object_hash(&jvm->objects[i]);
   jvm->intern_hash[i] = h;
-  jvm->intern_next[i] = jvm->intern_head[h & JVM_INTERN_MASK];
-  jvm->intern_head[h & JVM_INTERN_MASK] = (uint32_t)(i + 1);
-}
-
-static _Thread_local unsigned jvm_collection_depth;
-static _Thread_local struct jvm *jvm_dirty_index;
-
-static void jvm_index_flush(void)
-{
-  struct jvm *jvm=jvm_dirty_index;
-  if (!jvm) return;
-  jvm_dirty_index=NULL;
-  memset(jvm->intern_head,0,sizeof jvm->intern_head);
-  for (uintptr_t i=0; i<jvm->object_limit; ++i) jvm_index_add(jvm,i);
+  uint32_t *head = &jvm->intern_head[h & JVM_INTERN_MASK];
+  jvm->objects[i].intern_prev = 0;
+  jvm->intern_next[i] = *head;
+  if (*head) jvm->objects[*head - 1].intern_prev = (uint32_t)(i + 1);
+  *head = (uint32_t)(i + 1);
 }
 
 void jvm_binding_collection_begin(void)
 {
   jvm_meta_lock();
-  ++jvm_collection_depth;
 }
 
 void jvm_binding_collection_end(void)
 {
-  if (!--jvm_collection_depth) jvm_index_flush();
   jvm_meta_unlock();
 }
 
+/* Same-class instances share a bucket. Unlink in constant time even when
+ * a sweep releases thousands of them in allocation order. */
 static void
 jvm_index_remove(struct jvm *jvm, uintptr_t i)
 {
   if (!jvm_object_interned(&jvm->objects[i]))
     return;
-  /* During a sweep many objects occupy the same per-class bucket. Rebuild
-   * the index once instead of walking that chain separately for each slot. */
-  if (jvm_collection_depth) {
-    if (jvm_dirty_index!=jvm) {
-      jvm_index_flush();
-      jvm_dirty_index=jvm;
-    }
-    return;
-  }
-  uint32_t *link = &jvm->intern_head[jvm->intern_hash[i] & JVM_INTERN_MASK];
-  while (*link) {
-    if (*link == (uint32_t)(i + 1)) {
-      *link = jvm->intern_next[i];
-      jvm->intern_next[i] = 0;
-      return;
-    }
-    link = &jvm->intern_next[*link - 1];
-  }
+  uint32_t prev = jvm->objects[i].intern_prev, next = jvm->intern_next[i];
+  if (prev) jvm->intern_next[prev - 1] = next;
+  else jvm->intern_head[jvm->intern_hash[i] & JVM_INTERN_MASK] = next;
+  if (next) jvm->objects[next - 1].intern_prev = prev;
+  jvm->objects[i].intern_prev = jvm->intern_next[i] = 0;
 }
 
 static jobject
@@ -417,7 +395,6 @@ jvm_find_object(struct jvm *jvm, const struct jvm_object *o)
   assert(o->type < JVM_OBJECT_LAST);
 
   if (jvm_object_interned(o)) {
-    if (jvm_dirty_index==jvm) jvm_index_flush();
     /* Duplicates can exist, and the linear scan this replaced answered with
      * the lowest slot, so keep doing that. */
     const uint32_t h = jvm_object_hash(o);

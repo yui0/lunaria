@@ -113,6 +113,18 @@ endif
 BUILD_DIR ?= /tmp/lunaria-build
 LUNA_OS_OBJ = $(BUILD_DIR)/lunaria_os.o $(BUILD_DIR)/lunaria_file.o
 
+# TLS and X.509: Mbed TLS (Apache-2.0, vendored in src/thirdparty/mbedtls) behind
+# luna_ossl, a small layer that keeps the OpenSSL-shaped calls the runtime was
+# written against.  Nothing here needs, bundles or links OpenSSL.
+LUNA_TLS_DIR    = src/thirdparty
+LUNA_TLS_CSRC   = $(wildcard $(LUNA_TLS_DIR)/mbedtls/library/*.c) $(wildcard $(LUNA_TLS_DIR)/luna_ossl/lo_*.c)
+LUNA_TLS_OBJ    = $(patsubst $(LUNA_TLS_DIR)/%.c,$(BUILD_DIR)/tls/%.o,$(LUNA_TLS_CSRC))
+LUNA_TLS_LIB    = $(BUILD_DIR)/libluna_tls.a
+LUNA_TLS_INC    = -I$(LUNA_TLS_DIR)/luna_ossl
+LUNA_TLS_HDR    = $(wildcard $(LUNA_TLS_DIR)/luna_ossl/*.h $(LUNA_TLS_DIR)/luna_ossl/openssl/*.h) $(LUNA_TLS_DIR)/mbedtls/include/mbedtls/mbedtls_config.h
+LUNA_TLS_CFLAGS = -std=gnu11 -O2 -fPIC -ffunction-sections -fdata-sections -w \
+	-I$(LUNA_TLS_DIR)/mbedtls/include -I$(LUNA_TLS_DIR)/mbedtls/library -I$(LUNA_TLS_DIR)/luna_ossl
+
 # The dynarmic sub-build's driver.  Only the macOS branch below used to set
 # this, so `make dynarmic-build` on a Linux host ran an empty command and
 # reported the archive as up to date without ever producing it.
@@ -129,7 +141,6 @@ HOST_JVM_LIB = runtime/libjvm.so
 # involved.  `make macos-deps` produces these files without Homebrew.
 ifeq ($(LUNA_OS_NAME),Darwin)
 MAC_DEPS          = .deps
-MAC_OPENSSL      ?= /opt/homebrew/opt/openssl@3
 MAC_SDK           = $(shell xcrun --show-sdk-path)
 CMAKE             = $(MAC_DEPS)/bin/cmake
 # Without this a binary is marked as needing the macOS it was built on (a
@@ -144,14 +155,13 @@ HOST_CPPFLAGS     = -DEGL_NO_PLATFORM_SPECIFIC_TYPES -I$(MAC_DEPS)/boost \
 	-I$(MAC_DEPS)/linux-abi -I$(MAC_DEPS)/khronos/include \
 	-I$(MAC_DEPS)/vulkan/include \
 	-I$(MAC_DEPS)/glfw/include \
-	-I$(MAC_DEPS)/moltenvk/include \
-	-I$(MAC_OPENSSL)/include
+	-I$(MAC_DEPS)/moltenvk/include
 HOST_GL_LIBS      = $(MAC_DEPS)/lib/libEGL.dylib $(MAC_DEPS)/lib/libGLESv2.dylib
 HOST_Z_LIBS       = $(MAC_SDK)/usr/lib/libz.tbd
 HOST_WINDOW_LIBS  = $(MAC_DEPS)/lib/libglfw3.a -framework Cocoa \
 	-framework IOKit -framework CoreFoundation -framework QuartzCore \
 	-framework AudioToolbox
-HOST_CRYPTO_LIBS  = -L$(MAC_OPENSSL)/lib -lssl -lcrypto
+HOST_CRYPTO_LIBS  = $(LUNA_TLS_LIB)
 HOST_CHARSET_LIBS     = -liconv
 HOST_DL_LIBS      = runtime/libdl.so
 HOST_SYSTEM_DL_LIBS =
@@ -167,7 +177,7 @@ HOST_EXPORT       = -Wl,-export_dynamic -Wl,-headerpad_max_install_names
 HOST_RPATH        = -Wl,-rpath,@loader_path/runtime \
 	-Wl,-rpath,@loader_path/lib -Wl,-rpath,@loader_path/../Resources/runtime \
 	-Wl,-rpath,@loader_path/../Resources/lib \
-	-Wl,-rpath,@loader_path/.deps/lib -Wl,-rpath,$(MAC_OPENSSL)/lib
+	-Wl,-rpath,@loader_path/.deps/lib
 HOST_TEST_RPATH   = -Wl,-rpath,@loader_path/../.deps/lib
 LUNARIA_LIBDIRS   = -L.
 
@@ -191,7 +201,7 @@ HOST_CPPFLAGS     = $(shell pkg-config --cflags glfw3 wayland-client) -I$(LUNA_W
 HOST_GL_LIBS      = -lEGL -lGLESv2
 HOST_Z_LIBS       = -lz
 HOST_WINDOW_LIBS  = $(shell pkg-config --libs glfw3 wayland-client)
-HOST_CRYPTO_LIBS  = -lssl -lcrypto
+HOST_CRYPTO_LIBS  = $(LUNA_TLS_LIB)
 HOST_CHARSET_LIBS     =
 HOST_DL_LIBS      = -ldl
 HOST_SYSTEM_DL_LIBS = -ldl
@@ -264,7 +274,7 @@ CPPFLAGS += -D_WIN32_WINNT=0x0A00 -DWINVER=0x0A00
 # Unicode data is compiled in; Windows supplies timezone and code-page APIs.
 HOST_CHARSET_LIBS =
 WINDOWS_ENTRY_FLAGS = -municode
-HOST_NATIVE_LIBS = -lonecore -lws2_32 -ladvapi32 -lpsapi -lwinmm -lntdll -lgdi32 -liphlpapi -lregex
+HOST_NATIVE_LIBS = -lonecore -lws2_32 -ladvapi32 -lpsapi -lwinmm -lntdll -lgdi32 -liphlpapi -lregex -lbcrypt
 WINDOWS_CMAKE_GENERATOR ?= Ninja
 # FMT_CONSTEVAL=: bundled fmt 10.x fails Clang 20+ consteval checks (same as Darwin).
 DYNARMIC_CMAKE_FLAGS += -G "$(WINDOWS_CMAKE_GENERATOR)" \
@@ -281,7 +291,14 @@ else
 LUNARIA_BIN = lunaria
 endif
 
-CPPFLAGS += $(HOST_CPPFLAGS)
+CPPFLAGS += $(HOST_CPPFLAGS) -I$(LUNA_TLS_DIR)/luna_ossl
+
+$(BUILD_DIR)/tls/%.o: $(LUNA_TLS_DIR)/%.c $(LUNA_TLS_HDR)
+	@mkdir -p $(@D)
+	$(CC) $(LUNA_TLS_CFLAGS) $(WINDOWS_CRT_FLAGS) -c $< -o $@
+$(LUNA_TLS_LIB): $(LUNA_TLS_OBJ)
+	$(RM) $@
+	$(AR) rcs $@ $(LUNA_TLS_OBJ)
 
 bins = $(LUNARIA_BIN)
 libs = runtime/libpthread.so runtime/libdl.so runtime/libc.so runtime/libandroid.so \
@@ -729,14 +746,14 @@ opensles-queue-test: lunaria $(BUILD_DIR)/opensles64/libmain.so $(BUILD_DIR)/nat
 	@rg -q 'RESULT PASS' .slqueuetest.out && ! rg -q 'slqueuetest.*FAIL|NoExecuteFault' .slqueuetest.out
 
 $(BUILD_DIR)/linker64.o: | $(BUILD_DIR)
-$(BUILD_DIR)/linker64.o: src/linker64.c src/linker64.h
+$(BUILD_DIR)/linker64.o: src/linker64.c src/luna_vm.h src/jvm/jvm.h src/jvm/jni.h src/linker64.h
 	$(CC) -std=c11 $(OPTFLAGS) -fPIC $(CPPFLAGS) -D_GNU_SOURCE -c src/linker64.c -o $@
 
 # arm.o: code common to the ARM32 and ARM64 execution paths, C11.  Currently
 # the ARM execution lock; anything else neither path owns alone belongs here
 # rather than in a file of its own.
 $(BUILD_DIR)/arm.o: | $(BUILD_DIR)
-$(BUILD_DIR)/arm.o: src/arm.c src/arm.h src/lunaria_os.h
+$(BUILD_DIR)/arm.o: src/arm.c src/luna_vm.h src/jvm/jvm.h src/jvm/jni.h src/arm.h src/lunaria_os.h
 	$(CC) $(CFLAGS) $(CPPFLAGS) -D_GNU_SOURCE -c src/arm.c -o $@
 
 # Standalone C11 check of the table read by concurrent JIT translators.
@@ -908,7 +925,7 @@ $(BUILD_DIR)/ios_objc.o: src/ios_objc.c src/ios_objc.h | $(BUILD_DIR)
 IOS_PLIST_COMPAT_FLAGS = $(shell printf '%s\n' '#include <plist/plist.h>' 'void probe(void) { (void)plist_mem_free; (void)plist_read_from_file; }' | $(CC) $(CFLAGS) $(CPPFLAGS) $(IOS_CPPFLAGS) -x c -fsyntax-only - >/dev/null 2>&1 || echo -DLUNARIA_LEGACY_PLIST)
 IOS_PLIST_DATE_FLAGS = $(shell printf '%s\n' '#include <plist/plist.h>' 'void probe(void) { (void)plist_new_unix_date; (void)plist_get_unix_date_val; }' | $(CC) $(CFLAGS) $(CPPFLAGS) $(IOS_CPPFLAGS) -x c -fsyntax-only - >/dev/null 2>&1 || echo -DLUNARIA_LEGACY_PLIST_DATE)
 
-$(BUILD_DIR)/ios_foundation.o: src/ios_foundation.c src/ios_host.h src/lunaria_os.h src/ios_objc.h | $(BUILD_DIR)
+$(BUILD_DIR)/ios_foundation.o: src/ios_foundation.c src/luna_unicode.h src/ios_host.h src/lunaria_os.h src/ios_objc.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(CPPFLAGS) $(IOS_PLIST_DATE_FLAGS) $(IOS_PLIST_COMPAT_FLAGS) $(IOS_CPPFLAGS) -c $< -o $@
 $(BUILD_DIR)/ios_audio.o: src/ios_audio.c src/ios_host.h src/thirdparty/cats_mpeg_audio.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(CPPFLAGS) -c $< -o $@
@@ -1085,7 +1102,7 @@ apk-signers-test: $(BUILD_DIR)/test_apk_signers
 	$(BUILD_DIR)/test_apk_signers
 
 $(BUILD_DIR)/test_apk_signers: test/apk_signers_test.c test/apk_signers_fixture.h src/dvm/apk_signers.c src/dvm/dvm.h src/lunaria_os.h src/lunaria_file.c src/lunaria_file.h | $(BUILD_DIR)
-	$(CC) -std=c11 -D_GNU_SOURCE -O1 -g -Wall -Wextra -Isrc $(DVM_TEST_SAN) \
+	$(CC) $(LUNA_TLS_INC) -std=c11 -D_GNU_SOURCE -O1 -g -Wall -Wextra -Isrc $(DVM_TEST_SAN) \
 	    test/apk_signers_test.c src/dvm/apk_signers.c src/lunaria_file.c $(HOST_CRYPTO_LIBS) -lpthread -lz -o $@
 .PHONY: dex-reader-test
 dex-reader-test: $(BUILD_DIR)/test_dex_reader test/dvm_test.dex
@@ -1292,7 +1309,7 @@ overlay-image-source-test: $(BUILD_DIR)/overlay_image_source_test
 	$(BUILD_DIR)/overlay_image_source_test
 
 test/test_http_chunked: test/http_chunked_test.c src/dvm/dvm_net.c src/dvm/dvm_net.h src/lunaria_os.h $(BUILD_DIR)/luna_host.o
-	$(CC) -std=c11 -O2 -g -Wall -Wextra -D_GNU_SOURCE -Isrc \
+	$(CC) $(LUNA_TLS_INC) -std=c11 -O2 -g -Wall -Wextra -D_GNU_SOURCE -Isrc \
 	    test/http_chunked_test.c src/dvm/dvm_net.c $(BUILD_DIR)/luna_host.o \
 	    $(HOST_GL_LIBS) $(HOST_CRYPTO_LIBS) -lpthread -o $@
 
@@ -1300,10 +1317,10 @@ http-chunked-test: test/test_http_chunked
 	./test/test_http_chunked
 
 .PHONY: tls-socket-test
-test/test_tls_socket: test/tls_socket_test.c src/dvm/dvm_net.c src/dvm/dvm_net.h src/lunaria_os.h $(LUNA_OS_OBJ)
+test/test_tls_socket: test/tls_socket_test.c src/dvm/dvm_net.c src/dvm/dvm_net.h src/lunaria_os.h $(LUNA_OS_OBJ) $(BUILD_DIR)/luna_host.o
 	$(CC) -std=c11 -O1 -g -Wall -Wextra -D_GNU_SOURCE $(CPPFLAGS) -Isrc \
-	    -fsanitize=address,undefined test/tls_socket_test.c src/dvm/dvm_net.c $(LUNA_OS_OBJ) \
-	    $(HOST_WINDOW_LIBS) $(HOST_AUDIO_LIBS) $(HOST_CRYPTO_LIBS) -lpthread -o $@
+	    -fsanitize=address,undefined test/tls_socket_test.c src/dvm/dvm_net.c $(LUNA_OS_OBJ) $(BUILD_DIR)/luna_host.o \
+	    $(HOST_WINDOW_LIBS) $(HOST_AUDIO_LIBS) $(HOST_GL_LIBS) $(HOST_CRYPTO_LIBS) -lpthread -o $@
 
 tls-socket-test: test/test_tls_socket
 	./test/test_tls_socket
@@ -2664,7 +2681,7 @@ ios-format-test: test/ios_format_test.c src/ios_host.c src/ios_host.h src/ios_ob
 	$(BUILD_DIR)/ios_format_test
 
 .PHONY: ios-string-test
-ios-string-test: test/ios_string_test.c src/ios_foundation.c src/ios_host.h src/ios_objc.h src/lunaria_os.h | $(BUILD_DIR)
+ios-string-test: test/ios_string_test.c src/ios_foundation.c src/luna_unicode.h src/ios_host.h src/ios_objc.h src/lunaria_os.h | $(BUILD_DIR)
 	$(CC) -std=c11 $(OPTFLAGS) -ffunction-sections -fdata-sections -Isrc $(IOS_PLIST_DATE_FLAGS) $(IOS_PLIST_COMPAT_FLAGS) $(IOS_CPPFLAGS) $< $(UNITY_TEST_GC) $(IOS_LIBS) -o $(BUILD_DIR)/ios_string_test
 	$(BUILD_DIR)/ios_string_test 32
 	$(BUILD_DIR)/ios_string_test 64
@@ -2852,7 +2869,7 @@ host-pattern-test: $(HOST_PATTERN_TEST)
 	$(HOST_PATTERN_TEST)
 .PHONY: host-pattern-test
 
-$(BUILD_DIR)/apk.o: src/apk.c src/lunaria_file.h src/luna_boot.h src/lunaria_os.h src/dvm/dvm_lib.h | $(BUILD_DIR)
+$(BUILD_DIR)/apk.o: src/apk.c src/luna_vm.h src/jvm/jvm.h src/jvm/jni.h src/lunaria_file.h src/luna_boot.h src/lunaria_os.h src/dvm/dvm_lib.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(CPPFLAGS) -D_GNU_SOURCE -c $< -o $@
 
 .PHONY: unicode-test apk-launcher-test
@@ -3404,6 +3421,7 @@ process-ipc-test: $(BUILD_DIR)/process_ipc_test
 .PHONY: remote-activity-test
 remote-activity-test: lunaria
 	xvfb-run -a python3 test/remote_activity_test.py ./lunaria
+	xvfb-run -a python3 test/remote_activity_test.py ./lunaria --exit-caller
 
 $(BUILD_DIR)/provider_plan_test: test/provider_plan_test.c src/jvm/jvm.h src/jvm/packages.c | $(BUILD_DIR)
 	$(CC) -std=c11 -D_GNU_SOURCE -g -O1 -Wall -Wextra $(DVM_TEST_SAN) -ffunction-sections -fdata-sections -Isrc $< src/jvm/packages.c -Wl,--gc-sections -o $@
@@ -3886,11 +3904,10 @@ endif
 # GLFW window) so the package carries nothing it does not need.  A failure
 # here is reported and the package is made without it.  On macOS its EGL is
 # ANGLE's from .deps/ (paths made absolute: it builds in its own directory)
-# and OpenSSL is the one the emulator links.
+# and TLS is the luna_ossl library the emulator links.
 ifeq ($(LUNA_OS_NAME),Darwin)
 LB_DIST_VARS = LB_GL_LIBS="$(abspath $(MAC_DEPS)/lib/libEGL.dylib) $(abspath $(MAC_DEPS)/lib/libGLESv2.dylib)" \
-	LB_CPPFLAGS="-DEGL_NO_PLATFORM_SPECIFIC_TYPES -I$(abspath $(MAC_DEPS)/linux-abi) -I$(abspath $(MAC_DEPS)/khronos/include) -I$(MAC_OPENSSL)/include" \
-	LB_SSL_LIBS="-L$(MAC_OPENSSL)/lib -lssl -lcrypto"
+	LB_CPPFLAGS="-DEGL_NO_PLATFORM_SPECIFIC_TYPES -I$(abspath $(MAC_DEPS)/linux-abi) -I$(abspath $(MAC_DEPS)/khronos/include) -I$(abspath $(LUNA_TLS_DIR)/luna_ossl)"
 else
 LB_DIST_VARS =
 endif
@@ -3903,7 +3920,7 @@ ifeq ($(DIST_OS),windows)
 	@echo "dist-luna-browser: skipped (luna-browser has no Windows port)"
 else ifeq ($(MACOS_CROSS),1)
 	$(MAKE) -C luna-browser -B LB_WINDOW=0 LUNA_UI=$(abspath $(LUNA_UI_DIR)) \
-	    CFLAGS="$(DIST_OPTFLAGS) -std=c11 -D_GNU_SOURCE -DEGL_NO_PLATFORM_SPECIFIC_TYPES -I$(MAC_DEPS)/linux-abi -I$(MAC_DEPS)/khronos/include -I$(MAC_OPENSSL)/include" LDFLAGS="-Wl,-S -Wl,-headerpad_max_install_names" $(LB_DIST_VARS)
+	    CFLAGS="$(DIST_OPTFLAGS) -std=c11 -D_GNU_SOURCE -DEGL_NO_PLATFORM_SPECIFIC_TYPES -I$(MAC_DEPS)/linux-abi -I$(MAC_DEPS)/khronos/include -I$(abspath $(LUNA_TLS_DIR)/luna_ossl)" LDFLAGS="-Wl,-S -Wl,-headerpad_max_install_names" $(LB_DIST_VARS)
 else
 	-$(MAKE) -C luna-browser -B LB_WINDOW=0 LUNA_UI=$(abspath $(LUNA_UI_DIR)) \
 	    OPT="$(DIST_OPTFLAGS)" $(LB_DIST_VARS)
@@ -4206,3 +4223,12 @@ guest-inotify-test: lunaria $(BUILD_DIR)/guest-inotify32.so $(BUILD_DIR)/guest-i
 vorbis-test: test/vorbis_test.c src/thirdparty/cats_vorbis.h | $(BUILD_DIR)
 	$(CC) -std=c11 $(OPTFLAGS) $(CPPFLAGS) -D_GNU_SOURCE $< -lm -o $(BUILD_DIR)/vorbis_test
 	$(BUILD_DIR)/vorbis_test
+
+# Everything that links $(HOST_CRYPTO_LIBS) needs the archive built first.
+LUNA_TLS_USERS = runtime/libjvm.so $(LUNARIA_BIN) $(BUILD_DIR)/test_apk_signers test/test_dvm test/test_boot_card \
+	test/test_http_chunked test/test_tls_socket $(BUILD_DIR)/test_network_switch $(DES_CBC_TEST) \
+	$(BUILD_DIR)/test_http_transport $(BUILD_DIR)/test_certs_cache
+$(LUNA_TLS_USERS): $(LUNA_TLS_LIB)
+
+# Objects that include <openssl/...> now include luna_ossl's headers.
+$(BUILD_DIR)/arm_exec.o $(BUILD_DIR)/ios_macho.o $(BUILD_DIR)/luna_certs.o $(JVM_INPUTS): $(LUNA_TLS_HDR)

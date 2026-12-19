@@ -318,32 +318,41 @@ const char *dex_proto_return(struct dex_file *d, uint32_t proto_idx)
   return dex_type(d, dex_u32_at(d, d->proto_ids_off + (size_t)proto_idx * 12u + 4u));
 }
 
-int dex_proto_params(struct dex_file *d, uint32_t proto_idx,
-                     const char **out, int max)
+static int proto_parameters(const struct dex_file *d, uint32_t proto, size_t *ids)
 {
-  if (proto_idx >= d->proto_ids_size) return -1;
-  uint32_t off = dex_u32_at(d, d->proto_ids_off + (size_t)proto_idx * 12u + 8u);
+  if (proto >= d->proto_ids_size) return -1;
+  size_t off = dex_u32_at(d, d->proto_ids_off + (size_t)proto * 12u + 8u);
   if (!off) return 0;
-  if (off + 4 > d->len) return -1;
+  if (off > d->len || d->len - off < 4) return -1;
   uint32_t n = dex_u32_at(d, off);
-  if (off + 4u + (uint64_t)n * 2u > d->len) return -1;
-  for (uint32_t i = 0; i < n && (int)i < max; ++i)
-    out[i] = dex_type(d, dex_u16_at(d, off + 4u + (size_t)i * 2u));
+  *ids = off + 4;
+  if (n > INT_MAX || n > (d->len - *ids) / 2) return -1;
   return (int)n;
 }
 
-/* Resolve parameter types once for both caller-provided and owned strings. */
+int dex_proto_params(struct dex_file *d, uint32_t proto, const char **out, int max)
+{
+  size_t ids;
+  int n = proto_parameters(d, proto, &ids);
+  for (int i = 0; i < n && i < max; ++i)
+    out[i] = dex_type(d, dex_u16_at(d, ids + (size_t)i * 2));
+  return n;
+}
+
 static char *build_signature(struct dex_file *d, uint32_t proto, char *buf, size_t capacity)
 {
-  const char *params[256];
-  int n = dex_proto_params(d, proto, params, 256);
+  size_t ids;
+  int n = proto_parameters(d, proto, &ids);
   if (n < 0 || n > 256) return NULL;
   const char *ret = dex_proto_return(d, proto);
   if (!ret) return NULL;
-  size_t size = strlen(ret) + 3; /* parentheses and terminator */
+  size_t ret_size = strlen(ret) + 1;
+  size_t size = ret_size + 2;
+  const char *args[n ? n : 1];
   for (int i = 0; i < n; ++i) {
-    if (!params[i]) return NULL;
-    size_t len = strlen(params[i]);
+    args[i] = dex_type(d, dex_u16_at(d, ids + (size_t)i * 2));
+    if (!args[i]) return NULL;
+    size_t len = strlen(args[i]);
     if (len > SIZE_MAX - size) return NULL;
     size += len;
   }
@@ -352,12 +361,12 @@ static char *build_signature(struct dex_file *d, uint32_t proto, char *buf, size
   char *p = buf;
   *p++ = '(';
   for (int i = 0; i < n; ++i) {
-    size_t len = strlen(params[i]);
-    memcpy(p, params[i], len);
-    p += len;
+    size_t l = strlen(args[i]);
+    memcpy(p, args[i], l);
+    p += l;
   }
   *p++ = ')';
-  strcpy(p, ret);
+  memcpy(p, ret, ret_size);
   return buf;
 }
 
@@ -377,32 +386,42 @@ static const char *dex_class_desc(struct dex_file *d, uint32_t i)
   return dex_type(d, dex_u32_at(d, d->class_defs_off + (size_t)i * 32u));
 }
 
+static void dex_index_classes(struct dex_file *d)
+{
+  uint32_t n = d->class_defs_size;
+  uint32_t cap = 4;
+  while (cap <= (uint64_t)n + n / 2u) {
+    if (cap > UINT32_MAX / 2u) return;
+    cap <<= 1;
+  }
+  uint32_t *slots = calloc(cap, sizeof *slots);
+  if (!slots) return;
+
+  /* Since n < cap, the bits above the index can filter hash collisions. */
+  uint32_t mask = cap - 1u;
+  for (uint32_t i = 0; i < n; ++i) {
+    const char *name = dex_class_desc(d, i);
+    if (!name) continue;
+    uint32_t hash = dvm_str_hash(name), k = hash & mask;
+    while (slots[k]) k = (k + 1u) & mask;
+    slots[k] = (hash & ~mask) | (i + 1u);
+  }
+  d->cls_hash = slots;
+  d->cls_hash_cap = cap;
+}
+
 int dex_find_class(struct dex_file *d, const char *descriptor)
 {
-  if (!descriptor) return -1;
-  if (!d->cls_hash && d->class_defs_size) {
-    uint32_t cap = 64;
-    while (cap < d->class_defs_size * 2u) cap <<= 1;
-    uint32_t *h = calloc(cap, sizeof *h);
-    if (h) {
-      for (uint32_t i = 0; i < d->class_defs_size; ++i) {
-        const char *t = dex_class_desc(d, i);
-        if (!t) continue;
-        uint32_t m = cap - 1u, k = dvm_str_hash(t) & m;
-        while (h[k]) k = (k + 1u) & m;
-        h[k] = i + 1u;
-      }
-      d->cls_hash = h;
-      d->cls_hash_cap = cap;
-    }
-  }
+  if (!descriptor || !d->class_defs_size) return -1;
+  if (!d->cls_hash) dex_index_classes(d);
   if (d->cls_hash) {
-    uint32_t m = d->cls_hash_cap - 1u, k = dvm_str_hash(descriptor) & m;
-    while (d->cls_hash[k]) {
-      uint32_t i = d->cls_hash[k] - 1u;
+    uint32_t mask = d->cls_hash_cap - 1u, hash = dvm_str_hash(descriptor);
+    for (uint32_t k = hash & mask; d->cls_hash[k]; k = (k + 1u) & mask) {
+      uint32_t slot = d->cls_hash[k];
+      if ((slot ^ hash) & ~mask) continue;
+      uint32_t i = (slot & mask) - 1u;
       const char *t = dex_class_desc(d, i);
       if (t && !strcmp(t, descriptor)) return (int)i;
-      k = (k + 1u) & m;
     }
     return -1;
   }

@@ -130,15 +130,12 @@ void lunaria_cdp_close(struct lunaria_cdp *cdp)
 static const char *json_string_end(const char *p)
 {
   if (*p++ != '"') return NULL;
-  while (*p) {
-    if (*p == '\\') {
-      if (!p[1]) return NULL;
-      p += 2;
-    } else if (*p++ == '"') {
-      return p;
-    }
+  for (;;) {
+    p += strcspn(p, "\"\\");
+    if (*p == '"') return p + 1;
+    if (!*p || !p[1]) return NULL;
+    p += 2; /* Skip the escaped byte. */
   }
-  return NULL;
 }
 
 static const char *json_field(const char *json, const char *key)
@@ -396,21 +393,19 @@ static const unsigned char base64_value[256] = {
   ['+'] = 63, ['/'] = 64
 };
 
-unsigned char *lunaria_cdp_json_image(const char *json, size_t *length)
+size_t lunaria_cdp_decode_image(char *json)
 {
-  if (length) *length = 0;
   const char *p = json_field(json, "data");
-  if (!p || !length || *p++ != '"') return NULL;
+  if (!p || *p++ != '"') return 0;
   const char *end = strchr(p, '"');
-  if (!end) return NULL;
+  if (!end) return 0;
   const size_t encoded = (size_t)(end - p);
-  if (encoded < 4 || encoded % 4 || encoded / 4 > SIZE_MAX / 3)
-    return NULL;
+  if (encoded < 4 || encoded % 4)
+    return 0;
   const unsigned char *src = (const unsigned char *)p;
   size_t padding = end[-1] == '=' ? 1 + (end[-2] == '=') : 0;
-  size_t capacity = encoded / 4 * 3;
-  unsigned char *out = malloc(capacity);
-  if (!out) return NULL;
+  /* Each quartet is fully read before writing its three decoded bytes. */
+  unsigned char *out = (unsigned char *)json;
   size_t used = 0;
   for (size_t i = 0; i < encoded; i += 4) {
     unsigned a = base64_value[src[i]] - 1u;
@@ -423,17 +418,13 @@ unsigned char *lunaria_cdp_json_image(const char *json, size_t *length)
         d = 0;
         if (padding == 2) c = 0;
       }
-      if ((a | b | c | d) > 63) {
-        free(out);
-        return NULL;
-      }
+      if ((a | b | c | d) > 63) return 0;
     }
     out[used++] = (unsigned char)((a << 2) | (b >> 4));
     out[used++] = (unsigned char)((b << 4) | (c >> 2));
     out[used++] = (unsigned char)((c << 6) | d);
   }
-  *length = used - padding;
-  return out;
+  return used - padding;
 }
 
 static char *wait_reply(struct lunaria_cdp_page *page, unsigned id)

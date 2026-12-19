@@ -1,5 +1,5 @@
 # Sourced by dist-cross-macos.sh. Install missing host tools and cache the
-# target SDK, signer and static OpenSSL separately from native dependencies.
+# target SDK and signer separately from native dependencies.
 # Target CPU of the Mach-O we build: arm64 (Apple Silicon) or x86_64 (Intel Mac).
 target_arch=${MAC_TARGET_ARCH:-arm64}
 case $target_arch in arm64|x86_64) ;; *) fail "unsupported MAC_TARGET_ARCH=$target_arch (arm64|x86_64)";; esac
@@ -161,28 +161,6 @@ if ! command -v rcodesign >/dev/null; then
     mv "$tmp/rcodesign.new" "$host_bin/rcodesign"
 fi
 
-if [[ -z ${MAC_OPENSSL:-} ]]; then
-    version=3.5.6
-    MAC_OPENSSL="$cache/openssl-$version"
-    if [[ ! -s "$MAC_OPENSSL/lib/libssl.a" ]]; then
-        perl -MFindBin -MFile::Compare -MIPC::Cmd -MPod::Html -e 1 2>/dev/null ||
-            install_host_packages perl "perl perl-FindBin perl-File-Compare perl-IPC-Cmd perl-Pod-Html"
-        archive="openssl-$version.tar.gz"
-        base="https://github.com/openssl/openssl/releases/download/openssl-$version"
-        download "$base/$archive" "$tmp/$archive"
-        echo "deae7c80cba99c4b4f940ecadb3c3338b13cb77418409238e57d7f31f2a3b736  $tmp/$archive" | sha256sum -c -
-        tar --no-same-owner -xzf "$tmp/$archive" -C "$tmp"
-        (
-            cd "$tmp/openssl-$version"
-            export CC=${MAC_CC:-oa64-clang} AR=${MAC_AR:-llvm-ar}
-            export RANLIB=${MAC_RANLIB:-llvm-ranlib} MACOSX_DEPLOYMENT_TARGET=13.0
-            ./Configure darwin64-$target_arch-cc no-shared no-tests no-module --prefix="$MAC_OPENSSL" --libdir=lib
-            make -j"${JOBS:-4}" build_libs
-            make install_dev DESTDIR="$tmp/stage"
-        )
-        mv "$tmp/stage$MAC_OPENSSL" "$MAC_OPENSSL"
-    fi
-fi
 # dynarmic generates its macOS exception server with Apple's `mig`, which does
 # not exist on Linux. Build migcom from Apple's open-source bootstrap_cmds and
 # install a `mig` wrapper that preprocesses with the target SDK.

@@ -3,7 +3,7 @@
 #   make                 the browser: a window when GLFW is installed, plus the
 #                        headless modes (CDP pipe, --screenshot, --dump-dom)
 #   make LB_WINDOW=0     headless only
-#   make LB_NO_TLS=1     without OpenSSL (no https)
+#   make LB_NO_TLS=1     without TLS (no https)
 #   make LB_NO_ZLIB=1    without zlib (no gzip/deflate bodies)
 #   make test            headless self-tests
 
@@ -44,7 +44,15 @@ endif
 ifeq ($(LB_NO_TLS),1)
 CFLAGS   += -DLB_NO_TLS
 else
-LB_SSL_LIBS ?= $(shell pkg-config --libs openssl 2>/dev/null || echo -lssl -lcrypto)
+# TLS is luna_ossl on Mbed TLS (../src/thirdparty), built here unless LB_SSL_LIBS names an archive.
+LB_TLS_DIR  ?= ../src/thirdparty
+CFLAGS   += -I$(LB_TLS_DIR)/luna_ossl
+LB_TLS_CSRC := $(wildcard $(LB_TLS_DIR)/mbedtls/library/*.c) $(wildcard $(LB_TLS_DIR)/luna_ossl/lo_*.c)
+LB_TLS_OBJ  := $(patsubst $(LB_TLS_DIR)/%.c,build/tls/%.o,$(LB_TLS_CSRC))
+ifndef LB_SSL_LIBS
+LB_SSL_LIBS := build/libluna_tls.a
+LB_TLS_DEP  := build/libluna_tls.a
+endif
 LIBS     += $(LB_SSL_LIBS)
 endif
 
@@ -84,8 +92,16 @@ build/run_cat.png.h: run_cat.png
 build/luna-browser.o: luna-browser.c build/luna-browser.js.h build/run_cat.png.h $(wildcard $(LUNA_UI)/*.h)
 	$(CC) $(CFLAGS) $(WARN) -Ibuild -I$(QJS) -I../src -I$(LUNA_UI) -c $< -o $@
 
-luna-browser: build/luna-browser.o $(QJS_OBJ)
-	$(CC) $(CFLAGS) $(LDFLAGS) $^ -o $@ $(LIBS)
+build/tls/%.o: $(LB_TLS_DIR)/%.c $(wildcard $(LB_TLS_DIR)/luna_ossl/*.h)
+	@mkdir -p $(dir $@)
+	$(CC) $(OPT) -std=gnu11 -fPIC -ffunction-sections -fdata-sections -w -I$(LB_TLS_DIR)/mbedtls/include -I$(LB_TLS_DIR)/mbedtls/library -I$(LB_TLS_DIR)/luna_ossl -c $< -o $@
+
+build/libluna_tls.a: $(LB_TLS_OBJ)
+	$(RM) $@
+	$(AR) rcs $@ $^
+
+luna-browser: build/luna-browser.o $(QJS_OBJ) $(LB_TLS_DEP)
+	$(CC) $(CFLAGS) $(LDFLAGS) build/luna-browser.o $(QJS_OBJ) -o $@ $(LIBS)
 
 test: mutation-observer-test xhr-lifecycle-test form-navigation-test page-resources-test page-loading-test script-dom-test http-framing-test document-layout-test css-robust-test text-edit-test image-loading-test
 

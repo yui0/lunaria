@@ -30,6 +30,7 @@
 #include <sys/time.h>
 
 #include "ios_host.h"
+#include "luna_unicode.h"
 #include "ios_objc.h"
 
 
@@ -138,6 +139,11 @@ static struct str_view str_view_of(ios_va s)
     return (struct str_view){.bytes = data};
 }
 
+static inline uint16_t str_unit(struct str_view v, size_t i)
+{
+    return v.units ? v.units[i] : v.bytes[i];
+}
+
 struct str_reader {
     struct str_view view;
     size_t index, length;
@@ -179,7 +185,7 @@ static size_t str_encode_utf8(ios_va s, char *out, size_t capacity)
     size_t used = 0;
     while (reader.index < reader.length) {
         size_t i = reader.index++;
-        uint32_t c = reader.view.units ? reader.view.units[i] : reader.view.bytes[i];
+        uint32_t c = str_unit(reader.view, i);
         if (c < 0x80) {
             if (used == capacity) break;
             out[used++] = (char)c;
@@ -217,13 +223,18 @@ static size_t str_utf8_length(ios_va s)
     return bytes;
 }
 
-char *ns_utf8(ios_va s)
+/* Use caller storage for short-lived UTF-8, or return an owned string. */
+static char *str_utf8_buffer(ios_va s, char *local, size_t capacity)
 {
-    if (!s) return strdup("(null)");
-    size_t n = str_utf8_length(s);
-    char *out = malloc(n + 1);
+    size_t n = s ? str_utf8_length(s) : sizeof "(null)" - 1;
+    char *out = n < capacity ? local : malloc(n + 1);
     if (out) out[str_encode_utf8(s, out, n)] = 0;
     return out;
+}
+
+char *ns_utf8(ios_va s)
+{
+    return str_utf8_buffer(s, NULL, 0);
 }
 
 /* NSString ranges count UTF-16 units. Constant strings may store Latin-1. */
@@ -307,19 +318,6 @@ static size_t str_decode_utf8(const uint8_t *src, size_t len, uint16_t *out, siz
     return n;
 }
 
-static size_t ascii_prefix(const uint8_t *src, size_t len)
-{
-    size_t i = 0;
-    while (len - i >= sizeof(uint64_t)) {
-        uint64_t word;
-        memcpy(&word, src + i, sizeof word);
-        if (word & UINT64_C(0x8080808080808080)) break;
-        i += sizeof word;
-    }
-    while (i < len && src[i] < 128) ++i;
-    return i;
-}
-
 static int str_write_utf8(ios_va s, ios_va prefix, const char *u, size_t len)
 {
     if (!s || len > SIZE_MAX / 2) return 0;
@@ -342,7 +340,7 @@ static int str_write_utf8(ios_va s, ios_va prefix, const char *u, size_t len)
             if (!copy) return 0;
             src = memcpy(copy, src, len);
         }
-        size_t ascii = ascii_prefix(src, len);
+        size_t ascii = luna_ascii_prefix(src, len);
         n = ascii + str_decoded_length(src + ascii, len - ascii);
         out = str_reserve(s, prefix, n);
         if (out) {
@@ -423,9 +421,9 @@ static ios_va str_next(ios_va s, ios_va len, ios_va start, ios_va key, ios_va n)
 {
     if (!n || n > len || start > len - n) return len;
     struct str_view a = str_view_of(s), b = str_view_of(key);
-    uint16_t first = b.units ? b.units[0] : b.bytes[0];
+    uint16_t first = str_unit(b, 0);
     for (ios_va i = start; i <= len - n; ++i) {
-        if ((a.units ? a.units[i] : a.bytes[i]) != first || !str_matches(a, i, b, n)) continue;
+        if (str_unit(a, i) != first || !str_matches(a, i, b, n)) continue;
         if (a.units && ((i && inside_pair(a.units, i)) ||
                         (i + n < len && inside_pair(a.units, i + n)))) continue;
         return i;
@@ -494,9 +492,10 @@ static int describe(ios_va obj, char *buf, size_t cap)
 {
     if (!obj) return snprintf(buf, cap, "(null)");
     if (is_string(obj)) {
-        char *u = ns_utf8(obj);
-        int n = snprintf(buf, cap, "%s", u);
-        free(u);
+        char local[128];
+        char *u = str_utf8_buffer(obj, local, sizeof local);
+        int n = u ? snprintf(buf, cap, "%s", u) : -1;
+        if (u != local) free(u);
         return n;
     }
     if (is_number(obj)) {
@@ -801,30 +800,67 @@ static void s_stringWithUTF8(ios_reg *r)
     r[0] = ios_objc_autorelease(str_new(u, strlen(u), r[0] == ios_objc_class("NSMutableString") ? cls_mstring : cls_string));
 }
 static void s_string(ios_reg *r) { r[0] = ios_objc_autorelease(str_new("", 0, r[0])); }
-static void s_format_into(ios_va self, ios_va prefix, const ios_reg *r)
+/* Foundation limits formatted output to 65535 bytes. Only messages over 255 bytes
+ * need heap storage. Both formatters restart from the original guest args. */
+struct formatted_text {
+    char local[256];
+    char *text;
+    size_t length;
+};
+
+static void format_release(struct formatted_text *out)
 {
-    char *fmt = ns_utf8(r[2]);
-    char *buf = malloc(65536);
-    if (buf) {
-        int n = ios_host_format(buf, 65536, fmt, r, 3);
-        if (n >= 0) str_write_utf8(self, prefix, buf, n < 65536 ? (size_t)n : 65535);
-        free(buf);
+    if (out->text != out->local) free(out->text);
+}
+
+static bool foundation_format(struct formatted_text *out, const ios_reg *r, unsigned index, bool list)
+{
+    char local[128];
+    char *fmt = str_utf8_buffer(r[index], local, sizeof local);
+    if (!fmt) return false;
+    size_t cap = sizeof out->local;
+    out->text = out->local;
+    int n;
+    for (;;) {
+        n = list ? ios_host_vformat(out->text, cap, fmt, r[index + 1])
+                 : ios_host_format(out->text, cap, fmt, r, index + 1);
+        if (n < 0 || (size_t)n < cap || out->text != out->local) break;
+        cap = n < 65536 ? (size_t)n + 1 : 65536;
+        out->text = malloc(cap);
+        if (!out->text) break;
     }
-    free(fmt);
+    if (fmt != local) free(fmt);
+    if (!out->text) return false;
+    if (n < 0) {
+        format_release(out);
+        return false;
+    }
+    out->length = (size_t)n < cap ? (size_t)n : cap - 1;
+    return true;
+}
+
+static void s_format_into(ios_va self, ios_va prefix, const ios_reg *r, bool list)
+{
+    struct formatted_text out;
+    if (!foundation_format(&out, r, 2, list)) return;
+    str_write_utf8(self, prefix, out.text, out.length);
+    format_release(&out);
 }
 static void s_stringWithFormat(ios_reg *r)
 {
     ios_va s = ios_objc_new_object(r[0], 0);
-    s_format_into(s, 0, r);
+    s_format_into(s, 0, r, false);
     r[0] = ios_objc_autorelease(s);
 }
 /* There is no unwinder behind an Objective-C exception, so +raise:format: reports the reason and ends the run. */
 static void exception_raise_format(ios_reg *r)
 {
-    char *name = ns_utf8(r[2]), *fmt = ns_utf8(r[3]), *buf = malloc(65536);
-    ios_host_format(buf, 65536, fmt, r, 4);
-    fprintf(stderr, "[ios] *** NSException %s: %s (lr=%#llx)\n", name, buf, (unsigned long long)r[14]);
-    free(name); free(fmt); free(buf);
+    struct formatted_text out;
+    bool formatted = foundation_format(&out, r, 3, false);
+    char *name = ns_utf8(r[2]);
+    fprintf(stderr, "[ios] *** NSException %s: %s (lr=%#llx)\n", name ? name : "", formatted ? out.text : "", (unsigned long long)r[14]);
+    free(name);
+    if (formatted) format_release(&out);
     ios_host_jump(0xffffffffu);
 }
 /* Compiler-made constant literals (iOS 14+): the object lives in the app's data and has no host header, so every
@@ -898,7 +934,7 @@ static ios_va scan_nonspace(ios_va s, ios_va i, ios_va n)
     if (i >= n) return i;
     struct str_view v = str_view_of(s);
     while (i < n) {
-        uint16_t c = v.units ? v.units[i] : v.bytes[i];
+        uint16_t c = str_unit(v, i);
         if (c != ' ' && (c < 9 || c > 13)) break;
         ++i;
     }
@@ -955,11 +991,11 @@ static void scan_number(ios_reg *r, int width, int is_double)
     char buf[64];
     if (i >= n) { r[0] = 0; return; }
     struct str_view v = str_view_of(s);
-    uint16_t first = v.units ? v.units[i] : v.bytes[i];
+    uint16_t first = str_unit(v, i);
     if (first == '-' || first == '+') { buf[k++] = (char)first; ++i; }
     ios_va start = i;
     while (i < n && k < 60) {
-        uint16_t c = v.units ? v.units[i] : v.bytes[i];
+        uint16_t c = str_unit(v, i);
         if ((c < '0' || c > '9') && !(is_double && c == '.')) break;
         buf[k++] = (char)c;
         ++i;
@@ -1052,16 +1088,11 @@ static void crashlytics_shared(ios_reg *r)
 }
 static void s_initWithFormat(ios_reg *r)
 {
-    s_format_into(r[0], 0, r);
+    s_format_into(r[0], 0, r, false);
 }
 static void s_initWithFormatArgs(ios_reg *r)
 {
-    char *fmt = ns_utf8(r[2]);
-    char *buf = malloc(65536);
-    int n = ios_host_vformat(buf, 65536, fmt, r[3]);
-    str_set_utf8(r[0], buf, n < 65536 ? (size_t)n : 65535);
-    free(buf);
-    free(fmt);
+    s_format_into(r[0], 0, r, true);
 }
 static void s_UTF8String(ios_reg *r)
 {
@@ -1077,11 +1108,19 @@ static void s_UTF8String(ios_reg *r)
 static void s_length(ios_reg *r) { r[0] = str_length(r[0]); }
 static void s_characterAtIndex(ios_reg *r) { r[0] = str_char(r[0], r[2]); }
 static void s_isEqualToString(ios_reg *r) { r[0] = str_equal(r[0], r[2]); }
-static const uint16_t *str_utf16(ios_va obj, ios_va len, uint16_t **storage)
+static bool str_is_ascii(struct str_reader s)
 {
-    if (ios_rd32(obj +F1) & STR_UTF16) return gp(ios_rdp(obj +F2));
-    *storage = g_try_new(uint16_t, len ? len : 1);
-    if (*storage) str_copy_units(*storage, obj, 0, len);
+    if (s.view.bytes) return luna_ascii_prefix(s.view.bytes, s.length) == s.length;
+    for (size_t i = 0; i < s.length; ++i)
+        if (s.view.units[i] >= 128) return false;
+    return true;
+}
+
+static const uint16_t *str_utf16(struct str_reader s, uint16_t **storage)
+{
+    if (s.view.units) return s.view.units;
+    *storage = g_try_new(uint16_t, s.length ? s.length : 1);
+    if (*storage) str_copy_bytes(*storage, s.view.bytes, s.length);
     return *storage;
 }
 
@@ -1101,9 +1140,22 @@ static char *fold_utf16_segment(const uint16_t *s, ios_va len)
 
 static void s_caseInsensitiveCompare(ios_reg *r)
 {
-    ios_va na = str_length(r[0]), nb = str_length(r[2]);
+    struct str_reader lhs = str_reader(r[0]), rhs = str_reader(r[2]);
+    size_t na = lhs.length, nb = rhs.length;
+    /* Check both strings before comparing so invalid UTF-16 still takes
+     * the Unicode error path, even after a mismatched ASCII prefix. */
+    if (str_is_ascii(lhs) && str_is_ascii(rhs)) {
+        for (size_t i = 0; i < na && i < nb; ++i) {
+            unsigned x = str_unit(lhs.view, i), y = str_unit(rhs.view, i);
+            if (x - 'A' < 26) x += 32;
+            if (y - 'A' < 26) y += 32;
+            if (x != y) { r[0] = (ios_va)((x > y) - (x < y)); return; }
+        }
+        r[0] = (ios_va)((na > nb) - (na < nb));
+        return;
+    }
     uint16_t *ta = NULL, *tb = NULL;
-    const uint16_t *a = str_utf16(r[0], na, &ta), *b = str_utf16(r[2], nb, &tb);
+    const uint16_t *a = str_utf16(lhs, &ta), *b = str_utf16(rhs, &tb);
     int cmp = 0;
     int failed = !a || !b;
     /* GLib's string operations stop at NUL, which NSString can store. */
@@ -1206,7 +1258,7 @@ static void s_appendString(ios_reg *r)
 }
 static void s_appendFormat(ios_reg *r)
 {
-    s_format_into(r[0], str_length(r[0]), r);
+    s_format_into(r[0], str_length(r[0]), r, false);
 }
 static void s_replace(ios_reg *r)  /* stringByReplacingOccurrencesOfString:withString: */
 {
@@ -1784,15 +1836,15 @@ static void nu_null(ios_reg *r)
 
 /* ---- NSLog -------------------------------------------------------------------------------------------------------- */
 
-static void f_NSLog(ios_reg *r)
+static void log_format(ios_reg *r, bool list)
 {
-    char *fmt = ns_utf8(r[0]);
-    char *buf = malloc(65536);
-    ios_host_format(buf, 65536, fmt, r, 1);
-    fprintf(stderr, "[NSLog] %s\n", buf);
-    free(buf);
-    free(fmt);
+    struct formatted_text out;
+    if (!foundation_format(&out, r, 0, list)) return;
+    fprintf(stderr, "[NSLog] %s\n", out.text);
+    format_release(&out);
 }
+static void f_NSLog(ios_reg *r) { log_format(r, false); }
+static void f_NSLogv(ios_reg *r) { log_format(r, true); }
 static void f_NSStringFromClass(ios_reg *r) { r[0] = ns_string(ios_objc_class_name(r[0])); }
 /* The handler is kept, and called by nothing: an exception that reaches it ends the run (see -raise). */
 static ios_va exception_handler;
@@ -1987,15 +2039,6 @@ static void s_url_escape(ios_reg *r)
 }
 static void f_NSSelectorFromString(ios_reg *r) { char *n = ns_utf8(r[0]); r[0] = ios_objc_sel(n); free(n); }
 static void f_NSStringFromSelector(ios_reg *r) { r[0] = ns_string(gstr(r[0])); }
-static void f_NSLogv(ios_reg *r)
-{
-    char *fmt = ns_utf8(r[0]);
-    char *buf = malloc(65536);
-    ios_host_vformat(buf, 65536, fmt, r[1]);
-    fprintf(stderr, "[NSLog] %s\n", buf);
-    free(buf);
-    free(fmt);
-}
 static void f_NSTemporaryDirectory(ios_reg *r)
 {
     char path[1024];
@@ -2116,10 +2159,10 @@ static void cf_string_substring(ios_reg *r)          /* (alloc, string, CFRange)
 }
 static void cf_string_with_format(ios_reg *r)        /* (alloc, options, format, ...) */
 {
-    char *fmt = ns_utf8(r[2]), *buf = malloc(65536);
-    int n = ios_host_format(buf, 65536, fmt, r, 3);
-    r[0] = str_new(buf, (size_t)(n < 65535 ? n : 65535), cls_string);
-    free(fmt); free(buf);
+    struct formatted_text out;
+    if (!foundation_format(&out, r, 2, false)) { r[0] = 0; return; }
+    r[0] = str_new(out.text, out.length, cls_string);
+    format_release(&out);
 }
 static void cf_zero(ios_reg *r) { r[0] = 0; }
 static void cf_prop_copy(ios_reg *r) { r[0] = ios_objc_retain(r[1]); }

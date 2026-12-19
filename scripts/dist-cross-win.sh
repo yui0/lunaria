@@ -125,6 +125,6 @@ exec "${1:-make}" dist \
     HOST_CPPFLAGS="-I$angle/include -I$deps/include -I$boost" \
     HOST_WINDOW_LIBS="$glfw" \
     HOST_GL_LIBS="-L$angle/lib -lEGL -lGLESv2" \
-    HOST_CRYPTO_LIBS="-L$angle/lib -L$deps/lib -lssl -lcrypto" \
+    HOST_CRYPTO_LIBS="\$(LUNA_TLS_LIB)" \
     HOST_Z_LIBS="-L$angle/lib -L$deps/lib -lz" \
     DYNARMIC_CMAKE_FLAGS="-G Ninja -DCMAKE_SYSTEM_NAME=Windows -DCMAKE_SYSTEM_PROCESSOR=AMD64 -DCMAKE_C_COMPILER=${cross}gcc -DCMAKE_CXX_COMPILER=${cross}g++ -DCMAKE_C_FLAGS=\"$crt_flags\" -DCMAKE_CXX_FLAGS=\"$cxx_flags\" -DBoost_INCLUDE_DIR=$boost -DBoost_NO_BOOST_CMAKE=ON -DDYNARMIC_USE_LLVM=OFF"

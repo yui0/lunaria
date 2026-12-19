@@ -337,6 +337,7 @@ struct jvm_object {
    * representation in this public C structure. */
   uint64_t monitor_owner;
   uint32_t monitor_depth;
+  uint32_t intern_prev; /* Previous slot + 1, or zero at the bucket head. */
 };
 
 struct jvm_native_method {
@@ -398,7 +399,7 @@ struct jvm {
 
   /* Hash index over the interned object types (see jvm_find_object): chains
    * of slot numbers + 1, 0 ending a chain. */
-  uint32_t intern_head[1u << 17];
+  uint32_t intern_head[65536];
   uint32_t intern_next[65536];
   uint32_t intern_hash[65536];
   size_t object_limit; /* One past the highest slot ever allocated. */

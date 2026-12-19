@@ -23,7 +23,7 @@ from pathlib import Path
 # — so a missing or half-installed `cryptography` must not take the whole run
 # down.  (A broken install raises pyo3's PanicException, which derives from
 # BaseException and sails straight past `except ImportError`.)  Order: the
-# extension module, then libcrypto through ctypes (lunaria already links it),
+# extension module, then a system libcrypto through ctypes if one is installed,
 # then a self-contained implementation that always works.
 
 

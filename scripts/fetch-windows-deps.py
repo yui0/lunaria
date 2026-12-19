@@ -46,7 +46,7 @@ def run():
             "SHA256SUM": ["6b48bc9def347aaa70ebd06a35a5b3399182277ee5d57f9d9f8701d3acc01dc9"],
         })
         pending = [prefix + name for name in (
-            "angleproject", "glfw", "openssl", "zlib", "libgnurx", "vulkan-headers")]
+            "angleproject", "glfw", "zlib", "libgnurx", "vulkan-headers")]
         seen = set()
         while pending:
             name = re.split(r"[<>=]", pending.pop())[0]

@@ -62,6 +62,7 @@ static const struct rt_method rt_pm_app_flags[] = {
 struct install_session {
   int32_t id;                    /* 0: slot free */
   char package[256];
+  char installer[256];
   char dir[PATH_MAX];
   bool committed;
 };
@@ -113,7 +114,7 @@ static void install_each_file(const char *dir, void (*visit)(const char *name, v
   luna_directory_close(d);
 }
 
-struct install_dirs { const char *from, *to; const char *apk; char base[256]; };
+struct install_dirs { const char *from, *to; bool failed; char base[256]; };
 
 static void install_move_one(const char *name, void *arg)
 {
@@ -124,8 +125,7 @@ static void install_move_one(const char *name, void *arg)
   const size_t n = strlen(name);
   if (n > 4 && !strcmp(name + n - 4, ".apk") && (!m->base[0] || !strcmp(name, "base.apk")))
     snprintf(m->base, sizeof m->base, "%s", name);
-  (void)luna_file_unlink(to);
-  (void)luna_file_rename(from, to);
+  if (luna_file_rename(from, to)) m->failed = true;
 }
 
 static void install_remove_one(const char *name, void *arg)
@@ -221,6 +221,8 @@ static bool installer_create_session(struct dvm *vm, dvm_ref self, const union d
     return false;
   }
   memset(s, 0, sizeof *s);
+  const char *caller = getenv("ANDROID_PACKAGE_NAME");
+  if (caller) snprintf(s->installer, sizeof s->installer, "%s", caller);
   s->id = g_install_next_id++;
   snprintf(s->package, sizeof s->package, "%s", name ? name : "");
   char id[16];
@@ -362,7 +364,7 @@ static bool session_open_write(struct dvm *vm, dvm_ref self, const union dvm_val
   struct install_session *s = install_of(vm, self);
   const char *name = ARG(0).l ? dvm_string_utf8(vm, ARG(0).l) : NULL;
   if (!s) return false;
-  if (!name || !*name || strchr(name, '/') || name[0] == '.') {
+  if (!name || !*name || strpbrk(name, "/\\\r\n") || name[0] == '.') {
     dvm__throw(vm, "java/lang/IllegalArgumentException", "Invalid name: %s", name ? name : "null");
     return false;
   }
@@ -472,17 +474,28 @@ static bool session_commit(struct dvm *vm, dvm_ref self, const union dvm_value *
   char target[PATH_MAX];
   int status = INSTALL_STATUS_FAILURE_INVALID;
   const char *message = "INSTALL_FAILED_INVALID_APK: no APK was staged";
-  if (s->package[0] && install_root_path(target, sizeof target, "packages", s->package) &&
+  if (s->package[0] && s->package[0] != '.' && !strpbrk(s->package, "/\\") &&
+      install_root_path(target, sizeof target, "packages", s->package) &&
       install_mkdirs(target)) {
     move.to = target;
     install_each_file(s->dir, install_move_one, &move);
-    if (move.base[0]) {
+    if (!move.failed && move.base[0]) {
       char apk[PATH_MAX];
       const int length = snprintf(apk, sizeof apk, "%s/%s", target, move.base);
       if (length >= 0 && (size_t)length < sizeof apk) {
-        (void)lunaria_android_package_install(s->package, 10000 + dvm_fnv1a(s->package) % 9000, apk);
-        status = INSTALL_STATUS_SUCCESS;
-        message = "INSTALL_SUCCEEDED";
+        char source[PATH_MAX];
+        message = "INSTALL_FAILED_INVALID_APK: cannot register package";
+        if ((size_t)snprintf(source, sizeof source, "%s/.install-source", target) < sizeof source &&
+            lunaria_android_package_install(s->package, 10000 + dvm_fnv1a(s->package) % 9000, apk) >= 0) {
+          FILE *f = luna_file_fopen(source, "wb");
+          if (f) {
+            bool written = fprintf(f, "%s\n%s\n", s->installer, move.base) > 0;
+            if (!fclose(f) && written) {
+              status = INSTALL_STATUS_SUCCESS;
+              message = "INSTALL_SUCCEEDED";
+            } else (void)luna_file_unlink(source);
+          }
+        }
       } else message = "INSTALL_FAILED_INVALID_APK: APK path is too long";
     }
   }

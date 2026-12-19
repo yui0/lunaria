@@ -81,7 +81,7 @@ sudo apt install \
   build-essential cmake pkg-config \
   libboost-dev libbsd-dev libunwind-dev \
   libglfw3-dev libegl1-mesa-dev libgles2-mesa-dev \
-  libssl-dev zlib1g-dev \
+  zlib1g-dev \
   libasound2-dev libvulkan-dev
 ```
 
@@ -101,7 +101,7 @@ sudo apt install \
 
 ```bash
 pacman -S --needed git make zip unzip bzip2 \
-  mingw-w64-ucrt-x86_64-{gcc,cmake,ninja,pkgconf,python,boost,glfw,angleproject,openssl,zlib,libgnurx,vulkan-headers}
+  mingw-w64-ucrt-x86_64-{gcc,cmake,ninja,pkgconf,python,boost,glfw,angleproject,zlib,libgnurx,vulkan-headers}
 ```
 
 Set `ANDROID_HOME` (SDK, including Build Tools' ARM64 RenderScript libraries) and `ANDROID_NDK_HOME`, then:
@@ -113,6 +113,7 @@ make -j4 dist CC=gcc CXX=g++ DYNARMIC_JOBS=4
 The result is a self-contained `lunaria.exe` ZIP (about 35 MiB) with no MSYS2, Python or ICU needed at runtime.
 
 To cross-build the ZIP from Linux, run `make -j4 dist-cross-win` (needs UCRT `x86_64-w64-mingw32-gcc/g++`, CMake, Ninja, Python 3.11+, curl, zstd-capable tar, zip, Android SDK/NDK). Dependencies are cached in `/tmp/lunaria-windows-deps`; override with `WIN_DEPS`, `WIN_CROSS_PREFIX`, `WIN_ANGLE`, `WIN_GLFW_LIB`, `WIN_BOOST_INCLUDE`, `WIN_BUILD_DIR`, `WIN_DIST_BUILD_DIR`.
+
 
 </details>
 
@@ -791,3 +792,7 @@ Release builds use `-O3`, `-DNDEBUG` and LTO; dynarmic is built separately in Re
 **Contributions and reproducible reports are welcome.** Please include the title, engine version, guest ABI, last working screen, logs and, if possible, a captured frame.
 
 Licensed under the [Mozilla Public License 2.0](LICENSE). Project Lunaria © 2026 Yuichiro Nakada.
+
+### Third-party code
+
+TLS and X.509 are provided by [Mbed TLS](src/thirdparty/mbedtls) 3.6 (Apache-2.0, `src/thirdparty/mbedtls/LICENSE`) behind `src/thirdparty/luna_ossl`, a thin OpenSSL-shaped layer; OpenSSL is not used, built or shipped.

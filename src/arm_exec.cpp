@@ -28200,7 +28200,13 @@ static int guest_mknodat_path(int dirfd, const char *path, unsigned mode, dev_t 
       return -1;
     }
   }
+#if defined(_WIN32)
+  (void)mode; (void)dev;
+  errno = ENOSYS;
+  return -1;
+#else
   return mknodat(dirfd, path, (mode_t)mode, dev);
+#endif
 }
 
 static int guest_unlinkat_path(int dirfd, const char *path, int flags) {

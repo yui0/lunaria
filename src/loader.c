@@ -1461,12 +1461,22 @@ static void activity_observe_reply(const unsigned char *message,size_t size,uint
   }
   pthread_mutex_unlock(&luna_vm.activity_lock);
 }
+static bool process_exit_status(int *status)
+{
+  if (dvm_jni_process_exited(status)) return true;
+  if (!arm_exec_guest_exit_count()) return false;
+  if (status) *status=arm_exec_guest_exit_status();
+  return true;
+}
+
 /* mode: 0=stop/hidden, 1=restart/resume, 2=pause before the new window. */
 static void activity_set_foreground(uint32_t pid,int mode,uint32_t serial)
 {
   if(pid==(uint32_t)getpid()) {
-    if(mode==2)dvm_activity_pause(dvm_jni_vm());
-    else { dvm_activity_foreground(dvm_jni_vm(),mode==1);arm_exec_host_window_visible(mode==1); }
+    if(!process_exit_status(NULL)) {
+      if(mode==2)dvm_activity_pause(dvm_jni_vm());
+      else { dvm_activity_foreground(dvm_jni_vm(),mode==1);arm_exec_host_window_visible(mode==1); }
+    }
     if(mode==2) {
       pthread_mutex_lock(&luna_vm.activity_lock);
       if(luna_vm.activity_current && luna_vm.activity_current->serial==serial)luna_vm.activity_current->phase=1;
@@ -1760,6 +1770,23 @@ static void component_pool_wait(unsigned ms)
   if(luna_vm.component_pool)pools[n++]=luna_vm.component_pool;
   (void)luna_process_wait(pools,n,NULL,0,(int)ms);
 }
+/* The launcher also hosts the Activity broker. An app exiting after it
+ * starts another task must not tear down the destination's process. */
+static void run_remaining_activities(void)
+{
+  for(int frame=0;;++frame) {
+    pthread_mutex_lock(&luna_vm.activity_lock);
+    bool pending=luna_vm.activity_head || luna_vm.activity_current;
+    pthread_mutex_unlock(&luna_vm.activity_lock);
+    if(!pending && luna_vm.activity_depth<=1) break;
+    if(!frame) arm_exec_host_window_visible(0);
+    component_pool_tick();
+    touch_fifo_tick(frame);
+    ArmExecTouchEvent touch;
+    for(int n=0;n<64 && arm_exec_touch_next(&touch);++n) activity_forward_touch(&touch);
+    component_pool_wait(16);
+  }
+}
 static void component_pool_install(struct dvm *vm,int is_a64)
 {
   if(!vm)return;
@@ -1776,14 +1803,6 @@ static void component_pool_install(struct dvm *vm,int is_a64)
   dvm_binder_set_transport(binder_transport_send,NULL);
   dvm_binder_set_fd_transport(binder_transport_send_fds,NULL);
   dvm_binder_set_pump(component_pool_tick,component_pool_wait);
-}
-
-static bool process_exit_status(int *status)
-{
-  if (dvm_jni_process_exited(status)) return true;
-  if (!arm_exec_guest_exit_count()) return false;
-  if (status) *status=arm_exec_guest_exit_status();
-  return true;
 }
 
 static void
@@ -3076,7 +3095,7 @@ static int run_android_vm(int is_a64, int control_fd)
   if(!service_process)component_pool_install(dvm_jni_vm(),is_a64);
   int ret = service_process ? run_service_process(&luna_vm.launch_jvm,is_a64,control_fd) : run_dex_activity(&luna_vm.launch_jvm, is_a64);
   if(luna_vm.component_pool)dvm_service_set_submit(dvm_jni_vm(),NULL,NULL);
-  (void)process_exit_status(&ret);
+  if(process_exit_status(&ret) && !service_process) run_remaining_activities();
   luna_comp_stop();
   arm_exec_begin_shutdown();
   dvm_jni_shutdown();

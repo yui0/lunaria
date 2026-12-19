@@ -84,7 +84,7 @@ sudo apt install \
   build-essential cmake pkg-config \
   libboost-dev libbsd-dev libunwind-dev \
   libglfw3-dev libegl1-mesa-dev libgles2-mesa-dev \
-  libssl-dev zlib1g-dev \
+  zlib1g-dev \
   libasound2-dev libvulkan-dev
 ```
 
@@ -104,7 +104,7 @@ sudo apt install \
 
 ```bash
 pacman -S --needed git make zip unzip bzip2 \
-  mingw-w64-ucrt-x86_64-{gcc,cmake,ninja,pkgconf,python,boost,glfw,angleproject,openssl,zlib,libgnurx,vulkan-headers}
+  mingw-w64-ucrt-x86_64-{gcc,cmake,ninja,pkgconf,python,boost,glfw,angleproject,zlib,libgnurx,vulkan-headers}
 ```
 
 `ANDROID_HOME`（Build ToolsのARM64用RenderScriptライブラリを含むSDK）と`ANDROID_NDK_HOME`を設定してから実行します。
@@ -773,3 +773,7 @@ Lunariaは**開発中の研究用ソフトウェア**で、未実装のAPI、タ
 **不具合報告や開発への参加を歓迎します。** タイトル名、エンジンのバージョン、ABI、最後に正常だった画面、ログ、可能ならフレーム画像を添えてください。
 
 ライセンスは[Mozilla Public License 2.0](LICENSE)です。Project Lunaria © 2026 Yuichiro Nakada.
+
+### サードパーティコード
+
+TLS / X.509 は [Mbed TLS](src/thirdparty/mbedtls) 3.6 (Apache-2.0、`src/thirdparty/mbedtls/LICENSE`) を `src/thirdparty/luna_ossl` (OpenSSL 形の薄い互換層) 越しに使います。OpenSSL は使用・ビルド・同梱しません。

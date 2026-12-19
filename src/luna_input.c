@@ -15,6 +15,7 @@
 #include <math.h>
 #include <stdlib.h>
 #include <pthread.h>
+#include <errno.h>
 #include <time.h>
 int luna_event_count(const luna_touch_event *e)
 {
@@ -498,39 +499,57 @@ void luna_record_last_path(char *out, size_t cap)
   snprintf(out, cap, "%s", rec_last);
   pthread_mutex_unlock(&rec_lock);
 }
+/* Parse the five recording fields without narrowing untrusted integers. */
+static int parse_play_event(const char *line, struct play_event *event)
+{
+  char *end;
+  errno = 0;
+  long long ms = strtoll(line, &end, 10);
+  if (end == line || errno == ERANGE) return 0;
+  const char *p = end;
+  long id = strtol(p, &end, 10);
+  if (end == p || id < 0 || id > 31) return 0;
+  p = end;
+  long action = strtol(p, &end, 10);
+  if (end == p || action < 0 || action > 3) return 0;
+  p = end;
+  float x = strtof(p, &end);
+  if (end == p || !isfinite(x)) return 0;
+  p = end;
+  float y = strtof(p, &end);
+  if (end == p || !isfinite(y)) return 0;
+  *event = (struct play_event){ms, (int)id, (int)action, x, y};
+  return 1;
+}
+
 int luna_play_start(const char *path, int loop)
 {
+  enum { MAX_EVENTS = 200000 };
   FILE *f = path && *path ? fopen(path, "r") : NULL;
   if (!f) return 0;
   struct play_event *ev = NULL;
-  int n = 0, cap = 0, ok = 1;
+  int n = 0, cap = 0;
   char line[256];
   long long last = 0;
   while (fgets(line, sizeof line, f)) {
     struct play_event e;
     if (line[0] == '#' || line[0] == '\n') continue;
-    if (sscanf(line, "%lld %d %d %f %f", &e.ms, &e.id, &e.action, &e.x, &e.y) != 5 ||
-        e.ms < last || e.id < 0 || e.id > 31 || e.action < 0 || e.action > 3 ||
-        !isfinite(e.x) || !isfinite(e.y) || n >= 200000) {
-      ok = 0;
-      break;
-    }
+    if (n == MAX_EVENTS || !parse_play_event(line, &e) || e.ms < last) goto fail;
     if (n == cap) {
-      struct play_event *grown = realloc(ev, (size_t)(cap ? cap * 2 : 256) * sizeof *ev);
-      if (!grown) {
-        ok = 0;
-        break;
-      }
+      cap = cap ? cap * 2 : 16;
+      if (cap > MAX_EVENTS) cap = MAX_EVENTS;
+      struct play_event *grown = realloc(ev, (size_t)cap * sizeof *ev);
+      if (!grown) goto fail;
       ev = grown;
-      cap = cap ? cap * 2 : 256;
     }
     last = e.ms;
     ev[n++] = e;
   }
+  if (ferror(f) || !n) goto fail;
   fclose(f);
-  if (!ok || !n) {
-    free(ev);
-    return 0;
+  if (n < cap) {
+    struct play_event *trimmed = realloc(ev, (size_t)n * sizeof *ev);
+    if (trimmed) ev = trimmed;
   }
   pthread_mutex_lock(&rec_lock);
   free(play_events);
@@ -543,6 +562,10 @@ int luna_play_start(const char *path, int loop)
   snprintf(rec_last, sizeof rec_last, "%s", path);
   pthread_mutex_unlock(&rec_lock);
   return 1;
+fail:
+  fclose(f);
+  free(ev);
+  return 0;
 }
 void luna_play_stop(void)
 {
@@ -560,29 +583,22 @@ int luna_play_active(void)
 static void play_tick(float w, float h, luna_keymap_emit emit, void *ctx)
 {
   struct play_event due[64];
-  int n = 0, finished = 0, release = 0;
-  long long now = clock_ms();
+  int n = 0;
   pthread_mutex_lock(&rec_lock);
   if (!play_events) {
     pthread_mutex_unlock(&rec_lock);
     return;
   }
-  if (play_stop) {
-    release = finished = 1;
-  }
-  else {
+  long long now = clock_ms();
+  if (!play_stop) {
     while (play_next < play_count && n < 64 && play_events[play_next].ms <= now - play_start_ms)
       due[n++] = play_events[play_next++];
-    if (play_next == play_count) {
-      if (play_loop) {
-        play_next = 0;
-        play_start_ms = now;
-        release = 1;
-      }
-      else finished = 1;
-    }
   }
-  if (finished) {
+  bool release = play_stop || play_next == play_count;
+  if (release && play_loop && !play_stop) {
+    play_next = 0;
+    play_start_ms = now;
+  } else if (release) {
     free(play_events);
     play_events = NULL;
     play_count = 0;
@@ -591,19 +607,21 @@ static void play_tick(float w, float h, luna_keymap_emit emit, void *ctx)
   replaying = 1;
   for (int i = 0; i < n; ++i) {
     if (due[i].action == 0) play_down |= 1u << due[i].id;
-    else if (due[i].action == 1 || due[i].action == 3) play_down &= due[i].action == 3 ? 0u : ~(1u << due[i].id);
+    else if (due[i].action == 1) play_down &= ~(1u << due[i].id);
+    else if (due[i].action == 3) play_down = 0;
     emit(ctx, due[i].id, due[i].action, due[i].x * w, due[i].y * h);
   }
-  if (release || finished)
+  if (release) {
     for (int id = 0; id < 32; ++id) if (play_down & (1u << id)) emit(ctx, id, 1, 0, 0);
-  if (release || finished) play_down = 0;
+    play_down = 0;
+  }
   replaying = 0;
 }
 
 void luna_input_tick(luna_keymap *m, float w, float h, luna_keymap_emit emit, void *ctx)
 {
-  long long now = clock_ms();
   if (m && m->enabled && w > 0 && h > 0) {
+    long long now = clock_ms();
     for (int i = 0; i < m->count; ++i) {
       luna_key_binding *b = &m->buttons[i];
       if (!b->repeat_ms || !b->held) continue;

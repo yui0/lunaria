@@ -10,7 +10,7 @@ stage=Path(sys.argv[1]).resolve()
 here=Path(__file__).resolve().parents[1]
 libdir=stage/'lib';libdir.mkdir(exist_ok=True)
 deps=Path(os.environ.get('MAC_DEPS', here/'.deps'))
-search=[stage/'runtime',libdir,here/'runtime',deps/'lib',Path(os.environ.get('MAC_OPENSSL','/opt/homebrew/opt/openssl@3'))/'lib']
+search=[stage/'runtime',libdir,here/'runtime',deps/'lib']
 browser=stage/'luna-browser'/'luna-browser'
 queue=[(stage/'lunaria',here/'lunaria')]
 # luna-browser is the WebView engine used when no Chrome is installed.  It is

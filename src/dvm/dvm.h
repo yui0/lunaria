@@ -568,7 +568,7 @@ struct dex_file {
    * dvm_class_is_known() runs that over every dex — which the JNI bridge
    * does on each Call*Method.  With three dexes and 16,500 classes that was
    * the single largest non-guest cost in a profile of world loading. */
-  uint32_t *cls_hash;      /* open addressing; 0 empty, else index + 1 */
+  uint32_t *cls_hash;      /* 0 empty, else high hash bits | (index + 1) */
   uint32_t  cls_hash_cap;  /* power of two */
 };
 
@@ -813,20 +813,20 @@ static inline uint32_t dvm_str_hash(const char *s)
 size_t dex_uleb(const struct dex_file *d, size_t off, uint32_t *out);
 size_t dex_sleb(const struct dex_file *d, size_t off, int32_t *out);
 
-/* ---- APK signing certificates (apk_signers.c; needs <openssl/x509.h>) ---- */
-struct stack_st_X509;
-/* MPL-2.0. APK signing certificate metadata, using the existing OpenSSL. */
+/* ---- APK signing certificates (apk_signers.c; needs <openssl/x509.h> from luna_ossl) ---- */
+struct stack_st;
+/* MPL-2.0. APK signing certificate metadata (luna_ossl X.509, no OpenSSL). */
 
 /* 1: certificates read; 0: no supported scheme; -1: malformed or unreadable.
  * Returned stacks own their X509 objects. History is oldest-first, including
  * the current certificate, and is NULL unless v3 records key rotation.
  * This reads installed-package metadata; it is not an APK installation verifier. */
 int dvm_apk_signers_read(const char *path, unsigned sdk,
-                         struct stack_st_X509 **current, struct stack_st_X509 **history);
+                         struct stack_st **current, struct stack_st **history);
 /* v1 (JAR) signers of an APK with no v2/v3 block: the certificates named by
  * META-INF/<name>.RSA|DSA|EC.  NULL when there is none.  Metadata only, the
  * JAR digests are not checked.  The caller owns the returned stack. */
-struct stack_st_X509 *dvm_apk_v1_signers_read(const char *path);
+struct stack_st *dvm_apk_v1_signers_read(const char *path);
 
 /* ---- JNI bridge to the guest (dvm_jni.c) ---- */
 void dvm_jni_shutdown(void);

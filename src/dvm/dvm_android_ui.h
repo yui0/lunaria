@@ -10690,7 +10690,7 @@ struct act_launch {
 };
 static struct act_launch g_act_launches[8];
 static int g_nact_launches;
-static dvm_ref g_act_finishes[8];
+static dvm_ref g_act_finishes[ACT_MAX];
 static int g_nact_finishes;
 static dvm_ref g_act_recreates[8];
 static int g_nact_recreates;
@@ -11192,6 +11192,9 @@ static bool act_start_common(struct dvm *vm, dvm_ref self, dvm_ref intent,
     const char *running=getenv("ANDROID_PROCESS_NAME");
     if (owner && ((!current || strcmp(owner,current)) ||
         (running && destination && strcmp(running,destination)))) remote_owner=owner;
+    /* A service host needs the parent activity broker to bring its window
+     * forward even if the target lives in this process. */
+    if (!self && !from_activity && getenv("ANDROID_SERVICE_HOST")) remote_owner=owner;
     if (remote_owner && !strcmp(remote_owner,LUNA_BROWSER_PACKAGE)) {
       if (browser_open(vm,from_activity ? self : 0,intent)) return true;
       dvm__throw(vm,"android/content/ActivityNotFoundException","No Activity found to handle Intent");
@@ -11280,10 +11283,6 @@ static bool act_start_common(struct dvm *vm, dvm_ref self, dvm_ref intent,
     }
   }
 launch_new:
-  if (g_nact_launches >= (int)(sizeof g_act_launches / sizeof g_act_launches[0])) {
-    fprintf(stderr, "[activity] launch queue full; %s dropped\n", cls->name);
-    return true;
-  }
   /* The activity that asked is the one on top; the first one to ask is the
    * launcher, which the loader started before this stack existed. */
   if (from_activity && self && g_nacts == 0) {
@@ -11295,11 +11294,6 @@ launch_new:
   dvm_pin(vm, intent);
   dvm_pin(vm, component);
   if (self) dvm_pin(vm, self);
-  g_act_launches[g_nact_launches++] = (struct act_launch) {
-    .cls = cls, .component = component, .intent = intent, .caller = self,
-                                                          .request_code = request_code, .for_result = for_result,
-                                                          .replace_at = -1,
-  };
   fprintf(stderr, "[activity] start %s%s from %s\n", cls->name,
           for_result ? " (for result)" : "",
           self ? dvm_object_class(vm, self)->name : "(no activity)");
@@ -11311,6 +11305,19 @@ launch_new:
     fprintf(stderr, "[activity]   extras %s\n", text.l ? dvm_string_utf8(vm, text.l) : "(none)");
     if (dvm_exception(vm)) dvm_clear_exception(vm);
   }
+  /* Tracing can run Java code and drain the main queue. Only publish a
+   * launch after that call so the broker can attach its result token. */
+  if (g_nact_launches >= (int)(sizeof g_act_launches / sizeof g_act_launches[0])) {
+    if (self) dvm_unpin(vm,self);
+    dvm_unpin(vm,component);
+    dvm_unpin(vm,intent);
+    return false;
+  }
+  g_act_launches[g_nact_launches++] = (struct act_launch) {
+    .cls = cls, .component = component, .intent = intent, .caller = self,
+                                                          .request_code = request_code, .for_result = for_result,
+                                                          .replace_at = -1,
+  };
   return true;
 }
 
@@ -11627,7 +11634,7 @@ static void act_do_finish(struct dvm *vm, dvm_ref activity)
     act_call(vm, rec.caller, "onActivityResult", "(IILandroid/content/Intent;)V", a, 3);
     dvm_unpin(vm, rec.caller);
   }
-  if (top && g_nacts && !g_task_background)
+  if (top && g_nacts && !g_task_background && !g_external_paused)
     act_perform(vm, g_acts[g_nacts - 1].activity, "Resumed", "onResume", "()V", NULL, 0);
   fprintf(stderr, "[activity] %s finished (%d on the stack)\n",
           dvm_object_class(vm, activity) ? dvm_object_class(vm, activity)->name : "?",
@@ -11904,6 +11911,19 @@ static bool act_isTaskRoot(struct dvm *vm, dvm_ref self, const union dvm_value *
     if(!(flags.i & ACT_FLAG_NEW_TASK))RETI(0);
   }
   RETI(1);
+}
+
+/* FINISH_TASK_WITH_ROOT_ACTIVITY removes the task only for its root.
+ * Queue lower entries first so closing the top cannot resume a sibling. */
+static bool act_finishAndRemoveTask(struct dvm *vm,dvm_ref self,const union dvm_value *args,
+                                    int nargs,union dvm_value *out)
+{
+  union dvm_value root={0};
+  if(!act_isTaskRoot(vm,self,NULL,0,&root)) return false;
+  if(!root.i) return act_finish(vm,self,args,nargs,out);
+  for(int i=0;i<g_nacts;++i)
+    if(!act_finish(vm,g_acts[i].activity,NULL,0,out)) return false;
+  RETV();
 }
 
 /* Android numbers tasks from 1; 0 is never a live task.  Task trackers
@@ -12465,6 +12485,7 @@ static const struct rt_method rt_activity[] = {
   "(Landroid/content/Intent;ILandroid/os/Bundle;)V",
   act_startActivityForResult),
   M("finish", "()V", act_finish),
+  M("finishAndRemoveTask", "()V", act_finishAndRemoveTask),
   M("isFinishing", "()Z", act_isFinishing),
   /* There are no window transitions to override, and a configuration change
    * (rotation, resize) never tears an activity down here. */

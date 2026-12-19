@@ -161,7 +161,7 @@ struct zip_entry {
   uint16_t method;
   bool encrypted, symlink;
 };
-/* Keep names stable while indexing, including mutable AAB paths. */
+/* Keep names stable while indexing, including AAB path suffixes. */
 struct zip_name_block {
   struct zip_name_block *previous;
   size_t available;
@@ -171,6 +171,8 @@ struct zip {
   FILE *f;
   struct zip_name_block *blocks;
   struct zip_entry *entries;
+  struct zip_entry *manifest, *bundle_manifest;
+  bool bundle_config;
   size_t count;
   uint64_t size, origin;
 };
@@ -338,6 +340,15 @@ static int zip_index(struct zip *z, const char *path, struct zip_listing *list)
       if (!e->name) goto fail;
       memcpy(e->name, name, nl);
       e->name[nl] = 0;
+      /* Remember the first match, just like zip_find. */
+      if (!list) {
+        if (nl == sizeof "AndroidManifest.xml" - 1 && !z->manifest &&
+            !strcmp(e->name, "AndroidManifest.xml")) z->manifest = e;
+        if (nl == sizeof "base/manifest/AndroidManifest.xml" - 1 && !z->bundle_manifest &&
+            !strcmp(e->name, "base/manifest/AndroidManifest.xml")) z->bundle_manifest = e;
+        if (nl == sizeof "BundleConfig.pb" - 1 && !strcmp(e->name, "BundleConfig.pb"))
+          z->bundle_config = true;
+      }
     }
     const unsigned char *extra = xl ? zip_span(z, &window, pos + 46 + nl, xl) : NULL;
     if ((xl && !extra) || !zip_extra(e, extra, xl) ||
@@ -901,23 +912,33 @@ static void manifest_free(struct manifest *m)
   if (m) manifest_clear(m);
   free(m);
 }
+enum { AXML_PAGE = 64 };
+struct axml_page { char *strings[AXML_PAGE]; };
 struct axml {
-  /* UTF-8 pools borrow validated strings for the lifetime of the XML.
-   * UTF-16, protobuf and resolved resource values own their strings. */
-  const unsigned char *pool;
-  size_t pool_size;
-  char **strings;
-  size_t count, capacity;
+  const unsigned char *offsets, *data;
+  size_t size, count;
+  const char *bundle_text;
+  struct axml_page **pages; /* UTF-16 only. UTF-8 strings borrow the validated payload. */
 };
 static void axml_free(struct axml *x)
 {
-  if (x->strings)
-    for (size_t i = 0; i < x->count; ++i) if (x->strings[i]) free(x->strings[i]);
-  free(x->strings);
+  if (x->pages) {
+    for (size_t i = 0; i * AXML_PAGE < x->count; ++i) {
+      struct axml_page *page = x->pages[i];
+      if (!page) continue;
+      for (size_t j = 0; j < AXML_PAGE; ++j) free(page->strings[j]);
+      free(page);
+    }
+    free(x->pages);
+  }
   memset(x, 0, sizeof *x);
 }
+struct resource_strings {
+  char **strings;
+  size_t count, capacity;
+};
 /* Take ownership of a dynamically decoded string, including on failure. */
-static int axml_add(struct axml *x, char *value)
+static int resource_strings_add(struct resource_strings *x, char *value)
 {
   if (!value) return -1;
   if (x->count == x->capacity) {
@@ -933,54 +954,51 @@ static int axml_add(struct axml *x, char *value)
   x->strings[x->count++] = value;
   return 0;
 }
-static int pool_len(const unsigned char *p, size_t n, size_t *at, bool utf8, uint32_t *value)
+static bool axml_header(struct axml *x, const unsigned char *p, size_t n)
 {
-  if (utf8) {
-    if (*at >= n)
-      return -1;
-    *value = p[(*at)++];
-    if (*value & 0x80) {
-      if (*at >= n)
-        return -1;
-      *value = ((*value & 0x7f) << 8) | p[(*at)++];
-    }
-  } else {
-    if (n - *at < 2)
-      return -1;
-    *value = le16(p + *at);
-    *at += 2;
-    if (*value & 0x8000) {
-      if (n - *at < 2)
-        return -1;
-      *value = ((*value & 0x7fff) << 16) | le16(p + *at);
-      *at += 2;
-    }
-  }
-  return 0;
-}
-/* Return the bounded payload, excluding its encoded length and terminator. */
-static const unsigned char *axml_payload(const unsigned char *p, size_t n,
-                                          uint32_t index, uint32_t *len)
-{
-  if (n < 28) return NULL;
+  if (n < 28) return false;
   size_t header = le16(p + 2), count = le32(p + 8), base = le32(p + 20);
-  bool utf8 = (le32(p + 16) & 256) != 0;
-  if (header < 28 || header > n || count > (n - header) / 4 || index >= count || base > n) return NULL;
-  size_t off = le32(p + header + (size_t)index * 4);
-  if (off > n - base) return NULL;
-  size_t at = base + off;
-  uint32_t units;
-  if ((utf8 && pool_len(p,n,&at,true,&units)) || pool_len(p,n,&at,utf8,len)) return NULL;
+  if (header < 28 || header > n || count > (n - header) / 4 || base > n) return false;
+  *x = (struct axml){.offsets = p + header, .data = p + base, .size = n - base, .count = count};
+  return true;
+}
+/* The caller checks the index against the parsed header. */
+static const unsigned char *axml_payload(const struct axml *x, uint32_t index, bool utf8, uint32_t *len)
+{
+  const unsigned char *p = x->data;
+  size_t n = x->size, at = le32(x->offsets + (size_t)index * 4);
+  if (at > n) return NULL;
   if (utf8) {
+    /* Skip the UTF-16 unit count, then read the UTF-8 byte count. */
+    if (at >= n) return NULL;
+    at += (p[at] & 0x80) ? 2 : 1;
+    if (at >= n) return NULL;
+    *len = p[at++];
+    if (*len & 0x80) {
+      if (at >= n) return NULL;
+      *len = ((*len & 0x7f) << 8) | p[at++];
+    }
     if (*len >= n - at || p[at + *len]) return NULL;
-  } else if (*len >= (n - at) / 2 || le16(p + at + (size_t)*len * 2)) return NULL;
+  } else {
+    if (n - at < 2) return NULL;
+    *len = le16(p + at);
+    at += 2;
+    if (*len & 0x8000) {
+      if (n - at < 2) return NULL;
+      *len = ((*len & 0x7fff) << 16) | le16(p + at);
+      at += 2;
+    }
+    if (*len >= (n - at) / 2 || le16(p + at + (size_t)*len * 2)) return NULL;
+  }
   return p + at;
 }
 /* Resource lookups can outlive the input and need an owned copy. */
 static char *axml_pool_string(const unsigned char *p, size_t n, uint32_t index)
 {
   uint32_t len;
-  const unsigned char *data = axml_payload(p, n, index, &len);
+  struct axml x;
+  if (!axml_header(&x, p, n) || index >= x.count) return NULL;
+  const unsigned char *data = axml_payload(&x, index, le32(p + 16) & 256, &len);
   if (!data) return NULL;
   if (le32(p + 16) & 256) {
     char *value = malloc((size_t)len + 1);
@@ -992,31 +1010,35 @@ static char *axml_pool_string(const unsigned char *p, size_t n, uint32_t index)
 static const char *axml_string(const struct axml *x, uint32_t i)
 {
   if (i >= x->count) return "";
-  if (x->strings) {
-    /* Protobuf strings are already populated. Decode UTF-16 once per index. */
-    if (!x->strings[i]) x->strings[i] = axml_pool_string(x->pool, x->pool_size, i);
-    return x->strings[i];
-  }
+  if (x->bundle_text) return x->bundle_text + i;
   uint32_t len;
-  return (const char *)axml_payload(x->pool, x->pool_size, i, &len);
+  if (!x->pages) return (const char *)axml_payload(x, i, true, &len);
+  struct axml_page *page = x->pages[i / AXML_PAGE];
+  if (!page) {
+    page = calloc(1, sizeof *page);
+    if (!page) return NULL;
+    x->pages[i / AXML_PAGE] = page;
+  }
+  char **slot = &page->strings[i % AXML_PAGE];
+  if (!*slot) {
+    const unsigned char *data = axml_payload(x, i, false, &len);
+    if (data) *slot = jcs_utf16le_string(data, (size_t)len * 2);
+  }
+  return *slot;
 }
 static int axml_pool(struct axml *x, const unsigned char *p, size_t n)
 {
-  if (n < 28) return -1;
-  size_t header = le16(p + 2), count = le32(p + 8);
-  if (count > 1000000 || header < 28 || header > n || count > (n - header) / 4) return -1;
   axml_free(x);
+  if (!axml_header(x, p, n) || x->count > 1000000) return -1;
+  bool utf8 = (le32(p + 16) & 256) != 0;
   /* Reject malformed unused entries too, without decoding their contents. */
   uint32_t len;
-  for (uint32_t i = 0; i < count; ++i)
-    if (!axml_payload(p, n, i, &len)) return -1;
-  if (count && !(le32(p + 16) & 256)) {
-    x->strings = calloc(count, sizeof *x->strings);
-    if (!x->strings) return -1;
+  for (uint32_t i = 0; i < x->count; ++i)
+    if (!axml_payload(x, i, utf8, &len)) return -1;
+  if (x->count && !utf8) {
+    x->pages = calloc((x->count + AXML_PAGE - 1) / AXML_PAGE, sizeof *x->pages);
+    if (!x->pages) return -1;
   }
-  x->pool = p;
-  x->pool_size = n;
-  x->count = count;
   return 0;
 }
 static int copy_text(char *out, size_t cap, const char *value)
@@ -1090,7 +1112,7 @@ struct manifest_resources {
   unsigned char *table;
   size_t size, pool_size;
   const unsigned char *pool;
-  struct axml values;
+  struct resource_strings values;
 };
 static const char *manifest_resource_string(struct manifest_resources *,uint32_t);
 static bool manifest_resource_value(struct manifest_resources *,uint32_t,struct registered_value *);
@@ -1488,7 +1510,8 @@ done:
   text_free(&filter_specs);
   text_free(&service_actions);
   text_free(&receiver_actions);
-  axml_free(&resources.values);
+  for (size_t i = 0; i < resources.values.count; ++i) free(resources.values.strings[i]);
+  free(resources.values.strings);
   free(resources.table);
   axml_free(&x);
   return result ? apk_error("invalid Android manifest") : 0;
@@ -1539,19 +1562,20 @@ static int pb_next(struct pb *p, struct pb_field *f)
   return 0;
 }
 struct bundle_xml {
-  struct axml strings;
-  unsigned char *events;
-  size_t size, cap;
+  struct text strings, events;
+  size_t count;
 };
 static int bundle_string(struct bundle_xml *b, struct pb p, uint32_t *index)
 {
-  if (p.n > APK_MAX_MANIFEST || memchr(p.p, 0, p.n) || b->strings.count >= 65535) return -1;
-  char *s = malloc(p.n + 1);
-  if (!s) return -1;
-  memcpy(s, p.p, p.n);
-  s[p.n] = 0;
-  *index = b->strings.count;
-  return axml_add(&b->strings, s);
+  struct text *t = &b->strings;
+  if (b->count >= 65535 || p.n >= APK_MAX_MANIFEST - t->n ||
+      memchr(p.p, 0, p.n) || text_reserve(t, t->n + p.n + 1)) return -1;
+  *index = (uint32_t)t->n;
+  memcpy(t->s + t->n, p.p, p.n);
+  t->n += p.n;
+  t->s[t->n++] = 0;
+  ++b->count;
+  return 0;
 }
 static void put32(unsigned char *p, uint32_t v)
 {
@@ -1560,18 +1584,11 @@ static void put32(unsigned char *p, uint32_t v)
 /* Append a zeroed record. Growth can move earlier records. */
 static unsigned char *bundle_event(struct bundle_xml *b, size_t n)
 {
-  if (n > APK_MAX_MANIFEST - b->size) return NULL;
-  size_t need = b->size + n;
-  if (need > b->cap) {
-    size_t cap = need > APK_MAX_MANIFEST / 2 ? APK_MAX_MANIFEST : need * 2;
-    unsigned char *events = realloc(b->events, cap);
-    if (!events) return NULL;
-    b->events = events;
-    b->cap = cap;
-  }
-  unsigned char *record = b->events + b->size;
+  struct text *t = &b->events;
+  if (n > APK_MAX_MANIFEST - t->n || text_reserve(t, t->n + n)) return NULL;
+  unsigned char *record = (unsigned char *)t->s + t->n;
   memset(record, 0, n);
-  b->size = need;
+  t->n += n;
   return record;
 }
 static int bundle_attribute(struct bundle_xml *b, struct pb attr)
@@ -1626,7 +1643,7 @@ static int bundle_node(struct bundle_xml *b, struct pb node, unsigned depth)
   if (!element.p) return 0; /* Text and source positions. */
   struct pb scan = element, children = {0};
   uint32_t name = UINT32_MAX;
-  size_t offset = b->size;
+  size_t offset = b->events.n;
   if (!bundle_event(b, 36)) return -1;
   size_t count = 0;
   while (scan.n) {
@@ -1642,9 +1659,9 @@ static int bundle_node(struct bundle_xml *b, struct pb node, unsigned depth)
     }
   }
   if (name == UINT32_MAX) return -1;
-  unsigned char *start = b->events + offset;
+  unsigned char *start = (unsigned char *)b->events.s + offset;
   put32(start, 0x00100102); /* RES_XML_START_ELEMENT_TYPE, 16-byte header */
-  put32(start + 4, b->size - offset);
+  put32(start + 4, b->events.n - offset);
   put32(start + 20, name);
   start[24] = start[26] = 20;
   start[28] = count;
@@ -1679,20 +1696,20 @@ static int parse_bundle_manifest(const unsigned char *data, size_t size, struct 
   int r = bundle_node(&b, (struct pb) {
     data, size
   }, 0);
-  if (!r) r = parse_manifest_events(b.events, b.size, m, b.strings, NULL);
-  else {
-    axml_free(&b.strings);
-    apk_error("invalid Bundle manifest");
-  }
-  free(b.events);
+  if (!r) {
+    struct axml x = {.bundle_text = b.strings.s, .count = b.strings.n};
+    r = parse_manifest_events((unsigned char *)b.events.s, b.events.n, m, x, NULL);
+  } else apk_error("invalid Bundle manifest");
+  text_free(&b.strings);
+  text_free(&b.events);
   return r;
 }
 static int manifest_zip(struct zip *z, struct manifest *m)
 {
   size_t n = 0;
-  unsigned char *data = zip_memory(z, "AndroidManifest.xml", &n);
-  bool bundle = !data && zip_find(z, "BundleConfig.pb");
-  if (bundle) data = zip_memory(z, "base/manifest/AndroidManifest.xml", &n);
+  unsigned char *data = zip_entry_memory(z, z->manifest, &n, APK_MAX_MANIFEST);
+  bool bundle = !data && z->bundle_config;
+  if (bundle) data = zip_entry_memory(z, z->bundle_manifest, &n, APK_MAX_MANIFEST);
   if (!data)
     return apk_error("missing APK manifest");
   int r = bundle ? parse_bundle_manifest(data, n, m) : parse_manifest_with_zip(data, n, m, z);
@@ -1838,7 +1855,7 @@ static const char *manifest_resource_string(struct manifest_resources *r,uint32_
   struct registered_value v;
   if(!manifest_resource_value(r,id,&v) || v.type!=3)return NULL;
   char *value=axml_pool_string(r->pool,r->pool_size,v.data);
-  return axml_add(&r->values, value) ? NULL : value;
+  return resource_strings_add(&r->values, value) ? NULL : value;
 }
 
 static char *registered_xml_attribute(const unsigned char *xml, size_t size, const char *attribute,
@@ -3786,6 +3803,47 @@ static int launcher_ask(int *argc, const char ***argv)
 static void restart_remember(int argc, const char **argv);
 static int restart_environment_remember(void);
 static int restart_environment_option(const char *key, const char *value);
+/* PackageInstaller session names are opaque. A split can lack an .apk
+ * suffix, and a .dm dex metadata file is itself a ZIP. Only enumerate
+ * siblings of a base in the device's installed package directory. */
+static int installed_apks(const char *root, const char *package, const char *base,
+                          char ***files, size_t *count, uint64_t *hash)
+{
+  char dir[APK_PATH];
+  int n = snprintf(dir, sizeof dir, "%s/system/packages/%s", root, package);
+  if (n < 0 || (size_t)n >= sizeof dir || strncmp(base, dir, n) || base[n] != '/' ||
+      strchr(base + n + 1, '/')) return 0;
+  luna_directory *d = luna_directory_open(dir);
+  if (!d) return -1;
+  int result = -1;
+  for (luna_directory_entry *e; (e = luna_directory_read(d));) {
+    char path[APK_PATH];
+    if (e->d_name[0] == '.' || suffix(e->d_name, ".dm")) continue;
+    if (path_join(path, sizeof path, dir, e->d_name)) goto done;
+    if (!zip_signature(path)) continue;
+    char **next = realloc(*files, (*count + 1) * sizeof **files);
+    if (!next) goto done;
+    *files = next;
+    next[*count] = strdup(path);
+    if (!next[*count]) goto done;
+    ++*count;
+  }
+  if (!*count) goto done;
+  qsort(*files, *count, sizeof **files, compare_names);
+  for (size_t i = 0; i < *count; ++i) {
+    luna_file_info info;
+    const char *path = (*files)[i];
+    if (luna_file_infoat(LUNA_AT_FDCWD, path, &info, 0)) goto done;
+    *hash = hash_bytes(*hash, path, strlen(path));
+    *hash = hash_bytes(*hash, &info.size, sizeof info.size);
+    *hash = hash_bytes(*hash, &info.modified, sizeof info.modified);
+  }
+  result = 0;
+done:
+  luna_directory_close(d);
+  return result;
+}
+
 static int apk_prepare_inner(int *argc, const char ***argv)
 {
   if (*argc >= 2 && (!strcmp((*argv)[1], "--apk-process-arm64") || !strcmp((*argv)[1], "--apk-process-arm32") ||
@@ -3933,8 +3991,7 @@ static int apk_prepare_inner(int *argc, const char ***argv)
   size_t apk_count = 0;
   int result = -1;
   if (!m || zip_open(&apk, archive)) goto done;
-  container = !zip_find(&apk, "AndroidManifest.xml") &&
-              !zip_find(&apk, "base/manifest/AndroidManifest.xml");
+  container = !apk.manifest && !apk.bundle_manifest;
   char *slash = strrchr(exedir, '/');
   if (!slash) goto done;
   *slash = 0;
@@ -3965,6 +4022,7 @@ static int apk_prepare_inner(int *argc, const char ***argv)
   uint64_t hash = hash_bytes(UINT64_C(14695981039346656037), input, strlen(input));
   hash = hash_bytes(hash, &info.size, sizeof info.size);
   hash = hash_bytes(hash, &info.modified, sizeof info.modified);
+  if (!container && installed_apks(root, m->package, base, &apks, &apk_count, &hash)) goto done;
   char key[64];
   snprintf(key, sizeof key, "native-v1-%016" PRIx64, hash);
   if (path_join(cache, sizeof cache, cache_root, key) || mkdirs(cache) || path_join(pkgdir, sizeof pkgdir, cache, "pkg") || path_join(inst, sizeof inst, cache, "inst") || path_join(ready, sizeof ready, cache, ".ready"))
@@ -4008,18 +4066,18 @@ static int apk_prepare_inner(int *argc, const char ***argv)
       goto done;
     }
   }
-  if (zip_find(&apk, "BundleConfig.pb")) {
+  if (apk.bundle_config) {
     for (size_t i = 0; i < apk.count; i++) {
-      const char *name = apk.entries[i].name, *mapped = NULL;
+      char *name = apk.entries[i].name, *mapped = NULL;
       if (!strncmp(name, "base/", 5)) {
         mapped = name + 5;
         if (!strncmp(mapped, "dex/", 4)) mapped += 4;
         else if (!strncmp(mapped, "root/", 5)) mapped += 5;
       } else {
-        const char *module = strchr(name, '/');
+        char *module = strchr(name, '/');
         if (module && !strncmp(module + 1, "assets/", 7)) mapped = module + 1;
       }
-      if (mapped) memmove(apk.entries[i].name, mapped, strlen(mapped) + 1);
+      if (mapped) apk.entries[i].name = mapped;
     }
   }
   if (config_load(conf, m->package) || keymap_resolve(exedir))
@@ -4111,7 +4169,10 @@ static int apk_prepare_inner(int *argc, const char ***argv)
   snprintf(relative, sizeof relative, "lib/%s", arch);
   if (path_join(libdir, sizeof libdir, inst, relative) || mkdirs(libdir) || path_join(staged_apk, sizeof staged_apk, inst, "base.apk") || materialize(base, staged_apk))
     goto done;
-  if (env_set("ANDROID_PACKAGE_NAME", m->package, true) || env_set("ANDROID_PACKAGE_CODE_PATH", inst, true) || env_set("ANDROID_APK_FILE", staged_apk, true) || env_set("ANDROID_NATIVE_LIB_DIR", libdir, true) || env_set("ANDROID_SPLIT_APKS", text_get(&split_list), true))
+  /* Across filesystems the extraction cache contains a copy. Binder peers
+   * need the installed code path, including when the cache is on tmpfs. */
+  const char *code_file = !container && apk_count ? base : staged_apk;
+  if (env_set("ANDROID_PACKAGE_NAME", m->package, true) || env_set("ANDROID_PACKAGE_CODE_PATH", inst, true) || env_set("ANDROID_APK_FILE", code_file, true) || env_set("ANDROID_NATIVE_LIB_DIR", libdir, true) || env_set("ANDROID_SPLIT_APKS", text_get(&split_list), true))
     goto done;
   /* A package launched from the system installer retains its platform
    * identity. A standalone APK with the same manifest name does not. */

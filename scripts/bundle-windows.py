@@ -13,7 +13,7 @@ import shutil
 import subprocess
 import sys
 
-# Windows components only. MinGW, OpenSSL, GLFW and ANGLE are bundled.
+# Windows components only. MinGW, GLFW and ANGLE are bundled.
 SYSTEM_DLLS = frozenset("""
 advapi32.dll avrt.dll bcrypt.dll cabinet.dll cfgmgr32.dll comctl32.dll
 comdlg32.dll crypt32.dll cryptbase.dll d3d9.dll d3d11.dll d3d12.dll

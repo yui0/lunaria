@@ -2472,6 +2472,13 @@ static bool pending_send_filled(struct dvm *vm,dvm_ref token,int alarm_count,dvm
     dvm__throw(vm,"android/app/PendingIntent$CanceledException","PendingIntent is cancelled");
     return false;
   }
+  dvm_ref remote=pending_field(vm,token,"remote","Landroid/os/IBinder;");
+  if(remote) {
+    bool sent=false;
+    if(!dvm_binder_proxy_transact(vm,remote,PI_SEND_ACTIVITY,0,0,0,&sent)) return false;
+    if(!sent) dvm__throw(vm,"android/app/PendingIntent$CanceledException","PendingIntent is cancelled");
+    return sent;
+  }
   dvm_ref original=pending_field(vm,token,"intent","Landroid/content/Intent;");
   dvm_ref intent=dvm_new_object(vm,dvm_find_class(vm,"android/content/Intent"));
   if(!intent)return false;
@@ -2502,7 +2509,10 @@ static bool pending_send_filled(struct dvm *vm,dvm_ref token,int alarm_count,dvm
     handled=am_vcall(vm,context,"startForegroundService","(Landroid/content/Intent;)Landroid/content/ComponentName;",&a,1,&ignored);
     break;
   case PI_ACTIVITY:
-    handled=am_vcall(vm,context,"startActivity","(Landroid/content/Intent;)V",&a,1,&ignored);
+    /* A standalone send has no source Activity. The system starts a task
+     * for the delivered copy, leaving the creator's Intent unchanged. */
+    rt_set_int(vm,intent,"flags",rt_get_int(vm,intent,"flags") | ACT_FLAG_NEW_TASK);
+    handled=act_start_common(vm,0,intent,false,false,-1);
     break;
   default:
     handled=dvm_runtime_context_broadcast(vm,"sendBroadcast","(Landroid/content/Intent;)V",context,&a,1,&ignored);

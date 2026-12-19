@@ -18,6 +18,7 @@
 
 #define LUNA_UI_NO_PLATFORM
 #include <limits.h>
+#include <errno.h>
 /* The file dialog the launcher's "Browse" opens is luna-ui's own
  * (luna-window.h): one implementation for every host OS instead of a native
  * chooser per platform.  Its code has to sit in the translation unit that
@@ -36,7 +37,6 @@
 #include "luna_boot.h"
 #include <sys/stat.h>
 #include <dirent.h>
-#include <stdarg.h>
 #include "lunaria_os.h"
 #include "dvm/dvm.h"
 #include "arm_exec.h"
@@ -54,14 +54,16 @@
 
 static bool  g_ready;          /* luna_init() has run against a live context */
 static bool  g_failed;         /* …and failed; do not retry every frame */
-static char *g_html;           /* guest widget document (dialogs, …) */
-static char *g_css;
-static char *g_status_html;    /* JIT / boot status card */
-static char *g_status_css;
-static char *g_ime_html;       /* the input method's panel, above both */
-static char *g_ime_css;
-static char *g_toast_html;     /* a Toast: over the app, under the IME */
-static char *g_toast_css;
+/* Published text is immutable. g_doc_lock protects the references held
+ * by the publisher and the compositor, including during replacement. */
+struct overlay_text {
+  unsigned refs;
+  char data[];
+};
+struct overlay_layer {
+  struct overlay_text *html, *css;
+};
+static struct overlay_layer g_guest_layer, g_status_layer, g_ime_layer, g_toast_layer;
 static char *g_service_html;
 static unsigned g_service_failures;
 static struct { float x, y, w, h; bool valid; } g_service_close;   /* g_ptr_lock; set where the layout is known */
@@ -74,14 +76,15 @@ static bool g_menu_modal;
 static bool  g_doc_dirty;
 static char *g_changed_image_path;
 enum { OVERLAY_IMAGE_KEY_SIZE = 64 };
+struct overlay_rect { int x0, y0, x1, y1; };
 struct overlay_image_update {
-  struct overlay_image_update *next;
-  char key[OVERLAY_IMAGE_KEY_SIZE];
+  struct overlay_image_update *next, *bucket_next;
   int width,height;
   unsigned char *rgba;
   struct overlay_image_store *store; /* Borrowed while queued, pinned during upload. */
-  bool refresh;          /* Upload only the dirty rectangle. */
-  int x0,y0,x1,y1;
+  unsigned dirty_count; /* Zero means a full replacement or deletion. */
+  struct overlay_rect dirty[2];
+  char key[];
 };
 static struct overlay_image_update *g_image_updates;
 static bool  g_from_files;   /* LUNARIA_UI_TEST names an HTML file */
@@ -230,19 +233,37 @@ static bool g_native_input_focus;
  * a guest bitmap is only queued again when its pixels change.  Without a copy
  * here, the first republish after the upload (a dialog's second pass, the
  * input method, a toast) left a RecyclerView raster with no picture. */
+/* While GL reads a frame, keep small edits in arrival order. The last
+ * patch links to the first and records the total buffered byte count. */
+struct overlay_patch {
+  struct overlay_patch *next;
+  size_t total;
+  int x0, y0, x1, y1;
+  unsigned char rgba[];
+};
+
 struct overlay_image_store {
-  char key[OVERLAY_IMAGE_KEY_SIZE];
   int width,height;
   bool uploading;
+  struct overlay_patch *last_patch;
   unsigned char *rgba;
   struct overlay_image_store *next;
+  char key[];
 };
-static struct overlay_image_store *g_image_store;
+enum { OVERLAY_IMAGE_BUCKETS = 64 };
+static struct overlay_image_store *g_image_store[OVERLAY_IMAGE_BUCKETS];
+static struct overlay_image_update *g_pending_images[OVERLAY_IMAGE_BUCKETS];
+
+static unsigned overlay_image_bucket(const char *key)
+{
+  return dvm_str_hash(key) % OVERLAY_IMAGE_BUCKETS;
+}
+
 
 /* Caller holds g_doc_lock. The presenter alone removes stored images. */
 static struct overlay_image_store **overlay_store_link(const char *key)
 {
-  struct overlay_image_store **link=&g_image_store;
+  struct overlay_image_store **link=&g_image_store[overlay_image_bucket(key)];
   while(*link && strcmp((*link)->key,key)) link=&(*link)->next;
   return link;
 }
@@ -279,7 +300,8 @@ static void overlay_convert_argb(unsigned char *restrict rgba,const uint32_t *pi
 static struct overlay_image_update *overlay_pending_image(const char *key)
 {
   struct overlay_image_update *u=g_image_updates;
-  while(u && strcmp(u->key,key)) u=u->next;
+  if(u && u->next) u=g_pending_images[overlay_image_bucket(key)];
+  while(u && strcmp(u->key,key)) u=u->bucket_next;
   return u;
 }
 
@@ -300,14 +322,28 @@ bool luna_overlay_image_size(const char *key,int *width,int *height)
 
 static struct overlay_image_update *overlay_new_update(const char *key,int width,int height)
 {
-  struct overlay_image_update *u=calloc(1,sizeof *u);
+  struct overlay_image_update *u=calloc(1,sizeof *u+strlen(key)+1);
   if(!u) return NULL;
   strcpy(u->key,key);
   u->width=width;
   u->height=height;
+  unsigned bucket=overlay_image_bucket(key);
+  u->bucket_next=g_pending_images[bucket];
+  g_pending_images[bucket]=u;
   u->next=g_image_updates;
   g_image_updates=u;
   return u;
+}
+
+/* Preserve upload order and detach the lookup index with its queue. */
+static struct overlay_image_update *overlay_take_images(void)
+{
+  struct overlay_image_update *images = g_image_updates;
+  if (images) {
+    g_image_updates = NULL;
+    memset(g_pending_images, 0, sizeof g_pending_images);
+  }
+  return images;
 }
 
 static void overlay_fill_image(unsigned char *dst,int width,int height,const void *src,bool argb)
@@ -334,9 +370,10 @@ static bool overlay_queue_image(const char *key,int width,int height,const void 
     entry=overlay_new_update(key,width,height);
     if(entry) entry->store=st;
   }
-  if(src && entry && entry->width==width && entry->height==height) {
+  if(src && entry && entry->width==width && entry->height==height &&
+     (!entry->store || !entry->store->uploading)) {
     overlay_fill_image(entry->store ? entry->store->rgba : entry->rgba,width,height,src,argb);
-    entry->refresh=false;
+    entry->dirty_count=0;
   } else {
     unsigned char *rgba=NULL;
     if(src) {
@@ -358,7 +395,7 @@ static bool overlay_queue_image(const char *key,int width,int height,const void 
     entry->rgba=rgba;
     entry->width=width;
     entry->height=height;
-    entry->refresh=false;
+    entry->dirty_count=0;
   }
   pthread_mutex_unlock(&g_doc_lock);
   luna_overlay_wake();
@@ -377,25 +414,36 @@ bool luna_overlay_image_argb(const char *key,int width,int height,const uint32_t
 /* Source lifetime is serialized with acquisition, separately from the document
  * handoff. A pull may publish an image, so never hold g_doc_lock here. */
 struct overlay_image_source {
-  char key[96];
   void *user;
   luna_overlay_image_pull_fn pull;
   void (*release)(void *);
   struct overlay_image_source *next;
+  char key[];
 };
 static pthread_mutex_t g_source_lock=PTHREAD_MUTEX_INITIALIZER;
 static struct overlay_image_source *g_image_sources;
-static void overlay_source_remove_key(const char *key)
+/* Caller holds g_source_lock. */
+static void overlay_source_unlink(struct overlay_image_source **link)
+{
+  struct overlay_image_source *e=*link;
+  *link=e->next;
+  if(e->release) e->release(e->user);
+  free(e);
+}
+/* A NULL key clears all sources at shutdown. */
+static void overlay_source_replace(const char *key,struct overlay_image_source *replacement)
 {
   pthread_mutex_lock(&g_source_lock);
   struct overlay_image_source **link=&g_image_sources;
   while(*link) {
-    struct overlay_image_source *e=*link;
-    if(!key || !strcmp(e->key,key)) {
-      *link=e->next;
-      if(e->release) e->release(e->user);
-      free(e);
-    } else link=&e->next;
+    if(!key || !strcmp((*link)->key,key)) {
+      overlay_source_unlink(link);
+      if(key) break;
+    } else link=&(*link)->next;
+  }
+  if(replacement) {
+    replacement->next=g_image_sources;
+    g_image_sources=replacement;
   }
   pthread_mutex_unlock(&g_source_lock);
 }
@@ -403,24 +451,13 @@ bool luna_overlay_image_source(const char *key,void *user,luna_overlay_image_pul
                                void (*release)(void *))
 {
   if(!key || !*key || strlen(key)>=96 || !pull) return false;
-  struct overlay_image_source *e=calloc(1,sizeof *e);
+  struct overlay_image_source *e=malloc(sizeof *e+strlen(key)+1);
   if(!e) return false;
   strcpy(e->key,key);
   e->user=user;
   e->pull=pull;
   e->release=release;
-  pthread_mutex_lock(&g_source_lock);
-  struct overlay_image_source **link=&g_image_sources;
-  while(*link && strcmp((*link)->key,key)) link=&(*link)->next;
-  if(*link) {
-    struct overlay_image_source *old=*link;
-    *link=old->next;
-    if(old->release) old->release(old->user);
-    free(old);
-  }
-  e->next=g_image_sources;
-  g_image_sources=e;
-  pthread_mutex_unlock(&g_source_lock);
+  overlay_source_replace(key,e);
   luna_overlay_wake();
   return true;
 }
@@ -429,13 +466,8 @@ void luna_overlay_image_sources_remove(void *user)
   pthread_mutex_lock(&g_source_lock);
   struct overlay_image_source **link=&g_image_sources;
   while(*link) {
-    struct overlay_image_source *e=*link;
-    if(e->user==user) {
-      *link=e->next;
-      if(e->release) e->release(e->user);
-      free(e);
-    }
-    else link=&e->next;
+    if((*link)->user==user) overlay_source_unlink(link);
+    else link=&(*link)->next;
   }
   pthread_mutex_unlock(&g_source_lock);
 }
@@ -455,7 +487,7 @@ void luna_overlay_poll_image_sources(int64_t present_ns)
 void luna_overlay_image_forget(const char *key)
 {
   if(key && *key) {
-    overlay_source_remove_key(key);
+    overlay_source_replace(key,NULL);
     (void)overlay_queue_image(key,0,0,NULL,false);
   }
 }
@@ -480,7 +512,7 @@ static void overlay_store_image(struct overlay_image_update *u)
     return;
   }
   if(!entry) {
-    entry=calloc(1,sizeof *entry);
+    entry=calloc(1,sizeof *entry+strlen(u->key)+1);
     if(!entry) return;
     strcpy(entry->key,u->key);
     *link=entry;
@@ -493,10 +525,29 @@ static void overlay_store_image(struct overlay_image_update *u)
   u->store=entry;
 }
 
+static void overlay_apply_patches(struct overlay_image_store *st, unsigned char *dst)
+{
+  struct overlay_patch *last = st->last_patch;
+  if (!last) return;
+  struct overlay_patch *p = last->next;
+  last->next = NULL;
+  st->last_patch = NULL;
+  while (p) {
+    size_t row = (size_t)(p->x1 - p->x0) * 4;
+    for (int y = p->y0; y < p->y1; ++y)
+      memcpy(dst + ((size_t)y * st->width + p->x0) * 4,
+             p->rgba + (size_t)(y - p->y0) * row, row);
+    struct overlay_patch *next = p->next;
+    free(p);
+    p = next;
+  }
+}
+
 static void overlay_finish_image(struct overlay_image_update *u)
 {
   if(u->store) {
     pthread_mutex_lock(&g_doc_lock);
+    overlay_apply_patches(u->store, u->store->rgba);
     if(u->store->rgba==u->rgba) u->rgba=NULL; /* Store keeps the original. */
     u->store->uploading=false;
     pthread_mutex_unlock(&g_doc_lock);
@@ -513,10 +564,13 @@ static void overlay_upload_image_list(struct overlay_image_update *list)
   while(list) {
     struct overlay_image_update *entry=list;
     list=entry->next;
-    if(entry->refresh)
-      (void)luna_update_texture_rgba_rect(entry->key,entry->width,entry->height,entry->rgba,
-                                         entry->x0,entry->y0,entry->x1-entry->x0,entry->y1-entry->y0);
-    else if(entry->rgba) (void)luna_update_texture_rgba(entry->key,entry->width,entry->height,entry->rgba);
+    if (entry->dirty_count) {
+      for (unsigned i = 0; i < entry->dirty_count; ++i) {
+        const struct overlay_rect *r = &entry->dirty[i];
+        (void)luna_update_texture_rgba_rect(entry->key, entry->width, entry->height,
+                                           entry->rgba, r->x0, r->y0, r->x1-r->x0, r->y1-r->y0);
+      }
+    } else if(entry->rgba) (void)luna_update_texture_rgba(entry->key,entry->width,entry->height,entry->rgba);
     else luna_invalidate_texture(entry->key);
     overlay_finish_image(entry);
   }
@@ -528,8 +582,86 @@ static void overlay_restore_images(void)
   /* The document's own pictures stay resident across a republish (see
    * luna_set_persistent_texture_prefix); only a picture that is not there is
    * uploaded again.  The new elements pick the resident texture up by key. */
-  for(struct overlay_image_store *e=g_image_store; e; e=e->next)
-    if(!luna_has_texture(e->key)) (void)luna_update_texture_rgba(e->key,e->width,e->height,e->rgba);
+  for(unsigned i=0; i<OVERLAY_IMAGE_BUCKETS; ++i)
+    for(struct overlay_image_store *e=g_image_store[i]; e; e=e->next)
+      if(!luna_has_texture(e->key)) (void)luna_update_texture_rgba(e->key,e->width,e->height,e->rgba);
+}
+
+/* Coordinates here are bottom-up. Reuse only the newest patch so an
+ * overlapping edit never gets overwritten by an earlier one. */
+static bool overlay_stage_patch(struct overlay_image_store *st, const uint32_t *pixels,
+                                int x0, int y0, int x1, int y1)
+{
+  struct overlay_patch *p = st->last_patch;
+  if (!p || x0 < p->x0 || y0 < p->y0 || x1 > p->x1 || y1 > p->y1) {
+    size_t frame = (size_t)st->width * st->height * 4;
+    size_t used = p ? p->total : 0;
+    size_t bytes = (size_t)(x1 - x0) * (y1 - y0) * 4;
+    /* Bound fragmented updates. Allow a small minimum for tiny textures. */
+    size_t limit = frame < 4096 ? 4096 : frame;
+    if (limit - used < sizeof *p || bytes > limit - used - sizeof *p) {
+      unsigned char *copy = malloc(frame);
+      if (!copy) return false;
+      if (bytes != frame) memcpy(copy, st->rgba, frame);
+      overlay_apply_patches(st, copy);
+      st->rgba = copy;
+      st->uploading = false;
+      overlay_convert_argb(copy, pixels, st->width, st->height,
+                           x0, st->height - y1, x1, st->height - y0);
+      return true;
+    }
+    struct overlay_patch *next = malloc(sizeof *next + bytes);
+    if (!next) return false;
+    *next = (struct overlay_patch){p ? p->next : next, used + sizeof *next + bytes,
+                                   x0, y0, x1, y1};
+    if (p) p->next = next;
+    st->last_patch = p = next;
+  }
+  size_t stride = (size_t)(p->x1 - p->x0);
+  for (int y = y0; y < y1; ++y) {
+    size_t offset = (y - p->y0) * stride + (x0 - p->x0);
+    const uint32_t *src = pixels + (size_t)(st->height - 1 - y) * st->width + x0;
+    overlay_convert_argb(p->rgba + 4 * offset, src, x1 - x0, 1, 0, 0, x1 - x0, 1);
+  }
+  return true;
+}
+
+static struct overlay_rect overlay_bounds(struct overlay_rect a, struct overlay_rect b)
+{
+  if (b.x0 < a.x0) a.x0 = b.x0;
+  if (b.y0 < a.y0) a.y0 = b.y0;
+  if (b.x1 > a.x1) a.x1 = b.x1;
+  if (b.y1 > a.y1) a.y1 = b.y1;
+  return a;
+}
+
+static size_t overlay_area(struct overlay_rect r)
+{
+  return (size_t)(r.x1 - r.x0) * (r.y1 - r.y0);
+}
+
+/* Keep at most two uploads. Spend a second GL call only when it saves
+ * more than 4 KiB of RGBA data. Further edits grow the cheaper region. */
+static void overlay_mark_dirty(struct overlay_image_update *u, struct overlay_rect r)
+{
+  struct overlay_rect *d = u->dirty;
+  struct overlay_rect a = overlay_bounds(d[0], r);
+  size_t growth = overlay_area(a) - overlay_area(d[0]);
+  if (u->dirty_count == 1) {
+    if (growth > overlay_area(r) + 1024) {
+      d[1] = r;
+      u->dirty_count = 2;
+    } else d[0] = a;
+    return;
+  }
+  struct overlay_rect b = overlay_bounds(d[1], r);
+  if (growth <= overlay_area(b) - overlay_area(d[1])) d[0] = a;
+  else d[1] = b;
+  struct overlay_rect both = overlay_bounds(d[0], d[1]);
+  if (overlay_area(both) <= overlay_area(d[0]) + overlay_area(d[1]) + 1024) {
+    d[0] = both;
+    u->dirty_count = 1;
+  }
 }
 
 /* The picture under `key` changed only inside x0..x1, y0..y1 (rows from the top,
@@ -562,38 +694,27 @@ bool luna_overlay_image_argb_rect(const char *key,int width,int height,const uin
     pthread_mutex_unlock(&g_doc_lock);
     return luna_overlay_image_argb(key,width,height,pixels);
   }
-  if(st->uploading) {
-    /* Only the first overlapping patch needs a private copy. */
-    size_t bytes=(size_t)width*height*4;
-    unsigned char *copy=malloc(bytes);
-    if(!copy) {
-      pthread_mutex_unlock(&g_doc_lock);
-      return false;
-    }
-    memcpy(copy,st->rgba,bytes);
-    st->rgba=copy;
-    st->uploading=false;
-  }
-  overlay_convert_argb(st->rgba,pixels,width,height,x0,y0,x1,y1);
-  const int sy0=height-y1,sy1=height-y0;       /* the stored picture is upside down */
-  if(!pending) {
+  struct overlay_rect rect = {x0, height-y1, x1, height-y0};
+  bool first = !pending;
+  if (first) {
     pending=overlay_new_update(key,width,height);
     if(!pending) {
       pthread_mutex_unlock(&g_doc_lock);
       return luna_overlay_image_argb(key,width,height,pixels);
     }
     pending->store=st;
-    pending->refresh=true;
-    pending->x0=x0;
-    pending->x1=x1;
-    pending->y0=sy0;
-    pending->y1=sy1;
-  } else if(pending->refresh) {
-    if(x0<pending->x0) pending->x0=x0;
-    if(x1>pending->x1) pending->x1=x1;
-    if(sy0<pending->y0) pending->y0=sy0;
-    if(sy1>pending->y1) pending->y1=sy1;
+    pending->dirty_count=1;
+    pending->dirty[0]=rect;
   }
+  if (st->uploading) {
+    if (!overlay_stage_patch(st,pixels,x0,rect.y0,x1,rect.y1)) {
+      pthread_mutex_unlock(&g_doc_lock);
+      return false;
+    }
+  } else {
+    overlay_convert_argb(st->rgba,pixels,width,height,x0,y0,x1,y1);
+  }
+  if (!first && pending->dirty_count) overlay_mark_dirty(pending, rect);
   pthread_mutex_unlock(&g_doc_lock);
   luna_overlay_wake();
   return true;
@@ -1095,28 +1216,74 @@ static int g_screen = OV_APP;
 static bool overlay_boot_up(void)
 {
   pthread_mutex_lock(&g_doc_lock);
-  const bool up = g_status_html != NULL && g_html == NULL;
+  const bool up = g_status_layer.html != NULL && g_guest_layer.html == NULL;
   pthread_mutex_unlock(&g_doc_lock);
   return up && !g_failed;
 }
 
-/* True when the two strings say the same thing, NULL included. */
-static bool overlay_same(const char *a, const char *b)
+static void overlay_text_release(struct overlay_text *text)
 {
-  if (a == b) return true;
-  if (!a || !b) return false;
-  return strcmp(a, b) == 0;
+  if (text && !--text->refs) free(text);
+}
+
+static bool overlay_text_set(struct overlay_text **slot, const char *value)
+{
+  struct overlay_text *old = *slot, *next = NULL;
+  if (!value && !old) return false;
+  if (value) {
+    if (old && !strcmp(old->data, value)) return false;
+    size_t size = strlen(value) + 1;
+    next = malloc(sizeof *next + size);
+    if (!next) return false;
+    next->refs = 1;
+    memcpy(next->data, value, size);
+  }
+  *slot = next;
+  overlay_text_release(old);
+  return true;
+}
+
+static struct overlay_layer overlay_layer_hold(struct overlay_layer layer)
+{
+  if (layer.html) ++layer.html->refs;
+  if (layer.css) ++layer.css->refs;
+  return layer;
+}
+
+static void overlay_layer_release(struct overlay_layer layer)
+{
+  overlay_text_release(layer.html);
+  overlay_text_release(layer.css);
+}
+
+static void overlay_layer_parse(struct overlay_layer layer)
+{
+  if (!layer.html) return;
+  if (layer.css) luna_parse_css(layer.css->data);
+  luna_parse_html(layer.html->data);
 }
 
 /* Positions the guest changed without republishing the document (a scroll, an
  * offsetTopAndBottom): absolute left/top per element id, applied to the live
  * tree by the presenting thread. A republish supersedes them. */
 struct overlay_move {
-  char id[32];
+  struct overlay_move *next, *bucket_next;
   float left, top;
-  struct overlay_move *next;
+  char id[];
 };
-static struct overlay_move *g_moves;
+enum { OVERLAY_MOVE_BUCKETS = 64 };
+static struct overlay_move *g_moves, *g_move_buckets[OVERLAY_MOVE_BUCKETS];
+
+static struct overlay_move *overlay_take_moves(void)
+{
+  struct overlay_move *moves = g_moves;
+  if (moves) {
+    g_moves = NULL;
+    memset(g_move_buckets, 0, sizeof g_move_buckets);
+  }
+  return moves;
+}
+
 static void overlay_moves_free(struct overlay_move *m)
 {
   while (m) {
@@ -1128,23 +1295,31 @@ static void overlay_moves_free(struct overlay_move *m)
 
 bool luna_overlay_move(const char *id, float left, float top)
 {
-  if (!id || !*id || strlen(id) >= sizeof ((struct overlay_move *)0)->id) return false;
+  if (!id || !*id) return false;
+  size_t len = strnlen(id, 32);
+  if (len == 32) return false;
   pthread_mutex_lock(&g_doc_lock);
-  if (!g_html || g_doc_dirty) {
+  if (!g_guest_layer.html || g_doc_dirty) {
     pthread_mutex_unlock(&g_doc_lock);
     return false;
   }
   struct overlay_move *m = g_moves;
-  while (m && strcmp(m->id, id)) m = m->next;
-  if (!m) {
-    m = calloc(1, sizeof *m);
+  if (!m || strcmp(m->id, id)) {
+    unsigned bucket = dvm_str_hash(id) % OVERLAY_MOVE_BUCKETS;
+    m = g_move_buckets[bucket];
+    while (m && strcmp(m->id, id)) m = m->bucket_next;
     if (!m) {
-      pthread_mutex_unlock(&g_doc_lock);
-      return false;
+      m = malloc(sizeof *m + len + 1);
+      if (!m) {
+        pthread_mutex_unlock(&g_doc_lock);
+        return false;
+      }
+      memcpy(m->id, id, len + 1);
+      m->bucket_next = g_move_buckets[bucket];
+      g_move_buckets[bucket] = m;
+      m->next = g_moves;
+      g_moves = m;
     }
-    strcpy(m->id, id);
-    m->next = g_moves;
-    g_moves = m;
   }
   m->left = left;
   m->top = top;
@@ -1156,24 +1331,15 @@ bool luna_overlay_move(const char *id, float left, float top)
 void luna_overlay_set_document(const char *html, const char *css)
 {
   pthread_mutex_lock(&g_doc_lock);
-  /* Re-emitting the same document is not a change to it.  The Android view
-   * layer republishes on every invalidate, and a reparse throws away the
-   * live tree: ids, click wiring, @keyframes timelines, the caret and the
-   * focus of whatever the user is typing into.  Compare first — a few KB of
-   * strcmp against a full parse and a re-layout. */
-  if (overlay_same(html, g_html) && (!css || overlay_same(css, g_css))) {
+  /* Keep focus, the caret and animations across unchanged invalidations. */
+  bool changed = overlay_text_set(&g_guest_layer.html, html);
+  if (css) changed |= overlay_text_set(&g_guest_layer.css, css);
+  if (!changed) {
     pthread_mutex_unlock(&g_doc_lock);
     return;
   }
-  free(g_html);
-  g_html = html ? strdup(html) : NULL;
-  if (css) {
-    free(g_css);
-    g_css = strdup(css);
-  }
   g_doc_dirty = true;
-  overlay_moves_free(g_moves);
-  g_moves = NULL;
+  overlay_moves_free(overlay_take_moves());
   pthread_mutex_unlock(&g_doc_lock);
   luna_overlay_wake();
 }
@@ -1181,15 +1347,8 @@ void luna_overlay_set_document(const char *html, const char *css)
 void luna_overlay_set_status(const char *html, const char *css)
 {
   pthread_mutex_lock(&g_doc_lock);
-  free(g_status_html);
-  g_status_html = html ? strdup(html) : NULL;
-  if (css) {
-    free(g_status_css);
-    g_status_css = strdup(css);
-  } else if (!html) {
-    free(g_status_css);
-    g_status_css = NULL;
-  }
+  overlay_text_set(&g_status_layer.html, html);
+  if (css || !html) overlay_text_set(&g_status_layer.css, css);
   /* Only dirty the parsed document when the card is the screen on display;
    * the application screen does not contain it. */
   if (g_screen == OV_BOOT) g_doc_dirty = true;
@@ -1200,15 +1359,8 @@ void luna_overlay_set_status(const char *html, const char *css)
 void luna_overlay_set_ime(const char *html, const char *css)
 {
   pthread_mutex_lock(&g_doc_lock);
-  free(g_ime_html);
-  g_ime_html = html ? strdup(html) : NULL;
-  if (css) {
-    free(g_ime_css);
-    g_ime_css = strdup(css);
-  } else if (!html) {
-    free(g_ime_css);
-    g_ime_css = NULL;
-  }
+  overlay_text_set(&g_ime_layer.html, html);
+  if (css || !html) overlay_text_set(&g_ime_layer.css, css);
   /* Raising or dropping the panel changes the application screen's markup,
    * so that screen is reparsed; the boot screen never contains it. */
   if (g_screen == OV_APP) g_doc_dirty = true;
@@ -1219,10 +1371,8 @@ void luna_overlay_set_ime(const char *html, const char *css)
 void luna_overlay_set_toast(const char *html, const char *css)
 {
   pthread_mutex_lock(&g_doc_lock);
-  free(g_toast_html);
-  g_toast_html = html ? strdup(html) : NULL;
-  free(g_toast_css);
-  g_toast_css = html && css ? strdup(css) : NULL;
+  overlay_text_set(&g_toast_layer.html, html);
+  overlay_text_set(&g_toast_layer.css, html ? css : NULL);
   if (g_screen == OV_APP) g_doc_dirty = true;
   pthread_mutex_unlock(&g_doc_lock);
   luna_overlay_wake();
@@ -1296,17 +1446,24 @@ void luna_overlay_google_activity(const char *package, bool started)
   overlay_google_dependency(package, true, started);
 }
 
-void luna_overlay_set_menu(const char *html, const char *css, bool modal)
+static void overlay_take_menu(char *html, const char *css, bool modal)
 {
   pthread_mutex_lock(&g_doc_lock);
   g_menu_modal = html && modal;
   free(g_menu_html);
-  g_menu_html = html ? strdup(html) : NULL;
-  free(g_menu_css);
-  g_menu_css = html && css ? strdup(css) : NULL;
+  g_menu_html = html;
+  if (!html || !css || !g_menu_css || strcmp(css, g_menu_css)) {
+    free(g_menu_css);
+    g_menu_css = html && css ? strdup(css) : NULL;
+  }
   g_doc_dirty = true;             /* on both screens: the menu is over each */
   pthread_mutex_unlock(&g_doc_lock);
   luna_overlay_wake();
+}
+
+void luna_overlay_set_menu(const char *html, const char *css, bool modal)
+{
+  overlay_take_menu(html ? strdup(html) : NULL, css, modal);
 }
 
 bool luna_overlay_menu_showing(void)
@@ -1331,7 +1488,7 @@ int luna_overlay_screenshot(const char *path) {
 bool luna_overlay_status_showing(void)
 {
   pthread_mutex_lock(&g_doc_lock);
-  bool showing = g_html == NULL && g_status_html != NULL;
+  bool showing = g_guest_layer.html == NULL && g_status_layer.html != NULL;
   pthread_mutex_unlock(&g_doc_lock);
   return showing && !g_failed;
 }
@@ -1629,7 +1786,7 @@ static void overlay_maybe_test_card(void)
 bool luna_overlay_guest_window_up(void)
 {
   pthread_mutex_lock(&g_doc_lock);
-  bool up = g_html != NULL;
+  bool up = g_guest_layer.html != NULL;
   pthread_mutex_unlock(&g_doc_lock);
   return up && !g_failed;
 }
@@ -1640,7 +1797,7 @@ void luna_overlay_set_native_input_focus(bool focused)
   pthread_mutex_lock(&g_doc_lock);
   if (g_native_input_focus != focused)
     fprintf(stderr, "[input] native input focus %s (guest window %s)\n",
-            focused ? "gained" : "lost", g_html ? "up" : "down");
+            focused ? "gained" : "lost", g_guest_layer.html ? "up" : "down");
   g_native_input_focus = focused;
   pthread_mutex_unlock(&g_doc_lock);
 }
@@ -1648,7 +1805,7 @@ void luna_overlay_set_native_input_focus(bool focused)
 bool luna_overlay_guest_keys_captured(void)
 {
   pthread_mutex_lock(&g_doc_lock);
-  bool captured = g_html != NULL && !g_native_input_focus;
+  bool captured = g_guest_layer.html != NULL && !g_native_input_focus;
   pthread_mutex_unlock(&g_doc_lock);
   return captured && !g_failed;
 }
@@ -1669,8 +1826,8 @@ bool luna_overlay_active(void)
 {
   overlay_maybe_test_card();
   pthread_mutex_lock(&g_doc_lock);
-  bool up = g_html != NULL || g_status_html != NULL || g_ime_html != NULL ||
-            g_toast_html != NULL || g_menu_html != NULL || g_service_html != NULL;
+  bool up = g_guest_layer.html != NULL || g_status_layer.html != NULL || g_ime_layer.html != NULL ||
+            g_toast_layer.html != NULL || g_menu_html != NULL || g_service_html != NULL;
   pthread_mutex_unlock(&g_doc_lock);
   return up && !g_failed;
 }
@@ -1880,24 +2037,16 @@ bound:
     /* The boot screen is the card and nothing else; the application screen
      * is the guest's own widgets with the input method over them.  Which
      * one this is was decided in overlay_present_screen(). */
-    const bool status_only = g_screen == OV_BOOT && g_status_html != NULL;
+    const bool status_only = g_screen == OV_BOOT && g_status_layer.html != NULL;
     const bool reparsed = g_doc_dirty;
     const bool from_files = g_from_files;
-    char *html = NULL, *css = NULL, *toast_html = NULL, *toast_css = NULL;
-    char *ime_html = NULL, *ime_css = NULL, *menu_html = NULL, *menu_css = NULL;
-    char *service_html = NULL;
+    struct overlay_layer base = {0}, toast = {0}, ime = {0};
+    char *menu_html = NULL, *menu_css = NULL, *service_html = NULL;
     if (reparsed) {
-      const char *h = status_only ? g_status_html : g_html;
-      const char *c = status_only ? g_status_css : g_css;
-      html = h ? strdup(h) : NULL;
-      css = c ? strdup(c) : NULL;
-      if (g_toast_html && !status_only) {
-        toast_html = strdup(g_toast_html);
-        toast_css = g_toast_css ? strdup(g_toast_css) : NULL;
-      }
-      if (g_ime_html && !status_only) {
-        ime_html = strdup(g_ime_html);
-        ime_css = g_ime_css ? strdup(g_ime_css) : NULL;
+      base = overlay_layer_hold(status_only ? g_status_layer : g_guest_layer);
+      if (!status_only) {
+        toast = overlay_layer_hold(g_toast_layer);
+        ime = overlay_layer_hold(g_ime_layer);
       }
       if (g_service_html) service_html = strdup(g_service_html);
       if (g_menu_html) {
@@ -1908,10 +2057,8 @@ bound:
     }
     char *changed_image_path = g_changed_image_path;
     g_changed_image_path = NULL;
-    struct overlay_image_update *image_updates = g_image_updates;
-    g_image_updates = NULL;
-    struct overlay_move *moves = g_moves;
-    g_moves = NULL;
+    struct overlay_image_update *image_updates = overlay_take_images();
+    struct overlay_move *moves = overlay_take_moves();
     /* The store is what a partial update patches, so it takes the new
      * picture while the lock is held; only the GL upload runs unlocked. */
     for (struct overlay_image_update *u = image_updates; u; u = u->next)
@@ -1926,7 +2073,7 @@ bound:
       /* Styles are resolved while the HTML is parsed, so the sheet has to
        * be in place first. */
       luna_reset_css();
-      if (from_files && html) {
+      if (from_files && base.html) {
         const char *path = getenv("LUNARIA_UI_TEST");
         char css_path[1024], base[1024];
         snprintf(base, sizeof base, "%s", path);
@@ -1941,24 +2088,10 @@ bound:
           fprintf(stderr, "[overlay] no css at %s\n", css_path);
         if (!luna_load_html_file(path))
           fprintf(stderr, "[overlay] failed to load %s\n", path);
-      } else if (html) {
-        if (css) luna_parse_css(css);
-        luna_parse_html(html);
-      }
-      /* The input method is a window of its own on a device, composited
-       * over whatever the application has up — including a dialog.  There
-       * is one luna-ui document here, so "over" means last: appended after
-       * the layer below it, with its own sheet. */
-      /* A toast is a window of its own too: over the application and its
-       * dialogs, under the input method, and never touchable. */
-      if (toast_html) {
-        if (toast_css) luna_parse_css(toast_css);
-        luna_parse_html(toast_html);
-      }
-      if (ime_html) {
-        if (ime_css) luna_parse_css(ime_css);
-        luna_parse_html(ime_html);
-      }
+      } else overlay_layer_parse(base);
+      /* Parsing appends in display order, with the keyboard above toasts. */
+      overlay_layer_parse(toast);
+      overlay_layer_parse(ime);
       if (service_html) luna_parse_html(service_html);
       /* The emulator's menu is above every window, the card included. */
       if (menu_html) {
@@ -1973,6 +2106,9 @@ bound:
         g_surface_holes = true;
       }
       pthread_mutex_lock(&g_doc_lock);
+      overlay_layer_release(base);
+      overlay_layer_release(toast);
+      overlay_layer_release(ime);
       overlay_restore_images();
       pthread_mutex_unlock(&g_doc_lock);
       overlay_wire_clicks();
@@ -2006,13 +2142,7 @@ bound:
         ++parses;
       }
     }
-    free(html);
-    free(css);
     free(service_html);
-    free(toast_html);
-    free(toast_css);
-    free(ime_html);
-    free(ime_css);
     free(menu_html);
     free(menu_css);
     if (changed_image_path) {
@@ -2145,8 +2275,8 @@ bool luna_overlay_pointer(double x, double y, int action)
 {
   if (getenv("LUNARIA_TRACE_TOUCH")) fprintf(stderr, "[ovl-in] %.0f,%.0f act=%d paused=%d\n", x, y, action, (int)luna_guest_paused());
   pthread_mutex_lock(&g_doc_lock);
-  bool guest = g_html != NULL && !g_native_input_focus;
-  bool ime = g_ime_html != NULL;
+  bool guest = g_guest_layer.html != NULL && !g_native_input_focus;
+  bool ime = g_ime_layer.html != NULL;
   bool menu = g_menu_html != NULL && g_menu_modal;
   pthread_mutex_unlock(&g_doc_lock);
   if (g_failed) return false;
@@ -2207,17 +2337,20 @@ consume:
 /* Shutdown holds both the presenter and document locks. */
 static void overlay_clear_images(void)
 {
-  while(g_image_updates) {
-    struct overlay_image_update *entry=g_image_updates;
-    g_image_updates=entry->next;
+  struct overlay_image_update *entry=overlay_take_images();
+  while(entry) {
+    struct overlay_image_update *next=entry->next;
     free(entry->rgba);
     free(entry);
+    entry=next;
   }
-  while(g_image_store) {
-    struct overlay_image_store *entry=g_image_store;
-    g_image_store=entry->next;
-    free(entry->rgba);
-    free(entry);
+  for(unsigned i=0; i<OVERLAY_IMAGE_BUCKETS; ++i) {
+    while(g_image_store[i]) {
+      struct overlay_image_store *entry=g_image_store[i];
+      g_image_store[i]=entry->next;
+      free(entry->rgba);
+      free(entry);
+    }
   }
 }
 
@@ -2234,29 +2367,24 @@ void luna_overlay_shutdown(void)
   }
   overlay_window_objects_forget();
   g_ready = false;
-  free(g_html);
-  free(g_css);
-  free(g_status_html);
-  free(g_status_css);
-  free(g_ime_html);
-  free(g_ime_css);
-  free(g_toast_html);
-  free(g_toast_css);
   free(g_service_html);
   g_service_html = NULL;
   g_service_failures = 0;
   free(g_menu_html);
   free(g_menu_css);
-  overlay_source_remove_key(NULL);
+  overlay_source_replace(NULL,NULL);
   pthread_mutex_lock(&g_doc_lock);
+  overlay_layer_release(g_guest_layer);
+  overlay_layer_release(g_status_layer);
+  overlay_layer_release(g_ime_layer);
+  overlay_layer_release(g_toast_layer);
+  g_guest_layer = g_status_layer = g_ime_layer = g_toast_layer = (struct overlay_layer){0};
   free(g_changed_image_path);
   g_changed_image_path = NULL;
   overlay_clear_images();
+  overlay_moves_free(overlay_take_moves());
   pthread_mutex_unlock(&g_doc_lock);
-  g_toast_html = g_toast_css = NULL;
   g_menu_html = g_menu_css = NULL;
-  g_html = g_css = g_status_html = g_status_css = NULL;
-  g_ime_html = g_ime_css = NULL;
   pthread_mutex_unlock(&g_present_lock);
 }
 
@@ -2296,6 +2424,7 @@ struct text_hb_api {
   void (*font_set_scale)(void *,int,int);
   void *(*buffer_create)(void);
   void (*buffer_destroy)(void *);
+  void (*buffer_reset)(void *);
   void (*buffer_add_utf16)(void *,const uint16_t *,int,unsigned,int);
   void (*buffer_guess_segment_properties)(void *);
   void (*buffer_set_direction)(void *,int);
@@ -2377,6 +2506,7 @@ static bool text_hb_load(void)
   TEXT_HB_BIND(font_set_scale);
   TEXT_HB_BIND(buffer_create);
   TEXT_HB_BIND(buffer_destroy);
+  TEXT_HB_BIND(buffer_reset);
   TEXT_HB_BIND(buffer_add_utf16);
   TEXT_HB_BIND(buffer_guess_segment_properties);
   TEXT_HB_BIND(buffer_set_direction);
@@ -2450,6 +2580,28 @@ static uint32_t text_codepoint(const uint16_t *text,size_t length,size_t *offset
   else if(cp>=0xd800 && cp<=0xdfff) cp=0xfffd;
   return cp;
 }
+/* A single face gets an exact allocation. When the font changes, reserve
+ * space for the remaining UTF-16 units instead of growing on every switch. */
+static bool text_reserve_glyphs(struct luna_text_run *run, size_t *capacity,
+                                size_t count, size_t remaining)
+{
+  const size_t max = SIZE_MAX / sizeof *run->glyphs;
+  if (count > max - run->count) return false;
+  size_t need = run->count + count;
+  if (need <= *capacity) return true;
+  if (remaining <= max - need) need += remaining;
+  struct luna_text_glyph *glyphs = realloc(run->glyphs, need * sizeof *glyphs);
+  if (!glyphs) return false;
+  run->glyphs = glyphs;
+  *capacity = need;
+  return true;
+}
+
+static stbtt_fontinfo *text_face(stbtt_fontinfo *custom, uint32_t cp)
+{
+  return custom && stbtt_FindGlyphIndex(custom, (int)cp) ? custom : font_for_codepoint((int)cp);
+}
+
 static bool text_shape_locked(const uint16_t *text,size_t length,size_t start,size_t item_count,float px,bool bold,stbtt_fontinfo *custom,int direction,struct luna_text_run *out)
 {
   memset(out,0,sizeof *out);
@@ -2459,14 +2611,16 @@ static bool text_shape_locked(const uint16_t *text,size_t length,size_t start,si
    * point with stb's advances.  No ligatures/kerning/RTL reordering, but the
    * guest's own dialogs (terms of service, ...) still measure and draw. */
   bool use_hb=text_hb_load();
+  void *buffer=use_hb ? text_hb.buffer_create() : NULL;
+  if(use_hb && !buffer) return false;
   int previous_bold=g_font_bold_hint;
   g_font_bold_hint=bold ? 1 : 0;
   bool good=true;
   size_t begin=start,limit=start+item_count,capacity=0;
+  size_t end=begin;
+  stbtt_fontinfo *next_face=text_face(custom,text_codepoint(text,limit,&end));
   while(begin<limit && good) {
-    size_t end=begin;
-    uint32_t cp=text_codepoint(text,limit,&end);
-    stbtt_fontinfo *info=custom && stbtt_FindGlyphIndex(custom,(int)cp) ? custom : font_for_codepoint((int)cp);
+    stbtt_fontinfo *info=next_face;
     if(!info) {
       good=false;
       break;
@@ -2476,28 +2630,25 @@ static bool text_shape_locked(const uint16_t *text,size_t length,size_t start,si
     float metric_scale=stbtt_ScaleForMappingEmToPixels(info,px);
     out->ascent=fminf(out->ascent,-ascent*metric_scale);
     out->descent=fmaxf(out->descent,-descent*metric_scale);
+    size_t points=1;
+    size_t next=end;
     while(end<limit) {
-      size_t next=end;
-      cp=text_codepoint(text,limit,&next);
-      if((custom && stbtt_FindGlyphIndex(custom,(int)cp) ? custom : font_for_codepoint((int)cp))!=info) break;
+      next_face=text_face(custom,text_codepoint(text,limit,&next));
+      if(next_face!=info) break;
       end=next;
+      ++points;
     }
     if(!use_hb) {
+      if(!text_reserve_glyphs(out,&capacity,points,limit-end)) {
+        good=false;
+        break;
+      }
       size_t at=begin;
       while(at<end) {
         size_t from=at;
         uint32_t c=text_codepoint(text,end,&at);
         int index=stbtt_FindGlyphIndex(info,(int)c),adv=0,lsb=0;
         stbtt_GetGlyphHMetrics(info,index,&adv,&lsb);
-        if(out->count==capacity) {
-          capacity=capacity ? capacity*2 : 16;
-          struct luna_text_glyph *grown=realloc(out->glyphs,capacity*sizeof *grown);
-          if(!grown) {
-            good=false;
-            break;
-          }
-          out->glyphs=grown;
-        }
         struct luna_text_glyph *g=&out->glyphs[out->count++];
         *g=(struct luna_text_glyph) {
           .font=info,.font_data=info->data,.glyph=(uint32_t)index,.cluster=(uint32_t)(from-start),
@@ -2507,14 +2658,15 @@ static bool text_shape_locked(const uint16_t *text,size_t length,size_t start,si
         out->missing=out->missing || !g->glyph;
       }
       begin=end;
+      end=next;
       continue;
     }
-    void *font=text_hb_font(info),*buffer=text_hb.buffer_create();
-    if(!font || !buffer) {
-      if(buffer) text_hb.buffer_destroy(buffer);
+    void *font=text_hb_font(info);
+    if(!font) {
       good=false;
       break;
     }
+    if(begin!=start) text_hb.buffer_reset(buffer);
     int scale=(int)floorf(px*64+.5f);
     text_hb.font_set_scale(font,scale,scale);
     text_hb.buffer_add_utf16(buffer,text,(int)length,(unsigned)begin,(int)(end-begin));
@@ -2524,14 +2676,12 @@ static bool text_shape_locked(const uint16_t *text,size_t length,size_t start,si
     unsigned count=0,positions_count=0;
     struct text_hb_info *glyphs=text_hb.buffer_get_glyph_infos(buffer,&count);
     struct text_hb_position *positions=text_hb.buffer_get_glyph_positions(buffer,&positions_count);
-    if(!text_hb.buffer_allocation_successful(buffer) || positions_count!=count || count>SIZE_MAX/sizeof *out->glyphs-out->count) good=false;
-    if(good && out->count+count>capacity) {
-      capacity=out->count+count;
-      struct luna_text_glyph *grown=realloc(out->glyphs,capacity*sizeof *grown);
-      if(!grown) good=false;
-      else out->glyphs=grown;
+    if(!text_hb.buffer_allocation_successful(buffer) || positions_count!=count ||
+       !text_reserve_glyphs(out,&capacity,count,limit-end)) {
+      good=false;
+      break;
     }
-    for(unsigned i=0; good && i<count; ++i) {
+    for(unsigned i=0; i<count; ++i) {
       struct luna_text_glyph *g=&out->glyphs[out->count++];
       *g=(struct luna_text_glyph) {
         .font=info,.font_data=info->data,.glyph=glyphs[i].glyph,.cluster=(uint32_t)(glyphs[i].cluster-start),
@@ -2540,13 +2690,18 @@ static bool text_shape_locked(const uint16_t *text,size_t length,size_t start,si
       out->width+=g->advance;
       out->missing=out->missing || !g->glyph;
     }
-    text_hb.buffer_destroy(buffer);
     begin=end;
+    end=next;
   }
+  if(buffer) text_hb.buffer_destroy(buffer);
   g_font_bold_hint=previous_bold;
   if(!good) {
     free(out->glyphs);
     memset(out,0,sizeof *out);
+  } else if (out->count && out->count < capacity) {
+    /* Surrogate pairs and ligatures can leave unused slots in a mixed run. */
+    struct luna_text_glyph *trimmed = realloc(out->glyphs, out->count * sizeof *trimmed);
+    if (trimmed) out->glyphs = trimmed;
   }
   return good;
 }
@@ -3069,43 +3224,40 @@ struct menu_buf {
   size_t len, cap;
 };
 
-static void menu_put(struct menu_buf *b, const char *s)
+static void menu_append(struct menu_buf *b, const char *s, size_t n)
 {
-  size_t n = strlen(s);
-  if (b->len + n + 1 > b->cap) {
-    size_t cap = b->cap ? b->cap * 2 : 4096;
-    while (cap < b->len + n + 1) cap *= 2;
+  if (!n || n > SIZE_MAX - b->len - 1) return;
+  size_t need = b->len + n + 1;
+  if (need > b->cap) {
+    size_t cap = b->cap ? b->cap * 2 : 256;
+    if (cap < need) cap = need <= SIZE_MAX - 256 ? need + 256 : need;
     char *g = realloc(b->p, cap);
     if (!g) return;
     b->p = g;
     b->cap = cap;
   }
-  memcpy(b->p + b->len, s, n + 1);
+  memcpy(b->p + b->len, s, n);
   b->len += n;
+  b->p[b->len] = 0;
 }
 
-static void menu_putf(struct menu_buf *b, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
-static void menu_putf(struct menu_buf *b, const char *fmt, ...)
+static void menu_put(struct menu_buf *b, const char *s)
 {
-  char tmp[1024];
-  va_list ap;
-  va_start(ap, fmt);
-  vsnprintf(tmp, sizeof tmp, fmt, ap);
-  va_end(ap);
-  menu_put(b, tmp);
+  menu_append(b, s, strlen(s));
 }
 
 static void menu_put_text(struct menu_buf *b, const char *s)
 {
-  char one[2] = { 0, 0 };
-  for (; *s; ++s) {
-    if (*s == '<') menu_put(b, "&lt;");
-    else if (*s == '>') menu_put(b, "&gt;");
-    else if (*s == '&') menu_put(b, "&amp;");
-    else if (*s == '"') menu_put(b, "&quot;");
-    else {
-      one[0] = *s;
-      menu_put(b, one);
+  while (*s) {
+    size_t n = strcspn(s, "<>&\"");
+    menu_append(b, s, n);
+    s += n;
+    if (!*s) break;
+    switch (*s++) {
+      case '<': menu_put(b, "&lt;"); break;
+      case '>': menu_put(b, "&gt;"); break;
+      case '&': menu_put(b, "&amp;"); break;
+      case '"': menu_put(b, "&quot;"); break;
     }
   }
 }
@@ -3114,8 +3266,11 @@ static void menu_put_text(struct menu_buf *b, const char *s)
  * right-hand hint (a shortcut, a value, or ▸ for a submenu). */
 static int menu_item(struct menu_buf *b, const char *id, const char *label, bool check, const char *key)
 {
-  if (id) menu_putf(b, "<div id=\"luna-menu-%s\" class=\"li\">", id);
-  else menu_put(b, "<div class=\"li dis\">");
+  if (id) {
+    menu_put(b, "<div id=\"luna-menu-");
+    menu_put(b, id);
+    menu_put(b, "\" class=\"li\">");
+  } else menu_put(b, "<div class=\"li dis\">");
   if (check) menu_put(b, "<span class=\"ck\"></span>");
   menu_put_text(b, label);
   if (key && *key) {
@@ -3421,6 +3576,20 @@ static int menu_sub_rows(struct menu_buf *b)
   return y + PAD;
 }
 
+static void menu_panel(struct menu_buf *doc, const struct menu_buf *rows,
+                       int x, int y, int height, int room)
+{
+  char tag[160];
+  if (height > room)
+    snprintf(tag, sizeof tag, "<div class=\"lm\" style=\"left:%dpx;top:%dpx;max-height:%dpx;overflow-y:auto;\">",
+             x, y, room - 2 * PAD);
+  else
+    snprintf(tag, sizeof tag, "<div class=\"lm\" style=\"left:%dpx;top:%dpx;\">", x, y);
+  menu_put(doc, tag);
+  menu_append(doc, rows->p, rows->len);
+  menu_put(doc, "</div>");
+}
+
 /* Publishes the current state; g_menu_lock held. */
 static void menu_publish_locked(void)
 {
@@ -3430,8 +3599,7 @@ static void menu_publish_locked(void)
       menu_put(&b, "<div class=\"hud\">");
       menu_put_text(&b, g_menu_notice);
       menu_put(&b, "</div>");
-      luna_overlay_set_menu(b.p, g_menu_style, false);
-      free(b.p);
+      overlay_take_menu(b.p, g_menu_style, false);
     } else luna_overlay_set_menu(NULL, NULL, false);
     return;
   }
@@ -3439,8 +3607,10 @@ static void menu_publish_locked(void)
     struct menu_buf doc = {0};
     const int width = g_menu_w < 488 ? g_menu_w - 16 : 472;
     menu_put(&doc, "<div id=\"luna-menu-backdrop\"></div>");
-    menu_putf(&doc, "<div class=\"lm\" style=\"left:%dpx;top:%dpx;width:%dpx;\">",
+    char tag[128];
+    snprintf(tag, sizeof tag, "<div class=\"lm\" style=\"left:%dpx;top:%dpx;width:%dpx;\">",
               (g_menu_w - width) / 2, menu_clampi((g_menu_h - 310) / 2, 8, g_menu_h), width);
+    menu_put(&doc, tag);
     menu_header(&doc, "SETTINGS — THIS APP");
     menu_item(&doc, NULL, "Resolution applies now; other changes on restart.", false, NULL);
     menu_sep(&doc);
@@ -3467,11 +3637,10 @@ static void menu_publish_locked(void)
     menu_item(&doc, "settings-cancel", "Cancel", false, NULL);
     if (g_menu_notice[0]) menu_item(&doc, NULL, g_menu_notice, false, NULL);
     menu_put(&doc, "</div>");
-    luna_overlay_set_menu(doc.p, g_menu_style, true);
-    free(doc.p);
+    overlay_take_menu(doc.p, g_menu_style, true);
     return;
   }
-  struct menu_buf rows = { 0 }, sub = { 0 }, doc = { 0 };
+  struct menu_buf rows = { 0 }, doc = { 0 };
   int parent_y[SUB_COUNT] = { 0 };
   const int room = g_menu_h - 8;               /* a panel never outgrows the window */
   const int natural_h = menu_main_rows(&rows, parent_y);
@@ -3480,39 +3649,25 @@ static void menu_publish_locked(void)
   if (h > room) h = room;
   const int my = menu_clampi((int)g_menu_y, 4, g_menu_h - h - 4 > 4 ? g_menu_h - h - 4 : 4);
   menu_put(&doc, "<div id=\"luna-menu-backdrop\"></div>");
-  /* Only a panel that cannot fit is given a height and scrolls; one that
-   * fits is left to size itself, since the rows' sum is a little short of
-   * what the layout makes of them. */
-  if (natural_h > room)
-    menu_putf(&doc, "<div class=\"lm\" style=\"left:%dpx;top:%dpx;max-height:%dpx;overflow-y:auto;\">", mx, my, h - 2 * PAD);
-  else
-    menu_putf(&doc, "<div class=\"lm\" style=\"left:%dpx;top:%dpx;\">", mx, my);
-  menu_put(&doc, rows.p ? rows.p : "");
-  menu_put(&doc, "</div>");
+  menu_panel(&doc, &rows, mx, my, natural_h, room);
   if (g_menu_sub != SUB_NONE) {
-    const int sub_natural = menu_sub_rows(&sub);
+    rows.len = 0;
+    const int sub_natural = menu_sub_rows(&rows);
     int sh = sub_natural > room ? room : sub_natural;
     /* To the right of the menu, the parent row at its first item; to the
      * left when that would leave the surface. */
     int sx = mx + MENU_W - 4;
     if (sx + MENU_W > g_menu_w - 4) sx = mx - MENU_W + 4;
     const int sy = menu_clampi(my + parent_y[g_menu_sub] - PAD - 22, 4, g_menu_h - sh - 4 > 4 ? g_menu_h - sh - 4 : 4);
-    if (sub_natural > room)
-      menu_putf(&doc, "<div class=\"lm\" style=\"left:%dpx;top:%dpx;max-height:%dpx;overflow-y:auto;\">", sx, sy, sh - 2 * PAD);
-    else
-      menu_putf(&doc, "<div class=\"lm\" style=\"left:%dpx;top:%dpx;\">", sx, sy);
-    menu_put(&doc, sub.p ? sub.p : "");
-    menu_put(&doc, "</div>");
+    menu_panel(&doc, &rows, sx, sy, sub_natural, room);
   }
+  free(rows.p);
   if (g_menu_notice[0]) {
     menu_put(&doc, "<div class=\"hud\">");
     menu_put_text(&doc, g_menu_notice);
     menu_put(&doc, "</div>");
   }
-  luna_overlay_set_menu(doc.p, g_menu_style, true);
-  free(rows.p);
-  free(sub.p);
-  free(doc.p);
+  overlay_take_menu(doc.p, g_menu_style, true);
 }
 
 static void menu_notice_locked(const char *msg)
@@ -3639,180 +3794,123 @@ void luna_input_play_toggle(void)
   pthread_mutex_unlock(&g_menu_lock);
 }
 
-/* The right-click menu writes into the running package's block of
- * lunaria.conf.  Lines outside any block are common and win the next launch;
- * this only records what that app chose.  value == NULL drops the key, which
- * is how "follow the device density" is stored: the name is simply absent. */
-static bool menu_conf_write(const char *key, const char *value, bool apply)
+struct menu_conf_change {
+  const char *key, *value;
+  size_t line;
+};
+
+/* Reverse order matches successive insertions immediately after the header. */
+static bool menu_conf_insert(FILE *out, const struct menu_conf_change *items, size_t count)
+{
+  while (count) {
+    const struct menu_conf_change *item = &items[--count];
+    if (!item->line && item->value &&
+        fprintf(out, "%s=%s\n", item->key, item->value) < 0) return false;
+  }
+  return true;
+}
+
+/* Locate only the first matching block and first occurrence of each key.
+ * Missing keys belong right after the header, before any comments. */
+static bool menu_conf_copy(FILE *in, FILE *out, const char *pkg,
+                           struct menu_conf_change *items, size_t count)
+{
+  char buf[4096];
+  size_t section = 0, line = 0, pkg_len = strlen(pkg);
+  if (in) {
+    while (fgets(buf, sizeof buf, in)) {
+      ++line;
+      char *s = buf + strspn(buf, " \t");
+      if (*s == '[') {
+        if (section) break;
+        size_t n = strlen(s);
+        while (n && strchr(" \t\r\n", s[n-1])) --n;
+        if (n == pkg_len + 2 && s[n-1] == ']' && !memcmp(s+1, pkg, pkg_len))
+          section = line;
+      } else if (section) {
+        for (size_t i = 0; i < count; ++i) {
+          size_t n = strlen(items[i].key);
+          if (!items[i].line && !strncmp(buf, items[i].key, n) && buf[n] == '=')
+            items[i].line = line;
+        }
+      }
+    }
+    if (ferror(in) || fseek(in, 0, SEEK_SET)) return false;
+  }
+
+  bool blank = true;
+  line = 0;
+  while (in && fgets(buf, sizeof buf, in)) {
+    if (!strchr(buf, '\n') && !feof(in)) return false;
+    size_t n = strlen(buf);
+    while (n && (buf[n-1] == '\n' || buf[n-1] == '\r')) --n;
+    blank = !n;
+    ++line;
+    size_t i = 0;
+    while (i < count && items[i].line != line) ++i;
+    if (i == count) {
+      buf[n] = '\n';
+      if (fwrite(buf, 1, n+1, out) != n+1) return false;
+    } else if (items[i].value) {
+      if (fprintf(out, "%s=%s\n", items[i].key, items[i].value) < 0) return false;
+    }
+    if (line == section && !menu_conf_insert(out, items, count)) return false;
+  }
+  if (in && ferror(in)) return false;
+  if (!section) {
+    for (size_t i = 0; i < count; ++i) {
+      if (items[i].value)
+        return fprintf(out, "%s[%s]\n", blank ? "" : "\n", pkg) >= 0 &&
+               menu_conf_insert(out, items, count);
+    }
+  }
+  return true;
+}
+
+static bool menu_conf_save(struct menu_conf_change *items, size_t count)
 {
   const char *pkg = getenv("ANDROID_PACKAGE_NAME");
   const char *path = getenv("LUNARIA_CONF");
-  char **lines = NULL;
-  int n = 0, cap = 0, sec = -1, end = -1, hit = -1, i, bad = 0;
-  bool saved = false;
-  FILE *in;
-  if (!pkg || !*pkg || !path || !*path || !key || !*key) return false;
-  if (strchr(pkg, '\n') || strchr(pkg, ']') || strchr(key, '\n') || strchr(key, '=')) return false;
-  if (value && (strchr(value, '\n') || strchr(value, '\r'))) return false;
+  char tmp[4096];
+  if (!pkg || !*pkg || !path || !*path || strpbrk(pkg, "\n]")) return false;
+  for (size_t i = 0; i < count; ++i) {
+    const char *key = items[i].key, *value = items[i].value;
+    if (!key || !*key || strpbrk(key, "\n=") || (value && strpbrk(value, "\n\r")))
+      return false;
+  }
+  if (snprintf(tmp, sizeof tmp, "%s.tmp", path) >= (int)sizeof tmp) return false;
+  FILE *in = fopen(path, "r");
+  if (!in && errno != ENOENT) return false;
+  FILE *out = fopen(tmp, "w");
+  bool saved = out && menu_conf_copy(in, out, pkg, items, count);
+  if (in) fclose(in);
+  if (!out) return false;
+  if (fclose(out) || !saved || rename(tmp, path)) {
+    unlink(tmp);
+    fprintf(stderr, "[menu] cannot update %s\n", path);
+    return false;
+  }
+  return true;
+}
 
-  in = fopen(path, "r");
-  if (in) {
-    char buf[4096];
-    while (fgets(buf, sizeof buf, in)) {
-      size_t L;
-      char *copy;
-      if (!strchr(buf, '\n') && !feof(in)) {
-        bad = 1;
-        break;
-      }
-      L = strlen(buf);
-      while (L && (buf[L - 1] == '\n' || buf[L - 1] == '\r')) buf[--L] = 0;
-      copy = (char *)malloc(L + 1);
-      if (!copy) {
-        bad = 1;
-        break;
-      }
-      memcpy(copy, buf, L + 1);
-      if (n == cap) {
-        int ncap = cap ? cap * 2 : 64;
-        char **grown = (char **)realloc(lines, (size_t)ncap * sizeof *lines);
-        if (!grown) {
-          free(copy);
-          bad = 1;
-          break;
-        }
-        lines = grown;
-        cap = ncap;
-      }
-      lines[n++] = copy;
-    }
-    fclose(in);
-  }
-  if (bad) {
-    fprintf(stderr, "[menu] leaving %s unchanged (unreadable or too long a line)\n", path);
-    goto done;
-  }
-
-  for (i = 0; i < n; ++i) {
-    const char *s = lines[i];
-    size_t a = 0, b;
-    while (s[a] == ' ' || s[a] == '\t') ++a;
-    b = strlen(s);
-    while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t')) --b;
-    if (s[a] == '[') {
-      int match = b > a + 1 && s[b - 1] == ']'
-                  && (size_t)(b - a - 2) == strlen(pkg)
-                  && memcmp(s + a + 1, pkg, strlen(pkg)) == 0;
-      if (sec < 0) {
-        if (match) {
-          sec = i;
-          end = n;
-        }
-      } else if (i > sec) {
-        end = i;
-        break;
-      }
-    }
-  }
-  if (sec >= 0) {
-    size_t klen = strlen(key);
-    for (i = sec + 1; i < end; ++i) {
-      if (strncmp(lines[i], key, klen) == 0 && lines[i][klen] == '=') {
-        hit = i;
-        break;
-      }
-    }
-  }
-
-  if (!value) {
-    if (hit >= 0) {
-      free(lines[hit]);
-      memmove(&lines[hit], &lines[hit + 1], (size_t)(n - hit - 1) * sizeof *lines);
-      --n;
-    }
-  } else {
-    size_t need = strlen(key) + 1 + strlen(value) + 1;
-    char *row = (char *)malloc(need);
-    if (!row) goto done;
-    snprintf(row, need, "%s=%s", key, value);
-    if (hit >= 0) {
-      free(lines[hit]);
-      lines[hit] = row;
-    } else if (sec >= 0) {
-      int at = sec + 1;
-      if (n == cap) {
-        char **grown = (char **)realloc(lines, (size_t)(cap + 1) * sizeof *lines);
-        if (!grown) {
-          free(row);
-          goto done;
-        }
-        lines = grown;
-        ++cap;
-      }
-      memmove(&lines[at + 1], &lines[at], (size_t)(n - at) * sizeof *lines);
-      lines[at] = row;
-      ++n;
-    } else {
-      char *hdr;
-      int add = n > 0 ? 3 : 2; /* blank line, [pkg], key */
-      if (n + add > cap) {
-        char **grown = (char **)realloc(lines, (size_t)(n + add) * sizeof *lines);
-        if (!grown) {
-          free(row);
-          goto done;
-        }
-        lines = grown;
-        cap = n + add;
-      }
-      if (n > 0 && lines[n - 1][0] != 0) {
-        char *blank = strdup("");
-        if (!blank) {
-          free(row);
-          goto done;
-        }
-        lines[n++] = blank;
-      }
-      hdr = (char *)malloc(strlen(pkg) + 3);
-      if (!hdr) {
-        free(row);
-        goto done;
-      }
-      snprintf(hdr, strlen(pkg) + 3, "[%s]", pkg);
-      lines[n++] = hdr;
-      lines[n++] = row;
-    }
-  }
-
-  {
-    char tmp[4096];
-    FILE *out;
-    if (snprintf(tmp, sizeof tmp, "%s.tmp", path) >= (int)sizeof tmp) goto done;
-    out = fopen(tmp, "w");
-    if (!out) {
-      fprintf(stderr, "[menu] cannot write %s\n", tmp);
-      goto done;
-    }
-    for (i = 0; i < n; ++i) {
-      if (fputs(lines[i], out) < 0 || fputc('\n', out) == EOF) {
-        fclose(out);
-        unlink(tmp);
-        fprintf(stderr, "[menu] cannot write %s\n", tmp);
-        goto done;
-      }
-    }
-    if (fclose(out) != 0 || rename(tmp, path) != 0) {
-      unlink(tmp);
-      fprintf(stderr, "[menu] cannot replace %s\n", path);
-    } else saved = true;
-  }
-done:
-  for (i = 0; i < n; ++i) free(lines[i]);
-  free(lines);
-  if (saved && apply) {
+static bool menu_conf_write(const char *key, const char *value, bool apply)
+{
+  struct menu_conf_change item = {key, value, 0};
+  if (!menu_conf_save(&item, 1)) return false;
+  if (apply) {
     if (value) luna_os_setenv(key, value, 1);
     else luna_os_unsetenv(key);
   }
-  return saved;
+  return true;
+}
+
+static bool menu_save_dimensions(int width, int height)
+{
+  char w[16], h[16];
+  snprintf(w, sizeof w, "%d", width);
+  snprintf(h, sizeof h, "%d", height);
+  struct menu_conf_change items[] = {{"LUNARIA_WIDTH", w, 0}, {"LUNARIA_HEIGHT", h, 0}};
+  return menu_conf_save(items, 2);
 }
 
 static void menu_conf_set(const char *key, const char *value)
@@ -3823,17 +3921,13 @@ static void menu_conf_set(const char *key, const char *value)
 static bool resolution_save(int index)
 {
   int width, height;
-  char w[16], h[16];
   resolution_values(index, &width, &height);
-  snprintf(w, sizeof w, "%d", width);
-  snprintf(h, sizeof h, "%d", height);
-  bool saved_w = menu_conf_write("LUNARIA_WIDTH", w, false);
-  bool saved_h = menu_conf_write("LUNARIA_HEIGHT", h, false);
-  if (saved_w && saved_h) {
+  bool saved = menu_save_dimensions(width, height);
+  if (saved) {
     g_saved_resolution = index;
     arm_exec_request_view_resize(width, height);
   }
-  return saved_w && saved_h;
+  return saved;
 }
 
 static void menu_clicked(const char *id)
@@ -3948,16 +4042,20 @@ static void menu_clicked(const char *id)
       keep_open = !saved;
     }
   } else if (luna_streq(id, "settings-save")) {
-    bool saved = true, restart_required = false;
-    for (size_t i = 0; i < sizeof g_settings / sizeof g_settings[0]; ++i) {
-      struct menu_setting *v = &g_settings[i];
-      char value[32];
+    enum { total = sizeof g_settings / sizeof g_settings[0] };
+    struct menu_conf_change changes[total];
+    char values[total][16];
+    size_t count = 0;
+    for (size_t i = 0; i < total; ++i) {
+      const struct menu_setting *v = &g_settings[i];
       if (v->value == v->initial) continue;
-      restart_required = true;
-      snprintf(value, sizeof value, "%d", v->value);
-      if (menu_conf_write(v->key, v->value ? value : NULL, false)) v->initial = v->value;
-      else saved = false;
+      snprintf(values[i], sizeof values[i], "%d", v->value);
+      changes[count++] = (struct menu_conf_change){v->key, v->value ? values[i] : NULL, 0};
     }
+    bool restart_required = count != 0;
+    bool saved = !count || menu_conf_save(changes, count);
+    if (saved)
+      for (size_t i = 0; i < total; ++i) g_settings[i].initial = g_settings[i].value;
     if (g_resolution_dirty) {
       if (resolution_save(g_settings_resolution)) g_resolution_dirty = false;
       else saved = false;
@@ -3991,15 +4089,11 @@ static void menu_clicked(const char *id)
     arm_exec_android_key(4 /* AKEYCODE_BACK */);
   } else if (luna_streq(id, "rotate-device")) {
     const int width = arm_exec_fb_height(), height = arm_exec_fb_width();
-    char w[16], h[16];
-    snprintf(w, sizeof w, "%d", width);
-    snprintf(h, sizeof h, "%d", height);
-    const bool saved_w = menu_conf_write("LUNARIA_WIDTH", w, false);
-    const bool saved_h = menu_conf_write("LUNARIA_HEIGHT", h, false);
+    const bool saved = menu_save_dimensions(width, height);
     arm_exec_request_view_resize(width, height);
     g_menu_w = width;
     g_menu_h = height;
-    menu_notice_locked(saved_w && saved_h ? "Device orientation changed and saved."
+    menu_notice_locked(saved ? "Device orientation changed and saved."
                        : "Device orientation changed; cannot save settings.");
   } else if (luna_streq(id, "network")) {
     const int enabled = !arm_exec_network_enabled();

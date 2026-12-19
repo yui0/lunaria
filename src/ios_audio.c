@@ -637,20 +637,25 @@ static inline void al_mix_frame(int32_t *out, const struct al_buffer *b,
     out[1] += (int32_t)(r * right);
 }
 
-/* Contiguous S16 input at native rate, with the same gain on both speakers. */
+/* Native-rate S16. Keep the channel layout outside the sample loop. */
 static void al_mix_s16(int32_t *restrict out, const int16_t *restrict pcm,
-                       int frames, int channels, float gain)
+                       int frames, int channels, float left, float right)
 {
-    if (channels == 1) {
+    if (left != right) {
         for (int i = 0; i < frames; ++i) {
-            int32_t sample = (int32_t)(pcm[i] * gain);
+            out[2*i] += (int32_t)(pcm[i * channels] * left);
+            out[2*i+1] += (int32_t)(pcm[(i + 1) * channels - 1] * right);
+        }
+    } else if (channels == 1) {
+        for (int i = 0; i < frames; ++i) {
+            int32_t sample = (int32_t)(pcm[i] * left);
             out[2*i] += sample;
             out[2*i+1] += sample;
         }
-    } else if (gain == 1) {
+    } else if (left == 1) {
         for (int i = 0; i < 2 * frames; ++i) out[i] += pcm[i];
     } else {
-        for (int i = 0; i < 2 * frames; ++i) out[i] += (int32_t)(pcm[i] * gain);
+        for (int i = 0; i < 2 * frames; ++i) out[i] += (int32_t)(pcm[i] * left);
     }
 }
 
@@ -668,9 +673,9 @@ static int al_mix_buffer(const struct al_buffer *b, struct al_source *s, int32_t
     if (step == 1 && position == start) {
         int n = b->frames - start;
         if (n > frames) n = frames;
-        if (out && b->bytes == 2 && left == right) {
+        if (out && b->bytes == 2) {
             const int16_t *pcm = (const int16_t *)b->pcm + start * b->channels;
-            al_mix_s16(out, pcm, n, b->channels, left);
+            al_mix_s16(out, pcm, n, b->channels, left, right);
         } else if (out) {
             for (int i = 0; i < n; ++i)
                 al_mix_frame(out + 2 * i, b, start + i, left, right);
@@ -789,7 +794,8 @@ static void al_pump(void)
 struct audio_file {
     struct audio_file *next;
     uint32_t ref, count, max_packet, frames, rate, channels;
-    uint32_t *offset;
+    uint32_t first, stride, uniform;
+    uint32_t *offset; /* End offsets only for packets after the uniform prefix. */
     uint8_t *data;
     size_t size;
 };
@@ -841,20 +847,49 @@ static int file_index_mp3(struct audio_file *f)
         if (!length || length > f->size-pos) break;
         if (!f->count) {
             f->rate = rate; f->frames = frames; f->channels = (h[3]>>6)==3 ? 1 : 2;
+            f->first = (uint32_t)pos;
+            f->stride = length;
         }
-        if (f->count+1 >= cap) {
-            cap = cap ? 2*cap : 256;
-            void *grown = realloc(f->offset, cap*sizeof *f->offset);
-            if (!grown) return 0;
-            f->offset = grown;
+        if (f->count == f->uniform && length == f->stride) {
+            ++f->uniform;
+        } else {
+            size_t i = f->count - f->uniform;
+            if (i == cap) {
+                cap = cap ? 2 * cap : 64;
+                void *grown = realloc(f->offset, cap * sizeof *f->offset);
+                if (!grown) return 0;
+                f->offset = grown;
+            }
+            f->offset[i] = (uint32_t)(pos + length);
         }
-        f->offset[f->count++] = (uint32_t)pos;
+        ++f->count;
         if (length > f->max_packet) f->max_packet = length;
         pos += length;
     }
-    if (!f->count) return 0;
-    f->offset[f->count] = (uint32_t)pos;
-    return 1;
+    return f->count != 0;
+}
+
+static uint32_t packet_offset(const struct audio_file *f, uint32_t index)
+{
+    return index <= f->uniform ? f->first + index * f->stride
+                               : f->offset[index - f->uniform - 1];
+}
+
+/* Return only complete packets. Most reads fit without a search. */
+static uint32_t packet_count(const struct audio_file *f, uint32_t start,
+                             uint32_t count, uint32_t capacity)
+{
+    if (count > f->count - start) count = f->count - start;
+    uint32_t base = packet_offset(f, start);
+    if (packet_offset(f, start + count) - base <= capacity) return count;
+    if (start + count <= f->uniform) return capacity / f->stride;
+    uint32_t lo = 0;
+    while (lo + 1 < count) {
+        uint32_t mid = lo + (count - lo) / 2;
+        if (packet_offset(f, start + mid) - base <= capacity) lo = mid;
+        else count = mid;
+    }
+    return lo;
 }
 static size_t audio_file_size(int fd, size_t limit)
 {
@@ -912,7 +947,7 @@ static void file_property(ios_reg *r, int info)
     struct audio_file *f = file_for(r[0]);
     if (!f) { r[0] = -38; return; }
     uint32_t value[10] = {0}, size = 4;
-    uint64_t bytes = f->offset[f->count] - f->offset[0];
+    uint64_t bytes = packet_offset(f, f->count) - f->first;
     uint64_t packets = f->count;
     double rate = f->rate, duration = (double)packets*f->frames/rate;
     if (getenv("LUNARIA_TRACE_IOS_AUDIO"))
@@ -925,7 +960,7 @@ static void file_property(ios_reg *r, int info)
     case 0x70737a65: case 0x706b7562: value[0] = f->max_packet; break;
     case 0x70636e74: size = 8; memcpy(value,&packets,8); break;
     case 0x62636e74: size = 8; memcpy(value,&bytes,8); break;
-    case 0x646f6666: size = 8; value[0] = f->offset[0]; break;
+    case 0x646f6666: size = 8; value[0] = f->first; break;
     case 0x65647572: size = 8; memcpy(value,&duration,8); break;
     case 0x62726174: value[0] = (uint32_t)(bytes*8/duration); break;
     default: r[0] = 0x7074793f; return;
@@ -950,16 +985,19 @@ static void file_packets(ios_reg *r, int bounded)
     uint32_t capacity = bounded && r[2] ? ios_rd32(r[2]) : UINT32_MAX;
     uint32_t n = 0, bytes = 0;
     if (!stack[1] && start < f->count) {
-        for (; n < count && n < f->count-start; n++) {
-            uint32_t len = f->offset[start+n+1] - f->offset[start+n];
-            if (len > capacity-bytes) break;
-            if (r[3]) {
-                uint32_t *d = gp(r[3]+16*n);
-                d[0] = bytes; d[1] = d[2] = 0; d[3] = len;
+        uint32_t base = packet_offset(f, start);
+        n = packet_count(f, start, count, capacity);
+        bytes = packet_offset(f, start + n) - base;
+        if (r[3]) {
+            uint32_t pos = 0;
+            for (uint32_t i = 0; i < n; ++i) {
+                uint32_t end = packet_offset(f, start + i + 1) - base;
+                uint32_t *d = gp(r[3]+16*i);
+                d[0] = pos; d[1] = d[2] = 0; d[3] = end - pos;
+                pos = end;
             }
-            bytes += len;
         }
-        memcpy(gp(stack[3]),f->data+f->offset[start],bytes);
+        memcpy(gp(stack[3]), f->data + base, bytes);
     }
     ios_wr32(stack[2],n);
     if (r[2]) ios_wr32(r[2],bytes);
