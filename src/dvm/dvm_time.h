@@ -161,6 +161,7 @@ static int64_t time_from_local(struct tm *tm, const char *zone)
 /* --- java.util.Date ----------------------------------------------------- */
 
 static bool date_parse(struct dvm *,dvm_ref,const union dvm_value *,int,union dvm_value *);
+static bool jt_toEpochMilli(struct dvm *,dvm_ref,const union dvm_value *,int,union dvm_value *);
 static bool date_init(struct dvm *vm, dvm_ref self, const union dvm_value *args,
                       int nargs, union dvm_value *out)
 {
@@ -2161,7 +2162,26 @@ static const struct rt_field rt_sdf_fields[] = {
   { "calendar", "Ljava/util/Calendar;" }, { "locale", "Ljava/util/Locale;" }, F_END
 };
 
+static bool date_from(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                      int nargs, union dvm_value *out)
+{
+  (void)self;
+  (void)nargs;
+  if (!args[0].l) {
+    dvm__throw(vm, "java/lang/NullPointerException", "instant");
+    return false;
+  }
+  union dvm_value ms = {0};
+  if (!jt_toEpochMilli(vm, args[0].l, NULL, 0, &ms)) return false;
+  struct dvm_class *dc = dvm__class_by_desc(vm, "Ljava/util/Date;");
+  dvm_ref d = dc ? dvm_new_object(vm, dc) : 0;
+  if (!d) return false;
+  time_set_millis(vm, d, ms.j);
+  RETL(d);
+}
+
 static const struct rt_method rt_date[] = {
+  SM("from","(Ljava/time/Instant;)Ljava/util/Date;",date_from),
   SM("parse","(Ljava/lang/String;)J",date_parse),
   M("<init>","(Ljava/lang/String;)V",date_init),
   M("<init>", "()V", date_init),
