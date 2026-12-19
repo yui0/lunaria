@@ -1025,7 +1025,14 @@ static X509 *pem_decode_block(const char *b64, size_t n)
     free(der);
     return NULL;
   }
-  X509 *x = luna_x509_from_der(der, len);
+  /* OpenSSL's "TRUSTED CERTIFICATE" blocks carry the certificate followed by
+   * auxiliary trust data.  Keep only the certificate itself. */
+  struct lo_der r = { der, der + len };
+  if (!lo_der_next(&r, NULL, NULL)) {
+    free(der);
+    return NULL;
+  }
+  X509 *x = luna_x509_from_der(der, (size_t)(r.p - der));
   free(der);
   return x;
 }
