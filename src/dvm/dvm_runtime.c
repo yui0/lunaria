@@ -10307,6 +10307,21 @@ static dvm_ref exec_pop_task(struct dvm *vm,dvm_ref queue,uint64_t *wait_ns)
   return task;
 }
 
+static int exec_core_workers(struct dvm *vm, dvm_ref executor)
+{
+  union dvm_value core = { 0 };
+  (void)(dvm_get_field)(vm, executor, "coreWorkers", "I", &core);
+  return core.i > 0 ? core.i : 0;
+}
+
+static bool exec_pool_is_stopped(struct dvm *vm, dvm_ref executor)
+{
+  union dvm_value flag = { 0 };
+  if ((dvm_get_field)(vm, executor, "poolShutdown", "Z", &flag) && flag.i) return true;
+  flag = (union dvm_value){ 0 };
+  return (dvm_get_field)(vm, executor, "shutdown", "Z", &flag) && flag.i;
+}
+
 static bool exec_worker_run(struct dvm *vm,dvm_ref self,
                             const union dvm_value *args,int nargs,union dvm_value *out)
 {
@@ -10324,10 +10339,22 @@ static bool exec_worker_run(struct dvm *vm,dvm_ref self,
     dvm_ref task=first.l ? first.l : exec_pop_task(vm,q,&wait_ns);
     first.l=0;
     if(!task) {
-      if(!wait_ns)break;
+      bool stopped = !e.l || !q || exec_pool_is_stopped(vm, e.l);
+      if (!stopped && !wait_ns) {
+        /* Core workers stay parked on the queue between tasks, as
+         * ThreadPoolExecutor requires: a single-thread dispatcher must
+         * deliver its next task to the same worker thread instead of
+         * starting a fresh thread for every idle spell. */
+        union dvm_value workers = { 0 };
+        (void)(dvm_get_field)(vm, e.l, "workers", "I", &workers);
+        int core = exec_core_workers(vm, e.l);
+        stopped = core <= 0 || workers.i > core;
+      }
+      if (stopped) break;
       dvm_ref thread=dvm__current_thread(vm);
-      dvm__thread_set_state(vm,thread,DVM_THREAD_TIMED_WAITING);
-      dvm_gil_wait_for_ns(vm,q,wait_ns);
+      dvm__thread_set_state(vm,thread,wait_ns ? DVM_THREAD_TIMED_WAITING
+                                               : DVM_THREAD_WAITING);
+      dvm_gil_wait_for_ns(vm,q,wait_ns ? wait_ns : UINT64_MAX);
       dvm__thread_set_state(vm,thread,DVM_THREAD_RUNNABLE);
       continue;
     }
@@ -10494,7 +10521,10 @@ static bool exec_pool_shutdown_now(struct dvm *vm, dvm_ref self, const union dvm
   (void)(dvm_set_field)(vm, self, "poolShutdown", "Z", (union dvm_value) {
     .i = 1
   });
-  return exec_shutdown_now(vm, self, args, nargs, out);
+  bool ok = exec_shutdown_now(vm, self, args, nargs, out);
+  dvm_ref q = exec_task_queue(vm, self);
+  if (q) dvm_gil_notify_for(q);
+  return ok;
 }
 static bool exec_pool_is_shutdown(struct dvm *vm, dvm_ref self, const union dvm_value *args,
                                   int nargs, union dvm_value *out)
