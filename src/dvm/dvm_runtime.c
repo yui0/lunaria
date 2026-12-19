@@ -10339,7 +10339,9 @@ static bool exec_worker_run(struct dvm *vm,dvm_ref self,
     dvm_ref task=first.l ? first.l : exec_pop_task(vm,q,&wait_ns);
     first.l=0;
     if(!task) {
-      bool stopped = !e.l || !q || exec_pool_is_stopped(vm, e.l);
+      /* scheduled_cleanup retains delayed tasks allowed after shutdown.
+       * Keep waiting for their deadlines until the queue is drained. */
+      bool stopped = !e.l || !q || (!wait_ns && exec_pool_is_stopped(vm, e.l));
       if (!stopped && !wait_ns) {
         /* Core workers stay parked on the queue between tasks, as
          * ThreadPoolExecutor requires: a single-thread dispatcher must

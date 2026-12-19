@@ -15,6 +15,7 @@
 #include <math.h>
 #include <stdlib.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <errno.h>
 #include <time.h>
 int luna_event_count(const luna_touch_event *e)
@@ -443,13 +444,21 @@ static FILE *rec_file;
 static long long rec_start_ms;
 static char rec_last[4096];
 static __thread int replaying;   /* replayed contacts are not recorded again */
+struct play_touch {
+  float x, y;
+  unsigned char id, action;
+};
+/* Keep millisecond timestamps at full precision without tail padding
+ * on 64-bit hosts. Only the touch payload leaves the replay lock. */
+#pragma pack(push, 4)
 struct play_event {
   long long ms;
-  int id, action;
-  float x, y;
+  struct play_touch touch;
 };
+#pragma pack(pop)
 static struct play_event *play_events;
-static int play_count, play_next, play_loop, play_stop;
+static atomic_int play_count;
+static int play_next, play_loop, play_stop;
 static long long play_start_ms;
 static unsigned play_down;       /* ids 0..31 currently pressed by the replay */
 
@@ -518,7 +527,7 @@ static int parse_play_event(const char *line, struct play_event *event)
   p = end;
   float y = strtof(p, &end);
   if (end == p || !isfinite(y)) return 0;
-  *event = (struct play_event){ms, (int)id, (int)action, x, y};
+  *event = (struct play_event){ms, {x, y, (unsigned char)id, (unsigned char)action}};
   return 1;
 }
 
@@ -554,11 +563,11 @@ int luna_play_start(const char *path, int loop)
   pthread_mutex_lock(&rec_lock);
   free(play_events);
   play_events = ev;
-  play_count = n;
   play_next = 0;
   play_loop = !!loop;
   play_stop = 0;
   play_start_ms = clock_ms();
+  atomic_store_explicit(&play_count, n, memory_order_relaxed);
   snprintf(rec_last, sizeof rec_last, "%s", path);
   pthread_mutex_unlock(&rec_lock);
   return 1;
@@ -575,35 +584,42 @@ void luna_play_stop(void)
 }
 int luna_play_active(void)
 {
-  pthread_mutex_lock(&rec_lock);
-  int on = play_events != NULL;
-  pthread_mutex_unlock(&rec_lock);
-  return on;
+  return atomic_load_explicit(&play_count, memory_order_relaxed) != 0;
 }
 static void play_tick(float w, float h, luna_keymap_emit emit, void *ctx)
 {
-  struct play_event due[64];
+  /* Idle frames need no lock. Always recheck under the lock before reading. */
+  if (!luna_play_active()) return;
+  enum { BATCH = 64 };
+  struct play_touch due[BATCH];
   int n = 0;
   pthread_mutex_lock(&rec_lock);
-  if (!play_events) {
+  int count = atomic_load_explicit(&play_count, memory_order_relaxed);
+  if (!count) {
     pthread_mutex_unlock(&rec_lock);
     return;
   }
   long long now = clock_ms();
   if (!play_stop) {
-    while (play_next < play_count && n < 64 && play_events[play_next].ms <= now - play_start_ms)
-      due[n++] = play_events[play_next++];
+    long long elapsed = now - play_start_ms;
+    const struct play_event *events = play_events + play_next;
+    int limit = count - play_next;
+    if (limit > BATCH) limit = BATCH;
+    for (; n < limit && events[n].ms <= elapsed; ++n)
+      due[n] = events[n].touch;
+    play_next += n;
   }
-  bool release = play_stop || play_next == play_count;
+  bool release = play_stop || play_next == count;
   if (release && play_loop && !play_stop) {
     play_next = 0;
     play_start_ms = now;
   } else if (release) {
     free(play_events);
     play_events = NULL;
-    play_count = 0;
+    atomic_store_explicit(&play_count, 0, memory_order_relaxed);
   }
   pthread_mutex_unlock(&rec_lock);
+  if (!n && !release) return;
   replaying = 1;
   for (int i = 0; i < n; ++i) {
     if (due[i].action == 0) play_down |= 1u << due[i].id;

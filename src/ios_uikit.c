@@ -102,16 +102,43 @@ static ios_va singleton(ios_va *slot, const char *cls)
  * other guest thread run. */
 struct pending { ios_va fn, a0, a1, a2, a3, ticket; };
 static struct pending *calls;
-static ios_va call_head, call_tail, call_cap, call_desc;
+static size_t call_head, call_tail, call_cap;
+static ios_va call_desc;
+static int quit_requested;
 
-static void defer_call(ios_va fn, ios_va a0, ios_va a1, ios_va a2, ios_va a3)
+/* Logical positions also mark application activation. Only the storage
+ * wraps, so enqueuing callbacks cannot move the activation boundary. */
+static int grow_calls(void)
 {
-    if (call_tail == call_cap) {
-        if (call_head) { memmove(calls, calls + call_head, (call_tail - call_head) * sizeof *calls); call_tail -= call_head; call_head = 0; }
-        if (call_tail == call_cap) { call_cap = call_cap ? call_cap * 2 : 64; calls = realloc(calls, call_cap * sizeof *calls); }
-    }
-    calls[call_tail++] = (struct pending){ fn, a0, a1, a2, a3, 0 };
+    size_t cap = call_cap ? call_cap * 2 : 8;
+    if (cap > SIZE_MAX / sizeof *calls) return 0;
+    struct pending *next = malloc(cap * sizeof *next);
+    if (!next) return 0;
+    for (size_t i = call_head; i != call_tail; ++i)
+        next[i & (cap - 1)] = calls[i & (call_cap - 1)];
+    free(calls);
+    calls = next;
+    call_cap = cap;
+    return 1;
 }
+
+static inline struct pending *defer_call(ios_va fn, ios_va a0, ios_va a1, ios_va a2, ios_va a3)
+{
+    if (call_tail - call_head == call_cap && !grow_calls()) {
+        quit_requested = 1;
+        return NULL;
+    }
+    struct pending *call = &calls[call_tail++ & (call_cap - 1)];
+    *call = (struct pending){fn, a0, a1, a2, a3, 0};
+    return call;
+}
+
+static struct pending *take_call(void)
+{
+    if (call_head == call_tail) return NULL;
+    return &calls[call_head++ & (call_cap - 1)];
+}
+
 /* Send a message: a guest method is queued for the main thread, a host method runs now. */
 static void defer_send_sel(ios_va obj, ios_va sel, ios_va a, ios_va b)
 {
@@ -195,9 +222,12 @@ static void perform_on_main(ios_reg *r)
         ios_host_jump(msg_send);
         return;
     }
-    defer_call(msg_send, ios_objc_retain(r[0]), r[2], ios_objc_retain(r[3]), 0);
+    struct pending *call = defer_call(msg_send, r[0], r[2], r[3], 0);
+    if (!call) return;
+    call->a0 = ios_objc_retain(r[0]);
+    call->a2 = ios_objc_retain(r[3]);
     if (!++next_ticket) ++next_ticket;
-    calls[call_tail - 1].ticket = next_ticket;
+    call->ticket = next_ticket;
     if (wait) {
         if (!wait_stub) wait_stub = ios_host_make_stub(wait_for_selector);
         r[0] = next_ticket;
@@ -208,8 +238,8 @@ static void perform_on_main(ios_reg *r)
 /* ---- UIApplication --------------------------------------------------------------- */
 
 static ios_va the_app, the_delegate, the_window;
-static int quit_requested;
-static int application_state = 1, activation_index;
+static int application_state = 1;
+static size_t activation_index;
 static void app_state(ios_reg *r) { r[0] = application_state; }
 static int supports_shake_to_edit = 1;
 static void app_set_shake_to_edit(ios_reg *r) { supports_shake_to_edit = (int8_t)r[2] != 0; }
@@ -1180,14 +1210,28 @@ static void center_remove(ios_reg *r)
 }
 static void center_deliver(ios_va center, ios_va name, ios_va sender, ios_va info)
 {
-    char *str = ns_utf8(name);
-    struct recipient { ios_va obj, sel, block; };
-    struct recipient *list = calloc(observer_count,sizeof *list);
-    size_t count = 0;
-    if (list) for (size_t i=0; i<observer_count; i++) {
-        struct observer *o = observers+i;
-        if (o->center == center && (!o->sender || o->sender == sender) && (!o->name || !strcmp(o->name,str)))
-            list[count++] = (struct recipient){ios_objc_retain(o->receiver),o->selector,o->block};
+    /* Snapshot matches before callbacks can change the observer table. */
+    struct recipient { ios_va obj, sel, block; } local[8], *list = local;
+    size_t count = 0, capacity = sizeof local / sizeof *local;
+    char *str = NULL;
+    for (size_t i=0; i<observer_count; i++) {
+        const struct observer *o = observers+i;
+        if (o->center != center || (o->sender && o->sender != sender)) continue;
+        if (o->name) {
+            if (!str) str = ns_utf8(name);
+            if (!str || strcmp(o->name,str)) continue;
+        }
+        if (count == capacity) {
+            capacity *= 2;
+            void *next = realloc(list == local ? NULL : list,capacity*sizeof *list);
+            if (!next) {
+                while (count) ios_objc_release(NULL,list[--count].obj);
+                break;
+            }
+            if (list == local) memcpy(next,local,sizeof local);
+            list = next;
+        }
+        list[count++] = (struct recipient){ios_objc_retain(o->receiver),o->selector,o->block};
     }
     free(str);
     if (count) {
@@ -1202,7 +1246,7 @@ static void center_deliver(ios_va center, ios_va name, ios_va sender, ios_va inf
         }
         ios_objc_release(NULL,note);
     }
-    free(list);
+    if (list != local) free(list);
 }
 static void center_post(ios_reg *r)
 {
@@ -2103,8 +2147,8 @@ static void ui_next(ios_reg *r)
     else if (getenv("LUNARIA_TRACE_IOS_CALLS") && last_fn) fprintf(stderr, "[defer] returned %#llx\n", (unsigned long long)ios_rdp(call_desc + 7 * W));
     for (;;) {
         if (application_state == 1 && call_head == activation_index) application_state = 0;
-        if (call_head < call_tail) {
-            struct pending *c = &calls[call_head++];
+        struct pending *c = take_call();
+        if (c) {
             last_fn = c->fn;
             if (c->ticket) active_selector = *c;
             ios_va words[7] = { c->fn, c->a0, c->a1, c->a2, c->a3, 0, 0 };
@@ -2128,7 +2172,7 @@ static void ui_next(ios_reg *r)
         layers_flush_display();
         double wait = fire_due();
         ios_audio_pump();
-        if (call_head < call_tail) continue;
+        if (call_head != call_tail) continue;
         if (wait > 0.002) usleep(200);
         arm_exec_a32_image_yield();
         r[0] = 0;

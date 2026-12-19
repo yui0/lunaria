@@ -279,21 +279,32 @@ static int gl_setup(void)
     return 0;
 }
 
-/* Copy bytes into the stream buffer at an aligned offset; returns the offset. */
-static size_t ring_put(const void *data, size_t size)
+/* Writes never overlap earlier ranges. Orphan before reusing offset zero. */
+static size_t ring_put(const void *data, size_t available, size_t size)
 {
-    size_t align = 256;
-    ring_head = (ring_head + align - 1) & ~(align - 1);
-    if (ring_head + size > ring_size) {
-        glBindBuffer(GL_ARRAY_BUFFER, ring_buffer);
-        glBufferData(GL_ARRAY_BUFFER, ring_size, NULL, GL_STREAM_DRAW); /* orphan */
-        ring_head = 0;
-    }
-    size_t at = ring_head;
+    if (size > ring_size) return SIZE_MAX;
+    size_t at = (ring_head + 255) & ~(size_t)255;
     glBindBuffer(GL_ARRAY_BUFFER, ring_buffer);
-    if (size > ring_size) return (size_t)-1;
-    glBufferSubData(GL_ARRAY_BUFFER, at, size, data);
-    ring_head += size;
+    if (at > ring_size - size) {
+        glBufferData(GL_ARRAY_BUFFER, ring_size, NULL, GL_STREAM_DRAW);
+        at = 0;
+    }
+    static const uint8_t zeros[1024];
+    if (available >= size) {
+        glBufferSubData(GL_ARRAY_BUFFER, at, size, data);
+    } else if (size <= 4096 && size - available <= sizeof zeros) {
+        if (available) glBufferSubData(GL_ARRAY_BUFFER, at, available, data);
+        glBufferSubData(GL_ARRAY_BUFFER, at + available, size - available, zeros);
+    } else {
+        /* Pad short bindings directly in the new range, without a CPU copy. */
+        uint8_t *dst = glMapBufferRange(GL_ARRAY_BUFFER, at, size,
+                                        GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT);
+        if (!dst) return SIZE_MAX;
+        if (available) memcpy(dst, data, available);
+        memset(dst + available, 0, size - available);
+        if (!glUnmapBuffer(GL_ARRAY_BUFFER)) return SIZE_MAX;
+    }
+    ring_head = at + size;
     return at;
 }
 
@@ -397,14 +408,6 @@ struct io_args {
     unsigned long id, level, slice, x, y, z, w, h, d, row, image;
     uint8_t *data;
 };
-
-static void swap_rb_copy(uint8_t *to, const uint8_t *from, size_t pixels)
-{
-    for (size_t i = 0; i < pixels; i++) {
-        uint8_t r = from[4*i], g = from[4*i+1], b = from[4*i+2], a = from[4*i+3];
-        to[4*i] = b; to[4*i+1] = g; to[4*i+2] = r; to[4*i+3] = a;
-    }
-}
 
 static GLenum face_target(struct texture *t, unsigned long slice)
 {
@@ -514,7 +517,7 @@ static int upload_converted(struct texture *t, const struct io_args *a)
                         words[2*x+1] = src[x];
                     }
                 } else {
-                    swap_rb_copy(dst, src, a->w);
+                    luna_swap_rb(dst, src, a->w);
                 }
             }
             upload_region(t, &part, stencil ? GL_DEPTH_STENCIL : t->pixel_format,
@@ -575,7 +578,7 @@ static int job_texture_read(void *p)
         size_t stride = a->row ? a->row : a->w * 4;
         for (size_t y = 0; y < a->h; ++y) {
             uint8_t *row = a->data + y * stride;
-            swap_rb_copy(row, row, a->w);
+            luna_swap_rb(row, row, a->w);
         }
     }
     return 0;
@@ -770,13 +773,11 @@ static int job_release(void *p)
 
 /* ---- command execution --------------------------------------------------------------------------------------- */
 
-struct vertex_binding { const void *contents; size_t offset, length; };
 struct stage_buffer { const void *contents; size_t offset, length; const uint8_t *bytes; };
 
 static struct {
     struct pipeline *pipeline;
     struct depthstencil *depthstencil;
-    struct vertex_binding vertex[31];
     struct stage_buffer buffer[2][31];
     unsigned long texture[2][16], sampler[2][16];
     int has_viewport;
@@ -1002,28 +1003,18 @@ static void bind_stage_buffers(struct pipeline *pl)
         struct msl_stage *st = s ? &pl->fragment : &pl->vertex;
         for (int i = 0; i < st->nbuf; i++) {
             const struct stage_buffer *b = &cs.buffer[s][st->buf[i].index];
+            const uint8_t *data = b->bytes ? b->bytes : b->contents;
+            size_t offset = b->bytes ? 0 : b->offset;
+            size_t available = offset < b->length ? b->length - offset : 0;
             size_t size = st->buf[i].size;
-            if (!size) { /* a pointer parameter: the whole bound range, up to 1 MiB */
-                const struct stage_buffer *sb = &cs.buffer[s][st->buf[i].index];
-                size = sb->bytes ? sb->length : (sb->length > sb->offset ? sb->length - sb->offset : 0);
-                if (size > (1u << 20)) size = 1u << 20;
-                size = (size + 15) & ~(size_t)15;
-                if (!size) size = 16;
+            if (!size) {
+                /* Pointer parameters cover the bound range, capped at 1 MiB. */
+                size = available > (1u << 20) ? 1u << 20 : available;
+                size = size ? (size + 15) & ~(size_t)15 : 16;
             }
-            const void *data = b->bytes ? (const void *)b->bytes : (b->contents ? (const uint8_t *)b->contents + b->offset : NULL);
-            size_t available = b->bytes ? b->length : (b->length > b->offset ? b->length - b->offset : 0);
-            uint8_t scratch[1024];
-            if (!data) { memset(scratch, 0, sizeof scratch); data = scratch; available = size < sizeof scratch ? size : sizeof scratch; }
-            uint8_t *copy = NULL;
-            if (available < size) {
-                copy = calloc(1, size);
-                if (!copy) continue;
-                memcpy(copy, data, available);
-                data = copy;
-            }
-            size_t at = ring_put(data, size);
-            free(copy);
-            if (at == (size_t)-1) continue;
+            if (!data) available = 0;
+            size_t at = ring_put(available ? data + offset : NULL, available, size);
+            if (at == SIZE_MAX) continue;
             glBindBufferRange(GL_SHADER_STORAGE_BUFFER, s * 8 + st->buf[i].index, ring_buffer, at, size);
         }
     }
@@ -1082,8 +1073,9 @@ static void bind_vertices(struct pipeline *pl, unsigned base_instance)
         const struct ios_metal_vertex_attribute *attr = &d->attribute[a];
         if (!attr->format) { glDisableVertexAttribArray(a); continue; }
         const struct ios_metal_vertex_layout *lay = &d->layout[attr->buffer];
-        const struct vertex_binding *vb = &cs.vertex[attr->buffer];
-        if (!vb->contents) { glDisableVertexAttribArray(a); glVertexAttrib4f(a, 0, 0, 0, 1); continue; }
+        const struct stage_buffer *vb = &cs.buffer[0][attr->buffer];
+        const uint8_t *contents = vb->bytes ? vb->bytes : vb->contents;
+        if (!contents) { glDisableVertexAttribArray(a); glVertexAttrib4f(a, 0, 0, 0, 1); continue; }
         int size, normalized, integer;
         GLenum type = vertex_type(attr->format, &size, &normalized, &integer);
         size_t length = vb->length > vb->offset ? vb->length - vb->offset : 0;
@@ -1094,11 +1086,11 @@ static void bind_vertices(struct pipeline *pl, unsigned base_instance)
             float v[4] = {0, 0, 0, 1};
             size_t bytes = size * sizeof(float);
             if (type == GL_FLOAT && bytes <= length - attr->offset)
-                memcpy(v, (const uint8_t *)vb->contents + offset, bytes);
+                memcpy(v, contents + offset, bytes);
             glVertexAttrib4fv(a, v);
             continue;
         }
-        GLuint buffer = mirror_for(vb->contents, vb->length);
+        GLuint buffer = mirror_for(contents, vb->length);
         if (!buffer) { glDisableVertexAttribArray(a); continue; }
         if (bound != buffer) {
             glBindBuffer(GL_ARRAY_BUFFER, buffer);
@@ -1138,7 +1130,8 @@ static void exec_draw_indexed(const uint64_t *w)
     bind_vertices(pl, (unsigned)w[7]);
     size_t index_bytes = w[2] ? 4 : 2;
     const uint8_t *indices = (const uint8_t *)w[3] + w[4];
-    size_t at = ring_put(indices, index_bytes * w[1]);
+    size_t bytes = index_bytes * w[1];
+    size_t at = ring_put(indices, bytes, bytes);
     if (at == (size_t)-1) return;
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ring_buffer);
     GLenum type = w[2] ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT;
@@ -1211,21 +1204,16 @@ static int job_submit(void *p)
         case MC_PIPELINE: { struct resource *r = resource_at(w[0], MTL_KIND_PIPELINE); cs.pipeline = r ? r->u.pipeline : NULL; i += 2; continue; }
         case MC_DEPTHSTENCIL: { struct resource *r = resource_at(w[0], MTL_KIND_DEPTHSTENCIL); cs.depthstencil = r ? r->u.depthstencil : NULL; i += 2; continue; }
         case MC_BUFFER:
-            if (w[1] < 31) {
-                if (w[0] == 0) { cs.vertex[w[1]].contents = (const void *)w[2]; cs.vertex[w[1]].offset = w[3]; cs.vertex[w[1]].length = w[4]; }
-                struct stage_buffer *b = &cs.buffer[w[0] & 1][w[1]];
-                b->contents = (const void *)w[2]; b->offset = w[3]; b->length = w[4]; b->bytes = NULL;
-                if (w[0] == 0) { /* a vertex buffer may also be a constant buffer of the same index */ }
-            }
+            if (w[1] < 31)
+                cs.buffer[w[0] & 1][w[1]] = (struct stage_buffer){
+                    .contents = (const void *)w[2], .offset = w[3], .length = w[4]};
             i += 6; continue;
         case MC_BYTES: {
-            size_t length = w[2], words = (length + 7) / 8;
-            if (w[1] < 31) {
-                struct stage_buffer *b = &cs.buffer[w[0] & 1][w[1]];
-                b->contents = NULL; b->offset = 0; b->length = length; b->bytes = (const uint8_t *)(w + 3);
-                if (w[0] == 0) { cs.vertex[w[1]].contents = w + 3; cs.vertex[w[1]].offset = 0; cs.vertex[w[1]].length = length; }
-            }
-            i += 4 + words; continue;
+            size_t length = w[2];
+            if (w[1] < 31)
+                cs.buffer[w[0] & 1][w[1]] = (struct stage_buffer){
+                    .bytes = (const uint8_t *)(w + 3), .length = length};
+            i += 4 + (length + 7) / 8; continue;
         }
         case MC_TEXTURE: if (w[1] < 16) cs.texture[w[0] & 1][w[1]] = w[2]; i += 4; continue;
         case MC_SAMPLER: if (w[1] < 16) cs.sampler[w[0] & 1][w[1]] = w[2]; i += 4; continue;
@@ -1251,10 +1239,7 @@ static int job_submit(void *p)
         case MC_BLIT_TEXTURE_TO_BUFFER: exec_blit_texture_to_buffer(w); i += 14; continue;
         case MC_BLIT_GENERATE_MIPMAPS: exec_generate_mipmaps(w); i += 2; continue;
         case MC_BUFFER_OFFSET:
-            if (w[1] < 31) {
-                cs.buffer[w[0] & 1][w[1]].offset = w[2];
-                if (w[0] == 0) cs.vertex[w[1]].offset = w[2];
-            }
+            if (w[1] < 31) cs.buffer[w[0] & 1][w[1]].offset = w[2];
             i += 4; continue;
         default:
             fprintf(stderr, "[metal-gl] bad command %llu at %zu\n", (unsigned long long)a->words[i], i);
@@ -1422,15 +1407,21 @@ static void sb_printf(struct sb *b, const char *fmt, ...)
 
 /* ---- tokens ---- */
 enum { TK_END, TK_ID, TK_NUM, TK_PUNCT };
-struct tok { int kind; char *s; };
+struct tok { int kind; const char *s; };
 
 struct lexer { struct tok *t; size_t n, cap; };
 
 /* Macro expansions and expressions keep stable pointers until translation ends. */
-struct string_block { struct string_block *next; size_t left; char data[]; };
-struct macro { char *name; struct lexer body; };
+struct string_block { struct string_block *next; size_t used, size; char data[]; };
+enum { MACRO_BUCKETS = 64 };
+struct macro {
+    struct macro *next;
+    struct lexer body;
+    size_t length;
+    char name[];
+};
 struct pp {
-    struct macro *m; size_t nm;
+    struct macro *macros[MACRO_BUCKETS];
     int stack[32], depth;   /* 1 = active, 0 = skipping this branch, 2 = branch already taken */
     struct string_block *strings;
     jmp_buf jb;
@@ -1439,15 +1430,17 @@ struct pp {
 static char *string_space(struct pp *pp, size_t n)
 {
     struct string_block *b = pp->strings;
-    if (!b || n > b->left) {
+    if (!b || n > b->size - b->used) {
         size_t size = n > 4096 ? n : 4096;
         if (size > SIZE_MAX - sizeof *b || !(b = malloc(sizeof *b + size))) longjmp(pp->jb, 2);
         b->next = pp->strings;
-        b->left = size;
+        b->size = size;
+        b->used = 0;
         pp->strings = b;
     }
-    b->left -= n;
-    return b->data + b->left;
+    char *start = b->data + b->used;
+    b->used += n;
+    return start;
 }
 
 static char *save_text(struct pp *pp, const char *s, size_t n)
@@ -1461,7 +1454,7 @@ static char *save_text(struct pp *pp, const char *s, size_t n)
 static void lex_push(struct pp *pp, struct lexer *l, struct tok token)
 {
     if (l->n == l->cap) {
-        size_t cap = l->cap ? l->cap * 2 : 4;
+        size_t cap = l->cap ? l->cap * 2 : 1;
         struct tok *tokens = realloc(l->t, cap * sizeof *tokens);
         if (!tokens) longjmp(pp->jb, 2);
         l->t = tokens;
@@ -1470,11 +1463,23 @@ static void lex_push(struct pp *pp, struct lexer *l, struct tok token)
     l->t[l->n++] = token;
 }
 
-static struct macro *macro_find(struct pp *pp, const char *name, size_t n)
+/* Names are slices of the input, not necessarily NUL-terminated. */
+static struct macro **macro_slot(struct pp *pp, const char *name, size_t n)
 {
-    for (size_t i = 0; i < pp->nm; i++)
-        if (strlen(pp->m[i].name) == n && !memcmp(pp->m[i].name, name, n)) return &pp->m[i];
-    return NULL;
+    unsigned hash = 0;
+    for (size_t i = 0; i < n; ++i) hash = hash * 31 + (unsigned char)name[i];
+    struct macro **slot = &pp->macros[hash % MACRO_BUCKETS];
+    while (*slot && ((*slot)->length != n || memcmp((*slot)->name, name, n)))
+        slot = &(*slot)->next;
+    return slot;
+}
+
+static void macro_remove(struct macro **slot)
+{
+    struct macro *m = *slot;
+    *slot = m->next;
+    free(m->body.t);
+    free(m);
 }
 
 static int pp_active(struct pp *pp)
@@ -1506,12 +1511,12 @@ static long cond_primary(struct cond *c)
             cond_ws(c);
             const char *t = c->p;
             while (isalnum((unsigned char)*c->p) || *c->p == '_') c->p++;
-            long v = macro_find(c->pp, t, c->p - t) != NULL;
+            long v = *macro_slot(c->pp, t, c->p - t) != NULL;
             cond_ws(c);
             if (paren && *c->p == ')') c->p++;
             return v;
         }
-        struct macro *m = macro_find(c->pp, s, n);
+        struct macro *m = *macro_slot(c->pp, s, n);
         if (m && m->body.n) return strtol(m->body.t[0].s, NULL, 0);
         return 0;
     }
@@ -1566,7 +1571,7 @@ static void pp_directive(struct pp *pp, const char *line, size_t n)
         else {
             const char *t = p;
             while (isalnum((unsigned char)*p) || *p == '_') p++;
-            value = macro_find(pp, t, p - t) != NULL;
+            value = *macro_slot(pp, t, p - t) != NULL;
             if (IS("ifndef")) value = !value;
         }
         if (pp->depth < 32) pp->stack[pp->depth++] = value ? 1 : 0;
@@ -1585,27 +1590,42 @@ static void pp_directive(struct pp *pp, const char *line, size_t n)
         while (isalnum((unsigned char)*p) || *p == '_') p++;
         size_t nn = p - t;
         if (*p == '(') return; /* function-like macros are not used by the generated shaders */
-        struct macro *m = macro_find(pp, t, nn);
+        struct macro **slot = macro_slot(pp, t, nn);
+        struct macro *m = *slot;
         if (!m) {
-            struct macro *grown = realloc(pp->m, (pp->nm + 1) * sizeof *pp->m);
-            if (!grown) longjmp(pp->jb, 2);
-            pp->m = grown;
-            m = &pp->m[pp->nm++];
-            *m = (struct macro){0};
-            m->name = save_text(pp, t, nn);
+            m = calloc(1, sizeof *m + nn);
+            if (!m) longjmp(pp->jb, 2);
+            m->length = nn;
+            memcpy(m->name, t, nn);
+            *slot = m;
         } else m->body.n = 0;
         lex_text(&m->body, p, strlen(p), pp, 0);
     } else if (pp_active(pp) && IS("undef")) {
         const char *t = p;
         while (isalnum((unsigned char)*p) || *p == '_') p++;
-        struct macro *m = macro_find(pp, t, p - t);
-        if (m) m->name[0] = '!'; /* hidden */
+        struct macro **slot = macro_slot(pp, t, p - t);
+        if (*slot) macro_remove(slot);
     }
     #undef IS
 }
 
-static const char *const puncts[] = {"<<=", ">>=", "<<", ">>", "<=", ">=", "==", "!=", "&&", "||", "++", "--",
-    "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "::", "->", NULL};
+/* Punctuation is immutable and shared across all tokens. */
+static const char *punctuation(const char *p, size_t left)
+{
+    static const char single[128][2] = {
+        ['(']="(", [')']=")", ['[']="[", [']']="]", ['{']="{", ['}']="}", [';']=";", [',']=",", ['.']=".", ['?']="?", [':']=":",
+        ['+']="+", ['-']="-", ['*']="*", ['/']="/", ['%']="%", ['<']="<", ['>']=">", ['=']="=", ['!']="!", ['&']="&", ['|']="|", ['^']="^", ['~']="~"
+    };
+    if (left >= 2 && strchr("<>=!&|+-*/%^:", *p)) {
+        static const char ops[][4] = {"<<=", ">>=", "<<", ">>", "<=", ">=", "==", "!=", "&&", "||",
+                                "++", "--", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "::", "->"};
+        for (size_t i = 0; i < sizeof ops / sizeof *ops; ++i)
+            if (p[0] == ops[i][0] && p[1] == ops[i][1] &&
+                (!ops[i][2] || (left >= 3 && p[2] == ops[i][2]))) return ops[i];
+    }
+    unsigned c = (unsigned char)*p;
+    return c < 128 && single[c][0] ? single[c] : NULL;
+}
 
 static void lex_text(struct lexer *l, const char *text, size_t length, struct pp *pp, int expand)
 {
@@ -1632,7 +1652,7 @@ static void lex_text(struct lexer *l, const char *text, size_t length, struct pp
             const char *s = p;
             while (p < end && (isalnum((unsigned char)*p) || *p == '_')) p++;
             size_t n = p - s;
-            struct macro *m = expand ? macro_find(pp, s, n) : NULL;
+            struct macro *m = expand ? *macro_slot(pp, s, n) : NULL;
             if (m) {
                 for (size_t i = 0; i < m->body.n; i++) lex_push(pp, l, m->body.t[i]);
                 continue;
@@ -1657,19 +1677,9 @@ static void lex_text(struct lexer *l, const char *text, size_t length, struct pp
             lex_push(pp, l, (struct tok){TK_NUM, save_text(pp, s, p - s)});
             continue;
         }
-        int matched = 0;
-        for (int i = 0; puncts[i]; i++) {
-            size_t pn = strlen(puncts[i]);
-            if ((size_t)(end - p) >= pn && !memcmp(p, puncts[i], pn)) {
-                lex_push(pp, l, (struct tok){TK_PUNCT, save_text(pp, p, pn)});
-                p += pn;
-                matched = 1;
-                break;
-            }
-        }
-        if (matched) continue;
-        lex_push(pp, l, (struct tok){TK_PUNCT, save_text(pp, p, 1)});
-        p++;
+        const char *op = punctuation(p, end - p);
+        lex_push(pp, l, (struct tok){TK_PUNCT, op ? op : save_text(pp, p, 1)});
+        p += op ? strlen(op) : 1;
     }
 }
 
@@ -1732,13 +1742,19 @@ static char *xs(struct tr *t, const char *fmt, ...) __attribute__((format(printf
 static char *xs(struct tr *t, const char *fmt, ...)
 {
     va_list ap;
-    char tmp[2048];
+    /* Format in the unused tail. Only a block boundary needs a retry. */
+    struct string_block *b = t->pp.strings;
+    size_t available = b ? b->size - b->used : 0;
+    char *s = b ? b->data + b->used : NULL;
     va_start(ap, fmt);
-    int n = vsnprintf(tmp, sizeof tmp, fmt, ap);
+    int n = vsnprintf(s, available, fmt, ap);
     va_end(ap);
     if (n < 0) longjmp(t->pp.jb, 2);
-    if (n < (int)sizeof tmp) return save_text(&t->pp, tmp, n);
-    char *s = string_space(&t->pp, (size_t)n + 1);
+    if ((size_t)n < available) {
+        b->used += (size_t)n + 1;
+        return s;
+    }
+    s = string_space(&t->pp, (size_t)n + 1);
     va_start(ap, fmt);
     vsnprintf(s, (size_t)n + 1, fmt, ap);
     va_end(ap);
@@ -1765,7 +1781,7 @@ static const char *tk_at(struct tr *t, size_t k) { return t->pos + k < t->lx.n ?
 static int is(struct tr *t, const char *s) { return t->pos < t->lx.n && !strcmp(t->lx.t[t->pos].s, s); }
 static int accept_token(struct tr *t, const char *s) { if (is(t, s)) { t->pos++; return 1; } return 0; }
 static void expect(struct tr *t, const char *s) { if (!accept_token(t, s)) fail(t, "expected '%s'", s); }
-static char *ident(struct tr *t)
+static const char *ident(struct tr *t)
 {
     if (tk_kind(t) != TK_ID) fail(t, "identifier expected");
     return t->lx.t[t->pos++].s;
@@ -2058,7 +2074,7 @@ static struct ex compare(struct tr *t, const char *op, struct ex a, struct ex b)
     return ev(xs(t, "%s(%s, %s)", fn, a.s, b.s), mk(B_BOOL, n));
 }
 
-static struct ex parse_args_list(struct tr *t, struct ex *args, int *count, int max)
+static void parse_args_list(struct tr *t, struct ex *args, int *count, int max)
 {
     *count = 0;
     expect(t, "(");
@@ -2069,18 +2085,30 @@ static struct ex parse_args_list(struct tr *t, struct ex *args, int *count, int 
         } while (accept_token(t, ","));
     }
     expect(t, ")");
-    return ev(NULL, mk(B_VOID, 1));
 }
 
 static struct ex join_args(struct tr *t, const char *fn, struct ex *a, int n, struct ty result)
 {
-    struct sb b = {0};
-    sb_printf(&b, "%s(", fn);
-    for (int i = 0; i < n; i++) sb_printf(&b, "%s%s", i ? ", " : "", val(t, a[i]).s);
-    sb_puts(&b, ")");
-    struct ex r = ev(xs(t, "%s", b.p), result);
-    free(b.p);
-    return r;
+    size_t length[16], prefix = strlen(fn), size = prefix + 3;
+    if (n > 16) fail(t, "too many arguments");
+    for (int i = 0; i < n; ++i) {
+        a[i] = val(t, a[i]);
+        length[i] = strlen(a[i].s);
+        if (size > SIZE_MAX - 2 - length[i]) longjmp(t->pp.jb, 2);
+        size += length[i] + (i ? 2 : 0);
+    }
+    char *call = string_space(&t->pp, size);
+    memcpy(call, fn, prefix);
+    char *p = call + prefix;
+    *p++ = '(';
+    for (int i = 0; i < n; ++i) {
+        if (i) { *p++ = ','; *p++ = ' '; }
+        memcpy(p, a[i].s, length[i]);
+        p += length[i];
+    }
+    *p++ = ')';
+    *p = 0;
+    return ev(call, result);
 }
 
 static void unify(struct tr *t, struct ex *a, int n)
@@ -2190,7 +2218,7 @@ static struct ex call_builtin(struct tr *t, const char *name)
 static struct ex parse_primary(struct tr *t)
 {
     if (tk_kind(t) == TK_NUM) {
-        char *s = t->lx.t[t->pos++].s;
+        const char *s = t->lx.t[t->pos++].s;
         size_t n = strlen(s);
         int hex = n > 1 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X');
         char buf[64];
@@ -2255,9 +2283,7 @@ static struct ex parse_primary(struct tr *t)
         struct ex a[16];
         int n;
         parse_args_list(t, a, &n, 16);
-        for (int i = 0; i < n; i++) a[i] = val(t, a[i]);
-        if (ty.base == B_BOOL) ty.bits = 32; else ty.bits = 32;
-        if (n == 1 && ty.n == 1 && !ty.cols) return ev(xs(t, "%s(%s)", ty_name(t, ty), a[0].s), ty);
+        ty.bits = 32;
         return join_args(t, ty_name(t, ty), a, n, ty);
     }
     if (luna_streq(name, "true") || luna_streq(name, "false")) { t->pos++; return ev(xs(t, "%s", name), mk(B_BOOL, 1)); }
@@ -2706,25 +2732,21 @@ static void parse_declaration(struct tr *t, struct sb *o, int global)
                    y.base == B_UINT ? xs(t, "%uu", (unsigned)bits) : xs(t, "%d", (int)bits);
         } else if (accept_token(t, "=")) {
             if (accept_token(t, "{")) {
-                struct sb b = {0};
                 int count = 0;
                 struct ty el = y;
                 el.arr = 0;
-                sb_printf(&b, "%s[%%d](", ty_name(t, el));
                 struct sb items = {0};
                 while (!is(t, "}")) {
                     struct ex e = val(t, parse_assign(t));
                     if (e.t.base != el.base && rank_of(e.t.base) >= 0) e = conv(t, e, el.base);
-                    sb_printf(&items, "%s%s", count ? ", " : "", e.s);
+                    if (count) sb_puts(&items, ", ");
+                    sb_puts(&items, e.s);
                     count++;
                     if (!accept_token(t, ",")) break;
                 }
                 expect(t, "}");
                 if (unsized || !y.arr) y.arr = count;
-                char head[96];
-                snprintf(head, sizeof head, b.p, y.arr);
-                init = xs(t, "%s%s)", head, items.p ? items.p : "");
-                free(b.p);
+                init = xs(t, "%s[%d](%s)", ty_name(t, el), y.arr, items.p ? items.p : "");
                 free(items.p);
             } else {
                 struct ex e = val(t, parse_assign(t));
@@ -3044,7 +3066,7 @@ static GLenum sampler_target(int kind)
     return GL_TEXTURE_2D;
 }
 
-static void parse_params(struct tr *t, int entry, struct sb *decl_params)
+static void parse_params(struct tr *t, struct sb *decl_params)
 {
     expect(t, "(");
     int first = 1;
@@ -3057,7 +3079,7 @@ static void parse_params(struct tr *t, int entry, struct sb *decl_params)
         while (is(t, "[") && strcmp(tk_at(t, 1), "[")) { t->pos++; if (!accept_token(t, "]")) { ty.arr = const_int(t); expect(t, "]"); } }
         struct attrs at;
         parse_attrs(t, &at);
-        if (entry) {
+        if (!decl_params) {
             struct sym *s;
             switch (at.attr) {
             case A_STAGE_IN:
@@ -3127,10 +3149,11 @@ static void finish_stage(struct tr *t, struct sb *out, struct sdef *in_def, stru
     if (in_def) decl_attr_in(t, out, in_def);
     if (out_def) decl_outputs(t, out, out_def);
     if (t->ret_plain) sb_printf(out, "layout(location = 0) out %s fo_0;\n", ty_name(t, t->ret_ty));
-    sb_puts(out, t->globals.p ? t->globals.p : "");
-    sb_puts(out, t->helpers.p ? t->helpers.p : "");
+    if (t->globals.n) sb_add(out, t->globals.p, t->globals.n);
+    if (t->helpers.n) sb_add(out, t->helpers.p, t->helpers.n);
     sb_puts(out, "void main()\n");
-    sb_puts(out, main_body->p ? main_body->p : "{}\n");
+    if (main_body->n) sb_add(out, main_body->p, main_body->n);
+    else sb_puts(out, "{}\n");
 }
 
 static void free_translator(struct tr *t)
@@ -3141,8 +3164,8 @@ static void free_translator(struct tr *t)
         t->pp.strings = b->next;
         free(b);
     }
-    for (size_t i = 0; i < t->pp.nm; i++) free(t->pp.m[i].body.t);
-    free(t->pp.m);
+    for (size_t i = 0; i < MACRO_BUCKETS; ++i)
+        while (t->pp.macros[i]) macro_remove(&t->pp.macros[i]);
     free(t->structs);
     free(t->globals.p); free(t->helpers.p);
 }
@@ -3203,8 +3226,7 @@ int msl_translate(const char *source, const char *entry, int vertex, const struc
             else if (!vertex && ty.base >= B_BOOL && ty.base <= B_FLOAT) { t->ret_plain = 1; t->ret_ty = ty; }
             else fail(t, "entry point must return a structure or a fragment colour");
             scope_push(t);
-            struct sb none = {0};
-            parse_params(t, 1, &none);
+            parse_params(t, NULL);
             struct attrs at;
             parse_attrs(t, &at);
             t->in_main = 1;
@@ -3221,13 +3243,12 @@ int msl_translate(const char *source, const char *entry, int vertex, const struc
         snprintf(f->name, sizeof f->name, "%s", name);
         f->ret = ty;
         scope_push(t);
-        struct sb params = {0}, body = {0};
-        parse_params(t, 0, &params);
-        sb_printf(&t->helpers, "%s m_%s(%s)\n", ty_name(t, ty), name, params.p ? params.p : "");
-        stmt(t, &body);
-        sb_puts(&t->helpers, body.p ? body.p : "{}\n");
-        free(params.p);
-        free(body.p);
+        sb_printf(&t->helpers, "%s m_%s(", ty_name(t, ty), name);
+        parse_params(t, &t->helpers);
+        sb_puts(&t->helpers, ")\n");
+        size_t start_body = t->helpers.n;
+        stmt(t, &t->helpers);
+        if (t->helpers.n == start_body) sb_puts(&t->helpers, "{}\n");
         scope_pop(t);
     }
     snprintf(error, error_size, "entry point '%s' not found", entry);

@@ -291,7 +291,9 @@ else
 LUNARIA_BIN = lunaria
 endif
 
-CPPFLAGS += $(HOST_CPPFLAGS) -I$(LUNA_TLS_DIR)/luna_ossl
+# luna_ossl must come first: host include dirs (e.g. MSYS2 ucrt64) can carry real
+# OpenSSL headers whose STACK_OF(X509) is a distinct type from luna_ossl's.
+CPPFLAGS := -I$(LUNA_TLS_DIR)/luna_ossl $(CPPFLAGS) $(HOST_CPPFLAGS)
 
 $(BUILD_DIR)/tls/%.o: $(LUNA_TLS_DIR)/%.c $(LUNA_TLS_HDR)
 	@mkdir -p $(@D)

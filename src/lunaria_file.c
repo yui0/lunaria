@@ -150,27 +150,24 @@ int luna_temp_path(char *path, size_t capacity, const char *name)
       temp_registered = 1;
     }
   }
-  int result = snprintf(path, capacity, "%s/%s", temp_root, name);
-  pthread_mutex_unlock(&temp_lock);
-  if (result < 0 || (size_t)result >= capacity) {
+  size_t root = strlen(temp_root), length = strlen(name);
+  if (capacity <= root + 1 || length >= capacity - root - 1) {
+    pthread_mutex_unlock(&temp_lock);
     errno = ENAMETOOLONG;
     return -1;
   }
+  /* mkstemp and mkdtemp supply a basename within the output buffer. */
+  memmove(path + root + 1, name, length + 1);
+  memcpy(path, temp_root, root);
+  path[root] = '/';
+  pthread_mutex_unlock(&temp_lock);
   return 0;
 }
 
 static int temp_rebase(char *pattern, size_t capacity)
 {
   const char *leaf = strrchr(pattern, '/');
-  leaf = leaf ? leaf + 1 : pattern;
-  char *name = strdup(leaf);
-  if (!name) {
-    errno = ENOMEM;
-    return -1;
-  }
-  int result = luna_temp_path(pattern, capacity, name);
-  free(name);
-  return result;
+  return luna_temp_path(pattern, capacity, leaf ? leaf + 1 : pattern);
 }
 
 int luna_temp_mkstemp(char *pattern, size_t capacity)
@@ -1416,23 +1413,27 @@ done:
 
 struct sym_directory {
   luna_directory *native;
-  char *path;
+  size_t path_len;
   luna_directory_entry entry;
   unsigned extras;
   struct sym_directory *next;
+  char path[];
 };
 static struct sym_directory *directories;
 static luna_directory *sym_register_dir(luna_directory *dir,const char *path)
 {
   if (!dir) return NULL;
-  struct sym_directory *record=calloc(1,sizeof *record);
-  if (!record || !(record->path=strdup(path))) {
-    free(record);
+  size_t length=strlen(path);
+  struct sym_directory *record=malloc(sizeof *record+length+1);
+  if (!record) {
     luna_directory_close(dir);
     errno=ENOMEM;
     return NULL;
   }
   record->native=dir;
+  record->extras=0;
+  record->path_len=length;
+  memcpy(record->path,path,length+1);
   record->next=directories;
   directories=record;
   return dir;
@@ -1463,17 +1464,30 @@ luna_directory_entry *luna_symlink_directory_read(luna_directory *dir)
   luna_directory_entry *entry;
   while ((entry=luna_directory_read(dir)) && record) {
     if (dir_hide && dir_hide(record->path,entry->d_name)) continue;
-    if (strncmp(entry->d_name,".sym.",5) && strncmp(entry->d_name,".sym-stage-",11)) break;
+    const char *name=entry->d_name;
+    if (strncmp(name,".sym",4)) break;
+    bool staging=!strncmp(name,".sym-stage-",11);
+    if (!staging && name[4]!='.') break;
     char full[SYM_PATH],target[SYM_PATH];
-    int n=snprintf(full,sizeof full,"%s/%s",record->path,entry->d_name);
-    if (n<0 || (size_t)n>=sizeof full || sym_text(full,target,sizeof target)!=1) break;
-    if (!strncmp(entry->d_name,".sym-stage-",11)) continue;
-    char logical[SYM_PATH];
-    snprintf(logical,sizeof logical,"%s/%s",record->path,entry->d_name+5);
+    size_t base=record->path_len, length=strlen(name);
+    if (base+length+2>sizeof full) break;
+    memcpy(full,record->path,base);
+    full[base++]='/';
+    memcpy(full+base,name,length+1);
+    if (sym_text(full,target,sizeof target)!=1) break;
+    if (staging) continue;
+    /* Reuse the directory prefix for the real-file collision check. */
+    size_t bytes=length-5+1;
+    if (bytes>sizeof record->entry.d_name) break;
+    memcpy(full+base,name+5,bytes);
     luna_file_info info;
-    if (!luna_file_infoat(LUNA_AT_FDCWD,logical,&info,LUNA_AT_NOFOLLOW)) break;
-    record->entry=*entry;
-    memmove(record->entry.d_name,entry->d_name+5,strlen(entry->d_name+5)+1);
+    if (!luna_file_infoat(LUNA_AT_FDCWD,full,&info,LUNA_AT_NOFOLLOW)) break;
+    /* Native readdir records may be shorter than sizeof(struct dirent). */
+    memcpy(&record->entry,entry,offsetof(luna_directory_entry,d_name));
+    memcpy(record->entry.d_name,name+5,bytes);
+#ifdef _DIRENT_HAVE_D_NAMLEN
+    record->entry.d_namlen=bytes-1;
+#endif
     record->entry.d_type=LUNA_DT_LNK;
     entry=&record->entry;
     break;
@@ -1501,7 +1515,6 @@ int luna_symlink_directory_close(luna_directory *dir)
   if (*at) {
     struct sym_directory *old=*at;
     *at=old->next;
-    free(old->path);
     free(old);
   }
   int r=luna_directory_close(dir);

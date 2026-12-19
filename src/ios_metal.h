@@ -316,7 +316,10 @@ static inline size_t upload_rows(size_t pitch, size_t height)
 {
     size_t rows = (256 * 1024) / pitch;
     if (!rows) return 1;
-    return rows < height ? rows : height;
+    if (height <= rows) return height;
+    /* Balance the strips without increasing the number of GL calls. */
+    size_t strips = 1 + (height - 1) / rows;
+    return 1 + (height - 1) / strips;
 }
 
 /* Keep decoded block rows across strips, including the wrap at y=0. */

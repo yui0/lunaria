@@ -791,11 +791,20 @@ static void al_pump(void)
 /* Output queues own their buffers until playback returns them to the client. */
 
 /* AudioFile's packet indices count MPEG frames, not bytes or PCM samples. */
+/* The longest supported Layer III frame is 1441 bytes including padding.
+ * A block of 32 end offsets therefore fits in 16-bit deltas from its first. */
+enum { MP3_BLOCK = 32 };
+_Static_assert((MP3_BLOCK - 1) * 1441 <= UINT16_MAX, "MP3 offset range");
+struct packet_block {
+    uint32_t first;
+    uint16_t delta[MP3_BLOCK];
+};
+
 struct audio_file {
     struct audio_file *next;
     uint32_t ref, count, max_packet, frames, rate, channels;
     uint32_t first, stride, uniform;
-    uint32_t *offset; /* End offsets only for packets after the uniform prefix. */
+    struct packet_block *offset; /* Only the variable-length suffix. */
     uint8_t *data;
     size_t size;
 };
@@ -854,13 +863,17 @@ static int file_index_mp3(struct audio_file *f)
             ++f->uniform;
         } else {
             size_t i = f->count - f->uniform;
-            if (i == cap) {
-                cap = cap ? 2 * cap : 64;
+            size_t block = i / MP3_BLOCK, slot = i % MP3_BLOCK;
+            if (block == cap) {
+                cap = cap ? 2 * cap : 1;
                 void *grown = realloc(f->offset, cap * sizeof *f->offset);
                 if (!grown) return 0;
                 f->offset = grown;
             }
-            f->offset[i] = (uint32_t)(pos + length);
+            struct packet_block *b = &f->offset[block];
+            uint32_t end = (uint32_t)(pos + length);
+            if (!slot) b->first = end;
+            b->delta[slot] = (uint16_t)(end - b->first);
         }
         ++f->count;
         if (length > f->max_packet) f->max_packet = length;
@@ -871,8 +884,10 @@ static int file_index_mp3(struct audio_file *f)
 
 static uint32_t packet_offset(const struct audio_file *f, uint32_t index)
 {
-    return index <= f->uniform ? f->first + index * f->stride
-                               : f->offset[index - f->uniform - 1];
+    if (index <= f->uniform) return f->first + index * f->stride;
+    uint32_t i = index - f->uniform - 1;
+    const struct packet_block *b = &f->offset[i / MP3_BLOCK];
+    return b->first + b->delta[i % MP3_BLOCK];
 }
 
 /* Return only complete packets. Most reads fit without a search. */
@@ -1140,8 +1155,12 @@ static const void *queue_samples(struct output_queue *q, const uint8_t *src, uin
     if (q->volume == 1) return src;
     if (*frames > FRAMES) *frames = FRAMES;
     size_t bytes = (size_t)*frames * q->stride;
-    if (q->volume == 0 && q->format == SND_PCM_FORMAT_S16) {
-        static const int16_t silence[FRAMES * 2];
+    /* All signed integer PCM formats encode silence as zero in either
+     * byte order. Keep floating-point scaling and unsigned bias separate. */
+    bool silent = q->volume == 0 && (q->format == SND_PCM_FORMAT_S16 ||
+                  (snd_pcm_format_float(q->format) == 0 && snd_pcm_format_signed(q->format) > 0));
+    if (silent) {
+        static const int32_t silence[FRAMES * 2];
         if (bytes <= sizeof silence) return silence;
     }
     if (bytes > q->capacity) {
@@ -1150,6 +1169,8 @@ static const void *queue_samples(struct output_queue *q, const uint8_t *src, uin
         q->scratch = data;
         q->capacity = bytes;
     }
+    if (silent || (q->volume == 0 && q->format == SND_PCM_FORMAT_U8))
+        return memset(q->scratch, silent ? 0 : 128, bytes);
     /* Guest buffers need not be aligned. Constant-size copies allow native
      * loads and stores without aliasing the guest's sample type. */
     if (q->format == SND_PCM_FORMAT_S16) {

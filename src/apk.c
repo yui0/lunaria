@@ -441,7 +441,7 @@ char **arm_exec_zip_entries(const char *archive, struct arm_zip_metadata **meta,
   return zip_list(archive, meta, count);
 }
 
-static int zip_compare_names(const void *a, const void *b)
+static int compare_names(const void *a, const void *b)
 {
   return strcmp(*(char *const *)a, *(char *const *)b);
 }
@@ -472,7 +472,7 @@ char **arm_exec_zip_list(const char *archive, size_t *count)
 
   size_t used = zip_unique_prefix(names, NULL, n);
   if (!used) {
-    qsort(names, n, sizeof *names, zip_compare_names);
+    qsort(names, n, sizeof *names, compare_names);
     used = 1;
   }
   for (size_t i = used; i < n; ++i) {
@@ -486,19 +486,19 @@ char **arm_exec_zip_list(const char *archive, size_t *count)
 
 /* Return the last path component (empty for a directory), or NULL for
  * an invalid path. Keep the same checks on all three platforms. */
-static const char *zip_safe_leaf(const char *name)
+static const char *zip_safe_leaf(const char *name, size_t *length)
 {
-  if (!*name || *name == '/' || strchr(name, '\\') || strchr(name, ':'))
-    return NULL;
+  if (!*name) return NULL;
   const char *p = name;
   while (*p) {
-    const char *e = strchr(p, '/');
-    size_t n = e ? (size_t)(e - p) : strlen(p);
+    const char *e = p;
+    while (*e && *e != '/') {
+      if ((unsigned char)*e < 32 || *e == '\\' || *e == ':') return NULL;
+      ++e;
+    }
+    size_t n = (size_t)(e - p);
     if (!n || (n == 1 && p[0] == '.') || (n == 2 && p[0] == '.' && p[1] == '.'))
       return NULL;
-    for (size_t i = 0; i < n; i++)
-      if ((unsigned char)p[i] < 32)
-        return NULL;
 #ifdef _WIN32
     if (p[n - 1] == '.' || p[n - 1] == ' ')
       return NULL;
@@ -513,10 +513,13 @@ static const char *zip_safe_leaf(const char *name)
         (b == 4 && (!strncmp(part, "COM", 3) || !strncmp(part, "LPT", 3)) && part[3] >= '1' && part[3] <= '9'))
       return NULL;
 #endif
-    if (!e)
-      break;
+    if (!*e) {
+      *length = (size_t)(e - name);
+      return p;
+    }
     p = e + 1;
   }
+  *length = (size_t)(p - name);
   return p;
 }
 /* Output is streamed: APK/OBB files can be larger than addressable memory. */
@@ -792,11 +795,11 @@ static int zip_extract(struct zip *z, const char *root, bool overwrite, struct a
     if (luna_launcher_cancelled()) return apk_error("installation cancelled");
     const struct zip_entry *e = z->entries + i;
     progress.name = e->name;
-    const char *leaf = zip_safe_leaf(e->name);
+    size_t length;
+    const char *leaf = zip_safe_leaf(e->name, &length);
     if (!leaf || e->symlink)
       return apk_error("invalid archive path: %s", e->name);
     size_t prefix = (size_t)(leaf - e->name);
-    size_t length = prefix + strlen(leaf);
     if (length >= sizeof path - base) return apk_error("path too long");
     memcpy(path + base, e->name, length + 1);
 
@@ -1348,7 +1351,7 @@ static int parse_manifest_events(const unsigned char *data, size_t size, struct 
         static const char *const keys[] = { "scheme", "host", "port", "path", "pathPrefix", "pathSuffix",
                                             "pathPattern", "pathAdvancedPattern", "mimeType"
                                           };
-        struct text spec = {0};
+        const char *separator = ";";
         for (size_t k = 0; k < sizeof keys / sizeof keys[0]; k++) {
           const struct attr *v = attribute(a, count, keys[k]);
           if (!v || !*v->text) continue;
@@ -1361,16 +1364,9 @@ static int parse_manifest_events(const unsigned char *data, size_t size, struct 
               *w++ = *c;
           }
           *w = 0;
-          if (text_append(&spec, item, ",")) {
-            text_free(&spec);
-            goto done;
-          }
+          if (text_append(&filter_specs, item, separator)) goto done;
+          separator = ",";
         }
-        if (*text_get(&spec) && text_append(&filter_specs, text_get(&spec), ";")) {
-          text_free(&spec);
-          goto done;
-        }
-        text_free(&spec);
       } else if (luna_streq(tag, "queries"))
         queries_depth = depth;
       else if (luna_streq(tag, "package") && queries_depth >= 0) {
@@ -3028,6 +3024,21 @@ static int profiles_list(const char *root, const char *package)
   }
   return luna_directory_close(d);
 }
+static int append_name(char ***names, size_t *count, size_t *capacity, const char *name)
+{
+  if (*count >= *capacity) {
+    if (*capacity > SIZE_MAX / 2 / sizeof **names) return -1;
+    size_t next = *capacity ? *capacity * 2 : 8;
+    char **grown = realloc(*names, next * sizeof *grown);
+    if (!grown) return -1;
+    *names = grown;
+    *capacity = next;
+  }
+  char *copy = strdup(name);
+  if (!copy) return -1;
+  (*names)[(*count)++] = copy;
+  return 0;
+}
 static int profiles_choose(const char *root, const char *package, char *choice, size_t capacity)
 {
   char dir[APK_PATH], relative[512];
@@ -3045,23 +3056,14 @@ static int profiles_choose(const char *root, const char *package, char *choice, 
     if (!profile_valid(entry->d_name) || luna_streq(entry->d_name, "default")) continue;
     if (path_join(path, sizeof path, dir, entry->d_name)) goto done;
     if (!directory(path)) continue;
-    if (count >= allocated) {
-      if (allocated > SIZE_MAX / 2 / sizeof *names) goto done;
-      allocated = allocated ? allocated * 2 : 8;
-      char **grown = realloc(names, allocated * sizeof *names);
-      if (!grown) goto done;
-      names = grown;
-      names[0] = "default";
-    }
-    names[count] = strdup(entry->d_name);
-    if (!names[count]) goto done;
-    ++count;
+    if (append_name(&names, &count, &allocated, entry->d_name)) goto done;
   }
   int failed = luna_directory_close(d);
   d = NULL;
   if (failed) goto done;
   if (count == 1) return copy_text(choice, capacity, "default");
 
+  names[0] = "default";
   result = luna_launcher_choose(package, (const char *const *)names,
                                 (const char *const *)names, count, choice, capacity);
   if (result) apk_error("profile selection requires the launch window; use --profile NAME for a headless run");
@@ -3440,10 +3442,6 @@ static int managed_setup(const char *inst)
   }
   return 0;
 }
-static int compare_names(const void *a, const void *b)
-{
-  return strcmp(*(const char *const *)a, *(const char *const *)b);
-}
 static uint64_t hash_bytes(uint64_t h, const void *bytes, size_t n)
 {
   const unsigned char *p = bytes;
@@ -3815,18 +3813,14 @@ static int installed_apks(const char *root, const char *package, const char *bas
       strchr(base + n + 1, '/')) return 0;
   luna_directory *d = luna_directory_open(dir);
   if (!d) return -1;
+  size_t capacity = 0;
   int result = -1;
   for (luna_directory_entry *e; (e = luna_directory_read(d));) {
     char path[APK_PATH];
     if (e->d_name[0] == '.' || suffix(e->d_name, ".dm")) continue;
     if (path_join(path, sizeof path, dir, e->d_name)) goto done;
     if (!zip_signature(path)) continue;
-    char **next = realloc(*files, (*count + 1) * sizeof **files);
-    if (!next) goto done;
-    *files = next;
-    next[*count] = strdup(path);
-    if (!next[*count]) goto done;
-    ++*count;
+    if (append_name(files, count, &capacity, path)) goto done;
   }
   if (!*count) goto done;
   qsort(*files, *count, sizeof **files, compare_names);
@@ -4034,18 +4028,13 @@ static int apk_prepare_inner(int *argc, const char ***argv)
     /* Keep contained APKs and expansion archives intact. */
     if (zip_extract(&apk, pkgdir, !hit, NULL))
       goto done;
-    apks = calloc(apk.count ? apk.count : 1, sizeof(*apks));
-    if (!apks)
-      goto done;
+    size_t capacity = 0;
     for (size_t i = 0; i < apk.count; i++)
       if (suffix(apk.entries[i].name, ".apk")) {
         char path[APK_PATH];
         if (path_join(path, sizeof path, pkgdir, apk.entries[i].name))
           goto done;
-        apks[apk_count] = strdup(path);
-        if (!apks[apk_count])
-          goto done;
-        apk_count++;
+        if (append_name(&apks, &apk_count, &capacity, path)) goto done;
       }
     zip_close(&apk);
     if (!apk_count) {
@@ -4140,6 +4129,18 @@ static int apk_prepare_inner(int *argc, const char ***argv)
     goto done;
   struct apk_abis abis = {0};
   if (zip_extract(&apk, inst, !hit, &abis)) goto done;
+  /* Only a v1 signer needs the base archive after extraction. Release
+   * its index before opening split archives whenever possible. */
+  const struct zip_entry *signature = NULL;
+  for (size_t i = 0; i < apk.count; ++i) {
+    const char *name = apk.entries[i].name;
+    if (!strncasecmp(name, "META-INF/", 9) &&
+        (suffix(name, ".RSA") || suffix(name, ".DSA") || suffix(name, ".EC"))) {
+      signature = &apk.entries[i];
+      break;
+    }
+  }
+  if (!signature) zip_close(&apk);
   if (apk_count > 1) {
     split = calloc(1, sizeof *split);
     if (!split) goto done;
@@ -4223,19 +4224,13 @@ static int apk_prepare_inner(int *argc, const char ***argv)
   if (service_host ? env_set("ANDROID_SERVICE_HOST", "1", true) : (luna_os_unsetenv("ANDROID_SERVICE_HOST"), 0))
     goto done;
   luna_os_unsetenv("ANDROID_APK_SIGNER_PKCS7");
-  for (size_t i = 0; i < apk.count; i++) {
-    struct zip_entry *e = apk.entries + i;
-    if (!strncasecmp(e->name, "META-INF/", 9) && (suffix(e->name, ".RSA") || suffix(e->name, ".DSA") || suffix(e->name, ".EC"))) {
-      char signer[APK_PATH];
-      if (path_join(signer, sizeof signer, inst, ".lunaria-apk-signer.p7b"))
-        goto done;
-      if (zip_write_path(&apk, e, signer, NULL) ||
-          env_set("ANDROID_APK_SIGNER_PKCS7", signer, true))
-        goto done;
-      break;
-    }
+  if (signature) {
+    char signer[APK_PATH];
+    if (path_join(signer, sizeof signer, inst, ".lunaria-apk-signer.p7b") ||
+        zip_write_path(&apk, signature, signer, NULL) ||
+        env_set("ANDROID_APK_SIGNER_PKCS7", signer, true)) goto done;
+    zip_close(&apk);
   }
-  zip_close(&apk);
   luna_launcher_progress("Preparing runtime files and OBB resources", NULL, 0, 0);
   fprintf(stderr, "[apk] Preparing runtime files and OBB resources\n");
   fflush(stderr);

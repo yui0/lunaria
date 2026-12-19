@@ -14,6 +14,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -230,6 +231,30 @@ int luna_play_start(const char *path, int loop);
 void luna_play_stop(void);
 int luna_play_active(void);
 void luna_record_last_path(char *out, size_t capacity);
+
+/* BGRA <-> RGBA. Source and destination may be identical or unaligned. */
+static inline void luna_swap_rb(uint8_t *dst, const uint8_t *src, size_t count)
+{
+#if defined(__GNUC__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    typedef uint32_t pixels4 __attribute__((vector_size(16)));
+    while (count >= 4) {
+        pixels4 v;
+        memcpy(&v, src, sizeof v);
+        v = (v & 0xff00ff00u) | ((v & 0xffu) << 16) | ((v >> 16) & 0xffu);
+        memcpy(dst, &v, sizeof v);
+        src += sizeof v;
+        dst += sizeof v;
+        count -= 4;
+    }
+#endif
+    for (size_t i = 0; i < count; ++i) {
+        uint8_t r = src[4*i], b = src[4*i+2];
+        dst[4*i] = b;
+        dst[4*i+1] = src[4*i+1];
+        dst[4*i+2] = r;
+        dst[4*i+3] = src[4*i+3];
+    }
+}
 
 /* Framework windows and overlay */
 /* Draws the overlay into the current context, immediately before the guest's
