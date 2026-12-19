@@ -5215,7 +5215,7 @@ static bool loader_resource_archive(struct dvm *vm, dvm_ref loader, const char *
   union dvm_value parent = {0};
   (void)(dvm_get_field)(vm, loader, "parent", "Ljava/lang/ClassLoader;", &parent);
   size_t length = 0;
-  unsigned char *own = arm_exec_asset_read(name, &length);   /* a parent chain that ends at the app */
+  unsigned char *own = arm_exec_class_resource_read(name, &length);   /* a parent chain that ends at the app */
   if (own) {
     free(own);
     return false;
@@ -5254,7 +5254,7 @@ static bool cl_getResourceAsStream(struct dvm *vm, dvm_ref self,
   /* Strip a leading slash — ClassLoader names are relative to the classpath. */
   if (name[0] == '/') ++name;
   size_t len = 0;
-  unsigned char *data = arm_exec_asset_read(name, &len);
+  unsigned char *data = arm_exec_class_resource_read(name, &len);
   if (!data) RETL(0);
   dvm_ref bytes = dvm_new_array(vm, 'B', "B", (uint32_t)len);
   struct dvm_object *ao = bytes ? dvm__obj(vm, bytes) : NULL;
@@ -5353,7 +5353,7 @@ static bool cl_class_getResourceAsStream(struct dvm *vm, dvm_ref self,
 static dvm_ref classpath_resource_url(struct dvm *vm, const char *path)
 {
   size_t len = 0;
-  unsigned char *data = arm_exec_asset_read(path, &len);
+  unsigned char *data = arm_exec_class_resource_read(path, &len);
   if (!data) return 0;
   free(data);
 

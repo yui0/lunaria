@@ -28583,6 +28583,20 @@ extern "C" unsigned char *arm_exec_asset_read(const char *name, size_t *len) {
   return buf;
 }
 
+/* ClassLoader.getResourceAsStream() addresses classpath entries: members at
+ * the archive root, never files under assets/. Android's class loaders do not
+ * expose AssetManager's tree there. */
+extern "C" unsigned char *arm_exec_class_resource_read(const char *name, size_t *len) {
+  if (!name || !*name || name[0] == '/') return nullptr;
+  std::vector<uint8_t> data;
+  if (!asset_bridge::apk_read_or_splits(name, data)) return nullptr;
+  unsigned char *buf = (unsigned char *)malloc(data.empty() ? 1 : data.size());
+  if (!buf) return nullptr;
+  if (!data.empty()) memcpy(buf, data.data(), data.size());
+  if (len) *len = data.size();
+  return buf;
+}
+
 extern "C" char **arm_exec_asset_list(const char *name, size_t *count) {
   if (count) *count = 0;
   if (!name) return nullptr;
