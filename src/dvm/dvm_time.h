@@ -2537,6 +2537,35 @@ static bool dtf_withDecimalStyle(struct dvm *vm, dvm_ref self,
   RETL(formatter);
 }
 
+static bool dtf_withLocale(struct dvm *vm, dvm_ref self,
+                           const union dvm_value *args, int nargs, union dvm_value *out)
+{
+  (void)nargs;
+  if (!ARG(0).l) {
+    dvm__throw(vm, "java/lang/NullPointerException", "locale");
+    return false;
+  }
+  union dvm_value pattern = {0}, locale = {0}, style = {0};
+  (void)(dvm_get_field)(vm, self, "pattern", "Ljava/lang/String;", &pattern);
+  (void)(dvm_get_field)(vm, self, "locale", "Ljava/util/Locale;", &locale);
+  (void)(dvm_get_field)(vm, self, "decimalStyle", "Ljava/time/format/DecimalStyle;", &style);
+  if (locale.l == ARG(0).l) RETL(self);
+  struct dvm_class *c = dvm_object_class(vm, self);
+  dvm_ref formatter = c ? dvm_new_object(vm, c) : 0;
+  if (!formatter) return false;
+  (void)(dvm_set_field)(vm, formatter, "pattern", "Ljava/lang/String;", pattern);
+  (void)(dvm_set_field)(vm, formatter, "locale", "Ljava/util/Locale;", ARG(0));
+  if (style.l) (void)(dvm_set_field)(vm, formatter, "decimalStyle", "Ljava/time/format/DecimalStyle;", style);
+  RETL(formatter);
+}
+
+static bool dtf_withResolverStyle(struct dvm *vm, dvm_ref self,
+                                  const union dvm_value *args, int nargs, union dvm_value *out)
+{
+  (void)vm; (void)args; (void)nargs;
+  RETL(self);
+}
+
 static bool date_toInstant(struct dvm *vm, dvm_ref self,
                            const union dvm_value *args, int nargs,
                            union dvm_value *out)
@@ -4406,6 +4435,8 @@ static const struct rt_method rt_local_date_time[] = {
 
 static const struct rt_method rt_date_time_formatter[] = {
   M("withDecimalStyle", "(Ljava/time/format/DecimalStyle;)Ljava/time/format/DateTimeFormatter;", dtf_withDecimalStyle),
+  M("withLocale", "(Ljava/util/Locale;)Ljava/time/format/DateTimeFormatter;", dtf_withLocale),
+  M("withResolverStyle", "(Ljava/time/format/ResolverStyle;)Ljava/time/format/DateTimeFormatter;", dtf_withResolverStyle),
   SM("ofPattern", "(Ljava/lang/String;)Ljava/time/format/DateTimeFormatter;",
   dtf_ofPattern),
   SM("ofPattern",
