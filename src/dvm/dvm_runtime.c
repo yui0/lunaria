@@ -103868,6 +103868,8 @@ static const struct rt_class rt_classes[] = {
   { "Ljava/time/Month;", "Ljava/lang/Enum;", rt_month, NULL, NULL, rt_month_sfields },
   { "Ljava/time/DayOfWeek;", "Ljava/lang/Enum;", rt_day_of_week, NULL, NULL, rt_day_of_week_sfields },
   { "Ljava/time/format/TextStyle;", "Ljava/lang/Enum;", rt_text_style, NULL, NULL, rt_text_style_sfields },
+  { "Ljava/time/temporal/ChronoUnit;", "Ljava/lang/Enum;", rt_chrono_unit, NULL, NULL, rt_chrono_unit_sfields },
+  { "Ljava/time/format/ResolverStyle;", "Ljava/lang/Enum;", rt_resolver_style, NULL, NULL, rt_resolver_style_sfields },
   { "Ljava/time/temporal/WeekFields;", "Ljava/lang/Object;", rt_week_fields, rt_week_fields_fields, NULL, rt_week_fields_sfields },
   { "Ljava/time/LocalDate;", "Ljava/lang/Object;", rt_local_date,
     rt_temporal_fields, NULL

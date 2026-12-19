@@ -3003,6 +3003,34 @@ static const struct rt_method rt_text_style[] = {
   M_END,
 };
 
+#define JT_CHRONO_UNITS(X) \
+  X(NANOS) X(MICROS) X(MILLIS) X(SECONDS) X(MINUTES) X(HOURS) X(HALF_DAYS) \
+  X(DAYS) X(WEEKS) X(MONTHS) X(YEARS) X(DECADES) X(CENTURIES) X(MILLENNIA) \
+  X(ERAS) X(FOREVER)
+#define JT_CHRONO_UNIT_FIELD(name) { #name, "Ljava/time/temporal/ChronoUnit;" },
+static const struct rt_field rt_chrono_unit_sfields[] = {
+  JT_CHRONO_UNITS(JT_CHRONO_UNIT_FIELD) F_END
+};
+#undef JT_CHRONO_UNIT_FIELD
+#undef JT_CHRONO_UNITS
+static const struct rt_method rt_chrono_unit[] = {
+  SM("values", "()[Ljava/time/temporal/ChronoUnit;", builtin_enum_values),
+  SM("valueOf", "(Ljava/lang/String;)Ljava/time/temporal/ChronoUnit;", builtin_enum_values),
+  M_END,
+};
+
+#define JT_RESOLVER_STYLE_FIELD(name) { #name, "Ljava/time/format/ResolverStyle;" },
+static const struct rt_field rt_resolver_style_sfields[] = {
+  JT_RESOLVER_STYLE_FIELD(STRICT) JT_RESOLVER_STYLE_FIELD(SMART)
+  JT_RESOLVER_STYLE_FIELD(LENIENT) F_END
+};
+#undef JT_RESOLVER_STYLE_FIELD
+static const struct rt_method rt_resolver_style[] = {
+  SM("values", "()[Ljava/time/format/ResolverStyle;", builtin_enum_values),
+  SM("valueOf", "(Ljava/lang/String;)Ljava/time/format/ResolverStyle;", builtin_enum_values),
+  M_END,
+};
+
 static const struct rt_field rt_week_fields_fields[] = {
   {"firstDayOfWeek", "Ljava/time/DayOfWeek;"}, {"minimalDays", "I"}, F_END
 };
