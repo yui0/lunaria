@@ -67803,12 +67803,9 @@ static bool view_set_insets_listener(struct dvm *vm, dvm_ref self,
   (void)nargs;
   (void)(dvm_set_field)(vm, self, "insetsListener",
                        "Landroid/view/View$OnApplyWindowInsetsListener;", ARG(0));
-  union dvm_value attached = {0};
-  (void)(dvm_get_field)(vm, self, "attachedToWindow", "Z", &attached);
-  if (attached.i) {
-    vm->insets_pass_pending = true;
-    lp_set(3, __LINE__);
-  }
+  /* View.setOnApplyWindowInsetsListener only stores the listener.  Requesting
+   * insets here would let a listener that re-installs a listener on a child
+   * (a toolbar's own inset handler, for example) schedule itself for ever. */
   RETV();
 }
 
