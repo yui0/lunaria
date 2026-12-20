@@ -15620,7 +15620,9 @@ struct g_gl_depth_mask_by_ctx_vmv { using type = std::map<uint32_t, GLboolean>; 
 #define g_gl_depth_mask_by_ctx (vmv_get<g_gl_depth_mask_by_ctx_vmv, LUNA_VM_ARMX_BASE + 264>())
 [[maybe_unused]] static const int g_gl_depth_mask_by_ctx_vmv_made = ((void)vmv_get<g_gl_depth_mask_by_ctx_vmv, LUNA_VM_ARMX_BASE + 264>(), 0);   /* same moment the static would have been constructed */
 static thread_local GLenum g_gl_active_texture = 0x84C0;
-static thread_local std::map<GLenum, std::map<GLenum, GLuint>> g_gl_texture_bindings;
+/* The current EGL handle selects the texture ledger. Never copy its
+ * nested maps when a guest thread resumes on another host thread. */
+#define g_gl_texture_bindings (g_gl_texture_bindings_by_ctx[g_egl_bound_handle].units)
 
 // Maps fake EGL config handles to host EGLConfig (Android-style chooser)
 static constexpr uint32_t ARM_EGL_CFGTAB_BASE = 0x10u;
@@ -15766,9 +15768,7 @@ static void egl_note_bound(uint32_t handle, EGLSurface surf, EGLSurface read) {
   g_gl_bound_array_buf = b.array;
   g_gl_bound_elem_buf = b.element;
   g_gl_bound_vao = b.vao;
-  const GlTextureBindings &t = g_gl_texture_bindings_by_ctx[handle];
-  g_gl_active_texture = t.active;
-  g_gl_texture_bindings = t.units;
+  g_gl_active_texture = g_gl_texture_bindings_by_ctx[handle].active;
 }
 
 static void egl_note_bound(uint32_t handle, EGLSurface surf) {
@@ -17607,10 +17607,18 @@ struct g_gl_tex_size_vmv { using type = std::map<GLuint, std::pair<GLsizei, GLsi
 struct g_gl_media_owned_tex_vmv { using type = std::set<GLuint>; static void init(void *p) { new (p) type(); } };
 #define g_gl_media_owned_tex (vmv_get<g_gl_media_owned_tex_vmv, LUNA_VM_ARMX_BASE + 300>())
 [[maybe_unused]] static const int g_gl_media_owned_tex_vmv_made = ((void)vmv_get<g_gl_media_owned_tex_vmv, LUNA_VM_ARMX_BASE + 300>(), 0);   /* same moment the static would have been constructed */
-static void gl_guest_texture_storage(GLenum target) {
-  const auto &bindings=g_gl_texture_bindings[g_gl_active_texture];
-  auto found=bindings.find(target);
-  if(found!=bindings.end())g_gl_media_owned_tex.erase(found->second);
+static GLuint gl_bound_texture(GLenum target) {
+  const auto &units = g_gl_texture_bindings;
+  auto unit = units.find(g_gl_active_texture);
+  if (unit == units.end()) return 0;
+  auto found = unit->second.find(target);
+  return found == unit->second.end() ? 0 : found->second;
+}
+
+static GLuint gl_guest_texture_storage(GLenum target) {
+  GLuint texture = gl_bound_texture(target);
+  if (texture) g_gl_media_owned_tex.erase(texture);
+  return texture;
 }
 
 
@@ -19018,10 +19026,7 @@ static void gl_trace_upload(const char *what, uint32_t tgt, uint32_t lvl,
   if (!LUNARIA_ENV("LUNARIA_TRACE_TEX")) return;
   static int nt = 0;
   if (nt++ >= 2000) return;
-  GLuint bound_tex = 0;
-  auto it = g_gl_texture_bindings[g_gl_active_texture].find((GLenum)tgt);
-  if (it != g_gl_texture_bindings[g_gl_active_texture].end())
-    bound_tex = it->second;
+  GLuint bound_tex = gl_bound_texture((GLenum)tgt);
   const uint32_t pbo = g_gl_bound_bufs[0x88ECu];
   if (bytes > 4096) bytes = 4096;
   void *mapped = nullptr;
@@ -22434,6 +22439,7 @@ static int egl_host_destroy_context(uint32_t h) {
       h - ARM_EGL_CTXTAB_BASE < g_egl_ctx_tab.size()) {
     EGLContext dead = g_egl_ctx_tab[h - ARM_EGL_CTXTAB_BASE];
     g_egl_ctx_tab[h - ARM_EGL_CTXTAB_BASE] = EGL_NO_CONTEXT;
+    g_gl_texture_bindings_by_ctx.erase(h);
     if (dead != EGL_NO_CONTEXT && dead != g_egl_ctx) {
       g_gl_ctx_destroyed.fetch_add(1, std::memory_order_relaxed);
       eglDestroyContext(g_egl_dpy, dead);
@@ -46634,13 +46640,9 @@ aaudio_write_retry:
         host_tex = found->second;
       }
     }
-    g_gl_texture_bindings[g_gl_active_texture][guest_tgt] = (GLuint)r1;
-    if (guest_tgt != host_tgt)
-      g_gl_texture_bindings[g_gl_active_texture][host_tgt] = (GLuint)r1;
-    auto &ctx_units = g_gl_texture_bindings_by_ctx[g_egl_bound_handle].units;
-    ctx_units[g_gl_active_texture][guest_tgt] = (GLuint)r1;
-    if (guest_tgt != host_tgt)
-      ctx_units[g_gl_active_texture][host_tgt] = (GLuint)r1;
+    auto &targets = g_gl_texture_bindings[g_gl_active_texture];
+    targets[guest_tgt] = (GLuint)r1;
+    if (guest_tgt != host_tgt) targets[host_tgt] = (GLuint)r1;
     {
       /* Only probe the host binding during the initial surface setup. */
       const bool diagnose = g_guest_egl_swap_count <= 2 &&
@@ -46720,10 +46722,7 @@ aaudio_write_retry:
      * A8 atlas is an R8 texture with SWIZZLE_A = RED behind it, and a
      * dropped swizzle turns every glyph into full coverage. */
     if (LUNARIA_ENV("LUNARIA_TRACE_TEX") && r1 >= 0x8E42u && r1 <= 0x8E45u) {
-      GLuint bound_tex = 0;
-      auto it = g_gl_texture_bindings[g_gl_active_texture].find((GLenum)r0);
-      if (it != g_gl_texture_bindings[g_gl_active_texture].end())
-        bound_tex = it->second;
+      GLuint bound_tex = gl_bound_texture((GLenum)r0);
       fprintf(stderr, "[tex] swizzle tex=%u tgt=0x%" PRIx64 " %s=0x%" PRIx64 "\n", bound_tex,
               r0,
               r1 == 0x8E42u ? "R" : r1 == 0x8E43u ? "G"
@@ -46954,7 +46953,7 @@ aaudio_write_retry:
     break;
   }
   case SVC_GL_TexImage2D: {
-    gl_guest_texture_storage((GLenum)r0);
+    GLuint bound_tex = gl_guest_texture_storage((GLenum)r0);
     // (target,level,internalfmt,width, height,border,format,type,pixels).
     if (pfn_glTexImage2D) {
       GLsizei h;
@@ -46975,10 +46974,6 @@ aaudio_write_retry:
         pva = ctx.mem.read32(regs[13]+16);
       }
       if (r1 == 0) {
-        GLuint bound_tex = 0;
-        auto it = g_gl_texture_bindings[g_gl_active_texture].find((GLenum)r0);
-        if (it != g_gl_texture_bindings[g_gl_active_texture].end())
-          bound_tex = it->second;
         if (bound_tex)
           g_gl_tex_size[bound_tex] = {(GLsizei)r3, h};
       }
@@ -55828,14 +55823,10 @@ fputws_done:
     break;
   }
   case SVC_GL3_TexStorage2D: {
-    gl_guest_texture_storage((GLenum)r0);
+    GLuint bound_tex = gl_guest_texture_storage((GLenum)r0);
     // (target, levels, internalformat, width, height).
     uint32_t h = ctx.is_arm64 ? regs[4]
                  : ctx.mem.read32(regs[13]);
-    GLuint bound_tex = 0;
-    auto it = g_gl_texture_bindings[g_gl_active_texture].find((GLenum)r0);
-    if (it != g_gl_texture_bindings[g_gl_active_texture].end())
-      bound_tex = it->second;
     if (bound_tex)
       g_gl_tex_size[bound_tex] = {(GLsizei)r3, (GLsizei)h};
     if (LUNARIA_ENV("LUNARIA_TRACE_TEX"))

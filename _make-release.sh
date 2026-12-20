@@ -491,6 +491,15 @@ if [[ "$BUILD_WINDOWS" == "true" ]]; then
   for c in x86_64-w64-mingw32-gcc x86_64-w64-mingw32-g++ ninja zip curl bunzip2; do check_cmd "$c"; done
 fi
 
+# ── TLS/暗号ライブラリ (luna_ossl + mbedtls) の存在確認 ──
+# 無いと CPPFLAGS が本物の OpenSSL ヘッダ (Windows 依存の ucrt64 等) を拾い、
+# 最後のリンクで SHA1 / DES_ede3_cbc_encrypt などが undefined symbol になる。
+for path in src/thirdparty/luna_ossl/lo_core.c src/thirdparty/luna_ossl/luna_ossl.h \
+            src/thirdparty/mbedtls/library/sha1.c; do
+  [[ -s "$SCRIPT_DIR/$path" ]] \
+    || die "必須ファイルがありません: $SCRIPT_DIR/$path。src/thirdparty/luna_ossl と mbedtls を git に追加して push し、ビルド先を更新してください。"
+done
+
 # ── サブモジュール ─────────────────────────────────────
 info "サブモジュールを更新中..."
 git submodule update --init --recursive

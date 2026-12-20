@@ -103,8 +103,9 @@ static uint64_t now_ns(void)
 
 /* ---- guest side ---------------------------------------------------------- */
 
-/* The source for the current context, (re)allocated to w x h. */
-static struct comp_source *source_for(EGLContext ctx, int w, int h)
+/* Only allocate slots that actually receive a frame. With a paced
+ * producer the third slot normally stays unused. */
+static EGLImage source_for(EGLContext ctx, int w, int h, int slot)
 {
   struct comp_source *src = NULL, *lru = &g_src[0];
   for (int i = 0; i < SOURCES; ++i) {
@@ -114,51 +115,36 @@ static struct comp_source *source_for(EGLContext ctx, int w, int h)
     }
     if (g_src[i].used < lru->used) lru = &g_src[i];
   }
-  if (!src) {
-    /* A context not seen before takes the least recently used entry.  Its
-     * textures belonged to another context and are simply forgotten; the
-     * images are retired like a resize's. */
-    src = lru;
+  if (!src) src = lru;
+  if (src->ctx != ctx || src->w != w || src->h != h) {
+    /* Images may still be sampled by the compositor. Texture names,
+     * however, can only be deleted in their original context. */
+    if (src->ctx == ctx) glDeleteTextures(SLOTS, src->tex);
     pthread_mutex_lock(&g_mu);
     for (int i = 0; i < SLOTS; ++i)
-      if (src->img[i] && g_nretired < (int)(sizeof g_retired / sizeof g_retired[0]))
+      if (src->img[i] && g_nretired < SOURCES * SLOTS)
         g_retired[g_nretired++] = src->img[i];
     pthread_mutex_unlock(&g_mu);
-    memset(src, 0, sizeof *src);
-    src->ctx = ctx;
+    *src = (struct comp_source){.ctx = ctx, .w = w, .h = h};
   }
   src->used = ++g_src_clock;
-  if (src->w == w && src->h == h && src->img[0]) return src;
-
-  pthread_mutex_lock(&g_mu);
-  for (int i = 0; i < SLOTS; ++i)
-    if (src->img[i] && g_nretired < (int)(sizeof g_retired / sizeof g_retired[0]))
-      g_retired[g_nretired++] = src->img[i];
-  pthread_mutex_unlock(&g_mu);
-  for (int i = 0; i < SLOTS; ++i) {
-    if (!src->tex[i]) glGenTextures(1, &src->tex[i]);
-    glBindTexture(GL_TEXTURE_2D, src->tex[i]);
-    /* The compositor samples only RGB.  Copying a default framebuffer to
-     * RGBA8 is invalid for some EGL surface formats (ANGLE returns 0x502),
-     * while RGB8 matches their colour data and keeps EGLImage sharing. */
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB8, w, h, 0, GL_RGB,
-                 GL_UNSIGNED_BYTE, NULL);
+  GLuint *tex = &src->tex[slot];
+  if (!*tex) glGenTextures(1, tex);
+  glBindTexture(GL_TEXTURE_2D, *tex);
+  if (!src->img[slot]) {
+    /* RGB8 matches default framebuffers without alpha on ANGLE. */
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB8, w, h, 0, GL_RGB, GL_UNSIGNED_BYTE, NULL);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     const EGLAttrib attrs[] = { EGL_GL_TEXTURE_LEVEL, 0, EGL_NONE };
-    src->img[i] = eglCreateImage(g_dpy, ctx, EGL_GL_TEXTURE_2D,
-                                 (EGLClientBuffer)(uintptr_t)src->tex[i], attrs);
-    if (src->img[i] == EGL_NO_IMAGE) {
+    src->img[slot] = eglCreateImage(g_dpy, ctx, EGL_GL_TEXTURE_2D,
+                                    (EGLClientBuffer)(uintptr_t)*tex, attrs);
+    if (!src->img[slot]) {
       static int warned;
       if (warned++ < 4)
-        fprintf(stderr, "[compositor] eglCreateImage failed (0x%x)\n",
-                eglGetError());
-      return NULL;
+        fprintf(stderr, "[compositor] eglCreateImage failed (0x%x)\n", eglGetError());
     }
   }
-  src->w = w;
-  src->h = h;
-  return src;
+  return src->img[slot];
 }
 
 /* Called under g_mu. A stopped compositor must never hold up a producer. */
@@ -214,25 +200,24 @@ bool luna_comp_submit_framebuffer(int w, int h, int swap_interval, unsigned int 
   glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev_tex);
   glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prev_read);
 
-  struct comp_source *src = source_for(ctx, w, h);
+  EGLImage image = source_for(ctx, w, h, slot);
   EGLSync ready = EGL_NO_SYNC;
-  if (src) {
+  if (image) {
     /* Source framebuffer -> slot.  glCopyTexSubImage2D needs no
      * framebuffer object (those are per context) and, unlike a blit, is
      * not clipped by the guest's scissor. */
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, framebuffer);
-    glBindTexture(GL_TEXTURE_2D, src->tex[slot]);
+    if ((GLuint)prev_read != framebuffer) glBindFramebuffer(GL_READ_FRAMEBUFFER, framebuffer);
     glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, w, h);
     ready = eglCreateSync(g_dpy, EGL_SYNC_FENCE, NULL);
     glFlush();
   }
   glBindTexture(GL_TEXTURE_2D, (GLuint)prev_tex);
-  glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)prev_read);
-  if (!src) return false;
+  if (image && (GLuint)prev_read != framebuffer) glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)prev_read);
+  if (!image) return false;
 
   pthread_mutex_lock(&g_mu);
   g_ready_fence[slot] = ready;
-  g_slot_img[slot] = src->img[slot];
+  g_slot_img[slot] = image;
   g_top_first[slot] = top_first;
   g_frame_w[slot] = w;
   g_frame_h[slot] = h;
@@ -312,7 +297,7 @@ void luna_comp_submit_pixels(int w, int h, const void *pixels, int stride,
       return;
     }
   }
-  /* Keep the source order. The texture handles BGRA and the quad handles Y. */
+  /* Keep the source order. The texture handles BGRA and the vertex shader handles Y. */
   if ((size_t)stride == row)
     memcpy(g_px_buf, pixels, need);
   else
@@ -343,8 +328,8 @@ unsigned long long luna_comp_frames(void)
 
 /* ---- compositor thread ---------------------------------------------------- */
 
-static GLuint g_prog, g_vbo, g_vao;
-static GLint  g_u_tex, g_u_y_scale;
+static GLuint g_prog, g_vao;
+static GLint  g_u_y_scale;
 static GLuint g_comp_tex[SLOTS];      /* the compositor's view of each slot */
 static GLuint g_px_tex;               /* the last frame submitted as pixels */
 static struct pixel_layout g_px_uploaded;
@@ -368,27 +353,28 @@ static GLuint compile(GLenum type, const char *src)
 
 static bool gl_setup(void)
 {
+  /* One oversized triangle covers the viewport without a vertex buffer. */
   static const char vs[] =
-    "attribute vec2 p;\n"
-    "uniform float y_scale;\n"
-    "varying vec2 uv;\n"
-    "void main(){ uv = p * vec2(0.5, 0.5 * y_scale) + 0.5; gl_Position = vec4(p, 0.0, 1.0); }\n";
+    "#version 300 es\n"
+    "uniform float y_scale; out highp vec2 uv;\n"
+    "void main(){ vec2 p = vec2(gl_VertexID == 1 ? 2.0 : 0.0, gl_VertexID == 2 ? 2.0 : 0.0);\n"
+    "uv = vec2(p.x, (p.y - 0.5) * y_scale + 0.5); gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0); }\n";
   static const char fs[] =
-    "precision mediump float;\n"
-    "varying vec2 uv;\n"
+    "#version 300 es\n"
+    "precision mediump float; in highp vec2 uv; out vec4 color;\n"
     "uniform sampler2D t;\n"
-    "void main(){ gl_FragColor = vec4(texture2D(t, uv).rgb, 1.0); }\n";
+    "void main(){ color = vec4(texture(t, uv).rgb, 1.0); }\n";
   g_prog = glCreateProgram();
-  glAttachShader(g_prog, compile(GL_VERTEX_SHADER, vs));
-  glAttachShader(g_prog, compile(GL_FRAGMENT_SHADER, fs));
-  glBindAttribLocation(g_prog, 0, "p");
+  GLuint vertex = compile(GL_VERTEX_SHADER, vs), fragment = compile(GL_FRAGMENT_SHADER, fs);
+  glAttachShader(g_prog, vertex);
+  glAttachShader(g_prog, fragment);
+  glDeleteShader(vertex);
+  glDeleteShader(fragment);
   glLinkProgram(g_prog);
   GLint ok = 0;
   glGetProgramiv(g_prog, GL_LINK_STATUS, &ok);
   if (!ok) return false;
   g_u_y_scale = glGetUniformLocation(g_prog, "y_scale");
-  g_u_tex = glGetUniformLocation(g_prog, "t");
-  static const float quad[] = { -1, -1, 1, -1, -1, 1, 1, 1 };
   glGenTextures(SLOTS, g_comp_tex);
   glGenTextures(1, &g_px_tex);
   g_px_uploaded = (struct pixel_layout){0};
@@ -400,18 +386,8 @@ static bool gl_setup(void)
   p_glEGLImageTargetTexture2DOES = (PFNGLEGLIMAGETARGETTEXTURE2DOESPROC)
                                    eglGetProcAddress("glEGLImageTargetTexture2DOES");
   if (!p_glEGLImageTargetTexture2DOES) return false;
-  /* A vertex array of the compositor's own: luna-ui draws in this context
-   * too, and attribute state set without one lands in whichever VAO luna-ui
-   * last bound. */
+  /* Isolate the draw from enabled attributes in luna-ui's VAO. */
   glGenVertexArrays(1, &g_vao);
-  glBindVertexArray(g_vao);
-  glGenBuffers(1, &g_vbo);
-  glBindBuffer(GL_ARRAY_BUFFER, g_vbo);
-  glBufferData(GL_ARRAY_BUFFER, sizeof quad, quad, GL_STATIC_DRAW);
-  glEnableVertexAttribArray(0);
-  glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, NULL);
-  glBindVertexArray(0);
-  glBindBuffer(GL_ARRAY_BUFFER, 0);
   return true;
 }
 
@@ -450,10 +426,9 @@ static void draw_texture(GLuint tex, int fw, int fh, int win_w, int win_h, bool 
   glUseProgram(g_prog);
   glActiveTexture(GL_TEXTURE0);
   glBindTexture(GL_TEXTURE_2D, tex);
-  glUniform1i(g_u_tex, 0);
   glUniform1f(g_u_y_scale, top_first ? -1.f : 1.f);
   glBindVertexArray(g_vao);
-  glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+  glDrawArrays(GL_TRIANGLES, 0, 3);
   glBindVertexArray(0);
   glViewport(0, 0, win_w, win_h);
 }

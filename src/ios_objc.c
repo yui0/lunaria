@@ -52,7 +52,9 @@ static size_t sel_count, sel_cap;
 static uint32_t *sel_hash;               /* 2 * sel_cap slots, zero means empty */
 static char *sel_names;
 static size_t sel_left;
-static struct { ios_va ptr, id; } sel_ptr_cache[4096];
+/* Keep full guest addresses and the same 32-bit IDs as sel_hash. */
+static ios_va sel_ptr_cache[4096];
+static uint32_t sel_id_cache[4096];
 
 static uint32_t str_hash(const char *s)
 {
@@ -69,7 +71,7 @@ static size_t sel_empty_slot(uint32_t hash)
     return i;
 }
 
-static ios_va sel_intern(const char *name, ios_va guest)
+static uint32_t sel_intern(const char *name, ios_va guest)
 {
     uint32_t hash = str_hash(name);
     size_t mask = 2 * sel_cap - 1;
@@ -112,10 +114,10 @@ static ios_va sel_intern(const char *name, ios_va guest)
 static ios_va sel_of(ios_va ptr)
 {
     ios_va slot = (ptr >> 2) & 4095;
-    if (sel_ptr_cache[slot].ptr == ptr) return sel_ptr_cache[slot].id;
-    ios_va id = sel_intern(gstr(ptr), ptr);
-    sel_ptr_cache[slot].ptr = ptr;
-    sel_ptr_cache[slot].id = id;
+    if (sel_ptr_cache[slot] == ptr) return sel_id_cache[slot];
+    uint32_t id = sel_intern(gstr(ptr), ptr);
+    sel_ptr_cache[slot] = ptr;
+    sel_id_cache[slot] = id;
     return id;
 }
 
@@ -134,41 +136,39 @@ struct cls {
     struct cls *super;
     ios_va ro;            /* guest class_ro_t, 0 for host classes */
     ios_va instance_size;
+    uint8_t has_methods;                 /* Methods may be replaced but never removed. */
     uint8_t meta, slid, imported;         /* named by an import: a host class unless an image defines it */
 };
 
 static struct cls **cls_table;           /* by guest address */
 static ios_va cls_table_cap, cls_count;
 
+static struct cls **cls_slot(struct cls **table, size_t cap, ios_va addr)
+{
+    size_t i = (addr >> 4) * 2654435761u & (cap - 1);
+    while (table[i] && table[i]->addr != addr) i = (i + 1) & (cap - 1);
+    return &table[i];
+}
+
 static struct cls *cls_find(ios_va addr)
 {
-    if (!cls_table_cap) return NULL;
-    ios_va i = (addr >> 4) * 2654435761u & (cls_table_cap - 1);
-    while (cls_table[i]) {
-        if (cls_table[i]->addr == addr) return cls_table[i];
-        i = (i + 1) & (cls_table_cap - 1);
-    }
-    return NULL;
+    return cls_table_cap ? *cls_slot(cls_table, cls_table_cap, addr) : NULL;
 }
 
 static void cls_add(struct cls *c)
 {
     if (cls_count * 2 >= cls_table_cap) {
-        ios_va cap = cls_table_cap ? cls_table_cap * 2 : 1024;
+        size_t cap = cls_table_cap ? cls_table_cap * 2 : 1024;
         struct cls **table = calloc(cap, sizeof *table);
-        for (ios_va k = 0; k < cls_table_cap; k++) {
-            if (!cls_table[k]) continue;
-            ios_va i = (cls_table[k]->addr >> 4) * 2654435761u & (cap - 1);
-            while (table[i]) i = (i + 1) & (cap - 1);
-            table[i] = cls_table[k];
+        for (size_t k = 0; k < cls_table_cap; k++) {
+            struct cls *entry = cls_table[k];
+            if (entry) *cls_slot(table, cap, entry->addr) = entry;
         }
         free(cls_table);
         cls_table = table;
         cls_table_cap = cap;
     }
-    ios_va i = (c->addr >> 4) * 2654435761u & (cls_table_cap - 1);
-    while (cls_table[i]) i = (i + 1) & (cls_table_cap - 1);
-    cls_table[i] = c;
+    *cls_slot(cls_table, cls_table_cap, c->addr) = c;
     cls_count++;
 }
 
@@ -341,7 +341,11 @@ static void method_put(ios_va cls, ios_va sel, ios_va imp, ios_host_fn fn)
         mtab_cap = cap;
         m = method_slot(mtab, cap, cls, sel);
     }
-    if (!m->cls) ++mtab_count;
+    if (!m->cls) {
+        ++mtab_count;
+        struct cls *owner = cls_find(cls);
+        if (owner) owner->has_methods = 1;
+    }
     *m = (struct method){cls, sel, imp, fn};
 }
 
@@ -583,8 +587,7 @@ static int class_absent(struct cls *c)
 {
     for (; c; c = c->super) {
         if (!strcmp(c->name, "NSObject")) return 0;
-        if (!c->imported) return 0;
-        for (ios_va i = 0; i < mtab_cap; i++) if (mtab[i].cls == c->addr) return 0;
+        if (!c->imported || c->has_methods) return 0;
         if (c->super && strcmp(c->super->name, "NSObject")) continue;
         return 1;
     }

@@ -475,7 +475,7 @@ static int sym_copy(char *out,size_t cap,const char *text)
     errno=ENAMETOOLONG;
     return -1;
   }
-  memcpy(out,text,n+1);
+  memmove(out,text,n+1);
   return 0;
 }
 static int sym_name(const char *path,char *out,size_t cap)
@@ -502,24 +502,13 @@ static int sym_text(const char *metadata,char *target,size_t cap)
 {
   int fd=luna_file_open(metadata,O_RDONLY|LUNA_FILE_CLOEXEC|LUNA_FILE_NOFOLLOW,0);
   if (fd<0) return errno==ENOENT || errno==ENOTDIR || errno==ELOOP ? 0 : -1;
-  char header[sizeof marker-1];
-  size_t have=0;
-  while (have<sizeof header) {
-    ptrdiff_t n=luna_fd_read(fd,header+have,sizeof header-have);
-    if (n<0 && errno==EINTR) continue;
-    if (n<=0) {
-      luna_fd_close(fd);
-      return n<0 ? -1 : 0;
-    }
-    have+=(size_t)n;
-  }
-  if (memcmp(header,marker,sizeof header)) {
-    luna_fd_close(fd);
-    return 0;
-  }
-  have=0;
+  /* Read the marker and short targets together. Remove the marker once
+   * complete so a long target still has the entire buffer available. */
+  size_t have=0,header=sizeof marker-1;
   while (have<cap) {
-    ptrdiff_t n=luna_fd_read(fd,target+have,cap-have);
+    /* A regular file with a .sym. name needs only a small probe. */
+    size_t limit=header && cap>256 ? 256 : cap;
+    ptrdiff_t n=luna_fd_read(fd,target+have,limit-have);
     if (n<0 && errno==EINTR) continue;
     if (n<0) {
       int e=errno;
@@ -529,9 +518,15 @@ static int sym_text(const char *metadata,char *target,size_t cap)
     }
     if (!n) break;
     have+=(size_t)n;
+    if (header && have>=header) {
+      if (memcmp(target,marker,header)) break;
+      have-=header;
+      memmove(target,target+header,have);
+      header=0;
+    }
   }
   luna_fd_close(fd);
-  if (!have || have>=cap || memchr(target,0,have)) return 0;
+  if (header || !have || have>=cap || memchr(target,0,have)) return 0;
   target[have]=0;
   return 1;
 }
@@ -610,6 +605,22 @@ static int sym_hidden(const char *path,const char *leaf,char *target)
   return luna_file_infoat(LUNA_AT_FDCWD,logical,&info,LUNA_AT_NOFOLLOW) && errno==ENOENT;
 }
 
+/* Replace the resolved component, keeping the original suffix (including
+ * repeated separators). A reverse mapper may return a slice of work. */
+static int sym_expand(char *work,size_t pos,const char *anchor,size_t parent,const char *target)
+{
+  size_t length=strlen(target),suffix=strlen(work+pos);
+  if (parent>=SYM_PATH || length>=SYM_PATH-parent || suffix>=SYM_PATH-parent-length) {
+    errno=ENAMETOOLONG;
+    return -1;
+  }
+  if (parent && parent<=pos && anchor!=work) memmove(work,anchor,parent);
+  memmove(work+parent+length,work+pos,suffix+1);
+  if (parent>pos) memcpy(work,anchor,parent);
+  memcpy(work+parent,target,length);
+  return 0;
+}
+
 /* Expand directory links in the guest namespace before lexical '..' removal
  * or host mapping. Doing those in the opposite order changes link/../file. */
 int luna_symlink_namespace(const char *path,char *out,size_t cap,luna_symlink_mapper raw)
@@ -668,19 +679,8 @@ restart_namespace:
         errno=ELOOP;
         goto done;
       }
-      char next[SYM_PATH];
-      int n;
-      if (target[0]=='/') n=snprintf(next,sizeof next,"%s%s",target,work+pos);
-      else {
-        const char *slash=strrchr(prefix,'/');
-        size_t parent=(size_t)(slash-prefix+1);
-        n=snprintf(next,sizeof next,"%.*s%s%s",(int)parent,prefix,target,work+pos);
-      }
-      if (n<0 || (size_t)n>=sizeof next) {
-        errno=ENAMETOOLONG;
-        goto done;
-      }
-      strcpy(work,next);
+      size_t parent=target[0]=='/' ? 0 : (size_t)(strrchr(prefix,'/')-prefix+1);
+      if (sym_expand(work,pos,prefix,parent,target)) goto done;
       goto restart_namespace;
     }
   }
@@ -733,7 +733,6 @@ restart:
       }
       /* The probe's metadata path is no longer needed. Reuse its space
        * for mapped paths, keeping the unresolved suffix in work intact. */
-      char next[SYM_PATH];
       const char *anchor="",*dest=target;
       size_t parent=0;
       bool remap=false;
@@ -748,13 +747,11 @@ restart:
         remap=path_mapper && anchor!=work;
       }
       work[i]=separator;
-      int n=snprintf(next,sizeof next,"%.*s%s%s",(int)parent,anchor,dest,work+i);
-      if (n<0 || (size_t)n>=sizeof next) {
-        errno=ENAMETOOLONG;
-        return -1;
+      if (sym_expand(work,i,anchor,parent,dest)) return -1;
+      if (remap) {
+        dest=path_mapper(work,scratch,sizeof scratch);
+        if (!dest || (dest!=work && sym_copy(work,sizeof work,dest))) return -1;
       }
-      dest=remap ? path_mapper(next,scratch,sizeof scratch) : next;
-      if (!dest || sym_copy(work,sizeof work,dest)) return -1;
       goto restart;
     }
     work[i]=separator;

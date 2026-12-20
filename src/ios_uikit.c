@@ -1336,7 +1336,6 @@ static FILE *handle_of(ios_va obj)
 }
 static void fh_reading(ios_reg *r) { r[0] = handle_open(r[0], r[2], "rb"); }
 static void fh_updating(ios_reg *r) { r[0] = handle_open(r[0], r[2], "r+b"); }
-static void fh_writing(ios_reg *r) { r[0] = handle_open(r[0], r[2], "r+b"); }
 static void fh_close(ios_reg *r)
 {
     ios_va i = ios_rd32(r[0] + 4);
@@ -1344,20 +1343,11 @@ static void fh_close(ios_reg *r)
 }
 static void fh_read(ios_reg *r)                 /* readDataOfLength: */
 {
-    FILE *f = handle_of(r[0]);
-    uint8_t *buf = malloc(r[2] ? r[2] : 1);
-    size_t n = f ? fread(buf, 1, r[2], f) : 0;
-    r[0] = ns_data(buf, (ios_va)n);
-    free(buf);
+    r[0] = ns_data_read(handle_of(r[0]), r[2]);
 }
 static void fh_readToEnd(ios_reg *r)
 {
-    FILE *f = handle_of(r[0]);
-    long here = f ? ftell(f) : 0, end = 0;
-    if (f) { fseek(f, 0, SEEK_END); end = ftell(f); fseek(f, here, SEEK_SET); }
-    ios_reg a[3] = { r[0], 0, (ios_va)(end - here) };
-    fh_read(a);
-    r[0] = a[0];
+    r[0] = ns_data_read(handle_of(r[0]), UINT64_MAX);
 }
 static void fh_seek(ios_reg *r)                 /* seekToFileOffset: (unsigned long long in r2:r3) */
 {
@@ -1925,44 +1915,13 @@ static void sys_audio_get_property(ios_reg *r)      /* AudioSessionGetProperty(i
 }
 static void sys_cc_md5(ios_reg *r)                  /* (data, len, md) */
 {
-    static const ios_va K[64] = {
-        0xd76aa478,0xe8c7b756,0x242070db,0xc1bdceee,0xf57c0faf,0x4787c62a,0xa8304613,0xfd469501,0x698098d8,0x8b44f7af,
-        0xffff5bb1,0x895cd7be,0x6b901122,0xfd987193,0xa679438e,0x49b40821,0xf61e2562,0xc040b340,0x265e5a51,0xe9b6c7aa,
-        0xd62f105d,0x02441453,0xd8a1e681,0xe7d3fbc8,0x21e1cde6,0xc33707d6,0xf4d50d87,0x455a14ed,0xa9e3e905,0xfcefa3f8,
-        0x676f02d9,0x8d2a4c8a,0xfffa3942,0x8771f681,0x6d9d6122,0xfde5380c,0xa4beea44,0x4bdecfa9,0xf6bb4b60,0xbebfbc70,
-        0x289b7ec6,0xeaa127fa,0xd4ef3085,0x04881d05,0xd9d4d039,0xe6db99e5,0x1fa27cf8,0xc4ac5665,0xf4292244,0x432aff97,
-        0xab9423a7,0xfc93a039,0x655b59c3,0x8f0ccc92,0xffeff47d,0x85845dd1,0x6fa87e4f,0xfe2ce6e0,0xa3014314,0x4e0811a1,
-        0xf7537e82,0xbd3af235,0x2ad7d2bb,0xeb86d391 };
-    static const uint8_t S[64] = { 7,12,17,22,7,12,17,22,7,12,17,22,7,12,17,22, 5,9,14,20,5,9,14,20,5,9,14,20,5,9,14,20,
-                                   4,11,16,23,4,11,16,23,4,11,16,23,4,11,16,23, 6,10,15,21,6,10,15,21,6,10,15,21,6,10,15,21 };
-    ios_va len = r[1], out = r[2], ret = out;
-    const uint8_t *in = gp(r[0]);
-    size_t total = ((size_t)len + 8) / 64 * 64 + 64;
-    uint8_t *m = calloc(total, 1);
-    memcpy(m, in, len);
-    m[len] = 0x80;
-    uint64_t bits = (uint64_t)len * 8;
-    memcpy(m + total - 8, &bits, 8);
-    ios_va a0 = 0x67452301, b0 = 0xefcdab89, c0 = 0x98badcfe, d0 = 0x10325476;
-    for (size_t off = 0; off < total; off += 64) {
-        ios_va w[16], a = a0, b = b0, c = c0, d = d0;
-        memcpy(w, m + off, 64);
-        for (int i = 0; i < 64; i++) {
-            ios_va f, g;
-            if (i < 16) { f = (b & c) | (~b & d); g = (ios_va)i; }
-            else if (i < 32) { f = (d & b) | (~d & c); g = (5u * i + 1) & 15; }
-            else if (i < 48) { f = b ^ c ^ d; g = (3u * i + 5) & 15; }
-            else { f = c ^ (b | ~d); g = (7u * i) & 15; }
-            f += a + K[i] + w[g];
-            a = d; d = c; c = b;
-            b += (f << S[i]) | (f >> (32 - S[i]));
-        }
-        a0 += a; b0 += b; c0 += c; d0 += d;
-    }
-    free(m);
-    memcpy(gp(out), &a0, 4); memcpy((uint8_t *)gp(out) + 4, &b0, 4);
-    memcpy((uint8_t *)gp(out) + 8, &c0, 4); memcpy((uint8_t *)gp(out) + 12, &d0, 4);
-    r[0] = ret;
+    uint32_t length = (uint32_t)r[1];  /* CC_LONG is 32 bits on both ABIs. */
+    GChecksum *sum = g_checksum_new(G_CHECKSUM_MD5);
+    if (length) g_checksum_update(sum, gp(r[0]), length);
+    gsize size = 16;
+    g_checksum_get_digest(sum, gp(r[2]), &size);
+    g_checksum_free(sum);
+    r[0] = r[2];
 }
 
 /* ---- UIApplicationMain ---------------------------------------------------------------------------------------- */
@@ -1986,8 +1945,7 @@ static void touch_point(ios_reg *r, int previous)           /* -locationInView: 
 {
     struct touch_state *t = TS(r[0]);
     double x = previous ? t->prev_x : t->x, y = previous ? t->prev_y : t->y;
-    ios_va target = ios_guest64 ? r[2] : r[2];
-    for (ios_va view = target; view && view != the_window; view = VS(view)->superview) {
+    for (ios_va view = r[2]; view && view != the_window; view = VS(view)->superview) {
         x -= VS(view)->x; y -= VS(view)->y;
     }
     pair_ret(r, x, y);
@@ -2863,7 +2821,7 @@ static const struct ios_method methods[] = {
     { "NSFileManager", "-createDirectoryAtPath:withIntermediateDirectories:attributes:error:", fm_createDirectory },
     { "NSFileHandle", "+fileHandleForReadingAtPath:", fh_reading },
     { "NSFileHandle", "+fileHandleForUpdatingAtPath:", fh_updating },
-    { "NSFileHandle", "+fileHandleForWritingAtPath:", fh_writing },
+    { "NSFileHandle", "+fileHandleForWritingAtPath:", fh_updating },
     { "NSFileHandle", "-closeFile", fh_close },
     { "NSFileHandle", "-readDataOfLength:", fh_read },
     { "NSFileHandle", "-readDataToEndOfFile", fh_readToEnd },

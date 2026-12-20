@@ -480,7 +480,7 @@ struct luna_process_pool {
   uint32_t parent_pid,next_pid,guest_uid;
   struct child *children;
   struct exit_notice *exits,*exits_tail;
-  struct reply *ready_head,*ready_tail;
+  struct reply_batch *ready_head,*ready_tail;
   int error;
 #ifdef _WIN32
   HANDLE job;
@@ -546,32 +546,6 @@ static void packets_free(struct packet *p)
     packet_free(p);
     p=next;
   }
-}
-/* Pop just one message at a time: a nested Binder pump must still see
- * the rest of this batch. The consumer takes ownership of each packet. */
-typedef void (*packet_consumer)(void *,struct packet *);
-static int dispatch_packets(struct luna_process_channel *c,packet_consumer consume,void *user)
-{
-  int count=0;
-  while(count<32) {
-    pthread_mutex_lock(&c->lock);
-    struct packet *p=c->ready_head;
-    if(p) {
-      c->ready_head=p->next;
-      if(!c->ready_head)c->ready_tail=NULL;
-    }
-    pthread_mutex_unlock(&c->lock);
-    if(!p)break;
-    consume(user,p);
-    ++count;
-  }
-  return count;
-}
-static void fill_payload(unsigned char *dst,const void *prefix,size_t prefix_size,
-                         const void *data,size_t size)
-{
-  if(prefix_size)memcpy(dst,prefix,prefix_size);
-  if(size)memcpy(dst+prefix_size,data,size);
 }
 static void enqueue_packet(struct luna_process_channel *c,struct packet *p)
 {
@@ -805,7 +779,9 @@ static int channel_send(struct luna_process_channel *c,const void *prefix,size_t
   }
   if(!rc) {
     if(nfds)c->sequence=p->sequence;
-    fill_payload(p->wire+wire_size-payload,prefix,prefix_size,data,size);
+    unsigned char *dst=p->wire+wire_size-payload;
+    if(prefix_size)memcpy(dst,prefix,prefix_size);
+    if(size)memcpy(dst+prefix_size,data,size);
     enqueue_packet(c,p);
     rc=win_flush(c);
     if(rc)win_channel_fail(c,rc);
@@ -875,13 +851,14 @@ static int win_read_packet(struct luna_process_channel *c)
   return rc;
 }
 
-static int channel_tick(struct luna_process_channel *c,packet_consumer consume,void *user)
+static int receive_locked(struct luna_process_channel *c)
 {
-  if(!c)return -EINVAL;
-  pthread_mutex_lock(&c->lock);
+  int count=0;
   int rc=c->error ? -c->error : win_flush(c);
   for(unsigned n=0; !rc && n<32; ++n) {
+    struct packet *tail=c->ready_tail;
     int incoming=win_read_packet(c);
+    if(c->ready_tail!=tail)++count; /* Acknowledgements carry no message. */
     if(incoming<=0) {
       rc=incoming;
       break;
@@ -889,9 +866,6 @@ static int channel_tick(struct luna_process_channel *c,packet_consumer consume,v
   }
   if(!rc)rc=win_flush(c);
   if(rc)win_channel_fail(c,rc);
-  pthread_mutex_unlock(&c->lock);
-
-  int count=dispatch_packets(c,consume,user);
   return rc ? rc : count;
 }
 
@@ -1168,32 +1142,37 @@ struct luna_process_channel *luna_process_channel_open(int fd)
   c->fd=fd;
   return c;
 }
+/* The channel lock serializes both direct writes and queued retries.
+ * Zero means the socket would block, negative values are errors. */
+static ssize_t send_parts(int fd,struct iovec *parts,size_t count,const int *fds,size_t nfds)
+{
+  struct msghdr msg={.msg_iov=parts,.msg_iovlen=count};
+  union {
+    struct cmsghdr align;
+    unsigned char bytes[CMSG_SPACE(LUNA_PROCESS_FD_MAX*sizeof(int))];
+  } control;
+  if(nfds) {
+    msg.msg_control=control.bytes;
+    msg.msg_controllen=CMSG_SPACE(nfds*sizeof(int));
+    memset(control.bytes,0,msg.msg_controllen);
+    struct cmsghdr *h=CMSG_FIRSTHDR(&msg);
+    h->cmsg_level=SOL_SOCKET;
+    h->cmsg_type=SCM_RIGHTS;
+    h->cmsg_len=CMSG_LEN(nfds*sizeof(int));
+    memcpy(CMSG_DATA(h),fds,nfds*sizeof(int));
+  }
+  ssize_t n;
+  do n=sendmsg(fd,&msg,MSG_NOSIGNAL); while(n<0 && errno==EINTR);
+  if(n<0 && (errno==EAGAIN || errno==EWOULDBLOCK))return 0;
+  return n>0 ? n : n<0 ? -errno : -EPIPE;
+}
 static int flush(struct luna_process_channel *c)
 {
   while(c->head) {
     struct packet *p=c->head;
-    struct iovec vec= {p->bytes+p->offset,p->size-p->offset};
-    struct msghdr msg= {0};
-    msg.msg_iov=&vec;
-    msg.msg_iovlen=1;
-    union {
-      struct cmsghdr align;
-      unsigned char bytes[CMSG_SPACE(LUNA_PROCESS_FD_MAX*sizeof(int))];
-    } control;
-    if(p->nfds) {
-      msg.msg_control=control.bytes;
-      msg.msg_controllen=CMSG_SPACE(p->nfds*sizeof(int));
-      memset(control.bytes,0,msg.msg_controllen);
-      struct cmsghdr *h=CMSG_FIRSTHDR(&msg);
-      h->cmsg_level=SOL_SOCKET;
-      h->cmsg_type=SCM_RIGHTS;
-      h->cmsg_len=CMSG_LEN(p->nfds*sizeof(int));
-      memcpy(CMSG_DATA(h),p->fds,p->nfds*sizeof(int));
-    }
-    ssize_t n=sendmsg(c->fd,&msg,MSG_NOSIGNAL);
-    if(n<0 && errno==EINTR)continue;
-    if(n<0 && (errno==EAGAIN || errno==EWOULDBLOCK))return 0;
-    if(n<=0)return -(n<0 ? errno : EPIPE);
+    struct iovec vec={p->bytes+p->offset,p->size-p->offset};
+    ssize_t n=send_parts(c->fd,&vec,1,p->fds,p->nfds);
+    if(n<=0)return (int)n;
     /* Rights accompany the first byte only, including a partial send. */
     fds_free(p->fds,p->nfds);
     p->fds=NULL;
@@ -1208,36 +1187,73 @@ static int flush(struct luna_process_channel *c)
   }
   return 0;
 }
+
+/* The caller holds the channel lock. Never overtake a pending frame. */
+static int send_frame(struct luna_process_channel *c,struct iovec *parts,size_t count,
+                      size_t total,const int *fds,size_t nfds)
+{
+  if(c->error)return -c->error;
+  if(total>QUEUE_MAX-c->queued)return -ENOBUFS;
+  int rc=flush(c);
+  if(rc) {
+    c->error=-rc;
+    return rc;
+  }
+  ssize_t n=c->head ? 0 : send_parts(c->fd,parts,count,fds,nfds);
+  if(n<0) {
+    /* An invalid caller descriptor does not break the channel. */
+    if(n!=-EBADF)c->error=(int)-n;
+    return (int)n;
+  }
+  size_t sent=(size_t)n;
+  if(sent==total)return 0;
+
+  /* Only the unsent suffix must outlive the caller's buffers. */
+  struct packet *p=malloc(sizeof *p+total-sent);
+  if(!p) {
+    if(sent) {
+      /* A partial frame cannot be followed by another header. */
+      c->error=ENOMEM;
+      shutdown(c->fd,SHUT_WR);
+    }
+    return -ENOMEM;
+  }
+  *p=(struct packet){.size=total-sent};
+  if(!sent && nfds) {
+    rc=fds_copy(fds,nfds,&p->fds);
+    if(rc) { free(p); return rc; }
+    p->nfds=nfds;
+  }
+  unsigned char *dst=p->bytes;
+  for(size_t i=0; i<count; ++i) {
+    size_t len=parts[i].iov_len;
+    if(sent>=len) { sent-=len; continue; }
+    memcpy(dst,(unsigned char *)parts[i].iov_base+sent,len-sent);
+    dst+=len-sent;
+    sent=0;
+  }
+  enqueue_packet(c,p);
+  return 0;
+}
+
 static int channel_send(struct luna_process_channel *c,const void *prefix,size_t prefix_size,
                         const void *data,size_t size,const int *fds,size_t nfds)
 {
-  size_t payload=prefix_size+size;
+  unsigned char header[8]={'L','S','P','1'};
+  put32(header+4,(uint32_t)(prefix_size+size));
+  struct iovec parts[3]={{header,sizeof header}};
+  size_t count=1, total=sizeof header+prefix_size+size;
+  if(prefix_size)parts[count++]=(struct iovec){(void *)prefix,prefix_size};
+  if(size)parts[count++]=(struct iovec){(void *)data,size};
+
   pthread_mutex_lock(&c->lock);
-  int rc=c->error ? -c->error : 0;
-  if(!rc && c->queued+payload+8>QUEUE_MAX)rc=-ENOBUFS;
-  struct packet *p=rc ? NULL : malloc(sizeof *p+payload+8);
-  if(!rc && !p)rc=-ENOMEM;
-  if(!rc) {
-    *p=(struct packet){.size=payload+8,.nfds=nfds};
-    rc=fds_copy(fds,nfds,&p->fds);
-    if(rc)free(p);
-    else {
-      memcpy(p->bytes,"LSP1",4);
-      put32(p->bytes+4,(uint32_t)payload);
-      fill_payload(p->bytes+8,prefix,prefix_size,data,size);
-      enqueue_packet(c,p);
-      rc=flush(c);
-      if(rc)c->error=-rc;
-    }
-  }
+  int rc=send_frame(c,parts,count,total,fds,nfds);
   pthread_mutex_unlock(&c->lock);
   return rc;
 }
-static int channel_tick(struct luna_process_channel *c,packet_consumer consume,void *user)
+static int receive_locked(struct luna_process_channel *c)
 {
-  if(!c)return -EINVAL;
   int count=0;
-  pthread_mutex_lock(&c->lock);
   int rc=c->error ? -c->error : flush(c);
   while(!rc && count<32) {
     unsigned char *to;
@@ -1326,8 +1342,6 @@ static int channel_tick(struct luna_process_channel *c,packet_consumer consume,v
     else c->incoming->offset+=(size_t)n;
   }
   if(rc)c->error=-rc;
-  pthread_mutex_unlock(&c->lock);
-  dispatch_packets(c,consume,user);
   return rc ? rc : count;
 }
 void luna_process_channel_close(struct luna_process_channel *c)
@@ -1699,23 +1713,31 @@ int luna_process_channel_send(struct luna_process_channel *c,const void *data,si
   return luna_process_channel_send_fds(c,data,size,NULL,0);
 }
 
-struct channel_callback {
-  luna_process_message_fn fn;
-  void *user;
-};
-static void deliver_message(void *user,struct packet *p)
-{
-  struct channel_callback *cb=user;
-  struct fd_scope saved=current_fds;
-  current_fds=(struct fd_scope){p->fds,p->nfds};
-  if(cb->fn)cb->fn(cb->user,p->bytes,p->size);
-  current_fds=saved;
-  packet_free(p);
-}
 int luna_process_channel_tick(struct luna_process_channel *c,luna_process_message_fn callback,void *user)
 {
-  struct channel_callback cb={callback,user};
-  return channel_tick(c,deliver_message,&cb);
+  if(!c)return -EINVAL;
+  pthread_mutex_lock(&c->lock);
+  int rc=receive_locked(c);
+  /* Leave later packets visible to a nested Binder pump. */
+  int delivered=0;
+  while(c->ready_head && delivered<32) {
+    struct packet *p=c->ready_head;
+    c->ready_head=p->next;
+    if(!c->ready_head)c->ready_tail=NULL;
+    pthread_mutex_unlock(&c->lock);
+    struct fd_scope saved=current_fds;
+    current_fds=(struct fd_scope){p->fds,p->nfds};
+    if(callback)callback(user,p->bytes,p->size);
+    current_fds=saved;
+    packet_free(p);
+    ++delivered;
+    pthread_mutex_lock(&c->lock);
+  }
+  pthread_mutex_unlock(&c->lock);
+#ifdef _WIN32
+  if(rc>=0)return delivered;
+#endif
+  return rc;
 }
 
 struct luna_process_pool *luna_process_pool_open(const char *exe,const char *mode,uint32_t parent,uint32_t first)
@@ -1949,78 +1971,80 @@ int luna_process_pool_publish(struct luna_process_pool *pool,uint32_t exclude,co
 {
   return luna_process_pool_publish_fds(pool,exclude,data,size,NULL,0);
 }
-struct reply {
-  struct reply *next;
-  struct packet *packet;
+/* One identity per receive batch. The child may be reaped before delivery. */
+struct reply_batch {
+  struct reply_batch *next;
+  struct packet *head;
   uint32_t pid,host_pid;
+  unsigned active;
   char name[];
 };
-struct replies {
-  struct luna_process_pool *pool;
-  struct child *child;
-  int error;
-};
-static void collect_reply(void *user,struct packet *packet)
+
+/* Pool channels are private. Transfer their complete FIFO under the pool lock. */
+static int collect_replies(struct luna_process_pool *pool,struct child *child)
 {
-  struct replies *r=user;
-  /* Reaping can destroy the child before delivery. Only its identity
-   * needs copying; the packet already owns the payload and descriptors. */
-  size_t len=strlen(r->child->name)+1;
-  struct reply *p=malloc(sizeof *p+len);
-  if(!p) {
-    packet_free(packet);
-    r->error=ENOMEM;
-    return;
+  struct luna_process_channel *c=child->channel;
+  int rc=receive_locked(c);
+  if(!c->ready_head)return rc;
+  size_t len=strlen(child->name)+1;
+  struct reply_batch *batch=malloc(sizeof *batch+len);
+  if(!batch) {
+    packets_free(c->ready_head);
+    pool->error=ENOMEM;
+  } else {
+    *batch=(struct reply_batch){.head=c->ready_head,.pid=child->guest_pid,
+                               .host_pid=(uint32_t)child->host_pid};
+    memcpy(batch->name,child->name,len);
+    if(pool->ready_tail)pool->ready_tail->next=batch;
+    else pool->ready_head=batch;
+    pool->ready_tail=batch;
   }
-  p->next=NULL;
-  p->packet=packet;
-  p->pid=r->child->guest_pid;
-  p->host_pid=(uint32_t)r->child->host_pid;
-  memcpy(p->name,r->child->name,len);
-  /* The caller holds the pool lock. Publish the whole batch before callbacks. */
-  if(r->pool->ready_tail)r->pool->ready_tail->next=p;
-  else r->pool->ready_head=p;
-  r->pool->ready_tail=p;
+  c->ready_head=c->ready_tail=NULL;
+  return rc;
 }
+
 int luna_process_pool_tick(struct luna_process_pool *pool,luna_process_reply_fn callback,void *user)
 {
   if(!pool)return -EINVAL;
-  struct replies replies= {.pool=pool};
   int count=0,error=0;
   pthread_mutex_lock(&pool->lock);
   for(struct child *child=pool->children; child; child=child->next) {
-    replies.child=child;
-    int n=channel_tick(child->channel,collect_reply,&replies);
+    int n=collect_replies(pool,child);
     if(n>0)count+=n;
     if(n<0 && !child->drained) {
       child->drained=true;
       if(!error)error=-n;
     }
   }
+  /* Lost replies take precedence over EOF reported by the same receive. */
+  if(pool->error)error=pool->error;
   reap(pool);
   if(pool->error && !error)error=pool->error;
   pool->error=0;
-  pthread_mutex_unlock(&pool->lock);
-  for(;;) {
-    pthread_mutex_lock(&pool->lock);
-    struct reply *p=pool->ready_head;
-    if(p) {
-      pool->ready_head=p->next;
+  while(pool->ready_head) {
+    struct reply_batch *batch=pool->ready_head;
+    struct packet *p=batch->head;
+    batch->head=p->next;
+    if(!batch->head) {
+      pool->ready_head=batch->next;
       if(!pool->ready_head)pool->ready_tail=NULL;
     }
+    /* A nested or concurrent callback can consume the rest of this batch. */
+    ++batch->active;
     pthread_mutex_unlock(&pool->lock);
-    if(!p)break;
     struct fd_scope saved=current_fds;
-    current_fds=(struct fd_scope){p->packet->fds,p->packet->nfds};
+    current_fds=(struct fd_scope){p->fds,p->nfds};
     uint32_t saved_host=current_message_host;
-    current_message_host=p->host_pid;
-    if(callback)callback(user,p->name,p->pid,p->packet->bytes,p->packet->size);
+    current_message_host=batch->host_pid;
+    if(callback)callback(user,batch->name,batch->pid,p->bytes,p->size);
     current_message_host=saved_host;
     current_fds=saved;
-    packet_free(p->packet);
-    free(p);
+    packet_free(p);
+    pthread_mutex_lock(&pool->lock);
+    if(!--batch->active && !batch->head)free(batch);
   }
-  return replies.error ? -replies.error : error ? -error : count;
+  pthread_mutex_unlock(&pool->lock);
+  return error ? -error : count;
 }
 /* Sleeps until a message may be waiting on one of the channels, or the timeout
  * (milliseconds) ends: the wait a pump needs instead of polling on a timer.
@@ -2086,9 +2110,9 @@ void luna_process_pool_close(struct luna_process_pool *pool)
 {
   if(!pool)return;
   while(pool->ready_head) {
-    struct reply *p=pool->ready_head;
+    struct reply_batch *p=pool->ready_head;
     pool->ready_head=p->next;
-    packet_free(p->packet);
+    packets_free(p->head);
     free(p);
   }
   for(struct child *c=pool->children; c; c=c->next) {

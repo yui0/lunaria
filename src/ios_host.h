@@ -1,6 +1,7 @@
 /* Host-implemented iOS user space; see ios_host.c. */
 #ifndef IOS_HOST_H
 #define IOS_HOST_H
+#include <stdio.h>
 #include <stdint.h>
 
 /* A guest register as seen by a host-implemented function. */
@@ -149,6 +150,7 @@ ios_va ns_number_double(double value);   /* autoreleased NSNumber */
 ios_va ns_number_int(int64_t value);     /* autoreleased NSNumber */
 int ns_is_string(ios_va object);
 ios_va ns_data(const void *bytes, uint32_t length);   /* autoreleased NSData */
+ios_va ns_data_read(FILE *file, uint64_t length);  /* UINT64_MAX reads to EOF */
 const uint8_t *ns_data_bytes(ios_va data, uint32_t *length);
 ios_va ns_set(void);                      /* autoreleased NSMutableSet */
 void ns_set_add(ios_va set, ios_va object);
@@ -169,7 +171,6 @@ ios_va ns_file_url(const char *path, int directory);   /* autoreleased file NSUR
 #ifdef LUNARIA_LEGACY_PLIST
 
 #include <stdint.h>
-#include <stdio.h>
 #include <stdlib.h>
 
 #define PLIST_INT PLIST_UINT

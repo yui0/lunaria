@@ -654,6 +654,21 @@ static inline void android_pixels_rgba(uint8_t *out, const uint8_t *in,
 #include "lunaria_os.h"
 #endif
 
+#if defined(__x86_64__) && defined(__GNUC__)
+#include <tmmintrin.h>
+/* Pack four RGBA pixels per shuffle. The next group or the scalar tail
+ * overwrites the four spare bytes, so leave at least two pixels. */
+__attribute__((target("ssse3")))
+static inline void snapshot_rgb_groups(uint8_t *dst, const uint8_t *src, size_t groups)
+{
+  const __m128i rgb = _mm_setr_epi8(0,1,2, 4,5,6, 8,9,10, 12,13,14, -1,-1,-1,-1);
+  for (size_t i = 0; i < groups; ++i) {
+    __m128i pixels = _mm_loadu_si128((const __m128i_u *)(src + i * 16));
+    _mm_storeu_si128((__m128i_u *)(dst + i * 12), _mm_shuffle_epi8(pixels, rgb));
+  }
+}
+#endif
+
 /* Prefix an RGB row with the PNG filter byte. With in-place GL input,
  * shifting the first pixel right makes the remaining writes safe. */
 static inline void snapshot_rgb_row(uint8_t *dst, const uint8_t *src, size_t width)
@@ -663,6 +678,15 @@ static inline void snapshot_rgb_row(uint8_t *dst, const uint8_t *src, size_t wid
   dst += 4;
   src += 4;
   --width;
+#if defined(__x86_64__) && defined(__GNUC__)
+  if (width >= 6 && __builtin_cpu_supports("ssse3")) {
+    size_t groups = (width - 2) / 4;
+    snapshot_rgb_groups(dst, src, groups);
+    dst += groups * 12;
+    src += groups * 16;
+    width -= groups * 4;
+  }
+#endif
   /* The next pixel overwrites the fourth byte. Never write beyond RGB. */
   for (; width > 1; --width, src += 4, dst += 3) {
     uint32_t pixel;
@@ -775,15 +799,20 @@ struct snapshot_stats {
 static inline struct luna_snapshot_result snapshot_write_rows(int w, int h, const uint8_t *rgba,
     bool bottom_up, const char *shot, const char *dump, struct snapshot_stats *stats)
 {
-  enum { STRIP = 64 };
+  enum { STRIP_BYTES = 256 * 1024 };
   struct luna_snapshot_result ok = {0};
   if ((!shot && !dump) || w <= 0 || h <= 0 ||
       (size_t)w > SIZE_MAX / 4 / (size_t)h || (unsigned)w > (UINT_MAX - 1) / 3) return ok;
   size_t stride = (size_t)w * 4;
   unsigned rgb = (unsigned)w * 3;
+  /* Limit readback storage independently of resolution. */
+  int rows = STRIP_BYTES / stride;
+  if (!rows) rows = 1;
+  if (rows > 64) rows = 64;
+  if (rows > h || rgba) rows = h;
   /* A GL row has room for the PNG filter and RGB bytes even at width 1.
    * Only caller-owned input needs a separate output row. */
-  uint8_t *scratch = rgba ? malloc((size_t)rgb + 1) : calloc(h < STRIP ? h : STRIP, stride);
+  uint8_t *scratch = rgba ? malloc((size_t)rgb + 1) : calloc(rows, stride);
   if (!scratch) return ok;
 
   struct snapshot_output outputs[2] = {0};
@@ -792,7 +821,7 @@ static inline struct luna_snapshot_result snapshot_write_rows(int w, int h, cons
   if (!same) snapshot_begin(&outputs[1], dump, w, h);
 
   for (int y = 0; y < h && (outputs[0].ok || outputs[1].ok);) {
-    int count = h - y < STRIP ? h - y : STRIP;
+    int count = h - y < rows ? h - y : rows;
     int first = bottom_up ? h - y - count : y;
     if (!rgba) glReadPixels(0, first, w, count, GL_RGBA, GL_UNSIGNED_BYTE, scratch);
     for (int i = 0; i < count; ++i, ++y) {

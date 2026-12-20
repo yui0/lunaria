@@ -162,49 +162,6 @@ static const char *json_field(const char *json, const char *key)
   return NULL;
 }
 
-int lunaria_cdp_json_string(const char *json, const char *key,
-                            char *out, size_t capacity)
-{
-  const char *p = json_field(json, key);
-  if (!p || !out || !capacity || *p != '"') return -1;
-  const char *end = json_string_end(p);
-  if (!end) return -1;
-  size_t n = 0;
-  for (++p; p < end - 1; ++p) {
-    unsigned char c = (unsigned char)*p;
-    if (c == '\\') {
-      c = (unsigned char)*++p;
-      switch (c) {
-      case 'n':
-        c = '\n';
-        break;
-      case 'r':
-        c = '\r';
-        break;
-      case 't':
-        c = '\t';
-        break;
-      case 'b':
-        c = '\b';
-        break;
-      case 'f':
-        c = '\f';
-        break;
-      case '"':
-      case '\\':
-      case '/':
-        break;
-      default:
-        return -1; /* CDP IDs are ASCII; no \u escaping needed. */
-      }
-    }
-    if (n + 1 >= capacity) return -1;
-    out[n++] = (char)c;
-  }
-  out[n] = 0;
-  return 0;
-}
-
 /* End of one JSON value (any type) starting at p. */
 static const char *json_value_end(const char *p)
 {
@@ -263,56 +220,114 @@ static void utf8_append(char **w, unsigned cp)
   *w = p;
 }
 
-char *lunaria_cdp_json_string_at(const char *p)
+/* Stop at the first invalid digit, including the terminating NUL. */
+static int json_hex4(const char *p)
 {
-  const char *end = p && *p == '"' ? json_string_end(p) : NULL;
-  if (!end) return NULL;
-  char *out = malloc((size_t)(end - p) + 1), *w = out;
-  if (!out) return NULL;
-  for (++p; p < end - 1; ++p) {
+  int value = 0;
+  for (int i = 0; i < 4; ++i) {
+    unsigned c = (unsigned char)p[i];
+    if (c >= '0' && c <= '9') c -= '0';
+    else if ((c | 32) >= 'a' && (c | 32) <= 'f') c = (c | 32) - 'a' + 10;
+    else return -1;
+    value = value * 16 + (int)c;
+  }
+  return value;
+}
+
+/* p starts at the four hexadecimal digits. */
+static int json_codepoint(const char **cursor)
+{
+  const char *p = *cursor;
+  int cp = json_hex4(p);
+  if (cp < 0) return -1;
+  p += 4;
+  if (cp >= 0xd800 && cp < 0xdc00 && p[0] == '\\' && p[1] == 'u') {
+    int lo = json_hex4(p + 2);
+    if (lo >= 0xdc00 && lo < 0xe000) {
+      cp = 0x10000 + ((cp - 0xd800) << 10) + (lo - 0xdc00);
+      p += 6;
+    }
+  }
+  *cursor = p;
+  return cp;
+}
+
+static const char json_escapes[256] = {
+  ['"']='"', ['\\']='\\', ['/']='/', ['n']='\n', ['r']='\r', ['b']='\b', ['f']='\f', ['t']='\t'
+};
+
+/* Measure the unescaped string and return its closing quote. */
+static const char *json_measure(const char *p, size_t *length, int unicode)
+{
+  size_t n = 0;
+  for (;;) {
     if (*p != '\\') {
-      *w++ = *p;
-      continue;
-    }
-    switch (*++p) {
-    case 'n':
-      *w++ = '\n';
-      break;
-    case 'r':
-      *w++ = '\r';
-      break;
-    case 't':
-      *w++ = '\t';
-      break;
-    case 'b':
-      *w++ = '\b';
-      break;
-    case 'f':
-      *w++ = '\f';
-      break;
-    case 'u': {
-      unsigned cp = (unsigned)strtoul((char[5]) {
-        p[1], p[2], p[3], p[4], 0
-      }, NULL, 16);
-      p += 4;
-      if (cp >= 0xd800 && cp < 0xdc00 && p[1] == '\\' && p[2] == 'u') {
-        unsigned lo = (unsigned)strtoul((char[5]) {
-          p[3], p[4], p[5], p[6], 0
-        }, NULL, 16);
-        if (lo >= 0xdc00 && lo < 0xe000) {
-          cp = 0x10000 + ((cp - 0xd800) << 10) + (lo - 0xdc00);
-          p += 6;
-        }
+      size_t len = strcspn(p, "\"\\");
+      p += len;
+      n += len;
+      if (*p == '"') {
+        *length = n;
+        return p;
       }
-      utf8_append(&w, cp);
-      break;
+      if (!*p) return NULL;
     }
-    default:
-      *w++ = *p;
+    ++p;
+    if (*p == 'u') {
+      if (!unicode) return NULL;
+      ++p;
+      int cp = json_codepoint(&p);
+      if (cp < 0) return NULL;
+      n += 1 + (cp >= 0x80) + (cp >= 0x800) + (cp >= 0x10000);
+    } else {
+      if (!json_escapes[(unsigned char)*p]) return NULL;
+      ++p;
+      ++n;
     }
+  }
+}
+
+/* A supplied buffer holds a CDP ID, which never needs Unicode escapes. */
+static char *json_decode(const char *p, char *out, size_t capacity)
+{
+  if (!p || *p++ != '"') return NULL;
+  size_t length;
+  const char *end = json_measure(p, &length, !out);
+  if (!end || (out && length >= capacity)) return NULL;
+  if (!out) out = malloc(length + 1);
+  if (!out) return NULL;
+  char *w = out;
+  if (length == (size_t)(end - p)) {
+    memcpy(out, p, length);
+    out[length] = 0;
+    return out;
+  }
+  while (p < end) {
+    if (*p != '\\') {
+      const char *next = memchr(p, '\\', (size_t)(end - p));
+      size_t n = (size_t)((next ? next : end) - p);
+      memcpy(w, p, n);
+      w += n;
+      if (!next) break;
+      p = next;
+    }
+    unsigned char c = (unsigned char)p[1];
+    p += 2;
+    if (c == 'u') utf8_append(&w, (unsigned)json_codepoint(&p));
+    else *w++ = json_escapes[c];
   }
   *w = 0;
   return out;
+}
+
+int lunaria_cdp_json_string(const char *json, const char *key,
+                            char *out, size_t capacity)
+{
+  return out && capacity && json_decode(json_field(json, key), out, capacity) ? 0 : -1;
+}
+
+char *lunaria_cdp_json_string_at(const char *p)
+{
+  return json_decode(p, NULL, 0);
 }
 
 char *lunaria_cdp_json_string_dup(const char *json, const char *key)
@@ -370,18 +385,26 @@ static char *escape_byte(char *p, unsigned char c)
   return p;
 }
 
+static char *write_quoted(char *p, const char *value, size_t escaped)
+{
+  *p++ = '"';
+  if (escaped == strlen(value)) {
+    memcpy(p, value, escaped);
+    p += escaped;
+  } else {
+    while (*value) p = escape_byte(p, (unsigned char)*value++);
+  }
+  *p++ = '"';
+  return p;
+}
+
 char *lunaria_cdp_json_quote(const char *value)
 {
   if (!value) return NULL;
   size_t n = escaped_size(value);
   if (n > SIZE_MAX - 3) return NULL;
   char *out = malloc(n + 3);
-  if (!out) return NULL;
-  char *p = out;
-  *p++ = '"';
-  while (*value) p = escape_byte(p, (unsigned char)*value++);
-  *p++ = '"';
-  *p = 0;
+  if (out) *write_quoted(out, value, n) = 0;
   return out;
 }
 
@@ -427,18 +450,6 @@ size_t lunaria_cdp_decode_image(char *json)
   return used - padding;
 }
 
-static char *wait_reply(struct lunaria_cdp_page *page, unsigned id)
-{
-  for (;;) {
-    char *message = lunaria_cdp_receive(page->transport);
-    if (!message) return NULL;
-    long found;
-    if (lunaria_cdp_json_integer(message, "id", &found) == 0 &&
-        found == (long)id) return message;
-    free(message); /* Initial about:blank events are superseded by navigate. */
-  }
-}
-
 int lunaria_cdp_page_begin(struct lunaria_cdp_page *page,
                            struct lunaria_cdp *transport)
 {
@@ -453,103 +464,65 @@ int lunaria_cdp_page_begin(struct lunaria_cdp_page *page,
                           "\"params\":{\"url\":\"about:blank\"}}") == 0 ? 0 : -1;
 }
 
-int lunaria_cdp_page_poll(struct lunaria_cdp_page *page, char **message)
+/* The worker can wait through unrelated about:blank events. The main
+ * looper yields after a bounded batch or as soon as the pipe would block. */
+static int page_setup(struct lunaria_cdp_page *page, int blocking)
 {
-  if (message) *message = NULL;
-  if (!page || !message || !page->transport || page->stage < 1) return -1;
-  for (int i = 0; i < 32; ++i) {
-    int read_status = -1;
-    char *incoming = lunaria_cdp_try_receive(page->transport, &read_status);
-    if (!incoming) return read_status < 0 ? -1 : 0;
-    if (page->stage == 4) {
-      *message = incoming;
-      return 1;
-    }
-    long id = -1;
-    int matching = lunaria_cdp_json_integer(incoming, "id", &id) == 0 &&
-                   id == (long)page->setup_id;
-    int failed = matching && json_field(incoming, "error");
-    if (matching && !failed && page->stage == 1) {
-      if (lunaria_cdp_json_string(incoming, "targetId", page->target_id,
-                                  sizeof page->target_id) != 0) failed = 1;
-      else {
-        char command[512];
-        page->setup_id = page->next_id++;
-        snprintf(command, sizeof command,
-                 "{\"id\":%u,\"method\":\"Target.attachToTarget\","
-                 "\"params\":{\"targetId\":\"%s\",\"flatten\":true}}",
-                 page->setup_id, page->target_id);
-        failed = lunaria_cdp_send(page->transport, command) != 0;
-        page->stage = 2;
-      }
-    } else if (matching && !failed && page->stage == 2) {
-      if (lunaria_cdp_json_string(incoming, "sessionId", page->session_id,
-                                  sizeof page->session_id) != 0) failed = 1;
-      else {
-        char command[320];
-        page->setup_id = page->next_id++;
-        snprintf(command, sizeof command,
-                 "{\"id\":%u,\"sessionId\":\"%s\","
-                 "\"method\":\"Page.enable\"}",
-                 page->setup_id, page->session_id);
-        failed = lunaria_cdp_send(page->transport, command) != 0;
-        page->stage = 3;
-      }
-    } else if (matching && !failed && page->stage == 3) {
-      page->stage = 4;
+  char command[256];
+  for (unsigned i = 0; blocking || i < 32; ++i) {
+    int status;
+    char *incoming = lunaria_cdp_try_receive(page->transport, &status);
+    if (!incoming) return blocking ? -1 : status;
+    long id;
+    if (lunaria_cdp_json_integer(incoming, "id", &id) || id != (long)page->setup_id) {
       free(incoming);
-      return 2;
+      continue;
     }
+    int failed = json_field(incoming, "error") != NULL;
+    if (!failed && page->stage == 1)
+      failed = lunaria_cdp_json_string(incoming, "targetId", page->target_id, sizeof page->target_id);
+    if (!failed && page->stage == 2)
+      failed = lunaria_cdp_json_string(incoming, "sessionId", page->session_id, sizeof page->session_id);
     free(incoming);
     if (failed) return -1;
+    if (++page->stage == 4) return 2;
+
+    page->setup_id = page->next_id++;
+    if (page->stage == 2)
+      snprintf(command, sizeof command,
+               "{\"id\":%u,\"method\":\"Target.attachToTarget\","
+               "\"params\":{\"targetId\":\"%s\",\"flatten\":true}}",
+               page->setup_id, page->target_id);
+    else
+      snprintf(command, sizeof command,
+               "{\"id\":%u,\"sessionId\":\"%s\",\"method\":\"Page.enable\"}",
+               page->setup_id, page->session_id);
+    if (lunaria_cdp_send(page->transport, command)) return -1;
   }
   return 0;
+}
+
+int lunaria_cdp_page_poll(struct lunaria_cdp_page *page, char **message)
+{
+  if (!message) return -1;
+  *message = NULL;
+  if (!page || !page->transport || page->stage < 1) return -1;
+  if (page->stage != 4) return page_setup(page, 0);
+  int status;
+  *message = lunaria_cdp_try_receive(page->transport, &status);
+  return status;
 }
 
 int lunaria_cdp_page_open(struct lunaria_cdp_page *page,
                           struct lunaria_cdp *transport)
 {
-  if (!page || !transport) return -1;
-  memset(page, 0, sizeof *page);
-  page->transport = transport;
-  page->next_id = 1;
-  const unsigned create_id = page->next_id++;
-  if (lunaria_cdp_send(transport,
-                       "{\"id\":1,\"method\":\"Target.createTarget\","
-                       "\"params\":{\"url\":\"about:blank\"}}") != 0) return -1;
-  char *reply = wait_reply(page, create_id);
-  char target[128];
-  int ok = reply && lunaria_cdp_json_string(reply, "targetId", target,
-           sizeof target) == 0;
-  free(reply);
-  if (!ok) return -1;
-
-  char command[512];
-  const unsigned attach_id = page->next_id++;
-  snprintf(command, sizeof command,
-           "{\"id\":%u,\"method\":\"Target.attachToTarget\","
-           "\"params\":{\"targetId\":\"%s\",\"flatten\":true}}",
-           attach_id, target);
-  if (lunaria_cdp_send(transport, command) != 0) return -1;
-  reply = wait_reply(page, attach_id);
-  ok = reply && lunaria_cdp_json_string(reply, "sessionId",
-                                        page->session_id,
-                                        sizeof page->session_id) == 0;
-  free(reply);
-  if (!ok) return -1;
-
-  const unsigned enable_id = page->next_id++;
-  snprintf(command, sizeof command,
-           "{\"id\":%u,\"sessionId\":\"%s\",\"method\":\"Page.enable\"}",
-           enable_id, page->session_id);
-  if (lunaria_cdp_send(transport, command) != 0) return -1;
-  reply = wait_reply(page, enable_id);
-  ok = reply && !json_field(reply, "error");
-  free(reply);
-  return ok ? 0 : -1;
+  if (lunaria_cdp_page_begin(page, transport)) return -1;
+  return page_setup(page, 1) == 2 ? 0 : -1;
 }
 
-#define CDP_COMMAND_PREFIX "{\"id\":%u,\"sessionId\":\"%s\",\"method\":\"%s\",\"params\":"
+#define CDP_METHOD_PREFIX "{\"id\":%u,\"sessionId\":\"%s\",\"method\":\""
+#define CDP_PARAMS_PREFIX "\",\"params\":"
+#define CDP_COMMAND_PREFIX CDP_METHOD_PREFIX "%s" CDP_PARAMS_PREFIX
 
 /* Only the value is supplied by the guest. The suffix closes the quoted
  * string and supplies any additional, fixed parameters and closing braces. */
@@ -593,18 +566,10 @@ int lunaria_cdp_page_navigate(struct lunaria_cdp_page *page, const char *url)
 
 int lunaria_cdp_page_enable_fetch(struct lunaria_cdp_page *page)
 {
-  if (!page || !page->transport || !page->session_id[0]) return -1;
-  char command[480];
-  /* Documents (navigation offered to the WebViewClient) and the JavaScript
-   * bridge's synchronous calls, which are answered here, never the network. */
-  snprintf(command, sizeof command,
-           "{\"id\":%u,\"sessionId\":\"%s\","
-           "\"method\":\"Fetch.enable\","
-           "\"params\":{\"patterns\":[{\"resourceType\":\"Document\"},"
-           "{\"urlPattern\":\"https://" LUNARIA_CDP_BRIDGE_HOST "/*\"},"
-           "{\"urlPattern\":\"file:///android_asset/*\"}]}}",
-           page->next_id++, page->session_id);
-  return lunaria_cdp_send(page->transport, command);
+  return lunaria_cdp_page_command(page, "Fetch.enable",
+      "{\"patterns\":[{\"resourceType\":\"Document\"},"
+      "{\"urlPattern\":\"https://" LUNARIA_CDP_BRIDGE_HOST "/*\"},"
+      "{\"urlPattern\":\"file:///android_asset/*\"}]}", NULL);
 }
 
 /* All non-final blocks contain complete triples, so only the last can pad. */
@@ -630,6 +595,13 @@ static char *cdp_base64(char *out, const unsigned char *in, size_t n)
   return out;
 }
 
+static char *append_literal(char *out, const char *text)
+{
+  size_t length = strlen(text);
+  memcpy(out, text, length);
+  return out + length;
+}
+
 static int cdp_fetch_response(struct lunaria_cdp_page *page,const char *request_id,
                                const char *mime,const void *body,size_t length,int cors)
 {
@@ -638,26 +610,37 @@ static int cdp_fetch_response(struct lunaria_cdp_page *page,const char *request_
   enum { BLOCK = 3 * 4096 };
   static const char suffix[] = "\"}}";
   const size_t encoded = (length + 2) / 3 * 4;
-  char *quoted = lunaria_cdp_json_quote(request_id);
-  char *type = lunaria_cdp_json_quote(mime);
-  char *buf = NULL;
-  int status = -1;
-  if (!quoted || !type) goto done;
-  size_t qlen = strlen(quoted), tlen = strlen(type);
-  if (qlen > CDP_MAX_MESSAGE || tlen > CDP_MAX_MESSAGE - qlen) goto done;
-  size_t header = qlen + tlen + sizeof page->session_id + 320;
-  buf = malloc(header + (length > BLOCK ? BLOCK / 3 * 4 : encoded) + sizeof suffix);
-  if (!buf) goto done;
-  int n = snprintf(buf, header, CDP_COMMAND_PREFIX
-           "{\"requestId\":%s,\"responseCode\":200,\"responseHeaders\":["
-           "{\"name\":\"Content-Type\",\"value\":%s},"
-           "{\"name\":\"Cache-Control\",\"value\":\"no-store\"}%s],\"body\":\"",
-           page->next_id, page->session_id, "Fetch.fulfillRequest", quoted, type,
-           cors ? ",{\"name\":\"Access-Control-Allow-Origin\",\"value\":\"*\"}" : "");
-  if (n < 0 || (size_t)n >= header || (size_t)n + encoded + sizeof suffix > CDP_MAX_MESSAGE) goto done;
+  static const char middle[] = ",\"responseCode\":200,\"responseHeaders\":["
+                               "{\"name\":\"Content-Type\",\"value\":";
+  static const char cache[] = "},{\"name\":\"Cache-Control\",\"value\":\"no-store\"}";
+  static const char origin[] = ",{\"name\":\"Access-Control-Allow-Origin\",\"value\":\"*\"}";
+  static const char payload[] = "],\"body\":\"";
+  char local[512];
+  int n = snprintf(local, sizeof local, CDP_METHOD_PREFIX "Fetch.fulfillRequest" CDP_PARAMS_PREFIX "{\"requestId\":",
+                   page->next_id, page->session_id);
+  if (n < 0 || (size_t)n >= sizeof local) return -1;
+  size_t qlen = escaped_size(request_id), tlen = escaped_size(mime);
+  if (qlen > CDP_MAX_MESSAGE || tlen > CDP_MAX_MESSAGE) return -1;
+  size_t header = (size_t)n + qlen + tlen + 4 + strlen(middle) + strlen(cache)
+                  + (cors ? strlen(origin) : 0) + strlen(payload);
+  if (header + encoded + sizeof suffix > CDP_MAX_MESSAGE) return -1;
+  /* Small bridge responses fit alongside the prefix without a heap buffer. */
+  size_t bytes = header + (length > BLOCK ? BLOCK / 3 * 4 : encoded) + sizeof suffix;
+  char *buf = local;
+  if (bytes > sizeof local) {
+    buf = malloc(bytes);
+    if (!buf) return -1;
+    memcpy(buf, local, (size_t)n);
+  }
+  char *out = write_quoted(buf + n, request_id, qlen);
+  out = append_literal(out, middle);
+  out = write_quoted(out, mime, tlen);
+  out = append_literal(out, cache);
+  if (cors) out = append_literal(out, origin);
+  out = append_literal(out, payload);
   ++page->next_id;
+  int status = -1;
   const unsigned char *src = body;
-  char *out = buf + n;
   while (length > BLOCK) {
     out = cdp_base64(out, src, BLOCK);
     if (cdp_write_all(page->transport, buf, (size_t)(out - buf))) goto done;
@@ -669,9 +652,7 @@ static int cdp_fetch_response(struct lunaria_cdp_page *page,const char *request_
   memcpy(out, suffix, sizeof suffix);
   status = cdp_write_all(page->transport, buf, (size_t)(out - buf) + sizeof suffix);
 done:
-  free(buf);
-  free(quoted);
-  free(type);
+  if (buf != local) free(buf);
   return status;
 }
 
@@ -704,17 +685,8 @@ int lunaria_cdp_page_fetch_fail(struct lunaria_cdp_page *page,
 int lunaria_cdp_page_capture(struct lunaria_cdp_page *page,
                              unsigned *request_id)
 {
-  if (!page || !page->transport || !page->session_id[0]) return -1;
-  char command[320];
-  const unsigned id = page->next_id++;
-  snprintf(command, sizeof command,
-           "{\"id\":%u,\"sessionId\":\"%s\","
-           "\"method\":\"Page.captureScreenshot\","
-           "\"params\":{\"format\":\"png\"}}",
-           id, page->session_id);
-  if (lunaria_cdp_send(page->transport, command) != 0) return -1;
-  if (request_id) *request_id = id;
-  return 0;
+  return lunaria_cdp_page_command(page, "Page.captureScreenshot",
+                                  "{\"format\":\"png\"}", request_id);
 }
 
 int lunaria_cdp_page_mouse(struct lunaria_cdp_page *page,
@@ -814,19 +786,39 @@ int lunaria_cdp_page_key(struct lunaria_cdp_page *page,
 int lunaria_cdp_page_command(struct lunaria_cdp_page *page, const char *method,
                              const char *params_json, unsigned *request_id)
 {
-  if (!page || !page->transport || !page->session_id[0] || !method) return -1;
+  if (!page || !page->transport || !page->transport->write ||
+      !page->session_id[0] || !method) return -1;
   if (!params_json) params_json = "{}";
-  size_t length = strlen(params_json) + strlen(method) + strlen(page->session_id) + 96;
-  char *command = malloc(length);
-  if (!command) return -1;
   const unsigned id = page->next_id++;
-  snprintf(command, length,
-           CDP_COMMAND_PREFIX "%s}",
-           id, page->session_id, method, params_json);
-  int status = lunaria_cdp_send(page->transport, command);
-  free(command);
-  if (status == 0 && request_id) *request_id = id;
-  return status;
+  char buf[512];
+  int n = snprintf(buf, sizeof buf, CDP_METHOD_PREFIX, id, page->session_id);
+  if (n < 0 || (size_t)n >= sizeof buf) return -1;
+  const struct { const char *data; size_t size; } parts[] = {
+    {method, strlen(method)}, {CDP_PARAMS_PREFIX, sizeof CDP_PARAMS_PREFIX - 1},
+    {params_json, strlen(params_json)}, {"}", 2} /* Include the frame terminator. */
+  };
+  const size_t count = sizeof parts / sizeof *parts;
+  size_t total = (size_t)n;
+  for (size_t i = 0; i < count; ++i) {
+    if (parts[i].size > CDP_MAX_MESSAGE - total) return -1;
+    total += parts[i].size;
+  }
+
+  /* Keep small commands in one write and stream large fields without copying. */
+  if (total <= sizeof buf) {
+    char *out = buf + n;
+    for (size_t i = 0; i < count; ++i) {
+      memcpy(out, parts[i].data, parts[i].size);
+      out += parts[i].size;
+    }
+    if (cdp_write_all(page->transport, buf, total)) return -1;
+  } else {
+    if (cdp_write_all(page->transport, buf, (size_t)n)) return -1;
+    for (size_t i = 0; i < count; ++i)
+      if (cdp_write_all(page->transport, parts[i].data, parts[i].size)) return -1;
+  }
+  if (request_id) *request_id = id;
+  return 0;
 }
 
 int lunaria_cdp_page_eval(struct lunaria_cdp_page *page,

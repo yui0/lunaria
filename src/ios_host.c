@@ -240,7 +240,7 @@ struct host_slot {
         host_fn fn;
         passthrough_fn host;
     };
-    uint16_t next;
+    uint16_t next, next_handler;
     uint8_t kind, native_stub;
 };
 static struct host_slot slots[MAX_SYMBOLS];
@@ -278,6 +278,34 @@ static unsigned slot_add(const char *name, int native_stub)
     slots[n].next = *head;
     *head = n + 1;
     return n;
+}
+
+/* Reuse the earliest callable stub even when several imports alias a handler. */
+static uint16_t handler_heads[SYMBOL_BUCKETS];
+
+static unsigned handler_bucket(host_fn fn)
+{
+    uintptr_t key = (uintptr_t)fn;
+    return ((key >> 4) ^ (key >> 15)) & (SYMBOL_BUCKETS - 1);
+}
+
+static void slot_bind_handler(unsigned n, host_fn fn)
+{
+    uint16_t *head = &handler_heads[handler_bucket(fn)];
+    slots[n].fn = fn;
+    slots[n].next_handler = *head;
+    *head = n + 1;
+}
+
+static const struct host_slot *handler_find(host_fn fn)
+{
+    const struct host_slot *found = NULL;
+    for (unsigned link = handler_heads[handler_bucket(fn)]; link;) {
+        const struct host_slot *slot = &slots[link - 1];
+        if (slot->fn == fn) found = slot;
+        link = slot->next_handler;
+    }
+    return found;
 }
 
 static uint32_t data_top = DATA_BASE;
@@ -3085,16 +3113,16 @@ static int is_data_symbol(const char *s)
 struct extra_symbol {
     const char *name;
     host_fn fn;
-    size_t next;
+    uint32_t next;
 };
 static struct extra_symbol *extra;
 static size_t extra_count, extra_cap;
-static size_t extra_heads[SYMBOL_BUCKETS];
+static uint32_t extra_heads[SYMBOL_BUCKETS];
 
 void ios_host_add_functions(const char *const *names, const void *fns, size_t count)
 {
     const host_fn *f = fns;
-    if (count > SIZE_MAX / sizeof *extra - extra_count) return;
+    if (count > UINT32_MAX - extra_count || count > SIZE_MAX / sizeof *extra - extra_count) return;
     if (extra_count + count > extra_cap) {
         size_t cap = extra_count + count;
         if (cap < extra_cap + extra_cap / 2) cap = extra_cap + extra_cap / 2;
@@ -3105,7 +3133,7 @@ void ios_host_add_functions(const char *const *names, const void *fns, size_t co
         extra_cap = cap;
     }
     for (size_t i = 0; i < count; ++i) {
-        size_t *head = &extra_heads[symbol_bucket(names[i])];
+        uint32_t *head = &extra_heads[symbol_bucket(names[i])];
         extra[extra_count] = (struct extra_symbol){names[i], f[i], *head};
         *head = ++extra_count;
     }
@@ -3115,7 +3143,7 @@ void ios_host_add_functions(const char *const *names, const void *fns, size_t co
 static const struct extra_symbol *extra_find(const char *name, int latest)
 {
     const struct extra_symbol *found = NULL;
-    for (size_t link = extra_heads[symbol_bucket(name)]; link; link = extra[link - 1].next) {
+    for (uint32_t link = extra_heads[symbol_bucket(name)]; link; link = extra[link - 1].next) {
         const struct extra_symbol *entry = &extra[link - 1];
         if (strcmp(entry->name, name)) continue;
         if (!found || entry->fn) found = entry;
@@ -3146,14 +3174,17 @@ static void dump_slots(void)
 #define IOS_HOST_SVC64 0x7fe1u
 static ios_va stub_chunk, stub_chunk_next, stub_chunk_end;
 
-static ios_va slot_stub(unsigned n, ios_va native)
+static ios_va slot_stub32(unsigned n, ios_va native)
 {
-    if (!ios_guest64) {
-        ios_va at = STUB_BASE + 8 * n;
-        ios_wr32(at, 0xef000000u | (native ? native : IOS_HOST_SVC + n));       /* svc */
-        ios_wr32(at + 4, native ? 0xe12fff1eu : 0xe12fff1cu);                   /* bx lr / bx ip */
-        return at;
-    }
+    ios_va at = STUB_BASE + 8 * n;
+    ios_wr32(at, 0xef000000u | (native ? native : IOS_HOST_SVC + n)); /* svc */
+    ios_wr32(at + 4, native ? 0xe12fff1eu : 0xe12fff1cu);            /* bx lr / bx ip */
+    return at;
+}
+
+static ios_va slot_stub(unsigned n)
+{
+    if (!ios_guest64) return slot_stub32(n, 0);
     if (stub_chunk_next == stub_chunk_end) {
         stub_chunk = guest64_map(1u << 16, 7);
         if (!stub_chunk) return 0;
@@ -3373,7 +3404,6 @@ int ios_host_resolve(const char *name, ios_va *address)
         if (ios_guest64 && !entry->fn) entry = extra_find(name, 0);
         fn = entry->fn;
     }
-    resolved->fn = fn;
     if (luna_streq(name, "___CFConstantStringClassReference") || luna_streq(name, "__NSConcreteStackBlock") ||
         luna_streq(name, "__NSConcreteGlobalBlock")) {
         const char *cls = !strncmp(name, "___CF", 5) ? "__NSCFConstantString" :
@@ -3396,7 +3426,7 @@ int ios_host_resolve(const char *name, ios_va *address)
         }
         if (svc != UINT32_MAX) {
             resolved->kind = SLOT_NATIVE;
-            *address = resolved->address = slot_stub(n, IOS_NATIVE_SVC + svc);
+            *address = resolved->address = slot_stub32(n, IOS_NATIVE_SVC + svc);
             return 1;
         }
     }
@@ -3465,7 +3495,8 @@ int ios_host_resolve(const char *name, ios_va *address)
         if (luna_streq(name, "___stderrp")) ios_wrp(resolved->address, file_cell(2));
         if (luna_streq(name, "___stack_chk_guard")) ios_wrp(resolved->address, 0xc0ffee00u);
     } else {
-        resolved->address = slot_stub(n, 0);
+        if (resolved->kind == SLOT_HANDLER) slot_bind_handler(n, fn);
+        resolved->address = slot_stub(n);
         if (!resolved->address) return 0;
     }
     *address = resolved->address;
@@ -3475,12 +3506,12 @@ int ios_host_resolve(const char *name, ios_va *address)
 /* A callable guest address for a host handler (an IMP for a host method). */
 ios_va ios_host_make_stub(host_fn fn)
 {
-    for (unsigned i = 0; i < slot_count; i++)
-        if (slots[i].kind == SLOT_HANDLER && slots[i].fn == fn) return slots[i].address;
+    const struct host_slot *slot = handler_find(fn);
+    if (slot) return slot->address;
     if ((!ios_guest64 && map_regions()) || slot_count >= MAX_SYMBOLS) return 0;
     unsigned n = slot_add("<imp>", 0);
-    slots[n].fn = fn;
-    slots[n].address = slot_stub(n, 0);
+    slot_bind_handler(n, fn);
+    slots[n].address = slot_stub(n);
     return slots[n].address;
 }
 
@@ -3588,8 +3619,6 @@ ios_va ios_host_native_stub(const char *symbol)
     if (!copy) return 0;
     unsigned n = slot_add(copy, 1);
     slots[n].kind = SLOT_NATIVE;
-    slots[n].address = STUB_BASE + 8 * n;
-    ios_wr32(slots[n].address, 0xef000000u | (IOS_NATIVE_SVC + svc));
-    ios_wr32(slots[n].address + 4, 0xe12fff1eu);
+    slots[n].address = slot_stub32(n, IOS_NATIVE_SVC + svc);
     return slots[n].address;
 }

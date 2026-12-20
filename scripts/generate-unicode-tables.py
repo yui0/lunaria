@@ -64,11 +64,40 @@ out+=['{%#x,%#x},'%(cp,v) for cp,v in sorted(title_cases.items())];out+=['};']
 pool=[];rows=[]
 for cp,(compat,seq) in sorted(decomps.items()):
  rows.append((cp,len(pool),len(seq),int(compat)));pool+=seq
+assert len(pool) <= 65536
 out+=['static const uint32_t uc_decomp_data[]={'+','.join(hex(c) for c in pool)+'};',
- 'static const struct uc_decomp { uint32_t cp,offset; uint8_t length,compat; } uc_decomps[]={']
+ 'static const struct uc_decomp { uint32_t cp; uint16_t offset; uint8_t length,compat; } uc_decomps[]={']
 out+=['{%#x,%d,%d,%d},'%r for r in rows];out+=['};',
  'static const struct uc_pair { uint32_t first,second,composed; } uc_pairs[]={']
 out+=['{%#x,%#x,%#x},'%r for r in compose];out+=['};']
+# Normalization masks in Java form order (NFD, NFC, NFKD, NFKC).
+# A nonstarter or a second operand must stay with the preceding sequence.
+slow={cp:15 for cp,c in enumerate(combining) if c}
+recomposed={cp for _,_,cp in compose}
+# A canonical pair can still contain a compatibility mapping (e.g. U+0385).
+def has_compat(cp):
+ if cp not in decomps: return False
+ compat,seq=decomps[cp]
+ return compat or any(has_compat(c) for c in seq)
+for cp,(compat,_) in decomps.items():
+ mask=12 if compat else 5 if cp in recomposed else 15
+ if cp in recomposed and has_compat(cp): mask|=8
+ slow[cp]=slow.get(cp,0)|mask
+for _,second,_ in compose: slow[second]=15
+for cp in range(0x1161,0x1176): slow[cp]=15
+for cp in range(0x11a8,0x11c3): slow[cp]=15
+for cp in range(0xac00,0xd7a4): slow[cp]=5
+# Deduplicate pages of 64 scalars, including the all-zero default page.
+masks={}; pages=[]
+for base in range(0,max(slow)+1,64):
+ page=tuple(sum(1<<i for i in range(64) if slow.get(base+i,0) & (1<<form)) for form in range(4))
+ pages.append(masks.setdefault(page,len(masks)))
+assert len(masks)<=256
+out+=['static const uint8_t uc_norm_pages[]={']
+out+=[','.join(map(str,pages[i:i+32]))+',' for i in range(0,len(pages),32)]
+out+=['};','static const uint64_t uc_norm_masks[][4]={']
+out+=['{'+','.join(hex(m)+'ULL' for m in page)+'},' for page in masks]
+out+=['};']
 # RFC 3491 uses the Unicode 3.2 tables in Python's standard library.
 prep=bytearray(N);mapping={}
 for cp in range(N):
@@ -86,8 +115,9 @@ out+=['static const struct prep_range { uint32_t first,last; uint8_t flags; } pr
 out+=['{%#x,%#x,%d},'%r for r in ranges(lambda cp:(prep[cp],))];out+=['};']
 pool=[];rows=[]
 for cp,seq in sorted(mapping.items()):rows.append((cp,len(pool),len(seq)));pool+=seq
+assert len(pool) <= 65536
 out+=['static const uint32_t prep_data[]={'+','.join(hex(c) for c in pool)+'};',
- 'static const struct prep_map { uint32_t cp,offset; uint8_t length; } prep_maps[]={']
+ 'static const struct prep_map { uint32_t cp; uint16_t offset; uint8_t length; } prep_maps[]={']
 out+=['{%#x,%d,%d},'%r for r in rows];out+=['};']
 Path(__file__).resolve().parents[1].joinpath('src/unicode/character_data.h').write_text('\n'.join(out)+'\n')
 

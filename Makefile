@@ -2722,7 +2722,7 @@ gl-snapshot-test: test/gl_snapshot_test.c src/ios_gles.c src/luna_boot.h src/ios
 
 .PHONY: ios-layout-test
 ios-layout-test: test/ios_layout_test.c src/ios_uikit.c src/ios_host.h src/ios_objc.h | $(BUILD_DIR)
-	$(CC) -std=c11 $(OPTFLAGS) -ffunction-sections -fdata-sections -Isrc $(IOS_PLIST_DATE_FLAGS) $(IOS_PLIST_COMPAT_FLAGS) $(IOS_CPPFLAGS) $< $(UNITY_TEST_GC) -lm -o $(BUILD_DIR)/ios_layout_test
+	$(CC) -std=c11 $(OPTFLAGS) -ffunction-sections -fdata-sections -Isrc $(IOS_PLIST_DATE_FLAGS) $(IOS_PLIST_COMPAT_FLAGS) $(IOS_CPPFLAGS) $< $(UNITY_TEST_GC) $(IOS_LIBS) -lm -o $(BUILD_DIR)/ios_layout_test
 	$(BUILD_DIR)/ios_layout_test
 
 .PHONY: ios-mixer-test

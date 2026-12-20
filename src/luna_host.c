@@ -32,7 +32,7 @@ static int monitor_fd = -1, stopping;
 static int64_t deadline = INT64_MAX;
 static void (*on_ready)(void);
 enum { LOCAL_WATCHES = 16 };
-static struct pollfd local_watches[LOCAL_WATCHES], *watched = local_watches;
+static int local_watches[LOCAL_WATCHES], *watched = local_watches;
 static size_t watched_count;
 
 static void clear_watches(void) {
@@ -58,10 +58,13 @@ static void notify(void) {
 static void remove_watch(int fd) {
   (void)epoll_ctl(monitor_fd, EPOLL_CTL_DEL, fd, NULL);
 }
-static int arm_watch(int fd, short events) {
+static int arm_watch(int fd, short events, int existing) {
   struct epoll_event event = {.events = (uint16_t)events | EPOLLONESHOT, .data.fd = fd};
-  return epoll_ctl(monitor_fd, EPOLL_CTL_MOD, fd, &event) &&
-         epoll_ctl(monitor_fd, EPOLL_CTL_ADD, fd, &event);
+  /* A closed and reopened fd can have the same number but no registration. */
+  int op = existing ? EPOLL_CTL_MOD : EPOLL_CTL_ADD;
+  if (!epoll_ctl(monitor_fd, op, fd, &event)) return 0;
+  if (errno != (existing ? ENOENT : EEXIST)) return 1;
+  return epoll_ctl(monitor_fd, existing ? EPOLL_CTL_ADD : EPOLL_CTL_MOD, fd, &event) != 0;
 }
 #else
 #include <sys/event.h>
@@ -82,7 +85,8 @@ static void remove_watch(int fd) {
   watch_change(&k, fd, EVFILT_WRITE, EV_DELETE);
   (void)kevent(monitor_fd, &k, 1, NULL, 0, NULL);
 }
-static int arm_watch(int fd, short events) {
+static int arm_watch(int fd, short events, int existing) {
+  (void)existing;
   int failed = 0;
   struct kevent k;
   if (events & (POLLIN | POLLPRI)) {
@@ -209,8 +213,26 @@ void luna_fd_monitor_stop(void) {
 }
 
 static int compare_watch(const void *a, const void *b) {
-  /* Negative descriptors have already been discarded. */
-  return ((const struct pollfd *)a)->fd - ((const struct pollfd *)b)->fd;
+  int x = ((const struct pollfd *)a)->fd, y = ((const struct pollfd *)b)->fd;
+  return (x > y) - (x < y);
+}
+
+static size_t normalize_watches(struct pollfd *out, const struct pollfd *fds, size_t count) {
+  size_t n = 0;
+  int sorted = 1;
+  for (size_t i = 0; i < count; ++i) {
+    if (fds[i].fd < 0) continue;
+    if (n && out[n-1].fd > fds[i].fd) sorted = 0;
+    out[n++] = fds[i];
+  }
+  if (!sorted) qsort(out, n, sizeof *out, compare_watch);
+  size_t unique = 0;
+  for (size_t i = 0; i < n; ++i) {
+    if (unique && out[unique-1].fd == out[i].fd)
+      out[unique-1].events |= out[i].events;
+    else out[unique++] = out[i];
+  }
+  return unique;
 }
 
 int luna_fd_monitor_update(const struct pollfd *fds, size_t count, int64_t due) {
@@ -218,46 +240,54 @@ int luna_fd_monitor_update(const struct pollfd *fds, size_t count, int64_t due) 
     errno = ENOSYS;
     return -1;
   }
-  struct pollfd local[LOCAL_WATCHES], *next = local;
-  if (count > SIZE_MAX / sizeof *next) {
+  if (count > SIZE_MAX / sizeof *fds) {
     errno = ENOMEM;
     return -1;
   }
-  if (count > LOCAL_WATCHES && !(next = malloc(count * sizeof *next))) return -1;
 
-  size_t n = 0;
-  int sorted = 1;
-  for (size_t i = 0; i < count; ++i) {
-    if (fds[i].fd < 0) continue;
-    if (n && next[n-1].fd > fds[i].fd) sorted = 0;
-    next[n++] = fds[i];
+  /* The scheduler's sorted, unique lists need no copy. */
+  struct pollfd local[LOCAL_WATCHES], *scratch = NULL;
+  while (count && fds->fd < 0) {
+    ++fds;
+    --count;
   }
-  if (!sorted) qsort(next, n, sizeof *next, compare_watch);
-  size_t unique = 0;
-  for (size_t i = 0; i < n; ++i) {
-    if (unique && next[unique-1].fd == next[i].fd)
-      next[unique-1].events |= next[i].events;
-    else next[unique++] = next[i];
+  for (size_t i = 1; i < count; ++i) {
+    if (fds[i-1].fd < fds[i].fd) continue;
+    scratch = count <= LOCAL_WATCHES ? local : malloc(count * sizeof *scratch);
+    if (!scratch) return -1;
+    count = normalize_watches(scratch, fds, count);
+    fds = scratch;
+    break;
   }
 
   pthread_mutex_lock(&lock);
-  /* Both lists are sorted. Walk each once to drop obsolete watches. */
-  size_t j = 0;
-  for (size_t i = 0; i < watched_count; ++i) {
-    int fd = watched[i].fd;
-    while (j < unique && next[j].fd < fd) ++j;
-    if (j == unique || next[j].fd != fd) remove_watch(fd);
+  /* Merge the sorted lists. Every retained one-shot watch needs rearming. */
+  int *next = count <= LOCAL_WATCHES ? local_watches :
+              count == watched_count ? watched : malloc(count * sizeof *next);
+  if (!next) {
+    pthread_mutex_unlock(&lock);
+    if (scratch != local) free(scratch);
+    return -1;
   }
   int failed = 0;
-  for (size_t i = 0; i < unique; ++i)
-    failed |= arm_watch(next[i].fd, next[i].events);
+  size_t old = 0;
+  for (size_t i = 0; i < count; ++i) {
+    int fd = fds[i].fd;
+    while (old < watched_count && watched[old] < fd) remove_watch(watched[old++]);
+    int existing = old < watched_count && watched[old] == fd;
+    old += existing;
+    failed |= arm_watch(fd, fds[i].events, existing);
+  }
+  while (old < watched_count) remove_watch(watched[old++]);
 
-  clear_watches();
-  if (unique <= LOCAL_WATCHES) {
-    if (unique) memcpy(watched, next, unique * sizeof *next);
-    if (next != local) free(next);
-  } else watched = next;
-  watched_count = unique;
+  /* The previous storage can now be overwritten. */
+  for (size_t i = 0; i < count; ++i) next[i] = fds[i].fd;
+  if (next != watched) {
+    clear_watches();
+    watched = next;
+  }
+  watched_count = count;
+  if (scratch != local) free(scratch);
 #ifdef __linux__
   /* epoll_ctl wakes ready descriptors. Only earlier deadlines need a wake. */
   if (due < deadline) notify();

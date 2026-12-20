@@ -694,16 +694,13 @@ static void order_and_compose(struct points *v, bool compose)
   }
 }
 
-/* These starters are unchanged in all four forms, or (for precomposed
- * kana and Hangul) in NFC and NFKC. None is the second half of a pair.
- * Combining marks, Jamo and compatibility characters use the tables. */
-static bool normalized_starter(uint32_t cp, bool compose)
+/* A clear bit means this scalar is unchanged and cannot combine with
+ * the preceding sequence. Keep it available for a following mark. */
+static bool normalized_starter(uint32_t cp, int form)
 {
-  if ((cp >= 0x3400 && cp <= 0x9fff) || (cp >= 0x3001 && cp <= 0x3029))
-    return true;
-  return compose && ((cp >= 0x3041 && cp <= 0x3096) ||
-                     (cp >= 0x30a1 && cp <= 0x30fe) ||
-                     (cp >= 0xac00 && cp <= 0xd7a3));
+  unsigned page = cp >> 6;
+  return page >= COUNT(uc_norm_pages) ||
+         !(uc_norm_masks[uc_norm_pages[page]][form] & (UINT64_C(1) << (cp & 63)));
 }
 
 char *luna_unicode_normalize(const char *s, int form)
@@ -719,7 +716,7 @@ char *luna_unicode_normalize(const char *s, int form)
     const char *start = p;
     int32_t cp = next_utf8(&p);
     if (cp < 0) goto fail;
-    if (cp < 128 || normalized_starter(cp, compose)) {
+    if (cp < 128 || normalized_starter(cp, form)) {
       /* Save the last starter: the following mark may combine with it. */
       if (cp < 128) {
         p += luna_ascii_prefix((const uint8_t *)p, (size_t)(end - p));
@@ -738,7 +735,7 @@ char *luna_unicode_normalize(const char *s, int form)
       const char *next = p;
       cp = next_utf8(&next);
       if (cp < 0) goto fail;
-      if (normalized_starter(cp, compose)) break;
+      if (normalized_starter(cp, form)) break;
       if (!decompose(&v, cp, form >= 2, false)) goto fail;
       p = next;
     }
