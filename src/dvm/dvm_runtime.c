@@ -36058,7 +36058,7 @@ static void json_write(struct dvm *vm, dvm_ref v, struct rt_bytes *b)
     bytes_append(b, t, strlen(t));
     return;
   }
-  if (!strcmp(n, "org/json/JSONArray")) {
+  if (object_is_a(vm, v, "Lorg/json/JSONArray;")) {
     struct rt_list *l = list_of(vm, v);
     bytes_append(b, "[", 1);
     for (uint32_t i = 0; l && i < l->size; ++i) {
@@ -36068,7 +36068,7 @@ static void json_write(struct dvm *vm, dvm_ref v, struct rt_bytes *b)
     bytes_append(b, "]", 1);
     return;
   }
-  if (!strcmp(n, "org/json/JSONObject")) {
+  if (object_is_a(vm, v, "Lorg/json/JSONObject;")) {
     struct dvm_object *o = dvm__obj(vm, v);
     struct rt_map *mp = o ? o->data : NULL;
     bytes_append(b, "{", 1);
@@ -36364,8 +36364,9 @@ static bool jo_getBoolean(struct dvm *vm, dvm_ref self,
  * shape, so a mismatch is a missing value rather than a coercion. */
 static dvm_ref json_typed(struct dvm *vm, dvm_ref v, const char *name)
 {
-  struct dvm_class *c = v ? dvm_object_class(vm, v) : NULL;
-  return (c && !strcmp(c->name, name)) ? v : 0;
+  char desc[64];
+  snprintf(desc, sizeof desc, "L%s;", name);
+  return object_is_a(vm, v, desc) ? v : 0;
 }
 
 static bool jo_optJSONObject(struct dvm *vm, dvm_ref self,
