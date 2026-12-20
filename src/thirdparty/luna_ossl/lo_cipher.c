@@ -44,7 +44,9 @@ struct evp_cipher_ctx_st {
   const EVP_CIPHER *c;
   int enc, padding, flags;
   int have_key, started;
-  uint8_t iv[16];
+  /* GCM takes an arbitrary IV length (JCE callers may use more than one
+   * block, e.g. a 36-byte identifier); the other modes stay within 16. */
+  uint8_t iv[128];
   int ivlen;
   union {
     mbedtls_aes_context aes;
@@ -109,7 +111,7 @@ int EVP_CIPHER_CTX_ctrl(EVP_CIPHER_CTX *c, int type, int arg, void *ptr)
   if (!c || !c->c || c->c->mode != M_GCM) return 0;
   switch (type) {
   case EVP_CTRL_AEAD_SET_IVLEN:
-    if (arg < 1 || arg > 16) return 0;
+    if (arg < 1 || arg > (int)sizeof(c->iv)) return 0;
     c->ivlen = arg;
     return 1;
   case EVP_CTRL_AEAD_SET_TAG:
