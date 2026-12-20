@@ -1429,7 +1429,7 @@ static int parse_manifest_events(const unsigned char *data, size_t size, struct 
         const char *separator = ";";
         for (size_t k = 0; k < sizeof keys / sizeof keys[0]; k++) {
           const struct attr *v = attribute(a, count, keys[k]);
-          if (!v || !*v->text) continue;
+          if (!v) continue;
           char item[1024], *w = item;
           w += snprintf(w, sizeof item, "%s=", keys[k]);
           for (const char *c = v->text; *c && (size_t)(w - item) + 4 < sizeof item; c++) {
