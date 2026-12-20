@@ -20,6 +20,7 @@
 #include <limits.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #define LUNA_GL_SNAPSHOT
@@ -53,12 +54,18 @@ static bool g_thread_started;
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  g_cv_comp = PTHREAD_COND_INITIALIZER;   /* compositor waits */
 static pthread_cond_t  g_cv_guest = PTHREAD_COND_INITIALIZER;  /* submit waits */
-static EGLImage g_slot_img[SLOTS];     /* what the slot holds now */
-static EGLSync  g_ready_fence[SLOTS];  /* the copy into the slot is done */
-static EGLSync  g_release_fence[SLOTS];/* the compositor is done reading it */
-static int      g_queued = -1, g_shown = -1;
-static int      g_frame_w[SLOTS], g_frame_h[SLOTS];
-static bool     g_top_first[SLOTS];
+struct frame_slot {
+  EGLImage image;
+  EGLSync release;
+  int w, h;
+  bool top_first, imported, retired;
+};
+static struct frame_slot g_slots[SLOTS];
+static EGLSync g_ready_fence; /* only the queued copy needs a fence */
+/* A single mailbox. Nonnegative values index shared GPU images. */
+enum { FRAME_EMPTY = -1, FRAME_PIXELS = -2 };
+static int g_queued = FRAME_EMPTY, g_shown = FRAME_EMPTY;
+static unsigned g_drop_imports; /* textures to detach in the compositor context */
 static bool     g_wake;
 
 /* Guest side: per guest share group (keyed by the presenting context), the
@@ -69,19 +76,27 @@ struct comp_source {
   GLuint tex[SLOTS];
   EGLImage img[SLOTS];
   int w, h;
+  bool readback_only;
   unsigned long long used;
 };
 static struct comp_source g_src[SOURCES];
 static unsigned long long g_src_clock;
 
-/* Images a resize replaced, destroyed by the compositor once no slot of its
- * own still samples them. */
-static EGLImage g_retired[SOURCES * SLOTS];
-static int g_nretired;
+/* With g_mu held, only a queued or displayed frame can outlive its
+ * source. Leave its import intact until the slot is released. */
+static void release_retired(int index)
+{
+  struct frame_slot *slot = &g_slots[index];
+  if (!slot->retired) return;
+  eglDestroyImage(g_dpy, slot->image);
+  slot->image = EGL_NO_IMAGE;
+  if (slot->imported) g_drop_imports |= 1u << index;
+  slot->retired = slot->imported = false;
+}
 
 static PFNGLEGLIMAGETARGETTEXTURE2DOESPROC p_glEGLImageTargetTexture2DOES;
 
-/* CPU frames from Vulkan, ES1/2 and the Metal readback fallback.
+/* CPU frames from Vulkan and GL readback fallbacks.
  * One pending buffer, under g_mu; the
  * compositor uploads it to a texture of its own and shows that until the next
  * frame of either kind arrives. */
@@ -89,10 +104,12 @@ struct pixel_layout {
   int w, h;
   bool top_first, bgra;
 };
-static uint8_t *g_px_buf;
-static size_t   g_px_cap;
+struct pixel_buffer {
+  size_t capacity;
+  _Alignas(max_align_t) uint8_t data[];
+};
+static struct pixel_buffer *g_px_buf;
 static struct pixel_layout g_px_layout;
-static bool     g_px_pending;
 
 static uint64_t now_ns(void)
 {
@@ -105,7 +122,7 @@ static uint64_t now_ns(void)
 
 /* Only allocate slots that actually receive a frame. With a paced
  * producer the third slot normally stays unused. */
-static EGLImage source_for(EGLContext ctx, int w, int h, int slot)
+static EGLImage copy_frame(EGLContext ctx, int w, int h, int slot, bool es2)
 {
   struct comp_source *src = NULL, *lru = &g_src[0];
   for (int i = 0; i < SOURCES; ++i) {
@@ -121,36 +138,61 @@ static EGLImage source_for(EGLContext ctx, int w, int h, int slot)
      * however, can only be deleted in their original context. */
     if (src->ctx == ctx) glDeleteTextures(SLOTS, src->tex);
     pthread_mutex_lock(&g_mu);
-    for (int i = 0; i < SLOTS; ++i)
-      if (src->img[i] && g_nretired < SOURCES * SLOTS)
-        g_retired[g_nretired++] = src->img[i];
+    for (int i = 0; i < SLOTS; ++i) {
+      EGLImage image = src->img[i];
+      if (!image) continue;
+      if (image != g_slots[i].image) {
+        eglDestroyImage(g_dpy, image);
+        continue;
+      }
+      g_slots[i].retired = true;
+      if (i != g_queued && i != g_shown) release_retired(i);
+    }
     pthread_mutex_unlock(&g_mu);
     *src = (struct comp_source){.ctx = ctx, .w = w, .h = h};
   }
   src->used = ++g_src_clock;
+  if (src->readback_only) return EGL_NO_IMAGE;
   GLuint *tex = &src->tex[slot];
   if (!*tex) glGenTextures(1, tex);
   glBindTexture(GL_TEXTURE_2D, *tex);
   if (!src->img[slot]) {
-    /* RGB8 matches default framebuffers without alpha on ANGLE. */
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB8, w, h, 0, GL_RGB, GL_UNSIGNED_BYTE, NULL);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    const EGLAttrib attrs[] = { EGL_GL_TEXTURE_LEVEL, 0, EGL_NONE };
+    /* One level, independent of the guest's pixel unpack buffer. RGB8
+     * also matches default framebuffers without alpha on ANGLE. */
+    if (es2) {
+      /* Allocate and copy in one ES2 call, even with an unpack PBO bound.
+       * Preserve the first frame when turning the texture into an image. */
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+      glCopyTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, 0, 0, w, h, 0);
+    } else {
+      glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGB8, w, h);
+    }
+    const EGLAttrib attrs[] = { EGL_IMAGE_PRESERVED, es2 ? EGL_TRUE : EGL_FALSE, EGL_NONE };
     src->img[slot] = eglCreateImage(g_dpy, ctx, EGL_GL_TEXTURE_2D,
                                     (EGLClientBuffer)(uintptr_t)*tex, attrs);
     if (!src->img[slot]) {
+      glDeleteTextures(1, tex);
+      *tex = 0;
+      /* Avoid a failed allocation and copy on every ES2 swap. A new
+       * size or context gets another chance to use image sharing. */
+      src->readback_only = es2;
       static int warned;
       if (warned++ < 4)
         fprintf(stderr, "[compositor] eglCreateImage failed (0x%x)\n", eglGetError());
     }
+    if (es2 || !src->img[slot]) return src->img[slot];
   }
+  /* Unlike a blit, this copy ignores the guest's scissor. */
+  glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, w, h);
   return src->img[slot];
 }
 
 /* Called under g_mu. A stopped compositor must never hold up a producer. */
-static bool wait_for_frame_slot(int swap_interval, bool pixels)
+static bool wait_for_frame_slot(int swap_interval)
 {
-  if (swap_interval > 0 && (pixels ? g_px_pending : g_queued >= 0)) {
+  if (swap_interval > 0 && g_queued != FRAME_EMPTY) {
     struct timespec until;
     clock_gettime(CLOCK_REALTIME, &until);
     until.tv_nsec += 100000000;
@@ -158,14 +200,27 @@ static bool wait_for_frame_slot(int swap_interval, bool pixels)
       ++until.tv_sec;
       until.tv_nsec -= 1000000000;
     }
-    while (atomic_load(&g_active) && (pixels ? g_px_pending : g_queued >= 0) &&
+    while (atomic_load(&g_active) && g_queued != FRAME_EMPTY &&
            pthread_cond_timedwait(&g_cv_guest, &g_mu, &until) != ETIMEDOUT) {
     }
   }
   return atomic_load(&g_active);
 }
 
-bool luna_comp_submit_framebuffer(int w, int h, int swap_interval, unsigned int framebuffer, bool top_first)
+/* Publish only after a successful copy. The newest frame wins regardless
+ * of transport. Release the superseded fence outside the queue lock. */
+static void publish_frame_and_unlock(int slot, EGLSync ready)
+{
+  EGLSync stale = g_ready_fence;
+  if (g_queued >= 0) release_retired(g_queued);
+  g_queued = slot;
+  g_ready_fence = ready;
+  pthread_cond_signal(&g_cv_comp);
+  pthread_mutex_unlock(&g_mu);
+  if (stale != EGL_NO_SYNC) eglDestroySync(g_dpy, stale);
+}
+
+static bool submit_frame(int w, int h, int swap_interval, GLuint framebuffer, bool top_first, bool es2)
 {
   if (!atomic_load_explicit(&g_active, memory_order_acquire) || w <= 0 || h <= 0)
     return false;
@@ -173,24 +228,16 @@ bool luna_comp_submit_framebuffer(int w, int h, int swap_interval, unsigned int 
   if (ctx == EGL_NO_CONTEXT) return false;
 
   pthread_mutex_lock(&g_mu);
-  if (!wait_for_frame_slot(swap_interval, false)) {
+  if (!wait_for_frame_slot(swap_interval)) {
     pthread_mutex_unlock(&g_mu);
     return false;
   }
   int slot = 0;
   while (slot == g_shown || slot == g_queued) ++slot;
-  if (slot >= SLOTS) slot = g_queued;   /* interval 0 and both taken: replace */
-  EGLSync release = g_release_fence[slot];
-  g_release_fence[slot] = EGL_NO_SYNC;
-  EGLSync stale = EGL_NO_SYNC;
-  if (slot == g_queued) {
-    stale = g_ready_fence[slot];
-    g_ready_fence[slot] = EGL_NO_SYNC;
-    g_queued = -1;
-  }
+  EGLSync release = g_slots[slot].release;
+  g_slots[slot].release = EGL_NO_SYNC;
   pthread_mutex_unlock(&g_mu);
 
-  if (stale != EGL_NO_SYNC) eglDestroySync(g_dpy, stale);
   if (release != EGL_NO_SYNC) {
     eglWaitSync(g_dpy, release, 0);
     eglDestroySync(g_dpy, release);
@@ -198,33 +245,39 @@ bool luna_comp_submit_framebuffer(int w, int h, int swap_interval, unsigned int 
 
   GLint prev_tex = 0, prev_read = 0;
   glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev_tex);
-  glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prev_read);
+  if (!es2) glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prev_read);
 
-  EGLImage image = source_for(ctx, w, h, slot);
-  EGLSync ready = EGL_NO_SYNC;
-  if (image) {
-    /* Source framebuffer -> slot.  glCopyTexSubImage2D needs no
-     * framebuffer object (those are per context) and, unlike a blit, is
-     * not clipped by the guest's scissor. */
-    if ((GLuint)prev_read != framebuffer) glBindFramebuffer(GL_READ_FRAMEBUFFER, framebuffer);
-    glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, w, h);
-    ready = eglCreateSync(g_dpy, EGL_SYNC_FENCE, NULL);
-    glFlush();
-  }
+  if ((GLuint)prev_read != framebuffer) glBindFramebuffer(GL_READ_FRAMEBUFFER, framebuffer);
+  EGLImage image = copy_frame(ctx, w, h, slot, es2);
+  if ((GLuint)prev_read != framebuffer) glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)prev_read);
   glBindTexture(GL_TEXTURE_2D, (GLuint)prev_tex);
-  if (image && (GLuint)prev_read != framebuffer) glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)prev_read);
   if (!image) return false;
 
+  EGLSync ready = eglCreateSync(g_dpy, EGL_SYNC_FENCE, NULL);
+  glFlush();
+
   pthread_mutex_lock(&g_mu);
-  g_ready_fence[slot] = ready;
-  g_slot_img[slot] = image;
-  g_top_first[slot] = top_first;
-  g_frame_w[slot] = w;
-  g_frame_h[slot] = h;
-  g_queued = slot;
-  pthread_cond_signal(&g_cv_comp);
-  pthread_mutex_unlock(&g_mu);
+  struct frame_slot *frame = &g_slots[slot];
+  if (frame->imported && frame->image != image) {
+    g_drop_imports |= 1u << slot;
+    frame->imported = false;
+  }
+  frame->image = image;
+  frame->top_first = top_first;
+  frame->w = w;
+  frame->h = h;
+  publish_frame_and_unlock(slot, ready);
   return true;
+}
+
+bool luna_comp_submit_framebuffer(int w, int h, int swap_interval, unsigned int framebuffer, bool top_first)
+{
+  return submit_frame(w, h, swap_interval, framebuffer, top_first, false);
+}
+
+bool luna_comp_submit_es2(int w, int h, int swap_interval)
+{
+  return submit_frame(w, h, swap_interval, 0, false, true);
 }
 
 void luna_comp_submit(int w, int h, int swap_interval)
@@ -232,46 +285,57 @@ void luna_comp_submit(int w, int h, int swap_interval)
   luna_comp_submit_framebuffer(w, h, swap_interval, 0, false);
 }
 
-/* Detach idle storage so a slow GPU read never holds the compositor lock.
- * If another producer is still filling a frame, each owns its own buffer. */
+/* Capacity travels with the frame, including while a producer owns it.
+ * Drop oversized idle storage before allocating its replacement. */
+static bool pixel_storage(struct pixel_buffer **slot, size_t need, bool readback)
+{
+  struct pixel_buffer *buf = *slot;
+  if (buf && need <= buf->capacity && need > buf->capacity / 2) return true;
+  /* Readback owns a detached buffer. Only the locked submission path
+   * can have a pending image that must survive allocation failure. */
+  const bool preserve = !readback && g_queued == FRAME_PIXELS;
+  if (!preserve) {
+    free(buf);
+    *slot = NULL;
+  }
+  if (need > SIZE_MAX - sizeof *buf) return false;
+  size_t bytes = sizeof *buf + need;
+  buf = readback ? calloc(1, bytes) : malloc(bytes);
+  if (!buf) return false;
+  if (preserve) free(*slot);
+  buf->capacity = need;
+  *slot = buf;
+  return true;
+}
+
+/* Detach idle storage so allocation and GPU readback never hold g_mu. */
 uint8_t *luna_comp_begin_readback(int w, int h, int swap_interval)
 {
   if (w <= 0 || h <= 0 || (size_t)w > SIZE_MAX / 4 / (size_t)h) return NULL;
-  const size_t need = (size_t)w * h * 4;
   pthread_mutex_lock(&g_mu);
-  bool active = wait_for_frame_slot(swap_interval, true);
-  uint8_t *pixels = NULL;
-  if (active && !g_px_pending && g_px_cap == need) {
-    pixels = g_px_buf;
-    g_px_buf = NULL;
-    g_px_cap = 0;
-  }
+  bool active = wait_for_frame_slot(swap_interval);
+  struct pixel_buffer *buf = active && g_queued != FRAME_PIXELS ? g_px_buf : NULL;
+  if (buf) g_px_buf = NULL;
   pthread_mutex_unlock(&g_mu);
-  if (!active) return NULL;
-  return pixels ? pixels : calloc(1, need);
-}
-
-/* Caller holds g_mu. */
-static void queue_pixels(struct pixel_layout layout)
-{
-  g_px_layout = layout;
-  g_px_pending = true;
-  pthread_cond_signal(&g_cv_comp);
+  if (!active || !pixel_storage(&buf, (size_t)w * h * 4, true)) return NULL;
+  return buf->data;
 }
 
 void luna_comp_end_readback(int w, int h, uint8_t *pixels, bool top_first)
 {
   if (!pixels) return;
+  struct pixel_buffer *buf = (struct pixel_buffer *)(pixels - offsetof(struct pixel_buffer, data));
   pthread_mutex_lock(&g_mu);
   if (atomic_load(&g_active)) {
-    uint8_t *old = g_px_buf;
-    g_px_buf = pixels;
-    g_px_cap = (size_t)w * h * 4;
-    pixels = old;
-    queue_pixels((struct pixel_layout){w, h, top_first, false});
+    struct pixel_buffer *old = g_px_buf;
+    g_px_buf = buf;
+    buf = old;
+    g_px_layout = (struct pixel_layout){w, h, top_first, false};
+    publish_frame_and_unlock(FRAME_PIXELS, EGL_NO_SYNC);
+  } else {
+    pthread_mutex_unlock(&g_mu);
   }
-  pthread_mutex_unlock(&g_mu);
-  free(pixels);
+  free(buf);
 }
 
 void luna_comp_submit_pixels(int w, int h, const void *pixels, int stride,
@@ -281,30 +345,19 @@ void luna_comp_submit_pixels(int w, int h, const void *pixels, int stride,
       w <= 0 || h <= 0 || stride / 4 < w || (size_t)stride > SIZE_MAX / (size_t)h) return;
   const size_t row = (size_t)w * 4, need = row * (size_t)h;
   pthread_mutex_lock(&g_mu);
-  if (!wait_for_frame_slot(swap_interval, true)) {
+  if (!wait_for_frame_slot(swap_interval) || !pixel_storage(&g_px_buf, need, false)) {
     pthread_mutex_unlock(&g_mu);
     return;
   }
-  /* Retain capacity across small size changes, but release large old frames. */
-  if (need > g_px_cap || need <= g_px_cap / 2) {
-    uint8_t *buf = malloc(need);
-    if (buf) {
-      free(g_px_buf);
-      g_px_buf = buf;
-      g_px_cap = need;
-    } else if (need > g_px_cap) {
-      pthread_mutex_unlock(&g_mu);
-      return;
-    }
-  }
+  uint8_t *dst = g_px_buf->data;
   /* Keep the source order. The texture handles BGRA and the vertex shader handles Y. */
   if ((size_t)stride == row)
-    memcpy(g_px_buf, pixels, need);
+    memcpy(dst, pixels, need);
   else
     for (int y = 0; y < h; ++y)
-      memcpy(g_px_buf + (size_t)y * row, (const uint8_t *)pixels + (size_t)y * stride, row);
-  queue_pixels((struct pixel_layout){w, h, true, bgra});
-  pthread_mutex_unlock(&g_mu);
+      memcpy(dst + (size_t)y * row, (const uint8_t *)pixels + (size_t)y * stride, row);
+  g_px_layout = (struct pixel_layout){w, h, true, bgra};
+  publish_frame_and_unlock(FRAME_PIXELS, EGL_NO_SYNC);
 }
 
 void luna_comp_wake(void)
@@ -329,12 +382,9 @@ unsigned long long luna_comp_frames(void)
 /* ---- compositor thread ---------------------------------------------------- */
 
 static GLuint g_prog, g_vao;
-static GLint  g_u_y_scale;
 static GLuint g_comp_tex[SLOTS];      /* the compositor's view of each slot */
 static GLuint g_px_tex;               /* the last frame submitted as pixels */
 static struct pixel_layout g_px_uploaded;
-static bool g_px_shown;               /* g_px_tex is what is on screen */
-static EGLImage g_comp_img[SLOTS];    /* the image bound to it */
 
 static GLuint compile(GLenum type, const char *src)
 {
@@ -351,14 +401,27 @@ static GLuint compile(GLenum type, const char *src)
   return s;
 }
 
+static void bind_texture(GLuint *tex)
+{
+  if (*tex) {
+    glBindTexture(GL_TEXTURE_2D, *tex);
+    return;
+  }
+  glGenTextures(1, tex);
+  glBindTexture(GL_TEXTURE_2D, *tex);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+}
+
 static bool gl_setup(void)
 {
   /* One oversized triangle covers the viewport without a vertex buffer. */
   static const char vs[] =
     "#version 300 es\n"
-    "uniform float y_scale; out highp vec2 uv;\n"
-    "void main(){ vec2 p = vec2(gl_VertexID == 1 ? 2.0 : 0.0, gl_VertexID == 2 ? 2.0 : 0.0);\n"
-    "uv = vec2(p.x, (p.y - 0.5) * y_scale + 0.5); gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0); }\n";
+    "out highp vec2 uv;\n"
+    "void main(){ vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);\n"
+    "uv = vec2(p.x, gl_VertexID < 4 ? p.y : 1.0 - p.y); gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0); }\n";
   static const char fs[] =
     "#version 300 es\n"
     "precision mediump float; in highp vec2 uv; out vec4 color;\n"
@@ -374,15 +437,8 @@ static bool gl_setup(void)
   GLint ok = 0;
   glGetProgramiv(g_prog, GL_LINK_STATUS, &ok);
   if (!ok) return false;
-  g_u_y_scale = glGetUniformLocation(g_prog, "y_scale");
-  glGenTextures(SLOTS, g_comp_tex);
-  glGenTextures(1, &g_px_tex);
+  g_px_tex = 0;
   g_px_uploaded = (struct pixel_layout){0};
-  glBindTexture(GL_TEXTURE_2D, g_px_tex);
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
   p_glEGLImageTargetTexture2DOES = (PFNGLEGLIMAGETARGETTEXTURE2DOESPROC)
                                    eglGetProcAddress("glEGLImageTargetTexture2DOES");
   if (!p_glEGLImageTargetTexture2DOES) return false;
@@ -391,21 +447,35 @@ static bool gl_setup(void)
   return true;
 }
 
-/* Keep the displayed layout separate: the producer can queue another frame
- * as soon as this upload releases g_mu, before draw_texture runs. */
+/* Called with g_mu held. Detach the frame while the driver reads it.
+ * A new submission may replace both the buffer and layout meanwhile. */
 static void upload_pixels(void)
 {
   const struct pixel_layout p = g_px_layout;
-  glBindTexture(GL_TEXTURE_2D, g_px_tex);
+  struct pixel_buffer *buf = g_px_buf;
+  g_px_buf = NULL;
+  pthread_mutex_unlock(&g_mu);
+
+  bind_texture(&g_px_tex);
   if (p.bgra != g_px_uploaded.bgra) {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_R, p.bgra ? GL_BLUE : GL_RED);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_B, p.bgra ? GL_RED : GL_BLUE);
   }
   if (p.w != g_px_uploaded.w || p.h != g_px_uploaded.h)
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, p.w, p.h, 0, GL_RGBA, GL_UNSIGNED_BYTE, g_px_buf);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, p.w, p.h, 0, GL_RGBA, GL_UNSIGNED_BYTE, buf->data);
   else
-    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, p.w, p.h, GL_RGBA, GL_UNSIGNED_BYTE, g_px_buf);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, p.w, p.h, GL_RGBA, GL_UNSIGNED_BYTE, buf->data);
   g_px_uploaded = p;
+
+  pthread_mutex_lock(&g_mu);
+  if (!g_px_buf && g_queued == FRAME_EMPTY && atomic_load(&g_active)) g_px_buf = buf;
+  else free(buf);
+}
+
+static void clear_background(void)
+{
+  glClearColor(0.f, 0.f, 0.f, 1.f);
+  glClear(GL_COLOR_BUFFER_BIT);
 }
 
 static void draw_texture(GLuint tex, int fw, int fh, int win_w, int win_h, bool top_first)
@@ -422,23 +492,25 @@ static void draw_texture(GLuint tex, int fw, int fh, int win_w, int win_h, bool 
       vy = (win_h - vh) / 2;
     }
   }
+  /* The opaque triangle overwrites every pixel inside its viewport. */
+  const bool bars = vw != win_w || vh != win_h;
+  if (bars) clear_background();
   glViewport(vx, vy, vw, vh);
   glUseProgram(g_prog);
   glActiveTexture(GL_TEXTURE0);
   glBindTexture(GL_TEXTURE_2D, tex);
-  glUniform1f(g_u_y_scale, top_first ? -1.f : 1.f);
   glBindVertexArray(g_vao);
-  glDrawArrays(GL_TRIANGLES, 0, 3);
+  /* IDs 0..2 and 4..6 share positions. Bit 2 selects the row order. */
+  glDrawArrays(GL_TRIANGLES, top_first ? 4 : 0, 3);
   glBindVertexArray(0);
-  glViewport(0, 0, win_w, win_h);
+  if (bars) glViewport(0, 0, win_w, win_h);
 }
 
 /* The state the compositor's own draw expects, reset every frame: luna-ui
  * changes blending, scissor and program freely. */
-static void reset_state(int w, int h)
+static void reset_state(void)
 {
   glBindFramebuffer(GL_FRAMEBUFFER, 0);
-  glViewport(0, 0, w, h);
   glDisable(GL_BLEND);
   glDisable(GL_SCISSOR_TEST);
   glDisable(GL_DEPTH_TEST);
@@ -516,6 +588,52 @@ static void comp_maybe_dump(int w, int h)
   if (saved.dump) fprintf(stderr, "[compositor] shot -> %s\n", ppm);
 }
 
+/* Caller holds g_mu. Publish the release fence before the producer
+ * can reuse the old slot. A fresh import replaces any stale attachment. */
+static EGLImage take_frame(void)
+{
+  if (g_shown >= 0) {
+    struct frame_slot *old = &g_slots[g_shown];
+    if (old->retired) {
+      /* Deleted storage cannot be written again. GL retains it for
+       * already submitted draws, so no producer fence is needed. */
+      release_retired(g_shown);
+    } else {
+      old->release = eglCreateSync(g_dpy, EGL_SYNC_FENCE, NULL);
+      glFlush();
+    }
+  }
+  g_shown = g_queued;
+  g_queued = FRAME_EMPTY;
+  g_ready_fence = EGL_NO_SYNC;
+  if (g_shown == FRAME_PIXELS) {
+    upload_pixels();
+    return EGL_NO_IMAGE;
+  }
+  struct frame_slot *frame = &g_slots[g_shown];
+  if (frame->imported) return EGL_NO_IMAGE;
+  frame->imported = true;
+  g_drop_imports &= ~(1u << g_shown);
+  return frame->image;
+}
+
+/* An idle third slot could otherwise pin a full-size backing store
+ * indefinitely after a resize. Only the compositor owns these names. */
+static void detach_imports(unsigned mask)
+{
+  for (int i = 0; i < SLOTS; ++i) {
+    if (!(mask & (1u << i))) continue;
+    glDeleteTextures(1, &g_comp_tex[i]);
+    g_comp_tex[i] = 0;
+  }
+}
+
+static void import_image(int index, EGLImage image)
+{
+  bind_texture(&g_comp_tex[index]);
+  p_glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, (GLeglImageOES)image);
+}
+
 static void *comp_main(void *arg)
 {
   (void)arg;
@@ -544,13 +662,12 @@ static void *comp_main(void *arg)
   luna_overlay_bind_host_thread();
   fprintf(stderr, "[compositor] running (window owned by its own thread)\n");
 
-  bool have_frame = false;
   uint64_t last_draw = 0;
   while (atomic_load(&g_active)) {
     /* How long the picture may stay as it is: the boot card and the input
      * method's caret animate; a static screen needs nothing until the guest
      * or the UI changes it. */
-    const bool boot = luna_boot_active() && !have_frame && !luna_overlay_guest_window_up();
+    const bool boot = luna_boot_active() && g_shown == FRAME_EMPTY && !luna_overlay_guest_window_up();
     const bool ime = luna_ime_active();
     const bool image_sources = luna_overlay_has_image_sources();
     const bool overlay = luna_overlay_active() && luna_overlay_wants_frame();
@@ -559,7 +676,7 @@ static void *comp_main(void *arg)
                             : 1000000000ull;
 
     pthread_mutex_lock(&g_mu);
-    if (g_queued < 0 && !g_wake && !g_px_pending) {
+    if (g_queued == FRAME_EMPTY && !g_wake) {
       const uint64_t due = last_draw + period;
       const uint64_t t = now_ns();
       if (due > t) {
@@ -577,7 +694,7 @@ static void *comp_main(void *arg)
     }
     /* The safety wake is not itself damage. Keep the last scanout when no
      * producer, overlay animation or remote viewer needs a new frame. */
-    if (!g_wake && g_queued < 0 && !g_px_pending && !boot && !ime &&
+    if (!g_wake && g_queued == FRAME_EMPTY && !boot && !ime &&
         !overlay && !image_sources &&
         !luna_qfkey_wants_frame()) {
       pthread_mutex_unlock(&g_mu);
@@ -586,74 +703,36 @@ static void *comp_main(void *arg)
     }
     g_wake = false;
     int take = g_queued;
-    EGLSync ready = EGL_NO_SYNC;
+    struct pixel_buffer *idle = NULL;
+    EGLSync ready = g_ready_fence;
     EGLImage take_img = EGL_NO_IMAGE;
-    int prev_shown = g_shown;
-    if (take >= 0) {
-      /* Retire the old shown slot before publishing a different one.
-       * All draws sampling the old slot were submitted on this context
-       * in earlier iterations. The producer may immediately reuse it
-       * after g_shown changes, so its release fence must already exist. */
-      if (prev_shown >= 0 && prev_shown != take) {
-        EGLSync done = eglCreateSync(g_dpy, EGL_SYNC_FENCE, NULL);
-        glFlush();
-        if (g_release_fence[prev_shown] != EGL_NO_SYNC)
-          eglDestroySync(g_dpy, g_release_fence[prev_shown]);
-        g_release_fence[prev_shown] = done;
+    if (take != FRAME_EMPTY) {
+      take_img = take_frame();
+      if (take >= 0) {
+        idle = g_px_buf;
+        g_px_buf = NULL;
       }
-      ready = g_ready_fence[take];
-      take_img = g_slot_img[take];
-      g_ready_fence[take] = EGL_NO_SYNC;
-      g_queued = -1;
-      g_shown = take;
       pthread_cond_signal(&g_cv_guest);
     }
     const int shown = g_shown;
-    if (g_px_pending) {
-      /* Uploaded under the lock: the buffer is the submitter's to refill
-       * as soon as it is released. */
-      upload_pixels();
-      g_px_pending = false;
-      g_px_shown = true;
-      have_frame = true;
-      pthread_cond_signal(&g_cv_guest);
-    } else if (take >= 0) {
-      g_px_shown = false;
-    }
+    unsigned discard = g_drop_imports;
+    g_drop_imports = 0;
     pthread_mutex_unlock(&g_mu);
 
+    if (discard) detach_imports(discard);
     if (take >= 0) {
+      if (idle) free(idle);
       if (ready != EGL_NO_SYNC) {
         eglWaitSync(g_dpy, ready, 0);
         eglDestroySync(g_dpy, ready);
       }
-      if (take_img != g_comp_img[take]) {
-        glBindTexture(GL_TEXTURE_2D, g_comp_tex[take]);
-        p_glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, (GLeglImageOES)take_img);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        g_comp_img[take] = take_img;
+      if (take_img) import_image(take, take_img);
+      if (g_px_tex) {
+        glDeleteTextures(1, &g_px_tex);
+        g_px_tex = 0;
+        g_px_uploaded = (struct pixel_layout){0};
       }
-      have_frame = true;
     }
-    /* Images a resize or an evicted context left behind, once none of
-     * this side's slots is bound to them. */
-    pthread_mutex_lock(&g_mu);
-    for (int i = 0; i < g_nretired; ) {
-      bool bound = false;
-      for (int k = 0; k < SLOTS; ++k)
-        bound |= g_comp_img[k] == g_retired[i] || g_slot_img[k] == g_retired[i];
-      if (bound) {
-        ++i;
-        continue;
-      }
-      eglDestroyImage(g_dpy, g_retired[i]);
-      g_retired[i] = g_retired[--g_nretired];
-    }
-    pthread_mutex_unlock(&g_mu);
-
     EGLint w = 0, h = 0;
     eglQuerySurface(g_dpy, g_win, EGL_WIDTH, &w);
     eglQuerySurface(g_dpy, g_win, EGL_HEIGHT, &h);
@@ -662,15 +741,17 @@ static void *comp_main(void *arg)
       continue;
     }
 
-    reset_state(w, h);
-    glClearColor(0.f, 0.f, 0.f, 1.f);
-    glClear(GL_COLOR_BUFFER_BIT);
-    if (have_frame && g_px_shown)
+    reset_state();
+    if (shown == FRAME_PIXELS)
       draw_texture(g_px_tex, g_px_uploaded.w, g_px_uploaded.h, w, h, g_px_uploaded.top_first);
-    else if (have_frame && shown >= 0)
-      draw_texture(g_comp_tex[shown], g_frame_w[shown], g_frame_h[shown], w, h, g_top_first[shown]);
+    else if (shown >= 0)
+      draw_texture(g_comp_tex[shown], g_slots[shown].w, g_slots[shown].h, w, h, g_slots[shown].top_first);
+    else {
+      glViewport(0, 0, w, h);
+      clear_background();
+    }
 
-    const bool draw_boot=luna_boot_active() && !have_frame && !luna_overlay_guest_window_up();
+    const bool draw_boot=luna_boot_active() && g_shown == FRAME_EMPTY && !luna_overlay_guest_window_up();
     if (!luna_overlay_present_checked(w,h,draw_boot)) {
       /* The front buffer is still the last complete frame. Font shaping
        * can hold the overlay lock while the guest builds a new document;
@@ -697,11 +778,13 @@ void luna_comp_stop(void)
   g_wake = true;
   free(g_px_buf);
   g_px_buf = NULL;
-  g_px_cap = 0;
-  g_px_pending = false;
+  EGLSync stale = g_ready_fence;
+  g_ready_fence = EGL_NO_SYNC;
+  g_queued = FRAME_EMPTY;
   pthread_cond_broadcast(&g_cv_comp);
   pthread_cond_broadcast(&g_cv_guest);
   pthread_mutex_unlock(&g_mu);
+  if (stale != EGL_NO_SYNC) eglDestroySync(g_dpy, stale);
   pthread_join(g_thread, NULL);
   g_thread_started = false;
   luna_overlay_set_hosted(false);

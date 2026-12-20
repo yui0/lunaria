@@ -2526,36 +2526,6 @@ static int android_system_bin(const char *root)
     return apk_error("cannot link %s: %s", file, strerror(errno));
   return 0;
 }
-/* The platform libraries every NDK app may link against.  A device always has
- * all of them in /system/lib64 (and /system/lib), and a process that checks its
- * environment looks for each by name.  Where the runtime has a real image of one
- * (bionic's libc text, libm) the file is that image; the others are served by the
- * host, so the file is a well-formed shared object with nothing in it. */
-/* Make dst a regular file with src's bytes.  A guest that resolves /system/lib64/libc.so
- * (realpath, readlink) must not be shown a host path, and the path /proc/self/maps names for
- * the library has to be the file it just opened, so the image is copied, not linked.
- * An identical copy already in place is left alone. */
-static int copy_system_image(const char *src, const char *dst)
-{
-  luna_file_info a, b;
-  if (luna_file_infoat(LUNA_AT_FDCWD, src, &a, 0)) return -1;
-  if (!luna_file_infoat(LUNA_AT_FDCWD, dst, &b, 0) && b.inode == a.inode && b.device == a.device) return 0;
-  if (!luna_file_infoat(LUNA_AT_FDCWD, dst, &b, LUNA_AT_NOFOLLOW)) {
-    if (luna_file_unlinkat(LUNA_AT_FDCWD, dst, 0)) return -1;   /* a private copy from an earlier launch */
-  }
-  /* The platform images never change: share one file (hard link, or the layer's symlink on exFAT/FAT)
-   * rather than a copy per guest process. */
-  if (!luna_file_link(src, dst) || !luna_symlink_create(src, dst)) return 0;
-  FILE *in = luna_file_fopen(src, "rb"), *out = in ? luna_file_fopen(dst, "wb") : NULL;
-  bool ok = in && out;
-  char buf[65536];
-  size_t n;
-  while (ok && (n = fread(buf, 1, sizeof buf, in)) > 0) ok = fwrite(buf, 1, n, out) == n;
-  if (in) fclose(in);
-  if (out && fclose(out)) ok = false;
-  if (!ok) luna_file_unlinkat(LUNA_AT_FDCWD, dst, 0);
-  return ok ? 0 : -1;
-}
 /* Copy <sys>/android/apex/<module>/<subdir>/ recursively into the device's
  * /apex/<module>/<subdir>/.  Returns 0 when copied, 1 when there is no such image, -1 on error. */
 static int install_android_apex_dir(const char *from, const char *to)
@@ -2650,9 +2620,6 @@ static int android_system_libs(const char *root)
       } else
       /* The 64-bit images are the ones the runtime has. */
       if (have_image) {
-        /* A link from an earlier launch has to go before the copy is written. */
-        if (!luna_file_infoat(LUNA_AT_FDCWD, dst, &info, LUNA_AT_NOFOLLOW) && (info.mode & 0170000) == 0120000 &&
-            luna_file_unlinkat(LUNA_AT_FDCWD, dst, 0)) return -1;
         if (copy_system_image(src, dst))
           return apk_error("cannot install system library %s: %s", dst, strerror(errno));
       } else if (write_elf_stub(dst, d == 0, true)) {
@@ -2818,6 +2785,21 @@ static int copy_file(const char *source, const char *target)
     extraction_report(&progress, true);
   }
   return r;
+}
+/* System images are regular files. A symlink to the host image would expose
+ * the host namespace through lstat/readlink and break guest path resolution. */
+static int copy_system_image(const char *src, const char *dst)
+{
+  luna_file_info a, b;
+  if (luna_file_infoat(LUNA_AT_FDCWD, src, &a, 0)) return -1;
+  if (!luna_file_infoat(LUNA_AT_FDCWD, dst, &b, LUNA_AT_NOFOLLOW)) {
+    if ((b.mode & 0170000) == 0100000 && b.size == a.size &&
+        b.modified.seconds == a.modified.seconds &&
+        b.modified.nanoseconds == a.modified.nanoseconds) return 0;
+    if (luna_file_unlinkat(LUNA_AT_FDCWD, dst, 0)) return -1;
+  } else if (errno != ENOENT) return -1;
+  if (!luna_file_link(src, dst)) return 0;
+  return copy_file(src, dst);
 }
 static int materialize(const char *source, const char *target)
 {

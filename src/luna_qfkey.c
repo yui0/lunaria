@@ -19,6 +19,7 @@
 #include <time.h>
 #include <pthread.h>
 #include <GLES3/gl3.h>
+#include <GLES2/gl2ext.h>
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -26,7 +27,6 @@
 #else
 #include <errno.h>
 #include <fcntl.h>
-#include <pthread.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -87,53 +87,70 @@ static void unsubscribe(void)
   atomic_store(&g_hdr->subscribed, 0);
 }
 
+/* Both publishers write directly into the inactive shared-memory plane. */
+static void read_top_down(uint8_t *dst, int w, int h, bool reverse_pack)
+{
+  if (reverse_pack) {
+    GLint reverse;
+    glGetIntegerv(GL_PACK_REVERSE_ROW_ORDER_ANGLE, &reverse);
+    if (!reverse) glPixelStorei(GL_PACK_REVERSE_ROW_ORDER_ANGLE, GL_TRUE);
+    glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, dst);
+    if (!reverse) glPixelStorei(GL_PACK_REVERSE_ROW_ORDER_ANGLE, GL_FALSE);
+    return;
+  }
+
+  glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, dst);
+  const size_t row = (size_t)w * 4;
+  /* Fixed-size copies let the compiler swap unaligned blocks in registers. */
+  for (int y = 0; y < h / 2; ++y) {
+    uint8_t *top = dst + y * row, *bottom = dst + (h - 1 - y) * row;
+    size_t x = 0;
+    for (; x + 32 <= row; x += 32) {
+      uint8_t tmp[32];
+      memcpy(tmp, top + x, sizeof tmp);
+      memcpy(top + x, bottom + x, sizeof tmp);
+      memcpy(bottom + x, tmp, sizeof tmp);
+    }
+    for (; x < row; ++x) {
+      uint8_t tmp = top[x];
+      top[x] = bottom[x];
+      bottom[x] = tmp;
+    }
+  }
+}
+
 static void capture_gl(uint8_t *dst, int w, int h)
 {
   int major = 0;
   const char *version = (const char *)glGetString(GL_VERSION);
   if (version) (void)sscanf(version, "OpenGL ES %d", &major);
-  GLint alignment = 4, framebuffer = 0, pack_buffer = 0, row_length = 0, skip_rows = 0, skip_pixels = 0, read_buffer = GL_BACK;
-  glGetIntegerv(GL_PACK_ALIGNMENT, &alignment);
-  glPixelStorei(GL_PACK_ALIGNMENT, 4);
+  const GLenum pack[] = {GL_PACK_ALIGNMENT, GL_PACK_ROW_LENGTH, GL_PACK_SKIP_ROWS, GL_PACK_SKIP_PIXELS};
+  GLint saved[4], framebuffer = 0, pack_buffer = 0, read_buffer = GL_BACK;
+  const int n = major >= 3 ? 4 : 1;
+  for (int i = 0; i < n; ++i) {
+    glGetIntegerv(pack[i], &saved[i]);
+    /* RGBA8 rows are already aligned for pack alignments 1, 2 and 4. */
+    if (!i && (saved[i] <= 4 || !(w & 1))) saved[i] = 0;
+    if (saved[i]) glPixelStorei(pack[i], i ? 0 : 4);
+  }
+  GLenum target = major >= 3 ? GL_READ_FRAMEBUFFER : GL_FRAMEBUFFER;
+  if (major >= 2) {
+    glGetIntegerv(major >= 3 ? GL_READ_FRAMEBUFFER_BINDING : GL_FRAMEBUFFER_BINDING, &framebuffer);
+    if (framebuffer) glBindFramebuffer(target, 0);
+  }
   if (major >= 3) {
-    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &framebuffer);
     glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &pack_buffer);
-    glGetIntegerv(GL_PACK_ROW_LENGTH, &row_length);
-    glGetIntegerv(GL_PACK_SKIP_ROWS, &skip_rows);
-    glGetIntegerv(GL_PACK_SKIP_PIXELS, &skip_pixels);
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
     glGetIntegerv(GL_READ_BUFFER, &read_buffer);
-    glReadBuffer(GL_BACK);
-    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
-    glPixelStorei(GL_PACK_ROW_LENGTH, 0);
-    glPixelStorei(GL_PACK_SKIP_ROWS, 0);
-    glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
-  } else if (major >= 2) {
-    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &framebuffer);
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    if (pack_buffer) glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    if (read_buffer != GL_BACK) glReadBuffer(GL_BACK);
   }
-  /* Keep the bottom-up readback in cache and copy straight to the back plane. */
-  static uint8_t strip[256 * 1024];
-  const size_t row = (size_t)w * 4;
-  const int rows = (int)(sizeof strip / row);
-  while (h > 0) {
-    int n = h < rows ? h : rows;
-    h -= n;
-    glReadPixels(0, h, w, n, GL_RGBA, GL_UNSIGNED_BYTE, strip);
-    while (n > 0) {
-      memcpy(dst, strip + (size_t)--n * row, row);
-      dst += row;
-    }
-  }
-  glPixelStorei(GL_PACK_ALIGNMENT, alignment);
-  if (major >= 3) {
-    glPixelStorei(GL_PACK_ROW_LENGTH, row_length);
-    glPixelStorei(GL_PACK_SKIP_ROWS, skip_rows);
-    glPixelStorei(GL_PACK_SKIP_PIXELS, skip_pixels);
-    glBindBuffer(GL_PIXEL_PACK_BUFFER, (GLuint)pack_buffer);
-    glReadBuffer((GLenum)read_buffer);
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)framebuffer);
-  } else if (major >= 2) glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)framebuffer);
+  const char *extensions = (const char *)glGetString(GL_EXTENSIONS);
+  read_top_down(dst, w, h, extensions && strstr(extensions, "GL_ANGLE_pack_reverse_row_order"));
+  if (read_buffer != GL_BACK) glReadBuffer((GLenum)read_buffer);
+  if (pack_buffer) glBindBuffer(GL_PIXEL_PACK_BUFFER, (GLuint)pack_buffer);
+  if (framebuffer) glBindFramebuffer(target, (GLuint)framebuffer);
+  for (int i = 0; i < n; ++i)
+    if (saved[i]) glPixelStorei(pack[i], saved[i]);
 }
 
 /* ---- platform layer ------------------------------------------------------
@@ -681,6 +698,7 @@ static void *connector(void *arg)
 
 void luna_qfkey_start(const char *title, int width, int height)
 {
+  if (atomic_load_explicit(&g_started, memory_order_relaxed)) return;
   const char *e = getenv("LUNARIA_QFKEY");
   if (e && (!strcmp(e, "off") || !strcmp(e, "0"))) return;
   int expected = 0;

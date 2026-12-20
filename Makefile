@@ -1046,7 +1046,7 @@ HOST_ELF_REGRESSION = $(if $(filter Darwin,$(LUNA_OS_NAME)),,host-elf-test)
 test-host:
 	$(MAKE) message-pattern-test
 	$(MAKE) app-sdk-test
-	$(MAKE) apk-launcher-test unity-reflection-test host-memory-test host-file-test host-socket-test host-timer-test host-pattern-test des-cbc-test utf16-compare-test csv-field-test scan-bytes-test $(HOST_ELF_REGRESSION) elf-needed-test svc-history-test run-queue-test deadline-heap-test heap-core-test pixels-test charset-test unicode-test regex-test dex-reader-test dvm-test pcm-queue-test $(if $(filter Linux,$(LUNA_OS_NAME)),ios-mixer-test ios-layout-test ios-msl-test) webview-cdp-test file-read-cache-test
+	$(MAKE) apk-launcher-test gl-texture-bindings-test unity-reflection-test host-memory-test host-file-test host-socket-test host-timer-test host-pattern-test des-cbc-test utf16-compare-test csv-field-test scan-bytes-test $(HOST_ELF_REGRESSION) elf-needed-test svc-history-test run-queue-test deadline-heap-test heap-core-test pixels-test charset-test unicode-test regex-test dex-reader-test dvm-test pcm-queue-test $(if $(filter Linux,$(LUNA_OS_NAME)),ios-mixer-test ios-layout-test ios-msl-test) webview-cdp-test file-read-cache-test
 
 test-sync:
 	@set -e; for target in sleep-test futex-test mutex-test mutex-wake-test cond-timeout-test timerfd-test guest-signal-test thread-start-test lock-test gil-test sched-test sched-fair-test primary-mutex-test icache-sync-test atfork-test; do \
@@ -1363,6 +1363,11 @@ test/libglversiontest.so: test/gl_version_test.c
 
 test/test_gl_host_identity: test/gl_host_identity.c
 	$(CC) -std=c11 -O2 -Wall -Wextra $< -lEGL -lGLESv2 -o $@
+
+.PHONY: gl-texture-bindings-test
+gl-texture-bindings-test: test/gl_texture_bindings_test.c src/luna_util.h | $(BUILD_DIR)
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -Isrc $< -o $(BUILD_DIR)/gl_texture_bindings_test
+	$(BUILD_DIR)/gl_texture_bindings_test
 
 .PHONY: gl-version-test
 .PHONY: gl-fragment-output-test
@@ -2531,6 +2536,11 @@ $(LUNARIA_BIN): $(DYNARMIC_LIBS)
 dynarmic-build: $(DYNARMIC_LIB)
 
 .PHONY: keymap-test
+.PHONY: qfkey-capture-test
+qfkey-capture-test: test/qfkey_capture_test.c src/luna_qfkey.c src/luna_qfkey.h src/arm_exec.h | $(BUILD_DIR)
+	$(CC) -std=c11 $(OPTFLAGS) -D_GNU_SOURCE -ffunction-sections -fdata-sections -Isrc $< $(UNITY_TEST_GC) -lEGL -lGLESv2 -lpthread -o $(BUILD_DIR)/qfkey_capture_test
+	EGL_PLATFORM=surfaceless $(BUILD_DIR)/qfkey_capture_test
+
 $(BUILD_DIR)/test_qfkey_input: test/qfkey_input_test.c src/luna_qfkey.c src/luna_qfkey.h src/arm_exec.h | $(BUILD_DIR)
 	$(CC) -std=c11 $(OPTFLAGS) -D_GNU_SOURCE -Isrc test/qfkey_input_test.c src/luna_qfkey.c -lpthread -lm $(HOST_GL_LIBS) -o $@
 .PHONY: qfkey-input-test
@@ -2677,6 +2687,11 @@ keymap-smoke-test: lunaria test/libkeymapguest.so test/libkeymapndk.so
 
 
 ifeq ($(LUNA_OS_NAME),Linux)
+.PHONY: ios-gles-dispatch-test
+ios-gles-dispatch-test: test/ios_gles_dispatch_test.c src/ios_gles.c src/ios_host.h src/ios_gles_table.h src/luna_boot.h | $(BUILD_DIR)
+	$(CC) -std=c11 $(OPTFLAGS) -ffunction-sections -fdata-sections -Isrc $< $(UNITY_TEST_GC) -lEGL -lGLESv2 -lz -o $(BUILD_DIR)/ios_gles_dispatch_test
+	EGL_PLATFORM=surfaceless $(BUILD_DIR)/ios_gles_dispatch_test
+
 .PHONY: ios-format-test
 ios-format-test: test/ios_format_test.c src/ios_host.c src/ios_host.h src/ios_objc.h src/lunaria_os.h | $(BUILD_DIR)
 	$(CC) -std=c11 $(OPTFLAGS) -ffunction-sections -fdata-sections -Isrc $< $(UNITY_TEST_GC) -lm -o $(BUILD_DIR)/ios_format_test
@@ -2703,6 +2718,11 @@ ios-msl-test: test/ios_msl_test.c src/ios_metal_gl.c src/ios_metal.h src/luna_bo
 ios-pvrtc-test: test/ios_pvrtc_test.c src/ios_metal.h | $(BUILD_DIR)
 	$(CC) -std=c11 $(OPTFLAGS) -Isrc $< -lm -o $(BUILD_DIR)/ios_pvrtc_test
 	$(BUILD_DIR)/ios_pvrtc_test
+
+.PHONY: ios-vertex-test
+ios-vertex-test: test/ios_vertex_test.c src/ios_gles1.c src/ios_host.h src/ios_metal.h src/ios_objc.h | $(BUILD_DIR)
+	$(CC) -std=c11 $(OPTFLAGS) -ffunction-sections -fdata-sections -Isrc $< $(UNITY_TEST_GC) -lEGL -lGLESv2 -lm -o $(BUILD_DIR)/ios_vertex_test
+	EGL_PLATFORM=surfaceless $(BUILD_DIR)/ios_vertex_test
 
 .PHONY: ios-texture-test
 ios-texture-test: test/ios_texture_test.c src/ios_metal_gl.c src/ios_metal.h src/luna_boot.h src/lunaria_os.h | $(BUILD_DIR)

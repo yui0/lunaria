@@ -125,11 +125,44 @@ struct ios_metal_pass {
 };
 #define IOS_METAL_PASS_WORDS (sizeof(struct ios_metal_pass) / 8)
 
-#ifdef IOS_PVRTC_DECODE
+#ifdef IOS_GL_HELPERS
 #include <GLES3/gl3.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
+
+/* Fixed-size loads support unaligned indices. GCC's default -O2 cost
+ * model skips vectorization when a scalar tail is needed. */
+#if defined(__GNUC__) && !defined(__clang__) && defined(__OPTIMIZE__)
+__attribute__((optimize("O3")))
+#endif
+static inline bool ios_index_bounds(const uint8_t *data, uint32_t count, unsigned width,
+                                    uint32_t *first, uint32_t *last)
+{
+    uint32_t low = UINT32_MAX, high = 0;
+#define SCAN(type) do { \
+        type lo = (type)-1, hi = 0; \
+        for (uint32_t i = 0; i < count; ++i) { \
+            type v; \
+            memcpy(&v, data, sizeof v); \
+            data += sizeof v; \
+            if (v < lo) lo = v; \
+            if (v > hi) hi = v; \
+        } \
+        low = lo; high = hi; \
+    } while (0)
+    switch (width) {
+    case 1: SCAN(uint8_t); break;
+    case 2: SCAN(uint16_t); break;
+    case 4: SCAN(uint32_t); break;
+    default: return false;
+    }
+#undef SCAN
+    *first = low;
+    *last = high;
+    return count != 0;
+}
 
 /* PVRTC1 2/4 bits per pixel to RGB or RGBA. Each 8-byte block holds 32 bits of modulation
  * and two 16-bit colours A and B. A and B are low resolution images with one sample per block, centred
@@ -198,7 +231,6 @@ static inline unsigned pvrtc_modulation(const struct pvrtc_block *b, unsigned wi
 /* Both interpolation and 2bpp modulation use only the two block rows
  * bracketing this scanline. Even and odd rows alternate, also at the wrap. */
 struct pvrtc_column {
-    unsigned x_offset;
     struct pvrtc_block row[2];
 };
 
@@ -231,9 +263,9 @@ static inline uint64_t pvrtc_color(const uint8_t c[4])
     return c[0] | (uint64_t)c[1] << 16 | (uint64_t)c[2] << 32 | (uint64_t)c[3] << 49;
 }
 
-static inline uint64_t pvrtc_interpolate(uint64_t a, uint64_t b, unsigned width, unsigned fx)
+static inline uint64_t pvrtc_expand(uint64_t sum, unsigned width)
 {
-    uint64_t n = (a * (width - fx) + b * fx) >> (width == 8 ? 2 : 1);
+    uint64_t n = sum >> (width == 8 ? 2 : 1);
     /* Expand RGB from five bits and alpha from four after interpolation. */
     const uint64_t lanes = 0x00ff00ff00ff00ffULL;
     const uint64_t rgb_low = 0x0000000700070007ULL, alpha_low = 0x000f000000000000ULL;
@@ -243,7 +275,7 @@ static inline uint64_t pvrtc_interpolate(uint64_t a, uint64_t b, unsigned width,
 struct pvrtc_decoder {
     const uint8_t *data;
     struct pvrtc_column *columns;
-    unsigned w, nx, ny, limit, loaded[2];
+    unsigned w, nx, ny, limit, x_mask, loaded[2];
 };
 
 static bool pvrtc_init(struct pvrtc_decoder *d, const uint8_t *data, unsigned w, unsigned h, unsigned width, size_t extra)
@@ -258,9 +290,7 @@ static bool pvrtc_init(struct pvrtc_decoder *d, const uint8_t *data, unsigned w,
     if (d->nx > (SIZE_MAX - extra) / sizeof *d->columns) return false;
     d->columns = malloc(d->nx * sizeof *d->columns + extra);
     if (!d->columns) return false;
-    /* Morton order interleaves disjoint x and y bits. */
-    for (unsigned x = 0; x < d->nx; ++x)
-        d->columns[x].x_offset = pvrtc_axis(x, d->limit, 2);
+    d->x_mask = pvrtc_axis(d->nx - 1, d->limit, 2);
     return true;
 }
 
@@ -286,8 +316,12 @@ pvrtc_rows(struct pvrtc_decoder *d, unsigned width, unsigned channels, int opaqu
             unsigned row = (top + i) & (ny - 1), slot = row & 1;
             if (d->loaded[slot] == row) continue;
             unsigned y_offset = pvrtc_axis(row, d->limit, 1);
-            for (unsigned x = 0; x < nx; ++x)
-                pvrtc_unpack(&columns[x].row[slot], d->data + 8ull * (y_offset | columns[x].x_offset), width);
+            /* Increment only the X bits of the interleaved Morton address. */
+            unsigned pos = 0;
+            for (unsigned x = 0; x < nx; ++x) {
+                pvrtc_unpack(&columns[x].row[slot], d->data + 8ull * (y_offset | pos), width);
+                pos = (pos - d->x_mask) & d->x_mask;
+            }
             d->loaded[slot] = row;
         }
         /* Start halfway through the wrapped pair. Each right endpoint
@@ -298,13 +332,17 @@ pvrtc_rows(struct pvrtc_decoder *d, unsigned width, unsigned channels, int opaqu
         for (unsigned col = 0; x < d->w; ++col) {
             uint64_t left[2] = {right[0], right[1]};
             pvrtc_vertical(&columns[col & (nx - 1)], top, fy, right);
-            for (; fx < width && x < d->w; ++fx, ++x) {
+            /* Advance the weighted sums one pixel at a time. Unsigned
+             * wraparound also handles decreasing colour components. */
+            uint64_t da = right[0] - left[0], db = right[1] - left[1];
+            uint64_t a = left[0] * width + da * fx, b = left[1] * width + db * fx;
+            for (; fx < width && x < d->w; ++fx, ++x, a += da, b += db) {
                 unsigned weight = pvrtc_weight(columns, nx, log_width, x, y);
                 bool transparent = weight == 12;
                 if (transparent) weight = 4;
-                uint64_t lo = pvrtc_interpolate(left[0], right[0], width, fx);
-                uint64_t hi = pvrtc_interpolate(left[1], right[1], width, fx);
-                uint64_t rgba = (lo * (8 - weight) + hi * weight) >> 3;
+                uint64_t lo = pvrtc_expand(a, width);
+                uint64_t hi = pvrtc_expand(b, width);
+                uint64_t rgba = ((lo << 3) + (hi - lo) * weight) >> 3;
                 out[0] = rgba;
                 out[1] = rgba >> 16;
                 out[2] = rgba >> 32;
@@ -326,9 +364,9 @@ static inline int ios_pvrtc_decode(const uint8_t *data, unsigned w, unsigned h, 
     return 1;
 }
 
-static inline size_t upload_rows(size_t pitch, size_t height)
+static inline size_t upload_rows(size_t pitch, size_t height, size_t budget)
 {
-    size_t rows = (256 * 1024) / pitch;
+    size_t rows = budget / pitch;
     if (!rows) return 1;
     if (height <= rows) return height;
     /* Balance the strips without increasing the number of GL calls. */
@@ -345,7 +383,7 @@ static inline bool pvrtc_upload(const uint8_t *data, unsigned w, unsigned h, uns
     if ((channels != 3 && channels != 4) || (width != 4 && width != 8) ||
         !w || !h || w > SIZE_MAX / channels) return false;
     size_t pitch = (size_t)w * channels;
-    unsigned rows = upload_rows(pitch, h);
+    unsigned rows = upload_rows(pitch, h, 128u << 10);
     if (!pvrtc_init(&d, data, w, h, width, rows * pitch)) return false;
     uint8_t *pixels = (uint8_t *)(d.columns + d.nx);
     for (unsigned y = 0; y < h; ) {
@@ -387,12 +425,13 @@ static inline void pvrtc_tex_image(GLenum target, GLint level, unsigned w, unsig
         pvrtc_send_level(&t, 0, h, NULL);
         return;
     }
-    GLint alignment;
+    GLint alignment = 1;
     glGetIntegerv(GL_UNPACK_ALIGNMENT, &alignment);
-    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    bool padded = ((size_t)w * (opaque ? 3 : 4)) % alignment != 0;
+    if (padded) glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
     pvrtc_upload(data, w, h, width, opaque ? 3 : 4, opaque, pvrtc_send_level, &t);
-    glPixelStorei(GL_UNPACK_ALIGNMENT, alignment);
+    if (padded) glPixelStorei(GL_UNPACK_ALIGNMENT, alignment);
 }
-#endif /* IOS_PVRTC_DECODE */
+#endif /* IOS_GL_HELPERS */
 
 #endif

@@ -73,7 +73,7 @@ static luna_overlay_menu_fn g_menu_fn;
 static bool g_menu_modal;
 static bool  g_doc_dirty;
 static char *g_changed_image_path;
-enum { OVERLAY_IMAGE_KEY_SIZE = 64 };
+enum { OVERLAY_IMAGE_KEY_SIZE = 64, OVERLAY_DIRTY_MAX = 4 };
 struct overlay_rect { int x0, y0, x1, y1; };
 struct overlay_image_update {
   struct overlay_image_update *next, *bucket_next;
@@ -81,7 +81,7 @@ struct overlay_image_update {
   unsigned char *rgba;
   struct overlay_image_store *store; /* Borrowed while queued, pinned during upload. */
   unsigned dirty_count; /* Zero means a full replacement or deletion. */
-  struct overlay_rect dirty[2];
+  struct overlay_rect dirty[OVERLAY_DIRTY_MAX];
   char key[];
 };
 static struct overlay_image_update *g_image_updates;
@@ -94,12 +94,19 @@ static double g_last_time;
  * windows that need it; ordinary View windows keep the direct paint path. */
 static bool g_surface_holes;
 static GLuint g_window_fbo, g_window_tex, g_window_program;
-static GLint g_window_sampler;
 static int g_window_w, g_window_h;
 
 static void overlay_window_objects_forget(void)
 {
   g_window_fbo = g_window_tex = g_window_program = 0;
+  g_window_w = g_window_h = 0;
+}
+
+static void overlay_release_window_buffer(void)
+{
+  if (g_window_fbo) glDeleteFramebuffers(1, &g_window_fbo);
+  if (g_window_tex) glDeleteTextures(1, &g_window_tex);
+  g_window_tex = g_window_fbo = 0;
   g_window_w = g_window_h = 0;
 }
 
@@ -112,26 +119,33 @@ static bool overlay_window_buffer(int w, int h)
                          "in vec2 uv; uniform sampler2D image; out vec4 color;"
                          "void main(){color=texture(image,uv);}", "Android window composite");
     if (!g_window_program) return false;
-    g_window_sampler = glGetUniformLocation(g_window_program, "image");
   }
-  if (!g_window_tex) glGenTextures(1, &g_window_tex);
   if (!g_window_fbo) glGenFramebuffers(1, &g_window_fbo);
+  glBindFramebuffer(GL_FRAMEBUFFER, g_window_fbo);
+  /* The attachment is private and stays complete until its storage changes. */
+  if (g_window_w == w && g_window_h == h) return true;
+
   glActiveTexture(GL_TEXTURE0);
-  glBindTexture(GL_TEXTURE_2D, g_window_tex);
-  if (g_window_w != w || g_window_h != h) {
+  if (!g_window_tex) {
+    glGenTextures(1, &g_window_tex);
+    glBindTexture(GL_TEXTURE_2D, g_window_tex);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA,
-                 GL_UNSIGNED_BYTE, NULL);
-    g_window_w = w;
-    g_window_h = h;
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                           GL_TEXTURE_2D, g_window_tex, 0);
+  } else {
+    glBindTexture(GL_TEXTURE_2D, g_window_tex);
   }
-  glBindFramebuffer(GL_FRAMEBUFFER, g_window_fbo);
-  glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
-                         GL_TEXTURE_2D, g_window_tex, 0);
-  return glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+  glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+  if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+    overlay_release_window_buffer();
+    return false;
+  }
+  g_window_w = w;
+  g_window_h = h;
+  return true;
 }
 
 static bool overlay_document_wrapper(const LunaElement *e)
@@ -212,7 +226,6 @@ static void overlay_render_windows(int w, int h)
     luna_use_program(g_window_program);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, g_window_tex);
-    glUniform1i(g_window_sampler, 0);
     luna_bind_vao(g_rect_vao);
     glDrawArrays(GL_TRIANGLES, 0, 6);
     luna_bind_vao(0);
@@ -266,25 +279,27 @@ static struct overlay_image_store **overlay_store_link(const char *key)
   return link;
 }
 
+static inline void overlay_argb_row(unsigned char *restrict dst, const uint32_t *src, size_t count)
+{
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+  luna_swap_rb(dst, (const uint8_t *)src, count);
+#else
+  for (size_t x = 0; x < count; ++x) {
+    uint32_t p = src[x];
+    *dst++ = (unsigned char)(p >> 16);
+    *dst++ = (unsigned char)(p >> 8);
+    *dst++ = (unsigned char)p;
+    *dst++ = (unsigned char)(p >> 24);
+  }
+#endif
+}
+
 static void overlay_convert_argb(unsigned char *restrict rgba,const uint32_t *pixels,int width,int height,
                                  int x0,int y0,int x1,int y1)
 {
-  for(int y=y0; y<y1; ++y) {
-    const uint32_t *src=pixels+(size_t)y*width;
-    unsigned char *row=rgba+4*(size_t)(height-1-y)*width;
-#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
-    luna_swap_rb(row + 4*(size_t)x0, (const uint8_t *)(src+x0), (size_t)(x1-x0));
-#else
-    for(int x=x0; x<x1; ++x) {
-      uint32_t p=src[x];
-      unsigned char *q=row+4*(size_t)x;
-      q[0]=(unsigned char)(p>>16);
-      q[1]=(unsigned char)(p>>8);
-      q[2]=(unsigned char)p;
-      q[3]=(unsigned char)(p>>24);
-    }
-#endif
-  }
+  for (int y = y0; y < y1; ++y)
+    overlay_argb_row(rgba + 4*((size_t)(height-1-y)*width+x0),
+                     pixels + (size_t)y*width+x0, (size_t)(x1-x0));
 }
 
 /* Caller holds g_doc_lock. Only queued images can still be overwritten. */
@@ -583,15 +598,31 @@ static void overlay_restore_images(void)
       if(!luna_has_texture(e->key)) (void)luna_update_texture_rgba(e->key,e->width,e->height,e->rgba);
 }
 
-/* Coordinates here are bottom-up. Reuse only the newest patch so an
- * overlapping edit never gets overwritten by an earlier one. */
+/* Only a full overwrite can move an older patch past overlapping edits.
+ * Bound the search so a long stream of distinct tiles stays linear. */
 static bool overlay_stage_patch(struct overlay_image_store *st, const uint32_t *pixels,
                                 int x0, int y0, int x1, int y1)
 {
   struct overlay_patch *p = st->last_patch;
+  struct overlay_patch *prev = p;
+  for (int i = 0; i < 8 && prev && prev->next != p; ++i) {
+    struct overlay_patch *tile = prev->next;
+    if (tile->x0 == x0 && tile->y0 == y0 && tile->x1 == x1 && tile->y1 == y1) {
+      prev->next = tile->next;
+      tile->next = p->next;
+      p->next = tile;
+      tile->total = p->total;
+      st->last_patch = p = tile;
+      break;
+    }
+    prev = tile;
+  }
   if (!p || x0 < p->x0 || y0 < p->y0 || x1 > p->x1 || y1 > p->y1) {
     size_t frame = (size_t)st->width * st->height * 4;
-    size_t used = p ? p->total : 0;
+    /* A growing repaint replaces the sole pending patch in full. */
+    bool replace = p && p->next == p && x0 <= p->x0 && y0 <= p->y0 &&
+                   x1 >= p->x1 && y1 >= p->y1;
+    size_t used = p && !replace ? p->total : 0;
     size_t bytes = (size_t)(x1 - x0) * (y1 - y0) * 4;
     /* Bound fragmented updates. Allow a small minimum for tiny textures. */
     size_t limit = frame < 4096 ? 4096 : frame;
@@ -607,8 +638,9 @@ static bool overlay_stage_patch(struct overlay_image_store *st, const uint32_t *
                            x0, st->height - y1, x1, st->height - y0);
       return true;
     }
-    struct overlay_patch *next = malloc(sizeof *next + bytes);
+    struct overlay_patch *next = realloc(replace ? p : NULL, sizeof *next + bytes);
     if (!next) return false;
+    if (replace) p = NULL;
     *next = (struct overlay_patch){p ? p->next : next, used + sizeof *next + bytes,
                                    x0, y0, x1, y1};
     if (p) p->next = next;
@@ -618,7 +650,7 @@ static bool overlay_stage_patch(struct overlay_image_store *st, const uint32_t *
   for (int y = y0; y < y1; ++y) {
     size_t offset = (y - p->y0) * stride + (x0 - p->x0);
     const uint32_t *src = pixels + (size_t)(st->height - 1 - y) * st->width + x0;
-    overlay_convert_argb(p->rgba + 4 * offset, src, x1 - x0, 1, 0, 0, x1 - x0, 1);
+    overlay_argb_row(p->rgba + 4 * offset, src, (size_t)(x1 - x0));
   }
   return true;
 }
@@ -637,28 +669,36 @@ static size_t overlay_area(struct overlay_rect r)
   return (size_t)(r.x1 - r.x0) * (r.y1 - r.y0);
 }
 
-/* Keep at most two uploads. Spend a second GL call only when it saves
- * more than 4 KiB of RGBA data. Further edits grow the cheaper region. */
+/* Merge the cheapest pair until another GL call saves enough pixels.
+ * Prefer one extra call over 4 KiB, and further calls over 16 KiB. */
 static void overlay_mark_dirty(struct overlay_image_update *u, struct overlay_rect r)
 {
+  unsigned n = u->dirty_count;
   struct overlay_rect *d = u->dirty;
-  struct overlay_rect a = overlay_bounds(d[0], r);
-  size_t growth = overlay_area(a) - overlay_area(d[0]);
-  if (u->dirty_count == 1) {
-    if (growth > overlay_area(r) + 1024) {
-      d[1] = r;
-      u->dirty_count = 2;
-    } else d[0] = a;
-    return;
+  for (unsigned i = 0; i < n; ++i)
+    if (r.x0 >= d[i].x0 && r.y0 >= d[i].y0 && r.x1 <= d[i].x1 && r.y1 <= d[i].y1) return;
+
+  /* The extra rectangle lives on the stack only while choosing a pair. */
+  struct overlay_rect pending[OVERLAY_DIRTY_MAX + 1];
+  memcpy(pending, d, n * sizeof *d);
+  pending[n++] = r;
+  while (n > 1) {
+    int64_t best = INT64_MAX;
+    unsigned a = 0, b = 1;
+    for (unsigned i = 0; i < n; ++i) {
+      for (unsigned j = i + 1; j < n; ++j) {
+        struct overlay_rect bounds = overlay_bounds(pending[i], pending[j]);
+        int64_t cost = (int64_t)overlay_area(bounds) - (int64_t)overlay_area(pending[i])
+                       - (int64_t)overlay_area(pending[j]);
+        if (cost < best) { best = cost; a = i; b = j; }
+      }
+    }
+    if (n <= OVERLAY_DIRTY_MAX && best > (n == 2 ? 1024 : 4096)) break;
+    pending[a] = overlay_bounds(pending[a], pending[b]);
+    pending[b] = pending[--n];
   }
-  struct overlay_rect b = overlay_bounds(d[1], r);
-  if (growth <= overlay_area(b) - overlay_area(d[1])) d[0] = a;
-  else d[1] = b;
-  struct overlay_rect both = overlay_bounds(d[0], d[1]);
-  if (overlay_area(both) <= overlay_area(d[0]) + overlay_area(d[1]) + 1024) {
-    d[0] = both;
-    u->dirty_count = 1;
-  }
+  memcpy(d, pending, n * sizeof *d);
+  u->dirty_count = n;
 }
 
 /* The picture under `key` changed only inside x0..x1, y0..y1 (rows from the top,
@@ -2137,6 +2177,7 @@ bound:
         luna_set_clear_before_paint(i, 1);
         g_surface_holes = true;
       }
+      if (!g_surface_holes && g_window_fbo) overlay_release_window_buffer();
       pthread_mutex_lock(&g_doc_lock);
       overlay_layer_release(base);
       overlay_layer_release(toast);
@@ -2391,8 +2432,7 @@ void luna_overlay_shutdown(void)
    * inside it is the race this lock exists for. */
   pthread_mutex_lock(&g_present_lock);
   if (g_ready) {
-    if (g_window_fbo) glDeleteFramebuffers(1, &g_window_fbo);
-    if (g_window_tex) glDeleteTextures(1, &g_window_tex);
+    overlay_release_window_buffer();
     if (g_window_program) glDeleteProgram(g_window_program);
     luna_shutdown();
   }

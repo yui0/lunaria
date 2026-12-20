@@ -240,7 +240,7 @@ struct host_slot {
         host_fn fn;
         passthrough_fn host;
     };
-    uint16_t next, next_handler;
+    uint16_t next, next_handler, registration_index;
     uint8_t kind, native_stub;
 };
 static struct host_slot slots[MAX_SYMBOLS];
@@ -274,6 +274,7 @@ static unsigned slot_add(const char *name, int native_stub)
     unsigned n = slot_count++;
     uint16_t *head = &slot_heads[symbol_bucket(name)];
     slots[n].name = name;
+    slots[n].registration_index = UINT16_MAX;
     slots[n].native_stub = native_stub;
     slots[n].next = *head;
     *head = n + 1;
@@ -3113,7 +3114,7 @@ static int is_data_symbol(const char *s)
 struct extra_symbol {
     const char *name;
     host_fn fn;
-    uint32_t next;
+    uint32_t next, registration_index;
 };
 static struct extra_symbol *extra;
 static size_t extra_count, extra_cap;
@@ -3134,7 +3135,7 @@ void ios_host_add_functions(const char *const *names, const void *fns, size_t co
     }
     for (size_t i = 0; i < count; ++i) {
         uint32_t *head = &extra_heads[symbol_bucket(names[i])];
-        extra[extra_count] = (struct extra_symbol){names[i], f[i], *head};
+        extra[extra_count] = (struct extra_symbol){names[i], f[i], *head, (uint32_t)i};
         *head = ++extra_count;
     }
 }
@@ -3495,7 +3496,11 @@ int ios_host_resolve(const char *name, ios_va *address)
         if (luna_streq(name, "___stderrp")) ios_wrp(resolved->address, file_cell(2));
         if (luna_streq(name, "___stack_chk_guard")) ios_wrp(resolved->address, 0xc0ffee00u);
     } else {
-        if (resolved->kind == SLOT_HANDLER) slot_bind_handler(n, fn);
+        if (resolved->kind == SLOT_HANDLER) {
+            if (entry && entry->fn == fn)
+                resolved->registration_index = entry->registration_index < UINT16_MAX ? entry->registration_index : UINT16_MAX;
+            slot_bind_handler(n, fn);
+        }
         resolved->address = slot_stub(n);
         if (!resolved->address) return 0;
     }
@@ -3570,11 +3575,14 @@ extern void arm_exec_a64_trap_set_vector(unsigned, uint64_t, uint64_t);
 uint64_t ios_fp_arg_bits(unsigned n) { return arm_exec_a64_trap_vector(n, 0); }
 /* The import (with its underscore) the running handler was entered through, for a handler that serves many. */
 const char *ios_host_stub_symbol(void) { return current_slot < slot_count ? slots[current_slot].name : ""; }
+unsigned ios_host_stub_index(void) { return current_slot < slot_count ? slots[current_slot].registration_index : UINT16_MAX; }
 int ios_host_svc64(uint64_t *x)
 {
     unsigned n = (unsigned)x[17];
     if (n >= slot_count || slots[n].kind == SLOT_DATA) return -1;
-    if (getenv("LUNARIA_TRACE_SLOTCALL")) fprintf(stderr, "[call] t%u %s lr=%#llx\n", (unsigned)me(), slots[n].name, (unsigned long long)x[30]);
+    static int trace = -1;
+    if (trace < 0) trace = getenv("LUNARIA_TRACE_SLOTCALL") != NULL;
+    if (trace) fprintf(stderr, "[call] t%u %s lr=%#llx\n", (unsigned)me(), slots[n].name, (unsigned long long)x[30]);
     if (slots[n].kind == SLOT_PASSTHROUGH) {
         x[0] = slots[n].host(x[0], x[1], x[2], x[3], x[4], x[5]);
         x[16] = x[30];

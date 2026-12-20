@@ -15,6 +15,9 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#if defined(__x86_64__) && defined(__GNUC__)
+#include <tmmintrin.h>
+#endif
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -233,7 +236,7 @@ int luna_play_active(void);
 void luna_record_last_path(char *out, size_t capacity);
 
 /* BGRA <-> RGBA. Source and destination may be identical or unaligned. */
-static inline void luna_swap_rb(uint8_t *dst, const uint8_t *src, size_t count)
+static inline void luna_swap_rb_generic(uint8_t *dst, const uint8_t *src, size_t count)
 {
 #if defined(__GNUC__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
     typedef uint32_t pixels4 __attribute__((vector_size(16)));
@@ -254,6 +257,33 @@ static inline void luna_swap_rb(uint8_t *dst, const uint8_t *src, size_t count)
         dst[4*i+2] = r;
         dst[4*i+3] = src[4*i+3];
     }
+}
+
+#if defined(__x86_64__) && defined(__GNUC__)
+__attribute__((target("ssse3")))
+static inline void luna_swap_rb_groups(uint8_t *dst, const uint8_t *src, size_t count)
+{
+    const __m128i rb = _mm_setr_epi8(2,1,0,3, 6,5,4,7, 10,9,8,11, 14,13,12,15);
+    while (count >= 4) {
+        __m128i v = _mm_loadu_si128((const __m128i_u *)src);
+        _mm_storeu_si128((__m128i_u *)dst, _mm_shuffle_epi8(v, rb));
+        src += 16;
+        dst += 16;
+        count -= 4;
+    }
+    luna_swap_rb_generic(dst, src, count);
+}
+#endif
+
+static inline void luna_swap_rb(uint8_t *dst, const uint8_t *src, size_t count)
+{
+#if defined(__x86_64__) && defined(__GNUC__)
+    if (count >= 4 && __builtin_cpu_supports("ssse3")) {
+        luna_swap_rb_groups(dst, src, count);
+        return;
+    }
+#endif
+    luna_swap_rb_generic(dst, src, count);
 }
 
 /* Framework windows and overlay */
@@ -576,6 +606,8 @@ bool luna_snapshot_save_window(const char *path, int w, int h);
  * Copies it into a free slot and queues it.  `swap_interval` is the guest's
  * eglSwapInterval. */
 void luna_comp_submit(int w, int h, int swap_interval);
+/* Copy the current ES2 framebuffer. False requests CPU readback. */
+bool luna_comp_submit_es2(int w, int h, int swap_interval);
 bool luna_comp_submit_framebuffer(int w, int h, int swap_interval, unsigned int framebuffer, bool top_first);
 
 /* A frame that is already in host memory: `w` x `h` pixels of four bytes,
@@ -655,7 +687,6 @@ static inline void android_pixels_rgba(uint8_t *out, const uint8_t *in,
 #endif
 
 #if defined(__x86_64__) && defined(__GNUC__)
-#include <tmmintrin.h>
 /* Pack four RGBA pixels per shuffle. The next group or the scalar tail
  * overwrites the four spare bytes, so leave at least two pixels. */
 __attribute__((target("ssse3")))

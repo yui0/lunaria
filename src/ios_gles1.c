@@ -35,7 +35,7 @@
 #include <EGL/egl.h>
 
 #include "ios_host.h"
-#define IOS_PVRTC_DECODE
+#define IOS_GL_HELPERS
 #include "ios_metal.h"
 #include "ios_objc.h"
 
@@ -76,7 +76,8 @@ typedef void (GL_APIENTRYP draw_base_fn)(GLenum, GLsizei, GLenum, const void *, 
 struct fixed_program {
     uint32_t key;
     GLuint id;
-    GLint plane, mv, fogParams, fogColor, mvp, t0, t1, color, psize, env0, env1, aref, s1;
+    uint64_t matrix_version;
+    GLint plane, mv, fogParams, fogColor, mvp, t0, t1, psize, env0, env1, aref, s1;
 };
 
 struct light {
@@ -84,6 +85,7 @@ struct light {
     float exponent, cutoff, attenuation[3];
 };
 static struct {
+    uint64_t matrix_version;
     float m[2][16][16];     /* Modelview and projection stacks. */
     float texture[3][16];    /* Units 0, 1 and scratch for higher units. */
     struct light lights[8];
@@ -105,7 +107,7 @@ static struct {
     float point_size;
     struct array vertex, colour, normal, texcoord[8];
     unsigned enabled_arrays;
-    int ready;
+    int ready, trace, solid;
     GLuint vao, vbo, ibo;
     draw_base_fn draw_base;
     struct fixed_program program[64];
@@ -114,8 +116,11 @@ static struct {
 
 static const float identity[16] = { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };
 
-static float *current_matrix(void)
+/* All matrix writes except PopMatrix go through this accessor. Pushing
+ * an identical matrix leaves the uniforms valid. */
+static float *edit_matrix(void)
 {
+    ++S.matrix_version;
     if (S.mode == 2) return S.texture[S.active_unit < 2 ? S.active_unit : 2];
     return S.m[S.mode][S.depth[S.mode]];
 }
@@ -124,6 +129,10 @@ static void init_state(void)
 {
     if (S.ready) return;
     S.ready = 1;
+    S.trace = getenv("LUNARIA_TRACE_GLES1") != NULL;
+    const char *solid = getenv("LUNARIA_GLES1_SOLID");
+    S.solid = solid ? atoi(solid) : 0;
+    S.matrix_version = 1;
     for (int i = 0; i < 2; i++) {
         memcpy(S.m[i][0], identity, sizeof identity);
         memcpy(S.texture[i], identity, sizeof identity);
@@ -180,9 +189,9 @@ static void f_MatrixMode(ios_reg *r)
     init_state();
     S.mode = r[0] == GL_PROJECTION ? 1 : r[0] == GL_TEXTURE ? 2 : 0;
 }
-static void f_LoadIdentity(ios_reg *r) { (void)r; init_state(); memcpy(current_matrix(), identity, sizeof identity); }
-static void f_LoadMatrixf(ios_reg *r) { init_state(); memcpy(current_matrix(), gp(r[0]), 64); }
-static void f_MultMatrixf(ios_reg *r) { init_state(); float *m = current_matrix(); mul4(m, m, gp(r[0])); }
+static void f_LoadIdentity(ios_reg *r) { (void)r; init_state(); memcpy(edit_matrix(), identity, sizeof identity); }
+static void f_LoadMatrixf(ios_reg *r) { init_state(); memcpy(edit_matrix(), gp(r[0]), 64); }
+static void f_MultMatrixf(ios_reg *r) { init_state(); float *m = edit_matrix(); mul4(m, m, gp(r[0])); }
 static void f_PushMatrix(ios_reg *r)
 {
     (void)r;
@@ -191,24 +200,30 @@ static void f_PushMatrix(ios_reg *r)
     memcpy(S.m[S.mode][S.depth[S.mode] + 1], S.m[S.mode][S.depth[S.mode]], 64);
     S.depth[S.mode]++;
 }
-static void f_PopMatrix(ios_reg *r) { (void)r; init_state(); if (S.mode != 2 && S.depth[S.mode] > 0) S.depth[S.mode]--; }
+static void f_PopMatrix(ios_reg *r)
+{
+    (void)r;
+    init_state();
+    if (S.mode == 2 || !S.depth[S.mode]) return;
+    --S.depth[S.mode];
+    ++S.matrix_version;
+}
 static void f_Translatef(ios_reg *r)
 {
     init_state();
-    float t[16];
-    memcpy(t, identity, 64);
-    t[12] = flt(r[0]); t[13] = flt(r[1]); t[14] = flt(r[2]);
-    float *m = current_matrix();
-    mul4(m, m, t);
+    float *m = edit_matrix();
+    const float x = flt(r[0]), y = flt(r[1]), z = flt(r[2]);
+    for (int i = 0; i < 4; ++i)
+        m[12+i] += m[i]*x + m[4+i]*y + m[8+i]*z;
 }
 static void f_Scalef(ios_reg *r)
 {
     init_state();
-    float t[16];
-    memcpy(t, identity, 64);
-    t[0] = flt(r[0]); t[5] = flt(r[1]); t[10] = flt(r[2]);
-    float *m = current_matrix();
-    mul4(m, m, t);
+    float *m = edit_matrix();
+    for (int c = 0; c < 3; ++c) {
+        float scale = flt(r[c]);
+        for (int i = 0; i < 4; ++i) m[4*c+i] *= scale;
+    }
 }
 static void f_Rotatef(ios_reg *r)
 {
@@ -222,7 +237,7 @@ static void f_Rotatef(ios_reg *r)
     t[4] = x * y * k - z * s; t[5] = y * y * k + c;     t[6] = z * y * k + x * s;
     t[8] = x * z * k + y * s; t[9] = y * z * k - x * s; t[10] = z * z * k + c;
     t[15] = 1;
-    float *m = current_matrix();
+    float *m = edit_matrix();
     mul4(m, m, t);
 }
 static void f_Orthof(ios_reg *r)         /* (l, r, b, t) then n, f on the stack */
@@ -233,7 +248,7 @@ static void f_Orthof(ios_reg *r)         /* (l, r, b, t) then n, f on the stack 
     float o[16] = { 0 };
     o[0] = 2 / (rr - l); o[5] = 2 / (t - b); o[10] = -2 / (f - n);
     o[12] = -(rr + l) / (rr - l); o[13] = -(t + b) / (t - b); o[14] = -(f + n) / (f - n); o[15] = 1;
-    float *m = current_matrix();
+    float *m = edit_matrix();
     mul4(m, m, o);
 }
 static void f_Frustumf(ios_reg *r)
@@ -245,7 +260,7 @@ static void f_Frustumf(ios_reg *r)
     o[0] = 2 * n / (rr - l); o[5] = 2 * n / (t - b);
     o[8] = (rr + l) / (rr - l); o[9] = (t + b) / (t - b); o[10] = -(f + n) / (f - n); o[11] = -1;
     o[14] = -2 * f * n / (f - n);
-    float *m = current_matrix();
+    float *m = edit_matrix();
     mul4(m, m, o);
 }
 
@@ -584,7 +599,7 @@ static void f_CompressedTexImage2D(ios_reg *r) { upload(r, "glCompressedTexImage
 static const char *vs_src =
     "#version 100\n"
     "attribute vec4 a_pos; attribute vec4 a_col; attribute vec4 a_uv0; attribute vec4 a_uv1;\n"
-    "uniform mat4 u_mv; uniform mat4 u_mvp; uniform mat4 u_t0; uniform mat4 u_t1; uniform vec4 u_color; uniform float u_psize;\n"
+    "uniform mat4 u_mv; uniform mat4 u_mvp; uniform mat4 u_t0; uniform mat4 u_t1; uniform float u_psize;\n"
     "varying lowp vec4 v_col; varying mediump vec3 v_uv0; varying mediump vec3 v_uv1;\n"
     "#if CLIP\nvarying highp vec4 v_eye;\n#endif\n"
     "#if FOG\nvarying mediump float v_depth;\n#endif\n"
@@ -592,7 +607,7 @@ static const char *vs_src =
     "#if CLIP\n v_eye = u_mv * a_pos;\n#endif\n"
     "#if FOG\n v_depth = abs((u_mv * a_pos).z);\n#endif\n"
     "  gl_Position = u_mvp * a_pos;\n"
-    "#ifdef COLOR_ARRAY\n  v_col = a_col;\n#else\n  v_col = u_color;\n#endif\n"
+    "  v_col = a_col;\n"
     "  v_uv0 = (u_t0 * a_uv0).xyw;\n"
     "  v_uv1 = (u_t1 * a_uv1).xyw;\n"
     "  gl_PointSize = u_psize;\n"
@@ -600,7 +615,7 @@ static const char *vs_src =
 
 static const char *fs_src =
     "#version 100\n"
-    "precision mediump float;\n#ifndef SOLID\n#define SOLID 0\n#endif\n"
+    "precision mediump float;\n"
     "varying lowp vec4 v_col; varying mediump vec3 v_uv0; varying mediump vec3 v_uv1;\n"
     "#if CLIP\nuniform highp vec4 u_plane[6];\n#endif\n"
     "uniform vec3 u_fogParams; uniform vec4 u_fogColor;\n"
@@ -652,21 +667,14 @@ static GLuint compile(GLenum type, const char *defines, const char *src)
     return s;
 }
 
-static const char *solid_define(void)
-{
-    static char buf[32];
-    snprintf(buf, sizeof buf, "#define SOLID %d\n", atoi(getenv("LUNARIA_GLES1_SOLID")));
-    return buf;
-}
-
-static const struct fixed_program *program_for(uint32_t key)
+static struct fixed_program *program_for(uint32_t key)
 {
     for (int i = 0; i < S.programs; i++)
         if (S.program[i].key == key) return &S.program[i];
     if (S.programs == 64) return NULL;
     char def[256];
-    snprintf(def, sizeof def, "%s%s#define TEX0 %u\n#define TEX1 %u\n#define ENV0 %u\n#define ENV1 %u\n#define ALPHA %u\n#define FOG %u\n#define CLIP %u\n",
-             getenv("LUNARIA_GLES1_SOLID") ? solid_define() : "", (key & 1) ? "#define COLOR_ARRAY\n" : "", (key >> 1) & 1, (key >> 2) & 1, (key >> 3) & 7, (key >> 6) & 7, (key >> 9) & 7, (key >> 12) & 3, (key >> 14) & 1);
+    snprintf(def, sizeof def, "#define SOLID %d\n#define TEX0 %u\n#define TEX1 %u\n#define ENV0 %u\n#define ENV1 %u\n#define ALPHA %u\n#define FOG %u\n#define CLIP %u\n",
+             S.solid, (key >> 1) & 1, (key >> 2) & 1, (key >> 3) & 7, (key >> 6) & 7, (key >> 9) & 7, (key >> 12) & 3, (key >> 14) & 1);
     GLuint p = glCreateProgram();
     GLuint vs = compile(GL_VERTEX_SHADER, def, vs_src), fs = compile(GL_FRAGMENT_SHADER, def, fs_src);
     glAttachShader(p, vs);
@@ -679,6 +687,8 @@ static const struct fixed_program *program_for(uint32_t key)
     GLint ok = 0;
     glGetProgramiv(p, GL_LINK_STATUS, &ok);
     if (!ok) fprintf(stderr, "[gles1] program link failed (key %#x)\n", key);
+    glDetachShader(p, vs);
+    glDetachShader(p, fs);
     glDeleteShader(vs);
     glDeleteShader(fs);
     if (!ok) {
@@ -691,7 +701,7 @@ static const struct fixed_program *program_for(uint32_t key)
         .key = key, .id = p,
 #define UNIFORM(name) .name = glGetUniformLocation(p, "u_" #name)
         UNIFORM(plane), UNIFORM(mv), UNIFORM(fogParams), UNIFORM(fogColor),
-        UNIFORM(mvp), UNIFORM(t0), UNIFORM(t1), UNIFORM(color), UNIFORM(psize),
+        UNIFORM(mvp), UNIFORM(t0), UNIFORM(t1), UNIFORM(psize),
         UNIFORM(env0), UNIFORM(env1), UNIFORM(aref), UNIFORM(s1)
 #undef UNIFORM
     };
@@ -709,11 +719,50 @@ static unsigned type_size(int type)
  * keeping independent arrays in aligned regions of the same streaming VBO. */
 struct vertex_range {
     size_t begin, end, offset;
+    unsigned attributes, alignment;
 };
+
+/* Ranges arrive in address order. Combine overlaps, then replace each
+ * client pointer with its byte offset in the streaming buffer. */
+static void stream_vertices(struct vertex_range *ranges, unsigned nr, size_t address[4])
+{
+    unsigned merged = 0;
+    for (unsigned j = 1; j < nr; ++j) {
+        struct vertex_range *r = &ranges[merged];
+        if (ranges[j].begin > r->end) {
+            ranges[++merged] = ranges[j];
+            continue;
+        }
+        if (ranges[j].end > r->end) r->end = ranges[j].end;
+        if (ranges[j].alignment > r->alignment) r->alignment = ranges[j].alignment;
+        r->attributes |= ranges[j].attributes;
+    }
+    nr = merged + 1;
+    size_t bytes = 0;
+    for (unsigned j = 0; j < nr; ++j) {
+        struct vertex_range *r = &ranges[j];
+        /* Preserve alignment without reading before a guest pointer. */
+        r->offset = bytes + ((r->begin - bytes) & (r->alignment - 1));
+        bytes = r->offset + (r->end - r->begin);
+        for (unsigned mask = r->attributes; mask; mask &= mask - 1) {
+            unsigned i = __builtin_ctz(mask);
+            address[i] = r->offset + (address[i] - r->begin);
+        }
+    }
+    glBindBuffer(GL_ARRAY_BUFFER, S.vbo);
+    if (nr == 1 && !ranges[0].offset) {
+        glBufferData(GL_ARRAY_BUFFER, bytes, gp(ranges[0].begin), GL_STREAM_DRAW);
+    } else {
+        glBufferData(GL_ARRAY_BUFFER, bytes, NULL, GL_STREAM_DRAW);
+        for (unsigned j = 0; j < nr; ++j)
+            glBufferSubData(GL_ARRAY_BUFFER, ranges[j].offset, ranges[j].end - ranges[j].begin,
+                            gp(ranges[j].begin));
+    }
+}
 
 static int bind_arrays(const struct array *arrays[4], uint32_t first, uint32_t count)
 {
-    struct vertex_range ranges[4], *source[4] = {0};
+    struct vertex_range ranges[4];
     size_t address[4];
     unsigned nr = 0, enabled = 0;
     for (unsigned i = 0; i < 4; ++i) {
@@ -721,39 +770,23 @@ static int bind_arrays(const struct array *arrays[4], uint32_t first, uint32_t c
         if (!a) continue;
         enabled |= 1u << i;
         if (a->size < 1 || a->size > 4 || a->stride < 0) return 0;
-        unsigned elem = (unsigned)a->size * type_size(a->type);
+        unsigned alignment = type_size(a->type);
+        unsigned elem = (unsigned)a->size * alignment;
         unsigned stride = a->stride ? (unsigned)a->stride : elem;
         size_t begin = a->pointer + (size_t)first * stride;
         address[i] = begin;
         if (a->buffer) continue;
         size_t end = begin + (size_t)(count - 1) * stride + elem;
         if (end > UINT64_C(0x100000000)) return 0;
-        unsigned j = 0;
-        /* Preserve the alignment of each attribute when rebasing. */
-        while (j < nr && (begin >= ranges[j].end || end <= ranges[j].begin ||
-                          (begin - ranges[j].begin) % 4)) ++j;
-        if (j == nr) ranges[nr++] = (struct vertex_range){begin, end, 0};
-        source[i] = &ranges[j];
-        if (begin < ranges[j].begin) ranges[j].begin = begin;
-        if (end > ranges[j].end) ranges[j].end = end;
-    }
-    if (nr) {
-        glBindBuffer(GL_ARRAY_BUFFER, S.vbo);
-        if (nr == 1) {
-            glBufferData(GL_ARRAY_BUFFER, ranges[0].end - ranges[0].begin,
-                         gp(ranges[0].begin), GL_STREAM_DRAW);
-        } else {
-            size_t bytes = 0;
-            for (unsigned j = 0; j < nr; ++j) {
-                ranges[j].offset = (bytes + 15) & ~(size_t)15;
-                bytes = ranges[j].offset + ranges[j].end - ranges[j].begin;
-            }
-            glBufferData(GL_ARRAY_BUFFER, bytes, NULL, GL_STREAM_DRAW);
-            for (unsigned j = 0; j < nr; ++j)
-                glBufferSubData(GL_ARRAY_BUFFER, ranges[j].offset, ranges[j].end - ranges[j].begin,
-                                gp(ranges[j].begin));
+        /* Insert by address so a later attribute can bridge two ranges. */
+        unsigned j = nr++;
+        while (j && begin < ranges[j-1].begin) {
+            ranges[j] = ranges[j-1];
+            --j;
         }
+        ranges[j] = (struct vertex_range){begin, end, 0, 1u << i, alignment};
     }
+    if (nr) stream_vertices(ranges, nr, address);
     GLuint bound = nr ? S.vbo : 0;
     for (GLuint i = 0; i < 4; ++i) {
         const struct array *a = arrays[i];
@@ -763,7 +796,6 @@ static int bind_arrays(const struct array *arrays[4], uint32_t first, uint32_t c
         }
         if (!a) continue;
         size_t offset = address[i];
-        if (source[i]) offset = source[i]->offset + address[i] - source[i]->begin;
         GLuint buffer = a->buffer ? a->buffer : S.vbo;
         if (bound != buffer) glBindBuffer(GL_ARRAY_BUFFER, buffer);
         bound = buffer;
@@ -774,37 +806,30 @@ static int bind_arrays(const struct array *arrays[4], uint32_t first, uint32_t c
     return 1;
 }
 
-/* Fixed-size loads support unaligned indices. GCC's default -O2 cost
- * model skips vectorization when a scalar tail is needed. */
-#if defined(__GNUC__) && !defined(__clang__) && defined(__OPTIMIZE__)
-__attribute__((optimize("O3")))
-#endif
 static int index_range(const uint8_t *data, uint32_t count, unsigned width,
                        uint32_t *first, uint32_t *span)
 {
-    uint32_t low = UINT32_MAX, high = 0;
-#define SCAN(type) do { \
-        type lo = (type)-1, hi = 0; \
-        for (uint32_t i = 0; i < count; ++i) { \
-            type v; \
-            memcpy(&v, data, sizeof v); \
-            data += sizeof v; \
-            if (v < lo) lo = v; \
-            if (v > hi) hi = v; \
-        } \
-        low = lo; high = hi; \
-    } while (0)
-    switch (width) {
-    case 1: SCAN(uint8_t); break;
-    case 2: SCAN(uint16_t); break;
-    case 4: SCAN(uint32_t); break;
-    default: return 0;
-    }
-#undef SCAN
+    uint32_t low, high;
+    if (!ios_index_bounds(data, count, width, &low, &high)) return 0;
     if (high == UINT32_MAX) return 0;
     *first = S.draw_base && low <= INT32_MAX ? low : 0;
     *span = high - *first + 1;
     return 1;
+}
+
+static void apply_matrices(struct fixed_program *program)
+{
+    if (program->matrix_version == S.matrix_version) return;
+    const float *mv = S.m[0][S.depth[0]];
+    float mvp[16];
+    mul4(mvp, S.m[1][S.depth[1]], mv);
+    glUniformMatrix4fv(program->mvp, 1, GL_FALSE, mvp);
+    if (program->mv >= 0) glUniformMatrix4fv(program->mv, 1, GL_FALSE, mv);
+    if (program->t0 >= 0) glUniformMatrix4fv(program->t0, 1, GL_FALSE, S.texture[0]);
+    if (program->t1 >= 0) glUniformMatrix4fv(program->t1, 1, GL_FALSE, S.texture[1]);
+    /* Samplers default to unit zero. Unit one only needs setting once. */
+    if (!program->matrix_version && program->s1 >= 0) glUniform1i(program->s1, 1);
+    program->matrix_version = S.matrix_version;
 }
 
 static void draw(GLenum mode, uint32_t first, uint32_t count, GLenum index_type, uint32_t indices, int indexed)
@@ -821,9 +846,12 @@ static void draw(GLenum mode, uint32_t first, uint32_t count, GLenum index_type,
     unsigned width = type_size(index_type);
     GLsizeiptr index_bytes = (GLsizeiptr)count * width;
     const void *client_indices = indexed && !old_ebuf ? gp(indices) : NULL;
-    int unit_on[2];
-    uint32_t key = S.colour.enabled | (uint32_t)alpha_code() << 9;
-    for (int u = 0; u < 2; u++) {
+    /* REPLACE discards all earlier inputs. Debug shaders can still
+     * display the original colour or unit zero directly. */
+    int unit_on[2] = {0};
+    int uses_color = 1;
+    uint32_t key = (uint32_t)alpha_code() << 9;
+    for (int u = 1; u >= 0; --u) {
         uint32_t id = bound_tex[u];
         unit_on[u] = S.tex_enabled[u] && id;
         if (!unit_on[u]) continue;
@@ -837,15 +865,19 @@ static void draw(GLenum mode, uint32_t first, uint32_t count, GLenum index_type,
             glActiveTexture((GLenum)active);
             mipmap_pending[id >> 3] &= (uint8_t)~(1u << (id & 7));
         }
+        if (!S.solid && S.env_mode[u] == GL_REPLACE_ENV) {
+            uses_color = 0;
+            break;
+        }
     }
     if (S.clip_mask) key |= 1u << 14;
     if (S.fog) key |= (S.fog_mode == GL_LINEAR ? 1u : S.fog_mode == GL_EXP ? 2u : 3u) << 12;
-    const struct fixed_program *program = program_for(key);
+    struct fixed_program *program = program_for(key);
     if (!program) return;
 
     const struct array *arrays[4] = {
         S.vertex.enabled ? &S.vertex : NULL,
-        S.colour.enabled ? &S.colour : NULL,
+        uses_color && S.colour.enabled ? &S.colour : NULL,
         unit_on[0] && S.texcoord[0].enabled ? &S.texcoord[0] : NULL,
         unit_on[1] && S.texcoord[1].enabled ? &S.texcoord[1] : NULL
     };
@@ -872,30 +904,22 @@ static void draw(GLenum mode, uint32_t first, uint32_t count, GLenum index_type,
     for (unsigned u = 0; u < 2; ++u)
         if (unit_on[u] && !arrays[2 + u]) glVertexAttrib4fv(2 + u, S.current_coord[u]);
 
-    float mvp[16];
-    mul4(mvp, S.m[1][S.depth[1]], S.m[0][S.depth[0]]);
+    apply_matrices(program);
     if (S.clip_mask) {
         float planes[6][4] = {{0}};
         for (unsigned i = 0; i < 6; i++)
             if (S.clip_mask & (1u << i)) memcpy(planes[i], S.clip_plane[i], sizeof planes[i]);
         glUniform4fv(program->plane, 6, planes[0]);
     }
-    if (S.fog || S.clip_mask)
-        glUniformMatrix4fv(program->mv, 1, GL_FALSE, S.m[0][S.depth[0]]);
     if (S.fog) {
         glUniform3f(program->fogParams, S.fog_density, S.fog_start, S.fog_end);
         glUniform4fv(program->fogColor, 1, S.fog_color);
     }
-    glUniformMatrix4fv(program->mvp, 1, GL_FALSE, mvp);
-    if (program->t0 >= 0) glUniformMatrix4fv(program->t0, 1, GL_FALSE, S.texture[0]);
-    if (program->t1 >= 0) glUniformMatrix4fv(program->t1, 1, GL_FALSE, S.texture[1]);
-    if (program->color >= 0) glUniform4fv(program->color, 1, S.color);
-    if (program->psize >= 0) glUniform1f(program->psize, S.point_size);
+    if (uses_color && !arrays[1]) glVertexAttrib4fv(1, S.color);
+    if (mode == GL_POINTS && program->psize >= 0) glUniform1f(program->psize, S.point_size);
     if (unit_on[0] && S.env_mode[0] == GL_BLEND) glUniform4fv(program->env0, 1, S.env_color[0]);
     if (unit_on[1] && S.env_mode[1] == GL_BLEND) glUniform4fv(program->env1, 1, S.env_color[1]);
     if (program->aref >= 0) glUniform1f(program->aref, S.alpha_ref);
-    /* Samplers default to unit zero after linking. */
-    if (program->s1 >= 0) glUniform1i(program->s1, 1);
 
     if (!indexed) {
         glDrawArrays(mode, 0, (GLsizei)count);
@@ -907,8 +931,10 @@ static void draw(GLenum mode, uint32_t first, uint32_t count, GLenum index_type,
         if (first) S.draw_base(mode, (GLsizei)count, index_type, offset, -(GLint)first);
         else glDrawElements(mode, (GLsizei)count, index_type, offset);
     }
-    if (getenv("LUNARIA_TRACE_GLES1")) {
+    if (S.trace) {
         static unsigned n;
+        float mvp[16];
+        mul4(mvp, S.m[1][S.depth[1]], S.m[0][S.depth[0]]);
         GLenum e = glGetError();
         if (n++ < 40 || e) fprintf(stderr, "[gles1] draw mode=%#x count=%u indexed=%d key=%#x vtx=%d/%d/%u col=%d tex0=%d err=%#x mvp0=%g uv0=%d,%d,%d,%#x,buf%u en%d uv1en=%d vtx=%d,%d,%#x col=%d,%d,%d,%#x\n", mode, count, indexed, key, S.vertex.size, S.vertex.type, S.vertex.buffer, S.colour.enabled, S.tex_enabled[0], e, mvp[0], S.texcoord[0].size, S.texcoord[0].type, S.texcoord[0].stride, S.texcoord[0].pointer, S.texcoord[0].buffer, S.texcoord[0].enabled, S.texcoord[1].enabled, S.vertex.size, S.vertex.stride, S.vertex.pointer, S.colour.size, S.colour.type, S.colour.stride, S.colour.pointer);
     }

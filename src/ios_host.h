@@ -65,6 +65,7 @@ static inline void ios_ret_hfa(const double *d, unsigned n)
 /* The n-th floating-point argument (counting only floating-point ones) of a 64-bit guest call; for a 32-bit
  * guest, `core` is the first of the core registers that carry it. */
 uint64_t ios_fp_arg_bits(unsigned n);
+unsigned ios_host_stub_index(void); /* Index within the registration batch, or UINT16_MAX. */
 const char *ios_host_stub_symbol(void);        /* the import the running handler was called through */
 static inline double ios_arg_double(const ios_reg *r, unsigned n, unsigned core)
 {

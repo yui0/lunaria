@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 /* Small header-only helpers shared by arm_exec.cpp and the host tests:
- * DES-CBC parts, code-hook tables, scanf-style text scanning, UTF-16. */
+ * GL texture bindings, DES-CBC parts, code-hook tables, scanf-style text scanning, UTF-16. */
 #ifndef LUNA_UTIL_H
 #define LUNA_UTIL_H
 
@@ -14,6 +14,66 @@
 #define OPENSSL_SUPPRESS_DEPRECATED
 #endif
 #include <openssl/des.h>
+
+/* One entry per touched (unit, target), including explicit unbinds. Sorted
+ * order keeps texture replay deterministic when external and 2D alias. */
+struct luna_gl_binding {
+  uint32_t unit, target, texture;
+};
+
+struct luna_gl_textures {
+  struct luna_gl_binding *items;
+  uint32_t count, last;
+};
+
+static inline size_t luna_gl_slot(const struct luna_gl_textures *t, uint32_t unit, uint32_t target)
+{
+  /* Storage, parameter calls and repeated binds reuse the last slot. */
+  if (t->count && t->items[t->last].unit == unit && t->items[t->last].target == target)
+    return t->last;
+  /* The common layout is one 2D texture per consecutive unit. */
+  size_t i = unit - 0x84c0u; /* GL_TEXTURE0 */
+  if (i < t->count && t->items[i].unit == unit && t->items[i].target == target) return i;
+  size_t lo = 0, hi = t->count;
+  while (lo < hi) {
+    i = lo + (hi - lo) / 2;
+    const struct luna_gl_binding *b = &t->items[i];
+    if (b->unit == unit && b->target == target) return i;
+    if (b->unit < unit || (b->unit == unit && b->target < target)) lo = i + 1;
+    else hi = i;
+  }
+  return lo;
+}
+
+static inline uint32_t luna_gl_texture(const struct luna_gl_textures *t, uint32_t unit, uint32_t target)
+{
+  size_t i = luna_gl_slot(t, unit, target);
+  if (i == t->count) return 0;
+  const struct luna_gl_binding *b = &t->items[i];
+  return b->unit == unit && b->target == target ? b->texture : 0;
+}
+
+static inline void luna_gl_bind(struct luna_gl_textures *t, uint32_t unit, uint32_t target, uint32_t texture)
+{
+  size_t i = luna_gl_slot(t, unit, target);
+  if (i == t->count || t->items[i].unit != unit || t->items[i].target != target) {
+    /* Entries are never removed. Grow at powers of two, starting at one. */
+    if (!(t->count & (t->count - 1u))) {
+      if (t->count >= UINT32_MAX / 2) return;
+      size_t n = t->count ? 2u * t->count : 1;
+      if (n > SIZE_MAX / sizeof *t->items) return;
+      void *p = realloc(t->items, n * sizeof *t->items);
+      if (!p) return;
+      t->items = (struct luna_gl_binding *)p;
+    }
+    memmove(t->items + i + 1, t->items + i, (t->count - i) * sizeof *t->items);
+    t->items[i].unit = unit;
+    t->items[i].target = target;
+    ++t->count;
+  }
+  t->last = i;
+  t->items[i].texture = texture;
+}
 
 /* ---- DES-CBC parallel decryption ---- */
 enum { LUNA_DES_MIN_PART = 65536 };

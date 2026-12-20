@@ -23,7 +23,9 @@ if ! { command -v "${cross}gcc" >/dev/null && command -v "${cross}objdump" >/dev
         ucrt_ok && break
     done
 fi
-for tool in "${cross}gcc" "${cross}g++" "${cross}objdump" cmake ninja python3 zip curl bunzip2; do
+# Host ar may not understand x86_64 COFF (e.g. on ARM Linux), leaving
+# libluna_tls.a without a usable symbol index for lld.
+for tool in "${cross}gcc" "${cross}g++" "${cross}ar" "${cross}objdump" cmake ninja python3 zip curl bunzip2; do
     command -v "$tool" >/dev/null || fail "missing $tool"
 done
 deps=${WIN_DEPS:-/tmp/lunaria-windows-deps}
@@ -117,7 +119,7 @@ fi
 cxx_flags="${crt_flags:+$crt_flags }-DFMT_CONSTEVAL="
 exec "${1:-make}" dist \
     LUNA_OS_NAME=MINGW64 DIST_OS=windows DIST_ARCH=x86_64 \
-    CC="${cross}gcc" CXX="${cross}g++" \
+    CC="${cross}gcc" CXX="${cross}g++" AR="${cross}ar" \
     WINDOWS_CRT_FLAGS="$crt_flags" \
     BUILD_DIR="$work" LUNARIA_BIN="$work/lunaria.exe" \
     OPENH264_SO="$work/runtime/openh264.dll" SYSLIB_DIR="$SYSLIB_DIR" \

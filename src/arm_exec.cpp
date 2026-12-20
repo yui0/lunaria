@@ -15597,32 +15597,32 @@ static thread_local EGLSurface g_egl_bound_read_surf = EGL_NO_SURFACE;
  * for a VAO-based renderer that argument is a byte offset (usually zero), so
  * the driver would be handed a null index array. Keep the binding where GL
  * keeps it: per VAO. */
-struct GlBufferBindings {
-  uint32_t array = 0, element = 0, vao = 0;
-  std::map<uint32_t, uint32_t> vao_element;  /* VAO name -> element buffer */
+struct GlBindings {
+  luna_gl_textures textures = {};
+  GLenum active = 0x84C0; /* GL_TEXTURE0 */
+  GLboolean depth_mask = GL_TRUE;
+  uint32_t array = 0, default_element = 0, vao = 0;
+  std::map<uint32_t, uint32_t> vao_element;
+
+  uint32_t element() const {
+    if (!vao) return default_element;
+    auto it = vao_element.find(vao);
+    return it == vao_element.end() ? 0 : it->second;
+  }
+
+  void bind_element(uint32_t buffer) {
+    if (!vao) default_element = buffer;
+    else if (buffer) vao_element[vao] = buffer;
+    else vao_element.erase(vao);
+  }
 };
-struct g_gl_buffer_bindings_by_ctx_vmv { using type = std::map<uint32_t, GlBufferBindings>; static void init(void *p) { new (p) type(); } };
-#define g_gl_buffer_bindings_by_ctx (vmv_get<g_gl_buffer_bindings_by_ctx_vmv, LUNA_VM_ARMX_BASE + 263>())
-[[maybe_unused]] static const int g_gl_buffer_bindings_by_ctx_vmv_made = ((void)vmv_get<g_gl_buffer_bindings_by_ctx_vmv, LUNA_VM_ARMX_BASE + 263>(), 0);   /* same moment the static would have been constructed */
+struct g_gl_bindings_by_ctx_vmv { using type = std::map<uint32_t, GlBindings>; static void init(void *p) { new (p) type(); } };
+#define g_gl_bindings_by_ctx (vmv_get<g_gl_bindings_by_ctx_vmv, LUNA_VM_ARMX_BASE + 263>())
+[[maybe_unused]] static const int g_gl_bindings_by_ctx_vmv_made = ((void)vmv_get<g_gl_bindings_by_ctx_vmv, LUNA_VM_ARMX_BASE + 263>(), 0);   /* same moment the static would have been constructed */
 static thread_local uint32_t g_gl_bound_array_buf = 0;
 static thread_local uint32_t g_gl_bound_elem_buf = 0;
-static thread_local uint32_t g_gl_bound_vao = 0;
-struct GlTextureBindings {
-  GLenum active = 0x84C0; /* GL_TEXTURE0 */
-  std::map<GLenum, std::map<GLenum, GLuint>> units;
-};
-static std::map<uint32_t, GlTextureBindings> g_gl_texture_bindings_by_ctx;
-/* glDepthMask is the only way the guest changes GL_DEPTH_WRITEMASK, so the
- * value it last set on each context answers glGetBooleanv(GL_DEPTH_WRITEMASK)
- * without asking the driver: on the host a Get* call waits for every queued
- * draw, and Cocos2d-x asks once per draw.  A new context starts at GL_TRUE. */
-struct g_gl_depth_mask_by_ctx_vmv { using type = std::map<uint32_t, GLboolean>; static void init(void *p) { new (p) type(); } };
-#define g_gl_depth_mask_by_ctx (vmv_get<g_gl_depth_mask_by_ctx_vmv, LUNA_VM_ARMX_BASE + 264>())
-[[maybe_unused]] static const int g_gl_depth_mask_by_ctx_vmv_made = ((void)vmv_get<g_gl_depth_mask_by_ctx_vmv, LUNA_VM_ARMX_BASE + 264>(), 0);   /* same moment the static would have been constructed */
 static thread_local GLenum g_gl_active_texture = 0x84C0;
-/* The current EGL handle selects the texture ledger. Never copy its
- * nested maps when a guest thread resumes on another host thread. */
-#define g_gl_texture_bindings (g_gl_texture_bindings_by_ctx[g_egl_bound_handle].units)
+#define g_gl_bindings (g_gl_bindings_by_ctx[g_egl_bound_handle])
 
 // Maps fake EGL config handles to host EGLConfig (Android-style chooser)
 static constexpr uint32_t ARM_EGL_CFGTAB_BASE = 0x10u;
@@ -15764,11 +15764,10 @@ static void egl_note_bound(uint32_t handle, EGLSurface surf, EGLSurface read) {
   g_egl_bound_handle = handle;
   g_egl_bound_surf = surf;
   g_egl_bound_read_surf = read;
-  const GlBufferBindings &b = g_gl_buffer_bindings_by_ctx[handle];
+  const GlBindings &b = g_gl_bindings_by_ctx[handle];
   g_gl_bound_array_buf = b.array;
-  g_gl_bound_elem_buf = b.element;
-  g_gl_bound_vao = b.vao;
-  g_gl_active_texture = g_gl_texture_bindings_by_ctx[handle].active;
+  g_gl_bound_elem_buf = b.element();
+  g_gl_active_texture = b.active;
 }
 
 static void egl_note_bound(uint32_t handle, EGLSurface surf) {
@@ -17608,11 +17607,7 @@ struct g_gl_media_owned_tex_vmv { using type = std::set<GLuint>; static void ini
 #define g_gl_media_owned_tex (vmv_get<g_gl_media_owned_tex_vmv, LUNA_VM_ARMX_BASE + 300>())
 [[maybe_unused]] static const int g_gl_media_owned_tex_vmv_made = ((void)vmv_get<g_gl_media_owned_tex_vmv, LUNA_VM_ARMX_BASE + 300>(), 0);   /* same moment the static would have been constructed */
 static GLuint gl_bound_texture(GLenum target) {
-  const auto &units = g_gl_texture_bindings;
-  auto unit = units.find(g_gl_active_texture);
-  if (unit == units.end()) return 0;
-  auto found = unit->second.find(target);
-  return found == unit->second.end() ? 0 : found->second;
+  return luna_gl_texture(&g_gl_bindings.textures, g_gl_active_texture, target);
 }
 
 static GLuint gl_guest_texture_storage(GLenum target) {
@@ -18705,18 +18700,19 @@ static void gldraw_trace_texture(const char *what) {
   if ((want < 0 && !want_w) || !pfn_glGetIntegerv) return;
   int unit = -1;
   long found = -1;
-  for (const auto &[u, targets] : g_gl_texture_bindings) {
-    auto it = targets.find(0x0DE1u /* TEXTURE_2D */);
-    if (it == targets.end() || !it->second) continue;
-    bool hit = (want >= 0 && (long)it->second == want);
+  const luna_gl_textures *textures = &g_gl_bindings.textures;
+  for (size_t i = 0; i < textures->count; ++i) {
+    const luna_gl_binding *b = &textures->items[i];
+    if (b->target != 0x0DE1u || !b->texture) continue;
+    bool hit = (want >= 0 && (long)b->texture == want);
     if (!hit && want_w) {
-      auto sz = g_gl_tex_size.find(it->second);
+      auto sz = g_gl_tex_size.find(b->texture);
       hit = sz != g_gl_tex_size.end() && sz->second.first == want_w &&
             sz->second.second == want_h;
     }
     if (hit) {
-      unit = (int)(u - 0x84C0u /* TEXTURE0 */);
-      found = (long)it->second;
+      unit = (int)(b->unit - 0x84C0u /* TEXTURE0 */);
+      found = (long)b->texture;
       break;
     }
   }
@@ -19569,7 +19565,6 @@ static void gl_trace_fb0_draw_after(void) {
  * uniforms, so it stays behind the trace switch rather than running in every
  * normal launch. */
 static void gl_dump_fb0_ui_draw(GLsizei count) {
-  if (!gldraw_traced()) return;
   if (g_guest_egl_swap_count > 2 || count != 6) return;
   if (!pfn_glGetIntegerv) return;
   GLint fbo = -1;
@@ -19730,8 +19725,6 @@ struct g_dbg_vid_started_vmv { using type = bool; static void init(void *p) { ne
 #define g_dbg_vid_started (vmv_get<g_dbg_vid_started_vmv, LUNA_VM_ARMX_BASE + 318>())
 [[maybe_unused]] static const int g_dbg_vid_started_vmv_made = ((void)vmv_get<g_dbg_vid_started_vmv, LUNA_VM_ARMX_BASE + 318>(), 0);   /* same moment the static would have been constructed */
 static void dbg_vid_uniforms(void) {
-  static const bool on = LUNARIA_ENV("LUNARIA_DBG_VID") != nullptr;
-  if (!on || !g_dbg_vid_started) return;
   static std::set<GLint> seen; static int calls;
   GLint prog=0; pfn_glGetIntegerv(0x8B8D,&prog);
   static int pr; if (!prog || pr>=8) return;
@@ -19741,8 +19734,6 @@ static void dbg_vid_uniforms(void) {
   for (GLint i=0;i<n;i++){ char nm[96]; GLsizei l=0; GLint sz=0; GLenum ty=0; act(prog,i,sizeof nm,&l,&sz,&ty,nm); if (ty==0x8B52||ty==0x8B51) { GLint lc=loc(prog,nm); GLfloat v[4]={0,0,0,0}; if (lc>=0) gf(prog,lc,v); fprintf(stderr,"[viddbg]   %s = %g %g %g %g\n",nm,v[0],v[1],v[2],v[3]); } else if (ty==0x8B5E||ty==0x8D66) fprintf(stderr,"[viddbg]   sampler %s\n",nm); }
 }
 static void dbg_vid_dump_after(const char *kind) {
-  static const bool on = LUNARIA_ENV("LUNARIA_DBG_VID") != nullptr;
-  if (!on || !g_dbg_vid_started) return;
   static uint64_t target; if (!target) target = g_guest_egl_swap_count + 200;
   if (g_guest_egl_swap_count != target) return;
   static int seq;
@@ -19761,8 +19752,6 @@ static void dbg_vid_dump_after(const char *kind) {
       if (FILE*fp=fopen("/tmp/vidsrc_p13.ppm","wb")) { fprintf(fp,"P6 %d %d 255\n",tw,th); for(int i=0;i<tw*th;i++) fwrite(&q[(size_t)i*4],1,3,fp); fclose(fp);} fprintf(stderr,"[viddbg] source tex %d (%dx%d) dumped\n",t,tw,th); } }
 }
 static void dbg_vid_frame(const char *kind, long count) {
-  static const bool on = LUNARIA_ENV("LUNARIA_DBG_VID") != nullptr;
-  if (!on || !g_dbg_vid_started) return;
   static uint64_t first_swap; if (!first_swap) first_swap = g_guest_egl_swap_count + 200;
   if (g_guest_egl_swap_count != first_swap) return;
   GLint prog=0, fb=0, vp[4]; pfn_glGetIntegerv(0x8B8D,&prog); pfn_glGetIntegerv(0x8CA6,&fb); pfn_glGetIntegerv(0x0BA2,vp);
@@ -19770,9 +19759,8 @@ static void dbg_vid_frame(const char *kind, long count) {
   fprintf(stderr,"[viddbg] FRAME %lu %s n=%ld prog=%d fb=%d vp=%dx%d tex2d=%d\n",(unsigned long)g_guest_egl_swap_count,kind,count,prog,fb,vp[2],vp[3],t0);
 }
 static void dbg_vid_p13(const char *kind, long count) {
-  static const bool on = LUNARIA_ENV("LUNARIA_DBG_VID") != nullptr;
   static int n;
-  if (!on || !g_dbg_vid_started || n >= 6) return;
+  if (n >= 6) return;
   GLint prog=0, fb=0, vp[4]; pfn_glGetIntegerv(0x8B8D,&prog); pfn_glGetIntegerv(0x8CA6,&fb); pfn_glGetIntegerv(0x0BA2,vp);
   if (prog != 13) return;
   ++n;
@@ -19789,14 +19777,23 @@ static void dbg_vid_p13(const char *kind, long count) {
   for (GLenum at : {0x8D00u,0x8D20u,0x821Au}) { GLint ty=0,nm=0; pfn_glGetFramebufferAttachmentParameteriv(0x8D40,at,0x8CD0,&ty); pfn_glGetFramebufferAttachmentParameteriv(0x8D40,at,0x8CD1,&nm); fprintf(stderr,"[viddbg]   attachment 0x%x type=0x%x name=%d\n",at,ty,nm);
     if (ty==0x8D41 && nm) { typedef void (*PFb)(GLenum,GLuint); typedef void (*PFq)(GLenum,GLenum,GLint*); GLint ob=0; pfn_glGetIntegerv(0x8CA7,&ob); ((PFb)eglGetProcAddress("glBindRenderbuffer"))(0x8D41,(GLuint)nm); GLint rw=0,rh=0; auto q=(PFq)eglGetProcAddress("glGetRenderbufferParameteriv"); q(0x8D41,0x8D42,&rw); q(0x8D41,0x8D43,&rh); ((PFb)eglGetProcAddress("glBindRenderbuffer"))(0x8D41,(GLuint)ob); fprintf(stderr,"[viddbg]     renderbuffer %d storage %dx%d\n",nm,rw,rh); } }
   { GLint ct=0; pfn_glGetFramebufferAttachmentParameteriv(0x8D40,0x8CE0,0x8CD1,&ct); GLint prevb=0; pfn_glGetIntegerv(0x8069,&prevb); typedef void (*PFq)(GLenum,GLint,GLenum,GLint*); auto q=(PFq)eglGetProcAddress("glGetTexLevelParameteriv"); GLint tw=0,th=0,tf=0; pfn_glBindTexture(0x0DE1,(GLuint)ct); q(0x0DE1,0,0x1000,&tw); q(0x0DE1,0,0x1001,&th); q(0x0DE1,0,0x1003,&tf); pfn_glBindTexture(0x0DE1,(GLuint)prevb); fprintf(stderr,"[viddbg]   fb color attachment tex=%d host storage %dx%d ifmt=0x%x\n",ct,tw,th,tf); }
-  for (const auto &u : g_gl_texture_bindings) for (const auto &t : u.second) if (t.second) { auto sz=g_gl_tex_size.find(t.second); fprintf(stderr,"[viddbg]   unit 0x%x target 0x%x tex %u size %dx%d\n",u.first,t.first,t.second, sz!=g_gl_tex_size.end()?(int)sz->second.first:-1, sz!=g_gl_tex_size.end()?(int)sz->second.second:-1); }
+  const luna_gl_textures *textures = &g_gl_bindings.textures;
+  for (size_t i = 0; i < textures->count; ++i) {
+    const luna_gl_binding *b = &textures->items[i];
+    if (!b->texture) continue;
+    auto sz = g_gl_tex_size.find(b->texture);
+    fprintf(stderr, "[viddbg]   unit 0x%x target 0x%x tex %u size %dx%d\n", b->unit, b->target,
+            b->texture, sz != g_gl_tex_size.end() ? sz->second.first : -1,
+            sz != g_gl_tex_size.end() ? sz->second.second : -1);
+  }
 }
 static void dbg_vid_draw(const char *kind, long count) {
-  static const bool on = LUNARIA_ENV("LUNARIA_DBG_VID") != nullptr;
   static int n;
-  if (!on || !g_dbg_vid_started || n >= 12 || !pfn_glGetVertexAttribiv) return;
+  if (n >= 12 || !pfn_glGetVertexAttribiv) return;
   bool hit = false; GLuint unit_hit = 0;
-  for (const auto &u : g_gl_texture_bindings) for (const auto &t : u.second) if (t.second == 74u) { hit = true; unit_hit = u.first; }
+  const luna_gl_textures *textures = &g_gl_bindings.textures;
+  for (size_t i = 0; i < textures->count; ++i)
+    if (textures->items[i].texture == 74u) { hit = true; unit_hit = textures->items[i].unit; }
   if (!hit) return;
   ++n;
   GLint prog = 0, fb = 0, vp[4] = {0,0,0,0}, abuf = 0;
@@ -19817,6 +19814,30 @@ static void dbg_vid_draw(const char *kind, long count) {
         bb(0x8892,(GLuint)old); } }
   }
 }
+
+static bool gl_before_draw(bool indexed, GLsizei count)
+{
+  const char *name = indexed ? "DrawElements" : "DrawArrays";
+  if (g_dbg_vid_started) {
+    dbg_vid_draw(name, count);
+    dbg_vid_p13(name, count);
+    dbg_vid_frame(indexed ? "DE" : "DA", count);
+    dbg_vid_uniforms();
+  }
+  gldraw_trace_texture(name);
+  const bool trace = gldraw_traced();
+  /* Only diagnostics may consume the guest's pending errors. */
+  if (trace && pfn_glGetError) {
+    static unsigned reported[2];
+    GLenum error;
+    while ((error = pfn_glGetError()) != 0)
+      if (reported[indexed]++ < 32)
+        fprintf(stderr, "[gl] sticky-before %s#%llu err=0x%x\n", name,
+                (unsigned long long)g_gl_draw_count, error);
+  }
+  return trace;
+}
+
 static void gl_restore_texture_units() {
   /* Disabled for UE: our shadow map often holds BindTexture(...,0) from
    * FBO-attach unbinds, and restoring it right before Draw* clears the
@@ -19825,12 +19846,14 @@ static void gl_restore_texture_units() {
    * this can opt back in with LUNARIA_GL_RESTORE_TEX=1. */
   if (!LUNARIA_ENV("LUNARIA_GL_RESTORE_TEX")) return;
   if (!pfn_glActiveTexture || !pfn_glBindTexture) return;
-  for (const auto &[unit, targets] : g_gl_texture_bindings) {
-    pfn_glActiveTexture(unit);
-    for (const auto &[target, texture] : targets)
-      pfn_glBindTexture(gl_host_tex_target(target), texture);
+  const luna_gl_textures *textures = &g_gl_bindings.textures;
+  for (size_t i = 0; i < textures->count; ++i) {
+    const luna_gl_binding *b = &textures->items[i];
+    if (!i || b->unit != textures->items[i-1].unit) pfn_glActiveTexture(b->unit);
+    pfn_glBindTexture(gl_host_tex_target(b->target), b->texture);
   }
-  pfn_glActiveTexture(g_gl_active_texture);
+  if (textures->count && textures->items[textures->count - 1].unit != g_gl_active_texture)
+    pfn_glActiveTexture(g_gl_active_texture);
 }
 
 // Touch input: GLFW mouse -> Android MotionEvent bridge.
@@ -22439,7 +22462,11 @@ static int egl_host_destroy_context(uint32_t h) {
       h - ARM_EGL_CTXTAB_BASE < g_egl_ctx_tab.size()) {
     EGLContext dead = g_egl_ctx_tab[h - ARM_EGL_CTXTAB_BASE];
     g_egl_ctx_tab[h - ARM_EGL_CTXTAB_BASE] = EGL_NO_CONTEXT;
-    g_gl_texture_bindings_by_ctx.erase(h);
+    auto binding = g_gl_bindings_by_ctx.find(h);
+    if (binding != g_gl_bindings_by_ctx.end()) {
+      free(binding->second.textures.items);
+      g_gl_bindings_by_ctx.erase(binding);
+    }
     if (dead != EGL_NO_CONTEXT && dead != g_egl_ctx) {
       g_gl_ctx_destroyed.fetch_add(1, std::memory_order_relaxed);
       eglDestroyContext(g_egl_dpy, dead);
@@ -22694,15 +22721,16 @@ extern "C" int arm_exec_egl_present_surface(uint32_t handle) {
     fprintf(stderr, "[present] #%llu %dx%d t=%.3f\n", (unsigned long long)g_guest_egl_swap_count,
             (int)width, (int)height, (double)host_mono_ns() / 1e9);
   if (luna_comp_active()) {
-    if (version < 3) {
-      /* ES1/2 have no core framebuffer blit. Transfer the actual pixels
-       * without submitting ES3 commands to the application's context. */
-      uint8_t *pixels;
-      {
-        ArmLockDropped unlocked;
+    uint8_t *pixels = nullptr;
+    {
+      ArmLockDropped unlocked;
+      if (version >= 3) luna_comp_submit(width, height, 1);
+      else if (version != 2 || !luna_comp_submit_es2(width, height, 1)) {
         pixels = luna_comp_begin_readback(width, height, 1);
+        if (!pixels) return EGL_FALSE;
       }
-      if (!pixels) return EGL_FALSE;
+    }
+    if (pixels) {
       GLint alignment = 4;
       pfn_glGetIntegerv(GL_PACK_ALIGNMENT, &alignment);
       pfn_glPixelStorei(GL_PACK_ALIGNMENT, 4);
@@ -22724,9 +22752,6 @@ extern "C" int arm_exec_egl_present_surface(uint32_t handle) {
       }
       ArmLockDropped unlocked;
       luna_comp_end_readback(width, height, pixels, false);
-    } else {
-      ArmLockDropped unlocked;
-      luna_comp_submit(width, height, 1);
     }
     egl_on_swap_complete();
     return EGL_TRUE;
@@ -22973,8 +22998,8 @@ extern "C" void arm_exec_upload_texture_rgba(int tex, const uint8_t *rgba,
     int w, int h)
 {
   if (tex <= 0 || !rgba || w <= 0 || h <= 0) return;
-  g_dbg_vid_started = (w==1560);
-  { static int dbg=0; if (LUNARIA_ENV("LUNARIA_DBG_VID") && w==1560 && dbg<2 && ++dbg) { char n[64]; snprintf(n,sizeof n,"/tmp/vid%d.ppm",dbg); FILE*f=fopen(n,"wb"); if(f){fprintf(f,"P6 %d %d 255\n",w,h); for(int i=0;i<w*h;i++) fwrite(rgba+i*4,1,3,f); fclose(f);} fprintf(stderr,"[viddbg] tex=%d %dx%d\n",tex,w,h);} }
+  g_dbg_vid_started = w == 1560 && LUNARIA_ENV("LUNARIA_DBG_VID");
+  { static int dbg=0; if (g_dbg_vid_started && dbg<2 && ++dbg) { char n[64]; snprintf(n,sizeof n,"/tmp/vid%d.ppm",dbg); FILE*f=fopen(n,"wb"); if(f){fprintf(f,"P6 %d %d 255\n",w,h); for(int i=0;i<w*h;i++) fwrite(rgba+i*4,1,3,f); fclose(f);} fprintf(stderr,"[viddbg] tex=%d %dx%d\n",tex,w,h);} }
   if (!pfn_glBindTexture || !pfn_glTexImage2D) return;
   if (g_egl_dpy == EGL_NO_DISPLAY || g_egl_ctx == EGL_NO_CONTEXT) return;
   egl_ensure_window_surface_current();
@@ -36549,7 +36574,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
         fprintf(stderr, "[gl] draw #%llu has no index data: no element "
                 "buffer bound and indices==NULL (vao=%u eglctx=%u "
                 "tid=%u lr=%#x)\n",
-                (unsigned long long)g_gl_draw_count, g_gl_bound_vao,
+                (unsigned long long)g_gl_draw_count, g_gl_bindings.vao,
                 g_egl_bound_handle, g_current_tid, lr);
       return nullptr;
     }
@@ -46425,7 +46450,7 @@ aaudio_write_retry:
     if (pfn_glDepthFunc) pfn_glDepthFunc((GLenum)r0);
     break;
   case SVC_GL_DepthMask:
-    g_gl_depth_mask_by_ctx[g_egl_bound_handle] = (GLboolean)(r0 != 0);
+    g_gl_bindings.depth_mask = (GLboolean)(r0 != 0);
     if (pfn_glDepthMask) pfn_glDepthMask((GLboolean)r0);
     break;
   case SVC_GL_ColorMask:
@@ -46575,12 +46600,10 @@ aaudio_write_retry:
   case SVC_GL_BindBuffer:
     if (r0 == 0x8892u) {
       g_gl_bound_array_buf = r1;
-      g_gl_buffer_bindings_by_ctx[g_egl_bound_handle].array = r1;
+      g_gl_bindings.array = r1;
     } else if (r0 == 0x8893u) {
       g_gl_bound_elem_buf = r1;
-      GlBufferBindings &eb = g_gl_buffer_bindings_by_ctx[g_egl_bound_handle];
-      eb.element = r1;
-      eb.vao_element[g_gl_bound_vao] = r1;
+      g_gl_bindings.bind_element(r1);
     }
     g_gl_bound_bufs[r0] = r1;   /* all targets, for MapBufferRange keys */
     if (pfn_glBindBuffer) pfn_glBindBuffer((GLenum)r0,(GLuint)r1);
@@ -46609,12 +46632,12 @@ aaudio_write_retry:
         uint32_t b = ctx.mem.read32(r1 + i*4);
         gl_mapped_release(ctx,b);
         if (b == g_gl_bound_array_buf) g_gl_bound_array_buf = 0;
-        if (b == g_gl_bound_elem_buf)  g_gl_bound_elem_buf  = 0;
+        if (b && b == g_gl_bound_elem_buf) {
+          g_gl_bound_elem_buf = 0;
+          g_gl_bindings.bind_element(0);
+        }
       }
-      GlBufferBindings &bindings = g_gl_buffer_bindings_by_ctx[g_egl_bound_handle];
-      bindings.array = g_gl_bound_array_buf;
-      bindings.element = g_gl_bound_elem_buf;
-      bindings.vao_element[g_gl_bound_vao] = g_gl_bound_elem_buf;
+      g_gl_bindings.array = g_gl_bound_array_buf;
     }
     if (pfn_glDeleteBuffers && r1) pfn_glDeleteBuffers((GLsizei)r0,(const GLuint*)ctx.mem.ptr(r1));
     break;
@@ -46640,13 +46663,14 @@ aaudio_write_retry:
         host_tex = found->second;
       }
     }
-    auto &targets = g_gl_texture_bindings[g_gl_active_texture];
-    targets[guest_tgt] = (GLuint)r1;
-    if (guest_tgt != host_tgt) targets[host_tgt] = (GLuint)r1;
+    luna_gl_textures *textures = &g_gl_bindings.textures;
+    luna_gl_bind(textures, g_gl_active_texture, guest_tgt, (GLuint)r1);
+    if (guest_tgt != host_tgt) luna_gl_bind(textures, g_gl_active_texture, host_tgt, (GLuint)r1);
     {
       /* Only probe the host binding during the initial surface setup. */
-      const bool diagnose = g_guest_egl_swap_count <= 2 &&
-                            g_current_tid >= 40;
+      const bool diagnose = g_guest_egl_swap_count <= 2 && g_current_tid >= 40 &&
+                            ((host_tgt == 0x0DE1u && host_tex && g_libgles2) ||
+                             LUNARIA_ENV("LUNARIA_TRACE_GL"));
       if (pfn_glBindTexture) pfn_glBindTexture(host_tgt, host_tex);
       // If the loaded pointer left the binding at 0, retry via dlsym.
       GLint bound = -1;
@@ -46690,7 +46714,7 @@ aaudio_write_retry:
   }
   case SVC_GL_ActiveTexture:
     g_gl_active_texture = (GLenum)r0;
-    g_gl_texture_bindings_by_ctx[g_egl_bound_handle].active = g_gl_active_texture;
+    g_gl_bindings.active = g_gl_active_texture;
     if (pfn_glActiveTexture) pfn_glActiveTexture((GLenum)r0);
     break;
   case SVC_GL_DeleteTextures:
@@ -47718,7 +47742,7 @@ aaudio_write_retry:
     break; /* stub */
 
 
-  case SVC_GL_DrawArrays:
+  case SVC_GL_DrawArrays: {
     ++g_gl_draw_count;
     gl_probe_context_version();
     if (g_gl_ctx_major == 1) {
@@ -47728,18 +47752,7 @@ aaudio_write_retry:
       }
       break;
     }
-    dbg_vid_draw("DrawArrays",(long)(int)r2); dbg_vid_p13("DrawArrays",(long)(int)r2); dbg_vid_frame("DA",(long)(int)r2); dbg_vid_uniforms();
-    gldraw_trace_texture("DrawArrays");
-    // Drain sticky errors so we attribute INVALID_* to this draw, not a prior Tex/Map call that Unity never polled.
-    if (gldraw_traced() && pfn_glGetError) {
-      GLenum pre;
-      while ((pre = pfn_glGetError()) != 0) {
-        static int npre = 0;
-        if (npre++ < 32)
-          fprintf(stderr, "[gl] sticky-before DrawArrays#%llu err=0x%x\n",
-                  (unsigned long long)g_gl_draw_count, pre);
-      }
-    }
+    const bool trace_draw = gl_before_draw(false, (GLsizei)r2);
     gl_restore_texture_units();
     gl_draw_census("DrawArrays", (GLenum)r0, (GLsizei)r2);
     gl_trace_fb0_draw("DrawArrays", (GLenum)r0, (GLsizei)r2);
@@ -47747,15 +47760,16 @@ aaudio_write_retry:
       ArmLockDropped gl_unlocked;   /* see SVC_GL_Flush */
       pfn_glDrawArrays((GLenum)r0,(GLint)r1,(GLsizei)r2);
     }
-    dbg_vid_dump_after("DA");
+    if (g_dbg_vid_started) dbg_vid_dump_after("DA");
     gl_trace_fb0_draw_after();
-    if (gldraw_traced() && pfn_glGetError) {
+    if (trace_draw && pfn_glGetError) {
       GLenum e = pfn_glGetError();
       fprintf(stderr, "[gl] DrawArrays#%llu mode=0x%" PRIx64 " first=%d count=%d err=0x%x\n",
               (unsigned long long)g_gl_draw_count, r0, (int)r1, (int)r2, e);
       gldraw_dump_state();
     }
     break;
+  }
   case SVC_GL_DrawRangeElements:
     /* glDrawRangeElements(mode, start, end, count, type, indices): the range is a
      * hint to the driver; drawing is glDrawElements(mode, count, type, indices). */
@@ -47768,21 +47782,9 @@ aaudio_write_retry:
   case SVC_GL_DrawElements:
     // r0=mode r1=count r2=type r3=indices_va (IBO bound -> byte offset)
     ++g_gl_draw_count;
-    dbg_vid_draw("DrawElements",(long)(int)r1); dbg_vid_p13("DrawElements",(long)(int)r1); dbg_vid_frame("DE",(long)(int)r1); dbg_vid_uniforms();
-    gldraw_trace_texture("DrawElements");
-    if (gldraw_traced() && pfn_glGetError) {
-      GLenum pre;
-      while ((pre = pfn_glGetError()) != 0) {
-        static int npre = 0;
-        if (npre++ < 32)
-          fprintf(stderr, "[gl] sticky-before DrawElements#%llu err=0x%x\n",
-                  (unsigned long long)g_gl_draw_count, pre);
-      }
-    }
-    // A64 diagnosis: composite pass (count=3 -> default FB) sometimes loses to DEPTH_TEST when ClearDepthf hard-float is wrong.
     {
       GLint depth_on = 0, dfunc = 0;
-      const bool trace_draw = gldraw_traced();
+      const bool trace_draw = gl_before_draw(true, (GLsizei)r1);
       if (trace_draw && g_gl_draw_count <= 6 && pfn_glGetIntegerv) {
         pfn_glGetIntegerv(0x0B71 /* GL_DEPTH_TEST */, &depth_on);
         pfn_glGetIntegerv(0x0B74 /* GL_DEPTH_FUNC */, &dfunc);
@@ -47798,26 +47800,17 @@ aaudio_write_retry:
           GLint fb = 0;
           if (pfn_glGetIntegerv)
             pfn_glGetIntegerv(0x8CA6 /* DRAW_FRAMEBUFFER_BINDING */, &fb);
-          char buf[256];
+          char buf[256] = {0};
           size_t off = 0;
-          for (const auto &[unit, targets] : g_gl_texture_bindings) {
-            for (const auto &[tgt, tex] : targets) {
-              if (!tex) continue;
-              GLsizei tw = 0, th = 0;
-              auto sz = g_gl_tex_size.find(tex);
-              if (sz != g_gl_tex_size.end())
-              {
-                tw = sz->second.first;
-                th = sz->second.second;
-              }
-              off += (size_t)snprintf(buf + off, sizeof buf - off,
-                                      " u%u/t%x=%u(%dx%d)",
-                                      (unsigned)unit,
-                                      (unsigned)tgt, tex,
-                                      (int)tw, (int)th);
-              if (off >= sizeof buf - 40) break;
-            }
-            if (off >= sizeof buf - 40) break;
+          const luna_gl_textures *textures = &g_gl_bindings.textures;
+          for (size_t i = 0; i < textures->count && off < sizeof buf - 40; ++i) {
+            const luna_gl_binding *b = &textures->items[i];
+            if (!b->texture) continue;
+            auto sz = g_gl_tex_size.find(b->texture);
+            off += (size_t)snprintf(buf + off, sizeof buf - off, " u%u/t%x=%u(%dx%d)",
+                                    b->unit, b->target, b->texture,
+                                    sz != g_gl_tex_size.end() ? sz->second.first : 0,
+                                    sz != g_gl_tex_size.end() ? sz->second.second : 0);
           }
           fprintf(stderr, "[gl] draw fb=%d count=%d%s\n", fb,
                   (int)r1, buf);
@@ -47825,7 +47818,7 @@ aaudio_write_retry:
       }
       gl_draw_census("DrawElements", (GLenum)r0, (GLsizei)r1);
       gl_trace_fb0_draw("DrawElements", (GLenum)r0, (GLsizei)r1);
-      gl_dump_fb0_ui_draw((GLsizei)r1);
+      if (trace_draw) gl_dump_fb0_ui_draw((GLsizei)r1);
       if (trace_draw && g_guest_egl_swap_count <= 3) {
         GLenum sticky = 0;
         if (pfn_glGetError)
@@ -47849,8 +47842,9 @@ aaudio_write_retry:
           pfn_glDrawElements((GLenum)r0,(GLsizei)r1,(GLenum)r2,
                              idx);
         }
-        dbg_vid_dump_after("DE");
-        if (g_dbg_vid_started && LUNARIA_ENV("LUNARIA_DBG_VID")) { GLint pg=0; pfn_glGetIntegerv(0x8B8D,&pg); GLint vp[4]; pfn_glGetIntegerv(0x0BA2,vp); static int rbn; if (pg==13 && vp[2]==2340 && rbn++==3) { int w=2340,h=1080; std::vector<uint8_t> px((size_t)w*h*4); pfn_glFinish(); typedef void (*PFr)(GLint,GLint,GLsizei,GLsizei,GLenum,GLenum,void*); ((PFr)eglGetProcAddress("glReadPixels"))(0,0,w,h,0x1908,0x1401,px.data()); FILE*fp=fopen("/tmp/vidrt13.ppm","wb"); if(fp){fprintf(fp,"P6 %d %d 255\n",w,h); for(int i=0;i<w*h;i++) fwrite(&px[i*4],1,3,fp); fclose(fp);} fprintf(stderr,"[viddbg] RT readback written\n"); } }
+        if (g_dbg_vid_started) {
+          dbg_vid_dump_after("DE");
+          GLint pg=0; pfn_glGetIntegerv(0x8B8D,&pg); GLint vp[4]; pfn_glGetIntegerv(0x0BA2,vp); static int rbn; if (pg==13 && vp[2]==2340 && rbn++==3) { int w=2340,h=1080; std::vector<uint8_t> px((size_t)w*h*4); pfn_glFinish(); typedef void (*PFr)(GLint,GLint,GLsizei,GLsizei,GLenum,GLenum,void*); ((PFr)eglGetProcAddress("glReadPixels"))(0,0,w,h,0x1908,0x1401,px.data()); FILE*fp=fopen("/tmp/vidrt13.ppm","wb"); if(fp){fprintf(fp,"P6 %d %d 255\n",w,h); for(int i=0;i<w*h;i++) fwrite(&px[i*4],1,3,fp); fclose(fp);} fprintf(stderr,"[viddbg] RT readback written\n"); } }
       }
       if (trace_draw && g_guest_egl_swap_count <= 3) {
         GLenum e = pfn_glGetError ? pfn_glGetError() : 0;
@@ -48084,7 +48078,7 @@ aaudio_write_retry:
   case SVC_GL_Uniform4f: {
     // (loc, v0,v1,v2,v3) — A64: x4 holds bits of 5th float; A32: [sp]
     uint32_t v3 = ctx.is_arm64 ? regs[4] : ctx.mem.read32(regs[13]);
-    if (g_dbg_vid_started && LUNARIA_ENV("LUNARIA_DBG_VID")) { static int n; if (n++<20) { GLint prog=0; pfn_glGetIntegerv(0x8B8D,&prog); fprintf(stderr,"[viddbg] Uniform4f prog=%d loc=%d %g %g %g %g (raw %08x %08x %08x %08x)\n",prog,(int)r0,rf(r1),rf(r2),rf(r3),rf(v3),(unsigned)r1,(unsigned)r2,(unsigned)r3,v3);} }
+    if (g_dbg_vid_started) { static int n; if (n++<20) { GLint prog=0; pfn_glGetIntegerv(0x8B8D,&prog); fprintf(stderr,"[viddbg] Uniform4f prog=%d loc=%d %g %g %g %g (raw %08x %08x %08x %08x)\n",prog,(int)r0,rf(r1),rf(r2),rf(r3),rf(v3),(unsigned)r1,(unsigned)r2,(unsigned)r3,v3);} }
     if (pfn_glUniform4f) pfn_glUniform4f((GLint)r0, rf(r1), rf(r2), rf(r3), rf(v3));
     break;
   }
@@ -48135,8 +48129,8 @@ aaudio_write_retry:
       break;
     }
     if (r1 && (GLenum)r0 == GL_DEPTH_WRITEMASK) {
-      auto it = g_gl_depth_mask_by_ctx.find(g_egl_bound_handle);
-      const GLboolean value = it == g_gl_depth_mask_by_ctx.end() ? GL_TRUE : it->second;
+      /* glDepthMask alone changes this value. Avoid a driver round trip per draw. */
+      const GLboolean value = g_gl_bindings.depth_mask;
       std::memcpy(ctx.mem.ptr(r1), &value, sizeof value);
       break;
     }
@@ -55598,27 +55592,21 @@ fputws_done:
       }
     break;
   case SVC_GL3_BindVertexArray: {
-    GlBufferBindings &vb = g_gl_buffer_bindings_by_ctx[g_egl_bound_handle];
-    g_gl_bound_vao = (uint32_t)r0;
-    auto ve = vb.vao_element.find(g_gl_bound_vao);
-    g_gl_bound_elem_buf = (ve == vb.vao_element.end()) ? 0u : ve->second;
-    vb.vao = g_gl_bound_vao;
-    vb.element = g_gl_bound_elem_buf;
+    GlBindings &vb = g_gl_bindings;
+    vb.vao = (uint32_t)r0;
+    g_gl_bound_elem_buf = vb.element();
     if (pfn_glBindVertexArray) pfn_glBindVertexArray((GLuint)r0);
     break;
   }
   case SVC_GL3_DeleteVertexArrays: {
     if (r1) {
-      GlBufferBindings &vb = g_gl_buffer_bindings_by_ctx[g_egl_bound_handle];
+      GlBindings &vb = g_gl_bindings;
       for (uint32_t i = 0; i < r0; ++i) {
         uint32_t v = ctx.mem.read32(r1 + i * 4u);
         vb.vao_element.erase(v);
-        if (v && v == g_gl_bound_vao) {   /* GL rebinds the default VAO */
-          g_gl_bound_vao = 0;
-          auto d = vb.vao_element.find(0u);
-          g_gl_bound_elem_buf = (d == vb.vao_element.end()) ? 0u : d->second;
+        if (v && v == vb.vao) {   /* GL rebinds the default VAO */
           vb.vao = 0;
-          vb.element = g_gl_bound_elem_buf;
+          g_gl_bound_elem_buf = vb.default_element;
         }
       }
     }

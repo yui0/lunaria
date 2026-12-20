@@ -36,13 +36,13 @@
 #include <GLES3/gl32.h>
 #include <GLES2/gl2ext.h>
 
-#define IOS_PVRTC_DECODE
+#define IOS_GL_HELPERS
 #include "ios_metal.h"
 #define LUNA_GL_SNAPSHOT
 #include "luna_boot.h"
 
 /* The result of translating one MSL entry point (see the translator at the end of this file). */
-struct msl_tex { char name[48]; uint8_t index, sampler; GLenum target; };
+struct msl_tex { char name[48]; uint8_t index, sampler; uint16_t target; };
 struct msl_buf { int index; unsigned size; };
 struct msl_stage {
     char *glsl;
@@ -59,7 +59,7 @@ extern int arm_exec_host_egl_handles(void **display, void **config);
 extern void *arm_exec_a64_image_pointer(uint64_t address, size_t size, unsigned prot);
 extern void luna_touch_test_tick(int frame_count);
 
-static int trace_enabled;
+static int trace_enabled, trace_sched;
 #define TRACE(...) do { if (trace_enabled) fprintf(stderr, "[metal-gl] " __VA_ARGS__); } while (0)
 
 /* ---- resources --------------------------------------------------------------------------------------- */
@@ -70,7 +70,7 @@ struct texture {
     unsigned type, format, width, height, depth, mipmaps, samples, array;
     GLenum internal, pixel_format, pixel_type;
     unsigned bytes_per_pixel;
-    int swap_rb;          /* BGRA formats are stored as RGBA; uploads and readbacks swap */
+    int swap_rb;          /* Metal bytes are BGRA, storage is RGBA */
     int is_depth, has_stencil, is_integer;
     unsigned block_bytes; /* compressed formats: bytes per 4x4 block, 0 for none */
 };
@@ -79,21 +79,47 @@ struct texture {
 struct library { char *source; size_t length; };
 
 /* Shader source and uniform names are needed only during linking. */
-struct texture_binding { uint8_t index, sampler; GLenum target; };
+struct texture_binding { uint8_t index, sampler; uint16_t target; };
 struct stage_bindings {
-    int nbuf, ntex;
-    struct msl_buf buf[8];
+    int ntex;
     struct texture_binding tex[16];
+};
+
+struct vertex_input {
+    unsigned offset, stride, divisor;
+    uint16_t type;
+    uint8_t buffer, size : 3, normalized : 1, integer : 1;
+};
+
+/* These GL equations and factors all fit in 16 bits. */
+struct blend_state {
+    uint16_t rgb_op, alpha_op, src_rgb, dst_rgb, src_alpha, dst_alpha;
+    uint8_t write_mask, enabled;
 };
 
 struct pipeline {
     GLuint program;
-    unsigned attributes;
+    unsigned vertex_buffers, instance_buffers;
+    uint16_t attributes;
+    uint16_t constant_slots;
+    unsigned constant_size[16];
     struct stage_bindings vertex, fragment;
-    struct ios_metal_pipeline desc;
+    struct vertex_input input[16];
+    struct blend_state color[4];
+    bool depth, stencil, rasterization;
+    char vertex_name[64];
 };
 
-struct depthstencil { struct ios_metal_depthstencil desc; };
+struct stencil_face {
+    uint16_t compare, fail, depth_fail, depth_pass;
+    uint32_t read_mask, write_mask;
+};
+
+struct depthstencil {
+    uint16_t depth_func;
+    bool depth_write, stencil_enabled;
+    struct stencil_face face[]; /* Front and back only when stencil is enabled. */
+};
 
 struct resource {
     int kind;
@@ -106,28 +132,61 @@ struct resource {
     } u;
 };
 
-static struct resource *resources;
-static size_t resource_count;
+/* Guest IDs increase even after release. Keep only pages with live
+ * objects, with direct indexing inside each group of consecutive IDs. */
+enum { PAGE_ITEMS = 128, PAGE_BUCKETS = 256 };
+struct resource_page {
+    struct resource_page *next;
+    unsigned long number;
+    unsigned live;
+    struct resource items[PAGE_ITEMS];
+};
+static struct resource_page *resource_pages[PAGE_BUCKETS];
+
+static struct resource_page **page_link(unsigned long id)
+{
+    unsigned long number = id / PAGE_ITEMS;
+    struct resource_page **link = &resource_pages[number % PAGE_BUCKETS];
+    while (*link && (*link)->number != number) link = &(*link)->next;
+    return link;
+}
 
 static struct resource *resource_at(unsigned long id, int kind)
 {
-    if (!id || id >= resource_count || resources[id].kind != kind) return NULL;
-    return &resources[id];
+    if (!id) return NULL;
+    struct resource_page *page = *page_link(id);
+    if (!page) return NULL;
+    struct resource *r = &page->items[id % PAGE_ITEMS];
+    return r->kind == kind ? r : NULL;
 }
 
 static struct resource *resource_new(unsigned long id, int kind)
 {
-    if (id >= resource_count) {
-        size_t count = resource_count ? resource_count : 1024;
-        while (count <= id) count *= 2;
-        struct resource *grown = realloc(resources, count * sizeof *grown);
-        if (!grown) return NULL;
-        memset(grown + resource_count, 0, (count - resource_count) * sizeof *grown);
-        resources = grown;
-        resource_count = count;
+    if (!id) return NULL;
+    struct resource_page **link = page_link(id);
+    struct resource_page *page = *link;
+    if (!page) {
+        page = calloc(1, sizeof *page);
+        if (!page) return NULL;
+        page->number = id / PAGE_ITEMS;
+        *link = page;
     }
-    resources[id].kind = kind;
-    return &resources[id];
+    struct resource *r = &page->items[id % PAGE_ITEMS];
+    if (r->kind) return NULL;
+    ++page->live;
+    r->kind = kind;
+    return r;
+}
+
+static void resource_remove(unsigned long id)
+{
+    struct resource_page **link = page_link(id);
+    struct resource_page *page = *link;
+    page->items[id % PAGE_ITEMS] = (struct resource){0};
+    if (!--page->live) {
+        *link = page->next;
+        free(page);
+    }
 }
 
 static struct texture *texture_of(unsigned long id)
@@ -179,6 +238,7 @@ static int on_gl(int (*fn)(void *), void *arg)
     pthread_mutex_lock(&call_lock);
     pthread_mutex_lock(&gl_lock);
     if (!gl_started && !gl_failed) {
+        trace_sched = getenv("LUNARIA_TRACE_SCHED") != NULL;
         trace_enabled = getenv("LUNARIA_TRACE_METAL") != NULL;
         if (pthread_create(&gl_thread, NULL, gl_main, NULL)) gl_failed = 1;
         else while (!gl_started) pthread_cond_wait(&gl_done_cv, &gl_lock);
@@ -254,13 +314,49 @@ static GLuint fbo, resolve_fbo_read, resolve_fbo_draw, vao, ring_buffer;
 static GLuint packed_ds, aspect_fbo;
 static unsigned packed_width, packed_height, packed_samples;
 static size_t ring_size, ring_head, submission_bytes;
+static size_t storage_mask = 255;
 static unsigned enabled_attributes;
+static bool bgra_read;
 
-#define RING_BYTES (16u << 20)
+enum { RING_MIN = 64u << 10, RING_BYTES = 16u << 20 };
+
+static void ring_storage(size_t need)
+{
+    size_t size = RING_MIN;
+    while (size < need && size < RING_BYTES) size *= 2;
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, size, NULL, GL_STREAM_DRAW);
+    ring_size = size;
+    ring_head = 0;
+}
+
+/* A frame can span multiple submissions. Keep twice the peak demand after
+ * 60 consecutive lightly used frames to avoid resizing during short lulls. */
+static void finish_ring_submission(bool present)
+{
+    static size_t frame, peak;
+    static unsigned quiet;
+    if (frame < RING_BYTES) frame += submission_bytes;
+    if (!present) return;
+    if (ring_size <= RING_MIN || frame > ring_size / 4) {
+        quiet = peak = 0;
+    } else {
+        if (frame > peak) peak = frame;
+        if (++quiet == 60) {
+            ring_storage(2 * peak);
+            quiet = peak = 0;
+        }
+    }
+    frame = 0;
+}
 
 /* The private VAO retains its element buffer across storage changes. */
 static void setup_draw_buffers(void)
 {
+    /* GLES specifies a power-of-two SSBO offset alignment. Keep indices
+     * four-byte aligned even when storage offsets allow smaller steps. */
+    GLint alignment = 0;
+    glGetIntegerv(GL_SHADER_STORAGE_BUFFER_OFFSET_ALIGNMENT, &alignment);
+    storage_mask = alignment > 4 ? (size_t)alignment - 1 : 3;
     glGenVertexArrays(1, &vao);
     glBindVertexArray(vao);
     glGenBuffers(1, &ring_buffer);
@@ -282,11 +378,15 @@ static int gl_setup(void)
         return -1;
     }
     fprintf(stderr, "[metal-gl] %s / %s\n", glGetString(GL_RENDERER), glGetString(GL_VERSION));
+    const char *ext = (const char *)glGetString(GL_EXTENSIONS);
+    bgra_read = ext && strstr(ext, "GL_EXT_read_format_bgra");
     glGenFramebuffers(1, &aspect_fbo);
     glGenRenderbuffers(1, &packed_ds);
     glGenFramebuffers(1, &fbo);
     glGenFramebuffers(1, &resolve_fbo_read);
     glGenFramebuffers(1, &resolve_fbo_draw);
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
     setup_draw_buffers();
     return 0;
 }
@@ -295,12 +395,13 @@ static int gl_setup(void)
  * would invalidate earlier SSBO ranges belonging to the same draw. */
 static size_t ring_reserve(size_t at, size_t bytes)
 {
-    if (submission_bytes < RING_BYTES) submission_bytes += bytes;
-    glBindBuffer(GL_ARRAY_BUFFER, ring_buffer);
+    /* Count the alignment gaps between draws when sizing the next store. */
+    if (submission_bytes < RING_BYTES) {
+        if (submission_bytes) submission_bytes += at - ring_head;
+        submission_bytes += bytes;
+    }
     if (at + bytes > ring_size) {
-        if (!ring_size) ring_size = 256u << 10;
-        while (ring_size < submission_bytes && ring_size < RING_BYTES) ring_size *= 2;
-        glBufferData(GL_ARRAY_BUFFER, ring_size, NULL, GL_STREAM_DRAW);
+        ring_storage(submission_bytes > ring_size ? submission_bytes : ring_size);
         at = 0;
     }
     ring_head = at + bytes;
@@ -321,10 +422,15 @@ static void finish_mirrors(void)
     size_t keep = mirror_count > mirror_previous ? mirror_count : mirror_previous;
     mirror_previous = mirror_count;
     if (mirror_live > 16 && keep < mirror_live / 2) {
+        GLuint names[64];
         while (mirror_live > keep) {
-            GLuint *name = &mirrors[--mirror_live].gl;
-            glDeleteBuffers(1, name);
-            *name = 0;
+            unsigned count = 0;
+            while (count < 64 && mirror_live > keep) {
+                struct mirror *m = &mirrors[--mirror_live];
+                names[count++] = m->gl;
+                m->gl = 0;
+            }
+            glDeleteBuffers(count, names);
         }
     }
     if (mirror_capacity > 64 && keep <= mirror_capacity / 4) {
@@ -514,6 +620,27 @@ static int upload_pvrtc(struct texture *t, const struct io_args *a)
                         upload_pvrtc_strip, &region) ? 0 : -1;
 }
 
+static void convert_rows(uint8_t *dst, const uint8_t *src, size_t width, size_t rows,
+                         size_t stride, bool stencil)
+{
+    if (!stencil && stride == width * 4) {
+        luna_swap_rb(dst, src, width * rows);
+        return;
+    }
+    for (size_t y = 0; y < rows; ++y) {
+        const uint8_t *line = src + y * stride;
+        if (stencil) {
+            uint32_t *words = (uint32_t *)dst + y * width * 2;
+            for (size_t x = 0; x < width; ++x) {
+                words[2*x] = 0;
+                words[2*x+1] = line[x];
+            }
+        } else {
+            luna_swap_rb(dst + y * width * 4, line, width);
+        }
+    }
+}
+
 /* Convert only active pixels. Metal row and image padding need not be present
  * after the last row, and need not be a whole number of pixels or rows. */
 static int upload_converted(struct texture *t, const struct io_args *a)
@@ -529,35 +656,31 @@ static int upload_converted(struct texture *t, const struct io_args *a)
     if (depth > 1 && (image < (a->h - 1) * stride + row || depth > SIZE_MAX / image)) return -1;
 
     size_t pitch = a->w * (stencil ? 8 : 4);
-    size_t rows = upload_rows(pitch, a->h);
-    uint8_t *block = malloc(rows * pitch);
+    /* Batch whole slices when they fit, otherwise split a single slice into strips. */
+    size_t budget = stencil ? 256u << 10 : 64u << 10;
+    size_t rows = upload_rows(pitch, a->h, budget);
+    size_t slice = rows * pitch;
+    size_t layers = rows == a->h ? upload_rows(slice, depth, budget) : 1;
+    uint32_t local[256];
+    size_t bytes = layers * slice;
+    uint8_t *block = bytes <= sizeof local ? (uint8_t *)local : malloc(bytes);
     if (!block) return -1;
 
     struct io_args part = *a;
-    part.d = 1;
-    for (size_t z = 0; z < depth; ++z) {
+    for (size_t z = 0; z < depth; z += layers) {
         part.z = a->z + z;
+        part.d = depth - z < layers ? depth - z : layers;
         for (size_t y = 0; y < a->h; y += rows) {
             part.y = a->y + y;
             part.h = a->h - y < rows ? a->h - y : rows;
-            for (size_t i = 0; i < part.h; ++i) {
-                const uint8_t *src = a->data + z * image + (y + i) * stride;
-                uint8_t *dst = block + i * pitch;
-                if (stencil) {
-                    uint32_t *words = (uint32_t *)dst;
-                    for (size_t x = 0; x < a->w; ++x) {
-                        words[2*x] = 0;
-                        words[2*x+1] = src[x];
-                    }
-                } else {
-                    luna_swap_rb(dst, src, a->w);
-                }
-            }
+            for (size_t i = 0; i < part.d; ++i)
+                convert_rows(block + i * slice, a->data + (z + i) * image + y * stride,
+                             a->w, part.h, stride, stencil);
             upload_region(t, &part, stencil ? GL_DEPTH_STENCIL : t->pixel_format,
                           stencil ? GL_FLOAT_32_UNSIGNED_INT_24_8_REV : t->pixel_type, block);
         }
     }
-    free(block);
+    if (bytes > sizeof local) free(block);
     return 0;
 }
 
@@ -568,16 +691,19 @@ static int job_texture_upload(void *p)
     if (!t) return -1;
     if (t->block_bytes && !t->bytes_per_pixel) return upload_etc2(t, a);
     glBindTexture(t->target, t->gl);
-    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-    bool packed = t->format == 253 || t->swap_rb || t->block_bytes;
-    size_t row = !packed && t->bytes_per_pixel ? a->row / t->bytes_per_pixel : 0;
-    size_t height = !packed && a->row ? a->image / a->row : 0;
-    glPixelStorei(GL_UNPACK_ROW_LENGTH, row == a->w ? 0 : row);
-    glPixelStorei(GL_UNPACK_IMAGE_HEIGHT, height);
-    if (t->format == 253 || t->swap_rb) return upload_converted(t, a);
     if (t->block_bytes) return upload_pvrtc(t, a);
+    if (t->format == 253 || t->swap_rb) return upload_converted(t, a);
+
+    /* This context is private. Only padded transfers need to override
+     * the default row and image lengths, and we reset them below. */
+    size_t row = a->row / t->bytes_per_pixel;
+    size_t height = t->target == GL_TEXTURE_3D && a->row ? a->image / a->row : 0;
+    if (row == a->w) row = 0;
+    if (height == a->h) height = 0;
+    if (row) glPixelStorei(GL_UNPACK_ROW_LENGTH, row);
+    if (height) glPixelStorei(GL_UNPACK_IMAGE_HEIGHT, height);
     upload_region(t, a, t->pixel_format, t->pixel_type, a->data);
-    if (row && row != a->w) glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    if (row) glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
     if (height) glPixelStorei(GL_UNPACK_IMAGE_HEIGHT, 0);
     return 0;
 }
@@ -603,14 +729,18 @@ static int job_texture_read(void *p)
                        (a->row && (a->row % 4 || a->row / 4 < a->w)))) return -1;
     glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
     attach_texture(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, t, (unsigned)a->level, (unsigned)a->slice);
-    glPixelStorei(GL_PACK_ALIGNMENT, 1);
-    glPixelStorei(GL_PACK_ROW_LENGTH, t->bytes_per_pixel ? (GLint)(a->row / t->bytes_per_pixel) : 0);
-    glReadPixels(a->x, a->y, a->w, a->h, t->pixel_format, t->pixel_type, a->data);
-    glPixelStorei(GL_PACK_ROW_LENGTH, 0);
-    if (t->swap_rb) {
-        size_t stride = a->row ? a->row : a->w * 4;
-        for (size_t y = 0; y < a->h; ++y) {
-            uint8_t *row = a->data + y * stride;
+    /* BGRA8Unorm is backed by RGBA8. Keep the explicit swap for sRGB. */
+    bool direct_bgra = t->format == 80 && bgra_read;
+    size_t row_length = a->row / t->bytes_per_pixel;
+    if (row_length == a->w) row_length = 0;
+    if (row_length) glPixelStorei(GL_PACK_ROW_LENGTH, row_length);
+    glReadPixels(a->x, a->y, a->w, a->h, direct_bgra ? GL_BGRA_EXT : t->pixel_format,
+                 t->pixel_type, a->data);
+    if (row_length) glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+    if (t->swap_rb && !direct_bgra) {
+        if (!row_length) luna_swap_rb(a->data, a->data, a->w * a->h);
+        else for (size_t y = 0; y < a->h; ++y) {
+            uint8_t *row = a->data + y * a->row;
             luna_swap_rb(row, row, a->w);
         }
     }
@@ -700,12 +830,82 @@ static GLuint compile_shader(GLenum type, const char *source, const char *name)
 static int translate_library(struct library *, struct ios_metal_air, const char *, int,
                              struct msl_stage *, char *, size_t, struct ios_metal_pipeline *);
 
-static unsigned attribute_mask(const struct ios_metal_pipeline *desc)
+/* Metal formats 1..27 are groups of two, three and four components.
+ * A zero stride in the decoded input denotes a constant attribute. */
+static struct vertex_input vertex_input(const struct ios_metal_vertex_attribute *attr,
+                                        const struct ios_metal_vertex_layout *layout)
 {
-    unsigned mask = 0;
-    for (unsigned i = 0; i < 16; ++i)
-        if (desc->attribute[i].format && desc->attribute[i].buffer < 31) mask |= 1u << i;
-    return mask;
+    unsigned f = attr->format, bytes = 4;
+    struct vertex_input v = {.buffer=attr->buffer, .offset=attr->offset};
+    if (f >= 1 && f <= 27) {
+        static const GLenum types[] = {GL_UNSIGNED_BYTE, GL_BYTE, GL_UNSIGNED_BYTE, GL_BYTE,
+            GL_UNSIGNED_SHORT, GL_SHORT, GL_UNSIGNED_SHORT, GL_SHORT, GL_HALF_FLOAT};
+        v.type = types[(f-1)/3];
+        v.size = 2 + (f-1)%3;
+        v.normalized = (f >= 7 && f <= 12) || (f >= 19 && f <= 24);
+        bytes = v.size * (f <= 12 ? 1 : 2);
+    } else if (f == 40 || f == 41) {
+        v.type = f == 40 ? GL_INT_2_10_10_10_REV : GL_UNSIGNED_INT_2_10_10_10_REV;
+        v.size = 4;
+        v.normalized = true;
+    } else {
+        if (f < 28 || f > 39) f = 31;
+        v.type = f < 32 ? GL_FLOAT : f < 36 ? GL_INT : GL_UNSIGNED_INT;
+        v.integer = f >= 32;
+        v.size = 1 + f%4;
+        bytes = v.size * 4;
+    }
+    if (layout->step_function) v.stride = layout->stride ? layout->stride : bytes;
+    if (layout->step_function == 2) v.divisor = layout->step_rate ? layout->step_rate : 1;
+    return v;
+}
+
+static uint16_t blend_factor(unsigned f)
+{
+    static const uint16_t map[] = {GL_ZERO, GL_ONE, GL_SRC_COLOR, GL_ONE_MINUS_SRC_COLOR, GL_SRC_ALPHA,
+        GL_ONE_MINUS_SRC_ALPHA, GL_DST_COLOR, GL_ONE_MINUS_DST_COLOR, GL_DST_ALPHA, GL_ONE_MINUS_DST_ALPHA,
+        GL_SRC_ALPHA_SATURATE, GL_CONSTANT_COLOR, GL_ONE_MINUS_CONSTANT_COLOR, GL_CONSTANT_ALPHA,
+        GL_ONE_MINUS_CONSTANT_ALPHA};
+    return f < sizeof map / sizeof *map ? map[f] : GL_ONE;
+}
+
+static uint16_t blend_op(unsigned o)
+{
+    static const uint16_t map[] = {GL_FUNC_ADD, GL_FUNC_SUBTRACT, GL_FUNC_REVERSE_SUBTRACT, GL_MIN, GL_MAX};
+    return o < 5 ? map[o] : GL_FUNC_ADD;
+}
+
+/* Keep only draw-time state after translation, including any blend
+ * changes made by the AIR translator. */
+static void prepare_pipeline(struct pipeline *pl, const struct ios_metal_pipeline *desc)
+{
+    pl->depth = desc->depth_format != 0;
+    pl->stencil = desc->stencil_format != 0;
+    pl->rasterization = desc->rasterization != 0;
+    for (unsigned i = 0; i < 4; ++i) {
+        const struct ios_metal_attachment_blend *b = &desc->color[i];
+        struct blend_state *state = &pl->color[i];
+        *state = (struct blend_state){.write_mask = b->write_mask & 15, .enabled = !!b->blending};
+        if (!state->enabled) continue;
+        state->rgb_op = blend_op(b->rgb_op);
+        state->alpha_op = blend_op(b->alpha_op);
+        state->src_rgb = blend_factor(b->src_rgb);
+        state->dst_rgb = blend_factor(b->dst_rgb);
+        state->src_alpha = blend_factor(b->src_alpha);
+        state->dst_alpha = blend_factor(b->dst_alpha);
+    }
+    memcpy(pl->vertex_name, desc->vertex_name, sizeof pl->vertex_name);
+    pl->instance_buffers = 0;
+    pl->attributes = 0;
+    pl->vertex_buffers = 0;
+    for (unsigned i = 0; i < 16; ++i) {
+        const struct ios_metal_vertex_attribute *attr = &desc->attribute[i];
+        if (!attr->format || attr->buffer >= 31) continue;
+        pl->input[i] = vertex_input(attr, &desc->layout[attr->buffer]);
+        if (pl->input[i].divisor) pl->instance_buffers |= 1u << attr->buffer;
+        pl->attributes |= 1u << i;
+        pl->vertex_buffers |= 1u << attr->buffer;
+    }
 }
 
 struct pipeline_args { unsigned long id; const struct ios_metal_pipeline *desc; };
@@ -718,11 +918,11 @@ static int job_pipeline_create(void *p)
     if (!vl) { fprintf(stderr, "[metal-gl] pipeline: vertex library %llu is unknown (fragment %llu)\n", (unsigned long long)a->desc->vertex_library, (unsigned long long)a->desc->fragment_library); return -1; }
     struct pipeline *pl = calloc(1, sizeof *pl);
     if (!pl) return -1;
-    pl->desc = *a->desc;
+    struct ios_metal_pipeline desc = *a->desc;
     struct msl_stage stages[2] = {0};
     char error[256] = "";
-    if (translate_library(vl->u.library, a->desc->vertex_air, a->desc->vertex_name, 1, &stages[0], error, sizeof error, &pl->desc) ||
-        (fl && translate_library(fl->u.library, a->desc->fragment_air, a->desc->fragment_name, 0, &stages[1], error, sizeof error, &pl->desc))) {
+    if (translate_library(vl->u.library, a->desc->vertex_air, a->desc->vertex_name, 1, &stages[0], error, sizeof error, &desc) ||
+        (fl && translate_library(fl->u.library, a->desc->fragment_air, a->desc->fragment_name, 0, &stages[1], error, sizeof error, &desc))) {
         fprintf(stderr, "[metal-gl] shader translation of %s/%s failed: %s\n", a->desc->vertex_name,
                 a->desc->fragment_name, error);
         if (getenv("LUNARIA_TRACE_METAL")) fprintf(stderr, "---- vertex library\n%s\n---- fragment library\n%s\n----\n", vl->u.library->source, fl ? fl->u.library->source : "");
@@ -754,12 +954,14 @@ static int job_pipeline_create(void *p)
     }
     /* Texture units are fixed by the translation: sampler uniforms are set once. */
     glUseProgram(pl->program);
-    pl->attributes = attribute_mask(&pl->desc);
     for (int s = 0; s < 2; s++) {
         const struct msl_stage *st = &stages[s];
         struct stage_bindings *bindings = s ? &pl->fragment : &pl->vertex;
-        bindings->nbuf = st->nbuf;
-        memcpy(bindings->buf, st->buf, st->nbuf * sizeof *st->buf);
+        for (int i = 0; i < st->nbuf; ++i) {
+            unsigned slot = s * 8 + st->buf[i].index;
+            pl->constant_slots |= 1u << slot;
+            pl->constant_size[slot] = st->buf[i].size;
+        }
         for (int i = 0; i < st->ntex; i++) {
             const struct msl_tex *t = &st->tex[i];
             GLint loc = glGetUniformLocation(pl->program, t->name);
@@ -768,6 +970,7 @@ static int job_pipeline_create(void *p)
             bindings->tex[bindings->ntex++] = (struct texture_binding){t->index, t->sampler, t->target};
         }
     }
+    prepare_pipeline(pl, &desc);
     struct resource *r = resource_new(a->id, MTL_KIND_PIPELINE);
     if (!r) goto fail;
     free(stages[0].glsl);
@@ -784,14 +987,31 @@ fail:
     return -1;
 }
 
+static uint16_t stencil_op(unsigned o)
+{
+    static const uint16_t map[] = {GL_KEEP, GL_ZERO, GL_REPLACE, GL_INCR, GL_DECR, GL_INVERT, GL_INCR_WRAP, GL_DECR_WRAP};
+    return o < 8 ? map[o] : GL_KEEP;
+}
+
 struct depthstencil_args { unsigned long id; const struct ios_metal_depthstencil *desc; };
 
 static int job_depthstencil_create(void *p)
 {
     struct depthstencil_args *a = p;
-    struct depthstencil *d = calloc(1, sizeof *d);
+    const struct ios_metal_depthstencil *desc = a->desc;
+    unsigned faces = desc->stencil_enabled ? 2 : 0;
+    struct depthstencil *d = malloc(sizeof *d + faces * sizeof *d->face);
     if (!d) return -1;
-    d->desc = *a->desc;
+    d->depth_write = desc->depth_write != 0;
+    d->depth_func = desc->depth_compare == 7 && !d->depth_write ? 0 : compare_func(desc->depth_compare);
+    d->stencil_enabled = faces != 0;
+    for (unsigned i = 0; i < faces; ++i) {
+        const struct ios_metal_stencil *f = i ? &desc->back : &desc->front;
+        d->face[i] = (struct stencil_face){
+            compare_func(f->compare), stencil_op(f->fail), stencil_op(f->depth_fail),
+            stencil_op(f->depth_pass), f->read_mask, f->write_mask
+        };
+    }
     struct resource *r = resource_new(a->id, MTL_KIND_DEPTHSTENCIL);
     if (!r) { free(d); return -1; }
     r->u.depthstencil = d;
@@ -815,48 +1035,41 @@ static int job_release(void *p)
         break;
     case MTL_KIND_DEPTHSTENCIL: free(r->u.depthstencil); break;
     }
-    r->kind = 0;
+    resource_remove(a->id);
     return 0;
 }
 
 /* ---- command execution --------------------------------------------------------------------------------------- */
 
-struct stage_buffer { const void *contents; size_t offset, length; const uint8_t *bytes; };
+/* Inline bytes live in the command stream. Guest buffer contents remain mutable. */
+struct stage_buffer {
+    const void *contents;
+    size_t offset;
+    uint64_t length : 63, inline_bytes : 1;
+};
+
+/* Vertex slots occupy bits 0..15, fragment slots 16..31. */
+struct binding_set {
+    unsigned long id[32];
+    uint32_t valid;
+};
 
 static struct {
     struct pipeline *pipeline;
     struct depthstencil *depthstencil;
     struct stage_buffer buffer[2][31];
-    unsigned long texture[2][16], sampler[2][16];
-    bool state_applied, textures_applied, constants_applied, vertices_applied;
-    unsigned base_instance;
+    struct binding_set texture, sampler;
+    const struct pipeline *applied_pipeline;
+    uint16_t valid_constants;
+    bool depth_applied, vertices_applied;
+    uint8_t changed_refs;
+    unsigned base_instance, vertex_limit, instance_limit;
     bool scissor_enabled;
     unsigned stencil_ref[2];
     bool separate_aspects;
     unsigned colors;
     const struct ios_metal_pass *pass, *attachments;
 } cs;
-
-static GLenum blend_factor(unsigned f)
-{
-    static const GLenum map[] = {GL_ZERO, GL_ONE, GL_SRC_COLOR, GL_ONE_MINUS_SRC_COLOR, GL_SRC_ALPHA,
-        GL_ONE_MINUS_SRC_ALPHA, GL_DST_COLOR, GL_ONE_MINUS_DST_COLOR, GL_DST_ALPHA, GL_ONE_MINUS_DST_ALPHA,
-        GL_SRC_ALPHA_SATURATE, GL_CONSTANT_COLOR, GL_ONE_MINUS_CONSTANT_COLOR, GL_CONSTANT_ALPHA,
-        GL_ONE_MINUS_CONSTANT_ALPHA};
-    return f < sizeof map / sizeof *map ? map[f] : GL_ONE;
-}
-
-static GLenum blend_op(unsigned o)
-{
-    static const GLenum map[] = {GL_FUNC_ADD, GL_FUNC_SUBTRACT, GL_FUNC_REVERSE_SUBTRACT, GL_MIN, GL_MAX};
-    return o < 5 ? map[o] : GL_FUNC_ADD;
-}
-
-static GLenum stencil_op(unsigned o)
-{
-    static const GLenum map[] = {GL_KEEP, GL_ZERO, GL_REPLACE, GL_INCR, GL_DECR, GL_INVERT, GL_INCR_WRAP, GL_DECR_WRAP};
-    return o < 8 ? map[o] : GL_KEEP;
-}
 
 static double bits_double(uint64_t w) { double d; memcpy(&d, &w, 8); return d; }
 
@@ -882,7 +1095,9 @@ static void pass_begin(const struct ios_metal_pass *pass)
     cs.pass = pass;
     cs.scissor_enabled = false;
     cs.pipeline = NULL;
+    cs.applied_pipeline = NULL; /* The pass resets color masks before clearing. */
     cs.depthstencil = NULL;
+    cs.stencil_ref[0] = cs.stencil_ref[1] = 0;
     unsigned pass_width = 0, pass_height = 0, colors = 0, integers = 0;
     /* Resources cannot be replaced during this synchronous command list. */
     const struct ios_metal_pass *previous = cs.attachments;
@@ -972,6 +1187,17 @@ static void pass_begin(const struct ios_metal_pass *pass)
     }
 }
 
+/* Both private FBOs keep the default colour attachment zero selected. */
+static void bind_blit_targets(struct texture *src, unsigned level, unsigned slice,
+                              struct texture *dst, unsigned dst_level, unsigned dst_slice)
+{
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, resolve_fbo_read);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, resolve_fbo_draw);
+    attach_texture(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, src, level, slice);
+    attach_texture(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, dst, dst_level, dst_slice);
+    glDisable(GL_SCISSOR_TEST);
+}
+
 static void pass_end(void)
 {
     const struct ios_metal_pass *pass = cs.pass;
@@ -988,12 +1214,7 @@ static void pass_end(void)
         if (!c->resolve || c->resolve == c->texture) continue;
         struct texture *src = texture_of(c->texture), *dst = texture_of(c->resolve);
         if (!src || !dst) continue;
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, resolve_fbo_read);
-        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, resolve_fbo_draw);
-        attach_texture(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, src, (unsigned)c->level, (unsigned)c->slice);
-        attach_texture(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, dst, 0, 0);
-        glReadBuffer(GL_COLOR_ATTACHMENT0);
-        glDisable(GL_SCISSOR_TEST);
+        bind_blit_targets(src, c->level, c->slice, dst, 0, 0);
         glBlitFramebuffer(0, 0, src->width, src->height, 0, 0, dst->width, dst->height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
     }
 }
@@ -1004,216 +1225,274 @@ static GLenum primitive(unsigned p)
     return p < 5 ? map[p] : GL_TRIANGLES;
 }
 
-static void apply_fixed_state(struct pipeline *pl)
+static void apply_pipeline(const struct pipeline *pl)
 {
-    const struct ios_metal_pipeline *d = &pl->desc;
-    for (unsigned i = 0; i < 4; i++) {
-        const struct ios_metal_attachment_blend *b = &d->color[i];
-        if (!(cs.colors & (1u << i))) continue;
-        glColorMaski(i, !!(b->write_mask & 8), !!(b->write_mask & 4), !!(b->write_mask & 2), !!(b->write_mask & 1));
-        if (b->blending) {
-            glEnablei(GL_BLEND, i);
-            glBlendEquationSeparatei(i, blend_op(b->rgb_op), blend_op(b->alpha_op));
-            glBlendFuncSeparatei(i, blend_factor(b->src_rgb), blend_factor(b->dst_rgb),
-                                 blend_factor(b->src_alpha), blend_factor(b->dst_alpha));
-        } else glDisablei(GL_BLEND, i);
+    const struct pipeline *prev = cs.applied_pipeline;
+    if (prev == pl) return;
+    if (!prev || prev->depth != pl->depth || prev->stencil != pl->stencil) cs.depth_applied = false;
+    glUseProgram(pl->program);
+    for (unsigned mask = cs.colors; mask; mask &= mask - 1) {
+        unsigned i = __builtin_ctz(mask);
+        const struct blend_state *b = &pl->color[i];
+        const struct blend_state *old = prev ? &prev->color[i] : NULL;
+        if (old && !memcmp(old, b, sizeof *b)) continue;
+        if (!old || old->write_mask != b->write_mask)
+            glColorMaski(i, !!(b->write_mask & 8), !!(b->write_mask & 4), !!(b->write_mask & 2), !!(b->write_mask & 1));
+        if (!old || old->enabled != b->enabled) {
+            if (b->enabled) glEnablei(GL_BLEND, i);
+            else glDisablei(GL_BLEND, i);
+        }
+        if (b->enabled) {
+            glBlendEquationSeparatei(i, b->rgb_op, b->alpha_op);
+            glBlendFuncSeparatei(i, b->src_rgb, b->dst_rgb, b->src_alpha, b->dst_alpha);
+        }
+    }
+    cs.applied_pipeline = pl;
+}
+
+static void set_stencil_refs(const uint64_t *w)
+{
+    for (unsigned i = 0; i < 2; ++i) {
+        if (cs.stencil_ref[i] == (unsigned)w[i]) continue;
+        cs.stencil_ref[i] = (unsigned)w[i];
+        cs.changed_refs |= 1u << i;
     }
 }
 
-static void apply_draw_state(struct pipeline *pl)
+static void apply_depth_stencil(const struct pipeline *pl)
 {
-    apply_fixed_state(pl);
-    glUseProgram(pl->program);
-    if (cs.depthstencil) {
-        const struct ios_metal_depthstencil *d = &cs.depthstencil->desc;
-        int has_depth = pl->desc.depth_format != 0;
-        if (has_depth && (d->depth_compare != 7 || d->depth_write)) {
+    const struct depthstencil *d = cs.depthstencil;
+    bool stencil = d && d->stencil_enabled && pl->stencil;
+    if (!cs.depth_applied) {
+        if (d && d->depth_func && pl->depth) {
             glEnable(GL_DEPTH_TEST);
-            glDepthFunc(compare_func(d->depth_compare));
+            glDepthFunc(d->depth_func);
         } else glDisable(GL_DEPTH_TEST);
-        glDepthMask(d->depth_write && has_depth);
-        if (d->stencil_enabled && pl->desc.stencil_format) {
-            glEnable(GL_STENCIL_TEST);
-            glStencilFuncSeparate(GL_FRONT, compare_func(d->front.compare), cs.stencil_ref[0], d->front.read_mask);
-            glStencilOpSeparate(GL_FRONT, stencil_op(d->front.fail), stencil_op(d->front.depth_fail), stencil_op(d->front.depth_pass));
-            glStencilMaskSeparate(GL_FRONT, d->front.write_mask);
-            glStencilFuncSeparate(GL_BACK, compare_func(d->back.compare), cs.stencil_ref[1], d->back.read_mask);
-            glStencilOpSeparate(GL_BACK, stencil_op(d->back.fail), stencil_op(d->back.depth_fail), stencil_op(d->back.depth_pass));
-            glStencilMaskSeparate(GL_BACK, d->back.write_mask);
-        } else glDisable(GL_STENCIL_TEST);
-    } else {
-        glDisable(GL_DEPTH_TEST);
-        glDepthMask(GL_FALSE);
-        glDisable(GL_STENCIL_TEST);
+        glDepthMask(d && d->depth_write && pl->depth);
+        if (stencil) glEnable(GL_STENCIL_TEST);
+        else glDisable(GL_STENCIL_TEST);
     }
+    if (stencil) {
+        for (unsigned i = 0; i < 2; ++i) {
+            GLenum side = i ? GL_BACK : GL_FRONT;
+            const struct stencil_face *f = &d->face[i];
+            if (!cs.depth_applied) {
+                glStencilOpSeparate(side, f->fail, f->depth_fail, f->depth_pass);
+                glStencilMaskSeparate(side, f->write_mask);
+            }
+            if (!cs.depth_applied || (cs.changed_refs & (1u << i)))
+                glStencilFuncSeparate(side, f->compare, cs.stencil_ref[i], f->read_mask);
+        }
+    }
+    cs.changed_refs = 0;
+    cs.depth_applied = true;
+}
+
+struct draw_binding {
+    const uint8_t *data;
+    uint32_t available, size, offset, slots; /* All ranges fit in RING_BYTES. */
+};
+
+/* Both translators emit read-only SSBOs. Share identical ranges only
+ * within this draw, including the length of any zero-filled tail. */
+static bool pack_binding(struct draw_binding *bindings, unsigned *count, size_t *total,
+                         const struct stage_buffer *b, size_t size, unsigned slot)
+{
+    const uint8_t *data = b->contents;
+    size_t offset = b->inline_bytes ? 0 : b->offset;
+    size_t available = data && offset < b->length ? b->length - offset : 0;
+    if (!size) {
+        /* Pointer parameters cover the bound range, capped at 1 MiB. */
+        size = available > (1u << 20) ? 1u << 20 : available;
+        size = size ? (size + 15) & ~(size_t)15 : 16;
+    }
+    if (available > size) available = size;
+    data = available ? data + offset : NULL;
+    for (unsigned i = 0; i < *count; ++i) {
+        struct draw_binding *prev = &bindings[i];
+        if (prev->data == data && prev->size == size && prev->available == available) {
+            prev->slots |= 1u << slot;
+            return true;
+        }
+    }
+    size_t at = (*total + storage_mask) & ~storage_mask;
+    if (at > RING_BYTES || size > RING_BYTES - at) return false;
+    bindings[(*count)++] = (struct draw_binding){data, available, size, at, 1u << slot};
+    *total = at + size;
+    return true;
 }
 
 /* Pack both shader stages and optional indices into one GL transfer. */
 static size_t upload_draw(struct pipeline *pl, const void *indices, size_t index_bytes)
 {
     if (index_bytes > RING_BYTES || (index_bytes && !indices)) return SIZE_MAX;
-    /* Index-only uploads need at most four-byte alignment. */
-    size_t next = (ring_head + 3) & ~(size_t)3;
-    /* Inline command bytes are immutable for this submission. Orphaning
-     * the ring would discard their bindings, so rebuild before a wrap. */
-    if (cs.constants_applied && !index_bytes) return 0;
-    if (next + index_bytes > ring_size) cs.constants_applied = false;
-    bool immutable = true;
-    struct binding {
-        const uint8_t *data;
-        uint32_t available, size, offset, slot; /* All ranges fit in RING_BYTES. */
-    } bindings[16];
-    unsigned count = 0;
-    size_t total = 0;
-    for (int s = 0; s < 2 && !cs.constants_applied; s++) {
-        const struct stage_bindings *st = s ? &pl->fragment : &pl->vertex;
-        for (int i = 0; i < st->nbuf; i++) {
-            const struct msl_buf *param = &st->buf[i];
-            const struct stage_buffer *b = &cs.buffer[s][param->index];
-            if (b->contents) immutable = false;
-            const uint8_t *data = b->bytes ? b->bytes : b->contents;
-            size_t offset = b->bytes ? 0 : b->offset;
-            size_t available = offset < b->length ? b->length - offset : 0;
-            size_t size = param->size;
-            if (!size) {
-                /* Pointer parameters cover the bound range, capped at 1 MiB. */
-                size = available > (1u << 20) ? 1u << 20 : available;
-                size = size ? (size + 15) & ~(size_t)15 : 16;
-            }
-            total = (total + 255) & ~(size_t)255;
-            if (size > RING_BYTES - total) return SIZE_MAX;
-            if (!data) available = 0;
-            if (available > size) available = size;
-            bindings[count++] = (struct binding){available ? data + offset : NULL,
-                available, size, total, s * 8 + param->index};
-            total += size;
+    if (cs.valid_constants == pl->constant_slots && !index_bytes) return 0;
+    struct draw_binding bindings[16];
+    unsigned count, reusable;
+    size_t next, total, bytes;
+    for (;;) {
+        count = total = 0;
+        reusable = cs.valid_constants;
+        /* Slots 0..7 are vertex constants, 8..15 are fragment constants.
+         * Guest memory can change between draws. Inline command bytes cannot. */
+        for (unsigned pending = pl->constant_slots & ~cs.valid_constants; pending; pending &= pending - 1) {
+            unsigned slot = __builtin_ctz(pending);
+            const struct stage_buffer *b = &cs.buffer[slot / 8][slot % 8];
+            if (!b->contents || b->inline_bytes) reusable |= 1u << slot;
+            if (!pack_binding(bindings, &count, &total, b, pl->constant_size[slot], slot))
+                return SIZE_MAX;
         }
+        if (index_bytes) total = (total + 3) & ~(size_t)3;
+        if (index_bytes > RING_BYTES - total) return SIZE_MAX;
+        bytes = total + index_bytes;
+        size_t mask = count ? storage_mask : 3;
+        next = (ring_head + mask) & ~mask;
+        if (!cs.valid_constants || next + bytes <= ring_size) break;
+        /* Orphaning discards every cached range. Repack once with all slots. */
+        cs.valid_constants = 0;
     }
-    if (index_bytes) total = (total + 3) & ~(size_t)3;
-    if (index_bytes > RING_BYTES - total) return SIZE_MAX;
-    size_t bytes = total + index_bytes;
-    if (!bytes) return 0;
-    if (count) next = (ring_head + 255) & ~(size_t)255;
     size_t at = ring_reserve(next, bytes);
     if (!count) {
-        glBufferSubData(GL_ARRAY_BUFFER, at, index_bytes, indices);
+        glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, at, index_bytes, indices);
         return at;
     }
-    uint8_t *dst = glMapBufferRange(GL_ARRAY_BUFFER, at, bytes,
+    uint8_t *dst = glMapBufferRange(GL_ELEMENT_ARRAY_BUFFER, at, bytes,
                                    GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT);
     if (!dst) return SIZE_MAX;
     for (unsigned i = 0; i < count; ++i) {
-        const struct binding *b = &bindings[i];
+        const struct draw_binding *b = &bindings[i];
         uint8_t *out = dst + b->offset;
         if (b->available) memcpy(out, b->data, b->available);
         if (b->available < b->size) memset(out + b->available, 0, b->size - b->available);
-        glBindBufferRange(GL_SHADER_STORAGE_BUFFER, b->slot, ring_buffer, at + b->offset, b->size);
+        for (unsigned slots = b->slots; slots; slots &= slots - 1)
+            glBindBufferRange(GL_SHADER_STORAGE_BUFFER, __builtin_ctz(slots), ring_buffer,
+                              at + b->offset, b->size);
     }
     if (index_bytes) memcpy(dst + total, indices, index_bytes);
-    if (!glUnmapBuffer(GL_ARRAY_BUFFER)) return SIZE_MAX;
-    cs.constants_applied = immutable;
+    if (!glUnmapBuffer(GL_ELEMENT_ARRAY_BUFFER)) {
+        cs.valid_constants = 0;
+        return SIZE_MAX;
+    }
+    cs.valid_constants = reusable;
     return at + total;
 }
 
-static void set_texture_binding(unsigned long *slot, unsigned long id)
+static void set_texture_binding(struct binding_set *set, unsigned slot, unsigned long id)
 {
-    if (*slot == id) return;
-    *slot = id;
-    cs.textures_applied = false;
+    if (set->id[slot] == id) return;
+    set->id[slot] = id;
+    set->valid &= ~(1u << slot);
 }
 
 static void bind_textures(const struct pipeline *pl)
 {
-    if (cs.textures_applied) return;
+    if ((cs.texture.valid & cs.sampler.valid) == UINT32_MAX) return;
     for (int s = 0; s < 2; s++) {
         const struct stage_bindings *st = s ? &pl->fragment : &pl->vertex;
         for (int i = 0; i < st->ntex; i++) {
             const struct texture_binding *binding = &st->tex[i];
             unsigned unit = s * 16 + binding->index;
-            struct texture *t = texture_of(cs.texture[s][binding->index]);
-            struct resource *sr = resource_at(cs.sampler[s][binding->sampler], MTL_KIND_SAMPLER);
-            glActiveTexture(GL_TEXTURE0 + unit);
-            glBindTexture(t ? t->target : binding->target, t ? t->gl : 0);
-            glBindSampler(unit, sr ? sr->u.sampler : 0);
+            unsigned sampler = s * 16 + binding->sampler;
+            if (!(cs.texture.valid & (1u << unit))) {
+                struct texture *t = texture_of(cs.texture.id[unit]);
+                glActiveTexture(GL_TEXTURE0 + unit);
+                glBindTexture(t ? t->target : binding->target, t ? t->gl : 0);
+            }
+            if (!(cs.sampler.valid & (1u << sampler))) {
+                struct resource *sr = resource_at(cs.sampler.id[sampler], MTL_KIND_SAMPLER);
+                glBindSampler(unit, sr ? sr->u.sampler : 0);
+            }
         }
     }
-    cs.textures_applied = true;
+    /* One sampler may feed several units. Mark it valid only after visiting all of them. */
+    cs.texture.valid = cs.sampler.valid = UINT32_MAX;
 }
 
-static GLenum vertex_type(unsigned format, int *size, int *normalized, int *integer)
+enum { VERTEX_CHUNK = 64u << 10 };
+
+/* Only scan small index streams when a large vertex buffer could benefit.
+ * A full upload remains valid for every subsequent range in this submission. */
+static unsigned indexed_vertex_end(const struct pipeline *pl, const uint8_t *indices,
+                                   size_t bytes, unsigned width, int32_t base)
 {
-    *normalized = *integer = 0;
-    if (format >= 1 && format <= 3)   { *size = format + 1; return GL_UNSIGNED_BYTE; }
-    if (format >= 4 && format <= 6)   { *size = format - 2; return GL_BYTE; }
-    if (format >= 7 && format <= 9)   { *size = format - 5; *normalized = 1; return GL_UNSIGNED_BYTE; }
-    if (format >= 10 && format <= 12) { *size = format - 8; *normalized = 1; return GL_BYTE; }
-    if (format >= 13 && format <= 15) { *size = format - 11; return GL_UNSIGNED_SHORT; }
-    if (format >= 16 && format <= 18) { *size = format - 14; return GL_SHORT; }
-    if (format >= 19 && format <= 21) { *size = format - 17; *normalized = 1; return GL_UNSIGNED_SHORT; }
-    if (format >= 22 && format <= 24) { *size = format - 20; *normalized = 1; return GL_SHORT; }
-    if (format >= 25 && format <= 27) { *size = format - 23; return GL_HALF_FLOAT; }
-    if (format >= 28 && format <= 31) { *size = format - 27; return GL_FLOAT; }
-    if (format >= 32 && format <= 35) { *size = format - 31; *integer = 1; return GL_INT; }
-    if (format >= 36 && format <= 39) { *size = format - 35; *integer = 1; return GL_UNSIGNED_INT; }
-    if (format == 40) { *size = 4; *normalized = 1; return GL_INT_2_10_10_10_REV; }
-    if (format == 41) { *size = 4; *normalized = 1; return GL_UNSIGNED_INT_2_10_10_10_REV; }
-    *size = 4;
-    return GL_FLOAT;
+    if (bytes > VERTEX_CHUNK || (cs.vertices_applied && cs.vertex_limit == UINT32_MAX))
+        return UINT32_MAX;
+    for (unsigned mask = pl->vertex_buffers & ~pl->instance_buffers; mask; mask &= mask - 1) {
+        const struct stage_buffer *vb = &cs.buffer[0][__builtin_ctz(mask)];
+        if (vb->length <= VERTEX_CHUNK) continue;
+        uint32_t low, high;
+        if (!ios_index_bounds(indices, bytes / width, width, &low, &high)) break;
+        int64_t last = (int64_t)high + base;
+        if ((int64_t)low + base < 0 || last >= UINT32_MAX - 1) break;
+        return (unsigned)last + 1;
+    }
+    return UINT32_MAX;
 }
 
-static unsigned vertex_format_bytes(unsigned format)
+/* Preserve guest offsets and gl_VertexID. Grow the uploaded prefix geometrically
+ * so successive draws do not re-upload the buffer for every additional vertex.
+ * Instance attributes advance once per divisor instances. */
+static size_t vertex_prefix(const struct vertex_input *attr, size_t offset, size_t length, unsigned count)
 {
-    int size, n, i;
-    GLenum t = vertex_type(format, &size, &n, &i);
-    unsigned each = (t == GL_UNSIGNED_BYTE || t == GL_BYTE) ? 1 : (t == GL_UNSIGNED_SHORT || t == GL_SHORT || t == GL_HALF_FLOAT) ? 2 : 4;
-    return (t == GL_INT_2_10_10_10_REV || t == GL_UNSIGNED_INT_2_10_10_10_REV) ? 4 : each * size;
+    if (length <= VERTEX_CHUNK || count == UINT32_MAX || !count || offset >= length) return length;
+    size_t last = count - 1;
+    if (attr->divisor) last /= attr->divisor;
+    /* A float4 covers the largest supported attribute, even with overlapping strides. */
+    size_t available = length - offset;
+    if (available < 16 || last > (available - 16) / attr->stride) return length;
+    size_t need = offset + last * attr->stride + 16;
+    size_t size = VERTEX_CHUNK;
+    while (size < need) size *= 2;
+    if (size >= length) return length;
+    size_t records = 1 + (size - offset - 16) / attr->stride;
+    unsigned *limit = attr->divisor ? &cs.instance_limit : &cs.vertex_limit;
+    /* UINT32_MAX requests the full buffer for unknown index ranges. */
+    if (records >= UINT32_MAX) records = UINT32_MAX - 1;
+    size_t covered = attr->divisor ? records * attr->divisor : records;
+    if (covered < *limit) *limit = covered;
+    return size;
 }
 
-static void bind_vertices(struct pipeline *pl, unsigned base_instance)
+static void bind_vertices(struct pipeline *pl, unsigned base_instance, unsigned end, unsigned instances)
 {
-    if (cs.vertices_applied && cs.base_instance == base_instance) return;
+    if (cs.vertices_applied && end <= cs.vertex_limit &&
+        (!pl->instance_buffers || (cs.base_instance == base_instance && instances <= cs.instance_limit))) return;
+    cs.vertex_limit = cs.instance_limit = UINT32_MAX;
     cs.base_instance = base_instance;
     cs.vertices_applied = true;
     GLuint bound = 0;
     unsigned enabled = 0;
-    const struct ios_metal_pipeline *d = &pl->desc;
     for (unsigned mask = pl->attributes; mask; mask &= mask - 1) {
         unsigned a = __builtin_ctz(mask);
-        const struct ios_metal_vertex_attribute *attr = &d->attribute[a];
-        const struct ios_metal_vertex_layout *lay = &d->layout[attr->buffer];
+        const struct vertex_input *attr = &pl->input[a];
         const struct stage_buffer *vb = &cs.buffer[0][attr->buffer];
-        const uint8_t *contents = vb->bytes ? vb->bytes : vb->contents;
+        const uint8_t *contents = vb->contents;
         if (!contents) { glVertexAttrib4f(a, 0, 0, 0, 1); continue; }
-        int size, normalized, integer;
-        GLenum type = vertex_type(attr->format, &size, &normalized, &integer);
         size_t length = vb->length > vb->offset ? vb->length - vb->offset : 0;
         if (attr->offset >= length) continue;
         size_t offset = vb->offset + attr->offset;
-        if (lay->step_function == 0) {
+        if (!attr->stride) {
             /* Constant attributes in guest memory are read on every draw. */
-            if (vb->contents) cs.vertices_applied = false;
+            if (!vb->inline_bytes) cs.vertices_applied = false;
             float v[4] = {0, 0, 0, 1};
-            size_t bytes = size * sizeof(float);
-            if (type == GL_FLOAT && bytes <= length - attr->offset)
+            size_t bytes = attr->size * sizeof(float);
+            if (attr->type == GL_FLOAT && bytes <= length - attr->offset)
                 memcpy(v, contents + offset, bytes);
             glVertexAttrib4fv(a, v);
             continue;
         }
-        GLuint buffer = mirror_for(contents, vb->length);
+        if (attr->divisor) offset += (size_t)(base_instance / attr->divisor) * attr->stride;
+        size_t bytes = vertex_prefix(attr, offset, vb->length, attr->divisor ? instances : end);
+        GLuint buffer = mirror_for(contents, bytes);
         if (!buffer) { cs.vertices_applied = false; continue; }
         if (bound != buffer) {
             glBindBuffer(GL_ARRAY_BUFFER, buffer);
             bound = buffer;
         }
         enabled |= 1u << a;
-        unsigned stride = lay->stride ? lay->stride : vertex_format_bytes(attr->format);
-        if (lay->step_function == 2) {
-            unsigned rate = lay->step_rate ? lay->step_rate : 1;
-            offset += (size_t)(base_instance / rate) * stride;
-            glVertexAttribDivisor(a, rate);
-        } else glVertexAttribDivisor(a, 0);
-        if (integer) glVertexAttribIPointer(a, size, type, stride, (const void *)offset);
-        else glVertexAttribPointer(a, size, type, normalized, stride, (const void *)offset);
+        glVertexAttribDivisor(a, attr->divisor);
+        if (attr->integer) glVertexAttribIPointer(a, attr->size, attr->type, attr->stride, (const void *)offset);
+        else glVertexAttribPointer(a, attr->size, attr->type, attr->normalized, attr->stride, (const void *)offset);
     }
     /* This VAO belongs exclusively to the Metal context. */
     for (unsigned changed = enabled ^ enabled_attributes; changed; changed &= changed - 1) {
@@ -1227,32 +1506,37 @@ static void bind_vertices(struct pipeline *pl, unsigned base_instance)
 static void exec_draw(const uint64_t *w, bool indexed)
 {
     struct pipeline *pl = cs.pipeline;
-    if (!pl || !cs.pass || !pl->desc.rasterization) return;
+    if (!pl || !cs.pass || !pl->rasterization) return;
+    unsigned instances = (unsigned)w[indexed ? 5 : 3];
+    unsigned base_instance = (unsigned)w[indexed ? 7 : 4];
+    if (!instances || !w[indexed ? 1 : 2]) return;
     size_t bytes = 0;
     const uint8_t *indices = NULL;
+    unsigned end;
     if (indexed) {
-        size_t width = w[2] ? 4 : 2;
+        unsigned width = w[2] ? 4 : 2;
         if (w[1] > RING_BYTES / width || !w[3]) return;
         bytes = width * w[1];
         indices = (const uint8_t *)w[3] + w[4];
+        end = indexed_vertex_end(pl, indices, bytes, width, (int32_t)w[6]);
+    } else {
+        end = w[1] > INT32_MAX || w[2] > INT32_MAX ? UINT32_MAX : (unsigned)(w[1] + w[2]);
     }
     size_t at = upload_draw(pl, indices, bytes);
     if (at == SIZE_MAX) return;
-    if (!cs.state_applied) {
-        apply_draw_state(pl);
-        cs.state_applied = true;
-    }
+    apply_pipeline(pl);
+    if (!cs.depth_applied || cs.changed_refs) apply_depth_stencil(pl);
     bind_textures(pl);
-    bind_vertices(pl, (unsigned)w[indexed ? 7 : 4]);
+    bind_vertices(pl, base_instance, end, instances);
     if (!indexed) {
-        if (w[3] > 1 || w[4]) glDrawArraysInstanced(primitive((unsigned)w[0]), (GLint)w[1], (GLsizei)w[2], (GLsizei)w[3]);
+        if (instances > 1 || base_instance) glDrawArraysInstanced(primitive((unsigned)w[0]), (GLint)w[1], (GLsizei)w[2], instances);
         else glDrawArrays(primitive((unsigned)w[0]), (GLint)w[1], (GLsizei)w[2]);
         return;
     }
     GLenum type = w[2] ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT;
     glDrawElementsInstancedBaseVertex(primitive((unsigned)w[0]), (GLsizei)w[1], type, (const void *)at,
-                                      (GLsizei)w[5], (GLint)(int64_t)w[6]);
-    TRACE("indexed %s count %llu instances %llu GL error %#x\n",pl->desc.vertex_name,
+                                      instances, (GLint)(int64_t)w[6]);
+    TRACE("indexed %s count %llu instances %llu GL error %#x\n",pl->vertex_name,
           (unsigned long long)w[1],(unsigned long long)w[5],glGetError());
 }
 
@@ -1260,7 +1544,10 @@ static void exec_blit_texture(const uint64_t *w)
 {
     struct texture *src = texture_of(w[0]), *dst = texture_of(w[9]);
     if (!src || !dst) return;
-    if (src->block_bytes && !src->bytes_per_pixel && dst->block_bytes && !dst->bytes_per_pixel) {
+    /* Matching storage needs no conversion and copies all volume slices
+     * without attaching either texture to a framebuffer. */
+    if ((src->internal == dst->internal && src->samples == dst->samples) ||
+        (src->block_bytes && !src->bytes_per_pixel && dst->block_bytes && !dst->bytes_per_pixel)) {
         glCopyImageSubData(src->gl, src->target, w[1], w[3], w[4],
                            src->target == GL_TEXTURE_3D ? w[5] : w[2],
                            dst->gl, dst->target, w[10], w[12], w[13],
@@ -1268,17 +1555,14 @@ static void exec_blit_texture(const uint64_t *w)
                            w[6], w[7], w[8]);
         return;
     }
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, resolve_fbo_read);
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, resolve_fbo_draw);
-    attach_texture(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, src, (unsigned)w[1], (unsigned)w[2]);
-    attach_texture(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, dst, (unsigned)w[10], (unsigned)w[11]);
-    glReadBuffer(GL_COLOR_ATTACHMENT0);
-    GLenum draw = GL_COLOR_ATTACHMENT0;
-    glDrawBuffers(1, &draw);
-    glDisable(GL_SCISSOR_TEST);
+    bind_blit_targets(src, w[1], w[2], dst, w[10], w[11]);
     glBlitFramebuffer((GLint)w[3], (GLint)w[4], (GLint)(w[3] + w[6]), (GLint)(w[4] + w[7]),
                       (GLint)w[12], (GLint)w[13], (GLint)(w[12] + w[6]), (GLint)(w[13] + w[7]),
                       GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    if (cs.pass) {
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        if (cs.scissor_enabled) glEnable(GL_SCISSOR_TEST);
+    }
 }
 
 static void exec_blit_buffer_to_texture(const uint64_t *w)
@@ -1305,13 +1589,24 @@ static void exec_generate_mipmaps(const uint64_t *w)
 
 struct submit_args { const uint64_t *words; size_t count; unsigned long present; };
 
-static struct stage_buffer *update_buffer_slot(const uint64_t *w)
+static void set_buffer(unsigned op, const uint64_t *w)
 {
-    if (w[1] >= 31) return NULL;
+    if (w[1] >= 31) return;
     unsigned stage = w[0] & 1;
-    cs.constants_applied = false;
-    if (!stage) cs.vertices_applied = false;
-    return &cs.buffer[stage][w[1]];
+    unsigned bit = 1u << w[1];
+    struct stage_buffer *slot = &cs.buffer[stage][w[1]];
+    if (op == MC_BUFFER_OFFSET) {
+        if (slot->offset == w[2]) return;
+        slot->offset = w[2];
+    } else if (op == MC_BYTES) {
+        *slot = (struct stage_buffer){.contents = w + 3, .length = w[2], .inline_bytes = true};
+    } else {
+        const void *data = (const void *)w[2];
+        if (!slot->inline_bytes && slot->contents == data && slot->offset == w[3] && slot->length == w[4]) return;
+        *slot = (struct stage_buffer){.contents = data, .offset = w[3], .length = w[4]};
+    }
+    if (w[1] < 8) cs.valid_constants &= ~(bit << (stage * 8));
+    if (!stage && cs.pipeline && (cs.pipeline->vertex_buffers & bit)) cs.vertices_applied = false;
 }
 
 static int execute_commands(const struct submit_args *a)
@@ -1329,37 +1624,38 @@ static int execute_commands(const struct submit_args *a)
             struct pipeline *pl = r ? r->u.pipeline : NULL;
             if (cs.pipeline != pl) {
                 cs.pipeline = pl;
-                cs.state_applied = cs.textures_applied = false;
-                cs.constants_applied = cs.vertices_applied = false;
+                cs.texture.valid = cs.sampler.valid = 0;
+                cs.valid_constants = 0;
+                cs.vertices_applied = false;
             }
             i += 2; continue;
         }
         case MC_DEPTHSTENCIL: {
             struct resource *r = resource_at(w[0], MTL_KIND_DEPTHSTENCIL);
-            cs.depthstencil = r ? r->u.depthstencil : NULL;
-            cs.state_applied = false;
+            struct depthstencil *ds = r ? r->u.depthstencil : NULL;
+            if (cs.depthstencil != ds) {
+                cs.depthstencil = ds;
+                cs.depth_applied = false;
+            }
             i += 2; continue;
         }
-        case MC_BUFFER: {
-            struct stage_buffer *slot = update_buffer_slot(w);
-            if (slot) *slot = (struct stage_buffer){.contents = (const void *)w[2], .offset = w[3], .length = w[4]};
+        case MC_BUFFER:
+            if (a->count - i < 6 || w[4] > INT64_MAX) goto bad_command;
+            set_buffer(MC_BUFFER, w);
             i += 6; continue;
-        }
-        case MC_BUFFER_OFFSET: {
-            struct stage_buffer *slot = update_buffer_slot(w);
-            if (slot) slot->offset = w[2];
+        case MC_BUFFER_OFFSET:
+            if (a->count - i < 4) goto bad_command;
+            set_buffer(MC_BUFFER_OFFSET, w);
             i += 4; continue;
-        }
-        case MC_BYTES: {
-            struct stage_buffer *slot = update_buffer_slot(w);
-            if (slot) *slot = (struct stage_buffer){.bytes = (const uint8_t *)(w + 3), .length = w[2]};
+        case MC_BYTES:
+            if (a->count - i < 4 || w[2] > INT64_MAX || (w[2] + 7) / 8 > a->count - i - 4) goto bad_command;
+            set_buffer(MC_BYTES, w);
             i += 4 + (w[2] + 7) / 8; continue;
-        }
         case MC_TEXTURE:
         case MC_SAMPLER:
             if (w[1] < 16) {
-                unsigned long *slots = a->words[i] == MC_TEXTURE ? cs.texture[w[0] & 1] : cs.sampler[w[0] & 1];
-                set_texture_binding(&slots[w[1]], w[2]);
+                struct binding_set *set = a->words[i] == MC_TEXTURE ? &cs.texture : &cs.sampler;
+                set_texture_binding(set, (w[0] & 1) * 16 + w[1], w[2]);
             }
             i += 4; continue;
         /* These states are independent of the linked program and blend state. */
@@ -1390,24 +1686,23 @@ static int execute_commands(const struct submit_args *a)
                 glPolygonOffset((float)bits_double(w[1]), (float)bits_double(w[0]));
             } else glDisable(GL_POLYGON_OFFSET_FILL);
             i += 4; continue;
-        case MC_STENCIL_REF: cs.state_applied = false; cs.stencil_ref[0] = (unsigned)w[0]; cs.stencil_ref[1] = (unsigned)w[1]; i += 3; continue;
+        case MC_STENCIL_REF:
+            set_stencil_refs(w);
+            i += 3; continue;
         case MC_BLEND_COLOR: glBlendColor((float)bits_double(w[0]), (float)bits_double(w[1]), (float)bits_double(w[2]), (float)bits_double(w[3])); i += 5; continue;
         case MC_DRAW: TRACE("draw prim %llu start %llu count %llu inst %llu pipeline %p\n", (unsigned long long)w[0], (unsigned long long)w[1], (unsigned long long)w[2], (unsigned long long)w[3], (void *)cs.pipeline); exec_draw(w, false); i += 6; continue;
         case MC_DRAW_INDEXED: exec_draw(w, true); i += 9; continue;
         case MC_BLIT_TEXTURE:
             exec_blit_texture(w);
-            if (cs.pass) {
-                glBindFramebuffer(GL_FRAMEBUFFER, fbo);
-                if (cs.scissor_enabled) glEnable(GL_SCISSOR_TEST);
-            }
             i += 16; continue;
-        case MC_BLIT_BUFFER_TO_TEXTURE: cs.textures_applied = false; exec_blit_buffer_to_texture(w); i += 14; continue;
+        case MC_BLIT_BUFFER_TO_TEXTURE: cs.texture.valid = 0; exec_blit_buffer_to_texture(w); i += 14; continue;
         case MC_BLIT_TEXTURE_TO_BUFFER:
             exec_blit_texture_to_buffer(w);
             cs.attachments = NULL; /* Readback replaces color attachment zero. */
             i += 14; continue;
-        case MC_BLIT_GENERATE_MIPMAPS: cs.textures_applied = false; exec_generate_mipmaps(w); i += 2; continue;
+        case MC_BLIT_GENERATE_MIPMAPS: cs.texture.valid = 0; exec_generate_mipmaps(w); i += 2; continue;
         default:
+        bad_command:
             finish_mirrors();
             fprintf(stderr, "[metal-gl] bad command %llu at %zu\n", (unsigned long long)a->words[i], i);
             return -1;
@@ -1422,6 +1717,7 @@ static int job_submit(void *p)
 {
     const struct submit_args *a = p;
     if (execute_commands(a)) return -1;
+    finish_ring_submission(a->present != 0);
     if (a->present) {
         struct texture *t = texture_of(a->present);
         if (t) {
@@ -1436,7 +1732,6 @@ static int job_submit(void *p)
                 bool snapshot = every > 0 && frames % every == 0;
                 glBindFramebuffer(GL_READ_FRAMEBUFFER, resolve_fbo_read);
                 attach_texture(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, t, 0, 0);
-                glReadBuffer(GL_COLOR_ATTACHMENT0);
                 bool shared = luna_comp_submit_framebuffer(t->width, t->height, 1, resolve_fbo_read, true);
                 uint8_t *frame = shared ? NULL : luna_comp_begin_readback(t->width, t->height, 1);
                 /* Only tracing needs a CPU copy when the shared texture is available. */
@@ -1445,7 +1740,6 @@ static int job_submit(void *p)
                     pixels = malloc(bytes);
                     if (!pixels) return -1;
                 }
-                if (pixels || snapshot) glPixelStorei(GL_PACK_ALIGNMENT, 1);
                 if (pixels) {
                     glReadPixels(0, 0, t->width, t->height, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
                     if (trace_enabled) {
@@ -1463,14 +1757,17 @@ static int job_submit(void *p)
                 }
                 if (frame) luna_comp_end_readback(t->width, t->height, frame, true);
                 else free(pixels);
-                static struct timespec report;
-                struct timespec now_ts;
-                clock_gettime(CLOCK_MONOTONIC, &now_ts);
-                if (getenv("LUNARIA_TRACE_SCHED") && now_ts.tv_sec - report.tv_sec >= 5) {
+                if (trace_sched) {
+                    static struct timespec report;
                     static int last_frames;
-                    fprintf(stderr, "[sched] presented %d frames in the last %ld s\n", frames - last_frames, (long)(now_ts.tv_sec - report.tv_sec));
-                    last_frames = frames;
-                    report = now_ts;
+                    struct timespec now;
+                    clock_gettime(CLOCK_MONOTONIC, &now);
+                    long elapsed = now.tv_sec - report.tv_sec;
+                    if (elapsed >= 5) {
+                        fprintf(stderr, "[sched] presented %d frames in the last %ld s\n", frames - last_frames, elapsed);
+                        last_frames = frames;
+                        report = now;
+                    }
                 }
                 luna_touch_test_tick(++frames); /* LUNARIA_TOUCH_TEST / _FRAME / _HOLD / _GAP, shared with Android */
             }
@@ -3275,6 +3572,7 @@ static void parse_params(struct tr *t, struct sb *decl_params)
                 s->idx = at.bind;
                 break;
             case A_SAMPLER:
+                if (at.bind < 0 || at.bind >= 16) fail(t, "sampler index out of range");
                 s = sym_add(t, name, ty, S_SAMPLER);
                 s->idx = at.bind;
                 break;
