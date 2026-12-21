@@ -19147,7 +19147,7 @@ static void ui_emit_view_inner(struct dvm *vm, struct ui_buf *b, struct ui_buf *
   if (!view || depth > 48) return;
   const int32_t visibility = ui_int(vm, view, "visibility");
   if (visibility == 8) return;             /* GONE: not laid out at all */
-  const struct ui_node *n = ui_node(vm, view);
+  struct ui_node *n = ui_node(vm, view);
   if (!n) return;
 
   const char *raster=ui_capture_custom_view(vm,view);
@@ -19168,6 +19168,20 @@ static void ui_emit_view_inner(struct dvm *vm, struct ui_buf *b, struct ui_buf *
   dvm_ref scroll_parent = ui_obj(vm, view, "parent", "Landroid/view/ViewParent;");
   const int32_t off_x = scroll_parent ? ui_int(vm, scroll_parent, "scrollX") : 0;
   const int32_t off_y = scroll_parent ? ui_int(vm, scroll_parent, "scrollY") : 0;
+  const bool is_webview = ui_is_a(vm, view, "android/webkit/WebView");
+  /* A WebView whose constraints were never resolved while it was GONE has no
+   * box of its own; once it is explicitly visible, fill its parent rather
+   * than painting nothing. */
+  if (is_webview && visibility == 0 && n->w <= 0 && n->h <= 0) {
+    dvm_ref parent = ui_obj(vm, view, "parent", "Landroid/view/ViewParent;");
+    const struct ui_node *pn = parent ? ui_node(vm, parent) : NULL;
+    if (pn && pn->w > 0 && pn->h > 0) {
+      n->x = 0;
+      n->y = 0;
+      n->w = pn->w;
+      n->h = pn->h;
+    }
+  }
   ui_printf(b2, "#v%u{position:absolute;left:%dpx;top:%dpx;width:%dpx;height:%dpx;",
             (unsigned)view, n->x - off_x + (int32_t)ui_float(vm, view, "translationX"),
             n->y - off_y + (int32_t)ui_float(vm, view, "translationY"), n->w, n->h);
@@ -19180,7 +19194,6 @@ static void ui_emit_view_inner(struct dvm *vm, struct ui_buf *b, struct ui_buf *
     ui_color_css(c, sizeof c, bg);
     ui_printf(b2, "background:%s;", c);
   }
-  const bool is_webview = ui_is_a(vm, view, "android/webkit/WebView");
   struct webview_host_view *web_host = is_webview ? webview_host_find(view) : NULL;
   if (web_host) {
     web_host->width = n->w;
