@@ -70,16 +70,16 @@ static int trace_enabled, trace_sched;
 struct texture {
     GLuint gl;
     GLenum target;
-    unsigned type, format, width, height, depth, mipmaps, samples, array;
+    unsigned format, width, height, samples;
     GLenum internal, pixel_format, pixel_type;
-    unsigned bytes_per_pixel;
-    int swap_rb;          /* Metal bytes are BGRA, storage is RGBA */
-    int is_depth, has_stencil, is_integer;
-    unsigned block_bytes; /* compressed formats: bytes per 4x4 block, 0 for none */
+    uint8_t bytes_per_pixel;
+    bool swap_rb;          /* Metal bytes are BGRA, storage is RGBA */
+    bool is_depth, has_stencil, is_integer;
+    uint8_t block_bytes; /* compressed formats: bytes per 4x4 block, 0 for none */
 };
 
 
-struct library { char *source; size_t length; };
+struct library { size_t length; char source[]; };
 
 /* Shader source and uniform names are needed only during linking. */
 struct texture_binding { uint8_t index, sampler; uint16_t target; };
@@ -180,17 +180,21 @@ static union resource *resource_new(unsigned long id, int kind)
     return &page->items[slot];
 }
 
-static void resource_remove(unsigned long id)
+/* Detach in one lookup. The last removal also frees the page. */
+static bool resource_remove(unsigned long id, unsigned long kind, union resource *out)
 {
     struct resource_page **link = page_link(id);
     struct resource_page *page = *link;
     unsigned slot = id % PAGE_ITEMS;
+    if (!page || !kind || page->kinds[slot] != kind) return false;
+    *out = page->items[slot];
     page->kinds[slot] = 0;
     page->items[slot] = (union resource){0};
     if (!--page->live) {
         *link = page->next;
         free(page);
     }
+    return true;
 }
 
 static struct texture *texture_of(unsigned long id)
@@ -210,10 +214,10 @@ struct gl_request {
     struct gl_request *next;
 };
 static _Thread_local bool is_gl_thread;
-static pthread_mutex_t gl_lock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t gl_request_cv = PTHREAD_COND_INITIALIZER;
-static struct gl_request *gl_head, *gl_tail;
-static _Atomic enum { GL_NEW, GL_RUNNING, GL_SLEEPING, GL_FAILED } gl_state;
+static pthread_once_t gl_once = PTHREAD_ONCE_INIT;
+static sem_t gl_pending;
+static _Atomic(struct gl_request *) gl_head;
+static bool gl_ready;
 
 static EGLDisplay egl_display;
 static EGLContext egl_context;
@@ -337,6 +341,8 @@ static int gl_setup(void)
     if (egl_context == EGL_NO_CONTEXT) { fprintf(stderr, "[metal-gl] eglCreateContext failed (0x%x)\n", eglGetError()); return -1; }
     if (!eglMakeCurrent(egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, egl_context)) {
         fprintf(stderr, "[metal-gl] surfaceless context unavailable (0x%x)\n", eglGetError());
+        eglDestroyContext(egl_display, egl_context);
+        egl_context = EGL_NO_CONTEXT;
         return -1;
     }
     fprintf(stderr, "[metal-gl] %s / %s\n", glGetString(GL_RENDERER), glGetString(GL_VERSION));
@@ -353,67 +359,76 @@ static int gl_setup(void)
     return 0;
 }
 
-static void *gl_main(void *unused)
+static void wait_gl(sem_t *sem)
 {
-    (void)unused;
-    int failed = gl_setup();
-    pthread_mutex_lock(&gl_lock);
-    if (failed) gl_state = GL_FAILED;
-    is_gl_thread = !failed;
+    while (sem_wait(sem)) {
+        if (errno != EINTR) abort(); /* Never abandon a queued stack request. */
+    }
+}
+
+static void *gl_main(void *started)
+{
+    if (!sem_init(&gl_pending, 0, 0)) {
+        gl_ready = gl_setup() == 0;
+        if (!gl_ready) sem_destroy(&gl_pending);
+    }
+    is_gl_thread = gl_ready;
+    sem_post(started);
+    if (!gl_ready) return NULL;
     for (;;) {
-        if (!gl_head && !failed) {
-            atomic_store_explicit(&gl_state, GL_SLEEPING, memory_order_relaxed);
-            do pthread_cond_wait(&gl_request_cv, &gl_lock); while (!gl_head);
-            atomic_store_explicit(&gl_state, GL_RUNNING, memory_order_relaxed);
+        wait_gl(&gl_pending);
+        /* Producers prepend. Reverse the detached batch to restore FIFO order. */
+        struct gl_request *head = atomic_exchange_explicit(&gl_head, NULL, memory_order_acquire);
+        struct gl_request *batch = NULL;
+        while (head) {
+            struct gl_request *next = head->next;
+            head->next = batch;
+            batch = head;
+            head = next;
         }
-        /* Detach the FIFO so producers can enqueue while this batch runs. */
-        struct gl_request *batch = gl_head;
-        gl_head = gl_tail = NULL;
-        pthread_mutex_unlock(&gl_lock);
         while (batch) {
             struct gl_request *request = batch;
             batch = request->next;
-            request->result = failed ? -1 : request->fn(request->arg);
-            /* The caller may reclaim its stack immediately after the post. */
-            sem_post(&request->done);
+            request->result = request->fn(request->arg);
+            sem_post(&request->done); /* Caller can now reclaim its stack. */
         }
-        if (failed) return NULL;
-        pthread_mutex_lock(&gl_lock);
     }
+}
+
+static void start_gl(void)
+{
+    trace_sched = getenv("LUNARIA_TRACE_SCHED") != NULL;
+    trace_enabled = getenv("LUNARIA_TRACE_METAL") != NULL;
+    sem_t started;
+    if (sem_init(&started, 0, 0)) return;
+    pthread_t thread;
+    if (!pthread_create(&thread, NULL, gl_main, &started)) {
+        pthread_detach(thread);
+        wait_gl(&started);
+    }
+    sem_destroy(&started);
 }
 
 static int on_gl(int (*fn)(void *), void *arg)
 {
     if (is_gl_thread) return fn(arg);
-    /* Failure is terminal. Recheck under gl_lock if setup is still racing. */
-    if (atomic_load_explicit(&gl_state, memory_order_relaxed) == GL_FAILED) return -1;
-    struct gl_request request = {.fn = fn, .arg = arg};
+    pthread_once(&gl_once, start_gl);
+    if (!gl_ready) return -1;
+
+    struct gl_request request;
+    request.fn = fn;
+    request.arg = arg;
     if (sem_init(&request.done, 0, 0)) return -1;
-
-    pthread_mutex_lock(&gl_lock);
-    if (gl_state == GL_NEW) {
-        trace_sched = getenv("LUNARIA_TRACE_SCHED") != NULL;
-        trace_enabled = getenv("LUNARIA_TRACE_METAL") != NULL;
-        pthread_t thread;
-        gl_state = pthread_create(&thread, NULL, gl_main, NULL) ? GL_FAILED : GL_RUNNING;
-        if (gl_state == GL_RUNNING) pthread_detach(thread);
-    }
-    if (gl_state == GL_FAILED) {
-        pthread_mutex_unlock(&gl_lock);
-        sem_destroy(&request.done);
-        return -1;
-    }
-    if (gl_tail) gl_tail->next = &request;
-    else {
-        gl_head = &request;
-        if (gl_state == GL_SLEEPING) pthread_cond_signal(&gl_request_cv);
-    }
-    gl_tail = &request;
-    pthread_mutex_unlock(&gl_lock);
-
-    while (sem_wait(&request.done)) {
-        if (errno != EINTR) abort(); /* Never abandon a queued stack request. */
-    }
+    /* Producers only link pointers. The consumer acquires the entire
+     * release sequence before it reads any request in the batch. */
+    struct gl_request *head = atomic_load_explicit(&gl_head, memory_order_relaxed);
+    do {
+        request.next = head;
+    } while (!atomic_compare_exchange_weak_explicit(&gl_head, &head, &request,
+                                                    memory_order_release, memory_order_relaxed));
+    /* Only the first producer in a batch needs to wake the GL thread. */
+    if (!head) sem_post(&gl_pending);
+    wait_gl(&request.done);
     sem_destroy(&request.done);
     return request.result;
 }
@@ -443,12 +458,24 @@ static size_t mirror_count, mirror_capacity, mirror_live, mirror_previous;
 /* One-based indices survive realloc. The link fits in the padding after gl. */
 static uint32_t mirror_heads[256];
 
+static unsigned mirror_bucket(const void *contents)
+{
+    uintptr_t key = (uintptr_t)contents;
+    return ((key >> 4) ^ (key >> 12) ^ (key >> 20)) & 255;
+}
+
 static void finish_mirrors(void)
 {
     /* A draw submission may alternate with a small blit submission. */
     size_t keep = mirror_count > mirror_previous ? mirror_count : mirror_previous;
     mirror_previous = mirror_count;
-    if (mirror_live > 16 && keep < mirror_live / 2) {
+    /* Even one unused name can retain a large vertex buffer. Keep it
+     * across short gaps, then release the entire idle pool. */
+    static unsigned idle;
+    if (mirror_count) idle = 0;
+    else if (!mirror_live) return;
+    else ++idle;
+    if (idle >= 60 || (mirror_live > 16 && keep < mirror_live / 2)) {
         GLuint names[64];
         while (mirror_live > keep) {
             unsigned count = 0;
@@ -460,7 +487,11 @@ static void finish_mirrors(void)
             glDeleteBuffers(count, names);
         }
     }
-    if (mirror_capacity > 64 && keep <= mirror_capacity / 4) {
+    if (!mirror_live) {
+        free(mirrors);
+        mirrors = NULL;
+        mirror_capacity = 0;
+    } else if (mirror_capacity > 64 && keep <= mirror_capacity / 4) {
         size_t cap = keep < 8 ? 16 : keep * 2;
         struct mirror *smaller = realloc(mirrors, cap * sizeof *smaller);
         if (smaller) {
@@ -468,7 +499,8 @@ static void finish_mirrors(void)
             mirror_capacity = cap;
         }
     }
-    if (mirror_count) memset(mirror_heads, 0, sizeof mirror_heads);
+    if (mirror_count == 1) mirror_heads[mirror_bucket(mirrors[0].contents)] = 0;
+    else if (mirror_count) memset(mirror_heads, 0, sizeof mirror_heads);
     mirror_count = 0;
 }
 
@@ -477,8 +509,7 @@ static struct mirror *mirror_slot(const void *contents)
     /* Consecutive attributes usually share a vertex buffer. */
     if (mirror_count && mirrors[mirror_count - 1].contents == contents)
         return &mirrors[mirror_count - 1];
-    uintptr_t key = (uintptr_t)contents;
-    uint32_t *head = &mirror_heads[((key >> 4) ^ (key >> 12) ^ (key >> 20)) & 255];
+    uint32_t *head = &mirror_heads[mirror_bucket(contents)];
     for (uint32_t i = *head; i; i = mirrors[i - 1].next)
         if (mirrors[i - 1].contents == contents) return &mirrors[i - 1];
 
@@ -533,8 +564,7 @@ static int job_texture_create(void *p)
     struct create_texture_args *a = p;
     struct texture *t = calloc(1, sizeof *t);
     if (!t) return -1;
-    t->type = a->type; t->format = a->format; t->width = a->width; t->height = a->height;
-    t->depth = a->depth; t->mipmaps = a->mipmaps; t->samples = a->samples; t->array = a->array;
+    t->format = a->format; t->width = a->width; t->height = a->height; t->samples = a->samples;
     if (pixel_format_describe(a->format, t)) {
         fprintf(stderr, "[metal-gl] unsupported pixel format %lu (%lux%lu)\n", a->format, a->width, a->height);
         free(t);
@@ -545,17 +575,16 @@ static int job_texture_create(void *p)
     glBindTexture(t->target, t->gl);
     switch (t->target) {
     case GL_TEXTURE_2D:
-        glTexStorage2D(t->target, t->mipmaps, t->internal, t->width, t->height); break;
+    case GL_TEXTURE_CUBE_MAP:
+        glTexStorage2D(t->target, a->mipmaps, t->internal, t->width, t->height); break;
     case GL_TEXTURE_2D_MULTISAMPLE:
         glTexStorage2DMultisample(t->target, t->samples, t->internal, t->width, t->height, GL_TRUE); break;
-    case GL_TEXTURE_CUBE_MAP:
-        glTexStorage2D(t->target, t->mipmaps, t->internal, t->width, t->height); break;
     case GL_TEXTURE_2D_ARRAY:
-        glTexStorage3D(t->target, t->mipmaps, t->internal, t->width, t->height, t->array); break;
+        glTexStorage3D(t->target, a->mipmaps, t->internal, t->width, t->height, a->array); break;
     case GL_TEXTURE_3D:
-        glTexStorage3D(t->target, t->mipmaps, t->internal, t->width, t->height, t->depth); break;
+        glTexStorage3D(t->target, a->mipmaps, t->internal, t->width, t->height, a->depth); break;
     default:
-        glTexStorage3D(t->target, t->mipmaps, t->internal, t->width, t->height, t->array * 6); break;
+        glTexStorage3D(t->target, a->mipmaps, t->internal, t->width, t->height, a->array * 6); break;
     }
     if (t->format==253) glTexParameteri(t->target,GL_DEPTH_STENCIL_TEXTURE_MODE,GL_STENCIL_INDEX);
     if (a->format == 1) { /* A8Unorm: alpha only */
@@ -823,15 +852,14 @@ struct library_args { unsigned long id; const char *source; size_t length; };
 static int job_library_create(void *p)
 {
     struct library_args *a = p;
-    struct library *l = calloc(1, sizeof *l);
+    if (a->length > SIZE_MAX - sizeof(struct library) - 1) return -1;
+    struct library *l = malloc(sizeof *l + a->length + 1);
     if (!l) return -1;
-    l->source = malloc(a->length + 1);
-    if (!l->source) { free(l); return -1; }
     memcpy(l->source, a->source, a->length);
     l->source[a->length] = 0;
     l->length = a->length;
     union resource *r = resource_new(a->id, MTL_KIND_LIBRARY);
-    if (!r) { free(l->source); free(l); return -1; }
+    if (!r) { free(l); return -1; }
     r->library = l;
     return 0;
 }
@@ -1050,19 +1078,18 @@ struct release_args { unsigned long kind, id; };
 static int job_release(void *p)
 {
     struct release_args *a = p;
-    union resource *r = resource_at(a->id, a->kind);
-    if (!r) return 0;
+    union resource r;
+    if (!resource_remove(a->id, a->kind, &r)) return 0;
     switch (a->kind) {
-    case MTL_KIND_TEXTURE: glDeleteTextures(1, &r->texture->gl); free(r->texture); break;
-    case MTL_KIND_SAMPLER: glDeleteSamplers(1, &r->sampler); break;
-    case MTL_KIND_LIBRARY: free(r->library->source); free(r->library); break;
+    case MTL_KIND_TEXTURE: glDeleteTextures(1, &r.texture->gl); free(r.texture); break;
+    case MTL_KIND_SAMPLER: glDeleteSamplers(1, &r.sampler); break;
+    case MTL_KIND_LIBRARY: free(r.library); break;
     case MTL_KIND_PIPELINE:
-        glDeleteProgram(r->pipeline->program);
-        free(r->pipeline);
+        glDeleteProgram(r.pipeline->program);
+        free(r.pipeline);
         break;
-    case MTL_KIND_DEPTHSTENCIL: free(r->depthstencil); break;
+    case MTL_KIND_DEPTHSTENCIL: free(r.depthstencil); break;
     }
-    resource_remove(a->id);
     return 0;
 }
 
@@ -1759,7 +1786,7 @@ static int job_submit(void *p)
                 bool snapshot = every > 0 && frames % every == 0;
                 glBindFramebuffer(GL_READ_FRAMEBUFFER, resolve_fbo_read);
                 attach_texture(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, t, 0, 0);
-                bool shared = luna_comp_submit_framebuffer(t->width, t->height, 1, resolve_fbo_read, true);
+                bool shared = luna_comp_submit_metal(t->width, t->height, resolve_fbo_read);
                 uint8_t *frame = shared ? NULL : luna_comp_begin_readback(t->width, t->height, 1);
                 /* Only tracing needs a CPU copy when the shared texture is available. */
                 uint8_t *pixels = frame;
@@ -1807,20 +1834,18 @@ static int job_submit(void *p)
 
 int64_t ios_metal_call(uint64_t op, uint64_t block)
 {
-    const uint64_t *w = arm_exec_a64_image_pointer(block, 8 * 3, 1);
+    size_t count = op == MTL_TEXTURE_CREATE ? 10 :
+                   (op == MTL_TEXTURE_UPLOAD || op == MTL_TEXTURE_READ) ? 12 : 3;
+    const uint64_t *w = arm_exec_a64_image_pointer(block, count * sizeof *w, 1);
     if (getenv("LUNARIA_TRACE_METAL")) fprintf(stderr, "[metal-gl] call %llu block %#llx\n", (unsigned long long)op, (unsigned long long)block);
     if (!w) return -1;
     switch (op) {
     case MTL_TEXTURE_CREATE: {
-        const uint64_t *b = arm_exec_a64_image_pointer(block, 8 * 10, 1);
-        if (!b) return -1;
-        struct create_texture_args a = {b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9]};
+        struct create_texture_args a = {w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9]};
         return on_gl(job_texture_create, &a);
     }
     case MTL_TEXTURE_UPLOAD: case MTL_TEXTURE_READ: {
-        const uint64_t *b = arm_exec_a64_image_pointer(block, 8 * 12, 1);
-        if (!b) return -1;
-        struct io_args a = {b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], (uint8_t *)b[11]};
+        struct io_args a = {w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9], w[10], (uint8_t *)w[11]};
         return on_gl(op == MTL_TEXTURE_UPLOAD ? job_texture_upload : job_texture_read, &a);
     }
     case MTL_SAMPLER_CREATE: {
@@ -1854,6 +1879,7 @@ int64_t ios_metal_call(uint64_t op, uint64_t block)
         return on_gl(job_submit, &a);
     }
     case MTL_RELEASE: {
+        if (!w[0] || !w[1]) return 0;
         struct release_args a = {w[0], w[1]};
         return on_gl(job_release, &a);
     }

@@ -3223,6 +3223,8 @@ static const std::unordered_map<std::string_view, DirectVaFn> &fast64_direct_va_
     {"strtoul",  FG(g_fast64_atoi_va, g_fast64_strtoul_va)},
     {"strtoll",  FG(g_fast64_atoi_va, g_fast64_strtol_va)},
     {"strtoull", FG(g_fast64_atoi_va, g_fast64_strtoul_va)},
+    {"strtouq",  FG(g_fast64_atoi_va, g_fast64_strtoul_va)},   /* BSD name for strtoull */
+    {"getpagesize", +[]() -> uint32_t { return g_fast64_atoi_va ? pthread_once_stub() + 0x700u : 0u; }},
     {"gettid",        FV(g_fast64_gettid_va)},
     {"pthread_self",  FV(g_fast64_pthread_self_va)},
     {"clock_gettime", FV(g_fast64_clock_gettime_va)},
@@ -4146,6 +4148,40 @@ static ssize_t a64_guest_read(ArmMemory &mem, GuestVA dst, size_t total, int fd)
   return (ssize_t)got;
 }
 static uint64_t host_mono_ns();
+/* LUNARIA_A64_WATCH_ACQUIRE: the last takers of one guest spin lock (see
+ * Arm64Callbacks::watch_acquire).  Diagnostic only, so plain statics. */
+struct AcquireRecord {
+  uint64_t ns, pc, lr, fp, host, aux;
+  uint32_t tid;
+  int8_t   cb_depth, slice_depth;
+  char     kind; /* A: 0->1 taken, T: exclusive store over nonzero, F: failed,
+                  * S: signal handler entered (aux=sig), R: rt_sigreturn (aux=pc resumed) */
+};
+enum { ACQ_RING = 8192 };
+static AcquireRecord g_acq_ring[ACQ_RING];
+static std::atomic<uint32_t> g_acq_ring_next{0};
+static const uint64_t g_acq_watch_va = [] {
+  const char *e = getenv("LUNARIA_A64_WATCH_ACQUIRE");
+  return e ? strtoull(e, nullptr, 16) : 0ull;
+}();
+static thread_local char g_acq_host_marker;
+static void acq_note(char kind, uint32_t tid, uint64_t pc, uint64_t lr, uint64_t fp, uint64_t aux,
+                     int cb_depth, int slice_depth)
+{
+  if (!g_acq_watch_va) return;
+  const uint32_t n = g_acq_ring_next.fetch_add(1, std::memory_order_relaxed);
+  AcquireRecord &r = g_acq_ring[n % ACQ_RING];
+  r.ns = host_mono_ns();
+  r.kind = kind;
+  r.tid = tid;
+  r.pc = pc;
+  r.lr = lr;
+  r.fp = fp;
+  r.aux = aux;
+  r.cb_depth = (int8_t)cb_depth;
+  r.slice_depth = (int8_t)slice_depth;
+  r.host = (uint64_t)(uintptr_t)&g_acq_host_marker;
+}
 
 static double slice_report_interval(void)
 {
@@ -7927,6 +7963,15 @@ struct ArmThread {
    * success or making middleware retry an unimplemented syscall forever. */
   int                          sched_policy = GUEST_SCHED_OTHER;
   int                          sched_priority = 0;
+  /* CFS state (see cfs_enqueue): the nice value setpriority gave the thread,
+   * its CPU time scaled by 1024 / weight(nice), and -- while an engine runs
+   * it -- when its slice began and where that engine keeps the slice's
+   * deadline, so a waking thread can end the slice early.  The last two are
+   * written by the engine without the ARM lock; read them atomically. */
+  int                          nice = 0;
+  uint64_t                     vruntime = 0;
+  uint64_t                     slice_start_ns = 0;
+  uint64_t                    *slice_deadline = nullptr;
   // sem_wait blocking: published directly by sem_post or the deadline heap.
   GuestVA                      waiting_sem = 0;
   uint32_t                     sem_skip_passes = 0; /* retained for diagnostics */
@@ -11651,6 +11696,16 @@ static void state_sampler_start(void) {
                                : t.waiting_mutex;
             snprintf(key, sizeof key, "%s %s tid=%u @0x%llx", st, thread_name_of(t.id), t.id,
                      (unsigned long long)on);
+            /* Queued: who has the pump (it matters to a GL thread, which runs nowhere else). */
+            if (g_in_ready[t.id] && !t.running) {
+              const ArmThread *on_pump = nullptr;
+              for (const auto &o : g_threads)
+                if (!o.finished && o.running && (o.run_site == 7 || o.run_site == 8 || o.run_site == 10))
+                  on_pump = &o;
+              const size_t k = strlen(key);
+              snprintf(key + k, sizeof key - k, " (pump: %s)",
+                       on_pump ? thread_name_of(on_pump->id) : "host work");
+            }
             ++hist[key];
           }
         }
@@ -11696,6 +11751,145 @@ static void wake_latency_report_and_reset() {
   g_wake_lat_by_name.clear();
 }
 
+/* Guest threads that talk to EGL or GL have to stay on one host thread. A GL
+ * context is current on exactly one host thread at a time, and the emulator
+ * presents from the pump thread. With a pool, a guest thread is handed to
+ * whichever worker is free, and UE's RHI thread would run its glCreateShader
+ * on a host thread with no context current: the shader id comes back 0, the
+ * link fails with "no shaders attached to the program", and UE answers by
+ * calling AndroidThunkJava_ForceQuit.
+ * A thread is marked the first time it issues any EGL or GL call, which is
+ * always eglGetDisplay/eglInitialize, long before anything is bound to a
+ * host thread, and from then on it only ever runs on the pump's engine.
+ * Every other guest thread (the task graph, the thread pools, audio, HTTP)
+ * still runs on the workers, which is where the parallelism is. */
+/* A fixed atomic bitmap rather than a growable vector: the mark is now set
+ * from the SVC entry point, which runs before the execution lock is taken, so
+ * a resize here would be a heap-level data race against every reader. */
+enum { GL_TID_BITS = 4096 };
+struct g_gl_tids_vmv { using type = std::atomic<uint64_t>[GL_TID_BITS / 64]; static void init(void *p) { new (p) type(); } };
+#define g_gl_tids (vmv_get<g_gl_tids_vmv, LUNA_VM_ARMX_BASE + 433>())
+[[maybe_unused]] static const int g_gl_tids_vmv_made = ((void)vmv_get<g_gl_tids_vmv, LUNA_VM_ARMX_BASE + 433>(), 0);   /* same moment the static would have been constructed */
+static inline bool gl_tid_marked(uint32_t tid) {
+  if (tid >= GL_TID_BITS) return false;
+  return (g_gl_tids[tid / 64].load(std::memory_order_relaxed) >>
+          (tid % 64)) & 1u;
+}
+
+/* CFS: how the Android kernel shares CPUs between an app's threads, with the
+ * engines as the CPUs.
+ *
+ *  - A thread's CPU time is charged as virtual runtime, scaled by its nice
+ *    weight (the kernel's sched_prio_to_weight table).
+ *  - A free engine takes the runnable thread with the least (a64_claim).
+ *  - With others runnable, a turn is the thread's weight's share of the
+ *    latency period, never less than the minimum granularity.
+ *  - A thread made runnable is placed no further than half a period behind
+ *    the least-served one (so a long sleep is not banked as credit), and if a
+ *    running thread has had more than a wakeup granularity's worth more CPU
+ *    than it, that thread's turn ends now.
+ *
+ * A fixed 10 ms quantum had none of the last point: a thread a futex woke
+ * waited out whatever turn was running -- a protector's bitmap scan, say --
+ * and a frame built from a hundred job hand-offs paid that again and again.
+ * The tunables are the kernel defaults (6 ms, 0.75 ms, 1 ms) scaled by
+ * 1 + log2(engines), as the kernel scales them by its CPU count (capped at 8). */
+static const uint32_t kCfsNiceWeight[40] = {
+  88761, 71755, 56483, 46273, 36291, 29154, 23254, 18705, 14949, 11916,
+  9548, 7620, 6100, 4904, 3906, 3121, 2501, 1991, 1586, 1277,
+  1024, 820, 655, 526, 423, 335, 272, 215, 172, 137,
+  110, 87, 70, 56, 45, 36, 29, 23, 18, 15,
+};
+static uint64_t cfs_weight(const ArmThread &t) {
+  return kCfsNiceWeight[t.nice + 20];
+}
+static uint64_t cfs_scaled(uint64_t base_ns) {
+  static const uint64_t factor = [] {
+    unsigned n = a64_engine_count(), f = 1;
+    while (n > 1 && f < 4) { n >>= 1; ++f; }
+    return (uint64_t)f;
+  }();
+  return base_ns * factor;
+}
+static uint64_t cfs_latency_ns(void) { return cfs_scaled(6'000'000ull); }
+static uint64_t cfs_min_gran_ns(void) { return cfs_scaled(750'000ull); }
+static uint64_t cfs_wake_gran_ns(void) { return cfs_scaled(1'000'000ull); }
+/* CPU time as virtual runtime for this thread. */
+static uint64_t cfs_charge(uint64_t ns, const ArmThread &t) {
+  return ns * 1024u / cfs_weight(t);
+}
+/* A turn among `total_weight` worth of runnable threads. */
+static uint64_t cfs_turn_ns(const ArmThread &t, uint64_t total_weight) {
+  const uint64_t turn = total_weight ? cfs_latency_ns() * cfs_weight(t) / total_weight
+                                     : cfs_latency_ns();
+  return turn < cfs_min_gran_ns() ? cfs_min_gran_ns() : turn;
+}
+/* The floor every runnable thread's vruntime is measured against; only rises.  ARM lock. */
+static uint64_t g_cfs_min_vruntime = 0;
+/* End a running turn no later than `at`.  The engine may have moved on to
+ * another thread's turn meanwhile; ending that one early is a shorter turn,
+ * nothing worse, and the slot itself is the engine's for the process's life. */
+static void cfs_cut(uint64_t *deadline, uint64_t at) {
+  uint64_t cur = __atomic_load_n(deadline, __ATOMIC_RELAXED);
+  while (cur > at && !__atomic_compare_exchange_n(deadline, &cur, at, true,
+                                                  __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+}
+/* A turn ended: charge it and advance the floor.  ARM lock. */
+static void cfs_account(ArmThread &t, uint64_t ran_ns) {
+  t.vruntime += cfs_charge(ran_ns, t);
+  uint64_t least = UINT64_MAX;
+  for (const ArmThread &c : g_threads)
+    if (!c.finished && (c.running || (c.id < 256 && g_in_ready[c.id]) || &c == &t) && c.vruntime < least)
+      least = c.vruntime;
+  if (least != UINT64_MAX && least > g_cfs_min_vruntime) g_cfs_min_vruntime = least;
+}
+/* `w` became runnable: place it, and take an engine for it if it is owed one.  ARM lock. */
+static void cfs_enqueue(ArmThread &w) {
+  const uint64_t half = cfs_latency_ns() / 2;
+  const uint64_t floor = w.slices ? (g_cfs_min_vruntime > half ? g_cfs_min_vruntime - half : 0)
+                                  : g_cfs_min_vruntime;
+  if (w.vruntime < floor) w.vruntime = floor;
+  /* A thread holding a GL context runs on the pump and nowhere else, so it
+   * neither competes for the workers nor frees one when its turn ends.  The
+   * pump lends itself to other threads while it has nothing of its own
+   * (a64_dispatch, run sites 8 and 10); that loan ends when its own thread
+   * wakes, as a render thread on a device runs the moment it is woken. */
+  if (gl_tid_marked(w.id)) {
+    for (ArmThread &c : g_threads) {
+      if (c.finished || !c.running || (c.run_site != 8 && c.run_site != 10) || gl_tid_marked(c.id)) continue;
+      if (uint64_t *deadline = __atomic_load_n(&c.slice_deadline, __ATOMIC_ACQUIRE))
+        cfs_cut(deadline, 0);
+    }
+    return;
+  }
+  unsigned running = 0;
+  uint64_t total = cfs_weight(w);
+  for (const ArmThread &c : g_threads) {
+    if (c.finished || &c == &w || gl_tid_marked(c.id)) continue;
+    if (c.running) { ++running; total += cfs_weight(c); }
+    else if (c.id < 256 && g_in_ready[c.id]) total += cfs_weight(c);
+  }
+  const unsigned workers = a64_engine_count() > 1 ? a64_engine_count() - 1 : 1;
+  if (running < workers) return;    /* an idle worker will take it */
+  const uint64_t now = host_mono_ns();
+  ArmThread *victim = nullptr;
+  uint64_t victim_v = 0;
+  for (ArmThread &c : g_threads) {
+    if (c.finished || !c.running || gl_tid_marked(c.id)) continue;
+    uint64_t *deadline = __atomic_load_n(&c.slice_deadline, __ATOMIC_ACQUIRE);
+    if (!deadline) continue;
+    const uint64_t start = __atomic_load_n(&c.slice_start_ns, __ATOMIC_RELAXED);
+    /* More runnable threads, shorter turns: the kernel's tick check. */
+    cfs_cut(deadline, start + cfs_turn_ns(c, total));
+    const uint64_t v = c.vruntime + cfs_charge(now > start ? now - start : 0, c);
+    if (!victim || v > victim_v) { victim = &c; victim_v = v; }
+  }
+  if (victim && victim_v > w.vruntime + cfs_charge(cfs_wake_gran_ns(), w)) {
+    uint64_t *deadline = __atomic_load_n(&victim->slice_deadline, __ATOMIC_ACQUIRE);
+    if (deadline) cfs_cut(deadline, now);
+  }
+}
+
 static void thread_mark_ready_ex(uint32_t tid, bool urgent)
 {
   if (!tid) return;
@@ -11705,6 +11899,7 @@ static void thread_mark_ready_ex(uint32_t tid, bool urgent)
   ArmThread *t = thread_slot_by_tid(tid);
   if (!t || t->finished || t->running) return;
   g_in_ready[tid] = true;
+  cfs_enqueue(*t);
   if (slice_report_interval() > 0.0)
     g_ready_since_ns[tid].store(host_mono_ns(), std::memory_order_relaxed);
   if (!t->slices) {
@@ -11714,6 +11909,11 @@ static void thread_mark_ready_ex(uint32_t tid, bool urgent)
   luna_run_queue_push(&g_ready_queue, (uint8_t)tid, urgent);
   a64par::sched_poke();
   sched_pass_notify();
+  /* A thread holding a GL context runs on the pump and nowhere else.  The
+   * pump may be asleep between passes (dvm_pump_wait_us); on a device the
+   * render thread runs the moment it is woken, so wake the pump now rather
+   * than at the end of its nap. */
+  if (gl_tid_marked(tid)) dvm_pump_wake();
 }
 
 static void thread_mark_ready(uint32_t tid) {
@@ -11754,6 +11954,37 @@ static void thread_sched_update(ArmThread &t)
 static ArmThread *arm_thread_by_tid(uint32_t tid) {
   ArmThread *t = thread_slot_by_tid(tid);
   return (t && !t->finished) ? t : nullptr;
+}
+
+/* The live thread a Linux tid names; 0 names the caller. */
+static ArmThread *arm_thread_by_linux_tid(uint64_t linux_tid) {
+  if (!linux_tid) return arm_thread_by_tid(g_current_tid);
+  if (linux_tid < GUEST_TID_BASE || linux_tid >= (uint64_t)GUEST_TID_BASE + 256u) return nullptr;
+  return arm_thread_by_tid(sched_of_linux_tid((uint32_t)linux_tid));
+}
+
+/* setpriority/getpriority.  PRIO_PROCESS names one task -- on Linux a thread,
+ * which is how Android's Process.setThreadPriority reaches it -- and its nice
+ * value weights that thread's CPU share (cfs_weight).  PRIO_PGRP and PRIO_USER
+ * name every thread here: the app is one process group and one uid.  Returns
+ * the nice value (getpriority's libc answer), or -errno. */
+static int guest_priority(bool set, int which, uint64_t who, int nice) {
+  if (which < 0 || which > 2) return -EINVAL;
+  if (nice < -20) nice = -20;
+  if (nice > 19) nice = 19;
+  if (which == 0) {
+    ArmThread *t = arm_thread_by_linux_tid(who);
+    if (!t) return -ESRCH;
+    if (set) t->nice = nice;
+    return t->nice;
+  }
+  int best = 20;   /* getpriority answers the highest priority, the least nice */
+  for (ArmThread &t : g_threads) {
+    if (t.finished) continue;
+    if (set) t.nice = nice;
+    if (t.nice < best) best = t.nice;
+  }
+  return best;
 }
 
 /* The second half of pthread_cond_wait: retake the mutex the wait released.
@@ -12258,7 +12489,11 @@ static bool a64_rt_sigreturn(ArmExecCtx &ctx, uint32_t tid) {
     arm_signal_resume_futex(ctx, *t, frame);
     arm_signal_resume_sem(ctx, *t, frame);
   }
-  if (!t) cb_signal_resume_wait(ctx, frame);
+  if (!t) {
+    acq_note('R', tid, g_svc_jit64->GetPC(), g_svc_jit64->GetRegister(30),
+             g_svc_jit64->GetRegister(29), (uint64_t)*depth, -1, -1);
+    cb_signal_resume_wait(ctx, frame);
+  }
   /* Sleep syscalls are never restarted after a delivered handler,
    * including when SA_RESTART is set.  Absolute sleeps leave rem alone. */
   if (t && t->sleep_until_ns) {
@@ -14152,6 +14387,11 @@ static void guest_raise_signal(ArmExecCtx &ctx, uint32_t tid, int sig) {
     if (tid == 0 || tid == 1)
       g_main_pending_signals.fetch_or(1ull << (unsigned)(sig - 1),
                                       std::memory_order_release);
+    /* A Java-created thread inside native code: an ordinary task on Android,
+     * taken by its callback's JIT (Arm64Callbacks::take_main_signal). */
+    else if (tid < 4096 && g_dvm_native_stacks[tid].attached)
+      g_dvm_pending_signals[tid].fetch_or(1ull << (unsigned)(sig - 1),
+                                          std::memory_order_release);
     return;
   }
   target->pending_signals |= 1ull << (unsigned)(sig - 1);
@@ -14560,6 +14800,11 @@ struct g_callback_waiters_vmv { using type = unsigned; static void init(void *p)
  * thread's own owner byte while the thread itself was parked on the
  * condition, which is a mutex nobody can ever unlock. */
 static thread_local int g_slice_depth = 0;
+/* In the child of a host fork() made by a guest thread whose slice was nested on this host
+ * thread (a callback or the frame pump waiting below it, or an engine worker), the slice depth
+ * at which that slice was entered.  Everything below it on this host stack belongs to threads
+ * that do not exist in the child; -1 everywhere else.  See fork_child_drive(). */
+static thread_local int g_fork_child_floor = -1;
 /* "Somewhere up this host thread's stack a callback is running." */
 static inline bool g_in_cb() {
   return g_cb_depth > 0;
@@ -14635,7 +14880,10 @@ static void mutex_owner_sanity(uint32_t tid, GuestVA mva, uint32_t word,
  * guest threads progress.  No unlock-enter, no steal of the owner byte. */
 struct CbLockWait {
   enum Kind : uint8_t { Idle = 0, Mu = 1, Rd = 2, Wr = 3, Cond = 4,
-                        Sleep = 5, Futex = 6, Sem = 7, RetrySleep = 8
+                        Sleep = 5, Futex = 6, Sem = 7, RetrySleep = 8,
+                        /* sigsuspend: ends when a signal the temporary mask
+                         * lets through is pending, by entering its handler. */
+                        Signal = 9
                       };
   Kind     kind = Idle;
   GuestVA  mva = 0;
@@ -14744,16 +14992,16 @@ static size_t excl_pe_id(void) {
   for (;;) {
     uint32_t free_bits = g_excl_pe_free.load(std::memory_order_acquire);
     if (!free_bits) {
-      /* Sharing an id costs correctness only in that LL/SC may fail
-       * spuriously, which the guest's retry loop already handles, so
-       * this is survivable — but it means the pool is undersized for
-       * how many host threads this title runs guest code on. */
+      /* Not survivable in general: the monitor holds one LDXR value per
+       * id, so two threads sharing one can complete each other's STXR
+       * against the wrong expected value (a lock read as held gets set
+       * anyway). The pool is undersized for this title. */
       static bool warned = false;
       if (!warned) {
         warned = true;
         fprintf(stderr, "[cb] out of exclusive-monitor ids (%d) — "
-                        "further host threads share id 0 and their LL/SC may "
-                        "fail spuriously under contention\n", EXCL_PE_MAX);
+                        "further host threads share one id and their LL/SC "
+                        "can lose updates\n", EXCL_PE_MAX);
       }
       return EXCL_ID_PE;
     }
@@ -15661,18 +15909,11 @@ static EGLContext resolve_egl_context(uint32_t handle) {
   return EGL_NO_CONTEXT;
 }
 
-// Bump-allocate one OpenSL ES instance word out of the fake object page.
 static inline uint32_t sl_word(const ArmExecCtx &ctx) {
   return ctx.is_arm64 ? 8u : 4u;
 }
 static inline uint32_t sl_vt_va(const ArmExecCtx &ctx, uint32_t slot) {
   return SL_PAGE_BASE + slot * sl_word(ctx);
-}
-static inline uint32_t sl_inst_base(const ArmExecCtx &ctx) {
-  return SL_PAGE_BASE + SL_VT_SLOTS * sl_word(ctx);
-}
-static inline uint32_t sl_inst_end(const ArmExecCtx &ctx) {
-  return SL_PAGE_BASE + (ctx.is_arm64 ? 0x2000u : 0x1000u);
 }
 // Pointer-width load/store of one guest word inside the SL page.
 static void sl_store(ArmExecCtx &ctx, GuestVA va, uint64_t v) {
@@ -15699,16 +15940,41 @@ static inline uint32_t sl_page_off(const ArmExecCtx &ctx, uint64_t p) {
   return a64_is_guest_va((GuestVA)p) ? (uint32_t)((GuestVA)p - A64_GUEST_BASE)
          : (uint32_t)p;
 }
-static uint32_t sl_new_instance(ArmExecCtx &ctx, uint32_t vt_slot, uint32_t kind) {
+/* An OpenSL ES object as Android's wilhelm lays it out: one heap allocation holding the object
+ * interface and every interface the object exposes, so GetInterface hands out the same pointer
+ * for an interface each time, and Destroy releases them together.  Instance k of the block is
+ * the interface whose vtable is SL_OBJ_ITF_VT[k]; every interface names the object in word 4. */
+static const uint32_t SL_OBJ_ITF_VT[] = {SL_VT_OBJECT, SL_VT_ENGINE, SL_VT_PLAY,
+                                         SL_VT_BUFQ, SL_VT_VOLUME, SL_VT_ANDROIDCFG};
+constexpr uint32_t SL_OBJ_ITFS = sizeof SL_OBJ_ITF_VT / sizeof SL_OBJ_ITF_VT[0];
+static uint32_t sl_new_object(ArmExecCtx &ctx, uint32_t kind) {
   const uint32_t stride = SL_INST_WORDS * sl_word(ctx);
-  if (!g_sl_inst_next) g_sl_inst_next = sl_inst_base(ctx);
-  if (g_sl_inst_next + stride > sl_inst_end(ctx)) return 0;
-  uint32_t va = g_sl_inst_next;
-  g_sl_inst_next += stride;
-  std::memset(ctx.mem.ptr(va), 0, stride);
-  sl_store(ctx, sl_field(ctx, va, 0), sl_guest_ptr(ctx, sl_vt_va(ctx, vt_slot)));
-  sl_store(ctx, sl_field(ctx, va, 1), kind);
-  return va;
+  const uint32_t obj = arm_calloc(ctx, (uint64_t)stride * SL_OBJ_ITFS);
+  if (!obj) return 0;
+  for (uint32_t k = 0; k < SL_OBJ_ITFS; ++k) {
+    const uint32_t itf = obj + k * stride;
+    sl_store(ctx, sl_field(ctx, itf, 0), sl_guest_ptr(ctx, sl_vt_va(ctx, SL_OBJ_ITF_VT[k])));
+    sl_store(ctx, sl_field(ctx, itf, 1), kind);
+    if (k) sl_store(ctx, sl_field(ctx, itf, 4), obj);
+  }
+  return obj;
+}
+// The interface of `obj` whose vtable is `vt`.
+static uint32_t sl_object_itf(const ArmExecCtx &ctx, uint32_t obj, uint32_t vt) {
+  uint32_t k = 0;
+  while (k < SL_OBJ_ITFS && SL_OBJ_ITF_VT[k] != vt) ++k;
+  return k < SL_OBJ_ITFS ? obj + k * SL_INST_WORDS * sl_word(ctx) : 0u;
+}
+/* An object made through the engine (CreateAudioPlayer, CreateOutputMix).  Android's engine
+ * holds at most MAX_INSTANCE (32) live objects and fails a further one with
+ * SL_RESULT_MEMORY_FAILURE. */
+static uint32_t sl_engine_new_object(ArmExecCtx &ctx, uint32_t kind, uint32_t *result) {
+  if (g_sl_objects.size() >= 32u) { *result = 3u; return 0; }
+  const uint32_t obj = sl_new_object(ctx, kind);
+  if (!obj) { *result = 3u; return 0; }
+  g_sl_objects[obj] = kind;
+  *result = 0;
+  return obj;
 }
 
 // Guest handle eglGetCurrentContext() must report for `tid`.
@@ -17402,6 +17668,23 @@ static std::vector<uint32_t> g_egl_sync_free;
 
 // Counts presents the guest drove through the EGL bridge.
 static uint64_t g_guest_egl_swap_count = 0;
+/* Frame pacing for the slice report: the gaps between guest presents, binned
+ * at the 60 / 30 / 20 Hz frame periods.  A frame rate alone hides a stutter
+ * (58 frames and one 100 ms gap average to "fine"); the bins show it. */
+static std::atomic<uint64_t> g_swap_last_ns{0}, g_swap_max_gap_ns{0};
+static std::atomic<uint64_t> g_swap_gap_bin[4];
+static void swap_pacing_note(void) {
+  luna_hud_frame();
+  if (!(slice_report_interval() > 0.0)) return;
+  const uint64_t now = host_mono_ns();
+  const uint64_t last = g_swap_last_ns.exchange(now, std::memory_order_relaxed);
+  if (!last) return;
+  const uint64_t gap = now - last;
+  g_swap_gap_bin[gap < 17500000u ? 0 : gap < 34000000u ? 1 : gap < 50000000u ? 2 : 3]
+    .fetch_add(1, std::memory_order_relaxed);
+  uint64_t mx = g_swap_max_gap_ns.load(std::memory_order_relaxed);
+  while (gap > mx && !g_swap_max_gap_ns.compare_exchange_weak(mx, gap, std::memory_order_relaxed)) {}
+}
 /* Latched false once the boot card is down, so the SVC dispatch stops paying
  * for it entirely rather than calling across into libjvm.so for ever. */
 struct g_boot_card_up_vmv { using type = bool; static void init(void *p) { new (p) type(true); } };
@@ -21574,6 +21857,7 @@ static bool anw_post_locked_buffer(ArmExecCtx &ctx) {
   }
   if (ok) {
     ++g_guest_egl_swap_count;
+    swap_pacing_note();
     luna_boot_guest_presented();
     egl_on_swap_complete();
   }
@@ -22713,6 +22997,7 @@ extern "C" int arm_exec_egl_present_surface(uint32_t handle) {
   eglQueryContext(g_egl_dpy, eglGetCurrentContext(), EGL_CONTEXT_CLIENT_VERSION, &version);
   if (width <= 0 || height <= 0) return EGL_FALSE;
   ++g_guest_egl_swap_count;
+  swap_pacing_note();
   luna_boot_guest_presented();
   /* Same screenshot triggers as the NativeActivity swap: the Java GLSurfaceView
    * presents through here, and a frame it draws must be capturable too. */
@@ -23193,7 +23478,6 @@ static const bool g_terminate_handler_installed = [] {
  * The halt uses UserDefined3 so it stays distinct from the two reasons the
  * run loop treats as "the guest is done"; dynarmic clears one reason at a
  * time, so this one is cleared where it is handled. */
-static uint64_t a64_slice_quantum_ns(void);
 struct g_pump_run_jit_vmv { using type = std::atomic<Dynarmic::A64::Jit *>; static void init(void *p) { new (p) type {nullptr}; } };
 #define g_pump_run_jit (vmv_get<g_pump_run_jit_vmv, LUNA_VM_ARMX_BASE + 355>())
 [[maybe_unused]] static const int g_pump_run_jit_vmv_made = ((void)vmv_get<g_pump_run_jit_vmv, LUNA_VM_ARMX_BASE + 355>(), 0);   /* same moment the static would have been constructed */
@@ -23241,7 +23525,7 @@ static void pump_preempt_watchdog(void) {
     if (g_pump_run_jit.load(std::memory_order_acquire) == j) {
       g_pump_preempt_halts.fetch_add(1, std::memory_order_relaxed);
       j->HaltExecution(Dynarmic::HaltReason::UserDefined3);
-      g_pump_run_deadline_ns.store(now + a64_slice_quantum_ns(),
+      g_pump_run_deadline_ns.store(now + cfs_latency_ns(),
                                    std::memory_order_relaxed);
     }
   }
@@ -23253,7 +23537,7 @@ static void pump_preempt_arm(Dynarmic::A64::Jit *j) {
     g_pump_watch_thread = std::thread(pump_preempt_watchdog);
   });
   g_pump_run_seq.fetch_add(1, std::memory_order_acq_rel);
-  g_pump_run_deadline_ns.store(host_mono_ns() + a64_slice_quantum_ns(),
+  g_pump_run_deadline_ns.store(host_mono_ns() + cfs_latency_ns(),
                                std::memory_order_relaxed);
   g_pump_run_jit.store(j, std::memory_order_release);
   g_pump_watch_cv.notify_one();
@@ -32879,7 +33163,6 @@ static void sched_wait_for_change(uint64_t gen, uint64_t max_wait_ns)
   arm_lock_relock(armd);
 }
 
-static inline bool gl_tid_marked(uint32_t tid);
 
 static void sched_idle_wait(void)
 {
@@ -33869,25 +34152,6 @@ static void jni_time_dump(void) {
   }
 }
 
-/* Guest threads that talk to EGL or GL have to stay on one host thread. A GL
- * context is current on exactly one host thread at a time, and the emulator
- * presents from the pump thread. With a pool, a guest thread is handed to
- * whichever worker is free, and UE's RHI thread would run its glCreateShader
- * on a host thread with no context current: the shader id comes back 0, the
- * link fails with "no shaders attached to the program", and UE answers by
- * calling AndroidThunkJava_ForceQuit.
- * A thread is marked the first time it issues any EGL or GL call, which is
- * always eglGetDisplay/eglInitialize, long before anything is bound to a
- * host thread, and from then on it only ever runs on the pump's engine.
- * Every other guest thread (the task graph, the thread pools, audio, HTTP)
- * still runs on the workers, which is where the parallelism is. */
-/* A fixed atomic bitmap rather than a growable vector: the mark is now set
- * from the SVC entry point, which runs before the execution lock is taken, so
- * a resize here would be a heap-level data race against every reader. */
-enum { GL_TID_BITS = 4096 };
-struct g_gl_tids_vmv { using type = std::atomic<uint64_t>[GL_TID_BITS / 64]; static void init(void *p) { new (p) type(); } };
-#define g_gl_tids (vmv_get<g_gl_tids_vmv, LUNA_VM_ARMX_BASE + 433>())
-[[maybe_unused]] static const int g_gl_tids_vmv_made = ((void)vmv_get<g_gl_tids_vmv, LUNA_VM_ARMX_BASE + 433>(), 0);   /* same moment the static would have been constructed */
 
 /* Which entry points actually need the host GL context, and therefore pin
  * the calling guest thread to the pump's engine while it holds the binding.
@@ -33945,11 +34209,6 @@ static bool svc_touches_gl_compute(uint32_t no) {
   return no < tbl.size() && tbl[no];
 }
 
-static inline bool gl_tid_marked(uint32_t tid) {
-  if (tid >= GL_TID_BITS) return false;
-  return (g_gl_tids[tid / 64].load(std::memory_order_relaxed) >>
-          (tid % 64)) & 1u;
-}
 /* The thread gave its context back (eglMakeCurrent with no context, or the
  * context was destroyed): it is an ordinary thread again and belongs in the
  * engine pool.  Pinning is a property of holding the binding, not a mark a
@@ -34290,7 +34549,6 @@ static bool svc_lockfree_compute(uint32_t no) {
     /* identity — thread-local or constant, no emulator tables */
     for (uint32_t n : {SVC_GETPID, SVC_GETTID, SVC_GETPAGESIZE,
                        SVC_GETUID, SVC_GETEUID, SVC_GETGID, SVC_GETEGID,
-                       SVC_GETPRIORITY, SVC_SETPRIORITY,
                        SVC_PTHREAD_SIGMASK
                       })
       set(n);
@@ -34956,6 +35214,16 @@ static void host_fork_child_enter(uint32_t parent_guest_pid, pid_t parent_host_p
   g_a64_engines_forced = 1;
   arm_set_parallel_engines(false);
   a64par::abandon_workers();
+  /* fork() leaves the child one thread: the caller.  When the caller's slice was entered on
+   * top of another guest context of this host thread, that context is one of the threads the
+   * child does not have, so this host thread must never unwind back into it: once the slice
+   * ends, it schedules the child's own threads instead (fork_child_drive()).  It is also no
+   * engine worker any more; there is no pump in the child to hand it slices. */
+  if (g_slice_depth > 0) g_fork_child_floor = g_slice_depth - 1;
+  g_a64_is_worker = false;
+  /* A scheduler pass is in progress in the child only if this thread was running one; a pass
+   * another host thread had open at the moment of the fork has no thread left to close it. */
+  g_pass_active.store(g_scheduling, std::memory_order_relaxed);
   for (auto &c : g_fork_children) c = GuestForkChild{};
   g_host_children.clear();
   { std::lock_guard<std::mutex> lk(g_fork_pins_mu); g_fork_pins.clear(); }
@@ -35683,12 +35951,6 @@ static uint32_t posix_timer_signal_target(const struct luna_posix_timer *timer)
   if(timer->owner==GUEST_TID_BASE)return 0;
   return timer->clock_tid;
 }
-static void posix_timer_raise(ArmExecCtx &ctx,uint32_t tid,int sig)
-{
-  if(tid<4096 && tid>=256 && g_dvm_native_stacks[tid].attached)
-    g_dvm_pending_signals[tid].fetch_or(UINT64_C(1)<<(sig-1),std::memory_order_release);
-  else guest_raise_signal(ctx,tid,sig);
-}
 static void posix_timer_poll(ArmExecCtx &ctx)
 {
   luna_timer_poll(&g_posix_timers,posix_timer_clock,nullptr);
@@ -35706,7 +35968,7 @@ static void posix_timer_poll(ArmExecCtx &ctx)
       uint32_t target=t->notified_tid;
       int sig=t->signo;
       t->published=true;
-      posix_timer_raise(ctx,target,sig);
+      guest_raise_signal(ctx,target,sig);
     }
   }
   posix_timer_deadline();
@@ -37642,6 +37904,18 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
     arm_lock_tag(ARM_LOCK_TAG_RAW(nr));
     if (nr < RAW_NR_MAX)
       g_raw_calls_by_nr[nr].fetch_add(1, std::memory_order_relaxed);
+    /* LUNARIA_TRACE_SYSCALL_NR=1: the raw numbers too, every 50000 calls. */
+    if (LUNARIA_ENV("LUNARIA_TRACE_SYSCALL_NR")) {
+      static std::atomic<uint32_t> seen[512], total{0};
+      seen[nr & 511u].fetch_add(1, std::memory_order_relaxed);
+      if (total.fetch_add(1, std::memory_order_relaxed) % 50000u == 49999u) {
+        fprintf(stderr, "[raw-nr]");
+        for (unsigned i = 0; i < 512; ++i)
+          if (uint32_t c = seen[i].exchange(0, std::memory_order_relaxed))
+            if (c >= 500) fprintf(stderr, " %u:%u", i, c);
+        fprintf(stderr, "\n");
+      }
+    }
     if (nr == (ctx.is_arm64 ? 160u : 122u)) {
       int error = guest_uname(&ctx, argp(0));
       ret64(error ? (uint64_t)guest_syscall_errno(error) : 0);
@@ -38585,7 +38859,8 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
         break;
       }
       const uint32_t sched_tid = linux_tid - GUEST_TID_BASE;
-      const bool exists = sched_tid == 0 || arm_thread_by_tid(sched_tid) != nullptr;
+      const bool exists = sched_tid == 0 || arm_thread_by_tid(sched_tid) != nullptr ||
+                          (sched_tid < 4096 && g_dvm_native_stacks[sched_tid].attached);
       if (!exists) {
         ret64((uint64_t)-(int64_t)ESRCH);
         break;
@@ -40407,8 +40682,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
       break;
     }
     case 119: { /* A64 __NR_sched_setscheduler(pid, policy, param). */
-      const uint32_t tid = r0 ? (uint32_t)r0 : g_current_tid;
-      ArmThread *t = thread_slot_by_tid(tid);
+      ArmThread *t = arm_thread_by_linux_tid(r0);
       const int policy = (int)(int32_t)r1 & ~0x40000000;
       const GuestVA param = argp(2);
       const int prio = param ? (int)ctx.mem.read32(param) : -1;
@@ -40426,16 +40700,24 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
       }
       break;
     }
+    case 140:   /* A64 __NR_setpriority(which, who, nice) */
+    case 141: { /* A64 __NR_getpriority(which, who): 20 - nice, the kernel's encoding */
+      if (!ctx.is_arm64) {   /* 140/141 are _llseek/getdents on ARM32 */
+        ret32((uint32_t)guest_syscall_errno(ENOSYS));
+        break;
+      }
+      const int r = guest_priority(nr == 140, (int)(int32_t)r0, r1, (int)(int32_t)r2);
+      ret64(r < -20 ? (uint64_t)(int64_t)r : nr == 140 ? 0u : (uint64_t)(20 - r));
+      break;
+    }
     case 120: { /* A64 __NR_sched_getscheduler(pid). */
-      const uint32_t tid = r0 ? (uint32_t)r0 : g_current_tid;
-      ArmThread *t = thread_slot_by_tid(tid);
+      ArmThread *t = arm_thread_by_linux_tid(r0);
       ret64(t ? (uint64_t)t->sched_policy
             : (uint64_t)-(int64_t)ESRCH);
       break;
     }
     case 121: { /* A64 __NR_sched_getparam(pid, struct sched_param *). */
-      const uint32_t tid = r0 ? (uint32_t)r0 : g_current_tid;
-      ArmThread *t = thread_slot_by_tid(tid);
+      ArmThread *t = arm_thread_by_linux_tid(r0);
       const GuestVA param = argp(1);
       if (!t) ret64((uint64_t)-(int64_t)ESRCH);
       else if (!param) ret64((uint64_t)-(int64_t)EFAULT);
@@ -45710,6 +45992,7 @@ aaudio_write_retry:
     // Damage rectangles are a compositor hint; presenting the whole
     // surface satisfies the call (and is what a single-buffered host does).
     ++g_guest_egl_swap_count;
+    swap_pacing_note();
     /* The guest has a frame of its own now.  Whether the card comes down
      * is decided in luna_boot: the first swap is often blank while JIT is
      * still busy. */
@@ -46190,42 +46473,31 @@ aaudio_write_retry:
         break;
       }
     }
-    /* A guest thread driven directly through JNI has neither a scheduler slot
-     * nor the main thread's id, and used to fall through to the immediate
-     * EINTR below.  Boehm's suspend handler loops "sigsuspend until the
-     * restart signal was seen", so that thread spun at millions of calls a
-     * second, held the execution lock most of the time and starved the
-     * collector that has to send the restart: stop-the-world never ended.
-     * Sleep, with the lock dropped, until a signal the temporary mask lets
-     * through is pending; the SVC return then enters its handler
-     * (Arm64Callbacks::take_main_signal). */
+    /* A guest thread driven directly through JNI (UnityMain in nativeRender)
+     * has neither a scheduler slot nor the main thread's id.  Its sigsuspend
+     * parks the callback the way its other blocking calls do, so
+     * call_guest_abi* keeps driving the other guest threads while it waits:
+     * the signal it waits for comes from one of them (Boehm's restart signal,
+     * sent by the collector), and a wait that only slept here left the
+     * collector without an engine whenever no other host thread was running
+     * a scheduler pass.  The wait loop enters the handler once a signal the
+     * temporary mask lets through is pending; the handler's return restores
+     * the mask sigsuspend replaced, and the call returns -1/EINTR. */
     if (ctx.is_arm64 && !g_a64_is_worker && g_current_tid != 0 &&
-        g_current_tid < 4096 && g_dvm_native_stacks[g_current_tid].attached) {
+        g_current_tid < 4096 && g_dvm_native_stacks[g_current_tid].attached &&
+        ctx_innermost_is_cb()) {
       const uint32_t self = g_current_tid;
       uint64_t mask = guest_sigset_load(ctx, argp(0), sigset_is_wide(ctx, svc_no));
       mask &= ~(1ull << (9 - 1));
       mask &= ~(1ull << (19 - 1));
-      const uint64_t old_mask = signal_mask_load(self);
+      g_dvm_sigsuspend_old_mask = signal_mask_load(self);
+      g_dvm_sigsuspend_waiting = true;
       signal_mask_store(self, mask);
-      bool got = false;
-      while (!g_guest_quit.load(std::memory_order_relaxed) &&
-             !g_process_stopping.load(std::memory_order_relaxed)) {
-        if (g_dvm_pending_signals[self].load(std::memory_order_acquire) & ~mask) {
-          got = true;
-          break;
-        }
-        ArmLockDropped unlocked;
-        std::this_thread::sleep_for(std::chrono::microseconds(200));
-      }
-      g_current_tid = self;
-      if (got) {
-        g_dvm_sigsuspend_waiting = true;
-        g_dvm_sigsuspend_old_mask = old_mask;
-      } else {
-        signal_mask_store(self, old_mask);
-      }
       if (uint32_t eva = errno_va(ctx, self)) ctx.mem.write32(eva, EINTR);
       ret32(~0u);
+      g_cb_lock_wait = {};
+      g_cb_lock_wait.kind = CbLockWait::Signal;
+      g_yield_requested = true;
       break;
     }
     if (ss_log++ < 5)
@@ -52487,11 +52759,17 @@ aaudio_write_retry:
     break;
   }
   case SVC_SETPRIORITY:
-    ret32(0);
+  case SVC_GETPRIORITY: {
+    const int r = guest_priority(svc_no == SVC_SETPRIORITY, (int)(int32_t)arg32(0), arg32(1),
+                                 (int)(int32_t)arg32(2));
+    if (r < -20) {
+      arm_set_errno(ctx, -r);
+      ret32(~0u);
+    } else {
+      ret32(svc_no == SVC_SETPRIORITY ? 0u : (uint32_t)r);
+    }
     break;
-  case SVC_GETPRIORITY:
-    ret32(0); /* THREAD_PRIORITY_DEFAULT */
-    break;
+  }
   case SVC_NICE: {
     /* nice(inc) adds to the process's niceness and returns the new value.
      * Priorities are not applied on the host (setpriority above), but the
@@ -52901,11 +53179,20 @@ sigmask_done:
       ret32(~0u);
       break;
     }
+    /* A blocking flock waits like a guest thread, not like the host thread
+     * running it: the holder is often another thread of this process (an
+     * open file description of its own conflicts), and it can release only
+     * while the engines keep running.  A host flock() here stopped the frame
+     * pump with Magia Exedra's asset bundle locked by a thread it never ran
+     * again.  Try without blocking; park and run the call again while busy. */
+    const bool blocking = !(op & LUNA_LOCK_NONBLOCK);
     int rc;
-    {
-      ArmLockDropped unlocked;
-      rc = luna_file_flock(fd, op);
+    for (;;) {
+      rc = luna_file_flock(fd, op | LUNA_LOCK_NONBLOCK);
+      if (rc == 0 || !blocking || (errno != EWOULDBLOCK && errno != EAGAIN)) break;
+      if (!guest_svc_retry_after_ns(1'000'000)) break;   /* parked: the SVC runs again */
     }
+    if (g_svc_retry) break;
     if (rc != 0) {
       arm_set_errno(ctx, errno);
       ret32(~0u);
@@ -54809,16 +55096,14 @@ fputws_done:
       sl_store(ctx, sl_field(ctx, self, 5), 1u);
       iid = "(unrecognised -> buffer queue)";
     }
-    uint32_t itf = sl_new_instance(ctx, vt, kind);
+    uint32_t itf = self ? sl_object_itf(ctx, self, vt) : 0u;
     if (!itf || !argp(2)) {
       ret32(12u);  /* FEATURE_UNSUPPORTED */
       break;
     }
-    // Share the owner's state words so a buffer-queue callback registered through one interface is visible from the player.
-    if (self) sl_store(ctx, sl_field(ctx, itf, 4), self);
     // The buffer-queue interface is what the callback is handed as its first argument.
     if (vt == SL_VT_BUFQ)
-      g_sl_queues[self ? self : itf].itf = itf;
+      g_sl_queues[self].itf = itf;
     store_ptr(argp(2), (GuestVA)sl_guest_ptr(ctx, itf));
     fprintf(stderr, "[opensles] GetInterface(%s iid=0x%08" PRIx64 ") -> 0x%08x (vt slot %u)\n",
             iid, r1, itf, vt);
@@ -54827,9 +55112,10 @@ fputws_done:
   }
   case SVC_SL_ENG_CREATE_OUTMIX: {
     // CreateOutputMix(self, SLObjectItf *pMix, numItf, iids, req)
-    uint32_t obj = sl_new_instance(ctx, SL_VT_OBJECT, SL_KIND_OUTMIX);
-    if (!obj || !argp(1)) {
-      ret32(12u);
+    uint32_t result = 2u;  /* PARAMETER_INVALID */
+    uint32_t obj = argp(1) ? sl_engine_new_object(ctx, SL_KIND_OUTMIX, &result) : 0u;
+    if (!obj) {
+      ret32(result);
       break;
     }
     store_ptr(argp(1), (GuestVA)sl_guest_ptr(ctx, obj));
@@ -54838,9 +55124,10 @@ fputws_done:
   }
   case SVC_SL_ENG_CREATE_PLAYER: {
     // CreateAudioPlayer(self, SLObjectItf *pPlayer, src, sink, n, iids, req)
-    uint32_t obj = sl_new_instance(ctx, SL_VT_OBJECT, SL_KIND_PLAYER);
-    if (!obj || !argp(1)) {
-      ret32(12u);
+    uint32_t result = 2u;  /* PARAMETER_INVALID */
+    uint32_t obj = argp(1) ? sl_engine_new_object(ctx, SL_KIND_PLAYER, &result) : 0u;
+    if (!obj) {
+      ret32(result);
       break;
     }
     /* Android consumes the PCM description in SLDataSource. AudioManager's
@@ -54865,12 +55152,16 @@ fputws_done:
           ctx.mem.read32(fmt + 16u) != 16u ||
           ctx.mem.read32(fmt + 24u) != 2u) { // little endian
         g_sl_queues.erase(obj);
+        g_sl_objects.erase(obj);
+        arm_free(ctx, obj);
         ret32(12u);
         break;
       }
     }
     if (!q.pcm.capacity || q.pcm.capacity > LUNA_PCM_BUFFERS) {
       g_sl_queues.erase(obj);
+      g_sl_objects.erase(obj);
+      arm_free(ctx, obj);
       ret32(2u);
       break;
     }
@@ -54955,6 +55246,11 @@ fputws_done:
         luna_pcm_clear(&it->second.pcm);
         it->second.notified = 0;
       }
+    }
+    /* Destroy is the object interface's: the object and all its interfaces go back to the heap. */
+    if (svc_no == SVC_SL_OBJ_DESTROY && self && !owner) {
+      g_sl_objects.erase(self);
+      arm_free(ctx, self);
     }
     ret32(0);
     break;
@@ -55066,9 +55362,9 @@ fputws_done:
 
   case SVC_SL_CREATE_ENGINE: {
     // slCreateEngine: return a real SLObjectItf (NULL vtable crashes into ELF magic).
-    uint32_t obj = sl_new_instance(ctx, SL_VT_OBJECT, SL_KIND_ENGINE);
-    if (!obj || !argp(0)) {
-      ret32(12u);  /* SL_RESULT_FEATURE_UNSUPPORTED */
+    uint32_t obj = argp(0) ? sl_new_object(ctx, SL_KIND_ENGINE) : 0u;
+    if (!obj) {
+      ret32(argp(0) ? 3u : 2u);  /* MEMORY_FAILURE / PARAMETER_INVALID */
       break;
     }
     store_ptr(argp(0), (GuestVA)sl_guest_ptr(ctx, obj));
@@ -57787,14 +58083,9 @@ fputws_done:
         ret32(0);
         break;
       }
-      if (target_tid < 4096 && g_dvm_native_stacks[target_tid].attached) {
-        if (sig) g_dvm_pending_signals[target_tid].fetch_or(
-            1ull << (unsigned)(sig - 1), std::memory_order_release);
-        ret32(0);
-        break;
-      }
-      if (target_tid == 0) {
-        if (sig) guest_raise_signal(ctx, 0, sig);
+      if (target_tid == 0 ||
+          (target_tid < 4096 && g_dvm_native_stacks[target_tid].attached)) {
+        if (sig) guest_raise_signal(ctx, target_tid, sig);
         ret32(0);
         break;
       }
@@ -57826,6 +58117,18 @@ fputws_done:
   case SVC_SYSCALL: {
     // Generic syscall() shim.
     uint32_t nr = r0;
+    /* LUNARIA_TRACE_SYSCALL_NR=1: which numbers come through syscall(), every 50000 calls. */
+    if (LUNARIA_ENV("LUNARIA_TRACE_SYSCALL_NR")) {
+      static std::atomic<uint32_t> seen[512], total{0};
+      seen[nr & 511u].fetch_add(1, std::memory_order_relaxed);
+      if (total.fetch_add(1, std::memory_order_relaxed) % 50000u == 49999u) {
+        fprintf(stderr, "[syscall-nr]");
+        for (unsigned i = 0; i < 512; ++i)
+          if (uint32_t c = seen[i].exchange(0, std::memory_order_relaxed))
+            if (c >= 500) fprintf(stderr, " %u:%u", i, c);
+        fprintf(stderr, "\n");
+      }
+    }
     if (nr == (ctx.is_arm64 ? 160u : 122u)) {
       int error = guest_uname(&ctx, argp_n(1));
       if (error) arm_set_errno(ctx, error);
@@ -68712,7 +69015,7 @@ static void guest_pause_point(void) {
   arm_lock_relock(ael);
 }
 
-static void schedule_threads(uint64_t slice) {
+static void schedule_pass(uint64_t slice) {
   if (luna_guest_paused()) return;
   if (g_process_stopping.load(std::memory_order_relaxed)) return;
   /* An engine worker *is* one of the threads the scheduler dispatched, so it
@@ -69457,6 +69760,33 @@ static void schedule_threads(uint64_t slice) {
   // A thread slice may set g_yield_requested to pause *that* thread's JIT (jit_aux).
   g_yield_requested = false;
   sched_pass_notify();
+}
+
+/* The host-fork child's scheduler, entered when the forking thread's slice has returned to
+ * g_fork_child_floor: below this point the host stack holds only threads the child does not
+ * have (on a device they simply do not exist in it), so this host thread stays here and runs
+ * the child's threads until the process ends -- by exit_group, or, as on Linux, with status 0
+ * when its last thread has exited. */
+[[noreturn]] static void fork_child_drive(uint64_t slice)
+{
+  g_fork_child_floor = -1;
+  g_scheduling = false;
+  for (;;) {
+    bool live = false;
+    {
+      ArmLockGuard g;
+      for (const auto &t : g_threads)
+        if (t.id && !t.finished) { live = true; break; }
+    }
+    if (!live) { fflush(NULL); _exit(0); }
+    schedule_pass(slice);
+    sched_idle_wait();
+  }
+}
+
+static void schedule_threads(uint64_t slice) {
+  schedule_pass(slice);
+  if (g_fork_child_floor >= 0 && g_slice_depth == g_fork_child_floor) fork_child_drive(slice);
 }
 
 /* This host thread's A32 callback JITs, one per nest depth.  Thread-local for
@@ -70484,7 +70814,7 @@ static void build_opensles_tables(ArmExecCtx &ctx) {
   set(SL_VT_BUFQ,   1, SVC_SL_BQ_CLEAR);
   set(SL_VT_BUFQ,   2, SVC_SL_BQ_GETSTATE);
   set(SL_VT_BUFQ,   3, SVC_SL_BQ_REGISTER);
-  g_sl_inst_next = sl_inst_base(ctx);
+  g_sl_objects.clear();
 }
 
 // Build JNI/JVM tables in ARM address space.
@@ -75517,6 +75847,16 @@ public:
   uint64_t cur_pc(void) {
     return jit64 ? jit64->GetPC() : 0;
   }
+  /* LUNARIA_A64_WATCH_ACQUIRE=<hex address> (with LUNARIA_A64_FASTMEM_EXCLUSIVE=0,
+   * so exclusive stores reach write_exclusive): remember who last turned that
+   * word from zero to nonzero with an exclusive store, i.e. took a spin lock.
+   * The thread dump prints the ring.  A lock that stays held with every
+   * candidate owner spinning on it names its taker here. */
+  void watch_acquire(uint64_t va, char kind, uint64_t old) {
+    if (!g_acq_watch_va || va != g_acq_watch_va) return;
+    acq_note(kind, g_current_tid, cur_pc(), jit64 ? jit64->GetRegister(30) : 0,
+             jit64 ? jit64->GetRegister(29) : 0, old, g_cb_depth, g_slice_depth);
+  }
   void watch_store(uint64_t va, const void *value, size_t bytes) {
     /* LUNARIA_A64_WATCH_VALUE=<hex 64-bit>: report the store whose first eight bytes are that
      * value, wherever it lands (to find the code that builds a string). */
@@ -75755,12 +76095,9 @@ public:
     // UE hook resume stubs (displaced prologue + branch back).
     if (c >= UE_STUB_BASE && c < UE_STUB_BASE + 0x1000u)
       return ctx->mem.read32(c);
-    if (c >= aaudio_callback_stub() && c < aaudio_callback_stub() + 56) return ctx->mem.read32(c);
-    if (c >= image_reader_callback_stub() && c < image_reader_callback_stub() + 48) return ctx->mem.read32(c);
-    if (c >= posix_timer_stub() && c < posix_timer_stub() + 44) return ctx->mem.read32(c);
-    if (c >= pthread_once_stub() && c < pthread_once_stub() + 0x100)
-      return ctx->mem.read32(c);
-    if (c >= cxx_guard_acquire_stub() && c < cxx_guard_abort_stub() + 0x100)
+    /* The callback / pthread_once / guard / libc stub page: one R|X page
+     * (see a64_map_declare_backing(pthread_once_stub(), 0x1000u, 5u)). */
+    if (c >= pthread_once_stub() && c < pthread_once_stub() + 0x1000u)
       return ctx->mem.read32(c);
     // In-guest pthread_rwlock stubs.
     if (c >= FAST_SYNC64_PAGE && c < FAST_SYNC64_PAGE + 0x2000u)
@@ -75865,8 +76202,11 @@ public:
     uint8_t *p = ctx->mem.ptr((GuestVA)va);
     if (((uintptr_t)p & (sizeof(T) - 1u)) == 0) {
       auto *a = reinterpret_cast<std::atomic<T> *>(p);
+      const T seen = expected;
       const bool ok = a->compare_exchange_strong(expected, desired);
       if (ok) watch_store(va, &desired, sizeof desired);
+      if (g_acq_watch_va)
+        watch_acquire(va, !ok ? 'F' : seen == 0 && desired != 0 ? 'A' : 'T', (uint64_t)seen);
       return ok;
     }
     T current;
@@ -76656,6 +76996,8 @@ public:
     uint8_t *depth = t ? &t->signal_depth
                      : &g_main_signal_depth;
     if (!depth || *depth >= A64_SIGNAL_DEPTH_MAX) return false;
+    if (!t) acq_note('S', g_current_tid, jit64->GetPC(), jit64->GetRegister(30),
+                     jit64->GetRegister(29), (uint64_t)sig | (uint64_t)*depth << 8, g_cb_depth, g_slice_depth);
     uint64_t regs[31];
     for (int i = 0; i < 31; ++i) regs[i] = jit64->GetRegister((size_t)i);
     const uint64_t sp = jit64->GetSP();
@@ -79075,8 +79417,9 @@ a64_hooks_done:
   }
   uint64_t GetTicksRemaining() override {
     if (luna_guest_paused()) return 0;
-    if (!slice_deadline_ns) return ticks_remaining;
-    if (host_mono_ns() >= slice_deadline_ns) {
+    const uint64_t deadline = __atomic_load_n(&slice_deadline_ns, __ATOMIC_RELAXED);
+    if (!deadline) return ticks_remaining;
+    if (host_mono_ns() >= deadline) {
       ticks_remaining = 0;
       return 0;
     }
@@ -79963,13 +80306,6 @@ static uint64_t a64_slice_base(void) {
   if (!base) base = env_ticks("LUNARIA_A64_THREAD_TICKS", 20'000ULL);
   return base;
 }
-/* A runnable thread gets one host-time quantum, independent of its
- * instruction rate. Internal JIT chunks only let us observe this deadline. */
-static uint64_t a64_slice_quantum_ns(void) {
-  static uint64_t ns = 0;
-  if (!ns) ns = env_ticks("LUNARIA_A64_SLICE_MS", 10ULL) * 1'000'000ULL;
-  return ns;
-}
 static uint64_t a64_thread_slice(uint64_t requested, const ArmThread &t) {
   (void)requested;
   (void)t;
@@ -80315,6 +80651,16 @@ static void slice_report(void) {
           (double)epi / (double)n / 1000.0,
           (unsigned long long)(tot ? (tot - run) * 100ull / tot : 0ull));
   {
+    uint64_t b[4], frames = 0;
+    for (int i = 0; i < 4; ++i) frames += (b[i] = g_swap_gap_bin[i].exchange(0));
+    const uint64_t mx = g_swap_max_gap_ns.exchange(0);
+    if (frames)
+      fprintf(stderr, "[slice]   frames: %.1f/s; gaps <17.5ms %llu, <34ms %llu, <50ms %llu, "
+                      ">=50ms %llu, worst %.1f ms\n",
+              (double)frames / window, (unsigned long long)b[0], (unsigned long long)b[1],
+              (unsigned long long)b[2], (unsigned long long)b[3], (double)mx / 1e6);
+  }
+  {
     const uint64_t pn = g_pread_n.exchange(0), pns = g_pread_ns.exchange(0), pb = g_pread_bytes.exchange(0),
                    pmx = g_pread_max_ns.exchange(0);
     if (pn)
@@ -80331,8 +80677,9 @@ static void slice_report(void) {
     }
     fprintf(stderr, "[slice]   run time by guest thread:");
     for (int k = 0; k < 5 && top[k] >= 0; ++k)
-      fprintf(stderr, " tid%d %.0fms %lluMi %llusl;", top[k], (double)ns[top[k]] / 1e6,
-              (unsigned long long)(in[top[k]] >> 20), (unsigned long long)sl[top[k]]);
+      fprintf(stderr, " tid%d(%s) %.0fms %lluMi %llusl;", top[k], thread_name_of((uint32_t)top[k]),
+              (double)ns[top[k]] / 1e6, (unsigned long long)(in[top[k]] >> 20),
+              (unsigned long long)sl[top[k]]);
     fprintf(stderr, "\n");
   }
   pc_histo_report();
@@ -80837,7 +81184,17 @@ static void sched64_run_thread(ArmExecCtx &ctx, ArmThread &t, uint64_t slice, ui
    * the slice it is in has not been accounted yet.  Publish where it began
    * so the handler can add the part already run. */
   g_slice_run_t0 = sl_t2;
-  cb64.slice_deadline_ns = sl_t2 + a64_slice_quantum_ns();
+  {
+    /* This thread's CFS turn against what is runnable now; a thread made
+     * runnable later shortens it (cfs_enqueue).  The queue length is read
+     * without the lock: it only sizes the first estimate. */
+    const uint64_t others = __atomic_load_n(&g_ready_queue.count, __ATOMIC_RELAXED) +
+                            a64_engine_count() - 1u;
+    __atomic_store_n(&cb64.slice_deadline_ns,
+                     sl_t2 + cfs_turn_ns(t, cfs_weight(t) + others * 1024u), __ATOMIC_RELAXED);
+    __atomic_store_n(&t.slice_start_ns, sl_t2, __ATOMIC_RELAXED);
+    __atomic_store_n(&t.slice_deadline, &cb64.slice_deadline_ns, __ATOMIC_RELEASE);
+  }
   ++g_slice_depth;
   ctx_push(false);  /* the SVCs below are this guest thread's, not a caller callback's */
   for (;;) {
@@ -80845,12 +81202,13 @@ static void sched64_run_thread(ArmExecCtx &ctx, ArmThread &t, uint64_t slice, ui
     a64_trace_abort_entry("line 72522", j64);
     const Dynarmic::HaltReason reason = a64_run_or_step(j64);
     if (reason != Dynarmic::HaltReason{} || !cb64.ticks_remaining) break;
-    if (host_mono_ns() >= cb64.slice_deadline_ns) {
+    if (host_mono_ns() >= __atomic_load_n(&cb64.slice_deadline_ns, __ATOMIC_RELAXED)) {
       cb64.ticks_remaining = 0;
       break;
     }
   }
-  cb64.slice_deadline_ns = 0;
+  __atomic_store_n(&t.slice_deadline, (uint64_t *)nullptr, __ATOMIC_RELEASE);
+  __atomic_store_n(&cb64.slice_deadline_ns, (uint64_t)0, __ATOMIC_RELAXED);
   ctx_pop();
   --g_slice_depth;
   /* An unmapped access during the slice is a SIGSEGV: deliver it here, with
@@ -81067,6 +81425,7 @@ static void sched64_run_thread(ArmExecCtx &ctx, ArmThread &t, uint64_t slice, ui
    * slot. Clock queries and other slices access cpu_ns under the same lock. */
   ts.cpu_ns += slice_elapsed_ns;
   g_guest_cpu_ns.fetch_add(slice_elapsed_ns, std::memory_order_relaxed);
+  cfs_account(ts, slice_elapsed_ns);
   ts.running = false;
   /* Pinning follows the binding, not the history. A thread that used the host
    * context for a single call (a glIsEnabled, an
@@ -81333,23 +81692,28 @@ static ArmThread *a64_claim(bool sleepers_only, unsigned engine_idx) {
       t.running = true;
       return &t;
     }
-  /* Claim from the head: expired waits are placed there, and a thread
-   * returning from a quantum joins the tail. The table fallback below
-   * uses round-robin because that table has no runnable order. */
+  /* CFS: the runnable thread with the least virtual runtime (cfs_enqueue).
+   * The table fallback below uses round-robin because that table has no
+   * runnable order. */
+  ArmThread *pick = nullptr;
   for (uint8_t tid = g_ready_queue.head; tid; tid = g_ready_queue.next[tid]) {
     if (!g_in_ready[tid]) continue;
     ArmThread *tp = thread_slot_by_tid(tid);
     if (!tp) continue;
-    ArmThread &t = *tp;
-    if (sleepers_only && !t.sleep_until_ns && !t.io_ready) continue;
-    if (!a64_worker_runnable(t)) continue;
+    if (sleepers_only && !tp->sleep_until_ns && !tp->io_ready) continue;
+    if (!a64_worker_runnable(*tp)) continue;
+    if (!pick || tp->vruntime < pick->vruntime) pick = tp;
+  }
+  if (pick) {
+    ArmThread &t = *pick;
+    const uint8_t tid = (uint8_t)t.id;
     if (!t.engine_aff) a64_assign_affinity(t);
     g_in_ready[tid] = false;
     luna_run_queue_remove(&g_ready_queue, tid);
     t.sleep_until_ns = 0;
     t.run_site = 5; /* which path set `running`: see the LOST THREAD report */
     t.running = true;
-    return tp;
+    return pick;
   }
   const uint32_t start = g_cursor.fetch_add(1, std::memory_order_relaxed);
   for (size_t k = 0; k < n; ++k) {
@@ -81522,6 +81886,7 @@ static void worker_main(Worker *w) {
     }
     if (job.t) {
       sched64_run_thread(*job.ctx, *job.t, job.slice, job.prev_tid);
+      if (g_fork_child_floor >= 0) fork_child_drive(job.slice);
       {
         std::lock_guard<std::mutex> lk(g_mx);
         w->busy = false;
@@ -81549,6 +81914,7 @@ static void worker_main(Worker *w) {
     } else {
       sched64_run_thread(*g_ctx, *t,
                          env_ticks("LUNARIA_THREAD_TICKS", 200'000'000ULL), 0);
+      if (g_fork_child_floor >= 0) fork_child_drive(env_ticks("LUNARIA_THREAD_TICKS", 200'000'000ULL));
     }
     {
       std::lock_guard<std::mutex> lk(g_mx);
@@ -81938,6 +82304,13 @@ static void cb_lock_wait_reset(void)
 static void cb_signal_suspend_wait(ArmExecCtx &ctx, ArmSignalFrameState &frame)
 {
   (void)ctx;
+  /* The handler is what sigsuspend was waiting for: the wait is over, and
+   * the call returns -1/EINTR (already in x0) once the handler does. */
+  if (g_cb_depth && !g_cb_lock_wait.from_slice &&
+      g_cb_lock_wait.kind == CbLockWait::Signal) {
+    cb_lock_wait_reset();
+    return;
+  }
   if (!g_cb_depth || g_cb_lock_wait.from_slice ||
       (g_cb_lock_wait.kind != CbLockWait::Futex &&
        g_cb_lock_wait.kind != CbLockWait::Sem &&
@@ -82014,6 +82387,9 @@ static bool cb_lock_wait_try_grant(ArmExecCtx &ctx) {
   ArmLockGuard wait_locked;
   if (g_cb_lock_wait.kind == CbLockWait::Idle) return true;
   /* A sleep owns no word: the only condition is its deadline. */
+  /* Only a handler ends sigsuspend, and entering one needs the callback's JIT:
+   * call_guest_abi* does that (take_main_signal), not this check. */
+  if (g_cb_lock_wait.kind == CbLockWait::Signal) return false;
   if(g_cb_lock_wait.kind==CbLockWait::RetrySleep) {
     if(host_mono_ns()<g_cb_lock_wait.deadline_ns)return false;
     cb_lock_wait_reset();
@@ -82229,10 +82605,17 @@ static void cb_lock_wait_progress(ArmExecCtx &ctx, int depth) {
  * the same guest code.  Only as many exist as there are callbacks in flight.
  * What tied a JIT to its thread was the TPIDR storage it reads; it now reads
  * the entry's own words, set from the borrowing thread before every Run(). */
+/* A pooled callback JIT. Its exclusive-monitor identity is fixed when the
+ * JIT is built, so an entry is only reused by a host thread with that same
+ * identity (excl_pe_id): the monitor keeps one reservation and one LDXR value
+ * per id, and two host threads running under one id would complete each
+ * other's STXR against the wrong value -- a byte lock read as held could be
+ * set anyway, leaving it taken with no owner. */
 struct Cb64Entry {
   std::unique_ptr<Dynarmic::A64::Jit> jit;
   std::unique_ptr<Arm64Callbacks>     cb;
   uint64_t tpidr_el0 = 0, tpidrro_el0 = 0;
+  size_t pe = 0;
 };
 struct g_cb64_pool_mx_vmv { using type = std::mutex; static void init(void *p) { new (p) type(); } };
 #define g_cb64_pool_mx (vmv_get<g_cb64_pool_mx_vmv, LUNA_VM_ARMX_BASE + 490>())
@@ -82310,20 +82693,26 @@ static void call_guest_abi64(ArmExecCtx &ctx, GuestVA fn_va, const GuestArg *arg
     }
   }
   Cb64Entry *entry = nullptr;
+  const size_t pe = excl_pe_id();
   {
     std::lock_guard<std::mutex> lk(g_cb64_pool_mx);
-    if (!g_cb64_free[depth].empty()) {
-      entry = g_cb64_free[depth].back();
-      g_cb64_free[depth].pop_back();
-    }
+    std::vector<Cb64Entry *> &pool = g_cb64_free[depth];
+    for (size_t i = pool.size(); i-- > 0;)
+      if (pool[i]->pe == pe) {
+        entry = pool[i];
+        pool[i] = pool.back();
+        pool.pop_back();
+        break;
+      }
   }
   if (!entry) {
     entry = new Cb64Entry;
+    entry->pe = pe;
     entry->cb = std::make_unique<Arm64Callbacks>();
     entry->cb->ctx = &ctx;
     Dynarmic::A64::UserConfig cfg;
     cfg.callbacks = entry->cb.get();
-    cfg.processor_id = excl_pe_id();
+    cfg.processor_id = pe;
     cfg.global_monitor = &ctx.excl_mon;
     a64_apply_optimizations(cfg);
     cfg.enable_cycle_counting = true;
@@ -82479,7 +82868,8 @@ static void call_guest_abi64(ArmExecCtx &ctx, GuestVA fn_va, const GuestArg *arg
       if ((g_cb_lock_wait.kind == CbLockWait::Futex ||
            g_cb_lock_wait.kind == CbLockWait::Sem ||
            g_cb_lock_wait.kind == CbLockWait::Mu ||
-           g_cb_lock_wait.kind == CbLockWait::Cond) &&
+           g_cb_lock_wait.kind == CbLockWait::Cond ||
+           g_cb_lock_wait.kind == CbLockWait::Signal) &&
           cb.take_main_signal()) break;
       if (trace_wait && g_current_tid && g_current_tid < 4096) {
         static std::atomic<int> said{0};
@@ -83165,17 +83555,13 @@ static void build_fast_rwlock_stubs64(ArmExecCtx &ctx) {
     g_fast64_mutex_destroy_va = FAST_SYNC64_PAGE + 0x370u;
   }
 
-  /* atoi / atol / atoll, and strtol / strtoul / strtoll / strtoull for bases
-   * 0 and 10.  The two shapes differ only in what they do at the end, so each is
-   * assembled once and stamped out with the SVC number of the function it
-   * falls back to.
+  /* atoi / atol / atoll, assembled once and stamped out with the SVC number
+   * of the function each falls back to.  (strtol and friends live beside the
+   * pthread_once stub: see "strtol / strtoll (+0x800)".)
    *
    *   atox:    cbz x0,slow; x3=cursor; skip " \t\n\v\f\r"; take one +/- into
    *            w6; accumulate x8 = x8*10 + d while the byte is a digit and
    *            fewer than 18 digits have been taken; cneg x0,x8 by the sign
-   *   strtox:  base 10 or autodetected decimal/octal, *endptr = cursor (or nptr
-   *            when there were no digits, which is what C asks for), and
-   *            nothing written when endptr is NULL
    *
    * The 18-digit cut-off is what makes the arithmetic safe without a single
    * overflow check: 10^18 - 1 fits in an int64 with room to multiply, and a
@@ -83196,92 +83582,6 @@ static void build_fast_rwlock_stubs64(ArmExecCtx &ctx) {
       0x710000DFu, 0xDA880500u, 0xD65F03C0u, 0xD4000001u /* | svc << 5 */,
       0xD65F03C0u,
     };
-    /* Keep the exact strtoul("0", NULL, 0) fast path. UE asset tables
-     * frequently contain this value. On x86-64 the short path took about
-     * 17 ns per call versus 36 ns through the general radix parser.
-     * Check the NUL only after matching '0': do not read past an empty
-     * string. Other inputs branch directly into the shared parser. */
-    static const uint32_t strtox[] = {
-      0xB4000800u, /* cbz x0,slow */
-      0x35000122u, /* cbnz w2,general */
-      0xB5000101u, /* cbnz x1,general */
-      0x39400003u, /* ldrb w3,[x0] */
-      0x7100C07Fu, /* cmp w3,#48 */
-      0x540000A1u, /* b.ne general */
-      0x39400403u, /* ldrb w3,[x0,#1] */
-      0x35000063u, /* cbnz w3,general */
-      0xAA1F03E0u, /* mov x0,xzr */
-      0xD65F03C0u, /* ret */
-      /* general: */
-      0xAA0003E3u, /* mov x3,x0 */
-      0x52800149u, /* mov w9,#10 */
-      0x7100285Fu, /* cmp w2,#10 */
-      0x54000040u, /* b.eq valid */
-      0x35000642u, /* cbnz w2,slow */
-      /* valid: */
-      0x2A1F03E6u, /* mov w6,wzr */
-      /* space: */
-      0x39400064u, /* ldrb w4,[x3] */
-      0x5100C085u, /* sub w5,w4,#48 */
-      0x710024BFu, /* cmp w5,#9 */
-      0x54000229u, /* b.ls digit */
-      0x7100809Fu, /* cmp w4,#32 */
-      0x54000080u, /* b.eq skip */
-      0x51002487u, /* sub w7,w4,#9 */
-      0x710010FFu, /* cmp w7,#4 */
-      0x54000068u, /* b.hi sign */
-      /* skip: */
-      0x91000463u, /* add x3,x3,#1 */
-      0x17FFFFF6u, /* b space */
-      /* sign: */
-      0x7100B49Fu, /* cmp w4,#45 */
-      0x1A9F17E6u, /* cset w6,eq */
-      0x54000060u, /* b.eq signed */
-      0x7100AC9Fu, /* cmp w4,#43 */
-      0x540003C1u, /* b.ne empty */
-      /* signed: */
-      0x38401C64u, /* ldrb w4,[x3,#1]! */
-      0x5100C085u, /* sub w5,w4,#48 */
-      0x710024BFu, /* cmp w5,#9 */
-      0x54000348u, /* b.hi empty */
-      /* digit: */
-      0x35000122u, /* cbnz w2,begin */
-      0x35000105u, /* cbnz w5,begin */
-      0x39400464u, /* ldrb w4,[x3,#1] */
-      0x321B0084u, /* orr w4,w4,#32 */
-      0x7101E09Fu, /* cmp w4,#120 */
-      0x540002E0u, /* b.eq slow */
-      0x7101889Fu, /* cmp w4,#98 */
-      0x540002A0u, /* b.eq slow */
-      0x52800109u, /* mov w9,#8 */
-      /* begin: */
-      0xAA0503E8u, /* mov x8,x5 */
-      0x52800247u, /* mov w7,#18 */
-      /* loop: */
-      0x38401C64u, /* ldrb w4,[x3,#1]! */
-      0x5100C085u, /* sub w5,w4,#48 */
-      0x6B0900BFu, /* cmp w5,w9 */
-      0x540000A2u, /* b.hs finish */
-      0x710004E7u, /* subs w7,w7,#1 */
-      0x54000180u, /* b.eq slow */
-      0x9B091508u, /* madd x8,x8,x9,x5 */
-      0x17FFFFF9u, /* b loop */
-      /* finish: */
-      0x710000DFu, /* cmp w6,#0 */
-      0xDA880508u, /* cneg x8,x8,ne */
-      0xB4000041u, /* cbz x1,retvalue */
-      0xF9000023u, /* str x3,[x1] */
-      /* retvalue: */
-      0xAA0803E0u, /* mov x0,x8 */
-      0xD65F03C0u, /* ret */
-      /* empty: */
-      0xAA0003E3u, /* mov x3,x0 */
-      0xAA1F03E8u, /* mov x8,xzr */
-      0x17FFFFF8u, /* b finish */
-      /* slow: */
-      0xD4000001u, /* svc #0 */
-      0xD65F03C0u, /* ret */
-    };
     const struct {
       const uint32_t *code;
       size_t n;
@@ -83291,12 +83591,7 @@ static void build_fast_rwlock_stubs64(ArmExecCtx &ctx) {
       { atox,   sizeof atox   / sizeof atox[0],   0x600u, SVC_ATOI,     &g_fast64_atoi_va },
       { atox,   sizeof atox   / sizeof atox[0],   0x6A0u, SVC_ATOL,     &g_fast64_atol_va },
       { atox,   sizeof atox   / sizeof atox[0],   0x740u, SVC_ATOLL,    &g_fast64_atoll_va },
-      /* Android LP64 long and long long have identical ranges. Use the
-       * 64-bit slow handlers even when the host has 32-bit long. */
-      { strtox, sizeof strtox / sizeof strtox[0], 0x800u, SVC_STRTOLL,  &g_fast64_strtol_va },
-      { strtox, sizeof strtox / sizeof strtox[0], 0x940u, SVC_STRTOULL, &g_fast64_strtoul_va },
     };
-    static_assert(sizeof strtox <= 0x140u, "numeric conversion stubs overlap");
     for (auto &b : blobs) {
       for (size_t i = 0; i < b.n; ++i) {
         uint32_t w = b.code[i];
@@ -83733,6 +84028,133 @@ static void build_jni_tables64(ArmExecCtx &ctx) {
   for (size_t i = 0; i < sizeof pthread_once_code64 / 4; ++i)
     ctx.mem.write32(pthread_once_stub() + (uint32_t)(i * 4), pthread_once_code64[i]);
   install_cxa_guard_stubs(ctx);
+  /* strtol / strtoll (+0x800) and strtoul / strtoull (+0x808) for bases 0, 8,
+   * 10 and 16 -- the hex addresses of /proc/self/maps are what anti-tamper
+   * code parses, tens of thousands a second.  C's rules: leading space, one
+   * sign, "0x" taken only when a hex digit follows, *endptr = nptr when no
+   * digit was taken.  Digit runs short enough not to overflow (15 hex, 18
+   * decimal, 20 octal) are converted here, so no errno is ever owed; a longer
+   * run or another base reaches the handler with x0-x2 as the caller passed
+   * them (svc #1 / #2 below are replaced by the two handlers' numbers).
+   * Assembled with llvm-mc from this shape, and checked against the C
+   * library's strtoll/strtoull for every base and 4,000 random inputs:
+   *   skip " \t\n\v\f\r"; '-' or '+'; base 0/16: "0x"+hexdigit -> 16, base 0:
+   *   leading '0' -> 8 else 10; loop: digit value ('0'-'9', 'a'-'z' either
+   *   case) < base, count against the limit, x8 = x8*base + d; cneg by sign. */
+  {
+    static const uint32_t strtox[] = {
+      0x5280000Du, /* mov w13, #0x0 // =0 */
+      0x14000002u, /* b 0xc */
+      0x5280002Du, /* mov w13, #0x1 // =1 */
+      0xB4000B40u, /* cbz x0, 0x174 */
+      0xAA0003E3u, /* mov x3, x0 */
+      0x39400064u, /* ldrb w4, [x3] */
+      0x7100809Fu, /* cmp w4, #0x20 */
+      0x54000080u, /* b.eq 0x2c */
+      0x51002485u, /* sub w5, w4, #0x9 */
+      0x710010BFu, /* cmp w5, #0x4 */
+      0x54000068u, /* b.hi 0x34 */
+      0x91000463u, /* add x3, x3, #0x1 */
+      0x17FFFFF9u, /* b 0x14 */
+      0x52800006u, /* mov w6, #0x0 // =0 */
+      0x7100B49Fu, /* cmp w4, #0x2d */
+      0x54000081u, /* b.ne 0x4c */
+      0x52800026u, /* mov w6, #0x1 // =1 */
+      0x91000463u, /* add x3, x3, #0x1 */
+      0x14000004u, /* b 0x58 */
+      0x7100AC9Fu, /* cmp w4, #0x2b */
+      0x54000041u, /* b.ne 0x58 */
+      0x91000463u, /* add x3, x3, #0x1 */
+      0x2A0203E9u, /* mov w9, w2 */
+      0x34000102u, /* cbz w2, 0x7c */
+      0x7100405Fu, /* cmp w2, #0x10 */
+      0x540000C0u, /* b.eq 0x7c */
+      0x7100285Fu, /* cmp w2, #0xa */
+      0x54000380u, /* b.eq 0xdc */
+      0x7100205Fu, /* cmp w2, #0x8 */
+      0x54000340u, /* b.eq 0xdc */
+      0x1400003Fu, /* b 0x174 */
+      0x39400064u, /* ldrb w4, [x3] */
+      0x7100C09Fu, /* cmp w4, #0x30 */
+      0x54000201u, /* b.ne 0xc4 */
+      0x39400464u, /* ldrb w4, [x3, #0x1] */
+      0x321B0084u, /* orr w4, w4, #0x20 */
+      0x7101E09Fu, /* cmp w4, #0x78 */
+      0x54000181u, /* b.ne 0xc4 */
+      0x39400864u, /* ldrb w4, [x3, #0x2] */
+      0x5100C085u, /* sub w5, w4, #0x30 */
+      0x710024BFu, /* cmp w5, #0x9 */
+      0x540000A9u, /* b.ls 0xb8 */
+      0x321B0085u, /* orr w5, w4, #0x20 */
+      0x510184A5u, /* sub w5, w5, #0x61 */
+      0x710014BFu, /* cmp w5, #0x5 */
+      0x54000088u, /* b.hi 0xc4 */
+      0x91000863u, /* add x3, x3, #0x2 */
+      0x52800209u, /* mov w9, #0x10 // =16 */
+      0x14000007u, /* b 0xdc */
+      0x350000C9u, /* cbnz w9, 0xdc */
+      0x39400064u, /* ldrb w4, [x3] */
+      0x7100C09Fu, /* cmp w4, #0x30 */
+      0x52800149u, /* mov w9, #0xa // =10 */
+      0x52800105u, /* mov w5, #0x8 // =8 */
+      0x1A8900A9u, /* csel w9, w5, w9, eq */
+      0x5280028Bu, /* mov w11, #0x14 // =20 */
+      0x5280024Cu, /* mov w12, #0x12 // =18 */
+      0x7100293Fu, /* cmp w9, #0xa */
+      0x1A8B018Bu, /* csel w11, w12, w11, eq */
+      0x528001ECu, /* mov w12, #0xf // =15 */
+      0x7100413Fu, /* cmp w9, #0x10 */
+      0x1A8B018Bu, /* csel w11, w12, w11, eq */
+      0xAA1F03E8u, /* mov x8, xzr */
+      0x5280000Au, /* mov w10, #0x0 // =0 */
+      0x39400064u, /* ldrb w4, [x3] */
+      0x5100C085u, /* sub w5, w4, #0x30 */
+      0x710024BFu, /* cmp w5, #0x9 */
+      0x540000E9u, /* b.ls 0x128 */
+      0x321B0085u, /* orr w5, w4, #0x20 */
+      0x510184A5u, /* sub w5, w5, #0x61 */
+      0x710064BFu, /* cmp w5, #0x19 */
+      0x110028A5u, /* add w5, w5, #0xa */
+      0x54000049u, /* b.ls 0x128 */
+      0x52801FE5u, /* mov w5, #0xff // =255 */
+      0x6B0900BFu, /* cmp w5, w9 */
+      0x540000E2u, /* b.hs 0x148 */
+      0x1100054Au, /* add w10, w10, #0x1 */
+      0x6B0B015Fu, /* cmp w10, w11 */
+      0x540001E8u, /* b.hi 0x174 */
+      0x9B091508u, /* madd x8, x8, x9, x5 */
+      0x91000463u, /* add x3, x3, #0x1 */
+      0x17FFFFEFu, /* b 0x100 */
+      0x340000EAu, /* cbz w10, 0x164 */
+      0x710000DFu, /* cmp w6, #0x0 */
+      0xDA880508u, /* cneg x8, x8, ne */
+      0xB4000041u, /* cbz x1, 0x15c */
+      0xF9000023u, /* str x3, [x1] */
+      0xAA0803E0u, /* mov x0, x8 */
+      0xD65F03C0u, /* ret */
+      0xB4000041u, /* cbz x1, 0x16c */
+      0xF9000020u, /* str x0, [x1] */
+      0xAA1F03E0u, /* mov x0, xzr */
+      0xD65F03C0u, /* ret */
+      0x3500006Du, /* cbnz w13, 0x180 */
+      0xD4000021u, /* svc #0x1 */
+      0xD65F03C0u, /* ret */
+      0xD4000041u, /* svc #0x2 */
+      0xD65F03C0u, /* ret */
+    };
+    for (size_t i = 0; i < sizeof strtox / sizeof strtox[0]; ++i) {
+      uint32_t w = strtox[i];
+      if (w == 0xD4000021u) w = 0xD4000001u | (SVC_STRTOLL << 5);
+      else if (w == 0xD4000041u) w = 0xD4000001u | (SVC_STRTOULL << 5);
+      ctx.mem.write32(pthread_once_stub() + 0x800u + (uint32_t)(i * 4), w);
+    }
+    static_assert(sizeof strtox <= 0x400u, "strtox runs past the stub page");
+    g_fast64_strtol_va = pthread_once_stub() + 0x800u;
+    g_fast64_strtoul_va = pthread_once_stub() + 0x808u;
+  }
+  /* getpagesize(): a constant on Android arm64, as the handler answers. */
+  ctx.mem.write32(pthread_once_stub() + 0x700u, 0xD2820000u);   /* mov x0,#4096 */
+  ctx.mem.write32(pthread_once_stub() + 0x704u, 0xD65F03C0u);   /* ret */
   /* Preserve x19/lr, keep timer in x19, wait for fn/value, call fn(value). */
   const uint32_t timer_stub[]= {0xa9bf7bf3u,0xaa0003f3u,0xaa1303e0u,
                                 0xd4000001u | (SVC_POSIX_TIMER_WAIT<<5),0xb40000a0u,0xaa0003f0u,
@@ -87121,6 +87543,48 @@ extern "C" void arm64_exec_svc_ring_dump(void) {
     }
     fprintf(stderr, "\n");
   }
+  if (g_acq_watch_va) {
+    /* The events around the last time the word was taken from zero, then the
+     * most recent ones: what the taker did next is the question. */
+    const uint32_t end = g_acq_ring_next.load(std::memory_order_relaxed);
+    const uint32_t first = end > ACQ_RING ? end - ACQ_RING : 0;
+    uint32_t last_take = end;
+    for (uint32_t i = end; i-- > first;)
+      if (g_acq_ring[i % ACQ_RING].kind == 'A') { last_take = i; break; }
+    const uint64_t now = host_mono_ns();
+    fprintf(stderr, "[acquire] 0x%llx (word now 0x%x), %u events, last take at #%u:\n",
+            (unsigned long long)g_acq_watch_va,
+            g_ctx ? g_ctx->mem.read32((GuestVA)g_acq_watch_va) : 0u, end, last_take);
+    auto show = [&](uint32_t lo, uint32_t hi) {
+      for (uint32_t i = lo; i < hi; ++i) {
+        const AcquireRecord &r = g_acq_ring[i % ACQ_RING];
+        const uint64_t base = a64_module_base_for(r.lr);
+        fprintf(stderr, "[acquire]   #%u %c %.6fs ago tid=%u (%s) pc=0x%llx lr=0x%llx (+0x%llx) fp=0x%llx aux=0x%llx cb=%d slice=%d host=%llx\n",
+                i, r.kind, (double)(now - r.ns) / 1e9, r.tid, thread_name_of(r.tid), (unsigned long long)r.pc,
+                (unsigned long long)r.lr, (unsigned long long)(base ? r.lr - base : 0), (unsigned long long)r.fp,
+                (unsigned long long)r.aux, r.cb_depth, r.slice_depth, (unsigned long long)r.host);
+      }
+    };
+    if (last_take < end) {
+      const uint32_t lo = last_take >= first + 24 ? last_take - 24 : first;
+      const uint32_t hi = std::min(end, last_take + 80);
+      show(lo, hi);
+      if (hi < end) {
+        fprintf(stderr, "[acquire]   ... latest:\n");
+        show(std::max(hi, end > 16 ? end - 16 : 0), end);
+      }
+    } else {
+      show(end > 32 ? std::max(first, end - 32) : first, end);
+    }
+  }
+  /* Java threads inside native code have no ArmThread record below, and a
+   * stop-the-world collector waits on their signal handlers like any other's. */
+  for (uint32_t tid = 1; tid < 4096; ++tid)
+    if (__atomic_load_n(&g_dvm_native_stacks[tid].attached, __ATOMIC_RELAXED))
+      fprintf(stderr, "[arm64] java thread tid=%u (%s) state=%c pending=0x%llx mask=0x%llx\n",
+              tid, thread_name_of(tid), g_dvm_native_stacks[tid].state ? g_dvm_native_stacks[tid].state : '?',
+              (unsigned long long)g_dvm_pending_signals[tid].load(std::memory_order_relaxed),
+              (unsigned long long)signal_mask_load(tid));
   fprintf(stderr, "[arm64] unmapped guest accesses absorbed: %llu\n",
           (unsigned long long)g_unmapped_accesses.load(std::memory_order_relaxed));
   fprintf(stderr, "[arm64] scheduler passes: %llu ran, refused %llu worker "

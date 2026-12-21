@@ -15,11 +15,9 @@
 #         > src/luna_vulkan_cmds.h
 #
 # Per command:
-#   - how many parameters it takes,
-#   - which of them are `float` by value (AArch64 passes those in v0-v7 and
-#     x86-64 in xmm0-7, apart from the integer ones),
-#   - which one, if any, is `const VkAllocationCallbacks* pAllocator` (the
-#     callbacks are guest code, which the host driver cannot call),
+#   - name offset in the shared string table,
+#   - integer and floating-point argument counts (separate register banks),
+#   - integer argument index of pAllocator, or -1 for no allocator,
 #   - the dispatch level from the first parameter's type,
 #   - the return kind.
 # A command that takes a struct by value, or more than 16 integer-class or 8
@@ -78,22 +76,19 @@ def main():
     rows = []
     for name in sorted(commands):
         ret, params = commands[name]
-        n = len(params)
-        float_mask = 0
         n_int = n_float = 0
         alloc = -1
-        for i, (ptype, pname, pointer) in enumerate(params):
+        for ptype, pname, pointer in params:
             if not pointer and ptype in struct_types:
                 sys.exit(f"{name}: parameter {pname} is a {ptype} by value")
             if not pointer and ptype in ("float", "double"):
                 if ptype == "double":
                     sys.exit(f"{name}: double parameter {pname}")
-                float_mask |= 1 << i
                 n_float += 1
             else:
+                if ptype == "VkAllocationCallbacks" and pointer:
+                    alloc = n_int
                 n_int += 1
-            if ptype == "VkAllocationCallbacks" and pointer:
-                alloc = i
         if n_int > 16 or n_float > 8:
             sys.exit(f"{name}: {n_int} integer / {n_float} float parameters")
         first = params[0][0] if params else ""
@@ -109,7 +104,7 @@ def main():
             sys.exit(f"{name}: float return")
         else:
             rkind = "LVK_RET_INT"
-        rows.append((name, n, float_mask, alloc, level, rkind))
+        rows.append((name, n_int, n_float, alloc, level, rkind))
 
     out = sys.stdout
     out.write("""/*
@@ -127,9 +122,18 @@ def main():
     out.write("enum lvk_command {\n")
     for name, *_ in rows:
         out.write(f"  LVK_{name},\n")
-    out.write("};\n\nstatic const struct lvk_cmd lvk_cmds[] = {\n")
-    for name, n, fmask, alloc, level, rkind in rows:
-        out.write(f'  {{ "{name}", 0x{fmask:x}u, {n}, {alloc}, {level}, {rkind} }},\n')
+    # Inline the strings without a pointer relocation per command or a
+    # single concatenated literal beyond the C implementation limit.
+    out.write("};\n\nstatic const struct lvk_names {\n")
+    for name, *_ in rows:
+        out.write(f"  char {name}[{len(name) + 1}];\n")
+    out.write("} lvk_names = {\n")
+    for name, *_ in rows:
+        out.write(f'  "{name}",\n')
+    out.write('};\n_Static_assert(sizeof lvk_names <= UINT16_MAX, "Vulkan name offsets");\n')
+    out.write("\nstatic const struct lvk_cmd lvk_cmds[] = {\n")
+    for name, n_int, n_float, alloc, level, rkind in rows:
+        out.write(f'  {{ offsetof(struct lvk_names, {name}), {n_int}, {n_float}, {alloc}, {level}, {rkind} }},\n')
     # FNV-1a with linear probing, matching cmd_index. Keep half the slots empty.
     slots = [0] * (2 * len(rows))
     for index, (name, *_) in enumerate(rows, 1):

@@ -64,7 +64,6 @@ static qk_hdr *g_hdr;
 static uint8_t *g_planes;
 static char g_shm_name[64];
 static char g_title[96] = "lunaria";
-static int g_w, g_h;
 static _Atomic int g_sub;
 static _Atomic int g_started;
 static _Atomic int g_connected;
@@ -75,12 +74,41 @@ bool luna_qfkey_wants_frame(void) {
 
 static pthread_mutex_t frame_lock = PTHREAD_MUTEX_INITIALIZER;
 
+#if defined(__linux__) && defined(MADV_REMOVE)
+static size_t shm_page;
+static size_t plane_used[2];
+
+static void release_pages(uintptr_t start, uintptr_t end)
+{
+  size_t page = shm_page;
+  if (!page) return;
+  start = (start + page - 1) / page * page;
+  end = end / page * page;
+  if (start < end) (void)madvise((void *)start, end - start, MADV_REMOVE);
+}
+#endif
+
 static void unsubscribe(void)
 {
-  atomic_store(&g_sub, 0);
+  if (!atomic_exchange(&g_sub, 0)) return;
   /* Drain any in-flight publisher before closing the control channel. */
   pthread_mutex_lock(&frame_lock);
   pthread_mutex_unlock(&frame_lock);
+#if defined(__linux__) && defined(MADV_REMOVE)
+  /* Only the connector can resubscribe. Keep the current image and
+   * release whole pages before and after it, including any old, larger
+   * frame in the same plane. The header shares the first page. */
+  if (atomic_load(&g_hdr->seq)) {
+    uintptr_t base = (uintptr_t)g_planes;
+    unsigned current = atomic_load(&g_hdr->front) & 1u;
+    uintptr_t front = base + current * QK_PLANE_SIZE;
+    uintptr_t end = front + (size_t)g_hdr->stride * g_hdr->height;
+    release_pages(base, front);
+    release_pages(end, base + 2 * QK_PLANE_SIZE);
+    plane_used[current ^ 1u] = 0;
+    plane_used[current] = end - front;
+  }
+#endif
   luna_qfkey_wake();
   atomic_store(&g_hdr->subscribed, 0);
 }
@@ -88,16 +116,8 @@ static void unsubscribe(void)
 /* Both publishers write directly into the inactive shared-memory plane. */
 static void read_top_down(uint8_t *dst, int w, int h, bool reverse_pack)
 {
-  if (reverse_pack) {
-    GLint reverse;
-    glGetIntegerv(GL_PACK_REVERSE_ROW_ORDER_ANGLE, &reverse);
-    if (!reverse) glPixelStorei(GL_PACK_REVERSE_ROW_ORDER_ANGLE, GL_TRUE);
-    glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, dst);
-    if (!reverse) glPixelStorei(GL_PACK_REVERSE_ROW_ORDER_ANGLE, GL_FALSE);
-    return;
-  }
-
   glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, dst);
+  if (reverse_pack) return;
   const size_t row = (size_t)w * 4;
   /* Fixed-size copies let the compiler swap unaligned blocks in registers. */
   for (int y = 0; y < h / 2; ++y) {
@@ -109,46 +129,13 @@ static void read_top_down(uint8_t *dst, int w, int h, bool reverse_pack)
       memcpy(top + x, bottom + x, sizeof tmp);
       memcpy(bottom + x, tmp, sizeof tmp);
     }
-    for (; x < row; ++x) {
-      uint8_t tmp = top[x];
-      top[x] = bottom[x];
-      bottom[x] = tmp;
+    for (; x < row; x += 4) {
+      uint8_t pixel[4];
+      memcpy(pixel, top + x, sizeof pixel);
+      memcpy(top + x, bottom + x, sizeof pixel);
+      memcpy(bottom + x, pixel, sizeof pixel);
     }
   }
-}
-
-static void capture_gl(uint8_t *dst, int w, int h)
-{
-  int major = 0;
-  const char *version = (const char *)glGetString(GL_VERSION);
-  if (version) (void)sscanf(version, "OpenGL ES %d", &major);
-  const GLenum pack[] = {GL_PACK_ALIGNMENT, GL_PACK_ROW_LENGTH, GL_PACK_SKIP_ROWS, GL_PACK_SKIP_PIXELS};
-  GLint saved[4], framebuffer = 0, pack_buffer = 0, read_buffer = GL_BACK;
-  const int n = major >= 3 ? 4 : 1;
-  for (int i = 0; i < n; ++i) {
-    glGetIntegerv(pack[i], &saved[i]);
-    /* RGBA8 rows are already aligned for pack alignments 1, 2 and 4. */
-    if (!i && (saved[i] <= 4 || !(w & 1))) saved[i] = 0;
-    if (saved[i]) glPixelStorei(pack[i], i ? 0 : 4);
-  }
-  GLenum target = major >= 3 ? GL_READ_FRAMEBUFFER : GL_FRAMEBUFFER;
-  if (major >= 2) {
-    glGetIntegerv(major >= 3 ? GL_READ_FRAMEBUFFER_BINDING : GL_FRAMEBUFFER_BINDING, &framebuffer);
-    if (framebuffer) glBindFramebuffer(target, 0);
-  }
-  if (major >= 3) {
-    glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &pack_buffer);
-    glGetIntegerv(GL_READ_BUFFER, &read_buffer);
-    if (pack_buffer) glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
-    if (read_buffer != GL_BACK) glReadBuffer(GL_BACK);
-  }
-  const char *extensions = (const char *)glGetString(GL_EXTENSIONS);
-  read_top_down(dst, w, h, extensions && strstr(extensions, "GL_ANGLE_pack_reverse_row_order"));
-  if (read_buffer != GL_BACK) glReadBuffer((GLenum)read_buffer);
-  if (pack_buffer) glBindBuffer(GL_PIXEL_PACK_BUFFER, (GLuint)pack_buffer);
-  if (framebuffer) glBindFramebuffer(target, (GLuint)framebuffer);
-  for (int i = 0; i < n; ++i)
-    if (saved[i]) glPixelStorei(pack[i], saved[i]);
 }
 
 /* ---- platform layer ------------------------------------------------------
@@ -296,6 +283,10 @@ static int shm_create(void)
   }
   g_hdr = (qk_hdr *)m;
   g_planes = (uint8_t *)m + QK_HDR_SIZE;
+#if defined(__linux__) && defined(MADV_REMOVE)
+  long page = sysconf(_SC_PAGESIZE);
+  if (page > 0) shm_page = (size_t)page;
+#endif
   return 0;
 }
 
@@ -420,7 +411,7 @@ static void send_hello(void)
 {
   uint8_t b[256];
   size_t o = 0;
-  uint32_t pid = get_pid(), w = (uint32_t)g_w, h = (uint32_t)g_h;
+  uint32_t pid = get_pid(), w = g_hdr->width, h = g_hdr->height;
   memcpy(b + o, &pid, 4);
   o += 4;
   memcpy(b + o, &w, 4);
@@ -444,8 +435,8 @@ static void send_hello(void)
 #define QK_RING 128
 typedef struct qk_in {
   uint8_t kind; /* 1 touch, 2 key, 3 pointer button, 4 wheel, 5 hover */
-  int a;        /* touch: action; key: HID usage; pointer: button */
-  int down;     /* key or pointer button */
+  uint8_t a;    /* touch: action; key: HID usage; pointer: button */
+  uint8_t down; /* key or pointer button */
   float x, y;   /* surface coordinates */
 } qk_in;
 static qk_in g_ring[QK_RING];
@@ -467,8 +458,9 @@ void luna_qfkey_set_host_handlers(luna_qfkey_touch_fn touch, luna_qfkey_key_fn k
 
 static pthread_mutex_t ui_wait_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t ui_wait_cond = PTHREAD_COND_INITIALIZER;
-static int ui_wake_pending;
-static void (*ui_wake_callback)(void);
+static atomic_bool ui_wake_pending;
+static atomic_uint ui_waiters;
+static _Atomic(void (*)(void)) ui_wake_callback;
 
 void luna_qfkey_set_wake(void (*wake)(void)) {
   pthread_mutex_lock(&ui_wait_lock);
@@ -476,23 +468,32 @@ void luna_qfkey_set_wake(void (*wake)(void)) {
   pthread_mutex_unlock(&ui_wait_lock);
 }
 void luna_qfkey_wake(void) {
+  /* Publish before checking for sleepers. The waiter registers before
+   * rechecking pending, so a racing wake cannot miss both checks. */
+  bool pending = atomic_exchange(&ui_wake_pending, true);
+  /* Only the first wake needs to signal. GLFW consumes events separately. */
+  bool signal = !pending && atomic_load(&ui_waiters);
+  if (!signal && !atomic_load(&ui_wake_callback)) return;
   pthread_mutex_lock(&ui_wait_lock);
-  ui_wake_pending = 1;
-  pthread_cond_signal(&ui_wait_cond);
-  if (ui_wake_callback) ui_wake_callback();
+  if (signal && atomic_load(&ui_waiters)) pthread_cond_signal(&ui_wait_cond);
+  /* Unregistering the callback must drain any active GLFW call. */
+  void (*wake)(void) = atomic_load(&ui_wake_callback);
+  if (wake) wake();
   pthread_mutex_unlock(&ui_wait_lock);
 }
 void luna_qfkey_wait(unsigned timeout_ms) {
+  if (atomic_exchange(&ui_wake_pending, false) || !timeout_ms) return;
   struct timespec until;
   clock_gettime(CLOCK_REALTIME, &until);
   until.tv_sec += timeout_ms / 1000;
   until.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
   if (until.tv_nsec >= 1000000000L) { ++until.tv_sec; until.tv_nsec -= 1000000000L; }
   pthread_mutex_lock(&ui_wait_lock);
-  while (!ui_wake_pending) {
+  ++ui_waiters;
+  while (!atomic_exchange(&ui_wake_pending, false)) {
     if (pthread_cond_timedwait(&ui_wait_cond, &ui_wait_lock, &until)) break;
   }
-  ui_wake_pending = 0;
+  --ui_waiters;
   pthread_mutex_unlock(&ui_wait_lock);
 }
 
@@ -522,11 +523,13 @@ static int hid_to_android(int hid)
 void luna_qfkey_pump_input(void)
 {
   unsigned t = atomic_load_explicit(&g_tail, memory_order_relaxed);
-  while (t != atomic_load_explicit(&g_head, memory_order_acquire)) {
+  if (t == atomic_load_explicit(&g_head, memory_order_acquire)) return;
+  const bool debug = getenv("LUNARIA_QFKEY_DEBUG") != NULL;
+  do {
     qk_in e = g_ring[t % QK_RING];
     ++t;
     atomic_store_explicit(&g_tail, t, memory_order_release);
-    if (getenv("LUNARIA_QFKEY_DEBUG"))
+    if (debug)
       fprintf(stderr, "[qfkey] input kind=%d a=%d down=%d x=%.1f y=%.1f\n",
               e.kind, e.a, e.down, e.x, e.y);
     if (e.kind == 1) {
@@ -547,7 +550,7 @@ void luna_qfkey_pump_input(void)
       /* hover (no button held): the launcher's pointer follows it */
       if (g_host_touch) g_host_touch(2, e.x, e.y);
     }
-  }
+  } while (t != atomic_load_explicit(&g_head, memory_order_acquire));
 }
 
 static void on_touch(const uint8_t *p, uint16_t len)
@@ -681,8 +684,6 @@ void luna_qfkey_start(const char *title, int width, int height)
     else if (title && title[0])
       snprintf(g_title, sizeof g_title, "%s", title);
   }
-  g_w = width > 0 ? width : 1280;
-  g_h = height > 0 ? height : 720;
 #ifndef _WIN32
   shm_reap_stale();
 #endif
@@ -693,26 +694,37 @@ void luna_qfkey_start(const char *title, int width, int height)
   memset(g_hdr, 0, sizeof *g_hdr);
   g_hdr->magic = QK_MAGIC;
   g_hdr->version = 1;
-  g_hdr->width = (uint32_t)g_w;
-  g_hdr->height = (uint32_t)g_h;
-  g_hdr->stride = (uint32_t)g_w * 4u;
+  g_hdr->width = width > 0 ? (uint32_t)width : 1280;
+  g_hdr->height = height > 0 ? (uint32_t)height : 720;
+  g_hdr->stride = g_hdr->width * 4u;
 #ifndef _WIN32
   atexit(shm_cleanup);
 #endif
   if (start_thread() != 0) fprintf(stderr, "[qfkey] cannot start connector thread\n");
 }
 
-static void publish_frame(const void *pixels, int w, int h, int stride, bool bgra)
+/* Serialize only access to the shared plane and control channel. */
+static void publish_frame(const void *pixels, int w, int h, int stride, bool bgra, bool reverse_pack)
 {
-  if (!luna_qfkey_wants_frame() || !luna_qfkey_frame_fits(w, h))
-    return;
+  if (!luna_qfkey_wants_frame()) return;
   pthread_mutex_lock(&frame_lock);
   if (!luna_qfkey_wants_frame()) goto done;
   uint32_t back = atomic_load_explicit(&g_hdr->front, memory_order_relaxed) ^ 1u;
   uint8_t *dst = g_planes + (size_t)back * QK_PLANE_SIZE;
   const size_t row = (size_t)w * 4u;
+#if defined(__linux__) && defined(MADV_REMOVE)
+  /* Trim only the inactive plane. Ignore small resizes to avoid repeatedly
+   * faulting pages back in during a window drag. */
+  size_t bytes = row * (size_t)h;
+  if (bytes <= plane_used[back] / 2) {
+    release_pages((uintptr_t)dst + bytes, (uintptr_t)dst + plane_used[back]);
+    plane_used[back] = bytes;
+  } else if (bytes > plane_used[back]) {
+    plane_used[back] = bytes;
+  }
+#endif
   if (!pixels) {
-    capture_gl(dst, w, h);
+    read_top_down(dst, w, h, reverse_pack);
   } else if (stride == (int)row) {
     memcpy(dst, pixels, row * (size_t)h);
   } else {
@@ -720,19 +732,20 @@ static void publish_frame(const void *pixels, int w, int h, int stride, bool bgr
       memcpy(dst + (size_t)y * row, (const uint8_t *)pixels + (ptrdiff_t)y * stride, row);
   }
   if (!luna_qfkey_wants_frame()) goto done;
-  g_hdr->width = (uint32_t)w;
-  g_hdr->height = (uint32_t)h;
-  g_hdr->stride = (uint32_t)row;
-  g_hdr->bgra = bgra ? 1u : 0u;
+  bool resized = g_hdr->width != (uint32_t)w || g_hdr->height != (uint32_t)h;
+  if (resized) {
+    g_hdr->width = (uint32_t)w;
+    g_hdr->height = (uint32_t)h;
+    g_hdr->stride = (uint32_t)row;
+  }
+  g_hdr->bgra = bgra;
   atomic_store_explicit(&g_hdr->front, back, memory_order_release);
-  atomic_fetch_add_explicit(&g_hdr->seq, 1, memory_order_release);
-  if (w != g_w || h != g_h) {
-    g_w = w;
-    g_h = h;
-    if (atomic_load(&g_connected)) {
-      uint32_t d[2] = { (uint32_t)w, (uint32_t)h };
-      send_msg(M_RESIZE, d, 8);
-    }
+  /* frame_lock serializes writers. Readers only need the release store. */
+  uint64_t seq = atomic_load_explicit(&g_hdr->seq, memory_order_relaxed);
+  atomic_store_explicit(&g_hdr->seq, seq + 1, memory_order_release);
+  if (resized && atomic_load(&g_connected)) {
+    uint32_t d[2] = { (uint32_t)w, (uint32_t)h };
+    send_msg(M_RESIZE, d, sizeof d);
   }
 done:
   pthread_mutex_unlock(&frame_lock);
@@ -740,11 +753,56 @@ done:
 
 void luna_qfkey_publish(const void *pixels, int w, int h, int stride, bool bgra)
 {
-  if (pixels) publish_frame(pixels, w, h, stride, bgra);
+  if (!pixels || !luna_qfkey_frame_fits(w, h)) return;
+  /* A single row never advances the source pointer. Avoid abs(INT_MIN). */
+  if (h > 1 && stride > -4 * w && stride < 4 * w) return;
+  publish_frame(pixels, w, h, stride, bgra, false);
 }
 
 void luna_qfkey_capture_gl(int w, int h)
 {
   luna_qfkey_start("lunaria", w, h);
-  publish_frame(NULL, w, h, 0, false);
+  if (!luna_qfkey_wants_frame() || !luna_qfkey_frame_fits(w, h)) return;
+
+  /* Pack state belongs to this context. Other publishers need not wait
+   * while the driver saves and restores it. */
+  int major = 0;
+  const char *version = (const char *)glGetString(GL_VERSION);
+  if (version) (void)sscanf(version, "OpenGL ES %d", &major);
+  const GLenum pack[] = {GL_PACK_ALIGNMENT, GL_PACK_ROW_LENGTH, GL_PACK_SKIP_ROWS, GL_PACK_SKIP_PIXELS};
+  GLint saved[4], framebuffer = 0, pack_buffer = 0, read_buffer = GL_BACK;
+  const int n = major >= 3 ? 4 : 1;
+  for (int i = 0; i < n; ++i) {
+    glGetIntegerv(pack[i], &saved[i]);
+    /* RGBA8 rows are already aligned for pack alignments 1, 2 and 4. */
+    if (!i && (saved[i] <= 4 || !(w & 1))) saved[i] = 0;
+    if (saved[i]) glPixelStorei(pack[i], i ? 0 : 4);
+  }
+  GLenum target = major >= 3 ? GL_READ_FRAMEBUFFER : GL_FRAMEBUFFER;
+  if (major >= 2) {
+    glGetIntegerv(major >= 3 ? GL_READ_FRAMEBUFFER_BINDING : GL_FRAMEBUFFER_BINDING, &framebuffer);
+    if (framebuffer) glBindFramebuffer(target, 0);
+  }
+  if (major >= 3) {
+    glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &pack_buffer);
+    glGetIntegerv(GL_READ_BUFFER, &read_buffer);
+    if (pack_buffer) glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    if (read_buffer != GL_BACK) glReadBuffer(GL_BACK);
+  }
+  const char *extensions = (const char *)glGetString(GL_EXTENSIONS);
+  bool reverse_pack = extensions && strstr(extensions, "GL_ANGLE_pack_reverse_row_order");
+  GLint reverse = GL_FALSE;
+  if (reverse_pack) {
+    glGetIntegerv(GL_PACK_REVERSE_ROW_ORDER_ANGLE, &reverse);
+    if (!reverse) glPixelStorei(GL_PACK_REVERSE_ROW_ORDER_ANGLE, GL_TRUE);
+  }
+
+  publish_frame(NULL, w, h, 0, false, reverse_pack);
+
+  if (reverse_pack && !reverse) glPixelStorei(GL_PACK_REVERSE_ROW_ORDER_ANGLE, GL_FALSE);
+  if (read_buffer != GL_BACK) glReadBuffer((GLenum)read_buffer);
+  if (pack_buffer) glBindBuffer(GL_PIXEL_PACK_BUFFER, (GLuint)pack_buffer);
+  if (framebuffer) glBindFramebuffer(target, (GLuint)framebuffer);
+  for (int i = 0; i < n; ++i)
+    if (saved[i]) glPixelStorei(pack[i], saved[i]);
 }

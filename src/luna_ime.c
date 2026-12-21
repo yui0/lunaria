@@ -16,6 +16,7 @@
 #include "luna_boot.h"
 
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -37,11 +38,13 @@
 #define IME_TEXT_MAX 512   /* luna-ui's own LunaElement::text is this size */
 
 /* Shared between the dvm looper (show/hide/pump) and the presenting thread
- * (frame).  Everything under g_lock. */
+ * (frame). Only visibility queries run outside g_lock. */
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
-static bool g_active;
+enum { IME_HIDDEN, IME_PANEL, IME_DIRECT };
+static atomic_int g_mode;
+static unsigned g_session;
 static int  g_input_type;
-static bool g_multiline, g_direct;
+static bool g_multiline;
 static char g_text[IME_TEXT_MAX];   /* authoritative contents */
 static int  g_events;               /* LUNA_IME_EV_*, drained by pump() */
 
@@ -49,12 +52,12 @@ static int  g_events;               /* LUNA_IME_EV_*, drained by pump() */
  * presenting thread is inside it. */
 enum { IME_Q_CHAR = 1, IME_Q_KEY = 2 };
 struct ime_queued {
-  int kind, key, scancode, action, mods;
-  uint32_t codepoint;
+  int kind;
+  union { int key; uint32_t codepoint; };
+  int scancode, action, mods;
 };
 static struct ime_queued g_queue[128];
 static int g_queue_count;
-static pthread_mutex_t g_queue_lock = PTHREAD_MUTEX_INITIALIZER;
 
 /* Presenting thread only. */
 static int g_field_idx = -1;
@@ -80,10 +83,7 @@ static int g_field_idx = -1;
  * to type into, so the panel is the keyboard.  The caller decides per field. */
 int luna_ime_band_height(int surface_h)
 {
-  pthread_mutex_lock(&g_lock);
-  bool occupies_space = g_active && !g_direct;
-  pthread_mutex_unlock(&g_lock);
-  if (!occupies_space) return 0;
+  if (atomic_load(&g_mode) != IME_PANEL) return 0;
   return (surface_h > 0 && surface_h < IME_BAND_H) ? surface_h : IME_BAND_H;
 }
 
@@ -217,20 +217,16 @@ static void ime_publish(bool up, int input_type, bool multiline, bool direct,
 void luna_ime_show(const char *initial, int input_type, bool multiline, bool direct)
 {
   pthread_mutex_lock(&g_lock);
-  g_direct = direct;
   g_input_type = input_type;
   g_multiline = multiline;
   snprintf(g_text, sizeof g_text, "%s", initial ? initial : "");
   g_events = 0;
-  g_active = true;
-  char text[IME_TEXT_MAX];
-  memcpy(text, g_text, sizeof text);
-  pthread_mutex_unlock(&g_lock);
-
-  /* Keys pressed before the field existed are not its text. */
-  pthread_mutex_lock(&g_queue_lock);
+  ++g_session;
   g_queue_count = 0;
-  pthread_mutex_unlock(&g_queue_lock);
+  char text[IME_TEXT_MAX];
+  strcpy(text, g_text);
+  atomic_store(&g_mode, direct ? IME_DIRECT : IME_PANEL);
+  pthread_mutex_unlock(&g_lock);
 
   fprintf(stderr, "[ime] up: inputType=0x%x%s%s\n",
           input_type, multiline ? ", multi-line" : "", direct ? ", direct" : "");
@@ -240,15 +236,16 @@ void luna_ime_show(const char *initial, int input_type, bool multiline, bool dir
 void luna_ime_set_direct(bool direct)
 {
   pthread_mutex_lock(&g_lock);
-  if (!g_active || g_direct == direct) {
+  int mode = direct ? IME_DIRECT : IME_PANEL;
+  if (!g_mode || g_mode == mode) {
     pthread_mutex_unlock(&g_lock);
     return;
   }
-  g_direct = direct;
+  atomic_store(&g_mode, mode);
   const int input_type = g_input_type;
   const bool multiline = g_multiline;
   char text[IME_TEXT_MAX];
-  memcpy(text, g_text, sizeof text);
+  strcpy(text, g_text);
   pthread_mutex_unlock(&g_lock);
   ime_publish(true, input_type, multiline, direct, text);
 }
@@ -256,8 +253,8 @@ void luna_ime_set_direct(bool direct)
 void luna_ime_hide(void)
 {
   pthread_mutex_lock(&g_lock);
-  bool was = g_active;
-  g_active = false;
+  bool was = g_mode != IME_HIDDEN;
+  atomic_store(&g_mode, IME_HIDDEN);
   pthread_mutex_unlock(&g_lock);
   if (!was) return;
   fprintf(stderr, "[ime] down\n");
@@ -266,10 +263,7 @@ void luna_ime_hide(void)
 
 bool luna_ime_active(void)
 {
-  pthread_mutex_lock(&g_lock);
-  bool up = g_active;
-  pthread_mutex_unlock(&g_lock);
-  return up;
+  return atomic_load(&g_mode) != IME_HIDDEN;
 }
 
 int luna_ime_pump(char *text_out, size_t cap)
@@ -289,10 +283,11 @@ int luna_ime_pump(char *text_out, size_t cap)
 static void ime_enqueue(const struct ime_queued *ev)
 {
   if (!luna_ime_active()) return;
-  pthread_mutex_lock(&g_queue_lock);
-  if (g_queue_count < (int)(sizeof g_queue / sizeof g_queue[0]))
-    g_queue[g_queue_count++] = *ev;
-  pthread_mutex_unlock(&g_queue_lock);
+  pthread_mutex_lock(&g_lock);
+  bool queued = g_mode && g_queue_count < (int)(sizeof g_queue / sizeof g_queue[0]);
+  if (queued) g_queue[g_queue_count++] = *ev;
+  pthread_mutex_unlock(&g_lock);
+  if (!queued) return;
   /* Drawn by the compositor as soon as it arrives, not on the game's next
    * frame. */
   luna_overlay_wake();
@@ -300,10 +295,8 @@ static void ime_enqueue(const struct ime_queued *ev)
 
 void luna_ime_key(int key, int scancode, int action, int mods)
 {
-  struct ime_queued ev = { .kind = IME_Q_KEY, .key = key,
-                                                .scancode = scancode, .action = action,
-                                                                      .mods = mods
-  };
+  struct ime_queued ev = { .kind = IME_Q_KEY, .key = key, .scancode = scancode,
+                           .action = action, .mods = mods };
   ime_enqueue(&ev);
 }
 
@@ -327,7 +320,7 @@ bool luna_ime_click(const char *id)
     ev = LUNA_IME_EV_CANCEL;
   if (ev) {
     pthread_mutex_lock(&g_lock);
-    if (g_active) g_events |= ev;
+    if (g_mode) g_events |= ev;
     pthread_mutex_unlock(&g_lock);
   }
   return true;
@@ -356,40 +349,44 @@ static bool ime_char_allowed(int input_type, uint32_t cp)
 
 void luna_ime_frame(bool document_reparsed)
 {
-  pthread_mutex_lock(&g_lock);
-  bool up = g_active, ml = g_multiline, direct = g_direct;
-  const int input_type = g_input_type;
-  char text[IME_TEXT_MAX];
-  memcpy(text, g_text, sizeof text);
-  pthread_mutex_unlock(&g_lock);
-  if (!up) {
+  if (!luna_ime_active()) {
     g_field_idx = -1;
     return;
   }
-
-  if (document_reparsed || g_field_idx < 0) {
-    g_field_idx = luna_get_element_by_id(IME_FIELD_ID);
-    if (g_field_idx >= 0) {
-      /* The markup that was just parsed carries the value the field had
-       * when it was published, not what has been typed into it since. */
-      luna_set_value(g_field_idx, text);
-      luna_focus_element(g_field_idx);
-    }
-  }
+  bool restore = document_reparsed || g_field_idx < 0;
+  if (restore) g_field_idx = luna_get_element_by_id(IME_FIELD_ID);
   if (g_field_idx < 0) return;
 
+  /* Snapshot the field and its input together. Never call luna-ui under g_lock. */
+  struct ime_queued batch[sizeof g_queue / sizeof g_queue[0]];
+  char text[IME_TEXT_MAX];
+  pthread_mutex_lock(&g_lock);
+  int mode = g_mode;
+  if (mode == IME_HIDDEN) {
+    pthread_mutex_unlock(&g_lock);
+    g_field_idx = -1;
+    return;
+  }
+  const unsigned session = g_session;
+  const bool ml = g_multiline, direct = mode == IME_DIRECT;
+  const int input_type = g_input_type;
+  strcpy(text, g_text);
+  int n = g_queue_count;
+  if (n) {
+    memcpy(batch, g_queue, (size_t)n * sizeof batch[0]);
+    g_queue_count = 0;
+  }
+  pthread_mutex_unlock(&g_lock);
+
+  static unsigned field_session;
+  if (restore || field_session != session) {
+    luna_set_value(g_field_idx, text);
+    field_session = session;
+  }
   /* The panel is the only thing that can hold focus while it is up; a click
    * elsewhere in the overlay would otherwise leave the field unable to type
    * with nothing on screen saying so. */
   if (luna_focused_element() != g_field_idx) luna_focus_element(g_field_idx);
-
-  struct ime_queued batch[128];
-  int n;
-  pthread_mutex_lock(&g_queue_lock);
-  n = g_queue_count;
-  memcpy(batch, g_queue, (size_t)n * sizeof batch[0]);
-  g_queue_count = 0;
-  pthread_mutex_unlock(&g_queue_lock);
 
   bool cancelled = false, accepted = false;
   for (int i = 0; i < n; ++i) {
@@ -420,6 +417,11 @@ void luna_ime_frame(bool document_reparsed)
 
   if (changed || cancelled || accepted) {
     pthread_mutex_lock(&g_lock);
+    /* A new field may have opened while luna-ui handled the old keys. */
+    if (session != g_session || !g_mode) {
+      pthread_mutex_unlock(&g_lock);
+      return;
+    }
     if (changed) {
       snprintf(g_text, sizeof g_text, "%s", now);
       g_events |= LUNA_IME_EV_TEXT;

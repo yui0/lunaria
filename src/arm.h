@@ -1754,7 +1754,7 @@ inline void guest_va_layout_arm64(void) {
   NOOP_RET0         = LIBC_DATA + 0x100u;
   // The SL_IID/tzname/stdio page and the OpenSL ES vtable page keep their A32 addresses (0x41014000 / 0x41016000) by.
   MISC_DATA         = 0x0A015000u;
-  SL_PAGE_BASE      = 0x0A016000u; /* 8 KiB: 64-bit vtables + instances */
+  SL_PAGE_BASE      = 0x0A016000u; /* 8 KiB: 64-bit OpenSL ES vtables */
   /* DETOUR64_STUB_BASE occupies 0x0A018000.  The next two windows must not
    * overlap each other: the GL string ring is written by host code on every
    * glGetString, so any thread whose TLS page landed inside it had its
@@ -1878,11 +1878,13 @@ constexpr uint32_t SL_VT_PLAY       = 32u;
 constexpr uint32_t SL_VT_BUFQ       = 48u;
 constexpr uint32_t SL_VT_VOLUME     = 56u;
 constexpr uint32_t SL_VT_ANDROIDCFG = 72u;
-constexpr uint32_t SL_VT_SLOTS      = 128u; /* reserved before instances */
+constexpr uint32_t SL_VT_SLOTS      = 128u; /* the vtables */
 constexpr uint32_t SL_INST_WORDS    = 8u;   /* per instance */
 // Instance words: [0]=vtable [1]=kind [2]=bufq callback [3]=callback context [4]=owning object.
 enum : uint32_t { SL_KIND_ENGINE = 1, SL_KIND_OUTMIX, SL_KIND_PLAYER };
-inline uint32_t g_sl_inst_next = 0;
+/* Live objects made by the engine (players and output mixes): object -> kind.  Android allows
+ * MAX_INSTANCE (32) of them per engine at a time. */
+inline std::map<uint32_t, uint32_t> g_sl_objects;
 // SL_IID_* data symbol address → interface name (filled as they are resolved).
 inline std::map<uint32_t, std::string> g_sl_iid_names;
 

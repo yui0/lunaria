@@ -398,14 +398,27 @@ APT_EOF
         fi
       fi
       sudo apt-get update -qq || true
-      sudo apt-get install -y --no-install-recommends \
+      # 安全弁: 既存パッケージの削除 (Remv) を伴う場合は実行しない。
+      # 対向アーキの libglib2.0-dev は python3:<cross> を要求し、native の python3 と
+      # 同居できず python3 / ubuntu-server 等を丸ごと削除してしまう (実害あり)。
+      # その場合は multiarch を諦め、後段の deb 展開 sysroot (インストールしない) を使う。
+      apt_cross_install_safe() {
+        local sim
+        sim="$(sudo apt-get -s install -y --no-install-recommends "$@" 2>&1)" || return 1
+        if grep -q '^Remv' <<<"$sim"; then
+          warn "apt が既存パッケージの削除を要求するため中止: $*"
+          return 1
+        fi
+        sudo apt-get install -y --no-install-recommends "$@"
+      }
+      apt_cross_install_safe \
         "${CROSS_DEV_PKGS[@]/%/:$APT_CROSS_ARCH}" \
         "${CROSS_RUNTIME_PKGS[@]/%/:$APT_CROSS_ARCH}" || \
-        warn "対向アーキの -dev パッケージを一括インストールできませんでした。個別に再試行します。"
+        warn "対向アーキの -dev パッケージを multiarch で入れられません。個別に試し、無理なものは sysroot で賄います。"
       for p in "${CROSS_DEV_PKGS[@]}" "${CROSS_RUNTIME_PKGS[@]}"; do
         dpkg -s "$p:$APT_CROSS_ARCH" &>/dev/null || \
-          sudo apt-get install -y --no-install-recommends "$p:$APT_CROSS_ARCH" || \
-          warn "$p:$APT_CROSS_ARCH をインストールできませんでした"
+          apt_cross_install_safe "$p:$APT_CROSS_ARCH" || \
+          warn "$p:$APT_CROSS_ARCH は multiarch では入れません (sysroot にフォールバック)"
       done
     fi
     # multiarch で GLFW/EGL が入らない場合 (panfork Mesa 等) は sysroot へフォールバック

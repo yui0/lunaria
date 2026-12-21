@@ -1586,7 +1586,7 @@ $(BUILD_DIR)/dvm_tls_exit_pkg/classes.dex: test/make_dvm_tls_exit_dex.py test/ma
 
 $(eval $(call GUEST_ABI_TEST,dvm_tls_exit,test/dvm_tls_exit.c,$(ABI32_CC)))
 $(BUILD_DIR)/dvm_signal_wait_pkg/classes.dex: test/make_dvm_tls_exit_dex.py test/make_dex.py | $(BUILD_DIR)
-	python3 test/make_dvm_tls_exit_dex.py $@ 6
+	python3 test/make_dvm_tls_exit_dex.py $@ 7
 
 .PHONY: dvm-signal-wait-test
 dvm-signal-wait-test: lunaria $(BUILD_DIR)/dvm_signal_wait_pkg/classes.dex $(BUILD_DIR)/dvm_signal_wait64.so
@@ -1595,6 +1595,32 @@ dvm-signal-wait-test: lunaria $(BUILD_DIR)/dvm_signal_wait_pkg/classes.dex $(BUI
 	@grep -q 'RESULT PASS' $(BUILD_DIR)/dvm_signal_wait64.so.log
 
 $(BUILD_DIR)/dvm_signal_wait64.so: test/dvm_signal_wait.c | $(BUILD_DIR)
+	$(ABI64_CC) -o $@ $<
+
+$(BUILD_DIR)/dvm_stop_world_pkg/classes.dex: test/make_dvm_tls_exit_dex.py test/make_dex.py | $(BUILD_DIR)
+	python3 test/make_dvm_tls_exit_dex.py $@ 1
+
+# Boehm's stop-the-world between a Java thread inside a native method and pthreads.
+.PHONY: dvm-stop-world-test
+dvm-stop-world-test: lunaria $(BUILD_DIR)/dvm_stop_world_pkg/classes.dex $(BUILD_DIR)/dvm_stop_world64.so
+	@ANDROID_PACKAGE_CODE_PATH=$(BUILD_DIR)/dvm_stop_world_pkg LUNARIA_AUDIO=0 timeout 120s ./lunaria $(BUILD_DIR)/dvm_stop_world64.so > $(BUILD_DIR)/dvm_stop_world64.so.log 2>&1 || true
+	@grep 'dvm-stop-world' $(BUILD_DIR)/dvm_stop_world64.so.log
+	@grep -q 'RESULT PASS' $(BUILD_DIR)/dvm_stop_world64.so.log
+
+$(BUILD_DIR)/dvm_stop_world64.so: test/dvm_stop_world.c | $(BUILD_DIR)
+	$(ABI64_CC) -o $@ $<
+
+$(BUILD_DIR)/dvm_llsc_pool_pkg/classes.dex: test/make_dvm_tls_exit_dex.py test/make_dex.py | $(BUILD_DIR)
+	python3 test/make_dvm_tls_exit_dex.py $@ 8 --concurrent
+
+# LL/SC from Java threads re-entering native code: callback JITs and monitor ids.
+.PHONY: dvm-llsc-pool-test
+dvm-llsc-pool-test: lunaria $(BUILD_DIR)/dvm_llsc_pool_pkg/classes.dex $(BUILD_DIR)/dvm_llsc_pool64.so
+	@ANDROID_PACKAGE_CODE_PATH=$(BUILD_DIR)/dvm_llsc_pool_pkg LUNARIA_AUDIO=0 timeout 180s ./lunaria $(BUILD_DIR)/dvm_llsc_pool64.so > $(BUILD_DIR)/dvm_llsc_pool64.so.log 2>&1 || true
+	@grep 'dvm-llsc-pool' $(BUILD_DIR)/dvm_llsc_pool64.so.log
+	@grep -q 'RESULT PASS' $(BUILD_DIR)/dvm_llsc_pool64.so.log
+
+$(BUILD_DIR)/dvm_llsc_pool64.so: test/dvm_llsc_pool.c | $(BUILD_DIR)
 	$(ABI64_CC) -o $@ $<
 
 .PHONY: dvm-tls-exit-test
@@ -2098,6 +2124,14 @@ test/libatforktest.so: test/atfork_test.c
 $(BUILD_DIR)/fork-isolation64.so: test/guest_fork_isolation_test.c | $(BUILD_DIR)
 	$(ABI64_ANDROID_CC) -std=c11 -o $@ $<
 
+$(BUILD_DIR)/flock-wait64.so: test/guest_flock_wait_test.c | $(BUILD_DIR)
+	$(ABI64_ANDROID_CC) -std=c11 -o $@ $<
+
+# A blocking flock() waits as a guest thread; the holder keeps running.
+.PHONY: flock-wait-test
+flock-wait-test: lunaria $(BUILD_DIR)/flock-wait64.so
+	@python3 test/run_guest_results.py $(BUILD_DIR)/flock-wait64.so
+
 .PHONY: fork-isolation-test
 fork-isolation-test: lunaria $(BUILD_DIR)/fork-isolation64.so
 	@python3 test/run_guest_results.py $(BUILD_DIR)/fork-isolation64.so
@@ -2540,7 +2574,16 @@ $(LUNARIA_BIN): $(DYNARMIC_LIBS)
 dynarmic-build: $(DYNARMIC_LIB)
 
 .PHONY: keymap-test
-.PHONY: qfkey-capture-test qfkey-frame-test
+.PHONY: ime-frame-test
+ime-frame-test: test/ime_frame_test.c src/luna_ime.c src/luna_boot.h $(LUNA_UI_DIR)/luna-ui.h | $(BUILD_DIR)
+	$(CC) -std=c11 $(OPTFLAGS) -D_GNU_SOURCE -Isrc -I$(LUNA_UI_DIR) $< -lpthread -o $(BUILD_DIR)/ime_frame_test
+	$(BUILD_DIR)/ime_frame_test
+
+.PHONY: qfkey-capture-test qfkey-frame-test qfkey-wait-test
+qfkey-wait-test: test/qfkey_wait_test.c src/luna_qfkey.c src/luna_qfkey.h | $(BUILD_DIR)
+	$(CC) -std=c11 $(OPTFLAGS) -D_GNU_SOURCE -ffunction-sections -fdata-sections -Isrc $< src/luna_qfkey.c $(UNITY_TEST_GC) -lpthread -o $(BUILD_DIR)/qfkey_wait_test
+	$(BUILD_DIR)/qfkey_wait_test
+
 qfkey-frame-test: test/qfkey_frame_test.c src/luna_qfkey.c src/luna_qfkey.h src/arm_exec.h | $(BUILD_DIR)
 	$(CC) -std=c11 $(OPTFLAGS) -D_GNU_SOURCE -ffunction-sections -fdata-sections -Isrc $< $(UNITY_TEST_GC) -lEGL -lGLESv2 -lm -lpthread -o $(BUILD_DIR)/qfkey_frame_test
 	EGL_PLATFORM=surfaceless $(BUILD_DIR)/qfkey_frame_test
@@ -2742,6 +2785,7 @@ ios-gl-thread-test: test/ios_gl_thread_test.c src/ios_metal_gl.c src/ios_metal.h
 	$(CC) -std=c11 $(OPTFLAGS) -ffunction-sections -fdata-sections -Isrc $< $(UNITY_TEST_GC) -lEGL -lGLESv2 -lm -pthread -o $(BUILD_DIR)/ios_gl_thread_test
 	EGL_PLATFORM=surfaceless $(BUILD_DIR)/ios_gl_thread_test
 	$(BUILD_DIR)/ios_gl_thread_test fail
+	EGL_PLATFORM=surfaceless $(BUILD_DIR)/ios_gl_thread_test bind
 
 .PHONY: ios-texture-test
 ios-texture-test: test/ios_texture_test.c src/ios_metal_gl.c src/ios_metal.h src/luna_boot.h src/lunaria_os.h | $(BUILD_DIR)

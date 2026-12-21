@@ -1916,10 +1916,14 @@ pump_run_frame(void (*run_threads)(void))
    * media player's own threads need: a video then falls behind its clock and
    * drops frames.  Leave the lock alone for the rest of the period. */
   static const uint64_t period_us = 16000;
-  const uint64_t used = pump_now_us() - (deadline - guest_us);
-  if (used < period_us) {
-    if (profile) acc_wait += period_us - used;
-    (void)dvm_pump_wait_us((unsigned)(period_us - used));
+  const uint64_t period_end = deadline - guest_us + period_us;
+  if (profile && pump_now_us() < period_end) acc_wait += period_end - pump_now_us();
+  for (uint64_t now = pump_now_us(); now < period_end; now = pump_now_us()) {
+    /* Woken early: input, or a render thread became runnable (only this
+     * thread may run it).  Run the guest and keep the rest of the period. */
+    if (!dvm_pump_wait_us((unsigned)(period_end - now))) break;
+    run_threads();
+    if (process_exit_status(NULL) || arm_exec_guest_abort_count()) return;
   }
 }
 

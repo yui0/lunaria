@@ -821,814 +821,2433 @@ enum lvk_command {
   LVK_vkWriteSamplerDescriptorsEXT,
 };
 
+static const struct lvk_names {
+  char vkAcquireDrmDisplayEXT[23];
+  char vkAcquireFullScreenExclusiveModeEXT[36];
+  char vkAcquireImageANDROID[22];
+  char vkAcquireImageOHOS[19];
+  char vkAcquireNextImage2KHR[23];
+  char vkAcquireNextImageKHR[22];
+  char vkAcquirePerformanceConfigurationINTEL[39];
+  char vkAcquireProfilingLockKHR[26];
+  char vkAcquireWinrtDisplayNV[24];
+  char vkAcquireXlibDisplayEXT[24];
+  char vkAllocateCommandBuffers[25];
+  char vkAllocateDescriptorSets[25];
+  char vkAllocateMemory[17];
+  char vkAntiLagUpdateAMD[19];
+  char vkBeginCommandBuffer[21];
+  char vkBindAccelerationStructureMemoryNV[36];
+  char vkBindBufferMemory[19];
+  char vkBindBufferMemory2[20];
+  char vkBindBufferMemory2KHR[23];
+  char vkBindDataGraphPipelineSessionMemoryARM[40];
+  char vkBindImageMemory[18];
+  char vkBindImageMemory2[19];
+  char vkBindImageMemory2KHR[22];
+  char vkBindOpticalFlowSessionImageNV[32];
+  char vkBindTensorMemoryARM[22];
+  char vkBindVideoSessionMemoryKHR[28];
+  char vkBuildAccelerationStructuresKHR[33];
+  char vkBuildMicromapsEXT[20];
+  char vkCmdBeginConditionalRenderingEXT[34];
+  char vkCmdBeginCustomResolveEXT[27];
+  char vkCmdBeginDebugUtilsLabelEXT[29];
+  char vkCmdBeginPerTileExecutionQCOM[31];
+  char vkCmdBeginQuery[16];
+  char vkCmdBeginQueryIndexedEXT[26];
+  char vkCmdBeginRenderPass[21];
+  char vkCmdBeginRenderPass2[22];
+  char vkCmdBeginRenderPass2KHR[25];
+  char vkCmdBeginRendering[20];
+  char vkCmdBeginRenderingKHR[23];
+  char vkCmdBeginTransformFeedbackEXT[31];
+  char vkCmdBeginVideoCodingKHR[25];
+  char vkCmdBindDescriptorBufferEmbeddedSamplers2EXT[46];
+  char vkCmdBindDescriptorBufferEmbeddedSamplersEXT[45];
+  char vkCmdBindDescriptorBuffersEXT[30];
+  char vkCmdBindDescriptorSets[24];
+  char vkCmdBindDescriptorSets2[25];
+  char vkCmdBindDescriptorSets2KHR[28];
+  char vkCmdBindIndexBuffer[21];
+  char vkCmdBindIndexBuffer2[22];
+  char vkCmdBindIndexBuffer2KHR[25];
+  char vkCmdBindInvocationMaskHUAWEI[30];
+  char vkCmdBindPipeline[18];
+  char vkCmdBindPipelineShaderGroupNV[31];
+  char vkCmdBindResourceHeapEXT[25];
+  char vkCmdBindSamplerHeapEXT[24];
+  char vkCmdBindShadersEXT[20];
+  char vkCmdBindShadingRateImageNV[28];
+  char vkCmdBindTileMemoryQCOM[24];
+  char vkCmdBindTransformFeedbackBuffersEXT[37];
+  char vkCmdBindVertexBuffers[23];
+  char vkCmdBindVertexBuffers2[24];
+  char vkCmdBindVertexBuffers2EXT[27];
+  char vkCmdBlitImage[15];
+  char vkCmdBlitImage2[16];
+  char vkCmdBlitImage2KHR[19];
+  char vkCmdBuildAccelerationStructureNV[34];
+  char vkCmdBuildAccelerationStructuresIndirectKHR[44];
+  char vkCmdBuildAccelerationStructuresKHR[36];
+  char vkCmdBuildClusterAccelerationStructureIndirectNV[49];
+  char vkCmdBuildMicromapsEXT[23];
+  char vkCmdBuildPartitionedAccelerationStructuresNV[46];
+  char vkCmdClearAttachments[22];
+  char vkCmdClearColorImage[21];
+  char vkCmdClearDepthStencilImage[28];
+  char vkCmdControlVideoCodingKHR[27];
+  char vkCmdConvertCooperativeVectorMatrixNV[38];
+  char vkCmdCopyAccelerationStructureKHR[34];
+  char vkCmdCopyAccelerationStructureNV[33];
+  char vkCmdCopyAccelerationStructureToMemoryKHR[42];
+  char vkCmdCopyBuffer[16];
+  char vkCmdCopyBuffer2[17];
+  char vkCmdCopyBuffer2KHR[20];
+  char vkCmdCopyBufferToImage[23];
+  char vkCmdCopyBufferToImage2[24];
+  char vkCmdCopyBufferToImage2KHR[27];
+  char vkCmdCopyImage[15];
+  char vkCmdCopyImage2[16];
+  char vkCmdCopyImage2KHR[19];
+  char vkCmdCopyImageToBuffer[23];
+  char vkCmdCopyImageToBuffer2[24];
+  char vkCmdCopyImageToBuffer2KHR[27];
+  char vkCmdCopyMemoryIndirectKHR[27];
+  char vkCmdCopyMemoryIndirectNV[26];
+  char vkCmdCopyMemoryToAccelerationStructureKHR[42];
+  char vkCmdCopyMemoryToImageIndirectKHR[34];
+  char vkCmdCopyMemoryToImageIndirectNV[33];
+  char vkCmdCopyMemoryToMicromapEXT[29];
+  char vkCmdCopyMicromapEXT[21];
+  char vkCmdCopyMicromapToMemoryEXT[29];
+  char vkCmdCopyQueryPoolResults[26];
+  char vkCmdCopyTensorARM[19];
+  char vkCmdCuLaunchKernelNVX[23];
+  char vkCmdCudaLaunchKernelNV[24];
+  char vkCmdDebugMarkerBeginEXT[25];
+  char vkCmdDebugMarkerEndEXT[23];
+  char vkCmdDebugMarkerInsertEXT[26];
+  char vkCmdDecodeVideoKHR[20];
+  char vkCmdDecompressMemoryEXT[25];
+  char vkCmdDecompressMemoryIndirectCountEXT[38];
+  char vkCmdDecompressMemoryIndirectCountNV[37];
+  char vkCmdDecompressMemoryNV[24];
+  char vkCmdDispatch[14];
+  char vkCmdDispatchBase[18];
+  char vkCmdDispatchBaseKHR[21];
+  char vkCmdDispatchDataGraphARM[26];
+  char vkCmdDispatchGraphAMDX[23];
+  char vkCmdDispatchGraphIndirectAMDX[31];
+  char vkCmdDispatchGraphIndirectCountAMDX[36];
+  char vkCmdDispatchIndirect[22];
+  char vkCmdDispatchTileQCOM[22];
+  char vkCmdDraw[10];
+  char vkCmdDrawClusterHUAWEI[23];
+  char vkCmdDrawClusterIndirectHUAWEI[31];
+  char vkCmdDrawIndexed[17];
+  char vkCmdDrawIndexedIndirect[25];
+  char vkCmdDrawIndexedIndirectCount[30];
+  char vkCmdDrawIndexedIndirectCountAMD[33];
+  char vkCmdDrawIndexedIndirectCountKHR[33];
+  char vkCmdDrawIndirect[18];
+  char vkCmdDrawIndirectByteCountEXT[30];
+  char vkCmdDrawIndirectCount[23];
+  char vkCmdDrawIndirectCountAMD[26];
+  char vkCmdDrawIndirectCountKHR[26];
+  char vkCmdDrawMeshTasksEXT[22];
+  char vkCmdDrawMeshTasksIndirectCountEXT[35];
+  char vkCmdDrawMeshTasksIndirectCountNV[34];
+  char vkCmdDrawMeshTasksIndirectEXT[30];
+  char vkCmdDrawMeshTasksIndirectNV[29];
+  char vkCmdDrawMeshTasksNV[21];
+  char vkCmdDrawMultiEXT[18];
+  char vkCmdDrawMultiIndexedEXT[25];
+  char vkCmdEncodeVideoKHR[20];
+  char vkCmdEndConditionalRenderingEXT[32];
+  char vkCmdEndDebugUtilsLabelEXT[27];
+  char vkCmdEndPerTileExecutionQCOM[29];
+  char vkCmdEndQuery[14];
+  char vkCmdEndQueryIndexedEXT[24];
+  char vkCmdEndRenderPass[19];
+  char vkCmdEndRenderPass2[20];
+  char vkCmdEndRenderPass2KHR[23];
+  char vkCmdEndRendering[18];
+  char vkCmdEndRendering2EXT[22];
+  char vkCmdEndRendering2KHR[22];
+  char vkCmdEndRenderingKHR[21];
+  char vkCmdEndTransformFeedbackEXT[29];
+  char vkCmdEndVideoCodingKHR[23];
+  char vkCmdExecuteCommands[21];
+  char vkCmdExecuteGeneratedCommandsEXT[33];
+  char vkCmdExecuteGeneratedCommandsNV[32];
+  char vkCmdFillBuffer[16];
+  char vkCmdInitializeGraphScratchMemoryAMDX[38];
+  char vkCmdInsertDebugUtilsLabelEXT[30];
+  char vkCmdNextSubpass[17];
+  char vkCmdNextSubpass2[18];
+  char vkCmdNextSubpass2KHR[21];
+  char vkCmdOpticalFlowExecuteNV[26];
+  char vkCmdPipelineBarrier[21];
+  char vkCmdPipelineBarrier2[22];
+  char vkCmdPipelineBarrier2KHR[25];
+  char vkCmdPreprocessGeneratedCommandsEXT[36];
+  char vkCmdPreprocessGeneratedCommandsNV[35];
+  char vkCmdPushConstants[19];
+  char vkCmdPushConstants2[20];
+  char vkCmdPushConstants2KHR[23];
+  char vkCmdPushDataEXT[17];
+  char vkCmdPushDescriptorSet[23];
+  char vkCmdPushDescriptorSet2[24];
+  char vkCmdPushDescriptorSet2KHR[27];
+  char vkCmdPushDescriptorSetKHR[26];
+  char vkCmdPushDescriptorSetWithTemplate[35];
+  char vkCmdPushDescriptorSetWithTemplate2[36];
+  char vkCmdPushDescriptorSetWithTemplate2KHR[39];
+  char vkCmdPushDescriptorSetWithTemplateKHR[38];
+  char vkCmdRefreshObjectsKHR[23];
+  char vkCmdResetEvent[16];
+  char vkCmdResetEvent2[17];
+  char vkCmdResetEvent2KHR[20];
+  char vkCmdResetQueryPool[20];
+  char vkCmdResolveImage[18];
+  char vkCmdResolveImage2[19];
+  char vkCmdResolveImage2KHR[22];
+  char vkCmdSetAlphaToCoverageEnableEXT[33];
+  char vkCmdSetAlphaToOneEnableEXT[28];
+  char vkCmdSetAttachmentFeedbackLoopEnableEXT[40];
+  char vkCmdSetBlendConstants[23];
+  char vkCmdSetCheckpointNV[21];
+  char vkCmdSetCoarseSampleOrderNV[28];
+  char vkCmdSetColorBlendAdvancedEXT[30];
+  char vkCmdSetColorBlendEnableEXT[28];
+  char vkCmdSetColorBlendEquationEXT[30];
+  char vkCmdSetColorWriteEnableEXT[28];
+  char vkCmdSetColorWriteMaskEXT[26];
+  char vkCmdSetComputeOccupancyPriorityNV[35];
+  char vkCmdSetConservativeRasterizationModeEXT[41];
+  char vkCmdSetCoverageModulationModeNV[33];
+  char vkCmdSetCoverageModulationTableEnableNV[40];
+  char vkCmdSetCoverageModulationTableNV[34];
+  char vkCmdSetCoverageReductionModeNV[32];
+  char vkCmdSetCoverageToColorEnableNV[32];
+  char vkCmdSetCoverageToColorLocationNV[34];
+  char vkCmdSetCullMode[17];
+  char vkCmdSetCullModeEXT[20];
+  char vkCmdSetDepthBias[18];
+  char vkCmdSetDepthBias2EXT[22];
+  char vkCmdSetDepthBiasEnable[24];
+  char vkCmdSetDepthBiasEnableEXT[27];
+  char vkCmdSetDepthBounds[20];
+  char vkCmdSetDepthBoundsTestEnable[30];
+  char vkCmdSetDepthBoundsTestEnableEXT[33];
+  char vkCmdSetDepthClampEnableEXT[28];
+  char vkCmdSetDepthClampRangeEXT[27];
+  char vkCmdSetDepthClipEnableEXT[27];
+  char vkCmdSetDepthClipNegativeOneToOneEXT[37];
+  char vkCmdSetDepthCompareOp[23];
+  char vkCmdSetDepthCompareOpEXT[26];
+  char vkCmdSetDepthTestEnable[24];
+  char vkCmdSetDepthTestEnableEXT[27];
+  char vkCmdSetDepthWriteEnable[25];
+  char vkCmdSetDepthWriteEnableEXT[28];
+  char vkCmdSetDescriptorBufferOffsets2EXT[36];
+  char vkCmdSetDescriptorBufferOffsetsEXT[35];
+  char vkCmdSetDeviceMask[19];
+  char vkCmdSetDeviceMaskKHR[22];
+  char vkCmdSetDiscardRectangleEXT[28];
+  char vkCmdSetDiscardRectangleEnableEXT[34];
+  char vkCmdSetDiscardRectangleModeEXT[32];
+  char vkCmdSetEvent[14];
+  char vkCmdSetEvent2[15];
+  char vkCmdSetEvent2KHR[18];
+  char vkCmdSetExclusiveScissorEnableNV[33];
+  char vkCmdSetExclusiveScissorNV[27];
+  char vkCmdSetExtraPrimitiveOverestimationSizeEXT[44];
+  char vkCmdSetFragmentShadingRateEnumNV[34];
+  char vkCmdSetFragmentShadingRateKHR[31];
+  char vkCmdSetFrontFace[18];
+  char vkCmdSetFrontFaceEXT[21];
+  char vkCmdSetLineRasterizationModeEXT[33];
+  char vkCmdSetLineStipple[20];
+  char vkCmdSetLineStippleEXT[23];
+  char vkCmdSetLineStippleEnableEXT[29];
+  char vkCmdSetLineStippleKHR[23];
+  char vkCmdSetLineWidth[18];
+  char vkCmdSetLogicOpEXT[19];
+  char vkCmdSetLogicOpEnableEXT[25];
+  char vkCmdSetPatchControlPointsEXT[30];
+  char vkCmdSetPerformanceMarkerINTEL[31];
+  char vkCmdSetPerformanceOverrideINTEL[33];
+  char vkCmdSetPerformanceStreamMarkerINTEL[37];
+  char vkCmdSetPolygonModeEXT[23];
+  char vkCmdSetPrimitiveRestartEnable[31];
+  char vkCmdSetPrimitiveRestartEnableEXT[34];
+  char vkCmdSetPrimitiveTopology[26];
+  char vkCmdSetPrimitiveTopologyEXT[29];
+  char vkCmdSetProvokingVertexModeEXT[31];
+  char vkCmdSetRasterizationSamplesEXT[32];
+  char vkCmdSetRasterizationStreamEXT[31];
+  char vkCmdSetRasterizerDiscardEnable[32];
+  char vkCmdSetRasterizerDiscardEnableEXT[35];
+  char vkCmdSetRayTracingPipelineStackSizeKHR[39];
+  char vkCmdSetRenderingAttachmentLocations[37];
+  char vkCmdSetRenderingAttachmentLocationsKHR[40];
+  char vkCmdSetRenderingInputAttachmentIndices[40];
+  char vkCmdSetRenderingInputAttachmentIndicesKHR[43];
+  char vkCmdSetRepresentativeFragmentTestEnableNV[43];
+  char vkCmdSetSampleLocationsEXT[27];
+  char vkCmdSetSampleLocationsEnableEXT[33];
+  char vkCmdSetSampleMaskEXT[22];
+  char vkCmdSetScissor[16];
+  char vkCmdSetScissorWithCount[25];
+  char vkCmdSetScissorWithCountEXT[28];
+  char vkCmdSetShadingRateImageEnableNV[33];
+  char vkCmdSetStencilCompareMask[27];
+  char vkCmdSetStencilOp[18];
+  char vkCmdSetStencilOpEXT[21];
+  char vkCmdSetStencilReference[25];
+  char vkCmdSetStencilTestEnable[26];
+  char vkCmdSetStencilTestEnableEXT[29];
+  char vkCmdSetStencilWriteMask[25];
+  char vkCmdSetTessellationDomainOriginEXT[36];
+  char vkCmdSetVertexInputEXT[23];
+  char vkCmdSetViewport[17];
+  char vkCmdSetViewportShadingRatePaletteNV[37];
+  char vkCmdSetViewportSwizzleNV[26];
+  char vkCmdSetViewportWScalingEnableNV[33];
+  char vkCmdSetViewportWScalingNV[27];
+  char vkCmdSetViewportWithCount[26];
+  char vkCmdSetViewportWithCountEXT[29];
+  char vkCmdSubpassShadingHUAWEI[26];
+  char vkCmdTraceRaysIndirect2KHR[27];
+  char vkCmdTraceRaysIndirectKHR[26];
+  char vkCmdTraceRaysKHR[18];
+  char vkCmdTraceRaysNV[17];
+  char vkCmdUpdateBuffer[18];
+  char vkCmdUpdatePipelineIndirectBufferNV[36];
+  char vkCmdWaitEvents[16];
+  char vkCmdWaitEvents2[17];
+  char vkCmdWaitEvents2KHR[20];
+  char vkCmdWriteAccelerationStructuresPropertiesKHR[46];
+  char vkCmdWriteAccelerationStructuresPropertiesNV[45];
+  char vkCmdWriteBufferMarker2AMD[27];
+  char vkCmdWriteBufferMarkerAMD[26];
+  char vkCmdWriteMicromapsPropertiesEXT[33];
+  char vkCmdWriteTimestamp[20];
+  char vkCmdWriteTimestamp2[21];
+  char vkCmdWriteTimestamp2KHR[24];
+  char vkCompileDeferredNV[20];
+  char vkConvertCooperativeVectorMatrixNV[35];
+  char vkCopyAccelerationStructureKHR[31];
+  char vkCopyAccelerationStructureToMemoryKHR[39];
+  char vkCopyImageToImage[19];
+  char vkCopyImageToImageEXT[22];
+  char vkCopyImageToMemory[20];
+  char vkCopyImageToMemoryEXT[23];
+  char vkCopyMemoryToAccelerationStructureKHR[39];
+  char vkCopyMemoryToImage[20];
+  char vkCopyMemoryToImageEXT[23];
+  char vkCopyMemoryToMicromapEXT[26];
+  char vkCopyMicromapEXT[18];
+  char vkCopyMicromapToMemoryEXT[26];
+  char vkCreateAccelerationStructureKHR[33];
+  char vkCreateAccelerationStructureNV[32];
+  char vkCreateAndroidSurfaceKHR[26];
+  char vkCreateBuffer[15];
+  char vkCreateBufferCollectionFUCHSIA[32];
+  char vkCreateBufferView[19];
+  char vkCreateCommandPool[20];
+  char vkCreateComputePipelines[25];
+  char vkCreateCuFunctionNVX[22];
+  char vkCreateCuModuleNVX[20];
+  char vkCreateCudaFunctionNV[23];
+  char vkCreateCudaModuleNV[21];
+  char vkCreateDataGraphPipelineSessionARM[36];
+  char vkCreateDataGraphPipelinesARM[30];
+  char vkCreateDebugReportCallbackEXT[31];
+  char vkCreateDebugUtilsMessengerEXT[31];
+  char vkCreateDeferredOperationKHR[29];
+  char vkCreateDescriptorPool[23];
+  char vkCreateDescriptorSetLayout[28];
+  char vkCreateDescriptorUpdateTemplate[33];
+  char vkCreateDescriptorUpdateTemplateKHR[36];
+  char vkCreateDevice[15];
+  char vkCreateDirectFBSurfaceEXT[27];
+  char vkCreateDisplayModeKHR[23];
+  char vkCreateDisplayPlaneSurfaceKHR[31];
+  char vkCreateEvent[14];
+  char vkCreateExecutionGraphPipelinesAMDX[36];
+  char vkCreateExternalComputeQueueNV[31];
+  char vkCreateFence[14];
+  char vkCreateFramebuffer[20];
+  char vkCreateGraphicsPipelines[26];
+  char vkCreateHeadlessSurfaceEXT[27];
+  char vkCreateIOSSurfaceMVK[22];
+  char vkCreateImage[14];
+  char vkCreateImagePipeSurfaceFUCHSIA[32];
+  char vkCreateImageView[18];
+  char vkCreateIndirectCommandsLayoutEXT[34];
+  char vkCreateIndirectCommandsLayoutNV[33];
+  char vkCreateIndirectExecutionSetEXT[32];
+  char vkCreateInstance[17];
+  char vkCreateMacOSSurfaceMVK[24];
+  char vkCreateMetalSurfaceEXT[24];
+  char vkCreateMicromapEXT[20];
+  char vkCreateOpticalFlowSessionNV[29];
+  char vkCreatePipelineBinariesKHR[28];
+  char vkCreatePipelineCache[22];
+  char vkCreatePipelineLayout[23];
+  char vkCreatePrivateDataSlot[24];
+  char vkCreatePrivateDataSlotEXT[27];
+  char vkCreateQueryPool[18];
+  char vkCreateRayTracingPipelinesKHR[31];
+  char vkCreateRayTracingPipelinesNV[30];
+  char vkCreateRenderPass[19];
+  char vkCreateRenderPass2[20];
+  char vkCreateRenderPass2KHR[23];
+  char vkCreateSampler[16];
+  char vkCreateSamplerYcbcrConversion[31];
+  char vkCreateSamplerYcbcrConversionKHR[34];
+  char vkCreateScreenSurfaceQNX[25];
+  char vkCreateSemaphore[18];
+  char vkCreateSemaphoreSciSyncPoolNV[31];
+  char vkCreateShaderModule[21];
+  char vkCreateShadersEXT[19];
+  char vkCreateSharedSwapchainsKHR[28];
+  char vkCreateStreamDescriptorSurfaceGGP[35];
+  char vkCreateSurfaceOHOS[20];
+  char vkCreateSwapchainKHR[21];
+  char vkCreateTensorARM[18];
+  char vkCreateTensorViewARM[22];
+  char vkCreateValidationCacheEXT[27];
+  char vkCreateViSurfaceNN[20];
+  char vkCreateVideoSessionKHR[24];
+  char vkCreateVideoSessionParametersKHR[34];
+  char vkCreateWaylandSurfaceKHR[26];
+  char vkCreateWin32SurfaceKHR[24];
+  char vkCreateXcbSurfaceKHR[22];
+  char vkCreateXlibSurfaceKHR[23];
+  char vkDebugMarkerSetObjectNameEXT[30];
+  char vkDebugMarkerSetObjectTagEXT[29];
+  char vkDebugReportMessageEXT[24];
+  char vkDeferredOperationJoinKHR[27];
+  char vkDestroyAccelerationStructureKHR[34];
+  char vkDestroyAccelerationStructureNV[33];
+  char vkDestroyBuffer[16];
+  char vkDestroyBufferCollectionFUCHSIA[33];
+  char vkDestroyBufferView[20];
+  char vkDestroyCommandPool[21];
+  char vkDestroyCuFunctionNVX[23];
+  char vkDestroyCuModuleNVX[21];
+  char vkDestroyCudaFunctionNV[24];
+  char vkDestroyCudaModuleNV[22];
+  char vkDestroyDataGraphPipelineSessionARM[37];
+  char vkDestroyDebugReportCallbackEXT[32];
+  char vkDestroyDebugUtilsMessengerEXT[32];
+  char vkDestroyDeferredOperationKHR[30];
+  char vkDestroyDescriptorPool[24];
+  char vkDestroyDescriptorSetLayout[29];
+  char vkDestroyDescriptorUpdateTemplate[34];
+  char vkDestroyDescriptorUpdateTemplateKHR[37];
+  char vkDestroyDevice[16];
+  char vkDestroyEvent[15];
+  char vkDestroyExternalComputeQueueNV[32];
+  char vkDestroyFence[15];
+  char vkDestroyFramebuffer[21];
+  char vkDestroyImage[15];
+  char vkDestroyImageView[19];
+  char vkDestroyIndirectCommandsLayoutEXT[35];
+  char vkDestroyIndirectCommandsLayoutNV[34];
+  char vkDestroyIndirectExecutionSetEXT[33];
+  char vkDestroyInstance[18];
+  char vkDestroyMicromapEXT[21];
+  char vkDestroyOpticalFlowSessionNV[30];
+  char vkDestroyPipeline[18];
+  char vkDestroyPipelineBinaryKHR[27];
+  char vkDestroyPipelineCache[23];
+  char vkDestroyPipelineLayout[24];
+  char vkDestroyPrivateDataSlot[25];
+  char vkDestroyPrivateDataSlotEXT[28];
+  char vkDestroyQueryPool[19];
+  char vkDestroyRenderPass[20];
+  char vkDestroySampler[17];
+  char vkDestroySamplerYcbcrConversion[32];
+  char vkDestroySamplerYcbcrConversionKHR[35];
+  char vkDestroySemaphore[19];
+  char vkDestroySemaphoreSciSyncPoolNV[32];
+  char vkDestroyShaderEXT[19];
+  char vkDestroyShaderModule[22];
+  char vkDestroySurfaceKHR[20];
+  char vkDestroySwapchainKHR[22];
+  char vkDestroyTensorARM[19];
+  char vkDestroyTensorViewARM[23];
+  char vkDestroyValidationCacheEXT[28];
+  char vkDestroyVideoSessionKHR[25];
+  char vkDestroyVideoSessionParametersKHR[35];
+  char vkDeviceWaitIdle[17];
+  char vkDisplayPowerControlEXT[25];
+  char vkEndCommandBuffer[19];
+  char vkEnumerateDeviceExtensionProperties[37];
+  char vkEnumerateDeviceLayerProperties[33];
+  char vkEnumerateInstanceExtensionProperties[39];
+  char vkEnumerateInstanceLayerProperties[35];
+  char vkEnumerateInstanceVersion[27];
+  char vkEnumeratePhysicalDeviceGroups[32];
+  char vkEnumeratePhysicalDeviceGroupsKHR[35];
+  char vkEnumeratePhysicalDeviceQueueFamilyPerformanceCountersByRegionARM[67];
+  char vkEnumeratePhysicalDeviceQueueFamilyPerformanceQueryCountersKHR[64];
+  char vkEnumeratePhysicalDevices[27];
+  char vkExportMetalObjectsEXT[24];
+  char vkFlushMappedMemoryRanges[26];
+  char vkFreeCommandBuffers[21];
+  char vkFreeDescriptorSets[21];
+  char vkFreeMemory[13];
+  char vkGetAccelerationStructureBuildSizesKHR[40];
+  char vkGetAccelerationStructureDeviceAddressKHR[43];
+  char vkGetAccelerationStructureHandleNV[35];
+  char vkGetAccelerationStructureMemoryRequirementsNV[47];
+  char vkGetAccelerationStructureOpaqueCaptureDescriptorDataEXT[57];
+  char vkGetAndroidHardwareBufferPropertiesANDROID[44];
+  char vkGetBufferCollectionPropertiesFUCHSIA[39];
+  char vkGetBufferDeviceAddress[25];
+  char vkGetBufferDeviceAddressEXT[28];
+  char vkGetBufferDeviceAddressKHR[28];
+  char vkGetBufferMemoryRequirements[30];
+  char vkGetBufferMemoryRequirements2[31];
+  char vkGetBufferMemoryRequirements2KHR[34];
+  char vkGetBufferOpaqueCaptureAddress[32];
+  char vkGetBufferOpaqueCaptureAddressKHR[35];
+  char vkGetBufferOpaqueCaptureDescriptorDataEXT[42];
+  char vkGetCalibratedTimestampsEXT[29];
+  char vkGetCalibratedTimestampsKHR[29];
+  char vkGetClusterAccelerationStructureBuildSizesNV[46];
+  char vkGetCommandPoolMemoryConsumption[34];
+  char vkGetCudaModuleCacheNV[23];
+  char vkGetDataGraphPipelineAvailablePropertiesARM[45];
+  char vkGetDataGraphPipelinePropertiesARM[36];
+  char vkGetDataGraphPipelineSessionBindPointRequirementsARM[54];
+  char vkGetDataGraphPipelineSessionMemoryRequirementsARM[51];
+  char vkGetDeferredOperationMaxConcurrencyKHR[40];
+  char vkGetDeferredOperationResultKHR[32];
+  char vkGetDescriptorEXT[19];
+  char vkGetDescriptorSetHostMappingVALVE[35];
+  char vkGetDescriptorSetLayoutBindingOffsetEXT[41];
+  char vkGetDescriptorSetLayoutHostMappingInfoVALVE[45];
+  char vkGetDescriptorSetLayoutSizeEXT[32];
+  char vkGetDescriptorSetLayoutSupport[32];
+  char vkGetDescriptorSetLayoutSupportKHR[35];
+  char vkGetDeviceAccelerationStructureCompatibilityKHR[49];
+  char vkGetDeviceBufferMemoryRequirements[36];
+  char vkGetDeviceBufferMemoryRequirementsKHR[39];
+  char vkGetDeviceCombinedImageSamplerIndexNVX[40];
+  char vkGetDeviceFaultInfoEXT[24];
+  char vkGetDeviceGroupPeerMemoryFeatures[35];
+  char vkGetDeviceGroupPeerMemoryFeaturesKHR[38];
+  char vkGetDeviceGroupPresentCapabilitiesKHR[39];
+  char vkGetDeviceGroupSurfacePresentModes2EXT[40];
+  char vkGetDeviceGroupSurfacePresentModesKHR[39];
+  char vkGetDeviceImageMemoryRequirements[35];
+  char vkGetDeviceImageMemoryRequirementsKHR[38];
+  char vkGetDeviceImageSparseMemoryRequirements[41];
+  char vkGetDeviceImageSparseMemoryRequirementsKHR[44];
+  char vkGetDeviceImageSubresourceLayout[34];
+  char vkGetDeviceImageSubresourceLayoutKHR[37];
+  char vkGetDeviceMemoryCommitment[28];
+  char vkGetDeviceMemoryOpaqueCaptureAddress[38];
+  char vkGetDeviceMemoryOpaqueCaptureAddressKHR[41];
+  char vkGetDeviceMicromapCompatibilityEXT[36];
+  char vkGetDeviceProcAddr[20];
+  char vkGetDeviceQueue[17];
+  char vkGetDeviceQueue2[18];
+  char vkGetDeviceSubpassShadingMaxWorkgroupSizeHUAWEI[48];
+  char vkGetDeviceTensorMemoryRequirementsARM[39];
+  char vkGetDisplayModeProperties2KHR[31];
+  char vkGetDisplayModePropertiesKHR[30];
+  char vkGetDisplayPlaneCapabilities2KHR[34];
+  char vkGetDisplayPlaneCapabilitiesKHR[33];
+  char vkGetDisplayPlaneSupportedDisplaysKHR[38];
+  char vkGetDrmDisplayEXT[19];
+  char vkGetDynamicRenderingTilePropertiesQCOM[40];
+  char vkGetEncodedVideoSessionParametersKHR[38];
+  char vkGetEventStatus[17];
+  char vkGetExecutionGraphPipelineNodeIndexAMDX[41];
+  char vkGetExecutionGraphPipelineScratchSizeAMDX[43];
+  char vkGetExternalComputeQueueDataNV[32];
+  char vkGetFaultData[15];
+  char vkGetFenceFdKHR[16];
+  char vkGetFenceSciSyncFenceNV[25];
+  char vkGetFenceSciSyncObjNV[23];
+  char vkGetFenceStatus[17];
+  char vkGetFenceWin32HandleKHR[25];
+  char vkGetFramebufferTilePropertiesQCOM[35];
+  char vkGetGeneratedCommandsMemoryRequirementsEXT[44];
+  char vkGetGeneratedCommandsMemoryRequirementsNV[43];
+  char vkGetImageDrmFormatModifierPropertiesEXT[41];
+  char vkGetImageMemoryRequirements[29];
+  char vkGetImageMemoryRequirements2[30];
+  char vkGetImageMemoryRequirements2KHR[33];
+  char vkGetImageOpaqueCaptureDataEXT[31];
+  char vkGetImageOpaqueCaptureDescriptorDataEXT[41];
+  char vkGetImageSparseMemoryRequirements[35];
+  char vkGetImageSparseMemoryRequirements2[36];
+  char vkGetImageSparseMemoryRequirements2KHR[39];
+  char vkGetImageSubresourceLayout[28];
+  char vkGetImageSubresourceLayout2[29];
+  char vkGetImageSubresourceLayout2EXT[32];
+  char vkGetImageSubresourceLayout2KHR[32];
+  char vkGetImageViewAddressNVX[25];
+  char vkGetImageViewHandle64NVX[26];
+  char vkGetImageViewHandleNVX[24];
+  char vkGetImageViewOpaqueCaptureDescriptorDataEXT[45];
+  char vkGetInstanceProcAddr[22];
+  char vkGetLatencyTimingsNV[22];
+  char vkGetMemoryAndroidHardwareBufferANDROID[40];
+  char vkGetMemoryFdKHR[17];
+  char vkGetMemoryFdPropertiesKHR[27];
+  char vkGetMemoryHostPointerPropertiesEXT[36];
+  char vkGetMemoryMetalHandleEXT[26];
+  char vkGetMemoryMetalHandlePropertiesEXT[36];
+  char vkGetMemoryNativeBufferOHOS[28];
+  char vkGetMemoryRemoteAddressNV[27];
+  char vkGetMemorySciBufNV[20];
+  char vkGetMemoryWin32HandleKHR[26];
+  char vkGetMemoryWin32HandleNV[25];
+  char vkGetMemoryWin32HandlePropertiesKHR[36];
+  char vkGetMemoryZirconHandleFUCHSIA[31];
+  char vkGetMemoryZirconHandlePropertiesFUCHSIA[41];
+  char vkGetMicromapBuildSizesEXT[27];
+  char vkGetNativeBufferPropertiesOHOS[32];
+  char vkGetPartitionedAccelerationStructuresBuildSizesNV[51];
+  char vkGetPastPresentationTimingEXT[31];
+  char vkGetPastPresentationTimingGOOGLE[34];
+  char vkGetPerformanceParameterINTEL[31];
+  char vkGetPhysicalDeviceCalibrateableTimeDomainsEXT[47];
+  char vkGetPhysicalDeviceCalibrateableTimeDomainsKHR[47];
+  char vkGetPhysicalDeviceCooperativeMatrixFlexibleDimensionsPropertiesNV[67];
+  char vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR[50];
+  char vkGetPhysicalDeviceCooperativeMatrixPropertiesNV[49];
+  char vkGetPhysicalDeviceCooperativeVectorPropertiesNV[49];
+  char vkGetPhysicalDeviceDescriptorSizeEXT[37];
+  char vkGetPhysicalDeviceDirectFBPresentationSupportEXT[50];
+  char vkGetPhysicalDeviceDisplayPlaneProperties2KHR[46];
+  char vkGetPhysicalDeviceDisplayPlanePropertiesKHR[45];
+  char vkGetPhysicalDeviceDisplayProperties2KHR[41];
+  char vkGetPhysicalDeviceDisplayPropertiesKHR[40];
+  char vkGetPhysicalDeviceExternalBufferProperties[44];
+  char vkGetPhysicalDeviceExternalBufferPropertiesKHR[47];
+  char vkGetPhysicalDeviceExternalFenceProperties[43];
+  char vkGetPhysicalDeviceExternalFencePropertiesKHR[46];
+  char vkGetPhysicalDeviceExternalImageFormatPropertiesNV[51];
+  char vkGetPhysicalDeviceExternalMemorySciBufPropertiesNV[52];
+  char vkGetPhysicalDeviceExternalSemaphoreProperties[47];
+  char vkGetPhysicalDeviceExternalSemaphorePropertiesKHR[50];
+  char vkGetPhysicalDeviceExternalTensorPropertiesARM[47];
+  char vkGetPhysicalDeviceFeatures[28];
+  char vkGetPhysicalDeviceFeatures2[29];
+  char vkGetPhysicalDeviceFeatures2KHR[32];
+  char vkGetPhysicalDeviceFormatProperties[36];
+  char vkGetPhysicalDeviceFormatProperties2[37];
+  char vkGetPhysicalDeviceFormatProperties2KHR[40];
+  char vkGetPhysicalDeviceFragmentShadingRatesKHR[43];
+  char vkGetPhysicalDeviceImageFormatProperties[41];
+  char vkGetPhysicalDeviceImageFormatProperties2[42];
+  char vkGetPhysicalDeviceImageFormatProperties2KHR[45];
+  char vkGetPhysicalDeviceMemoryProperties[36];
+  char vkGetPhysicalDeviceMemoryProperties2[37];
+  char vkGetPhysicalDeviceMemoryProperties2KHR[40];
+  char vkGetPhysicalDeviceMultisamplePropertiesEXT[44];
+  char vkGetPhysicalDeviceOpticalFlowImageFormatsNV[45];
+  char vkGetPhysicalDevicePresentRectanglesKHR[40];
+  char vkGetPhysicalDeviceProperties[30];
+  char vkGetPhysicalDeviceProperties2[31];
+  char vkGetPhysicalDeviceProperties2KHR[34];
+  char vkGetPhysicalDeviceQueueFamilyDataGraphProcessingEnginePropertiesARM[69];
+  char vkGetPhysicalDeviceQueueFamilyDataGraphPropertiesARM[53];
+  char vkGetPhysicalDeviceQueueFamilyPerformanceQueryPassesKHR[56];
+  char vkGetPhysicalDeviceQueueFamilyProperties[41];
+  char vkGetPhysicalDeviceQueueFamilyProperties2[42];
+  char vkGetPhysicalDeviceQueueFamilyProperties2KHR[45];
+  char vkGetPhysicalDeviceRefreshableObjectTypesKHR[45];
+  char vkGetPhysicalDeviceSciBufAttributesNV[38];
+  char vkGetPhysicalDeviceSciSyncAttributesNV[39];
+  char vkGetPhysicalDeviceScreenPresentationSupportQNX[48];
+  char vkGetPhysicalDeviceSparseImageFormatProperties[47];
+  char vkGetPhysicalDeviceSparseImageFormatProperties2[48];
+  char vkGetPhysicalDeviceSparseImageFormatProperties2KHR[51];
+  char vkGetPhysicalDeviceSupportedFramebufferMixedSamplesCombinationsNV[66];
+  char vkGetPhysicalDeviceSurfaceCapabilities2EXT[43];
+  char vkGetPhysicalDeviceSurfaceCapabilities2KHR[43];
+  char vkGetPhysicalDeviceSurfaceCapabilitiesKHR[42];
+  char vkGetPhysicalDeviceSurfaceFormats2KHR[38];
+  char vkGetPhysicalDeviceSurfaceFormatsKHR[37];
+  char vkGetPhysicalDeviceSurfacePresentModes2EXT[43];
+  char vkGetPhysicalDeviceSurfacePresentModesKHR[42];
+  char vkGetPhysicalDeviceSurfaceSupportKHR[37];
+  char vkGetPhysicalDeviceToolProperties[34];
+  char vkGetPhysicalDeviceToolPropertiesEXT[37];
+  char vkGetPhysicalDeviceVideoCapabilitiesKHR[40];
+  char vkGetPhysicalDeviceVideoEncodeQualityLevelPropertiesKHR[56];
+  char vkGetPhysicalDeviceVideoFormatPropertiesKHR[44];
+  char vkGetPhysicalDeviceWaylandPresentationSupportKHR[49];
+  char vkGetPhysicalDeviceWin32PresentationSupportKHR[47];
+  char vkGetPhysicalDeviceXcbPresentationSupportKHR[45];
+  char vkGetPhysicalDeviceXlibPresentationSupportKHR[46];
+  char vkGetPipelineBinaryDataKHR[27];
+  char vkGetPipelineCacheData[23];
+  char vkGetPipelineExecutableInternalRepresentationsKHR[50];
+  char vkGetPipelineExecutablePropertiesKHR[37];
+  char vkGetPipelineExecutableStatisticsKHR[37];
+  char vkGetPipelineIndirectDeviceAddressNV[37];
+  char vkGetPipelineIndirectMemoryRequirementsNV[42];
+  char vkGetPipelineKeyKHR[20];
+  char vkGetPipelinePropertiesEXT[27];
+  char vkGetPrivateData[17];
+  char vkGetPrivateDataEXT[20];
+  char vkGetQueryPoolResults[22];
+  char vkGetQueueCheckpointData2NV[28];
+  char vkGetQueueCheckpointDataNV[27];
+  char vkGetRandROutputDisplayEXT[27];
+  char vkGetRayTracingCaptureReplayShaderGroupHandlesKHR[50];
+  char vkGetRayTracingShaderGroupHandlesKHR[37];
+  char vkGetRayTracingShaderGroupHandlesNV[36];
+  char vkGetRayTracingShaderGroupStackSizeKHR[39];
+  char vkGetRefreshCycleDurationGOOGLE[32];
+  char vkGetRenderAreaGranularity[27];
+  char vkGetRenderingAreaGranularity[30];
+  char vkGetRenderingAreaGranularityKHR[33];
+  char vkGetSamplerOpaqueCaptureDescriptorDataEXT[43];
+  char vkGetScreenBufferPropertiesQNX[31];
+  char vkGetSemaphoreCounterValue[27];
+  char vkGetSemaphoreCounterValueKHR[30];
+  char vkGetSemaphoreFdKHR[20];
+  char vkGetSemaphoreSciSyncObjNV[27];
+  char vkGetSemaphoreWin32HandleKHR[29];
+  char vkGetSemaphoreZirconHandleFUCHSIA[34];
+  char vkGetShaderBinaryDataEXT[25];
+  char vkGetShaderInfoAMD[19];
+  char vkGetShaderModuleCreateInfoIdentifierEXT[41];
+  char vkGetShaderModuleIdentifierEXT[31];
+  char vkGetSwapchainCounterEXT[25];
+  char vkGetSwapchainGrallocUsage2ANDROID[35];
+  char vkGetSwapchainGrallocUsageANDROID[34];
+  char vkGetSwapchainGrallocUsageOHOS[31];
+  char vkGetSwapchainImagesKHR[24];
+  char vkGetSwapchainStatusKHR[24];
+  char vkGetSwapchainTimeDomainPropertiesEXT[38];
+  char vkGetSwapchainTimingPropertiesEXT[34];
+  char vkGetTensorMemoryRequirementsARM[33];
+  char vkGetTensorOpaqueCaptureDataARM[32];
+  char vkGetTensorOpaqueCaptureDescriptorDataARM[42];
+  char vkGetTensorViewOpaqueCaptureDescriptorDataARM[46];
+  char vkGetValidationCacheDataEXT[28];
+  char vkGetVideoSessionMemoryRequirementsKHR[39];
+  char vkGetWinrtDisplayNV[20];
+  char vkImportFenceFdKHR[19];
+  char vkImportFenceSciSyncFenceNV[28];
+  char vkImportFenceSciSyncObjNV[26];
+  char vkImportFenceWin32HandleKHR[28];
+  char vkImportSemaphoreFdKHR[23];
+  char vkImportSemaphoreSciSyncObjNV[30];
+  char vkImportSemaphoreWin32HandleKHR[32];
+  char vkImportSemaphoreZirconHandleFUCHSIA[37];
+  char vkInitializePerformanceApiINTEL[32];
+  char vkInvalidateMappedMemoryRanges[31];
+  char vkLatencySleepNV[17];
+  char vkMapMemory[12];
+  char vkMapMemory2[13];
+  char vkMapMemory2KHR[16];
+  char vkMergePipelineCaches[22];
+  char vkMergeValidationCachesEXT[27];
+  char vkQueueBeginDebugUtilsLabelEXT[31];
+  char vkQueueBindSparse[18];
+  char vkQueueEndDebugUtilsLabelEXT[29];
+  char vkQueueInsertDebugUtilsLabelEXT[32];
+  char vkQueueNotifyOutOfBandNV[25];
+  char vkQueuePresentKHR[18];
+  char vkQueueSetPerformanceConfigurationINTEL[40];
+  char vkQueueSignalReleaseImageANDROID[33];
+  char vkQueueSignalReleaseImageOHOS[30];
+  char vkQueueSubmit[14];
+  char vkQueueSubmit2[15];
+  char vkQueueSubmit2KHR[18];
+  char vkQueueWaitIdle[16];
+  char vkRegisterCustomBorderColorEXT[31];
+  char vkRegisterDeviceEventEXT[25];
+  char vkRegisterDisplayEventEXT[26];
+  char vkReleaseCapturedPipelineDataKHR[33];
+  char vkReleaseDisplayEXT[20];
+  char vkReleaseFullScreenExclusiveModeEXT[36];
+  char vkReleasePerformanceConfigurationINTEL[39];
+  char vkReleaseProfilingLockKHR[26];
+  char vkReleaseSwapchainImagesEXT[28];
+  char vkReleaseSwapchainImagesKHR[28];
+  char vkResetCommandBuffer[21];
+  char vkResetCommandPool[19];
+  char vkResetDescriptorPool[22];
+  char vkResetEvent[13];
+  char vkResetFences[14];
+  char vkResetQueryPool[17];
+  char vkResetQueryPoolEXT[20];
+  char vkSetBufferCollectionBufferConstraintsFUCHSIA[46];
+  char vkSetBufferCollectionImageConstraintsFUCHSIA[45];
+  char vkSetDebugUtilsObjectNameEXT[29];
+  char vkSetDebugUtilsObjectTagEXT[28];
+  char vkSetDeviceMemoryPriorityEXT[29];
+  char vkSetEvent[11];
+  char vkSetHdrMetadataEXT[20];
+  char vkSetLatencyMarkerNV[21];
+  char vkSetLatencySleepModeNV[24];
+  char vkSetLocalDimmingAMD[21];
+  char vkSetPrivateData[17];
+  char vkSetPrivateDataEXT[20];
+  char vkSetSwapchainPresentTimingQueueSizeEXT[40];
+  char vkSignalSemaphore[18];
+  char vkSignalSemaphoreKHR[21];
+  char vkSubmitDebugUtilsMessageEXT[29];
+  char vkTransitionImageLayout[24];
+  char vkTransitionImageLayoutEXT[27];
+  char vkTrimCommandPool[18];
+  char vkTrimCommandPoolKHR[21];
+  char vkUninitializePerformanceApiINTEL[34];
+  char vkUnmapMemory[14];
+  char vkUnmapMemory2[15];
+  char vkUnmapMemory2KHR[18];
+  char vkUnregisterCustomBorderColorEXT[33];
+  char vkUpdateDescriptorSetWithTemplate[34];
+  char vkUpdateDescriptorSetWithTemplateKHR[37];
+  char vkUpdateDescriptorSets[23];
+  char vkUpdateIndirectExecutionSetPipelineEXT[40];
+  char vkUpdateIndirectExecutionSetShaderEXT[38];
+  char vkUpdateVideoSessionParametersKHR[34];
+  char vkWaitForFences[16];
+  char vkWaitForPresent2KHR[21];
+  char vkWaitForPresentKHR[20];
+  char vkWaitSemaphores[17];
+  char vkWaitSemaphoresKHR[20];
+  char vkWriteAccelerationStructuresPropertiesKHR[43];
+  char vkWriteMicromapsPropertiesEXT[30];
+  char vkWriteResourceDescriptorsEXT[30];
+  char vkWriteSamplerDescriptorsEXT[29];
+} lvk_names = {
+  "vkAcquireDrmDisplayEXT",
+  "vkAcquireFullScreenExclusiveModeEXT",
+  "vkAcquireImageANDROID",
+  "vkAcquireImageOHOS",
+  "vkAcquireNextImage2KHR",
+  "vkAcquireNextImageKHR",
+  "vkAcquirePerformanceConfigurationINTEL",
+  "vkAcquireProfilingLockKHR",
+  "vkAcquireWinrtDisplayNV",
+  "vkAcquireXlibDisplayEXT",
+  "vkAllocateCommandBuffers",
+  "vkAllocateDescriptorSets",
+  "vkAllocateMemory",
+  "vkAntiLagUpdateAMD",
+  "vkBeginCommandBuffer",
+  "vkBindAccelerationStructureMemoryNV",
+  "vkBindBufferMemory",
+  "vkBindBufferMemory2",
+  "vkBindBufferMemory2KHR",
+  "vkBindDataGraphPipelineSessionMemoryARM",
+  "vkBindImageMemory",
+  "vkBindImageMemory2",
+  "vkBindImageMemory2KHR",
+  "vkBindOpticalFlowSessionImageNV",
+  "vkBindTensorMemoryARM",
+  "vkBindVideoSessionMemoryKHR",
+  "vkBuildAccelerationStructuresKHR",
+  "vkBuildMicromapsEXT",
+  "vkCmdBeginConditionalRenderingEXT",
+  "vkCmdBeginCustomResolveEXT",
+  "vkCmdBeginDebugUtilsLabelEXT",
+  "vkCmdBeginPerTileExecutionQCOM",
+  "vkCmdBeginQuery",
+  "vkCmdBeginQueryIndexedEXT",
+  "vkCmdBeginRenderPass",
+  "vkCmdBeginRenderPass2",
+  "vkCmdBeginRenderPass2KHR",
+  "vkCmdBeginRendering",
+  "vkCmdBeginRenderingKHR",
+  "vkCmdBeginTransformFeedbackEXT",
+  "vkCmdBeginVideoCodingKHR",
+  "vkCmdBindDescriptorBufferEmbeddedSamplers2EXT",
+  "vkCmdBindDescriptorBufferEmbeddedSamplersEXT",
+  "vkCmdBindDescriptorBuffersEXT",
+  "vkCmdBindDescriptorSets",
+  "vkCmdBindDescriptorSets2",
+  "vkCmdBindDescriptorSets2KHR",
+  "vkCmdBindIndexBuffer",
+  "vkCmdBindIndexBuffer2",
+  "vkCmdBindIndexBuffer2KHR",
+  "vkCmdBindInvocationMaskHUAWEI",
+  "vkCmdBindPipeline",
+  "vkCmdBindPipelineShaderGroupNV",
+  "vkCmdBindResourceHeapEXT",
+  "vkCmdBindSamplerHeapEXT",
+  "vkCmdBindShadersEXT",
+  "vkCmdBindShadingRateImageNV",
+  "vkCmdBindTileMemoryQCOM",
+  "vkCmdBindTransformFeedbackBuffersEXT",
+  "vkCmdBindVertexBuffers",
+  "vkCmdBindVertexBuffers2",
+  "vkCmdBindVertexBuffers2EXT",
+  "vkCmdBlitImage",
+  "vkCmdBlitImage2",
+  "vkCmdBlitImage2KHR",
+  "vkCmdBuildAccelerationStructureNV",
+  "vkCmdBuildAccelerationStructuresIndirectKHR",
+  "vkCmdBuildAccelerationStructuresKHR",
+  "vkCmdBuildClusterAccelerationStructureIndirectNV",
+  "vkCmdBuildMicromapsEXT",
+  "vkCmdBuildPartitionedAccelerationStructuresNV",
+  "vkCmdClearAttachments",
+  "vkCmdClearColorImage",
+  "vkCmdClearDepthStencilImage",
+  "vkCmdControlVideoCodingKHR",
+  "vkCmdConvertCooperativeVectorMatrixNV",
+  "vkCmdCopyAccelerationStructureKHR",
+  "vkCmdCopyAccelerationStructureNV",
+  "vkCmdCopyAccelerationStructureToMemoryKHR",
+  "vkCmdCopyBuffer",
+  "vkCmdCopyBuffer2",
+  "vkCmdCopyBuffer2KHR",
+  "vkCmdCopyBufferToImage",
+  "vkCmdCopyBufferToImage2",
+  "vkCmdCopyBufferToImage2KHR",
+  "vkCmdCopyImage",
+  "vkCmdCopyImage2",
+  "vkCmdCopyImage2KHR",
+  "vkCmdCopyImageToBuffer",
+  "vkCmdCopyImageToBuffer2",
+  "vkCmdCopyImageToBuffer2KHR",
+  "vkCmdCopyMemoryIndirectKHR",
+  "vkCmdCopyMemoryIndirectNV",
+  "vkCmdCopyMemoryToAccelerationStructureKHR",
+  "vkCmdCopyMemoryToImageIndirectKHR",
+  "vkCmdCopyMemoryToImageIndirectNV",
+  "vkCmdCopyMemoryToMicromapEXT",
+  "vkCmdCopyMicromapEXT",
+  "vkCmdCopyMicromapToMemoryEXT",
+  "vkCmdCopyQueryPoolResults",
+  "vkCmdCopyTensorARM",
+  "vkCmdCuLaunchKernelNVX",
+  "vkCmdCudaLaunchKernelNV",
+  "vkCmdDebugMarkerBeginEXT",
+  "vkCmdDebugMarkerEndEXT",
+  "vkCmdDebugMarkerInsertEXT",
+  "vkCmdDecodeVideoKHR",
+  "vkCmdDecompressMemoryEXT",
+  "vkCmdDecompressMemoryIndirectCountEXT",
+  "vkCmdDecompressMemoryIndirectCountNV",
+  "vkCmdDecompressMemoryNV",
+  "vkCmdDispatch",
+  "vkCmdDispatchBase",
+  "vkCmdDispatchBaseKHR",
+  "vkCmdDispatchDataGraphARM",
+  "vkCmdDispatchGraphAMDX",
+  "vkCmdDispatchGraphIndirectAMDX",
+  "vkCmdDispatchGraphIndirectCountAMDX",
+  "vkCmdDispatchIndirect",
+  "vkCmdDispatchTileQCOM",
+  "vkCmdDraw",
+  "vkCmdDrawClusterHUAWEI",
+  "vkCmdDrawClusterIndirectHUAWEI",
+  "vkCmdDrawIndexed",
+  "vkCmdDrawIndexedIndirect",
+  "vkCmdDrawIndexedIndirectCount",
+  "vkCmdDrawIndexedIndirectCountAMD",
+  "vkCmdDrawIndexedIndirectCountKHR",
+  "vkCmdDrawIndirect",
+  "vkCmdDrawIndirectByteCountEXT",
+  "vkCmdDrawIndirectCount",
+  "vkCmdDrawIndirectCountAMD",
+  "vkCmdDrawIndirectCountKHR",
+  "vkCmdDrawMeshTasksEXT",
+  "vkCmdDrawMeshTasksIndirectCountEXT",
+  "vkCmdDrawMeshTasksIndirectCountNV",
+  "vkCmdDrawMeshTasksIndirectEXT",
+  "vkCmdDrawMeshTasksIndirectNV",
+  "vkCmdDrawMeshTasksNV",
+  "vkCmdDrawMultiEXT",
+  "vkCmdDrawMultiIndexedEXT",
+  "vkCmdEncodeVideoKHR",
+  "vkCmdEndConditionalRenderingEXT",
+  "vkCmdEndDebugUtilsLabelEXT",
+  "vkCmdEndPerTileExecutionQCOM",
+  "vkCmdEndQuery",
+  "vkCmdEndQueryIndexedEXT",
+  "vkCmdEndRenderPass",
+  "vkCmdEndRenderPass2",
+  "vkCmdEndRenderPass2KHR",
+  "vkCmdEndRendering",
+  "vkCmdEndRendering2EXT",
+  "vkCmdEndRendering2KHR",
+  "vkCmdEndRenderingKHR",
+  "vkCmdEndTransformFeedbackEXT",
+  "vkCmdEndVideoCodingKHR",
+  "vkCmdExecuteCommands",
+  "vkCmdExecuteGeneratedCommandsEXT",
+  "vkCmdExecuteGeneratedCommandsNV",
+  "vkCmdFillBuffer",
+  "vkCmdInitializeGraphScratchMemoryAMDX",
+  "vkCmdInsertDebugUtilsLabelEXT",
+  "vkCmdNextSubpass",
+  "vkCmdNextSubpass2",
+  "vkCmdNextSubpass2KHR",
+  "vkCmdOpticalFlowExecuteNV",
+  "vkCmdPipelineBarrier",
+  "vkCmdPipelineBarrier2",
+  "vkCmdPipelineBarrier2KHR",
+  "vkCmdPreprocessGeneratedCommandsEXT",
+  "vkCmdPreprocessGeneratedCommandsNV",
+  "vkCmdPushConstants",
+  "vkCmdPushConstants2",
+  "vkCmdPushConstants2KHR",
+  "vkCmdPushDataEXT",
+  "vkCmdPushDescriptorSet",
+  "vkCmdPushDescriptorSet2",
+  "vkCmdPushDescriptorSet2KHR",
+  "vkCmdPushDescriptorSetKHR",
+  "vkCmdPushDescriptorSetWithTemplate",
+  "vkCmdPushDescriptorSetWithTemplate2",
+  "vkCmdPushDescriptorSetWithTemplate2KHR",
+  "vkCmdPushDescriptorSetWithTemplateKHR",
+  "vkCmdRefreshObjectsKHR",
+  "vkCmdResetEvent",
+  "vkCmdResetEvent2",
+  "vkCmdResetEvent2KHR",
+  "vkCmdResetQueryPool",
+  "vkCmdResolveImage",
+  "vkCmdResolveImage2",
+  "vkCmdResolveImage2KHR",
+  "vkCmdSetAlphaToCoverageEnableEXT",
+  "vkCmdSetAlphaToOneEnableEXT",
+  "vkCmdSetAttachmentFeedbackLoopEnableEXT",
+  "vkCmdSetBlendConstants",
+  "vkCmdSetCheckpointNV",
+  "vkCmdSetCoarseSampleOrderNV",
+  "vkCmdSetColorBlendAdvancedEXT",
+  "vkCmdSetColorBlendEnableEXT",
+  "vkCmdSetColorBlendEquationEXT",
+  "vkCmdSetColorWriteEnableEXT",
+  "vkCmdSetColorWriteMaskEXT",
+  "vkCmdSetComputeOccupancyPriorityNV",
+  "vkCmdSetConservativeRasterizationModeEXT",
+  "vkCmdSetCoverageModulationModeNV",
+  "vkCmdSetCoverageModulationTableEnableNV",
+  "vkCmdSetCoverageModulationTableNV",
+  "vkCmdSetCoverageReductionModeNV",
+  "vkCmdSetCoverageToColorEnableNV",
+  "vkCmdSetCoverageToColorLocationNV",
+  "vkCmdSetCullMode",
+  "vkCmdSetCullModeEXT",
+  "vkCmdSetDepthBias",
+  "vkCmdSetDepthBias2EXT",
+  "vkCmdSetDepthBiasEnable",
+  "vkCmdSetDepthBiasEnableEXT",
+  "vkCmdSetDepthBounds",
+  "vkCmdSetDepthBoundsTestEnable",
+  "vkCmdSetDepthBoundsTestEnableEXT",
+  "vkCmdSetDepthClampEnableEXT",
+  "vkCmdSetDepthClampRangeEXT",
+  "vkCmdSetDepthClipEnableEXT",
+  "vkCmdSetDepthClipNegativeOneToOneEXT",
+  "vkCmdSetDepthCompareOp",
+  "vkCmdSetDepthCompareOpEXT",
+  "vkCmdSetDepthTestEnable",
+  "vkCmdSetDepthTestEnableEXT",
+  "vkCmdSetDepthWriteEnable",
+  "vkCmdSetDepthWriteEnableEXT",
+  "vkCmdSetDescriptorBufferOffsets2EXT",
+  "vkCmdSetDescriptorBufferOffsetsEXT",
+  "vkCmdSetDeviceMask",
+  "vkCmdSetDeviceMaskKHR",
+  "vkCmdSetDiscardRectangleEXT",
+  "vkCmdSetDiscardRectangleEnableEXT",
+  "vkCmdSetDiscardRectangleModeEXT",
+  "vkCmdSetEvent",
+  "vkCmdSetEvent2",
+  "vkCmdSetEvent2KHR",
+  "vkCmdSetExclusiveScissorEnableNV",
+  "vkCmdSetExclusiveScissorNV",
+  "vkCmdSetExtraPrimitiveOverestimationSizeEXT",
+  "vkCmdSetFragmentShadingRateEnumNV",
+  "vkCmdSetFragmentShadingRateKHR",
+  "vkCmdSetFrontFace",
+  "vkCmdSetFrontFaceEXT",
+  "vkCmdSetLineRasterizationModeEXT",
+  "vkCmdSetLineStipple",
+  "vkCmdSetLineStippleEXT",
+  "vkCmdSetLineStippleEnableEXT",
+  "vkCmdSetLineStippleKHR",
+  "vkCmdSetLineWidth",
+  "vkCmdSetLogicOpEXT",
+  "vkCmdSetLogicOpEnableEXT",
+  "vkCmdSetPatchControlPointsEXT",
+  "vkCmdSetPerformanceMarkerINTEL",
+  "vkCmdSetPerformanceOverrideINTEL",
+  "vkCmdSetPerformanceStreamMarkerINTEL",
+  "vkCmdSetPolygonModeEXT",
+  "vkCmdSetPrimitiveRestartEnable",
+  "vkCmdSetPrimitiveRestartEnableEXT",
+  "vkCmdSetPrimitiveTopology",
+  "vkCmdSetPrimitiveTopologyEXT",
+  "vkCmdSetProvokingVertexModeEXT",
+  "vkCmdSetRasterizationSamplesEXT",
+  "vkCmdSetRasterizationStreamEXT",
+  "vkCmdSetRasterizerDiscardEnable",
+  "vkCmdSetRasterizerDiscardEnableEXT",
+  "vkCmdSetRayTracingPipelineStackSizeKHR",
+  "vkCmdSetRenderingAttachmentLocations",
+  "vkCmdSetRenderingAttachmentLocationsKHR",
+  "vkCmdSetRenderingInputAttachmentIndices",
+  "vkCmdSetRenderingInputAttachmentIndicesKHR",
+  "vkCmdSetRepresentativeFragmentTestEnableNV",
+  "vkCmdSetSampleLocationsEXT",
+  "vkCmdSetSampleLocationsEnableEXT",
+  "vkCmdSetSampleMaskEXT",
+  "vkCmdSetScissor",
+  "vkCmdSetScissorWithCount",
+  "vkCmdSetScissorWithCountEXT",
+  "vkCmdSetShadingRateImageEnableNV",
+  "vkCmdSetStencilCompareMask",
+  "vkCmdSetStencilOp",
+  "vkCmdSetStencilOpEXT",
+  "vkCmdSetStencilReference",
+  "vkCmdSetStencilTestEnable",
+  "vkCmdSetStencilTestEnableEXT",
+  "vkCmdSetStencilWriteMask",
+  "vkCmdSetTessellationDomainOriginEXT",
+  "vkCmdSetVertexInputEXT",
+  "vkCmdSetViewport",
+  "vkCmdSetViewportShadingRatePaletteNV",
+  "vkCmdSetViewportSwizzleNV",
+  "vkCmdSetViewportWScalingEnableNV",
+  "vkCmdSetViewportWScalingNV",
+  "vkCmdSetViewportWithCount",
+  "vkCmdSetViewportWithCountEXT",
+  "vkCmdSubpassShadingHUAWEI",
+  "vkCmdTraceRaysIndirect2KHR",
+  "vkCmdTraceRaysIndirectKHR",
+  "vkCmdTraceRaysKHR",
+  "vkCmdTraceRaysNV",
+  "vkCmdUpdateBuffer",
+  "vkCmdUpdatePipelineIndirectBufferNV",
+  "vkCmdWaitEvents",
+  "vkCmdWaitEvents2",
+  "vkCmdWaitEvents2KHR",
+  "vkCmdWriteAccelerationStructuresPropertiesKHR",
+  "vkCmdWriteAccelerationStructuresPropertiesNV",
+  "vkCmdWriteBufferMarker2AMD",
+  "vkCmdWriteBufferMarkerAMD",
+  "vkCmdWriteMicromapsPropertiesEXT",
+  "vkCmdWriteTimestamp",
+  "vkCmdWriteTimestamp2",
+  "vkCmdWriteTimestamp2KHR",
+  "vkCompileDeferredNV",
+  "vkConvertCooperativeVectorMatrixNV",
+  "vkCopyAccelerationStructureKHR",
+  "vkCopyAccelerationStructureToMemoryKHR",
+  "vkCopyImageToImage",
+  "vkCopyImageToImageEXT",
+  "vkCopyImageToMemory",
+  "vkCopyImageToMemoryEXT",
+  "vkCopyMemoryToAccelerationStructureKHR",
+  "vkCopyMemoryToImage",
+  "vkCopyMemoryToImageEXT",
+  "vkCopyMemoryToMicromapEXT",
+  "vkCopyMicromapEXT",
+  "vkCopyMicromapToMemoryEXT",
+  "vkCreateAccelerationStructureKHR",
+  "vkCreateAccelerationStructureNV",
+  "vkCreateAndroidSurfaceKHR",
+  "vkCreateBuffer",
+  "vkCreateBufferCollectionFUCHSIA",
+  "vkCreateBufferView",
+  "vkCreateCommandPool",
+  "vkCreateComputePipelines",
+  "vkCreateCuFunctionNVX",
+  "vkCreateCuModuleNVX",
+  "vkCreateCudaFunctionNV",
+  "vkCreateCudaModuleNV",
+  "vkCreateDataGraphPipelineSessionARM",
+  "vkCreateDataGraphPipelinesARM",
+  "vkCreateDebugReportCallbackEXT",
+  "vkCreateDebugUtilsMessengerEXT",
+  "vkCreateDeferredOperationKHR",
+  "vkCreateDescriptorPool",
+  "vkCreateDescriptorSetLayout",
+  "vkCreateDescriptorUpdateTemplate",
+  "vkCreateDescriptorUpdateTemplateKHR",
+  "vkCreateDevice",
+  "vkCreateDirectFBSurfaceEXT",
+  "vkCreateDisplayModeKHR",
+  "vkCreateDisplayPlaneSurfaceKHR",
+  "vkCreateEvent",
+  "vkCreateExecutionGraphPipelinesAMDX",
+  "vkCreateExternalComputeQueueNV",
+  "vkCreateFence",
+  "vkCreateFramebuffer",
+  "vkCreateGraphicsPipelines",
+  "vkCreateHeadlessSurfaceEXT",
+  "vkCreateIOSSurfaceMVK",
+  "vkCreateImage",
+  "vkCreateImagePipeSurfaceFUCHSIA",
+  "vkCreateImageView",
+  "vkCreateIndirectCommandsLayoutEXT",
+  "vkCreateIndirectCommandsLayoutNV",
+  "vkCreateIndirectExecutionSetEXT",
+  "vkCreateInstance",
+  "vkCreateMacOSSurfaceMVK",
+  "vkCreateMetalSurfaceEXT",
+  "vkCreateMicromapEXT",
+  "vkCreateOpticalFlowSessionNV",
+  "vkCreatePipelineBinariesKHR",
+  "vkCreatePipelineCache",
+  "vkCreatePipelineLayout",
+  "vkCreatePrivateDataSlot",
+  "vkCreatePrivateDataSlotEXT",
+  "vkCreateQueryPool",
+  "vkCreateRayTracingPipelinesKHR",
+  "vkCreateRayTracingPipelinesNV",
+  "vkCreateRenderPass",
+  "vkCreateRenderPass2",
+  "vkCreateRenderPass2KHR",
+  "vkCreateSampler",
+  "vkCreateSamplerYcbcrConversion",
+  "vkCreateSamplerYcbcrConversionKHR",
+  "vkCreateScreenSurfaceQNX",
+  "vkCreateSemaphore",
+  "vkCreateSemaphoreSciSyncPoolNV",
+  "vkCreateShaderModule",
+  "vkCreateShadersEXT",
+  "vkCreateSharedSwapchainsKHR",
+  "vkCreateStreamDescriptorSurfaceGGP",
+  "vkCreateSurfaceOHOS",
+  "vkCreateSwapchainKHR",
+  "vkCreateTensorARM",
+  "vkCreateTensorViewARM",
+  "vkCreateValidationCacheEXT",
+  "vkCreateViSurfaceNN",
+  "vkCreateVideoSessionKHR",
+  "vkCreateVideoSessionParametersKHR",
+  "vkCreateWaylandSurfaceKHR",
+  "vkCreateWin32SurfaceKHR",
+  "vkCreateXcbSurfaceKHR",
+  "vkCreateXlibSurfaceKHR",
+  "vkDebugMarkerSetObjectNameEXT",
+  "vkDebugMarkerSetObjectTagEXT",
+  "vkDebugReportMessageEXT",
+  "vkDeferredOperationJoinKHR",
+  "vkDestroyAccelerationStructureKHR",
+  "vkDestroyAccelerationStructureNV",
+  "vkDestroyBuffer",
+  "vkDestroyBufferCollectionFUCHSIA",
+  "vkDestroyBufferView",
+  "vkDestroyCommandPool",
+  "vkDestroyCuFunctionNVX",
+  "vkDestroyCuModuleNVX",
+  "vkDestroyCudaFunctionNV",
+  "vkDestroyCudaModuleNV",
+  "vkDestroyDataGraphPipelineSessionARM",
+  "vkDestroyDebugReportCallbackEXT",
+  "vkDestroyDebugUtilsMessengerEXT",
+  "vkDestroyDeferredOperationKHR",
+  "vkDestroyDescriptorPool",
+  "vkDestroyDescriptorSetLayout",
+  "vkDestroyDescriptorUpdateTemplate",
+  "vkDestroyDescriptorUpdateTemplateKHR",
+  "vkDestroyDevice",
+  "vkDestroyEvent",
+  "vkDestroyExternalComputeQueueNV",
+  "vkDestroyFence",
+  "vkDestroyFramebuffer",
+  "vkDestroyImage",
+  "vkDestroyImageView",
+  "vkDestroyIndirectCommandsLayoutEXT",
+  "vkDestroyIndirectCommandsLayoutNV",
+  "vkDestroyIndirectExecutionSetEXT",
+  "vkDestroyInstance",
+  "vkDestroyMicromapEXT",
+  "vkDestroyOpticalFlowSessionNV",
+  "vkDestroyPipeline",
+  "vkDestroyPipelineBinaryKHR",
+  "vkDestroyPipelineCache",
+  "vkDestroyPipelineLayout",
+  "vkDestroyPrivateDataSlot",
+  "vkDestroyPrivateDataSlotEXT",
+  "vkDestroyQueryPool",
+  "vkDestroyRenderPass",
+  "vkDestroySampler",
+  "vkDestroySamplerYcbcrConversion",
+  "vkDestroySamplerYcbcrConversionKHR",
+  "vkDestroySemaphore",
+  "vkDestroySemaphoreSciSyncPoolNV",
+  "vkDestroyShaderEXT",
+  "vkDestroyShaderModule",
+  "vkDestroySurfaceKHR",
+  "vkDestroySwapchainKHR",
+  "vkDestroyTensorARM",
+  "vkDestroyTensorViewARM",
+  "vkDestroyValidationCacheEXT",
+  "vkDestroyVideoSessionKHR",
+  "vkDestroyVideoSessionParametersKHR",
+  "vkDeviceWaitIdle",
+  "vkDisplayPowerControlEXT",
+  "vkEndCommandBuffer",
+  "vkEnumerateDeviceExtensionProperties",
+  "vkEnumerateDeviceLayerProperties",
+  "vkEnumerateInstanceExtensionProperties",
+  "vkEnumerateInstanceLayerProperties",
+  "vkEnumerateInstanceVersion",
+  "vkEnumeratePhysicalDeviceGroups",
+  "vkEnumeratePhysicalDeviceGroupsKHR",
+  "vkEnumeratePhysicalDeviceQueueFamilyPerformanceCountersByRegionARM",
+  "vkEnumeratePhysicalDeviceQueueFamilyPerformanceQueryCountersKHR",
+  "vkEnumeratePhysicalDevices",
+  "vkExportMetalObjectsEXT",
+  "vkFlushMappedMemoryRanges",
+  "vkFreeCommandBuffers",
+  "vkFreeDescriptorSets",
+  "vkFreeMemory",
+  "vkGetAccelerationStructureBuildSizesKHR",
+  "vkGetAccelerationStructureDeviceAddressKHR",
+  "vkGetAccelerationStructureHandleNV",
+  "vkGetAccelerationStructureMemoryRequirementsNV",
+  "vkGetAccelerationStructureOpaqueCaptureDescriptorDataEXT",
+  "vkGetAndroidHardwareBufferPropertiesANDROID",
+  "vkGetBufferCollectionPropertiesFUCHSIA",
+  "vkGetBufferDeviceAddress",
+  "vkGetBufferDeviceAddressEXT",
+  "vkGetBufferDeviceAddressKHR",
+  "vkGetBufferMemoryRequirements",
+  "vkGetBufferMemoryRequirements2",
+  "vkGetBufferMemoryRequirements2KHR",
+  "vkGetBufferOpaqueCaptureAddress",
+  "vkGetBufferOpaqueCaptureAddressKHR",
+  "vkGetBufferOpaqueCaptureDescriptorDataEXT",
+  "vkGetCalibratedTimestampsEXT",
+  "vkGetCalibratedTimestampsKHR",
+  "vkGetClusterAccelerationStructureBuildSizesNV",
+  "vkGetCommandPoolMemoryConsumption",
+  "vkGetCudaModuleCacheNV",
+  "vkGetDataGraphPipelineAvailablePropertiesARM",
+  "vkGetDataGraphPipelinePropertiesARM",
+  "vkGetDataGraphPipelineSessionBindPointRequirementsARM",
+  "vkGetDataGraphPipelineSessionMemoryRequirementsARM",
+  "vkGetDeferredOperationMaxConcurrencyKHR",
+  "vkGetDeferredOperationResultKHR",
+  "vkGetDescriptorEXT",
+  "vkGetDescriptorSetHostMappingVALVE",
+  "vkGetDescriptorSetLayoutBindingOffsetEXT",
+  "vkGetDescriptorSetLayoutHostMappingInfoVALVE",
+  "vkGetDescriptorSetLayoutSizeEXT",
+  "vkGetDescriptorSetLayoutSupport",
+  "vkGetDescriptorSetLayoutSupportKHR",
+  "vkGetDeviceAccelerationStructureCompatibilityKHR",
+  "vkGetDeviceBufferMemoryRequirements",
+  "vkGetDeviceBufferMemoryRequirementsKHR",
+  "vkGetDeviceCombinedImageSamplerIndexNVX",
+  "vkGetDeviceFaultInfoEXT",
+  "vkGetDeviceGroupPeerMemoryFeatures",
+  "vkGetDeviceGroupPeerMemoryFeaturesKHR",
+  "vkGetDeviceGroupPresentCapabilitiesKHR",
+  "vkGetDeviceGroupSurfacePresentModes2EXT",
+  "vkGetDeviceGroupSurfacePresentModesKHR",
+  "vkGetDeviceImageMemoryRequirements",
+  "vkGetDeviceImageMemoryRequirementsKHR",
+  "vkGetDeviceImageSparseMemoryRequirements",
+  "vkGetDeviceImageSparseMemoryRequirementsKHR",
+  "vkGetDeviceImageSubresourceLayout",
+  "vkGetDeviceImageSubresourceLayoutKHR",
+  "vkGetDeviceMemoryCommitment",
+  "vkGetDeviceMemoryOpaqueCaptureAddress",
+  "vkGetDeviceMemoryOpaqueCaptureAddressKHR",
+  "vkGetDeviceMicromapCompatibilityEXT",
+  "vkGetDeviceProcAddr",
+  "vkGetDeviceQueue",
+  "vkGetDeviceQueue2",
+  "vkGetDeviceSubpassShadingMaxWorkgroupSizeHUAWEI",
+  "vkGetDeviceTensorMemoryRequirementsARM",
+  "vkGetDisplayModeProperties2KHR",
+  "vkGetDisplayModePropertiesKHR",
+  "vkGetDisplayPlaneCapabilities2KHR",
+  "vkGetDisplayPlaneCapabilitiesKHR",
+  "vkGetDisplayPlaneSupportedDisplaysKHR",
+  "vkGetDrmDisplayEXT",
+  "vkGetDynamicRenderingTilePropertiesQCOM",
+  "vkGetEncodedVideoSessionParametersKHR",
+  "vkGetEventStatus",
+  "vkGetExecutionGraphPipelineNodeIndexAMDX",
+  "vkGetExecutionGraphPipelineScratchSizeAMDX",
+  "vkGetExternalComputeQueueDataNV",
+  "vkGetFaultData",
+  "vkGetFenceFdKHR",
+  "vkGetFenceSciSyncFenceNV",
+  "vkGetFenceSciSyncObjNV",
+  "vkGetFenceStatus",
+  "vkGetFenceWin32HandleKHR",
+  "vkGetFramebufferTilePropertiesQCOM",
+  "vkGetGeneratedCommandsMemoryRequirementsEXT",
+  "vkGetGeneratedCommandsMemoryRequirementsNV",
+  "vkGetImageDrmFormatModifierPropertiesEXT",
+  "vkGetImageMemoryRequirements",
+  "vkGetImageMemoryRequirements2",
+  "vkGetImageMemoryRequirements2KHR",
+  "vkGetImageOpaqueCaptureDataEXT",
+  "vkGetImageOpaqueCaptureDescriptorDataEXT",
+  "vkGetImageSparseMemoryRequirements",
+  "vkGetImageSparseMemoryRequirements2",
+  "vkGetImageSparseMemoryRequirements2KHR",
+  "vkGetImageSubresourceLayout",
+  "vkGetImageSubresourceLayout2",
+  "vkGetImageSubresourceLayout2EXT",
+  "vkGetImageSubresourceLayout2KHR",
+  "vkGetImageViewAddressNVX",
+  "vkGetImageViewHandle64NVX",
+  "vkGetImageViewHandleNVX",
+  "vkGetImageViewOpaqueCaptureDescriptorDataEXT",
+  "vkGetInstanceProcAddr",
+  "vkGetLatencyTimingsNV",
+  "vkGetMemoryAndroidHardwareBufferANDROID",
+  "vkGetMemoryFdKHR",
+  "vkGetMemoryFdPropertiesKHR",
+  "vkGetMemoryHostPointerPropertiesEXT",
+  "vkGetMemoryMetalHandleEXT",
+  "vkGetMemoryMetalHandlePropertiesEXT",
+  "vkGetMemoryNativeBufferOHOS",
+  "vkGetMemoryRemoteAddressNV",
+  "vkGetMemorySciBufNV",
+  "vkGetMemoryWin32HandleKHR",
+  "vkGetMemoryWin32HandleNV",
+  "vkGetMemoryWin32HandlePropertiesKHR",
+  "vkGetMemoryZirconHandleFUCHSIA",
+  "vkGetMemoryZirconHandlePropertiesFUCHSIA",
+  "vkGetMicromapBuildSizesEXT",
+  "vkGetNativeBufferPropertiesOHOS",
+  "vkGetPartitionedAccelerationStructuresBuildSizesNV",
+  "vkGetPastPresentationTimingEXT",
+  "vkGetPastPresentationTimingGOOGLE",
+  "vkGetPerformanceParameterINTEL",
+  "vkGetPhysicalDeviceCalibrateableTimeDomainsEXT",
+  "vkGetPhysicalDeviceCalibrateableTimeDomainsKHR",
+  "vkGetPhysicalDeviceCooperativeMatrixFlexibleDimensionsPropertiesNV",
+  "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR",
+  "vkGetPhysicalDeviceCooperativeMatrixPropertiesNV",
+  "vkGetPhysicalDeviceCooperativeVectorPropertiesNV",
+  "vkGetPhysicalDeviceDescriptorSizeEXT",
+  "vkGetPhysicalDeviceDirectFBPresentationSupportEXT",
+  "vkGetPhysicalDeviceDisplayPlaneProperties2KHR",
+  "vkGetPhysicalDeviceDisplayPlanePropertiesKHR",
+  "vkGetPhysicalDeviceDisplayProperties2KHR",
+  "vkGetPhysicalDeviceDisplayPropertiesKHR",
+  "vkGetPhysicalDeviceExternalBufferProperties",
+  "vkGetPhysicalDeviceExternalBufferPropertiesKHR",
+  "vkGetPhysicalDeviceExternalFenceProperties",
+  "vkGetPhysicalDeviceExternalFencePropertiesKHR",
+  "vkGetPhysicalDeviceExternalImageFormatPropertiesNV",
+  "vkGetPhysicalDeviceExternalMemorySciBufPropertiesNV",
+  "vkGetPhysicalDeviceExternalSemaphoreProperties",
+  "vkGetPhysicalDeviceExternalSemaphorePropertiesKHR",
+  "vkGetPhysicalDeviceExternalTensorPropertiesARM",
+  "vkGetPhysicalDeviceFeatures",
+  "vkGetPhysicalDeviceFeatures2",
+  "vkGetPhysicalDeviceFeatures2KHR",
+  "vkGetPhysicalDeviceFormatProperties",
+  "vkGetPhysicalDeviceFormatProperties2",
+  "vkGetPhysicalDeviceFormatProperties2KHR",
+  "vkGetPhysicalDeviceFragmentShadingRatesKHR",
+  "vkGetPhysicalDeviceImageFormatProperties",
+  "vkGetPhysicalDeviceImageFormatProperties2",
+  "vkGetPhysicalDeviceImageFormatProperties2KHR",
+  "vkGetPhysicalDeviceMemoryProperties",
+  "vkGetPhysicalDeviceMemoryProperties2",
+  "vkGetPhysicalDeviceMemoryProperties2KHR",
+  "vkGetPhysicalDeviceMultisamplePropertiesEXT",
+  "vkGetPhysicalDeviceOpticalFlowImageFormatsNV",
+  "vkGetPhysicalDevicePresentRectanglesKHR",
+  "vkGetPhysicalDeviceProperties",
+  "vkGetPhysicalDeviceProperties2",
+  "vkGetPhysicalDeviceProperties2KHR",
+  "vkGetPhysicalDeviceQueueFamilyDataGraphProcessingEnginePropertiesARM",
+  "vkGetPhysicalDeviceQueueFamilyDataGraphPropertiesARM",
+  "vkGetPhysicalDeviceQueueFamilyPerformanceQueryPassesKHR",
+  "vkGetPhysicalDeviceQueueFamilyProperties",
+  "vkGetPhysicalDeviceQueueFamilyProperties2",
+  "vkGetPhysicalDeviceQueueFamilyProperties2KHR",
+  "vkGetPhysicalDeviceRefreshableObjectTypesKHR",
+  "vkGetPhysicalDeviceSciBufAttributesNV",
+  "vkGetPhysicalDeviceSciSyncAttributesNV",
+  "vkGetPhysicalDeviceScreenPresentationSupportQNX",
+  "vkGetPhysicalDeviceSparseImageFormatProperties",
+  "vkGetPhysicalDeviceSparseImageFormatProperties2",
+  "vkGetPhysicalDeviceSparseImageFormatProperties2KHR",
+  "vkGetPhysicalDeviceSupportedFramebufferMixedSamplesCombinationsNV",
+  "vkGetPhysicalDeviceSurfaceCapabilities2EXT",
+  "vkGetPhysicalDeviceSurfaceCapabilities2KHR",
+  "vkGetPhysicalDeviceSurfaceCapabilitiesKHR",
+  "vkGetPhysicalDeviceSurfaceFormats2KHR",
+  "vkGetPhysicalDeviceSurfaceFormatsKHR",
+  "vkGetPhysicalDeviceSurfacePresentModes2EXT",
+  "vkGetPhysicalDeviceSurfacePresentModesKHR",
+  "vkGetPhysicalDeviceSurfaceSupportKHR",
+  "vkGetPhysicalDeviceToolProperties",
+  "vkGetPhysicalDeviceToolPropertiesEXT",
+  "vkGetPhysicalDeviceVideoCapabilitiesKHR",
+  "vkGetPhysicalDeviceVideoEncodeQualityLevelPropertiesKHR",
+  "vkGetPhysicalDeviceVideoFormatPropertiesKHR",
+  "vkGetPhysicalDeviceWaylandPresentationSupportKHR",
+  "vkGetPhysicalDeviceWin32PresentationSupportKHR",
+  "vkGetPhysicalDeviceXcbPresentationSupportKHR",
+  "vkGetPhysicalDeviceXlibPresentationSupportKHR",
+  "vkGetPipelineBinaryDataKHR",
+  "vkGetPipelineCacheData",
+  "vkGetPipelineExecutableInternalRepresentationsKHR",
+  "vkGetPipelineExecutablePropertiesKHR",
+  "vkGetPipelineExecutableStatisticsKHR",
+  "vkGetPipelineIndirectDeviceAddressNV",
+  "vkGetPipelineIndirectMemoryRequirementsNV",
+  "vkGetPipelineKeyKHR",
+  "vkGetPipelinePropertiesEXT",
+  "vkGetPrivateData",
+  "vkGetPrivateDataEXT",
+  "vkGetQueryPoolResults",
+  "vkGetQueueCheckpointData2NV",
+  "vkGetQueueCheckpointDataNV",
+  "vkGetRandROutputDisplayEXT",
+  "vkGetRayTracingCaptureReplayShaderGroupHandlesKHR",
+  "vkGetRayTracingShaderGroupHandlesKHR",
+  "vkGetRayTracingShaderGroupHandlesNV",
+  "vkGetRayTracingShaderGroupStackSizeKHR",
+  "vkGetRefreshCycleDurationGOOGLE",
+  "vkGetRenderAreaGranularity",
+  "vkGetRenderingAreaGranularity",
+  "vkGetRenderingAreaGranularityKHR",
+  "vkGetSamplerOpaqueCaptureDescriptorDataEXT",
+  "vkGetScreenBufferPropertiesQNX",
+  "vkGetSemaphoreCounterValue",
+  "vkGetSemaphoreCounterValueKHR",
+  "vkGetSemaphoreFdKHR",
+  "vkGetSemaphoreSciSyncObjNV",
+  "vkGetSemaphoreWin32HandleKHR",
+  "vkGetSemaphoreZirconHandleFUCHSIA",
+  "vkGetShaderBinaryDataEXT",
+  "vkGetShaderInfoAMD",
+  "vkGetShaderModuleCreateInfoIdentifierEXT",
+  "vkGetShaderModuleIdentifierEXT",
+  "vkGetSwapchainCounterEXT",
+  "vkGetSwapchainGrallocUsage2ANDROID",
+  "vkGetSwapchainGrallocUsageANDROID",
+  "vkGetSwapchainGrallocUsageOHOS",
+  "vkGetSwapchainImagesKHR",
+  "vkGetSwapchainStatusKHR",
+  "vkGetSwapchainTimeDomainPropertiesEXT",
+  "vkGetSwapchainTimingPropertiesEXT",
+  "vkGetTensorMemoryRequirementsARM",
+  "vkGetTensorOpaqueCaptureDataARM",
+  "vkGetTensorOpaqueCaptureDescriptorDataARM",
+  "vkGetTensorViewOpaqueCaptureDescriptorDataARM",
+  "vkGetValidationCacheDataEXT",
+  "vkGetVideoSessionMemoryRequirementsKHR",
+  "vkGetWinrtDisplayNV",
+  "vkImportFenceFdKHR",
+  "vkImportFenceSciSyncFenceNV",
+  "vkImportFenceSciSyncObjNV",
+  "vkImportFenceWin32HandleKHR",
+  "vkImportSemaphoreFdKHR",
+  "vkImportSemaphoreSciSyncObjNV",
+  "vkImportSemaphoreWin32HandleKHR",
+  "vkImportSemaphoreZirconHandleFUCHSIA",
+  "vkInitializePerformanceApiINTEL",
+  "vkInvalidateMappedMemoryRanges",
+  "vkLatencySleepNV",
+  "vkMapMemory",
+  "vkMapMemory2",
+  "vkMapMemory2KHR",
+  "vkMergePipelineCaches",
+  "vkMergeValidationCachesEXT",
+  "vkQueueBeginDebugUtilsLabelEXT",
+  "vkQueueBindSparse",
+  "vkQueueEndDebugUtilsLabelEXT",
+  "vkQueueInsertDebugUtilsLabelEXT",
+  "vkQueueNotifyOutOfBandNV",
+  "vkQueuePresentKHR",
+  "vkQueueSetPerformanceConfigurationINTEL",
+  "vkQueueSignalReleaseImageANDROID",
+  "vkQueueSignalReleaseImageOHOS",
+  "vkQueueSubmit",
+  "vkQueueSubmit2",
+  "vkQueueSubmit2KHR",
+  "vkQueueWaitIdle",
+  "vkRegisterCustomBorderColorEXT",
+  "vkRegisterDeviceEventEXT",
+  "vkRegisterDisplayEventEXT",
+  "vkReleaseCapturedPipelineDataKHR",
+  "vkReleaseDisplayEXT",
+  "vkReleaseFullScreenExclusiveModeEXT",
+  "vkReleasePerformanceConfigurationINTEL",
+  "vkReleaseProfilingLockKHR",
+  "vkReleaseSwapchainImagesEXT",
+  "vkReleaseSwapchainImagesKHR",
+  "vkResetCommandBuffer",
+  "vkResetCommandPool",
+  "vkResetDescriptorPool",
+  "vkResetEvent",
+  "vkResetFences",
+  "vkResetQueryPool",
+  "vkResetQueryPoolEXT",
+  "vkSetBufferCollectionBufferConstraintsFUCHSIA",
+  "vkSetBufferCollectionImageConstraintsFUCHSIA",
+  "vkSetDebugUtilsObjectNameEXT",
+  "vkSetDebugUtilsObjectTagEXT",
+  "vkSetDeviceMemoryPriorityEXT",
+  "vkSetEvent",
+  "vkSetHdrMetadataEXT",
+  "vkSetLatencyMarkerNV",
+  "vkSetLatencySleepModeNV",
+  "vkSetLocalDimmingAMD",
+  "vkSetPrivateData",
+  "vkSetPrivateDataEXT",
+  "vkSetSwapchainPresentTimingQueueSizeEXT",
+  "vkSignalSemaphore",
+  "vkSignalSemaphoreKHR",
+  "vkSubmitDebugUtilsMessageEXT",
+  "vkTransitionImageLayout",
+  "vkTransitionImageLayoutEXT",
+  "vkTrimCommandPool",
+  "vkTrimCommandPoolKHR",
+  "vkUninitializePerformanceApiINTEL",
+  "vkUnmapMemory",
+  "vkUnmapMemory2",
+  "vkUnmapMemory2KHR",
+  "vkUnregisterCustomBorderColorEXT",
+  "vkUpdateDescriptorSetWithTemplate",
+  "vkUpdateDescriptorSetWithTemplateKHR",
+  "vkUpdateDescriptorSets",
+  "vkUpdateIndirectExecutionSetPipelineEXT",
+  "vkUpdateIndirectExecutionSetShaderEXT",
+  "vkUpdateVideoSessionParametersKHR",
+  "vkWaitForFences",
+  "vkWaitForPresent2KHR",
+  "vkWaitForPresentKHR",
+  "vkWaitSemaphores",
+  "vkWaitSemaphoresKHR",
+  "vkWriteAccelerationStructuresPropertiesKHR",
+  "vkWriteMicromapsPropertiesEXT",
+  "vkWriteResourceDescriptorsEXT",
+  "vkWriteSamplerDescriptorsEXT",
+};
+_Static_assert(sizeof lvk_names <= UINT16_MAX, "Vulkan name offsets");
+
 static const struct lvk_cmd lvk_cmds[] = {
-  { "vkAcquireDrmDisplayEXT", 0x0u, 3, -1, LVK_INSTANCE, LVK_RET_RESULT },
-  { "vkAcquireFullScreenExclusiveModeEXT", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkAcquireImageANDROID", 0x0u, 5, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkAcquireImageOHOS", 0x0u, 5, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkAcquireNextImage2KHR", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkAcquireNextImageKHR", 0x0u, 6, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkAcquirePerformanceConfigurationINTEL", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkAcquireProfilingLockKHR", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkAcquireWinrtDisplayNV", 0x0u, 2, -1, LVK_INSTANCE, LVK_RET_RESULT },
-  { "vkAcquireXlibDisplayEXT", 0x0u, 3, -1, LVK_INSTANCE, LVK_RET_RESULT },
-  { "vkAllocateCommandBuffers", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkAllocateDescriptorSets", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkAllocateMemory", 0x0u, 4, 2, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkAntiLagUpdateAMD", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkBeginCommandBuffer", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkBindAccelerationStructureMemoryNV", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkBindBufferMemory", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkBindBufferMemory2", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkBindBufferMemory2KHR", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkBindDataGraphPipelineSessionMemoryARM", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkBindImageMemory", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkBindImageMemory2", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkBindImageMemory2KHR", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkBindOpticalFlowSessionImageNV", 0x0u, 5, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkBindTensorMemoryARM", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkBindVideoSessionMemoryKHR", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkBuildAccelerationStructuresKHR", 0x0u, 5, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkBuildMicromapsEXT", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkCmdBeginConditionalRenderingEXT", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdBeginCustomResolveEXT", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdBeginDebugUtilsLabelEXT", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdBeginPerTileExecutionQCOM", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdBeginQuery", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdBeginQueryIndexedEXT", 0x0u, 5, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdBeginRenderPass", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdBeginRenderPass2", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdBeginRenderPass2KHR", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdBeginRendering", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdBeginRenderingKHR", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdBeginTransformFeedbackEXT", 0x0u, 5, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdBeginVideoCodingKHR", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdBindDescriptorBufferEmbeddedSamplers2EXT", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdBindDescriptorBufferEmbeddedSamplersEXT", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdBindDescriptorBuffersEXT", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdBindDescriptorSets", 0x0u, 8, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdBindDescriptorSets2", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdBindDescriptorSets2KHR", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdBindIndexBuffer", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdBindIndexBuffer2", 0x0u, 5, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdBindIndexBuffer2KHR", 0x0u, 5, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdBindInvocationMaskHUAWEI", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdBindPipeline", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdBindPipelineShaderGroupNV", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdBindResourceHeapEXT", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdBindSamplerHeapEXT", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdBindShadersEXT", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdBindShadingRateImageNV", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdBindTileMemoryQCOM", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdBindTransformFeedbackBuffersEXT", 0x0u, 6, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdBindVertexBuffers", 0x0u, 5, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdBindVertexBuffers2", 0x0u, 7, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdBindVertexBuffers2EXT", 0x0u, 7, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdBlitImage", 0x0u, 8, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdBlitImage2", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdBlitImage2KHR", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdBuildAccelerationStructureNV", 0x0u, 9, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdBuildAccelerationStructuresIndirectKHR", 0x0u, 6, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdBuildAccelerationStructuresKHR", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdBuildClusterAccelerationStructureIndirectNV", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdBuildMicromapsEXT", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdBuildPartitionedAccelerationStructuresNV", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdClearAttachments", 0x0u, 5, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdClearColorImage", 0x0u, 6, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdClearDepthStencilImage", 0x0u, 6, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdControlVideoCodingKHR", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdConvertCooperativeVectorMatrixNV", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdCopyAccelerationStructureKHR", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdCopyAccelerationStructureNV", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdCopyAccelerationStructureToMemoryKHR", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdCopyBuffer", 0x0u, 5, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdCopyBuffer2", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdCopyBuffer2KHR", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdCopyBufferToImage", 0x0u, 6, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdCopyBufferToImage2", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdCopyBufferToImage2KHR", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdCopyImage", 0x0u, 7, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdCopyImage2", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdCopyImage2KHR", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdCopyImageToBuffer", 0x0u, 6, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdCopyImageToBuffer2", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdCopyImageToBuffer2KHR", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdCopyMemoryIndirectKHR", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdCopyMemoryIndirectNV", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdCopyMemoryToAccelerationStructureKHR", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdCopyMemoryToImageIndirectKHR", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdCopyMemoryToImageIndirectNV", 0x0u, 7, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdCopyMemoryToMicromapEXT", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdCopyMicromapEXT", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdCopyMicromapToMemoryEXT", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdCopyQueryPoolResults", 0x0u, 8, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdCopyTensorARM", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdCuLaunchKernelNVX", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdCudaLaunchKernelNV", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdDebugMarkerBeginEXT", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdDebugMarkerEndEXT", 0x0u, 1, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdDebugMarkerInsertEXT", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdDecodeVideoKHR", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdDecompressMemoryEXT", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdDecompressMemoryIndirectCountEXT", 0x0u, 6, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdDecompressMemoryIndirectCountNV", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdDecompressMemoryNV", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdDispatch", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdDispatchBase", 0x0u, 7, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdDispatchBaseKHR", 0x0u, 7, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdDispatchDataGraphARM", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdDispatchGraphAMDX", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdDispatchGraphIndirectAMDX", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdDispatchGraphIndirectCountAMDX", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdDispatchIndirect", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdDispatchTileQCOM", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdDraw", 0x0u, 5, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdDrawClusterHUAWEI", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdDrawClusterIndirectHUAWEI", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdDrawIndexed", 0x0u, 6, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdDrawIndexedIndirect", 0x0u, 5, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdDrawIndexedIndirectCount", 0x0u, 7, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdDrawIndexedIndirectCountAMD", 0x0u, 7, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdDrawIndexedIndirectCountKHR", 0x0u, 7, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdDrawIndirect", 0x0u, 5, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdDrawIndirectByteCountEXT", 0x0u, 7, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdDrawIndirectCount", 0x0u, 7, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdDrawIndirectCountAMD", 0x0u, 7, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdDrawIndirectCountKHR", 0x0u, 7, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdDrawMeshTasksEXT", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdDrawMeshTasksIndirectCountEXT", 0x0u, 7, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdDrawMeshTasksIndirectCountNV", 0x0u, 7, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdDrawMeshTasksIndirectEXT", 0x0u, 5, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdDrawMeshTasksIndirectNV", 0x0u, 5, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdDrawMeshTasksNV", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdDrawMultiEXT", 0x0u, 6, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdDrawMultiIndexedEXT", 0x0u, 7, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdEncodeVideoKHR", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdEndConditionalRenderingEXT", 0x0u, 1, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdEndDebugUtilsLabelEXT", 0x0u, 1, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdEndPerTileExecutionQCOM", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdEndQuery", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdEndQueryIndexedEXT", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdEndRenderPass", 0x0u, 1, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdEndRenderPass2", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdEndRenderPass2KHR", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdEndRendering", 0x0u, 1, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdEndRendering2EXT", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdEndRendering2KHR", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdEndRenderingKHR", 0x0u, 1, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdEndTransformFeedbackEXT", 0x0u, 5, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdEndVideoCodingKHR", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdExecuteCommands", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdExecuteGeneratedCommandsEXT", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdExecuteGeneratedCommandsNV", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdFillBuffer", 0x0u, 5, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdInitializeGraphScratchMemoryAMDX", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdInsertDebugUtilsLabelEXT", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdNextSubpass", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdNextSubpass2", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdNextSubpass2KHR", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdOpticalFlowExecuteNV", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdPipelineBarrier", 0x0u, 10, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdPipelineBarrier2", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdPipelineBarrier2KHR", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdPreprocessGeneratedCommandsEXT", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdPreprocessGeneratedCommandsNV", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdPushConstants", 0x0u, 6, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdPushConstants2", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdPushConstants2KHR", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdPushDataEXT", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdPushDescriptorSet", 0x0u, 6, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdPushDescriptorSet2", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdPushDescriptorSet2KHR", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdPushDescriptorSetKHR", 0x0u, 6, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdPushDescriptorSetWithTemplate", 0x0u, 5, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdPushDescriptorSetWithTemplate2", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdPushDescriptorSetWithTemplate2KHR", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdPushDescriptorSetWithTemplateKHR", 0x0u, 5, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdRefreshObjectsKHR", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdResetEvent", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdResetEvent2", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdResetEvent2KHR", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdResetQueryPool", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdResolveImage", 0x0u, 7, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdResolveImage2", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdResolveImage2KHR", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetAlphaToCoverageEnableEXT", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetAlphaToOneEnableEXT", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetAttachmentFeedbackLoopEnableEXT", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetBlendConstants", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetCheckpointNV", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetCoarseSampleOrderNV", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetColorBlendAdvancedEXT", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetColorBlendEnableEXT", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetColorBlendEquationEXT", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetColorWriteEnableEXT", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetColorWriteMaskEXT", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetComputeOccupancyPriorityNV", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetConservativeRasterizationModeEXT", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetCoverageModulationModeNV", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetCoverageModulationTableEnableNV", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetCoverageModulationTableNV", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetCoverageReductionModeNV", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetCoverageToColorEnableNV", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetCoverageToColorLocationNV", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetCullMode", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetCullModeEXT", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetDepthBias", 0xeu, 4, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetDepthBias2EXT", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetDepthBiasEnable", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetDepthBiasEnableEXT", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetDepthBounds", 0x6u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetDepthBoundsTestEnable", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetDepthBoundsTestEnableEXT", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetDepthClampEnableEXT", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetDepthClampRangeEXT", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetDepthClipEnableEXT", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetDepthClipNegativeOneToOneEXT", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetDepthCompareOp", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetDepthCompareOpEXT", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetDepthTestEnable", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetDepthTestEnableEXT", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetDepthWriteEnable", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetDepthWriteEnableEXT", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetDescriptorBufferOffsets2EXT", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetDescriptorBufferOffsetsEXT", 0x0u, 7, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetDeviceMask", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetDeviceMaskKHR", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetDiscardRectangleEXT", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetDiscardRectangleEnableEXT", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetDiscardRectangleModeEXT", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetEvent", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetEvent2", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetEvent2KHR", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetExclusiveScissorEnableNV", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetExclusiveScissorNV", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetExtraPrimitiveOverestimationSizeEXT", 0x2u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetFragmentShadingRateEnumNV", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetFragmentShadingRateKHR", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetFrontFace", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetFrontFaceEXT", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetLineRasterizationModeEXT", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetLineStipple", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetLineStippleEXT", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetLineStippleEnableEXT", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetLineStippleKHR", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetLineWidth", 0x2u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetLogicOpEXT", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetLogicOpEnableEXT", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetPatchControlPointsEXT", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetPerformanceMarkerINTEL", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkCmdSetPerformanceOverrideINTEL", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkCmdSetPerformanceStreamMarkerINTEL", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkCmdSetPolygonModeEXT", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetPrimitiveRestartEnable", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetPrimitiveRestartEnableEXT", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetPrimitiveTopology", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetPrimitiveTopologyEXT", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetProvokingVertexModeEXT", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetRasterizationSamplesEXT", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetRasterizationStreamEXT", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetRasterizerDiscardEnable", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetRasterizerDiscardEnableEXT", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetRayTracingPipelineStackSizeKHR", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetRenderingAttachmentLocations", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetRenderingAttachmentLocationsKHR", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetRenderingInputAttachmentIndices", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetRenderingInputAttachmentIndicesKHR", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetRepresentativeFragmentTestEnableNV", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetSampleLocationsEXT", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetSampleLocationsEnableEXT", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetSampleMaskEXT", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetScissor", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetScissorWithCount", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetScissorWithCountEXT", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetShadingRateImageEnableNV", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetStencilCompareMask", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetStencilOp", 0x0u, 6, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetStencilOpEXT", 0x0u, 6, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetStencilReference", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetStencilTestEnable", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetStencilTestEnableEXT", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetStencilWriteMask", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetTessellationDomainOriginEXT", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetVertexInputEXT", 0x0u, 5, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetViewport", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetViewportShadingRatePaletteNV", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetViewportSwizzleNV", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetViewportWScalingEnableNV", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetViewportWScalingNV", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetViewportWithCount", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSetViewportWithCountEXT", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdSubpassShadingHUAWEI", 0x0u, 1, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdTraceRaysIndirect2KHR", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdTraceRaysIndirectKHR", 0x0u, 6, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdTraceRaysKHR", 0x0u, 8, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdTraceRaysNV", 0x0u, 15, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdUpdateBuffer", 0x0u, 5, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdUpdatePipelineIndirectBufferNV", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdWaitEvents", 0x0u, 11, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdWaitEvents2", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdWaitEvents2KHR", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdWriteAccelerationStructuresPropertiesKHR", 0x0u, 6, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdWriteAccelerationStructuresPropertiesNV", 0x0u, 6, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdWriteBufferMarker2AMD", 0x0u, 5, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdWriteBufferMarkerAMD", 0x0u, 5, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdWriteMicromapsPropertiesEXT", 0x0u, 6, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdWriteTimestamp", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdWriteTimestamp2", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCmdWriteTimestamp2KHR", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkCompileDeferredNV", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkConvertCooperativeVectorMatrixNV", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkCopyAccelerationStructureKHR", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkCopyAccelerationStructureToMemoryKHR", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkCopyImageToImage", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkCopyImageToImageEXT", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkCopyImageToMemory", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkCopyImageToMemoryEXT", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkCopyMemoryToAccelerationStructureKHR", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkCopyMemoryToImage", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkCopyMemoryToImageEXT", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkCopyMemoryToMicromapEXT", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkCopyMicromapEXT", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkCopyMicromapToMemoryEXT", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkCreateAccelerationStructureKHR", 0x0u, 4, 2, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkCreateAccelerationStructureNV", 0x0u, 4, 2, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkCreateAndroidSurfaceKHR", 0x0u, 4, 2, LVK_INSTANCE, LVK_RET_RESULT },
-  { "vkCreateBuffer", 0x0u, 4, 2, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkCreateBufferCollectionFUCHSIA", 0x0u, 4, 2, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkCreateBufferView", 0x0u, 4, 2, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkCreateCommandPool", 0x0u, 4, 2, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkCreateComputePipelines", 0x0u, 6, 4, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkCreateCuFunctionNVX", 0x0u, 4, 2, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkCreateCuModuleNVX", 0x0u, 4, 2, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkCreateCudaFunctionNV", 0x0u, 4, 2, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkCreateCudaModuleNV", 0x0u, 4, 2, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkCreateDataGraphPipelineSessionARM", 0x0u, 4, 2, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkCreateDataGraphPipelinesARM", 0x0u, 7, 5, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkCreateDebugReportCallbackEXT", 0x0u, 4, 2, LVK_INSTANCE, LVK_RET_RESULT },
-  { "vkCreateDebugUtilsMessengerEXT", 0x0u, 4, 2, LVK_INSTANCE, LVK_RET_RESULT },
-  { "vkCreateDeferredOperationKHR", 0x0u, 3, 1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkCreateDescriptorPool", 0x0u, 4, 2, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkCreateDescriptorSetLayout", 0x0u, 4, 2, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkCreateDescriptorUpdateTemplate", 0x0u, 4, 2, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkCreateDescriptorUpdateTemplateKHR", 0x0u, 4, 2, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkCreateDevice", 0x0u, 4, 2, LVK_INSTANCE, LVK_RET_RESULT },
-  { "vkCreateDirectFBSurfaceEXT", 0x0u, 4, 2, LVK_INSTANCE, LVK_RET_RESULT },
-  { "vkCreateDisplayModeKHR", 0x0u, 5, 3, LVK_INSTANCE, LVK_RET_RESULT },
-  { "vkCreateDisplayPlaneSurfaceKHR", 0x0u, 4, 2, LVK_INSTANCE, LVK_RET_RESULT },
-  { "vkCreateEvent", 0x0u, 4, 2, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkCreateExecutionGraphPipelinesAMDX", 0x0u, 6, 4, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkCreateExternalComputeQueueNV", 0x0u, 4, 2, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkCreateFence", 0x0u, 4, 2, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkCreateFramebuffer", 0x0u, 4, 2, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkCreateGraphicsPipelines", 0x0u, 6, 4, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkCreateHeadlessSurfaceEXT", 0x0u, 4, 2, LVK_INSTANCE, LVK_RET_RESULT },
-  { "vkCreateIOSSurfaceMVK", 0x0u, 4, 2, LVK_INSTANCE, LVK_RET_RESULT },
-  { "vkCreateImage", 0x0u, 4, 2, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkCreateImagePipeSurfaceFUCHSIA", 0x0u, 4, 2, LVK_INSTANCE, LVK_RET_RESULT },
-  { "vkCreateImageView", 0x0u, 4, 2, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkCreateIndirectCommandsLayoutEXT", 0x0u, 4, 2, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkCreateIndirectCommandsLayoutNV", 0x0u, 4, 2, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkCreateIndirectExecutionSetEXT", 0x0u, 4, 2, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkCreateInstance", 0x0u, 3, 1, LVK_GLOBAL, LVK_RET_RESULT },
-  { "vkCreateMacOSSurfaceMVK", 0x0u, 4, 2, LVK_INSTANCE, LVK_RET_RESULT },
-  { "vkCreateMetalSurfaceEXT", 0x0u, 4, 2, LVK_INSTANCE, LVK_RET_RESULT },
-  { "vkCreateMicromapEXT", 0x0u, 4, 2, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkCreateOpticalFlowSessionNV", 0x0u, 4, 2, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkCreatePipelineBinariesKHR", 0x0u, 4, 2, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkCreatePipelineCache", 0x0u, 4, 2, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkCreatePipelineLayout", 0x0u, 4, 2, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkCreatePrivateDataSlot", 0x0u, 4, 2, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkCreatePrivateDataSlotEXT", 0x0u, 4, 2, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkCreateQueryPool", 0x0u, 4, 2, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkCreateRayTracingPipelinesKHR", 0x0u, 7, 5, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkCreateRayTracingPipelinesNV", 0x0u, 6, 4, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkCreateRenderPass", 0x0u, 4, 2, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkCreateRenderPass2", 0x0u, 4, 2, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkCreateRenderPass2KHR", 0x0u, 4, 2, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkCreateSampler", 0x0u, 4, 2, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkCreateSamplerYcbcrConversion", 0x0u, 4, 2, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkCreateSamplerYcbcrConversionKHR", 0x0u, 4, 2, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkCreateScreenSurfaceQNX", 0x0u, 4, 2, LVK_INSTANCE, LVK_RET_RESULT },
-  { "vkCreateSemaphore", 0x0u, 4, 2, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkCreateSemaphoreSciSyncPoolNV", 0x0u, 4, 2, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkCreateShaderModule", 0x0u, 4, 2, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkCreateShadersEXT", 0x0u, 5, 3, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkCreateSharedSwapchainsKHR", 0x0u, 5, 3, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkCreateStreamDescriptorSurfaceGGP", 0x0u, 4, 2, LVK_INSTANCE, LVK_RET_RESULT },
-  { "vkCreateSurfaceOHOS", 0x0u, 4, 2, LVK_INSTANCE, LVK_RET_RESULT },
-  { "vkCreateSwapchainKHR", 0x0u, 4, 2, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkCreateTensorARM", 0x0u, 4, 2, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkCreateTensorViewARM", 0x0u, 4, 2, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkCreateValidationCacheEXT", 0x0u, 4, 2, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkCreateViSurfaceNN", 0x0u, 4, 2, LVK_INSTANCE, LVK_RET_RESULT },
-  { "vkCreateVideoSessionKHR", 0x0u, 4, 2, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkCreateVideoSessionParametersKHR", 0x0u, 4, 2, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkCreateWaylandSurfaceKHR", 0x0u, 4, 2, LVK_INSTANCE, LVK_RET_RESULT },
-  { "vkCreateWin32SurfaceKHR", 0x0u, 4, 2, LVK_INSTANCE, LVK_RET_RESULT },
-  { "vkCreateXcbSurfaceKHR", 0x0u, 4, 2, LVK_INSTANCE, LVK_RET_RESULT },
-  { "vkCreateXlibSurfaceKHR", 0x0u, 4, 2, LVK_INSTANCE, LVK_RET_RESULT },
-  { "vkDebugMarkerSetObjectNameEXT", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkDebugMarkerSetObjectTagEXT", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkDebugReportMessageEXT", 0x0u, 8, -1, LVK_INSTANCE, LVK_RET_VOID },
-  { "vkDeferredOperationJoinKHR", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkDestroyAccelerationStructureKHR", 0x0u, 3, 2, LVK_DEVICE, LVK_RET_VOID },
-  { "vkDestroyAccelerationStructureNV", 0x0u, 3, 2, LVK_DEVICE, LVK_RET_VOID },
-  { "vkDestroyBuffer", 0x0u, 3, 2, LVK_DEVICE, LVK_RET_VOID },
-  { "vkDestroyBufferCollectionFUCHSIA", 0x0u, 3, 2, LVK_DEVICE, LVK_RET_VOID },
-  { "vkDestroyBufferView", 0x0u, 3, 2, LVK_DEVICE, LVK_RET_VOID },
-  { "vkDestroyCommandPool", 0x0u, 3, 2, LVK_DEVICE, LVK_RET_VOID },
-  { "vkDestroyCuFunctionNVX", 0x0u, 3, 2, LVK_DEVICE, LVK_RET_VOID },
-  { "vkDestroyCuModuleNVX", 0x0u, 3, 2, LVK_DEVICE, LVK_RET_VOID },
-  { "vkDestroyCudaFunctionNV", 0x0u, 3, 2, LVK_DEVICE, LVK_RET_VOID },
-  { "vkDestroyCudaModuleNV", 0x0u, 3, 2, LVK_DEVICE, LVK_RET_VOID },
-  { "vkDestroyDataGraphPipelineSessionARM", 0x0u, 3, 2, LVK_DEVICE, LVK_RET_VOID },
-  { "vkDestroyDebugReportCallbackEXT", 0x0u, 3, 2, LVK_INSTANCE, LVK_RET_VOID },
-  { "vkDestroyDebugUtilsMessengerEXT", 0x0u, 3, 2, LVK_INSTANCE, LVK_RET_VOID },
-  { "vkDestroyDeferredOperationKHR", 0x0u, 3, 2, LVK_DEVICE, LVK_RET_VOID },
-  { "vkDestroyDescriptorPool", 0x0u, 3, 2, LVK_DEVICE, LVK_RET_VOID },
-  { "vkDestroyDescriptorSetLayout", 0x0u, 3, 2, LVK_DEVICE, LVK_RET_VOID },
-  { "vkDestroyDescriptorUpdateTemplate", 0x0u, 3, 2, LVK_DEVICE, LVK_RET_VOID },
-  { "vkDestroyDescriptorUpdateTemplateKHR", 0x0u, 3, 2, LVK_DEVICE, LVK_RET_VOID },
-  { "vkDestroyDevice", 0x0u, 2, 1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkDestroyEvent", 0x0u, 3, 2, LVK_DEVICE, LVK_RET_VOID },
-  { "vkDestroyExternalComputeQueueNV", 0x0u, 3, 2, LVK_DEVICE, LVK_RET_VOID },
-  { "vkDestroyFence", 0x0u, 3, 2, LVK_DEVICE, LVK_RET_VOID },
-  { "vkDestroyFramebuffer", 0x0u, 3, 2, LVK_DEVICE, LVK_RET_VOID },
-  { "vkDestroyImage", 0x0u, 3, 2, LVK_DEVICE, LVK_RET_VOID },
-  { "vkDestroyImageView", 0x0u, 3, 2, LVK_DEVICE, LVK_RET_VOID },
-  { "vkDestroyIndirectCommandsLayoutEXT", 0x0u, 3, 2, LVK_DEVICE, LVK_RET_VOID },
-  { "vkDestroyIndirectCommandsLayoutNV", 0x0u, 3, 2, LVK_DEVICE, LVK_RET_VOID },
-  { "vkDestroyIndirectExecutionSetEXT", 0x0u, 3, 2, LVK_DEVICE, LVK_RET_VOID },
-  { "vkDestroyInstance", 0x0u, 2, 1, LVK_INSTANCE, LVK_RET_VOID },
-  { "vkDestroyMicromapEXT", 0x0u, 3, 2, LVK_DEVICE, LVK_RET_VOID },
-  { "vkDestroyOpticalFlowSessionNV", 0x0u, 3, 2, LVK_DEVICE, LVK_RET_VOID },
-  { "vkDestroyPipeline", 0x0u, 3, 2, LVK_DEVICE, LVK_RET_VOID },
-  { "vkDestroyPipelineBinaryKHR", 0x0u, 3, 2, LVK_DEVICE, LVK_RET_VOID },
-  { "vkDestroyPipelineCache", 0x0u, 3, 2, LVK_DEVICE, LVK_RET_VOID },
-  { "vkDestroyPipelineLayout", 0x0u, 3, 2, LVK_DEVICE, LVK_RET_VOID },
-  { "vkDestroyPrivateDataSlot", 0x0u, 3, 2, LVK_DEVICE, LVK_RET_VOID },
-  { "vkDestroyPrivateDataSlotEXT", 0x0u, 3, 2, LVK_DEVICE, LVK_RET_VOID },
-  { "vkDestroyQueryPool", 0x0u, 3, 2, LVK_DEVICE, LVK_RET_VOID },
-  { "vkDestroyRenderPass", 0x0u, 3, 2, LVK_DEVICE, LVK_RET_VOID },
-  { "vkDestroySampler", 0x0u, 3, 2, LVK_DEVICE, LVK_RET_VOID },
-  { "vkDestroySamplerYcbcrConversion", 0x0u, 3, 2, LVK_DEVICE, LVK_RET_VOID },
-  { "vkDestroySamplerYcbcrConversionKHR", 0x0u, 3, 2, LVK_DEVICE, LVK_RET_VOID },
-  { "vkDestroySemaphore", 0x0u, 3, 2, LVK_DEVICE, LVK_RET_VOID },
-  { "vkDestroySemaphoreSciSyncPoolNV", 0x0u, 3, 2, LVK_DEVICE, LVK_RET_VOID },
-  { "vkDestroyShaderEXT", 0x0u, 3, 2, LVK_DEVICE, LVK_RET_VOID },
-  { "vkDestroyShaderModule", 0x0u, 3, 2, LVK_DEVICE, LVK_RET_VOID },
-  { "vkDestroySurfaceKHR", 0x0u, 3, 2, LVK_INSTANCE, LVK_RET_VOID },
-  { "vkDestroySwapchainKHR", 0x0u, 3, 2, LVK_DEVICE, LVK_RET_VOID },
-  { "vkDestroyTensorARM", 0x0u, 3, 2, LVK_DEVICE, LVK_RET_VOID },
-  { "vkDestroyTensorViewARM", 0x0u, 3, 2, LVK_DEVICE, LVK_RET_VOID },
-  { "vkDestroyValidationCacheEXT", 0x0u, 3, 2, LVK_DEVICE, LVK_RET_VOID },
-  { "vkDestroyVideoSessionKHR", 0x0u, 3, 2, LVK_DEVICE, LVK_RET_VOID },
-  { "vkDestroyVideoSessionParametersKHR", 0x0u, 3, 2, LVK_DEVICE, LVK_RET_VOID },
-  { "vkDeviceWaitIdle", 0x0u, 1, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkDisplayPowerControlEXT", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkEndCommandBuffer", 0x0u, 1, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkEnumerateDeviceExtensionProperties", 0x0u, 4, -1, LVK_INSTANCE, LVK_RET_RESULT },
-  { "vkEnumerateDeviceLayerProperties", 0x0u, 3, -1, LVK_INSTANCE, LVK_RET_RESULT },
-  { "vkEnumerateInstanceExtensionProperties", 0x0u, 3, -1, LVK_GLOBAL, LVK_RET_RESULT },
-  { "vkEnumerateInstanceLayerProperties", 0x0u, 2, -1, LVK_GLOBAL, LVK_RET_RESULT },
-  { "vkEnumerateInstanceVersion", 0x0u, 1, -1, LVK_GLOBAL, LVK_RET_RESULT },
-  { "vkEnumeratePhysicalDeviceGroups", 0x0u, 3, -1, LVK_INSTANCE, LVK_RET_RESULT },
-  { "vkEnumeratePhysicalDeviceGroupsKHR", 0x0u, 3, -1, LVK_INSTANCE, LVK_RET_RESULT },
-  { "vkEnumeratePhysicalDeviceQueueFamilyPerformanceCountersByRegionARM", 0x0u, 5, -1, LVK_INSTANCE, LVK_RET_RESULT },
-  { "vkEnumeratePhysicalDeviceQueueFamilyPerformanceQueryCountersKHR", 0x0u, 5, -1, LVK_INSTANCE, LVK_RET_RESULT },
-  { "vkEnumeratePhysicalDevices", 0x0u, 3, -1, LVK_INSTANCE, LVK_RET_RESULT },
-  { "vkExportMetalObjectsEXT", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkFlushMappedMemoryRanges", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkFreeCommandBuffers", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkFreeDescriptorSets", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkFreeMemory", 0x0u, 3, 2, LVK_DEVICE, LVK_RET_VOID },
-  { "vkGetAccelerationStructureBuildSizesKHR", 0x0u, 5, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkGetAccelerationStructureDeviceAddressKHR", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_INT },
-  { "vkGetAccelerationStructureHandleNV", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkGetAccelerationStructureMemoryRequirementsNV", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkGetAccelerationStructureOpaqueCaptureDescriptorDataEXT", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkGetAndroidHardwareBufferPropertiesANDROID", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkGetBufferCollectionPropertiesFUCHSIA", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkGetBufferDeviceAddress", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_INT },
-  { "vkGetBufferDeviceAddressEXT", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_INT },
-  { "vkGetBufferDeviceAddressKHR", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_INT },
-  { "vkGetBufferMemoryRequirements", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkGetBufferMemoryRequirements2", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkGetBufferMemoryRequirements2KHR", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkGetBufferOpaqueCaptureAddress", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_INT },
-  { "vkGetBufferOpaqueCaptureAddressKHR", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_INT },
-  { "vkGetBufferOpaqueCaptureDescriptorDataEXT", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkGetCalibratedTimestampsEXT", 0x0u, 5, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkGetCalibratedTimestampsKHR", 0x0u, 5, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkGetClusterAccelerationStructureBuildSizesNV", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkGetCommandPoolMemoryConsumption", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkGetCudaModuleCacheNV", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkGetDataGraphPipelineAvailablePropertiesARM", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkGetDataGraphPipelinePropertiesARM", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkGetDataGraphPipelineSessionBindPointRequirementsARM", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkGetDataGraphPipelineSessionMemoryRequirementsARM", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkGetDeferredOperationMaxConcurrencyKHR", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_INT },
-  { "vkGetDeferredOperationResultKHR", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkGetDescriptorEXT", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkGetDescriptorSetHostMappingVALVE", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkGetDescriptorSetLayoutBindingOffsetEXT", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkGetDescriptorSetLayoutHostMappingInfoVALVE", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkGetDescriptorSetLayoutSizeEXT", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkGetDescriptorSetLayoutSupport", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkGetDescriptorSetLayoutSupportKHR", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkGetDeviceAccelerationStructureCompatibilityKHR", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkGetDeviceBufferMemoryRequirements", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkGetDeviceBufferMemoryRequirementsKHR", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkGetDeviceCombinedImageSamplerIndexNVX", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_INT },
-  { "vkGetDeviceFaultInfoEXT", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkGetDeviceGroupPeerMemoryFeatures", 0x0u, 5, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkGetDeviceGroupPeerMemoryFeaturesKHR", 0x0u, 5, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkGetDeviceGroupPresentCapabilitiesKHR", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkGetDeviceGroupSurfacePresentModes2EXT", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkGetDeviceGroupSurfacePresentModesKHR", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkGetDeviceImageMemoryRequirements", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkGetDeviceImageMemoryRequirementsKHR", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkGetDeviceImageSparseMemoryRequirements", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkGetDeviceImageSparseMemoryRequirementsKHR", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkGetDeviceImageSubresourceLayout", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkGetDeviceImageSubresourceLayoutKHR", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkGetDeviceMemoryCommitment", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkGetDeviceMemoryOpaqueCaptureAddress", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_INT },
-  { "vkGetDeviceMemoryOpaqueCaptureAddressKHR", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_INT },
-  { "vkGetDeviceMicromapCompatibilityEXT", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkGetDeviceProcAddr", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_PFN },
-  { "vkGetDeviceQueue", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkGetDeviceQueue2", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkGetDeviceSubpassShadingMaxWorkgroupSizeHUAWEI", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkGetDeviceTensorMemoryRequirementsARM", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkGetDisplayModeProperties2KHR", 0x0u, 4, -1, LVK_INSTANCE, LVK_RET_RESULT },
-  { "vkGetDisplayModePropertiesKHR", 0x0u, 4, -1, LVK_INSTANCE, LVK_RET_RESULT },
-  { "vkGetDisplayPlaneCapabilities2KHR", 0x0u, 3, -1, LVK_INSTANCE, LVK_RET_RESULT },
-  { "vkGetDisplayPlaneCapabilitiesKHR", 0x0u, 4, -1, LVK_INSTANCE, LVK_RET_RESULT },
-  { "vkGetDisplayPlaneSupportedDisplaysKHR", 0x0u, 4, -1, LVK_INSTANCE, LVK_RET_RESULT },
-  { "vkGetDrmDisplayEXT", 0x0u, 4, -1, LVK_INSTANCE, LVK_RET_RESULT },
-  { "vkGetDynamicRenderingTilePropertiesQCOM", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkGetEncodedVideoSessionParametersKHR", 0x0u, 5, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkGetEventStatus", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkGetExecutionGraphPipelineNodeIndexAMDX", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkGetExecutionGraphPipelineScratchSizeAMDX", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkGetExternalComputeQueueDataNV", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkGetFaultData", 0x0u, 5, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkGetFenceFdKHR", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkGetFenceSciSyncFenceNV", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkGetFenceSciSyncObjNV", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkGetFenceStatus", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkGetFenceWin32HandleKHR", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkGetFramebufferTilePropertiesQCOM", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkGetGeneratedCommandsMemoryRequirementsEXT", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkGetGeneratedCommandsMemoryRequirementsNV", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkGetImageDrmFormatModifierPropertiesEXT", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkGetImageMemoryRequirements", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkGetImageMemoryRequirements2", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkGetImageMemoryRequirements2KHR", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkGetImageOpaqueCaptureDataEXT", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkGetImageOpaqueCaptureDescriptorDataEXT", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkGetImageSparseMemoryRequirements", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkGetImageSparseMemoryRequirements2", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkGetImageSparseMemoryRequirements2KHR", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkGetImageSubresourceLayout", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkGetImageSubresourceLayout2", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkGetImageSubresourceLayout2EXT", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkGetImageSubresourceLayout2KHR", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkGetImageViewAddressNVX", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkGetImageViewHandle64NVX", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_INT },
-  { "vkGetImageViewHandleNVX", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_INT },
-  { "vkGetImageViewOpaqueCaptureDescriptorDataEXT", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkGetInstanceProcAddr", 0x0u, 2, -1, LVK_INSTANCE, LVK_RET_PFN },
-  { "vkGetLatencyTimingsNV", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkGetMemoryAndroidHardwareBufferANDROID", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkGetMemoryFdKHR", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkGetMemoryFdPropertiesKHR", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkGetMemoryHostPointerPropertiesEXT", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkGetMemoryMetalHandleEXT", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkGetMemoryMetalHandlePropertiesEXT", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkGetMemoryNativeBufferOHOS", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkGetMemoryRemoteAddressNV", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkGetMemorySciBufNV", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkGetMemoryWin32HandleKHR", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkGetMemoryWin32HandleNV", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkGetMemoryWin32HandlePropertiesKHR", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkGetMemoryZirconHandleFUCHSIA", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkGetMemoryZirconHandlePropertiesFUCHSIA", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkGetMicromapBuildSizesEXT", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkGetNativeBufferPropertiesOHOS", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkGetPartitionedAccelerationStructuresBuildSizesNV", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkGetPastPresentationTimingEXT", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkGetPastPresentationTimingGOOGLE", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkGetPerformanceParameterINTEL", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkGetPhysicalDeviceCalibrateableTimeDomainsEXT", 0x0u, 3, -1, LVK_INSTANCE, LVK_RET_RESULT },
-  { "vkGetPhysicalDeviceCalibrateableTimeDomainsKHR", 0x0u, 3, -1, LVK_INSTANCE, LVK_RET_RESULT },
-  { "vkGetPhysicalDeviceCooperativeMatrixFlexibleDimensionsPropertiesNV", 0x0u, 3, -1, LVK_INSTANCE, LVK_RET_RESULT },
-  { "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR", 0x0u, 3, -1, LVK_INSTANCE, LVK_RET_RESULT },
-  { "vkGetPhysicalDeviceCooperativeMatrixPropertiesNV", 0x0u, 3, -1, LVK_INSTANCE, LVK_RET_RESULT },
-  { "vkGetPhysicalDeviceCooperativeVectorPropertiesNV", 0x0u, 3, -1, LVK_INSTANCE, LVK_RET_RESULT },
-  { "vkGetPhysicalDeviceDescriptorSizeEXT", 0x0u, 2, -1, LVK_INSTANCE, LVK_RET_INT },
-  { "vkGetPhysicalDeviceDirectFBPresentationSupportEXT", 0x0u, 3, -1, LVK_INSTANCE, LVK_RET_INT },
-  { "vkGetPhysicalDeviceDisplayPlaneProperties2KHR", 0x0u, 3, -1, LVK_INSTANCE, LVK_RET_RESULT },
-  { "vkGetPhysicalDeviceDisplayPlanePropertiesKHR", 0x0u, 3, -1, LVK_INSTANCE, LVK_RET_RESULT },
-  { "vkGetPhysicalDeviceDisplayProperties2KHR", 0x0u, 3, -1, LVK_INSTANCE, LVK_RET_RESULT },
-  { "vkGetPhysicalDeviceDisplayPropertiesKHR", 0x0u, 3, -1, LVK_INSTANCE, LVK_RET_RESULT },
-  { "vkGetPhysicalDeviceExternalBufferProperties", 0x0u, 3, -1, LVK_INSTANCE, LVK_RET_VOID },
-  { "vkGetPhysicalDeviceExternalBufferPropertiesKHR", 0x0u, 3, -1, LVK_INSTANCE, LVK_RET_VOID },
-  { "vkGetPhysicalDeviceExternalFenceProperties", 0x0u, 3, -1, LVK_INSTANCE, LVK_RET_VOID },
-  { "vkGetPhysicalDeviceExternalFencePropertiesKHR", 0x0u, 3, -1, LVK_INSTANCE, LVK_RET_VOID },
-  { "vkGetPhysicalDeviceExternalImageFormatPropertiesNV", 0x0u, 8, -1, LVK_INSTANCE, LVK_RET_RESULT },
-  { "vkGetPhysicalDeviceExternalMemorySciBufPropertiesNV", 0x0u, 4, -1, LVK_INSTANCE, LVK_RET_RESULT },
-  { "vkGetPhysicalDeviceExternalSemaphoreProperties", 0x0u, 3, -1, LVK_INSTANCE, LVK_RET_VOID },
-  { "vkGetPhysicalDeviceExternalSemaphorePropertiesKHR", 0x0u, 3, -1, LVK_INSTANCE, LVK_RET_VOID },
-  { "vkGetPhysicalDeviceExternalTensorPropertiesARM", 0x0u, 3, -1, LVK_INSTANCE, LVK_RET_VOID },
-  { "vkGetPhysicalDeviceFeatures", 0x0u, 2, -1, LVK_INSTANCE, LVK_RET_VOID },
-  { "vkGetPhysicalDeviceFeatures2", 0x0u, 2, -1, LVK_INSTANCE, LVK_RET_VOID },
-  { "vkGetPhysicalDeviceFeatures2KHR", 0x0u, 2, -1, LVK_INSTANCE, LVK_RET_VOID },
-  { "vkGetPhysicalDeviceFormatProperties", 0x0u, 3, -1, LVK_INSTANCE, LVK_RET_VOID },
-  { "vkGetPhysicalDeviceFormatProperties2", 0x0u, 3, -1, LVK_INSTANCE, LVK_RET_VOID },
-  { "vkGetPhysicalDeviceFormatProperties2KHR", 0x0u, 3, -1, LVK_INSTANCE, LVK_RET_VOID },
-  { "vkGetPhysicalDeviceFragmentShadingRatesKHR", 0x0u, 3, -1, LVK_INSTANCE, LVK_RET_RESULT },
-  { "vkGetPhysicalDeviceImageFormatProperties", 0x0u, 7, -1, LVK_INSTANCE, LVK_RET_RESULT },
-  { "vkGetPhysicalDeviceImageFormatProperties2", 0x0u, 3, -1, LVK_INSTANCE, LVK_RET_RESULT },
-  { "vkGetPhysicalDeviceImageFormatProperties2KHR", 0x0u, 3, -1, LVK_INSTANCE, LVK_RET_RESULT },
-  { "vkGetPhysicalDeviceMemoryProperties", 0x0u, 2, -1, LVK_INSTANCE, LVK_RET_VOID },
-  { "vkGetPhysicalDeviceMemoryProperties2", 0x0u, 2, -1, LVK_INSTANCE, LVK_RET_VOID },
-  { "vkGetPhysicalDeviceMemoryProperties2KHR", 0x0u, 2, -1, LVK_INSTANCE, LVK_RET_VOID },
-  { "vkGetPhysicalDeviceMultisamplePropertiesEXT", 0x0u, 3, -1, LVK_INSTANCE, LVK_RET_VOID },
-  { "vkGetPhysicalDeviceOpticalFlowImageFormatsNV", 0x0u, 4, -1, LVK_INSTANCE, LVK_RET_RESULT },
-  { "vkGetPhysicalDevicePresentRectanglesKHR", 0x0u, 4, -1, LVK_INSTANCE, LVK_RET_RESULT },
-  { "vkGetPhysicalDeviceProperties", 0x0u, 2, -1, LVK_INSTANCE, LVK_RET_VOID },
-  { "vkGetPhysicalDeviceProperties2", 0x0u, 2, -1, LVK_INSTANCE, LVK_RET_VOID },
-  { "vkGetPhysicalDeviceProperties2KHR", 0x0u, 2, -1, LVK_INSTANCE, LVK_RET_VOID },
-  { "vkGetPhysicalDeviceQueueFamilyDataGraphProcessingEnginePropertiesARM", 0x0u, 3, -1, LVK_INSTANCE, LVK_RET_VOID },
-  { "vkGetPhysicalDeviceQueueFamilyDataGraphPropertiesARM", 0x0u, 4, -1, LVK_INSTANCE, LVK_RET_RESULT },
-  { "vkGetPhysicalDeviceQueueFamilyPerformanceQueryPassesKHR", 0x0u, 3, -1, LVK_INSTANCE, LVK_RET_VOID },
-  { "vkGetPhysicalDeviceQueueFamilyProperties", 0x0u, 3, -1, LVK_INSTANCE, LVK_RET_VOID },
-  { "vkGetPhysicalDeviceQueueFamilyProperties2", 0x0u, 3, -1, LVK_INSTANCE, LVK_RET_VOID },
-  { "vkGetPhysicalDeviceQueueFamilyProperties2KHR", 0x0u, 3, -1, LVK_INSTANCE, LVK_RET_VOID },
-  { "vkGetPhysicalDeviceRefreshableObjectTypesKHR", 0x0u, 3, -1, LVK_INSTANCE, LVK_RET_RESULT },
-  { "vkGetPhysicalDeviceSciBufAttributesNV", 0x0u, 2, -1, LVK_INSTANCE, LVK_RET_RESULT },
-  { "vkGetPhysicalDeviceSciSyncAttributesNV", 0x0u, 3, -1, LVK_INSTANCE, LVK_RET_RESULT },
-  { "vkGetPhysicalDeviceScreenPresentationSupportQNX", 0x0u, 3, -1, LVK_INSTANCE, LVK_RET_INT },
-  { "vkGetPhysicalDeviceSparseImageFormatProperties", 0x0u, 8, -1, LVK_INSTANCE, LVK_RET_VOID },
-  { "vkGetPhysicalDeviceSparseImageFormatProperties2", 0x0u, 4, -1, LVK_INSTANCE, LVK_RET_VOID },
-  { "vkGetPhysicalDeviceSparseImageFormatProperties2KHR", 0x0u, 4, -1, LVK_INSTANCE, LVK_RET_VOID },
-  { "vkGetPhysicalDeviceSupportedFramebufferMixedSamplesCombinationsNV", 0x0u, 3, -1, LVK_INSTANCE, LVK_RET_RESULT },
-  { "vkGetPhysicalDeviceSurfaceCapabilities2EXT", 0x0u, 3, -1, LVK_INSTANCE, LVK_RET_RESULT },
-  { "vkGetPhysicalDeviceSurfaceCapabilities2KHR", 0x0u, 3, -1, LVK_INSTANCE, LVK_RET_RESULT },
-  { "vkGetPhysicalDeviceSurfaceCapabilitiesKHR", 0x0u, 3, -1, LVK_INSTANCE, LVK_RET_RESULT },
-  { "vkGetPhysicalDeviceSurfaceFormats2KHR", 0x0u, 4, -1, LVK_INSTANCE, LVK_RET_RESULT },
-  { "vkGetPhysicalDeviceSurfaceFormatsKHR", 0x0u, 4, -1, LVK_INSTANCE, LVK_RET_RESULT },
-  { "vkGetPhysicalDeviceSurfacePresentModes2EXT", 0x0u, 4, -1, LVK_INSTANCE, LVK_RET_RESULT },
-  { "vkGetPhysicalDeviceSurfacePresentModesKHR", 0x0u, 4, -1, LVK_INSTANCE, LVK_RET_RESULT },
-  { "vkGetPhysicalDeviceSurfaceSupportKHR", 0x0u, 4, -1, LVK_INSTANCE, LVK_RET_RESULT },
-  { "vkGetPhysicalDeviceToolProperties", 0x0u, 3, -1, LVK_INSTANCE, LVK_RET_RESULT },
-  { "vkGetPhysicalDeviceToolPropertiesEXT", 0x0u, 3, -1, LVK_INSTANCE, LVK_RET_RESULT },
-  { "vkGetPhysicalDeviceVideoCapabilitiesKHR", 0x0u, 3, -1, LVK_INSTANCE, LVK_RET_RESULT },
-  { "vkGetPhysicalDeviceVideoEncodeQualityLevelPropertiesKHR", 0x0u, 3, -1, LVK_INSTANCE, LVK_RET_RESULT },
-  { "vkGetPhysicalDeviceVideoFormatPropertiesKHR", 0x0u, 4, -1, LVK_INSTANCE, LVK_RET_RESULT },
-  { "vkGetPhysicalDeviceWaylandPresentationSupportKHR", 0x0u, 3, -1, LVK_INSTANCE, LVK_RET_INT },
-  { "vkGetPhysicalDeviceWin32PresentationSupportKHR", 0x0u, 2, -1, LVK_INSTANCE, LVK_RET_INT },
-  { "vkGetPhysicalDeviceXcbPresentationSupportKHR", 0x0u, 4, -1, LVK_INSTANCE, LVK_RET_INT },
-  { "vkGetPhysicalDeviceXlibPresentationSupportKHR", 0x0u, 4, -1, LVK_INSTANCE, LVK_RET_INT },
-  { "vkGetPipelineBinaryDataKHR", 0x0u, 5, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkGetPipelineCacheData", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkGetPipelineExecutableInternalRepresentationsKHR", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkGetPipelineExecutablePropertiesKHR", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkGetPipelineExecutableStatisticsKHR", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkGetPipelineIndirectDeviceAddressNV", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_INT },
-  { "vkGetPipelineIndirectMemoryRequirementsNV", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkGetPipelineKeyKHR", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkGetPipelinePropertiesEXT", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkGetPrivateData", 0x0u, 5, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkGetPrivateDataEXT", 0x0u, 5, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkGetQueryPoolResults", 0x0u, 8, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkGetQueueCheckpointData2NV", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkGetQueueCheckpointDataNV", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkGetRandROutputDisplayEXT", 0x0u, 4, -1, LVK_INSTANCE, LVK_RET_RESULT },
-  { "vkGetRayTracingCaptureReplayShaderGroupHandlesKHR", 0x0u, 6, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkGetRayTracingShaderGroupHandlesKHR", 0x0u, 6, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkGetRayTracingShaderGroupHandlesNV", 0x0u, 6, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkGetRayTracingShaderGroupStackSizeKHR", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_INT },
-  { "vkGetRefreshCycleDurationGOOGLE", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkGetRenderAreaGranularity", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkGetRenderingAreaGranularity", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkGetRenderingAreaGranularityKHR", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkGetSamplerOpaqueCaptureDescriptorDataEXT", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkGetScreenBufferPropertiesQNX", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkGetSemaphoreCounterValue", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkGetSemaphoreCounterValueKHR", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkGetSemaphoreFdKHR", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkGetSemaphoreSciSyncObjNV", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkGetSemaphoreWin32HandleKHR", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkGetSemaphoreZirconHandleFUCHSIA", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkGetShaderBinaryDataEXT", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkGetShaderInfoAMD", 0x0u, 6, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkGetShaderModuleCreateInfoIdentifierEXT", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkGetShaderModuleIdentifierEXT", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkGetSwapchainCounterEXT", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkGetSwapchainGrallocUsage2ANDROID", 0x0u, 6, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkGetSwapchainGrallocUsageANDROID", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkGetSwapchainGrallocUsageOHOS", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkGetSwapchainImagesKHR", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkGetSwapchainStatusKHR", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkGetSwapchainTimeDomainPropertiesEXT", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkGetSwapchainTimingPropertiesEXT", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkGetTensorMemoryRequirementsARM", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkGetTensorOpaqueCaptureDataARM", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkGetTensorOpaqueCaptureDescriptorDataARM", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkGetTensorViewOpaqueCaptureDescriptorDataARM", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkGetValidationCacheDataEXT", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkGetVideoSessionMemoryRequirementsKHR", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkGetWinrtDisplayNV", 0x0u, 3, -1, LVK_INSTANCE, LVK_RET_RESULT },
-  { "vkImportFenceFdKHR", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkImportFenceSciSyncFenceNV", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkImportFenceSciSyncObjNV", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkImportFenceWin32HandleKHR", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkImportSemaphoreFdKHR", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkImportSemaphoreSciSyncObjNV", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkImportSemaphoreWin32HandleKHR", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkImportSemaphoreZirconHandleFUCHSIA", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkInitializePerformanceApiINTEL", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkInvalidateMappedMemoryRanges", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkLatencySleepNV", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkMapMemory", 0x0u, 6, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkMapMemory2", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkMapMemory2KHR", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkMergePipelineCaches", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkMergeValidationCachesEXT", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkQueueBeginDebugUtilsLabelEXT", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkQueueBindSparse", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkQueueEndDebugUtilsLabelEXT", 0x0u, 1, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkQueueInsertDebugUtilsLabelEXT", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkQueueNotifyOutOfBandNV", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkQueuePresentKHR", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkQueueSetPerformanceConfigurationINTEL", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkQueueSignalReleaseImageANDROID", 0x0u, 5, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkQueueSignalReleaseImageOHOS", 0x0u, 5, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkQueueSubmit", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkQueueSubmit2", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkQueueSubmit2KHR", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkQueueWaitIdle", 0x0u, 1, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkRegisterCustomBorderColorEXT", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkRegisterDeviceEventEXT", 0x0u, 4, 2, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkRegisterDisplayEventEXT", 0x0u, 5, 3, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkReleaseCapturedPipelineDataKHR", 0x0u, 3, 2, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkReleaseDisplayEXT", 0x0u, 2, -1, LVK_INSTANCE, LVK_RET_RESULT },
-  { "vkReleaseFullScreenExclusiveModeEXT", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkReleasePerformanceConfigurationINTEL", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkReleaseProfilingLockKHR", 0x0u, 1, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkReleaseSwapchainImagesEXT", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkReleaseSwapchainImagesKHR", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkResetCommandBuffer", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkResetCommandPool", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkResetDescriptorPool", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkResetEvent", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkResetFences", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkResetQueryPool", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkResetQueryPoolEXT", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkSetBufferCollectionBufferConstraintsFUCHSIA", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkSetBufferCollectionImageConstraintsFUCHSIA", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkSetDebugUtilsObjectNameEXT", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkSetDebugUtilsObjectTagEXT", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkSetDeviceMemoryPriorityEXT", 0x4u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkSetEvent", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkSetHdrMetadataEXT", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkSetLatencyMarkerNV", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkSetLatencySleepModeNV", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkSetLocalDimmingAMD", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkSetPrivateData", 0x0u, 5, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkSetPrivateDataEXT", 0x0u, 5, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkSetSwapchainPresentTimingQueueSizeEXT", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkSignalSemaphore", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkSignalSemaphoreKHR", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkSubmitDebugUtilsMessageEXT", 0x0u, 4, -1, LVK_INSTANCE, LVK_RET_VOID },
-  { "vkTransitionImageLayout", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkTransitionImageLayoutEXT", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkTrimCommandPool", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkTrimCommandPoolKHR", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkUninitializePerformanceApiINTEL", 0x0u, 1, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkUnmapMemory", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkUnmapMemory2", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkUnmapMemory2KHR", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkUnregisterCustomBorderColorEXT", 0x0u, 2, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkUpdateDescriptorSetWithTemplate", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkUpdateDescriptorSetWithTemplateKHR", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkUpdateDescriptorSets", 0x0u, 5, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkUpdateIndirectExecutionSetPipelineEXT", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkUpdateIndirectExecutionSetShaderEXT", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_VOID },
-  { "vkUpdateVideoSessionParametersKHR", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkWaitForFences", 0x0u, 5, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkWaitForPresent2KHR", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkWaitForPresentKHR", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkWaitSemaphores", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkWaitSemaphoresKHR", 0x0u, 3, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkWriteAccelerationStructuresPropertiesKHR", 0x0u, 7, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkWriteMicromapsPropertiesEXT", 0x0u, 7, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkWriteResourceDescriptorsEXT", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_RESULT },
-  { "vkWriteSamplerDescriptorsEXT", 0x0u, 4, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkAcquireDrmDisplayEXT), 3, 0, -1, LVK_INSTANCE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkAcquireFullScreenExclusiveModeEXT), 2, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkAcquireImageANDROID), 5, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkAcquireImageOHOS), 5, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkAcquireNextImage2KHR), 3, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkAcquireNextImageKHR), 6, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkAcquirePerformanceConfigurationINTEL), 3, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkAcquireProfilingLockKHR), 2, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkAcquireWinrtDisplayNV), 2, 0, -1, LVK_INSTANCE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkAcquireXlibDisplayEXT), 3, 0, -1, LVK_INSTANCE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkAllocateCommandBuffers), 3, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkAllocateDescriptorSets), 3, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkAllocateMemory), 4, 0, 2, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkAntiLagUpdateAMD), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkBeginCommandBuffer), 2, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkBindAccelerationStructureMemoryNV), 3, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkBindBufferMemory), 4, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkBindBufferMemory2), 3, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkBindBufferMemory2KHR), 3, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkBindDataGraphPipelineSessionMemoryARM), 3, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkBindImageMemory), 4, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkBindImageMemory2), 3, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkBindImageMemory2KHR), 3, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkBindOpticalFlowSessionImageNV), 5, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkBindTensorMemoryARM), 3, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkBindVideoSessionMemoryKHR), 4, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkBuildAccelerationStructuresKHR), 5, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkBuildMicromapsEXT), 4, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCmdBeginConditionalRenderingEXT), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdBeginCustomResolveEXT), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdBeginDebugUtilsLabelEXT), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdBeginPerTileExecutionQCOM), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdBeginQuery), 4, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdBeginQueryIndexedEXT), 5, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdBeginRenderPass), 3, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdBeginRenderPass2), 3, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdBeginRenderPass2KHR), 3, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdBeginRendering), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdBeginRenderingKHR), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdBeginTransformFeedbackEXT), 5, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdBeginVideoCodingKHR), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdBindDescriptorBufferEmbeddedSamplers2EXT), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdBindDescriptorBufferEmbeddedSamplersEXT), 4, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdBindDescriptorBuffersEXT), 3, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdBindDescriptorSets), 8, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdBindDescriptorSets2), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdBindDescriptorSets2KHR), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdBindIndexBuffer), 4, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdBindIndexBuffer2), 5, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdBindIndexBuffer2KHR), 5, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdBindInvocationMaskHUAWEI), 3, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdBindPipeline), 3, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdBindPipelineShaderGroupNV), 4, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdBindResourceHeapEXT), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdBindSamplerHeapEXT), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdBindShadersEXT), 4, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdBindShadingRateImageNV), 3, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdBindTileMemoryQCOM), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdBindTransformFeedbackBuffersEXT), 6, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdBindVertexBuffers), 5, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdBindVertexBuffers2), 7, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdBindVertexBuffers2EXT), 7, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdBlitImage), 8, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdBlitImage2), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdBlitImage2KHR), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdBuildAccelerationStructureNV), 9, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdBuildAccelerationStructuresIndirectKHR), 6, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdBuildAccelerationStructuresKHR), 4, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdBuildClusterAccelerationStructureIndirectNV), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdBuildMicromapsEXT), 3, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdBuildPartitionedAccelerationStructuresNV), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdClearAttachments), 5, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdClearColorImage), 6, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdClearDepthStencilImage), 6, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdControlVideoCodingKHR), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdConvertCooperativeVectorMatrixNV), 3, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdCopyAccelerationStructureKHR), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdCopyAccelerationStructureNV), 4, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdCopyAccelerationStructureToMemoryKHR), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdCopyBuffer), 5, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdCopyBuffer2), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdCopyBuffer2KHR), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdCopyBufferToImage), 6, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdCopyBufferToImage2), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdCopyBufferToImage2KHR), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdCopyImage), 7, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdCopyImage2), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdCopyImage2KHR), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdCopyImageToBuffer), 6, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdCopyImageToBuffer2), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdCopyImageToBuffer2KHR), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdCopyMemoryIndirectKHR), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdCopyMemoryIndirectNV), 4, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdCopyMemoryToAccelerationStructureKHR), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdCopyMemoryToImageIndirectKHR), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdCopyMemoryToImageIndirectNV), 7, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdCopyMemoryToMicromapEXT), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdCopyMicromapEXT), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdCopyMicromapToMemoryEXT), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdCopyQueryPoolResults), 8, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdCopyTensorARM), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdCuLaunchKernelNVX), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdCudaLaunchKernelNV), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdDebugMarkerBeginEXT), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdDebugMarkerEndEXT), 1, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdDebugMarkerInsertEXT), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdDecodeVideoKHR), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdDecompressMemoryEXT), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdDecompressMemoryIndirectCountEXT), 6, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdDecompressMemoryIndirectCountNV), 4, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdDecompressMemoryNV), 3, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdDispatch), 4, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdDispatchBase), 7, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdDispatchBaseKHR), 7, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdDispatchDataGraphARM), 3, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdDispatchGraphAMDX), 4, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdDispatchGraphIndirectAMDX), 4, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdDispatchGraphIndirectCountAMDX), 4, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdDispatchIndirect), 3, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdDispatchTileQCOM), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdDraw), 5, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdDrawClusterHUAWEI), 4, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdDrawClusterIndirectHUAWEI), 3, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdDrawIndexed), 6, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdDrawIndexedIndirect), 5, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdDrawIndexedIndirectCount), 7, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdDrawIndexedIndirectCountAMD), 7, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdDrawIndexedIndirectCountKHR), 7, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdDrawIndirect), 5, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdDrawIndirectByteCountEXT), 7, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdDrawIndirectCount), 7, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdDrawIndirectCountAMD), 7, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdDrawIndirectCountKHR), 7, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdDrawMeshTasksEXT), 4, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdDrawMeshTasksIndirectCountEXT), 7, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdDrawMeshTasksIndirectCountNV), 7, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdDrawMeshTasksIndirectEXT), 5, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdDrawMeshTasksIndirectNV), 5, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdDrawMeshTasksNV), 3, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdDrawMultiEXT), 6, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdDrawMultiIndexedEXT), 7, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdEncodeVideoKHR), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdEndConditionalRenderingEXT), 1, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdEndDebugUtilsLabelEXT), 1, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdEndPerTileExecutionQCOM), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdEndQuery), 3, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdEndQueryIndexedEXT), 4, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdEndRenderPass), 1, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdEndRenderPass2), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdEndRenderPass2KHR), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdEndRendering), 1, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdEndRendering2EXT), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdEndRendering2KHR), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdEndRenderingKHR), 1, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdEndTransformFeedbackEXT), 5, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdEndVideoCodingKHR), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdExecuteCommands), 3, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdExecuteGeneratedCommandsEXT), 3, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdExecuteGeneratedCommandsNV), 3, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdFillBuffer), 5, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdInitializeGraphScratchMemoryAMDX), 4, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdInsertDebugUtilsLabelEXT), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdNextSubpass), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdNextSubpass2), 3, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdNextSubpass2KHR), 3, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdOpticalFlowExecuteNV), 3, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdPipelineBarrier), 10, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdPipelineBarrier2), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdPipelineBarrier2KHR), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdPreprocessGeneratedCommandsEXT), 3, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdPreprocessGeneratedCommandsNV), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdPushConstants), 6, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdPushConstants2), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdPushConstants2KHR), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdPushDataEXT), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdPushDescriptorSet), 6, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdPushDescriptorSet2), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdPushDescriptorSet2KHR), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdPushDescriptorSetKHR), 6, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdPushDescriptorSetWithTemplate), 5, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdPushDescriptorSetWithTemplate2), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdPushDescriptorSetWithTemplate2KHR), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdPushDescriptorSetWithTemplateKHR), 5, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdRefreshObjectsKHR), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdResetEvent), 3, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdResetEvent2), 3, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdResetEvent2KHR), 3, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdResetQueryPool), 4, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdResolveImage), 7, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdResolveImage2), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdResolveImage2KHR), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetAlphaToCoverageEnableEXT), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetAlphaToOneEnableEXT), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetAttachmentFeedbackLoopEnableEXT), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetBlendConstants), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetCheckpointNV), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetCoarseSampleOrderNV), 4, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetColorBlendAdvancedEXT), 4, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetColorBlendEnableEXT), 4, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetColorBlendEquationEXT), 4, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetColorWriteEnableEXT), 3, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetColorWriteMaskEXT), 4, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetComputeOccupancyPriorityNV), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetConservativeRasterizationModeEXT), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetCoverageModulationModeNV), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetCoverageModulationTableEnableNV), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetCoverageModulationTableNV), 3, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetCoverageReductionModeNV), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetCoverageToColorEnableNV), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetCoverageToColorLocationNV), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetCullMode), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetCullModeEXT), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetDepthBias), 1, 3, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetDepthBias2EXT), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetDepthBiasEnable), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetDepthBiasEnableEXT), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetDepthBounds), 1, 2, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetDepthBoundsTestEnable), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetDepthBoundsTestEnableEXT), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetDepthClampEnableEXT), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetDepthClampRangeEXT), 3, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetDepthClipEnableEXT), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetDepthClipNegativeOneToOneEXT), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetDepthCompareOp), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetDepthCompareOpEXT), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetDepthTestEnable), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetDepthTestEnableEXT), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetDepthWriteEnable), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetDepthWriteEnableEXT), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetDescriptorBufferOffsets2EXT), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetDescriptorBufferOffsetsEXT), 7, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetDeviceMask), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetDeviceMaskKHR), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetDiscardRectangleEXT), 4, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetDiscardRectangleEnableEXT), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetDiscardRectangleModeEXT), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetEvent), 3, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetEvent2), 3, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetEvent2KHR), 3, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetExclusiveScissorEnableNV), 4, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetExclusiveScissorNV), 4, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetExtraPrimitiveOverestimationSizeEXT), 1, 1, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetFragmentShadingRateEnumNV), 3, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetFragmentShadingRateKHR), 3, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetFrontFace), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetFrontFaceEXT), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetLineRasterizationModeEXT), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetLineStipple), 3, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetLineStippleEXT), 3, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetLineStippleEnableEXT), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetLineStippleKHR), 3, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetLineWidth), 1, 1, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetLogicOpEXT), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetLogicOpEnableEXT), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetPatchControlPointsEXT), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetPerformanceMarkerINTEL), 2, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCmdSetPerformanceOverrideINTEL), 2, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCmdSetPerformanceStreamMarkerINTEL), 2, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCmdSetPolygonModeEXT), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetPrimitiveRestartEnable), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetPrimitiveRestartEnableEXT), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetPrimitiveTopology), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetPrimitiveTopologyEXT), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetProvokingVertexModeEXT), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetRasterizationSamplesEXT), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetRasterizationStreamEXT), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetRasterizerDiscardEnable), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetRasterizerDiscardEnableEXT), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetRayTracingPipelineStackSizeKHR), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetRenderingAttachmentLocations), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetRenderingAttachmentLocationsKHR), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetRenderingInputAttachmentIndices), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetRenderingInputAttachmentIndicesKHR), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetRepresentativeFragmentTestEnableNV), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetSampleLocationsEXT), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetSampleLocationsEnableEXT), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetSampleMaskEXT), 3, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetScissor), 4, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetScissorWithCount), 3, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetScissorWithCountEXT), 3, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetShadingRateImageEnableNV), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetStencilCompareMask), 3, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetStencilOp), 6, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetStencilOpEXT), 6, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetStencilReference), 3, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetStencilTestEnable), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetStencilTestEnableEXT), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetStencilWriteMask), 3, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetTessellationDomainOriginEXT), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetVertexInputEXT), 5, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetViewport), 4, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetViewportShadingRatePaletteNV), 4, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetViewportSwizzleNV), 4, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetViewportWScalingEnableNV), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetViewportWScalingNV), 4, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetViewportWithCount), 3, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSetViewportWithCountEXT), 3, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdSubpassShadingHUAWEI), 1, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdTraceRaysIndirect2KHR), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdTraceRaysIndirectKHR), 6, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdTraceRaysKHR), 8, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdTraceRaysNV), 15, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdUpdateBuffer), 5, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdUpdatePipelineIndirectBufferNV), 3, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdWaitEvents), 11, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdWaitEvents2), 4, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdWaitEvents2KHR), 4, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdWriteAccelerationStructuresPropertiesKHR), 6, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdWriteAccelerationStructuresPropertiesNV), 6, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdWriteBufferMarker2AMD), 5, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdWriteBufferMarkerAMD), 5, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdWriteMicromapsPropertiesEXT), 6, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdWriteTimestamp), 4, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdWriteTimestamp2), 4, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCmdWriteTimestamp2KHR), 4, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkCompileDeferredNV), 3, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkConvertCooperativeVectorMatrixNV), 2, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCopyAccelerationStructureKHR), 3, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCopyAccelerationStructureToMemoryKHR), 3, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCopyImageToImage), 2, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCopyImageToImageEXT), 2, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCopyImageToMemory), 2, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCopyImageToMemoryEXT), 2, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCopyMemoryToAccelerationStructureKHR), 3, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCopyMemoryToImage), 2, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCopyMemoryToImageEXT), 2, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCopyMemoryToMicromapEXT), 3, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCopyMicromapEXT), 3, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCopyMicromapToMemoryEXT), 3, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCreateAccelerationStructureKHR), 4, 0, 2, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCreateAccelerationStructureNV), 4, 0, 2, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCreateAndroidSurfaceKHR), 4, 0, 2, LVK_INSTANCE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCreateBuffer), 4, 0, 2, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCreateBufferCollectionFUCHSIA), 4, 0, 2, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCreateBufferView), 4, 0, 2, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCreateCommandPool), 4, 0, 2, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCreateComputePipelines), 6, 0, 4, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCreateCuFunctionNVX), 4, 0, 2, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCreateCuModuleNVX), 4, 0, 2, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCreateCudaFunctionNV), 4, 0, 2, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCreateCudaModuleNV), 4, 0, 2, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCreateDataGraphPipelineSessionARM), 4, 0, 2, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCreateDataGraphPipelinesARM), 7, 0, 5, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCreateDebugReportCallbackEXT), 4, 0, 2, LVK_INSTANCE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCreateDebugUtilsMessengerEXT), 4, 0, 2, LVK_INSTANCE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCreateDeferredOperationKHR), 3, 0, 1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCreateDescriptorPool), 4, 0, 2, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCreateDescriptorSetLayout), 4, 0, 2, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCreateDescriptorUpdateTemplate), 4, 0, 2, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCreateDescriptorUpdateTemplateKHR), 4, 0, 2, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCreateDevice), 4, 0, 2, LVK_INSTANCE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCreateDirectFBSurfaceEXT), 4, 0, 2, LVK_INSTANCE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCreateDisplayModeKHR), 5, 0, 3, LVK_INSTANCE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCreateDisplayPlaneSurfaceKHR), 4, 0, 2, LVK_INSTANCE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCreateEvent), 4, 0, 2, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCreateExecutionGraphPipelinesAMDX), 6, 0, 4, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCreateExternalComputeQueueNV), 4, 0, 2, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCreateFence), 4, 0, 2, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCreateFramebuffer), 4, 0, 2, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCreateGraphicsPipelines), 6, 0, 4, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCreateHeadlessSurfaceEXT), 4, 0, 2, LVK_INSTANCE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCreateIOSSurfaceMVK), 4, 0, 2, LVK_INSTANCE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCreateImage), 4, 0, 2, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCreateImagePipeSurfaceFUCHSIA), 4, 0, 2, LVK_INSTANCE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCreateImageView), 4, 0, 2, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCreateIndirectCommandsLayoutEXT), 4, 0, 2, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCreateIndirectCommandsLayoutNV), 4, 0, 2, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCreateIndirectExecutionSetEXT), 4, 0, 2, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCreateInstance), 3, 0, 1, LVK_GLOBAL, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCreateMacOSSurfaceMVK), 4, 0, 2, LVK_INSTANCE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCreateMetalSurfaceEXT), 4, 0, 2, LVK_INSTANCE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCreateMicromapEXT), 4, 0, 2, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCreateOpticalFlowSessionNV), 4, 0, 2, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCreatePipelineBinariesKHR), 4, 0, 2, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCreatePipelineCache), 4, 0, 2, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCreatePipelineLayout), 4, 0, 2, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCreatePrivateDataSlot), 4, 0, 2, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCreatePrivateDataSlotEXT), 4, 0, 2, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCreateQueryPool), 4, 0, 2, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCreateRayTracingPipelinesKHR), 7, 0, 5, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCreateRayTracingPipelinesNV), 6, 0, 4, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCreateRenderPass), 4, 0, 2, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCreateRenderPass2), 4, 0, 2, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCreateRenderPass2KHR), 4, 0, 2, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCreateSampler), 4, 0, 2, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCreateSamplerYcbcrConversion), 4, 0, 2, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCreateSamplerYcbcrConversionKHR), 4, 0, 2, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCreateScreenSurfaceQNX), 4, 0, 2, LVK_INSTANCE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCreateSemaphore), 4, 0, 2, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCreateSemaphoreSciSyncPoolNV), 4, 0, 2, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCreateShaderModule), 4, 0, 2, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCreateShadersEXT), 5, 0, 3, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCreateSharedSwapchainsKHR), 5, 0, 3, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCreateStreamDescriptorSurfaceGGP), 4, 0, 2, LVK_INSTANCE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCreateSurfaceOHOS), 4, 0, 2, LVK_INSTANCE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCreateSwapchainKHR), 4, 0, 2, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCreateTensorARM), 4, 0, 2, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCreateTensorViewARM), 4, 0, 2, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCreateValidationCacheEXT), 4, 0, 2, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCreateViSurfaceNN), 4, 0, 2, LVK_INSTANCE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCreateVideoSessionKHR), 4, 0, 2, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCreateVideoSessionParametersKHR), 4, 0, 2, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCreateWaylandSurfaceKHR), 4, 0, 2, LVK_INSTANCE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCreateWin32SurfaceKHR), 4, 0, 2, LVK_INSTANCE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCreateXcbSurfaceKHR), 4, 0, 2, LVK_INSTANCE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkCreateXlibSurfaceKHR), 4, 0, 2, LVK_INSTANCE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkDebugMarkerSetObjectNameEXT), 2, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkDebugMarkerSetObjectTagEXT), 2, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkDebugReportMessageEXT), 8, 0, -1, LVK_INSTANCE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkDeferredOperationJoinKHR), 2, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkDestroyAccelerationStructureKHR), 3, 0, 2, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkDestroyAccelerationStructureNV), 3, 0, 2, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkDestroyBuffer), 3, 0, 2, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkDestroyBufferCollectionFUCHSIA), 3, 0, 2, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkDestroyBufferView), 3, 0, 2, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkDestroyCommandPool), 3, 0, 2, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkDestroyCuFunctionNVX), 3, 0, 2, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkDestroyCuModuleNVX), 3, 0, 2, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkDestroyCudaFunctionNV), 3, 0, 2, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkDestroyCudaModuleNV), 3, 0, 2, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkDestroyDataGraphPipelineSessionARM), 3, 0, 2, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkDestroyDebugReportCallbackEXT), 3, 0, 2, LVK_INSTANCE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkDestroyDebugUtilsMessengerEXT), 3, 0, 2, LVK_INSTANCE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkDestroyDeferredOperationKHR), 3, 0, 2, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkDestroyDescriptorPool), 3, 0, 2, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkDestroyDescriptorSetLayout), 3, 0, 2, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkDestroyDescriptorUpdateTemplate), 3, 0, 2, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkDestroyDescriptorUpdateTemplateKHR), 3, 0, 2, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkDestroyDevice), 2, 0, 1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkDestroyEvent), 3, 0, 2, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkDestroyExternalComputeQueueNV), 3, 0, 2, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkDestroyFence), 3, 0, 2, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkDestroyFramebuffer), 3, 0, 2, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkDestroyImage), 3, 0, 2, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkDestroyImageView), 3, 0, 2, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkDestroyIndirectCommandsLayoutEXT), 3, 0, 2, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkDestroyIndirectCommandsLayoutNV), 3, 0, 2, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkDestroyIndirectExecutionSetEXT), 3, 0, 2, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkDestroyInstance), 2, 0, 1, LVK_INSTANCE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkDestroyMicromapEXT), 3, 0, 2, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkDestroyOpticalFlowSessionNV), 3, 0, 2, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkDestroyPipeline), 3, 0, 2, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkDestroyPipelineBinaryKHR), 3, 0, 2, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkDestroyPipelineCache), 3, 0, 2, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkDestroyPipelineLayout), 3, 0, 2, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkDestroyPrivateDataSlot), 3, 0, 2, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkDestroyPrivateDataSlotEXT), 3, 0, 2, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkDestroyQueryPool), 3, 0, 2, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkDestroyRenderPass), 3, 0, 2, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkDestroySampler), 3, 0, 2, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkDestroySamplerYcbcrConversion), 3, 0, 2, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkDestroySamplerYcbcrConversionKHR), 3, 0, 2, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkDestroySemaphore), 3, 0, 2, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkDestroySemaphoreSciSyncPoolNV), 3, 0, 2, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkDestroyShaderEXT), 3, 0, 2, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkDestroyShaderModule), 3, 0, 2, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkDestroySurfaceKHR), 3, 0, 2, LVK_INSTANCE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkDestroySwapchainKHR), 3, 0, 2, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkDestroyTensorARM), 3, 0, 2, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkDestroyTensorViewARM), 3, 0, 2, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkDestroyValidationCacheEXT), 3, 0, 2, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkDestroyVideoSessionKHR), 3, 0, 2, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkDestroyVideoSessionParametersKHR), 3, 0, 2, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkDeviceWaitIdle), 1, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkDisplayPowerControlEXT), 3, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkEndCommandBuffer), 1, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkEnumerateDeviceExtensionProperties), 4, 0, -1, LVK_INSTANCE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkEnumerateDeviceLayerProperties), 3, 0, -1, LVK_INSTANCE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkEnumerateInstanceExtensionProperties), 3, 0, -1, LVK_GLOBAL, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkEnumerateInstanceLayerProperties), 2, 0, -1, LVK_GLOBAL, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkEnumerateInstanceVersion), 1, 0, -1, LVK_GLOBAL, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkEnumeratePhysicalDeviceGroups), 3, 0, -1, LVK_INSTANCE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkEnumeratePhysicalDeviceGroupsKHR), 3, 0, -1, LVK_INSTANCE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkEnumeratePhysicalDeviceQueueFamilyPerformanceCountersByRegionARM), 5, 0, -1, LVK_INSTANCE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkEnumeratePhysicalDeviceQueueFamilyPerformanceQueryCountersKHR), 5, 0, -1, LVK_INSTANCE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkEnumeratePhysicalDevices), 3, 0, -1, LVK_INSTANCE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkExportMetalObjectsEXT), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkFlushMappedMemoryRanges), 3, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkFreeCommandBuffers), 4, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkFreeDescriptorSets), 4, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkFreeMemory), 3, 0, 2, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkGetAccelerationStructureBuildSizesKHR), 5, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkGetAccelerationStructureDeviceAddressKHR), 2, 0, -1, LVK_DEVICE, LVK_RET_INT },
+  { offsetof(struct lvk_names, vkGetAccelerationStructureHandleNV), 4, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetAccelerationStructureMemoryRequirementsNV), 3, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkGetAccelerationStructureOpaqueCaptureDescriptorDataEXT), 3, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetAndroidHardwareBufferPropertiesANDROID), 3, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetBufferCollectionPropertiesFUCHSIA), 3, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetBufferDeviceAddress), 2, 0, -1, LVK_DEVICE, LVK_RET_INT },
+  { offsetof(struct lvk_names, vkGetBufferDeviceAddressEXT), 2, 0, -1, LVK_DEVICE, LVK_RET_INT },
+  { offsetof(struct lvk_names, vkGetBufferDeviceAddressKHR), 2, 0, -1, LVK_DEVICE, LVK_RET_INT },
+  { offsetof(struct lvk_names, vkGetBufferMemoryRequirements), 3, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkGetBufferMemoryRequirements2), 3, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkGetBufferMemoryRequirements2KHR), 3, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkGetBufferOpaqueCaptureAddress), 2, 0, -1, LVK_DEVICE, LVK_RET_INT },
+  { offsetof(struct lvk_names, vkGetBufferOpaqueCaptureAddressKHR), 2, 0, -1, LVK_DEVICE, LVK_RET_INT },
+  { offsetof(struct lvk_names, vkGetBufferOpaqueCaptureDescriptorDataEXT), 3, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetCalibratedTimestampsEXT), 5, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetCalibratedTimestampsKHR), 5, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetClusterAccelerationStructureBuildSizesNV), 3, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkGetCommandPoolMemoryConsumption), 4, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkGetCudaModuleCacheNV), 4, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetDataGraphPipelineAvailablePropertiesARM), 4, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetDataGraphPipelinePropertiesARM), 4, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetDataGraphPipelineSessionBindPointRequirementsARM), 4, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetDataGraphPipelineSessionMemoryRequirementsARM), 3, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkGetDeferredOperationMaxConcurrencyKHR), 2, 0, -1, LVK_DEVICE, LVK_RET_INT },
+  { offsetof(struct lvk_names, vkGetDeferredOperationResultKHR), 2, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetDescriptorEXT), 4, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkGetDescriptorSetHostMappingVALVE), 3, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkGetDescriptorSetLayoutBindingOffsetEXT), 4, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkGetDescriptorSetLayoutHostMappingInfoVALVE), 3, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkGetDescriptorSetLayoutSizeEXT), 3, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkGetDescriptorSetLayoutSupport), 3, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkGetDescriptorSetLayoutSupportKHR), 3, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkGetDeviceAccelerationStructureCompatibilityKHR), 3, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkGetDeviceBufferMemoryRequirements), 3, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkGetDeviceBufferMemoryRequirementsKHR), 3, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkGetDeviceCombinedImageSamplerIndexNVX), 3, 0, -1, LVK_DEVICE, LVK_RET_INT },
+  { offsetof(struct lvk_names, vkGetDeviceFaultInfoEXT), 3, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetDeviceGroupPeerMemoryFeatures), 5, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkGetDeviceGroupPeerMemoryFeaturesKHR), 5, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkGetDeviceGroupPresentCapabilitiesKHR), 2, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetDeviceGroupSurfacePresentModes2EXT), 3, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetDeviceGroupSurfacePresentModesKHR), 3, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetDeviceImageMemoryRequirements), 3, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkGetDeviceImageMemoryRequirementsKHR), 3, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkGetDeviceImageSparseMemoryRequirements), 4, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkGetDeviceImageSparseMemoryRequirementsKHR), 4, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkGetDeviceImageSubresourceLayout), 3, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkGetDeviceImageSubresourceLayoutKHR), 3, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkGetDeviceMemoryCommitment), 3, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkGetDeviceMemoryOpaqueCaptureAddress), 2, 0, -1, LVK_DEVICE, LVK_RET_INT },
+  { offsetof(struct lvk_names, vkGetDeviceMemoryOpaqueCaptureAddressKHR), 2, 0, -1, LVK_DEVICE, LVK_RET_INT },
+  { offsetof(struct lvk_names, vkGetDeviceMicromapCompatibilityEXT), 3, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkGetDeviceProcAddr), 2, 0, -1, LVK_DEVICE, LVK_RET_PFN },
+  { offsetof(struct lvk_names, vkGetDeviceQueue), 4, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkGetDeviceQueue2), 3, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkGetDeviceSubpassShadingMaxWorkgroupSizeHUAWEI), 3, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetDeviceTensorMemoryRequirementsARM), 3, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkGetDisplayModeProperties2KHR), 4, 0, -1, LVK_INSTANCE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetDisplayModePropertiesKHR), 4, 0, -1, LVK_INSTANCE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetDisplayPlaneCapabilities2KHR), 3, 0, -1, LVK_INSTANCE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetDisplayPlaneCapabilitiesKHR), 4, 0, -1, LVK_INSTANCE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetDisplayPlaneSupportedDisplaysKHR), 4, 0, -1, LVK_INSTANCE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetDrmDisplayEXT), 4, 0, -1, LVK_INSTANCE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetDynamicRenderingTilePropertiesQCOM), 3, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetEncodedVideoSessionParametersKHR), 5, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetEventStatus), 2, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetExecutionGraphPipelineNodeIndexAMDX), 4, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetExecutionGraphPipelineScratchSizeAMDX), 3, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetExternalComputeQueueDataNV), 3, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkGetFaultData), 5, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetFenceFdKHR), 3, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetFenceSciSyncFenceNV), 3, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetFenceSciSyncObjNV), 3, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetFenceStatus), 2, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetFenceWin32HandleKHR), 3, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetFramebufferTilePropertiesQCOM), 4, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetGeneratedCommandsMemoryRequirementsEXT), 3, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkGetGeneratedCommandsMemoryRequirementsNV), 3, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkGetImageDrmFormatModifierPropertiesEXT), 3, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetImageMemoryRequirements), 3, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkGetImageMemoryRequirements2), 3, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkGetImageMemoryRequirements2KHR), 3, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkGetImageOpaqueCaptureDataEXT), 4, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetImageOpaqueCaptureDescriptorDataEXT), 3, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetImageSparseMemoryRequirements), 4, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkGetImageSparseMemoryRequirements2), 4, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkGetImageSparseMemoryRequirements2KHR), 4, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkGetImageSubresourceLayout), 4, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkGetImageSubresourceLayout2), 4, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkGetImageSubresourceLayout2EXT), 4, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkGetImageSubresourceLayout2KHR), 4, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkGetImageViewAddressNVX), 3, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetImageViewHandle64NVX), 2, 0, -1, LVK_DEVICE, LVK_RET_INT },
+  { offsetof(struct lvk_names, vkGetImageViewHandleNVX), 2, 0, -1, LVK_DEVICE, LVK_RET_INT },
+  { offsetof(struct lvk_names, vkGetImageViewOpaqueCaptureDescriptorDataEXT), 3, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetInstanceProcAddr), 2, 0, -1, LVK_INSTANCE, LVK_RET_PFN },
+  { offsetof(struct lvk_names, vkGetLatencyTimingsNV), 3, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkGetMemoryAndroidHardwareBufferANDROID), 3, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetMemoryFdKHR), 3, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetMemoryFdPropertiesKHR), 4, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetMemoryHostPointerPropertiesEXT), 4, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetMemoryMetalHandleEXT), 3, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetMemoryMetalHandlePropertiesEXT), 4, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetMemoryNativeBufferOHOS), 3, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetMemoryRemoteAddressNV), 3, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetMemorySciBufNV), 3, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetMemoryWin32HandleKHR), 3, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetMemoryWin32HandleNV), 4, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetMemoryWin32HandlePropertiesKHR), 4, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetMemoryZirconHandleFUCHSIA), 3, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetMemoryZirconHandlePropertiesFUCHSIA), 4, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetMicromapBuildSizesEXT), 4, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkGetNativeBufferPropertiesOHOS), 3, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetPartitionedAccelerationStructuresBuildSizesNV), 3, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkGetPastPresentationTimingEXT), 3, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetPastPresentationTimingGOOGLE), 4, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetPerformanceParameterINTEL), 3, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetPhysicalDeviceCalibrateableTimeDomainsEXT), 3, 0, -1, LVK_INSTANCE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetPhysicalDeviceCalibrateableTimeDomainsKHR), 3, 0, -1, LVK_INSTANCE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetPhysicalDeviceCooperativeMatrixFlexibleDimensionsPropertiesNV), 3, 0, -1, LVK_INSTANCE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR), 3, 0, -1, LVK_INSTANCE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetPhysicalDeviceCooperativeMatrixPropertiesNV), 3, 0, -1, LVK_INSTANCE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetPhysicalDeviceCooperativeVectorPropertiesNV), 3, 0, -1, LVK_INSTANCE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetPhysicalDeviceDescriptorSizeEXT), 2, 0, -1, LVK_INSTANCE, LVK_RET_INT },
+  { offsetof(struct lvk_names, vkGetPhysicalDeviceDirectFBPresentationSupportEXT), 3, 0, -1, LVK_INSTANCE, LVK_RET_INT },
+  { offsetof(struct lvk_names, vkGetPhysicalDeviceDisplayPlaneProperties2KHR), 3, 0, -1, LVK_INSTANCE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetPhysicalDeviceDisplayPlanePropertiesKHR), 3, 0, -1, LVK_INSTANCE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetPhysicalDeviceDisplayProperties2KHR), 3, 0, -1, LVK_INSTANCE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetPhysicalDeviceDisplayPropertiesKHR), 3, 0, -1, LVK_INSTANCE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetPhysicalDeviceExternalBufferProperties), 3, 0, -1, LVK_INSTANCE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkGetPhysicalDeviceExternalBufferPropertiesKHR), 3, 0, -1, LVK_INSTANCE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkGetPhysicalDeviceExternalFenceProperties), 3, 0, -1, LVK_INSTANCE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkGetPhysicalDeviceExternalFencePropertiesKHR), 3, 0, -1, LVK_INSTANCE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkGetPhysicalDeviceExternalImageFormatPropertiesNV), 8, 0, -1, LVK_INSTANCE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetPhysicalDeviceExternalMemorySciBufPropertiesNV), 4, 0, -1, LVK_INSTANCE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetPhysicalDeviceExternalSemaphoreProperties), 3, 0, -1, LVK_INSTANCE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkGetPhysicalDeviceExternalSemaphorePropertiesKHR), 3, 0, -1, LVK_INSTANCE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkGetPhysicalDeviceExternalTensorPropertiesARM), 3, 0, -1, LVK_INSTANCE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkGetPhysicalDeviceFeatures), 2, 0, -1, LVK_INSTANCE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkGetPhysicalDeviceFeatures2), 2, 0, -1, LVK_INSTANCE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkGetPhysicalDeviceFeatures2KHR), 2, 0, -1, LVK_INSTANCE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkGetPhysicalDeviceFormatProperties), 3, 0, -1, LVK_INSTANCE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkGetPhysicalDeviceFormatProperties2), 3, 0, -1, LVK_INSTANCE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkGetPhysicalDeviceFormatProperties2KHR), 3, 0, -1, LVK_INSTANCE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkGetPhysicalDeviceFragmentShadingRatesKHR), 3, 0, -1, LVK_INSTANCE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetPhysicalDeviceImageFormatProperties), 7, 0, -1, LVK_INSTANCE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetPhysicalDeviceImageFormatProperties2), 3, 0, -1, LVK_INSTANCE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetPhysicalDeviceImageFormatProperties2KHR), 3, 0, -1, LVK_INSTANCE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetPhysicalDeviceMemoryProperties), 2, 0, -1, LVK_INSTANCE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkGetPhysicalDeviceMemoryProperties2), 2, 0, -1, LVK_INSTANCE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkGetPhysicalDeviceMemoryProperties2KHR), 2, 0, -1, LVK_INSTANCE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkGetPhysicalDeviceMultisamplePropertiesEXT), 3, 0, -1, LVK_INSTANCE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkGetPhysicalDeviceOpticalFlowImageFormatsNV), 4, 0, -1, LVK_INSTANCE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetPhysicalDevicePresentRectanglesKHR), 4, 0, -1, LVK_INSTANCE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetPhysicalDeviceProperties), 2, 0, -1, LVK_INSTANCE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkGetPhysicalDeviceProperties2), 2, 0, -1, LVK_INSTANCE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkGetPhysicalDeviceProperties2KHR), 2, 0, -1, LVK_INSTANCE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkGetPhysicalDeviceQueueFamilyDataGraphProcessingEnginePropertiesARM), 3, 0, -1, LVK_INSTANCE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkGetPhysicalDeviceQueueFamilyDataGraphPropertiesARM), 4, 0, -1, LVK_INSTANCE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetPhysicalDeviceQueueFamilyPerformanceQueryPassesKHR), 3, 0, -1, LVK_INSTANCE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkGetPhysicalDeviceQueueFamilyProperties), 3, 0, -1, LVK_INSTANCE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkGetPhysicalDeviceQueueFamilyProperties2), 3, 0, -1, LVK_INSTANCE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkGetPhysicalDeviceQueueFamilyProperties2KHR), 3, 0, -1, LVK_INSTANCE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkGetPhysicalDeviceRefreshableObjectTypesKHR), 3, 0, -1, LVK_INSTANCE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetPhysicalDeviceSciBufAttributesNV), 2, 0, -1, LVK_INSTANCE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetPhysicalDeviceSciSyncAttributesNV), 3, 0, -1, LVK_INSTANCE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetPhysicalDeviceScreenPresentationSupportQNX), 3, 0, -1, LVK_INSTANCE, LVK_RET_INT },
+  { offsetof(struct lvk_names, vkGetPhysicalDeviceSparseImageFormatProperties), 8, 0, -1, LVK_INSTANCE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkGetPhysicalDeviceSparseImageFormatProperties2), 4, 0, -1, LVK_INSTANCE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkGetPhysicalDeviceSparseImageFormatProperties2KHR), 4, 0, -1, LVK_INSTANCE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkGetPhysicalDeviceSupportedFramebufferMixedSamplesCombinationsNV), 3, 0, -1, LVK_INSTANCE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetPhysicalDeviceSurfaceCapabilities2EXT), 3, 0, -1, LVK_INSTANCE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetPhysicalDeviceSurfaceCapabilities2KHR), 3, 0, -1, LVK_INSTANCE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetPhysicalDeviceSurfaceCapabilitiesKHR), 3, 0, -1, LVK_INSTANCE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetPhysicalDeviceSurfaceFormats2KHR), 4, 0, -1, LVK_INSTANCE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetPhysicalDeviceSurfaceFormatsKHR), 4, 0, -1, LVK_INSTANCE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetPhysicalDeviceSurfacePresentModes2EXT), 4, 0, -1, LVK_INSTANCE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetPhysicalDeviceSurfacePresentModesKHR), 4, 0, -1, LVK_INSTANCE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetPhysicalDeviceSurfaceSupportKHR), 4, 0, -1, LVK_INSTANCE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetPhysicalDeviceToolProperties), 3, 0, -1, LVK_INSTANCE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetPhysicalDeviceToolPropertiesEXT), 3, 0, -1, LVK_INSTANCE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetPhysicalDeviceVideoCapabilitiesKHR), 3, 0, -1, LVK_INSTANCE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetPhysicalDeviceVideoEncodeQualityLevelPropertiesKHR), 3, 0, -1, LVK_INSTANCE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetPhysicalDeviceVideoFormatPropertiesKHR), 4, 0, -1, LVK_INSTANCE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetPhysicalDeviceWaylandPresentationSupportKHR), 3, 0, -1, LVK_INSTANCE, LVK_RET_INT },
+  { offsetof(struct lvk_names, vkGetPhysicalDeviceWin32PresentationSupportKHR), 2, 0, -1, LVK_INSTANCE, LVK_RET_INT },
+  { offsetof(struct lvk_names, vkGetPhysicalDeviceXcbPresentationSupportKHR), 4, 0, -1, LVK_INSTANCE, LVK_RET_INT },
+  { offsetof(struct lvk_names, vkGetPhysicalDeviceXlibPresentationSupportKHR), 4, 0, -1, LVK_INSTANCE, LVK_RET_INT },
+  { offsetof(struct lvk_names, vkGetPipelineBinaryDataKHR), 5, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetPipelineCacheData), 4, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetPipelineExecutableInternalRepresentationsKHR), 4, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetPipelineExecutablePropertiesKHR), 4, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetPipelineExecutableStatisticsKHR), 4, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetPipelineIndirectDeviceAddressNV), 2, 0, -1, LVK_DEVICE, LVK_RET_INT },
+  { offsetof(struct lvk_names, vkGetPipelineIndirectMemoryRequirementsNV), 3, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkGetPipelineKeyKHR), 3, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetPipelinePropertiesEXT), 3, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetPrivateData), 5, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkGetPrivateDataEXT), 5, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkGetQueryPoolResults), 8, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetQueueCheckpointData2NV), 3, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkGetQueueCheckpointDataNV), 3, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkGetRandROutputDisplayEXT), 4, 0, -1, LVK_INSTANCE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetRayTracingCaptureReplayShaderGroupHandlesKHR), 6, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetRayTracingShaderGroupHandlesKHR), 6, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetRayTracingShaderGroupHandlesNV), 6, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetRayTracingShaderGroupStackSizeKHR), 4, 0, -1, LVK_DEVICE, LVK_RET_INT },
+  { offsetof(struct lvk_names, vkGetRefreshCycleDurationGOOGLE), 3, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetRenderAreaGranularity), 3, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkGetRenderingAreaGranularity), 3, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkGetRenderingAreaGranularityKHR), 3, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkGetSamplerOpaqueCaptureDescriptorDataEXT), 3, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetScreenBufferPropertiesQNX), 3, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetSemaphoreCounterValue), 3, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetSemaphoreCounterValueKHR), 3, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetSemaphoreFdKHR), 3, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetSemaphoreSciSyncObjNV), 3, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetSemaphoreWin32HandleKHR), 3, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetSemaphoreZirconHandleFUCHSIA), 3, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetShaderBinaryDataEXT), 4, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetShaderInfoAMD), 6, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetShaderModuleCreateInfoIdentifierEXT), 3, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkGetShaderModuleIdentifierEXT), 3, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkGetSwapchainCounterEXT), 4, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetSwapchainGrallocUsage2ANDROID), 6, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetSwapchainGrallocUsageANDROID), 4, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetSwapchainGrallocUsageOHOS), 4, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetSwapchainImagesKHR), 4, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetSwapchainStatusKHR), 2, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetSwapchainTimeDomainPropertiesEXT), 4, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetSwapchainTimingPropertiesEXT), 4, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetTensorMemoryRequirementsARM), 3, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkGetTensorOpaqueCaptureDataARM), 4, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetTensorOpaqueCaptureDescriptorDataARM), 3, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetTensorViewOpaqueCaptureDescriptorDataARM), 3, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetValidationCacheDataEXT), 4, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetVideoSessionMemoryRequirementsKHR), 4, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkGetWinrtDisplayNV), 3, 0, -1, LVK_INSTANCE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkImportFenceFdKHR), 2, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkImportFenceSciSyncFenceNV), 2, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkImportFenceSciSyncObjNV), 2, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkImportFenceWin32HandleKHR), 2, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkImportSemaphoreFdKHR), 2, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkImportSemaphoreSciSyncObjNV), 2, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkImportSemaphoreWin32HandleKHR), 2, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkImportSemaphoreZirconHandleFUCHSIA), 2, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkInitializePerformanceApiINTEL), 2, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkInvalidateMappedMemoryRanges), 3, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkLatencySleepNV), 3, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkMapMemory), 6, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkMapMemory2), 3, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkMapMemory2KHR), 3, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkMergePipelineCaches), 4, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkMergeValidationCachesEXT), 4, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkQueueBeginDebugUtilsLabelEXT), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkQueueBindSparse), 4, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkQueueEndDebugUtilsLabelEXT), 1, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkQueueInsertDebugUtilsLabelEXT), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkQueueNotifyOutOfBandNV), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkQueuePresentKHR), 2, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkQueueSetPerformanceConfigurationINTEL), 2, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkQueueSignalReleaseImageANDROID), 5, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkQueueSignalReleaseImageOHOS), 5, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkQueueSubmit), 4, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkQueueSubmit2), 4, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkQueueSubmit2KHR), 4, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkQueueWaitIdle), 1, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkRegisterCustomBorderColorEXT), 4, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkRegisterDeviceEventEXT), 4, 0, 2, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkRegisterDisplayEventEXT), 5, 0, 3, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkReleaseCapturedPipelineDataKHR), 3, 0, 2, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkReleaseDisplayEXT), 2, 0, -1, LVK_INSTANCE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkReleaseFullScreenExclusiveModeEXT), 2, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkReleasePerformanceConfigurationINTEL), 2, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkReleaseProfilingLockKHR), 1, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkReleaseSwapchainImagesEXT), 2, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkReleaseSwapchainImagesKHR), 2, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkResetCommandBuffer), 2, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkResetCommandPool), 3, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkResetDescriptorPool), 3, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkResetEvent), 2, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkResetFences), 3, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkResetQueryPool), 4, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkResetQueryPoolEXT), 4, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkSetBufferCollectionBufferConstraintsFUCHSIA), 3, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkSetBufferCollectionImageConstraintsFUCHSIA), 3, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkSetDebugUtilsObjectNameEXT), 2, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkSetDebugUtilsObjectTagEXT), 2, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkSetDeviceMemoryPriorityEXT), 2, 1, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkSetEvent), 2, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkSetHdrMetadataEXT), 4, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkSetLatencyMarkerNV), 3, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkSetLatencySleepModeNV), 3, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkSetLocalDimmingAMD), 3, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkSetPrivateData), 5, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkSetPrivateDataEXT), 5, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkSetSwapchainPresentTimingQueueSizeEXT), 3, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkSignalSemaphore), 2, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkSignalSemaphoreKHR), 2, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkSubmitDebugUtilsMessageEXT), 4, 0, -1, LVK_INSTANCE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkTransitionImageLayout), 3, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkTransitionImageLayoutEXT), 3, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkTrimCommandPool), 3, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkTrimCommandPoolKHR), 3, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkUninitializePerformanceApiINTEL), 1, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkUnmapMemory), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkUnmapMemory2), 2, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkUnmapMemory2KHR), 2, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkUnregisterCustomBorderColorEXT), 2, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkUpdateDescriptorSetWithTemplate), 4, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkUpdateDescriptorSetWithTemplateKHR), 4, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkUpdateDescriptorSets), 5, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkUpdateIndirectExecutionSetPipelineEXT), 4, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkUpdateIndirectExecutionSetShaderEXT), 4, 0, -1, LVK_DEVICE, LVK_RET_VOID },
+  { offsetof(struct lvk_names, vkUpdateVideoSessionParametersKHR), 3, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkWaitForFences), 5, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkWaitForPresent2KHR), 3, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkWaitForPresentKHR), 4, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkWaitSemaphores), 3, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkWaitSemaphoresKHR), 3, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkWriteAccelerationStructuresPropertiesKHR), 7, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkWriteMicromapsPropertiesEXT), 7, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkWriteResourceDescriptorsEXT), 4, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
+  { offsetof(struct lvk_names, vkWriteSamplerDescriptorsEXT), 4, 0, -1, LVK_DEVICE, LVK_RET_RESULT },
 };
 
 static const uint16_t lvk_name_index[] = {

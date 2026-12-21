@@ -352,6 +352,13 @@ void luna_overlay_set_ime(const char *html, const char *css);
  * below the input method.  It never takes pointer input.  NULL html clears
  * it. */
 void luna_overlay_set_toast(const char *html, const char *css);
+/* The performance HUD: frame rate and frame times, process and busiest-thread
+ * CPU, GPU busy and VRAM (DRM fdinfo), resident memory.  Off by default;
+ * LUNARIA_HUD=1 or the Display menu turns it on.  Off, it costs one relaxed
+ * load per guest present (luna_hud_frame) and nothing else. */
+void luna_hud_frame(void);
+void luna_hud_set(bool on);
+bool luna_hud_shown(void);
 /* Host guidance after a requested Google service cannot be bound.
  * Successful rebinding clears it. Guest return values are unchanged. */
 void luna_overlay_google_service(const char *package, bool connected);
@@ -610,6 +617,8 @@ bool luna_snapshot_save_window(const char *path, int w, int h);
 void luna_comp_submit(int w, int h, int swap_interval);
 /* Copy the current ES2 framebuffer. False requests CPU readback. */
 bool luna_comp_submit_es2(int w, int h, int swap_interval);
+/* Metal can fall back to CPU readback until the drawable changes size. */
+bool luna_comp_submit_metal(int w, int h, unsigned int framebuffer);
 bool luna_comp_submit_framebuffer(int w, int h, int swap_interval, unsigned int framebuffer, bool top_first);
 
 /* A frame that is already in host memory: `w` x `h` pixels of four bytes,

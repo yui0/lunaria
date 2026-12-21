@@ -53,7 +53,7 @@
 #include <unistd.h>
 
 static bool  g_ready;          /* luna_init() has run against a live context */
-static bool  g_failed;         /* …and failed; do not retry every frame */
+static atomic_bool g_failed;         /* …and failed; do not retry every frame */
 /* Published text is immutable. g_doc_lock protects the references held
  * by the publisher and the compositor, including during replacement. */
 struct overlay_text {
@@ -64,14 +64,24 @@ struct overlay_layer {
   struct overlay_text *html, *css;
 };
 static struct overlay_layer g_guest_layer, g_status_layer, g_ime_layer, g_toast_layer;
-static struct overlay_layer g_service_layer, g_menu_layer;
+static struct overlay_layer g_service_layer, g_menu_layer, g_hud_layer;
 static unsigned g_service_failures;
 static struct { float x, y, w, h; bool valid; } g_service_close;   /* g_ptr_lock; set where the layout is known */
-static uint64_t g_service_until_ns;   /* the panel is guidance: it goes away on its own */
+static atomic_uint_fast64_t g_service_until_ns;   /* the panel is guidance: it goes away on its own */
 #define SERVICE_PANEL_NS 12000000000ull
 static luna_overlay_menu_fn g_menu_fn;
 static bool g_menu_modal;
-static bool  g_doc_dirty;
+static bool g_doc_dirty;
+/* Producers and the presenter change this flag under g_doc_lock. Only the
+ * idle check runs unlocked, before taking the next batch. */
+static atomic_bool g_updates_pending;
+
+static void overlay_mark_document_dirty(void)
+{
+  g_doc_dirty = true;
+  atomic_store_explicit(&g_updates_pending, true, memory_order_release);
+}
+
 static char *g_changed_image_path;
 enum { OVERLAY_IMAGE_KEY_SIZE = 64, OVERLAY_DIRTY_MAX = 4 };
 struct overlay_rect { int x0, y0, x1, y1; };
@@ -81,8 +91,9 @@ struct overlay_image_update {
   unsigned char *rgba;
   struct overlay_image_store *store; /* Borrowed while queued, pinned during upload. */
   unsigned dirty_count; /* Zero means a full replacement or deletion. */
-  struct overlay_rect dirty[OVERLAY_DIRTY_MAX];
-  char key[];
+  unsigned bucket;
+  char *key;
+  struct overlay_rect dirty[]; /* Only partial updates need rectangle storage. */
 };
 static struct overlay_image_update *g_image_updates;
 static bool  g_from_files;   /* LUNARIA_UI_TEST names an HTML file */
@@ -240,6 +251,34 @@ static void overlay_render_windows(int w, int h)
 static pthread_mutex_t g_doc_lock = PTHREAD_MUTEX_INITIALIZER;
 static bool g_native_input_focus;
 
+/* Publish a single snapshot under g_doc_lock. Readers that only need
+ * visibility or input routing never borrow pointers into a document. */
+enum {
+  VIEW_GUEST = 1, VIEW_BOOT = 2, VIEW_KEYS = 4, VIEW_IME = 8,
+  VIEW_MODAL = 16, VIEW_OTHER = 32
+};
+static atomic_uint g_visible;
+
+static void publish_layers_and_unlock(void)
+{
+  unsigned flags = 0;
+  if (g_guest_layer.html) {
+    flags |= VIEW_GUEST;
+    if (!g_native_input_focus) flags |= VIEW_KEYS;
+  } else if (g_status_layer.html) flags |= VIEW_BOOT;
+  if (g_ime_layer.html) flags |= VIEW_IME;
+  if (g_menu_layer.html && g_menu_modal) flags |= VIEW_MODAL;
+  if (g_toast_layer.html || g_service_layer.html || g_menu_layer.html || g_hud_layer.html)
+    flags |= VIEW_OTHER;
+  atomic_store_explicit(&g_visible, flags, memory_order_release);
+  pthread_mutex_unlock(&g_doc_lock);
+}
+
+static unsigned visible_layers(void)
+{
+  return g_failed ? 0 : atomic_load_explicit(&g_visible, memory_order_acquire);
+}
+
 /* luna_reset_document() frees every texture, host-uploaded ones included, and
  * a guest bitmap is only queued again when its pixels change.  Without a copy
  * here, the first republish after the upload (a dialog's second pass, the
@@ -253,9 +292,10 @@ struct overlay_patch {
   unsigned char rgba[];
 };
 
+enum { IMAGE_IDLE, IMAGE_READING, IMAGE_PATCHED };
 struct overlay_image_store {
   int width,height;
-  bool uploading;
+  atomic_uchar uploading;
   struct overlay_patch *last_patch;
   unsigned char *rgba;
   struct overlay_image_store *next;
@@ -264,6 +304,22 @@ struct overlay_image_store {
 enum { OVERLAY_IMAGE_BUCKETS = 64 };
 static struct overlay_image_store *g_image_store[OVERLAY_IMAGE_BUCKETS];
 static struct overlay_image_update *g_pending_images[OVERLAY_IMAGE_BUCKETS];
+/* Writers hold g_doc_lock. A clear bit excludes both stored and queued
+ * images. A set bit still requires a key lookup under the lock. */
+static _Atomic uint64_t g_image_buckets;
+_Static_assert(OVERLAY_IMAGE_BUCKETS <= 64, "image bucket mask");
+
+static bool overlay_bucket_empty(unsigned bucket)
+{
+  return !(atomic_load_explicit(&g_image_buckets, memory_order_acquire) & (UINT64_C(1) << bucket));
+}
+
+static void overlay_set_bucket(unsigned bucket, bool occupied)
+{
+  uint64_t bit = UINT64_C(1) << bucket;
+  uint64_t mask = atomic_load_explicit(&g_image_buckets, memory_order_relaxed);
+  atomic_store_explicit(&g_image_buckets, occupied ? mask | bit : mask & ~bit, memory_order_release);
+}
 
 static unsigned overlay_image_bucket(const char *key)
 {
@@ -272,9 +328,9 @@ static unsigned overlay_image_bucket(const char *key)
 
 
 /* Caller holds g_doc_lock. The presenter alone removes stored images. */
-static struct overlay_image_store **overlay_store_link(const char *key)
+static struct overlay_image_store **overlay_store_link(const char *key, unsigned bucket)
 {
-  struct overlay_image_store **link=&g_image_store[overlay_image_bucket(key)];
+  struct overlay_image_store **link=&g_image_store[bucket];
   while(*link && strcmp((*link)->key,key)) link=&(*link)->next;
   return link;
 }
@@ -303,10 +359,9 @@ static void overlay_convert_argb(unsigned char *restrict rgba,const uint32_t *pi
 }
 
 /* Caller holds g_doc_lock. Only queued images can still be overwritten. */
-static struct overlay_image_update *overlay_pending_image(const char *key)
+static struct overlay_image_update *overlay_pending_image(const char *key, unsigned bucket)
 {
-  struct overlay_image_update *u=g_image_updates;
-  if(u && u->next) u=g_pending_images[overlay_image_bucket(key)];
+  struct overlay_image_update *u=g_pending_images[bucket];
   while(u && strcmp(u->key,key)) u=u->bucket_next;
   return u;
 }
@@ -314,9 +369,11 @@ static struct overlay_image_update *overlay_pending_image(const char *key)
 /* Layout must see queued resizes and deletions before the next presentation. */
 bool luna_overlay_image_size(const char *key,int *width,int *height)
 {
+  unsigned bucket = overlay_image_bucket(key);
+  if (overlay_bucket_empty(bucket)) return false;
   pthread_mutex_lock(&g_doc_lock);
-  struct overlay_image_update *u=overlay_pending_image(key);
-  struct overlay_image_store *st=u ? NULL : *overlay_store_link(key);
+  struct overlay_image_update *u=overlay_pending_image(key, bucket);
+  struct overlay_image_store *st=u ? NULL : *overlay_store_link(key, bucket);
   bool found=u ? u->width>0 : st!=NULL;
   if(found) {
     *width=u ? u->width : st->width;
@@ -326,18 +383,28 @@ bool luna_overlay_image_size(const char *key,int *width,int *height)
   return found;
 }
 
-static struct overlay_image_update *overlay_new_update(const char *key,int width,int height)
+static struct overlay_image_update *overlay_new_update(const char *key, unsigned bucket, int width, int height,
+                                                       const struct overlay_rect *rect)
 {
-  struct overlay_image_update *u=calloc(1,sizeof *u+strlen(key)+1);
-  if(!u) return NULL;
-  strcpy(u->key,key);
+  size_t count = rect ? OVERLAY_DIRTY_MAX : 0;
+  size_t length = strlen(key) + 1;
+  struct overlay_image_update *u = calloc(1, sizeof *u + count * sizeof *u->dirty + length);
+  if (!u) return NULL;
+  u->key = (char *)(u->dirty + count);
+  memcpy(u->key, key, length);
+  if (rect) {
+    u->dirty[0] = *rect;
+    u->dirty_count = 1;
+  }
   u->width=width;
   u->height=height;
-  unsigned bucket=overlay_image_bucket(key);
+  u->bucket=bucket;
   u->bucket_next=g_pending_images[bucket];
   g_pending_images[bucket]=u;
+  if (!u->bucket_next && !g_image_store[bucket]) overlay_set_bucket(bucket, true);
   u->next=g_image_updates;
   g_image_updates=u;
+  atomic_store_explicit(&g_updates_pending, true, memory_order_release);
   return u;
 }
 
@@ -347,7 +414,8 @@ static struct overlay_image_update *overlay_take_images(void)
   struct overlay_image_update *images = g_image_updates;
   if (images) {
     g_image_updates = NULL;
-    memset(g_pending_images, 0, sizeof g_pending_images);
+    if (!images->next) g_pending_images[images->bucket] = NULL;
+    else memset(g_pending_images, 0, sizeof g_pending_images);
   }
   return images;
 }
@@ -363,46 +431,58 @@ static void overlay_fill_image(unsigned char *dst,int width,int height,const voi
     memcpy(dst+row*(size_t)(height-1-y),(const uint8_t *)src+row*(size_t)y,row);
 }
 
-static bool overlay_queue_image(const char *key,int width,int height,const void *src,bool argb)
+/* Build replacements outside the document lock. Recheck the queue after
+ * conversion because the presenter may have taken the previous update. */
+static bool overlay_replace_image(const char *key, unsigned bucket, int width, int height,
+                                  const void *src, bool argb)
 {
-  if(!key || !*key || strlen(key)>=OVERLAY_IMAGE_KEY_SIZE) return false;
-  if(src && (width<=0 || height<=0 || (size_t)width>SIZE_MAX/4/(size_t)height)) return false;
+  unsigned char *rgba = NULL;
+  if (src) {
+    rgba = malloc((size_t)width * height * 4);
+    if (!rgba) return false;
+    overlay_fill_image(rgba, width, height, src, argb);
+  }
   pthread_mutex_lock(&g_doc_lock);
-  struct overlay_image_update *entry=overlay_pending_image(key);
-  /* Reuse the last frame only when GL has finished reading it. A queued
-   * replacement owns its own pixels and takes precedence over the store. */
-  struct overlay_image_store *st=src && !entry ? *overlay_store_link(key) : NULL;
-  if(st && !st->uploading && st->width==width && st->height==height) {
-    entry=overlay_new_update(key,width,height);
-    if(entry) entry->store=st;
+  struct overlay_image_update *entry = overlay_pending_image(key, bucket);
+  if (!entry) entry = overlay_new_update(key, bucket, width, height, NULL);
+  if (!entry) {
+    pthread_mutex_unlock(&g_doc_lock);
+    free(rgba);
+    return false;
   }
-  if(src && entry && entry->width==width && entry->height==height &&
-     (!entry->store || !entry->store->uploading)) {
-    overlay_fill_image(entry->store ? entry->store->rgba : entry->rgba,width,height,src,argb);
-    entry->dirty_count=0;
-  } else {
-    unsigned char *rgba=NULL;
-    if(src) {
-      pthread_mutex_unlock(&g_doc_lock);
-      rgba=malloc((size_t)width*height*4);
-      if(!rgba) return false;
-      overlay_fill_image(rgba,width,height,src,argb);
-      pthread_mutex_lock(&g_doc_lock);
-      entry=overlay_pending_image(key);
-    }
-    if(!entry) entry=overlay_new_update(key,width,height);
-    if(!entry) {
-      pthread_mutex_unlock(&g_doc_lock);
-      free(rgba);
-      return false;
-    }
-    free(entry->rgba);
-    entry->store=NULL;
-    entry->rgba=rgba;
-    entry->width=width;
-    entry->height=height;
-    entry->dirty_count=0;
+  unsigned char *old = entry->rgba;
+  entry->rgba = rgba;
+  entry->store = NULL;
+  entry->width = width;
+  entry->height = height;
+  entry->dirty_count = 0;
+  pthread_mutex_unlock(&g_doc_lock);
+  free(old);
+  luna_overlay_wake();
+  return true;
+}
+
+static bool overlay_queue_image(const char *key, int width, int height, const void *src, bool argb)
+{
+  if (!key || !*key || strlen(key) >= OVERLAY_IMAGE_KEY_SIZE) return false;
+  unsigned bucket = overlay_image_bucket(key);
+  if (!src) return overlay_replace_image(key, bucket, width, height, NULL, argb);
+  if (width <= 0 || height <= 0 || (size_t)width > SIZE_MAX / 4 / (size_t)height) return false;
+  if (overlay_bucket_empty(bucket))
+    return overlay_replace_image(key, bucket, width, height, src, argb);
+  pthread_mutex_lock(&g_doc_lock);
+  struct overlay_image_update *entry = overlay_pending_image(key, bucket);
+  struct overlay_image_store *st = entry ? entry->store : *overlay_store_link(key, bucket);
+  if (!entry && st && !st->uploading && st->width == width && st->height == height) {
+    entry = overlay_new_update(key, bucket, width, height, NULL);
+    if (entry) entry->store = st;
   }
+  if (!entry || entry->width != width || entry->height != height || (st && st->uploading)) {
+    pthread_mutex_unlock(&g_doc_lock);
+    return overlay_replace_image(key, bucket, width, height, src, argb);
+  }
+  overlay_fill_image(st ? st->rgba : entry->rgba, width, height, src, argb);
+  entry->dirty_count = 0;
   pthread_mutex_unlock(&g_doc_lock);
   luna_overlay_wake();
   return true;
@@ -428,6 +508,13 @@ struct overlay_image_source {
 };
 static pthread_mutex_t g_source_lock=PTHREAD_MUTEX_INITIALIZER;
 static struct overlay_image_source *g_image_sources;
+static atomic_bool g_has_sources;
+
+static void publish_sources_and_unlock(void)
+{
+  atomic_store_explicit(&g_has_sources, g_image_sources != NULL, memory_order_release);
+  pthread_mutex_unlock(&g_source_lock);
+}
 /* Caller holds g_source_lock. */
 static void overlay_source_unlink(struct overlay_image_source **link)
 {
@@ -451,15 +538,17 @@ static void overlay_source_replace(const char *key,struct overlay_image_source *
     replacement->next=g_image_sources;
     g_image_sources=replacement;
   }
-  pthread_mutex_unlock(&g_source_lock);
+  publish_sources_and_unlock();
 }
 bool luna_overlay_image_source(const char *key,void *user,luna_overlay_image_pull_fn pull,
                                void (*release)(void *))
 {
-  if(!key || !*key || strlen(key)>=96 || !pull) return false;
-  struct overlay_image_source *e=malloc(sizeof *e+strlen(key)+1);
+  if(!key || !*key || !pull) return false;
+  size_t len=strnlen(key,96);
+  if(len==96) return false;
+  struct overlay_image_source *e=malloc(sizeof *e+len+1);
   if(!e) return false;
-  strcpy(e->key,key);
+  memcpy(e->key,key,len+1);
   e->user=user;
   e->pull=pull;
   e->release=release;
@@ -469,23 +558,22 @@ bool luna_overlay_image_source(const char *key,void *user,luna_overlay_image_pul
 }
 void luna_overlay_image_sources_remove(void *user)
 {
+  if (!luna_overlay_has_image_sources()) return;
   pthread_mutex_lock(&g_source_lock);
   struct overlay_image_source **link=&g_image_sources;
   while(*link) {
     if((*link)->user==user) overlay_source_unlink(link);
     else link=&(*link)->next;
   }
-  pthread_mutex_unlock(&g_source_lock);
+  publish_sources_and_unlock();
 }
 bool luna_overlay_has_image_sources(void)
 {
-  pthread_mutex_lock(&g_source_lock);
-  bool have=g_image_sources!=NULL;
-  pthread_mutex_unlock(&g_source_lock);
-  return have;
+  return atomic_load_explicit(&g_has_sources, memory_order_acquire);
 }
 void luna_overlay_poll_image_sources(int64_t present_ns)
 {
+  if (!luna_overlay_has_image_sources()) return;
   pthread_mutex_lock(&g_source_lock);
   for(struct overlay_image_source *e=g_image_sources; e; e=e->next) e->pull(e->user,e->key,present_ns);
   pthread_mutex_unlock(&g_source_lock);
@@ -493,7 +581,7 @@ void luna_overlay_poll_image_sources(int64_t present_ns)
 void luna_overlay_image_forget(const char *key)
 {
   if(key && *key) {
-    overlay_source_replace(key,NULL);
+    if (luna_overlay_has_image_sources()) overlay_source_replace(key,NULL);
     (void)overlay_queue_image(key,0,0,NULL,false);
   }
 }
@@ -504,10 +592,11 @@ static void overlay_store_image(struct overlay_image_update *u)
 {
   if(u->store) {
     u->rgba=u->store->rgba;
-    u->store->uploading=true;
+    atomic_store_explicit(&u->store->uploading, IMAGE_READING, memory_order_relaxed);
     return;
   }
-  struct overlay_image_store **link=overlay_store_link(u->key);
+  unsigned bucket = u->bucket;
+  struct overlay_image_store **link=overlay_store_link(u->key, bucket);
   struct overlay_image_store *entry=*link;
   if(!u->rgba) {
     if(entry) {
@@ -515,6 +604,9 @@ static void overlay_store_image(struct overlay_image_update *u)
       free(entry->rgba);
       free(entry);
     }
+    /* The detached batch is applied in bucket order. A later update
+     * may still install a different image in this same bucket. */
+    if (!u->bucket_next && !g_image_store[bucket]) overlay_set_bucket(bucket, false);
     return;
   }
   if(!entry) {
@@ -527,7 +619,7 @@ static void overlay_store_image(struct overlay_image_update *u)
   entry->rgba=u->rgba;
   entry->width=u->width;
   entry->height=u->height;
-  entry->uploading=true;
+  atomic_store_explicit(&entry->uploading, IMAGE_READING, memory_order_relaxed);
   u->store=entry;
 }
 
@@ -554,20 +646,35 @@ static void overlay_drain_patches(struct overlay_image_store *st, unsigned char 
   }
 }
 
+/* The presenter owns the store list. Only a producer that staged a
+ * concurrent edit can change the pinned pixels or leave patches to apply. */
+static void overlay_end_upload(struct overlay_image_store *st, unsigned char *rgba)
+{
+  unsigned char expected = IMAGE_READING;
+  if (atomic_compare_exchange_strong(&st->uploading, &expected, IMAGE_IDLE)) return;
+
+  /* A full repaint already detached these pixels. Only pending patches
+   * need the lock, and a repaint can still win while we wait for it. */
+  if (expected == IMAGE_IDLE) {
+    free(rgba);
+    return;
+  }
+  pthread_mutex_lock(&g_doc_lock);
+  overlay_drain_patches(st, st->rgba);
+  bool replaced = st->rgba != rgba;
+  atomic_store_explicit(&st->uploading, IMAGE_IDLE, memory_order_relaxed);
+  pthread_mutex_unlock(&g_doc_lock);
+  if (replaced) free(rgba);
+}
+
 static void overlay_finish_image(struct overlay_image_update *u)
 {
-  if(u->store) {
-    pthread_mutex_lock(&g_doc_lock);
-    overlay_drain_patches(u->store, u->store->rgba);
-    if(u->store->rgba==u->rgba) u->rgba=NULL; /* Store keeps the original. */
-    u->store->uploading=false;
-    pthread_mutex_unlock(&g_doc_lock);
-  }
-  free(u->rgba);
+  if (u->store) overlay_end_upload(u->store, u->rgba);
+  else free(u->rgba);
   free(u);
 }
 
-static void overlay_upload_image_list(struct overlay_image_update *list)
+static void overlay_upload_image_list(struct overlay_image_update *list, bool reparsed)
 {
   /* Called with the GL context current and the document lock NOT held: the
    * queue was taken (and the store updated) under the lock; the uploads, the
@@ -575,7 +682,7 @@ static void overlay_upload_image_list(struct overlay_image_update *list)
   while(list) {
     struct overlay_image_update *entry=list;
     list=entry->next;
-    if (entry->dirty_count) {
+    if (entry->dirty_count && (!reparsed || luna_has_texture(entry->key))) {
       for (unsigned i = 0; i < entry->dirty_count; ++i) {
         const struct overlay_rect *r = &entry->dirty[i];
         (void)luna_update_texture_rgba_rect(entry->key, entry->width, entry->height,
@@ -590,21 +697,39 @@ static void overlay_upload_image_list(struct overlay_image_update *list)
 /* After a document reset: put every stored picture back. */
 static void overlay_restore_images(void)
 {
-  /* The document's own pictures stay resident across a republish (see
-   * luna_set_persistent_texture_prefix); only a picture that is not there is
-   * uploaded again.  The new elements pick the resident texture up by key. */
-  for(unsigned i=0; i<OVERLAY_IMAGE_BUCKETS; ++i)
-    for(struct overlay_image_store *e=g_image_store[i]; e; e=e->next)
-      if(!luna_has_texture(e->key)) (void)luna_update_texture_rgba(e->key,e->width,e->height,e->rgba);
+  /* Only the presenter adds or removes stores. Pin missing pictures
+   * just for the transfer, leaving producers free to queue the next frame. */
+  for (unsigned i = 0; i < OVERLAY_IMAGE_BUCKETS; ++i) {
+    for (struct overlay_image_store *e = g_image_store[i]; e; e = e->next) {
+      if (e->uploading || luna_has_texture(e->key)) continue;
+      pthread_mutex_lock(&g_doc_lock);
+      unsigned char *rgba = e->rgba;
+      atomic_store_explicit(&e->uploading, IMAGE_READING, memory_order_relaxed);
+      pthread_mutex_unlock(&g_doc_lock);
+      (void)luna_update_texture_rgba(e->key, e->width, e->height, rgba);
+      overlay_end_upload(e, rgba);
+    }
+  }
+}
+
+static bool overlay_contains(struct overlay_rect outer, struct overlay_rect inner)
+{
+  return outer.x0 <= inner.x0 && outer.y0 <= inner.y0 &&
+         outer.x1 >= inner.x1 && outer.y1 >= inner.y1;
 }
 
 /* Only a full overwrite can move an older patch past overlapping edits.
  * Bound the search so a long stream of distinct tiles stays linear. */
-static bool overlay_stage_patch(struct overlay_image_store *st, const uint32_t *pixels,
-                                int x0, int y0, int x1, int y1)
+static bool overlay_stage_patch(struct overlay_image_update *u, const uint32_t *pixels,
+                                struct overlay_rect rect)
 {
+  struct overlay_image_store *st = u->store;
+  int x0 = rect.x0, y0 = rect.y0, x1 = rect.x1, y1 = rect.y1;
   struct overlay_patch *p = st->last_patch;
-  struct overlay_patch *prev = p;
+  /* A merged dirty rectangle bounds every staged edit. A repaint covering
+   * it can replace the whole ring, even if it only covers part of the frame. */
+  bool replace = p && u->dirty_count == 1 && overlay_contains(rect, u->dirty[0]);
+  struct overlay_patch *prev = replace ? NULL : p;
   for (int i = 0; i < 8 && prev && prev->next != p; ++i) {
     struct overlay_patch *tile = prev->next;
     if (tile->x0 == x0 && tile->y0 == y0 && tile->x1 == x1 && tile->y1 == y1) {
@@ -619,9 +744,6 @@ static bool overlay_stage_patch(struct overlay_image_store *st, const uint32_t *
   }
   if (!p || x0 < p->x0 || y0 < p->y0 || x1 > p->x1 || y1 > p->y1) {
     size_t frame = (size_t)st->width * st->height * 4;
-    /* A growing repaint replaces the sole pending patch in full. */
-    bool replace = p && p->next == p && x0 <= p->x0 && y0 <= p->y0 &&
-                   x1 >= p->x1 && y1 >= p->y1;
     size_t used = p && !replace ? p->total : 0;
     size_t bytes = (size_t)(x1 - x0) * (y1 - y0) * 4;
     /* Bound fragmented updates. Allow a small minimum for tiny textures. */
@@ -633,14 +755,18 @@ static bool overlay_stage_patch(struct overlay_image_store *st, const uint32_t *
       /* A full repaint supersedes every queued patch. */
       overlay_drain_patches(st, bytes == frame ? NULL : copy);
       st->rgba = copy;
-      st->uploading = false;
+      atomic_store_explicit(&st->uploading, IMAGE_IDLE, memory_order_relaxed);
       overlay_convert_argb(copy, pixels, st->width, st->height,
                            x0, st->height - y1, x1, st->height - y0);
       return true;
     }
-    struct overlay_patch *next = realloc(replace ? p : NULL, sizeof *next + bytes);
+    bool reuse = replace && p->next == p;
+    struct overlay_patch *next = realloc(reuse ? p : NULL, sizeof *next + bytes);
     if (!next) return false;
-    if (replace) p = NULL;
+    if (replace) {
+      if (!reuse) overlay_drain_patches(st, NULL);
+      p = NULL;
+    }
     *next = (struct overlay_patch){p ? p->next : next, used + sizeof *next + bytes,
                                    x0, y0, x1, y1};
     if (p) p->next = next;
@@ -676,7 +802,7 @@ static void overlay_mark_dirty(struct overlay_image_update *u, struct overlay_re
   unsigned n = u->dirty_count;
   struct overlay_rect *d = u->dirty;
   for (unsigned i = 0; i < n; ++i)
-    if (r.x0 >= d[i].x0 && r.y0 >= d[i].y0 && r.x1 <= d[i].x1 && r.y1 <= d[i].y1) return;
+    if (overlay_contains(d[i], r)) return;
 
   /* The extra rectangle lives on the stack only while choosing a pair. */
   struct overlay_rect pending[OVERLAY_DIRTY_MAX + 1];
@@ -715,43 +841,52 @@ bool luna_overlay_image_argb_rect(const char *key,int width,int height,const uin
   if(x1>width) x1=width;
   if(y1>height) y1=height;
   if(x1<=x0 || y1<=y0) return true;
+  if (strlen(key) >= OVERLAY_IMAGE_KEY_SIZE || (size_t)width > SIZE_MAX / 4 / (size_t)height)
+    return false;
+  unsigned bucket = overlay_image_bucket(key);
+  if (overlay_bucket_empty(bucket))
+    return overlay_replace_image(key, bucket, width, height, pixels, true);
   pthread_mutex_lock(&g_doc_lock);
-  struct overlay_image_update *pending=overlay_pending_image(key);
+  struct overlay_image_update *pending=overlay_pending_image(key, bucket);
   /* A queued replacement supersedes the store, even when it is a deletion. */
   if(pending && !pending->store) {
     bool patch=pending->rgba && pending->width==width && pending->height==height;
     if(patch) overlay_convert_argb(pending->rgba,pixels,width,height,x0,y0,x1,y1);
     pthread_mutex_unlock(&g_doc_lock);
-    if(!patch) return luna_overlay_image_argb(key,width,height,pixels);
+    if(!patch) return overlay_replace_image(key, bucket, width, height, pixels, true);
     luna_overlay_wake();
     return true;
   }
-  struct overlay_image_store *st=pending ? pending->store : *overlay_store_link(key);
+  struct overlay_image_store *st=pending ? pending->store : *overlay_store_link(key, bucket);
   if(!st || !st->rgba || st->width!=width || st->height!=height) {
     pthread_mutex_unlock(&g_doc_lock);
-    return luna_overlay_image_argb(key,width,height,pixels);
+    return overlay_replace_image(key, bucket, width, height, pixels, true);
   }
   struct overlay_rect rect = {x0, height-y1, x1, height-y0};
+  bool full = !x0 && !y0 && x1 == width && y1 == height;
   bool first = !pending;
   if (first) {
-    pending=overlay_new_update(key,width,height);
+    pending=overlay_new_update(key,bucket,width,height,full ? NULL : &rect);
     if(!pending) {
       pthread_mutex_unlock(&g_doc_lock);
-      return luna_overlay_image_argb(key,width,height,pixels);
+      return overlay_replace_image(key, bucket, width, height, pixels, true);
     }
     pending->store=st;
-    pending->dirty_count=1;
-    pending->dirty[0]=rect;
   }
-  if (st->uploading) {
-    if (!overlay_stage_patch(st,pixels,x0,rect.y0,x1,rect.y1)) {
+  /* If GL finished first, patch the stored pixels directly. */
+  unsigned char state = atomic_load_explicit(&st->uploading, memory_order_acquire);
+  if (state == IMAGE_READING)
+    atomic_compare_exchange_strong(&st->uploading, &state, IMAGE_PATCHED);
+  if (state != IMAGE_IDLE) {
+    if (!overlay_stage_patch(pending, pixels, rect)) {
       pthread_mutex_unlock(&g_doc_lock);
       return false;
     }
   } else {
     overlay_convert_argb(st->rgba,pixels,width,height,x0,y0,x1,y1);
   }
-  if (!first && pending->dirty_count) overlay_mark_dirty(pending, rect);
+  if (full) pending->dirty_count = 0;
+  else if (!first && pending->dirty_count) overlay_mark_dirty(pending, rect);
   pthread_mutex_unlock(&g_doc_lock);
   luna_overlay_wake();
   return true;
@@ -766,6 +901,7 @@ void luna_overlay_image_changed(const char *path)
   pthread_mutex_lock(&g_doc_lock);
   free(g_changed_image_path);
   g_changed_image_path = copy;
+  atomic_store_explicit(&g_updates_pending, true, memory_order_release);
   pthread_mutex_unlock(&g_doc_lock);
   luna_overlay_wake();
 }
@@ -779,7 +915,7 @@ struct overlay_pointer_event {
   long long event_ms;
 };
 static struct overlay_pointer_event g_ptr_queue[64];
-static int g_ptr_count;
+static atomic_int g_ptr_count;
 static pthread_mutex_t g_ptr_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static luna_overlay_click_fn g_click_fn;
@@ -1063,7 +1199,7 @@ static bool overlay_context_rebind(void)
   g_w = g_h = 0;
   if (!overlay_context_create()) return false;
   pthread_mutex_lock(&g_doc_lock);
-  g_doc_dirty = true;
+  overlay_mark_document_dirty();
   pthread_mutex_unlock(&g_doc_lock);
   fprintf(stderr, "[overlay] rebuilt context for current surface config\n");
   return true;
@@ -1246,17 +1382,7 @@ static bool overlay_start(int w, int h)
  * over a guest frame asks for OV_APP and is skipped while the card is up. */
 enum { OV_BOOT, OV_APP };
 static int g_screen = OV_APP;
-
-/* Android windows take priority even before the game's first frame: an
- * error dialog may itself be what prevents that frame from ever arriving.
- * Both presenters use this decision so the documents cannot alternate. */
-static bool overlay_boot_up(void)
-{
-  pthread_mutex_lock(&g_doc_lock);
-  const bool up = g_status_layer.html != NULL && g_guest_layer.html == NULL;
-  pthread_mutex_unlock(&g_doc_lock);
-  return up && !g_failed;
-}
+static bool g_status_only;  /* Mode of the parsed document, under g_present_lock. */
 
 static void overlay_text_release(struct overlay_text *text)
 {
@@ -1378,6 +1504,7 @@ static struct overlay_move *overlay_add_move(const char *id, size_t len, unsigne
   memcpy(m->id, id, len + 1);
   g_moves.used = need;
   g_moves.head = g_move_buckets[bucket] = offset;
+  atomic_store_explicit(&g_updates_pending, true, memory_order_release);
   return m;
 }
 
@@ -1385,7 +1512,7 @@ bool luna_overlay_move(const char *id, float left, float top)
 {
   if (!id || !*id) return false;
   size_t len = strnlen(id, 32);
-  if (len == 32) return false;
+  if (len == 32 || !(atomic_load_explicit(&g_visible, memory_order_acquire) & VIEW_GUEST)) return false;
   pthread_mutex_lock(&g_doc_lock);
   if (!g_guest_layer.html || g_doc_dirty) {
     pthread_mutex_unlock(&g_doc_lock);
@@ -1419,44 +1546,341 @@ void luna_overlay_set_document(const char *html, const char *css)
     pthread_mutex_unlock(&g_doc_lock);
     return;
   }
-  g_doc_dirty = true;
+  overlay_mark_document_dirty();
   free(overlay_take_moves().data);
-  pthread_mutex_unlock(&g_doc_lock);
+  publish_layers_and_unlock();
+  luna_overlay_wake();
+}
+
+/* Status and IME updates may reuse their stylesheet. A toast supplies
+ * its own style each time. Only reparse the screen containing the layer. */
+static void overlay_set_layer(struct overlay_layer *layer, const char *html, const char *css)
+{
+  pthread_mutex_lock(&g_doc_lock);
+  bool changed = overlay_text_set(&layer->html, html);
+  if (css || !html || layer == &g_toast_layer)
+    changed |= overlay_text_set(&layer->css, css);
+  if (!changed) {
+    pthread_mutex_unlock(&g_doc_lock);
+    return;
+  }
+  if (g_screen == (layer == &g_status_layer ? OV_BOOT : OV_APP)) overlay_mark_document_dirty();
+  publish_layers_and_unlock();
   luna_overlay_wake();
 }
 
 void luna_overlay_set_status(const char *html, const char *css)
 {
-  pthread_mutex_lock(&g_doc_lock);
-  overlay_text_set(&g_status_layer.html, html);
-  if (css || !html) overlay_text_set(&g_status_layer.css, css);
-  /* Only dirty the parsed document when the card is the screen on display;
-   * the application screen does not contain it. */
-  if (g_screen == OV_BOOT) g_doc_dirty = true;
-  pthread_mutex_unlock(&g_doc_lock);
-  luna_overlay_wake();
+  overlay_set_layer(&g_status_layer, html, css);
 }
 
 void luna_overlay_set_ime(const char *html, const char *css)
 {
-  pthread_mutex_lock(&g_doc_lock);
-  overlay_text_set(&g_ime_layer.html, html);
-  if (css || !html) overlay_text_set(&g_ime_layer.css, css);
-  /* Raising or dropping the panel changes the application screen's markup,
-   * so that screen is reparsed; the boot screen never contains it. */
-  if (g_screen == OV_APP) g_doc_dirty = true;
-  pthread_mutex_unlock(&g_doc_lock);
-  luna_overlay_wake();
+  overlay_set_layer(&g_ime_layer, html, css);
 }
 
 void luna_overlay_set_toast(const char *html, const char *css)
 {
-  pthread_mutex_lock(&g_doc_lock);
-  overlay_text_set(&g_toast_layer.html, html);
-  overlay_text_set(&g_toast_layer.css, html ? css : NULL);
-  if (g_screen == OV_APP) g_doc_dirty = true;
-  pthread_mutex_unlock(&g_doc_lock);
+  overlay_set_layer(&g_toast_layer, html, html ? css : NULL);
+}
+
+/* ---- The performance HUD ----
+ *
+ * A diagnostic, off by default (LUNARIA_HUD=1, or Display > Performance HUD).
+ * Its layer is parsed once, when it is turned on; after that the presenter
+ * only swaps the painted text of four fixed-size labels, so showing it never
+ * reparses the guest's document or relayouts it.  The figures are gathered on
+ * a thread of their own twice a second: reading /proc is not something the
+ * guest's swap thread should wait for.
+ *
+ *   frames   guest presents (luna_hud_frame), their mean and worst gap
+ *   CPU      this process's CPU time per wall second (100% = one core), and
+ *            the busiest thread with its name (guest threads carry theirs)
+ *   GPU      DRM fdinfo of this process's render nodes: the busiest engine's
+ *            drm-engine-<name> time per wall second, and drm-memory-vram
+ *            (one count per drm-client-id; several fds share a client)
+ *   RSS      resident memory
+ *
+ * Off, the only cost left is luna_hud_frame's relaxed load per present. */
+enum { HUD_LINES = 4 };
+static atomic_bool g_hud_on, g_hud_thread_up;
+static atomic_uint_fast64_t g_hud_frames, g_hud_last_ns, g_hud_max_gap_ns;
+static pthread_mutex_t g_hud_lock = PTHREAD_MUTEX_INITIALIZER;
+static char g_hud_text[HUD_LINES][96];
+static unsigned g_hud_gen;          /* g_hud_lock */
+static unsigned g_hud_shown_gen;    /* presenter only; 0 after a reparse */
+static const char g_hud_html[] =
+  "<div id='lunaria-hud' style='position:fixed;left:6px;top:6px;width:300px;height:84px;"
+  "box-sizing:border-box;padding:3px 7px;background:rgba(0,0,0,0.6);border-radius:6px;"
+  "pointer-events:none;color:#e8f0e8;font-size:13px;line-height:19px;'>"
+  "<div id='lunaria-hud-0' style='width:286px;height:19px;white-space:pre;'> </div>"
+  "<div id='lunaria-hud-1' style='width:286px;height:19px;white-space:pre;'> </div>"
+  "<div id='lunaria-hud-2' style='width:286px;height:19px;white-space:pre;'> </div>"
+  "<div id='lunaria-hud-3' style='width:286px;height:19px;white-space:pre;'> </div></div>";
+
+static void hud_env(void)
+{
+  const char *e = getenv("LUNARIA_HUD");
+  if (e && *e && *e != '0') luna_hud_set(true);
+}
+
+void luna_hud_frame(void)
+{
+  static pthread_once_t once = PTHREAD_ONCE_INIT;
+  pthread_once(&once, hud_env);
+  if (!atomic_load_explicit(&g_hud_on, memory_order_relaxed)) return;
+  const uint64_t now = overlay_ns();
+  const uint64_t last = atomic_exchange_explicit(&g_hud_last_ns, now, memory_order_relaxed);
+  atomic_fetch_add_explicit(&g_hud_frames, 1, memory_order_relaxed);
+  if (!last) return;
+  const uint64_t gap = now - last;
+  uint64_t mx = atomic_load_explicit(&g_hud_max_gap_ns, memory_order_relaxed);
+  while (gap > mx && !atomic_compare_exchange_weak_explicit(&g_hud_max_gap_ns, &mx, gap,
+                                                             memory_order_relaxed,
+                                                             memory_order_relaxed)) {}
+}
+
+static uint64_t hud_cpu_ns(void)
+{
+  struct timespec ts;
+  if (clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts)) return 0;
+  return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+#if defined(__linux__)
+/* Threads by their cumulative CPU ticks; the busiest since the last sample wins. */
+enum { HUD_THREADS = 512 };
+struct hud_threads { int n; int tid[HUD_THREADS]; uint64_t ticks[HUD_THREADS]; };
+
+static double hud_busiest_thread(struct hud_threads *prev, double dt, char *name, size_t cap)
+{
+  struct hud_threads now = {0};
+  double best = 0.0;
+  name[0] = '\0';
+  DIR *d = opendir("/proc/self/task");
+  if (!d) return 0.0;
+  static long hz;
+  if (!hz) hz = sysconf(_SC_CLK_TCK);
+  struct dirent *e;
+  while ((e = readdir(d)) && now.n < HUD_THREADS) {
+    if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
+    char path[64], buf[512];
+    snprintf(path, sizeof path, "/proc/self/task/%s/stat", e->d_name);
+    FILE *f = fopen(path, "r");
+    if (!f) continue;
+    size_t len = fread(buf, 1, sizeof buf - 1, f);
+    fclose(f);
+    buf[len] = '\0';
+    char *open = strchr(buf, '('), *close = strrchr(buf, ')');
+    if (!open || !close) continue;
+    /* After the name: state, then 10 fields before utime and stime. */
+    unsigned long long ut = 0, st = 0;
+    if (sscanf(close + 2, "%*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %llu %llu", &ut, &st) != 2)
+      continue;
+    const int tid = atoi(e->d_name);
+    const uint64_t ticks = ut + st;
+    now.tid[now.n] = tid;
+    now.ticks[now.n++] = ticks;
+    for (int i = 0; i < prev->n; ++i) {
+      if (prev->tid[i] != tid) continue;
+      const double share = (double)(ticks - prev->ticks[i]) / (double)hz / dt * 100.0;
+      if (share > best) {
+        best = share;
+        *close = '\0';
+        snprintf(name, cap, "%s", open + 1);
+      }
+      break;
+    }
+  }
+  closedir(d);
+  *prev = now;
+  return best;
+}
+
+/* drm-engine-<name> totals of this process's DRM clients, and their VRAM. */
+enum { HUD_ENGINES = 8, HUD_CLIENTS = 16 };
+struct hud_gpu { int n; char engine[HUD_ENGINES][24]; uint64_t ns[HUD_ENGINES]; uint64_t vram_kib; bool any; };
+
+static void hud_gpu_read(struct hud_gpu *g)
+{
+  memset(g, 0, sizeof *g);
+  unsigned long long clients[HUD_CLIENTS];
+  int nclients = 0;
+  DIR *d = opendir("/proc/self/fd");
+  if (!d) return;
+  struct dirent *e;
+  while ((e = readdir(d))) {
+    if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
+    char path[64], target[64];
+    snprintf(path, sizeof path, "/proc/self/fd/%s", e->d_name);
+    ssize_t n = readlink(path, target, sizeof target - 1);
+    if (n <= 0) continue;
+    target[n] = '\0';
+    if (strncmp(target, "/dev/dri/", 9)) continue;
+    snprintf(path, sizeof path, "/proc/self/fdinfo/%s", e->d_name);
+    FILE *f = fopen(path, "r");
+    if (!f) continue;
+    char line[160];
+    bool counted = false, skip = false;
+    while (fgets(line, sizeof line, f) && !skip) {
+      unsigned long long v;
+      char key[48];
+      if (sscanf(line, "drm-client-id: %llu", &v) == 1) {
+        for (int i = 0; i < nclients; ++i) if (clients[i] == v) skip = true;
+        if (!skip && nclients < HUD_CLIENTS) clients[nclients++] = v;
+        counted = !skip;
+      } else if (counted && sscanf(line, "drm-memory-vram: %llu", &v) == 1) {
+        g->vram_kib += v;
+      } else if (counted && sscanf(line, "drm-engine-%47[^:]: %llu ns", key, &v) == 2 &&
+                 strncmp(key, "capacity-", 9)) {
+        int i = 0;
+        while (i < g->n && strcmp(g->engine[i], key)) ++i;
+        if (i == g->n && g->n < HUD_ENGINES) snprintf(g->engine[g->n++], sizeof g->engine[0], "%s", key);
+        if (i < g->n) g->ns[i] += v;
+        g->any = true;
+      }
+    }
+    fclose(f);
+  }
+  closedir(d);
+}
+
+static uint64_t hud_rss_bytes(void)
+{
+  FILE *f = fopen("/proc/self/statm", "r");
+  unsigned long long size = 0, rss = 0;
+  if (!f) return 0;
+  if (fscanf(f, "%llu %llu", &size, &rss) != 2) rss = 0;
+  fclose(f);
+  return (uint64_t)rss * (uint64_t)sysconf(_SC_PAGESIZE);
+}
+#endif
+
+static void hud_publish(char lines[HUD_LINES][96])
+{
+  pthread_mutex_lock(&g_hud_lock);
+  memcpy(g_hud_text, lines, sizeof g_hud_text);
+  if (++g_hud_gen == 0) g_hud_gen = 1;
+  pthread_mutex_unlock(&g_hud_lock);
   luna_overlay_wake();
+}
+
+static void *hud_main(void *arg)
+{
+  (void)arg;
+  uint64_t t0 = overlay_ns(), cpu0 = hud_cpu_ns();
+  uint64_t f0 = atomic_load_explicit(&g_hud_frames, memory_order_relaxed);
+#if defined(__linux__)
+  static struct hud_threads threads;   /* this thread only: one sampler at a time */
+  struct hud_gpu gpu0, gpu1;
+  char top[32];
+  threads.n = 0;
+  hud_busiest_thread(&threads, 1.0, top, sizeof top);
+  hud_gpu_read(&gpu0);
+#endif
+  for (;;) {
+    if (!atomic_load(&g_hud_on)) {
+      /* Hand the sampler back; reclaim it if the HUD came back meanwhile. */
+      atomic_store(&g_hud_thread_up, false);
+      if (!atomic_load(&g_hud_on) || atomic_exchange(&g_hud_thread_up, true)) return NULL;
+    }
+    struct timespec nap = {0, 500000000};
+    nanosleep(&nap, NULL);
+    const uint64_t t1 = overlay_ns(), cpu1 = hud_cpu_ns();
+    const uint64_t f1 = atomic_load_explicit(&g_hud_frames, memory_order_relaxed);
+    const uint64_t worst = atomic_exchange_explicit(&g_hud_max_gap_ns, 0, memory_order_relaxed);
+    const double dt = (double)(t1 - t0) / 1e9;
+    const uint64_t frames = f1 - f0;
+    char lines[HUD_LINES][96];
+    if (frames)
+      snprintf(lines[0], sizeof lines[0], "FPS %5.1f  avg %5.1f ms  max %5.1f ms",
+               (double)frames / dt, dt * 1e3 / (double)frames, (double)worst / 1e6);
+    else
+      snprintf(lines[0], sizeof lines[0], "FPS   0.0  (no guest frames)");
+    const double cpu = (double)(cpu1 - cpu0) / 1e9 / dt * 100.0;
+#if defined(__linux__)
+    const double busiest = hud_busiest_thread(&threads, dt, top, sizeof top);
+    snprintf(lines[1], sizeof lines[1], "CPU %4.0f%%  top %3.0f%% %.15s", cpu, busiest, top);
+    hud_gpu_read(&gpu1);
+    if (gpu1.any) {
+      double busy = 0.0;
+      const char *engine = "";
+      for (int i = 0; i < gpu1.n; ++i)
+        for (int j = 0; j < gpu0.n; ++j) {
+          if (strcmp(gpu1.engine[i], gpu0.engine[j]) || gpu1.ns[i] < gpu0.ns[j]) continue;
+          const double share = (double)(gpu1.ns[i] - gpu0.ns[j]) / 1e9 / dt * 100.0;
+          if (share > busy) { busy = share; engine = gpu1.engine[i]; }
+        }
+      if (busy > 100.0) busy = 100.0;   /* the fd set changed between two samples */
+      snprintf(lines[2], sizeof lines[2], "GPU %4.0f%% %-7.7s VRAM %5.0f MB", busy, engine,
+               (double)gpu1.vram_kib / 1024.0);
+    } else {
+      snprintf(lines[2], sizeof lines[2], "GPU  n/a (no DRM fdinfo)");
+    }
+    gpu0 = gpu1;
+    snprintf(lines[3], sizeof lines[3], "RSS %5.2f GB  cores %ld", (double)hud_rss_bytes() / 1073741824.0,
+             sysconf(_SC_NPROCESSORS_ONLN));
+#else
+    snprintf(lines[1], sizeof lines[1], "CPU %4.0f%%", cpu);
+    snprintf(lines[2], sizeof lines[2], "GPU  n/a");
+    lines[3][0] = '\0';
+#endif
+    t0 = t1;
+    cpu0 = cpu1;
+    f0 = f1;
+    hud_publish(lines);
+  }
+}
+
+void luna_hud_set(bool on)
+{
+  if (atomic_exchange(&g_hud_on, on) == on) return;
+  if (on) {
+    atomic_store_explicit(&g_hud_last_ns, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_hud_max_gap_ns, 0, memory_order_relaxed);
+    if (!atomic_exchange(&g_hud_thread_up, true)) {
+      pthread_t th;
+      pthread_attr_t attr;
+      pthread_attr_init(&attr);
+      pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+      if (pthread_create(&th, &attr, hud_main, NULL)) atomic_store(&g_hud_thread_up, false);
+      pthread_attr_destroy(&attr);
+    }
+  }
+  pthread_mutex_lock(&g_doc_lock);
+  overlay_text_set(&g_hud_layer.html, on ? g_hud_html : NULL);
+  if (g_screen == OV_APP) overlay_mark_document_dirty();
+  publish_layers_and_unlock();
+  luna_overlay_wake();
+  fprintf(stderr, "[hud] performance HUD %s\n", on ? "on" : "off");
+}
+
+bool luna_hud_shown(void)
+{
+  return atomic_load(&g_hud_on);
+}
+
+/* Presenter only, with luna-ui live: paint the newest figures. */
+static void hud_apply(void)
+{
+  char lines[HUD_LINES][96];
+  pthread_mutex_lock(&g_hud_lock);
+  const unsigned gen = g_hud_gen;
+  if (gen == g_hud_shown_gen) {
+    pthread_mutex_unlock(&g_hud_lock);
+    return;
+  }
+  memcpy(lines, g_hud_text, sizeof lines);
+  pthread_mutex_unlock(&g_hud_lock);
+  g_hud_shown_gen = gen;
+  for (int i = 0; i < HUD_LINES; ++i) {
+    char id[24];
+    snprintf(id, sizeof id, "lunaria-hud-%d", i);
+    const int idx = luna_get_element_by_id(id);
+    if (idx < 0) continue;
+    luna_set_text_paint_only(idx, lines[i][0] ? lines[i] : " ");
+    luna_mark_visual_dirty(idx);
+  }
 }
 
 /* The guidance panel is dismissed by its close button or when its time is up.  The failure
@@ -1467,8 +1891,9 @@ static void overlay_service_dismiss(bool only_if_expired)
   if (g_service_layer.html && (!only_if_expired || overlay_ns() >= g_service_until_ns)) {
     overlay_text_release(g_service_layer.html);
     g_service_layer.html = NULL;
-    g_doc_dirty = true;
-    pthread_mutex_unlock(&g_doc_lock);
+    g_service_until_ns = 0;
+    overlay_mark_document_dirty();
+    publish_layers_and_unlock();
     fprintf(stderr, "[overlay] Google guidance panel dismissed (%s)\n", only_if_expired ? "time is up" : "close button");
     luna_overlay_wake();
     return;
@@ -1511,11 +1936,11 @@ static void overlay_google_dependency(const char *package, bool activity, bool c
       g_service_layer.html = overlay_text_resize(NULL, length);
       if (g_service_layer.html)
         snprintf(g_service_layer.html->data,length,"%s%s%s",panel,message,close_button);
-      g_service_until_ns = overlay_ns() + SERVICE_PANEL_NS;
     }
-    g_doc_dirty = true;
+    g_service_until_ns = g_service_layer.html ? overlay_ns() + SERVICE_PANEL_NS : 0;
+    overlay_mark_document_dirty();
   }
-  pthread_mutex_unlock(&g_doc_lock);
+  publish_layers_and_unlock();
   luna_overlay_wake();
 }
 
@@ -1535,8 +1960,8 @@ static void overlay_take_menu(struct overlay_text *html, const char *css, bool m
   overlay_text_release(g_menu_layer.html);
   g_menu_layer.html = html;
   overlay_text_set(&g_menu_layer.css, html ? css : NULL);
-  g_doc_dirty = true;             /* on both screens: the menu is over each */
-  pthread_mutex_unlock(&g_doc_lock);
+  overlay_mark_document_dirty();             /* on both screens: the menu is over each */
+  publish_layers_and_unlock();
   luna_overlay_wake();
 }
 
@@ -1547,10 +1972,7 @@ void luna_overlay_set_menu(const char *html, const char *css, bool modal)
 
 bool luna_overlay_menu_showing(void)
 {
-  pthread_mutex_lock(&g_doc_lock);
-  const bool up = g_menu_layer.html != NULL && g_menu_modal;
-  pthread_mutex_unlock(&g_doc_lock);
-  return up && !g_failed;
+  return (visible_layers() & VIEW_MODAL) != 0;
 }
 
 void luna_overlay_set_menu_handler(luna_overlay_menu_fn fn) {
@@ -1566,10 +1988,7 @@ int luna_overlay_screenshot(const char *path) {
 
 bool luna_overlay_status_showing(void)
 {
-  pthread_mutex_lock(&g_doc_lock);
-  bool showing = g_guest_layer.html == NULL && g_status_layer.html != NULL;
-  pthread_mutex_unlock(&g_doc_lock);
-  return showing && !g_failed;
+  return (visible_layers() & VIEW_BOOT) != 0;
 }
 
 void luna_overlay_set_click_handler(luna_overlay_click_fn fn)
@@ -1696,11 +2115,10 @@ static void overlay_wire_clicks(void)
 static void overlay_drain_pointer(void)
 {
   struct overlay_pointer_event batch[64];
-  int n;
   pthread_mutex_lock(&g_ptr_lock);
-  n = g_ptr_count;
+  int n = atomic_load_explicit(&g_ptr_count, memory_order_relaxed);
   memcpy(batch, g_ptr_queue, (size_t)n * sizeof batch[0]);
-  g_ptr_count = 0;
+  atomic_store_explicit(&g_ptr_count, 0, memory_order_relaxed);
   pthread_mutex_unlock(&g_ptr_lock);
   for (int i = 0; i < n; ++i) {
     bool framework_touch = false;
@@ -1837,9 +2255,6 @@ static void overlay_drain_pointer(void)
  * worth being able to ask on its own, before any widget code exists. */
 static void overlay_maybe_test_card(void)
 {
-  static bool checked;
-  if (checked) return;
-  checked = true;
   const char *e = getenv("LUNARIA_UI_TEST");
   if (!e || !*e || luna_streq(e, "0")) return;
   /* A path names a document to load instead of the built-in card, so a known
@@ -1864,10 +2279,7 @@ static void overlay_maybe_test_card(void)
 
 bool luna_overlay_guest_window_up(void)
 {
-  pthread_mutex_lock(&g_doc_lock);
-  bool up = g_guest_layer.html != NULL;
-  pthread_mutex_unlock(&g_doc_lock);
-  return up && !g_failed;
+  return (visible_layers() & VIEW_GUEST) != 0;
 }
 
 /* Published by the Android UI thread after resolving window focus. */
@@ -1878,15 +2290,12 @@ void luna_overlay_set_native_input_focus(bool focused)
     fprintf(stderr, "[input] native input focus %s (guest window %s)\n",
             focused ? "gained" : "lost", g_guest_layer.html ? "up" : "down");
   g_native_input_focus = focused;
-  pthread_mutex_unlock(&g_doc_lock);
+  publish_layers_and_unlock();
 }
 
 bool luna_overlay_guest_keys_captured(void)
 {
-  pthread_mutex_lock(&g_doc_lock);
-  bool captured = g_guest_layer.html != NULL && !g_native_input_focus;
-  pthread_mutex_unlock(&g_doc_lock);
-  return captured && !g_failed;
+  return (visible_layers() & VIEW_KEYS) != 0;
 }
 
 /* Whether the overlay's own content can still change by itself.  Everything
@@ -1901,14 +2310,16 @@ bool luna_overlay_wants_frame(void)
   return __atomic_load_n(&g_wants_frame, __ATOMIC_ACQUIRE);
 }
 
+static unsigned overlay_views(void)
+{
+  static pthread_once_t once = PTHREAD_ONCE_INIT;
+  pthread_once(&once, overlay_maybe_test_card);
+  return visible_layers();
+}
+
 bool luna_overlay_active(void)
 {
-  overlay_maybe_test_card();
-  pthread_mutex_lock(&g_doc_lock);
-  bool up = g_guest_layer.html != NULL || g_status_layer.html != NULL || g_ime_layer.html != NULL ||
-            g_toast_layer.html != NULL || g_menu_layer.html != NULL || g_service_layer.html != NULL;
-  pthread_mutex_unlock(&g_doc_lock);
-  return up && !g_failed;
+  return overlay_views() != 0;
 }
 
 /* luna-ui keeps its element tree, its layout and its GL objects in plain
@@ -1933,56 +2344,6 @@ bool luna_overlay_active(void)
  * composite instead of blocking — the guest's swap must not queue behind a
  * JIT translation thread, and the emulator's UI is a frame late at worst. */
 static pthread_mutex_t g_present_lock = PTHREAD_MUTEX_INITIALIZER;
-
-static void overlay_present_locked(int w, int h);
-
-static bool overlay_present_screen(int w, int h, int screen)
-{
-  if (!luna_overlay_active() || w <= 0 || h <= 0) return true;
-  /* The two screens never share a frame.  While the card is up it is the
-   * only thing drawn; a guest swap that arrives meanwhile is presented as
-   * the guest drew it, with nothing of the emulator's on top. */
-  if (screen == OV_APP && overlay_boot_up()) return true;
-  if (screen == OV_BOOT && luna_overlay_guest_window_up()) return true;
-  /* The emulator's UI has one owner: with a compositor, its thread. */
-  if (atomic_load(&g_hosted) &&
-      (!atomic_load(&g_host_thread_set) ||
-       !pthread_equal(pthread_self(), g_host_thread)))
-    return true;
-  if (screen != g_screen) {
-    pthread_mutex_lock(&g_doc_lock);
-    g_screen = screen;
-    g_doc_dirty = true;   /* a different screen is a different document */
-    pthread_mutex_unlock(&g_doc_lock);
-  }
-  if (pthread_mutex_trylock(&g_present_lock) != 0) {
-    static unsigned long skipped;
-    if ((skipped++ % 256) == 0)
-      fprintf(stderr, "[overlay] another thread is compositing — skipping "
-                      "this one (%lu)\n", skipped);
-    return false;
-  }
-  /* Stays true if this present bails out before luna-ui has stepped. */
-  __atomic_store_n(&g_wants_frame, true, __ATOMIC_RELEASE);
-  overlay_present_locked(w, h);
-  pthread_mutex_unlock(&g_present_lock);
-  return true;
-}
-
-void luna_overlay_present_boot(int w, int h)
-{
-  overlay_present_screen(w, h, OV_BOOT);
-}
-
-void luna_overlay_present(int w, int h)
-{
-  overlay_present_screen(w, h, OV_APP);
-}
-
-bool luna_overlay_present_checked(int w,int h,bool boot)
-{
-  return overlay_present_screen(w,h,boot ? OV_BOOT : OV_APP);
-}
 
 /* LUNARIA_OVERLAY_TAP="x,y@seconds[;x,y>x2,y2@seconds...]": touches the overlay at those
  * points, that long after start-up (press, then release a frame later).  "x,y>x2,y2" is a
@@ -2047,19 +2408,157 @@ static void overlay_scripted_tap(double now)
   luna_overlay_wake();
 }
 
-static void overlay_present_locked(int w, int h)
+/* Only the presenter switches screens. Take the document lock once for
+ * the switch and its pending updates. On success the caller owns it. */
+static bool overlay_lock_updates(int screen)
+{
+  if (screen == g_screen && !atomic_load_explicit(&g_updates_pending, memory_order_acquire))
+    return false;
+  pthread_mutex_lock(&g_doc_lock);
+  if (screen != g_screen) {
+    g_screen = screen;
+    g_doc_dirty = true;
+  }
+  atomic_store_explicit(&g_updates_pending, false, memory_order_relaxed);
+  return true;
+}
+
+static bool overlay_apply_updates(int w, int h, int screen)
+{
+  if (!overlay_lock_updates(screen)) return false;
+  const bool reparsed = g_doc_dirty;
+  const bool from_files = g_from_files;
+  struct overlay_layer base = {0}, toast = {0}, ime = {0}, hud = {0};
+  struct overlay_layer menu = {0}, service = {0};
+  if (reparsed) {
+    g_status_only = g_screen == OV_BOOT && g_status_layer.html != NULL;
+    base = overlay_layer_hold(g_status_only ? g_status_layer : g_guest_layer);
+    if (!g_status_only) {
+      toast = overlay_layer_hold(g_toast_layer);
+      ime = overlay_layer_hold(g_ime_layer);
+      hud = overlay_layer_hold(g_hud_layer);
+    }
+    service = overlay_layer_hold(g_service_layer);
+    menu = overlay_layer_hold(g_menu_layer);
+    g_doc_dirty = false;
+  }
+  char *changed_image_path = g_changed_image_path;
+  g_changed_image_path = NULL;
+  struct overlay_image_update *image_updates = overlay_take_images();
+  struct overlay_moves moves = overlay_take_moves();
+  /* The store is what a partial update patches, so it takes the new
+   * picture while the lock is held; only the GL upload runs unlocked. */
+  for (struct overlay_image_update *u = image_updates; u; u = u->next)
+    overlay_store_image(u);
+  pthread_mutex_unlock(&g_doc_lock);
+  if (reparsed) {
+    /* parse_html() appends, so the previous document has to be dropped
+     * first or every republish stacks another copy of the page behind the
+     * one on screen — with its ids, its click wiring and its animations
+     * still live. */
+    luna_reset_document();
+    /* Styles are resolved while the HTML is parsed, so the sheet has to
+     * be in place first. */
+    luna_reset_css();
+    if (from_files && base.html) {
+      const char *path = getenv("LUNARIA_UI_TEST");
+      char css_path[1024], base[1024];
+      snprintf(base, sizeof base, "%s", path);
+      char *slash = strrchr(base, '/');
+      if (slash) *slash = '\0';
+      luna_set_html_base_dir(base);
+      snprintf(css_path, sizeof css_path, "%s", path);
+      char *dot = strrchr(css_path, '.');
+      if (dot) snprintf(dot, sizeof css_path - (size_t)(dot - css_path),
+                          ".css");
+      if (!luna_load_css_file(css_path))
+        fprintf(stderr, "[overlay] no css at %s\n", css_path);
+      if (!luna_load_html_file(path))
+        fprintf(stderr, "[overlay] failed to load %s\n", path);
+    } else overlay_layer_parse(base);
+    /* Parsing appends in display order, with the keyboard above toasts. */
+    overlay_layer_parse(toast);
+    overlay_layer_parse(ime);
+    overlay_layer_parse(hud);
+    g_hud_shown_gen = 0;
+    overlay_layer_parse(service);
+    overlay_layer_parse(menu);
+    luna_resize((float)w, (float)h);
+    g_surface_holes = false;
+    for (int i = 0; i < luna_element_count(); ++i) {
+      if (!element_has_class(luna_element_at(i), "lunaria-surface-hole")) continue;
+      luna_set_clear_before_paint(i, 1);
+      g_surface_holes = true;
+    }
+    if (!g_surface_holes && g_window_fbo) overlay_release_window_buffer();
+    pthread_mutex_lock(&g_doc_lock);
+    overlay_layer_release(base);
+    overlay_layer_release(toast);
+    overlay_layer_release(ime);
+    overlay_layer_release(hud);
+    overlay_layer_release(service);
+    overlay_layer_release(menu);
+    pthread_mutex_unlock(&g_doc_lock);
+    overlay_restore_images();
+    overlay_wire_clicks();
+    /* One layout pass so a dump of element boxes is meaningful. */
+    luna_update(overlay_now(), 0.0);
+    /* A reparse is not a rare event — the input method's panel, a guest
+     * dialog and the status card all republish through it, and typing
+     * into a field republishes the document it lives in.  Printing
+     * thirteen lines every time turns a keystroke into a stderr flush
+     * storm on the presenting thread, which is the guest's own swap
+     * thread.  The count is cheap and stays; the element dump is a
+     * layout diagnostic and goes behind its own flag. */
+    {
+      static unsigned long parses;
+      const bool dump = getenv("LUNARIA_TRACE_OVERLAY") != NULL;
+      if (dump || parses < 4 || (parses % 256) == 0)
+        fprintf(stderr, "[overlay] parsed guest document: %d elements "
+                        "at %dx%d (#%lu)\n", luna_element_count(), w, h,
+                parses);
+      if (dump) {
+        int n = luna_element_count();
+        for (int i = 0; i < n && i < 12; ++i) {
+          LunaElement *e = luna_element_at(i);
+          if (!e) continue;
+          fprintf(stderr, "[overlay]   [%d] id=%s %.0fx%.0f @%.0f,%.0f "
+                          "pe_none=%d\n", i, e->id[0] ? e->id : "-",
+                  (double)e->w, (double)e->h, (double)e->x,
+                  (double)e->y, e->pointer_events_none);
+        }
+      }
+      ++parses;
+    }
+  }
+  if (changed_image_path) {
+    luna_invalidate_texture(changed_image_path);
+    free(changed_image_path);
+  }
+  for (struct overlay_move *m = move_at(moves, moves.head); m; m = move_at(moves, m->next)) {
+    const int idx = luna_get_element_by_id(m->id);
+    if (idx >= 0) luna_set_position(idx, m->left, m->top);
+  }
+  free(moves.data);
+  overlay_upload_image_list(image_updates, reparsed);
+  return reparsed;
+}
+
+static void overlay_present_locked(int w, int h, int screen, bool hosted)
 {
   const bool prof = overlay_prof_on();
   const uint64_t t_enter = prof ? overlay_ns() : 0;
   uint64_t t_mark = t_enter;
 
-  EGLDisplay dpy = eglGetCurrentDisplay();
-  EGLContext prev_ctx = eglGetCurrentContext();
-  EGLSurface draw = eglGetCurrentSurface(EGL_DRAW);
-  EGLSurface read = eglGetCurrentSurface(EGL_READ);
+  EGLDisplay dpy = EGL_NO_DISPLAY;
+  EGLContext prev_ctx = EGL_NO_CONTEXT;
+  EGLSurface draw = EGL_NO_SURFACE, read = EGL_NO_SURFACE;
+  if (hosted) goto bound;
+  dpy = eglGetCurrentDisplay();
+  draw = eglGetCurrentSurface(EGL_DRAW);
   if (dpy == EGL_NO_DISPLAY || draw == EGL_NO_SURFACE) return;
-
-  if (g_hosted) goto bound;
+  prev_ctx = eglGetCurrentContext();
+  read = eglGetCurrentSurface(EGL_READ);
   if (g_ov_ctx == EGL_NO_CONTEXT && !g_failed && !overlay_context_create()) {
     fprintf(stderr, "[overlay] no context — emulator UI disabled\n");
     g_failed = true;
@@ -2095,9 +2594,7 @@ bound:
   }
 
   if (overlay_start(w, h)) {
-    struct timespec image_now;
-    clock_gettime(CLOCK_MONOTONIC,&image_now);
-    luna_overlay_poll_image_sources((int64_t)image_now.tv_sec*1000000000+image_now.tv_nsec);
+    if (luna_overlay_has_image_sources()) luna_overlay_poll_image_sources((int64_t)overlay_ns());
     luna_set_persistent_texture_prefix("lunaria-bitmap-");
     /* Absolute paths are the emulator's own files (a drawable unpacked from the
      * package, a converted vector); the same file is the same picture. */
@@ -2108,132 +2605,16 @@ bound:
       g_h = h;
       luna_resize((float)w, (float)h);
     }
-    /* The lock covers taking what the guest published, nothing more. Parsing
-     * a document and uploading pictures are the compositor's own work on its
-     * own copies: while they ran under the lock, every capture the widget
-     * layer published (with the interpreter lock held) waited on them. */
-    pthread_mutex_lock(&g_doc_lock);
-    /* The boot screen is the card and nothing else; the application screen
-     * is the guest's own widgets with the input method over them.  Which
-     * one this is was decided in overlay_present_screen(). */
-    const bool status_only = g_screen == OV_BOOT && g_status_layer.html != NULL;
-    const bool reparsed = g_doc_dirty;
-    const bool from_files = g_from_files;
-    struct overlay_layer base = {0}, toast = {0}, ime = {0};
-    struct overlay_layer menu = {0}, service = {0};
-    if (reparsed) {
-      base = overlay_layer_hold(status_only ? g_status_layer : g_guest_layer);
-      if (!status_only) {
-        toast = overlay_layer_hold(g_toast_layer);
-        ime = overlay_layer_hold(g_ime_layer);
-      }
-      service = overlay_layer_hold(g_service_layer);
-      menu = overlay_layer_hold(g_menu_layer);
-      g_doc_dirty = false;
-    }
-    char *changed_image_path = g_changed_image_path;
-    g_changed_image_path = NULL;
-    struct overlay_image_update *image_updates = overlay_take_images();
-    struct overlay_moves moves = overlay_take_moves();
-    /* The store is what a partial update patches, so it takes the new
-     * picture while the lock is held; only the GL upload runs unlocked. */
-    for (struct overlay_image_update *u = image_updates; u; u = u->next)
-      overlay_store_image(u);
-    pthread_mutex_unlock(&g_doc_lock);
-    if (reparsed) {
-      /* parse_html() appends, so the previous document has to be dropped
-       * first or every republish stacks another copy of the page behind the
-       * one on screen — with its ids, its click wiring and its animations
-       * still live. */
-      luna_reset_document();
-      /* Styles are resolved while the HTML is parsed, so the sheet has to
-       * be in place first. */
-      luna_reset_css();
-      if (from_files && base.html) {
-        const char *path = getenv("LUNARIA_UI_TEST");
-        char css_path[1024], base[1024];
-        snprintf(base, sizeof base, "%s", path);
-        char *slash = strrchr(base, '/');
-        if (slash) *slash = '\0';
-        luna_set_html_base_dir(base);
-        snprintf(css_path, sizeof css_path, "%s", path);
-        char *dot = strrchr(css_path, '.');
-        if (dot) snprintf(dot, sizeof css_path - (size_t)(dot - css_path),
-                            ".css");
-        if (!luna_load_css_file(css_path))
-          fprintf(stderr, "[overlay] no css at %s\n", css_path);
-        if (!luna_load_html_file(path))
-          fprintf(stderr, "[overlay] failed to load %s\n", path);
-      } else overlay_layer_parse(base);
-      /* Parsing appends in display order, with the keyboard above toasts. */
-      overlay_layer_parse(toast);
-      overlay_layer_parse(ime);
-      overlay_layer_parse(service);
-      overlay_layer_parse(menu);
-      luna_resize((float)w, (float)h);
-      g_surface_holes = false;
-      for (int i = 0; i < luna_element_count(); ++i) {
-        if (!element_has_class(luna_element_at(i), "lunaria-surface-hole")) continue;
-        luna_set_clear_before_paint(i, 1);
-        g_surface_holes = true;
-      }
-      if (!g_surface_holes && g_window_fbo) overlay_release_window_buffer();
-      pthread_mutex_lock(&g_doc_lock);
-      overlay_layer_release(base);
-      overlay_layer_release(toast);
-      overlay_layer_release(ime);
-      overlay_layer_release(service);
-      overlay_layer_release(menu);
-      overlay_restore_images();
-      pthread_mutex_unlock(&g_doc_lock);
-      overlay_wire_clicks();
-      /* One layout pass so a dump of element boxes is meaningful. */
-      luna_update(overlay_now(), 0.0);
-      /* A reparse is not a rare event — the input method's panel, a guest
-       * dialog and the status card all republish through it, and typing
-       * into a field republishes the document it lives in.  Printing
-       * thirteen lines every time turns a keystroke into a stderr flush
-       * storm on the presenting thread, which is the guest's own swap
-       * thread.  The count is cheap and stays; the element dump is a
-       * layout diagnostic and goes behind its own flag. */
-      {
-        static unsigned long parses;
-        const bool dump = getenv("LUNARIA_TRACE_OVERLAY") != NULL;
-        if (dump || parses < 4 || (parses % 256) == 0)
-          fprintf(stderr, "[overlay] parsed guest document: %d elements "
-                          "at %dx%d (#%lu)\n", luna_element_count(), w, h,
-                  parses);
-        if (dump) {
-          int n = luna_element_count();
-          for (int i = 0; i < n && i < 12; ++i) {
-            LunaElement *e = luna_element_at(i);
-            if (!e) continue;
-            fprintf(stderr, "[overlay]   [%d] id=%s %.0fx%.0f @%.0f,%.0f "
-                            "pe_none=%d\n", i, e->id[0] ? e->id : "-",
-                    (double)e->w, (double)e->h, (double)e->x,
-                    (double)e->y, e->pointer_events_none);
-          }
-        }
-        ++parses;
-      }
-    }
-    if (changed_image_path) {
-      luna_invalidate_texture(changed_image_path);
-      free(changed_image_path);
-    }
-    for (struct overlay_move *m = move_at(moves, moves.head); m; m = move_at(moves, m->next)) {
-      const int idx = luna_get_element_by_id(m->id);
-      if (idx >= 0) luna_set_position(idx, m->left, m->top);
-    }
-    free(moves.data);
-    overlay_upload_image_list(image_updates);
+    const bool reparsed = overlay_apply_updates(w, h, screen);
+    const bool status_only = g_status_only;
     if (prof) {
       const uint64_t n = overlay_ns();
       g_prof.parse_ns += n - t_mark;
       t_mark = n;
     }
 
-    {
+    /* Only the presenter writes the bounds. Clear them once on dismissal. */
+    if (atomic_load_explicit(&g_service_until_ns, memory_order_relaxed) || g_service_close.valid) {
       /* Where the guidance panel's close button is, so a touch on it can be taken before the
        * guest sees it (the panel is no guest window: the check cannot ask the widget layer). */
       const int close_idx = luna_get_element_by_id("lunaria-google-close");
@@ -2248,7 +2629,7 @@ bound:
       }
       pthread_mutex_unlock(&g_ptr_lock);
     }
-    overlay_drain_pointer();
+    if (atomic_load_explicit(&g_ptr_count, memory_order_relaxed)) overlay_drain_pointer();
     /* Keystrokes go in and the field's contents come back out here: the
      * document is parsed and luna-ui is live, which is the only state its
      * element API may be called in. */
@@ -2264,6 +2645,7 @@ bound:
      * line and its progress through this instead of republishing the page:
      * a reparse restarts every @keyframes timeline on it. */
     if (g_frame_fn && !luna_guest_paused()) g_frame_fn();
+    if (atomic_load_explicit(&g_hud_on, memory_order_relaxed)) hud_apply();
 
     /* Composited over the guest's finished frame: no clear, and the
      * document's own background is whatever its CSS paints.  The status
@@ -2322,14 +2704,13 @@ bound:
     }
   }
 
-  /* Hand the previous binding back. */
-  if (g_hosted) {
-    /* The compositor's own context stays current; nothing to restore. */
-  } else if (!eglMakeCurrent(dpy, draw, read, prev_ctx))
-    fprintf(stderr, "[overlay] failed to restore previous context (0x%04x)\n",
-            (unsigned)eglGetError());
-  else if (prev_ctx != EGL_NO_CONTEXT)
-    arm_exec_egl_note_current(prev_ctx, draw);
+  if (!hosted) {
+    if (!eglMakeCurrent(dpy, draw, read, prev_ctx))
+      fprintf(stderr, "[overlay] failed to restore previous context (0x%04x)\n",
+              (unsigned)eglGetError());
+    else if (prev_ctx != EGL_NO_CONTEXT)
+      arm_exec_egl_note_current(prev_ctx, draw);
+  }
 
   if (prof) {
     const uint64_t n = overlay_ns();
@@ -2340,18 +2721,54 @@ bound:
   }
 }
 
-/* A shown Android dialog is modal: the window above takes every touch, and
- * the application below sees none of them.  The JIT status card is not a
- * dialog — it must not eat the touches a title needs once it starts drawing. */
-bool luna_overlay_pointer(double x, double y, int action)
+static bool overlay_present_screen(int w, int h, int screen)
 {
-  if (getenv("LUNARIA_TRACE_TOUCH")) fprintf(stderr, "[ovl-in] %.0f,%.0f act=%d paused=%d\n", x, y, action, (int)luna_guest_paused());
-  pthread_mutex_lock(&g_doc_lock);
-  bool guest = g_guest_layer.html != NULL && !g_native_input_focus;
-  bool ime = g_ime_layer.html != NULL;
-  bool menu = g_menu_layer.html != NULL && g_menu_modal;
-  pthread_mutex_unlock(&g_doc_lock);
-  if (g_failed) return false;
+  unsigned views = overlay_views();
+  if (!views || w <= 0 || h <= 0) return true;
+  /* The two screens never share a frame.  While the card is up it is the
+   * only thing drawn; a guest swap that arrives meanwhile is presented as
+   * the guest drew it, with nothing of the emulator's on top. */
+  if (screen == OV_APP && (views & VIEW_BOOT)) return true;
+  if (screen == OV_BOOT && (views & VIEW_GUEST)) return true;
+  /* The emulator's UI has one owner: with a compositor, its thread. */
+  bool hosted = atomic_load(&g_hosted);
+  if (hosted &&
+      (!atomic_load(&g_host_thread_set) ||
+       !pthread_equal(pthread_self(), g_host_thread)))
+    return true;
+  if (pthread_mutex_trylock(&g_present_lock) != 0) {
+    static atomic_ulong skipped;
+    unsigned long n = atomic_fetch_add_explicit(&skipped, 1, memory_order_relaxed);
+    if (n % 256 == 0)
+      fprintf(stderr, "[overlay] another thread is compositing — skipping "
+                      "this one (%lu)\n", n + 1);
+    return false;
+  }
+  /* Stays true if this present bails out before luna-ui has stepped. */
+  __atomic_store_n(&g_wants_frame, true, __ATOMIC_RELEASE);
+  overlay_present_locked(w, h, screen, hosted);
+  pthread_mutex_unlock(&g_present_lock);
+  return true;
+}
+
+void luna_overlay_present_boot(int w, int h)
+{
+  overlay_present_screen(w, h, OV_BOOT);
+}
+
+void luna_overlay_present(int w, int h)
+{
+  overlay_present_screen(w, h, OV_APP);
+}
+
+bool luna_overlay_present_checked(int w,int h,bool boot)
+{
+  return overlay_present_screen(w,h,boot ? OV_BOOT : OV_APP);
+}
+
+static bool overlay_service_hit(double x, double y)
+{
+  if (!atomic_load_explicit(&g_service_until_ns, memory_order_relaxed)) return false;
   bool service_close = false;
   pthread_mutex_lock(&g_ptr_lock);
   if (g_service_close.valid) {
@@ -2362,6 +2779,21 @@ bool luna_overlay_pointer(double x, double y, int action)
                     y >= g_service_close.y - pad_y && y < g_service_close.y + g_service_close.h + pad_y;
   }
   pthread_mutex_unlock(&g_ptr_lock);
+  return service_close;
+}
+
+/* A shown Android dialog is modal: the window above takes every touch, and
+ * the application below sees none of them.  The JIT status card is not a
+ * dialog — it must not eat the touches a title needs once it starts drawing. */
+bool luna_overlay_pointer(double x, double y, int action)
+{
+  if (getenv("LUNARIA_TRACE_TOUCH")) fprintf(stderr, "[ovl-in] %.0f,%.0f act=%d paused=%d\n", x, y, action, (int)luna_guest_paused());
+  unsigned views = visible_layers();
+  bool guest = views & VIEW_KEYS;
+  bool ime = views & VIEW_IME;
+  bool menu = views & VIEW_MODAL;
+  if (g_failed) return false;
+  const bool service_close = overlay_service_hit(x, y);
   if (service_close) goto consume;   /* the guidance panel's close button */
   if (menu) goto consume;    /* the emulator's menu is modal */
   if (luna_guest_paused()) return true;
@@ -2392,14 +2824,15 @@ consume:
   /* A presenting turn can only show the latest pointer position. Keeping
    * every intervening MOVE makes a busy UI replay stale scroll positions and
    * can fill the queue before UP arrives. Never merge gesture boundaries. */
-  int slot = g_ptr_count;
+  int count = atomic_load_explicit(&g_ptr_count, memory_order_relaxed);
+  int slot = count;
   if (action < 0 && slot && g_ptr_queue[slot - 1].action < 0) --slot;
   if (slot < (int)(sizeof g_ptr_queue / sizeof g_ptr_queue[0])) {
     g_ptr_queue[slot].x = x;
     g_ptr_queue[slot].y = y;
     g_ptr_queue[slot].action = action;
     g_ptr_queue[slot].event_ms = (long long)(overlay_ns()/1000000u);
-    if (slot == g_ptr_count) ++g_ptr_count;
+    if (slot == count) atomic_store_explicit(&g_ptr_count, count + 1, memory_order_relaxed);
   }
   pthread_mutex_unlock(&g_ptr_lock);
   luna_overlay_wake();
@@ -2416,6 +2849,7 @@ static void overlay_clear_images(void)
     free(entry);
     entry=next;
   }
+  atomic_store_explicit(&g_image_buckets, 0, memory_order_release);
   for(unsigned i=0; i<OVERLAY_IMAGE_BUCKETS; ++i) {
     while(g_image_store[i]) {
       struct overlay_image_store *entry=g_image_store[i];
@@ -2444,16 +2878,21 @@ void luna_overlay_shutdown(void)
   overlay_layer_release(g_service_layer);
   g_menu_layer = g_service_layer = (struct overlay_layer){0};
   g_service_failures = 0;
+  g_service_until_ns = 0;
   overlay_layer_release(g_guest_layer);
   overlay_layer_release(g_status_layer);
   overlay_layer_release(g_ime_layer);
   overlay_layer_release(g_toast_layer);
-  g_guest_layer = g_status_layer = g_ime_layer = g_toast_layer = (struct overlay_layer){0};
+  overlay_layer_release(g_hud_layer);
+  g_guest_layer = g_status_layer = g_ime_layer = g_toast_layer = g_hud_layer = (struct overlay_layer){0};
+  atomic_store(&g_hud_on, false);
   free(g_changed_image_path);
   g_changed_image_path = NULL;
   overlay_clear_images();
   free(overlay_take_moves().data);
-  pthread_mutex_unlock(&g_doc_lock);
+  g_doc_dirty = false;
+  atomic_store_explicit(&g_updates_pending, false, memory_order_relaxed);
+  publish_layers_and_unlock();
   pthread_mutex_unlock(&g_present_lock);
 }
 
@@ -3183,7 +3622,7 @@ static void settings_load(void)
 static char   g_menu_dev_name[MAX_DEVICES][128], g_menu_dev_desc[MAX_DEVICES][128];
 static int    g_menu_ndev;
 static char   g_menu_notice[256];
-static double g_menu_notice_until;
+static atomic_uint_fast64_t g_menu_notice_until_ns;
 #define KEYMAP_PAGE 10
 struct keymap_file {
   char name[256];
@@ -3280,13 +3719,6 @@ static const char g_menu_style[] =
   "padding:8px 16px;border-radius:10px;background:rgba(30,30,32,0.78);"
   "backdrop-filter:blur(20px);color:#ffffff;font-size:13px;white-space:nowrap;"
   "pointer-events:none;}";
-
-static double menu_now(void)
-{
-  struct timespec ts;
-  clock_gettime(CLOCK_MONOTONIC, &ts);
-  return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
-}
 
 struct menu_buf {
   struct overlay_text *text;
@@ -3408,12 +3840,12 @@ static int menu_main_rows(struct menu_buf *b, int parent_y[SUB_COUNT])
   if (getenv("ANDROID_PACKAGE_NAME")) {
     parent_y[SUB_DEVICE] = y;
     y += menu_item(b, "sub-device", "Device profile", false, lunaria_device()->key);
-    parent_y[SUB_GOOGLE] = y;
-    y += menu_item(b, "sub-google", "Google services", false, arrow);
     parent_y[SUB_PROFILE] = y;
     char label[256];
     snprintf(label, sizeof label, "%s", luna_apk_profile_current());
     y += menu_item(b, "sub-profile", "Profile", false, label);
+    parent_y[SUB_GOOGLE] = y;
+    y += menu_item(b, "sub-google", "Google services", false, arrow);
     y += menu_item(b, "restart", "Restart", false, NULL);
     y += menu_item(b, "launcher", "Back to launcher", false, NULL);
   }
@@ -3468,6 +3900,7 @@ static int menu_sub_rows(struct menu_buf *b)
     y += menu_item(b, "full", arm_exec_is_fullscreen() ? "Exit Full Screen" : "Enter Full Screen", false, NULL);
     y += menu_item(b, "rotate-device", g_menu_h > g_menu_w ? "Switch to Landscape" : "Switch to Portrait", false, NULL);
     y += menu_item(b, "shot", "Take Screenshot", false, "F12");
+    y += menu_item(b, "hud", "Performance HUD", luna_hud_shown(), NULL);
     y += menu_sep(b);
     y += menu_header(b, "RESOLUTION");
     for (size_t i = 0; i < sizeof g_resolutions / sizeof g_resolutions[0]; ++i) {
@@ -3742,7 +4175,7 @@ static void menu_publish_locked(void)
 static void menu_notice_locked(const char *msg)
 {
   snprintf(g_menu_notice, sizeof g_menu_notice, "%s", msg);
-  g_menu_notice_until = menu_now() + 2.5;
+  g_menu_notice_until_ns = overlay_ns() + 2500000000ull;
 }
 
 /* The "Screenshot saved" notice names the file, so it is raised once the picture is
@@ -4141,6 +4574,8 @@ static void menu_clicked(const char *id)
       g_menu_sub = SUB_NONE;
       keep_open = true;
     }
+  } else if (luna_streq(id, "hud")) {
+    luna_hud_set(!luna_hud_shown());
   } else if (luna_streq(id, "shot")) {
     char path[600];
     menu_screenshot_path(path, sizeof path);
@@ -4402,9 +4837,15 @@ void luna_menu_close(void)
 
 void luna_menu_tick(void)
 {
-  overlay_service_dismiss(true);
+  uint64_t service = atomic_load_explicit(&g_service_until_ns, memory_order_relaxed);
+  uint64_t notice = atomic_load_explicit(&g_menu_notice_until_ns, memory_order_relaxed);
+  if (!service && !notice) return;
+  uint64_t now = overlay_ns();
+  if (service && now >= service) overlay_service_dismiss(true);
+  if (!notice || now < notice) return;
   pthread_mutex_lock(&g_menu_lock);
-  if (g_menu_notice[0] && menu_now() >= g_menu_notice_until) {
+  if (g_menu_notice_until_ns == notice) {
+    g_menu_notice_until_ns = 0;
     g_menu_notice[0] = '\0';
     menu_publish_locked();
   }
