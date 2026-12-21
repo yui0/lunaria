@@ -4764,6 +4764,7 @@ static const struct rt_method rt_text_view[] = {
   M("setFilters", "([Landroid/text/InputFilter;)V", text_set_filters),
   M("getText", "()Ljava/lang/CharSequence;", text_get_text),
   M("setText", "(Ljava/lang/CharSequence;)V", text_set_text),
+  M("setText", "(Ljava/lang/CharSequence;Landroid/widget/TextView$BufferType;)V", text_set_text),
   M("setText", "(I)V", text_set_text_resource),
   M("setHint", "(Ljava/lang/CharSequence;)V", text_set_hint),
   M("getHint", "()Ljava/lang/CharSequence;", text_get_hint),
