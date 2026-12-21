@@ -5218,6 +5218,15 @@ static bool compound_get_button_drawable(struct dvm *vm, dvm_ref self, const uni
   RETL(v.l);
 }
 
+static bool compound_get_button_tint(struct dvm *vm, dvm_ref self,
+                                     const union dvm_value *args, int nargs,
+                                     union dvm_value *out)
+{
+  (void)args;
+  (void)nargs;
+  return (dvm_get_field)(vm, self, "buttonTint", "Landroid/content/res/ColorStateList;", out);
+}
+
 static bool compound_set_button_tint(struct dvm *vm, dvm_ref self, const union dvm_value *args,
                                      int nargs, union dvm_value *out)
 {
@@ -5257,6 +5266,7 @@ static const struct rt_method rt_compound_button[] = {
   M("setButtonDrawable", "(I)V", compound_set_button_drawable),
   M("getButtonDrawable", "()Landroid/graphics/drawable/Drawable;", compound_get_button_drawable),
   M("setButtonTintList", "(Landroid/content/res/ColorStateList;)V", compound_set_button_tint),
+  M("getButtonTintList", "()Landroid/content/res/ColorStateList;", compound_get_button_tint),
   M_END,
 };
 
