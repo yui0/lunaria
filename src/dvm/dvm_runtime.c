@@ -65367,7 +65367,12 @@ static bool view_set_visibility(struct dvm *vm,dvm_ref self,const union dvm_valu
   if(dvm__env("LUNARIA_TRACE_VIS")) fprintf(stderr,"[setvis] id=0x%x %d->%d\n",(unsigned)rt_get_int(vm,self,"id"),old,value);
   if(value==old) RETV();
   rt_set_int(vm,self,"visibility",value);
-  if((old==8)!=(value==8) && !am_vcall(vm,self,"requestLayout","()V",NULL,0,out)) return false;
+  const bool gone_changed = (old == 8) != (value == 8);
+  if (gone_changed && !am_vcall(vm, self, "requestLayout", "()V", NULL, 0, out))
+    return false;
+  if (gone_changed) {
+    ui_layout_changed();
+  }
   ui_invalidate();
   union dvm_value attached= {0};
   (void)(dvm_get_field)(vm,self,"attachedToWindow","Z",&attached);
