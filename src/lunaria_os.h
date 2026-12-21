@@ -167,7 +167,8 @@ extern "C" {
 #endif
 /* Host readiness callback executes without the monitor lock. */
 int luna_fd_monitor_start(void (*ready)(void));
-int luna_fd_monitor_update(const struct pollfd *fds, size_t count, int64_t deadline_ms);
+/* The monitor may sort and merge this disposable list in place. */
+int luna_fd_monitor_update(struct pollfd *fds, size_t count, int64_t deadline_ms);
 void luna_fd_monitor_stop(void);
 /* Diagnostic GL state dump around draws; implemented in luna_host.c. */
 void luna_gl_inspect_draw(uint64_t frame);
@@ -1330,6 +1331,44 @@ static inline struct pollfd luna_pollfd_make(int fd, short events)
   result.events = events;
   result.revents = 0;
   return result;
+}
+
+/* One scheduler publication owns this batch. Guest poll arrays remain intact. */
+enum { LUNA_LOCAL_WATCHES = 16 };
+struct luna_fd_batch {
+  struct pollfd *heap;
+  size_t count, capacity;
+  bool failed;
+  struct pollfd local[LUNA_LOCAL_WATCHES];
+};
+static inline struct pollfd *luna_fd_batch_data(struct luna_fd_batch *b)
+{
+  return b->heap ? b->heap : b->local;
+}
+static inline void luna_fd_append(struct luna_fd_batch *b, const struct pollfd *add, size_t n)
+{
+  if (!n || b->failed) return;
+  const size_t limit = SIZE_MAX / sizeof *add;
+  if (n > limit - b->count) {
+    b->failed = true;
+    return;
+  }
+  size_t need = b->count + n;
+  size_t capacity = b->heap ? b->capacity : LUNA_LOCAL_WATCHES;
+  if (need > capacity) {
+    if (capacity <= limit / 2) capacity *= 2;
+    if (capacity < need) capacity = need;
+    struct pollfd *grown = (struct pollfd *)realloc(b->heap, capacity * sizeof *add);
+    if (!grown) {
+      b->failed = true;
+      return;
+    }
+    if (!b->capacity) memcpy(grown, b->local, b->count * sizeof *add);
+    b->heap = grown;
+    b->capacity = capacity;
+  }
+  memcpy(luna_fd_batch_data(b) + b->count, add, n * sizeof *add);
+  b->count = need;
 }
 
 static inline void luna_poll_load_android(struct pollfd *host, const void *guest, size_t count,

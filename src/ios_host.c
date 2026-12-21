@@ -247,7 +247,7 @@ static struct host_slot slots[MAX_SYMBOLS];
 static unsigned slot_count;
 _Static_assert(MAX_SYMBOLS <= UINT16_MAX, "slot links store index + 1");
 enum { SYMBOL_BUCKETS = 2048 };
-static uint16_t slot_heads[SYMBOL_BUCKETS];
+static uint16_t slot_tails[SYMBOL_BUCKETS];
 
 static unsigned symbol_bucket(const char *name)
 {
@@ -256,57 +256,69 @@ static unsigned symbol_bucket(const char *name)
     return (hash ^ (hash >> 16)) & (SYMBOL_BUCKETS - 1);
 }
 
-/* A native stub may share its name with an import. Ordinary lookups keep
- * the earliest registration, while native calls only use explicit stubs. */
-static const struct host_slot *slot_find(const char *name, int native_only)
+struct symbol_key {
+    const char *name;
+    unsigned bucket;
+};
+
+static struct symbol_key symbol_key(const char *name)
 {
-    const struct host_slot *found = NULL;
-    for (unsigned link = slot_heads[symbol_bucket(name)]; link;) {
-        const struct host_slot *slot = &slots[link - 1];
-        if ((!native_only || slot->native_stub) && !strcmp(slot->name, name)) found = slot;
-        link = slot->next;
-    }
-    return found;
+    return (struct symbol_key){name, symbol_bucket(name)};
 }
 
-static unsigned slot_add(const char *name, int native_stub)
+/* A native stub may share its name with an import. Ordinary lookups keep
+ * the earliest registration, while native calls only use explicit stubs. */
+static const struct host_slot *slot_find(struct symbol_key key, int native_only)
+{
+    unsigned tail = slot_tails[key.bucket];
+    if (!tail) return NULL;
+    unsigned link = tail;
+    do {
+        link = slots[link - 1].next;
+        const struct host_slot *slot = &slots[link - 1];
+        if ((!native_only || slot->native_stub) && !strcmp(slot->name, key.name)) return slot;
+    } while (link != tail);
+    return NULL;
+}
+
+static unsigned slot_add(struct symbol_key key, int native_stub)
 {
     unsigned n = slot_count++;
-    uint16_t *head = &slot_heads[symbol_bucket(name)];
-    slots[n].name = name;
+    uint16_t *tail = &slot_tails[key.bucket];
+    slots[n].name = key.name;
     slots[n].registration_index = UINT16_MAX;
     slots[n].native_stub = native_stub;
-    slots[n].next = *head;
-    *head = n + 1;
+    /* A circular bucket keeps registration order with one index per bucket. */
+    slots[n].next = *tail ? slots[*tail - 1].next : n + 1;
+    if (*tail) slots[*tail - 1].next = n + 1;
+    *tail = n + 1;
     return n;
 }
 
 /* Reuse the earliest callable stub even when several imports alias a handler. */
-static uint16_t handler_heads[SYMBOL_BUCKETS];
+enum { HANDLER_BUCKETS = 1024 };
+static uint16_t handler_heads[HANDLER_BUCKETS];
 
-static unsigned handler_bucket(host_fn fn)
+static uint16_t *handler_link(host_fn fn)
 {
     uintptr_t key = (uintptr_t)fn;
-    return ((key >> 4) ^ (key >> 15)) & (SYMBOL_BUCKETS - 1);
+    unsigned bucket = ((key >> 4) ^ (key >> 15)) & (HANDLER_BUCKETS - 1);
+    uint16_t *link = &handler_heads[bucket];
+    while (*link && slots[*link - 1].fn != fn) link = &slots[*link - 1].next_handler;
+    return link;
 }
 
 static void slot_bind_handler(unsigned n, host_fn fn)
 {
-    uint16_t *head = &handler_heads[handler_bucket(fn)];
     slots[n].fn = fn;
-    slots[n].next_handler = *head;
-    *head = n + 1;
+    uint16_t *link = handler_link(fn);
+    if (!*link) *link = n + 1;
 }
 
 static const struct host_slot *handler_find(host_fn fn)
 {
-    const struct host_slot *found = NULL;
-    for (unsigned link = handler_heads[handler_bucket(fn)]; link;) {
-        const struct host_slot *slot = &slots[link - 1];
-        if (slot->fn == fn) found = slot;
-        link = slot->next_handler;
-    }
-    return found;
+    unsigned link = *handler_link(fn);
+    return link ? &slots[link - 1] : NULL;
 }
 
 static uint32_t data_top = DATA_BASE;
@@ -2594,7 +2606,7 @@ static void h_NSGetEnviron(ios_reg *r)
 
 static ios_va slot_address_of(const char *name)
 {
-    const struct host_slot *slot = slot_find(name, 0);
+    const struct host_slot *slot = slot_find(symbol_key(name), 0);
     return slot ? slot->address : 0;
 }
 /* ---- std::ostream: output goes to the host's stdout/stderr ------------------------------------------------- */
@@ -3046,25 +3058,25 @@ static const struct host_symbol table[] = {
 };
 
 /* Build once in reverse so the first table entry wins on duplicate names. */
-enum { BUILTIN_COUNT = sizeof table / sizeof *table };
+enum { BUILTIN_COUNT = sizeof table / sizeof *table, BUILTIN_BUCKETS = 512 };
 _Static_assert(BUILTIN_COUNT <= UINT16_MAX, "builtin links store index + 1");
-static uint16_t builtin_heads[SYMBOL_BUCKETS], builtin_next[BUILTIN_COUNT];
+static uint16_t builtin_heads[BUILTIN_BUCKETS], builtin_next[BUILTIN_COUNT];
 
 static void index_builtins(void)
 {
     for (unsigned i = BUILTIN_COUNT; i; --i) {
-        uint16_t *head = &builtin_heads[symbol_bucket(table[i - 1].name)];
+        uint16_t *head = &builtin_heads[symbol_bucket(table[i - 1].name) & (BUILTIN_BUCKETS - 1)];
         builtin_next[i - 1] = *head;
         *head = i;
     }
 }
 
-static const struct host_symbol *builtin_find(const char *name)
+static const struct host_symbol *builtin_find(struct symbol_key key)
 {
     static pthread_once_t once = PTHREAD_ONCE_INIT;
     pthread_once(&once, index_builtins);
-    for (unsigned i = builtin_heads[symbol_bucket(name)]; i; i = builtin_next[i - 1])
-        if (!strcmp(table[i - 1].name, name)) return &table[i - 1];
+    for (unsigned i = builtin_heads[key.bucket & (BUILTIN_BUCKETS - 1)]; i; i = builtin_next[i - 1])
+        if (!strcmp(table[i - 1].name, key.name)) return &table[i - 1];
     return NULL;
 }
 
@@ -3141,12 +3153,12 @@ void ios_host_add_functions(const char *const *names, const void *fns, size_t co
 }
 
 /* ARM64 overrides use the last registration. ARMv7 keeps the first. */
-static const struct extra_symbol *extra_find(const char *name, int latest)
+static const struct extra_symbol *extra_find(struct symbol_key key, int latest)
 {
     const struct extra_symbol *found = NULL;
-    for (uint32_t link = extra_heads[symbol_bucket(name)]; link; link = extra[link - 1].next) {
+    for (uint32_t link = extra_heads[key.bucket]; link; link = extra[link - 1].next) {
         const struct extra_symbol *entry = &extra[link - 1];
-        if (strcmp(entry->name, name)) continue;
+        if (strcmp(entry->name, key.name)) continue;
         if (!found || entry->fn) found = entry;
         if (latest) break;
     }
@@ -3156,7 +3168,8 @@ static const struct extra_symbol *extra_find(const char *name, int latest)
 /* dlsym: only symbols this host really implements resolve; the rest are absent, as an optional API would be. */
 static int has_handler(const char *name)
 {
-    if (builtin_find(name) || extra_find(name, 1)) return 1;
+    struct symbol_key key = symbol_key(name);
+    if (builtin_find(key) || extra_find(key, 1)) return 1;
     return ios_objc_function(name) != NULL || !strncmp(name, "_gl", 3);
 }
 static void dump_slots(void)
@@ -3380,16 +3393,17 @@ int ios_host_resolve(const char *name, ios_va *address)
 {
     static int registered;
     if (!registered && getenv("LUNARIA_TRACE_IOS_SLOTS")) { registered = 1; atexit(dump_slots); }
-    const struct host_slot *slot = slot_find(name, 0);
+    struct symbol_key key = symbol_key(name);
+    const struct host_slot *slot = slot_find(key, 0);
     if (slot) { *address = slot->address; return 1; }
     if ((!ios_guest64 && map_regions()) || slot_count >= MAX_SYMBOLS) return 0;
-    const struct extra_symbol *entry = extra_find(name, ios_guest64);
+    const struct extra_symbol *entry = extra_find(key, ios_guest64);
     host_fn fn = ios_guest64 && entry ? entry->fn : NULL;
-    const struct host_symbol *builtin = fn ? NULL : builtin_find(name);
+    const struct host_symbol *builtin = fn ? NULL : builtin_find(key);
     /* Only loader scratch strings and guest names need a private copy. */
-    const char *stable = entry ? entry->name : builtin ? builtin->name : strdup(name);
-    if (!stable) return 0;
-    unsigned n = slot_add(stable, 0);
+    key.name = entry ? entry->name : builtin ? builtin->name : strdup(name);
+    if (!key.name) return 0;
+    unsigned n = slot_add(key, 0);
     struct host_slot *resolved = &slots[n];
     int number;
     if (ios_guest64 && kernel_call_number(name, &number)) {
@@ -3402,7 +3416,7 @@ int ios_host_resolve(const char *name, ios_va *address)
     if (builtin) fn = builtin->fn;
     if (!fn) fn = ios_objc_function(name);
     if (!fn && entry) {
-        if (ios_guest64 && !entry->fn) entry = extra_find(name, 0);
+        if (ios_guest64 && !entry->fn) entry = extra_find(key, 0);
         fn = entry->fn;
     }
     if (luna_streq(name, "___CFConstantStringClassReference") || luna_streq(name, "__NSConcreteStackBlock") ||
@@ -3514,7 +3528,7 @@ ios_va ios_host_make_stub(host_fn fn)
     const struct host_slot *slot = handler_find(fn);
     if (slot) return slot->address;
     if ((!ios_guest64 && map_regions()) || slot_count >= MAX_SYMBOLS) return 0;
-    unsigned n = slot_add("<imp>", 0);
+    unsigned n = slot_add(symbol_key("<imp>"), 0);
     slot_bind_handler(n, fn);
     slots[n].address = slot_stub(n);
     return slots[n].address;
@@ -3619,13 +3633,14 @@ int ios_host_svc64(uint64_t *x)
 /* A stub that traps into emulator service `svc` (for a host method that hands over to it). */
 ios_va ios_host_native_stub(const char *symbol)
 {
-    const struct host_slot *slot = slot_find(symbol, 1);
+    struct symbol_key key = symbol_key(symbol);
+    const struct host_slot *slot = slot_find(key, 1);
     if (slot) return slot->address;
     ios_va svc = arm_exec_svc_for_symbol(symbol);
     if (svc == UINT32_MAX || map_regions() || slot_count >= MAX_SYMBOLS) return 0;
-    char *copy = strdup(symbol);
-    if (!copy) return 0;
-    unsigned n = slot_add(copy, 1);
+    key.name = strdup(symbol);
+    if (!key.name) return 0;
+    unsigned n = slot_add(key, 1);
     slots[n].kind = SLOT_NATIVE;
     slots[n].address = slot_stub32(n, IOS_NATIVE_SVC + svc);
     return slots[n].address;

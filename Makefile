@@ -779,7 +779,7 @@ $(BUILD_DIR)/luna_media_codec.o: src/luna_media_codec.h src/lunaria_os.h src/dvm
 	$(CC) $(CFLAGS) $(CPPFLAGS) -D_GNU_SOURCE -DLUNA_MEDIA_CODEC_IMPLEMENTATION -DLUNA_MEDIA_CODEC_DECODERS -x c -c src/luna_media_codec.h -o $@
 
 $(BUILD_DIR)/luna_vulkan.o: | $(BUILD_DIR)
-$(BUILD_DIR)/luna_vulkan.o: src/luna_vulkan.c src/luna_vulkan_cmds.h src/arm_exec.h src/luna_boot.h
+$(BUILD_DIR)/luna_vulkan.o: src/luna_vulkan.c src/luna_vulkan_cmds.h src/arm_exec.h src/luna_boot.h src/luna_qfkey.h
 	$(CC) $(CFLAGS) $(CPPFLAGS) -D_GNU_SOURCE -c src/luna_vulkan.c -o $@
 
 # loader.o: compiled as C11 (arm_exec.h is C-compatible)
@@ -814,7 +814,7 @@ $(BUILD_DIR)/loader.o: src/luna_boot.h
 # The window's compositor (luna_boot.h): in libjvm.so beside the
 # overlay it draws, so both sides reach one instance of it.
 $(BUILD_DIR)/luna_compositor.o: | $(BUILD_DIR)
-$(BUILD_DIR)/luna_compositor.o: src/luna_compositor.c src/luna_boot.h
+$(BUILD_DIR)/luna_compositor.o: src/luna_compositor.c src/luna_boot.h src/luna_qfkey.h src/lunaria_os.h
 	$(CC) -std=c11 $(OPTFLAGS) -fPIC $(CPPFLAGS) -D_GNU_SOURCE -Wall -Wextra \
 	    -c src/luna_compositor.c -o $@
 
@@ -1046,7 +1046,7 @@ HOST_ELF_REGRESSION = $(if $(filter Darwin,$(LUNA_OS_NAME)),,host-elf-test)
 test-host:
 	$(MAKE) message-pattern-test
 	$(MAKE) app-sdk-test
-	$(MAKE) apk-launcher-test gl-texture-bindings-test unity-reflection-test host-memory-test host-file-test host-socket-test host-timer-test host-pattern-test des-cbc-test utf16-compare-test csv-field-test scan-bytes-test $(HOST_ELF_REGRESSION) elf-needed-test svc-history-test run-queue-test deadline-heap-test heap-core-test pixels-test charset-test unicode-test regex-test dex-reader-test dvm-test pcm-queue-test $(if $(filter Linux,$(LUNA_OS_NAME)),ios-mixer-test ios-layout-test ios-msl-test) webview-cdp-test file-read-cache-test
+	$(MAKE) apk-launcher-test gl-texture-bindings-test unity-reflection-test host-memory-test host-file-test host-socket-test host-timer-test host-pattern-test des-cbc-test utf16-compare-test csv-field-test scan-bytes-test $(HOST_ELF_REGRESSION) elf-needed-test svc-history-test run-queue-test deadline-heap-test heap-core-test pixels-test charset-test unicode-test regex-test dex-reader-test dvm-test pcm-queue-test $(if $(filter Linux,$(LUNA_OS_NAME)),ios-mixer-test ios-layout-test ios-msl-test ios-gl-thread-test ios-texture-test compositor-pixels-test) webview-cdp-test file-read-cache-test
 
 test-sync:
 	@set -e; for target in sleep-test futex-test mutex-test mutex-wake-test cond-timeout-test timerfd-test guest-signal-test thread-start-test lock-test gil-test sched-test sched-fair-test primary-mutex-test icache-sync-test atfork-test; do \
@@ -1216,10 +1216,14 @@ test/test_regex: test/regex_test.c src/dvm/regex.c src/dvm/dvm_lib.h
 
 # The Vulkan bridge driven the way a guest drives it, through its host-call
 # handlers (needs a host Vulkan driver; lavapipe is enough).  Exit 77 = skip.
-test/test_vulkan_bridge: test/vulkan_bridge_test.c src/luna_vulkan.c src/luna_vulkan_cmds.h src/arm_exec.h
+test/test_vulkan_bridge: test/vulkan_bridge_test.c src/luna_vulkan.c src/luna_vulkan_cmds.h src/arm_exec.h src/luna_boot.h src/luna_qfkey.h
 	$(CC) -std=c11 $(OPTFLAGS) $(CPPFLAGS) $(HOST_TEST_RPATH) -D_GNU_SOURCE -Isrc -o $@ test/vulkan_bridge_test.c src/luna_vulkan.c $(HOST_SYSTEM_DL_LIBS) -lpthread
 
-vulkan-test: test/test_vulkan_bridge
+$(BUILD_DIR)/vulkan_queue_test: test/vulkan_queue_test.c src/luna_vulkan.c src/luna_vulkan_cmds.h src/arm_exec.h | $(BUILD_DIR)
+	$(CC) -std=c11 $(OPTFLAGS) -D_GNU_SOURCE -ffunction-sections -fdata-sections -Isrc $< $(UNITY_TEST_GC) -lpthread -o $@
+
+vulkan-test: test/test_vulkan_bridge $(BUILD_DIR)/vulkan_queue_test
+	$(BUILD_DIR)/vulkan_queue_test
 	./test/test_vulkan_bridge --disabled
 	./test/test_vulkan_bridge
 
@@ -2536,7 +2540,11 @@ $(LUNARIA_BIN): $(DYNARMIC_LIBS)
 dynarmic-build: $(DYNARMIC_LIB)
 
 .PHONY: keymap-test
-.PHONY: qfkey-capture-test
+.PHONY: qfkey-capture-test qfkey-frame-test
+qfkey-frame-test: test/qfkey_frame_test.c src/luna_qfkey.c src/luna_qfkey.h src/arm_exec.h | $(BUILD_DIR)
+	$(CC) -std=c11 $(OPTFLAGS) -D_GNU_SOURCE -ffunction-sections -fdata-sections -Isrc $< $(UNITY_TEST_GC) -lEGL -lGLESv2 -lm -lpthread -o $(BUILD_DIR)/qfkey_frame_test
+	EGL_PLATFORM=surfaceless $(BUILD_DIR)/qfkey_frame_test
+
 qfkey-capture-test: test/qfkey_capture_test.c src/luna_qfkey.c src/luna_qfkey.h src/arm_exec.h | $(BUILD_DIR)
 	$(CC) -std=c11 $(OPTFLAGS) -D_GNU_SOURCE -ffunction-sections -fdata-sections -Isrc $< $(UNITY_TEST_GC) -lEGL -lGLESv2 -lpthread -o $(BUILD_DIR)/qfkey_capture_test
 	EGL_PLATFORM=surfaceless $(BUILD_DIR)/qfkey_capture_test
@@ -2703,6 +2711,11 @@ ios-string-test: test/ios_string_test.c src/ios_foundation.c src/luna_unicode.h 
 	$(BUILD_DIR)/ios_string_test 32
 	$(BUILD_DIR)/ios_string_test 64
 
+.PHONY: ios-macho-test
+ios-macho-test: test/ios_macho_test.c src/ios_macho.c $(BUILD_DIR)/ios_libcpp64.inc | $(BUILD_DIR)
+	$(CC) -std=c11 $(OPTFLAGS) -ffunction-sections -fdata-sections -Isrc -I$(BUILD_DIR) $(IOS_PLIST_COMPAT_FLAGS) $(IOS_CPPFLAGS) $< $(UNITY_TEST_GC) -lm -o $(BUILD_DIR)/ios_macho_test
+	$(BUILD_DIR)/ios_macho_test
+
 .PHONY: ios-objc-test
 ios-objc-test: test/ios_objc_test.c src/ios_objc.c src/ios_objc.h src/ios_host.h | $(BUILD_DIR)
 	$(CC) -std=c11 $(OPTFLAGS) -ffunction-sections -fdata-sections -Isrc $< $(UNITY_TEST_GC) -o $(BUILD_DIR)/ios_objc_test
@@ -2724,14 +2737,20 @@ ios-vertex-test: test/ios_vertex_test.c src/ios_gles1.c src/ios_host.h src/ios_m
 	$(CC) -std=c11 $(OPTFLAGS) -ffunction-sections -fdata-sections -Isrc $< $(UNITY_TEST_GC) -lEGL -lGLESv2 -lm -o $(BUILD_DIR)/ios_vertex_test
 	EGL_PLATFORM=surfaceless $(BUILD_DIR)/ios_vertex_test
 
+.PHONY: ios-gl-thread-test
+ios-gl-thread-test: test/ios_gl_thread_test.c src/ios_metal_gl.c src/ios_metal.h | $(BUILD_DIR)
+	$(CC) -std=c11 $(OPTFLAGS) -ffunction-sections -fdata-sections -Isrc $< $(UNITY_TEST_GC) -lEGL -lGLESv2 -lm -pthread -o $(BUILD_DIR)/ios_gl_thread_test
+	EGL_PLATFORM=surfaceless $(BUILD_DIR)/ios_gl_thread_test
+	$(BUILD_DIR)/ios_gl_thread_test fail
+
 .PHONY: ios-texture-test
 ios-texture-test: test/ios_texture_test.c src/ios_metal_gl.c src/ios_metal.h src/luna_boot.h src/lunaria_os.h | $(BUILD_DIR)
 	$(CC) -std=c11 $(OPTFLAGS) -ffunction-sections -fdata-sections -Isrc $< -Wl,--gc-sections -lEGL -lGLESv2 -lm -o $(BUILD_DIR)/ios_texture_test
 	EGL_PLATFORM=surfaceless $(BUILD_DIR)/ios_texture_test
 
 .PHONY: compositor-pixels-test
-compositor-pixels-test: test/compositor_pixels_test.c src/luna_compositor.c src/luna_boot.h | $(BUILD_DIR)
-	$(CC) -std=c11 $(OPTFLAGS) -D_GNU_SOURCE -ffunction-sections -fdata-sections -Isrc $< $(UNITY_TEST_GC) -lEGL -lGLESv2 -lpthread -o $(BUILD_DIR)/compositor_pixels_test
+compositor-pixels-test: test/compositor_pixels_test.c src/luna_compositor.c src/luna_boot.h src/luna_qfkey.h src/lunaria_os.h | $(BUILD_DIR)
+	$(CC) -std=c11 $(OPTFLAGS) -D_GNU_SOURCE -ffunction-sections -fdata-sections -Isrc $< $(UNITY_TEST_GC) -lEGL -lGLESv2 -lpthread -lz -o $(BUILD_DIR)/compositor_pixels_test
 	EGL_PLATFORM=surfaceless $(BUILD_DIR)/compositor_pixels_test
 
 .PHONY: gl-snapshot-test

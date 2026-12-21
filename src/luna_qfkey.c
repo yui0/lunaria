@@ -37,8 +37,6 @@
 #endif
 
 #define QK_MAGIC 0x4e574b51u /* "QKWN" */
-#define QK_MAX_W 3840
-#define QK_MAX_H 2160
 #define QK_HDR_SIZE 128u
 #define QK_PLANE_SIZE ((size_t)QK_MAX_W * QK_MAX_H * 4u)
 
@@ -72,7 +70,7 @@ static _Atomic int g_started;
 static _Atomic int g_connected;
 
 bool luna_qfkey_wants_frame(void) {
-  return atomic_load_explicit(&g_sub, memory_order_relaxed) != 0;
+  return atomic_load_explicit(&g_sub, memory_order_acquire) != 0;
 }
 
 static pthread_mutex_t frame_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -163,15 +161,6 @@ static void capture_gl(uint8_t *dst, int w, int h)
 #ifdef _WIN32
 
 static HANDLE g_pipe = INVALID_HANDLE_VALUE;
-static CRITICAL_SECTION g_wr_cs;
-static INIT_ONCE g_cs_once = INIT_ONCE_STATIC_INIT;
-static BOOL CALLBACK cs_init(PINIT_ONCE o, PVOID p, PVOID *c) {
-  (void)o;
-  (void)p;
-  (void)c;
-  InitializeCriticalSection(&g_wr_cs);
-  return TRUE;
-}
 
 static unsigned get_pid(void) {
   return (unsigned)GetCurrentProcessId();
@@ -215,7 +204,6 @@ static int io_connect(void)
 {
   char nb[128];
   const char *name = pipe_name(nb, sizeof nb);
-  InitOnceExecuteOnce(&g_cs_once, cs_init, NULL, NULL);
   for (int i = 0; i < 2; ++i) {
     /* Overlapped, so a blocked read does not stall writes from other threads. */
     HANDLE h = CreateFileA(name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING,
@@ -269,23 +257,6 @@ static int io_read_full(void *buf, size_t n)
   return 0;
 }
 
-static int io_write_all(const void *buf, size_t n)
-{
-  const uint8_t *p = buf;
-  EnterCriticalSection(&g_wr_cs);
-  int bad = 0;
-  while (n && !bad) {
-    int r = ov_io(1, (void *)p, (DWORD)n);
-    if (r <= 0) bad = 1;
-    else {
-      p += r;
-      n -= (size_t)r;
-    }
-  }
-  LeaveCriticalSection(&g_wr_cs);
-  return bad ? -1 : 0;
-}
-
 static DWORD WINAPI connector(LPVOID arg);
 static int start_thread(void)
 {
@@ -298,7 +269,6 @@ static int start_thread(void)
 #else /* POSIX */
 
 static int g_sock = -1;
-static pthread_mutex_t g_wr_mu = PTHREAD_MUTEX_INITIALIZER;
 
 static unsigned get_pid(void) {
   return (unsigned)getpid();
@@ -403,24 +373,6 @@ static int io_read_full(void *buf, size_t n)
   return 0;
 }
 
-static int io_write_all(const void *buf, size_t n)
-{
-  const uint8_t *p = buf;
-  int bad = 0;
-  pthread_mutex_lock(&g_wr_mu);
-  while (n && !bad) {
-    ssize_t r = write(g_sock, p, n);
-    if (r < 0 && errno == EINTR) continue;
-    if (r <= 0) bad = 1;
-    else {
-      p += r;
-      n -= (size_t)r;
-    }
-  }
-  pthread_mutex_unlock(&g_wr_mu);
-  return bad ? -1 : 0;
-}
-
 static void *connector(void *arg);
 static int start_thread(void)
 {
@@ -433,6 +385,25 @@ static int start_thread(void)
 #endif
 
 /* ---- protocol (platform independent) ------------------------------------ */
+
+/* HELLO precedes subscription. The only later writer is RESIZE under
+ * frame_lock, and unsubscribe drains it before closing or reconnecting. */
+static int io_write_all(const void *buf, size_t n)
+{
+  const uint8_t *p = buf;
+  while (n) {
+#ifdef _WIN32
+    int r = ov_io(1, (void *)p, (DWORD)n);
+#else
+    ssize_t r = write(g_sock, p, n);
+    if (r < 0 && errno == EINTR) continue;
+#endif
+    if (r <= 0) return -1;
+    p += r;
+    n -= (size_t)r;
+  }
+  return 0;
+}
 
 static int send_msg(uint8_t type, const void *payload, uint16_t len)
 {
@@ -733,7 +704,7 @@ void luna_qfkey_start(const char *title, int width, int height)
 
 static void publish_frame(const void *pixels, int w, int h, int stride, bool bgra)
 {
-  if (!luna_qfkey_wants_frame() || w <= 0 || h <= 0 || w > QK_MAX_W || h > QK_MAX_H)
+  if (!luna_qfkey_wants_frame() || !luna_qfkey_frame_fits(w, h))
     return;
   pthread_mutex_lock(&frame_lock);
   if (!luna_qfkey_wants_frame()) goto done;

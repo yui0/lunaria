@@ -31,8 +31,7 @@ static pthread_t thread;
 static int monitor_fd = -1, stopping;
 static int64_t deadline = INT64_MAX;
 static void (*on_ready)(void);
-enum { LOCAL_WATCHES = 16 };
-static int local_watches[LOCAL_WATCHES], *watched = local_watches;
+static int local_watches[LUNA_LOCAL_WATCHES], *watched = local_watches;
 static size_t watched_count;
 
 static void clear_watches(void) {
@@ -217,25 +216,35 @@ static int compare_watch(const void *a, const void *b) {
   return (x > y) - (x < y);
 }
 
-static size_t normalize_watches(struct pollfd *out, const struct pollfd *fds, size_t count) {
-  size_t n = 0;
-  int sorted = 1;
+static size_t normalize_watches(struct pollfd *fds, size_t count) {
+  /* The scheduler normally supplies a sorted, distinct list. */
+  int previous = -1;
+  bool compact = false;
+  for (size_t i = 0; i < count; ++i) {
+    int fd = fds[i].fd;
+    if (fd < 0 || fd == previous) {
+      compact = true;
+      continue;
+    }
+    if (fd < previous) {
+      qsort(fds, count, sizeof *fds, compare_watch);
+      compact = true;
+      break;
+    }
+    previous = fd;
+  }
+  if (!compact) return count;
+  size_t unique = 0;
   for (size_t i = 0; i < count; ++i) {
     if (fds[i].fd < 0) continue;
-    if (n && out[n-1].fd > fds[i].fd) sorted = 0;
-    out[n++] = fds[i];
-  }
-  if (!sorted) qsort(out, n, sizeof *out, compare_watch);
-  size_t unique = 0;
-  for (size_t i = 0; i < n; ++i) {
-    if (unique && out[unique-1].fd == out[i].fd)
-      out[unique-1].events |= out[i].events;
-    else out[unique++] = out[i];
+    if (unique && fds[unique-1].fd == fds[i].fd)
+      fds[unique-1].events |= fds[i].events;
+    else fds[unique++] = fds[i];
   }
   return unique;
 }
 
-int luna_fd_monitor_update(const struct pollfd *fds, size_t count, int64_t due) {
+int luna_fd_monitor_update(struct pollfd *fds, size_t count, int64_t due) {
   if (monitor_fd < 0) {
     errno = ENOSYS;
     return -1;
@@ -245,28 +254,13 @@ int luna_fd_monitor_update(const struct pollfd *fds, size_t count, int64_t due) 
     return -1;
   }
 
-  /* The scheduler's sorted, unique lists need no copy. */
-  struct pollfd local[LOCAL_WATCHES], *scratch = NULL;
-  while (count && fds->fd < 0) {
-    ++fds;
-    --count;
-  }
-  for (size_t i = 1; i < count; ++i) {
-    if (fds[i-1].fd < fds[i].fd) continue;
-    scratch = count <= LOCAL_WATCHES ? local : malloc(count * sizeof *scratch);
-    if (!scratch) return -1;
-    count = normalize_watches(scratch, fds, count);
-    fds = scratch;
-    break;
-  }
-
+  count = normalize_watches(fds, count);
   pthread_mutex_lock(&lock);
   /* Merge the sorted lists. Every retained one-shot watch needs rearming. */
-  int *next = count <= LOCAL_WATCHES ? local_watches :
+  int *next = count <= LUNA_LOCAL_WATCHES ? local_watches :
               count == watched_count ? watched : malloc(count * sizeof *next);
   if (!next) {
     pthread_mutex_unlock(&lock);
-    if (scratch != local) free(scratch);
     return -1;
   }
   int failed = 0;
@@ -287,7 +281,6 @@ int luna_fd_monitor_update(const struct pollfd *fds, size_t count, int64_t due) 
     watched = next;
   }
   watched_count = count;
-  if (scratch != local) free(scratch);
 #ifdef __linux__
   /* epoll_ctl wakes ready descriptors. Only earlier deadlines need a wake. */
   if (due < deadline) notify();
@@ -304,7 +297,7 @@ int luna_fd_monitor_start(void (*ready)(void)) {
   errno = ENOSYS;
   return -1;
 }
-int luna_fd_monitor_update(const struct pollfd *fds, size_t count, int64_t due) {
+int luna_fd_monitor_update(struct pollfd *fds, size_t count, int64_t due) {
   (void)fds;
   (void)count;
   (void)due;

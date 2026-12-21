@@ -496,9 +496,10 @@ fi
 # 最後のリンクで SHA1 / DES_ede3_cbc_encrypt などが undefined symbol になる。
 for path in src/thirdparty/luna_ossl/{lo_core.c,lo_cipher.c,luna_ossl.h} \
             src/thirdparty/luna_ossl/openssl/{sha,des}.h \
-            src/thirdparty/mbedtls/library/{sha1,des}.c; do
+            src/thirdparty/mbedtls/library/{sha1,des}.c \
+            LICENSE LICENSE.musl LICENSE.unicode scripts/make-dist.sh; do
   [[ -s "$SCRIPT_DIR/$path" ]] \
-    || die "必須ファイルがありません: $SCRIPT_DIR/$path。src/thirdparty/luna_ossl と mbedtls を git に追加して push し、ビルド先を更新してください。"
+    || die "必須ファイルがありません: $SCRIPT_DIR/$path。src/thirdparty/luna_ossl と mbedtls を git に追加して push し、ビルド先を更新してください (LICENSE* は配布物に同梱するため必須)。"
 done
 
 # ── サブモジュール ─────────────────────────────────────

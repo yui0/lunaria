@@ -52,6 +52,13 @@ void luna_qfkey_wait(unsigned timeout_ms);
  * host handlers (if set) or the emulator's own queues. */
 void luna_qfkey_pump_input(void);
 
+/* Shared-memory plane dimensions are part of the QFKey wire format. */
+enum { QK_MAX_W = 3840, QK_MAX_H = 2160 };
+static inline bool luna_qfkey_frame_fits(int w, int h)
+{
+  return w > 0 && h > 0 && w <= QK_MAX_W && h <= QK_MAX_H;
+}
+
 /* Publish a finished frame: pixels points to the top row, 4 bytes/pixel.
  * The byte stride to the next row may be negative for bottom-up storage. */
 void luna_qfkey_publish(const void *pixels, int w, int h, int stride, bool bgra);

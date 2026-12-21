@@ -49,7 +49,9 @@ static inline const char *gstr(ios_va va) { return va ? ios_gp(va) : ""; }
 struct sel_entry { const char *name; ios_va guest; };
 static struct sel_entry *sels;
 static size_t sel_count, sel_cap;
-static uint32_t *sel_hash;               /* 2 * sel_cap slots, zero means empty */
+/* Each of the 2*sel_cap slots holds a one-based ID in its low bits.
+ * Keep the unused high bits of the hash to reject collisions before strcmp. */
+static uint32_t *sel_hash;
 static char *sel_names;
 static size_t sel_left;
 /* Keep full guest addresses and the same 32-bit IDs as sel_hash. */
@@ -60,7 +62,7 @@ static uint32_t str_hash(const char *s)
 {
     uint32_t h = 5381;
     while (*s) h = h * 33 + (uint8_t)*s++;
-    return h;
+    return h ^ (h >> 16);
 }
 
 static size_t sel_empty_slot(uint32_t hash)
@@ -76,10 +78,12 @@ static uint32_t sel_intern(const char *name, ios_va guest)
     uint32_t hash = str_hash(name);
     size_t mask = 2 * sel_cap - 1;
     size_t slot = hash & mask;
+    uint32_t tag = hash & ~mask;
     while (sel_cap && sel_hash[slot]) {
-        uint32_t id = sel_hash[slot];
-        struct sel_entry *entry = &sels[id - 1];
-        if (!strcmp(entry->name, name)) {
+        uint32_t value = sel_hash[slot];
+        uint32_t id = value & mask;
+        if ((value & ~mask) == tag && !strcmp(sels[id - 1].name, name)) {
+            struct sel_entry *entry = &sels[id - 1];
             if (guest && !entry->guest) entry->guest = guest;
             return id;
         }
@@ -90,29 +94,32 @@ static uint32_t sel_intern(const char *name, ios_va guest)
         sels = realloc(sels, sel_cap * sizeof *sels);
         free(sel_hash);
         sel_hash = calloc(2 * sel_cap, sizeof *sel_hash);
-        for (size_t i = 0; i < sel_count; i++)
-            sel_hash[sel_empty_slot(str_hash(sels[i].name))] = i + 1;
+        mask = 2 * sel_cap - 1;
+        for (size_t i = 0; i < sel_count; i++) {
+            uint32_t h = str_hash(sels[i].name);
+            sel_hash[sel_empty_slot(h)] = (h & ~mask) | (i + 1);
+        }
         slot = sel_empty_slot(hash);
+        tag = hash & ~mask;
     }
     size_t len = strlen(name) + 1;
     /* Names live as long as the runtime. Existing entries retain older blocks. */
-    /* Keep frequent strcmp reads aligned even for odd-length names. */
-    size_t stride = (len + 7) & ~(size_t)7;
-    if (stride > sel_left) {
-        sel_left = stride > 16384 ? stride : 16384;
+    if (len > sel_left) {
+        sel_left = len > 16384 ? len : 16384;
         sel_names = malloc(sel_left);
     }
     memcpy(sel_names, name, len);
     sels[sel_count] = (struct sel_entry){sel_names, guest};
-    sel_names += stride;
-    sel_left -= stride;
-    sel_hash[slot] = ++sel_count;
+    sel_names += len;
+    sel_left -= len;
+    sel_hash[slot] = tag | ++sel_count;
     return sel_count;
 }
 
 /* Selector id for a guest SEL (a pointer to the selector's C string). */
 static ios_va sel_of(ios_va ptr)
 {
+    if (!ptr) return 0;
     ios_va slot = (ptr >> 2) & 4095;
     if (sel_ptr_cache[slot] == ptr) return sel_id_cache[slot];
     uint32_t id = sel_intern(gstr(ptr), ptr);
@@ -181,8 +188,7 @@ static size_t name_count, name_cap;
 static uint32_t *name_slot(const char *name)
 {
     size_t mask = 2 * name_cap - 1;
-    uint32_t hash = str_hash(name);
-    size_t i = (hash ^ (hash >> 16)) & mask;
+    size_t i = str_hash(name) & mask;
     while (name_index[i] && strcmp(names[name_index[i] - 1].cls->name, name))
         i = (i + 1) & mask;
     return &name_index[i];

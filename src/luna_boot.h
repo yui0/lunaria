@@ -592,6 +592,8 @@ void luna_comp_stop(void);
 
 /* True once started and running. */
 bool luna_comp_active(void);
+/* True when the compositor can publish the final window to QFKey. */
+bool luna_comp_captures_qfkey(void);
 
 /* Saves the next frame the compositor puts on screen to `path` (a .png): the
  * window as the user sees it, emulator UI included.  Any thread; the file is
@@ -617,6 +619,11 @@ bool luna_comp_submit_framebuffer(int w, int h, int swap_interval, unsigned int 
  * while the previous frame has not been taken yet. */
 void luna_comp_submit_pixels(int w, int h, const void *pixels, int stride,
                              bool bgra, int swap_interval);
+
+/* FIFO Vulkan readback, tightly packed and top row first. The owner must
+ * reclaim the mapping before its next GPU write or before unmapping it. */
+void luna_comp_submit_mapping(int w, int h, const void *pixels, bool bgra);
+void luna_comp_reclaim_mapping(const void *pixels);
 
 /* Acquire tightly packed RGBA storage for GL readback. The producer owns
  * the returned buffer until it submits it, even if the compositor stops. */

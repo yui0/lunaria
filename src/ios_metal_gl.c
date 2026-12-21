@@ -23,11 +23,14 @@
 
 #define _GNU_SOURCE
 #include <stdint.h>
+#include <stdatomic.h>
 #include "lunaria_os.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
+#include <semaphore.h>
+#include <errno.h>
 #include <time.h>
 #include <ctype.h>
 #include <setjmp.h>
@@ -121,15 +124,12 @@ struct depthstencil {
     struct stencil_face face[]; /* Front and back only when stencil is enabled. */
 };
 
-struct resource {
-    int kind;
-    union {
-        struct texture *texture;
-        GLuint sampler;
-        struct library *library;
-        struct pipeline *pipeline;
-        struct depthstencil *depthstencil;
-    } u;
+union resource {
+    struct texture *texture;
+    GLuint sampler;
+    struct library *library;
+    struct pipeline *pipeline;
+    struct depthstencil *depthstencil;
 };
 
 /* Guest IDs increase even after release. Keep only pages with live
@@ -139,7 +139,9 @@ struct resource_page {
     struct resource_page *next;
     unsigned long number;
     unsigned live;
-    struct resource items[PAGE_ITEMS];
+    /* Separate tags avoid pointer-alignment padding in every slot. */
+    uint8_t kinds[PAGE_ITEMS];
+    union resource items[PAGE_ITEMS];
 };
 static struct resource_page *resource_pages[PAGE_BUCKETS];
 
@@ -151,18 +153,18 @@ static struct resource_page **page_link(unsigned long id)
     return link;
 }
 
-static struct resource *resource_at(unsigned long id, int kind)
+static union resource *resource_at(unsigned long id, unsigned long kind)
 {
-    if (!id) return NULL;
+    if (!id || !kind) return NULL;
     struct resource_page *page = *page_link(id);
     if (!page) return NULL;
-    struct resource *r = &page->items[id % PAGE_ITEMS];
-    return r->kind == kind ? r : NULL;
+    unsigned slot = id % PAGE_ITEMS;
+    return page->kinds[slot] == kind ? &page->items[slot] : NULL;
 }
 
-static struct resource *resource_new(unsigned long id, int kind)
+static union resource *resource_new(unsigned long id, int kind)
 {
-    if (!id) return NULL;
+    if (!id || kind <= 0 || kind > UINT8_MAX) return NULL;
     struct resource_page **link = page_link(id);
     struct resource_page *page = *link;
     if (!page) {
@@ -171,18 +173,20 @@ static struct resource *resource_new(unsigned long id, int kind)
         page->number = id / PAGE_ITEMS;
         *link = page;
     }
-    struct resource *r = &page->items[id % PAGE_ITEMS];
-    if (r->kind) return NULL;
+    unsigned slot = id % PAGE_ITEMS;
+    if (page->kinds[slot]) return NULL;
     ++page->live;
-    r->kind = kind;
-    return r;
+    page->kinds[slot] = kind;
+    return &page->items[slot];
 }
 
 static void resource_remove(unsigned long id)
 {
     struct resource_page **link = page_link(id);
     struct resource_page *page = *link;
-    page->items[id % PAGE_ITEMS] = (struct resource){0};
+    unsigned slot = id % PAGE_ITEMS;
+    page->kinds[slot] = 0;
+    page->items[slot] = (union resource){0};
     if (!--page->live) {
         *link = page->next;
         free(page);
@@ -191,71 +195,29 @@ static void resource_remove(unsigned long id)
 
 static struct texture *texture_of(unsigned long id)
 {
-    struct resource *r = resource_at(id, MTL_KIND_TEXTURE);
-    return r ? r->u.texture : NULL;
+    union resource *r = resource_at(id, MTL_KIND_TEXTURE);
+    return r ? r->texture : NULL;
 }
 
 /* ---- the GL thread ------------------------------------------------------------------------------------ */
 
-static pthread_t gl_thread;
+/* The caller owns its request until the GL thread signals completion. */
+struct gl_request {
+    int (*fn)(void *);
+    void *arg;
+    int result;
+    sem_t done;
+    struct gl_request *next;
+};
+static _Thread_local bool is_gl_thread;
 static pthread_mutex_t gl_lock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t gl_request_cv = PTHREAD_COND_INITIALIZER, gl_done_cv = PTHREAD_COND_INITIALIZER;
-static int (*gl_job)(void *);
-static void *gl_job_arg;
-static int gl_job_result, gl_job_done, gl_started, gl_failed;
-static pthread_mutex_t call_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t gl_request_cv = PTHREAD_COND_INITIALIZER;
+static struct gl_request *gl_head, *gl_tail;
+static _Atomic enum { GL_NEW, GL_RUNNING, GL_SLEEPING, GL_FAILED } gl_state;
 
 static EGLDisplay egl_display;
 static EGLContext egl_context;
 
-static int gl_setup(void);
-
-static void *gl_main(void *unused)
-{
-    (void)unused;
-    pthread_mutex_lock(&gl_lock);
-    if (gl_setup()) gl_failed = 1;
-    gl_started = 1;
-    pthread_cond_broadcast(&gl_done_cv);
-    while (!gl_failed) {
-        while (!gl_job) pthread_cond_wait(&gl_request_cv, &gl_lock);
-        int (*job)(void *) = gl_job;
-        void *arg = gl_job_arg;
-        pthread_mutex_unlock(&gl_lock);
-        int result = job(arg);
-        pthread_mutex_lock(&gl_lock);
-        gl_job_result = result;
-        gl_job = NULL;
-        gl_job_done = 1;
-        pthread_cond_broadcast(&gl_done_cv);
-    }
-    pthread_mutex_unlock(&gl_lock);
-    return NULL;
-}
-
-static int on_gl(int (*fn)(void *), void *arg)
-{
-    pthread_mutex_lock(&call_lock);
-    pthread_mutex_lock(&gl_lock);
-    if (!gl_started && !gl_failed) {
-        trace_sched = getenv("LUNARIA_TRACE_SCHED") != NULL;
-        trace_enabled = getenv("LUNARIA_TRACE_METAL") != NULL;
-        if (pthread_create(&gl_thread, NULL, gl_main, NULL)) gl_failed = 1;
-        else while (!gl_started) pthread_cond_wait(&gl_done_cv, &gl_lock);
-    }
-    int result = -1;
-    if (!gl_failed) {
-        gl_job = fn;
-        gl_job_arg = arg;
-        gl_job_done = 0;
-        pthread_cond_signal(&gl_request_cv);
-        while (!gl_job_done) pthread_cond_wait(&gl_done_cv, &gl_lock);
-        result = gl_job_result;
-    }
-    pthread_mutex_unlock(&gl_lock);
-    pthread_mutex_unlock(&call_lock);
-    return result;
-}
 
 /* ---- formats ------------------------------------------------------------------------------------------- */
 
@@ -389,6 +351,71 @@ static int gl_setup(void)
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
     setup_draw_buffers();
     return 0;
+}
+
+static void *gl_main(void *unused)
+{
+    (void)unused;
+    int failed = gl_setup();
+    pthread_mutex_lock(&gl_lock);
+    if (failed) gl_state = GL_FAILED;
+    is_gl_thread = !failed;
+    for (;;) {
+        if (!gl_head && !failed) {
+            atomic_store_explicit(&gl_state, GL_SLEEPING, memory_order_relaxed);
+            do pthread_cond_wait(&gl_request_cv, &gl_lock); while (!gl_head);
+            atomic_store_explicit(&gl_state, GL_RUNNING, memory_order_relaxed);
+        }
+        /* Detach the FIFO so producers can enqueue while this batch runs. */
+        struct gl_request *batch = gl_head;
+        gl_head = gl_tail = NULL;
+        pthread_mutex_unlock(&gl_lock);
+        while (batch) {
+            struct gl_request *request = batch;
+            batch = request->next;
+            request->result = failed ? -1 : request->fn(request->arg);
+            /* The caller may reclaim its stack immediately after the post. */
+            sem_post(&request->done);
+        }
+        if (failed) return NULL;
+        pthread_mutex_lock(&gl_lock);
+    }
+}
+
+static int on_gl(int (*fn)(void *), void *arg)
+{
+    if (is_gl_thread) return fn(arg);
+    /* Failure is terminal. Recheck under gl_lock if setup is still racing. */
+    if (atomic_load_explicit(&gl_state, memory_order_relaxed) == GL_FAILED) return -1;
+    struct gl_request request = {.fn = fn, .arg = arg};
+    if (sem_init(&request.done, 0, 0)) return -1;
+
+    pthread_mutex_lock(&gl_lock);
+    if (gl_state == GL_NEW) {
+        trace_sched = getenv("LUNARIA_TRACE_SCHED") != NULL;
+        trace_enabled = getenv("LUNARIA_TRACE_METAL") != NULL;
+        pthread_t thread;
+        gl_state = pthread_create(&thread, NULL, gl_main, NULL) ? GL_FAILED : GL_RUNNING;
+        if (gl_state == GL_RUNNING) pthread_detach(thread);
+    }
+    if (gl_state == GL_FAILED) {
+        pthread_mutex_unlock(&gl_lock);
+        sem_destroy(&request.done);
+        return -1;
+    }
+    if (gl_tail) gl_tail->next = &request;
+    else {
+        gl_head = &request;
+        if (gl_state == GL_SLEEPING) pthread_cond_signal(&gl_request_cv);
+    }
+    gl_tail = &request;
+    pthread_mutex_unlock(&gl_lock);
+
+    while (sem_wait(&request.done)) {
+        if (errno != EINTR) abort(); /* Never abandon a queued stack request. */
+    }
+    sem_destroy(&request.done);
+    return request.result;
 }
 
 /* Reserve the whole draw before writing. Orphaning between two bindings
@@ -537,9 +564,9 @@ static int job_texture_create(void *p)
         glTexParameteri(t->target, GL_TEXTURE_SWIZZLE_B, GL_ZERO);
         glTexParameteri(t->target, GL_TEXTURE_SWIZZLE_A, GL_RED);
     }
-    struct resource *r = resource_new(a->id, MTL_KIND_TEXTURE);
+    union resource *r = resource_new(a->id, MTL_KIND_TEXTURE);
     if (!r) { glDeleteTextures(1, &t->gl); free(t); return -1; }
-    r->u.texture = t;
+    r->texture = t;
     return 0;
 }
 
@@ -785,9 +812,9 @@ static int job_sampler_create(void *p)
     glSamplerParameterf(sampler, GL_TEXTURE_MAX_LOD, d->lod_max > 0 ? d->lod_max : 1000.0f);
     glSamplerParameteri(sampler, GL_TEXTURE_COMPARE_MODE, d->compare ? GL_COMPARE_REF_TO_TEXTURE : GL_NONE);
     glSamplerParameteri(sampler, GL_TEXTURE_COMPARE_FUNC, compare_func(d->compare));
-    struct resource *r = resource_new(a->id, MTL_KIND_SAMPLER);
+    union resource *r = resource_new(a->id, MTL_KIND_SAMPLER);
     if (!r) { glDeleteSamplers(1, &sampler); return -1; }
-    r->u.sampler = sampler;
+    r->sampler = sampler;
     return 0;
 }
 
@@ -803,9 +830,9 @@ static int job_library_create(void *p)
     memcpy(l->source, a->source, a->length);
     l->source[a->length] = 0;
     l->length = a->length;
-    struct resource *r = resource_new(a->id, MTL_KIND_LIBRARY);
+    union resource *r = resource_new(a->id, MTL_KIND_LIBRARY);
     if (!r) { free(l->source); free(l); return -1; }
-    r->u.library = l;
+    r->library = l;
     return 0;
 }
 
@@ -913,19 +940,19 @@ struct pipeline_args { unsigned long id; const struct ios_metal_pipeline *desc; 
 static int job_pipeline_create(void *p)
 {
     struct pipeline_args *a = p;
-    struct resource *vl = resource_at(a->desc->vertex_library, MTL_KIND_LIBRARY);
-    struct resource *fl = a->desc->fragment_library ? resource_at(a->desc->fragment_library, MTL_KIND_LIBRARY) : NULL;
+    union resource *vl = resource_at(a->desc->vertex_library, MTL_KIND_LIBRARY);
+    union resource *fl = a->desc->fragment_library ? resource_at(a->desc->fragment_library, MTL_KIND_LIBRARY) : NULL;
     if (!vl) { fprintf(stderr, "[metal-gl] pipeline: vertex library %llu is unknown (fragment %llu)\n", (unsigned long long)a->desc->vertex_library, (unsigned long long)a->desc->fragment_library); return -1; }
     struct pipeline *pl = calloc(1, sizeof *pl);
     if (!pl) return -1;
     struct ios_metal_pipeline desc = *a->desc;
     struct msl_stage stages[2] = {0};
     char error[256] = "";
-    if (translate_library(vl->u.library, a->desc->vertex_air, a->desc->vertex_name, 1, &stages[0], error, sizeof error, &desc) ||
-        (fl && translate_library(fl->u.library, a->desc->fragment_air, a->desc->fragment_name, 0, &stages[1], error, sizeof error, &desc))) {
+    if (translate_library(vl->library, a->desc->vertex_air, a->desc->vertex_name, 1, &stages[0], error, sizeof error, &desc) ||
+        (fl && translate_library(fl->library, a->desc->fragment_air, a->desc->fragment_name, 0, &stages[1], error, sizeof error, &desc))) {
         fprintf(stderr, "[metal-gl] shader translation of %s/%s failed: %s\n", a->desc->vertex_name,
                 a->desc->fragment_name, error);
-        if (getenv("LUNARIA_TRACE_METAL")) fprintf(stderr, "---- vertex library\n%s\n---- fragment library\n%s\n----\n", vl->u.library->source, fl ? fl->u.library->source : "");
+        if (getenv("LUNARIA_TRACE_METAL")) fprintf(stderr, "---- vertex library\n%s\n---- fragment library\n%s\n----\n", vl->library->source, fl ? fl->library->source : "");
         goto fail;
     }
     GLuint vs = compile_shader(GL_VERTEX_SHADER, stages[0].glsl, a->desc->vertex_name);
@@ -971,11 +998,11 @@ static int job_pipeline_create(void *p)
         }
     }
     prepare_pipeline(pl, &desc);
-    struct resource *r = resource_new(a->id, MTL_KIND_PIPELINE);
+    union resource *r = resource_new(a->id, MTL_KIND_PIPELINE);
     if (!r) goto fail;
     free(stages[0].glsl);
     free(stages[1].glsl);
-    r->u.pipeline = pl;
+    r->pipeline = pl;
     TRACE("pipeline %lu %s/%s ok\n", a->id, a->desc->vertex_name, a->desc->fragment_name);
     return 0;
 
@@ -1012,9 +1039,9 @@ static int job_depthstencil_create(void *p)
             stencil_op(f->depth_pass), f->read_mask, f->write_mask
         };
     }
-    struct resource *r = resource_new(a->id, MTL_KIND_DEPTHSTENCIL);
+    union resource *r = resource_new(a->id, MTL_KIND_DEPTHSTENCIL);
     if (!r) { free(d); return -1; }
-    r->u.depthstencil = d;
+    r->depthstencil = d;
     return 0;
 }
 
@@ -1023,17 +1050,17 @@ struct release_args { unsigned long kind, id; };
 static int job_release(void *p)
 {
     struct release_args *a = p;
-    struct resource *r = resource_at(a->id, (int)a->kind);
+    union resource *r = resource_at(a->id, a->kind);
     if (!r) return 0;
-    switch (r->kind) {
-    case MTL_KIND_TEXTURE: glDeleteTextures(1, &r->u.texture->gl); free(r->u.texture); break;
-    case MTL_KIND_SAMPLER: glDeleteSamplers(1, &r->u.sampler); break;
-    case MTL_KIND_LIBRARY: free(r->u.library->source); free(r->u.library); break;
+    switch (a->kind) {
+    case MTL_KIND_TEXTURE: glDeleteTextures(1, &r->texture->gl); free(r->texture); break;
+    case MTL_KIND_SAMPLER: glDeleteSamplers(1, &r->sampler); break;
+    case MTL_KIND_LIBRARY: free(r->library->source); free(r->library); break;
     case MTL_KIND_PIPELINE:
-        glDeleteProgram(r->u.pipeline->program);
-        free(r->u.pipeline);
+        glDeleteProgram(r->pipeline->program);
+        free(r->pipeline);
         break;
-    case MTL_KIND_DEPTHSTENCIL: free(r->u.depthstencil); break;
+    case MTL_KIND_DEPTHSTENCIL: free(r->depthstencil); break;
     }
     resource_remove(a->id);
     return 0;
@@ -1399,8 +1426,8 @@ static void bind_textures(const struct pipeline *pl)
                 glBindTexture(t ? t->target : binding->target, t ? t->gl : 0);
             }
             if (!(cs.sampler.valid & (1u << sampler))) {
-                struct resource *sr = resource_at(cs.sampler.id[sampler], MTL_KIND_SAMPLER);
-                glBindSampler(unit, sr ? sr->u.sampler : 0);
+                union resource *sr = resource_at(cs.sampler.id[sampler], MTL_KIND_SAMPLER);
+                glBindSampler(unit, sr ? sr->sampler : 0);
             }
         }
     }
@@ -1620,8 +1647,8 @@ static int execute_commands(const struct submit_args *a)
         case MC_PASS_BEGIN: pass_begin((const struct ios_metal_pass *)w); i += 1 + IOS_METAL_PASS_WORDS; continue;
         case MC_PASS_END: pass_end(); i += 2; continue;
         case MC_PIPELINE: {
-            struct resource *r = resource_at(w[0], MTL_KIND_PIPELINE);
-            struct pipeline *pl = r ? r->u.pipeline : NULL;
+            union resource *r = resource_at(w[0], MTL_KIND_PIPELINE);
+            struct pipeline *pl = r ? r->pipeline : NULL;
             if (cs.pipeline != pl) {
                 cs.pipeline = pl;
                 cs.texture.valid = cs.sampler.valid = 0;
@@ -1631,8 +1658,8 @@ static int execute_commands(const struct submit_args *a)
             i += 2; continue;
         }
         case MC_DEPTHSTENCIL: {
-            struct resource *r = resource_at(w[0], MTL_KIND_DEPTHSTENCIL);
-            struct depthstencil *ds = r ? r->u.depthstencil : NULL;
+            union resource *r = resource_at(w[0], MTL_KIND_DEPTHSTENCIL);
+            struct depthstencil *ds = r ? r->depthstencil : NULL;
             if (cs.depthstencil != ds) {
                 cs.depthstencil = ds;
                 cs.depth_applied = false;
@@ -1885,7 +1912,7 @@ struct lexer { struct tok *t; size_t n, cap; };
 
 /* Macro expansions and expressions keep stable pointers until translation ends. */
 struct string_block { struct string_block *next; size_t used, size; char data[]; };
-enum { MACRO_BUCKETS = 64 };
+enum { NAME_BUCKETS = 64 };
 struct macro {
     struct macro *next;
     struct lexer body;
@@ -1893,7 +1920,7 @@ struct macro {
     char name[];
 };
 struct pp {
-    struct macro *macros[MACRO_BUCKETS];
+    struct macro *macros[NAME_BUCKETS];
     int stack[32], depth;   /* 1 = active, 0 = skipping this branch, 2 = branch already taken */
     struct string_block *strings;
     jmp_buf jb;
@@ -1923,24 +1950,35 @@ static char *save_text(struct pp *pp, const char *s, size_t n)
     return text;
 }
 
+/* Leave the old allocation owned by the translator on a parse failure. */
+static void *grow_array(struct pp *pp, void *data, size_t count, size_t width)
+{
+    if (!count || count > SIZE_MAX / width) longjmp(pp->jb, 2);
+    void *grown = realloc(data, count * width);
+    if (!grown) longjmp(pp->jb, 2);
+    return grown;
+}
+
 static void lex_push(struct pp *pp, struct lexer *l, struct tok token)
 {
     if (l->n == l->cap) {
-        size_t cap = l->cap ? l->cap * 2 : 1;
-        struct tok *tokens = realloc(l->t, cap * sizeof *tokens);
-        if (!tokens) longjmp(pp->jb, 2);
-        l->t = tokens;
-        l->cap = cap;
+        l->cap = l->cap ? l->cap * 2 : 1;
+        l->t = grow_array(pp, l->t, l->cap, sizeof *l->t);
     }
     l->t[l->n++] = token;
+}
+
+static unsigned name_bucket(const char *name, size_t n)
+{
+    unsigned hash = 0;
+    for (size_t i = 0; i < n; ++i) hash = hash * 31 + (unsigned char)name[i];
+    return hash % NAME_BUCKETS;
 }
 
 /* Names are slices of the input, not necessarily NUL-terminated. */
 static struct macro **macro_slot(struct pp *pp, const char *name, size_t n)
 {
-    unsigned hash = 0;
-    for (size_t i = 0; i < n; ++i) hash = hash * 31 + (unsigned char)name[i];
-    struct macro **slot = &pp->macros[hash % MACRO_BUCKETS];
+    struct macro **slot = &pp->macros[name_bucket(name, n)];
     while (*slot && ((*slot)->length != n || memcmp((*slot)->name, name, n)))
         slot = &(*slot)->next;
     return slot;
@@ -2173,14 +2211,15 @@ struct member { char name[64]; struct ty t; int attr, flat; long value; char use
 enum { A_NONE, A_ATTRIBUTE, A_USER, A_POSITION, A_COLOR, A_DEPTH, A_POINT_SIZE, A_CLIP, A_VERTEX_ID, A_INSTANCE_ID,
        A_FRONT_FACING, A_BUFFER, A_TEXTURE, A_SAMPLER, A_STAGE_IN, A_BASE_INSTANCE, A_BASE_VERTEX, A_SAMPLE_ID };
 
-struct sdef { char name[64]; struct member m[96]; int count; unsigned size, align; };
+enum { MSL_MAX_MEMBERS = 96 };
+struct sdef { char name[64]; struct member *m; int count; unsigned size, align; };
 
 enum { S_VAR, S_BUFSTRUCT, S_BUFPTR, S_INPUT, S_OUTPUT, S_TEX, S_SAMPLER, S_EXPR };
-struct sym { char name[64]; struct ty t; int kind, idx, sidx; char glsl[96]; };
-struct func { char name[64]; struct ty ret; };
+struct sym { const char *name, *glsl; struct ty t; int kind, idx; uint16_t bucket, previous; };
+struct func { const char *name; struct ty ret; };
 
 struct ex {
-    char *s;
+    const char *s;
     struct ty t;
     int bufref;          /* the value lives in a constant buffer: s holds the byte offset */
     int buf;
@@ -2191,17 +2230,18 @@ struct tr {
     struct lexer lx;
     size_t pos;
     struct pp pp;
-    struct sdef *structs; int nstructs, cstructs;
-    struct sym syms[512]; int nsyms;
+    struct sdef *structs; int nstructs; size_t cstructs;
+    struct sym *syms; int nsyms, csyms;
+    uint16_t heads[NAME_BUCKETS];
     int scope[64], nscope;
-    struct func funcs[64]; int nfuncs;
+    struct func *funcs; int nfuncs, cfuncs;
     char *err; size_t err_size;
     int vertex;
     struct sb globals, helpers, main_body, final;
     struct msl_stage *st;
     int buf_used[32];
     unsigned buf_size[32];
-    int in_used[96];
+    int in_used[MSL_MAX_MEMBERS];
     int out_sidx, in_sidx;
     int tex_shadow[16], tex_sampler[16], tex_kind[16];
     const struct ios_metal_constants *constants;       /* the function constants the entry point is specialised with */
@@ -2411,30 +2451,65 @@ static unsigned ty_stride(struct tr *t, struct ty y)
     return (s + a - 1) & ~(a - 1);
 }
 
+/* Bounded parser tables grow only when another entry is required. */
+static void *grow_table(struct tr *t, void *data, int *capacity, size_t width,
+                        int limit, const char *error)
+{
+    if (*capacity == limit) fail(t, "%s", error);
+    int next = *capacity ? 2 * *capacity : 2;
+    *capacity = next < limit ? next : limit;
+    return grow_array(&t->pp, data, *capacity, width);
+}
+
 /* ---- symbols ---- */
 static struct sym *sym_find(struct tr *t, const char *name)
 {
-    for (int i = t->nsyms - 1; i >= 0; i--) if (!strcmp(t->syms[i].name, name)) return &t->syms[i];
+    /* One-based indices survive realloc and keep the innermost binding first. */
+    for (unsigned i = t->heads[name_bucket(name, strlen(name))]; i; ) {
+        struct sym *s = &t->syms[i - 1];
+        if (!strcmp(s->name, name)) return s;
+        i = s->previous;
+    }
     return NULL;
+}
+
+/* Identifiers live in the lexer arena for the entire translation. Preserve
+ * the original 63-byte lookup limit for unusually long names. */
+static const char *lookup_name(struct tr *t, const char *name)
+{
+    return strlen(name) <= 63 ? name : xs(t, "%.63s", name);
 }
 
 static struct sym *sym_add(struct tr *t, const char *name, struct ty ty, int kind)
 {
-    if (t->nsyms >= 512) fail(t, "too many symbols");
+    if (t->nsyms == t->csyms)
+        t->syms = grow_table(t, t->syms, &t->csyms, sizeof *t->syms, 512, "too many symbols");
     struct sym *s = &t->syms[t->nsyms++];
-    memset(s, 0, sizeof *s);
-    snprintf(s->name, sizeof s->name, "%s", name);
-    s->t = ty;
-    s->kind = kind;
-    snprintf(s->glsl, sizeof s->glsl, "m_%s", name);
+    *s = (struct sym){.name = lookup_name(t, name), .t = ty, .kind = kind};
+    s->bucket = name_bucket(s->name, strlen(s->name));
+    s->previous = t->heads[s->bucket];
+    t->heads[s->bucket] = t->nsyms;
+    if (kind != S_EXPR)
+        s->glsl = xs(t, "m_%.93s", name);
     return s;
 }
 
-static void scope_push(struct tr *t) { t->scope[t->nscope++] = t->nsyms; }
-static void scope_pop(struct tr *t) { t->nsyms = t->scope[--t->nscope]; }
+static void scope_push(struct tr *t)
+{
+    if (t->nscope == (int)(sizeof t->scope / sizeof *t->scope)) fail(t, "too many nested scopes");
+    t->scope[t->nscope++] = t->nsyms;
+}
+static void scope_pop(struct tr *t)
+{
+    int start = t->scope[--t->nscope];
+    while (t->nsyms > start) {
+        struct sym *s = &t->syms[--t->nsyms];
+        t->heads[s->bucket] = s->previous;
+    }
+}
 
 /* ---- expressions ---- */
-static struct ex ev(char *s, struct ty ty) { struct ex e = {s, ty, 0, 0, -1}; return e; }
+static struct ex ev(const char *s, struct ty ty) { struct ex e = {s, ty, 0, 0, -1}; return e; }
 static struct ex parse_assign(struct tr *t);
 static struct ex parse_ternary(struct tr *t);
 
@@ -2758,13 +2833,13 @@ static struct ex parse_primary(struct tr *t)
         ty.bits = 32;
         return join_args(t, ty_name(t, ty), a, n, ty);
     }
-    if (luna_streq(name, "true") || luna_streq(name, "false")) { t->pos++; return ev(xs(t, "%s", name), mk(B_BOOL, 1)); }
+    if (luna_streq(name, "true") || luna_streq(name, "false")) { t->pos++; return ev(name, mk(B_BOOL, 1)); }
     struct sym *s = sym_find(t, name);
     if (s) {
         t->pos++;
         switch (s->kind) {
         case S_BUFSTRUCT: case S_BUFPTR: {
-            struct ex e = ev(xs(t, "0u"), s->t);
+            struct ex e = ev("0u", s->t);
             e.bufref = 1;
             e.buf = s->idx;
             e.sym = (int)(s - t->syms);
@@ -2772,7 +2847,7 @@ static struct ex parse_primary(struct tr *t)
             return e;
         }
         default: {
-            struct ex e = ev(xs(t, "%s", s->glsl), s->t);
+            struct ex e = ev(s->glsl, s->t);
             e.sym = (int)(s - t->syms);
             return e;
         }
@@ -2843,7 +2918,7 @@ static struct ex parse_postfix(struct tr *t)
                 t->in_used[m - sd->m] = 1;
                 const char *g = t->vertex ? xs(t, "in_%s", m->name) :
                     m->attr == A_POSITION ? "gl_FragCoord" : vary_name(t, m);
-                e = ev((char *)g, m->t);
+                e = ev(g, m->t);
                 if (!t->vertex && m->attr == A_FRONT_FACING) e = ev("gl_FrontFacing", m->t);
                 continue;
             }
@@ -2860,7 +2935,7 @@ static struct ex parse_postfix(struct tr *t)
                 case A_CLIP: g = "gl_Position.x"; break; /* clip distances are not forwarded */
                 default: g = vary_name(t, m); break;
                 }
-                e = ev((char *)g, m->t);
+                e = ev(g, m->t);
                 if (m->attr == A_CLIP) e.t = mk(B_FLOAT, 1);
                 continue;
             }
@@ -3187,14 +3262,13 @@ static void parse_declaration(struct tr *t, struct sb *o, int global)
         parse_attrs(t, &at);
         if (y.base == B_STRUCT && !global) {
             struct sdef *sd = &t->structs[y.sidx];
-            if (sd == &t->structs[t->out_sidx] && t->out_sidx >= 0) {
-                struct sym *s = sym_add(t, name, y, S_OUTPUT);
-                (void)s;
+            if (t->out_sidx >= 0 && sd == &t->structs[t->out_sidx]) {
+                sym_add(t, name, y, S_OUTPUT);
                 continue;
             }
             fail(t, "local variables of structure type are not supported");
         }
-        char *init = NULL;
+        const char *init = NULL;
         if (at.has_constant) {                              /* constant T name [[function_constant(N)]]; */
             uint64_t bits = constant_bits(t, at.constant);
             float f;
@@ -3356,6 +3430,7 @@ static void stmt(struct tr *t, struct sb *o)
                 /* (Output){ .member = value, ... }: each member is assigned to its stage output. */
                 struct sdef *sd = &t->structs[lit.sidx];
                 for (int index = 0; !is(t, "}"); index++) {
+                    if (!sd->count) fail(t, "initializer for empty struct");
                     struct member *m = &sd->m[index < sd->count ? index : 0];
                     if (accept_token(t, ".")) {
                         const char *name = ident(t);
@@ -3396,10 +3471,15 @@ static void parse_struct(struct tr *t)
 {
     expect(t, "struct");
     const char *name = ident(t);
-    if (t->nstructs == t->cstructs) { t->cstructs = t->cstructs ? t->cstructs * 2 : 16; t->structs = realloc(t->structs, t->cstructs * sizeof *t->structs); }
-    struct sdef *sd = &t->structs[t->nstructs];
-    memset(sd, 0, sizeof *sd);
-    snprintf(sd->name, sizeof sd->name, "%s", name);
+    if ((size_t)t->nstructs == t->cstructs) {
+        t->cstructs = t->cstructs ? t->cstructs * 2 : 4;
+        t->structs = grow_array(&t->pp, t->structs, t->cstructs, sizeof *t->structs);
+    }
+    /* Own partial members during error cleanup. Publish the type name only
+     * after its layout is complete, so it cannot refer to itself. */
+    struct sdef *sd = &t->structs[t->nstructs++];
+    *sd = (struct sdef){0};
+    int capacity = 0;
     expect(t, "{");
     unsigned offset = 0, align = 1;
     while (!is(t, "}")) {
@@ -3412,16 +3492,15 @@ static void parse_struct(struct tr *t)
             struct attrs at;
             parse_attrs(t, &at);
             if (at.has_constant && !(constant_bits(t, at.constant) & 255)) continue;   /* the member exists only if the constant is true */
-            if (sd->count >= 96) fail(t, "struct too large");
+            if (sd->count == capacity)
+                sd->m = grow_table(t, sd->m, &capacity, sizeof *sd->m, MSL_MAX_MEMBERS, "struct too large");
             struct member *m = &sd->m[sd->count++];
             snprintf(m->name, sizeof m->name, "%s", mname);
             m->t = y;
             m->attr = at.attr; m->flat = at.flat; m->value = at.value;
             snprintf(m->user, sizeof m->user, "%s", at.user);
-            unsigned size, a;
-            ty_layout(t, y, &size, &a);
-            unsigned al = y.arr > 0 ? (y.base == B_STRUCT ? t->structs[y.sidx].align : a) : a;
-            if (y.arr > 0) { struct ty e = y; e.arr = 0; unsigned es, ea; ty_layout(t, e, &es, &ea); al = ea; }
+            unsigned size, al;
+            ty_layout(t, y, &size, &al);
             offset = (offset + al - 1) & ~(al - 1);
             m->offset = offset;
             offset += size;
@@ -3433,7 +3512,7 @@ static void parse_struct(struct tr *t)
     accept_token(t, ";");
     sd->align = align;
     sd->size = (offset + align - 1) & ~(align - 1);
-    t->nstructs++;
+    snprintf(sd->name, sizeof sd->name, "%s", name);
 }
 
 /* __attribute__((always_inline)) and the like do not change what a function computes. */
@@ -3576,11 +3655,11 @@ static void parse_params(struct tr *t, struct sb *decl_params)
                 s = sym_add(t, name, ty, S_SAMPLER);
                 s->idx = at.bind;
                 break;
-            case A_VERTEX_ID: s = sym_add(t, name, mk(B_UINT, 1), S_EXPR); snprintf(s->glsl, sizeof s->glsl, "uint(gl_VertexID)"); break;
-            case A_INSTANCE_ID: s = sym_add(t, name, mk(B_UINT, 1), S_EXPR); snprintf(s->glsl, sizeof s->glsl, "uint(gl_InstanceID)"); break;
-            case A_BASE_INSTANCE: case A_BASE_VERTEX: s = sym_add(t, name, mk(B_UINT, 1), S_EXPR); snprintf(s->glsl, sizeof s->glsl, "0u"); break;
-            case A_POSITION: s = sym_add(t, name, mk(B_FLOAT, 4), S_EXPR); snprintf(s->glsl, sizeof s->glsl, "gl_FragCoord"); break;
-            case A_FRONT_FACING: s = sym_add(t, name, mk(B_BOOL, 1), S_EXPR); snprintf(s->glsl, sizeof s->glsl, "gl_FrontFacing"); break;
+            case A_VERTEX_ID: sym_add(t, name, mk(B_UINT, 1), S_EXPR)->glsl = "uint(gl_VertexID)"; break;
+            case A_INSTANCE_ID: sym_add(t, name, mk(B_UINT, 1), S_EXPR)->glsl = "uint(gl_InstanceID)"; break;
+            case A_BASE_INSTANCE: case A_BASE_VERTEX: sym_add(t, name, mk(B_UINT, 1), S_EXPR)->glsl = "0u"; break;
+            case A_POSITION: sym_add(t, name, mk(B_FLOAT, 4), S_EXPR)->glsl = "gl_FragCoord"; break;
+            case A_FRONT_FACING: sym_add(t, name, mk(B_BOOL, 1), S_EXPR)->glsl = "gl_FrontFacing"; break;
             default: fail(t, "unsupported entry parameter '%s'", name);
             }
             (void)ref;
@@ -3637,9 +3716,12 @@ static void free_translator(struct tr *t)
         t->pp.strings = b->next;
         free(b);
     }
-    for (size_t i = 0; i < MACRO_BUCKETS; ++i)
+    for (size_t i = 0; i < NAME_BUCKETS; ++i)
         while (t->pp.macros[i]) macro_remove(&t->pp.macros[i]);
+    for (int i = 0; i < t->nstructs; ++i) free(t->structs[i].m);
     free(t->structs);
+    free(t->syms);
+    free(t->funcs);
     free(t->globals.p); free(t->helpers.p);
 }
 
@@ -3671,7 +3753,6 @@ int msl_translate(const char *source, const char *entry, int vertex, const struc
     static const char defs[] = "#define __HAVE_FMA__ 1\n#define __METAL_VERSION__ 120\n#define __METAL_IOS__ 1\n";
     lex_text(&t->lx, defs, sizeof defs - 1, &t->pp, 1);
     lex_text(&t->lx, source, strlen(source), &t->pp, 1);
-    t->nsyms = 0;
     while (t->pos < t->lx.n) {
         skip_gnu_attributes(t);
         if (accept_token(t, ";")) continue;                       /* the empty declaration after a function body */
@@ -3711,10 +3792,9 @@ int msl_translate(const char *source, const char *entry, int vertex, const struc
             goto done;
         }
         /* A helper function. */
-        if (t->nfuncs >= 64) fail(t, "too many functions");
-        struct func *f = &t->funcs[t->nfuncs++];
-        snprintf(f->name, sizeof f->name, "%s", name);
-        f->ret = ty;
+        if (t->nfuncs == t->cfuncs)
+            t->funcs = grow_table(t, t->funcs, &t->cfuncs, sizeof *t->funcs, 64, "too many functions");
+        t->funcs[t->nfuncs++] = (struct func){lookup_name(t, name), ty};
         scope_push(t);
         sb_printf(&t->helpers, "%s m_%s(", ty_name(t, ty), name);
         parse_params(t, &t->helpers);

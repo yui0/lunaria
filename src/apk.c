@@ -181,17 +181,21 @@ static int zip_seek(struct zip *z, uint64_t offset)
   if (offset > z->size || offset > UINT64_MAX - z->origin) return -1;
   return seek_file(z->f, z->origin + offset);
 }
-static void zip_close(struct zip *z)
+static void zip_clear_index(struct zip *z)
 {
-  if (z->f)
-    fclose(z->f);
   while (z->blocks) {
     struct zip_name_block *block = z->blocks;
     z->blocks = block->previous;
     free(block);
   }
   free(z->entries);
-  memset(z, 0, sizeof *z);
+  *z = (struct zip){.f = z->f, .size = z->size, .origin = z->origin};
+}
+static void zip_close(struct zip *z)
+{
+  zip_clear_index(z);
+  if (z->f) fclose(z->f);
+  *z = (struct zip){0};
 }
 /* ZIP64 stores only the fields whose central header has a sentinel,
  * in uncompressed size, compressed size, local header offset order. */
@@ -794,10 +798,6 @@ int luna_archive_copy_at(struct zip *z, size_t index, FILE *out, luna_archive_pr
 {
   return index < z->count ? zip_to_file(z, &z->entries[index], out, NULL, probe) : -1;
 }
-static unsigned char *zip_memory(struct zip *z, const char *name, size_t *size)
-{
-  return zip_memory_limit(z, name, size, APK_MAX_MANIFEST);
-}
 struct apk_abis {
   bool arm64, arm32, armeabi;
 };
@@ -978,27 +978,6 @@ static void axml_free(struct axml *x)
   }
   memset(x, 0, sizeof *x);
 }
-struct resource_strings {
-  char **strings;
-  size_t count, capacity;
-};
-/* Take ownership of a dynamically decoded string, including on failure. */
-static int resource_strings_add(struct resource_strings *x, char *value)
-{
-  if (!value) return -1;
-  if (x->count == x->capacity) {
-    size_t cap = x->capacity ? x->capacity * 2 : 16;
-    char **strings = realloc(x->strings, cap * sizeof *strings);
-    if (!strings) {
-      free(value);
-      return -1;
-    }
-    x->strings = strings;
-    x->capacity = cap;
-  }
-  x->strings[x->count++] = value;
-  return 0;
-}
 static bool axml_header(struct axml *x, const unsigned char *p, size_t n)
 {
   if (n < 28) return false;
@@ -1037,21 +1016,6 @@ static const unsigned char *axml_payload(const struct axml *x, uint32_t index, b
   }
   return p + at;
 }
-/* Resource lookups can outlive the input and need an owned copy. */
-static char *axml_pool_string(const unsigned char *p, size_t n, uint32_t index)
-{
-  uint32_t len;
-  struct axml x;
-  if (!axml_header(&x, p, n) || index >= x.count) return NULL;
-  const unsigned char *data = axml_payload(&x, index, le32(p + 16) & 256, &len);
-  if (!data) return NULL;
-  if (le32(p + 16) & 256) {
-    char *value = malloc((size_t)len + 1);
-    if (value) memcpy(value, data, (size_t)len + 1);
-    return value;
-  }
-  return jcs_utf16le_string(data, (size_t)len * 2);
-}
 static const char *axml_string(const struct axml *x, uint32_t i)
 {
   if (i >= x->count) return "";
@@ -1071,6 +1035,12 @@ static const char *axml_string(const struct axml *x, uint32_t i)
   }
   return *slot;
 }
+static int axml_cache_init(struct axml *x, bool utf8)
+{
+  if (!x->count || utf8) return 0;
+  x->pages = calloc((x->count + AXML_PAGE - 1) / AXML_PAGE, sizeof *x->pages);
+  return x->pages ? 0 : -1;
+}
 static int axml_pool(struct axml *x, const unsigned char *p, size_t n)
 {
   axml_free(x);
@@ -1080,11 +1050,7 @@ static int axml_pool(struct axml *x, const unsigned char *p, size_t n)
   uint32_t len;
   for (uint32_t i = 0; i < x->count; ++i)
     if (!axml_payload(x, i, utf8, &len)) return -1;
-  if (x->count && !utf8) {
-    x->pages = calloc((x->count + AXML_PAGE - 1) / AXML_PAGE, sizeof *x->pages);
-    if (!x->pages) return -1;
-  }
-  return 0;
+  return axml_cache_init(x, utf8);
 }
 static int copy_text(char *out, size_t cap, const char *value)
 {
@@ -1152,15 +1118,132 @@ struct registered_value {
   uint8_t type;
   uint32_t data;
 };
+/* Registered service identities are nonlocalized configuration. Use the
+ * default resource, with the best supported SDK qualifier. Resource aliases,
+ * sparse/16-bit offsets and compact entries use the Android table formats. */
+static bool registered_resource(const unsigned char *table, size_t size, uint32_t id,
+                                unsigned sdk, struct registered_value *out)
+{
+  int best = -1;
+  for (size_t at = le16(table + 2); at + 8 <= size;) {
+    const unsigned char *pkg = table + at;
+    size_t length = le32(pkg + 4), header = le16(pkg + 2);
+    if (length < header || header < 8 || length > size - at) return false;
+    if (le16(pkg) == 0x200 && header >= 284 && le32(pkg + 8) == (id >> 24)) {
+      unsigned type_offset = header >= 288 ? le32(pkg + 284) : 0;
+      for (size_t pos = header; pos + 8 <= length;) {
+        const unsigned char *type = pkg + pos;
+        size_t n = le32(type + 4), h = le16(type + 2);
+        if (h < 8 || n < h || n > length - pos) return false;
+        if (le16(type) == 0x201 && h >= 48 && type[8] + type_offset == ((id >> 16) & 255)) {
+          uint32_t count = le32(type + 12), start = le32(type + 16), config = le32(type + 20);
+          if (config < 28 || config > h - 20 || start < h || start > n) return false;
+          bool match = true;
+          for (unsigned k = 4; k < config; ++k)
+            if ((k < 24 || k >= 28) && type[20 + k]) match = false;
+          unsigned version = le16(type + 44);
+          if (le16(type + 46) || version > sdk) match = false;
+          uint32_t index = id & 65535, offset = UINT32_MAX;
+          if (match && (int)version >= best) {
+            if (type[9] & 1) {
+              if (count > (start - h) / 4) return false;
+              for (uint32_t k = 0; k < count; ++k)
+                if (le16(type + h + 4*k) == index) {
+                  offset = (uint32_t)le16(type + h + 4*k + 2) * 4;
+                  break;
+                }
+            } else if (index < count) {
+              unsigned width = (type[9] & 2) ? 2 : 4;
+              if (count > (start - h) / width) return false;
+              offset = width == 2 ? le16(type + h + index*2) : le32(type + h + index*4);
+              if (width == 2) offset = offset == 65535 ? UINT32_MAX : offset * 4;
+            }
+            if (offset != UINT32_MAX) {
+              if (offset > n - start || n - start - offset < 8) return false;
+              const unsigned char *entry = type + start + offset;
+              size_t remaining = n - start - offset;
+              uint16_t flags = le16(entry + 2), entry_size = le16(entry);
+              if (!(flags & 1)) {
+                if (flags & 8) {
+                  out->type = flags >> 8;
+                  out->data = le32(entry + 4);
+                }
+                else {
+                  if (entry_size < 8 || entry_size > remaining || remaining - entry_size < 8) return false;
+                  out->type = entry[entry_size + 3];
+                  out->data = le32(entry + entry_size + 4);
+                }
+                best = (int)version;
+              }
+            }
+          }
+        }
+        pos += n;
+      }
+    }
+    at += length;
+  }
+  return best >= 0;
+}
+/* The table owns UTF-8 strings. Decode referenced UTF-16 entries once,
+ * and copy only results that must survive the resource table. */
 struct manifest_resources {
   struct zip *zip;
   unsigned char *table;
-  size_t size, pool_size;
-  const unsigned char *pool;
-  struct resource_strings values;
+  size_t size;
+  struct axml pool;
+  unsigned sdk;
+  bool attempted;
+  uint32_t last_id;
+  const char *last_string;
 };
-static const char *manifest_resource_string(struct manifest_resources *,uint32_t);
-static bool manifest_resource_value(struct manifest_resources *,uint32_t,struct registered_value *);
+static void manifest_resources_free(struct manifest_resources *r)
+{
+  axml_free(&r->pool);
+  free(r->table);
+}
+static bool manifest_resources_load(struct manifest_resources *r)
+{
+  if (r->attempted) return r->pool.data != NULL;
+  r->attempted = true;
+  r->table = zip_memory_limit(r->zip, "resources.arsc", &r->size, 512u*1024u*1024u);
+  const unsigned char *table = r->table;
+  if (!table || r->size < 12 || le16(table) != 2 || le32(table + 4) < 12 || le32(table + 4) > r->size) return false;
+  r->size = le32(table + 4);
+  for (size_t at = le16(table + 2); at + 8 <= r->size;) {
+    const unsigned char *p = table + at;
+    size_t n = le32(p + 4), h = le16(p + 2);
+    if (n < h || h < 8 || n > r->size - at) return false;
+    if (le16(p) == 1) {
+      struct axml pool;
+      if (!axml_header(&pool, p, n) || axml_cache_init(&pool, le32(p + 16) & 256)) return false;
+      r->pool = pool;
+      return true;
+    }
+    at += n;
+  }
+  return false;
+}
+static bool manifest_resource_value(struct manifest_resources *r, uint32_t id, struct registered_value *out)
+{
+  if (!manifest_resources_load(r)) return false;
+  for (unsigned depth = 0; depth < 32; ++depth) {
+    if (!registered_resource(r->table, r->size, id, r->sdk, out)) return false;
+    if (out->type != 1) return true;
+    if (out->data == id) return false;
+    id = out->data;
+  }
+  return false;
+}
+static const char *manifest_resource_string(struct manifest_resources *r, uint32_t id)
+{
+  if (r->last_string && r->last_id == id) return r->last_string;
+  struct registered_value v;
+  if (!manifest_resource_value(r, id, &v) || v.type != 3 || v.data >= r->pool.count) return NULL;
+  r->last_id = id;
+  r->last_string = axml_string(&r->pool, v.data);
+  return r->last_string;
+}
 static bool manifest_string_attribute(const char *key)
 {
   static const char *const names[]= {"name","process","permission","authorities",
@@ -1223,9 +1306,8 @@ static int alias_process(const struct manifest *m, const char *target, char *out
   return -1;
 }
 
-static int parse_manifest_events(const unsigned char *data, size_t size, struct manifest *m, struct axml x, struct zip *zip)
+static int parse_manifest_events(const unsigned char *data, size_t size, struct manifest *m, struct axml x, struct manifest_resources *resources)
 {
-  struct manifest_resources resources= {.zip=zip};
   manifest_clear(m);
   int result = -1, depth = 0, activity_depth = -1, provider_depth = -1, queries_depth = -1, intent_depth = -1;
   struct text provider = {0}, filter_actions = {0}, filter_categories = {0}, filter_specs = {0}, service_actions = {0}, receiver_actions = {0};
@@ -1288,17 +1370,17 @@ static int parse_manifest_events(const unsigned char *data, size_t size, struct 
         }
         if (!a[i].key || !a[i].text) goto done;
       }
-      for(size_t i=0; zip && i<count; ++i) {
+      for(size_t i=0; resources && i<count; ++i) {
         if(a[i].type!=1)continue;
         if(manifest_string_attribute(a[i].key)) {
-          a[i].text=manifest_resource_string(&resources,a[i].value);
+          a[i].text=manifest_resource_string(resources,a[i].value);
           if(!a[i].text)goto done;
         } else if(manifest_data_attribute(a[i].key)) {
-          const char *resolved=manifest_resource_string(&resources,a[i].value);
+          const char *resolved=manifest_resource_string(resources,a[i].value);
           if(resolved)a[i].text=resolved;
         } else if(manifest_boolean_attribute(a[i].key)) {
           struct registered_value value;
-          if(!manifest_resource_value(&resources,a[i].value,&value) || value.type<16 || value.type>31)goto done;
+          if(!manifest_resource_value(resources,a[i].value,&value) || value.type<16 || value.type>31)goto done;
           a[i].type=value.type;
           a[i].value=value.data;
           snprintf(numbers[i],sizeof numbers[i],"%" PRIu32,value.data);
@@ -1564,9 +1646,6 @@ done:
   text_free(&filter_specs);
   text_free(&service_actions);
   text_free(&receiver_actions);
-  for (size_t i = 0; i < resources.values.count; ++i) free(resources.values.strings[i]);
-  free(resources.values.strings);
-  free(resources.table);
   axml_free(&x);
   return result ? apk_error("invalid Android manifest") : 0;
 }
@@ -1732,17 +1811,15 @@ static int bundle_node(struct bundle_xml *b, struct pb node, unsigned depth)
   put32(end + 20, name);
   return 0;
 }
-static int parse_manifest_with_zip(const unsigned char *data, size_t size, struct manifest *m, struct zip *zip)
+static int parse_binary_manifest(const unsigned char *data, size_t size, struct manifest *m, struct manifest_resources *resources)
 {
   if (size < 8 || le32(data) != 0x00080003 || le32(data + 4) < 8 || le32(data + 4) > size)
     return apk_error("APK needs a binary AndroidManifest.xml");
-  return parse_manifest_events(data + 8, le32(data + 4) - 8, m, (struct axml) {
-    0
-  }, zip);
+  return parse_manifest_events(data + 8, le32(data + 4) - 8, m, (struct axml){0}, resources);
 }
 static int __attribute__((unused)) parse_manifest(const unsigned char *data,size_t size,struct manifest *m)
 {
-  return parse_manifest_with_zip(data,size,m,NULL);
+  return parse_binary_manifest(data,size,m,NULL);
 }
 static int parse_bundle_manifest(const unsigned char *data, size_t size, struct manifest *m)
 {
@@ -1758,17 +1835,26 @@ static int parse_bundle_manifest(const unsigned char *data, size_t size, struct 
   text_free(&b.events);
   return r;
 }
-static int manifest_zip(struct zip *z, struct manifest *m)
+static int manifest_read(struct manifest_resources *resources, struct manifest *m)
 {
+  struct zip *z = resources->zip;
   size_t n = 0;
   unsigned char *data = zip_entry_memory(z, z->manifest, &n, APK_MAX_MANIFEST);
   bool bundle = !data && z->bundle_config;
   if (bundle) data = zip_entry_memory(z, z->bundle_manifest, &n, APK_MAX_MANIFEST);
   if (!data)
     return apk_error("missing APK manifest");
-  int r = bundle ? parse_bundle_manifest(data, n, m) : parse_manifest_with_zip(data, n, m, z);
+  int r = bundle ? parse_bundle_manifest(data, n, m) : parse_binary_manifest(data, n, m, resources);
   free(data);
   return r;
+}
+
+static int manifest_zip(struct zip *z, struct manifest *m)
+{
+  struct manifest_resources resources = {.zip = z, .sdk = (unsigned)lunaria_sdk_int()};
+  int result = manifest_read(&resources, m);
+  manifest_resources_free(&resources);
+  return result;
 }
 
 static int manifest_path(const char *path, struct manifest *m)
@@ -1803,126 +1889,8 @@ done:
 /* MPL-2.0. RegisteredServicesCache metadata from installed, unmodified APKs.
  * Included by apk.c so ZIP, binary XML and string-pool readers are shared. */
 
-/* Registered service identities are nonlocalized configuration. Use the
- * default resource, with the best supported SDK qualifier. Resource aliases,
- * sparse/16-bit offsets and compact entries use the Android table formats. */
-static bool registered_resource(const unsigned char *table, size_t size, uint32_t id,
-                                unsigned sdk, struct registered_value *out)
-{
-  int best = -1;
-  if (size < 12 || le16(table) != 2 || le32(table + 4) > size) return false;
-  size = le32(table + 4);
-  for (size_t at = le16(table + 2); at + 8 <= size;) {
-    const unsigned char *pkg = table + at;
-    size_t length = le32(pkg + 4), header = le16(pkg + 2);
-    if (length < header || header < 8 || length > size - at) return false;
-    if (le16(pkg) == 0x200 && header >= 284 && le32(pkg + 8) == (id >> 24)) {
-      unsigned type_offset = header >= 288 ? le32(pkg + 284) : 0;
-      for (size_t pos = header; pos + 8 <= length;) {
-        const unsigned char *type = pkg + pos;
-        size_t n = le32(type + 4), h = le16(type + 2);
-        if (h < 8 || n < h || n > length - pos) return false;
-        if (le16(type) == 0x201 && h >= 48 && type[8] + type_offset == ((id >> 16) & 255)) {
-          uint32_t count = le32(type + 12), start = le32(type + 16), config = le32(type + 20);
-          if (config < 28 || config > h - 20 || start < h || start > n) return false;
-          bool match = true;
-          for (unsigned k = 4; k < config; ++k)
-            if ((k < 24 || k >= 28) && type[20 + k]) match = false;
-          unsigned version = le16(type + 44);
-          if (le16(type + 46) || version > sdk) match = false;
-          uint32_t index = id & 65535, offset = UINT32_MAX;
-          if (match && (int)version >= best) {
-            if (type[9] & 1) {
-              if (count > (start - h) / 4) return false;
-              for (uint32_t k = 0; k < count; ++k)
-                if (le16(type + h + 4*k) == index) {
-                  offset = (uint32_t)le16(type + h + 4*k + 2) * 4;
-                  break;
-                }
-            } else if (index < count) {
-              unsigned width = (type[9] & 2) ? 2 : 4;
-              if (count > (start - h) / width) return false;
-              offset = width == 2 ? le16(type + h + index*2) : le32(type + h + index*4);
-              if (width == 2) offset = offset == 65535 ? UINT32_MAX : offset * 4;
-            }
-            if (offset != UINT32_MAX) {
-              if (offset > n - start || n - start - offset < 8) return false;
-              const unsigned char *entry = type + start + offset;
-              size_t remaining = n - start - offset;
-              uint16_t flags = le16(entry + 2), entry_size = le16(entry);
-              if (!(flags & 1)) {
-                if (flags & 8) {
-                  out->type = flags >> 8;
-                  out->data = le32(entry + 4);
-                }
-                else {
-                  if (entry_size < 8 || entry_size > remaining || remaining - entry_size < 8) return false;
-                  out->type = entry[entry_size + 3];
-                  out->data = le32(entry + entry_size + 4);
-                }
-                best = (int)version;
-              }
-            }
-          }
-        }
-        pos += n;
-      }
-    }
-    at += length;
-  }
-  return best >= 0;
-}
-static char *registered_string(const unsigned char *table, size_t size,
-                               const unsigned char *pool, size_t pool_size, uint32_t id, unsigned sdk)
-{
-  for (unsigned depth = 0; depth < 32; ++depth) {
-    struct registered_value value;
-    if (!registered_resource(table, size, id, sdk, &value)) return NULL;
-    if (value.type == 3) return axml_pool_string(pool, pool_size, value.data);
-    if (value.type != 1 || value.data == id) return NULL;
-    id = value.data;
-  }
-  return NULL;
-}
-/* Android resolves string references in component identities before resolving
- * classes or normalizing private process names. Load the table only on demand. */
-static bool manifest_resource_value(struct manifest_resources *r,uint32_t id,struct registered_value *out)
-{
-  if(!r->table) {
-    r->table=zip_memory_limit(r->zip,"resources.arsc",&r->size,512u*1024u*1024u);
-    if(!r->table || r->size<12 || le16(r->table)!=2 || le32(r->table+4)>r->size)return false;
-    r->size=le32(r->table+4);
-    for(size_t at=le16(r->table+2); at+8<=r->size;) {
-      size_t n=le32(r->table+at+4),h=le16(r->table+at+2);
-      if(n<h || h<8 || n>r->size-at)return false;
-      if(le16(r->table+at)==1) {
-        r->pool=r->table+at;
-        r->pool_size=n;
-        break;
-      }
-      at+=n;
-    }
-  }
-  if(!r->pool)return false;
-  for(unsigned depth=0; depth<32; ++depth) {
-    if(!registered_resource(r->table,r->size,id,(unsigned)lunaria_sdk_int(),out))return false;
-    if(out->type!=1)return true;
-    if(out->data==id)return false;
-    id=out->data;
-  }
-  return false;
-}
-static const char *manifest_resource_string(struct manifest_resources *r,uint32_t id)
-{
-  struct registered_value v;
-  if(!manifest_resource_value(r,id,&v) || v.type!=3)return NULL;
-  char *value=axml_pool_string(r->pool,r->pool_size,v.data);
-  return resource_strings_add(&r->values, value) ? NULL : value;
-}
-
 static char *registered_xml_attribute(const unsigned char *xml, size_t size, const char *attribute,
-                                      const unsigned char *table, size_t table_size,
-                                      const unsigned char *global, size_t pool_size, unsigned sdk)
+                                      struct manifest_resources *resources)
 {
   struct axml pool = {0};
   char *result = NULL;
@@ -1943,10 +1911,10 @@ static char *registered_xml_attribute(const unsigned char *xml, size_t size, con
         if (!key) break;
         if (strcmp(key, attribute)) continue;
         uint32_t value = le32(a + 16);
-        if (a[15] == 3 && value < pool.count) {
-          const char *text = axml_string(&pool, value);
-          if (text) result = strdup(text);
-        } else if (a[15] == 1) result = registered_string(table, table_size, global, pool_size, value, sdk);
+        const char *text = NULL;
+        if (a[15] == 3 && value < pool.count) text = axml_string(&pool, value);
+        else if (a[15] == 1) text = manifest_resource_string(resources, value);
+        if (text) result = strdup(text);
         break;
       }
       break; /* Registered service attributes belong to the document root. */
@@ -2028,42 +1996,42 @@ static int registered_load(struct registered_cache *cache)
 {
   struct zip zip = {0};
   struct manifest *manifest = calloc(1, sizeof *manifest);
-  unsigned char *table = NULL;
-  size_t size = 0;
-  const unsigned char *pool = NULL;
-  size_t pool_size = 0;
+  struct zip_listing list = {.manifest_only = true};
+  struct manifest_resources resources = {.zip = &zip, .sdk = (unsigned)lunaria_sdk_int()};
   int status = -1;
   const char *stage = "manifest";
-  if (!manifest || zip_open(&zip, cache->path) || manifest_zip(&zip, manifest)) goto done;
+  if (!manifest || zip_open_range(&zip, cache->path, 0, 0, &list) ||
+      manifest_read(&resources, manifest)) goto done;
   stage = "resource table";
   if (!manifest->service_metadata.n) {
     status = 0;
     goto done;
   }
-  table = zip_memory_limit(&zip, "resources.arsc", &size, 512u*1024u*1024u);
-  if (!table || size < 12 || le16(table) != 2 || le32(table + 4) > size) goto done;
-  for (size_t at = le16(table + 2); at + 8 <= size;) {
-    size_t n = le32(table + at + 4), h = le16(table + at + 2);
-    if (n < h || h < 8 || n > size - at) goto done;
-    if (le16(table + at) == 1) {
-      pool = table + at;
-      pool_size = n;
-      break;
-    }
-    at += n;
-  }
+  if (!manifest_resources_load(&resources)) goto done;
+  /* Service queries may target a different SDK than the running app. */
+  resources.sdk = cache->sdk;
+  resources.last_string = NULL;
   char *scan = manifest->service_metadata.s, *row;
+  zip_clear_index(&zip);
   while ((row = luna_strsep(&scan, "\n"))) {
     char *name = luna_strsep(&row, "|"), *key = luna_strsep(&row, "|");
     if (!name || !key || !row || strcmp(key, cache->metadata) ||
         !registered_service_enabled(manifest, name, cache->action)) continue;
     uint32_t id = (uint32_t)strtoul(row, NULL, 10);
-    char *path = registered_string(table, size, pool, pool_size, id, cache->sdk);
+    const char *path = manifest_resource_string(&resources, id);
     if (getenv("LUNARIA_TRACE_REGISTERED")) fprintf(stderr,"[registered] %s resource %08x -> %s\n",name,id,path ? path : "(absent)");
+    if (!path) continue;
+    /* For a single lookup retain only the matching record. If more rows
+     * follow, index the directory once for all remaining lookups. */
+    if (!zip.entries) {
+      list = (struct zip_listing){.wanted = path};
+      if (zip_index(&zip, cache->path, scan ? NULL : &list)) goto done;
+    }
+    const struct zip_entry *entry_xml = zip.entries ? zip_find(&zip, path) : &list.match;
+    if (!entry_xml || !entry_xml->name) continue;
     size_t xml_size = 0;
-    unsigned char *xml = path ? zip_memory(&zip, path, &xml_size) : NULL;
-    free(path);
-    char *value = xml ? registered_xml_attribute(xml, xml_size, cache->attribute, table, size, pool, pool_size, cache->sdk) : NULL;
+    unsigned char *xml = zip_entry_memory(&zip, entry_xml, &xml_size, APK_MAX_MANIFEST);
+    char *value = xml ? registered_xml_attribute(xml, xml_size, cache->attribute, &resources) : NULL;
     free(xml);
     if (!value) continue;
     struct registered_entry *entry = calloc(1, sizeof *entry);
@@ -2088,7 +2056,7 @@ done:
     registered_entries_free(cache->entries);
     cache->entries = NULL;
   }
-  free(table);
+  manifest_resources_free(&resources);
   manifest_free(manifest);
   zip_close(&zip);
   return status;

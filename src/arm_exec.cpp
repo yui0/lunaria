@@ -32145,31 +32145,14 @@ struct g_fd_waits_polled_vmv { using type = std::atomic<size_t>; static void ini
 #define g_fd_waits_polled (vmv_get<g_fd_waits_polled_vmv, LUNA_VM_ARMX_BASE + 409>())
 [[maybe_unused]] static const int g_fd_waits_polled_vmv_made = ((void)vmv_get<g_fd_waits_polled_vmv, LUNA_VM_ARMX_BASE + 409>(), 0);   /* same moment the static would have been constructed */
 static int g_fd_monitor_on = -1;
-static bool fd_monitor_append(struct pollfd **fds, size_t *count, size_t *capacity,
-                              const struct pollfd *add, size_t n)
-{
-  if (n > SIZE_MAX / sizeof **fds - *count) return false;
-  size_t need = *count + n;
-  if (need > *capacity) {
-    void *memory = realloc(*fds, need * sizeof **fds);
-    if (!memory) return false;
-    *fds = (struct pollfd *)memory;
-    *capacity = need;
-  }
-  if (n) memcpy(*fds + *count, add, n * sizeof **fds);
-  *count = need;
-  return true;
-}
-
 static void fd_deadline_republish(void)
 {
   const int saved_errno = errno;
   int64_t least = INT64_MAX;
   if (g_fd_monitor_on < 0)
     g_fd_monitor_on = luna_fd_monitor_start(fd_monitor_ready) == 0;
-  struct pollfd *fds = NULL;
-  size_t count = 0, capacity = 0, polled = 0;
-  bool collected = true;
+  struct luna_fd_batch batch = {};
+  size_t polled = 0;
   for (auto &kv : guest_net::g_fd_waits) {
     guest_net::GuestFdWait &w = kv.second;
     w.monitored = true;
@@ -32177,20 +32160,20 @@ static void fd_deadline_republish(void)
     if (d >= 0 && d < least) least = d;
     if (w.ready == guest_net::fd_wait_poll_ready) {
       const guest_net::FdWaitPollCtx *c = (const guest_net::FdWaitPollCtx *)w.ctx;
-      if (!fd_monitor_append(&fds, &count, &capacity, c->host_fds, c->n)) collected = false;
+      luna_fd_append(&batch, c->host_fds, c->n);
     } else if (w.ready == guest_net::fd_wait_read_ready || w.ready == guest_net::fd_wait_write_ready) {
       const int fd = w.ready == guest_net::fd_wait_read_ready
                      ? ((const guest_net::FdWaitReadCtx *)w.ctx)->fd
                      : ((const guest_net::FdWaitWriteCtx *)w.ctx)->fd;
       struct pollfd p = luna_pollfd_make(fd, (short)(w.ready == guest_net::fd_wait_read_ready ? POLLIN : POLLOUT));
-      if (!fd_monitor_append(&fds, &count, &capacity, &p, 1)) collected = false;
+      luna_fd_append(&batch, &p, 1);
     } else if (w.ready == guest_net::fd_wait_epoll_ready) {
       const guest_net::FdWaitEpollCtx *c = (const guest_net::FdWaitEpollCtx *)w.ctx;
       struct pollfd p = luna_pollfd_make(c->epfd, POLLIN);
-      if (!fd_monitor_append(&fds, &count, &capacity, &p, 1)) collected = false;
+      luna_fd_append(&batch, &p, 1);
     } else if (w.ready == guest_net::fd_wait_select_ready) {
       const guest_net::FdWaitSelectCtx *c = (const guest_net::FdWaitSelectCtx *)w.ctx;
-      if (!fd_monitor_append(&fds, &count, &capacity, c->fds, c->count)) collected = false;
+      luna_fd_append(&batch, c->fds, c->count);
     } else if (w.ready == guest_net::fd_wait_alooper_ready) {
       /* A Looper wait ends on a registered descriptor, on a wake (every wake
        * also signals the thread's wake descriptor), on its deadline (which
@@ -32206,11 +32189,11 @@ static void fd_deadline_republish(void)
         continue;
       }
       struct pollfd wp = luna_pollfd_make(wake_fd, POLLIN);
-      if (!fd_monitor_append(&fds, &count, &capacity, &wp, 1)) collected = false;
+      luna_fd_append(&batch, &wp, 1);
       for (const ALooperFd &e : g_alooper_fds) {
         if (e.fd < 0 || (e.looper && e.looper != my_looper)) continue;
         struct pollfd p = luna_pollfd_make(e.fd, e.poll_events);
-        if (!fd_monitor_append(&fds, &count, &capacity, &p, 1)) collected = false;
+        luna_fd_append(&batch, &p, 1);
       }
     } else {
       w.monitored = false;  /* virtual Looper events still use their deadline checks */
@@ -32222,15 +32205,15 @@ static void fd_deadline_republish(void)
     for(const ALooperFd &e:g_alooper_fds) {
       if(e.fd<0 || !e.callback || e.looper!=looper)continue;
       struct pollfd p=luna_pollfd_make(e.fd,e.poll_events);
-      if(!fd_monitor_append(&fds,&count,&capacity,&p,1))collected=false;
+      luna_fd_append(&batch, &p, 1);
     }
   }
-  if (!g_fd_monitor_on || !collected || luna_fd_monitor_update(fds, count, least) != 0)
+  if (!g_fd_monitor_on || batch.failed || luna_fd_monitor_update(luna_fd_batch_data(&batch), batch.count, least) != 0)
   {
     polled = guest_net::g_fd_waits.size()+g_java_looper_waits.size();
     for (auto &kv : guest_net::g_fd_waits) kv.second.monitored = false;
   }
-  free(fds);
+  free(batch.heap);
   g_fd_waits_polled.store(polled, std::memory_order_release);
   g_fd_next_deadline_ms.store(least, std::memory_order_relaxed);
   g_fd_waits_pending.store(guest_net::g_fd_waits.size(),
