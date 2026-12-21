@@ -6861,6 +6861,33 @@ static bool progress_bar_on_draw(struct dvm *vm,dvm_ref self,
   return good && restored;
 }
 
+/* A view that overrides draw/onDraw paints its own picture; dispatchDraw
+ * alone is only the child pass. A Canvas-only ancestor of that kind must not
+ * swallow a WebView, which the host browser paints outside the Canvas. */
+static bool ui_subtree_has_live_webview(struct dvm *vm, dvm_ref view, unsigned depth)
+{
+  if (!view || depth > 48) return false;
+  if (ui_int(vm, view, "visibility") == 0 &&
+      ui_is_a(vm, view, "android/webkit/WebView")) return true;
+  dvm_ref kids = ui_obj(vm, view, "children", "Ljava/util/List;");
+  struct rt_list *l = kids ? list_of(vm, kids) : NULL;
+  for (uint32_t i = 0; l && i < l->size; ++i)
+    if (ui_subtree_has_live_webview(vm, l->items[i], depth + 1)) return true;
+  return false;
+}
+
+static bool ui_view_paints_own_canvas(struct dvm *vm, dvm_ref view)
+{
+  struct dvm_class *cls = dvm_object_class(vm, view);
+  static const char *const hooks[] = {"draw", "onDraw"};
+  for (size_t i = 0; i < sizeof hooks / sizeof *hooks; ++i) {
+    struct dvm_method *m = cls ? dvm_find_method(vm, cls, hooks[i],
+                                                 "(Landroid/graphics/Canvas;)V") : NULL;
+    if (m && m->has_code) return true;
+  }
+  return false;
+}
+
 /* Host widgets retain their existing rendering. A guest draw override owns
  * its subtree: call the real View pipeline and publish its resulting pixels. */
 static const char *ui_capture_custom_view(struct dvm *vm,dvm_ref view)
@@ -6905,6 +6932,8 @@ static const char *ui_capture_custom_view(struct dvm *vm,dvm_ref view)
   if(ui_is_a(vm,view,"android/widget/ProgressBar") || ui_is_a(vm,view,"android/view/SurfaceView")) app_draw=false;
   const struct ui_node *node=ui_node(vm,view);
   if (!custom || !node || node->w<=0 || node->h<=0 || ui_int(vm,view,"visibility")) return NULL;
+  if (!ui_view_paints_own_canvas(vm, view) &&
+      ui_subtree_has_live_webview(vm, view, 0)) return NULL;
   if (ui_is_a(vm,view,"android/view/SurfaceView")) {
     /* A video surface whose frame is already in the renderer needs no raster
      * of its own: the view's box shows that picture. */
