@@ -608,6 +608,11 @@ void luna_os_tune_allocator(void)
   mallopt(M_TRIM_THRESHOLD, 256 << 20);
   mallopt(M_TOP_PAD, 16 << 20);
 #endif
+  /* Where the kernel hands out 2 MiB pages unasked ("always"), one touched page of a sparse guest heap, code cache
+   * or thread stack keeps 2 MiB resident: 0.4 GB in Genshin Impact, whose start-up is no slower without them.
+   * LUNARIA_THP=1 leaves the choice to the kernel. */
+  const char *thp = getenv("LUNARIA_THP");
+  if (!thp || strcmp(thp, "1")) prctl(PR_SET_THP_DISABLE, 1, 0, 0, 0);
 }
 
 int luna_os_current_cpu(void)

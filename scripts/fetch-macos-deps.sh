@@ -224,14 +224,9 @@ sh "$root/scripts/build-macos-moltenvk.sh"
 # ANGLE's Vulkan loader discovers a driver through an ICD manifest.  Merely
 # placing libMoltenVK beside libEGL leaves a Vulkan-enabled ANGLE falling back
 # to Metal (and therefore GLES 3.0) on hosts without a system Vulkan SDK.
-python3 - "$deps/lib/libMoltenVK.dylib" "$deps/lib/moltenvk_icd.json" <<'PYEOF'
-import json, sys
-library, manifest = sys.argv[1:]
-with open(manifest, 'w', encoding='utf-8') as out:
-    json.dump({'file_format_version': '1.0.0',
-               'ICD': {'library_path': library, 'api_version': '1.3.0'}}, out)
-    out.write('\n')
-PYEOF
+moltenvk_path=$(printf '%s' "$deps/lib/libMoltenVK.dylib" | sed 's/\\/\\\\/g; s/"/\\"/g')
+printf '{"file_format_version": "1.0.0", "ICD": {"library_path": "%s", "api_version": "1.3.0"}}\n' \
+    "$moltenvk_path" > "$deps/lib/moltenvk_icd.json"
 
 # Android text layout requires OpenType shaping. Ship the same shaping engine
 # instead of depending on an optional Homebrew installation or glyph reversal.

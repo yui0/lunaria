@@ -126,6 +126,10 @@ public:
     Xbyak::Xmm UseScratchXmm(Argument& arg);
     void UseScratch(Argument& arg, HostLoc host_loc);
 
+    /// Where the value is now; emits nothing and moves nothing.
+    HostLoc CurrentLocation(const Argument& arg) const;
+    Xbyak::Address SpillToOpArg(HostLoc loc) const;
+
     void DefineValue(IR::Inst* inst, const Xbyak::Reg& reg);
     void DefineValue(IR::Inst* inst, Argument& arg);
 
@@ -188,8 +192,6 @@ private:
     size_t reserved_stack_space = 0;
     void EmitMove(size_t bit_width, HostLoc to, HostLoc from);
     void EmitExchange(HostLoc a, HostLoc b);
-
-    Xbyak::Address SpillToOpArg(HostLoc loc);
 };
 
 }  // namespace Dynarmic::Backend::X64

@@ -26,6 +26,10 @@ BINDIR ?= /bin
 LIBDIR ?= /lib
 RUNTIMEDIR ?= /lunaria
 
+# The guest tests run lunaria without opening a window.  A test that needs one
+# sets LUNARIA_PBUFFER=0 itself; `make LUNARIA_PBUFFER=0 <test>` shows any other.
+export LUNARIA_PBUFFER ?= 1
+
 .SUFFIXES:
 
 RM = rm -f
@@ -168,7 +172,7 @@ HOST_SYSTEM_DL_LIBS =
 HOST_RT_LIBS      =
 HOST_LIBC_LIBS    =
 HOST_LIBC_LDFLAGS =
-# bundle-macos.py rewrites install names and rpaths when it builds the .app;
+# bundle-macos.sh rewrites install names and rpaths when it builds the .app;
 # that needs room in the load commands, which has to be asked for at link time.
 HOST_SO_LDFLAGS   = -Wl,-undefined,dynamic_lookup \
 	-Wl,-headerpad_max_install_names \
@@ -698,7 +702,7 @@ libpthread.so: runtime/libpthread.so
 
 # arm_exec.o: compiled with C++20 and dynarmic headers; linked into lunaria
 $(BUILD_DIR)/arm_exec.o: | $(BUILD_DIR)
-$(BUILD_DIR)/arm_exec.o: src/arm_exec.cpp src/thirdparty/cats_vorbis.h src/luna_util.h src/arm_exec.h src/luna_media_codec.h src/lunaria_os.h src/luna_boot.h src/arm.h src/svc_ids.h src/lib/guest.c src/jvm/jvm.h src/binary128.h src/linker64.h $(DYNARMIC_LIB)
+$(BUILD_DIR)/arm_exec.o: src/arm_exec.cpp src/thirdparty/cats_vorbis.h src/luna_util.h src/arm_exec.h src/luna_media_codec.h src/lunaria_os.h src/luna_boot.h src/arm.h src/svc_ids.h src/lib/guest.c src/astc_decode.h src/etc_decode.h src/jvm/jvm.h src/binary128.h src/linker64.h $(DYNARMIC_LIB)
 	$(CXX) -std=c++20 $(OPTFLAGS) -fPIC \
 	    $(SANITIZE) \
 	    $(DYNARMIC_INCS) \
@@ -991,8 +995,8 @@ $(foreach s,$(WINDOWS_JVM_SRC),$(eval $(call WINDOWS_JVM_COMPILE,$(s))))
 $(BUILD_DIR)/wj_src_luna_process_ipc.o: src/lunaria_os.h
 HOST_DL_LIBS = $(WINDOWS_DL_OBJS)
 HOST_JVM_LIB = $(WINDOWS_JVM_OBJS) $(WINDOWS_JVM_UI)
-$(HOST_EXPORT): scripts/windows-exports.py $(LUNARIA_OBJECTS) $(HOST_DL_LIBS) $(HOST_JVM_LIB) $(WINDOWS_STUB_OBJECTS)
-	python3 scripts/windows-exports.py "$(HOST_NM)" "$@" $(LUNARIA_OBJECTS) $(HOST_DL_LIBS) $(HOST_JVM_LIB) $(WINDOWS_STUB_OBJECTS)
+$(HOST_EXPORT): scripts/windows-exports.sh $(LUNARIA_OBJECTS) $(HOST_DL_LIBS) $(HOST_JVM_LIB) $(WINDOWS_STUB_OBJECTS)
+	sh scripts/windows-exports.sh "$(HOST_NM)" "$@" $(LUNARIA_OBJECTS) $(HOST_DL_LIBS) $(HOST_JVM_LIB) $(WINDOWS_STUB_OBJECTS)
 $(LUNARIA_BIN): $(HOST_EXPORT) $(HOST_DL_LIBS) $(HOST_JVM_LIB) $(WINDOWS_STUB_OBJECTS)
 endif
 
@@ -1028,7 +1032,7 @@ luna-browser-test: luna-browser test/test_webview_cdp_host
 
 clean:
 	$(RM) $(bins) $(LUNARIA_OBJECTS) $(BUILD_DIR)/luna_overlay.o $(BUILD_DIR)/luna_boot.o libdl.so libpthread.so
-	@# runtime/framework-res is downloaded (scripts/install-framework.py), not built: keep it.
+	@# runtime/framework-res is downloaded (scripts/install-framework.sh), not built: keep it.
 	@if [ -d runtime ]; then find runtime -mindepth 1 -maxdepth 1 ! -name framework-res -exec $(RM) -r {} +; fi
 	$(RM) test/test_unity test/test_dvm test/dvm_test.dex test/test_regex test/test_http_chunked test/test_charset test/test_vulkan_bridge
 	$(RM) test/test_audio_clock test/test_pcm_queue test/test_boot_card test/test_keymap test/test_motion_event test/libkeymapguest.so test/libkeymapndk.so test/libslqueuetest.so
@@ -2516,6 +2520,20 @@ $(BUILD_DIR)/test_precise_abort: test/precise_abort_test.cpp $(DYNARMIC_LIB) | $
 precise-abort-test: $(BUILD_DIR)/test_precise_abort
 	$(BUILD_DIR)/test_precise_abort
 
+$(BUILD_DIR)/test_bitfield: test/bitfield_test.cpp $(DYNARMIC_LIB) | $(BUILD_DIR)
+	$(CXX) -std=c++20 -O2 -g $(DYNARMIC_INCS) $< \
+	    $(DYNARMIC_LIBS) -lpthread -o $@
+.PHONY: bitfield-test
+bitfield-test: $(BUILD_DIR)/test_bitfield
+	$(BUILD_DIR)/test_bitfield
+
+$(BUILD_DIR)/test_trace_exit: test/trace_exit_test.cpp $(DYNARMIC_LIB) | $(BUILD_DIR)
+	$(CXX) -std=c++20 -O2 -g $(DYNARMIC_INCS) $< \
+	    $(DYNARMIC_LIBS) -lpthread -o $@
+.PHONY: trace-exit-test
+trace-exit-test: $(BUILD_DIR)/test_trace_exit
+	$(BUILD_DIR)/test_trace_exit
+
 $(BUILD_DIR)/ndk_media_format64.so: test/ndk_media_format_test.c src/luna_media_codec.h | $(BUILD_DIR)
 	clang -target aarch64-linux-gnu -fPIC -shared -nostdlib -nostdlibinc -ffreestanding -O1 -fuse-ld=lld -Isrc \
 	    -Wl,--unresolved-symbols=ignore-all -std=c11 -Wall -Wextra -Werror $< -o $@
@@ -3866,6 +3884,22 @@ runtime/liblunaria_video.so: src/luna_media_codec.h $(VIDEO_LIBS)
 	mv -f $@.tmp $@
 endif
 
+# The decoders of cats-codec, used with LUNARIA_MEDIA_DECODER=cats. They are
+# built from src/thirdparty alone: no FFmpeg and no download. Like any decoder
+# we compile ourselves, they carry no H.264/HEVC patent licence.
+CATS_DECODER ?= runtime/liblunaria_cats.$(if $(filter Darwin,$(LUNA_OS_NAME)),dylib,$(if $(filter MINGW% MSYS% CYGWIN%,$(LUNA_OS_NAME)),dll,so))
+CATS_DECODER_HDR = $(addprefix src/thirdparty/cats_,$(addsuffix .h,avc h264 ts mkv simd128 hevc mpeg4v vpx aac mdct))
+.PHONY: cats-decoder cats-decoder-test
+cats-decoder: $(CATS_DECODER)
+
+$(CATS_DECODER): src/luna_media_codec.h $(CATS_DECODER_HDR)
+	@mkdir -p $(@D)
+	$(CC) -std=c11 -O3 -fPIC -shared -D_GNU_SOURCE -DLUNA_CATS_IMPLEMENTATION -x c $< -x none -lm -o $@.tmp
+	mv -f $@.tmp $@
+
+cats-decoder-test: $(BUILD_DIR)/media_image_queue_test $(CATS_DECODER)
+	LUNARIA_MEDIA_DECODER=cats LD_LIBRARY_PATH="$(abspath $(dir $(CATS_DECODER)))$${LD_LIBRARY_PATH:+:$$LD_LIBRARY_PATH}" $(BUILD_DIR)/media_image_queue_test --hevc
+
 OPENH264_DOWNLOAD_SO = $(OPENH264_SO)
 ifeq ($(OPENH264_SO),runtime/libopenh264.so)
 ifneq ($(OPENH264_CACHED_SO),)
@@ -3893,7 +3927,7 @@ $(OPENH264_DOWNLOAD_SO):
 # Android framework resources (SDK Platform 31, unmodified): layouts of Java UI
 # such as a WebView dialog resolve their ?android:attr/ and @android: references
 # against them, so a build or package without them lacks those dialogs.  The
-# archive is SHA1-checked by install-framework.py.
+# archive is SHA1-checked by install-framework.sh.
 FRAMEWORK_RES = runtime/framework-res/resources.arsc
 FRAMEWORK_ZIP ?= $(or $(XDG_CACHE_HOME),$(HOME)/.cache)/lunaria/platform-31_r01.zip
 
@@ -3905,7 +3939,7 @@ $(FRAMEWORK_RES):
 	@if [ ! -s "$(FRAMEWORK_ZIP)" ]; then \
 	  curl -L --fail --retry 3 https://dl.google.com/android/repository/platform-31_r01.zip -o "$(FRAMEWORK_ZIP).part" \
 	  && mv "$(FRAMEWORK_ZIP).part" "$(FRAMEWORK_ZIP)"; fi
-	python3 scripts/install-framework.py "$(FRAMEWORK_ZIP)"
+	sh scripts/install-framework.sh "$(FRAMEWORK_ZIP)"
 
 # Aggregate: download all sample APKs used for development / regression.
 fetch: fetch-libunity fetch-btw fetch-blade-soul fetch-openh264 fetch-framework
@@ -3916,6 +3950,11 @@ fetch: fetch-libunity fetch-btw fetch-blade-soul fetch-openh264 fetch-framework
 # the same distribution pipeline as a native UCRT64 build.
 dist-cross-win:
 	+sh scripts/dist-cross-win.sh "$(MAKE)"
+
+# Linux -> macOS .app (osxcross + rcodesign). MAC_TARGET_ARCH=x86_64 for Intel.
+.PHONY: dist-cross-mac dist-cross-macos
+dist-cross-mac dist-cross-macos:
+	bash scripts/dist-cross-macos.sh "lunaria-$(DIST_DATE)-macos-$(or $(MAC_TARGET_ARCH),arm64)" "$(or $(JOBS),$(shell nproc 2>/dev/null || echo 4))"
 
 #
 # A build in this tree finds its shim libraries, its fonts and its host
@@ -4045,7 +4084,7 @@ dist-mac: dist-stage
 	mkdir -p "$(MAC_APP)/Contents/MacOS" "$(MAC_APP)/Contents/Resources"
 	cp -R "$(DIST_STAGE)/." "$(MAC_APP)/Contents/Resources/"
 	mv "$(MAC_APP)/Contents/Resources/lunaria" "$(MAC_APP)/Contents/MacOS/Lunaria"
-	python3 scripts/make-icon.py "$(MAC_APP)/Contents/Resources/Lunaria.icns"
+	sh scripts/make-icon.sh "$(MAC_APP)/Contents/Resources/Lunaria.icns"
 	printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' \
 	    '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
 	    '<plist version="1.0"><dict>' \

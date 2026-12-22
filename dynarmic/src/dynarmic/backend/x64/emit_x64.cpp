@@ -7,7 +7,9 @@
 
 #include <iterator>
 
+#include <fmt/format.h>
 #include <mcl/assert.hpp>
+#include <mcl/bit_cast.hpp>
 #include <mcl/bit/bit_field.hpp>
 #include <mcl/scope_exit.hpp>
 #include <mcl/stdint.hpp>
@@ -19,6 +21,7 @@
 #include "dynarmic/backend/x64/stack_layout.h"
 #include "dynarmic/backend/x64/verbose_debugging_output.h"
 #include "dynarmic/common/variant_util.h"
+#include "dynarmic/common/x64_disassemble.h"
 #include "dynarmic/ir/basic_block.h"
 #include "dynarmic/ir/microinstruction.h"
 #include "dynarmic/ir/opcodes.h"
@@ -42,6 +45,7 @@ void EmitContext::EraseInstruction(IR::Inst* inst) {
 
 EmitX64::EmitX64(BlockOfCode& code)
         : code(code) {
+    fastmem_patch_info.max_load_factor(0.75f);
     exception_handler.Register(code);
 }
 
@@ -94,7 +98,7 @@ void EmitX64::PushRSBHelper(Xbyak::Reg64 loc_desc_reg, Xbyak::Reg64 index_reg, I
 
     code.mov(loc_desc_reg, target.Value());
 
-    patch_information[target].mov_rcx.push_back(code.getCurr());
+    AddPatchSite(target, PatchTable::MovRcx);
     EmitPatchMovRcx(target_code_ptr);
 
     code.mov(qword[r15 + index_reg * 8 + code.GetJitStateInfo().offsetof_rsb_location_descriptors], loc_desc_reg);
@@ -373,42 +377,80 @@ void EmitX64::EmitTerminal(IR::Terminal terminal, IR::LocationDescriptor initial
     });
 }
 
+u32 EmitX64::CodeOffset(const void* ptr) const {
+    return static_cast<u32>(static_cast<const u8*>(ptr) - code.getCode());
+}
+
+void EmitX64::AddPatchSite(const IR::LocationDescriptor& target_desc, PatchTable::Kind kind) {
+    patch_table.Add(target_desc, kind, CodeOffset(code.getCurr()));
+}
+
+void EmitX64::AddFastmemPatch(CodePtr location, void (*callback)(), const DoNotFastmemMarker& marker, bool recompile) {
+    const u64 descriptor = std::get<0>(marker).Value();
+    fastmem_patch_info.emplace(CodeOffset(location), FastmemPatchInfo{
+                                                         CodeOffset(code.getCurr()),
+                                                         CodeOffset(reinterpret_cast<const void*>(callback)),
+                                                         static_cast<u32>(descriptor),
+                                                         static_cast<u32>(descriptor >> 32),
+                                                         std::get<1>(marker),
+                                                         recompile,
+                                                     });
+}
+
+FakeCall EmitX64::FastmemCallback(u64 rip) {
+    const u64 base = mcl::bit_cast<u64>(code.getCode());
+    const auto iter = rip - base <= ~u32{0} ? fastmem_patch_info.find(static_cast<u32>(rip - base)) : fastmem_patch_info.end();
+
+    if (iter == fastmem_patch_info.end()) {
+        fmt::print("dynarmic: Segfault happened within JITted code at rip = {:016x}\n", rip);
+        fmt::print("Segfault wasn't at a fastmem patch location!\n");
+        fmt::print("Now dumping code.......\n\n");
+        Common::DumpDisassembledX64((void*)(rip & ~u64(0xFFF)), 0x1000);
+        ASSERT_FALSE("iter != fastmem_patch_info.end()");
+    }
+
+    const FastmemPatchInfo info = iter->second;
+    if (info.recompile) {
+        const IR::LocationDescriptor location{u64{info.location_hi} << 32 | info.location_lo};
+        do_not_fastmem.insert({location, info.inst});
+        InvalidateBasicBlocks({location});
+    }
+
+    return FakeCall{
+        .call_rip = base + info.callback,
+        .ret_rip = base + info.resume,
+    };
+}
+
 void EmitX64::Patch(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr) {
     const CodePtr save_code_ptr = code.getCurr();
-    const PatchInformation& patch_info = patch_information[target_desc];
 
-    for (CodePtr location : patch_info.jg) {
-        code.SetCodePtr(location);
-        EmitPatchJg(target_desc, target_code_ptr);
-    }
-
-    for (CodePtr location : patch_info.jz) {
-        code.SetCodePtr(location);
-        EmitPatchJz(target_desc, target_code_ptr);
-    }
-
-    for (CodePtr location : patch_info.jmp) {
-        code.SetCodePtr(location);
-        EmitPatchJmp(target_desc, target_code_ptr);
-    }
-
-    for (CodePtr location : patch_info.mov_rcx) {
-        code.SetCodePtr(location);
-        EmitPatchMovRcx(target_code_ptr);
-    }
+    patch_table.ForEach(target_desc, [&](PatchTable::Kind kind, size_t offset) {
+        code.SetCodePtr(code.getCode() + offset);
+        switch (kind) {
+        case PatchTable::Jg:
+            EmitPatchJg(target_desc, target_code_ptr);
+            break;
+        case PatchTable::Jz:
+            EmitPatchJz(target_desc, target_code_ptr);
+            break;
+        case PatchTable::MovRcx:
+            EmitPatchMovRcx(target_code_ptr);
+            break;
+        }
+    });
 
     code.SetCodePtr(save_code_ptr);
 }
 
 void EmitX64::Unpatch(const IR::LocationDescriptor& target_desc) {
-    if (patch_information.count(target_desc)) {
-        Patch(target_desc, nullptr);
-    }
+    Patch(target_desc, nullptr);
 }
 
 void EmitX64::ClearCache() {
     block_descriptors.clear();
-    patch_information.clear();
+    patch_table.Clear();
+    fastmem_patch_info.clear();
 
     PerfMapClear();
 }

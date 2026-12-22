@@ -25,14 +25,14 @@ if ! { command -v "${cross}gcc" >/dev/null && command -v "${cross}objdump" >/dev
 fi
 # Host ar may not understand x86_64 COFF (e.g. on ARM Linux), leaving
 # libluna_tls.a without a usable symbol index for lld.
-for tool in "${cross}gcc" "${cross}g++" "${cross}ar" "${cross}objdump" cmake ninja python3 zip curl bunzip2; do
+for tool in "${cross}gcc" "${cross}g++" "${cross}ar" "${cross}objdump" cmake ninja zip curl bunzip2; do
     command -v "$tool" >/dev/null || fail "missing $tool"
 done
 deps=${WIN_DEPS:-/tmp/lunaria-windows-deps}
 if [ -z "${WIN_DEPS:-}" ] && { [ ! -f "$deps/.ready" ] || [ ! -f "$deps/include/elf.h" ]; }; then
     command -v curl >/dev/null || fail 'missing curl'
     command -v tar >/dev/null || fail 'missing tar (with zstd support)'
-    python3 scripts/fetch-windows-deps.py "$deps"
+    sh scripts/fetch-windows-deps.sh "$deps"
 fi
 deps=$(cd "$deps" && pwd)
 angle=${WIN_ANGLE:-$deps}
@@ -70,13 +70,13 @@ fi
 rm -rf "$crt_probe"
 export OBJDUMP="${cross}objdump"
 # Make variables are not always in the recipe environment; export so
-# bundle-windows.py can locate the same cross toolchain that linked the exe.
+# bundle-windows.sh can locate the same cross toolchain that linked the exe.
 export CC="${cross}gcc"
 export CXX="${cross}g++"
 # llvm-mingw ships libc++.dll / libunwind.dll under $prefix/x86_64-w64-mingw32/bin
 # (and sometimes copies them into $prefix/bin). GCC MinGW puts libstdc++-6.dll
 # next to the cross compiler or in the sys-root. Without these on
-# WINDOWS_DLL_DIRS, bundle-windows.py fails with "missing libc++.dll".
+# WINDOWS_DLL_DIRS, bundle-windows.sh fails with "missing libc++.dll".
 toolchain_dll_dirs=
 cross_cxx=$(command -v "${cross}g++" || true)
 if [ -n "$cross_cxx" ]; then

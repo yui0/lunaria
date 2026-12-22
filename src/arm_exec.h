@@ -588,6 +588,7 @@ int arm_exec_java_child(int tid, int terminate);
 int arm_exec_local_connect(const char *path);
 #endif
 int arm_exec_guest_tid(void);
+int arm_exec_thread_priority(int set, int tid, int nice);
 int arm_exec_guest_is_64bit(void);
 int arm_exec_guest_uid(void);
 /* Bounded C11 reader for ResTable_map_entry. No allocation or aligned reads. */

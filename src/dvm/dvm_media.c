@@ -540,12 +540,49 @@ static struct {
 static pthread_once_t fdk_once = PTHREAD_ONCE_INIT;
 enum { FDK_RAW = 0, FDK_NOT_ENOUGH_BITS = 0x1002, FDK_CLEAR_BUFFER = 0x0603, FDK_CLEAR_HISTORY = 8 };
 
+/* LUNARIA_MEDIA_DECODER=cats selects the decoders of cats-codec for video and
+ * AAC in place of the default ones. NULL when they are not selected or not
+ * built; the default decoders are used then. */
+static void *cats_module;
+static pthread_once_t cats_once = PTHREAD_ONCE_INIT;
+
+static void cats_load(void)
+{
+#ifdef _WIN32
+  static const char name[] = "liblunaria_cats.dll";
+#elif defined(__APPLE__)
+  static const char name[] = "liblunaria_cats.dylib";
+#else
+  static const char name[] = "liblunaria_cats.so";
+#endif
+  const char *choice = getenv("LUNARIA_MEDIA_DECODER");
+  if (!choice || !*choice || !strcasecmp(choice, "default")) return;
+  if (strcasecmp(choice, "cats")) {
+    fprintf(stderr, "[media] LUNARIA_MEDIA_DECODER=%s is unknown (default, cats)\n", choice);
+    return;
+  }
+  char self[PATH_MAX], path[PATH_MAX];
+  if (luna_os_resource_dir(self, sizeof self) == 0 &&
+      (size_t)snprintf(path, sizeof path, "%s/runtime/%s", self, name) < sizeof path)
+    cats_module = luna_os_library_open_local(path);
+  if (!cats_module) cats_module = luna_os_library_open_local(name);
+  if (cats_module) fprintf(stderr, "[media] cats-codec decoders selected\n");
+  else fprintf(stderr, "[media] no %s: run `make cats-decoder`; using the default decoders\n", name);
+}
+
+static void *cats_selected(void)
+{
+  pthread_once(&cats_once, cats_load);
+  return cats_module;
+}
+
 static void fdk_load(void)
 {
   static const char *const names[] = {
     "libfdk-aac.so.2", "libfdk-aac.so", "libfdk-aac.2.dylib", "fdk-aac.dll"
   };
-  void *library = dlopen_any(names, sizeof names / sizeof *names);
+  void *library = cats_selected();
+  if (!library) library = dlopen_any(names, sizeof names / sizeof *names);
   if (!library) return;
 #define FDK_SYMBOL(member, name) do { \
   void *symbol = luna_os_library_symbol(library, "aacDecoder_" name); \
@@ -576,6 +613,9 @@ static pthread_once_t video_once = PTHREAD_ONCE_INIT;
 
 static void load_video_api(void)
 {
+  void *cats = cats_selected();
+  if (cats) video_api = luna_os_library_symbol(cats, "luna_video_v1");
+  if (video_api) return;
 #ifdef __linux__
   void *lib = luna_os_library_open_local("liblunaria_video.so");
   if (!lib) return;

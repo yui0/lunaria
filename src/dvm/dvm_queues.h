@@ -3,6 +3,10 @@
  * ArrayBlockingQueue: fixed ring, reentrant exclusion and two FIFO conditions.
  * The interpreter lock protects native bookkeeping. Every wait releases it;
  * no guest stack is unwound and no polling deadline is invented.
+ *
+ * A waiter parks on its own address, and only one that can go on is woken: every
+ * operation takes and releases the exclusion, so waking the whole queue on each
+ * release made one thread polling isEmpty() keep all idle consumers running.
  */
 struct abq_waiter { struct abq_waiter *next; bool signalled; };
 struct abq_waiters { struct abq_waiter *first, *last; };
@@ -39,16 +43,21 @@ static bool abq_interrupt(struct dvm *vm)
   dvm__throw(vm,"java/lang/InterruptedException","queue wait interrupted");
   return true;
 }
-static void abq_park(struct dvm *vm,dvm_ref self,uint64_t ns,bool timed)
+static void abq_park(struct dvm *vm,const struct abq_waiter *w,uint64_t ns,bool timed)
 {
   dvm_ref thread=dvm__current_thread(vm);
   dvm__thread_set_state(vm,thread,timed ? DVM_THREAD_TIMED_WAITING : DVM_THREAD_WAITING);
-  dvm__thread_set_wait(vm,self);
-  dvm_gil_wait_for_ns(vm,self,ns);
+  dvm__thread_set_wait(vm,(uintptr_t)w);
+  dvm_gil_wait_for_ns(vm,(uintptr_t)w,ns);
   dvm__thread_set_wait(vm,0);
   dvm__thread_set_state(vm,thread,DVM_THREAD_RUNNABLE);
 }
-static bool abq_lock(struct dvm *vm,dvm_ref self,struct abq_state *q,bool interruptible,
+/* Whoever is next in line for a free exclusion. */
+static void abq_wake_next(const struct abq_state *q)
+{
+  if(!q->owner && q->locks.first) dvm_gil_notify_for((uintptr_t)q->locks.first);
+}
+static bool abq_lock(struct dvm *vm,struct abq_state *q,bool interruptible,
                      struct abq_waiter *transferred)
 {
   struct abq_waiter local={0},*w=transferred ? transferred : &local;
@@ -57,7 +66,7 @@ static bool abq_lock(struct dvm *vm,dvm_ref self,struct abq_state *q,bool interr
   for(;;) {
     if(dvm_is_stopping(vm) || (interruptible && abq_interrupt(vm))) {
       if(queued) abq_unlink(&q->locks,w);
-      dvm_gil_notify_for(self);
+      abq_wake_next(q);
       return false;
     }
     if(q->owner==me || (!q->owner &&
@@ -68,23 +77,23 @@ static bool abq_lock(struct dvm *vm,dvm_ref self,struct abq_state *q,bool interr
       return true;
     }
     if(!queued) { abq_append(&q->locks,w); queued=true; }
-    abq_park(vm,self,UINT64_MAX,false);
+    abq_park(vm,w,UINT64_MAX,false);
   }
 }
-static void abq_unlock(dvm_ref self,struct abq_state *q)
+static void abq_unlock(struct abq_state *q)
 {
-  if(--q->depth==0) { q->owner=0; dvm_gil_notify_for(self); }
+  if(--q->depth==0) { q->owner=0; abq_wake_next(q); }
 }
-static void abq_signal(dvm_ref self,struct abq_state *q,struct abq_waiters *condition)
+/* The signalled waiter runs once the exclusion reaches it. */
+static void abq_signal(struct abq_state *q,struct abq_waiters *condition)
 {
   struct abq_waiter *w=condition->first;
   if(!w) return;
   abq_unlink(condition,w);
   w->signalled=true;
   abq_append(&q->locks,w);
-  dvm_gil_notify_for(self);
 }
-static bool abq_await(struct dvm *vm,dvm_ref self,struct abq_state *q,
+static bool abq_await(struct dvm *vm,struct abq_state *q,
                       struct abq_waiters *condition,uint64_t ns,bool timed)
 {
   struct abq_waiter w={0};
@@ -93,19 +102,19 @@ static bool abq_await(struct dvm *vm,dvm_ref self,struct abq_state *q,
   uint32_t depth=q->depth;
   abq_append(condition,&w);
   q->depth=1;
-  abq_unlock(self,q);
+  abq_unlock(q);
   bool interrupted=false;
   while(!w.signalled && !dvm_is_stopping(vm)) {
     if(dvm__thread_take_interrupt(vm)) { interrupted=true; break; }
     uint64_t elapsed=luna_os_monotonic_ns()-began;
     if(timed && elapsed>=ns) break;
-    abq_park(vm,self,timed ? ns-elapsed : UINT64_MAX,timed);
+    abq_park(vm,&w,timed ? ns-elapsed : UINT64_MAX,timed);
   }
   if(!w.signalled) {
     abq_unlink(condition,&w);
     abq_append(&q->locks,&w);
   }
-  if(!abq_lock(vm,self,q,false,&w)) return false;
+  if(!abq_lock(vm,q,false,&w)) return false;
   q->depth=depth;
   if(interrupted) {
     dvm__throw(vm,"java/lang/InterruptedException","queue wait interrupted");
@@ -125,15 +134,15 @@ static uint32_t abq_slot(const struct abq_state *q,uint32_t offset)
   uint32_t slot=q->head+offset; /* both operands are < capacity <= INT32_MAX */
   return slot>=q->capacity ? slot-q->capacity : slot;
 }
-static void abq_enqueue(struct dvm *vm,dvm_ref self,struct abq_state *q,dvm_ref value)
+static void abq_enqueue(struct dvm *vm,struct abq_state *q,dvm_ref value)
 {
   uint32_t i=abq_slot(q,q->count++);
   dvm_keep_managed(vm,value);
   abq_items(vm,q)[i]=value;
   q->ids[i]=++q->serial;
-  abq_signal(self,q,&q->readers);
+  abq_signal(q,&q->readers);
 }
-static dvm_ref abq_remove_at(struct dvm *vm,dvm_ref self,struct abq_state *q,uint32_t offset)
+static dvm_ref abq_remove_at(struct dvm *vm,struct abq_state *q,uint32_t offset)
 {
   dvm_ref *items=abq_items(vm,q),value=items[abq_slot(q,offset)];
   if(!offset) {
@@ -149,7 +158,7 @@ static dvm_ref abq_remove_at(struct dvm *vm,dvm_ref self,struct abq_state *q,uin
     items[last]=0; q->ids[last]=0;
   }
   --q->count;
-  abq_signal(self,q,&q->writers);
+  abq_signal(q,&q->writers);
   return value;
 }
 static bool abq_init(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
@@ -182,7 +191,7 @@ static bool abq_init(struct dvm *vm,dvm_ref self,const union dvm_value *args,int
       if(!good) break;
       if(!item.l) { dvm__throw(vm,"java/lang/NullPointerException","collection element"); good=false; }
       else if(q->count==q->capacity) { dvm__throw(vm,"java/lang/IllegalArgumentException","collection exceeds capacity"); good=false; }
-      else abq_enqueue(vm,self,q,item.l);
+      else abq_enqueue(vm,q,item.l);
     }
     dvm_unpin(vm,it.l);
     if(!good) return false;
@@ -203,19 +212,19 @@ static bool abq_transfer(struct dvm *vm,dvm_ref self,const union dvm_value *args
     timeout=tu_rescale(ARG(offset).j,tu_scale(vm,ARG(offset+1).l),1);
   }
   struct abq_state *q=abq_of(vm,self);
-  if(!q || !abq_lock(vm,self,q,blocking,NULL)) return false;
+  if(!q || !abq_lock(vm,q,blocking,NULL)) return false;
   uint64_t began=luna_os_monotonic_ns();
   bool good=true;
   while(insert ? q->count==q->capacity : !q->count) {
     uint64_t elapsed=luna_os_monotonic_ns()-began;
     if(!blocking || (timed && (timeout<=0 || elapsed>=(uint64_t)timeout))) break;
-    good=abq_await(vm,self,q,insert ? &q->writers : &q->readers,
+    good=abq_await(vm,q,insert ? &q->writers : &q->readers,
                    timed ? (uint64_t)timeout-elapsed : UINT64_MAX,timed);
     if(!good) break;
   }
   if(good && (insert ? q->count<q->capacity : q->count>0)) {
-    if(insert) { abq_enqueue(vm,self,q,ARG(0).l); out->i=1; }
-    else out->l=abq_remove_at(vm,self,q,0);
+    if(insert) { abq_enqueue(vm,q,ARG(0).l); out->i=1; }
+    else out->l=abq_remove_at(vm,q,0);
   } else if(good) {
     out->u=0;
     if(dvm_streq(name,"add") || dvm_streq(name,"remove")) {
@@ -223,14 +232,14 @@ static bool abq_transfer(struct dvm *vm,dvm_ref self,const union dvm_value *args
       good=false;
     }
   }
-  if(q->owner==dvm__current_thread(vm)) abq_unlock(self,q);
+  if(q->owner==dvm__current_thread(vm)) abq_unlock(q);
   return good;
 }
 static bool abq_query(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
   (void)args; (void)nargs;
   struct abq_state *q=abq_of(vm,self);
-  if(!q || !abq_lock(vm,self,q,false,NULL)) return false;
+  if(!q || !abq_lock(vm,q,false,NULL)) return false;
   const char *name=builtin_name();
   bool good=true;
   if(dvm_streq(name,"size")) out->i=(int32_t)q->count;
@@ -240,12 +249,12 @@ static bool abq_query(struct dvm *vm,dvm_ref self,const union dvm_value *args,in
     memset(abq_items(vm,q),0,(size_t)q->capacity*sizeof(dvm_ref));
     memset(q->ids,0,(size_t)q->capacity*sizeof(uint64_t));
     q->head=q->count=0;
-    while(q->writers.first) abq_signal(self,q,&q->writers);
+    while(q->writers.first) abq_signal(q,&q->writers);
   } else {
     out->l=q->count ? abq_items(vm,q)[q->head] : 0;
     if(!out->l && dvm_streq(name,"element")) { dvm__throw(vm,"java/util/NoSuchElementException","empty queue"); good=false; }
   }
-  abq_unlock(self,q);
+  abq_unlock(q);
   return good;
 }
 static bool abq_find(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
@@ -253,7 +262,7 @@ static bool abq_find(struct dvm *vm,dvm_ref self,const union dvm_value *args,int
   (void)nargs;
   if(!ARG(0).l) RETI(0);
   struct abq_state *q=abq_of(vm,self);
-  if(!q || !abq_lock(vm,self,q,false,NULL)) return false;
+  if(!q || !abq_lock(vm,q,false,NULL)) return false;
   bool found=false,good=true;
   for(uint32_t i=0; i<q->count; ++i) {
     uint32_t slot=abq_slot(q,i);
@@ -263,11 +272,11 @@ static bool abq_find(struct dvm *vm,dvm_ref self,const union dvm_value *args,int
     /* equals may call back into this reentrant queue. */
     if(equal && i<q->count && q->ids[abq_slot(q,i)]==id) {
       found=true;
-      if(builtin_is("remove")) abq_remove_at(vm,self,q,i);
+      if(builtin_is("remove")) abq_remove_at(vm,q,i);
       break;
     }
   }
-  abq_unlock(self,q);
+  abq_unlock(q);
   if(!good) return false;
   RETI(found);
 }
@@ -279,17 +288,17 @@ static bool abq_drain(struct dvm *vm,dvm_ref self,const union dvm_value *args,in
   int32_t max=nargs>1 ? ARG(1).i : INT32_MAX;
   if(max<=0) RETI(0);
   struct abq_state *q=abq_of(vm,self);
-  if(!q || !abq_lock(vm,self,q,false,NULL)) return false;
+  if(!q || !abq_lock(vm,q,false,NULL)) return false;
   uint32_t limit=q->count<(uint32_t)max ? q->count : (uint32_t)max,moved=0;
   bool good=true;
   while(moved<limit && q->count) {
     union dvm_value value={.l=abq_items(vm,q)[q->head]},ignored={0};
     uint64_t id=q->ids[q->head];
     if(!am_vcall(vm,ARG(0).l,"add","(Ljava/lang/Object;)Z",&value,1,&ignored)) { good=false; break; }
-    if(q->count && q->ids[q->head]==id) abq_remove_at(vm,self,q,0);
+    if(q->count && q->ids[q->head]==id) abq_remove_at(vm,q,0);
     ++moved;
   }
-  abq_unlock(self,q);
+  abq_unlock(q);
   if(!good) return false;
   RETI((int32_t)moved);
 }
@@ -326,13 +335,13 @@ static bool abq_iterator(struct dvm *vm,dvm_ref self,const union dvm_value *args
 {
   (void)args; (void)nargs;
   struct abq_state *q=abq_of(vm,self);
-  if(!q || !abq_lock(vm,self,q,false,NULL)) return false;
+  if(!q || !abq_lock(vm,q,false,NULL)) return false;
   dvm_ref it=dvm_new_object(vm,dvm_find_class(vm,"java/util/concurrent/ArrayBlockingQueue$Itr"));
   if(it) {
     (void)(dvm_set_field)(vm,it,"owner","Ljava/util/concurrent/ArrayBlockingQueue;",(union dvm_value){.l=self});
     abq_iter_cache(vm,it,q,0);
   }
-  abq_unlock(self,q);
+  abq_unlock(q);
   if(!it) { dvm__throw(vm,"java/lang/OutOfMemoryError","queue iterator"); return false; }
   RETL(it);
 }
@@ -350,17 +359,17 @@ static bool abq_iter_op(struct dvm *vm,dvm_ref self,const union dvm_value *args,
   if(advance && !next.l) { dvm__throw(vm,"java/util/NoSuchElementException","iterator exhausted"); return false; }
   if(!advance && !last.j) { dvm__throw(vm,"java/lang/IllegalStateException","iterator remove without next"); return false; }
   struct abq_state *q=abq_of(vm,owner.l);
-  if(!q || !abq_lock(vm,owner.l,q,false,NULL)) return false;
+  if(!q || !abq_lock(vm,q,false,NULL)) return false;
   if(advance) {
     (void)(dvm_set_field)(vm,self,"lastId","J",id);
     abq_iter_cache(vm,self,q,(uint64_t)id.j);
   } else {
     uint32_t i=abq_after(q,last.ju-1);
     if(i<q->count && q->ids[abq_slot(q,i)]==last.ju)
-      abq_remove_at(vm,owner.l,q,i);
+      abq_remove_at(vm,q,i);
     (void)(dvm_set_field)(vm,self,"lastId","J",(union dvm_value){.j=0});
   }
-  abq_unlock(owner.l,q);
+  abq_unlock(q);
   if(advance) RETL(next.l);
   RETV();
 }
@@ -368,7 +377,7 @@ static bool abq_to_array(struct dvm *vm,dvm_ref self,const union dvm_value *args
 {
   if(nargs && !ARG(0).l) { dvm__throw(vm,"java/lang/NullPointerException","array"); return false; }
   struct abq_state *q=abq_of(vm,self);
-  if(!q || !abq_lock(vm,self,q,false,NULL)) return false;
+  if(!q || !abq_lock(vm,q,false,NULL)) return false;
   struct dvm_object *proto=nargs ? dvm__obj(vm,ARG(0).l) : NULL;
   const char *component=proto ? proto->cls->desc+1 : "Ljava/lang/Object;";
   dvm_ref result=proto && proto->length>=q->count ? ARG(0).l : dvm_new_array(vm,'L',component,q->count);
@@ -383,7 +392,7 @@ static bool abq_to_array(struct dvm *vm,dvm_ref self,const union dvm_value *args
     } else dest[i]=value;
   }
   if(good && dvm_array_length(vm,result)>q->count) dest[q->count]=0;
-  abq_unlock(self,q);
+  abq_unlock(q);
   if(!good) return false;
   RETL(result);
 }

@@ -9,7 +9,9 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
+#include <tuple>
 #include <type_traits>
 #include <vector>
 
@@ -20,6 +22,7 @@
 #include <xbyak/xbyak_util.h>
 
 #include "dynarmic/backend/exception_handler.h"
+#include "dynarmic/backend/x64/patch_table.h"
 #include "dynarmic/backend/x64/reg_alloc.h"
 #include "dynarmic/common/fp/fpcr.h"
 #include "dynarmic/ir/location_descriptor.h"
@@ -77,6 +80,11 @@ inline SharedLabel GenSharedLabel() {
 /// set above the `bits` it carries and the register's upper half is zero.
 bool IsZeroExtendedBelow(const IR::Value& value, size_t bits);
 
+/* Widths and host register indices form a small, bounded key space. */
+constexpr size_t FastmemFallbackSizeIndex(size_t bitsize) {
+    return bitsize == 8 ? 0 : bitsize == 16 ? 1 : bitsize == 32 ? 2 : bitsize == 64 ? 3 : 4;
+}
+
 class EmitX64 {
 public:
     struct BlockDescriptor {
@@ -128,12 +136,7 @@ protected:
     virtual void EmitTerminalImpl(IR::Term::CheckHalt terminal, IR::LocationDescriptor initial_location, bool is_single_step) = 0;
 
     // Patching
-    struct PatchInformation {
-        std::vector<CodePtr> jg;
-        std::vector<CodePtr> jz;
-        std::vector<CodePtr> jmp;
-        std::vector<CodePtr> mov_rcx;
-    };
+    void AddPatchSite(const IR::LocationDescriptor& target_desc, PatchTable::Kind kind);
     void Patch(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr);
     virtual void Unpatch(const IR::LocationDescriptor& target_desc);
     /// The host register (index) that still holds the guest NZCV in x64 format
@@ -143,14 +146,34 @@ protected:
 
     virtual void EmitPatchJg(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr = nullptr) = 0;
     virtual void EmitPatchJz(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr = nullptr) = 0;
-    virtual void EmitPatchJmp(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr = nullptr) = 0;
     virtual void EmitPatchMovRcx(CodePtr target_code_ptr = nullptr) = 0;
 
     // State
     BlockOfCode& code;
     ExceptionHandler exception_handler;
     tsl::robin_map<IR::LocationDescriptor, BlockDescriptor> block_descriptors;
-    tsl::robin_map<IR::LocationDescriptor, PatchInformation> patch_information;
+    PatchTable patch_table;
+
+    // Fastmem information
+    using DoNotFastmemMarker = std::tuple<IR::LocationDescriptor, unsigned>;
+    /// One per emitted guest memory access, keyed by the offset of the host
+    /// instruction that may fault.  All offsets are from the start of the code
+    /// buffer, and the location is split so that nothing here needs padding.
+    struct FastmemPatchInfo {
+        u32 resume;
+        u32 callback;
+        u32 location_lo, location_hi;
+        u32 inst : 31;
+        u32 recompile : 1;
+    };
+    tsl::robin_map<u32, FastmemPatchInfo> fastmem_patch_info;
+    std::set<DoNotFastmemMarker> do_not_fastmem;
+    /// A fault at `location` calls `callback` and resumes at the current position.
+    void AddFastmemPatch(CodePtr location, void (*callback)(), const DoNotFastmemMarker& marker, bool recompile);
+    FakeCall FastmemCallback(u64 rip);
+
+    /// Position in the code buffer, which holds the prelude too.
+    u32 CodeOffset(const void* ptr) const;
 };
 
 }  // namespace Dynarmic::Backend::X64

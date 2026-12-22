@@ -547,6 +547,8 @@ static inline auto luna_file_unlocked(F f, A... a) {
 #endif
 #define LUNARIA_GUEST_SHARED 1
 #include "lib/guest.c"   /* the heap shared with the guest */
+#include "astc_decode.h"
+#include "etc_decode.h"
 
 #ifndef _WIN32
 /* POSIX includes precede the guest's sa_handler macro cleanup below. */
@@ -8421,6 +8423,13 @@ static void inherit_process_identity(ArmThread &child)
       break;
     }
   }
+  /* clone and fork copy the creator's nice value (exec keeps it): a thread
+   * an app lowered keeps every worker it starts at its own weight. */
+  for (const ArmThread &t : g_threads)
+    if (!t.finished && t.id == g_current_tid) {
+      child.nice = t.nice;
+      break;
+    }
 }
 
 static void set_process_comm(ArmThread &thread, const char *path)
@@ -8803,6 +8812,39 @@ static void maps_device_id(const char *host_path, const char *guest_path,
   *min = (unsigned)((info.device & 0xff) | ((info.device >> 12) & 0xffffff00));
 }
 
+/* The device and inode maps shows for a file the process mapped once and for
+ * good: the package's APKs and the runtime images (libc, libart) behind the
+ * host-call pages.  The kernel records them when the mapping is made, so
+ * they are looked up once; a render, which a protector asks for hundreds of
+ * times a second while the heap grows, then costs no stat() for them. */
+static void maps_fixed_id(const char *host_path, const char *guest_path,
+                          unsigned *maj, unsigned *min, unsigned long long *ino)
+{
+  struct Fixed { char *guest; unsigned maj, min; unsigned long long ino; };
+  static pthread_mutex_t mx = PTHREAD_MUTEX_INITIALIZER;
+  static struct Fixed seen[16];
+  static int n;
+  pthread_mutex_lock(&mx);
+  for (int i = 0; i < n; ++i)
+    if (!strcmp(seen[i].guest, guest_path)) {
+      *maj = seen[i].maj;
+      *min = seen[i].min;
+      *ino = seen[i].ino;
+      pthread_mutex_unlock(&mx);
+      return;
+    }
+  pthread_mutex_unlock(&mx);
+  maps_device_id(host_path, guest_path, 0, maj, min, ino);
+  pthread_mutex_lock(&mx);
+  if (n < 16 && (seen[n].guest = strdup(guest_path)) != nullptr) {
+    seen[n].maj = *maj;
+    seen[n].min = *min;
+    seen[n].ino = *ino;
+    ++n;
+  }
+  pthread_mutex_unlock(&mx);
+}
+
 /* What a mapped file looks like in maps: whether it has been unlinked since it was mapped, and
  * its device and inode.  The answer comes from stat() calls through the path confinement, and a
  * render asks it for every loaded region while the file stays what it was, so it is remembered
@@ -9117,7 +9159,7 @@ static const char *synth_guest_maps(void) {
     for (const PackageApkMap &a : package_apk_maps()) {
       unsigned maj, min;
       unsigned long long ino;
-      maps_device_id(a.host.c_str(), a.guest.c_str(), 0, &maj, &min, &ino);
+      maps_fixed_id(a.host.c_str(), a.guest.c_str(), &maj, &min, &ino);
       emit_a64(a.lo, a.hi, "r--p", 0, maj, min, ino, a.guest.c_str());
     }
   }
@@ -9129,7 +9171,7 @@ static const char *synth_guest_maps(void) {
       static const char libc[] = "/apex/com.android.runtime/lib/bionic/libc.so";
       unsigned maj, min;
       unsigned long long ino;
-      maps_device_id(nullptr, libc, 0, &maj, &min, &ino);
+      maps_fixed_id(nullptr, libc, &maj, &min, &ino);
       const uint32_t lo = TRAMP_BASE & ~0xfffu;
       const uint32_t hi = (uint32_t)(((uint64_t)TRAMP_BASE + (uint64_t)SVC_TRAMP_TOTAL * TRAMP_STRIDE + 0xfffu) & ~0xfffull);
       emit_a32(lo, hi, "r-xp", 0, maj, min, ino, libc);
@@ -9141,7 +9183,7 @@ static const char *synth_guest_maps(void) {
     if (const PackageApkMap *a = a32_package_apk()) {
       unsigned maj, min;
       unsigned long long ino;
-      maps_device_id(a->host.c_str(), a->guest.c_str(), 0, &maj, &min, &ino);
+      maps_fixed_id(a->host.c_str(), a->guest.c_str(), &maj, &min, &ino);
       emit_a32((uint32_t)a->lo, (uint32_t)a->hi, "r--p", 0, maj, min, ino, a->guest.c_str());
     }
   }
@@ -9187,7 +9229,7 @@ static const char *synth_guest_maps(void) {
     static const char art[] = "/apex/com.android.art/lib64/libart.so";
     unsigned maj, min;
     unsigned long long ino;
-    maps_device_id(nullptr, art, 0, &maj, &min, &ino);
+    maps_fixed_id(nullptr, art, &maj, &min, &ino);
     emit_a64(a64_guest_va(TRAMP_BASE), a64_guest_va(JNI_TBL_BASE), "r-xp", 0x200000u, maj, min, ino, art);
     emit_a64(a64_guest_va(JNI_TBL_BASE), a64_guest_va(STR_SCRATCH), "r--p", 0x800000u, maj, min, ino, art);
   }
@@ -10744,6 +10786,14 @@ static void thread_name_set(uint32_t tid, const char *nm) {
   g_thread_class[tid].store(cls, std::memory_order_relaxed);
 }
 
+/* True on the host threads the A64 engine pool dispatches slices to.  They run
+ * guest code but never the scheduler itself. */
+static thread_local bool g_a64_is_worker = false;
+/* The host thread that drives the frame pump. It owns the GL context, so it
+ * is the only thread allowed to run a guest thread that has touched GL. "Not
+ * a worker" is not the same test: every dvm bytecode thread also passes it,
+ * and each one that ran a slice would build an engine of its own. */
+static thread_local bool g_a64_is_pump = false;
 /* clone(2) copies the creating thread's comm into the child; bionic only
  * calls prctl(PR_SET_NAME) afterwards, and only when the caller named the
  * thread. A child with no name of its own would therefore show the *process*
@@ -10770,7 +10820,11 @@ static int guest_prctl_name(ArmExecCtx &ctx, int op, GuestVA address)
       if (!(name[i] = *p)) break;
     }
     thread_name_set(g_current_tid, name);
-    luna_os_thread_name(name);
+    /* The host thread carries the name only while it is this guest thread's
+     * alone (a Java thread's own host thread).  An engine runs every guest
+     * thread in turn, and the name of whichever one last asked would stay on
+     * it -- in top, perf and the HUD -- long after that thread moved on. */
+    if (!g_a64_is_worker && !g_a64_is_pump) luna_os_thread_name(name);
   } else {
     void *out = ctx.mem.try_ptr(address, sizeof name);
     if (!out) return -EFAULT;
@@ -11531,6 +11585,22 @@ struct g_wait_poll_vmv { using type = std::deque<uint8_t>; static void init(void
 struct g_in_ready_vmv { using type = std::array<bool, 256>; static void init(void *p) { new (p) type {}; } };
 #define g_in_ready (vmv_get<g_in_ready_vmv, LUNA_VM_ARMX_BASE + 185>())
 [[maybe_unused]] static const int g_in_ready_vmv_made = ((void)vmv_get<g_in_ready_vmv, LUNA_VM_ARMX_BASE + 185>(), 0);   /* same moment the static would have been constructed */
+/* How many guest threads are runnable and waiting for an engine (g_in_ready
+ * set), published where the guest can read it (SCHED_READY_VA, mapped with the
+ * futex table).  sched_yield() in liblunaria_guest.so returns at once when it
+ * reads 0 -- the kernel's answer when nothing else wants the CPU -- and traps
+ * to give the engine up only when somebody is waiting.  ARM lock. */
+struct g_ready_word_vmv { using type = std::atomic<uint32_t> *; static void init(void *p) { new (p) type(nullptr); } };
+#define g_ready_word (vmv_get<g_ready_word_vmv, LUNA_VM_ARMX_BASE + 503>())
+[[maybe_unused]] static const int g_ready_word_vmv_made = ((void)vmv_get<g_ready_word_vmv, LUNA_VM_ARMX_BASE + 503>(), 0);   /* same moment the static would have been constructed */
+static inline void ready_flag(uint32_t tid, bool on) {
+  if (g_in_ready[tid] == on) return;
+  g_in_ready[tid] = on;
+  if (std::atomic<uint32_t> *w = g_ready_word) {
+    if (on) w->fetch_add(1u, std::memory_order_release);
+    else w->fetch_sub(1u, std::memory_order_release);
+  }
+}
 /* How many times the pass has taken each thread out of the ready queue.
  * "Queued and never picked" and "picked and given straight back" are separate
  * faults; the queue flags alone cannot tell them apart.  Reported by the
@@ -11593,7 +11663,7 @@ static inline bool thread_needs_poll(const ArmThread &t)
 static void thread_sched_forget(uint32_t tid)
 {
   if (!tid) return;
-  g_in_ready[tid] = false;
+  ready_flag(tid, false);
   g_in_wait_poll[tid] = false;
   sleep_heap_remove(tid);
 }
@@ -11602,7 +11672,7 @@ static void thread_mark_blocked(uint32_t tid)
 {
   if (!tid || g_in_wait_poll[tid]) return;
   g_in_wait_poll[tid] = true;
-  g_in_ready[tid] = false;
+  ready_flag(tid, false);
   ArmThread *t = thread_slot_by_tid(tid);
   if (!t) return;
   /* Untimed waits are published by their matching wake operation.  Keep
@@ -11679,9 +11749,19 @@ static void state_sampler_start(void) {
           ArmLockGuard g;
           for (auto &t : g_threads) {
             if (t.finished || !t.id) continue;
-            if (!strncmp(want, "tid=", 4) ? t.id != (uint32_t)atoi(want + 4)
-                : luna_streq(want, "frame") ? t.id != g_frame_poster_tid.load(std::memory_order_relaxed)
-                                       : !strstr(thread_name_of(t.id), want)) continue;
+            /* want: alternatives separated by ',' -- "tid=N", "frame" or part of a name. */
+            bool match = false;
+            for (const char *w = want; *w && !match;) {
+              const char *end = strchr(w, ',');
+              const size_t len = end ? (size_t)(end - w) : strlen(w);
+              char one[64];
+              snprintf(one, sizeof one, "%.*s", (int)len, w);
+              match = !strncmp(one, "tid=", 4) ? t.id == (uint32_t)atoi(one + 4)
+                    : luna_streq(one, "frame") ? t.id == g_frame_poster_tid.load(std::memory_order_relaxed)
+                    : strstr(thread_name_of(t.id), one) != nullptr;
+              w += len + (end ? 1 : 0);
+            }
+            if (!match) continue;
             const char *st = t.running ? "on an engine"
               : g_in_ready[t.id] ? "queued for an engine"
               : (t.sleep_until_ns && !t.waiting_futex && !t.waiting_sem) ? "asleep"
@@ -11716,7 +11796,7 @@ static void state_sampler_start(void) {
           for (auto &e : hist) v.push_back({e.second, e.first});
           std::sort(v.begin(), v.end(), std::greater<>());
           fprintf(stderr, "[state-sample] %s, %llu samples in 5 s:", want, (unsigned long long)n);
-          for (size_t i = 0; i < v.size() && i < 8; ++i)
+          for (size_t i = 0; i < v.size() && i < 16; ++i)
             fprintf(stderr, " | %s %.0f%%", v[i].second.c_str(), 100.0 * (double)v[i].first / (double)n);
           fprintf(stderr, "\n");
           hist.clear(); n = 0; last = now;
@@ -11898,7 +11978,7 @@ static void thread_mark_ready_ex(uint32_t tid, bool urgent)
   if (g_in_ready[tid]) return;
   ArmThread *t = thread_slot_by_tid(tid);
   if (!t || t->finished || t->running) return;
-  g_in_ready[tid] = true;
+  ready_flag(tid, true);
   cfs_enqueue(*t);
   if (slice_report_interval() > 0.0)
     g_ready_since_ns[tid].store(host_mono_ns(), std::memory_order_relaxed);
@@ -15863,6 +15943,17 @@ struct GlBindings {
     else if (buffer) vao_element[vao] = buffer;
     else vao_element.erase(vao);
   }
+
+  /* The context's generic buffer bindings, by target: what glMapBufferRange,
+   * glUnmapBuffer and a pixel transfer act on.  ELEMENT_ARRAY_BUFFER is the
+   * bound VAO's, above. */
+  std::map<uint32_t, uint32_t> buffers;
+
+  uint32_t buffer(uint32_t target) const {
+    if (target == 0x8893u) return element();
+    auto it = buffers.find(target);
+    return it == buffers.end() ? 0 : it->second;
+  }
 };
 struct g_gl_bindings_by_ctx_vmv { using type = std::map<uint32_t, GlBindings>; static void init(void *p) { new (p) type(); } };
 #define g_gl_bindings_by_ctx (vmv_get<g_gl_bindings_by_ctx_vmv, LUNA_VM_ARMX_BASE + 263>())
@@ -17576,13 +17667,24 @@ static void drive_ndk_choreographer(ArmExecCtx &ctx) {
 // A64 persistent mappings share driver storage in the guest address space.
 // Other mappings retain a shadow until flush/unmap.
 struct GlMappedBuf {
-  void *host;
+  void *host;             /* nullptr: a write mapping kept in guest memory */
   GuestVA gva;
   uint32_t len, access;
   int shared;
+  uint32_t offset = 0;    /* into the buffer */
 };
 struct g_gl_mapped_vmv { using type = std::map<uint32_t, GlMappedBuf>; static void init(void *p) { new (p) type(); } }; /* keyed by buffer name */
 #define g_gl_mapped (vmv_get<g_gl_mapped_vmv, LUNA_VM_ARMX_BASE + 291>())
+
+/* What a buffer's data store was last specified as, by name: enough to know
+ * whether a map of it is valid without asking the driver. */
+struct GlBufferStore {
+  uint64_t size;
+  uint32_t flags;         /* glBufferStorage's; a BufferData store allows any map */
+  bool immutable;
+};
+struct g_gl_buffer_store_vmv { using type = std::unordered_map<uint32_t, GlBufferStore>; static void init(void *p) { new (p) type(); } };
+#define g_gl_buffer_store (vmv_get<g_gl_buffer_store_vmv, LUNA_VM_ARMX_BASE + 505>())
 [[maybe_unused]] static const int g_gl_mapped_vmv_made = ((void)vmv_get<g_gl_mapped_vmv, LUNA_VM_ARMX_BASE + 291>(), 0);   /* same moment the static would have been constructed */
 
 /* A low host address looks like an image-window offset to the A64 runtime.
@@ -17628,24 +17730,21 @@ static void gl_mapped_release(ArmExecCtx &ctx,GLuint buffer)
   }
   g_gl_mapped.erase(found);
 }
-static thread_local std::map<uint32_t, uint32_t> g_gl_bound_bufs;   /* target -> buffer name */
 /* With a pixel-unpack buffer bound, GL interprets the pointer argument as a
  * byte offset into that buffer.  Translating it as guest memory corrupts or
  * rejects texture uploads (and can leave scene materials black). */
 static const void *gl_unpack_ptr(ArmExecCtx &ctx, GuestVA value) {
-  auto it = g_gl_bound_bufs.find(0x88ECu /* GL_PIXEL_UNPACK_BUFFER */);
-  if (it != g_gl_bound_bufs.end() && it->second) {
+  if (g_gl_bindings.buffer(0x88ECu /* GL_PIXEL_UNPACK_BUFFER */)) {
     return (const void *)(uintptr_t)value;
   }
   return value ? (const void *)ctx.mem.ptr(value) : nullptr;
 }
 static void *gl_pack_ptr(ArmExecCtx &ctx, GuestVA value) {
-  auto it = g_gl_bound_bufs.find(0x88EBu /* GL_PIXEL_PACK_BUFFER */);
-  if (it != g_gl_bound_bufs.end() && it->second) {
+  if (const uint32_t pack = g_gl_bindings.buffer(0x88EBu /* GL_PIXEL_PACK_BUFFER */)) {
     static unsigned reported = 0;
     if (reported++ < 8)
       fprintf(stderr, "[gl] pixel-pack buffer %u offset=0x%llx\n",
-              it->second, (unsigned long long)value);
+              pack, (unsigned long long)value);
     return (void *)(uintptr_t)value;
   }
   return value ? (void *)ctx.mem.ptr(value) : nullptr;
@@ -18303,6 +18402,291 @@ if (!pfn_##name) pfn_##name = (decltype(pfn_##name))eglGetProcAddress(#name); \
   GL_DECL(void,    glDrawElementsBaseVertex, GLenum,GLsizei,GLenum,const void*,GLint)
   GL_DECL(void,    glVertexAttribDivisor,  GLuint,GLuint)
   GL_DECL(GLboolean, glIsQuery,            GLuint)
+
+/* ASTC and ETC2 on a host GPU that cannot sample them.
+ *
+ * An Android GPU samples ASTC and ETC2 as uploaded. Without that hardware
+ * Mesa keeps the texture uncompressed and decodes every upload on the CPU,
+ * inside the call, on the one thread that owns the GL context: a battle's
+ * ASTC streaming held it for 2.6 s of every 5 (857 sub-image uploads at 3 ms
+ * each) and the frame rate fell to 5; one 2048x2048 SRGB8_ALPHA8_ETC2_EAC
+ * upload took 1.2 s and stopped the screen for that long. The texels are the
+ * same when the decode happens here instead (src/astc_decode.h and
+ * src/etc_decode.h match Mesa bit for bit on every LDR ASTC block and every
+ * ETC2/EAC block), and here it can use idle host cores.
+ *
+ * So such a texture is allocated as the uncompressed format Mesa would have
+ * chosen, its uploads are decoded by a small pool of host threads, and the
+ * one query that would show the difference, the level's internal format,
+ * answers with the format the guest asked for. Only on hosts without the
+ * hardware: a GPU that has it keeps the compressed path. */
+
+/* Desktop AMD and NVIDIA parts sample neither; Intel Gen9+ and mobile GPUs
+ * do. Mesa lists both formats either way, so the GPU's name decides. */
+static bool gl_renderer_lacks_mobile_formats(void) {
+  static int lacks = -1;
+  if (lacks < 0) {
+    lacks = 0;
+    if (pfn_glGetString) {
+      const char *r = (const char *)pfn_glGetString(0x1F01 /* GL_RENDERER */);
+      if (r && (strstr(r, "radeonsi") || strstr(r, "AMD") || strstr(r, "Radeon") ||
+                strstr(r, "llvmpipe") || strstr(r, "softpipe") || strstr(r, "zink") ||
+                strstr(r, "NVIDIA") || strstr(r, "nouveau") || strstr(r, "virgl")))
+        lacks = 1;
+    }
+  }
+  return lacks != 0;
+}
+
+static int gl_host_has_astc(void) {
+  static int has = -1;
+  if (has < 0) {
+    typedef const GLubyte *(*pfn_t)(GLenum, GLuint);
+    pfn_t gsi = (pfn_t)eglGetProcAddress("glGetStringi");
+    GLint n = 0;
+    has = 0;
+    if (pfn_glGetIntegerv) pfn_glGetIntegerv(0x821D /* GL_NUM_EXTENSIONS */, &n);
+    for (GLint i = 0; gsi && i < n && !has; ++i) {
+      const char *e = (const char *)gsi(0x1F03 /* GL_EXTENSIONS */, (GLuint)i);
+      if (e && !strcmp(e, "GL_KHR_texture_compression_astc_ldr")) has = 1;
+    }
+    if (has && gl_renderer_lacks_mobile_formats()) has = 0;
+    /* LUNARIA_ASTC_DECODE=1 decodes here whatever the GPU, =0 never does. */
+    if (const char *v = LUNARIA_ENV("LUNARIA_ASTC_DECODE")) has = atoi(v) ? 0 : 1;
+    fprintf(stderr, "[gl] ASTC uploads: %s\n", has ? "passed to the GPU" : "decoded by lunaria");
+  }
+  return has;
+}
+
+/* ETC2/EAC is core in GLES 3.0, so there is no extension to ask about. */
+static int gl_host_has_etc2(void) {
+  static int has = -1;
+  if (has < 0) {
+    has = gl_renderer_lacks_mobile_formats() ? 0 : 1;
+    /* LUNARIA_ETC_DECODE=1 decodes here whatever the GPU, =0 never does. */
+    if (const char *v = LUNARIA_ENV("LUNARIA_ETC_DECODE")) has = atoi(v) ? 0 : 1;
+    fprintf(stderr, "[gl] ETC2 uploads: %s\n", has ? "passed to the GPU" : "decoded by lunaria");
+  }
+  return has;
+}
+
+/* A compressed format this host has decoded here, and what it becomes. */
+struct SoftFormat {
+  int bw, bh, block_bytes, out_bpp;
+  int astc_srgb;          /* ASTC: sRGB; -1: ETC */
+  struct etc_fmt etc;
+  GLenum storage, format, type;
+};
+
+static bool soft_format(GLenum fmt, SoftFormat *f) {
+  int bw, bh, srgb;
+  if (astc_format(fmt, &bw, &bh, &srgb)) {
+    if (gl_host_has_astc()) return false;
+    f->bw = bw; f->bh = bh; f->block_bytes = 16; f->out_bpp = 4; f->astc_srgb = srgb;
+    f->storage = srgb ? 0x8C43u /* SRGB8_ALPHA8 */ : 0x8058u /* RGBA8 */;
+    f->format = 0x1908u /* RGBA */; f->type = 0x1401u /* UNSIGNED_BYTE */;
+    return true;
+  }
+  if (etc_format(fmt, &f->etc)) {
+    if (gl_host_has_etc2()) return false;
+    f->bw = f->bh = 4; f->block_bytes = f->etc.block_bytes; f->out_bpp = f->etc.out_bpp;
+    f->astc_srgb = -1;
+    const bool sgn = f->etc.is_signed;
+    switch (f->etc.kind) {
+    case ETC_R11:
+      f->storage = sgn ? 0x8F98u /* R16_SNORM */ : 0x822Au /* R16 */;
+      f->format = 0x1903u /* RED */;
+      f->type = sgn ? 0x1402u /* SHORT */ : 0x1403u /* UNSIGNED_SHORT */;
+      break;
+    case ETC_RG11:
+      f->storage = sgn ? 0x8F99u /* RG16_SNORM */ : 0x822Cu /* RG16 */;
+      f->format = 0x8227u /* RG */;
+      f->type = sgn ? 0x1402u : 0x1403u;
+      break;
+    default:
+      f->storage = f->etc.srgb ? 0x8C43u : 0x8058u;
+      f->format = 0x1908u; f->type = 0x1401u;
+      break;
+    }
+    return true;
+  }
+  return false;
+}
+
+static void soft_decode_rows(const SoftFormat &f, const uint8_t *src, int w, int h,
+                             uint8_t *dst, int by0, int by1) {
+  if (f.astc_srgb >= 0) astc_decode_rows(src, f.bw, f.bh, w, h, f.astc_srgb, dst, by0, by1);
+  else etc_decode_rows(src, &f.etc, w, h, dst, by0, by1);
+}
+
+/* The decode pool.  Its workers wait for the whole life of the process, so
+ * its locks and conditions are statically initialised pthread objects with
+ * nothing to destroy: a C++ condition variable is destroyed by exit(), and
+ * glibc's pthread_cond_destroy waits for the workers still blocked on it --
+ * forever, which left the emulator hanging after Quit. */
+static pthread_mutex_t g_soft_job_mx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_soft_mx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_soft_go = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t g_soft_done = PTHREAD_COND_INITIALIZER;
+static struct {
+  const SoftFormat *fmt;
+  const uint8_t *src;
+  uint8_t *dst;
+  int w, h, rows, pending, nthreads;
+  std::atomic<int> next;
+  uint64_t gen;
+} g_soft = {nullptr, nullptr, nullptr, 0, 0, 0, 0, -1, {0}, 0};
+
+static void soft_pool_rows(void) {
+  int r;
+  while ((r = g_soft.next.fetch_add(1, std::memory_order_relaxed)) < g_soft.rows)
+    soft_decode_rows(*g_soft.fmt, g_soft.src, g_soft.w, g_soft.h, g_soft.dst, r, r + 1);
+}
+
+static void *soft_pool_worker(void *unused) {
+  (void)unused;
+  uint64_t seen = 0;
+  for (;;) {
+    pthread_mutex_lock(&g_soft_mx);
+    while (g_soft.gen == seen) pthread_cond_wait(&g_soft_go, &g_soft_mx);
+    seen = g_soft.gen;
+    pthread_mutex_unlock(&g_soft_mx);
+    soft_pool_rows();
+    pthread_mutex_lock(&g_soft_mx);
+    if (--g_soft.pending == 0) pthread_cond_signal(&g_soft_done);
+    pthread_mutex_unlock(&g_soft_mx);
+  }
+  return nullptr;
+}
+
+static void soft_pool_init(void) {
+  astc_init();
+  const unsigned hc = std::thread::hardware_concurrency();
+  g_soft.nthreads = 0;
+  const int want = hc >= 8 ? (int)std::min(hc / 3u, 7u) : 0;
+  for (int i = 0; i < want; ++i) {
+    pthread_t t;
+    if (pthread_create(&t, nullptr, soft_pool_worker, nullptr)) break;
+    pthread_detach(t);
+    ++g_soft.nthreads;
+  }
+}
+
+/* A w x h image, layers of blocks one after another, into tightly packed
+ * rows of w * out_bpp bytes. Small images are decoded on the calling thread. */
+static void soft_decode_image(const SoftFormat &f, const uint8_t *s, int w, int h,
+                              int layers, uint8_t *d) {
+  static pthread_once_t once = PTHREAD_ONCE_INIT;
+  const int nby = (h + f.bh - 1) / f.bh, nbx = (w + f.bw - 1) / f.bw;
+  pthread_once(&once, soft_pool_init);
+  pthread_mutex_lock(&g_soft_job_mx);
+  for (int l = 0; l < layers; ++l) {
+    const uint8_t *ls = s + (size_t)l * nbx * nby * f.block_bytes;
+    uint8_t *ld = d + (size_t)l * w * h * f.out_bpp;
+    if (g_soft.nthreads == 0 || nbx * nby < 128) {
+      soft_decode_rows(f, ls, w, h, ld, 0, nby);
+      continue;
+    }
+    pthread_mutex_lock(&g_soft_mx);
+    g_soft.fmt = &f; g_soft.src = ls; g_soft.dst = ld; g_soft.w = w; g_soft.h = h;
+    g_soft.rows = nby;
+    g_soft.next.store(0, std::memory_order_relaxed);
+    g_soft.pending = g_soft.nthreads;
+    ++g_soft.gen;
+    pthread_cond_broadcast(&g_soft_go);
+    pthread_mutex_unlock(&g_soft_mx);
+    soft_pool_rows();
+    pthread_mutex_lock(&g_soft_mx);
+    while (g_soft.pending) pthread_cond_wait(&g_soft_done, &g_soft_mx);
+    pthread_mutex_unlock(&g_soft_mx);
+  }
+  pthread_mutex_unlock(&g_soft_job_mx);
+}
+
+/* tex -> the compressed format the guest allocated it with, for
+ * glGetTexLevelParameteriv. */
+struct g_gl_tex_soft_vmv { using type = std::unordered_map<GLuint, GLenum>; static void init(void *p) { new (p) type(); } };
+#define g_gl_tex_soft (vmv_get<g_gl_tex_soft_vmv, LUNA_VM_ARMX_BASE + 504>())
+
+/* The storage format that stands in for a compressed internal format decoded
+ * here, or the format itself. Also keeps the record of which texture is one. */
+static GLenum gl_soft_storage(GLenum target, GLenum ifmt) {
+  SoftFormat f;
+  const GLuint tex = gl_bound_texture(target >= 0x8515u && target <= 0x851Au
+                                      ? 0x8513u /* a cube map's face */ : target);
+  if (!soft_format(ifmt, &f)) {
+    if (tex) g_gl_tex_soft.erase(tex);
+    return ifmt;
+  }
+  if (tex) g_gl_tex_soft[tex] = ifmt;
+  return f.storage;
+}
+
+/* A compressed (sub-)image upload done as an uncompressed one. image:
+ * allocate the level (TexImage); otherwise update a region of it
+ * (TexSubImage). depth < 0 means a 2D call. Returns false when this is not an
+ * upload to decode, or when its size is wrong: then the driver's own call
+ * makes the GL error. */
+static bool gl_soft_upload(GLenum target, GLint level, bool image, GLint x, GLint y,
+                           GLint z, GLsizei w, GLsizei h, GLsizei depth,
+                           GLenum fmt, GLsizei size, const void *data) {
+  SoftFormat f;
+  if (!soft_format(fmt, &f)) return false;
+  const int layers = depth >= 0 ? depth : 1;
+  if (w < 0 || h < 0) return false;
+  const size_t need = (size_t)((w + f.bw - 1) / f.bw) * ((h + f.bh - 1) / f.bh) * layers *
+                      (size_t)f.block_bytes;
+  if (size < 0 || (size_t)size != need) return false;
+  const GLenum ifmt = image ? gl_soft_storage(target, fmt) : 0;
+  const uint32_t pbo = g_gl_bindings.buffer(0x88ECu);
+  const uint8_t *in = (const uint8_t *)data;
+  static thread_local std::vector<uint8_t> texels;
+  const void *pixels = nullptr;
+  if (pbo && pfn_glMapBufferRange && pfn_glUnmapBuffer && need)
+    in = (const uint8_t *)pfn_glMapBufferRange(0x88ECu, (intptr_t)(uintptr_t)data,
+                                               (intptr_t)need, 0x0001u /* READ */);
+  if (in && need) {
+    texels.resize((size_t)w * h * layers * f.out_bpp);
+    soft_decode_image(f, in, w, h, layers, texels.data());
+    pixels = texels.data();
+  }
+  if (pbo) {
+    if (in && pfn_glUnmapBuffer) pfn_glUnmapBuffer(0x88ECu);
+    if (pfn_glBindBuffer) pfn_glBindBuffer(0x88ECu, 0);
+  }
+  /* The guest's unpack state describes its compressed data, which ignores
+   * it; the decoded rows are tightly packed. */
+  static const GLenum keys[6] = {0x0CF2 /* ROW_LENGTH */, 0x0CF3 /* SKIP_ROWS */,
+                                 0x0CF4 /* SKIP_PIXELS */, 0x0CF5 /* ALIGNMENT */,
+                                 0x806E /* IMAGE_HEIGHT */, 0x806D /* SKIP_IMAGES */};
+  static const GLint plain[6] = {0, 0, 0, 2, 0, 0};
+  GLint saved[6];
+  const int nkeys = depth >= 0 ? 6 : 4;
+  for (int i = 0; i < nkeys; ++i) {
+    saved[i] = plain[i];
+    if (pfn_glGetIntegerv) pfn_glGetIntegerv(keys[i], &saved[i]);
+    if (saved[i] != plain[i] && pfn_glPixelStorei) pfn_glPixelStorei(keys[i], plain[i]);
+  }
+  if (depth >= 0) {
+    typedef void (*im3_t)(GLenum, GLint, GLint, GLsizei, GLsizei, GLsizei, GLint,
+                          GLenum, GLenum, const void *);
+    static im3_t im3 = (im3_t)eglGetProcAddress("glTexImage3D");
+    if (image) {
+      if (im3) im3(target, level, (GLint)ifmt, w, h, depth, 0, f.format, f.type, pixels);
+    } else if (pfn_glTexSubImage3D && pixels) {
+      pfn_glTexSubImage3D(target, level, x, y, z, w, h, depth, f.format, f.type, pixels);
+    }
+  } else if (image) {
+    if (pfn_glTexImage2D)
+      pfn_glTexImage2D(target, level, (GLint)ifmt, w, h, 0, f.format, f.type, pixels);
+  } else if (pfn_glTexSubImage2D && pixels) {
+    pfn_glTexSubImage2D(target, level, x, y, w, h, f.format, f.type, pixels);
+  }
+  for (int i = 0; i < nkeys; ++i)
+    if (saved[i] != plain[i] && pfn_glPixelStorei) pfn_glPixelStorei(keys[i], saved[i]);
+  if (pbo && pfn_glBindBuffer) pfn_glBindBuffer(0x88ECu, pbo);
+  return true;
+}
 
   /* android.opengl.GLESxx.glGetString() is a plain Java static that the platform
    * answers from the calling thread's current context.  Java-side callers (the
@@ -19306,7 +19690,7 @@ static void gl_trace_upload(const char *what, uint32_t tgt, uint32_t lvl,
   static int nt = 0;
   if (nt++ >= 2000) return;
   GLuint bound_tex = gl_bound_texture((GLenum)tgt);
-  const uint32_t pbo = g_gl_bound_bufs[0x88ECu];
+  const uint32_t pbo = g_gl_bindings.buffer(0x88ECu);
   if (bytes > 4096) bytes = 4096;
   void *mapped = nullptr;
   if (pbo && bytes && pfn_glMapBufferRange && pfn_glUnmapBuffer)
@@ -19953,55 +20337,70 @@ static void gl_dump_fb0_ui_draw(GLsizei count) {
     while (pfn_glGetError() != 0) {}
 }
 
-/* Mapping follows the current context's generic binding.  BindBufferBase /
- * BindBufferRange also change it, and element bindings belong to the VAO;
- * a shadow updated only by BindBuffer cannot identify the mapped object.
- * Query on map/flush/unmap, rather than adding driver queries to every bind. */
-static GLuint gl_mapping_buffer(GLenum target) {
-  GLenum pname;
-  switch (target) {
-  case 0x8892u:
-    pname = 0x8894u;
-    break; /* ARRAY_BUFFER */
-  case 0x8893u:
-    pname = 0x8895u;
-    break; /* ELEMENT_ARRAY_BUFFER */
-  case 0x88EBu:
-    pname = 0x88EDu;
-    break; /* PIXEL_PACK_BUFFER */
-  case 0x88ECu:
-    pname = 0x88EFu;
-    break; /* PIXEL_UNPACK_BUFFER */
-  case 0x8A11u:
-    pname = 0x8A28u;
-    break; /* UNIFORM_BUFFER */
-  case 0x8C8Eu:
-    pname = 0x8C8Fu;
-    break; /* TRANSFORM_FEEDBACK_BUFFER */
-  case 0x8F36u:
-    pname = 0x8F36u;
-    break; /* COPY_READ_BUFFER */
-  case 0x8F37u:
-    pname = 0x8F37u;
-    break; /* COPY_WRITE_BUFFER */
-  case 0x90D2u:
-    pname = 0x90D3u;
-    break; /* SHADER_STORAGE_BUFFER */
-  case 0x92C0u:
-    pname = 0x92C1u;
-    break; /* ATOMIC_COUNTER_BUFFER */
-  case 0x8F3Fu:
-    pname = 0x8F43u;
-    break; /* DRAW_INDIRECT_BUFFER */
-  case 0x90EEu:
-    pname = 0x90EFu;
-    break; /* DISPATCH_INDIRECT_BUFFER */
-  default:
-    return 0;
+/* Whether glBindBufferBase/Range succeeds, and with it also binds `buffer`
+ * to the generic `target`: the errors that leave every binding as it was
+ * (ES 3.1, 6.1.1).  The limits are the driver's, read once. */
+static bool gl_indexed_bind_valid(GLenum target, GLuint index, GLuint buffer, bool range,
+                                  int64_t offset, int64_t size) {
+  static GLint limits[4][2] = {{-1, 0}};
+  static const GLenum max_pname[4] = {0x8A2Fu /* MAX_UNIFORM_BUFFER_BINDINGS */,
+                                      0x8C8Bu /* MAX_TRANSFORM_FEEDBACK_SEPARATE_ATTRIBS */,
+                                      0x90DDu /* MAX_SHADER_STORAGE_BUFFER_BINDINGS */,
+                                      0x92DCu /* MAX_ATOMIC_COUNTER_BUFFER_BINDINGS */};
+  static const GLenum align_pname[4] = {0x8A34u /* UNIFORM_BUFFER_OFFSET_ALIGNMENT */, 0,
+                                        0x90DFu /* SHADER_STORAGE_BUFFER_OFFSET_ALIGNMENT */, 0};
+  if (limits[0][0] < 0) {
+    /* Errors the guest has not read yet stay its own; the ones these
+     * queries raise on a 3.0 context (no SSBO or atomic limits) are ours. */
+    if (pfn_glGetError)
+      for (GLenum e; (e = pfn_glGetError()) != 0;) guest_gl_set_error(e);
+    for (int i = 0; i < 4; ++i) {
+      limits[i][0] = 0;
+      limits[i][1] = 4;
+      if (!pfn_glGetIntegerv) continue;
+      pfn_glGetIntegerv(max_pname[i], &limits[i][0]);
+      if (align_pname[i]) pfn_glGetIntegerv(align_pname[i], &limits[i][1]);
+      if (limits[i][1] <= 0) limits[i][1] = 1;
+    }
+    if (pfn_glGetError)
+      while (pfn_glGetError() != 0) {}
   }
-  GLint buffer = 0;
-  if (pfn_glGetIntegerv) pfn_glGetIntegerv(pname, &buffer);
-  return (GLuint)buffer;
+  int kind;
+  switch (target) {
+  case 0x8A11u: kind = 0; break; /* UNIFORM_BUFFER */
+  case 0x8C8Eu: kind = 1; break; /* TRANSFORM_FEEDBACK_BUFFER */
+  case 0x90D2u: kind = 2; break; /* SHADER_STORAGE_BUFFER */
+  case 0x92C0u: kind = 3; break; /* ATOMIC_COUNTER_BUFFER */
+  default: return false;
+  }
+  if (index >= (GLuint)limits[kind][0]) return false;
+  if (!range || !buffer) return true;
+  if (size <= 0 || offset < 0) return false;
+  if (offset % limits[kind][1]) return false;
+  if (kind == 1 && size % 4) return false;
+  return true;
+}
+
+/* The buffer a map, flush or unmap of `target` acts on: the current
+ * context's binding, which BindBuffer, BindBufferBase/Range, BindVertexArray
+ * (the element binding) and DeleteBuffers keep.  Asking the driver instead
+ * is a glGetIntegerv, which waits for its command thread to drain. */
+static GLuint gl_mapping_buffer(GLenum target) {
+  return g_gl_bindings.buffer(target);
+}
+
+/* The map state glGetBufferParameter reports for a mapping kept in guest
+ * memory, which the driver does not know about.  False: ask the driver. */
+static bool gl_buffer_map_state(GLenum target, GLenum pname, int64_t *v) {
+  auto it = g_gl_mapped.find(gl_mapping_buffer(target));
+  if (it == g_gl_mapped.end() || it->second.host) return false;
+  switch (pname) {
+  case 0x88BCu: *v = 1; return true;                        /* BUFFER_MAPPED */
+  case 0x911Fu: *v = it->second.access; return true;        /* BUFFER_ACCESS_FLAGS */
+  case 0x9120u: *v = it->second.len; return true;           /* BUFFER_MAP_LENGTH */
+  case 0x9121u: *v = it->second.offset; return true;        /* BUFFER_MAP_OFFSET */
+  default: return false;
+  }
 }
 
 struct g_dbg_vid_started_vmv { using type = bool; static void init(void *p) { new (p) type(); } };
@@ -23384,7 +23783,7 @@ static void a64_invalidate_engines(GuestVA va, size_t len);
 static void a64_invalidate_main_jit(ArmExecCtx &ctx, GuestVA va, size_t len);
 static uint64_t env_ticks(const char *name, uint64_t def);
 static void maybe_schedule_on_wait();
-static void request_cooperative_yield(bool counted = true);
+static void request_cooperative_yield(void);
 /* a64par::self_sched_enabled(), forward-declared for the yield path above it. */
 static bool a64par_self_sched_enabled(void);
 /* Re-entrance guard for schedule_threads(), which is a property of the host
@@ -23399,9 +23798,6 @@ static thread_local bool g_scheduling = false;
 struct g_pass_active_vmv { using type = std::atomic<bool>; static void init(void *p) { new (p) type {false}; } };
 #define g_pass_active (vmv_get<g_pass_active_vmv, LUNA_VM_ARMX_BASE + 352>())
 [[maybe_unused]] static const int g_pass_active_vmv_made = ((void)vmv_get<g_pass_active_vmv, LUNA_VM_ARMX_BASE + 352>(), 0);   /* same moment the static would have been constructed */
-/* True on the host threads the A64 engine pool dispatches slices to.  They run
- * guest code but never the scheduler itself. */
-static thread_local bool g_a64_is_worker = false;
 
 /* While a worker is parked in Java, let the pump run the guest producer
  * using the same dispatch path as a blocked native callback. */
@@ -23411,11 +23807,6 @@ extern "C" void arm_exec_worker_wait(int entering)
   if (entering) __atomic_add_fetch(&g_callback_waiters, 1u, __ATOMIC_RELEASE);
   else __atomic_sub_fetch(&g_callback_waiters, 1u, __ATOMIC_RELEASE);
 }
-/* The host thread that drives the frame pump. It owns the GL context, so it
- * is the only thread allowed to run a guest thread that has touched GL. "Not
- * a worker" is not the same test: every dvm bytecode thread also passes it,
- * and each one that ran a slice would build an engine of its own. */
-static thread_local bool g_a64_is_pump = false;
 /* Set once the frame pump's host thread exists.  Before that, GL-owning
  * guest threads have nowhere to be handed to. */
 struct g_a64_pump_started_vmv { using type = std::atomic<bool>; static void init(void *p) { new (p) type {false}; } };
@@ -23644,23 +24035,13 @@ static bool aes256_ecb_decrypt(const uint8_t key[32], uint8_t *data, uint32_t n)
   return ok;
 }
 
-static void request_cooperative_yield(bool counted) {
-  /* Only when the engines schedule themselves.  In the barriered mode the
-   * frame pump is waiting for this slice to come back before it starts the
-   * next pass, so a worker that never gives it up holds the whole frame:
-   * with the pump joining on a 16 ms timeout every pass, that is two frames
-   * a second. */
-  if (g_a64_is_worker && a64par_self_sched_enabled()) {
-    sched_yield();
-    return;
-  }
-  /* `counted`: the call is one of a spin's many yields, and only every 32nd gives the slice up.  The
-   * guest's own sched_yield (liblunaria_guest.so) already does that counting and traps only for the
-   * 32nd, so what reaches here from it is the one that counts. */
-  static thread_local uint32_t streak = 0;
-  if (counted && ++streak < 32u)
-    return;
-  streak = 0;
+/* sched_yield() as the kernel answers it: with nothing else waiting for a CPU
+ * it returns at once; otherwise the caller's turn ends and the waiting thread
+ * runs.  The count of threads waiting for an engine is g_ready_word (see
+ * ready_flag), the same word liblunaria_guest.so's sched_yield reads. */
+static void request_cooperative_yield(void) {
+  if (std::atomic<uint32_t> *w = g_ready_word)
+    if (w->load(std::memory_order_acquire) == 0u) return;
   if (g_current_tid != 0)
     g_yield_requested = true;
   else
@@ -23918,7 +24299,7 @@ static void arsc_load_framework(struct arsc_source **tail)
   if(snprintf(path,sizeof path,"%s/resources.arsc",g_framework_res_root)>=(int)sizeof path) return;
   FILE *file=luna_file_fopen(path,"rb");
   if(!file) {
-    fprintf(stderr,"[framework] resources unavailable: %s (scripts/install-framework.py installs SDK Platform 31)\n",path);
+    fprintf(stderr,"[framework] resources unavailable: %s (scripts/install-framework.sh installs SDK Platform 31)\n",path);
     return;
   }
   long length=0;
@@ -26201,11 +26582,98 @@ static bool apk_concat_splits_to_cache(const std::string &base_inner,
   return false;
 }
 
+/* The package does not change while the app runs, so a name it does not
+ * hold is looked for once (g_apk_memo).  Unity probes every asset of bin/Data for .resS,
+ * .resG and .splitN companions, thousands of stat() calls during a scene
+ * load, and each miss otherwise walks three prefixes on disk and in the zip
+ * index twice over. */
+/* What is known about one package name: where it is (which prefix holds
+ * it, or nowhere) and whether it is absent as a file or as a directory.
+ * Open addressing on a 64-bit FNV-1a hash of the name; the name itself is
+ * kept and compared, so two names with one hash never answer for each other.
+ * A lookup allocates nothing. */
+enum { APK_MEMO_WHERE = 1, APK_MEMO_NO_FILE = 2, APK_MEMO_NO_DIR = 4 };
+struct apk_memo_slot {
+  uint64_t hash;          /* 0: empty */
+  char *name;
+  uint8_t flags;
+  int8_t where;           /* the prefix that holds it, -1 none (APK_MEMO_WHERE) */
+};
+static struct {
+  std::mutex mx;
+  struct apk_memo_slot *slot;
+  size_t cap, used;
+} g_apk_memo;
+
+static uint64_t apk_name_hash(const char *name) {
+  uint64_t h = 1469598103934665603ull;
+  for (const unsigned char *p = (const unsigned char *)name; *p; ++p)
+    h = (h ^ *p) * 1099511628211ull;
+  return h ? h : 1;
+}
+
+/* The slot of `name`, or the empty one it would go in.  Lock held. */
+static struct apk_memo_slot *apk_memo_probe(struct apk_memo_slot *slot, size_t cap,
+                                            uint64_t hash, const char *name) {
+  for (size_t i = (size_t)hash & (cap - 1);; i = (i + 1) & (cap - 1))
+    if (!slot[i].hash || (slot[i].hash == hash && !strcmp(slot[i].name, name)))
+      return &slot[i];
+}
+
+static void apk_memo_get(const char *name, uint8_t *flags, int8_t *where) {
+  const uint64_t hash = apk_name_hash(name);
+  std::lock_guard<std::mutex> lock(g_apk_memo.mx);
+  *flags = 0;
+  *where = -1;
+  if (!g_apk_memo.cap) return;
+  const struct apk_memo_slot *e = apk_memo_probe(g_apk_memo.slot, g_apk_memo.cap, hash, name);
+  if (e->hash) {
+    *flags = e->flags;
+    *where = e->where;
+  }
+}
+
+static void apk_memo_add(const char *name, uint8_t flags, int8_t where) {
+  const uint64_t hash = apk_name_hash(name);
+  std::lock_guard<std::mutex> lock(g_apk_memo.mx);
+  if (2 * (g_apk_memo.used + 1) > g_apk_memo.cap) {   /* keep it at most half full */
+    const size_t cap = g_apk_memo.cap ? 2 * g_apk_memo.cap : 1024;
+    struct apk_memo_slot *slot = (struct apk_memo_slot *)calloc(cap, sizeof *slot);
+    if (!slot) return;
+    for (size_t i = 0; i < g_apk_memo.cap; ++i)
+      if (g_apk_memo.slot[i].hash)
+        *apk_memo_probe(slot, cap, g_apk_memo.slot[i].hash, g_apk_memo.slot[i].name) = g_apk_memo.slot[i];
+    free(g_apk_memo.slot);
+    g_apk_memo.slot = slot;
+    g_apk_memo.cap = cap;
+  }
+  struct apk_memo_slot *e = apk_memo_probe(g_apk_memo.slot, g_apk_memo.cap, hash, name);
+  if (!e->hash) {
+    char *copy = strdup(name);
+    if (!copy) return;
+    e->hash = hash;
+    e->name = copy;
+    e->flags = 0;
+    e->where = -1;
+    ++g_apk_memo.used;
+  }
+  e->flags |= flags;
+  if (flags & APK_MEMO_WHERE) e->where = where;
+}
+
+static bool apk_known_absent(uint8_t flag, const char *inner) {
+  uint8_t flags;
+  int8_t where;
+  apk_memo_get(inner, &flags, &where);
+  return (flags & flag) != 0;
+}
+
 // Materialize guest "<apk>/assets/..." paths from the APK zip into host cache
 static bool apk_extract_to_cache(const char *path, char *out, size_t outsz) {
   if (!path) return false;
   const char *inner = nullptr;
   if (!apk_path_inner(path, &inner) || !asset_bridge::apk_open()) return false;
+  if (apk_known_absent(APK_MEMO_NO_FILE, inner)) return false;
   // Standard APK path first, then App Bundle split prefixes
   static const char *cache_prefixes[] = {
     "", "base/", "UnityDataAssetPack/", nullptr
@@ -26234,8 +26702,11 @@ static bool apk_extract_to_cache(const char *path, char *out, size_t outsz) {
       break;
     }
   }
-  if (!found)
-    return apk_concat_splits_to_cache(inner, out, outsz);
+  if (!found) {
+    if (apk_concat_splits_to_cache(inner, out, outsz)) return true;
+    apk_memo_add(inner, APK_MEMO_NO_FILE, -1);
+    return false;
+  }
   inner = inner_str.c_str();
   static const char cache_root[] = "/tmp/lunaria-apk-cache";
   if ((size_t)snprintf(out, outsz, "%s/%s", cache_root, inner) >= outsz)
@@ -26268,9 +26739,11 @@ static bool apk_extract_to_cache(const char *path, char *out, size_t outsz) {
 static bool apk_path_is_dir(const char *path) {
   const char *inner = nullptr;
   if (!apk_path_inner(path, &inner)) return false;
+  if (apk_known_absent(APK_MEMO_NO_DIR, inner)) return false;
   static const char *prefixes[] = { "", "base/", "UnityDataAssetPack/", nullptr };
   for (int pi = 0; prefixes[pi]; pi++)
     if (asset_bridge::apk_is_dir(std::string(prefixes[pi]) + inner)) return true;
+  if (asset_bridge::apk_open()) apk_memo_add(inner, APK_MEMO_NO_DIR, -1);
   return false;
 }
 
@@ -26312,23 +26785,34 @@ static int apk_path_locate(const char *path, char *buf, size_t bufsz,
   if (!apk_path_inner(path, &inner) || !inner || !*inner ||
       !asset_bridge::apk_open()) return 0;
   static const char *prefixes[] = { "", "base/", "UnityDataAssetPack/", nullptr };
-  for (int pi = 0; prefixes[pi]; ++pi) {
-    std::string full = std::string(prefixes[pi]) + inner;
-    if (!asset_bridge::g_apk_dir.empty()) {
-      std::string fp = asset_bridge::g_apk_dir + "/" + full;
-      struct stat sb;
-      if (luna_file_stat_follow(fp.c_str(), &sb) == 0) {
-        if ((size_t)snprintf(buf, bufsz, "%s", fp.c_str()) >= bufsz)
-          return 0;
-        if (host) *host = buf;
-        return 1;
+  /* The package does not change while the app runs: where a name is (which
+   * prefix holds it, or none) is found once.  The namespace walk asks this
+   * for every component of every package path, three stat()s a time. */
+  uint8_t flags;
+  int8_t where;
+  apk_memo_get(inner, &flags, &where);
+  int found = where;
+  if (!(flags & APK_MEMO_WHERE)) {
+    for (int pi = 0; prefixes[pi] && found < 0; ++pi) {
+      std::string full = std::string(prefixes[pi]) + inner;
+      if (!asset_bridge::g_apk_dir.empty()) {
+        std::string fp = asset_bridge::g_apk_dir + "/" + full;
+        struct stat sb;
+        if (luna_file_stat_follow(fp.c_str(), &sb) == 0) found = pi;
+      } else if (asset_bridge::apk_has_entry(full) || asset_bridge::apk_is_dir(full)) {
+        found = pi;
       }
-      continue;
     }
-    if (asset_bridge::apk_has_entry(full) || asset_bridge::apk_is_dir(full))
-      return 1;
+    apk_memo_add(inner, APK_MEMO_WHERE, (int8_t)found);
   }
-  return 0;
+  if (found < 0) return 0;
+  if (!asset_bridge::g_apk_dir.empty()) {
+    if ((size_t)snprintf(buf, bufsz, "%s/%s%s", asset_bridge::g_apk_dir.c_str(),
+                         prefixes[found], inner) >= bufsz)
+      return 0;
+    if (host) *host = buf;
+  }
+  return 1;
 }
 
 // Android filesystem prefixes that exist on every device but not on the host — remapped into a writable sandbox.
@@ -27024,33 +27508,41 @@ extern "C" void arm_exec_note_destructive(const char *what, const char *host_pat
  * by spelling.  Returns nullptr when the file is none of these. */
 static const char *unmap_guest_package_file(const char *path,char *buf,size_t capacity)
 {
+  /* The staged package files and the device names they stand for, by
+   * identity.  They are staged before the app starts and do not move, so
+   * they are looked up once: this runs for every component of every path a
+   * /proc/self/task listing touches, and stat()ing each package file there
+   * was most of the cost of the listing. */
+  struct PackageFile { dev_t dev; ino_t ino; std::string guest; };
+  static std::once_flag once;
+  static std::vector<PackageFile> files;
+  std::call_once(once,[] {
+    auto add=[](const char *host,std::string guest) {
+      struct stat o;
+      if (host && *host && !stat(host,&o)) files.push_back({o.st_dev,o.st_ino,std::move(guest)});
+    };
+    add(LUNARIA_ENV("ANDROID_APK_FILE"),std::string(lunaria_android_apk_dir())+"/base.apk");
+    /* ANDROID_SPLIT_APKS is "<name>|<host path>;..." (see map_guest_path). */
+    const char *list=LUNARIA_ENV("ANDROID_SPLIT_APKS");
+    for (const char *e=list; e && *e; ) {
+      const char *bar=strchr(e,'|');
+      const char *sep=strchr(e,';');
+      if (!sep) sep=e+strlen(e);
+      if (bar && bar<sep) {
+        const std::string host(bar+1,(size_t)(sep-(bar+1)));
+        add(host.c_str(),std::string(lunaria_android_apk_dir())+"/split_"+std::string(e,(size_t)(bar-e))+".apk");
+      }
+      e=(*sep==';') ? sep+1 : sep;
+    }
+  });
   struct stat st;
   if (stat(path,&st)) return nullptr;
-  auto same=[&st](const char *other) {
-    struct stat o;
-    return other && *other && !stat(other,&o) && o.st_dev==st.st_dev && o.st_ino==st.st_ino;
-  };
   int n=-1;
-  if (same(LUNARIA_ENV("ANDROID_APK_FILE")))
-    n=snprintf(buf,capacity,"%s/base.apk",lunaria_android_apk_dir());
-  /* ANDROID_SPLIT_APKS is "<name>|<host path>;..." (see map_guest_path). */
-  const char *list=LUNARIA_ENV("ANDROID_SPLIT_APKS");
-  for (const char *e=list; n<0 && e && *e; ) {
-    const char *bar=strchr(e,'|');
-    const char *sep=strchr(e,';');
-    if (!sep) sep=e+strlen(e);
-    if (bar && bar<sep) {
-      char host[PATH_MAX];
-      const size_t plen=(size_t)(sep-(bar+1));
-      if (plen<sizeof host) {
-        memcpy(host,bar+1,plen);
-        host[plen]='\0';
-        if (same(host))
-          n=snprintf(buf,capacity,"%s/split_%.*s.apk",lunaria_android_apk_dir(),(int)(bar-e),e);
-      }
+  for (const PackageFile &f : files)
+    if (f.dev==st.st_dev && f.ino==st.st_ino) {
+      n=snprintf(buf,capacity,"%s",f.guest.c_str());
+      break;
     }
-    e=(*sep==';') ? sep+1 : sep;
-  }
   const char *libdir=LUNARIA_ENV("ANDROID_NATIVE_LIB_DIR");
   if (n<0 && libdir && *libdir) {
     char canonical[PATH_MAX];
@@ -37904,18 +38396,6 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
     arm_lock_tag(ARM_LOCK_TAG_RAW(nr));
     if (nr < RAW_NR_MAX)
       g_raw_calls_by_nr[nr].fetch_add(1, std::memory_order_relaxed);
-    /* LUNARIA_TRACE_SYSCALL_NR=1: the raw numbers too, every 50000 calls. */
-    if (LUNARIA_ENV("LUNARIA_TRACE_SYSCALL_NR")) {
-      static std::atomic<uint32_t> seen[512], total{0};
-      seen[nr & 511u].fetch_add(1, std::memory_order_relaxed);
-      if (total.fetch_add(1, std::memory_order_relaxed) % 50000u == 49999u) {
-        fprintf(stderr, "[raw-nr]");
-        for (unsigned i = 0; i < 512; ++i)
-          if (uint32_t c = seen[i].exchange(0, std::memory_order_relaxed))
-            if (c >= 500) fprintf(stderr, " %u:%u", i, c);
-        fprintf(stderr, "\n");
-      }
-    }
     if (nr == (ctx.is_arm64 ? 160u : 122u)) {
       int error = guest_uname(&ctx, argp(0));
       ret64(error ? (uint64_t)guest_syscall_errno(error) : 0);
@@ -40172,7 +40652,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
        * only place a sleep is seen — it has to actually sleep, not just
        * give the slice up (see guest_sleep_ns). */
       if (nr == 158) {
-        request_cooperative_yield(false);
+        request_cooperative_yield();
       } else {
         /* A signal cuts a sleep short and the remainder goes back
          * through `rem`; record where, and that this caller reads the
@@ -46860,10 +47340,19 @@ aaudio_write_retry:
       g_gl_bound_elem_buf = r1;
       g_gl_bindings.bind_element(r1);
     }
-    g_gl_bound_bufs[r0] = r1;   /* all targets, for MapBufferRange keys */
+    if (r0 != 0x8893u) g_gl_bindings.buffers[(uint32_t)r0] = (uint32_t)r1;
     if (pfn_glBindBuffer) pfn_glBindBuffer((GLenum)r0,(GLuint)r1);
     break;
   case SVC_GL_BufferData:
+    if (const uint32_t buf = gl_mapping_buffer((GLenum)r0)) {
+      /* A new data store: a mapping of the old one is gone with it, and an
+       * immutable one cannot be respecified (INVALID_OPERATION). */
+      auto known = g_gl_buffer_store.find(buf);
+      if ((known == g_gl_buffer_store.end() || !known->second.immutable) && (int64_t)r1 >= 0) {
+        gl_mapped_release(ctx, buf);
+        g_gl_buffer_store[buf] = {(uint64_t)r1, 0, false};
+      }
+    }
     if (pfn_glBufferData) {
       const void *data = ARM_CPTR(r2);
       ArmLockDropped gl_unlocked;
@@ -46886,11 +47375,15 @@ aaudio_write_retry:
       for (uint32_t i = 0; i < r0; ++i) {
         uint32_t b = ctx.mem.read32(r1 + i*4);
         gl_mapped_release(ctx,b);
+        g_gl_buffer_store.erase(b);
         if (b == g_gl_bound_array_buf) g_gl_bound_array_buf = 0;
         if (b && b == g_gl_bound_elem_buf) {
           g_gl_bound_elem_buf = 0;
           g_gl_bindings.bind_element(0);
         }
+        if (b)
+          for (auto &bound : g_gl_bindings.buffers)
+            if (bound.second == b) bound.second = 0;
       }
       g_gl_bindings.array = g_gl_bound_array_buf;
     }
@@ -46979,6 +47472,7 @@ aaudio_write_retry:
         g_gl_media_owned_tex.erase(guest);
         g_gl_media_rejected_tex.erase(guest);
         g_gl_tex_size.erase(guest);
+        g_gl_tex_soft.erase(guest);
         auto external = g_gl_external_backing.find(guest);
         if (external != g_gl_external_backing.end()) {
           GLuint backing = external->second;
@@ -47020,7 +47514,7 @@ aaudio_write_retry:
     static auto f = (void (*)(GLenum, GLenum, int64_t *))host_gl_proc({ "glGetBufferParameteri64v" });
     const GuestVA p = argp_n(2);
     int64_t v = 0;
-    if (f) f((GLenum)r0, (GLenum)r1, &v);
+    if (!gl_buffer_map_state((GLenum)r0, (GLenum)r1, &v) && f) f((GLenum)r0, (GLenum)r1, &v);
     if (p) ctx.mem.write64(p, (uint64_t)v);
     break;
   }
@@ -47227,7 +47721,9 @@ aaudio_write_retry:
     static auto f = (void (*)(GLenum, GLenum, GLint *))host_gl_proc({ "glGetBufferParameteriv" });
     const GuestVA p = argp_n(2);
     GLint v = 0;
-    if (f) f((GLenum)r0, (GLenum)r1, &v);
+    int64_t state;
+    if (gl_buffer_map_state((GLenum)r0, (GLenum)r1, &state)) v = (GLint)state;
+    else if (f) f((GLenum)r0, (GLenum)r1, &v);
     if (p) ctx.mem.write32(p, (uint32_t)v);
     break;
   }
@@ -47338,6 +47834,10 @@ aaudio_write_retry:
       gl_trace_upload("CompressedImage", r0, r1, (int)r3, (int)h, 0, 0, r2,
                       0, data, (size_t)(sz > 0 ? sz : 0));
       ArmLockDropped unlocked; /* see the sub-image case */
+      if (brd == 0 && gl_soft_upload((GLenum)r0, (GLint)r1, true, 0, 0, 0, (GLsizei)r3,
+                                     h, -1, (GLenum)r2, sz, data))
+        break;
+      gl_soft_storage((GLenum)r0, (GLenum)r2);
       pfn_glCompressedTexImage2D((GLenum)r0,(GLint)r1,(GLenum)r2,(GLsizei)r3,h,brd,sz,data);
     }
     break;
@@ -47374,6 +47874,9 @@ aaudio_write_retry:
        * sleeper, so guest sleeps overshot by as much as 38 ms against a 37.9 ms
        * worst-case lock wait. Those are the same milliseconds. */
       ArmLockDropped unlocked;
+      if (gl_soft_upload((GLenum)r0, (GLint)r1, false, (GLint)r2, (GLint)r3, 0, w, h, -1,
+                         fmt, sz, data))
+        break;
       pfn_glCompressedTexSubImage2D((GLenum)r0,(GLint)r1,(GLint)r2,(GLint)r3,w,h,fmt,sz,data);
     }
     break;
@@ -55900,6 +56403,8 @@ fputws_done:
     if (pfn_glBindSampler) pfn_glBindSampler((GLuint)r0,(GLuint)r1);
     break;
   case SVC_GL3_BindBufferBase:
+    if (gl_indexed_bind_valid((GLenum)r0, (GLuint)r1, (GLuint)r2, false, 0, 0))
+      g_gl_bindings.buffers[(uint32_t)r0] = (uint32_t)r2;
     if (pfn_glBindBufferBase)
       pfn_glBindBufferBase((GLenum)r0,(GLuint)r1,(GLuint)r2);
     break;
@@ -55908,6 +56413,9 @@ fputws_done:
     uint32_t off = r3;
     uint32_t sz  = ctx.is_arm64 ? regs[4]
                    : ctx.mem.read32(regs[13]);
+    if (gl_indexed_bind_valid((GLenum)r0, (GLuint)r1, (GLuint)r2, true,
+                              (int64_t)(int32_t)off, (int64_t)(int32_t)sz))
+      g_gl_bindings.buffers[(uint32_t)r0] = (uint32_t)r2;
     if (pfn_glBindBufferRange)
       pfn_glBindBufferRange((GLenum)r0,(GLuint)r1,(GLuint)r2,
                             (intptr_t)off,(intptr_t)sz);
@@ -55917,6 +56425,31 @@ fputws_done:
     // Ordinary mappings use a guest copy and commit it on flush or unmap.
     uint32_t off = r1, len = r2, access = r3;
     uint32_t buf = gl_mapping_buffer((GLenum)r0);
+    /* A valid write-only mapping that is not persistent never needs the
+     * driver's pointer: what the guest writes reaches the buffer at the
+     * flush or the unmap, as glBufferSubData of those bytes.  The driver's
+     * map waits for its command thread to drain (tens of microseconds, a
+     * few thousand times a second in a battle); BufferSubData is queued.
+     * Anything else -- a read, a persistent mapping, or a call that is an
+     * error -- goes to the driver, which answers it. */
+    {
+      const auto store = buf ? g_gl_buffer_store.find(buf) : g_gl_buffer_store.end();
+      const bool plain_write = (access & 0x0002u) && !(access & ~0x003Eu) &&
+                               !((ctx.is_arm64 ? (uint64_t)regs[1] : off) >> 31) &&
+                               !((ctx.is_arm64 ? (uint64_t)regs[2] : len) >> 31);
+      if (plain_write && len && store != g_gl_buffer_store.end() &&
+          (uint64_t)off + len <= store->second.size &&
+          (!store->second.immutable || (store->second.flags & 0x0002u)) &&
+          !g_gl_mapped.count(buf)) {
+        const uint32_t gva = arm_malloc(ctx, len);
+        if (gva) {
+          g_gl_mapped[buf] = {nullptr, gva, len, access, 0, off};
+          if (ctx.is_arm64) retptr(gva);
+          else ret32(gva);
+          break;
+        }
+      }
+    }
     void *host = nullptr;
     if (pfn_glMapBufferRange) {
       ArmLockDropped gl_unlocked;
@@ -56044,6 +56577,19 @@ fputws_done:
   case SVC_GL_UnmapBufferOES:
   case SVC_GL3_UnmapBuffer: {
     auto it = g_gl_mapped.find(gl_mapping_buffer((GLenum)r0));
+    if (it != g_gl_mapped.end() && !it->second.host) {
+      /* A mapping kept in guest memory (MapBufferRange): without
+       * FLUSH_EXPLICIT the whole range is what was written. */
+      const GlMappedBuf m = it->second;
+      if (!(m.access & 0x0010u) && pfn_glBufferSubData) {
+        const void *data = ctx.mem.ptr(m.gva);
+        ArmLockDropped gl_unlocked;
+        pfn_glBufferSubData((GLenum)r0, (GLintptr)m.offset, (GLsizeiptr)m.len, data);
+      }
+      gl_mapped_release(ctx, it->first);
+      ret32(1u);
+      break;
+    }
     if (it != g_gl_mapped.end()) {
       auto &m = it->second;
       // GL_MAP_WRITE_BIT without GL_MAP_FLUSH_EXPLICIT_BIT
@@ -56066,6 +56612,22 @@ fputws_done:
   }
   case SVC_GL3_FlushMappedBufferRange: {
     auto it = g_gl_mapped.find(gl_mapping_buffer((GLenum)r0));
+    if (it != g_gl_mapped.end() && !it->second.host) {
+      const GlMappedBuf &m = it->second;
+      const uint64_t off = ctx.is_arm64 ? (uint64_t)regs[1] : r1;
+      const uint64_t len = ctx.is_arm64 ? (uint64_t)regs[2] : r2;
+      if (!(m.access & 0x0010u))
+        guest_gl_set_error(0x0502u /* INVALID_OPERATION: not FLUSH_EXPLICIT */);
+      else if ((int64_t)off < 0 || (int64_t)len < 0 || off > m.len || len > m.len - off)
+        guest_gl_set_error(0x0501u /* INVALID_VALUE */);
+      else if (len && pfn_glBufferSubData) {
+        const void *data = ctx.mem.ptr(m.gva + (uint32_t)off);
+        const GLintptr at = (GLintptr)m.offset + (GLintptr)off;
+        ArmLockDropped gl_unlocked;
+        pfn_glBufferSubData((GLenum)r0, at, (GLsizeiptr)len, data);
+      }
+      break;
+    }
     if (it != g_gl_mapped.end()) {
       auto &m = it->second;
       uint32_t off = r1, len = r2;
@@ -56100,8 +56662,9 @@ fputws_done:
       fprintf(stderr, "[gl] TexStorage2D tex=%u tgt=0x%" PRIx64 " lv=%" PRIu64 " ifmt=0x%" PRIx64 " "
                       "%" PRIu64 "x%u\n", bound_tex, r0, r1, r2, r3, h);
     if (pfn_glTexStorage2D) {
+      const GLenum ifmt = gl_soft_storage((GLenum)r0, (GLenum)r2);
       ArmLockDropped gl_unlocked;
-      pfn_glTexStorage2D((GLenum)r0,(GLsizei)r1,(GLenum)r2,(GLsizei)r3,
+      pfn_glTexStorage2D((GLenum)r0,(GLsizei)r1,ifmt,(GLsizei)r3,
                          (GLsizei)h);
     }
     break;
@@ -56117,8 +56680,9 @@ fputws_done:
       d = ctx.mem.read32(regs[13]+4);
     }
     if (pfn_glTexStorage3D) {
+      const GLenum ifmt = gl_soft_storage((GLenum)r0, (GLenum)r2);
       ArmLockDropped gl_unlocked;
-      pfn_glTexStorage3D((GLenum)r0,(GLsizei)r1,(GLenum)r2,(GLsizei)r3,
+      pfn_glTexStorage3D((GLenum)r0,(GLsizei)r1,ifmt,(GLsizei)r3,
                          (GLsizei)h,(GLsizei)d);
     }
     break;
@@ -56353,7 +56917,9 @@ fputws_done:
                           : ctx.mem.read32(regs[13]);
     ++g_gl_draw_count;
     gl_restore_texture_units();
-    auto draw = (decltype(pfn_glDrawElementsBaseVertex))host_gl_promoted_proc(
+    /* Resolved once: the lookup asks the driver for its version and
+     * extension strings, a round trip to the GL thread on every draw. */
+    static const auto draw = (decltype(pfn_glDrawElementsBaseVertex))host_gl_promoted_proc(
                   "glDrawElementsBaseVertex", 3, 2,
     { {"glDrawElementsBaseVertexEXT", "GL_EXT_draw_elements_base_vertex"},
       {"glDrawElementsBaseVertexOES", "GL_OES_draw_elements_base_vertex"}
@@ -56406,6 +56972,11 @@ fputws_done:
     static pfn_bufstor_t host_bufstor =
       (pfn_bufstor_t)eglGetProcAddress("glBufferStorageEXT");
     const void *data = r2 ? (const void*)ctx.mem.ptr(r2) : nullptr;
+    if (const uint32_t buf = gl_mapping_buffer((GLenum)r0)) {
+      auto known = g_gl_buffer_store.find(buf);
+      if ((known == g_gl_buffer_store.end() || !known->second.immutable) && (int64_t)r1 > 0)
+        g_gl_buffer_store[buf] = {(uint64_t)r1, (uint32_t)r3, host_bufstor != nullptr};
+    }
     if (host_bufstor) {
       ArmLockDropped gl_unlocked;
       host_bufstor((GLenum)r0, (GLsizeiptr)r1, data, (GLbitfield)r3);
@@ -56731,6 +57302,9 @@ fputws_done:
     if (f) {
       const void *data = gl_unpack_ptr(ctx, pva);
       ArmLockDropped gl_unlocked;
+      if (gl_soft_upload((GLenum)r0, (GLint)r1, false, (GLint)r2, (GLint)r3, zoff, w, h,
+                         d, fmt, sz, data))
+        break;
       f((GLenum)r0, (GLint)r1, (GLint)r2, (GLint)r3, zoff, w, h, d,
         fmt, sz, data);
     }
@@ -57273,7 +57847,19 @@ fputws_done:
   case SVC_GL3_GetTexLevelParameteriv: {
     typedef void (*pfn_t)(GLenum, GLint, GLenum, GLint*);
     static pfn_t f = (pfn_t)host_gl_proc({"glGetTexLevelParameteriv"});
-    if (f && r3) f((GLenum)r0, (GLint)r1, (GLenum)r2, (GLint*)ARM_PTR(r3));
+    if (f && r3) {
+      GLint *out = (GLint*)ARM_PTR(r3);
+      f((GLenum)r0, (GLint)r1, (GLenum)r2, out);
+      /* A compressed texture decoded on upload (gl_soft_upload) still is the
+       * format the guest allocated. */
+      if (r2 == 0x1003u /* INTERNAL_FORMAT */ || r2 == 0x86A1u /* COMPRESSED */) {
+        GLenum tgt = (GLenum)r0;
+        if (tgt >= 0x8515u && tgt <= 0x851Au) tgt = 0x8513u; /* cube face */
+        auto it = g_gl_tex_soft.find(gl_bound_texture(tgt));
+        if (it != g_gl_tex_soft.end())
+          *out = r2 == 0x1003u ? (GLint)it->second : 1;
+      }
+    }
     break;
   }
   case SVC_GL_GetUniformfv: {
@@ -57362,6 +57948,10 @@ fputws_done:
     if (f) {
       const void *data = gl_unpack_ptr(ctx, pva);
       ArmLockDropped gl_unlocked;
+      if (brd == 0 && gl_soft_upload((GLenum)r0, (GLint)r1, true, 0, 0, 0, (GLsizei)r3,
+                                     h, d, (GLenum)r2, isz, data))
+        break;
+      gl_soft_storage((GLenum)r0, (GLenum)r2);
       f((GLenum)r0, (GLint)r1, (GLenum)r2, (GLsizei)r3,
         h, d, brd, isz, data);
     }
@@ -57585,7 +58175,7 @@ fputws_done:
     typedef void (*pfn_t)(GLuint, GLenum, GLint, GLint, GLint, GLint,
                           GLuint, GLenum, GLint, GLint, GLint, GLint,
                           GLsizei, GLsizei, GLsizei);
-    pfn_t f = (pfn_t)host_gl_promoted_proc("glCopyImageSubData", 3, 2,
+    static const pfn_t f = (pfn_t)host_gl_promoted_proc("glCopyImageSubData", 3, 2,
     { {"glCopyImageSubDataEXT", "GL_EXT_copy_image"},
       {"glCopyImageSubDataOES", "GL_OES_copy_image"}
     });
@@ -58117,18 +58707,6 @@ fputws_done:
   case SVC_SYSCALL: {
     // Generic syscall() shim.
     uint32_t nr = r0;
-    /* LUNARIA_TRACE_SYSCALL_NR=1: which numbers come through syscall(), every 50000 calls. */
-    if (LUNARIA_ENV("LUNARIA_TRACE_SYSCALL_NR")) {
-      static std::atomic<uint32_t> seen[512], total{0};
-      seen[nr & 511u].fetch_add(1, std::memory_order_relaxed);
-      if (total.fetch_add(1, std::memory_order_relaxed) % 50000u == 49999u) {
-        fprintf(stderr, "[syscall-nr]");
-        for (unsigned i = 0; i < 512; ++i)
-          if (uint32_t c = seen[i].exchange(0, std::memory_order_relaxed))
-            if (c >= 500) fprintf(stderr, " %u:%u", i, c);
-        fprintf(stderr, "\n");
-      }
-    }
     if (nr == (ctx.is_arm64 ? 160u : 122u)) {
       int error = guest_uname(&ctx, argp_n(1));
       if (error) arm_set_errno(ctx, error);
@@ -69589,10 +70167,10 @@ static void schedule_pass(uint64_t slice) {
         if (!g_in_ready[tid]) continue;
         ArmThread *tp = thread_slot_by_tid(tid);
         if (!tp || tp->finished || tp->running || tp->slices) {
-          g_in_ready[tid] = false;
+          ready_flag(tid, false);
           continue;
         }
-        g_in_ready[tid] = false;
+        ready_flag(tid, false);
         ++g_ready_pops[tid];
         if (thread_needs_poll(*tp)) {
           thread_mark_blocked(tid);
@@ -69618,10 +70196,10 @@ static void schedule_pass(uint64_t slice) {
         if (!g_in_ready[tid]) continue;
         ArmThread *tp = thread_slot_by_tid(tid);
         if (!tp || tp->finished || tp->running) {
-          g_in_ready[tid] = false;
+          ready_flag(tid, false);
           continue;
         }
-        g_in_ready[tid] = false;
+        ready_flag(tid, false);
         ++g_ready_pops[tid];
         if (thread_needs_poll(*tp)) {
           thread_mark_blocked(tid);
@@ -80668,18 +81246,24 @@ static void slice_report(void) {
               (unsigned long long)pn, (double)pns / 1e6, (double)pns / 1e6 / (double)pn, (double)pmx / 1e6, (double)pb / 1e6);
   }
   {
-    int top[5] = {-1,-1,-1,-1,-1};
+    enum { TOP = 8 };
+    int top[TOP];
+    for (int k = 0; k < TOP; ++k) top[k] = -1;
     uint64_t ns[256], in[256], sl[256];
     for (int i = 0; i < 256; ++i) {
       ns[i] = g_tid_ns[i].exchange(0); in[i] = g_tid_insn[i].exchange(0); sl[i] = g_tid_slices[i].exchange(0);
-      for (int k = 0; k < 5; ++k)
-        if (top[k] < 0 || ns[i] > ns[top[k]]) { for (int m = 4; m > k; --m) top[m] = top[m-1]; top[k] = i; break; }
+      for (int k = 0; k < TOP; ++k)
+        if (top[k] < 0 || ns[i] > ns[top[k]]) { for (int m = TOP - 1; m > k; --m) top[m] = top[m-1]; top[k] = i; break; }
     }
     fprintf(stderr, "[slice]   run time by guest thread:");
-    for (int k = 0; k < 5 && top[k] >= 0; ++k)
-      fprintf(stderr, " tid%d(%s) %.0fms %lluMi %llusl;", top[k], thread_name_of((uint32_t)top[k]),
+    for (int k = 0; k < TOP && top[k] >= 0 && ns[top[k]]; ++k) {
+      const ArmThread *t = arm_thread_by_tid((uint32_t)top[k]);
+      fprintf(stderr, " tid%d(%s) %.0fms %lluMi %llusl", top[k], thread_name_of((uint32_t)top[k]),
               (double)ns[top[k]] / 1e6, (unsigned long long)(in[top[k]] >> 20),
               (unsigned long long)sl[top[k]]);
+      if (t && t->nice) fprintf(stderr, " nice %d", t->nice);
+      fprintf(stderr, ";");
+    }
     fprintf(stderr, "\n");
   }
   pc_histo_report();
@@ -81312,6 +81896,8 @@ static void sched64_run_thread(ArmExecCtx &ctx, ArmThread &t, uint64_t slice, ui
   /* A quantum end is a time sample of guest execution; see pc_histo_add. */
   if (pc_histo_on() && !cb64.ticks_remaining)
     pc_histo_add(ts.pc64, ts.lr64, ts.id, registers[29]);
+
+
   // Mirror low halves for any A32-shaped helpers that still read t.regs.
   for (size_t r = 0; r < 8; ++r)
     ts.regs[r] = (uint32_t)ts.regs64[r];
@@ -81666,7 +82252,7 @@ static ArmThread *a64_claim(bool sleepers_only, unsigned engine_idx) {
     ArmThread *tp = thread_slot_by_tid(tid);
     if (!tp || tp->finished || tp->running || tp->slices) continue;
     if (!a64_worker_runnable(*tp)) continue;
-    g_in_ready[tid] = false;
+    ready_flag(tid, false);
     ++g_ready_pops[tid];
     if (!tp->engine_aff) a64_assign_affinity(*tp);
     tp->run_site = 3; /* which path set `running`: see the LOST THREAD report */
@@ -81687,7 +82273,7 @@ static ArmThread *a64_claim(bool sleepers_only, unsigned engine_idx) {
       t.lock_owner_boost = false;
       a64_lock_boost_drop();
       t.sleep_until_ns = 0;
-      g_in_ready[t.id] = false;
+      ready_flag(t.id, false);
       t.run_site = 4; /* which path set `running`: see the LOST THREAD report */
       t.running = true;
       return &t;
@@ -81708,7 +82294,7 @@ static ArmThread *a64_claim(bool sleepers_only, unsigned engine_idx) {
     ArmThread &t = *pick;
     const uint8_t tid = (uint8_t)t.id;
     if (!t.engine_aff) a64_assign_affinity(t);
-    g_in_ready[tid] = false;
+    ready_flag(tid, false);
     luna_run_queue_remove(&g_ready_queue, tid);
     t.sleep_until_ns = 0;
     t.run_site = 5; /* which path set `running`: see the LOST THREAD report */
@@ -81721,7 +82307,7 @@ static ArmThread *a64_claim(bool sleepers_only, unsigned engine_idx) {
     if (sleepers_only && !t.sleep_until_ns) continue;
     if (!a64_worker_runnable(t)) continue;
     if (!t.engine_aff) a64_assign_affinity(t);
-    g_in_ready[t.id] = false;
+    ready_flag(t.id, false);
     t.sleep_until_ns = 0;   /* the deadline passed; see above */
     t.run_site = 6; /* which path set `running`: see the LOST THREAD report */
     t.running = true;
@@ -82161,12 +82747,19 @@ static void a64_dispatch_join(void) {
   /* A worker can reach this too, from inside its own job — waiting for
    * everyone including itself could only ever end in the timeout. */
   const unsigned mine = g_a64_is_worker ? 1u : 0u;
+  /* This thread now waits for an engine to come back, as much as any queued
+   * guest thread does: a guest sched_yield() on a worker must see somebody
+   * waiting (ready_flag's count) and give its slice up, not spin it out while
+   * the pass stands still. */
+  std::atomic<uint32_t> *waiting = g_ready_word;
+  if (waiting) waiting->fetch_add(1u, std::memory_order_release);
   const unsigned depth = arm_lock_unlock_all();
   {
     std::unique_lock<std::mutex> lk(g_mx);
     g_cv_idle.wait_for(lk, std::chrono::milliseconds(16),
                        [mine] { return g_outstanding <= mine; });
   }
+  if (waiting) waiting->fetch_sub(1u, std::memory_order_release);
   arm_lock_relock(depth);
 }
 
@@ -83083,9 +83676,20 @@ static void build_fast_rwlock_stubs64(ArmExecCtx &ctx) {
   };
   ctx.mem.map(FAST_SYNC64_PAGE, 0x2000u);
   /* The futex wait counters the guest's own wakers read (see FwaInflight). */
-  ctx.mem.map(FUTEX_TAB_VA, FUTEX_TAB_N * 4u);
-  a64_map_declare_backing(FUTEX_TAB_VA, FUTEX_TAB_N * 4u, 3u);
+  ctx.mem.map(FUTEX_TAB_VA, FUTEX_TAB_N * 4u + 0x1000u);
+  a64_map_declare_backing(FUTEX_TAB_VA, FUTEX_TAB_N * 4u + 0x1000u, 3u);
   g_fwa_tab = reinterpret_cast<std::atomic<uint32_t> *>(ctx.mem.ptr(FUTEX_TAB_VA));
+  {
+    /* The runnable count sched_yield() reads (see ready_flag), seeded from
+     * whatever is already queued. */
+    static_assert(FUTEX_TAB_VA + FUTEX_TAB_N * 4u == 0x0E314000u,
+                  "liblunaria_guest.so reads the runnable count at 0x0E314000");
+    std::atomic<uint32_t> *w = reinterpret_cast<std::atomic<uint32_t> *>(ctx.mem.ptr(FUTEX_TAB_VA + FUTEX_TAB_N * 4u));
+    uint32_t n = 0;
+    for (bool r : g_in_ready) n += r ? 1u : 0u;
+    w->store(n, std::memory_order_release);
+    g_ready_word = w;
+  }
   /* LUNARIA_FUTEX_ELIDE=0: every counter reads non-zero, so the guest's wakers
    * always make the system call (to tell a skipped wake from a different bug). */
   if (const char *e = LUNARIA_ENV("LUNARIA_FUTEX_ELIDE"); e && *e == '0')
@@ -86170,6 +86774,7 @@ static int arm64_context_init(struct jvm *jvm, bool zygote) {
   start_queue_publish();
   g_wait_poll.clear();
   g_in_ready.fill(false);
+  if (std::atomic<uint32_t> *w = g_ready_word) w->store(0u, std::memory_order_release);
   g_in_wait_poll.fill(false);
   luna_deadline_heap_clear(&g_sleep_heap);
   g_sleep_next_due_ns.store(UINT64_MAX, std::memory_order_relaxed);
@@ -86720,6 +87325,14 @@ extern "C" int arm_exec_guest_pid(void) {
 }
 extern "C" int arm_exec_guest_tid(void) {
   return (int)guest_tid_of(g_current_tid);
+}
+/* Process.setThreadPriority / getThreadPriority: on Android these are
+ * setpriority / getpriority on one tid, so a native thread's nice value, and
+ * with it its CFS weight, is what they change. -ESRCH when the tid is not a
+ * thread the scheduler runs. */
+extern "C" int arm_exec_thread_priority(int set, int tid, int nice) {
+  ArmLockGuard locked;
+  return guest_priority(set != 0, 0, (uint64_t)(uint32_t)tid, nice);
 }
 extern "C" int arm_exec_guest_is_64bit(void) {
   return g_guest_proc_arm64 ? 1 : 0;

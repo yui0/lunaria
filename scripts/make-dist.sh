@@ -97,13 +97,13 @@ else
     fi
 fi
 [ -z "$decoder" ] || cp -p "$decoder" "$stage/runtime/"
-# Android framework resources (scripts/install-framework.py): the emulator reads them from
+# Android framework resources (scripts/install-framework.sh): the emulator reads them from
 # runtime/framework-res next to itself; without them the layouts of Java UI such as a
 # WebView dialog cannot be inflated.
 if [ -s runtime/framework-res/resources.arsc ]; then
     cp -R runtime/framework-res "$stage/runtime/"
 else
-    echo 'warning: runtime/framework-res is missing (run scripts/install-framework.py); the bundle will not show WebView dialogs' >&2
+    echo 'warning: runtime/framework-res is missing (run scripts/install-framework.sh); the bundle will not show WebView dialogs' >&2
 fi
 
 # luna-browser, the WebView engine used when no Chrome is installed (and the
@@ -169,8 +169,8 @@ bundle_linux() {
 
 case "$os" in
     linux) bundle_linux "$stage/lib" ;;
-    macos) python3 scripts/bundle-macos.py "$stage" ;;
-    windows) python3 scripts/bundle-windows.py "$stage" ;;
+    macos) bash scripts/bundle-macos.sh "$stage" ;;
+    windows) bash scripts/bundle-windows.sh "$stage" ;;
     *)     err "unknown os \"$os\"" ;;
 esac
 

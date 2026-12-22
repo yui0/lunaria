@@ -123,8 +123,9 @@ A32EmitX64::BlockDescriptor A32EmitX64::Emit(IR::Block& block) {
     RegAlloc reg_alloc{code, gpr_order, any_xmm};
     A32EmitContext ctx{conf, reg_alloc, block};
 
-    // Start emitting.
-    code.align();
+    // Start emitting.  The CPU fetches decoded code in 32-byte lines; a hot loop
+    // that starts in the middle of one runs up to 10% slower.
+    code.align(32);
     const u8* const entrypoint = code.getCurr();
 
     EmitCondPrelude(ctx);
@@ -188,7 +189,6 @@ void A32EmitX64::ClearCache() {
     EmitX64::ClearCache();
     block_ranges.ClearCache();
     ClearFastDispatchTable();
-    fastmem_patch_info.clear();
 }
 
 void A32EmitX64::InvalidateCacheRanges(const boost::icl::interval_set<u32>& ranges) {
@@ -1198,7 +1198,7 @@ void A32EmitX64::EmitTerminalImpl(IR::Term::LinkBlock terminal, IR::LocationDesc
     if (conf.enable_cycle_counting) {
         code.cmp(r12, 0);
 
-        patch_information[terminal.next].jg.push_back(code.getCurr());
+        AddPatchSite(terminal.next, PatchTable::Jg);
         if (const auto next_bb = GetBasicBlock(terminal.next)) {
             EmitPatchJg(terminal.next, next_bb->entrypoint);
         } else {
@@ -1207,7 +1207,7 @@ void A32EmitX64::EmitTerminalImpl(IR::Term::LinkBlock terminal, IR::LocationDesc
     } else {
         code.cmp(dword[r15 + offsetof(A32JitState, halt_reason)], 0);
 
-        patch_information[terminal.next].jz.push_back(code.getCurr());
+        AddPatchSite(terminal.next, PatchTable::Jz);
         if (const auto next_bb = GetBasicBlock(terminal.next)) {
             EmitPatchJz(terminal.next, next_bb->entrypoint);
         } else {
@@ -1287,17 +1287,6 @@ void A32EmitX64::EmitPatchJz(const IR::LocationDescriptor& target_desc, CodePtr 
         code.jz(code.GetReturnFromRunCodeAddress());
     }
     code.EnsurePatchLocationSize(patch_location, 14);
-}
-
-void A32EmitX64::EmitPatchJmp(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr) {
-    const CodePtr patch_location = code.getCurr();
-    if (target_code_ptr) {
-        code.jmp(target_code_ptr);
-    } else {
-        code.mov(MJitStateReg(A32::Reg::PC), A32::LocationDescriptor{target_desc}.PC());
-        code.jmp(code.GetReturnFromRunCodeAddress());
-    }
-    code.EnsurePatchLocationSize(patch_location, 13);
 }
 
 void A32EmitX64::EmitPatchMovRcx(CodePtr target_code_ptr) {

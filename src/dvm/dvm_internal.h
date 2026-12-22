@@ -294,6 +294,15 @@ struct dvm_app_op {
   char package[];
 };
 
+/* Empty a per-thread lookup cache that belongs to an older VM.  A new thread's
+ * cache is already zero, so clearing it would only fault all its pages in. */
+#define DVM_TLS_CACHE_SYNC(vm, cache, generation) do {          \
+    if ((generation) != (vm)->field_cache_generation) {         \
+      if (generation) memset(&(cache), 0, sizeof (cache));      \
+      (generation) = (vm)->field_cache_generation;              \
+    }                                                           \
+  } while (0)
+
 struct dvm {
   struct dvm_app_op *app_ops;
   struct luna_raster_jobs *raster_jobs;

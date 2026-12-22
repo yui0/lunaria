@@ -1234,12 +1234,17 @@ struct field_hit {
   const char *name, *type;
   int index;
   bool statics;
-  /* A lookup that found nothing is remembered too, with its own copy of the
-   * strings (the caller's may live on a stack that is reused).  Callers probe
-   * "I" and then "Z" for the same name, so every boolean read paid for a full
-   * walk of the class chain that could only fail. */
-  bool missing;
-  char miss_name[48], miss_type[16];
+};
+/* A lookup that found nothing is remembered too, with its own copy of the
+ * strings (the caller's may live on a stack that is reused).  Callers probe
+ * "I" and then "Z" for the same name, so every boolean read paid for a full
+ * walk of the class chain that could only fail.  The copies are bulky and the
+ * misses few, so they have a small table of their own: every Java thread owns
+ * one of these caches. */
+struct field_miss {
+  struct dvm_class *cls;
+  bool statics;
+  char name[48], type[16];
 };
 /* Per-VM state of this module (see luna_vm.h). */
 struct dvm_vm_state {
@@ -1278,18 +1283,15 @@ static _Atomic uint64_t field_cache_generation = 1;
 static struct dvm_field *class_find_field(struct dvm *vm, struct dvm_class *cls,
     const char *name, const char *type, bool statics)
 {
-  static _Thread_local struct field_hit cache[2048];
+  static _Thread_local struct {
+    struct field_hit hit[2048];
+    struct field_miss miss[256];
+  } cache;
   static _Thread_local uint64_t generation;
-  if (generation != vm->field_cache_generation) {
-    memset(cache, 0, sizeof cache);
-    generation = vm->field_cache_generation;
-  }
+  DVM_TLS_CACHE_SYNC(vm, cache, generation);
   const uintptr_t key = (((uintptr_t)cls >> 4) * 2654435761u ^ ((uintptr_t)name >> 3) ^
                          ((uintptr_t)type >> 2) * 40503u ^ (statics ? 1u : 0u)) * 2246822519u >> 7;
-  struct field_hit *hit = &cache[key & 2047u];
-  if (hit->missing && hit->cls == cls && hit->statics == statics &&
-      dvm_streq(hit->miss_name, name) && dvm_streq(hit->miss_type, type ? type : ""))
-    return NULL;
+  struct field_hit *hit = &cache.hit[key & 2047u];
   if (hit->cls == cls && hit->name == name && hit->statics == statics && hit->owner) {
     struct dvm_field *list = statics ? hit->owner->sfields : hit->owner->ifields;
     int count = statics ? hit->owner->nsfields : hit->owner->nifields;
@@ -1299,21 +1301,21 @@ static struct dvm_field *class_find_field(struct dvm *vm, struct dvm_class *cls,
           (!type || !field->type || dvm_streq(field->type, type))) return field;
     }
   }
+  struct field_miss *miss = &cache.miss[key & 255u];
+  if (miss->cls && miss->cls == cls && miss->statics == statics &&
+      dvm_streq(miss->name, name) && dvm_streq(miss->type, type ? type : ""))
+    return NULL;
   struct dvm_class *owner = NULL;
   int index = 0;
   struct dvm_field *field = class_find_field_slow(cls, name, type, statics, &owner, &index);
   if (field) *hit = (struct field_hit) {
     .cls=cls,.owner=owner,.name=name,.type=type,.index=index,.statics=statics
   };
-  else {
-    memset(hit, 0, sizeof *hit);
-    if (strlen(name) < sizeof hit->miss_name && (!type || strlen(type) < sizeof hit->miss_type)) {
-      hit->cls = cls;
-      hit->statics = statics;
-      hit->missing = true;
-      strcpy(hit->miss_name, name);
-      strcpy(hit->miss_type, type ? type : "");
-    }
+  else if (strlen(name) < sizeof miss->name && (!type || strlen(type) < sizeof miss->type)) {
+    miss->cls = cls;
+    miss->statics = statics;
+    strcpy(miss->name, name);
+    strcpy(miss->type, type ? type : "");
   }
   return field;
 }
@@ -1684,10 +1686,7 @@ static struct dvm_field *class_find_field_literal(struct dvm *vm, struct dvm_cla
     struct dvm_field *field;
   } cache[1024];
   static _Thread_local uint64_t generation;
-  if (generation != vm->field_cache_generation) {
-    memset(cache, 0, sizeof cache);
-    generation = vm->field_cache_generation;
-  }
+  DVM_TLS_CACHE_SYNC(vm, cache, generation);
   const size_t at = (((uintptr_t)cls >> 4) * 2654435761u ^ ((uintptr_t)name >> 3) * 40503u ^ ((uintptr_t)type >> 2)) & 1023u;
   if (cache[at].cls == cls && cache[at].name == name && cache[at].type == type)
     return cache[at].field;
@@ -2031,10 +2030,7 @@ static bool class_assignable(struct dvm *vm, struct dvm_class *from,
     const struct dvm_class *from, *to;
   } cache[1024];
   static _Thread_local uint64_t generation;
-  if (generation != vm->field_cache_generation) {
-    memset(cache, 0, sizeof cache);
-    generation = vm->field_cache_generation;
-  }
+  DVM_TLS_CACHE_SYNC(vm, cache, generation);
   const size_t slot = ((((uintptr_t)from >> 4) * 2654435761u) ^ ((uintptr_t)to >> 4)) & 1023u;
   if (cache[slot].from == from && cache[slot].to == to) return true;
   if (!class_assignable_slow(vm, from, to)) return false;
@@ -5848,7 +5844,7 @@ void dvm__tstate_save(struct dvm *vm, struct dvm_tstate *t)
   TS_COPY(t, vm, depth);
   TS_COPY(t, vm, call_steps);
   TS_COPY(t, vm, step_limit);
-  memcpy(t->exc_trace, vm->exc_trace, sizeof t->exc_trace);
+  memcpy(t->exc_trace, vm->exc_trace, (size_t)vm->nexc_trace * sizeof t->exc_trace[0]);
   /* Only the live part: the array is 128 entries and this copy happens on
    * every handover, so copying the tail would cost more than the switch. */
   int n = vm->ncallstack;
@@ -5875,7 +5871,7 @@ void dvm__tstate_load(struct dvm *vm, const struct dvm_tstate *t)
   TS_COPY(vm, t, depth);
   TS_COPY(vm, t, call_steps);
   TS_COPY(vm, t, step_limit);
-  memcpy(vm->exc_trace, t->exc_trace, sizeof vm->exc_trace);
+  memcpy(vm->exc_trace, t->exc_trace, (size_t)t->nexc_trace * sizeof vm->exc_trace[0]);
   int n = t->ncallstack;
   if (n < 0) n = 0;
   if (n > (int)(sizeof t->callstack / sizeof t->callstack[0]))
@@ -5927,16 +5923,49 @@ void dvm__tstate_reset(struct dvm *vm)
   if (vm) dvm__tstate_load(vm, &g_tstate);
 }
 
+struct dvm_gil_waiter {
+  _Alignas(64) pthread_cond_t cv;
+  struct dvm_gil_waiter *next;
+  bool go;   /* the lock has been handed to me */
+};
+/* An uncontended acquire or release is one compare-and-swap of `state` and never
+ * touches the mutex.  A thread that finds the lock held sets GIL_QUEUED and joins
+ * the queue, both under the mutex; the owner's release then fails its swap and
+ * hands the lock to the head of the queue under that mutex.  `state` therefore
+ * never becomes 0 while somebody is queued, and nobody can barge past the queue. */
+enum { GIL_HELD = 1u, GIL_QUEUED = 2u };
 static struct {
-  pthread_mutex_t m;
-  pthread_cond_t cv;
-  pthread_t owner;
-  _Atomic unsigned depth; /* 0 = nobody holds it */
-  /* Threads blocked in acquire.  dvm_gil_yield() is called from the
-   * interpreter's dispatch loop and from the guest scheduler's spin, both of
-   * them hot; with nobody waiting there is nothing to hand the lock to, and
-   * the handover would cost a thread-state save and load for nothing. */
-  _Atomic unsigned waiters;
+  _Alignas(64) _Atomic unsigned state; /* 0 = nobody holds it */
+  unsigned owner_id;
+  /* Only written by the owner.
+   *
+   * Two different questions, and the first one alone is misleading.  The summed
+   * wait is over every thread, so eight idle consumers correctly blocked on
+   * empty queues add eight seconds of "wait" per second of wall time and nothing
+   * is wrong.  What says whether the interpreter is actually the bottleneck is
+   * how much of the wall clock *somebody holds the lock* — at 100% the VM is
+   * saturated and every waiter is a real queue; at 20% the waiters are idle and
+   * the sum is just counting their idleness. */
+  _Atomic unsigned long long wait_ns; /* summed over threads */
+  _Atomic unsigned long long held_ns;     /* wall time with an owner */
+  _Atomic unsigned long long max_wait_ns; /* worst single wait */
+  struct timespec held_since;
+  /* Who holds the interpreter lock, and what for.
+   *
+   * The lock's cost is visible in the slice report ("interpreter lock: held 30%
+   * of the last 5.0s, 7653.0 ms summed wait, worst single wait 570.9 ms" while
+   * the execution lock was at 1% and 0.4 ms) but the report cannot say *who*,
+   * and that is the whole question: a convoy of short JNI calls and one holder
+   * sitting on it across a long host operation look identical in the totals.
+   *
+   * Measured on Cross Worlds: the numbers above appear the moment a 228 MB
+   * background download starts calling BackgroundDownload.onProgressUpdate()
+   * into native, and guest execution falls from ~109 Mips to a few hundred
+   * instructions per five seconds.  A waiter that has been kept out for longer
+   * than a frame deserves to name the thread keeping it out. */
+  const char *owner_what;
+
+  _Alignas(64) pthread_mutex_t m;
   /* Handed out in the order it was asked for, for the same reason the ARM
    * execution lock is (src/arm.c).  Every wait in this VM is "give the lock
    * up and take it again until somebody else makes my condition true" — a
@@ -5955,55 +5984,23 @@ static struct {
    *
    * Recursion depth is a thread-local, so a recursive acquire and "do I hold
    * it?" - both on the hot JNI path - cost nothing at all. */
-} g_gil = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0, 0 };
-
-struct dvm_gil_waiter {
-  pthread_cond_t         cv;
-  struct dvm_gil_waiter *next;
-  bool                   go;   /* the lock has been handed to me */
-};
-static struct dvm_gil_waiter *g_gil_head, *g_gil_tail;
-static __thread unsigned      t_gil_depth;
+  struct dvm_gil_waiter *head, *tail;
+  /* The sequence turns g_gil_change into an event: a notification that lands
+   * between dropping GIL and entering timedwait is observed instead of being
+   * lost. */
+  unsigned change_seq;
+} g_gil = { .m = PTHREAD_MUTEX_INITIALIZER, .owner_what = "?" };
+static __thread unsigned t_gil_depth;
 
 /* The one VM in the process.  Callers outside this module — the frame pump,
  * the guest scheduler — have to offer the lock up without having been handed a
  * `struct dvm *` to do it with. */
 static struct dvm *g_gil_vm;
 
-/* Only written while g_gil.m is held, so plain counters are enough.
- *
- * Two different questions, and the first one alone is misleading.  The summed
- * wait is over every thread, so eight idle consumers correctly blocked on
- * empty queues add eight seconds of "wait" per second of wall time and nothing
- * is wrong.  What says whether the interpreter is actually the bottleneck is
- * how much of the wall clock *somebody holds the lock* — at 100% the VM is
- * saturated and every waiter is a real queue; at 20% the waiters are idle and
- * the sum is just counting their idleness. */
-static _Atomic unsigned long long g_gil_wait_ns;     /* summed over threads */
-static _Atomic unsigned long long g_gil_held_ns;     /* wall time with an owner */
-static _Atomic unsigned long long g_gil_max_wait_ns; /* worst single wait */
-static struct timespec    g_gil_held_since;
-/* Who holds the interpreter lock, and what for.
- *
- * The lock's cost is visible in the slice report ("interpreter lock: held 30%
- * of the last 5.0s, 7653.0 ms summed wait, worst single wait 570.9 ms" while
- * the execution lock was at 1% and 0.4 ms) but the report cannot say *who*,
- * and that is the whole question: a convoy of short JNI calls and one holder
- * sitting on it across a long host operation look identical in the totals.
- *
- * Measured on Cross Worlds: the numbers above appear the moment a 228 MB
- * background download starts calling BackgroundDownload.onProgressUpdate()
- * into native, and guest execution falls from ~109 Mips to a few hundred
- * instructions per five seconds.  A waiter that has been kept out for longer
- * than a frame deserves to name the thread keeping it out. */
-static unsigned           g_gil_owner_id;
-static const char        *g_gil_owner_what = "?";
 static __thread unsigned  t_gil_id;
 static __thread const char *t_gil_what = "?";
 static _Atomic unsigned   g_gil_next_id;
 
-/* Called from inside gil_tryacquire()/dvm_gil_acquire(), which already hold
- * g_gil.m — so it must not take it.  An atomic counter needs no lock. */
 static unsigned gil_self_id(void)
 {
   if (!t_gil_id)
@@ -6017,15 +6014,15 @@ static unsigned gil_self_id(void)
 #define GIL_SLOW_WAIT_NS 50000000ull   /* 50 ms */
 unsigned long long dvm_gil_wait_ns(void)
 {
-  return atomic_load_explicit(&g_gil_wait_ns, memory_order_relaxed);
+  return atomic_load_explicit(&g_gil.wait_ns, memory_order_relaxed);
 }
 unsigned long long dvm_gil_held_ns(void)
 {
-  return atomic_load_explicit(&g_gil_held_ns, memory_order_relaxed);
+  return atomic_load_explicit(&g_gil.held_ns, memory_order_relaxed);
 }
 unsigned long long dvm_gil_max_wait_ns(void)
 {
-  return atomic_exchange_explicit(&g_gil_max_wait_ns, 0,
+  return atomic_exchange_explicit(&g_gil.max_wait_ns, 0,
                                   memory_order_relaxed);
 }
 static unsigned long long gil_ns_since(const struct timespec *a,
@@ -6039,26 +6036,49 @@ static unsigned long long gil_ns_since(const struct timespec *a,
  * blocked on: a queue gains an item, a latch is counted down, a permit is
  * handed over.  See dvm_gil_wait(). */
 static pthread_cond_t g_gil_change = PTHREAD_COND_INITIALIZER;
-/* Protected by g_gil.m.  The sequence turns the condvar into an event: a
- * notification that lands between dropping GIL and entering timedwait is
- * observed instead of being lost. */
-static unsigned long long g_gil_change_seq;
 
 /* Targeted waiters keep independent queues from waking one another.  A Timer
  * per in-flight operation is common Java code; broadcasting one global event
  * to all of them turns a harmless enqueue into an O(thread count) GIL storm.
  *
  * Waiters live on their sleeping thread's stack.  Registration, notification
- * and removal all happen under g_gil.m, and the notifier only sets `ready`, so
+ * and removal all happen under g_gil.m, and the notifier only marks it, so
  * it never retains a stack pointer after the waiter removes itself. */
 struct dvm_event_waiter {
-  pthread_cond_t cv;
+  /* All the notifier touches, on one cache line. */
+  _Alignas(64) pthread_cond_t cv;
   struct dvm_event_waiter *next;
-  uintptr_t channel;
-  bool ready;
+  uintptr_t channel;    /* its complement once notified, so nobody notifies it again */
   char where[480];      /* the Java frames the waiter is parked in (diagnostics) */
 };
-static struct dvm_event_waiter *g_event_waiters;
+/* Hashed by channel: a notifier must not walk (and miss the cache on) the stack
+ * of every parked thread to find the one or none that waits on its channel. */
+#define EVENT_BUCKETS 64u   /* power of two */
+static struct dvm_event_waiter *_Atomic g_event_waiters[EVENT_BUCKETS];
+static struct dvm_event_waiter *_Atomic *event_bucket(uintptr_t channel)
+{
+  return &g_event_waiters[((uint32_t)(channel ^ (channel >> 12)) * 2654435761u) >> 26];
+}
+/* Wake the threads parked on `channel`, or only the latest. */
+static void event_wake(uintptr_t channel, bool all)
+{
+  if (!channel) {
+    dvm_gil_notify();
+    return;
+  }
+  /* Most notifications find nobody waiting; those do not take the mutex.  The
+   * fence orders the change being announced before the look at the queue. */
+  atomic_thread_fence(memory_order_seq_cst);
+  if (!atomic_load_explicit(event_bucket(channel), memory_order_relaxed)) return;
+  pthread_mutex_lock(&g_gil.m);
+  for (struct dvm_event_waiter *w = *event_bucket(channel); w; w = w->next) {
+    if (w->channel != channel) continue;
+    w->channel = ~channel;
+    pthread_cond_signal(&w->cv);
+    if (!all) break;
+  }
+  pthread_mutex_unlock(&g_gil.m);
+}
 
 /* LUNARIA_DVM_WAITDUMP=1: SIGUSR2 prints every Java thread parked on a channel and the
  * Java frames it is parked in.  A stall in which every thread is idle and nothing is
@@ -6070,9 +6090,10 @@ static void dvm_waitdump(int sig)
 {
   (void)sig;
   fprintf(stderr, "[waitdump] parked Java threads:\n");
-  for (struct dvm_event_waiter *w = g_event_waiters; w; w = w->next)
-    fprintf(stderr, "[waitdump]   channel=%lu ready=%d  %s\n",
-            (unsigned long)w->channel, (int)w->ready, w->where);
+  for (unsigned b = 0; b < EVENT_BUCKETS; ++b)
+    for (struct dvm_event_waiter *w = g_event_waiters[b]; w; w = w->next)
+      fprintf(stderr, "[waitdump]   channel=%lu  %s\n",
+              (unsigned long)w->channel, w->where);
   if (g_gil_vm) {
     struct dvm *vm = g_gil_vm;
     const uint64_t now = dvm__now_ms();
@@ -6091,7 +6112,7 @@ static void dvm_waitdump(int sig)
 void dvm_gil_notify(void)
 {
   pthread_mutex_lock(&g_gil.m);
-  ++g_gil_change_seq;
+  ++g_gil.change_seq;
   pthread_cond_broadcast(&g_gil_change);
   pthread_mutex_unlock(&g_gil.m);
 }
@@ -6138,44 +6159,22 @@ void dvm_request_stop(struct dvm *vm)
     luna_socket_send(vm->io_cancel[1], &wake, 1, LUNA_SEND_NOSIGNAL);
   }
   pthread_mutex_lock(&g_gil.m);
-  ++g_gil_change_seq;
+  ++g_gil.change_seq;
   pthread_cond_broadcast(&g_gil_change);
-  for (struct dvm_event_waiter *w = g_event_waiters; w; w = w->next) {
-    w->ready = true;
-    pthread_cond_signal(&w->cv);
-  }
+  for (unsigned b = 0; b < EVENT_BUCKETS; ++b)
+    for (struct dvm_event_waiter *w = g_event_waiters[b]; w; w = w->next)
+      pthread_cond_signal(&w->cv);
   pthread_mutex_unlock(&g_gil.m);
 }
 
 void dvm_gil_notify_for(uintptr_t channel)
 {
-  if (!channel) {
-    dvm_gil_notify();
-    return;
-  }
-  pthread_mutex_lock(&g_gil.m);
-  for (struct dvm_event_waiter *w = g_event_waiters; w; w = w->next) {
-    if (w->channel != channel) continue;
-    w->ready = true;
-    pthread_cond_signal(&w->cv);
-  }
-  pthread_mutex_unlock(&g_gil.m);
+  event_wake(channel, true);
 }
 
 void dvm_gil_notify_one_for(uintptr_t channel)
 {
-  if (!channel) {
-    dvm_gil_notify();
-    return;
-  }
-  pthread_mutex_lock(&g_gil.m);
-  for (struct dvm_event_waiter *w = g_event_waiters; w; w = w->next) {
-    if (w->channel != channel) continue;
-    w->ready = true;
-    pthread_cond_signal(&w->cv);
-    break;
-  }
-  pthread_mutex_unlock(&g_gil.m);
+  event_wake(channel, false);
 }
 
 /* Wait for such a change, or for `ms` to pass, without holding the
@@ -6195,6 +6194,42 @@ void dvm_gil_notify_one_for(uintptr_t channel)
  * so an idle waiter costs fifty lock acquisitions a second instead of a
  * thousand, and a waiter with a producer is woken at once instead of on the
  * next tick. */
+/* This thread has just become the owner. */
+static void gil_own(struct dvm *vm)
+{
+  clock_gettime(CLOCK_MONOTONIC, &g_gil.held_since);
+  g_gil.owner_id = gil_self_id();
+  g_gil.owner_what = t_gil_what;
+  t_gil_depth = 1;
+  /* Nobody else can be interpreting now, so the VM's per-thread fields are
+   * free for this thread to install its own into.
+   *
+   * A thread that has never held the lock has nothing saved, and the fields
+   * still hold the previous holder's — its call stack, its pending exception
+   * and the steps it has already spent.  Leaving them was survivable while a
+   * new thread always called dvm__tstate_reset() before it first interpreted;
+   * it stopped being so once threads take the lock more often, and a freshly
+   * started java/lang/Thread inherited a call_steps that was already at the
+   * limit, so its first method aborted with "step limit reached". */
+  if (!g_tstate_valid) dvm__tstate_reset(vm);
+  else                 dvm__tstate_load(vm, &g_tstate);
+}
+
+/* Take the lock only if it is free.  Never blocks, so it cannot invert the
+ * lock order and needs no dance with the execution lock. */
+static bool gil_tryacquire(struct dvm *vm)
+{
+  if (t_gil_depth) {
+    ++t_gil_depth;
+    return true;
+  }
+  unsigned state = 0;
+  if (!atomic_compare_exchange_strong_explicit(&g_gil.state, &state, GIL_HELD, memory_order_acquire, memory_order_relaxed))
+    return false;
+  gil_own(vm);
+  return true;
+}
+
 /* Take the interpreter lock from a context that is holding the ARM execution
  * lock — every JNI entry point reached from a guest SVC is one.
  *
@@ -6205,36 +6240,6 @@ void dvm_gil_notify_one_for(uintptr_t channel)
  * execution lock is given up first, the interpreter lock is taken, and the
  * execution lock is taken again — which is also exactly what a real JNI
  * transition does when it re-enters the VM. */
-/* Take the lock only if it is free.  Never blocks, so it cannot invert the
- * lock order and needs no dance with the execution lock. */
-static bool gil_tryacquire(struct dvm *vm)
-{
-  if (t_gil_depth) {
-    ++t_gil_depth;
-    return true;
-  }
-  bool got = false;
-  pthread_mutex_lock(&g_gil.m);
-  /* Free *and* nobody queued: barging past a waiter would undo the fairness
-   * the queue exists for. */
-  if (!atomic_load_explicit(&g_gil.depth, memory_order_relaxed) &&
-      !g_gil_head) {
-    atomic_store_explicit(&g_gil.depth, 1, memory_order_relaxed);
-    g_gil.owner = pthread_self();
-    clock_gettime(CLOCK_MONOTONIC, &g_gil_held_since);
-    g_gil_owner_id = gil_self_id();
-    g_gil_owner_what = t_gil_what;
-    got = true;
-  }
-  pthread_mutex_unlock(&g_gil.m);
-  if (got) {
-    t_gil_depth = 1;
-    if (!g_tstate_valid) dvm__tstate_reset(vm);
-    else                 dvm__tstate_load(vm, &g_tstate);
-  }
-  return got;
-}
-
 unsigned dvm_gil_enter_from_guest(struct dvm *vm)
 {
   t_gil_what = "guest JNI";
@@ -6303,7 +6308,7 @@ void dvm_gil_wait(struct dvm *vm, unsigned ms)
    * condition until this thread releases GIL, so any later condition change
    * also advances the sequence. */
   pthread_mutex_lock(&g_gil.m);
-  unsigned long long seen = g_gil_change_seq;
+  unsigned seen = g_gil.change_seq;
   pthread_mutex_unlock(&g_gil.m);
 
   unsigned d = dvm_gil_unlock_all(vm);
@@ -6326,7 +6331,7 @@ void dvm_gil_wait(struct dvm *vm, unsigned ms)
     ++ts.tv_sec;
   }
   pthread_mutex_lock(&g_gil.m);
-  while (g_gil_change_seq == seen && !dvm_is_stopping(vm)) {
+  while (g_gil.change_seq == seen && !dvm_is_stopping(vm)) {
     int rc = pthread_cond_timedwait(&g_gil_change, &g_gil.m, &ts);
     if (rc != 0) break;
   }
@@ -6359,7 +6364,6 @@ static void gil_wait_channel(struct dvm *vm, uintptr_t channel, uint64_t ns,bool
   pthread_cond_init(&w.cv, &attr);
   pthread_condattr_destroy(&attr);
   w.channel = channel;
-  w.ready = false;
   {
     static int dump_on = -1;
     if (dump_on < 0) {
@@ -6389,8 +6393,9 @@ static void gil_wait_channel(struct dvm *vm, uintptr_t channel, uint64_t ns,bool
    * state before GIL is released, so it cannot notify in the registration
    * gap.  This gives condvars event semantics without a polling timeout. */
   pthread_mutex_lock(&g_gil.m);
-  w.next = g_event_waiters;
-  g_event_waiters = &w;
+  struct dvm_event_waiter *_Atomic *bucket = event_bucket(channel);
+  w.next = *bucket;
+  *bucket = &w;
   pthread_mutex_unlock(&g_gil.m);
 
   /* Main work can notify this very waiter. Register first so a notification
@@ -6415,14 +6420,18 @@ static void gil_wait_channel(struct dvm *vm, uintptr_t channel, uint64_t ns,bool
   }
 
   pthread_mutex_lock(&g_gil.m);
-  while (!w.ready && !dvm_is_stopping(vm)) {
+  while (w.channel == channel && !dvm_is_stopping(vm)) {
     int rc = ns == UINT64_MAX ? pthread_cond_wait(&w.cv, &g_gil.m)
              : pthread_cond_timedwait(&w.cv, &g_gil.m, &ts);
     if (rc != 0) break;
   }
-  struct dvm_event_waiter **link = &g_event_waiters;
-  while (*link && *link != &w) link = &(*link)->next;
-  if (*link) *link = w.next;
+  if (*bucket == &w) {
+    *bucket = w.next;
+  } else {
+    struct dvm_event_waiter *prev = *bucket;
+    while (prev->next != &w) prev = prev->next;
+    prev->next = w.next;
+  }
   pthread_mutex_unlock(&g_gil.m);
 
   pthread_cond_destroy(&w.cv);
@@ -6453,11 +6462,6 @@ bool dvm_gil_held(struct dvm *vm)
 
 void dvm_gil_acquire(struct dvm *vm)
 {
-  if (t_gil_depth) {
-    ++t_gil_depth;
-    return;
-  }
-
   /* Keep the global lock order GIL -> AEL at the primitive boundary.
    *
    * Most callers are pure bytecode threads and do not own the ARM execution
@@ -6477,9 +6481,9 @@ void dvm_gil_acquire(struct dvm *vm)
   unsigned ael_depth = arm_lock_unlock_all();
 
   pthread_mutex_lock(&g_gil.m);
-  if (!atomic_load_explicit(&g_gil.depth, memory_order_relaxed) &&
-      !g_gil_head) {
-    atomic_store_explicit(&g_gil.depth, 1, memory_order_relaxed);
+  if (!atomic_fetch_or_explicit(&g_gil.state, GIL_QUEUED, memory_order_acquire)) {
+    /* Released in the meantime, and so with nobody queued. */
+    atomic_store_explicit(&g_gil.state, GIL_HELD, memory_order_relaxed);
   } else {
     /* The waiter lives on this thread's stack.  Safe: the releaser only
      * touches it under g_gil.m, and this thread does not leave the wait
@@ -6488,23 +6492,21 @@ void dvm_gil_acquire(struct dvm *vm)
     pthread_cond_init(&w.cv, NULL);
     w.next = NULL;
     w.go   = false;
-    if (g_gil_tail) g_gil_tail->next = &w;
-    else g_gil_head = &w;
-    g_gil_tail = &w;
-    atomic_fetch_add_explicit(&g_gil.waiters, 1, memory_order_relaxed);
+    if (g_gil.tail) g_gil.tail->next = &w;
+    else g_gil.head = &w;
+    g_gil.tail = &w;
     struct timespec w0, w1;
     clock_gettime(CLOCK_MONOTONIC, &w0);
     while (!w.go)
       pthread_cond_wait(&w.cv, &g_gil.m);
     clock_gettime(CLOCK_MONOTONIC, &w1);
-    atomic_fetch_sub_explicit(&g_gil.waiters, 1, memory_order_relaxed);
     pthread_cond_destroy(&w.cv);
     const unsigned long long d = gil_ns_since(&w0, &w1);
-    atomic_fetch_add_explicit(&g_gil_wait_ns, d, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_gil.wait_ns, d, memory_order_relaxed);
     unsigned long long old = atomic_load_explicit(
-                               &g_gil_max_wait_ns, memory_order_relaxed);
+                               &g_gil.max_wait_ns, memory_order_relaxed);
     while (old < d && !atomic_compare_exchange_weak_explicit(
-             &g_gil_max_wait_ns, &old, d,
+             &g_gil.max_wait_ns, &old, d,
              memory_order_relaxed, memory_order_relaxed)) {}
     if (d >= GIL_SLOW_WAIT_NS) {
       static unsigned said;
@@ -6512,29 +6514,13 @@ void dvm_gil_acquire(struct dvm *vm)
         fprintf(stderr, "[gil] thread %u (%s) waited %.1f ms for the "
                         "interpreter lock; it was held by thread %u (%s)\n",
                 gil_self_id(), t_gil_what, (double)d / 1e6,
-                g_gil_owner_id, g_gil_owner_what);
+                g_gil.owner_id, g_gil.owner_what);
       ++said;
     }
-    /* g_gil.depth stayed 1: the releaser handed ownership straight over. */
+    /* `state` stayed held: the releaser handed ownership straight over. */
   }
-  g_gil.owner = pthread_self();
-  clock_gettime(CLOCK_MONOTONIC, &g_gil_held_since);
-  g_gil_owner_id = gil_self_id();
-  g_gil_owner_what = t_gil_what;
   pthread_mutex_unlock(&g_gil.m);
-  t_gil_depth = 1;
-  /* Nobody else can be interpreting now, so the VM's per-thread fields are
-   * free for this thread to install its own into.
-   *
-   * A thread that has never held the lock has nothing saved, and the fields
-   * still hold the previous holder's — its call stack, its pending exception
-   * and the steps it has already spent.  Leaving them was survivable while a
-   * new thread always called dvm__tstate_reset() before it first interpreted;
-   * it stopped being so once threads take the lock more often, and a freshly
-   * started java/lang/Thread inherited a call_steps that was already at the
-   * limit, so its first method aborted with "step limit reached". */
-  if (!g_tstate_valid) dvm__tstate_reset(vm);
-  else                 dvm__tstate_load(vm, &g_tstate);
+  gil_own(vm);
 
   arm_lock_relock(ael_depth);
 }
@@ -6554,7 +6540,7 @@ static void gil_prof_account(struct dvm *vm, unsigned long long held_ns)
   static int on = -1;
   if (on < 0) on = getenv("LUNARIA_PROF_GIL") != NULL;
   if (!on) return;
-  const unsigned id = g_gil_owner_id;
+  const unsigned id = g_gil.owner_id;
   struct gil_prof *e = NULL;
   for (int i = 0; i < g_gil_prof_n; ++i) if (g_gil_prof[i].id == id) {
       e = &g_gil_prof[i];
@@ -6567,7 +6553,7 @@ static void gil_prof_account(struct dvm *vm, unsigned long long held_ns)
   }
   if (e) {
     e->ns += held_ns;
-    e->what = g_gil_owner_what;
+    e->what = g_gil.owner_what;
     if (vm->ncallstack > 0 && vm->ncallstack <= 128 && vm->callstack[0] && vm->callstack[0]->cls)
       e->root = vm->callstack[0]->cls->name;
   }
@@ -6590,16 +6576,15 @@ void dvm_gil_release(struct dvm *vm)
 {
   if (!t_gil_depth) return;      /* not ours to release */
   if (--t_gil_depth) return;     /* still held by an outer acquire */
-  /* Still the owner here — g_gil.depth is only cleared below — so this reads
+  /* Still the owner here — g_gil.state only changes below — so this reads
    * a VM no other thread can be touching. */
   dvm__tstate_save(vm, &g_tstate);
   g_tstate_valid = true;
-  pthread_mutex_lock(&g_gil.m);
   {
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
-    const unsigned long long held = gil_ns_since(&g_gil_held_since, &now);
-    atomic_fetch_add_explicit(&g_gil_held_ns, held, memory_order_relaxed);
+    const unsigned long long held = gil_ns_since(&g_gil.held_since, &now);
+    atomic_fetch_add_explicit(&g_gil.held_ns, held, memory_order_relaxed);
     gil_prof_account(vm, held);
     /* A hold this long starves every other Java thread and every guest JNI call.
      * Name what was running so the cause is in the log, not a guess. */
@@ -6607,21 +6592,23 @@ void dvm_gil_release(struct dvm *vm)
       const struct dvm_method *top = vm->callstack[vm->ncallstack - 1];
       const struct dvm_method *root = vm->callstack[0];
       fprintf(stderr, "[gil] thread %u (%s) held the interpreter lock for %.0f ms; "
-              "stack depth %d, root %s.%s, top %s.%s\n", g_gil_owner_id,
-              g_gil_owner_what ? g_gil_owner_what : "?", (double)held / 1e6, vm->ncallstack,
+              "stack depth %d, root %s.%s, top %s.%s\n", g_gil.owner_id,
+              g_gil.owner_what ? g_gil.owner_what : "?", (double)held / 1e6, vm->ncallstack,
               root && root->cls ? root->cls->name : "?", root && root->name ? root->name : "?",
               top && top->cls ? top->cls->name : "?", top && top->name ? top->name : "?");
     }
   }
-  struct dvm_gil_waiter *w = g_gil_head;
-  if (w) {
-    g_gil_head = w->next;
-    if (!g_gil_head) g_gil_tail = NULL;
-    w->go = true;
-    pthread_cond_signal(&w->cv);
-  } else {
-    atomic_store_explicit(&g_gil.depth, 0, memory_order_release);
+  unsigned state = GIL_HELD;
+  if (atomic_compare_exchange_strong_explicit(&g_gil.state, &state, 0, memory_order_release, memory_order_relaxed)) return;
+  pthread_mutex_lock(&g_gil.m);
+  struct dvm_gil_waiter *w = g_gil.head;
+  g_gil.head = w->next;
+  if (!g_gil.head) {
+    g_gil.tail = NULL;
+    atomic_store_explicit(&g_gil.state, GIL_HELD, memory_order_relaxed);
   }
+  w->go = true;
+  pthread_cond_signal(&w->cv);
   pthread_mutex_unlock(&g_gil.m);
 }
 
@@ -6644,7 +6631,9 @@ void dvm_gil_relock(struct dvm *vm, unsigned depth)
 
 void dvm_gil_yield(struct dvm *vm)
 {
-  if (!atomic_load_explicit(&g_gil.waiters, memory_order_relaxed)) return;
+  /* Called from the interpreter's dispatch loop and from the guest scheduler's
+   * spin, both of them hot: with nobody queued there is nothing to hand over. */
+  if (!(atomic_load_explicit(&g_gil.state, memory_order_relaxed) & GIL_QUEUED)) return;
   unsigned d = dvm_gil_unlock_all(vm);
   if (!d) return;
   /* No sched_yield(): dvm_gil_acquire() queues this thread behind everyone
@@ -6764,7 +6753,7 @@ bool dvm_call(struct dvm *vm, struct dvm_method *m, dvm_ref self,
  * the answer. */
 static bool gil_busy(void)
 {
-  return atomic_load_explicit(&g_gil.depth, memory_order_acquire) != 0u;
+  return atomic_load_explicit(&g_gil.state, memory_order_acquire) != 0u;
 }
 
 /* ---- Where the Java side spends its time (LUNARIA_DVM_PROF) --------------

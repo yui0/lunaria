@@ -749,7 +749,9 @@ static inline int lunaria_sleep_clock_error(int clockid)
   X(glColorMask, 4) X(glCullFace, 1) X(glFrontFace, 1) X(glDepthFunc, 1) X(glStencilFunc, 3) \
   X(glStencilOp, 3) X(glStencilMask, 1) X(glBindFramebuffer, 2) X(glBindRenderbuffer, 2) \
   X(glBindVertexArray, 1) X(glPixelStorei, 2) X(glTexParameteri, 3) X(glSamplerParameteri, 3) \
-  X(glUniform1i, 2) X(glBlendEquation, 1)
+  X(glUniform1i, 2) X(glBlendEquation, 1) X(glBindBufferBase, 3) X(glBindBufferRange, 5) \
+  X(glStencilOpSeparate, 4) X(glStencilFuncSeparate, 4) X(glStencilMaskSeparate, 2) \
+  X(glBlendEquationSeparate, 2)
 
 /* X(name, index of the pointer argument, index of the element count, bytes per element) */
 #define LUN_GLQ_ARRAY(X) \
@@ -1553,15 +1555,18 @@ static long lun_syscall2(long nr, long a, long b)
   return x0;
 }
 
-/* sched_yield() on a device requeues the caller and returns; a spin loop `while (!done) sched_yield();`
- * costs it a few hundred nanoseconds a turn.  Here a turn used to leave the JIT, which is microseconds,
- * for a call that on a pool engine does nothing but a host yield.  Answer it in the guest and let the
- * emulator's scheduler see one of every 32 -- the same rate at which it gives the slice up anyway. */
+/* sched_yield(): give the CPU to another runnable thread, or return at once
+ * when there is none -- which is all the kernel does.  The emulator publishes
+ * how many guest threads are runnable and waiting for an engine at 0x0E314000
+ * (SCHED_READY in arm_exec.cpp, beside the futex table), so a spin loop
+ * `while (!done) sched_yield();` with nobody waiting stays in the guest, and
+ * one with somebody waiting hands its engine over on every turn instead of
+ * every 32nd. */
+#define LUNARIA_SCHED_READY ((const volatile uint32_t *)(LUNARIA_GUEST_BASE + 0x0E314000ull))
 __attribute__((visibility("default")))
 int sched_yield(void)
 {
-  static unsigned streak;
-  if (__atomic_add_fetch(&streak, 1u, __ATOMIC_RELAXED) & 31u) return 0;
+  if (*LUNARIA_SCHED_READY == 0u) return 0;
   return (int)lun_syscall2(124 /* __NR_sched_yield */, 0, 0);
 }
 

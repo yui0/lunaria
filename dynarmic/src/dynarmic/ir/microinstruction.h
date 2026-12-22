@@ -102,6 +102,10 @@ public:
     /// Determines whether or not this instruction causes a CPU exception.
     bool CausesCPUException() const;
 
+    /// Determines whether or not this instruction is a store that the preceding
+    /// trace side exit performs on its way out (see A64GetSetElimination).
+    bool IsExitStore() const;
+
     /// Determines whether or not this instruction is a SetCheckBit operation.
     bool IsSetCheckBitOperation() const;
 

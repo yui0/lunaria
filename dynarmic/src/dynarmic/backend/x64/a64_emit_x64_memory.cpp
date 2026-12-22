@@ -22,6 +22,7 @@
 #include "dynarmic/common/spin_lock_x64.h"
 #include "dynarmic/common/x64_disassemble.h"
 #include "dynarmic/interface/exclusive_monitor.h"
+#include "dynarmic/ir/opcodes.h"
 
 namespace Dynarmic::Backend::X64 {
 
@@ -110,179 +111,184 @@ void A64EmitX64::GenMemory128Accessors() {
     PerfMapRegister(memory_exclusive_write_128, code.getCurr(), "a64_memory_exclusive_write_128");
 }
 
-void A64EmitX64::GenFastmemFallbacks() {
-    const std::initializer_list<int> idxes{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
-    const std::array<std::pair<size_t, ArgCallback>, 4> read_callbacks{{
-        {8, Devirtualize<&A64::UserCallbacks::MemoryRead8>(conf.callbacks)},
-        {16, Devirtualize<&A64::UserCallbacks::MemoryRead16>(conf.callbacks)},
-        {32, Devirtualize<&A64::UserCallbacks::MemoryRead32>(conf.callbacks)},
-        {64, Devirtualize<&A64::UserCallbacks::MemoryRead64>(conf.callbacks)},
-    }};
-    const std::array<std::pair<size_t, ArgCallback>, 4> write_callbacks{{
-        {8, Devirtualize<&A64::UserCallbacks::MemoryWrite8>(conf.callbacks)},
-        {16, Devirtualize<&A64::UserCallbacks::MemoryWrite16>(conf.callbacks)},
-        {32, Devirtualize<&A64::UserCallbacks::MemoryWrite32>(conf.callbacks)},
-        {64, Devirtualize<&A64::UserCallbacks::MemoryWrite64>(conf.callbacks)},
-    }};
-    const std::array<std::pair<size_t, ArgCallback>, 4> exclusive_write_callbacks{{
-        {8, Devirtualize<&A64::UserCallbacks::MemoryWriteExclusive8>(conf.callbacks)},
-        {16, Devirtualize<&A64::UserCallbacks::MemoryWriteExclusive16>(conf.callbacks)},
-        {32, Devirtualize<&A64::UserCallbacks::MemoryWriteExclusive32>(conf.callbacks)},
-        {64, Devirtualize<&A64::UserCallbacks::MemoryWriteExclusive64>(conf.callbacks)},
-    }};
+namespace {
 
-    for (bool ordered : {false, true}) {
-        for (int vaddr_idx : idxes) {
-            if (vaddr_idx == 4 || vaddr_idx == 15) {
-                continue;
-            }
+/// Calls the guest's MemoryRead callback of the given width.
+void EmitCallMemoryRead(BlockOfCode& code, A64::UserCallbacks* callbacks, size_t bitsize) {
+    switch (bitsize) {
+    case 8:
+        return Devirtualize<&A64::UserCallbacks::MemoryRead8>(callbacks).EmitCall(code);
+    case 16:
+        return Devirtualize<&A64::UserCallbacks::MemoryRead16>(callbacks).EmitCall(code);
+    case 32:
+        return Devirtualize<&A64::UserCallbacks::MemoryRead32>(callbacks).EmitCall(code);
+    case 64:
+        return Devirtualize<&A64::UserCallbacks::MemoryRead64>(callbacks).EmitCall(code);
+    default:
+        UNREACHABLE();
+    }
+}
 
-            for (int value_idx : idxes) {
-                code.align();
-                read_fallbacks[ordered][FastmemFallbackSizeIndex(128)][vaddr_idx][value_idx] = code.getCurr<void (*)()>();
-                ABI_PushCallerSaveRegistersAndAdjustStackExcept(code, HostLocXmmIdx(value_idx));
-                if (vaddr_idx != code.ABI_PARAM2.getIdx()) {
-                    code.mov(code.ABI_PARAM2, Xbyak::Reg64{vaddr_idx});
-                }
-                if (ordered) {
-                    code.mfence();
-                }
-                code.call(memory_read_128);
-                if (value_idx != 1) {
-                    code.movaps(Xbyak::Xmm{value_idx}, xmm1);
-                }
-                ABI_PopCallerSaveRegistersAndAdjustStackExcept(code, HostLocXmmIdx(value_idx));
-                code.ret();
-                if (PerfMapEnabled())
-                    PerfMapRegister(read_fallbacks[ordered][FastmemFallbackSizeIndex(128)][vaddr_idx][value_idx], code.getCurr(), "a64_read_fallback_128");
+/// Calls the guest's MemoryWrite callback of the given width.
+void EmitCallMemoryWrite(BlockOfCode& code, A64::UserCallbacks* callbacks, size_t bitsize) {
+    switch (bitsize) {
+    case 8:
+        return Devirtualize<&A64::UserCallbacks::MemoryWrite8>(callbacks).EmitCall(code);
+    case 16:
+        return Devirtualize<&A64::UserCallbacks::MemoryWrite16>(callbacks).EmitCall(code);
+    case 32:
+        return Devirtualize<&A64::UserCallbacks::MemoryWrite32>(callbacks).EmitCall(code);
+    case 64:
+        return Devirtualize<&A64::UserCallbacks::MemoryWrite64>(callbacks).EmitCall(code);
+    default:
+        UNREACHABLE();
+    }
+}
 
-                code.align();
-                write_fallbacks[ordered][FastmemFallbackSizeIndex(128)][vaddr_idx][value_idx] = code.getCurr<void (*)()>();
-                ABI_PushCallerSaveRegistersAndAdjustStack(code);
-                if (vaddr_idx != code.ABI_PARAM2.getIdx()) {
-                    code.mov(code.ABI_PARAM2, Xbyak::Reg64{vaddr_idx});
-                }
-                if (value_idx != 1) {
-                    code.movaps(xmm1, Xbyak::Xmm{value_idx});
-                }
-                code.call(memory_write_128);
-                if (ordered) {
-                    code.mfence();
-                }
-                ABI_PopCallerSaveRegistersAndAdjustStack(code);
-                code.ret();
-                if (PerfMapEnabled())
-                    PerfMapRegister(write_fallbacks[ordered][FastmemFallbackSizeIndex(128)][vaddr_idx][value_idx], code.getCurr(), "a64_write_fallback_128");
+/// Calls the guest's MemoryWriteExclusive callback of the given width.
+void EmitCallMemoryWriteExclusive(BlockOfCode& code, A64::UserCallbacks* callbacks, size_t bitsize) {
+    switch (bitsize) {
+    case 8:
+        return Devirtualize<&A64::UserCallbacks::MemoryWriteExclusive8>(callbacks).EmitCall(code);
+    case 16:
+        return Devirtualize<&A64::UserCallbacks::MemoryWriteExclusive16>(callbacks).EmitCall(code);
+    case 32:
+        return Devirtualize<&A64::UserCallbacks::MemoryWriteExclusive32>(callbacks).EmitCall(code);
+    case 64:
+        return Devirtualize<&A64::UserCallbacks::MemoryWriteExclusive64>(callbacks).EmitCall(code);
+    default:
+        UNREACHABLE();
+    }
+}
 
-                code.align();
-                exclusive_write_fallbacks[ordered][FastmemFallbackSizeIndex(128)][vaddr_idx][value_idx] = code.getCurr<void (*)()>();
-                ABI_PushCallerSaveRegistersAndAdjustStackExcept(code, HostLoc::RAX);
-                if (value_idx != 1) {
-                    code.movaps(xmm1, Xbyak::Xmm{value_idx});
-                }
-                if (code.HasHostFeature(HostFeature::SSE41)) {
-                    code.movq(xmm2, rax);
-                    code.pinsrq(xmm2, rdx, 1);
-                } else {
-                    code.movq(xmm2, rax);
-                    code.movq(xmm0, rdx);
-                    code.punpcklqdq(xmm2, xmm0);
-                }
-                if (vaddr_idx != code.ABI_PARAM2.getIdx()) {
-                    code.mov(code.ABI_PARAM2, Xbyak::Reg64{vaddr_idx});
-                }
-                code.call(memory_exclusive_write_128);
-                ABI_PopCallerSaveRegistersAndAdjustStackExcept(code, HostLoc::RAX);
-                code.ret();
-                if (PerfMapEnabled())
-                    PerfMapRegister(exclusive_write_fallbacks[ordered][FastmemFallbackSizeIndex(128)][vaddr_idx][value_idx], code.getCurr(), "a64_exclusive_write_fallback_128");
+}  // namespace
 
-                if (value_idx == 4 || value_idx == 15) {
-                    continue;
-                }
+template<typename Body>
+void (*A64EmitX64::GenFallback(const char* name, size_t bitsize, Body body))() {
+    const CodePtr resume = code.getCurr();
+    code.SetCodePtr(fallback_next);
+    code.align();
+    const auto entry = code.getCurr<void (*)()>();
+    body();
+    code.ret();
+    fallback_next = code.getCurr();
+    ASSERT(fallback_next <= fallback_end);
+    if (PerfMapEnabled())
+        PerfMapRegister(entry, fallback_next, fmt::format("a64_{}_fallback_{}", name, bitsize));
+    code.SetCodePtr(resume);
+    return entry;
+}
 
-                for (const auto& [bitsize, callback] : read_callbacks) {
-                    code.align();
-                    read_fallbacks[ordered][FastmemFallbackSizeIndex(bitsize)][vaddr_idx][value_idx] = code.getCurr<void (*)()>();
-                    ABI_PushCallerSaveRegistersAndAdjustStackExcept(code, HostLocRegIdx(value_idx));
-                    if (vaddr_idx != code.ABI_PARAM2.getIdx()) {
-                        code.mov(code.ABI_PARAM2, Xbyak::Reg64{vaddr_idx});
-                    }
-                    if (ordered) {
-                        code.mfence();
-                    }
-                    callback.EmitCall(code);
-                    if (value_idx != code.ABI_RETURN.getIdx()) {
-                        code.mov(Xbyak::Reg64{value_idx}, code.ABI_RETURN);
-                    }
-                    ABI_PopCallerSaveRegistersAndAdjustStackExcept(code, HostLocRegIdx(value_idx));
-                    code.ZeroExtendFrom(bitsize, Xbyak::Reg64{value_idx});
-                    code.ret();
-                    if (PerfMapEnabled())
-                        PerfMapRegister(read_fallbacks[ordered][FastmemFallbackSizeIndex(bitsize)][vaddr_idx][value_idx], code.getCurr(), fmt::format("a64_read_fallback_{}", bitsize));
-                }
-
-                for (const auto& [bitsize, callback] : write_callbacks) {
-                    code.align();
-                    write_fallbacks[ordered][FastmemFallbackSizeIndex(bitsize)][vaddr_idx][value_idx] = code.getCurr<void (*)()>();
-                    ABI_PushCallerSaveRegistersAndAdjustStack(code);
-                    if (vaddr_idx == code.ABI_PARAM3.getIdx() && value_idx == code.ABI_PARAM2.getIdx()) {
-                        code.xchg(code.ABI_PARAM2, code.ABI_PARAM3);
-                    } else if (vaddr_idx == code.ABI_PARAM3.getIdx()) {
-                        code.mov(code.ABI_PARAM2, Xbyak::Reg64{vaddr_idx});
-                        if (value_idx != code.ABI_PARAM3.getIdx()) {
-                            code.mov(code.ABI_PARAM3, Xbyak::Reg64{value_idx});
-                        }
-                    } else {
-                        if (value_idx != code.ABI_PARAM3.getIdx()) {
-                            code.mov(code.ABI_PARAM3, Xbyak::Reg64{value_idx});
-                        }
-                        if (vaddr_idx != code.ABI_PARAM2.getIdx()) {
-                            code.mov(code.ABI_PARAM2, Xbyak::Reg64{vaddr_idx});
-                        }
-                    }
-                    code.ZeroExtendFrom(bitsize, code.ABI_PARAM3);
-                    callback.EmitCall(code);
-                    if (ordered) {
-                        code.mfence();
-                    }
-                    ABI_PopCallerSaveRegistersAndAdjustStack(code);
-                    code.ret();
-                    if (PerfMapEnabled())
-                        PerfMapRegister(write_fallbacks[ordered][FastmemFallbackSizeIndex(bitsize)][vaddr_idx][value_idx], code.getCurr(), fmt::format("a64_write_fallback_{}", bitsize));
-                }
-
-                for (const auto& [bitsize, callback] : exclusive_write_callbacks) {
-                    code.align();
-                    exclusive_write_fallbacks[ordered][FastmemFallbackSizeIndex(bitsize)][vaddr_idx][value_idx] = code.getCurr<void (*)()>();
-                    ABI_PushCallerSaveRegistersAndAdjustStackExcept(code, HostLoc::RAX);
-                    if (vaddr_idx == code.ABI_PARAM3.getIdx() && value_idx == code.ABI_PARAM2.getIdx()) {
-                        code.xchg(code.ABI_PARAM2, code.ABI_PARAM3);
-                    } else if (vaddr_idx == code.ABI_PARAM3.getIdx()) {
-                        code.mov(code.ABI_PARAM2, Xbyak::Reg64{vaddr_idx});
-                        if (value_idx != code.ABI_PARAM3.getIdx()) {
-                            code.mov(code.ABI_PARAM3, Xbyak::Reg64{value_idx});
-                        }
-                    } else {
-                        if (value_idx != code.ABI_PARAM3.getIdx()) {
-                            code.mov(code.ABI_PARAM3, Xbyak::Reg64{value_idx});
-                        }
-                        if (vaddr_idx != code.ABI_PARAM2.getIdx()) {
-                            code.mov(code.ABI_PARAM2, Xbyak::Reg64{vaddr_idx});
-                        }
-                    }
-                    code.ZeroExtendFrom(bitsize, code.ABI_PARAM3);
-                    code.mov(code.ABI_PARAM4, rax);
-                    code.ZeroExtendFrom(bitsize, code.ABI_PARAM4);
-                    callback.EmitCall(code);
-                    ABI_PopCallerSaveRegistersAndAdjustStackExcept(code, HostLoc::RAX);
-                    code.ret();
-                    if (PerfMapEnabled())
-                        PerfMapRegister(exclusive_write_fallbacks[ordered][FastmemFallbackSizeIndex(bitsize)][vaddr_idx][value_idx], code.getCurr(), fmt::format("a64_exclusive_write_fallback_{}", bitsize));
-                }
-            }
+/// Moves the address and the value (up to 64 bits) into parameters 2 and 3.
+void A64EmitX64::EmitFallbackWriteArguments(size_t bitsize, int vaddr_idx, int value_idx) {
+    const Xbyak::Reg64 vaddr{vaddr_idx}, value{value_idx};
+    if (vaddr == code.ABI_PARAM3 && value == code.ABI_PARAM2) {
+        code.xchg(code.ABI_PARAM2, code.ABI_PARAM3);
+    } else if (vaddr == code.ABI_PARAM3) {
+        code.mov(code.ABI_PARAM2, vaddr);
+        if (value != code.ABI_PARAM3) {
+            code.mov(code.ABI_PARAM3, value);
+        }
+    } else {
+        if (value != code.ABI_PARAM3) {
+            code.mov(code.ABI_PARAM3, value);
+        }
+        if (vaddr != code.ABI_PARAM2) {
+            code.mov(code.ABI_PARAM2, vaddr);
         }
     }
+    code.ZeroExtendFrom(bitsize, code.ABI_PARAM3);
+}
+
+void (*A64EmitX64::ReadFallback(bool ordered, size_t bitsize, int vaddr_idx, int value_idx))() {
+    auto& fn = read_fallbacks[ordered][FastmemFallbackSizeIndex(bitsize)][vaddr_idx][value_idx];
+    if (fn) {
+        return fn;
+    }
+    return fn = GenFallback("read", bitsize, [&] {
+        const HostLoc result = bitsize == 128 ? HostLocXmmIdx(value_idx) : HostLocRegIdx(value_idx);
+        ABI_PushCallerSaveRegistersAndAdjustStackExcept(code, result);
+        if (vaddr_idx != code.ABI_PARAM2.getIdx()) {
+            code.mov(code.ABI_PARAM2, Xbyak::Reg64{vaddr_idx});
+        }
+        if (ordered) {
+            code.mfence();
+        }
+        if (bitsize == 128) {
+            code.call(memory_read_128);
+            if (value_idx != 1) {
+                code.movaps(Xbyak::Xmm{value_idx}, xmm1);
+            }
+        } else {
+            EmitCallMemoryRead(code, conf.callbacks, bitsize);
+            if (value_idx != code.ABI_RETURN.getIdx()) {
+                code.mov(Xbyak::Reg64{value_idx}, code.ABI_RETURN);
+            }
+        }
+        ABI_PopCallerSaveRegistersAndAdjustStackExcept(code, result);
+        if (bitsize != 128) {
+            code.ZeroExtendFrom(bitsize, Xbyak::Reg64{value_idx});
+        }
+    });
+}
+
+void (*A64EmitX64::WriteFallback(bool ordered, size_t bitsize, int vaddr_idx, int value_idx))() {
+    auto& fn = write_fallbacks[ordered][FastmemFallbackSizeIndex(bitsize)][vaddr_idx][value_idx];
+    if (fn) {
+        return fn;
+    }
+    return fn = GenFallback("write", bitsize, [&] {
+        ABI_PushCallerSaveRegistersAndAdjustStack(code);
+        if (bitsize == 128) {
+            if (vaddr_idx != code.ABI_PARAM2.getIdx()) {
+                code.mov(code.ABI_PARAM2, Xbyak::Reg64{vaddr_idx});
+            }
+            if (value_idx != 1) {
+                code.movaps(xmm1, Xbyak::Xmm{value_idx});
+            }
+            code.call(memory_write_128);
+        } else {
+            EmitFallbackWriteArguments(bitsize, vaddr_idx, value_idx);
+            EmitCallMemoryWrite(code, conf.callbacks, bitsize);
+        }
+        if (ordered) {
+            code.mfence();
+        }
+        ABI_PopCallerSaveRegistersAndAdjustStack(code);
+    });
+}
+
+void (*A64EmitX64::ExclusiveWriteFallback(bool ordered, size_t bitsize, int vaddr_idx, int value_idx))() {
+    auto& fn = exclusive_write_fallbacks[ordered][FastmemFallbackSizeIndex(bitsize)][vaddr_idx][value_idx];
+    if (fn) {
+        return fn;
+    }
+    return fn = GenFallback("exclusive_write", bitsize, [&] {
+        ABI_PushCallerSaveRegistersAndAdjustStackExcept(code, HostLoc::RAX);
+        if (bitsize == 128) {
+            if (value_idx != 1) {
+                code.movaps(xmm1, Xbyak::Xmm{value_idx});
+            }
+            if (code.HasHostFeature(HostFeature::SSE41)) {
+                code.movq(xmm2, rax);
+                code.pinsrq(xmm2, rdx, 1);
+            } else {
+                code.movq(xmm2, rax);
+                code.movq(xmm0, rdx);
+                code.punpcklqdq(xmm2, xmm0);
+            }
+            if (vaddr_idx != code.ABI_PARAM2.getIdx()) {
+                code.mov(code.ABI_PARAM2, Xbyak::Reg64{vaddr_idx});
+            }
+            code.call(memory_exclusive_write_128);
+        } else {
+            EmitFallbackWriteArguments(bitsize, vaddr_idx, value_idx);
+            code.mov(code.ABI_PARAM4, rax);
+            code.ZeroExtendFrom(bitsize, code.ABI_PARAM4);
+            EmitCallMemoryWriteExclusive(code, conf.callbacks, bitsize);
+        }
+        ABI_PopCallerSaveRegistersAndAdjustStackExcept(code, HostLoc::RAX);
+    });
 }
 
 #define Axx A64
@@ -490,8 +496,8 @@ void A64EmitX64::EmitA64AtomicCAS64(A64EmitContext& ctx, IR::Inst* inst) { EmitA
 /* A trace's side exits.  The test is a conditional jump to a stub at the end
  * of the block, which charges the cycles the trace has used so far and links
  * to the target as any block exit does; the state it leaves behind is what is
- * in memory, which the get/set elimination pass keeps complete before every
- * exit. */
+ * in memory plus what the A64ExitStore* instructions following the exit add,
+ * which the get/set elimination pass keeps complete between them. */
 void A64EmitX64::EmitA64ExitIfCond(A64EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     const IR::Cond cond = args[0].GetImmediateCond();
@@ -502,7 +508,7 @@ void A64EmitX64::EmitA64ExitIfCond(A64EmitContext& ctx, IR::Inst* inst) {
     if (!host_flags_live)
         ctx.reg_alloc.ScratchGpr(HostLoc::RAX);   // EmitCond reads stored NZCV through it
     const auto stub = std::make_shared<Xbyak::Label>(EmitCond(cond, true, host_flags_live));
-    EmitSideExitStub(stub, target, cycles);
+    EmitSideExitStub(ctx, stub, target, cycles);
 }
 
 void A64EmitX64::EmitA64ExitIfBit(A64EmitContext& ctx, IR::Inst* inst) {
@@ -511,25 +517,116 @@ void A64EmitX64::EmitA64ExitIfBit(A64EmitContext& ctx, IR::Inst* inst) {
     const u32 cycles = args[2].GetImmediateU32();
     const bool exit_when = args[3].GetImmediateU1();
 
-    const Xbyak::Reg8 bit = ctx.reg_alloc.UseGpr(args[0]).cvt8();
+    // A fused test left the bit in the host flags: `bt` in CF, `test` of the
+    // operand in ZF.
+    const bool fused = !args[0].IsImmediate() && inst->GetArg(0).GetInst() == fused_exit_bit;
     const SharedLabel stub = GenSharedLabel();
-    code.test(bit, bit);
-    if (exit_when) {
-        code.jnz(*stub, code.T_NEAR);
+    if (fused && fused_exit_bit->GetOpcode() == IR::Opcode::TestBit) {
+        exit_when ? code.jc(*stub, code.T_NEAR) : code.jnc(*stub, code.T_NEAR);
+    } else if (fused) {
+        exit_when ? code.jz(*stub, code.T_NEAR) : code.jnz(*stub, code.T_NEAR);
     } else {
-        code.jz(*stub, code.T_NEAR);
+        const Xbyak::Reg8 bit = ctx.reg_alloc.UseGpr(args[0]).cvt8();
+        code.test(bit, bit);
+        exit_when ? code.jnz(*stub, code.T_NEAR) : code.jz(*stub, code.T_NEAR);
     }
-    EmitSideExitStub(stub, target, cycles);
+    EmitSideExitStub(ctx, stub, target, cycles);
 }
 
-void A64EmitX64::EmitSideExitStub(SharedLabel stub, IR::LocationDescriptor target, u32 cycles) {
-    link_stubs.emplace_back([this, stub, target, cycles] {
+void A64EmitX64::EmitSideExitStub(A64EmitContext& ctx, SharedLabel stub, IR::LocationDescriptor target, u32 cycles) {
+    exit_stores = std::make_shared<ExitStores>();
+    link_stubs.emplace_back([this, &reg_alloc = ctx.reg_alloc, stub, stores = exit_stores, target, cycles] {
         code.L(*stub);
+        EmitExitStores(reg_alloc, *stores);
         if (conf.enable_cycle_counting) {
             EmitAddCycles(cycles);
         }
         EmitTerminalImpl(IR::Term::LinkBlock{target}, target, false);
     });
+}
+
+/* Nothing is emitted between the exit's jump and its A64ExitStore*, so where
+ * the values are now is where they are when the jump is taken. */
+void A64EmitX64::AddExitStore(A64EmitContext& ctx, Argument& arg, size_t offset, bool dword, bool zero_extend) {
+    ExitStore store{static_cast<u32>(offset), dword, zero_extend, std::nullopt, 0};
+    if (arg.IsImmediate()) {
+        store.imm = arg.GetImmediateU64();
+    } else {
+        store.source = ctx.reg_alloc.CurrentLocation(arg);
+    }
+    exit_stores->push_back(store);
+}
+
+void A64EmitX64::EmitExitStores(const RegAlloc& reg_alloc, const ExitStores& stores) {
+    const auto in_rax = [](const ExitStore& s) { return s.source == HostLoc::RAX; };
+    // Whether the source can be stored as it is, without a temporary.
+    const auto is_direct = [](const ExitStore& s) {
+        if (!s.source) return s.dword || static_cast<s64>(s.imm) == static_cast<s32>(s.imm);
+        return !HostLocIsSpill(*s.source) && !s.zero_extend;
+    };
+    const auto address = [](const ExitStore& s) {
+        return s.dword ? dword[r15 + s.offset] : qword[r15 + s.offset];
+    };
+
+    // rax is the temporary, and nothing is live after the stub, but it may be
+    // the source of a store itself: those come before it is overwritten.
+    for (const auto& s : stores) {
+        if (!is_direct(s)) continue;
+        if (!s.source) {
+            code.mov(address(s), s.dword ? static_cast<u32>(s.imm) : s.imm);
+        } else if (HostLocIsXMM(*s.source)) {
+            if (s.dword) {
+                code.movd(address(s), HostLocToXmm(*s.source));
+            } else {
+                code.movq(address(s), HostLocToXmm(*s.source));
+            }
+        } else {
+            code.mov(address(s), HostLocToReg64(*s.source).changeBit(s.dword ? 32 : 64));
+        }
+    }
+    for (const bool rax_pass : {true, false}) {
+        for (const auto& s : stores) {
+            if (is_direct(s) || in_rax(s) != rax_pass) continue;
+            const bool narrow = s.dword || s.zero_extend;
+            if (!s.source) {
+                code.mov(rax, s.imm);
+            } else if (HostLocIsSpill(*s.source)) {
+                auto slot = reg_alloc.SpillToOpArg(*s.source);
+                slot.setBit(narrow ? 32 : 64);
+                code.mov(rax.changeBit(narrow ? 32 : 64), slot);
+            } else if (HostLocIsXMM(*s.source)) {
+                code.movd(eax, HostLocToXmm(*s.source));
+            } else {
+                code.mov(eax, HostLocToReg64(*s.source).cvt32());
+            }
+            code.mov(address(s), rax.changeBit(s.dword ? 32 : 64));
+        }
+    }
+}
+
+void A64EmitX64::EmitA64ExitStoreW(A64EmitContext& ctx, IR::Inst* inst) {
+    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    const size_t reg = static_cast<size_t>(inst->GetArg(0).GetA64RegRef());
+    // A narrow value in a GPR is stored whole when its upper half is known zero.
+    const bool zero_extended = args[1].IsImmediate()
+                            || (args[1].IsInGpr() && IsZeroExtendedBelow(inst->GetArg(1), 32));
+    AddExitStore(ctx, args[1], offsetof(A64JitState, reg) + sizeof(u64) * reg, false, !zero_extended);
+}
+
+void A64EmitX64::EmitA64ExitStoreX(A64EmitContext& ctx, IR::Inst* inst) {
+    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    const size_t reg = static_cast<size_t>(inst->GetArg(0).GetA64RegRef());
+    AddExitStore(ctx, args[1], offsetof(A64JitState, reg) + sizeof(u64) * reg, false, false);
+}
+
+void A64EmitX64::EmitA64ExitStoreSP(A64EmitContext& ctx, IR::Inst* inst) {
+    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    AddExitStore(ctx, args[0], offsetof(A64JitState, sp), false, false);
+}
+
+void A64EmitX64::EmitA64ExitStoreNZCV(A64EmitContext& ctx, IR::Inst* inst) {
+    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    AddExitStore(ctx, args[0], offsetof(A64JitState, cpsr_nzcv), true, false);
 }
 
 void A64EmitX64::EmitA64ClearExclusive(A64EmitContext&, IR::Inst*) {

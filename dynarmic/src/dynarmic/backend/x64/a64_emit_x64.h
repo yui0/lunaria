@@ -5,9 +5,11 @@
 
 #pragma once
 
-#include <functional>
 #include <array>
+#include <cstdlib>
+#include <functional>
 #include <map>
+#include <memory>
 #include <optional>
 #include <tuple>
 
@@ -60,9 +62,27 @@ public:
 protected:
     // Cold exits of the block being emitted, placed after its code.
     std::vector<std::function<void()>> link_stubs;
+
+    /// A guest state write that a side exit's stub makes (A64ExitStore*).
+    struct ExitStore {
+        u32 offset;         // of the destination in A64JitState
+        bool dword;         // the destination is 32 bits wide, not 64
+        bool zero_extend;   // the source is 32 bits wide, the destination 64
+        std::optional<HostLoc> source;  // empty: imm
+        u64 imm;
+    };
+    using ExitStores = std::vector<ExitStore>;
+    /// Those of the side exit emitted last; its stub shares the list.
+    std::shared_ptr<ExitStores> exit_stores;
+    void AddExitStore(A64EmitContext& ctx, Argument& arg, size_t offset, bool dword, bool zero_extend);
+    void EmitExitStores(const RegAlloc& reg_alloc, const ExitStores& stores);
     const void* nzcv_store_end = nullptr;
     int nzcv_store_reg = -1;
     CodePtr nzcv_flags_end = nullptr;
+    /// Emits a plain store: neither the host flags nor any register changes, so
+    /// what they hold of the guest NZCV is still there after it.
+    template<typename Value>
+    void EmitStateStore(const Xbyak::Address& addr, const Value& value);
     // A final SetPC that feeds the dispatch's destination directly in rbp.
     const IR::Inst* dispatch_pc = nullptr;
 
@@ -72,13 +92,19 @@ protected:
     dynarmic_code_cache_segment code_segment;
     void RetireCodeRange(CodePtr first, CodePtr end);
 
+    /// The table is 4 MB per engine and mostly unused, so an empty entry is all
+    /// zeroes, which costs no memory until it is written.  Zero is also a
+    /// descriptor, but only slot 0 can hold that one: it starts out as `{}`.
     struct alignas(16) FastDispatchEntry {
         u64 location_descriptor = 0xFFFF'FFFF'FFFF'FFFFull;
         const void* code_ptr = nullptr;
     };
     static_assert(sizeof(FastDispatchEntry) == 0x10);
     static constexpr size_t fast_dispatch_table_size = size_t{1} << 18;
-    std::array<FastDispatchEntry, fast_dispatch_table_size> fast_dispatch_table;
+    struct Free {
+        void operator()(void* ptr) const { std::free(ptr); }
+    };
+    std::unique_ptr<FastDispatchEntry[], Free> fast_dispatch_table;
     void ClearFastDispatchTable();
 
     void (*memory_read_128)();
@@ -90,7 +116,18 @@ protected:
     void (*read_fallbacks[2][5][16][16])() = {};
     void (*write_fallbacks[2][5][16][16])() = {};
     void (*exclusive_write_fallbacks[2][5][16][16])() = {};
-    void GenFastmemFallbacks();
+    /// The fallbacks for one engine are 3 MB of code and a game uses a few of
+    /// them, so each is generated when a block first needs it, into space set
+    /// aside in the prelude.
+    void (*ReadFallback(bool ordered, size_t bitsize, int vaddr_idx, int value_idx))();
+    void (*WriteFallback(bool ordered, size_t bitsize, int vaddr_idx, int value_idx))();
+    void (*ExclusiveWriteFallback(bool ordered, size_t bitsize, int vaddr_idx, int value_idx))();
+    template<typename Body>
+    void (*GenFallback(const char* name, size_t bitsize, Body body))();
+    void EmitFallbackWriteArguments(size_t bitsize, int vaddr_idx, int value_idx);
+    static constexpr size_t fallback_space = 4 * 1024 * 1024;
+    CodePtr fallback_next = nullptr;
+    CodePtr fallback_end = nullptr;
 
     const void* terminal_handler_pop_rsb_hint;
     const void* terminal_handler_fast_dispatch_hint = nullptr;
@@ -100,6 +137,13 @@ protected:
 
     // Microinstruction emitters
     void EmitPushRSB(EmitContext& ctx, IR::Inst* inst);
+    // A test whose only use is the A64ExitIfBit right after it leaves its result
+    // in the host flags; the others go to the generic emitters.
+    void EmitIsZero32(EmitContext& ctx, IR::Inst* inst);
+    void EmitIsZero64(EmitContext& ctx, IR::Inst* inst);
+    void EmitTestBit(EmitContext& ctx, IR::Inst* inst);
+    bool IsFusedWithExit(EmitContext& ctx, IR::Inst* inst);
+    const IR::Inst* fused_exit_bit = nullptr;
 #define OPCODE(...)
 #define A32OPC(...)
 #define A64OPC(name, type, ...) void EmitA64##name(A64EmitContext& ctx, IR::Inst* inst);
@@ -112,17 +156,7 @@ protected:
     std::string LocationDescriptorToFriendlyName(const IR::LocationDescriptor&) const override;
 
     // Fastmem information
-    using DoNotFastmemMarker = std::tuple<IR::LocationDescriptor, unsigned>;
-    struct FastmemPatchInfo {
-        u64 resume_rip;
-        u64 callback;
-        DoNotFastmemMarker marker;
-        bool recompile;
-    };
-    tsl::robin_map<u64, FastmemPatchInfo> fastmem_patch_info;
-    std::set<DoNotFastmemMarker> do_not_fastmem;
     std::optional<DoNotFastmemMarker> ShouldFastmem(A64EmitContext& ctx, IR::Inst* inst) const;
-    FakeCall FastmemCallback(u64 rip);
 
     // Memory access helpers
     void EmitCheckMemoryAbort(A64EmitContext& ctx, IR::Inst* inst, Xbyak::Label* end = nullptr);
@@ -154,10 +188,9 @@ protected:
     void Unpatch(const IR::LocationDescriptor& target_desc) override;
     void EmitJgRel32(CodePtr target);
     void EmitDispatchSite(const void* handler);
-    void EmitSideExitStub(SharedLabel stub, IR::LocationDescriptor target, u32 cycles);
+    void EmitSideExitStub(A64EmitContext& ctx, SharedLabel stub, IR::LocationDescriptor target, u32 cycles);
     void EmitPatchJg(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr = nullptr) override;
     void EmitPatchJz(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr = nullptr) override;
-    void EmitPatchJmp(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr = nullptr) override;
     void EmitPatchMovRcx(CodePtr target_code_ptr = nullptr) override;
 };
 

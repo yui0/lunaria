@@ -374,7 +374,7 @@ private:
         Optimization::A64CallbackConfigPass(ir_block, conf);
         Optimization::NamingPass(ir_block);
         if (conf.HasOptimization(OptimizationFlag::GetSetElimination)) {
-            Optimization::A64GetSetElimination(ir_block, conf.check_halt_on_memory_access);
+            Optimization::A64GetSetElimination(ir_block, conf.check_halt_on_memory_access, true);
             Optimization::DeadCodeElimination(ir_block);
         }
         if (conf.HasOptimization(OptimizationFlag::ConstProp)) {

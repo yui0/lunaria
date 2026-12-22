@@ -55,8 +55,14 @@ struct luna_vm {
 };
 
 /* Defined weakly in every file that includes this header, so the linker keeps one per image and no file needs to
- * be added to a build that links the module on its own (a test, libjvm.so). */
-__attribute__((weak)) struct luna_vm luna_vm = {.activity_lock = PTHREAD_MUTEX_INITIALIZER};
+ * be added to a build that links the module on its own (a test, libjvm.so).  The link-once section makes an ELF
+ * linker drop the other files' storage too, not only their symbol: the structure is 15 MB. */
+#ifdef __ELF__
+__attribute__((weak, section(".gnu.linkonce.b.luna_vm")))
+#else
+__attribute__((weak))
+#endif
+struct luna_vm luna_vm = {.activity_lock = PTHREAD_MUTEX_INITIALIZER};
 
 static inline void *luna_vm_module_create(int id, size_t size, void (*init)(void *))
 {

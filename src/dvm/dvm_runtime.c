@@ -431,10 +431,7 @@ static union dvm_value *sf_slot(struct dvm *vm, struct dvm_object *o, int f)
   } cache[64];
   static _Thread_local uint64_t generation;
   if (!o || !o->cls || !o->slots) return NULL;
-  if (generation != vm->field_cache_generation) {
-    memset(cache, 0, sizeof cache);
-    generation = vm->field_cache_generation;
-  }
+  DVM_TLS_CACHE_SYNC(vm, cache, generation);
   __typeof__(cache[0]) *e = &cache[((uintptr_t)o->cls >> 6) & 63];
   if (e->cls != o->cls) {
     e->cls = o->cls;
@@ -6632,19 +6629,24 @@ struct bytecode_thread {
   bool finished; /* under the interpreter lock */
   uint64_t native_token;
 };
+/* The record of the calling host thread.  Threads mostly publish their own
+ * state, on every monitor wait, so that case does not search the list. */
+static _Thread_local struct bytecode_thread *t_bytecode_thread;
 
 static void thread_native_publish(struct dvm *vm, dvm_ref self, int runnable, bool rename)
 {
-  for (struct bytecode_thread *thread = vm->host_threads; thread; thread = thread->next) {
-    if (thread->self != self || !thread->native_token) continue;
-    const char *name = NULL;
-    if (rename) {
-      union dvm_value value = thread_base_get(vm, self, "name", "Ljava/lang/String;");
-      if (value.l) name = dvm_string_utf8(vm, value.l);
-    }
-    arm_exec_dvm_thread_update(thread->native_token, name, runnable);
-    break;
+  struct bytecode_thread *thread = t_bytecode_thread;
+  if (!thread || thread->vm != vm || thread->self != self || !thread->native_token) {
+    thread = vm->host_threads;
+    while (thread && (thread->self != self || !thread->native_token)) thread = thread->next;
+    if (!thread) return;
   }
+  const char *name = NULL;
+  if (rename) {
+    union dvm_value value = thread_base_get(vm, self, "name", "Ljava/lang/String;");
+    if (value.l) name = dvm_string_utf8(vm, value.l);
+  }
+  arm_exec_dvm_thread_update(thread->native_token, name, runnable);
 }
 
 /* Bytecode threads currently alive.  Only ever touched while the interpreter
@@ -6683,6 +6685,7 @@ static void *bytecode_thread_main(void *p)
   struct dvm *vm = a->vm;
   dvm_ref self = a->self;
 
+  t_bytecode_thread = a;
   dvm__mark_bytecode_thread();
   /* Attach waits for the ARM execution lock, which a library load holds for as
    * long as its constructors and JNI_OnLoad run (seconds).  Waiting for it with
@@ -54740,11 +54743,12 @@ static bool proc_myUid(struct dvm *vm, dvm_ref self, const union dvm_value *args
   RETI((int32_t)arm_exec_guest_uid());   /* matches native getuid() */
 }
 
-/* Thread priorities.  There is no Android scheduler behind Lunaria, but
- * get/setThreadPriority form a pair the SDKs use to save a thread's priority,
- * lower it and put it back — answering a constant made the restore write the
- * wrong value back.  Remembering what was set is the whole contract that is
- * observable from bytecode. */
+/* Thread priorities.  On Android these are setpriority/getpriority on the
+ * tid: the value is the thread's nice, which weights its share of the CPU.
+ * A native thread gets exactly that from the guest scheduler.  A tid it does
+ * not run (a Java thread on its host thread) keeps the value here, since the
+ * SDKs save a thread's priority, lower it and put it back, and answering a
+ * constant made the restore write the wrong value back. */
 #define PROC_PRIO_SLOTS 64
 static struct {
   int32_t tid, prio;
@@ -54760,6 +54764,7 @@ static bool proc_setThreadPriority(struct dvm *vm, dvm_ref self,
   int32_t tid = nargs > 1 ? ARG(0).i : arm_exec_guest_tid();
   if (!tid) tid = arm_exec_guest_tid();
   int32_t prio = nargs > 1 ? ARG(1).i : ARG(0).i;
+  (void)arm_exec_thread_priority(1, tid, prio);
   int free_slot = -1;
   for (int i = 0; i < PROC_PRIO_SLOTS; ++i) {
     if (proc_prios[i].tid == tid) {
@@ -54784,6 +54789,8 @@ static bool proc_getThreadPriority(struct dvm *vm, dvm_ref self,
   (void)nargs;
   int32_t tid = ARG(0).i;
   if (!tid) tid = arm_exec_guest_tid();
+  const int nice = arm_exec_thread_priority(0, tid, 0);
+  if (nice >= -20) RETI(nice);
   for (int i = 0; i < PROC_PRIO_SLOTS; ++i)
     if (proc_prios[i].tid == tid) RETI(proc_prios[i].prio);
   RETI(0);   /* THREAD_PRIORITY_DEFAULT */

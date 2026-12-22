@@ -15,7 +15,7 @@
 #   ./_make-release.sh --push              # タグを自動的にリモートへプッシュ (確認省略)
 #   ./_make-release.sh --no-upload         # ビルドのみ (GitHub Release を作らない)
 #   ./_make-release.sh --no-framework      # runtime/framework-res (Android SDK Platform 31 のリソース) を導入しない
-#                                          # 既定では scripts/install-framework.py で導入し、成果物に同梱する
+#                                          # 既定では scripts/install-framework.sh で導入し、成果物に同梱する
 #   ./_make-release.sh --sync-os           # リリース後に yui0/qBerryOS へアセットを同期
 #
 # ビルド成果物 (Makefile の `make dist` が作る。名前は lunaria-YYYY-MM-DD-<os>-<arch>.*):
@@ -285,8 +285,9 @@ if [[ "$HOST_OS" == "Linux" ]] && command -v apt-get &>/dev/null; then
     libboost-dev libglfw3-dev libgles2-mesa-dev libegl1-mesa-dev
     libasound2-dev libbsd-dev libunwind-dev zlib1g-dev libvulkan-dev libplist-dev libglib2.0-dev
     libxcb1-dev libxcb-shm0-dev libxcb-randr0-dev
-    python3 curl jq zip unzip bzip2 xz-utils zstd git
+    curl jq zip unzip bzip2 xz-utils zstd git
   )
+  # python3 は使わない (同梱・依存取得・framework 導入はすべてシェルスクリプト)
   [[ "$LINUX_CROSS" == "true" ]] && APT_PKGS+=("crossbuild-essential-$APT_CROSS_ARCH")
   APT_MISSING=()
   for p in "${APT_PKGS[@]}"; do
@@ -447,7 +448,6 @@ check_cmd() { command -v "$1" &>/dev/null || die "$1 が見つかりません。
 check_cmd make
 check_cmd git
 check_cmd cmake
-check_cmd python3
 # iOS ゲスト用 dylib (ios_libcpp64 / MetalHost) のリンクに必要 (Linux ホストの apt: lld)
 if [[ "$HOST_OS" == "Linux" ]]; then
   check_cmd clang
@@ -501,7 +501,7 @@ if [[ "$HOST_OS" == "Linux" && "$LINUX_CROSS" == "true" ]]; then
   [[ -z "$CROSS_LIB_FLAGS" ]] && CROSS_LIB_FLAGS="$(cross_link_flags)"
 fi
 if [[ "$BUILD_WINDOWS" == "true" ]]; then
-  for c in x86_64-w64-mingw32-gcc x86_64-w64-mingw32-g++ ninja zip curl bunzip2; do check_cmd "$c"; done
+  for c in x86_64-w64-mingw32-gcc x86_64-w64-mingw32-g++ ninja zip curl bunzip2 zstd; do check_cmd "$c"; done
 fi
 
 # ── TLS/暗号ライブラリ (luna_ossl + mbedtls) の存在確認 ──
@@ -521,7 +521,7 @@ git submodule update --init --recursive
 
 # ── framework リソース (WebView など Java UI のレイアウト解決に必要) ──
 # Google の Android SDK Platform 31 から無改変で取り出す。導入済みなら何もしない。
-# アーカイブの SHA1 は install-framework.py が検証する。
+# アーカイブの SHA1 は install-framework.sh が検証する。
 if [[ "$INSTALL_FRAMEWORK" == "true" && ! -s runtime/framework-res/resources.arsc ]]; then
   FRAMEWORK_ZIP="${FRAMEWORK_ZIP:-${XDG_CACHE_HOME:-$HOME/.cache}/lunaria/platform-31_r01.zip}"
   if [[ ! -s "$FRAMEWORK_ZIP" ]]; then
@@ -532,7 +532,7 @@ if [[ "$INSTALL_FRAMEWORK" == "true" && ! -s runtime/framework-res/resources.ars
       && mv "$FRAMEWORK_ZIP.part" "$FRAMEWORK_ZIP" || die "platform-31_r01.zip を取得できません"
   fi
   info "framework リソースを導入中..."
-  python3 scripts/install-framework.py "$FRAMEWORK_ZIP" || die "install-framework.py が失敗しました"
+  sh scripts/install-framework.sh "$FRAMEWORK_ZIP" || die "install-framework.sh が失敗しました"
 fi
 
 # ── タグ (make dist は git describe でバージョンを決めるので先に作る) ──

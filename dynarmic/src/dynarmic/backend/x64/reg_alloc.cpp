@@ -367,6 +367,11 @@ void RegAlloc::UseScratch(Argument& arg, HostLoc host_loc) {
     UseScratchImpl(arg.value, {host_loc});
 }
 
+HostLoc RegAlloc::CurrentLocation(const Argument& arg) const {
+    ASSERT(!arg.IsImmediate());
+    return *ValueLocation(arg.value.GetInst());
+}
+
 void RegAlloc::DefineValue(IR::Inst* inst, const Xbyak::Reg& reg) {
     ASSERT(reg.getKind() == Xbyak::Operand::XMM || reg.getKind() == Xbyak::Operand::REG);
     const auto hostloc = static_cast<HostLoc>(reg.getIdx() + static_cast<size_t>(reg.getKind() == Xbyak::Operand::XMM ? HostLoc::XMM0 : HostLoc::RAX));
@@ -845,7 +850,7 @@ void RegAlloc::EmitExchange(HostLoc a, HostLoc b) {
     }
 }
 
-Xbyak::Address RegAlloc::SpillToOpArg(HostLoc loc) {
+Xbyak::Address RegAlloc::SpillToOpArg(HostLoc loc) const {
     ASSERT(HostLocIsSpill(loc));
 
     size_t i = static_cast<size_t>(loc) - static_cast<size_t>(HostLoc::FirstSpill);

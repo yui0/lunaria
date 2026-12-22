@@ -7,6 +7,27 @@
 
 namespace Dynarmic::A64 {
 
+/* SBFM and UBFM move one field of the source and extend it.  The field is
+ * bits S..R when S >= R (SBFX/UBFX, ASR/LSR), else bits S..0 placed at
+ * datasize - R (SBFIZ/UBFIZ, LSL).  Both are a left shift that puts bit S at
+ * the top and a right shift that brings the field to its place, the
+ * arithmetic shift extending the sign: two host instructions instead of the
+ * rotate and three masks of the pseudocode, which these aliases (LSL, LSR,
+ * UBFX, ...) make among the most frequent instructions there are. */
+static IR::U32U64 ExtractField(IREmitter& ir, const IR::U32U64& src, size_t datasize, u8 R, u8 S, bool is_signed) {
+    const u8 left = static_cast<u8>(datasize - 1 - S);
+    const u8 right = S >= R ? static_cast<u8>(left + R) : static_cast<u8>(R - 1 - S);
+    const auto imm = [&](u8 n) -> IR::U32U64 {
+        if (datasize == 64) return ir.Imm64(n);
+        return ir.Imm32(n);
+    };
+    IR::U32U64 v = src;
+    if (left != 0) v = ir.LogicalShiftLeftMasked(v, imm(left));
+    if (right != 0) v = is_signed ? ir.ArithmeticShiftRightMasked(v, imm(right))
+                                  : ir.LogicalShiftRightMasked(v, imm(right));
+    return v;
+}
+
 bool TranslatorVisitor::SBFM(bool sf, bool N, Imm<6> immr, Imm<6> imms, Reg Rn, Reg Rd) {
     if (sf && !N) {
         return ReservedValue();
@@ -24,15 +45,7 @@ bool TranslatorVisitor::SBFM(bool sf, bool N, Imm<6> immr, Imm<6> imms, Reg Rn, 
     }
 
     const size_t datasize = sf ? 64 : 32;
-    const auto src = X(datasize, Rn);
-
-    auto bot = ir.And(ir.RotateRight(src, ir.Imm8(R)), I(datasize, masks->wmask));
-    auto top = ir.ReplicateBit(src, S);
-
-    top = ir.And(top, I(datasize, ~masks->tmask));
-    bot = ir.And(bot, I(datasize, masks->tmask));
-
-    X(datasize, Rd, ir.Or(top, bot));
+    X(datasize, Rd, ExtractField(ir, X(datasize, Rn), datasize, R, S, true));
     return true;
 }
 
@@ -77,10 +90,7 @@ bool TranslatorVisitor::UBFM(bool sf, bool N, Imm<6> immr, Imm<6> imms, Reg Rn, 
     }
 
     const size_t datasize = sf ? 64 : 32;
-    const auto src = X(datasize, Rn);
-    const auto bot = ir.And(ir.RotateRight(src, ir.Imm8(R)), I(datasize, masks->wmask));
-
-    X(datasize, Rd, ir.And(bot, I(datasize, masks->tmask)));
+    X(datasize, Rd, ExtractField(ir, X(datasize, Rn), datasize, R, imms.ZeroExtend<u8>(), false));
     return true;
 }
 
