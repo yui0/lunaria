@@ -4731,22 +4731,33 @@ static bool text_on_draw(struct dvm *vm,dvm_ref self,const union dvm_value *args
   struct text_compound compound;
   text_compound_get(vm,self,&compound);
   union dvm_value saved_all= {0},ignored_all= {0};
-  for(int side=0; side<2; ++side) {
-    dvm_ref drawable=side ? compound.right : compound.left;
+  dvm_ref drawables[4]= {compound.left,compound.top,compound.right,compound.bottom};
+  int dws[4]= {compound.left_w,compound.top_w,compound.right_w,compound.bottom_w};
+  int dhs[4]= {compound.left_h,compound.top_h,compound.right_h,compound.bottom_h};
+  int xs[4],ys[4];
+  xs[0]=pad[0]; ys[0]=(height-dhs[0])/2;
+  int inner_top=width-pad[0]-pad[2]-dws[1];
+  xs[1]=pad[0]+(inner_top>0 ? inner_top/2 : 0); ys[1]=pad[1];
+  xs[2]=width-pad[2]-dws[2]; ys[2]=(height-dhs[2])/2;
+  int inner_bottom=width-pad[0]-pad[2]-dws[3];
+  xs[3]=pad[0]+(inner_bottom>0 ? inner_bottom/2 : 0); ys[3]=height-pad[3]-dhs[3];
+  for(int side=0; side<4; ++side) {
+    dvm_ref drawable=drawables[side];
     if(!drawable) continue;
-    int dw=side ? compound.right_w : compound.left_w,dh=side ? compound.right_h : compound.left_h;
+    int dw=dws[side],dh=dhs[side],x=xs[side],y=ys[side];
     /* A selector drawable shows the view's current state (checked, pressed)
      * only once it has been told it. */
     union dvm_value state= {0};
     if(am_vcall(vm,self,"getDrawableState","()[I",NULL,0,&state) && state.l)
       (void)am_vcall(vm,drawable,"setState","([I)Z",&state,1,&ignored_all);
-    int x=side ? width-pad[2]-dw : pad[0],y=(height-dh)/2;
     union dvm_value bounds[]= {{.i=x},{.i=y},{.i=x+dw},{.i=y+dh}};
     if(!am_vcall(vm,drawable,"setBounds","(IIII)V",bounds,4,&ignored_all) ||
         !am_vcall(vm,drawable,"draw","(Landroid/graphics/Canvas;)V",args,1,&saved_all)) return false;
   }
   pad[0]+=compound.left_inset;
+  pad[1]+=compound.top_inset;
   pad[2]+=compound.right_inset;
+  pad[3]+=compound.bottom_inset;
   union dvm_value color= {.i=ui_int(vm,self,layout->showing_hint ? "hintTextColor" : "textColor")};
   (void)(dvm_set_field)(vm,layout->paint,"color","I",color);
   int gravity=textview_gravity(vm,self),vertical=gravity&0x70;

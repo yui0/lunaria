@@ -17421,24 +17421,35 @@ static void ui_text_extent(struct dvm *vm, dvm_ref view, float *width, int *hard
   *hard_lines=layout ? (int)layout->count : 1;
 }
 
-/* The drawables a TextView carries beside its text (android:drawableStart, a
- * check box's picture) and the room they take: width plus drawablePadding.
+/* The drawables a TextView carries around its text (android:drawableStart, a
+ * check box's picture) and the room they take: width/height plus drawablePadding.
  * Layout is left-to-right here; start/end stand in for left/right. */
 struct text_compound {
-  dvm_ref left,right;
-  int left_w,left_h,right_w,right_h,left_inset,right_inset;
+  dvm_ref left,top,right,bottom;
+  int left_w,left_h,top_w,top_h,right_w,right_h,bottom_w,bottom_h;
+  int left_inset,top_inset,right_inset,bottom_inset;
 };
 static void text_compound_get(struct dvm *vm,dvm_ref view,struct text_compound *c)
 {
   memset(c,0,sizeof *c);
-  const char *const names[2][3]= {{"buttonDrawable","drawableLeft","drawableStart"},{"drawableRight","drawableEnd",NULL}};
-  dvm_ref found[2]= {0,0};
-  for(int side=0; side<2; ++side) for(int k=0; k<3 && names[side][k] && !found[side]; ++k) {
+  const char *const names[4][3]= {
+    {"buttonDrawable","drawableLeft","drawableStart"},
+    {"drawableTop",NULL,NULL},
+    {"drawableRight","drawableEnd",NULL},
+    {"drawableBottom",NULL,NULL},
+  };
+  dvm_ref found[4]= {0};
+  for(int side=0; side<4; ++side)
+    for(int k=0; k<3 && names[side][k] && !found[side]; ++k) {
       union dvm_value v= {0};
       if((dvm_get_field)(vm,view,names[side][k],"Landroid/graphics/drawable/Drawable;",&v) && v.l) found[side]=v.l;
     }
   const int padding=ui_int(vm,view,"drawablePadding");
-  for(int side=0; side<2; ++side) {
+  dvm_ref *targets[4]= {&c->left,&c->top,&c->right,&c->bottom};
+  int *widths[4]= {&c->left_w,&c->top_w,&c->right_w,&c->bottom_w};
+  int *heights[4]= {&c->left_h,&c->top_h,&c->right_h,&c->bottom_h};
+  int *insets[4]= {&c->left_inset,&c->top_inset,&c->right_inset,&c->bottom_inset};
+  for(int side=0; side<4; ++side) {
     if(!found[side]) continue;
     union dvm_value w= {0},h= {0};
     if(!am_vcall(vm,found[side],"getIntrinsicWidth","()I",NULL,0,&w) ||
@@ -17447,18 +17458,10 @@ static void text_compound_get(struct dvm *vm,dvm_ref view,struct text_compound *
       continue;
     }
     if(w.i<=0 || h.i<=0) continue;
-    if(side==0) {
-      c->left=found[0];
-      c->left_w=w.i;
-      c->left_h=h.i;
-      c->left_inset=w.i+padding;
-    }
-    else {
-      c->right=found[1];
-      c->right_w=w.i;
-      c->right_h=h.i;
-      c->right_inset=w.i+padding;
-    }
+    *targets[side]=found[side];
+    *widths[side]=w.i;
+    *heights[side]=h.i;
+    *insets[side]=(side==0 || side==2) ? w.i+padding : h.i+padding;
   }
 }
 
@@ -17865,15 +17868,20 @@ static void ui_measure_leaf(struct dvm *vm, dvm_ref view, struct ui_ms ws,
     float tw = 0.f;
     int hard_lines = 0;
     ui_text_extent(vm, view, &tw, &hard_lines);
-    /* The picture beside the text (a check box's button, drawableStart)
-     * takes its width from the line and may be taller than it. */
+    /* The pictures around the text (a check box's button, compound
+     * drawables on any side) take their own room and may be wider or taller
+     * than the text. */
     struct text_compound compound;
     text_compound_get(vm, view, &compound);
     const int32_t beside = compound.left_inset + compound.right_inset;
+    const int32_t above = compound.top_inset + compound.bottom_inset;
     int32_t w;
     if (ws.mode == UI_MS_EXACT) w = ws.size;
     else {
-      w = (int32_t)ceilf(tw) + pad[0] + pad[2] + beside;
+      int32_t content_w = (int32_t)ceilf(tw) + beside;
+      if (content_w < compound.top_w) content_w = compound.top_w;
+      if (content_w < compound.bottom_w) content_w = compound.bottom_w;
+      w = content_w + pad[0] + pad[2];
       int32_t min_w = view_suggested_minimum(vm, view, false);
       if (w < min_w) w = min_w;
       if (is_button && w < 88) w = 88;         /* Widget.Button minWidth */
@@ -17889,7 +17897,7 @@ static void ui_measure_leaf(struct dvm *vm, dvm_ref view, struct ui_ms ws,
     want_h = (int32_t)ceilf(layout->height);
     if (want_h < compound.left_h) want_h = compound.left_h;
     if (want_h < compound.right_h) want_h = compound.right_h;
-    want_h += pad[1] + pad[3];
+    want_h += above + pad[1] + pad[3];
     if (is_button && want_h < 48) want_h = 48;   /* Widget.Button minHeight */
     int32_t min_h = view_suggested_minimum(vm, view, true);
     if (want_h < min_h) want_h = min_h;
