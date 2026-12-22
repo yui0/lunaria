@@ -65910,6 +65910,7 @@ static const struct rt_method rt_view_property_animator[] = {
   M("withStartAction", "(Ljava/lang/Runnable;)Landroid/view/ViewPropertyAnimator;", vpa_with_action),
   M("setStartDelay", "(J)Landroid/view/ViewPropertyAnimator;", vpa_chain),
   M("setInterpolator", "(Landroid/animation/TimeInterpolator;)Landroid/view/ViewPropertyAnimator;", vpa_chain),
+  M("setUpdateListener", "(Landroid/animation/ValueAnimator$AnimatorUpdateListener;)Landroid/view/ViewPropertyAnimator;", vpa_chain),
   M("start", "()V", vpa_start),
   M("cancel", "()V", vpa_cancel),
   M_END,
