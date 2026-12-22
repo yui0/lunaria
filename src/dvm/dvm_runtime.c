@@ -66423,6 +66423,55 @@ VIEW_STORE_L(view_set_scroll_listener,"scrollChangeListener","Landroid/view/View
  * There are no system bars here, so the flags change nothing on screen; what
  * they must do is read back, and tell the listener when they change, which is
  * the only signal the app gets. */
+static void view_collect_sysui_visibility(struct dvm *vm, dvm_ref view,
+                                           int32_t *visibility)
+{
+  union dvm_value v = { 0 };
+  (void)(dvm_get_field)(vm, view, "sysUiVisibility", "I", &v);
+  *visibility |= v.i;
+  struct rt_list *kids = list_of(vm, view_children(vm, view, false));
+  for (uint32_t i = 0; kids && i < kids->size; ++i)
+    if (kids->items[i]) view_collect_sysui_visibility(vm, kids->items[i], visibility);
+}
+
+static bool view_on_window_sysui_visibility_changed(
+    struct dvm *vm, dvm_ref self, const union dvm_value *args, int nargs,
+    union dvm_value *out)
+{
+  (void)vm; (void)self; (void)args; (void)nargs; (void)out;
+  RETV();
+}
+
+static bool view_dispatch_window_sysui_visibility(
+    struct dvm *vm, dvm_ref self, const union dvm_value *args, int nargs,
+    union dvm_value *out)
+{
+  (void)out;
+  if (!nargs) RETV();
+  union dvm_value ignored = { 0 };
+  if (!am_vcall(vm, self, "onWindowSystemUiVisibilityChanged", "(I)V",
+                args, 1, &ignored)) return false;
+  struct rt_list *kids = list_of(vm, view_children(vm, self, false));
+  for (uint32_t i = 0; kids && i < kids->size; ++i) {
+    dvm_ref child = kids->items[i];
+    if (!child) continue;
+    if (!am_vcall(vm, child, "dispatchWindowSystemUiVisiblityChanged", "(I)V",
+                  args, 1, &ignored)) return false;
+  }
+  RETV();
+}
+
+static bool view_get_window_sysui_visibility(struct dvm *vm, dvm_ref self,
+                                             const union dvm_value *args,
+                                             int nargs, union dvm_value *out)
+{
+  (void)args;
+  (void)nargs;
+  (void)out;
+  dvm_ref root = view_hierarchy_root(vm, self);
+  RETI(rt_get_int(vm, root, "windowSysUiVisibility"));
+}
+
 static bool view_set_sysui_visibility(struct dvm *vm, dvm_ref self,
                                       const union dvm_value *args, int nargs,
                                       union dvm_value *out)
@@ -66445,21 +66494,26 @@ static bool view_set_sysui_visibility(struct dvm *vm, dvm_ref self,
   (void)(dvm_get_field)(vm, self, "sysUiDispatching", "Z", &dispatching);
   if (dispatching.i) return true;
 
-  union dvm_value l = { 0 };
+  union dvm_value l = { 0 }, ignored = { 0 };
+  bool ok = true;
   (void)(dvm_get_field)(vm, self, "sysUiListener",
                       "Landroid/view/View$OnSystemUiVisibilityChangeListener;",
                       &l);
-  if (!l.l) return true;
-  struct dvm_class *c = dvm_object_class(vm, l.l);
-  struct dvm_method *m =
-    c ? dvm_find_method(vm, c, "onSystemUiVisibilityChange", "(I)V") : NULL;
-  if (!m) return true;
-  dispatching.i = 1;
-  (void)(dvm_set_field)(vm, self, "sysUiDispatching", "Z", dispatching);
-  union dvm_value a[1] = { v }, ignored = { 0 };
-  const bool ok = dvm_call(vm, m, l.l, a, 1, &ignored);
-  dispatching.i = 0;
-  (void)(dvm_set_field)(vm, self, "sysUiDispatching", "Z", dispatching);
+  if (l.l) {
+    struct dvm_class *c = dvm_object_class(vm, l.l);
+    struct dvm_method *m =
+      c ? dvm_find_method(vm, c, "onSystemUiVisibilityChange", "(I)V") : NULL;
+    if (m) {
+      union dvm_value a[1] = { v };
+      dispatching.i = 1;
+      (void)(dvm_set_field)(vm, self, "sysUiDispatching", "Z", dispatching);
+      ok = dvm_call(vm, m, l.l, a, 1, &ignored);
+      dispatching.i = 0;
+      (void)(dvm_set_field)(vm, self, "sysUiDispatching", "Z", dispatching);
+    }
+  }
+  vm->sysui_pass_pending = true;
+  lp_set(6, __LINE__);
   return ok;
 }
 
@@ -67996,6 +68050,7 @@ static const struct rt_field rt_view_fields[] = {
   /* Immersive-mode flags and the listener told about them; see
      view_set_sysui_visibility. */
   { "sysUiVisibility", "I" },
+  { "windowSysUiVisibility", "I" },
   { "sysUiDispatching", "Z" },
   { "sysUiListener", "Landroid/view/View$OnSystemUiVisibilityChangeListener;" },
   /* Input focus, and who wants to hear about it changing.  GameActivity
@@ -70445,7 +70500,9 @@ static const struct rt_method rt_view[] = {
   M("setImportantForAutofill", "(I)V", view_set_autofill),
   M("setSystemUiVisibility", "(I)V", view_set_sysui_visibility),
   M("getSystemUiVisibility", "()I", view_get_sysui_visibility),
-  M("getWindowSystemUiVisibility", "()I", view_get_sysui_visibility),
+  M("getWindowSystemUiVisibility", "()I", view_get_window_sysui_visibility),
+  M("dispatchWindowSystemUiVisiblityChanged", "(I)V", view_dispatch_window_sysui_visibility),
+  M("onWindowSystemUiVisibilityChanged", "(I)V", view_on_window_sysui_visibility_changed),
   M("setOnSystemUiVisibilityChangeListener",
   "(Landroid/view/View$OnSystemUiVisibilityChangeListener;)V",
   view_set_sysui_listener),
@@ -74920,10 +74977,49 @@ static void ui_dispatch_window_insets(struct dvm *vm)
   }
 }
 
+/* Recompute each window's requested system UI visibility and notify the
+ * hierarchy when it changes, the way ViewRootImpl does on traversal. */
+static bool ui_dispatch_window_sysui_visibility(struct dvm *vm)
+{
+  dvm_ref roots[UI_MAX_WINDOWS];
+  int32_t shown[UI_MAX_WINDOWS];
+  int count = 0;
+  bool attached_any = false;
+  for (int i = 0; i < g_ui_nwindows && count < UI_MAX_WINDOWS; ++i) {
+    dvm_ref root = ui_window_root(vm, g_ui_windows[i]);
+    if (!root) continue;
+    union dvm_value attached = {0};
+    (void)(dvm_get_field)(vm, root, "attachedToWindow", "Z", &attached);
+    if (!attached.i) continue;
+    attached_any = true;
+    int32_t visible = 0;
+    view_collect_sysui_visibility(vm, root, &visible);
+    if (visible == rt_get_int(vm, root, "windowSysUiVisibility")) continue;
+    dvm_pin(vm, root);
+    roots[count] = root;
+    shown[count] = visible;
+    ++count;
+    rt_set_int(vm, root, "windowSysUiVisibility", visible);
+  }
+  for (int i = 0; i < count; ++i) {
+    union dvm_value a[1] = {{.i = shown[i]}}, ignored = {0};
+    if (!am_vcall(vm, roots[i], "dispatchWindowSystemUiVisiblityChanged",
+                  "(I)V", a, 1, &ignored))
+      ui_report_exception(vm, "dispatchWindowSystemUiVisiblityChanged");
+    dvm_unpin(vm, roots[i]);
+  }
+  return attached_any;
+}
+
 /* Runs the listeners a layout pass would have run.  This is the only thing in
  * the emulator that changes the window's shape, so it is the only caller. */
 static void ime_run_layout_pass(struct dvm *vm)
 {
+  if (vm->sysui_pass_pending) {
+    if (ui_dispatch_window_sysui_visibility(vm)) vm->sysui_pass_pending = false;
+    else if (g_ui_nwindows) lp_set(6, __LINE__);
+    else vm->sysui_pass_pending = false;
+  }
   const bool apply_insets=vm->insets_pass_pending;
   vm->insets_pass_pending=false;
   if (apply_insets) ui_dispatch_window_insets(vm);
