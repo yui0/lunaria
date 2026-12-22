@@ -69083,6 +69083,36 @@ static bool view_on_apply_window_insets(struct dvm *vm, dvm_ref self,
   RETL(nargs > 0 ? ARG(0).l : 0);
 }
 
+static bool view_compute_system_window_insets(struct dvm *vm, dvm_ref self,
+                                              const union dvm_value *args, int nargs,
+                                              union dvm_value *out)
+{
+  (void)self;
+  if (!nargs || !ARG(0).l) {
+    dvm__throw(vm, "java/lang/NullPointerException", "insets");
+    return false;
+  }
+  union dvm_value edges = { 0 };
+  if (!am_vcall(vm, ARG(0).l, "getSystemWindowInsets", "()Landroid/graphics/Insets;",
+                NULL, 0, &edges) || !edges.l) return false;
+  int32_t left = rt_get_int(vm, edges.l, "left");
+  int32_t top = rt_get_int(vm, edges.l, "top");
+  int32_t right = rt_get_int(vm, edges.l, "right");
+  int32_t bottom = rt_get_int(vm, edges.l, "bottom");
+  if (nargs > 1 && ARG(1).l) {
+    union dvm_value values[4] = {{.i=left},{.i=top},{.i=right},{.i=bottom}}, ignored = {0};
+    if (!am_vcall(vm, ARG(1).l, "set", "(IIII)V", values, 4, &ignored))
+      return false;
+  }
+  union dvm_value consumed = { 0 };
+  if (!am_vcall(vm, ARG(0).l, "consumeSystemWindowInsets",
+                "()Landroid/view/WindowInsets;", NULL, 0, &consumed) || !consumed.l)
+    return false;
+  union dvm_value values[4] = {{.i=left},{.i=top},{.i=right},{.i=bottom}};
+  return am_vcall(vm, consumed.l, "inset", "(IIII)Landroid/view/WindowInsets;",
+                  values, 4, out);
+}
+
 static bool view_dispatch_apply_insets(struct dvm *vm, dvm_ref self,
                                        const union dvm_value *args, int nargs, union dvm_value *out)
 {
@@ -70240,6 +70270,7 @@ static const struct rt_method rt_view[] = {
   view_get_window_insets_controller),
   M("requestApplyInsets", "()V", view_request_apply_insets),
   M("dispatchApplyWindowInsets", "(Landroid/view/WindowInsets;)Landroid/view/WindowInsets;", view_dispatch_apply_insets),
+  M("computeSystemWindowInsets", "(Landroid/view/WindowInsets;Landroid/graphics/Rect;)Landroid/view/WindowInsets;", view_compute_system_window_insets),
   M("setWindowInsetsAnimationCallback","(Landroid/view/WindowInsetsAnimation$Callback;)V",view_set_insets_animation_callback),
   M("dispatchWindowInsetsAnimationPrepare","(Landroid/view/WindowInsetsAnimation;)V",view_dispatch_insets_animation),
   M("dispatchWindowInsetsAnimationStart","(Landroid/view/WindowInsetsAnimation;Landroid/view/WindowInsetsAnimation$Bounds;)Landroid/view/WindowInsetsAnimation$Bounds;",view_dispatch_insets_animation),
