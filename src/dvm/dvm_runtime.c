@@ -62289,6 +62289,8 @@ static bool view_save_enabled(struct dvm *vm, dvm_ref self,
 
 static bool ui_is_a(struct dvm *,dvm_ref,const char *);
 static void ax_apply_style(struct dvm *vm, dvm_ref view, uint32_t style);
+static bool view_apply_theme_text_color(struct dvm *vm, dvm_ref self, dvm_ref context);
+
 static bool view_init_context(struct dvm *vm, dvm_ref self,
                               const union dvm_value *args, int nargs,
                               union dvm_value *out)
@@ -62318,9 +62320,10 @@ static bool view_init_context(struct dvm *vm, dvm_ref self,
     });
   }
   if(ui_is_a(vm,self,"android/widget/TextView")) {
-    (void)(dvm_set_field)(vm,self,"textColor","I",(union dvm_value) {
-      .u=0xff000000u
-    });
+    if (!view_apply_theme_text_color(vm, self, context.l))
+      (void)(dvm_set_field)(vm,self,"textColor","I",(union dvm_value) {
+        .u=0xff000000u
+      });
     (void)(dvm_set_field)(vm,self,"hintTextColor","I",(union dvm_value) {
       .u=0xff808080u
     });
