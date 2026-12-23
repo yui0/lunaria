@@ -13629,6 +13629,34 @@ static bool color_value_argb(struct dvm *vm,int kind,int32_t value,const char *t
   return colors && (dvm_get_field)(vm,colors,"color","I",out);
 }
 
+static bool ax_color_with_theme(struct dvm *vm, dvm_ref context,
+                                uint8_t type, uint32_t data, int32_t *argb)
+{
+  union dvm_value theme = {0};
+  if (context &&
+      am_vcall(vm, context, "getTheme", "()Landroid/content/res/Resources$Theme;",
+               NULL, 0, &theme) && theme.l) {
+    union dvm_value value = {0};
+    if (color_value_argb(vm, type, (int32_t)data, NULL, theme.l, 0, &value)) {
+      *argb = value.i;
+      return true;
+    }
+    if (dvm_exception(vm)) dvm_clear_exception(vm);
+  }
+  return ax_color(vm, type, data, argb);
+}
+
+static bool view_apply_theme_text_color(struct dvm *vm, dvm_ref self, dvm_ref context)
+{
+  if (!context) return false;
+  int32_t argb = 0;
+  /* android:textColorPrimary */
+  if (!ax_color_with_theme(vm, context, AX_ATTRIBUTE, 0x01010036u, &argb))
+    return false;
+  (void)(dvm_set_field)(vm, self, "textColor", "I", (union dvm_value){.i = argb});
+  return true;
+}
+
 /* Shared resource/TypedArray color loading. Keep resource IDs out of ARGB. */
 static dvm_ref color_value_list(struct dvm *vm,int kind,int32_t value,
                                 const char *text,dvm_ref theme,unsigned depth)
@@ -13689,8 +13717,10 @@ static dvm_ref color_value_list(struct dvm *vm,int kind,int32_t value,
     }
     uint8_t type=0;
     uint32_t data=0;
+    bool has_color=false;
     int32_t color=(int32_t)0xffff00ffu;
     if (dx_attr(&xml,&tag,"color",&type,&data)) {
+      has_color=true;
       if (!dx_resolve_attribute(vm,&xml,&type,&data)) pending=true;
       else {
         union dvm_value v= {0};
@@ -13700,6 +13730,13 @@ static dvm_ref color_value_list(struct dvm *vm,int kind,int32_t value,
         }
         color=v.i;
       }
+    }
+    /* A <selector> is also a drawable state list when its items name
+     * android:drawable instead of android:color.  It is not a ColorStateList
+     * and must not become a magenta default color. */
+    if (!has_color) {
+      good=false;
+      break;
     }
     float alpha=1;
     if (dx_attr(&xml,&tag,"alpha",&type,&data)) {
@@ -14943,7 +14980,7 @@ static void ax_apply_attribute(struct dvm *vm, dvm_ref view, const char *name,
   }
   if (!strcmp(name, "background")) {
     int32_t argb = 0;
-    if (ax_color(vm, type, data, &argb))
+    if (ax_color_with_theme(vm, context.l, type, data, &argb))
       ax_set_int(vm, view, "backgroundColor", argb);
     if (type == AX_REFERENCE) {
       ax_set_int(vm, view, "backgroundResource", (int32_t)data);
@@ -15031,7 +15068,7 @@ static void ax_apply_attribute(struct dvm *vm, dvm_ref view, const char *name,
   }
   if (!strcmp(name, "textColor")) {
     int32_t argb = 0;
-    if (ax_color(vm, type, data, &argb))
+    if (ax_color_with_theme(vm, context.l, type, data, &argb))
       ax_set_int(vm, view, "textColor", argb);
     return;
   }
@@ -15072,7 +15109,7 @@ static void ax_apply_attribute(struct dvm *vm, dvm_ref view, const char *name,
   }
   if (!strcmp(name, "cardBackgroundColor")) {
     int32_t argb = 0;
-    if (ax_color(vm, type, data, &argb))
+    if (ax_color_with_theme(vm, context.l, type, data, &argb))
       ax_set_int(vm, view, "backgroundColor", argb);
     return;
   }
