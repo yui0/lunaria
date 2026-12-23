@@ -1009,7 +1009,6 @@ static void h_time(ios_reg *r)
 }
 static void h_rintf(ios_reg *r) { ret_flt(r, rintf(flt(r[0]))); }
 static void h_zero(ios_reg *r) { r[0] = 0; }
-static void h_one(ios_reg *r) { r[0] = 1; }
 static void h_mach_timebase_info(ios_reg *r)
 {
     ios_wr32(r[0], 1);
@@ -2212,7 +2211,6 @@ static void h_dlsym(ios_reg *r);
 static ios_va thread_port(ios_va tid) { return 0x1003 + tid * 0x100; }
 static void h_pthread_mach_thread_np(ios_reg *r) { r[0] = thread_port(ios_rdp(r[0] + 2 * W)); }
 static void h_pthread_from_mach_thread_np(ios_reg *r) { r[0] = record_for_tid((r[0] - 0x1003) / 0x100); }
-static void h_mach_thread_self(ios_reg *r) { r[0] = thread_port(me()); }
 static void h_mach_task_self(ios_reg *r) { r[0] = ios_task_self_port(); }
 static void h_getpid(ios_reg *r) { r[0] = (ios_reg)getpid(); }
 static void h_getpagesize(ios_reg *r) { r[0] = 16384; }

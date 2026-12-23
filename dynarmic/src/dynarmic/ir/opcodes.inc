@@ -46,6 +46,7 @@ A32OPC(SetFpscrNZCV,                                        Void,           NZCV
 A64OPC(SetCheckBit,                                         Void,           U1                                                              )
 A64OPC(ExitIfCond,                                          Void,           Cond,           U64,            U32                             )
 A64OPC(ExitIfBit,                                           Void,           U1,             U64,            U32,            U1              )
+A64OPC(ExitIfCondNZCV,                                      Void,           NZCV,           Cond,           U64,            U32             )
 A64OPC(ExitStoreW,                                          Void,           A64Reg,         U32                                             )
 A64OPC(ExitStoreX,                                          Void,           A64Reg,         U64                                             )
 A64OPC(ExitStoreSP,                                         Void,           U64                                                             )

@@ -392,11 +392,18 @@ void luna_file_set_namespace_root(const char *root)
   namespace_root_length=strlen(namespace_root);
   sym_leave();
 }
-/* Only paths inside the namespace may skip its host-side ancestors. */
+/* Only paths inside the namespace may skip its host-side ancestors.  The
+ * emulator's own temporary directory is plumbing in the same way: what lives
+ * there (the files behind a synthetic /proc) is shown to the guest under
+ * another name, so the host directories that hold it are not on any path the
+ * guest walks.  temp_root is written once, before anything inside it exists,
+ * so a path that starts with it was made after it was complete. */
 static size_t sym_namespace_length(const char *path)
 {
   size_t n=namespace_root_length;
-  return n && !strncmp(path,namespace_root,n) && (!path[n] || path[n]=='/') ? n : 0;
+  if (n && !strncmp(path,namespace_root,n) && (!path[n] || path[n]=='/')) return n;
+  n=strlen(temp_root);
+  return n && !strncmp(path,temp_root,n) && (!path[n] || path[n]=='/') ? n : 0;
 }
 static int sym_permission(const char *path,int mode,int directory)
 {

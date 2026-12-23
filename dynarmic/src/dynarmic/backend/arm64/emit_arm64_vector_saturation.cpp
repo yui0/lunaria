@@ -10,7 +10,6 @@
 #include "dynarmic/backend/arm64/abi.h"
 #include "dynarmic/backend/arm64/emit_arm64.h"
 #include "dynarmic/backend/arm64/emit_context.h"
-#include "dynarmic/backend/arm64/fpsr_manager.h"
 #include "dynarmic/backend/arm64/reg_alloc.h"
 #include "dynarmic/common/always_false.h"
 #include "dynarmic/ir/basic_block.h"
@@ -28,7 +27,6 @@ static void Emit(oaknut::CodeGenerator&, EmitContext& ctx, IR::Inst* inst, EmitF
     auto Qa = ctx.reg_alloc.ReadQ(args[0]);
     auto Qb = ctx.reg_alloc.ReadQ(args[1]);
     RegAlloc::Realize(Qresult, Qa, Qb);
-    ctx.fpsr.Load();
 
     if constexpr (size == 8) {
         emit(Qresult->B16(), Qa->B16(), Qb->B16());

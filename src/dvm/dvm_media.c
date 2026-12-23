@@ -609,13 +609,18 @@ static bool fdk_ready(void)
 /* The optional host module uses its own FFmpeg headers, so no AVFrame
  * layout or library version crosses the module boundary. */
 static const struct luna_video_api *video_api;
+static luna_video_wait_fn *video_wait; /* only for a module that decodes in threads */
 static pthread_once_t video_once = PTHREAD_ONCE_INIT;
 
 static void load_video_api(void)
 {
   void *cats = cats_selected();
   if (cats) video_api = luna_os_library_symbol(cats, "luna_video_v1");
-  if (video_api) return;
+  if (video_api) {
+    void *symbol = luna_os_library_symbol(cats, "luna_video_wait_v1");
+    memcpy(&video_wait, &symbol, sizeof symbol);
+    return;
+  }
 #ifdef __linux__
   void *lib = luna_os_library_open_local("liblunaria_video.so");
   if (!lib) return;
@@ -1084,6 +1089,7 @@ struct lm_codec {
   unsigned epoch;          /* bumped by flush(): older work is discarded */
   bool flush_decoder;      /* reset decoder state before the next job */
   bool draining, drained;  /* past END_OF_STREAM: pulling held-back pictures */
+  bool owed;               /* the decoder's threads may hold pictures that are due */
   int pending_decodes;     /* queued or running, each may yield a picture */
 
   /* audio */
@@ -1461,9 +1467,18 @@ static bool avcodec_decode_packet(struct lm_codec *c, const uint8_t *data,
   }
   if (c->host_video) {
     int rc = video_api->send(c->host_video, pdata, psize, pts_us);
-    if (rc >= 0) rc = video_api->receive(c->host_video, &c->picture);
     if (rc < 0) fprintf(stderr, "[media] %s decode failed (%d)\n", c->mime, rc);
-    return rc > 0;
+    /* From threads the error may be of an earlier picture: those behind it still come out. */
+    if (rc < 0 && !video_wait) return false;
+    bool room = true;
+    if (video_wait) {
+      /* Pictures of earlier packets may have taken the slot meant for this one. */
+      pthread_mutex_lock(&c->mu);
+      room = free_outbuf(c) != NULL;
+      c->owed = true;
+      pthread_mutex_unlock(&c->mu);
+    }
+    return room && video_api->receive(c->host_video, &c->picture) > 0;
   }
   unsigned char pkt[AVPKT_BYTES];
   memset(pkt, 0, sizeof pkt);
@@ -1688,11 +1703,11 @@ static void *codec_thread_main(void *arg)
     /* Flush is work even when there are no queued packets.  Its signal
      * must not send an idle decoder straight back to sleep. */
     while (!c->th_stop && !c->flush_decoder && !c->job_n &&
-           !(c->draining && !c->drained && free_outbuf(c)))
+           !((c->draining ? !c->drained : c->owed) && free_outbuf(c)))
       pthread_cond_wait(&c->cv, &c->mu);
     if (c->th_stop) break;
     if (c->flush_decoder) {
-      c->flush_decoder = false;
+      c->flush_decoder = c->owed = false;
       pthread_mutex_unlock(&c->mu);
       bool ok = true;
       if (c->dec) {
@@ -1702,6 +1717,19 @@ static void *codec_thread_main(void *arg)
       else av.flush_buffers(c->vctx);
       pthread_mutex_lock(&c->mu);
       if (!ok) c->error = INT32_MIN;
+      continue;
+    }
+    if (!c->job_n && !c->draining) {
+      /* No input for now: a picture that is due must not wait for the next packet. */
+      const unsigned epoch = c->epoch;
+      pthread_mutex_unlock(&c->mu);
+      const int got = video_wait(c->host_video, &c->picture);
+      pthread_mutex_lock(&c->mu);
+      if (epoch != c->epoch) continue;
+      if (got <= 0) c->owed = false;
+      else (void)avcodec_keep_frame(c);
+      lm_media_wake();
+      pthread_cond_broadcast(&c->cv);
       continue;
     }
     if (!c->job_n) {

@@ -247,6 +247,8 @@
 # Movie and AAC decoders: "default" uses FFmpeg / OpenH264 / FDK AAC, whichever is installed;
 # "cats" uses the FFmpeg-free cats-codec decoders (build them once with `make cats-decoder`).
 # LUNARIA_MEDIA_DECODER=cats
+# Threads of the cats-codec movie decoders, 1 to 16 (default: half of the processors, at most 4).
+# LUNARIA_MEDIA_THREADS=4
 
 # Server stand-ins: names that resolve to addresses of your own, for games whose servers no longer exist.
 # The file is in /etc/hosts format; "*.example.com" matches every subdomain. Used for Android and iOS guests.

@@ -15,13 +15,33 @@
 #include "dynarmic/backend/arm64/emit_arm64.h"
 #include "dynarmic/backend/arm64/emit_context.h"
 #include "dynarmic/backend/arm64/fastmem.h"
-#include "dynarmic/backend/arm64/fpsr_manager.h"
 #include "dynarmic/backend/arm64/reg_alloc.h"
 #include "dynarmic/backend/arm64/stack_layout.h"
+#include "dynarmic/interface/exclusive_monitor.h"
 #include "dynarmic/ir/acc_type.h"
 #include "dynarmic/ir/basic_block.h"
 #include "dynarmic/ir/microinstruction.h"
 #include "dynarmic/ir/opcodes.h"
+
+namespace Dynarmic {
+
+/// Where emitted code finds the monitor's tables
+struct ExclusiveMonitorLayout {
+    static constexpr size_t stripe_index_bits = 10;
+    static constexpr size_t stripe_shift = 7;
+    static_assert(ExclusiveMonitor::STRIPE_COUNT == 1 << stripe_index_bits);
+    static_assert(sizeof(ExclusiveMonitor::Stripe) == 1 << stripe_shift);
+    static_assert(ExclusiveMonitor::RESERVATION_GRANULE_MASK == ~VAddr{0});
+
+    static constexpr size_t address_offset = offsetof(ExclusiveMonitor::Reservation, address);
+    static constexpr size_t value_offset = offsetof(ExclusiveMonitor::Reservation, value);
+    static_assert(offsetof(ExclusiveMonitor::Reservation, generation) == address_offset + 8);
+
+    static u64 Reservation(ExclusiveMonitor& monitor, size_t processor_id) { return mcl::bit_cast<u64>(&monitor.reservations[processor_id]); }
+    static u64 Stripes(ExclusiveMonitor& monitor) { return mcl::bit_cast<u64>(monitor.stripes.data()); }
+};
+
+}  // namespace Dynarmic
 
 namespace Dynarmic::Backend::Arm64 {
 
@@ -425,7 +445,6 @@ void InlinePageTableEmitReadMemory(oaknut::CodeGenerator& code, EmitContext& ctx
         }
     }();
     const bool ordered = IsOrdered(args[2].GetImmediateAccType());
-    ctx.fpsr.Spill();
     ctx.reg_alloc.SpillFlags();
     RegAlloc::Realize(Xaddr, Rvalue);
 
@@ -465,7 +484,6 @@ void InlinePageTableEmitWriteMemory(oaknut::CodeGenerator& code, EmitContext& ct
         }
     }();
     const bool ordered = IsOrdered(args[3].GetImmediateAccType());
-    ctx.fpsr.Spill();
     ctx.reg_alloc.SpillFlags();
     RegAlloc::Realize(Xaddr, Rvalue);
 
@@ -515,7 +533,8 @@ inline bool ShouldExt32(EmitContext& ctx) {
 
 // May use Xscratch0 as scratch register
 // Address to read/write = [ret0 + ret1], ret0 is always Xfastmem and ret1 is either Xaddr or Xscratch0
-// Trashes NZCV
+// Keeps NZCV
+
 template<size_t bitsize>
 std::pair<oaknut::XReg, oaknut::XReg> FastmemEmitVAddrLookup(oaknut::CodeGenerator& code, EmitContext& ctx, oaknut::XReg Xaddr, const SharedLabel& fallback) {
     if (ctx.conf.fastmem_address_space_bits == 64 || ShouldExt32(ctx)) {
@@ -532,6 +551,16 @@ std::pair<oaknut::XReg, oaknut::XReg> FastmemEmitVAddrLookup(oaknut::CodeGenerat
     return std::make_pair(Xfastmem, Xaddr);
 }
 
+/// A fault at `location` resumes at the current position.
+void AddFastmemPatch(oaknut::CodeGenerator& code, EmitContext& ctx, CodePtr location, DoNotFastmemMarker marker, bool recompile) {
+    ctx.ebi.fastmem_patch_info.push_back({
+        .fault_offset = static_cast<u32>(location - ctx.ebi.entry_point),
+        .resume_offset = static_cast<u32>(code.xptr<CodePtr>() - ctx.ebi.entry_point),
+        .marker_index = std::get<1>(marker),
+        .recompile = recompile,
+    });
+}
+
 template<size_t bitsize>
 void FastmemEmitReadMemory(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst, DoNotFastmemMarker marker) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
@@ -544,8 +573,6 @@ void FastmemEmitReadMemory(oaknut::CodeGenerator& code, EmitContext& ctx, IR::In
         }
     }();
     const bool ordered = IsOrdered(args[2].GetImmediateAccType());
-    ctx.fpsr.Spill();
-    ctx.reg_alloc.SpillFlags();
     RegAlloc::Realize(Xaddr, Rvalue);
 
     SharedLabel fallback = GenSharedLabel(), end = GenSharedLabel();
@@ -554,15 +581,7 @@ void FastmemEmitReadMemory(oaknut::CodeGenerator& code, EmitContext& ctx, IR::In
     const auto fastmem_location = EmitMemoryLdr<bitsize>(code, Rvalue->index(), Xbase, Xoffset, ordered, ShouldExt32(ctx));
 
     ctx.deferred_emits.emplace_back([&code, &ctx, inst, marker, Xaddr = *Xaddr, Rvalue = *Rvalue, ordered, fallback, end, fastmem_location] {
-        ctx.ebi.fastmem_patch_info.emplace(
-            fastmem_location - ctx.ebi.entry_point,
-            FastmemPatchInfo{
-                .marker = marker,
-                .fc = FakeCall{
-                    .call_pc = mcl::bit_cast<u64>(code.xptr<void*>()),
-                },
-                .recompile = ctx.conf.recompile_on_fastmem_failure,
-            });
+        AddFastmemPatch(code, ctx, fastmem_location, marker, ctx.conf.recompile_on_fastmem_failure);
 
         code.l(*fallback);
         code.MOV(Xscratch0, Xaddr);
@@ -594,8 +613,6 @@ void FastmemEmitWriteMemory(oaknut::CodeGenerator& code, EmitContext& ctx, IR::I
         }
     }();
     const bool ordered = IsOrdered(args[3].GetImmediateAccType());
-    ctx.fpsr.Spill();
-    ctx.reg_alloc.SpillFlags();
     RegAlloc::Realize(Xaddr, Rvalue);
 
     SharedLabel fallback = GenSharedLabel(), end = GenSharedLabel();
@@ -604,15 +621,7 @@ void FastmemEmitWriteMemory(oaknut::CodeGenerator& code, EmitContext& ctx, IR::I
     const auto fastmem_location = EmitMemoryStr<bitsize>(code, Rvalue->index(), Xbase, Xoffset, ordered, ShouldExt32(ctx));
 
     ctx.deferred_emits.emplace_back([&code, &ctx, inst, marker, Xaddr = *Xaddr, Rvalue = *Rvalue, ordered, fallback, end, fastmem_location] {
-        ctx.ebi.fastmem_patch_info.emplace(
-            fastmem_location - ctx.ebi.entry_point,
-            FastmemPatchInfo{
-                .marker = marker,
-                .fc = FakeCall{
-                    .call_pc = mcl::bit_cast<u64>(code.xptr<void*>()),
-                },
-                .recompile = ctx.conf.recompile_on_fastmem_failure,
-            });
+        AddFastmemPatch(code, ctx, fastmem_location, marker, ctx.conf.recompile_on_fastmem_failure);
 
         code.l(*fallback);
         if constexpr (bitsize == 128) {
@@ -634,6 +643,171 @@ void FastmemEmitWriteMemory(oaknut::CodeGenerator& code, EmitContext& ctx, IR::I
     });
 
     code.l(*end);
+}
+
+/* Exclusive accesses in the block: ExclusiveMonitor::ReadAndMark and DoExclusiveOperation with
+ * the access itself as the operation.  Whatever fastmem cannot serve goes to those functions,
+ * which work on the same reservation, so either half of a pair may be the one that does.
+ * PrepareForCall has emptied the caller-saved registers; the fallback finds X1 and X2 as it
+ * left them. */
+constexpr oaknut::XReg Xreservation = X3, Xstripe = X4, Xgeneration = X5, Xtmp = X6;
+
+// Trashes Xtmp
+void EmitExclusiveStripe(oaknut::CodeGenerator& code, EmitContext& ctx, oaknut::XReg Xaddr) {
+    // Hash as in ExclusiveMonitor::StripeOf
+    code.LSR(Xtmp, Xaddr, 4);
+    code.EOR(Xstripe, Xtmp, Xtmp, LSR, 10);
+    code.EOR(Xstripe, Xstripe, Xtmp, LSR, 20);
+    code.UBFX(Xstripe, Xstripe, 0, ExclusiveMonitorLayout::stripe_index_bits);
+    code.MOV(Xtmp, ExclusiveMonitorLayout::Stripes(*ctx.conf.exclusive_monitor));
+    code.ADD(Xstripe, Xtmp, Xstripe, LSL, ExclusiveMonitorLayout::stripe_shift);
+}
+
+/// What both halves check of the address in X1 before anything else.
+template<size_t bitsize>
+std::pair<oaknut::XReg, oaknut::XReg> EmitExclusiveVAddrLookup(oaknut::CodeGenerator& code, EmitContext& ctx, const SharedLabel& fallback) {
+    if (ShouldExt32(ctx)) {
+        code.MOV(W1, W1);
+    }
+    if constexpr (bitsize > 8) {
+        code.TST(X1, bitsize / 8 - 1);
+        code.B(NE, *fallback);
+    }
+    return FastmemEmitVAddrLookup<bitsize>(code, ctx, X1, fallback);
+}
+
+template<size_t bitsize>
+void FastmemEmitExclusiveReadMemory(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst, DoNotFastmemMarker marker) {
+    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    ctx.reg_alloc.PrepareForCall({}, args[1]);
+    const bool ordered = IsOrdered(args[2].GetImmediateAccType());
+
+    SharedLabel fallback = GenSharedLabel(), end = GenSharedLabel();
+
+    code.MOV(Wscratch0, 1);
+    code.STRB(Wscratch0, Xstate, ctx.conf.state_exclusive_state_offset);
+    EmitExclusiveStripe(code, ctx, X1);
+    // Read before the value: a store that completes after this changes it.
+    code.LDAR(Xgeneration, Xstripe);
+    const auto [Xbase, Xoffset] = EmitExclusiveVAddrLookup<bitsize>(code, ctx, fallback);
+    const auto fastmem_location = EmitMemoryLdr<bitsize>(code, 0, Xbase, Xoffset, ordered, ShouldExt32(ctx));
+    code.MOV(Xreservation, ExclusiveMonitorLayout::Reservation(*ctx.conf.exclusive_monitor, ctx.conf.processor_id));
+    code.STR(X0, Xreservation, ExclusiveMonitorLayout::value_offset);
+    code.STP(X1, Xgeneration, Xreservation, ExclusiveMonitorLayout::address_offset);
+    code.l(*end);
+
+    ctx.deferred_emits.emplace_back([&code, &ctx, inst, marker, ordered, fallback, end, fastmem_location] {
+        AddFastmemPatch(code, ctx, fastmem_location, marker, ctx.conf.recompile_on_exclusive_fastmem_failure);
+
+        code.l(*fallback);
+        EmitRelocation(code, ctx, ExclusiveReadMemoryLinkTarget(bitsize));
+        if (ordered) {
+            code.DMB(oaknut::BarrierOp::ISH);
+        }
+        ctx.conf.emit_check_memory_abort(code, ctx, inst, *end);
+        code.B(*end);
+    });
+
+    ctx.reg_alloc.DefineAsRegister(inst, X0);
+}
+
+template<size_t bitsize>
+void FastmemEmitExclusiveWriteMemory(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst, DoNotFastmemMarker marker) {
+    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    ctx.reg_alloc.PrepareForCall({}, args[1], args[2]);
+    const bool ordered = IsOrdered(args[3].GetImmediateAccType());
+
+    constexpr oaknut::XReg Xhost = X7, Xexpected = X8;
+    constexpr oaknut::WReg Wcurrent = W9;
+
+    SharedLabel fallback = GenSharedLabel(), end = GenSharedLabel();
+    oaknut::Label take_stripe, store, release;
+
+    code.MOV(W0, 1);
+    code.LDRB(Wscratch0, Xstate, ctx.conf.state_exclusive_state_offset);
+    code.CBZ(Wscratch0, *end);
+    code.STRB(WZR, Xstate, ctx.conf.state_exclusive_state_offset);
+
+    {
+        const auto [Xbase, Xoffset] = EmitExclusiveVAddrLookup<bitsize>(code, ctx, fallback);
+        code.ADD(Xhost, Xbase, Xoffset);
+    }
+    code.MOV(Xreservation, ExclusiveMonitorLayout::Reservation(*ctx.conf.exclusive_monitor, ctx.conf.processor_id));
+    code.LDP(Xtmp, Xgeneration, Xreservation, ExclusiveMonitorLayout::address_offset);
+    code.CMP(Xtmp, X1);
+    code.B(NE, *end);
+    code.TBNZ(Xgeneration, 0, *end);
+    code.LDR(Xexpected, Xreservation, ExclusiveMonitorLayout::value_offset);
+    EmitExclusiveStripe(code, ctx, X1);
+
+    // Odd while the store is in progress
+    code.ADD(Xtmp, Xgeneration, 1);
+    code.l(take_stripe);
+    code.LDAXR(Xscratch0, Xstripe);
+    code.CMP(Xscratch0, Xgeneration);
+    code.B(NE, *end);
+    code.STXR(Wscratch1, Xtmp, Xstripe);
+    code.CBNZ(Wscratch1, take_stripe);
+
+    code.l(store);
+    const CodePtr load_location = code.xptr<CodePtr>();
+    if constexpr (bitsize == 8) {
+        code.LDAXRB(Wcurrent, Xhost);
+        code.CMP(Wcurrent, Xexpected.toW(), UXTB);
+    } else if constexpr (bitsize == 16) {
+        code.LDAXRH(Wcurrent, Xhost);
+        code.CMP(Wcurrent, Xexpected.toW(), UXTH);
+    } else if constexpr (bitsize == 32) {
+        code.LDAXR(Wcurrent, Xhost);
+        code.CMP(Wcurrent, Xexpected.toW());
+    } else {
+        code.LDAXR(Wcurrent.toX(), Xhost);
+        code.CMP(Wcurrent.toX(), Xexpected);
+    }
+    code.B(NE, release);  // W0 is still 1
+    const CodePtr store_location = code.xptr<CodePtr>();
+    if constexpr (bitsize == 8) {
+        code.STLXRB(W0, W2, Xhost);
+    } else if constexpr (bitsize == 16) {
+        code.STLXRH(W0, W2, Xhost);
+    } else if constexpr (bitsize == 32) {
+        code.STLXR(W0, W2, Xhost);
+    } else {
+        code.STLXR(W0, X2, Xhost);
+    }
+    code.CBNZ(W0, store);
+
+    code.l(release);
+    code.ADD(Xtmp, Xgeneration, 2);
+    code.STLR(Xtmp, Xstripe);
+    code.l(*end);
+
+    ctx.deferred_emits.emplace_back([&code, &ctx, inst, marker, ordered, fallback, end, load_location, store_location] {
+        AddFastmemPatch(code, ctx, load_location, marker, ctx.conf.recompile_on_exclusive_fastmem_failure);
+        AddFastmemPatch(code, ctx, store_location, marker, ctx.conf.recompile_on_exclusive_fastmem_failure);
+
+        // Nothing was stored: hand the stripe back as it was.
+        code.STLR(Xgeneration, Xstripe);
+        code.l(*fallback);
+        if (ordered) {
+            code.DMB(oaknut::BarrierOp::ISH);
+        }
+        EmitRelocation(code, ctx, ExclusiveWriteMemoryLinkTarget(bitsize));
+        if (ordered) {
+            code.DMB(oaknut::BarrierOp::ISH);
+        }
+        ctx.conf.emit_check_memory_abort(code, ctx, inst, *end);
+        code.B(*end);
+    });
+
+    ctx.reg_alloc.DefineAsRegister(inst, X0);
+}
+
+std::optional<DoNotFastmemMarker> ShouldFastmemExclusive(EmitContext& ctx, IR::Inst* inst) {
+    if (!ctx.conf.fastmem_exclusive_access || !ctx.conf.exclusive_monitor) {
+        return std::nullopt;
+    }
+    return ShouldFastmem(ctx, inst);
 }
 
 // Use the same global monitor and address callbacks as guest LDXR/STXR.
@@ -730,6 +904,12 @@ void EmitReadMemory(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* ins
 
 template<size_t bitsize>
 void EmitExclusiveReadMemory(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
+    if constexpr (bitsize != 128) {
+        if (const auto marker = ShouldFastmemExclusive(ctx, inst)) {
+            FastmemEmitExclusiveReadMemory<bitsize>(code, ctx, inst, *marker);
+            return;
+        }
+    }
     CallbackOnlyEmitExclusiveReadMemory<bitsize>(code, ctx, inst);
 }
 
@@ -746,6 +926,12 @@ void EmitWriteMemory(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* in
 
 template<size_t bitsize>
 void EmitExclusiveWriteMemory(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
+    if constexpr (bitsize != 128) {
+        if (const auto marker = ShouldFastmemExclusive(ctx, inst)) {
+            FastmemEmitExclusiveWriteMemory<bitsize>(code, ctx, inst, *marker);
+            return;
+        }
+    }
     CallbackOnlyEmitExclusiveWriteMemory<bitsize>(code, ctx, inst);
 }
 

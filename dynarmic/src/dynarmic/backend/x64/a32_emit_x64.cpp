@@ -93,7 +93,7 @@ A32EmitX64::A32EmitX64(BlockOfCode& code, A32::UserConfig conf, A32::Jit* jit_in
 
 A32EmitX64::~A32EmitX64() = default;
 
-A32EmitX64::BlockDescriptor A32EmitX64::Emit(IR::Block& block) {
+CodePtr A32EmitX64::Emit(IR::Block& block) {
     if (conf.very_verbose_debugging_output) {
         std::puts(IR::DumpBlock(block).c_str());
     }
@@ -128,10 +128,12 @@ A32EmitX64::BlockDescriptor A32EmitX64::Emit(IR::Block& block) {
     code.align(32);
     const u8* const entrypoint = code.getCurr();
 
+    ForgetGuestNZCV();
     EmitCondPrelude(ctx);
 
     for (auto iter = block.begin(); iter != block.end(); ++iter) {
         IR::Inst* inst = &*iter;
+        const bool keep_flags = BeforeInst(ctx, *inst);
 
         // Call the relevant Emit* member function.
         switch (inst->GetOpcode()) {
@@ -155,6 +157,7 @@ A32EmitX64::BlockDescriptor A32EmitX64::Emit(IR::Block& block) {
         }
 
         reg_alloc.EndOfAllocScope();
+        AfterInst(ctx, keep_flags);
 
         if (conf.very_verbose_debugging_output) {
             EmitVerboseDebuggingOutput(reg_alloc);
@@ -163,6 +166,8 @@ A32EmitX64::BlockDescriptor A32EmitX64::Emit(IR::Block& block) {
 
     reg_alloc.AssertNoMoreUses();
 
+    LeaveStandardFPCR(ctx);
+    nzcv_in_reg = (nzcv_store_end == code.getCurr()) ? nzcv_store_reg : -1;
     if (conf.enable_cycle_counting) {
         EmitAddCycles(block.CycleCount());
     }
@@ -174,15 +179,13 @@ A32EmitX64::BlockDescriptor A32EmitX64::Emit(IR::Block& block) {
     }
     code.int3();
 
-    const size_t size = static_cast<size_t>(code.getCurr() - entrypoint);
-
     const A32::LocationDescriptor descriptor{block.Location()};
     const A32::LocationDescriptor end_location{block.EndLocation()};
 
     const auto range = boost::icl::discrete_interval<u32>::closed(descriptor.PC(), end_location.PC() - 1);
     block_ranges.AddRange(range, descriptor);
 
-    return RegisterBlock(descriptor, entrypoint, size);
+    return RegisterBlock(descriptor, entrypoint);
 }
 
 void A32EmitX64::ClearCache() {
@@ -527,9 +530,7 @@ void A32EmitX64::EmitA32SetCpsr(A32EmitContext& ctx, IR::Inst* inst) {
 }
 
 void A32EmitX64::EmitA32SetCpsrNZCV(A32EmitContext& ctx, IR::Inst* inst) {
-    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
-    const Xbyak::Reg32 to_store = ctx.reg_alloc.UseScratchGpr(args[0]).cvt32();
-    code.mov(dword[r15 + offsetof(A32JitState, cpsr_nzcv)], to_store);
+    EmitSetGuestNZCV(ctx, inst);
 }
 
 void A32EmitX64::EmitA32SetCpsrNZCVRaw(A32EmitContext& ctx, IR::Inst* inst) {
@@ -583,46 +584,41 @@ void A32EmitX64::EmitA32SetCpsrNZCVQ(A32EmitContext& ctx, IR::Inst* inst) {
     }
 }
 
+// Both store the whole word though one byte changes: a byte store followed by the
+// word load of a condition cannot be forwarded and waits for the store to retire.
 void A32EmitX64::EmitA32SetCpsrNZ(A32EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
 
-    const Xbyak::Reg32 nz = ctx.reg_alloc.UseGpr(args[0]).cvt32();
-    const Xbyak::Reg32 tmp = ctx.reg_alloc.ScratchGpr().cvt32();
+    const Xbyak::Reg32 nz = ctx.reg_alloc.UseScratchGpr(args[0]).cvt32();
+    const Xbyak::Reg32 nzcv = ctx.reg_alloc.ScratchGpr().cvt32();
 
-    code.movzx(tmp, code.byte[r15 + offsetof(A32JitState, cpsr_nzcv) + 1]);
-    code.and_(tmp, 1);
-    code.or_(tmp, nz);
-    code.mov(code.byte[r15 + offsetof(A32JitState, cpsr_nzcv) + 1], tmp.cvt8());
+    code.mov(nzcv, dword[r15 + offsetof(A32JitState, cpsr_nzcv)]);
+    code.and_(nzcv, 0x0101);  // C and V
+    code.shl(nz, 8);
+    code.or_(nzcv, nz);
+    EmitStoreGuestNZCV(nzcv, false);
 }
 
 void A32EmitX64::EmitA32SetCpsrNZC(A32EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
 
-    if (args[0].IsImmediate()) {
-        if (args[1].IsImmediate()) {
-            const bool c = args[1].GetImmediateU1();
+    const Xbyak::Reg32 nzcv = ctx.reg_alloc.ScratchGpr().cvt32();
+    code.mov(nzcv, dword[r15 + offsetof(A32JitState, cpsr_nzcv)]);
+    code.and_(nzcv, 0x0001);  // V
 
-            code.mov(code.byte[r15 + offsetof(A32JitState, cpsr_nzcv) + 1], c);
-        } else {
-            const Xbyak::Reg8 c = ctx.reg_alloc.UseGpr(args[1]).cvt8();
-
-            code.mov(code.byte[r15 + offsetof(A32JitState, cpsr_nzcv) + 1], c);
-        }
-    } else {
+    if (!args[0].IsImmediate()) {
         const Xbyak::Reg32 nz = ctx.reg_alloc.UseScratchGpr(args[0]).cvt32();
-
-        if (args[1].IsImmediate()) {
-            const bool c = args[1].GetImmediateU1();
-
-            code.or_(nz, c);
-            code.mov(code.byte[r15 + offsetof(A32JitState, cpsr_nzcv) + 1], nz.cvt8());
-        } else {
-            const Xbyak::Reg32 c = ctx.reg_alloc.UseGpr(args[1]).cvt32();
-
-            code.or_(nz, c);
-            code.mov(code.byte[r15 + offsetof(A32JitState, cpsr_nzcv) + 1], nz.cvt8());
-        }
+        code.shl(nz, 8);
+        code.or_(nzcv, nz);
     }
+    if (!args[1].IsImmediate()) {
+        const Xbyak::Reg32 c = ctx.reg_alloc.UseScratchGpr(args[1]).cvt32();
+        code.shl(c, 8);
+        code.or_(nzcv, c);
+    } else if (args[1].GetImmediateU1()) {
+        code.or_(nzcv, 0x0100);
+    }
+    EmitStoreGuestNZCV(nzcv, false);
 }
 
 static void EmitGetFlag(BlockOfCode& code, A32EmitContext& ctx, IR::Inst* inst, size_t flag_bit) {
@@ -1196,20 +1192,20 @@ void A32EmitX64::EmitTerminalImpl(IR::Term::LinkBlock terminal, IR::LocationDesc
     }
 
     if (conf.enable_cycle_counting) {
-        code.cmp(r12, 0);
+        EmitTestCyclesLeft();
 
-        AddPatchSite(terminal.next, PatchTable::Jg);
+        AddPatchSite(terminal.next, BlockTable::Jg);
         if (const auto next_bb = GetBasicBlock(terminal.next)) {
-            EmitPatchJg(terminal.next, next_bb->entrypoint);
+            EmitPatchJg(terminal.next, next_bb);
         } else {
             EmitPatchJg(terminal.next);
         }
     } else {
         code.cmp(dword[r15 + offsetof(A32JitState, halt_reason)], 0);
 
-        AddPatchSite(terminal.next, PatchTable::Jz);
+        AddPatchSite(terminal.next, BlockTable::Jz);
         if (const auto next_bb = GetBasicBlock(terminal.next)) {
-            EmitPatchJz(terminal.next, next_bb->entrypoint);
+            EmitPatchJz(terminal.next, next_bb);
         } else {
             EmitPatchJz(terminal.next);
         }

@@ -732,36 +732,6 @@ int luna_os_residency(void *addr, size_t len, unsigned char *vector)
   return 0;
 }
 
-static size_t windows_resident_bytes(void *addr, size_t len)
-{
-  /* Committed bytes, walked region by region: asking the working set about a
-   * multi-gigabyte window page by page costs a system call per 256 pages. */
-  uintptr_t at = (uintptr_t)addr;
-  const uintptr_t end = at + len;
-  size_t bytes = 0;
-  while (at < end) {
-    MEMORY_BASIC_INFORMATION mapping;
-    if (!VirtualQuery((void *)at, &mapping, sizeof mapping) || !mapping.RegionSize) break;
-    const uintptr_t next = (uintptr_t)mapping.BaseAddress + mapping.RegionSize;
-    if (mapping.State == MEM_COMMIT) bytes += (size_t)((next < end ? next : end) - at);
-    at = next;
-  }
-  return bytes;
-}
-
-size_t luna_os_process_resident_bytes(void)
-{
-  return 0;
-}
-
-size_t luna_os_resident_bytes(const struct luna_resident_range *ranges, size_t count)
-{
-  size_t total = 0;
-  for (size_t i = 0; i < count; ++i)
-    total += windows_resident_bytes(ranges[i].addr, ranges[i].len);
-  return total;
-}
-
 /* ---- anonymous shared memory ------------------------------------------- */
 
 int luna_os_shm_create(const char *name, size_t size)
@@ -886,6 +856,11 @@ int luna_os_signal_fd(int fd, const void *mask, size_t mask_size, int flags)
 void luna_os_tune_allocator(void)
 {
   /* The process heap already keeps freed blocks for reuse. */
+}
+
+void luna_os_trim_allocator_after_loads(void)
+{
+  /* ... and decommits large free ranges itself. */
 }
 
 int luna_os_current_cpu(void)
@@ -1027,13 +1002,22 @@ uint64_t luna_os_realtime_ns(void)
 
 /* ---- what the machine has ----------------------------------------------- */
 
+static PROCESS_MEMORY_COUNTERS process_memory(void)
+{
+  PROCESS_MEMORY_COUNTERS usage = {.cb = sizeof usage};
+  if (!GetProcessMemoryInfo(GetCurrentProcess(), &usage, sizeof usage))
+    memset(&usage, 0, sizeof usage);
+  return usage;
+}
+
 uint64_t luna_os_peak_rss_kb(void)
 {
-  PROCESS_MEMORY_COUNTERS usage;
-  memset(&usage, 0, sizeof usage);
-  usage.cb = sizeof usage;
-  return GetProcessMemoryInfo(GetCurrentProcess(), &usage, sizeof usage)
-         ? (uint64_t)usage.PeakWorkingSetSize / 1024 : 0;
+  return (uint64_t)process_memory().PeakWorkingSetSize / 1024;
+}
+
+size_t luna_os_process_resident_bytes(void)
+{
+  return process_memory().WorkingSetSize;
 }
 
 int luna_os_mem_info(uint64_t *total_bytes, uint64_t *avail_bytes)

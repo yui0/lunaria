@@ -49,7 +49,7 @@ public:
      * Emit host machine code for a basic block with intermediate representation `block`.
      * @note block is modified.
      */
-    BlockDescriptor Emit(IR::Block& block);
+    CodePtr Emit(IR::Block& block);
 
     void ClearCache() override;
 
@@ -76,11 +76,8 @@ protected:
     std::shared_ptr<ExitStores> exit_stores;
     void AddExitStore(A64EmitContext& ctx, Argument& arg, size_t offset, bool dword, bool zero_extend);
     void EmitExitStores(const RegAlloc& reg_alloc, const ExitStores& stores);
-    const void* nzcv_store_end = nullptr;
-    int nzcv_store_reg = -1;
-    CodePtr nzcv_flags_end = nullptr;
-    /// Emits a plain store: neither the host flags nor any register changes, so
-    /// what they hold of the guest NZCV is still there after it.
+    /// Emits a plain store: no register changes, so one that holds the guest
+    /// NZCV still does after it.
     template<typename Value>
     void EmitStateStore(const Xbyak::Address& addr, const Value& value);
     // A final SetPC that feeds the dispatch's destination directly in rbp.
@@ -188,7 +185,7 @@ protected:
     void Unpatch(const IR::LocationDescriptor& target_desc) override;
     void EmitJgRel32(CodePtr target);
     void EmitDispatchSite(const void* handler);
-    void EmitSideExitStub(A64EmitContext& ctx, SharedLabel stub, IR::LocationDescriptor target, u32 cycles);
+    void EmitSideExitStub(A64EmitContext& ctx, SharedLabel stub, IR::LocationDescriptor target, u32 cycles, std::function<void()> store_flags = {});
     void EmitPatchJg(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr = nullptr) override;
     void EmitPatchJz(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr = nullptr) override;
     void EmitPatchMovRcx(CodePtr target_code_ptr = nullptr) override;

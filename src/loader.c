@@ -472,7 +472,8 @@ static int touch_parse_coord(const char *s, int extent, float *out,
 static int touch_parse_xy(const char *s, float *x, float *y, const char **end)
 {
   const char *p = NULL;
-  const int w = arm_exec_fb_width(), h = arm_exec_fb_height();
+  int w, h;
+  arm_exec_view_size(&w, &h);
   if (!touch_parse_coord(s, w, x, &p)) return 0;
   while (*p == ' ' || *p == '\t') ++p;
   if (*p != ',') return 0;
@@ -2282,6 +2283,7 @@ run_dex_activity(struct jvm *jvm, int is_a64)
   const char *trace_frame_value = getenv("LUNARIA_TRACE_PUMP");
   const bool trace_frame = trace_frame_value && luna_streq(trace_frame_value, "1");
   dvm_media_start_event_thread(dvm_jni_vm());
+  luna_os_trim_allocator_after_loads();
   int frame = 0, exit_status = 0;
   for (; max_frames <= 0 || frame < max_frames; ++frame) {
     if (arm_exec_guest_abort_count() > 0) {
@@ -2524,6 +2526,7 @@ static int run_service_process(struct jvm *jvm,int is_a64,int control_fd)
     goto done;
   }
   startup_mark("service ready");
+  luna_os_trim_allocator_after_loads();
   fprintf(stderr,"[service-process] ready: %s pid=%d\n",
           getenv("ANDROID_PROCESS_NAME") ? getenv("ANDROID_PROCESS_NAME") : "?",arm_exec_guest_pid());
   /* Application.onCreate may already have started Java workers. Receiver
@@ -2768,6 +2771,7 @@ run_jni_game_arm(struct jvm *jvm)
   arm_exec_run_pending_threads();
   fprintf(stderr, "[loader] entering render loop\n");
   schedule_unsafe_alarm_dump();
+  luna_os_trim_allocator_after_loads();
 
   /* 注意: nativeDone() はここでは呼ばない。Unity 5+ では nativeDone() は
    * UnityPlayer.destroy() からの終了処理であり、レンダーループ前に呼ぶと

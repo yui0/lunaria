@@ -1937,7 +1937,7 @@ struct touch_state { double x, y, prev_x, prev_y, timestamp; ios_va phase, tap_c
 struct event_state { ios_va touches; };
 #define TS(t) ((struct touch_state *)gp((t) + STATE_AT))
 #define ES(e) ((struct event_state *)gp((e) + STATE_AT))
-static ios_va the_touch, the_event, last_tap_ms_x, tap_count;
+static ios_va the_touch, the_event, tap_count;
 static double last_down_time;
 static float last_down_x, last_down_y;
 
@@ -2154,7 +2154,6 @@ static void scene_get_b(ios_reg *r) { r[0] = scene_slot(r[0], SCENE_B); }
 static void scene_get_c(ios_reg *r) { r[0] = scene_slot(r[0], SCENE_C); }
 static void scene_get_d(ios_reg *r) { r[0] = scene_slot(r[0], SCENE_D); }
 static void scene_set_a(ios_reg *r) { scene_set(r[0], SCENE_A, r[2]); }
-static void scene_set_b(ios_reg *r) { scene_set(r[0], SCENE_B, r[2]); }
 static void scene_set_c(ios_reg *r) { scene_set(r[0], SCENE_C, r[2]); }
 static void scene_set_d(ios_reg *r) { scene_set(r[0], SCENE_D, r[2]); }
 static void scene_config_new(ios_reg *r)            /* +configurationWithName:sessionRole: */

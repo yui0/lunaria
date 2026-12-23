@@ -7083,22 +7083,23 @@ bool dvm_add_dex(struct dvm *vm, const char *path)
   return true;
 }
 
-/* The archive reader already returns an owned buffer. Guest ByteBuffers,
- * in contrast, may be reused as soon as the class loader returns. */
-static bool dex_add_owned(struct dvm *vm, uint8_t *data, size_t len, const char *name)
+/* `owned` is the malloc'd buffer behind `data`, consumed on success and
+ * failure, or NULL when `data` is mapped for the life of the process. */
+static bool dex_add(struct dvm *vm, const uint8_t *data, uint8_t *owned, size_t len, const char *name)
 {
   struct dex_file file;
   if (!vm || !dex_open_memory(&file, data, len, name)) {
-    free(data);
+    free(owned);
     return false;
   }
-  file.owned = data;
+  file.owned = owned;
   if (!dex_publish(vm, file)) return false;
   fprintf(stderr, "[dvm] loaded %s (%zu bytes): %u classes, %u methods\n",
           name, len, file.class_defs_size, file.method_ids_size);
   return true;
 }
 
+/* Guest ByteBuffers may be reused as soon as the class loader returns. */
 bool dvm_add_dex_memory(struct dvm *vm, const void *data, size_t len, const char *name)
 {
   if (!vm || !data || len < 112u) return false;
@@ -7110,7 +7111,7 @@ bool dvm_add_dex_memory(struct dvm *vm, const void *data, size_t len, const char
   uint8_t *copy = malloc(len);
   if (!copy) return false;
   memcpy(copy, data, len);
-  return dex_add_owned(vm, copy, len, name);
+  return dex_add(vm, copy, copy, len, name);
 }
 
 /* Preserve the Android archive origin of every DEX. Flattening split DEXes
@@ -7123,7 +7124,9 @@ int dvm_add_apk_archive(struct dvm *vm, const char *host_path, const char *guest
     if (i == 1) snprintf(entry, sizeof entry, "classes.dex");
     else snprintf(entry, sizeof entry, "classes%u.dex", i);
     size_t size = 0;
-    unsigned char *data = arm_exec_zip_read(host_path, entry, &size);
+    unsigned char *owned = NULL;
+    const unsigned char *data = arm_exec_apk_map(host_path, entry, &size);
+    if (!data) data = owned = arm_exec_zip_read(host_path, entry, &size);
     if (!data) {
       if (i == 1) continue;
       break;
@@ -7131,11 +7134,11 @@ int dvm_add_apk_archive(struct dvm *vm, const char *host_path, const char *guest
     size_t length = strlen(guest_path) + strlen(entry) + 2;
     char *origin = malloc(length);
     if (!origin) {
-      free(data);
+      free(owned);
       return -1;
     }
     snprintf(origin, length, "%s!%s", guest_path, entry);
-    bool ok = dex_add_owned(vm, data, size, origin);
+    bool ok = dex_add(vm, data, owned, size, origin);
     free(origin);
     if (!ok) return -1;
     ++loaded;

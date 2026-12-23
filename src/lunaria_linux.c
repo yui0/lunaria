@@ -36,7 +36,6 @@
 #include <netinet/in.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
-#include <linux/fs.h>
 
 #include <sys/eventfd.h>
 #include <sys/timerfd.h>
@@ -341,104 +340,20 @@ int luna_os_residency(void *addr, size_t len, unsigned char *vector)
   return mincore(addr, len, vector);
 }
 
-#ifdef PAGEMAP_SCAN
-static atomic_bool linux_pagemap_unavailable;
-
-/* Count present PTEs in contiguous runs. mincore also consults the file
- * cache, which can be large even if this process has never faulted it in. */
-static int linux_present_bytes(int fd, void *addr, size_t len, size_t *bytes)
+/* The counters of /proc/self/statm, in pages. */
+static int linux_statm(long *resident, long *shared)
 {
-  struct page_region regions[256];
-  struct pm_scan_arg scan = {
-    .size = sizeof scan,
-    .start = (uintptr_t)addr,
-    .end = (uintptr_t)addr + len,
-    .vec = (uintptr_t)regions,
-    .vec_len = sizeof regions / sizeof regions[0],
-    .category_inverted = PAGE_IS_PFNZERO,
-    .category_mask = PAGE_IS_PRESENT | PAGE_IS_PFNZERO,
-    .return_mask = PAGE_IS_PRESENT
-  };
-  size_t total = 0;
-  while (scan.start < scan.end) {
-    const int count = ioctl(fd, PAGEMAP_SCAN, &scan);
-    if (count < 0 || scan.walk_end <= scan.start) {
-      if (count < 0 && (errno == ENOTTY || errno == EOPNOTSUPP))
-        atomic_store_explicit(&linux_pagemap_unavailable, true, memory_order_relaxed);
-      return -1;
-    }
-    for (int i = 0; i < count; ++i)
-      total += (size_t)(regions[i].end - regions[i].start);
-    scan.start = scan.walk_end;
-  }
-  *bytes = total;
-  return 0;
-}
-#endif
-
-static size_t linux_resident_bytes(void *addr, size_t len, int file_backed)
-{
-  /* Without PTE information the file page cache is not evidence of RSS in
-   * this process. Count anonymous residency and leave file residency unknown. */
-  if (file_backed) return 0;
-  const size_t page = luna_os_page_size();
-  const size_t chunk = (size_t)64 << 20;
-  unsigned char vec[(64u << 20) / 4096u];
-  size_t pages = 0;
-  for (size_t at = 0; at < len; at += chunk) {
-    const size_t n = len - at < chunk ? len - at : chunk;
-    if (mincore((char *)addr + at, n, vec) != 0) continue;
-    const size_t count = (n + page - 1) / page;
-    const uint64_t low_bits = UINT64_C(0x0101010101010101);
-    size_t i = 0;
-    for (; i + sizeof(uint64_t) <= count; i += sizeof(uint64_t)) {
-      uint64_t group;
-      memcpy(&group, vec + i, sizeof group);
-      /* Multiplication adds the eight low bits into the highest byte. */
-      pages += ((group & low_bits) * low_bits) >> 56;
-    }
-    for (; i < count; ++i) pages += vec[i] & 1u;
-  }
-  return pages * page;
+  FILE *f = fopen("/proc/self/statm", "re");
+  if (!f) return -1;
+  const int n = fscanf(f, "%*ld %ld %ld", resident, shared);
+  fclose(f);
+  return n == 2 ? 0 : -1;
 }
 
 size_t luna_os_process_resident_bytes(void)
 {
-  return 0;
-}
-
-size_t luna_os_resident_bytes(const struct luna_resident_range *ranges, size_t count)
-{
-  size_t total = 0;
-#ifdef PAGEMAP_SCAN
-  int fd = -1;
-  if (count && !atomic_load_explicit(&linux_pagemap_unavailable, memory_order_relaxed)) {
-    fd = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
-    if (fd < 0 && (errno == ENOENT || errno == EACCES))
-      atomic_store_explicit(&linux_pagemap_unavailable, true, memory_order_relaxed);
-  }
-#endif
-  for (size_t i = 0; i < count; ++i) {
-    const struct luna_resident_range *range = &ranges[i];
-#ifdef PAGEMAP_SCAN
-    size_t bytes;
-    if (fd >= 0) {
-      if (linux_present_bytes(fd, range->addr, range->len, &bytes) == 0) {
-        total += bytes;
-        continue;
-      }
-      if (atomic_load_explicit(&linux_pagemap_unavailable, memory_order_relaxed)) {
-        close(fd);
-        fd = -1;
-      }
-    }
-#endif
-    total += linux_resident_bytes(range->addr, range->len, range->file_backed);
-  }
-#ifdef PAGEMAP_SCAN
-  if (fd >= 0) close(fd);
-#endif
-  return total;
+  long resident, shared;
+  return linux_statm(&resident, &shared) ? 0 : (size_t)resident * luna_os_page_size();
 }
 
 /* ---- anonymous shared memory ------------------------------------------- */
@@ -613,6 +528,54 @@ void luna_os_tune_allocator(void)
    * LUNARIA_THP=1 leaves the choice to the kernel. */
   const char *thp = getenv("LUNARIA_THP");
   if (!thp || strcmp(thp, "1")) prctl(PR_SET_THP_DISABLE, 1, 0, 0, 0);
+}
+
+#ifdef __GLIBC__
+/* Resident pages of this process that no file backs. */
+static long anonymous_pages(void)
+{
+  long resident, shared;
+  return linux_statm(&resident, &shared) ? -1 : resident - shared;
+}
+
+/* Every host thread that allocated has an arena, and what it frees stays resident there: the thresholds above keep
+ * a busy arena from being trimmed, and nothing trims the arena of a thread that went idle.  Magia Exedra's title
+ * screen held 130 MB that way.  A trim walks all arenas (50 ms), so it waits until memory has grown by TRIM_MB
+ * since the last one and has stopped growing.  The thread keeps its normal priority, as it holds arena locks. */
+static void *trim_after_loads(void *arg)
+{
+  enum { PERIOD_S = 5, TRIM_MB = 64, STEADY_MB = 4 };
+  const long mb = (1 << 20) / sysconf(_SC_PAGESIZE);
+  long base = anonymous_pages(), last = base;
+  (void)arg;
+  luna_os_thread_name("luna-trim");
+  while (base >= 0) {
+    sleep(PERIOD_S);
+    long now = anonymous_pages();
+    if (now < 0) break;
+    if (now - base >= TRIM_MB * mb && now - last < STEADY_MB * mb) {
+      malloc_trim(0);
+      base = now = anonymous_pages();
+    } else if (now < base) {
+      base = now;
+    }
+    last = now;
+  }
+  return NULL;
+}
+#endif
+
+void luna_os_trim_allocator_after_loads(void)
+{
+#ifdef __GLIBC__
+  pthread_t thread;
+  pthread_attr_t attr;
+  pthread_attr_init(&attr);
+  pthread_attr_setstacksize(&attr, 512 << 10);   /* it also holds the TLS, 200 KB here */
+  pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+  pthread_create(&thread, &attr, trim_after_loads, NULL);   /* without it the memory just stays */
+  pthread_attr_destroy(&attr);
+#endif
 }
 
 int luna_os_current_cpu(void)

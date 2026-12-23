@@ -94,5 +94,18 @@ archive="$cache/boost_1_90_0.tar.bz2"
 download "https://archives.boost.io/release/1.90.0/source/boost_1_90_0.tar.bz2" "$archive"
 tar xf "$archive" -C "$root" --strip-components=1 boost_1_90_0/boost || fail "cannot extract Boost"
 mkdir -p "$root/include"
-download "https://git.musl-libc.org/cgit/musl/plain/include/elf.h?h=v1.2.5" "$root/include/elf.h"
+# Prefer the release archive so a cgit outage doesn't block Windows builds.
+elf_sha=ebfb1791bae850a20dbd4ede3908365d63a38c3677f89397d36ea5a706ec6f4a
+if [ ! -f "$root/include/elf.h" ] || [ "$(sha256 "$root/include/elf.h")" != "$elf_sha" ]; then
+    if ! curl -fL --connect-timeout 20 --max-time 90 -o "$tmp/musl.tar.gz" \
+            "https://musl.libc.org/releases/musl-1.2.5.tar.gz" ||
+       ! tar xOf "$tmp/musl.tar.gz" musl-1.2.5/include/elf.h >"$tmp/elf.h" ||
+       [ "$(sha256 "$tmp/elf.h")" != "$elf_sha" ]; then
+        echo "windows-deps: musl archive unavailable or invalid, trying cgit" >&2
+        download "https://git.musl-libc.org/cgit/musl/plain/include/elf.h?h=v1.2.5" "$tmp/cgit-elf.h"
+        [ "$(sha256 "$tmp/cgit-elf.h")" = "$elf_sha" ] || fail "invalid musl elf.h"
+        mv "$tmp/cgit-elf.h" "$tmp/elf.h"
+    fi
+    mv "$tmp/elf.h" "$root/include/elf.h"
+fi
 echo "MSYS2 UCRT64 + Boost 1.90.0" >"$root/.ready"

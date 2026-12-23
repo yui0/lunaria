@@ -21,15 +21,6 @@ namespace Dynarmic::Backend::Arm64 {
 
 using namespace oaknut::util;
 
-oaknut::Label EmitA64Cond(oaknut::CodeGenerator& code, EmitContext&, IR::Cond cond) {
-    oaknut::Label pass;
-    // TODO: Flags in host flags
-    code.LDR(Wscratch0, Xstate, offsetof(A64JitState, cpsr_nzcv));
-    code.MSR(oaknut::SystemReg::NZCV, Xscratch0);
-    code.B(static_cast<oaknut::Cond>(cond), pass);
-    return pass;
-}
-
 void EmitA64Terminal(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Term::Terminal terminal, IR::LocationDescriptor initial_location, bool is_single_step);
 
 /* The A64 frontend punts an instruction it has no IR translation for to a
@@ -50,7 +41,9 @@ void EmitA64Terminal(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Term::In
     code.MOV(X1, A64::LocationDescriptor{terminal.next}.PC());
     code.STR(X1, Xstate, offsetof(A64JitState, pc));
     code.MOV(X2, terminal.num_instructions);
+    ctx.fpsr.Spill();
     EmitRelocation(code, ctx, LinkTarget::InterpreterFallback);
+    ctx.fpsr.Load();
     EmitRelocation(code, ctx, LinkTarget::ReturnFromRunCode);
 }
 
@@ -69,7 +62,7 @@ void EmitA64Terminal(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Term::Li
         /* HaltExecution is asynchronous and remains part of the JIT contract
          * when cycle counting is enabled.  Checking only Xticks made an
          * external timer interrupt wait for the whole guest budget. */
-        code.LDAR(Wscratch0, Xhalt);
+        code.LDR(Wscratch0, Xhalt);
         code.CBNZ(Wscratch0, fail);
         EmitBlockLinkRelocation(code, ctx, terminal.next, BlockRelocationType::Branch);
     }
@@ -126,7 +119,7 @@ void EmitA64Terminal(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Term::Fa
 }
 
 void EmitA64Terminal(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Term::If terminal, IR::LocationDescriptor initial_location, bool is_single_step) {
-    oaknut::Label pass = EmitA64Cond(code, ctx, terminal.if_);
+    oaknut::Label pass = EmitCond(code, ctx, terminal.if_);
     EmitA64Terminal(code, ctx, terminal.else_, initial_location, is_single_step);
     code.l(pass);
     EmitA64Terminal(code, ctx, terminal.then_, initial_location, is_single_step);
@@ -174,10 +167,8 @@ static void EmitTraceExit(oaknut::CodeGenerator& code, EmitContext& ctx, const A
 template<>
 void EmitIR<IR::Opcode::A64ExitIfCond>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
-    ctx.fpsr.Spill();
-    ctx.reg_alloc.SpillFlags();
     const auto inverse = static_cast<IR::Cond>(static_cast<unsigned>(args[0].GetImmediateCond()) ^ 1);
-    auto resume = EmitA64Cond(code, ctx, inverse);
+    auto resume = EmitCond(code, ctx, inverse);
     EmitTraceExit(code, ctx, args[1], args[2]);
     code.l(resume);
 }
@@ -185,7 +176,6 @@ void EmitIR<IR::Opcode::A64ExitIfCond>(oaknut::CodeGenerator& code, EmitContext&
 template<>
 void EmitIR<IR::Opcode::A64ExitIfBit>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
-    ctx.fpsr.Spill();
     if (args[0].IsImmediate()) {
         // The tested bit was constant-folded: the side exit is either always or never taken.
         if (args[0].GetImmediateU1() == args[3].GetImmediateU1())
@@ -205,6 +195,11 @@ void EmitIR<IR::Opcode::A64ExitIfBit>(oaknut::CodeGenerator& code, EmitContext& 
 
 // This backend emits side exits inline and runs A64GetSetElimination without
 // exit_stores, so these never reach it.
+template<>
+void EmitIR<IR::Opcode::A64ExitIfCondNZCV>(oaknut::CodeGenerator&, EmitContext&, IR::Inst*) {
+    UNREACHABLE();
+}
+
 template<>
 void EmitIR<IR::Opcode::A64ExitStoreW>(oaknut::CodeGenerator&, EmitContext&, IR::Inst*) {
     UNREACHABLE();
@@ -232,9 +227,9 @@ void EmitA64CheckMemoryAbort(oaknut::CodeGenerator& code, EmitContext& ctx, IR::
 
     const A64::LocationDescriptor current_location{IR::LocationDescriptor{inst->GetArg(0).GetU64()}};
 
-    code.LDAR(Xscratch0, Xhalt);
-    code.TST(Xscratch0, static_cast<u32>(HaltReason::MemoryAbort));
-    code.B(EQ, end);
+    code.LDAR(Wscratch0, Xhalt);
+    static_assert(static_cast<u32>(HaltReason::MemoryAbort) == 1 << 2);  // the host's flags may be live
+    code.TBZ(Wscratch0, 2, end);
     code.MOV(Xscratch0, current_location.PC());
     code.STR(Xscratch0, Xstate, offsetof(A64JitState, pc));
     EmitRelocation(code, ctx, LinkTarget::ReturnFromRunCode);
@@ -281,6 +276,7 @@ void EmitIR<IR::Opcode::A64SetNZCVRaw>(oaknut::CodeGenerator& code, EmitContext&
     RegAlloc::Realize(Wnzcv);
 
     code.STR(Wnzcv, Xstate, offsetof(A64JitState, cpsr_nzcv));
+    ctx.reg_alloc.GuestFlagsStored(args[0]);
 }
 
 template<>
@@ -290,6 +286,7 @@ void EmitIR<IR::Opcode::A64SetNZCV>(oaknut::CodeGenerator& code, EmitContext& ct
     RegAlloc::Realize(Wnzcv);
 
     code.STR(Wnzcv, Xstate, offsetof(A64JitState, cpsr_nzcv));
+    ctx.reg_alloc.GuestFlagsStored(args[0]);
 }
 
 template<>
@@ -460,6 +457,7 @@ void EmitIR<IR::Opcode::A64SetPC>(oaknut::CodeGenerator& code, EmitContext& ctx,
 template<>
 void EmitIR<IR::Opcode::A64CallSupervisor>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    ctx.fpsr.Spill();
     ctx.reg_alloc.PrepareForCall();
 
     if (ctx.conf.enable_cycle_counting) {
@@ -476,11 +474,13 @@ void EmitIR<IR::Opcode::A64CallSupervisor>(oaknut::CodeGenerator& code, EmitCont
         code.STR(X0, SP, offsetof(StackLayout, cycles_to_run));
         code.MOV(Xticks, X0);
     }
+    ctx.fpsr.Load();
 }
 
 template<>
 void EmitIR<IR::Opcode::A64ExceptionRaised>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    ctx.fpsr.Spill();
     ctx.reg_alloc.PrepareForCall();
 
     if (ctx.conf.enable_cycle_counting) {
@@ -498,20 +498,25 @@ void EmitIR<IR::Opcode::A64ExceptionRaised>(oaknut::CodeGenerator& code, EmitCon
         code.STR(X0, SP, offsetof(StackLayout, cycles_to_run));
         code.MOV(Xticks, X0);
     }
+    ctx.fpsr.Load();
 }
 
 template<>
 void EmitIR<IR::Opcode::A64DataCacheOperationRaised>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    ctx.fpsr.Spill();
     ctx.reg_alloc.PrepareForCall({}, args[1], args[2]);
     EmitRelocation(code, ctx, LinkTarget::DataCacheOperationRaised);
+    ctx.fpsr.Load();
 }
 
 template<>
 void EmitIR<IR::Opcode::A64InstructionCacheOperationRaised>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    ctx.fpsr.Spill();
     ctx.reg_alloc.PrepareForCall({}, args[0], args[1]);
     EmitRelocation(code, ctx, LinkTarget::InstructionCacheOperationRaised);
+    ctx.fpsr.Load();
 }
 
 template<>
@@ -519,11 +524,13 @@ void EmitIR<IR::Opcode::A64CallHostHook>(oaknut::CodeGenerator& code, EmitContex
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     ASSERT(args[0].IsImmediate());
     ASSERT(ctx.conf.host_hook_fn != nullptr);
+    ctx.fpsr.Spill();
     ctx.reg_alloc.PrepareForCall({}, args[1], args[2], args[3]);
     code.MOV(W0, args[0].GetImmediateU32());
     code.MOV(Xscratch0, reinterpret_cast<u64>(ctx.conf.host_hook_fn));
     code.BLR(Xscratch0);
     ctx.reg_alloc.DefineAsRegister(inst, X0);
+    ctx.fpsr.Load();
 }
 
 template<>
@@ -542,8 +549,10 @@ void EmitIR<IR::Opcode::A64InstructionSynchronizationBarrier>(oaknut::CodeGenera
         return;
     }
 
+    ctx.fpsr.Spill();
     ctx.reg_alloc.PrepareForCall();
     EmitRelocation(code, ctx, LinkTarget::InstructionSynchronizationBarrierRaised);
+    ctx.fpsr.Load();
 }
 
 template<>
@@ -555,6 +564,7 @@ void EmitIR<IR::Opcode::A64GetCNTFRQ>(oaknut::CodeGenerator& code, EmitContext& 
 
 template<>
 void EmitIR<IR::Opcode::A64GetCNTPCT>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
+    ctx.fpsr.Spill();
     ctx.reg_alloc.PrepareForCall();
     if (!ctx.conf.wall_clock_cntpct && ctx.conf.enable_cycle_counting) {
         code.LDR(X1, SP, offsetof(StackLayout, cycles_to_run));
@@ -566,6 +576,7 @@ void EmitIR<IR::Opcode::A64GetCNTPCT>(oaknut::CodeGenerator& code, EmitContext& 
     }
     EmitRelocation(code, ctx, LinkTarget::GetCNTPCT);
     ctx.reg_alloc.DefineAsRegister(inst, X0);
+    ctx.fpsr.Load();
 }
 
 template<>

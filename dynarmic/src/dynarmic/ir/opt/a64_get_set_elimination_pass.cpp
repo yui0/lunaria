@@ -47,6 +47,8 @@ void A64GetSetElimination(IR::Block& block, bool precise_memory_abort, bool exit
     RegisterInfo nzcv_info;
     /// The side exits passed so far.
     std::vector<Iterator> exits;
+    /// The pending NZCV store is read by the ExitIfCond in exits[nzcv_info.first_exit].
+    bool nzcv_tested = false;
 
     /* The store is about to be deleted: every side exit between it and its
      * successor takes over writing the value, on the exit path only. */
@@ -86,6 +88,34 @@ void A64GetSetElimination(IR::Block& block, bool precise_memory_abort, bool exit
         info.set_instruction_present = true;
         info.last_set_instruction = set_inst;
         info.first_exit = exits.size();
+    };
+
+    /* NZCV is about to be overwritten.  If its only reader is the ExitIfCond
+     * right behind the store, the comparison, the store and the exit become a
+     * comparison and an A64ExitIfCondNZCV, which jumps on the host flags and
+     * stores them in its stub: `cmp; b.cond` in a loop then costs what it does
+     * natively.  Anything between them would lose the host flags, so the store
+     * then stays where it is. */
+    const auto retire_tested_nzcv = [&] {
+        if (!nzcv_info.set_instruction_present || !nzcv_tested) return;
+        nzcv_info.set_instruction_present = false;
+
+        const Iterator set = nzcv_info.last_set_instruction;
+        const IR::Value nzcv = set->GetArg(0);
+        Iterator& exit = exits[nzcv_info.first_exit];
+        if (std::next(set) != exit || set == block.begin() || nzcv.IsImmediate()) return;
+        const Iterator from_op = std::prev(set);
+        if (nzcv.GetInst() != &*from_op || from_op->GetOpcode() != IR::Opcode::GetNZCVFromOp || from_op->UseCount() != 1
+            || from_op == block.begin() || from_op->GetArg(0).IsImmediate() || from_op->GetArg(0).GetInst() != &*std::prev(from_op)) {
+            return;
+        }
+
+        const Iterator fused = block.PrependNewInst(exit, IR::Opcode::A64ExitIfCondNZCV, {nzcv, exit->GetArg(0), exit->GetArg(1), exit->GetArg(2)});
+        for (const Iterator old : {set, exit}) {
+            old->Invalidate();
+            block.Instructions().erase(old);
+        }
+        exit = fused;
     };
 
     const auto do_get = [&block](RegisterInfo& info, Iterator get_inst, TrackingType tracking_type) {
@@ -149,16 +179,18 @@ void A64GetSetElimination(IR::Block& block, bool precise_memory_abort, bool exit
              * away, and then the exit gets a copy (A64ExitStore*, emitted in
              * its out-of-line stub).  A loop that keeps its counter in the state
              * block otherwise writes it once per exit it passes.  The flags an
-             * ExitIfCond tests are read from memory when the host flags are
-             * gone, so that store stays where it is; vector stores also stay. */
+             * ExitIfCond tests can only go with that exit (retire_tested_nzcv);
+             * past another one their store stays, as vector stores do. */
             if (!exit_stores) {
                 for (auto& info : reg_info) info.set_instruction_present = false;
                 sp_info.set_instruction_present = false;
             }
-            if (!exit_stores || inst->GetOpcode() == IR::Opcode::A64ExitIfCond
-                || nzcv_info.tracking_type != TrackingType::NZCV) {
+            const bool tests_nzcv = inst->GetOpcode() == IR::Opcode::A64ExitIfCond;
+            if (!exit_stores || nzcv_info.tracking_type != TrackingType::NZCV || nzcv_tested
+                || (tests_nzcv && nzcv_info.first_exit != exits.size())) {
                 nzcv_info.set_instruction_present = false;
             }
+            nzcv_tested = tests_nzcv;
             for (auto& info : vec_info) info.set_instruction_present = false;
             exits.push_back(inst);
             break;
@@ -226,10 +258,14 @@ void A64GetSetElimination(IR::Block& block, bool precise_memory_abort, bool exit
             break;
         }
         case IR::Opcode::A64SetNZCV: {
+            retire_tested_nzcv();
+            nzcv_tested = false;
             do_set(nzcv_info, inst->GetArg(0), inst, TrackingType::NZCV);
             break;
         }
         case IR::Opcode::A64SetNZCVRaw: {
+            retire_tested_nzcv();
+            nzcv_tested = false;
             do_set(nzcv_info, inst->GetArg(0), inst, TrackingType::NZCVRaw);
             break;
         }

@@ -42,6 +42,9 @@ struct EmitContext {
 
     std::vector<std::function<void()>> deferred_emits;
 
+    /// The host FPCR holds the standard (ASIMD) value instead of the guest's.
+    bool standard_fpcr_live = false;
+
     FP::FPCR FPCR(bool fpcr_controlled = true) const {
         const FP::FPCR fpcr = conf.descriptor_to_fpcr(block.Location());
         return fpcr_controlled ? fpcr : fpcr.ASIMDStandardValue();

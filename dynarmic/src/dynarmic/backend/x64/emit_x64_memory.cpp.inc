@@ -75,7 +75,8 @@ void AxxEmitX64::EmitMemoryRead(AxxEmitContext& ctx, IR::Inst* inst) {
 
         const auto location = EmitReadMemoryMov<bitsize>(code, value_idx, src_ptr, ordered);
 
-        ctx.deferred_emits.emplace_back([=, this, &ctx] {
+        ctx.deferred_emits.emplace_back([=, this, &ctx, standard_fpcr_live = ctx.standard_fpcr_live] {
+            ctx.standard_fpcr_live = standard_fpcr_live;
             code.L(*abort);
             code.call(wrapped_fn);
 
@@ -90,7 +91,8 @@ void AxxEmitX64::EmitMemoryRead(AxxEmitContext& ctx, IR::Inst* inst) {
         const auto src_ptr = EmitVAddrLookup(code, ctx, bitsize, *abort, vaddr);
         EmitReadMemoryMov<bitsize>(code, value_idx, src_ptr, ordered);
 
-        ctx.deferred_emits.emplace_back([=, this, &ctx] {
+        ctx.deferred_emits.emplace_back([=, this, &ctx, standard_fpcr_live = ctx.standard_fpcr_live] {
+            ctx.standard_fpcr_live = standard_fpcr_live;
             code.L(*abort);
             code.call(wrapped_fn);
             EmitCheckMemoryAbort(ctx, inst, end.get());
@@ -155,7 +157,8 @@ void AxxEmitX64::EmitMemoryWrite(AxxEmitContext& ctx, IR::Inst* inst) {
 
         const auto location = EmitWriteMemoryMov<bitsize>(code, dest_ptr, value_idx, ordered);
 
-        ctx.deferred_emits.emplace_back([=, this, &ctx] {
+        ctx.deferred_emits.emplace_back([=, this, &ctx, standard_fpcr_live = ctx.standard_fpcr_live] {
+            ctx.standard_fpcr_live = standard_fpcr_live;
             code.L(*abort);
             code.call(wrapped_fn);
 
@@ -170,7 +173,8 @@ void AxxEmitX64::EmitMemoryWrite(AxxEmitContext& ctx, IR::Inst* inst) {
         const auto dest_ptr = EmitVAddrLookup(code, ctx, bitsize, *abort, vaddr);
         EmitWriteMemoryMov<bitsize>(code, dest_ptr, value_idx, ordered);
 
-        ctx.deferred_emits.emplace_back([=, this, &ctx] {
+        ctx.deferred_emits.emplace_back([=, this, &ctx, standard_fpcr_live = ctx.standard_fpcr_live] {
+            ctx.standard_fpcr_live = standard_fpcr_live;
             code.L(*abort);
             code.call(wrapped_fn);
             EmitCheckMemoryAbort(ctx, inst, end.get());

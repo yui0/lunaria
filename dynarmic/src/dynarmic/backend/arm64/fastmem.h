@@ -25,10 +25,13 @@ struct DoNotFastmemMarkerHash {
     }
 };
 
+/// Where a faulting access resumes.  Offsets are from the block's entry point, and the
+/// marker is always one of the block itself, so only its index is kept.
 struct FastmemPatchInfo {
-    DoNotFastmemMarker marker;
-    FakeCall fc;
-    bool recompile;
+    u32 fault_offset;
+    u32 resume_offset;
+    u32 marker_index : 31;
+    u32 recompile : 1;
 };
 
 class FastmemManager {

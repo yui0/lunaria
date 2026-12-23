@@ -9,6 +9,9 @@
 
 CC       ?= cc
 LUNA_UI  ?= ../../luna-ui
+# Objects and the program; both can go elsewhere (make BUILD=/tmp/lb OUT=/tmp/lb/luna-browser).
+BUILD    ?= build
+OUT      ?= luna-browser
 QJS      := third_party/quickjs
 OPT      ?= -O2
 CFLAGS   ?= $(OPT) -g
@@ -47,11 +50,12 @@ else
 # TLS is luna_ossl on Mbed TLS (../src/thirdparty), built here unless LB_SSL_LIBS names an archive.
 LB_TLS_DIR  ?= ../src/thirdparty
 CFLAGS   += -I$(LB_TLS_DIR)/luna_ossl
+LB_TLS_HDR  := $(wildcard $(LB_TLS_DIR)/luna_ossl/*.h $(LB_TLS_DIR)/luna_ossl/openssl/*.h)
 LB_TLS_CSRC := $(wildcard $(LB_TLS_DIR)/mbedtls/library/*.c) $(wildcard $(LB_TLS_DIR)/luna_ossl/lo_*.c)
-LB_TLS_OBJ  := $(patsubst $(LB_TLS_DIR)/%.c,build/tls/%.o,$(LB_TLS_CSRC))
+LB_TLS_OBJ  := $(patsubst $(LB_TLS_DIR)/%.c,$(BUILD)/tls/%.o,$(LB_TLS_CSRC))
 ifndef LB_SSL_LIBS
-LB_SSL_LIBS := build/libluna_tls.a
-LB_TLS_DEP  := build/libluna_tls.a
+LB_SSL_LIBS := $(BUILD)/libluna_tls.a
+LB_TLS_DEP  := $(BUILD)/libluna_tls.a
 endif
 LIBS     += $(LB_SSL_LIBS)
 endif
@@ -70,38 +74,51 @@ endif
 
 QJS_SRC  := $(QJS)/quickjs.c $(QJS)/libregexp.c $(QJS)/libunicode.c \
             $(QJS)/cutils.c $(QJS)/dtoa.c
-QJS_OBJ  := $(patsubst $(QJS)/%.c,build/qjs/%.o,$(QJS_SRC))
+QJS_OBJ  := $(patsubst $(QJS)/%.c,$(BUILD)/qjs/%.o,$(QJS_SRC))
 QJS_DEFS := -DCONFIG_VERSION=\"$(shell cat $(QJS)/VERSION)\" -D_GNU_SOURCE -fwrapv
 
-all: luna-browser
+all: $(OUT)
 
-build/qjs/%.o: $(QJS)/%.c
+# What the objects were built for: the target, the compiler and the flags.  The
+# file changes only when one of those does, and every object depends on it, so
+# objects left by another target, by a packaged (-flto) build or by a build
+# against a system OpenSSL are never linked into this one.
+CONFIG := $(CC) $(shell $(CC) -dumpmachine) | $(OPT) | $(CFLAGS) | $(LDFLAGS) | $(LIBS)
+STAMP  := $(BUILD)/config
+$(shell mkdir -p $(BUILD))
+$(STAMP): FORCE
+	@printf '%s\n' '$(subst ','\'',$(CONFIG))' > $@.new; \
+	if cmp -s $@.new $@; then rm -f $@.new; else mv -f $@.new $@; fi
+FORCE:
+.PHONY: FORCE
+
+$(BUILD)/qjs/%.o: $(QJS)/%.c $(STAMP)
 	@mkdir -p $(dir $@)
 	$(CC) $(OPT) -g $(QJS_DEFS) -w -c $< -o $@
 
 # The script prelude, as a C string literal.
-build/luna-browser.js.h: luna-browser.js
-	@mkdir -p build
+$(BUILD)/luna-browser.js.h: luna-browser.js
+	@mkdir -p $(BUILD)
 	sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/^/"/' -e 's/$$/\\n"/' $< > $@
 
 # The loading animation (a 4-frame sprite sheet), as a C initialiser.
-build/run_cat.png.h: run_cat.png
-	@mkdir -p build
+$(BUILD)/run_cat.png.h: run_cat.png
+	@mkdir -p $(BUILD)
 	od -An -v -tx1 $< | sed -e 's/ \([0-9a-f][0-9a-f]\)/0x\1,/g' > $@
 
-build/luna-browser.o: luna-browser.c build/luna-browser.js.h build/run_cat.png.h $(wildcard $(LUNA_UI)/*.h)
-	$(CC) $(CFLAGS) $(WARN) -Ibuild -I$(QJS) -I../src -I$(LUNA_UI) -c $< -o $@
+$(BUILD)/luna-browser.o: luna-browser.c $(BUILD)/luna-browser.js.h $(BUILD)/run_cat.png.h $(wildcard $(LUNA_UI)/*.h) $(LB_TLS_HDR) $(STAMP)
+	$(CC) $(CFLAGS) $(WARN) -I$(BUILD) -I$(QJS) -I../src -I$(LUNA_UI) -c $< -o $@
 
-build/tls/%.o: $(LB_TLS_DIR)/%.c $(wildcard $(LB_TLS_DIR)/luna_ossl/*.h)
+$(BUILD)/tls/%.o: $(LB_TLS_DIR)/%.c $(LB_TLS_HDR) $(STAMP)
 	@mkdir -p $(dir $@)
 	$(CC) $(OPT) -std=gnu11 -fPIC -ffunction-sections -fdata-sections -w -I$(LB_TLS_DIR)/mbedtls/include -I$(LB_TLS_DIR)/mbedtls/library -I$(LB_TLS_DIR)/luna_ossl -c $< -o $@
 
-build/libluna_tls.a: $(LB_TLS_OBJ)
+$(BUILD)/libluna_tls.a: $(LB_TLS_OBJ)
 	$(RM) $@
 	$(AR) rcs $@ $^
 
-luna-browser: build/luna-browser.o $(QJS_OBJ) $(LB_TLS_DEP)
-	$(CC) $(CFLAGS) $(LDFLAGS) build/luna-browser.o $(QJS_OBJ) -o $@ $(LIBS)
+$(OUT): $(BUILD)/luna-browser.o $(QJS_OBJ) $(LB_TLS_DEP) $(STAMP)
+	$(CC) $(CFLAGS) $(LDFLAGS) $(BUILD)/luna-browser.o $(QJS_OBJ) -o $@ $(LIBS)
 
 test: mutation-observer-test xhr-lifecycle-test form-navigation-test page-resources-test page-loading-test script-dom-test http-framing-test document-layout-test css-robust-test text-edit-test image-loading-test
 
@@ -124,7 +141,7 @@ image-loading-test: luna-browser
 	python3 test/image_loading.py
 
 clean:
-	rm -rf build luna-browser
+	rm -rf $(BUILD) $(OUT)
 
 .PHONY: all test script-dom-test http-framing-test document-layout-test css-robust-test text-edit-test image-loading-test clean
 

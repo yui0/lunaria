@@ -574,6 +574,7 @@ bool Inst::MayHaveSideEffects() const {
         || WritesToFPSR()
         || AltersExclusiveState()
         || op == Opcode::A64ExitIfCond
+        || op == Opcode::A64ExitIfCondNZCV
         || op == Opcode::A64ExitIfBit
         || IsExitStore()
         || IsMemoryWrite()

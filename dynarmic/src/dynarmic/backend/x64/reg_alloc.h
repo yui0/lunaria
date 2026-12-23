@@ -153,6 +153,9 @@ public:
 
     void EndOfAllocScope();
 
+    /// While set, nothing the allocator emits changes the host flags.
+    void PreserveHostFlags(bool preserve) { preserve_host_flags = preserve; }
+
     void AssertNoMoreUses();
 
     void EmitVerboseDebuggingOutput();
@@ -162,6 +165,7 @@ private:
 
     std::vector<HostLoc> gpr_order;
     std::vector<HostLoc> xmm_order;
+    bool preserve_host_flags = false;
 
     HostLoc SelectARegister(const std::vector<HostLoc>& desired_locations) const;
     std::optional<HostLoc> ValueLocation(const IR::Inst* value) const;

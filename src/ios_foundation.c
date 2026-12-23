@@ -1569,7 +1569,6 @@ static void n_stringValue(ios_reg *r)
 /* ---- NSArray ---------------------------------------------------------------------------------- */
 
 static void a_array(ios_reg *r) { r[0] = ios_objc_autorelease(arr_new(r[0])); }
-static void a_init(ios_reg *r) { (void)r; }
 static void a_arrayWithObject(ios_reg *r)
 {
     ios_va a = arr_new(r[0]);

@@ -27,6 +27,13 @@ struct A64JitState {
     u32 fpsr = 0;
     u32 fpcr = 0;
 
+    u32 GetFpcr() const { return fpcr; }
+    void SetFpcr(u32 value) { fpcr = value; }
+    u32 GetFpsr() const { return fpsr; }
+    void SetFpsr(u32 value) { fpsr = value; }
+    u32 GetPstate() const { return cpsr_nzcv; }
+    void SetPstate(u32 value) { cpsr_nzcv = value; }
+
     IR::LocationDescriptor GetLocationDescriptor() const {
         const u64 fpcr_u64 = static_cast<u64>(fpcr & A64::LocationDescriptor::fpcr_mask) << A64::LocationDescriptor::fpcr_shift;
         const u64 pc_u64 = pc & A64::LocationDescriptor::pc_mask;

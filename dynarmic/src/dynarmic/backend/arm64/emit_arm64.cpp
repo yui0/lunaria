@@ -12,6 +12,7 @@
 #include "dynarmic/backend/arm64/fpsr_manager.h"
 #include "dynarmic/backend/arm64/reg_alloc.h"
 #include "dynarmic/backend/arm64/verbose_debugging_output.h"
+#include "dynarmic/backend/standard_fpcr.h"
 #include "dynarmic/ir/basic_block.h"
 #include "dynarmic/ir/microinstruction.h"
 #include "dynarmic/ir/opcodes.h"
@@ -44,9 +45,11 @@ template<>
 void EmitIR<IR::Opcode::CallHostFunction>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
 
+    ctx.fpsr.Spill();
     ctx.reg_alloc.PrepareForCall(args[1], args[2], args[3]);
     code.MOV(Xscratch0, args[0].GetImmediateU64());
     code.BLR(Xscratch0);
+    ctx.fpsr.Load();
 }
 
 template<>
@@ -180,6 +183,66 @@ void EmitIR<IR::Opcode::NZCVFromPackedFlags>(oaknut::CodeGenerator&, EmitContext
     ctx.reg_alloc.DefineAsExisting(inst, args[0]);
 }
 
+oaknut::Label EmitCond(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Cond cond) {
+    oaknut::Label pass;
+
+    if (ctx.reg_alloc.GuestFlagsLive()) {
+        code.B(static_cast<oaknut::Cond>(cond), pass);
+        return pass;
+    }
+
+    // Bit tests rather than MSR NZCV, which the processor holds back until all before it is done.
+    constexpr int n = 31, z = 30, c = 29, v = 28;
+    int bit = 0;
+    bool set = (static_cast<unsigned>(cond) & 1) == 0;
+    code.LDR(Wscratch0, Xstate, ctx.conf.state_nzcv_offset);
+    switch (cond) {
+    case IR::Cond::EQ:
+    case IR::Cond::NE:
+        bit = z;
+        break;
+    case IR::Cond::CS:
+    case IR::Cond::CC:
+        bit = c;
+        break;
+    case IR::Cond::MI:
+    case IR::Cond::PL:
+        bit = n;
+        break;
+    case IR::Cond::VS:
+    case IR::Cond::VC:
+        bit = v;
+        break;
+    case IR::Cond::HI:
+    case IR::Cond::LS:  // C && !Z
+        code.BIC(Wscratch0, Wscratch0, Wscratch0, LSR, z - c);
+        bit = c;
+        break;
+    case IR::Cond::GE:
+    case IR::Cond::LT:  // !(N ^ V)
+        code.EOR(Wscratch0, Wscratch0, Wscratch0, LSL, n - v);
+        bit = n;
+        set = !set;
+        break;
+    case IR::Cond::GT:
+    case IR::Cond::LE:  // !(Z || (N ^ V))
+        code.EOR(Wscratch1, Wscratch0, Wscratch0, LSL, n - v);
+        code.ORR(Wscratch0, Wscratch1, Wscratch0, LSL, n - z);
+        bit = n;
+        set = !set;
+        break;
+    default:
+        code.B(pass);
+        return pass;
+    }
+    if (set) {
+        code.TBNZ(Wscratch0, bit, pass);
+    } else {
+        code.TBZ(Wscratch0, bit, pass);
+    }
+    return pass;
+}
+
 void EmitAddCycles(oaknut::CodeGenerator& code, EmitContext& ctx, size_t cycles_to_add) {
     if (!ctx.conf.enable_cycle_counting) {
         return;
@@ -196,6 +259,14 @@ void EmitAddCycles(oaknut::CodeGenerator& code, EmitContext& ctx, size_t cycles_
     }
 }
 
+static void LeaveStandardFPCR(oaknut::CodeGenerator& code, EmitContext& ctx) {
+    if (ctx.standard_fpcr_live) {
+        code.MOV(Wscratch0, ctx.FPCR().Value());
+        code.MSR(oaknut::SystemReg::FPCR, Xscratch0);
+        ctx.standard_fpcr_live = false;
+    }
+}
+
 EmittedBlockInfo EmitArm64(oaknut::CodeGenerator& code, IR::Block& block, const EmitConfig& conf, FastmemManager& fastmem_manager) {
     if (conf.very_verbose_debugging_output) {
         std::puts(IR::DumpBlock(block).c_str());
@@ -204,7 +275,7 @@ EmittedBlockInfo EmitArm64(oaknut::CodeGenerator& code, IR::Block& block, const 
     EmittedBlockInfo ebi;
 
     FpsrManager fpsr_manager{code, conf.state_fpsr_offset};
-    RegAlloc reg_alloc{code, fpsr_manager, GPR_ORDER, FPR_ORDER};
+    RegAlloc reg_alloc{code, GPR_ORDER, FPR_ORDER};
     EmitContext ctx{block, reg_alloc, conf, ebi, fpsr_manager, fastmem_manager, {}};
 
     ebi.entry_point = code.xptr<CodePtr>();
@@ -215,7 +286,7 @@ EmittedBlockInfo EmitArm64(oaknut::CodeGenerator& code, IR::Block& block, const 
         ASSERT(ctx.block.HasConditionFailedLocation());
         oaknut::Label pass;
 
-        pass = conf.emit_cond(code, ctx, ctx.block.GetCondition());
+        pass = EmitCond(code, ctx, ctx.block.GetCondition());
         EmitAddCycles(code, ctx, ctx.block.ConditionFailedCycleCount());
         conf.emit_condition_failed_terminal(code, ctx);
 
@@ -224,6 +295,10 @@ EmittedBlockInfo EmitArm64(oaknut::CodeGenerator& code, IR::Block& block, const 
 
     for (auto iter = block.begin(); iter != block.end(); ++iter) {
         IR::Inst* inst = &*iter;
+
+        if (!MayRunUnderStandardFPCR(*inst)) {
+            LeaveStandardFPCR(code, ctx);
+        }
 
         switch (inst->GetOpcode()) {
 #define OPCODE(name, type, ...)                    \
@@ -255,10 +330,9 @@ EmittedBlockInfo EmitArm64(oaknut::CodeGenerator& code, IR::Block& block, const 
         }
     }
 
-    fpsr_manager.Spill();
-
     reg_alloc.AssertNoMoreUses();
 
+    LeaveStandardFPCR(code, ctx);
     EmitAddCycles(code, ctx, block.CycleCount());
     conf.emit_terminal(code, ctx);
     code.BRK(0);
@@ -278,7 +352,7 @@ void EmitRelocation(oaknut::CodeGenerator& code, EmitContext& ctx, LinkTarget li
 }
 
 void EmitBlockLinkRelocation(oaknut::CodeGenerator& code, EmitContext& ctx, const IR::LocationDescriptor& descriptor, BlockRelocationType type) {
-    ctx.ebi.block_relocations[descriptor].emplace_back(BlockRelocation{code.xptr<CodePtr>() - ctx.ebi.entry_point, type});
+    ctx.ebi.block_relocations.push_back({descriptor.Value(), static_cast<u32>(code.xptr<CodePtr>() - ctx.ebi.entry_point), type});
     switch (type) {
     case BlockRelocationType::Branch:
         code.NOP();

@@ -23,6 +23,10 @@ struct CodeGenerator;
 struct Label;
 }  // namespace oaknut
 
+namespace Dynarmic {
+class ExclusiveMonitor;
+}  // namespace Dynarmic
+
 namespace Dynarmic::FP {
 class FPCR;
 }  // namespace Dynarmic::FP
@@ -89,13 +93,15 @@ struct Relocation {
     LinkTarget target;
 };
 
-enum class BlockRelocationType {
+enum class BlockRelocationType : u32 {
     Branch,
     MoveToScratch1,
 };
 
+/// A branch to another block.  Offsets are from the block's entry point.
 struct BlockRelocation {
-    std::ptrdiff_t code_offset;
+    u64 target;
+    u32 code_offset;
     BlockRelocationType type;
 };
 
@@ -103,8 +109,8 @@ struct EmittedBlockInfo {
     CodePtr entry_point;
     size_t size;
     std::vector<Relocation> relocations;
-    tsl::robin_map<IR::LocationDescriptor, std::vector<BlockRelocation>> block_relocations;
-    tsl::robin_map<std::ptrdiff_t, FastmemPatchInfo> fastmem_patch_info;
+    std::vector<BlockRelocation> block_relocations;
+    std::vector<FastmemPatchInfo> fastmem_patch_info;
 };
 
 struct EmitConfig {
@@ -147,9 +153,14 @@ struct EmitConfig {
 
     u64 (*host_hook_fn)(u32 id, u64 arg0, u64 arg1, u64 arg2);
 
+    // Exclusive accesses
+    ExclusiveMonitor* exclusive_monitor;
+    size_t processor_id;
+    bool fastmem_exclusive_access;
+    bool recompile_on_exclusive_fastmem_failure;
+
     // Frontend specific callbacks
     FP::FPCR (*descriptor_to_fpcr)(const IR::LocationDescriptor& descriptor);
-    oaknut::Label (*emit_cond)(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Cond cond);
     void (*emit_condition_failed_terminal)(oaknut::CodeGenerator& code, EmitContext& ctx);
     void (*emit_terminal)(oaknut::CodeGenerator& code, EmitContext& ctx);
     void (*emit_check_memory_abort)(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst, oaknut::Label& end);
@@ -174,8 +185,8 @@ template<IR::Opcode op>
 void EmitIR(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst);
 void EmitRelocation(oaknut::CodeGenerator& code, EmitContext& ctx, LinkTarget link_target);
 void EmitBlockLinkRelocation(oaknut::CodeGenerator& code, EmitContext& ctx, const IR::LocationDescriptor& descriptor, BlockRelocationType type);
-oaknut::Label EmitA32Cond(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Cond cond);
-oaknut::Label EmitA64Cond(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Cond cond);
+/// Branches to the returned label if `cond` holds for the guest's flags.  Changes no host flags.
+oaknut::Label EmitCond(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Cond cond);
 void EmitA32Terminal(oaknut::CodeGenerator& code, EmitContext& ctx);
 void EmitA64Terminal(oaknut::CodeGenerator& code, EmitContext& ctx);
 void EmitA32ConditionFailedTerminal(oaknut::CodeGenerator& code, EmitContext& ctx);

@@ -62,9 +62,12 @@ void MaybeStandardFPSCRValue(BlockOfCode& code, EmitContext& ctx, bool fpcr_cont
     const bool switch_mxcsr = ctx.FPCR(fpcr_controlled) != ctx.FPCR();
 
     if (switch_mxcsr && !ctx.HasOptimization(OptimizationFlag::Unsafe_IgnoreStandardFPCRValue)) {
-        code.EnterStandardASIMD();
+        // The emitter's loop puts the guest's value back (LeaveStandardFPCR).
+        if (!ctx.standard_fpcr_live) {
+            code.EnterStandardASIMD();
+            ctx.standard_fpcr_live = true;
+        }
         lambda();
-        code.LeaveStandardASIMD();
     } else {
         lambda();
     }

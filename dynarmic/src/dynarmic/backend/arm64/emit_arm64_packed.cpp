@@ -42,6 +42,7 @@ static void EmitSaturatedPackedOp(oaknut::CodeGenerator&, EmitContext& ctx, IR::
     ctx.fpsr.Spill();
 
     emit(Vresult, Va, Vb);
+    ctx.fpsr.Load();
 }
 
 template<>

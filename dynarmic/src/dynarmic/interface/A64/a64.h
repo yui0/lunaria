@@ -113,6 +113,14 @@ public:
     /// Clears exclusive state for this core.
     void ClearExclusiveState();
 
+    /// Bracket a CallSVC or InstructionCacheOperationRaised callback; see WaitForGuestExit.
+    void EnterHost();
+    void LeaveHost();
+
+    /// After InvalidateCacheRange from another thread: wait until this Jit has left the
+    /// blocks it was running.
+    void WaitForGuestExit();
+
     /**
      * Returns true if Jit::Run was called but hasn't returned yet.
      * i.e.: We're in a callback.

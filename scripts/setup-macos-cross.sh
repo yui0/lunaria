@@ -25,7 +25,7 @@ install_host_packages() {
     (( EUID == 0 )) || as_root=(sudo)
     if command -v apt-get >/dev/null; then
         "${as_root[@]}" apt-get update
-        "${as_root[@]}" apt-get install -y $deb
+        "${as_root[@]}" apt-get install -y --no-install-recommends $deb
     elif command -v dnf >/dev/null; then
         "${as_root[@]}" dnf install -y --setopt=excludepkgs= --setopt=exclude= $rpm
     else
@@ -36,6 +36,8 @@ install_host_packages() {
 if ! command -v "${MAC_CC:-oa64-clang}" >/dev/null && [[ -z ${MAC_CC:-} ]]; then
     for tool in clang clang++ ld64.lld llvm-ar llvm-ranlib llvm-objcopy llvm-objdump; do
         command -v "$tool" >/dev/null && continue
+        # _make-release.sh may have found only a versioned linker (ld64.lld-18).
+        [[ $tool == ld64.lld && -n ${LD64_LLD:-} && $LD64_LLD != *' '* ]] && continue
         install_host_packages "clang lld llvm" "clang lld llvm"
         break
     done

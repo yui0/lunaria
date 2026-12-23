@@ -1714,19 +1714,7 @@ size_t luna_os_page_size(void);
 /* One low-bit residency result per host page in [addr, addr + len).
  * addr must be host-page aligned; an unmapped page fails with ENOMEM. */
 int luna_os_residency(void *addr, size_t len, unsigned char *vector);
-/* Resident bytes attributable to the process, summed across the given ranges.
- * The backing type distinguishes anonymous residency from file-cache residency
- * on hosts without page-table accounting. */
-struct luna_resident_range {
-  void *addr;
-  size_t len;
-  int file_backed;
-};
-size_t luna_os_resident_bytes(const struct luna_resident_range *ranges, size_t count);
-/* Resident bytes of the whole process in constant time, or 0 when the host has
- * no such counter.  Per-range accounting walks every mapping (mincore on
- * copy-on-write ones), which is far too slow for a value the guest polls from
- * /proc/<tid>/status hundreds of thousands of times. */
+/* Resident bytes of the whole process in constant time, or 0 when unknown. */
 size_t luna_os_process_resident_bytes(void);
 /* Lock committed pages, or unlock them when unlock is nonzero. */
 int luna_os_memory_lock(void *addr, size_t len, int unlock);
@@ -1881,6 +1869,9 @@ int luna_os_sync_all(void);
  * costs a page fault for every page it touches, and that was a twentieth of the
  * process's CPU while a video played.  Called once, before any thread starts. */
 void luna_os_tune_allocator(void);
+/* Give back what loading left free in the allocator, whenever a load is over.
+ * Called by each process once it is up; a thread does the watching. */
+void luna_os_trim_allocator_after_loads(void);
 
 /* Name the calling thread, for the host's own debuggers and profilers. */
 void luna_os_thread_name(const char *name);
@@ -2434,6 +2425,23 @@ static inline int luna_vma_protect(struct luna_vma_table *t, uint64_t lo,
 static inline char *luna_host_realpath(const char *path, char *result, size_t capacity)
 {
   return luna_file_realpath(path, result, capacity);
+}
+
+/* The emulator's own scratch files (the text behind a synthetic /proc file)
+ * are host files the guest never names: they are made and removed with the
+ * host's calls, not through the guest's links and permissions, whose cache
+ * every such change would otherwise clear. */
+static inline int luna_host_unlink(const char *path)
+{
+  return luna_file_unlink(path);
+}
+static inline int luna_host_mkdir(const char *path, unsigned mode)
+{
+  return luna_file_mkdir(path, mode);
+}
+static inline FILE *luna_host_fopen(const char *path, const char *mode)
+{
+  return luna_file_fopen(path, mode);
 }
 
 /* Host-backed guest files share the same link representation across C and

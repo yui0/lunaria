@@ -22,15 +22,6 @@ namespace Dynarmic::Backend::Arm64 {
 
 using namespace oaknut::util;
 
-oaknut::Label EmitA32Cond(oaknut::CodeGenerator& code, EmitContext&, IR::Cond cond) {
-    oaknut::Label pass;
-    // TODO: Flags in host flags
-    code.LDR(Wscratch0, Xstate, offsetof(A32JitState, cpsr_nzcv));
-    code.MSR(oaknut::SystemReg::NZCV, Xscratch0);
-    code.B(static_cast<oaknut::Cond>(cond), pass);
-    return pass;
-}
-
 void EmitA32Terminal(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Term::Terminal terminal, IR::LocationDescriptor initial_location, bool is_single_step);
 
 void EmitA32Terminal(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Term::ReturnToDispatch, IR::LocationDescriptor, bool) {
@@ -81,7 +72,7 @@ void EmitA32Terminal(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Term::Li
             code.B(LE, fail);
             EmitBlockLinkRelocation(code, ctx, terminal.next, BlockRelocationType::Branch);
         } else {
-            code.LDAR(Wscratch0, Xhalt);
+            code.LDR(Wscratch0, Xhalt);
             code.CBNZ(Wscratch0, fail);
             EmitBlockLinkRelocation(code, ctx, terminal.next, BlockRelocationType::Branch);
         }
@@ -137,7 +128,7 @@ void EmitA32Terminal(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Term::Fa
 }
 
 void EmitA32Terminal(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Term::If terminal, IR::LocationDescriptor initial_location, bool is_single_step) {
-    oaknut::Label pass = EmitA32Cond(code, ctx, terminal.if_);
+    oaknut::Label pass = EmitCond(code, ctx, terminal.if_);
     EmitA32Terminal(code, ctx, terminal.else_, initial_location, is_single_step);
     code.l(pass);
     EmitA32Terminal(code, ctx, terminal.then_, initial_location, is_single_step);
@@ -182,9 +173,9 @@ void EmitA32CheckMemoryAbort(oaknut::CodeGenerator& code, EmitContext& ctx, IR::
 
     const A32::LocationDescriptor current_location{IR::LocationDescriptor{inst->GetArg(0).GetU64()}};
 
-    code.LDAR(Xscratch0, Xhalt);
-    code.TST(Xscratch0, static_cast<u32>(HaltReason::MemoryAbort));
-    code.B(EQ, end);
+    code.LDAR(Wscratch0, Xhalt);
+    static_assert(static_cast<u32>(HaltReason::MemoryAbort) == 1 << 2);  // the host's flags may be live
+    code.TBZ(Wscratch0, 2, end);
     EmitSetUpperLocationDescriptor(code, ctx, current_location, ctx.block.Location());
     code.MOV(Wscratch0, current_location.PC());
     code.STR(Wscratch0, Xstate, offsetof(A32JitState, regs) + sizeof(u32) * 15);
@@ -361,6 +352,7 @@ void EmitIR<IR::Opcode::A32GetCpsr>(oaknut::CodeGenerator& code, EmitContext& ct
 template<>
 void EmitIR<IR::Opcode::A32SetCpsr>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    ctx.reg_alloc.GuestFlagsChanged();
     auto Wcpsr = ctx.reg_alloc.ReadW(args[0]);
     RegAlloc::Realize(Wcpsr);
 
@@ -415,6 +407,7 @@ void EmitIR<IR::Opcode::A32SetCpsrNZCV>(oaknut::CodeGenerator& code, EmitContext
     RegAlloc::Realize(Wnzcv);
 
     code.STR(Wnzcv, Xstate, offsetof(A32JitState, cpsr_nzcv));
+    ctx.reg_alloc.GuestFlagsStored(args[0]);
 }
 
 template<>
@@ -424,11 +417,13 @@ void EmitIR<IR::Opcode::A32SetCpsrNZCVRaw>(oaknut::CodeGenerator& code, EmitCont
     RegAlloc::Realize(Wnzcv);
 
     code.STR(Wnzcv, Xstate, offsetof(A32JitState, cpsr_nzcv));
+    ctx.reg_alloc.GuestFlagsStored(args[0]);
 }
 
 template<>
 void EmitIR<IR::Opcode::A32SetCpsrNZCVQ>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    ctx.reg_alloc.GuestFlagsChanged();
     auto Wnzcv = ctx.reg_alloc.ReadW(args[0]);
     RegAlloc::Realize(Wnzcv);
 
@@ -442,6 +437,7 @@ void EmitIR<IR::Opcode::A32SetCpsrNZCVQ>(oaknut::CodeGenerator& code, EmitContex
 template<>
 void EmitIR<IR::Opcode::A32SetCpsrNZ>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    ctx.reg_alloc.GuestFlagsChanged();
 
     auto Wnz = ctx.reg_alloc.ReadW(args[0]);
     RegAlloc::Realize(Wnz);
@@ -457,6 +453,7 @@ void EmitIR<IR::Opcode::A32SetCpsrNZ>(oaknut::CodeGenerator& code, EmitContext& 
 template<>
 void EmitIR<IR::Opcode::A32SetCpsrNZC>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    ctx.reg_alloc.GuestFlagsChanged();
 
     // TODO: Track latent value
 
@@ -602,6 +599,7 @@ void EmitIR<IR::Opcode::A32UpdateUpperLocationDescriptor>(oaknut::CodeGenerator&
 template<>
 void EmitIR<IR::Opcode::A32CallSupervisor>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    ctx.fpsr.Spill();
     ctx.reg_alloc.PrepareForCall();
 
     if (ctx.conf.enable_cycle_counting) {
@@ -618,11 +616,13 @@ void EmitIR<IR::Opcode::A32CallSupervisor>(oaknut::CodeGenerator& code, EmitCont
         code.STR(X0, SP, offsetof(StackLayout, cycles_to_run));
         code.MOV(Xticks, X0);
     }
+    ctx.fpsr.Load();
 }
 
 template<>
 void EmitIR<IR::Opcode::A32ExceptionRaised>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    ctx.fpsr.Spill();
     ctx.reg_alloc.PrepareForCall();
 
     if (ctx.conf.enable_cycle_counting) {
@@ -640,6 +640,7 @@ void EmitIR<IR::Opcode::A32ExceptionRaised>(oaknut::CodeGenerator& code, EmitCon
         code.STR(X0, SP, offsetof(StackLayout, cycles_to_run));
         code.MOV(Xticks, X0);
     }
+    ctx.fpsr.Load();
 }
 
 template<>
@@ -658,8 +659,10 @@ void EmitIR<IR::Opcode::A32InstructionSynchronizationBarrier>(oaknut::CodeGenera
         return;
     }
 
+    ctx.fpsr.Spill();
     ctx.reg_alloc.PrepareForCall();
     EmitRelocation(code, ctx, LinkTarget::InstructionSynchronizationBarrierRaised);
+    ctx.fpsr.Load();
 }
 
 template<>
@@ -682,7 +685,7 @@ void EmitIR<IR::Opcode::A32SetFpscr>(oaknut::CodeGenerator& code, EmitContext& c
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     auto Wfpscr = ctx.reg_alloc.ReadW(args[0]);
     RegAlloc::Realize(Wfpscr);
-    ctx.fpsr.Overwrite();
+    ctx.fpsr.Load();
 
     static_assert(offsetof(A32JitState, fpsr) + sizeof(u32) == offsetof(A32JitState, fpsr_nzcv));
 

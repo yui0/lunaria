@@ -49,7 +49,7 @@ public:
      * Emit host machine code for a basic block with intermediate representation `block`.
      * @note block is modified.
      */
-    BlockDescriptor Emit(IR::Block& block);
+    CodePtr Emit(IR::Block& block);
 
     void ClearCache() override;
 

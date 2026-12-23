@@ -3,8 +3,7 @@
  * SPDX-License-Identifier: 0BSD
  */
 
-#include <atomic>
-#include <chrono>
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
@@ -17,39 +16,11 @@
 #include "dynarmic/backend/arm64/devirtualize.h"
 #include "dynarmic/backend/arm64/emit_arm64.h"
 #include "dynarmic/backend/arm64/stack_layout.h"
+#include "dynarmic/backend/compile_stats.h"
 #include "dynarmic/common/cast_util.h"
 #include "dynarmic/common/fp/fpcr.h"
 #include "dynarmic/common/llvm_disassemble.h"
 #include "dynarmic/interface/exclusive_monitor.h"
-
-/* Lunaria's cold-start progress counters.  The x64 backend has the same ABI;
- * native Apple Silicon builds compile this backend instead, so leaving the
- * counters in x64 alone made the arm64 host fail at link time and hid the
- * very stalls they are intended to expose. */
-namespace {
-using ProgressHook = void (*)(uint64_t compiles, uint64_t compile_ns);
-std::atomic<uint64_t> g_lunaria_compile_count{0};
-std::atomic<uint64_t> g_lunaria_compile_ns{0};
-std::atomic<uint64_t> g_lunaria_hook_last_ns{0};
-std::atomic<ProgressHook> g_lunaria_progress_hook{nullptr};
-
-uint64_t LunariaSteadyNs() {
-    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count());
-}
-}  // namespace
-
-extern "C" uint64_t dynarmic_a64_compile_count(void) {
-    return g_lunaria_compile_count.load(std::memory_order_relaxed);
-}
-
-extern "C" uint64_t dynarmic_a64_compile_ns(void) {
-    return g_lunaria_compile_ns.load(std::memory_order_relaxed);
-}
-
-extern "C" void dynarmic_a64_set_progress_hook(void (*fn)(uint64_t, uint64_t)) {
-    g_lunaria_progress_hook.store(fn, std::memory_order_relaxed);
-}
 
 namespace Dynarmic::Backend::Arm64 {
 
@@ -77,16 +48,16 @@ CodePtr AddressSpace::Get(IR::LocationDescriptor descriptor) {
 }
 
 std::optional<IR::LocationDescriptor> AddressSpace::ReverseGetLocation(CodePtr host_pc) {
-    if (auto iter = reverse_block_entries.upper_bound(host_pc); iter != reverse_block_entries.begin()) {
+    if (auto iter = blocks.upper_bound(host_pc); iter != blocks.begin()) {
         // upper_bound locates the first value greater than host_pc, so we need to decrement
         --iter;
-        return iter->second;
+        return iter->second.location;
     }
     return std::nullopt;
 }
 
 CodePtr AddressSpace::ReverseGetEntryPoint(CodePtr host_pc) {
-    if (auto iter = reverse_block_entries.upper_bound(host_pc); iter != reverse_block_entries.begin()) {
+    if (auto iter = blocks.upper_bound(host_pc); iter != blocks.begin()) {
         // upper_bound locates the first value greater than host_pc, so we need to decrement
         --iter;
         return iter->first;
@@ -99,26 +70,10 @@ CodePtr AddressSpace::GetOrEmit(IR::LocationDescriptor descriptor, StackLayout* 
         return block_entry;
     }
 
-    const uint64_t started_ns = LunariaSteadyNs();
+    CompileTimer compile_timer;
     IR::Block ir_block = GenerateIR(descriptor);
     EnsureCodeSpace(stack);
-    const EmittedBlockInfo block_info = Emit(ir_block);
-    const uint64_t elapsed_ns = LunariaSteadyNs() - started_ns;
-    const uint64_t total_ns = g_lunaria_compile_ns.fetch_add(
-                                  elapsed_ns, std::memory_order_relaxed) + elapsed_ns;
-    const uint64_t count = g_lunaria_compile_count.fetch_add(
-                               1, std::memory_order_relaxed) + 1;
-    if (ProgressHook hook = g_lunaria_progress_hook.load(std::memory_order_relaxed)) {
-        const uint64_t now_ns = LunariaSteadyNs();
-        uint64_t last_ns = g_lunaria_hook_last_ns.load(std::memory_order_relaxed);
-        if ((count & 255u) == 0 || now_ns - last_ns >= 100000000ULL) {
-            if (g_lunaria_hook_last_ns.compare_exchange_strong(
-                    last_ns, now_ns, std::memory_order_relaxed)) {
-                hook(count, total_ns);
-            }
-        }
-    }
-    return block_info.entry_point;
+    return Emit(ir_block).entry_point;
 }
 
 void AddressSpace::InvalidateBasicBlocks(const tsl::robin_set<IR::LocationDescriptor>& descriptors) {
@@ -172,8 +127,7 @@ void AddressSpace::FastDispatchErase(IR::LocationDescriptor descriptor) {
 void AddressSpace::ClearCache() {
     FastDispatchReset();
     block_entries.clear();
-    reverse_block_entries.clear();
-    block_infos.clear();
+    blocks.clear();
     block_references.clear();
     for (unsigned index = 0; index < code_segment.used; ++index) {
         ClearBlockRanges(index);
@@ -228,18 +182,14 @@ void AddressSpace::EnsureCodeSpace(StackLayout* stack) {
 
 void AddressSpace::RetireCodeRange(CodePtr first, CodePtr end) {
     tsl::robin_set<IR::LocationDescriptor> retired;
-    auto it = reverse_block_entries.lower_bound(first);
-    while (it != reverse_block_entries.end() && it->first < end) {
-        const auto [entry, location] = *it;
-        const auto info = block_infos.find(entry);
-        for (const auto& [target, relocations] : info->second.block_relocations) {
-            auto refs = block_references.find(target);
-            refs.value().erase(entry);
-            if (refs.value().empty()) block_references.erase(refs);
+    auto it = blocks.lower_bound(first);
+    while (it != blocks.end() && it->first < end) {
+        const auto& [entry, block] = *it;
+        for (u32 i = 0; i < block.relocation_count; i++) {
+            block_references.erase({block.relocations[i].target, entry});
         }
-        if (Get(location) == entry) retired.insert(location);
-        block_infos.erase(info);
-        it = reverse_block_entries.erase(it);
+        if (Get(block.location) == entry) retired.insert(block.location);
+        it = blocks.erase(it);
     }
     // Unlink surviving callers and drop matching dispatcher entries before
     // putting new code at those addresses.
@@ -247,8 +197,8 @@ void AddressSpace::RetireCodeRange(CodePtr first, CodePtr end) {
 }
 
 namespace {
-/* LUNARIA_JIT_MAP=<file>: one line per emitted block, "<host address> <size> <location>",
- * all hex.  A sampling profiler sees only host addresses inside the code cache; this is the
+/* LUNARIA_JIT_MAP=<file>: one line per emitted block, "<host address> <size> <location>
+ * <code words>", all hex.  A sampling profiler sees only host addresses inside the code cache; this is the
  * table that turns them back into guest locations (the PC is the low 56 bits of an A64
  * location).  Off unless asked for. */
 void LunariaJitMapNote(const void* host, size_t size, u64 location) {
@@ -262,8 +212,10 @@ void LunariaJitMapNote(const void* host, size_t size, u64 location) {
     }
     std::lock_guard<std::mutex> guard(lock);
     static unsigned pending = 0;
-    std::fprintf(map, "%llx %zx %llx\n", static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(host)),
+    std::fprintf(map, "%llx %zx %llx ", static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(host)),
                  size, static_cast<unsigned long long>(location));
+    for (size_t i = 0; i < size / 4; i++) std::fprintf(map, "%08x", static_cast<const u32*>(host)[i]);
+    std::fputc('\n', map);
     if (++pending >= 64) {
         pending = 0;
         std::fflush(map);
@@ -277,8 +229,19 @@ EmittedBlockInfo AddressSpace::Emit(IR::Block& block) {
     EmittedBlockInfo block_info = EmitArm64(code, block, GetEmitConfig(), fastmem_manager);
 
     ASSERT(block_entries.insert({block.Location(), block_info.entry_point}).second);
-    ASSERT(reverse_block_entries.insert({block_info.entry_point, block.Location()}).second);
-    ASSERT(block_infos.insert({block_info.entry_point, block_info}).second);
+
+    BlockRecord record{block.Location(), static_cast<u32>(block_info.size),
+                       static_cast<u32>(block_info.block_relocations.size()),
+                       static_cast<u32>(block_info.fastmem_patch_info.size()), nullptr, nullptr};
+    if (record.relocation_count) {
+        record.relocations.reset(new BlockRelocation[record.relocation_count]);
+        std::copy(block_info.block_relocations.begin(), block_info.block_relocations.end(), record.relocations.get());
+    }
+    if (record.patch_count) {
+        record.patches.reset(new FastmemPatchInfo[record.patch_count]);
+        std::copy(block_info.fastmem_patch_info.begin(), block_info.fastmem_patch_info.end(), record.patches.get());
+    }
+    ASSERT(blocks.emplace(block_info.entry_point, std::move(record)).second);
 
     Link(block_info);
     RelinkForDescriptor(block.Location(), block_info.entry_point);
@@ -429,54 +392,51 @@ void AddressSpace::Link(EmittedBlockInfo& block_info) {
         }
     }
 
-    for (const auto& [target_descriptor, list] : block_info.block_relocations) {
-        block_references[target_descriptor].insert(block_info.entry_point);
-        LinkBlockLinks(block_info.entry_point, Get(target_descriptor), list);
+    for (const BlockRelocation& relocation : block_info.block_relocations) {
+        block_references.emplace(relocation.target, block_info.entry_point);
+        LinkBlock(block_info.entry_point, Get(IR::LocationDescriptor{relocation.target}), relocation);
     }
 }
 
-void AddressSpace::LinkBlockLinks(const CodePtr entry_point, const CodePtr target_ptr, const std::vector<BlockRelocation>& block_relocations_list) {
+void AddressSpace::LinkBlock(CodePtr entry_point, CodePtr target_ptr, const BlockRelocation& relocation) {
     using namespace oaknut;
     using namespace oaknut::util;
 
-    for (auto [ptr_offset, type] : block_relocations_list) {
-        CodeGenerator c{mem.ptr(), mem.ptr()};
-        c.set_xptr(reinterpret_cast<u32*>(entry_point + ptr_offset));
+    CodeGenerator c{mem.ptr(), mem.ptr()};
+    c.set_xptr(reinterpret_cast<u32*>(entry_point + relocation.code_offset));
 
-        switch (type) {
-        case BlockRelocationType::Branch:
-            if (target_ptr) {
-                c.B((void*)target_ptr);
-            } else {
-                c.NOP();
-            }
-            break;
-        case BlockRelocationType::MoveToScratch1:
-            if (target_ptr) {
-                c.ADRL(Xscratch1, (void*)target_ptr);
-            } else {
-                c.ADRL(Xscratch1, prelude_info.return_to_dispatcher);
-            }
-            break;
-        default:
-            ASSERT_FALSE("Invalid BlockRelocationType");
+    switch (relocation.type) {
+    case BlockRelocationType::Branch:
+        if (target_ptr) {
+            c.B((void*)target_ptr);
+        } else {
+            c.NOP();
         }
+        break;
+    case BlockRelocationType::MoveToScratch1:
+        if (target_ptr) {
+            c.ADRL(Xscratch1, (void*)target_ptr);
+        } else {
+            c.ADRL(Xscratch1, prelude_info.return_to_dispatcher);
+        }
+        break;
+    default:
+        ASSERT_FALSE("Invalid BlockRelocationType");
     }
 }
 
 void AddressSpace::RelinkForDescriptor(IR::LocationDescriptor target_descriptor, CodePtr target_ptr) {
-    const auto references = block_references.find(target_descriptor);
-    if (references == block_references.end()) return;
-    for (auto code_ptr : references->second) {
-        if (auto block_iter = block_infos.find(code_ptr); block_iter != block_infos.end()) {
-            const EmittedBlockInfo& block_info = block_iter->second;
-
-            if (auto relocation_iter = block_info.block_relocations.find(target_descriptor); relocation_iter != block_info.block_relocations.end()) {
-                LinkBlockLinks(block_info.entry_point, target_ptr, relocation_iter->second);
+    const u64 target = target_descriptor.Value();
+    for (auto it = block_references.lower_bound({target, nullptr}); it != block_references.end() && it->first == target; ++it) {
+        const auto block_iter = blocks.find(it->second);
+        if (block_iter == blocks.end()) continue;
+        const auto& [entry_point, block] = *block_iter;
+        for (u32 i = 0; i < block.relocation_count; i++) {
+            if (block.relocations[i].target == target) {
+                LinkBlock(entry_point, target_ptr, block.relocations[i]);
             }
-
-            mem.invalidate(reinterpret_cast<u32*>(block_info.entry_point), block_info.size);
         }
+        mem.invalidate(reinterpret_cast<u32*>(entry_point), block.size);
     }
 }
 
@@ -484,27 +444,26 @@ FakeCall AddressSpace::FastmemCallback(u64 host_pc) {
     {
         const auto host_ptr = mcl::bit_cast<CodePtr>(host_pc);
 
-        const auto entry_point = ReverseGetEntryPoint(host_ptr);
-        if (!entry_point) {
+        auto iter = blocks.upper_bound(host_ptr);
+        if (iter == blocks.begin()) {
+            goto fail;
+        }
+        --iter;
+
+        const auto& [entry_point, block] = *iter;
+        const auto end = block.patches.get() + block.patch_count;
+        const auto patch = std::find_if(block.patches.get(), end, [&, entry = entry_point](const FastmemPatchInfo& p) {
+            return p.fault_offset == static_cast<size_t>(host_ptr - entry);
+        });
+        if (patch == end) {
             goto fail;
         }
 
-        const auto block_info = block_infos.find(entry_point);
-        if (block_info == block_infos.end()) {
-            goto fail;
-        }
+        const FakeCall fc{.call_pc = mcl::bit_cast<u64>(entry_point + patch->resume_offset)};
 
-        const auto patch_entry = block_info->second.fastmem_patch_info.find(host_ptr - entry_point);
-        if (patch_entry == block_info->second.fastmem_patch_info.end()) {
-            goto fail;
-        }
-
-        const auto fc = patch_entry->second.fc;
-
-        if (patch_entry->second.recompile) {
-            const auto marker = patch_entry->second.marker;
-            fastmem_manager.MarkDoNotFastmem(marker);
-            InvalidateBasicBlocks({std::get<0>(marker)});
+        if (patch->recompile) {
+            fastmem_manager.MarkDoNotFastmem(DoNotFastmemMarker{block.location, unsigned{patch->marker_index}});
+            InvalidateBasicBlocks({block.location});
         }
 
         return fc;

@@ -8,6 +8,8 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
+#include <utility>
 
 #include <mcl/stdint.hpp>
 #include <oaknut/code_block.hpp>
@@ -71,7 +73,7 @@ protected:
     void RetireCodeRange(CodePtr first, CodePtr end);
     EmittedBlockInfo Emit(IR::Block& ir_block);
     void Link(EmittedBlockInfo& block);
-    void LinkBlockLinks(const CodePtr entry_point, const CodePtr target_ptr, const std::vector<BlockRelocation>& block_relocations_list);
+    void LinkBlock(CodePtr entry_point, CodePtr target_ptr, const BlockRelocation& relocation);
     void RelinkForDescriptor(IR::LocationDescriptor target_descriptor, CodePtr target_ptr);
 
     FakeCall FastmemCallback(u64 host_pc);
@@ -85,9 +87,21 @@ protected:
     // A IR::LocationDescriptor will have one current CodePtr.
     // However, there can be multiple other CodePtrs which are older, previously invalidated blocks.
     tsl::robin_map<IR::LocationDescriptor, CodePtr> block_entries;
-    std::map<CodePtr, IR::LocationDescriptor> reverse_block_entries;
-    tsl::robin_map<CodePtr, EmittedBlockInfo> block_infos;
-    tsl::robin_map<IR::LocationDescriptor, tsl::robin_set<CodePtr>> block_references;
+
+    /* What is kept of a block once it is linked.  A large game has hundreds of thousands
+     * of blocks per guest thread, so this is exact-size arrays and not EmittedBlockInfo. */
+    struct BlockRecord {
+        IR::LocationDescriptor location;
+        u32 size;
+        u32 relocation_count;
+        u32 patch_count;
+        std::unique_ptr<BlockRelocation[]> relocations;
+        std::unique_ptr<FastmemPatchInfo[]> patches;
+    };
+    // Every block whose code is still in the cache, by entry point.
+    std::map<CodePtr, BlockRecord> blocks;
+    // (target location, entry point of a block that branches to it).
+    std::set<std::pair<u64, CodePtr>> block_references;
 
     /* Direct-mapped cache in front of block_entries for the dispatcher.  A block
      * that ends in an indirect branch (a virtual call, a return the return stack

@@ -234,7 +234,13 @@ void EmitX64::EmitVectorGetElement32(EmitContext& ctx, IR::Inst* inst) {
     ASSERT(args[1].IsImmediate());
     const u8 index = args[1].GetImmediateU8();
 
-    // TODO: DefineValue directly on Argument for index == 0
+    if (index == 0 && code.HasHostFeature(HostFeature::SSE41)) {
+        // Mostly wanted by further vector or FP work: stay out of the GPRs.
+        const Xbyak::Xmm result = ctx.reg_alloc.UseScratchXmm(args[0]);
+        code.insertps(result, result, 0b1110);  // clears the other elements
+        ctx.reg_alloc.DefineValue(inst, result);
+        return;
+    }
 
     const Xbyak::Reg32 dest = ctx.reg_alloc.ScratchGpr().cvt32();
 
@@ -256,11 +262,9 @@ void EmitX64::EmitVectorGetElement64(EmitContext& ctx, IR::Inst* inst) {
     const u8 index = args[1].GetImmediateU8();
 
     if (index == 0) {
-        // TODO: DefineValue directly on Argument for index == 0
-        const Xbyak::Reg64 dest = ctx.reg_alloc.ScratchGpr().cvt64();
-        const Xbyak::Xmm source = ctx.reg_alloc.UseXmm(args[0]);
-        code.movq(dest, source);
-        ctx.reg_alloc.DefineValue(inst, dest);
+        const Xbyak::Xmm result = ctx.reg_alloc.UseScratchXmm(args[0]);
+        code.movq(result, result);
+        ctx.reg_alloc.DefineValue(inst, result);
         return;
     }
 
@@ -330,6 +334,13 @@ void EmitX64::EmitVectorSetElement32(EmitContext& ctx, IR::Inst* inst) {
     const Xbyak::Xmm source_vector = ctx.reg_alloc.UseScratchXmm(args[0]);
 
     if (code.HasHostFeature(HostFeature::SSE41)) {
+        if (args[2].IsInXmm()) {
+            const Xbyak::Xmm source_elem = ctx.reg_alloc.UseXmm(args[2]);
+            code.insertps(source_vector, source_elem, index << 4);
+            ctx.reg_alloc.DefineValue(inst, source_vector);
+            return;
+        }
+
         const Xbyak::Reg32 source_elem = ctx.reg_alloc.UseGpr(args[2]).cvt32();
 
         code.pinsrd(source_vector, source_elem, index);
@@ -353,6 +364,17 @@ void EmitX64::EmitVectorSetElement64(EmitContext& ctx, IR::Inst* inst) {
     const Xbyak::Xmm source_vector = ctx.reg_alloc.UseScratchXmm(args[0]);
 
     if (code.HasHostFeature(HostFeature::SSE41)) {
+        if (args[2].IsInXmm()) {
+            const Xbyak::Xmm source_elem = ctx.reg_alloc.UseXmm(args[2]);
+            if (index == 0) {
+                code.movsd(source_vector, source_elem);
+            } else {
+                code.punpcklqdq(source_vector, source_elem);
+            }
+            ctx.reg_alloc.DefineValue(inst, source_vector);
+            return;
+        }
+
         const Xbyak::Reg64 source_elem = ctx.reg_alloc.UseGpr(args[2]);
 
         code.pinsrq(source_vector, source_elem, index);

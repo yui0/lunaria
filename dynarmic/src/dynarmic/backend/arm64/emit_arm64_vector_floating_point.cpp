@@ -49,11 +49,13 @@ using VectorArray = std::array<T, A64FullVectorWidth::value / mcl::bitsizeof<T>>
 template<typename EmitFn>
 static void MaybeStandardFPSCRValue(oaknut::CodeGenerator& code, EmitContext& ctx, bool fpcr_controlled, EmitFn emit) {
     if (ctx.FPCR(fpcr_controlled) != ctx.FPCR()) {
-        code.MOV(Wscratch0, ctx.FPCR(fpcr_controlled).Value());
-        code.MSR(oaknut::SystemReg::FPCR, Xscratch0);
+        // EmitArm64's loop puts the guest's value back (LeaveStandardFPCR).
+        if (!ctx.standard_fpcr_live) {
+            code.MOV(Wscratch0, ctx.FPCR(fpcr_controlled).Value());
+            code.MSR(oaknut::SystemReg::FPCR, Xscratch0);
+            ctx.standard_fpcr_live = true;
+        }
         emit();
-        code.MOV(Wscratch0, ctx.FPCR().Value());
-        code.MSR(oaknut::SystemReg::FPCR, Xscratch0);
     } else {
         emit();
     }
@@ -66,7 +68,6 @@ static void EmitTwoOp(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* i
     auto Qa = ctx.reg_alloc.ReadQ(args[0]);
     const bool fpcr_controlled = args[1].IsVoid() || args[1].GetImmediateU1();
     RegAlloc::Realize(Qresult, Qa);
-    ctx.fpsr.Load();
 
     MaybeStandardFPSCRValue(code, ctx, fpcr_controlled, [&] { emit(Qresult, Qa); });
 }
@@ -94,7 +95,6 @@ static void EmitThreeOp(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst*
     auto Qb = ctx.reg_alloc.ReadQ(args[1]);
     const bool fpcr_controlled = args[2].GetImmediateU1();
     RegAlloc::Realize(Qresult, Qa, Qb);
-    ctx.fpsr.Load();
 
     MaybeStandardFPSCRValue(code, ctx, fpcr_controlled, [&] { emit(Qresult, Qa, Qb); });
 }
@@ -122,7 +122,6 @@ static void EmitFMA(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* ins
     auto Qn = ctx.reg_alloc.ReadQ(args[2]);
     const bool fpcr_controlled = args[3].GetImmediateU1();
     RegAlloc::Realize(Qresult, Qm, Qn);
-    ctx.fpsr.Load();
 
     MaybeStandardFPSCRValue(code, ctx, fpcr_controlled, [&] {
         if constexpr (size == 16) {
@@ -168,7 +167,6 @@ void EmitToFixed(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) 
     const auto rounding_mode = static_cast<FP::RoundingMode>(args[2].GetImmediateU8());
     const bool fpcr_controlled = inst->GetArg(3).GetU1();
     RegAlloc::Realize(Qto, Qfrom);
-    ctx.fpsr.Load();
 
     auto Vto = [&] {
         if constexpr (fsize == 32) {
@@ -291,6 +289,7 @@ static void EmitTwoOpFallback(oaknut::CodeGenerator& code, EmitContext& ctx, IR:
 
     const bool fpcr_controlled = args[fpcr_controlled_arg_index].GetImmediateU1();
     EmitTwoOpFallbackWithoutRegAlloc(code, ctx, Qresult, Qarg1, lambda, fpcr_controlled);
+    ctx.fpsr.Load();
 }
 
 template<>
@@ -360,7 +359,6 @@ void EmitIR<IR::Opcode::FPVectorFromHalf32>(oaknut::CodeGenerator& code, EmitCon
     auto Qresult = ctx.reg_alloc.WriteQ(inst);
     auto Doperand = ctx.reg_alloc.ReadD(args[0]);
     RegAlloc::Realize(Qresult, Doperand);
-    ctx.fpsr.Load();
 
     MaybeStandardFPSCRValue(code, ctx, fpcr_controlled, [&] {
         code.FCVTL(Qresult->S4(), Doperand->H4());
@@ -609,7 +607,6 @@ void EmitIR<IR::Opcode::FPVectorRoundInt32>(oaknut::CodeGenerator& code, EmitCon
     auto Qresult = ctx.reg_alloc.WriteQ(inst);
     auto Qoperand = ctx.reg_alloc.ReadQ(args[0]);
     RegAlloc::Realize(Qresult, Qoperand);
-    ctx.fpsr.Load();
 
     MaybeStandardFPSCRValue(code, ctx, fpcr_controlled, [&] {
         if (exact) {
@@ -649,7 +646,6 @@ void EmitIR<IR::Opcode::FPVectorRoundInt64>(oaknut::CodeGenerator& code, EmitCon
     auto Qresult = ctx.reg_alloc.WriteQ(inst);
     auto Qoperand = ctx.reg_alloc.ReadQ(args[0]);
     RegAlloc::Realize(Qresult, Qoperand);
-    ctx.fpsr.Load();
 
     MaybeStandardFPSCRValue(code, ctx, fpcr_controlled, [&] {
         if (exact) {
@@ -745,7 +741,6 @@ void EmitIR<IR::Opcode::FPVectorToHalf32>(oaknut::CodeGenerator& code, EmitConte
     auto Dresult = ctx.reg_alloc.WriteD(inst);
     auto Qoperand = ctx.reg_alloc.ReadQ(args[0]);
     RegAlloc::Realize(Dresult, Qoperand);
-    ctx.fpsr.Load();
 
     MaybeStandardFPSCRValue(code, ctx, fpcr_controlled, [&] {
         code.FCVTN(Dresult->H4(), Qoperand->S4());

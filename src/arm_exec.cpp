@@ -145,15 +145,15 @@ static const uint32_t cxa_guard_abort_code64[] = {
 #include <set>
 #include <memory>
 #include "luna_vm.h"
-/* A file-scope variable that belongs to one VM lives in the VM's slot ID, created on first use (luna_vm.h).  The
- * pointer is cached per variable, so after the first access this costs one load and a predictable branch. */
-template <class V, int ID> inline typename V::type &vmv_get()
+/* A file-scope variable that belongs to one VM lives in the VM's slot LUNA_VM_ARMX_BASE + id (luna_vm.h).  It is
+ * constructed where its definition stands, like any other static, and an access costs the load of the reference. */
+template <class T> static T &vm_var(int id, void (*init)(void *))
 {
-  static typename V::type *cached;
-  if (__builtin_expect(!cached, 0))
-    cached = static_cast<typename V::type *>(luna_vm_module_ext(ID, sizeof(typename V::type), V::init));
-  return *cached;
+  return *static_cast<T *>(luna_vm_module_ext(LUNA_VM_ARMX_BASE + id, sizeof(T), init));
 }
+/* VM_VAR(id, name, initializer, type): the type comes last because it may contain commas. */
+#define VM_VAR(id, name, initializer, ...) \
+  [[maybe_unused]] static auto &name = vm_var<__VA_ARGS__>(id, [](void *p) { using T = __VA_ARGS__; new (p) T initializer; })
 #include <deque>
 #include <mutex>
 #include <condition_variable>
@@ -649,12 +649,8 @@ static int host_fdatasync(int fd) {
   return luna_file_sync(fd, 1);
 }
 
-struct g_guest_pipe_mutex_vmv { using type = std::mutex; static void init(void *p) { new (p) type(); } };
-#define g_guest_pipe_mutex (vmv_get<g_guest_pipe_mutex_vmv, LUNA_VM_ARMX_BASE + 0>())
-[[maybe_unused]] static const int g_guest_pipe_mutex_vmv_made = ((void)vmv_get<g_guest_pipe_mutex_vmv, LUNA_VM_ARMX_BASE + 0>(), 0);   /* same moment the static would have been constructed */
-struct g_guest_pipe_write_by_read_vmv { using type = std::unordered_map<int, int>; static void init(void *p) { new (p) type(); } };
-#define g_guest_pipe_write_by_read (vmv_get<g_guest_pipe_write_by_read_vmv, LUNA_VM_ARMX_BASE + 1>())
-[[maybe_unused]] static const int g_guest_pipe_write_by_read_vmv_made = ((void)vmv_get<g_guest_pipe_write_by_read_vmv, LUNA_VM_ARMX_BASE + 1>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(0, g_guest_pipe_mutex, (), std::mutex);
+VM_VAR(1, g_guest_pipe_write_by_read, (), std::unordered_map<int, int>);
 
 static void guest_pipe_track(const int fds[2]) {
   std::lock_guard<std::mutex> lock(g_guest_pipe_mutex);
@@ -702,9 +698,7 @@ struct ShmRegionKeyHash {
     return std::hash<uint64_t>()(k.dev) ^ (std::hash<uint64_t>()(k.ino) << 1);
   }
 };
-struct g_shm_max_prot_vmv { using type = std::unordered_map<ShmRegionKey, int, ShmRegionKeyHash>; static void init(void *p) { new (p) type(); } };
-#define g_shm_max_prot (vmv_get<g_shm_max_prot_vmv, LUNA_VM_ARMX_BASE + 2>())
-[[maybe_unused]] static const int g_shm_max_prot_vmv_made = ((void)vmv_get<g_shm_max_prot_vmv, LUNA_VM_ARMX_BASE + 2>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(2, g_shm_max_prot, (), std::unordered_map<ShmRegionKey, int, ShmRegionKeyHash>);
 
 static bool shm_region_key(int fd, ShmRegionKey *out) {
   struct stat st;
@@ -2876,24 +2870,16 @@ static constexpr uint32_t MJIV_STUB         = 0x41009000u; /* mono_jit_init_vers
 static constexpr uint32_t MONO_CFG_PARSE_STUB = 0x41009100u; /* mono_config_parse: noop (done in prepare) */
 static constexpr uint32_t MONO_CFG_ASM_STUB   = 0x41009110u; /* mono_config_for_assembly: noop ret0 */
 static uint32_t           g_mjiv_stub_va    = 0;
-struct g_mono_config_parse_tramp_vmv { using type = uint32_t; static void init(void *p) { new (p) type(0); } };
-#define g_mono_config_parse_tramp (vmv_get<g_mono_config_parse_tramp_vmv, LUNA_VM_ARMX_BASE + 3>())
-[[maybe_unused]] static const int g_mono_config_parse_tramp_vmv_made = ((void)vmv_get<g_mono_config_parse_tramp_vmv, LUNA_VM_ARMX_BASE + 3>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(3, g_mono_config_parse_tramp, (0), uint32_t);
 
 // Guest-side ARM stub that makes mono_jit_init_version() idempotent.
 
 // exception-logging tail-call stubs (LUNARIA_TRACE_EXC).
 static constexpr uint32_t EXC_STUB_BASE = 0x4100a000u;
-struct g_exc_stub_from_name_vmv { using type = uint32_t; static void init(void *p) { new (p) type(0); } };
-#define g_exc_stub_from_name (vmv_get<g_exc_stub_from_name_vmv, LUNA_VM_ARMX_BASE + 4>())
-[[maybe_unused]] static const int g_exc_stub_from_name_vmv_made = ((void)vmv_get<g_exc_stub_from_name_vmv, LUNA_VM_ARMX_BASE + 4>(), 0);   /* same moment the static would have been constructed */
-struct g_exc_stub_raise_vmv { using type = uint32_t; static void init(void *p) { new (p) type(0); } };
-#define g_exc_stub_raise (vmv_get<g_exc_stub_raise_vmv, LUNA_VM_ARMX_BASE + 5>())
-[[maybe_unused]] static const int g_exc_stub_raise_vmv_made = ((void)vmv_get<g_exc_stub_raise_vmv, LUNA_VM_ARMX_BASE + 5>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(4, g_exc_stub_from_name, (0), uint32_t);
+VM_VAR(5, g_exc_stub_raise, (0), uint32_t);
 // one stub per distinct __cxa_throw implementation (libc++_shared's and libil2cpp's statically linked copy are separate functions).
-struct g_exc_stub_cxa_throw_vmv { using type = std::map<uint32_t, uint32_t>; static void init(void *p) { new (p) type(); } }; /* real_va -> stub_va */
-#define g_exc_stub_cxa_throw (vmv_get<g_exc_stub_cxa_throw_vmv, LUNA_VM_ARMX_BASE + 6>())
-[[maybe_unused]] static const int g_exc_stub_cxa_throw_vmv_made = ((void)vmv_get<g_exc_stub_cxa_throw_vmv, LUNA_VM_ARMX_BASE + 6>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(6, g_exc_stub_cxa_throw, (), std::map<uint32_t, uint32_t>);  /* real_va -> stub_va */
 
 // inline-detour state (defined early so dispatch_svc can read it).
 static constexpr uint32_t DETOUR_STUB_BASE = 0x4100c000u;
@@ -2903,38 +2889,20 @@ static constexpr uint32_t DETOUR64_STUB_BASE = 0x0A018000u;
  * hand the rest back to the guest's own code.  Its own window: the detour
  * table above is fixed at NUM_DETOURS entries and indexed by SVC number. */
 static constexpr uint32_t UE_STUB_BASE = 0x0A019000u;
-struct g_ue_stub_next_vmv { using type = uint32_t; static void init(void *p) { new (p) type(UE_STUB_BASE); } };
-#define g_ue_stub_next (vmv_get<g_ue_stub_next_vmv, LUNA_VM_ARMX_BASE + 7>())
-[[maybe_unused]] static const int g_ue_stub_next_vmv_made = ((void)vmv_get<g_ue_stub_next_vmv, LUNA_VM_ARMX_BASE + 7>(), 0);   /* same moment the static would have been constructed */
-struct g_detour_count_vmv { using type = uint32_t; static void init(void *p) { new (p) type(0); } };
-#define g_detour_count (vmv_get<g_detour_count_vmv, LUNA_VM_ARMX_BASE + 8>())
-[[maybe_unused]] static const int g_detour_count_vmv_made = ((void)vmv_get<g_detour_count_vmv, LUNA_VM_ARMX_BASE + 8>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(7, g_ue_stub_next, (UE_STUB_BASE), uint32_t);
+VM_VAR(8, g_detour_count, (0), uint32_t);
 static const char  *g_detour_names[NUM_DETOURS]   = {};
-struct g_detour_targets_vmv { using type = uint32_t[NUM_DETOURS]; static void init(void *p) { new (p) type {}; } };
-#define g_detour_targets (vmv_get<g_detour_targets_vmv, LUNA_VM_ARMX_BASE + 9>())
-[[maybe_unused]] static const int g_detour_targets_vmv_made = ((void)vmv_get<g_detour_targets_vmv, LUNA_VM_ARMX_BASE + 9>(), 0);   /* same moment the static would have been constructed */
-struct g_detour_is_a64_vmv { using type = bool[NUM_DETOURS]; static void init(void *p) { new (p) type {}; } };
-#define g_detour_is_a64 (vmv_get<g_detour_is_a64_vmv, LUNA_VM_ARMX_BASE + 10>())
-[[maybe_unused]] static const int g_detour_is_a64_vmv_made = ((void)vmv_get<g_detour_is_a64_vmv, LUNA_VM_ARMX_BASE + 10>(), 0);   /* same moment the static would have been constructed */
-struct g_detour_stub64_vmv { using type = uint32_t[NUM_DETOURS]; static void init(void *p) { new (p) type {}; } };
-#define g_detour_stub64 (vmv_get<g_detour_stub64_vmv, LUNA_VM_ARMX_BASE + 11>())
-[[maybe_unused]] static const int g_detour_stub64_vmv_made = ((void)vmv_get<g_detour_stub64_vmv, LUNA_VM_ARMX_BASE + 11>(), 0);   /* same moment the static would have been constructed */
-struct g_detour_hits_vmv { using type = uint64_t[NUM_DETOURS]; static void init(void *p) { new (p) type {}; } };
-#define g_detour_hits (vmv_get<g_detour_hits_vmv, LUNA_VM_ARMX_BASE + 12>())
-[[maybe_unused]] static const int g_detour_hits_vmv_made = ((void)vmv_get<g_detour_hits_vmv, LUNA_VM_ARMX_BASE + 12>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(9, g_detour_targets, {}, uint32_t[NUM_DETOURS]);
+VM_VAR(10, g_detour_is_a64, {}, bool[NUM_DETOURS]);
+VM_VAR(11, g_detour_stub64, {}, uint32_t[NUM_DETOURS]);
+VM_VAR(12, g_detour_hits, {}, uint64_t[NUM_DETOURS]);
 
 // Fast in-guest pthread_mutex stubs (no SVC).
 static constexpr uint32_t FAST_MUTEX_PAGE = 0x4100f000u;
 static constexpr uint32_t CUR_TID_VA      = FAST_MUTEX_PAGE; /* word: tid+1 */
-struct g_fastmutex_lock_va_vmv { using type = uint32_t; static void init(void *p) { new (p) type(0); } };
-#define g_fastmutex_lock_va (vmv_get<g_fastmutex_lock_va_vmv, LUNA_VM_ARMX_BASE + 13>())
-[[maybe_unused]] static const int g_fastmutex_lock_va_vmv_made = ((void)vmv_get<g_fastmutex_lock_va_vmv, LUNA_VM_ARMX_BASE + 13>(), 0);   /* same moment the static would have been constructed */
-struct g_fastmutex_unlock_va_vmv { using type = uint32_t; static void init(void *p) { new (p) type(0); } };
-#define g_fastmutex_unlock_va (vmv_get<g_fastmutex_unlock_va_vmv, LUNA_VM_ARMX_BASE + 14>())
-[[maybe_unused]] static const int g_fastmutex_unlock_va_vmv_made = ((void)vmv_get<g_fastmutex_unlock_va_vmv, LUNA_VM_ARMX_BASE + 14>(), 0);   /* same moment the static would have been constructed */
-struct g_fastmutex_trylock_va_vmv { using type = uint32_t; static void init(void *p) { new (p) type(0); } };
-#define g_fastmutex_trylock_va (vmv_get<g_fastmutex_trylock_va_vmv, LUNA_VM_ARMX_BASE + 15>())
-[[maybe_unused]] static const int g_fastmutex_trylock_va_vmv_made = ((void)vmv_get<g_fastmutex_trylock_va_vmv, LUNA_VM_ARMX_BASE + 15>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(13, g_fastmutex_lock_va, (0), uint32_t);
+VM_VAR(14, g_fastmutex_unlock_va, (0), uint32_t);
+VM_VAR(15, g_fastmutex_trylock_va, (0), uint32_t);
 /* ARM32 in-guest libc leaf stubs, 0 until build_fast_libc_stubs32() runs. */
 static uint32_t g_fast32_getspecific_va, g_fast32_self_va, g_fast32_memset_va,
        g_fast32_memcpy_va;
@@ -2991,126 +2959,46 @@ static bool a64_has_private_tls(GuestVA tls) {
   const uint32_t off = a64_canon_va(tls);
   return off >= TLS_WINDOW_BASE && off < TLS_WINDOW_END;
 }
-struct g_fast64_getspecific_va_vmv { using type = uint32_t; static void init(void *p) { new (p) type(0); } };
-#define g_fast64_getspecific_va (vmv_get<g_fast64_getspecific_va_vmv, LUNA_VM_ARMX_BASE + 16>())
-[[maybe_unused]] static const int g_fast64_getspecific_va_vmv_made = ((void)vmv_get<g_fast64_getspecific_va_vmv, LUNA_VM_ARMX_BASE + 16>(), 0);   /* same moment the static would have been constructed */
-struct g_fast64_setspecific_va_vmv { using type = uint32_t; static void init(void *p) { new (p) type(0); } };
-#define g_fast64_setspecific_va (vmv_get<g_fast64_setspecific_va_vmv, LUNA_VM_ARMX_BASE + 17>())
-[[maybe_unused]] static const int g_fast64_setspecific_va_vmv_made = ((void)vmv_get<g_fast64_setspecific_va_vmv, LUNA_VM_ARMX_BASE + 17>(), 0);   /* same moment the static would have been constructed */
-struct g_fast64_gettid_va_vmv { using type = uint32_t; static void init(void *p) { new (p) type(0); } };
-#define g_fast64_gettid_va (vmv_get<g_fast64_gettid_va_vmv, LUNA_VM_ARMX_BASE + 18>())
-[[maybe_unused]] static const int g_fast64_gettid_va_vmv_made = ((void)vmv_get<g_fast64_gettid_va_vmv, LUNA_VM_ARMX_BASE + 18>(), 0);   /* same moment the static would have been constructed */
-struct g_fast64_pthread_self_va_vmv { using type = uint32_t; static void init(void *p) { new (p) type(0); } };
-#define g_fast64_pthread_self_va (vmv_get<g_fast64_pthread_self_va_vmv, LUNA_VM_ARMX_BASE + 19>())
-[[maybe_unused]] static const int g_fast64_pthread_self_va_vmv_made = ((void)vmv_get<g_fast64_pthread_self_va_vmv, LUNA_VM_ARMX_BASE + 19>(), 0);   /* same moment the static would have been constructed */
-struct g_fast64_clock_gettime_va_vmv { using type = uint32_t; static void init(void *p) { new (p) type(0); } };
-#define g_fast64_clock_gettime_va (vmv_get<g_fast64_clock_gettime_va_vmv, LUNA_VM_ARMX_BASE + 20>())
-[[maybe_unused]] static const int g_fast64_clock_gettime_va_vmv_made = ((void)vmv_get<g_fast64_clock_gettime_va_vmv, LUNA_VM_ARMX_BASE + 20>(), 0);   /* same moment the static would have been constructed */
-struct g_fast64_errno_va_vmv { using type = uint32_t; static void init(void *p) { new (p) type(0); } };
-#define g_fast64_errno_va (vmv_get<g_fast64_errno_va_vmv, LUNA_VM_ARMX_BASE + 21>())
-[[maybe_unused]] static const int g_fast64_errno_va_vmv_made = ((void)vmv_get<g_fast64_errno_va_vmv, LUNA_VM_ARMX_BASE + 21>(), 0);   /* same moment the static would have been constructed */
-struct g_svc_ret_follow_tid_vmv { using type = uint32_t; static void init(void *p) { new (p) type(0xffffffffu); } };
-#define g_svc_ret_follow_tid (vmv_get<g_svc_ret_follow_tid_vmv, LUNA_VM_ARMX_BASE + 22>())
-[[maybe_unused]] static const int g_svc_ret_follow_tid_vmv_made = ((void)vmv_get<g_svc_ret_follow_tid_vmv, LUNA_VM_ARMX_BASE + 22>(), 0);   /* same moment the static would have been constructed */
-struct g_fast64_atoi_va_vmv { using type = uint32_t; static void init(void *p) { new (p) type(0); } };
-#define g_fast64_atoi_va (vmv_get<g_fast64_atoi_va_vmv, LUNA_VM_ARMX_BASE + 23>())
-[[maybe_unused]] static const int g_fast64_atoi_va_vmv_made = ((void)vmv_get<g_fast64_atoi_va_vmv, LUNA_VM_ARMX_BASE + 23>(), 0);   /* same moment the static would have been constructed */
-struct g_fast64_atol_va_vmv { using type = uint32_t; static void init(void *p) { new (p) type(0); } };
-#define g_fast64_atol_va (vmv_get<g_fast64_atol_va_vmv, LUNA_VM_ARMX_BASE + 24>())
-[[maybe_unused]] static const int g_fast64_atol_va_vmv_made = ((void)vmv_get<g_fast64_atol_va_vmv, LUNA_VM_ARMX_BASE + 24>(), 0);   /* same moment the static would have been constructed */
-struct g_fast64_atoll_va_vmv { using type = uint32_t; static void init(void *p) { new (p) type(0); } };
-#define g_fast64_atoll_va (vmv_get<g_fast64_atoll_va_vmv, LUNA_VM_ARMX_BASE + 25>())
-[[maybe_unused]] static const int g_fast64_atoll_va_vmv_made = ((void)vmv_get<g_fast64_atoll_va_vmv, LUNA_VM_ARMX_BASE + 25>(), 0);   /* same moment the static would have been constructed */
-struct g_fast64_strtol_va_vmv { using type = uint32_t; static void init(void *p) { new (p) type(0); } };
-#define g_fast64_strtol_va (vmv_get<g_fast64_strtol_va_vmv, LUNA_VM_ARMX_BASE + 26>())
-[[maybe_unused]] static const int g_fast64_strtol_va_vmv_made = ((void)vmv_get<g_fast64_strtol_va_vmv, LUNA_VM_ARMX_BASE + 26>(), 0);   /* same moment the static would have been constructed */
-struct g_fast64_strtoul_va_vmv { using type = uint32_t; static void init(void *p) { new (p) type(0); } };
-#define g_fast64_strtoul_va (vmv_get<g_fast64_strtoul_va_vmv, LUNA_VM_ARMX_BASE + 27>())
-[[maybe_unused]] static const int g_fast64_strtoul_va_vmv_made = ((void)vmv_get<g_fast64_strtoul_va_vmv, LUNA_VM_ARMX_BASE + 27>(), 0);   /* same moment the static would have been constructed */
-struct g_fast64_isspace_va_vmv { using type = uint32_t; static void init(void *p) { new (p) type(0); } };
-#define g_fast64_isspace_va (vmv_get<g_fast64_isspace_va_vmv, LUNA_VM_ARMX_BASE + 28>())
-[[maybe_unused]] static const int g_fast64_isspace_va_vmv_made = ((void)vmv_get<g_fast64_isspace_va_vmv, LUNA_VM_ARMX_BASE + 28>(), 0);   /* same moment the static would have been constructed */
-struct g_fast64_tolower_va_vmv { using type = uint32_t; static void init(void *p) { new (p) type(0); } };
-#define g_fast64_tolower_va (vmv_get<g_fast64_tolower_va_vmv, LUNA_VM_ARMX_BASE + 29>())
-[[maybe_unused]] static const int g_fast64_tolower_va_vmv_made = ((void)vmv_get<g_fast64_tolower_va_vmv, LUNA_VM_ARMX_BASE + 29>(), 0);   /* same moment the static would have been constructed */
-struct g_fast64_iswdigit_va_vmv { using type = uint32_t; static void init(void *p) { new (p) type(0); } };
-#define g_fast64_iswdigit_va (vmv_get<g_fast64_iswdigit_va_vmv, LUNA_VM_ARMX_BASE + 30>())
-[[maybe_unused]] static const int g_fast64_iswdigit_va_vmv_made = ((void)vmv_get<g_fast64_iswdigit_va_vmv, LUNA_VM_ARMX_BASE + 30>(), 0);   /* same moment the static would have been constructed */
-struct g_fast64_wcschr_va_vmv { using type = uint32_t; static void init(void *p) { new (p) type(0); } };
-#define g_fast64_wcschr_va (vmv_get<g_fast64_wcschr_va_vmv, LUNA_VM_ARMX_BASE + 31>())
-[[maybe_unused]] static const int g_fast64_wcschr_va_vmv_made = ((void)vmv_get<g_fast64_wcschr_va_vmv, LUNA_VM_ARMX_BASE + 31>(), 0);   /* same moment the static would have been constructed */
-struct g_fast64_memcpy_va_vmv { using type = uint32_t; static void init(void *p) { new (p) type(0); } };
-#define g_fast64_memcpy_va (vmv_get<g_fast64_memcpy_va_vmv, LUNA_VM_ARMX_BASE + 32>())
-[[maybe_unused]] static const int g_fast64_memcpy_va_vmv_made = ((void)vmv_get<g_fast64_memcpy_va_vmv, LUNA_VM_ARMX_BASE + 32>(), 0);   /* same moment the static would have been constructed */
-struct g_fast64_strlen_va_vmv { using type = uint32_t; static void init(void *p) { new (p) type(0); } };
-#define g_fast64_strlen_va (vmv_get<g_fast64_strlen_va_vmv, LUNA_VM_ARMX_BASE + 33>())
-[[maybe_unused]] static const int g_fast64_strlen_va_vmv_made = ((void)vmv_get<g_fast64_strlen_va_vmv, LUNA_VM_ARMX_BASE + 33>(), 0);   /* same moment the static would have been constructed */
-struct g_fast64_memset_va_vmv { using type = uint32_t; static void init(void *p) { new (p) type(0); } };
-#define g_fast64_memset_va (vmv_get<g_fast64_memset_va_vmv, LUNA_VM_ARMX_BASE + 34>())
-[[maybe_unused]] static const int g_fast64_memset_va_vmv_made = ((void)vmv_get<g_fast64_memset_va_vmv, LUNA_VM_ARMX_BASE + 34>(), 0);   /* same moment the static would have been constructed */
-struct g_fast64_strcmp_va_vmv { using type = uint32_t; static void init(void *p) { new (p) type(0); } };
-#define g_fast64_strcmp_va (vmv_get<g_fast64_strcmp_va_vmv, LUNA_VM_ARMX_BASE + 35>())
-[[maybe_unused]] static const int g_fast64_strcmp_va_vmv_made = ((void)vmv_get<g_fast64_strcmp_va_vmv, LUNA_VM_ARMX_BASE + 35>(), 0);   /* same moment the static would have been constructed */
-struct g_fast64_strncmp_va_vmv { using type = uint32_t; static void init(void *p) { new (p) type(0); } };
-#define g_fast64_strncmp_va (vmv_get<g_fast64_strncmp_va_vmv, LUNA_VM_ARMX_BASE + 36>())
-[[maybe_unused]] static const int g_fast64_strncmp_va_vmv_made = ((void)vmv_get<g_fast64_strncmp_va_vmv, LUNA_VM_ARMX_BASE + 36>(), 0);   /* same moment the static would have been constructed */
-struct g_fast64_memchr_va_vmv { using type = uint32_t; static void init(void *p) { new (p) type(0); } };
-#define g_fast64_memchr_va (vmv_get<g_fast64_memchr_va_vmv, LUNA_VM_ARMX_BASE + 37>())
-[[maybe_unused]] static const int g_fast64_memchr_va_vmv_made = ((void)vmv_get<g_fast64_memchr_va_vmv, LUNA_VM_ARMX_BASE + 37>(), 0);   /* same moment the static would have been constructed */
-struct g_fast64_feof_va_vmv { using type = uint32_t; static void init(void *p) { new (p) type(0); } };
-#define g_fast64_feof_va (vmv_get<g_fast64_feof_va_vmv, LUNA_VM_ARMX_BASE + 38>())
-[[maybe_unused]] static const int g_fast64_feof_va_vmv_made = ((void)vmv_get<g_fast64_feof_va_vmv, LUNA_VM_ARMX_BASE + 38>(), 0);   /* same moment the static would have been constructed */
-struct g_fast64_fgets_va_vmv { using type = uint32_t; static void init(void *p) { new (p) type(0); } };
-#define g_fast64_fgets_va (vmv_get<g_fast64_fgets_va_vmv, LUNA_VM_ARMX_BASE + 39>())
-[[maybe_unused]] static const int g_fast64_fgets_va_vmv_made = ((void)vmv_get<g_fast64_fgets_va_vmv, LUNA_VM_ARMX_BASE + 39>(), 0);   /* same moment the static would have been constructed */
-struct g_fast64_mutex_lock_va_vmv { using type = uint32_t; static void init(void *p) { new (p) type(0); } };
-#define g_fast64_mutex_lock_va (vmv_get<g_fast64_mutex_lock_va_vmv, LUNA_VM_ARMX_BASE + 40>())
-[[maybe_unused]] static const int g_fast64_mutex_lock_va_vmv_made = ((void)vmv_get<g_fast64_mutex_lock_va_vmv, LUNA_VM_ARMX_BASE + 40>(), 0);   /* same moment the static would have been constructed */
-struct g_fast64_mutex_unlock_va_vmv { using type = uint32_t; static void init(void *p) { new (p) type(0); } };
-#define g_fast64_mutex_unlock_va (vmv_get<g_fast64_mutex_unlock_va_vmv, LUNA_VM_ARMX_BASE + 41>())
-[[maybe_unused]] static const int g_fast64_mutex_unlock_va_vmv_made = ((void)vmv_get<g_fast64_mutex_unlock_va_vmv, LUNA_VM_ARMX_BASE + 41>(), 0);   /* same moment the static would have been constructed */
-struct g_fast64_mutex_trylock_va_vmv { using type = uint32_t; static void init(void *p) { new (p) type(0); } };
-#define g_fast64_mutex_trylock_va (vmv_get<g_fast64_mutex_trylock_va_vmv, LUNA_VM_ARMX_BASE + 42>())
-[[maybe_unused]] static const int g_fast64_mutex_trylock_va_vmv_made = ((void)vmv_get<g_fast64_mutex_trylock_va_vmv, LUNA_VM_ARMX_BASE + 42>(), 0);   /* same moment the static would have been constructed */
-struct g_fast64_mutex_init_va_vmv { using type = uint32_t; static void init(void *p) { new (p) type(0); } };
-#define g_fast64_mutex_init_va (vmv_get<g_fast64_mutex_init_va_vmv, LUNA_VM_ARMX_BASE + 43>())
-[[maybe_unused]] static const int g_fast64_mutex_init_va_vmv_made = ((void)vmv_get<g_fast64_mutex_init_va_vmv, LUNA_VM_ARMX_BASE + 43>(), 0);   /* same moment the static would have been constructed */
-struct g_fast64_mutex_destroy_va_vmv { using type = uint32_t; static void init(void *p) { new (p) type(0); } };
-#define g_fast64_mutex_destroy_va (vmv_get<g_fast64_mutex_destroy_va_vmv, LUNA_VM_ARMX_BASE + 44>())
-[[maybe_unused]] static const int g_fast64_mutex_destroy_va_vmv_made = ((void)vmv_get<g_fast64_mutex_destroy_va_vmv, LUNA_VM_ARMX_BASE + 44>(), 0);   /* same moment the static would have been constructed */
-struct g_fast64_iswalnum_va_vmv { using type = uint32_t; static void init(void *p) { new (p) type(0); } };
-#define g_fast64_iswalnum_va (vmv_get<g_fast64_iswalnum_va_vmv, LUNA_VM_ARMX_BASE + 45>())
-[[maybe_unused]] static const int g_fast64_iswalnum_va_vmv_made = ((void)vmv_get<g_fast64_iswalnum_va_vmv, LUNA_VM_ARMX_BASE + 45>(), 0);   /* same moment the static would have been constructed */
-struct g_fast64_mattr_init_va_vmv { using type = uint32_t; static void init(void *p) { new (p) type(0); } };
-#define g_fast64_mattr_init_va (vmv_get<g_fast64_mattr_init_va_vmv, LUNA_VM_ARMX_BASE + 46>())
-[[maybe_unused]] static const int g_fast64_mattr_init_va_vmv_made = ((void)vmv_get<g_fast64_mattr_init_va_vmv, LUNA_VM_ARMX_BASE + 46>(), 0);   /* same moment the static would have been constructed */
-struct g_fast64_mattr_destroy_va_vmv { using type = uint32_t; static void init(void *p) { new (p) type(0); } };
-#define g_fast64_mattr_destroy_va (vmv_get<g_fast64_mattr_destroy_va_vmv, LUNA_VM_ARMX_BASE + 47>())
-[[maybe_unused]] static const int g_fast64_mattr_destroy_va_vmv_made = ((void)vmv_get<g_fast64_mattr_destroy_va_vmv, LUNA_VM_ARMX_BASE + 47>(), 0);   /* same moment the static would have been constructed */
-struct g_fast64_mattr_settype_va_vmv { using type = uint32_t; static void init(void *p) { new (p) type(0); } };
-#define g_fast64_mattr_settype_va (vmv_get<g_fast64_mattr_settype_va_vmv, LUNA_VM_ARMX_BASE + 48>())
-[[maybe_unused]] static const int g_fast64_mattr_settype_va_vmv_made = ((void)vmv_get<g_fast64_mattr_settype_va_vmv, LUNA_VM_ARMX_BASE + 48>(), 0);   /* same moment the static would have been constructed */
-struct g_fast64_mattr_gettype_va_vmv { using type = uint32_t; static void init(void *p) { new (p) type(0); } };
-#define g_fast64_mattr_gettype_va (vmv_get<g_fast64_mattr_gettype_va_vmv, LUNA_VM_ARMX_BASE + 49>())
-[[maybe_unused]] static const int g_fast64_mattr_gettype_va_vmv_made = ((void)vmv_get<g_fast64_mattr_gettype_va_vmv, LUNA_VM_ARMX_BASE + 49>(), 0);   /* same moment the static would have been constructed */
-struct g_fast64_rw_rdlock_va_vmv { using type = uint32_t; static void init(void *p) { new (p) type(0); } };
-#define g_fast64_rw_rdlock_va (vmv_get<g_fast64_rw_rdlock_va_vmv, LUNA_VM_ARMX_BASE + 50>())
-[[maybe_unused]] static const int g_fast64_rw_rdlock_va_vmv_made = ((void)vmv_get<g_fast64_rw_rdlock_va_vmv, LUNA_VM_ARMX_BASE + 50>(), 0);   /* same moment the static would have been constructed */
-struct g_fast64_rw_tryrdlock_va_vmv { using type = uint32_t; static void init(void *p) { new (p) type(0); } };
-#define g_fast64_rw_tryrdlock_va (vmv_get<g_fast64_rw_tryrdlock_va_vmv, LUNA_VM_ARMX_BASE + 51>())
-[[maybe_unused]] static const int g_fast64_rw_tryrdlock_va_vmv_made = ((void)vmv_get<g_fast64_rw_tryrdlock_va_vmv, LUNA_VM_ARMX_BASE + 51>(), 0);   /* same moment the static would have been constructed */
-struct g_fast64_rw_wrlock_va_vmv { using type = uint32_t; static void init(void *p) { new (p) type(0); } };
-#define g_fast64_rw_wrlock_va (vmv_get<g_fast64_rw_wrlock_va_vmv, LUNA_VM_ARMX_BASE + 52>())
-[[maybe_unused]] static const int g_fast64_rw_wrlock_va_vmv_made = ((void)vmv_get<g_fast64_rw_wrlock_va_vmv, LUNA_VM_ARMX_BASE + 52>(), 0);   /* same moment the static would have been constructed */
-struct g_fast64_rw_trywrlock_va_vmv { using type = uint32_t; static void init(void *p) { new (p) type(0); } };
-#define g_fast64_rw_trywrlock_va (vmv_get<g_fast64_rw_trywrlock_va_vmv, LUNA_VM_ARMX_BASE + 53>())
-[[maybe_unused]] static const int g_fast64_rw_trywrlock_va_vmv_made = ((void)vmv_get<g_fast64_rw_trywrlock_va_vmv, LUNA_VM_ARMX_BASE + 53>(), 0);   /* same moment the static would have been constructed */
-struct g_fast64_rw_unlock_va_vmv { using type = uint32_t; static void init(void *p) { new (p) type(0); } };
-#define g_fast64_rw_unlock_va (vmv_get<g_fast64_rw_unlock_va_vmv, LUNA_VM_ARMX_BASE + 54>())
-[[maybe_unused]] static const int g_fast64_rw_unlock_va_vmv_made = ((void)vmv_get<g_fast64_rw_unlock_va_vmv, LUNA_VM_ARMX_BASE + 54>(), 0);   /* same moment the static would have been constructed */
-struct g_fast64_rw_init_va_vmv { using type = uint32_t; static void init(void *p) { new (p) type(0); } };
-#define g_fast64_rw_init_va (vmv_get<g_fast64_rw_init_va_vmv, LUNA_VM_ARMX_BASE + 55>())
-[[maybe_unused]] static const int g_fast64_rw_init_va_vmv_made = ((void)vmv_get<g_fast64_rw_init_va_vmv, LUNA_VM_ARMX_BASE + 55>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(16, g_fast64_getspecific_va, (0), uint32_t);
+VM_VAR(17, g_fast64_setspecific_va, (0), uint32_t);
+VM_VAR(18, g_fast64_gettid_va, (0), uint32_t);
+VM_VAR(19, g_fast64_pthread_self_va, (0), uint32_t);
+VM_VAR(20, g_fast64_clock_gettime_va, (0), uint32_t);
+VM_VAR(21, g_fast64_errno_va, (0), uint32_t);
+VM_VAR(22, g_svc_ret_follow_tid, (0xffffffffu), uint32_t);
+VM_VAR(23, g_fast64_atoi_va, (0), uint32_t);
+VM_VAR(24, g_fast64_atol_va, (0), uint32_t);
+VM_VAR(25, g_fast64_atoll_va, (0), uint32_t);
+VM_VAR(26, g_fast64_strtol_va, (0), uint32_t);
+VM_VAR(27, g_fast64_strtoul_va, (0), uint32_t);
+VM_VAR(28, g_fast64_isspace_va, (0), uint32_t);
+VM_VAR(29, g_fast64_tolower_va, (0), uint32_t);
+VM_VAR(30, g_fast64_iswdigit_va, (0), uint32_t);
+VM_VAR(31, g_fast64_wcschr_va, (0), uint32_t);
+VM_VAR(32, g_fast64_memcpy_va, (0), uint32_t);
+VM_VAR(33, g_fast64_strlen_va, (0), uint32_t);
+VM_VAR(34, g_fast64_memset_va, (0), uint32_t);
+VM_VAR(35, g_fast64_strcmp_va, (0), uint32_t);
+VM_VAR(36, g_fast64_strncmp_va, (0), uint32_t);
+VM_VAR(37, g_fast64_memchr_va, (0), uint32_t);
+VM_VAR(38, g_fast64_feof_va, (0), uint32_t);
+VM_VAR(39, g_fast64_fgets_va, (0), uint32_t);
+VM_VAR(40, g_fast64_mutex_lock_va, (0), uint32_t);
+VM_VAR(41, g_fast64_mutex_unlock_va, (0), uint32_t);
+VM_VAR(42, g_fast64_mutex_trylock_va, (0), uint32_t);
+VM_VAR(43, g_fast64_mutex_init_va, (0), uint32_t);
+VM_VAR(44, g_fast64_mutex_destroy_va, (0), uint32_t);
+VM_VAR(45, g_fast64_iswalnum_va, (0), uint32_t);
+VM_VAR(46, g_fast64_mattr_init_va, (0), uint32_t);
+VM_VAR(47, g_fast64_mattr_destroy_va, (0), uint32_t);
+VM_VAR(48, g_fast64_mattr_settype_va, (0), uint32_t);
+VM_VAR(49, g_fast64_mattr_gettype_va, (0), uint32_t);
+VM_VAR(50, g_fast64_rw_rdlock_va, (0), uint32_t);
+VM_VAR(51, g_fast64_rw_tryrdlock_va, (0), uint32_t);
+VM_VAR(52, g_fast64_rw_wrlock_va, (0), uint32_t);
+VM_VAR(53, g_fast64_rw_trywrlock_va, (0), uint32_t);
+VM_VAR(54, g_fast64_rw_unlock_va, (0), uint32_t);
+VM_VAR(55, g_fast64_rw_init_va, (0), uint32_t);
 struct ArmExecCtx;
 static void set_cur_tid(ArmExecCtx &ctx, uint32_t tid);
 static inline void gl_tid_unmark(uint32_t tid);
@@ -3323,12 +3211,8 @@ static bool usable_dynamic_definition(const char *name, const ln64_sym &symbol) 
 }
 
 // Symbols resolved to a direct guest VA instead of an SVC trampoline
-struct g_stdio_array_vmv { using type = uint32_t; static void init(void *p) { new (p) type(); } };
-#define g_stdio_array (vmv_get<g_stdio_array_vmv, LUNA_VM_ARMX_BASE + 56>())
-[[maybe_unused]] static const int g_stdio_array_vmv_made = ((void)vmv_get<g_stdio_array_vmv, LUNA_VM_ARMX_BASE + 56>(), 0);   /* same moment the static would have been constructed */
-struct g_stdio_closed_vmv { using type = unsigned; static void init(void *p) { new (p) type(); } };
-#define g_stdio_closed (vmv_get<g_stdio_closed_vmv, LUNA_VM_ARMX_BASE + 57>())
-[[maybe_unused]] static const int g_stdio_closed_vmv_made = ((void)vmv_get<g_stdio_closed_vmv, LUNA_VM_ARMX_BASE + 57>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(56, g_stdio_array, (), uint32_t);
+VM_VAR(57, g_stdio_closed, (), unsigned);
 static uint32_t media_format_key_va(const char *name);
 static uint32_t lookup_symbol_direct_va(const char *name) {
   if (uint32_t va = lookup_direct_va_static(name)) return va;
@@ -3764,9 +3648,7 @@ static void (*g_a64_fault_bt)(void) = nullptr;
  * argument with its top half cut off. With the identity arena the truncated
  * address still lands inside the 4 GiB image window, so the access succeeds
  * and reads the wrong memory; the handler has to be fixed. */
-struct g_a64_cur_svc_vmv { using type = uint32_t; static void init(void *p) { new (p) type(0); } };
-#define g_a64_cur_svc (vmv_get<g_a64_cur_svc_vmv, LUNA_VM_ARMX_BASE + 58>())
-[[maybe_unused]] static const int g_a64_cur_svc_vmv_made = ((void)vmv_get<g_a64_cur_svc_vmv, LUNA_VM_ARMX_BASE + 58>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(58, g_a64_cur_svc, (0), uint32_t);
 static void a64_report_narrowed(uint32_t va, unsigned argi, GuestVA full) {
   thread_local std::set<std::pair<uint32_t, unsigned>> seen;
   if (seen.size() >= 64u) return;
@@ -3809,9 +3691,7 @@ static inline void a64_check_narrowed(uint32_t va) {
 /* Unmapped guest accesses absorbed since start.  A device would have raised
  * SIGSEGV for each one; here they are answered with a zero page, so this
  * counter is the only sign that a title is running on top of them. */
-struct g_unmapped_accesses_vmv { using type = std::atomic<uint64_t>; static void init(void *p) { new (p) type {0}; } };
-#define g_unmapped_accesses (vmv_get<g_unmapped_accesses_vmv, LUNA_VM_ARMX_BASE + 59>())
-[[maybe_unused]] static const int g_unmapped_accesses_vmv_made = ((void)vmv_get<g_unmapped_accesses_vmv, LUNA_VM_ARMX_BASE + 59>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(59, g_unmapped_accesses, {0}, std::atomic<uint64_t>);
 
 class ArmMemory {
 public:
@@ -4007,20 +3887,14 @@ static uint32_t guest_word_load(ArmMemory &mem, GuestVA va) {
  * printed with the value it found, so a transition that appears in the word
  * without appearing here was written by guest code.  Armed at runtime (an
  * address is not known before the guest allocates it), diagnostics only. */
-struct g_mwatch_vmv { using type = GuestVA; static void init(void *p) { new (p) type(); } };
-#define g_mwatch (vmv_get<g_mwatch_vmv, LUNA_VM_ARMX_BASE + 60>())
-[[maybe_unused]] static const int g_mwatch_vmv_made = ((void)vmv_get<g_mwatch_vmv, LUNA_VM_ARMX_BASE + 60>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(60, g_mwatch, (), GuestVA);
 /* A64 data watchpoint used to trace emulator-visible state back to the guest
  * instruction which changed it.  It deliberately works only through memory
  * callbacks; LUNARIA_A64_FASTMEM=0 is therefore required. */
-struct g_a64_watch_va_vmv { using type = std::atomic<uint64_t>; static void init(void *p) { new (p) type {0}; } };
-#define g_a64_watch_va (vmv_get<g_a64_watch_va_vmv, LUNA_VM_ARMX_BASE + 61>())
-[[maybe_unused]] static const int g_a64_watch_va_vmv_made = ((void)vmv_get<g_a64_watch_va_vmv, LUNA_VM_ARMX_BASE + 61>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(61, g_a64_watch_va, {0}, std::atomic<uint64_t>);
 /* LUNARIA_A64_RWATCH_NTH=<n>: LUNARIA_A64_RWATCH reports only after the n-th LUNARIA_A64_BP hit, so a buffer
  * address the guest reuses is watched for the one use that matters. */
-struct g_rwatch_armed_vmv { using type = std::atomic<bool>; static void init(void *p) { new (p) type {true}; } };
-#define g_rwatch_armed (vmv_get<g_rwatch_armed_vmv, LUNA_VM_ARMX_BASE + 62>())
-[[maybe_unused]] static const int g_rwatch_armed_vmv_made = ((void)vmv_get<g_rwatch_armed_vmv, LUNA_VM_ARMX_BASE + 62>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(62, g_rwatch_armed, {true}, std::atomic<bool>);
 /* LUNARIA_A64_RWATCH_ARM=maps|status: report only after the guest first opens that /proc file (works with
  * fastmem off, where LUNARIA_A64_BP does not fire). */
 static void rwatch_arm_on_open(const char *what) {
@@ -4028,14 +3902,10 @@ static void rwatch_arm_on_open(const char *what) {
   if (!want) return;
   g_rwatch_armed.store(!strcmp(want, what), std::memory_order_relaxed);
 }
-struct g_rwatch_hits_vmv { using type = std::atomic<unsigned>; static void init(void *p) { new (p) type {0}; } };
-#define g_rwatch_hits (vmv_get<g_rwatch_hits_vmv, LUNA_VM_ARMX_BASE + 63>())
-[[maybe_unused]] static const int g_rwatch_hits_vmv_made = ((void)vmv_get<g_rwatch_hits_vmv, LUNA_VM_ARMX_BASE + 63>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(63, g_rwatch_hits, {0}, std::atomic<unsigned>);
 static const bool g_rwatch_init = [] { if (LUNARIA_ENV("LUNARIA_A64_RWATCH_ARM")) g_rwatch_armed.store(false); return true; }();
 /* LUNARIA_FIND_ON_SVC0: the thread to watch (set when the module logs "ms b"). */
-struct g_find_tid_vmv { using type = std::atomic<uint32_t>; static void init(void *p) { new (p) type {0}; } };
-#define g_find_tid (vmv_get<g_find_tid_vmv, LUNA_VM_ARMX_BASE + 64>())
-[[maybe_unused]] static const int g_find_tid_vmv_made = ((void)vmv_get<g_find_tid_vmv, LUNA_VM_ARMX_BASE + 64>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(64, g_find_tid, {0}, std::atomic<uint32_t>);
 /* The guest function a host-driven callback is currently running, so the word
  * narrator can name the context that took the lock rather than only the tid
  * it borrowed. */
@@ -4314,7 +4184,6 @@ static GuestVA a64_guest_mmap(GuestVA hint, uint64_t len, uint32_t prot,
   if (!anon && (len >= (1u << 20) || dt >= 1'000'000ull ||
                 LUNARIA_ENV("LUNARIA_TRACE_MMAP"))) {
     char path[160] = "";
-    char pf[64];
     if (luna_os_fd_path(fd, path, sizeof path) != 0) path[0] = 0;
     fprintf(stderr, "[mmap] file %lluK fd=%d off=%lld prot=%u flags=%#llx "
             "-> 0x%llx (%llu us)%s%s%s\n",
@@ -4346,9 +4215,7 @@ class Arm64Callbacks;
 /* Where ART's own art_quick_to_interpreter_bridge lives in the mapped libart.so (canonical VA), or 0.
  * A method that has no compiled code runs through it, so that is the quick entry point every ArtMethod
  * the host makes advertises: an entry point outside every mapped module is what a hooked method looks like. */
-struct g_art_bridge_canon_vmv { using type = uint32_t; static void init(void *p) { new (p) type(); } };
-#define g_art_bridge_canon (vmv_get<g_art_bridge_canon_vmv, LUNA_VM_ARMX_BASE + 65>())
-[[maybe_unused]] static const int g_art_bridge_canon_vmv_made = ((void)vmv_get<g_art_bridge_canon_vmv, LUNA_VM_ARMX_BASE + 65>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(65, g_art_bridge_canon, (), uint32_t);
 struct ArtMethodRecord {
   uint32_t host_id, address;
   const char *owner, *name, *signature;
@@ -4559,14 +4426,11 @@ static size_t a64_code_cache_size(void) {
  * (a64_code_cache_size(), 128 MB by default), so the pool is small and
  * shared. */
 /* A fork() child runs as one host thread, whatever the parent's pool was. */
-struct g_a64_engines_forced_vmv { using type = unsigned; static void init(void *p) { new (p) type(0); } };
-#define g_a64_engines_forced (vmv_get<g_a64_engines_forced_vmv, LUNA_VM_ARMX_BASE + 66>())
-[[maybe_unused]] static const int g_a64_engines_forced_vmv_made = ((void)vmv_get<g_a64_engines_forced_vmv, LUNA_VM_ARMX_BASE + 66>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(66, g_a64_engines_forced, (0), unsigned);
 static unsigned a64_engine_count(void) {
   static unsigned n = 0;
   if (g_a64_engines_forced) return g_a64_engines_forced;
   if (n) return n;
-  const unsigned host_n = std::thread::hardware_concurrency();
   /* Two engines by default: the game thread is CPU-bound, and a second engine lets the guest's other
    * threads (loaders, audio, protector workers) run beside it instead of waiting for its turn.  Every
    * engine holds its own 128 MB translated-code cache plus the metadata of what it translated, so each
@@ -4586,7 +4450,7 @@ extern "C" unsigned arm_exec_engine_count(void) { return a64_engine_count(); }
 static uint64_t a64_host_hook_call(uint32_t id, uint64_t a0, uint64_t a1,
                                    uint64_t a2);
 
-/* The optimization set every A64 JIT is built with. `all_safe_optimizations`
+/* The optimization set every JIT, A32 and A64, is built with. `all_safe_optimizations`
  * keeps dynarmic's global exclusive monitor, which is what LDXR/STXR cost:
  * every load-exclusive takes a process-wide spin lock, and every
  * store-exclusive takes it again and compares the address against each other
@@ -4606,16 +4470,41 @@ static uint64_t a64_host_hook_call(uint32_t id, uint64_t a0, uint64_t a1,
  * window between a load-exclusive and a store-exclusive of an unchanged value,
  * and Genshin Impact then stopped with every thread parked after the title door.
  * On by default; LUNARIA_A64_UNSAFE_EXCL=0 restores the global monitor lock. */
-static bool a64_unsafe_excl(void) {
+static bool jit_excl_per_address(void) {
   static const bool on = [] {
     const char *e = LUNARIA_ENV("LUNARIA_A64_UNSAFE_EXCL");
     const bool want = !(e && *e == '0');
     if (want)
-      fprintf(stderr, "[mem] a64 exclusive monitor uses per-address locks "
+      fprintf(stderr, "[mem] exclusive monitor uses per-address locks "
                       "(LUNARIA_A64_UNSAFE_EXCL=0 restores the global one)\n");
     return want;
   }();
   return on;
+}
+
+/* Whether LDREX/STREX and LDXR/STXR are emitted in the block or call back.  A32
+ * and A64 have their own switch (`inline_env`) but the same meaning; one that
+ * faults is recompiled to call back unless LUNARIA_A64_EXCL_RECOMPILE=0. */
+template <typename Cfg>
+static void jit_inline_exclusives(Cfg &cfg, const char *inline_env) {
+  const auto off = [](const char *e) { return e && (e[0] == '0' || e[0] == 'n'); };
+  cfg.fastmem_exclusive_access = !off(inline_env);
+  cfg.recompile_on_exclusive_fastmem_failure = !off(LUNARIA_ENV("LUNARIA_A64_EXCL_RECOMPILE"));
+}
+
+/* The store of a store-exclusive, 32-bit and 64-bit guests alike: `desired` goes
+ * in only if memory still holds `expected`, the value dynarmic saw at the
+ * load-exclusive.  An address no host can compare-exchange at is compared and
+ * copied; the exclusive monitor keeps two of those apart. */
+template <typename T>
+static bool guest_store_exclusive(uint8_t *p, T desired, T expected) {
+  if (((uintptr_t)p & (sizeof(T) - 1u)) == 0)
+    return reinterpret_cast<std::atomic<T> *>(p)->compare_exchange_strong(expected, desired);
+  T current;
+  std::memcpy(&current, p, sizeof current);
+  if (current != expected) return false;
+  std::memcpy(p, &desired, sizeof desired);
+  return true;
 }
 
 /* AArch64 FMLA/FMADD/FRECPS/FRSQRTS are fused: one rounding of a*b+c.  A host
@@ -4666,14 +4555,14 @@ static bool a64_traces_enabled(void) {
  * flag alone silently changes nothing. */
 static void count64_install(void);
 template <typename Cfg>
-static void a64_apply_optimizations(Cfg &cfg) {
+static void jit_apply_optimizations(Cfg &cfg) {
   if constexpr (requires { cfg.enable_traces; }) {
     cfg.enable_traces = a64_traces_enabled();
     static const bool counted = (count64_install(), true);   /* LUNARIA_COUNT_PC64, once */
     (void)counted;
   }
   cfg.optimizations = Dynarmic::all_safe_optimizations;
-  if (a64_unsafe_excl()) {
+  if (jit_excl_per_address()) {
     cfg.optimizations = (Dynarmic::OptimizationFlag)(
                           (uint32_t)cfg.optimizations |
                           (uint32_t)Dynarmic::OptimizationFlag::Unsafe_IgnoreGlobalMonitor);
@@ -4756,10 +4645,7 @@ static void arm64_apply_mem_config(Dynarmic::A64::UserConfig &cfg) {
    * on the host word. What it removes is the trip out of the JIT; left off,
    * every LDXR and STXR is a host call (STXR also walks the whole processor
    * table), which is UE4's refcount inner loop. */
-  const char *xe = LUNARIA_ENV("LUNARIA_A64_FASTMEM_EXCLUSIVE");
-  cfg.fastmem_exclusive_access = !(xe && (xe[0] == '0' || xe[0] == 'n'));
-  { const char *xr = LUNARIA_ENV("LUNARIA_A64_EXCL_RECOMPILE");
-    cfg.recompile_on_exclusive_fastmem_failure = !(xr && (xr[0] == '0' || xr[0] == 'n')); }
+  jit_inline_exclusives(cfg, LUNARIA_ENV("LUNARIA_A64_FASTMEM_EXCLUSIVE"));
   fprintf(stderr, "[mem] a64 fastmem enabled (identity VA, base=0x%llx, "
                   "exclusive=%s)\n", (unsigned long long)A64_GUEST_BASE,
           cfg.fastmem_exclusive_access ? "inline" : "callback");
@@ -4770,14 +4656,10 @@ static void arm64_apply_mem_config(Dynarmic::A64::UserConfig &cfg) {
  * threads (the patch downloader spawns one per transfer) would otherwise
  * walk the counter off the end of the window. As on a device, the TCB is
  * freed when a thread exits. */
-struct g_tls_page_used_vmv { using type = std::vector<bool>; static void init(void *p) { new (p) type(); } };
-#define g_tls_page_used (vmv_get<g_tls_page_used_vmv, LUNA_VM_ARMX_BASE + 67>())
-[[maybe_unused]] static const int g_tls_page_used_vmv_made = ((void)vmv_get<g_tls_page_used_vmv, LUNA_VM_ARMX_BASE + 67>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(67, g_tls_page_used, (), std::vector<bool>);
 /* Raw clone() can create and retire bionic threads on different host
  * engines, so the TLS allocator is shared state. */
-struct g_a64_tls_mx_vmv { using type = std::recursive_mutex; static void init(void *p) { new (p) type(); } };
-#define g_a64_tls_mx (vmv_get<g_a64_tls_mx_vmv, LUNA_VM_ARMX_BASE + 68>())
-[[maybe_unused]] static const int g_a64_tls_mx_vmv_made = ((void)vmv_get<g_a64_tls_mx_vmv, LUNA_VM_ARMX_BASE + 68>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(68, g_a64_tls_mx, (), std::recursive_mutex);
 
 /* bionic's stack-protector cookie is one process-wide value.  Guest code loads
  * it either from `__stack_chk_guard` or from TPIDR_EL0+0x28 (TLS_SLOT_STACK_GUARD
@@ -4827,9 +4709,7 @@ static void stack_chk_guard_publish(ArmExecCtx &ctx)
 /* POSIX TZ/tzset state is process-wide.  The Java runtime occasionally uses
  * it to perform a named-zone conversion, so native libc conversions must use
  * the same lock or one instant can be observed in two different zones. */
-struct g_guest_timezone_mx_vmv { using type = std::recursive_mutex; static void init(void *p) { new (p) type(); } };
-#define g_guest_timezone_mx (vmv_get<g_guest_timezone_mx_vmv, LUNA_VM_ARMX_BASE + 69>())
-[[maybe_unused]] static const int g_guest_timezone_mx_vmv_made = ((void)vmv_get<g_guest_timezone_mx_vmv, LUNA_VM_ARMX_BASE + 69>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(69, g_guest_timezone_mx, (), std::recursive_mutex);
 static thread_local unsigned g_guest_timezone_depth;
 
 extern "C" const char *arm_exec_device_timezone(void)
@@ -4903,9 +4783,7 @@ static bool guest_libc_c_ified_off(const char *name)
  * second, once per zone installed (a few thousand cheap conversions). */
 struct GuestTzEntry { int64_t from; int32_t off; int32_t isdst; char abbr[8]; };
 static constexpr uint32_t GUEST_TZ_MAX = 600;
-struct g_guest_tz_va_vmv { using type = GuestVA; static void init(void *p) { new (p) type(0); } };
-#define g_guest_tz_va (vmv_get<g_guest_tz_va_vmv, LUNA_VM_ARMX_BASE + 70>())
-[[maybe_unused]] static const int g_guest_tz_va_vmv_made = ((void)vmv_get<g_guest_tz_va_vmv, LUNA_VM_ARMX_BASE + 70>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(70, g_guest_tz_va, (0), GuestVA);
 
 static bool guest_tz_sample(int64_t t, GuestTzEntry &e)
 {
@@ -5114,7 +4992,6 @@ static void arm64_setup_tls(ArmExecCtx &ctx) {
 // ARM heap allocator: src/lib/guest.c, shared with the guest's own malloc.
 /* Android/AArch64 requires 16-byte malloc alignment; A32 uses the same layout. */
 static constexpr uint32_t HEAP_ALIGN  = LH_ALIGN;
-static constexpr uint32_t HEAP_HDR    = LH_HDR;
 
 /* The heap everyone uses.  Its state is in guest memory at HEAP_BASE, so the
  * guest's liblunaria_guest.so allocates from the same bytes without a trap;
@@ -5123,17 +5000,11 @@ static struct lh_heap g_lh = { 0, nullptr, 0 };
 /* Quanta handed to a guest thread past its turn because it still owned the
  * allocator word (see sched64_run_thread).  A number that grows without
  * bound means the guest is holding it across something that blocks. */
-struct g_heap_slice_extensions_vmv { using type = std::atomic<uint64_t>; static void init(void *p) { new (p) type {0}; } };
-#define g_heap_slice_extensions (vmv_get<g_heap_slice_extensions_vmv, LUNA_VM_ARMX_BASE + 71>())
-[[maybe_unused]] static const int g_heap_slice_extensions_vmv_made = ((void)vmv_get<g_heap_slice_extensions_vmv, LUNA_VM_ARMX_BASE + 71>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(71, g_heap_slice_extensions, {0}, std::atomic<uint64_t>);
 /* Exports of liblunaria_guest.so (src/lib/guest.c): the guest's own
  * implementation of a libc entry point, bound in preference to the SVC. */
-struct g_guest_provider_vmv { using type = std::unordered_map<std::string, GuestVA>; static void init(void *p) { new (p) type(); } };
-#define g_guest_provider (vmv_get<g_guest_provider_vmv, LUNA_VM_ARMX_BASE + 72>())
-[[maybe_unused]] static const int g_guest_provider_vmv_made = ((void)vmv_get<g_guest_provider_vmv, LUNA_VM_ARMX_BASE + 72>(), 0);   /* same moment the static would have been constructed */
-struct g_ctx_for_heap_vmv { using type = ArmExecCtx *; static void init(void *p) { new (p) type(nullptr); } };
-#define g_ctx_for_heap (vmv_get<g_ctx_for_heap_vmv, LUNA_VM_ARMX_BASE + 73>())
-[[maybe_unused]] static const int g_ctx_for_heap_vmv_made = ((void)vmv_get<g_ctx_for_heap_vmv, LUNA_VM_ARMX_BASE + 73>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(72, g_guest_provider, (), std::unordered_map<std::string, GuestVA>);
+VM_VAR(73, g_ctx_for_heap, (nullptr), ArmExecCtx *);
 
 static void heap_boost_owner(uint64_t owner);
 
@@ -5306,15 +5177,9 @@ struct HeapEvent {
   uint16_t tid;
   uint8_t op, pad;
 };
-struct g_heap_history_log2_vmv { using type = unsigned; static void init(void *p) { new (p) type(23); } }; /* LUNARIA_HEAP_HISTORY=<log2 events> */
-#define g_heap_history_log2 (vmv_get<g_heap_history_log2_vmv, LUNA_VM_ARMX_BASE + 74>())
-[[maybe_unused]] static const int g_heap_history_log2_vmv_made = ((void)vmv_get<g_heap_history_log2_vmv, LUNA_VM_ARMX_BASE + 74>(), 0);   /* same moment the static would have been constructed */
-struct g_heap_history_vmv { using type = HeapEvent *; static void init(void *p) { new (p) type(); } };
-#define g_heap_history (vmv_get<g_heap_history_vmv, LUNA_VM_ARMX_BASE + 75>())
-[[maybe_unused]] static const int g_heap_history_vmv_made = ((void)vmv_get<g_heap_history_vmv, LUNA_VM_ARMX_BASE + 75>(), 0);   /* same moment the static would have been constructed */
-struct g_heap_history_pos_vmv { using type = std::atomic<uint32_t>; static void init(void *p) { new (p) type {0}; } };
-#define g_heap_history_pos (vmv_get<g_heap_history_pos_vmv, LUNA_VM_ARMX_BASE + 76>())
-[[maybe_unused]] static const int g_heap_history_pos_vmv_made = ((void)vmv_get<g_heap_history_pos_vmv, LUNA_VM_ARMX_BASE + 76>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(74, g_heap_history_log2, (23), unsigned);  /* LUNARIA_HEAP_HISTORY=<log2 events> */
+VM_VAR(75, g_heap_history, (), HeapEvent *);
+VM_VAR(76, g_heap_history_pos, {0}, std::atomic<uint32_t>);
 static bool heap_history_on() {
   static const bool on = []() {
     const char *e = LUNARIA_ENV("LUNARIA_HEAP_HISTORY");
@@ -5519,10 +5384,6 @@ static void arm_heap_thread_exit(ArmExecCtx &ctx, uint32_t tid) {
   lh_tc_drop(hold.h);
   hold.h->tid = saved;
 }
-static bool arm_heap_owns(ArmExecCtx &ctx, uint32_t va) {
-  GuestHeapLock hold(ctx);
-  return lh_owns(hold.h, va);
-}
 
 /* The small-mmap fallback arena comes down from the top of the heap window;
  * it may not pass what malloc has bumped to (src/arm.h). */
@@ -5602,9 +5463,7 @@ static constexpr uint32_t HOSTCALL_TRAMP = 16u;   /* svc; ret; .word idx; pad */
 static_assert(HOSTCALL_BASE + HOSTCALL_MAX * HOSTCALL_TRAMP <= MMAP_BASE,
               "host-call code must stay below the guest image/mmap window");
 static HostCallDesc g_host_calls[HOSTCALL_MAX];
-struct g_host_call_count_vmv { using type = std::atomic<uint32_t>; static void init(void *p) { new (p) type {0}; } };
-#define g_host_call_count (vmv_get<g_host_call_count_vmv, LUNA_VM_ARMX_BASE + 77>())
-[[maybe_unused]] static const int g_host_call_count_vmv_made = ((void)vmv_get<g_host_call_count_vmv, LUNA_VM_ARMX_BASE + 77>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(77, g_host_call_count, {0}, std::atomic<uint32_t>);
 
 extern "C" uint64_t luna_host_call_tramp(const char *name, HostCallFn fn,
     uintptr_t data, unsigned flags)
@@ -5674,89 +5533,43 @@ static const HostCallDesc *host_call_at(ArmExecCtx &ctx, GuestVA svc_pc)
 }
 
 // LUNARIA_WATCH: guest address range [lo,hi) whose writes we trap (wild-store debug).
-struct g_watch_lo_vmv { using type = uint32_t; static void init(void *p) { new (p) type(0); } };
-#define g_watch_lo (vmv_get<g_watch_lo_vmv, LUNA_VM_ARMX_BASE + 78>())
-[[maybe_unused]] static const int g_watch_lo_vmv_made = ((void)vmv_get<g_watch_lo_vmv, LUNA_VM_ARMX_BASE + 78>(), 0);   /* same moment the static would have been constructed */
-struct g_watch_hi_vmv { using type = uint32_t; static void init(void *p) { new (p) type(0); } };
-#define g_watch_hi (vmv_get<g_watch_hi_vmv, LUNA_VM_ARMX_BASE + 79>())
-[[maybe_unused]] static const int g_watch_hi_vmv_made = ((void)vmv_get<g_watch_hi_vmv, LUNA_VM_ARMX_BASE + 79>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(78, g_watch_lo, (0), uint32_t);
+VM_VAR(79, g_watch_hi, (0), uint32_t);
 // LUNARIA_WWATCH=hexaddr — log every store that overlaps this word address, with the writing block's PC.
-struct g_wwatch_addr_vmv { using type = uint32_t; static void init(void *p) { new (p) type(0); } };
-#define g_wwatch_addr (vmv_get<g_wwatch_addr_vmv, LUNA_VM_ARMX_BASE + 80>())
-[[maybe_unused]] static const int g_wwatch_addr_vmv_made = ((void)vmv_get<g_wwatch_addr_vmv, LUNA_VM_ARMX_BASE + 80>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(80, g_wwatch_addr, (0), uint32_t);
 // LUNARIA_TRACE_XCL=lo:hi — log every exclusive (strex) write into [lo,hi)
-struct g_xcl_lo_vmv { using type = uint32_t; static void init(void *p) { new (p) type(0); } };
-#define g_xcl_lo (vmv_get<g_xcl_lo_vmv, LUNA_VM_ARMX_BASE + 81>())
-[[maybe_unused]] static const int g_xcl_lo_vmv_made = ((void)vmv_get<g_xcl_lo_vmv, LUNA_VM_ARMX_BASE + 81>(), 0);   /* same moment the static would have been constructed */
-struct g_xcl_hi_vmv { using type = uint32_t; static void init(void *p) { new (p) type(0); } };
-#define g_xcl_hi (vmv_get<g_xcl_hi_vmv, LUNA_VM_ARMX_BASE + 82>())
-[[maybe_unused]] static const int g_xcl_hi_vmv_made = ((void)vmv_get<g_xcl_hi_vmv, LUNA_VM_ARMX_BASE + 82>(), 0);   /* same moment the static would have been constructed */
-struct g_step_mode_vmv { using type = bool; static void init(void *p) { new (p) type(false); } }; /* drive execution one instruction at a time */
-#define g_step_mode (vmv_get<g_step_mode_vmv, LUNA_VM_ARMX_BASE + 83>())
-[[maybe_unused]] static const int g_step_mode_vmv_made = ((void)vmv_get<g_step_mode_vmv, LUNA_VM_ARMX_BASE + 83>(), 0);   /* same moment the static would have been constructed */
-struct g_step_capture_done_vmv { using type = bool; static void init(void *p) { new (p) type(false); } };
-#define g_step_capture_done (vmv_get<g_step_capture_done_vmv, LUNA_VM_ARMX_BASE + 84>())
-[[maybe_unused]] static const int g_step_capture_done_vmv_made = ((void)vmv_get<g_step_capture_done_vmv, LUNA_VM_ARMX_BASE + 84>(), 0);   /* same moment the static would have been constructed */
-struct g_watch_poll_addr_vmv { using type = uint32_t; static void init(void *p) { new (p) type(0); } }; /* word polled between single-steps */
-#define g_watch_poll_addr (vmv_get<g_watch_poll_addr_vmv, LUNA_VM_ARMX_BASE + 85>())
-[[maybe_unused]] static const int g_watch_poll_addr_vmv_made = ((void)vmv_get<g_watch_poll_addr_vmv, LUNA_VM_ARMX_BASE + 85>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(81, g_xcl_lo, (0), uint32_t);
+VM_VAR(82, g_xcl_hi, (0), uint32_t);
+VM_VAR(83, g_step_mode, (false), bool);  /* drive execution one instruction at a time */
+VM_VAR(84, g_step_capture_done, (false), bool);
+VM_VAR(85, g_watch_poll_addr, (0), uint32_t);  /* word polled between single-steps */
 // LUNARIA_STEP_TRACE=hexva: once pc reaches this VA.
-struct g_steptrace_trigger_vmv { using type = uint32_t; static void init(void *p) { new (p) type(0); } };
-#define g_steptrace_trigger (vmv_get<g_steptrace_trigger_vmv, LUNA_VM_ARMX_BASE + 86>())
-[[maybe_unused]] static const int g_steptrace_trigger_vmv_made = ((void)vmv_get<g_steptrace_trigger_vmv, LUNA_VM_ARMX_BASE + 86>(), 0);   /* same moment the static would have been constructed */
-struct g_steptrace_armed_vmv { using type = bool; static void init(void *p) { new (p) type(false); } };
-#define g_steptrace_armed (vmv_get<g_steptrace_armed_vmv, LUNA_VM_ARMX_BASE + 87>())
-[[maybe_unused]] static const int g_steptrace_armed_vmv_made = ((void)vmv_get<g_steptrace_armed_vmv, LUNA_VM_ARMX_BASE + 87>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(86, g_steptrace_trigger, (0), uint32_t);
+VM_VAR(87, g_steptrace_armed, (false), bool);
 // LUNARIA_STEP_ON_VAL=hexval: arm the step-to-null tracer when any 32-bit
 // store writes this value.
-struct g_step_on_val_vmv { using type = uint32_t; static void init(void *p) { new (p) type(0); } };
-#define g_step_on_val (vmv_get<g_step_on_val_vmv, LUNA_VM_ARMX_BASE + 88>())
-[[maybe_unused]] static const int g_step_on_val_vmv_made = ((void)vmv_get<g_step_on_val_vmv, LUNA_VM_ARMX_BASE + 88>(), 0);   /* same moment the static would have been constructed */
-struct g_step_on_val_set_vmv { using type = bool; static void init(void *p) { new (p) type(false); } };
-#define g_step_on_val_set (vmv_get<g_step_on_val_set_vmv, LUNA_VM_ARMX_BASE + 89>())
-[[maybe_unused]] static const int g_step_on_val_set_vmv_made = ((void)vmv_get<g_step_on_val_set_vmv, LUNA_VM_ARMX_BASE + 89>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(88, g_step_on_val, (0), uint32_t);
+VM_VAR(89, g_step_on_val_set, (false), bool);
 // LUNARIA_STEP_ON_ADDR=hexaddr: when set, STEP_ON_VAL arms only if the store
 // target address also matches.
-struct g_step_on_addr_vmv { using type = uint32_t; static void init(void *p) { new (p) type(0); } };
-#define g_step_on_addr (vmv_get<g_step_on_addr_vmv, LUNA_VM_ARMX_BASE + 90>())
-[[maybe_unused]] static const int g_step_on_addr_vmv_made = ((void)vmv_get<g_step_on_addr_vmv, LUNA_VM_ARMX_BASE + 90>(), 0);   /* same moment the static would have been constructed */
-struct g_step_on_addr_set_vmv { using type = bool; static void init(void *p) { new (p) type(false); } };
-#define g_step_on_addr_set (vmv_get<g_step_on_addr_set_vmv, LUNA_VM_ARMX_BASE + 91>())
-[[maybe_unused]] static const int g_step_on_addr_set_vmv_made = ((void)vmv_get<g_step_on_addr_set_vmv, LUNA_VM_ARMX_BASE + 91>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(90, g_step_on_addr, (0), uint32_t);
+VM_VAR(91, g_step_on_addr_set, (false), bool);
 // LUNARIA_STEP_AFTER_TICKS: only arm STEP_ON_VAL after this many global ticks.
-struct g_step_after_ticks_vmv { using type = uint64_t; static void init(void *p) { new (p) type(0); } };
-#define g_step_after_ticks (vmv_get<g_step_after_ticks_vmv, LUNA_VM_ARMX_BASE + 92>())
-[[maybe_unused]] static const int g_step_after_ticks_vmv_made = ((void)vmv_get<g_step_after_ticks_vmv, LUNA_VM_ARMX_BASE + 92>(), 0);   /* same moment the static would have been constructed */
-struct g_global_ticks_vmv { using type = uint64_t; static void init(void *p) { new (p) type(0); } }; /* updated from run loop / AddTicks */
-#define g_global_ticks (vmv_get<g_global_ticks_vmv, LUNA_VM_ARMX_BASE + 93>())
-[[maybe_unused]] static const int g_global_ticks_vmv_made = ((void)vmv_get<g_global_ticks_vmv, LUNA_VM_ARMX_BASE + 93>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(92, g_step_after_ticks, (0), uint64_t);
+VM_VAR(93, g_global_ticks, (0), uint64_t);  /* updated from run loop / AddTicks */
 /* LUNARIA_A64_BRANCH_TRACE=<file>: between a protector's getenv("__tmp__sec3__") and its
  * setenv of the error record, run the loader thread one instruction at a time and write
  * every non-sequential transfer (from, to) as two uint64.  Which branch led to the error
  * is then readable from the stage dumps (LUNARIA_DUMP_EXEC). */
-struct g_a64_step_on_vmv { using type = bool; static void init(void *p) { new (p) type(false); } };
-#define g_a64_step_on (vmv_get<g_a64_step_on_vmv, LUNA_VM_ARMX_BASE + 94>())
-[[maybe_unused]] static const int g_a64_step_on_vmv_made = ((void)vmv_get<g_a64_step_on_vmv, LUNA_VM_ARMX_BASE + 94>(), 0);   /* same moment the static would have been constructed */
-struct g_a64_step_f_vmv { using type = FILE *; static void init(void *p) { new (p) type(nullptr); } };
-#define g_a64_step_f (vmv_get<g_a64_step_f_vmv, LUNA_VM_ARMX_BASE + 95>())
-[[maybe_unused]] static const int g_a64_step_f_vmv_made = ((void)vmv_get<g_a64_step_f_vmv, LUNA_VM_ARMX_BASE + 95>(), 0);   /* same moment the static would have been constructed */
-struct g_a64_step_main_vmv { using type = bool; static void init(void *p) { new (p) type(false); } };
-#define g_a64_step_main (vmv_get<g_a64_step_main_vmv, LUNA_VM_ARMX_BASE + 96>())
-[[maybe_unused]] static const int g_a64_step_main_vmv_made = ((void)vmv_get<g_a64_step_main_vmv, LUNA_VM_ARMX_BASE + 96>(), 0);   /* same moment the static would have been constructed */
-struct g_a64_step_stop_pc_vmv { using type = uint64_t; static void init(void *p) { new (p) type(0); } }; /* LUNARIA_A64_STEP_STOP_AT_BP_NEXT: stop when execution reaches the instruction after the breakpoint */   /* trace only tid 0 (g_a64_step_tid 0 means every thread) */
-#define g_a64_step_stop_pc (vmv_get<g_a64_step_stop_pc_vmv, LUNA_VM_ARMX_BASE + 97>())
-[[maybe_unused]] static const int g_a64_step_stop_pc_vmv_made = ((void)vmv_get<g_a64_step_stop_pc_vmv, LUNA_VM_ARMX_BASE + 97>(), 0);   /* same moment the static would have been constructed */
-struct g_a64_step_tid_vmv { using type = uint32_t; static void init(void *p) { new (p) type(0); } }; /* nonzero: step only this guest thread */
-#define g_a64_step_tid (vmv_get<g_a64_step_tid_vmv, LUNA_VM_ARMX_BASE + 98>())
-[[maybe_unused]] static const int g_a64_step_tid_vmv_made = ((void)vmv_get<g_a64_step_tid_vmv, LUNA_VM_ARMX_BASE + 98>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(94, g_a64_step_on, (false), bool);
+VM_VAR(95, g_a64_step_f, (nullptr), FILE *);
+VM_VAR(96, g_a64_step_main, (false), bool);
+VM_VAR(97, g_a64_step_stop_pc, (0), uint64_t);  /* LUNARIA_A64_STEP_STOP_AT_BP_NEXT: stop when execution reaches the instruction after the breakpoint */   /* trace only tid 0 (g_a64_step_tid 0 means every thread) */
+VM_VAR(98, g_a64_step_tid, (0), uint32_t);  /* nonzero: step only this guest thread */
 /* LUNARIA_A64_BP=<w-8>,<w-4>[;<w-8>,<w-4>...]: up to 8 breakpoints; a report names the one that hit (bp#n). */
 static constexpr unsigned BP_MAX_PATTERNS = 8;
-struct g_bp_pat_vmv { using type = uint32_t[BP_MAX_PATTERNS][2]; static void init(void *p) { new (p) type(); } };
-#define g_bp_pat (vmv_get<g_bp_pat_vmv, LUNA_VM_ARMX_BASE + 99>())
-[[maybe_unused]] static const int g_bp_pat_vmv_made = ((void)vmv_get<g_bp_pat_vmv, LUNA_VM_ARMX_BASE + 99>(), 0);   /* same moment the static would have been constructed */
-struct g_bp_npat_vmv { using type = unsigned; static void init(void *p) { new (p) type(); } };
-#define g_bp_npat (vmv_get<g_bp_npat_vmv, LUNA_VM_ARMX_BASE + 100>())
-[[maybe_unused]] static const int g_bp_npat_vmv_made = ((void)vmv_get<g_bp_npat_vmv, LUNA_VM_ARMX_BASE + 100>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(99, g_bp_pat, (), uint32_t[BP_MAX_PATTERNS][2]);
+VM_VAR(100, g_bp_npat, (), unsigned);
 static const bool g_bp_have = [] {
   const char *e = LUNARIA_ENV("LUNARIA_A64_BP");
   while (e && *e && g_bp_npat < BP_MAX_PATTERNS) {
@@ -5775,9 +5588,7 @@ static int a64_bp_match(uint32_t w8, uint32_t w4)
     if (g_bp_pat[i][0] == w8 && g_bp_pat[i][1] == w4) return (int)i;
   return -1;
 }
-struct g_bp_skip_vmv { using type = std::atomic<uint64_t>; static void init(void *p) { new (p) type {0}; } };
-#define g_bp_skip (vmv_get<g_bp_skip_vmv, LUNA_VM_ARMX_BASE + 101>())
-[[maybe_unused]] static const int g_bp_skip_vmv_made = ((void)vmv_get<g_bp_skip_vmv, LUNA_VM_ARMX_BASE + 101>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(101, g_bp_skip, {0}, std::atomic<uint64_t>);
 template <class Jit>
 static Dynarmic::HaltReason a64_run_or_step(Jit &j) {
   if constexpr (!requires { j.GetPC(); }) {
@@ -6003,12 +5814,8 @@ static Dynarmic::HaltReason a64_run_or_step(Jit &j) {
   return hr;
   }
 }
-struct g_step_after_mark_vmv { using type = uint64_t; static void init(void *p) { new (p) type(0); } }; /* LUNARIA_STEP_AFTER: halt Run() once crossed */
-#define g_step_after_mark (vmv_get<g_step_after_mark_vmv, LUNA_VM_ARMX_BASE + 102>())
-[[maybe_unused]] static const int g_step_after_mark_vmv_made = ((void)vmv_get<g_step_after_mark_vmv, LUNA_VM_ARMX_BASE + 102>(), 0);   /* same moment the static would have been constructed */
-struct g_stepa_requested_vmv { using type = bool; static void init(void *p) { new (p) type(false); } };
-#define g_stepa_requested (vmv_get<g_stepa_requested_vmv, LUNA_VM_ARMX_BASE + 103>())
-[[maybe_unused]] static const int g_stepa_requested_vmv_made = ((void)vmv_get<g_stepa_requested_vmv, LUNA_VM_ARMX_BASE + 103>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(102, g_step_after_mark, (0), uint64_t);  /* LUNARIA_STEP_AFTER: halt Run() once crossed */
+VM_VAR(103, g_stepa_requested, (false), bool);
 
 /* Host FILE* table for ARM fopen/fclose/fread/fwrite/fseek/ftell. A C stream
  * is an object with identity: two threads that each luna_file_fopen() a file get two
@@ -6024,19 +5831,11 @@ struct g_stepa_requested_vmv { using type = bool; static void init(void *p) { ne
  * stream is finished". */
 static void arm_set_errno(ArmExecCtx &ctx, int host_e);
 struct FileSlot { FILE *stream; uint32_t generation, flush_pins; bool closing; };
-struct g_file_slots_vmv { using type = FileSlot *; static void init(void *p) { new (p) type(); } };
-#define g_file_slots (vmv_get<g_file_slots_vmv, LUNA_VM_ARMX_BASE + 104>())
-[[maybe_unused]] static const int g_file_slots_vmv_made = ((void)vmv_get<g_file_slots_vmv, LUNA_VM_ARMX_BASE + 104>(), 0);   /* same moment the static would have been constructed */
-struct g_file_capacity_vmv { using type = uint32_t; static void init(void *p) { new (p) type(); } };
-#define g_file_capacity (vmv_get<g_file_capacity_vmv, LUNA_VM_ARMX_BASE + 105>())
-[[maybe_unused]] static const int g_file_capacity_vmv_made = ((void)vmv_get<g_file_capacity_vmv, LUNA_VM_ARMX_BASE + 105>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(104, g_file_slots, (), FileSlot *);
+VM_VAR(105, g_file_capacity, (), uint32_t);
 static uint32_t   g_file_cursor   = 1;
-struct g_file_lock_vmv { using type = pthread_mutex_t; static void init(void *p) { new (p) type(PTHREAD_MUTEX_INITIALIZER); } };
-#define g_file_lock (vmv_get<g_file_lock_vmv, LUNA_VM_ARMX_BASE + 106>())
-[[maybe_unused]] static const int g_file_lock_vmv_made = ((void)vmv_get<g_file_lock_vmv, LUNA_VM_ARMX_BASE + 106>(), 0);   /* same moment the static would have been constructed */
-struct g_file_idle_vmv { using type = pthread_cond_t; static void init(void *p) { new (p) type(PTHREAD_COND_INITIALIZER); } };
-#define g_file_idle (vmv_get<g_file_idle_vmv, LUNA_VM_ARMX_BASE + 107>())
-[[maybe_unused]] static const int g_file_idle_vmv_made = ((void)vmv_get<g_file_idle_vmv, LUNA_VM_ARMX_BASE + 107>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(106, g_file_lock, (PTHREAD_MUTEX_INITIALIZER), pthread_mutex_t);
+VM_VAR(107, g_file_idle, (PTHREAD_COND_INITIALIZER), pthread_cond_t);
 
 /* Guest FILE layouts.
  *
@@ -6091,12 +5890,8 @@ static FILE *file_table_detach(uint32_t idx, uint32_t gen, bool check_gen) {
  * so the stream has to: every guest stream is closed through
  * guest_stream_close() below, which releases the buffer with it. This is a
  * polling path, so a leaked buffer is unbounded rather than one-off. */
-struct g_synth_streams_vmv { using type = std::map<FILE *, char *>; static void init(void *p) { new (p) type(); } };
-#define g_synth_streams (vmv_get<g_synth_streams_vmv, LUNA_VM_ARMX_BASE + 108>())
-[[maybe_unused]] static const int g_synth_streams_vmv_made = ((void)vmv_get<g_synth_streams_vmv, LUNA_VM_ARMX_BASE + 108>(), 0);   /* same moment the static would have been constructed */
-struct g_synth_stream_lock_vmv { using type = std::mutex; static void init(void *p) { new (p) type(); } };
-#define g_synth_stream_lock (vmv_get<g_synth_stream_lock_vmv, LUNA_VM_ARMX_BASE + 109>())
-[[maybe_unused]] static const int g_synth_stream_lock_vmv_made = ((void)vmv_get<g_synth_stream_lock_vmv, LUNA_VM_ARMX_BASE + 109>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(108, g_synth_streams, (), std::map<FILE *, char *>);
+VM_VAR(109, g_synth_stream_lock, (), std::mutex);
 
 static void synth_stream_own(FILE *f, char *buf) {
   if (!f || !buf) {
@@ -6234,9 +6029,7 @@ struct GuestPopen {
   char *buffer;
   int status;
 };
-struct g_popen_status_vmv { using type = std::map<uint32_t, GuestPopen>; static void init(void *p) { new (p) type(); } };
-#define g_popen_status (vmv_get<g_popen_status_vmv, LUNA_VM_ARMX_BASE + 110>())
-[[maybe_unused]] static const int g_popen_status_vmv_made = ((void)vmv_get<g_popen_status_vmv, LUNA_VM_ARMX_BASE + 110>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(110, g_popen_status, (), std::map<uint32_t, GuestPopen>);
 
 /* Bionic keeps three FILE objects for the standard descriptors. Pointer
  * variables and the legacy __sF array must identify those same objects. */
@@ -6274,18 +6067,10 @@ enum {
   SYNTH_TASK_TEXT_CAPACITY = 4096,
   SYNTH_GFILE_BUFFER = (GFILE_A64 + HEAP_ALIGN - 1u) & ~(HEAP_ALIGN - 1u),
 };
-struct g_synth_gfile_free_vmv { using type = uint32_t[64]; static void init(void *p) { new (p) type(); } };
-#define g_synth_gfile_free (vmv_get<g_synth_gfile_free_vmv, LUNA_VM_ARMX_BASE + 111>())
-[[maybe_unused]] static const int g_synth_gfile_free_vmv_made = ((void)vmv_get<g_synth_gfile_free_vmv, LUNA_VM_ARMX_BASE + 111>(), 0);   /* same moment the static would have been constructed */
-struct g_synth_gfile_free_count_vmv { using type = size_t; static void init(void *p) { new (p) type(); } };
-#define g_synth_gfile_free_count (vmv_get<g_synth_gfile_free_count_vmv, LUNA_VM_ARMX_BASE + 112>())
-[[maybe_unused]] static const int g_synth_gfile_free_count_vmv_made = ((void)vmv_get<g_synth_gfile_free_count_vmv, LUNA_VM_ARMX_BASE + 112>(), 0);   /* same moment the static would have been constructed */
-struct g_synth_gfile_mu_vmv { using type = pthread_mutex_t; static void init(void *p) { new (p) type(PTHREAD_MUTEX_INITIALIZER); } };
-#define g_synth_gfile_mu (vmv_get<g_synth_gfile_mu_vmv, LUNA_VM_ARMX_BASE + 113>())
-[[maybe_unused]] static const int g_synth_gfile_mu_vmv_made = ((void)vmv_get<g_synth_gfile_mu_vmv, LUNA_VM_ARMX_BASE + 113>(), 0);   /* same moment the static would have been constructed */
-struct g_synth_placeholder_vmv { using type = FILE *; static void init(void *p) { new (p) type(); } };
-#define g_synth_placeholder (vmv_get<g_synth_placeholder_vmv, LUNA_VM_ARMX_BASE + 114>())
-[[maybe_unused]] static const int g_synth_placeholder_vmv_made = ((void)vmv_get<g_synth_placeholder_vmv, LUNA_VM_ARMX_BASE + 114>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(111, g_synth_gfile_free, (), uint32_t[64]);
+VM_VAR(112, g_synth_gfile_free_count, (), size_t);
+VM_VAR(113, g_synth_gfile_mu, (PTHREAD_MUTEX_INITIALIZER), pthread_mutex_t);
+VM_VAR(114, g_synth_placeholder, (), FILE *);
 
 static bool is_synth_placeholder(FILE *f) {
   return f && f == __atomic_load_n(&g_synth_placeholder, __ATOMIC_ACQUIRE);
@@ -6438,18 +6223,10 @@ static uint32_t register_file(ArmExecCtx &ctx, FILE *f, bool reader = false)
 struct FopenStat {
   uint64_t n = 0, map_ns = 0, open_ns = 0;
 };
-struct g_fopen_by_path_vmv { using type = std::unordered_map<std::string, FopenStat>; static void init(void *p) { new (p) type(); } };
-#define g_fopen_by_path (vmv_get<g_fopen_by_path_vmv, LUNA_VM_ARMX_BASE + 115>())
-[[maybe_unused]] static const int g_fopen_by_path_vmv_made = ((void)vmv_get<g_fopen_by_path_vmv, LUNA_VM_ARMX_BASE + 115>(), 0);   /* same moment the static would have been constructed */
-struct g_fopen_by_lr_vmv { using type = std::unordered_map<uint32_t, FopenStat>; static void init(void *p) { new (p) type(); } };
-#define g_fopen_by_lr (vmv_get<g_fopen_by_lr_vmv, LUNA_VM_ARMX_BASE + 116>())
-[[maybe_unused]] static const int g_fopen_by_lr_vmv_made = ((void)vmv_get<g_fopen_by_lr_vmv, LUNA_VM_ARMX_BASE + 116>(), 0);   /* same moment the static would have been constructed */
-struct g_fopen_prof_lock_vmv { using type = std::mutex; static void init(void *p) { new (p) type(); } };
-#define g_fopen_prof_lock (vmv_get<g_fopen_prof_lock_vmv, LUNA_VM_ARMX_BASE + 117>())
-[[maybe_unused]] static const int g_fopen_prof_lock_vmv_made = ((void)vmv_get<g_fopen_prof_lock_vmv, LUNA_VM_ARMX_BASE + 117>(), 0);   /* same moment the static would have been constructed */
-struct g_fopen_prof_next_ns_vmv { using type = uint64_t; static void init(void *p) { new (p) type(0); } };
-#define g_fopen_prof_next_ns (vmv_get<g_fopen_prof_next_ns_vmv, LUNA_VM_ARMX_BASE + 118>())
-[[maybe_unused]] static const int g_fopen_prof_next_ns_vmv_made = ((void)vmv_get<g_fopen_prof_next_ns_vmv, LUNA_VM_ARMX_BASE + 118>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(115, g_fopen_by_path, (), std::unordered_map<std::string, FopenStat>);
+VM_VAR(116, g_fopen_by_lr, (), std::unordered_map<uint32_t, FopenStat>);
+VM_VAR(117, g_fopen_prof_lock, (), std::mutex);
+VM_VAR(118, g_fopen_prof_next_ns, (0), uint64_t);
 
 static double fopen_prof_interval(void)
 {
@@ -6544,12 +6321,8 @@ static bool gfile_ensure_buffer(ArmExecCtx &ctx, GuestVA h) {
  * back. LC_GLOBAL_LOCALE is (luna_os_locale)-1 in bionic as it is in glibc,
  * so it needs no entry here: it is the "no per-thread locale" state, spelled
  * as a sentinel. */
-struct g_locale_tab_vmv { using type = std::map<GuestVA, luna_os_locale>; static void init(void *p) { new (p) type(); } };
-#define g_locale_tab (vmv_get<g_locale_tab_vmv, LUNA_VM_ARMX_BASE + 119>())
-[[maybe_unused]] static const int g_locale_tab_vmv_made = ((void)vmv_get<g_locale_tab_vmv, LUNA_VM_ARMX_BASE + 119>(), 0);   /* same moment the static would have been constructed */
-struct g_locale_lock_vmv { using type = std::mutex; static void init(void *p) { new (p) type(); } };
-#define g_locale_lock (vmv_get<g_locale_lock_vmv, LUNA_VM_ARMX_BASE + 120>())
-[[maybe_unused]] static const int g_locale_lock_vmv_made = ((void)vmv_get<g_locale_lock_vmv, LUNA_VM_ARMX_BASE + 120>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(119, g_locale_tab, (), std::map<GuestVA, luna_os_locale>);
+VM_VAR(120, g_locale_lock, (), std::mutex);
 static constexpr GuestVA           GUEST_LC_GLOBAL_LOCALE = (GuestVA)~0ull;
 
 /* The table is keyed on the backing offset arm_malloc handed out.  On A64 the
@@ -6579,9 +6352,7 @@ static luna_os_locale android_host_locale(void) {
 struct ModuleExidx {
   uint32_t lo, hi, exidx_va, exidx_count;
 };
-struct g_module_exidx_vmv { using type = std::vector<ModuleExidx>; static void init(void *p) { new (p) type(); } };
-#define g_module_exidx (vmv_get<g_module_exidx_vmv, LUNA_VM_ARMX_BASE + 121>())
-[[maybe_unused]] static const int g_module_exidx_vmv_made = ((void)vmv_get<g_module_exidx_vmv, LUNA_VM_ARMX_BASE + 121>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(121, g_module_exidx, (), std::vector<ModuleExidx>);
 
 /* The name a mapping has on a device; defined with the /proc/maps synthesis. */
 static const char *maps_device_path(const char *host, char *buf, size_t bufsz);
@@ -6629,12 +6400,8 @@ struct DvmNativeStack {
   bool cpu_clock_valid;
 #endif
 };
-struct g_dvm_native_stacks_vmv { using type = DvmNativeStack[4096]; static void init(void *p) { new (p) type(); } };
-#define g_dvm_native_stacks (vmv_get<g_dvm_native_stacks_vmv, LUNA_VM_ARMX_BASE + 122>())
-[[maybe_unused]] static const int g_dvm_native_stacks_vmv_made = ((void)vmv_get<g_dvm_native_stacks_vmv, LUNA_VM_ARMX_BASE + 122>(), 0);   /* same moment the static would have been constructed */
-struct g_dvm_pending_signals_vmv { using type = std::atomic<uint64_t>[4096]; static void init(void *p) { new (p) type(); } };
-#define g_dvm_pending_signals (vmv_get<g_dvm_pending_signals_vmv, LUNA_VM_ARMX_BASE + 123>())
-[[maybe_unused]] static const int g_dvm_pending_signals_vmv_made = ((void)vmv_get<g_dvm_pending_signals_vmv, LUNA_VM_ARMX_BASE + 123>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(122, g_dvm_native_stacks, (), DvmNativeStack[4096]);
+VM_VAR(123, g_dvm_pending_signals, (), std::atomic<uint64_t>[4096]);
 
 static bool read_cpu_clock_ns(clockid_t clock, uint64_t *ns)
 {
@@ -6676,9 +6443,7 @@ static const char *synth_guest_maps(void);
 static const char *synth_guest_smaps(void);
 /* Host-driven JNI/audio callbacks also run on guest stacks. Keep mapped
  * windows visible after the callback releases its slot: the memory remains. */
-struct g_cb_stack_mapped_vmv { using type = std::atomic<uint32_t>; static void init(void *p) { new (p) type {0}; } };
-#define g_cb_stack_mapped (vmv_get<g_cb_stack_mapped_vmv, LUNA_VM_ARMX_BASE + 124>())
-[[maybe_unused]] static const int g_cb_stack_mapped_vmv_made = ((void)vmv_get<g_cb_stack_mapped_vmv, LUNA_VM_ARMX_BASE + 124>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(124, g_cb_stack_mapped, {0}, std::atomic<uint32_t>);
 
 /* The guest's process id, and the tid numbering that has to agree with it.
  * Linux gives a process's main thread a tid equal to the pid, and every
@@ -6741,9 +6506,7 @@ static const char *synth_guest_status(uint32_t child = 0);
 static bool guest_host_child_live(uint32_t pid);
 
 // Process-wide dispositions reported by every /proc/<pid-or-tid>/status.
-struct g_sighandlers_vmv { using type = std::map<std::pair<uint32_t, int>, GuestVA>; static void init(void *p) { new (p) type(); } };
-#define g_sighandlers (vmv_get<g_sighandlers_vmv, LUNA_VM_ARMX_BASE + 125>())
-[[maybe_unused]] static const int g_sighandlers_vmv_made = ((void)vmv_get<g_sighandlers_vmv, LUNA_VM_ARMX_BASE + 125>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(125, g_sighandlers, (), std::map<std::pair<uint32_t, int>, GuestVA>);
 static uint32_t guest_pid(void);
 static GuestVA signal_handler_load(uint32_t pid, int sig)
 {
@@ -6764,10 +6527,6 @@ static void signal_handler_store(uint32_t pid, int sig, GuestVA handler)
             (unsigned long long)signal_handler_load(pid, sig), g_current_tid);
   if (handler) g_sighandlers[ {pid, sig}] = handler;  /* handler or SIG_IGN */
   else         g_sighandlers.erase({pid, sig});       /* SIG_DFL */
-}
-static bool signal_handler_erase(uint32_t pid, int sig)
-{
-  return g_sighandlers.erase({pid, sig}) != 0;
 }
 /* The rest of a disposition. sigaction(2) installs four things, not one:
  * besides the handler there are sa_flags (SA_SIGINFO, SA_RESTART,
@@ -6899,11 +6658,6 @@ static constexpr uint64_t GUEST_SA_RESTART   = 0x10000000u;
 static constexpr uint64_t GUEST_SA_NODEFER   = 0x40000000u;
 static constexpr uint64_t GUEST_SA_RESETHAND = 0x80000000u;
 
-/* End this engine's slice after the current SVC.  Defined with
- * g_yield_requested; a restarted sleep uses it so the instruction after
- * nanosleep does not run before the original deadline. */
-static void arm_end_slice(void);
-
 static void signal_handlers_exec_reset(uint32_t pid)
 {
   for (auto it = g_sighandlers.begin(); it != g_sighandlers.end(); )
@@ -6929,15 +6683,11 @@ static uint64_t signal_mask_load(uint32_t tid);
  * installs the app seccomp policy in zygote while it still has privilege and
  * the child inherits that filter; that does not imply NNP=1.  Keep the two
  * observations independent, just as the kernel does. */
-struct g_guest_no_new_privs_vmv { using type = bool; static void init(void *p) { new (p) type(false); } };
-#define g_guest_no_new_privs (vmv_get<g_guest_no_new_privs_vmv, LUNA_VM_ARMX_BASE + 126>())
-[[maybe_unused]] static const int g_guest_no_new_privs_vmv_made = ((void)vmv_get<g_guest_no_new_privs_vmv, LUNA_VM_ARMX_BASE + 126>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(126, g_guest_no_new_privs, (false), bool);
 /* PR_GET/SET_DUMPABLE belongs to the guest process, not the host worker or
  * one guest pthread.  A forked child gets a copy and can change it without
  * changing its parent.  Guest PIDs are GUEST_TID_BASE + scheduler slot. */
-struct g_guest_dumpable_tab_vmv { using type = std::array<std::atomic<uint32_t>, 256>; static void init(void *p) { new (p) type {}; } };
-#define g_guest_dumpable_tab (vmv_get<g_guest_dumpable_tab_vmv, LUNA_VM_ARMX_BASE + 127>())
-[[maybe_unused]] static const int g_guest_dumpable_tab_vmv_made = ((void)vmv_get<g_guest_dumpable_tab_vmv, LUNA_VM_ARMX_BASE + 127>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(127, g_guest_dumpable_tab, {}, std::array<std::atomic<uint32_t>, 256>);
 static uint32_t guest_dumpable_load(uint32_t pid) {
   const uint32_t slot = pid - GUEST_TID_BASE;
   if (slot >= g_guest_dumpable_tab.size()) return 1u;
@@ -7018,11 +6768,11 @@ static const char *synth_proc_replace(char *slot, size_t slot_size,
   }
   if (luna_fd_close(fd) < 0 && !error) error = errno;
   if (error) {
-    luna_file_unlink(buf);
+    luna_host_unlink(buf);
     errno = error;
     return NULL;
   }
-  if (slot[0]) luna_file_unlink(slot);
+  if (slot[0]) luna_host_unlink(slot);
   snprintf(slot, slot_size, "%s", buf);
   return slot;
 }
@@ -7072,12 +6822,8 @@ static inline bool proc_is_host(const char *path) {
  * is "/proc/<pid>/maps", never a temporary file.  Code that tests whether its maps is real
  * does exactly that (anti-tamper's "API hook" check does), so every host backing file handed
  * out for a /proc path is remembered under the name the kernel would give it. */
-struct g_synth_proc_names_mu_vmv { using type = std::mutex; static void init(void *p) { new (p) type(); } };
-#define g_synth_proc_names_mu (vmv_get<g_synth_proc_names_mu_vmv, LUNA_VM_ARMX_BASE + 128>())
-[[maybe_unused]] static const int g_synth_proc_names_mu_vmv_made = ((void)vmv_get<g_synth_proc_names_mu_vmv, LUNA_VM_ARMX_BASE + 128>(), 0);   /* same moment the static would have been constructed */
-struct g_synth_proc_names_vmv { using type = std::map<std::string, std::string>; static void init(void *p) { new (p) type(); } };
-#define g_synth_proc_names (vmv_get<g_synth_proc_names_vmv, LUNA_VM_ARMX_BASE + 129>())
-[[maybe_unused]] static const int g_synth_proc_names_vmv_made = ((void)vmv_get<g_synth_proc_names_vmv, LUNA_VM_ARMX_BASE + 129>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(128, g_synth_proc_names_mu, (), std::mutex);
+VM_VAR(129, g_synth_proc_names, (), std::map<std::string, std::string>);
 static void synthetic_proc_name_note(const char *host, const char *guest_path)
 {
   if (!host || !*host || strncmp(guest_path, "/proc/", 6)) return;
@@ -7217,7 +6963,7 @@ static const char *synthetic_proc_path_raw(const char *path) {
           if (const char *root = synth_guest_proc_root()) {
             static thread_local char dir[SYNTH_TMP_PATH];
             snprintf(dir, sizeof dir, "%s/%.*s", root, (int)rl, rest);
-            (void)luna_file_mkdir(dir, 0555);   /* EEXIST is fine */
+            (void)luna_host_mkdir(dir, 0555);   /* EEXIST is fine */
             return dir;
           }
         }
@@ -7560,7 +7306,7 @@ static const char *synthetic_proc_path_raw(const char *path) {
       if (luna_fd_write(fd, u, strlen(u)) < 0) { /* best effort */ }
       luna_fd_close(fd);
       // Best-effort unlink of the previous one to avoid unbounded temp files.
-      if (uuid_f[0]) luna_file_unlink(uuid_f);
+      if (uuid_f[0]) luna_host_unlink(uuid_f);
       strncpy(uuid_f, buf, sizeof uuid_f - 1);
       uuid_f[sizeof uuid_f - 1] = '\0';
       return uuid_f;
@@ -7615,9 +7361,7 @@ static const char *synthetic_proc_path_raw(const char *path) {
 
 /* bionic's own pthread_exit (its default-visibility slots are redirected to the host implementation, which a
  * bionic-created thread must not use: bionic's pthread_join reads the pthread_internal_t it fills in). */
-struct g_bionic_pthread_exit_vmv { using type = GuestVA; static void init(void *p) { new (p) type(0); } };
-#define g_bionic_pthread_exit (vmv_get<g_bionic_pthread_exit_vmv, LUNA_VM_ARMX_BASE + 130>())
-[[maybe_unused]] static const int g_bionic_pthread_exit_vmv_made = ((void)vmv_get<g_bionic_pthread_exit_vmv, LUNA_VM_ARMX_BASE + 130>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(130, g_bionic_pthread_exit, (0), GuestVA);
 /* Entry points the Java->native bridge has already resolved, keyed by
  * "<arch><class>\0<method>\0<signature>".  Resolving a native costs a scan of
  * the registered natives and, for an implicitly bound one, building and looking
@@ -7629,9 +7373,7 @@ struct ResolvedNative {
   uint64_t va;
   std::string sig;
 };
-struct g_resolved_natives_vmv { using type = std::unordered_map<std::string, ResolvedNative>; static void init(void *p) { new (p) type(); } };
-#define g_resolved_natives (vmv_get<g_resolved_natives_vmv, LUNA_VM_ARMX_BASE + 131>())
-[[maybe_unused]] static const int g_resolved_natives_vmv_made = ((void)vmv_get<g_resolved_natives_vmv, LUNA_VM_ARMX_BASE + 131>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(131, g_resolved_natives, (), std::unordered_map<std::string, ResolvedNative>);
 static inline void natives_changed() { g_resolved_natives.clear(); }
 /* The key is built in a reused buffer so a hit allocates nothing. */
 static const std::string &resolved_native_key(char arch, const char *klass,
@@ -7654,9 +7396,7 @@ static bool resolved_native_hit(const std::string &key, uint64_t *va,
   *va = it->second.va;
   return true;
 }
-struct g_ln64_inited_vmv { using type = bool; static void init(void *p) { new (p) type(false); } };
-#define g_ln64_inited (vmv_get<g_ln64_inited_vmv, LUNA_VM_ARMX_BASE + 132>())
-[[maybe_unused]] static const int g_ln64_inited_vmv_made = ((void)vmv_get<g_ln64_inited_vmv, LUNA_VM_ARMX_BASE + 132>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(132, g_ln64_inited, (false), bool);
 bool g_guest_bionic_loaded = false;
 
 static void *ln64_guest_ptr(uint32_t off, size_t len, void *user) {
@@ -7683,15 +7423,9 @@ struct A64InterposeSlot {
   uint64_t      local_va;  /* what the defining library bound it to */
   std::string   name;
 };
-struct g_a64_interpose_slots_vmv { using type = std::vector<A64InterposeSlot>; static void init(void *p) { new (p) type(); } };
-#define g_a64_interpose_slots (vmv_get<g_a64_interpose_slots_vmv, LUNA_VM_ARMX_BASE + 133>())
-[[maybe_unused]] static const int g_a64_interpose_slots_vmv_made = ((void)vmv_get<g_a64_interpose_slots_vmv, LUNA_VM_ARMX_BASE + 133>(), 0);   /* same moment the static would have been constructed */
-struct g_a64_loading_main_vmv { using type = bool; static void init(void *p) { new (p) type(false); } }; /* this load heads the global scope */
-#define g_a64_loading_main (vmv_get<g_a64_loading_main_vmv, LUNA_VM_ARMX_BASE + 134>())
-[[maybe_unused]] static const int g_a64_loading_main_vmv_made = ((void)vmv_get<g_a64_loading_main_vmv, LUNA_VM_ARMX_BASE + 134>(), 0);   /* same moment the static would have been constructed */
-struct g_a64_main_loaded_vmv { using type = bool; static void init(void *p) { new (p) type(false); } };
-#define g_a64_main_loaded (vmv_get<g_a64_main_loaded_vmv, LUNA_VM_ARMX_BASE + 135>())
-[[maybe_unused]] static const int g_a64_main_loaded_vmv_made = ((void)vmv_get<g_a64_main_loaded_vmv, LUNA_VM_ARMX_BASE + 135>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(133, g_a64_interpose_slots, (), std::vector<A64InterposeSlot>);
+VM_VAR(134, g_a64_loading_main, (false), bool);  /* this load heads the global scope */
+VM_VAR(135, g_a64_main_loaded, (false), bool);
 /* The library an outermost System.loadLibrary()/dlopen is loading.  It heads
  * the lookup scope of its own dependencies exactly as the main library does
  * (a dlopen'd object's local group is itself, then its DT_NEEDED breadth
@@ -7704,23 +7438,17 @@ struct PendingXlibReloc {
   std::string sym;
   uint32_t    type;   /* R_ARM_JUMP_SLOT / GLOB_DAT / ABS32 */
 };
-struct g_pending_xlib_relocs_vmv { using type = std::vector<PendingXlibReloc>; static void init(void *p) { new (p) type(); } };
-#define g_pending_xlib_relocs (vmv_get<g_pending_xlib_relocs_vmv, LUNA_VM_ARMX_BASE + 136>())
-[[maybe_unused]] static const int g_pending_xlib_relocs_vmv_made = ((void)vmv_get<g_pending_xlib_relocs_vmv, LUNA_VM_ARMX_BASE + 136>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(136, g_pending_xlib_relocs, (), std::vector<PendingXlibReloc>);
 
 struct PendingA64Reloc {
   uint32_t    addr;
   int64_t     addend;
   std::string sym;
 };
-struct g_pending_a64_relocs_vmv { using type = std::vector<PendingA64Reloc>; static void init(void *p) { new (p) type(); } };
-#define g_pending_a64_relocs (vmv_get<g_pending_a64_relocs_vmv, LUNA_VM_ARMX_BASE + 137>())
-[[maybe_unused]] static const int g_pending_a64_relocs_vmv_made = ((void)vmv_get<g_pending_a64_relocs_vmv, LUNA_VM_ARMX_BASE + 137>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(137, g_pending_a64_relocs, (), std::vector<PendingA64Reloc>);
 
 // High-water mark of all loaded library segments (page-rounded up).
-struct g_lib_load_end_vmv { using type = uint32_t; static void init(void *p) { new (p) type(0u); } };
-#define g_lib_load_end (vmv_get<g_lib_load_end_vmv, LUNA_VM_ARMX_BASE + 138>())
-[[maybe_unused]] static const int g_lib_load_end_vmv_made = ((void)vmv_get<g_lib_load_end_vmv, LUNA_VM_ARMX_BASE + 138>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(138, g_lib_load_end, (0u), uint32_t);
 
 // Next auto-placement base for an A32 ELF.  Nothing legitimate executes below
 // 0x1000 (the null-call guard), and a first library has nothing to stack after,
@@ -7731,9 +7459,7 @@ static uint32_t a32_next_image_base(void) {
   return base < A32_IMAGE_BASE ? A32_IMAGE_BASE : base;
 }
 // Absolute paths of every ELF loaded into guest memory (startup + dlopen)
-struct g_loaded_lib_paths_vmv { using type = std::set<std::string>; static void init(void *p) { new (p) type(); } };
-#define g_loaded_lib_paths (vmv_get<g_loaded_lib_paths_vmv, LUNA_VM_ARMX_BASE + 139>())
-[[maybe_unused]] static const int g_loaded_lib_paths_vmv_made = ((void)vmv_get<g_loaded_lib_paths_vmv, LUNA_VM_ARMX_BASE + 139>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(139, g_loaded_lib_paths, (), std::set<std::string>);
 
 /* Libraries that already exist in every Android process: the platform
  * libraries Lunaria provides itself (libc, libm, libdl, liblog, ...) and any
@@ -7753,16 +7479,6 @@ static bool guest_platform_library_name(const char *leaf) {
   if (!leaf) return false;
   for (const char *n : names) if (!strcmp(leaf, n)) return true;
   return false;
-}
-
-static bool guest_library_present(const char *path) {
-  if (!path || !*path) return false;
-  const char *leaf = strrchr(path, '/');
-  leaf = leaf ? leaf + 1 : path;
-  if (guest_platform_library_name(leaf)) return true;
-  if (g_loaded_lib_paths.count(path)) return true;
-  if (strchr(path, '/')) return ln64_module_by_path(path) != nullptr;
-  return ln64_module_by_soname(path) != nullptr;
 }
 
 struct ArmExecCtx;
@@ -8131,23 +7847,13 @@ static thread_local uint64_t g_main_signal_returns;
  * acknowledged, and every collection sat out its full timeout. Written by
  * any engine under the execution lock; the atomic lets the owner test it
  * without taking the lock. */
-struct g_main_pending_signals_vmv { using type = std::atomic<uint64_t>; static void init(void *p) { new (p) type {0}; } };
-#define g_main_pending_signals (vmv_get<g_main_pending_signals_vmv, LUNA_VM_ARMX_BASE + 140>())
-[[maybe_unused]] static const int g_main_pending_signals_vmv_made = ((void)vmv_get<g_main_pending_signals_vmv, LUNA_VM_ARMX_BASE + 140>(), 0);   /* same moment the static would have been constructed */
-struct g_guest_quit_vmv { using type = std::atomic<bool>; static void init(void *p) { new (p) type {false}; } };
-#define g_guest_quit (vmv_get<g_guest_quit_vmv, LUNA_VM_ARMX_BASE + 141>())
-[[maybe_unused]] static const int g_guest_quit_vmv_made = ((void)vmv_get<g_guest_quit_vmv, LUNA_VM_ARMX_BASE + 141>(), 0);   /* same moment the static would have been constructed */
-struct g_process_stopping_vmv { using type = std::atomic<bool>; static void init(void *p) { new (p) type {false}; } };
-#define g_process_stopping (vmv_get<g_process_stopping_vmv, LUNA_VM_ARMX_BASE + 142>())
-[[maybe_unused]] static const int g_process_stopping_vmv_made = ((void)vmv_get<g_process_stopping_vmv, LUNA_VM_ARMX_BASE + 142>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(140, g_main_pending_signals, {0}, std::atomic<uint64_t>);
+VM_VAR(141, g_guest_quit, {false}, std::atomic<bool>);
+VM_VAR(142, g_process_stopping, {false}, std::atomic<bool>);
 /* sigsuspend() on that thread: the mask it replaced, restored by rt_sigreturn
  * of the handler that ends the wait. */
-struct g_main_waiting_signal_vmv { using type = bool; static void init(void *p) { new (p) type(false); } };
-#define g_main_waiting_signal (vmv_get<g_main_waiting_signal_vmv, LUNA_VM_ARMX_BASE + 143>())
-[[maybe_unused]] static const int g_main_waiting_signal_vmv_made = ((void)vmv_get<g_main_waiting_signal_vmv, LUNA_VM_ARMX_BASE + 143>(), 0);   /* same moment the static would have been constructed */
-struct g_main_sigsuspend_old_mask_vmv { using type = uint64_t; static void init(void *p) { new (p) type(0); } };
-#define g_main_sigsuspend_old_mask (vmv_get<g_main_sigsuspend_old_mask_vmv, LUNA_VM_ARMX_BASE + 144>())
-[[maybe_unused]] static const int g_main_sigsuspend_old_mask_vmv_made = ((void)vmv_get<g_main_sigsuspend_old_mask_vmv, LUNA_VM_ARMX_BASE + 144>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(143, g_main_waiting_signal, (false), bool);
+VM_VAR(144, g_main_sigsuspend_old_mask, (0), uint64_t);
 
 static luna_a64_resume_state capture_a64_resume_state(Dynarmic::A64::Jit &jit)
 {
@@ -8245,12 +7951,8 @@ static uint32_t guest_process_of_tid(uint32_t linux_tid)
 
 /* Session state belongs to processes, including all of their pthreads.
  * Called under the shared guest execution lock on both architectures. */
-struct g_main_pgid_vmv { using type = uint32_t; static void init(void *p) { new (p) type(GUEST_PPID); } };
-#define g_main_pgid (vmv_get<g_main_pgid_vmv, LUNA_VM_ARMX_BASE + 145>())
-[[maybe_unused]] static const int g_main_pgid_vmv_made = ((void)vmv_get<g_main_pgid_vmv, LUNA_VM_ARMX_BASE + 145>(), 0);   /* same moment the static would have been constructed */
-struct g_main_sid_vmv { using type = uint32_t; static void init(void *p) { new (p) type(GUEST_PPID); } };
-#define g_main_sid (vmv_get<g_main_sid_vmv, LUNA_VM_ARMX_BASE + 146>())
-[[maybe_unused]] static const int g_main_sid_vmv_made = ((void)vmv_get<g_main_sid_vmv, LUNA_VM_ARMX_BASE + 146>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(145, g_main_pgid, (GUEST_PPID), uint32_t);
+VM_VAR(146, g_main_sid, (GUEST_PPID), uint32_t);
 /* Set once, before creating TLS, threads, /proc records or JIT stubs. The
  * process broker reserves 4096 consecutive IDs for each independent VM. */
 /* liblog is a separate destination from a guest's fd 2. Go on Android
@@ -8965,9 +8667,7 @@ static constexpr GuestVA PACKAGE_APK_SPAN = 0x80000000ull;
  * reserved from the OS here, once, before anything reads it, and the APKs are mapped over that
  * reservation.  A fixed guess that another host mapping already held left the maps line pointing
  * at nothing and the guest faulted reading it. */
-struct g_package_apk_reserved_vmv { using type = bool; static void init(void *p) { new (p) type(); } };
-#define g_package_apk_reserved (vmv_get<g_package_apk_reserved_vmv, LUNA_VM_ARMX_BASE + 147>())
-[[maybe_unused]] static const int g_package_apk_reserved_vmv_made = ((void)vmv_get<g_package_apk_reserved_vmv, LUNA_VM_ARMX_BASE + 147>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(147, g_package_apk_reserved, (), bool);
 static GuestVA package_apk_window(void)
 {
   static const GuestVA base = [] {
@@ -8979,9 +8679,7 @@ static GuestVA package_apk_window(void)
   }();
   return base;
 }
-struct g_zygote_unspecialized_vmv { using type = bool; static void init(void *p) { new (p) type(); } };
-#define g_zygote_unspecialized (vmv_get<g_zygote_unspecialized_vmv, LUNA_VM_ARMX_BASE + 148>())
-[[maybe_unused]] static const int g_zygote_unspecialized_vmv_made = ((void)vmv_get<g_zygote_unspecialized_vmv, LUNA_VM_ARMX_BASE + 148>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(148, g_zygote_unspecialized, (), bool);
 static const std::vector<PackageApkMap> &package_apk_maps(void)
 {
   if (g_zygote_unspecialized) fprintf(stderr, "[zygote] BUG: package APKs read before specialize\n");
@@ -9556,9 +9254,7 @@ static void a64_lock_boost_drop(void);
  * The host process also runs the frame pump, the JIT compiler and the audio
  * mixer, so its own process clock runs several times faster than the guest's
  * and says so to anything that compares it against the wall clock. */
-struct g_guest_cpu_ns_vmv { using type = std::atomic<uint64_t>; static void init(void *p) { new (p) type {0}; } };
-#define g_guest_cpu_ns (vmv_get<g_guest_cpu_ns_vmv, LUNA_VM_ARMX_BASE + 149>())
-[[maybe_unused]] static const int g_guest_cpu_ns_vmv_made = ((void)vmv_get<g_guest_cpu_ns_vmv, LUNA_VM_ARMX_BASE + 149>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(149, g_guest_cpu_ns, {0}, std::atomic<uint64_t>);
 
 /* Defined with the scheduler, used by /proc and by the slice epilogue. */
 static const char *thread_name_of(uint32_t tid);
@@ -9629,14 +9325,14 @@ static const char *synth_guest_proc_root(void)
   }
 
   snprintf(path, sizeof path, "%s/%u", root, GUEST_TID_BASE);
-  (void)luna_file_mkdir(path, 0555);
+  (void)luna_host_mkdir(path, 0555);
   for (const ArmThread &th : g_threads) {
     if (!th.id || th.finished || !th.process_pid) continue;
     snprintf(path, sizeof path, "%s/%u", root, th.process_pid);
-    (void)luna_file_mkdir(path, 0555);
+    (void)luna_host_mkdir(path, 0555);
   }
   snprintf(path, sizeof path, "%s/self", root);
-  (void)luna_file_mkdir(path, 0555);
+  (void)luna_host_mkdir(path, 0555);
   return root;
 }
 
@@ -9773,7 +9469,7 @@ static void synth_guest_task_write_entry(const char *root, uint32_t target_pid,
   const uint32_t tid = sched_tid ? guest_tid_of(sched_tid) : target_pid;
   char dir[PATH_MAX];
   snprintf(dir, sizeof dir, "%s/%u", root, tid);
-  if (luna_file_mkdir(dir, 0755) != 0 && errno != EEXIST) return;
+  if (luna_host_mkdir(dir, 0755) != 0 && errno != EEXIST) return;
   static const struct {
     const char *name;
     enum SynthTaskFile which;
@@ -9785,7 +9481,7 @@ static void synth_guest_task_write_entry(const char *root, uint32_t target_pid,
   for (const auto &e : kFiles) {
     char f[PATH_MAX + 16];
     snprintf(f, sizeof f, "%s/%s", dir, e.name);
-    if (FILE *fp = luna_file_fopen(f, "w")) {
+    if (FILE *fp = luna_host_fopen(f, "w")) {
       char text[SYNTH_TASK_TEXT_CAPACITY];
       const int n = synth_guest_task_format(text, sizeof text, target_pid, sched_tid, live, e.which);
       if (n >= 0 && (size_t)n < sizeof text) fwrite(text, 1, (size_t)n, fp);
@@ -9834,18 +9530,18 @@ static void synth_guest_task_refresh(const char *root, uint32_t target_pid) {
     char victim[PATH_MAX], f[PATH_MAX + 16];
     snprintf(victim, sizeof victim, "%s/%s", root, name.c_str());
     snprintf(f, sizeof f, "%s/stat", victim);
-    luna_file_unlink(f);
+    luna_host_unlink(f);
     snprintf(f, sizeof f, "%s/comm", victim);
-    luna_file_unlink(f);
+    luna_host_unlink(f);
     snprintf(f, sizeof f, "%s/status", victim);
-    luna_file_unlink(f);
+    luna_host_unlink(f);
     rmdir(victim);
   }
   for (uint32_t tid : want) {                   /* threads that are new */
     if (have.count(tid)) continue;
     char dir[PATH_MAX];
     snprintf(dir, sizeof dir, "%s/%u", root, tid);
-    if (luna_file_mkdir(dir, 0755) != 0 && errno != EEXIST) continue;
+    if (luna_host_mkdir(dir, 0755) != 0 && errno != EEXIST) continue;
   }
 }
 
@@ -9915,11 +9611,11 @@ static const char *synth_guest_task_dir(uint32_t pid, const char *tail) {
     char leaf[PATH_MAX + 16];
     snprintf(stale, sizeof stale, "%s/%u", root.c_str(), want_tid);
     snprintf(leaf, sizeof leaf, "%s/stat", stale);
-    luna_file_unlink(leaf);
+    luna_host_unlink(leaf);
     snprintf(leaf, sizeof leaf, "%s/comm", stale);
-    luna_file_unlink(leaf);
+    luna_host_unlink(leaf);
     snprintf(leaf, sizeof leaf, "%s/status", stale);
-    luna_file_unlink(leaf);
+    luna_host_unlink(leaf);
     rmdir(stale);
     return nullptr;
   }
@@ -9971,90 +9667,8 @@ static uint64_t synth_task_ttl_ns(void) {
   return ttl;
 }
 
-static size_t guest_resident_kb(void *arena)
-{
-  if (const size_t bytes = luna_os_process_resident_bytes()) return bytes / 1024u;
-  if (!g_guest_proc_arm64) {
-    const luna_resident_range range = {arena, A64_GUEST_SIZE, 0};
-    return luna_os_resident_bytes(&range, 1) / 1024u;
-  }
-
-  const GuestVA page_mask = a64_host_page_size() - 1u;
-  std::vector<luna_resident_range> ranges;
-  GuestVA lo = 0, hi = 0;
-  int file_backed = 0;
-  bool in_arena = false;
-  const auto append_range = [&] {
-    if (hi <= lo) return;
-    void *address = a64_is_guest_va(lo) ? (uint8_t *)arena + (lo - A64_GUEST_BASE)
-                                       : (void *)(uintptr_t)lo;
-    ranges.push_back({address, (size_t)(hi - lo), file_backed});
-  };
-  /* The host reserves a four-GiB window before the first guest mapping.
-   * Count only pages in guest VMAs, using the host address of each range. */
-  std::shared_lock<std::shared_mutex> lock(g_a64_maps_mu);
-  for (const A64Mapping &mapping : g_a64_maps) {
-    const bool mapped_in_arena = a64_is_guest_va(mapping.lo);
-    const GuestVA start = mapping.lo & ~page_mask;
-    const GuestVA end = (mapping.hi + page_mask) & ~page_mask;
-    if (start > hi || file_backed != mapping.file_backed ||
-        in_arena != mapped_in_arena) {
-      append_range();
-      lo = start > hi ? start : hi;
-      hi = lo;
-      file_backed = mapping.file_backed;
-      in_arena = mapped_in_arena;
-    }
-    if (end > hi) hi = end;
-  }
-  append_range();
-  return luna_os_resident_bytes(ranges.data(), ranges.size()) / 1024u;
-}
-
-/* Every thread in the guest arena shares its memory accounting. Sample its
- * resident pages once per procfs refresh interval, even when many different
- * task status files are read. */
-static size_t guest_status_resident_kb(void *arena)
-{
-  static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
-  static void *sample_arena;
-  static uint64_t sampled_at;
-  static size_t sample_kb;
-  static bool refreshing;
-  const uint64_t ttl = synth_task_ttl_ns();
-  if (!ttl) return guest_resident_kb(arena);
-
-  pthread_mutex_lock(&mutex);
-  /* Keep the last complete reading available to other threads during
-   * a refresh. Serialize the initial sample and changes of address space.
-   * Start the TTL at completion, even if scanning took longer than ttl. */
-  if (sample_arena != arena) {
-    sample_kb = guest_resident_kb(arena);
-    sampled_at = host_mono_ns();
-    sample_arena = arena;
-  } else if (!refreshing && host_mono_ns() - sampled_at >= ttl) {
-    refreshing = true;
-    pthread_mutex_unlock(&mutex);
-    const size_t fresh = guest_resident_kb(arena);
-    pthread_mutex_lock(&mutex);
-    refreshing = false;
-    if (sample_arena == arena) {
-      sample_kb = fresh;
-      sampled_at = host_mono_ns();
-    }
-    pthread_mutex_unlock(&mutex);
-    return fresh;
-  }
-  const size_t kb = sample_kb;
-  pthread_mutex_unlock(&mutex);
-  return kb;
-}
-struct g_synth_task_cache_vmv { using type = std::unordered_map<uint64_t, SynthTaskText>; static void init(void *p) { new (p) type(); } };
-#define g_synth_task_cache (vmv_get<g_synth_task_cache_vmv, LUNA_VM_ARMX_BASE + 150>())
-[[maybe_unused]] static const int g_synth_task_cache_vmv_made = ((void)vmv_get<g_synth_task_cache_vmv, LUNA_VM_ARMX_BASE + 150>(), 0);   /* same moment the static would have been constructed */
-struct g_synth_task_cache_mu_vmv { using type = std::mutex; static void init(void *p) { new (p) type(); } };
-#define g_synth_task_cache_mu (vmv_get<g_synth_task_cache_mu_vmv, LUNA_VM_ARMX_BASE + 151>())
-[[maybe_unused]] static const int g_synth_task_cache_mu_vmv_made = ((void)vmv_get<g_synth_task_cache_mu_vmv, LUNA_VM_ARMX_BASE + 151>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(150, g_synth_task_cache, (), std::unordered_map<uint64_t, SynthTaskText>);
+VM_VAR(151, g_synth_task_cache_mu, (), std::mutex);
 
 static uint64_t synth_task_digest(uint32_t pid, uint32_t sched_tid, unsigned live,
                                   enum SynthTaskFile which) {
@@ -10313,10 +9927,10 @@ static const char *synth_guest_statm(void)
   const bool ok = luna_fd_write(fd, body, (size_t)len) == len;
   luna_fd_close(fd);
   if (!ok) {
-    luna_file_unlink(next);
+    luna_host_unlink(next);
     return nullptr;
   }
-  if (path[0]) luna_file_unlink(path);
+  if (path[0]) luna_host_unlink(path);
   snprintf(path, sizeof path, "%s", next);
   return path;
 }
@@ -10416,15 +10030,11 @@ static int format_guest_status(char *text, size_t capacity,
   unsigned long long vpages = 0, rpages = 0;
   guest_vm_pages(&vpages, &rpages);
   const unsigned long long vsize_kb = vpages * 4ull;
-  /* Resident is what the guest has touched, not what it has reserved: ask the host which pages
-   * of the guest window are in memory (a mapped-but-untouched page is not resident). */
-  unsigned long long rss_kb = rpages * 4ull;
-  if (g_ctx && g_ctx->mem.host) {
-    rss_kb = guest_status_resident_kb(g_ctx->mem.host);
-    /* The host counter also holds the host's own memory; the guest cannot be
-     * resident in more than it has mapped. */
-    if (rss_kb > rpages * 4ull) rss_kb = rpages * 4ull;
-  }
+  /* Resident is what has been touched, not what is reserved. The host counter
+   * also holds the host's own memory; the guest cannot be resident in more
+   * than it has mapped. */
+  unsigned long long rss_kb = luna_os_process_resident_bytes() / 1024u;
+  if (!rss_kb || rss_kb > rpages * 4ull) rss_kb = rpages * 4ull;
   /* Peaks never fall. */
   static std::atomic<unsigned long long> peak_v{0}, peak_r{0};
   unsigned long long pv = peak_v.load(), pr = peak_r.load();
@@ -10449,7 +10059,8 @@ static int format_guest_status(char *text, size_t capacity,
       lib_kb += kb;
     }
   }
-  const unsigned ncpu = lunaria_cpu_count();
+  /* Asked once: it reads the environment, and an app may read this file thousands of times a second. */
+  static const unsigned ncpu = lunaria_cpu_count();
   char cpumask[32];
   if (ncpu >= 64) snprintf(cpumask, sizeof cpumask, "ffffffffffffffff");
   else snprintf(cpumask, sizeof cpumask, "%llx",
@@ -10634,9 +10245,7 @@ static constexpr uint32_t TLS32_KEYS_OFF  = 0x800u;
 static constexpr uint32_t TLS32_MAX_KEYS  = 128u;
 /* pthread_t is a pointer to Bionic's pthread_internal_t, not a scheduler id.
  * Keep descriptors until join/detach reaps the thread, independently of TLS. */
-struct g_pthread_handles_vmv { using type = GuestVA[THREAD_TID_MAX]; static void init(void *p) { new (p) type(); } };
-#define g_pthread_handles (vmv_get<g_pthread_handles_vmv, LUNA_VM_ARMX_BASE + 152>())
-[[maybe_unused]] static const int g_pthread_handles_vmv_made = ((void)vmv_get<g_pthread_handles_vmv, LUNA_VM_ARMX_BASE + 152>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(152, g_pthread_handles, (), GuestVA[THREAD_TID_MAX]);
 static GuestVA g_pthread_head;
 static GuestVA guest_pthread_handle(ArmExecCtx &ctx, uint32_t tid);
 static void guest_pthread_refresh(ArmExecCtx &ctx, uint32_t tid);
@@ -10648,9 +10257,7 @@ static uint32_t guest_pthread_tid(GuestVA handle) {
     if (g_pthread_handles[tid] == handle) return tid;
   return UINT32_MAX;
 }
-struct g_tls32_by_tid_vmv { using type = std::atomic<uint32_t>[THREAD_TID_MAX]; static void init(void *p) { new (p) type(); } };
-#define g_tls32_by_tid (vmv_get<g_tls32_by_tid_vmv, LUNA_VM_ARMX_BASE + 153>())
-[[maybe_unused]] static const int g_tls32_by_tid_vmv_made = ((void)vmv_get<g_tls32_by_tid_vmv, LUNA_VM_ARMX_BASE + 153>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(153, g_tls32_by_tid, (), std::atomic<uint32_t>[THREAD_TID_MAX]);
 static thread_local uint32_t g_tpidr32_val;
 static uint32_t arm32_tls_for_tid(ArmExecCtx &ctx, uint32_t tid) {
   if (tid >= THREAD_TID_MAX) return 0;
@@ -10675,9 +10282,7 @@ static uint32_t arm32_tls_for_tid(ArmExecCtx &ctx, uint32_t tid) {
   return value;
 }
 
-struct g_guest_dlerrors_vmv { using type = GuestDlError[THREAD_TID_MAX]; static void init(void *p) { new (p) type(); } };
-#define g_guest_dlerrors (vmv_get<g_guest_dlerrors_vmv, LUNA_VM_ARMX_BASE + 154>())
-[[maybe_unused]] static const int g_guest_dlerrors_vmv_made = ((void)vmv_get<g_guest_dlerrors_vmv, LUNA_VM_ARMX_BASE + 154>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(154, g_guest_dlerrors, (), GuestDlError[THREAD_TID_MAX]);
 static void guest_dl_error(const char *operation, const char *name)
 {
   if (g_current_tid >= THREAD_TID_MAX) return;
@@ -10694,12 +10299,8 @@ struct guest_dl_handle {
   int platform;
   char *path;
 };
-struct guest_dl_handles_vmv { using type = struct guest_dl_handle *; static void init(void *p) { new (p) type(); } };
-#define guest_dl_handles (vmv_get<guest_dl_handles_vmv, LUNA_VM_ARMX_BASE + 155>())
-[[maybe_unused]] static const int guest_dl_handles_vmv_made = ((void)vmv_get<guest_dl_handles_vmv, LUNA_VM_ARMX_BASE + 155>(), 0);   /* same moment the static would have been constructed */
-struct guest_dl_next_handle_vmv { using type = uint32_t; static void init(void *p) { new (p) type(0xab200001u); } };
-#define guest_dl_next_handle (vmv_get<guest_dl_next_handle_vmv, LUNA_VM_ARMX_BASE + 156>())
-[[maybe_unused]] static const int guest_dl_next_handle_vmv_made = ((void)vmv_get<guest_dl_next_handle_vmv, LUNA_VM_ARMX_BASE + 156>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(155, guest_dl_handles, (), struct guest_dl_handle *);
+VM_VAR(156, guest_dl_next_handle, (0xab200001u), uint32_t);
 static struct guest_dl_handle *guest_dl_find(uint64_t value)
 {
   struct guest_dl_handle *h;
@@ -10734,21 +10335,12 @@ static uint32_t guest_dl_open(const char *path, int platform, uint32_t flags)
   guest_dl_handles = h;
   return h->value;
 }
-enum ThreadClass : uint8_t {
-  THREAD_CLASS_PLAIN = 0,
-  THREAD_CLASS_HTTP,
-  THREAD_CLASS_RENDER,
-  THREAD_CLASS_ASYNC_LOAD,
-};
 /* Reserved: the identity host-driven audio callbacks run under, never handed
  * out by pthread_create (see audio_cb_thread).  The owner byte of a guest
  * mutex is (tid + 1) & 0xff, so 254 is the last usable id. */
 static constexpr uint32_t AUDIO_CB_TID = 254u;
 static char g_thread_name[THREAD_TID_MAX][THREAD_NAME_MAX];
 static bool g_thread_name_valid[THREAD_TID_MAX];
-struct g_thread_class_vmv { using type = std::atomic<uint8_t>[THREAD_TID_MAX]; static void init(void *p) { new (p) type(); } };
-#define g_thread_class (vmv_get<g_thread_class_vmv, LUNA_VM_ARMX_BASE + 157>())
-[[maybe_unused]] static const int g_thread_class_vmv_made = ((void)vmv_get<g_thread_class_vmv, LUNA_VM_ARMX_BASE + 157>(), 0);   /* same moment the static would have been constructed */
 
 static bool thread_name_is_set(uint32_t tid) {
   return tid < THREAD_TID_MAX && g_thread_name_valid[tid];
@@ -10756,10 +10348,6 @@ static bool thread_name_is_set(uint32_t tid) {
 static const char *thread_name_of(uint32_t tid) {
   if (tid >= THREAD_TID_MAX || !g_thread_name_valid[tid]) return "?";
   return g_thread_name[tid];
-}
-static ThreadClass thread_class_of(uint32_t tid) {
-  if (tid >= THREAD_TID_MAX) return THREAD_CLASS_PLAIN;
-  return (ThreadClass)g_thread_class[tid].load(std::memory_order_relaxed);
 }
 /* Called with the execution lock held, from pthread_setname_np. */
 static void thread_name_set(uint32_t tid, const char *nm) {
@@ -10769,21 +10357,6 @@ static void thread_name_set(uint32_t tid, const char *nm) {
   memcpy(g_thread_name[tid], nm, n);
   g_thread_name[tid][n] = '\0';
   g_thread_name_valid[tid] = true;
-  uint8_t cls = THREAD_CLASS_PLAIN;
-  if (strstr(nm, "Http") || strstr(nm, "http"))
-    cls = THREAD_CLASS_HTTP;
-  else if (strstr(nm, "RenderThread") || strstr(nm, "RHIThread"))
-    cls = THREAD_CLASS_RENDER;
-  else if (strstr(nm, "AsyncLoading") ||
-           strstr(nm, "PoolThread") || strstr(nm, "TaskGraph"))
-    /* PoolThread / TaskGraph run FGenericReadRequest::PerformRequest for
-     * FPakPrecacher. Left at PLAIN, NMSS's /proc status poll could own the
-     * engines for tens of seconds, and in-flight IAsyncReadRequests were then
-     * destroyed from NewRequestsToLowerComplete -> ForceQuit ("must not be
-     * deleted until they are completed"). Same floor as AsyncLoading so the IO
-     * workers finish before priority is lowered. */
-    cls = THREAD_CLASS_ASYNC_LOAD;
-  g_thread_class[tid].store(cls, std::memory_order_relaxed);
 }
 
 /* True on the host threads the A64 engine pool dispatches slices to.  They run
@@ -10873,18 +10446,10 @@ static inline bool a64_is_wait_svc(uint32_t svc) {
 // g_current_tid is declared next to the memory diagnostics above.
 
 // LUNARIA_WATCH_RANGE=lo:hi: log all writes in [lo,hi) (guest stores + host SVC mem ops)
-struct g_wrange_lo_vmv { using type = uint32_t; static void init(void *p) { new (p) type(0); } };
-#define g_wrange_lo (vmv_get<g_wrange_lo_vmv, LUNA_VM_ARMX_BASE + 158>())
-[[maybe_unused]] static const int g_wrange_lo_vmv_made = ((void)vmv_get<g_wrange_lo_vmv, LUNA_VM_ARMX_BASE + 158>(), 0);   /* same moment the static would have been constructed */
-struct g_wrange_hi_vmv { using type = uint32_t; static void init(void *p) { new (p) type(0); } };
-#define g_wrange_hi (vmv_get<g_wrange_hi_vmv, LUNA_VM_ARMX_BASE + 159>())
-[[maybe_unused]] static const int g_wrange_hi_vmv_made = ((void)vmv_get<g_wrange_hi_vmv, LUNA_VM_ARMX_BASE + 159>(), 0);   /* same moment the static would have been constructed */
-struct g_wrange_old_word_set_vmv { using type = bool; static void init(void *p) { new (p) type(false); } };
-#define g_wrange_old_word_set (vmv_get<g_wrange_old_word_set_vmv, LUNA_VM_ARMX_BASE + 160>())
-[[maybe_unused]] static const int g_wrange_old_word_set_vmv_made = ((void)vmv_get<g_wrange_old_word_set_vmv, LUNA_VM_ARMX_BASE + 160>(), 0);   /* same moment the static would have been constructed */
-struct g_wrange_old_word_vmv { using type = uint32_t; static void init(void *p) { new (p) type(0); } };
-#define g_wrange_old_word (vmv_get<g_wrange_old_word_vmv, LUNA_VM_ARMX_BASE + 161>())
-[[maybe_unused]] static const int g_wrange_old_word_vmv_made = ((void)vmv_get<g_wrange_old_word_vmv, LUNA_VM_ARMX_BASE + 161>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(158, g_wrange_lo, (0), uint32_t);
+VM_VAR(159, g_wrange_hi, (0), uint32_t);
+VM_VAR(160, g_wrange_old_word_set, (false), bool);
+VM_VAR(161, g_wrange_old_word, (0), uint32_t);
 static void wrange_log(uint32_t va, uint32_t val, uint32_t bytes,
                        uint32_t pc, uint32_t lr, const char *src) {
   if (g_wrange_hi == 0 || va >= g_wrange_hi || va + bytes <= g_wrange_lo) return;
@@ -10915,13 +10480,9 @@ void ArmMemory::write32(uint32_t va, uint32_t v) {
   std::memcpy(ptr(va), &v, 4);
 }
 
-struct g_thread_stack_next_vmv { using type = uint32_t; static void init(void *p) { new (p) type(THREAD_STACK_BASE); } };
-#define g_thread_stack_next (vmv_get<g_thread_stack_next_vmv, LUNA_VM_ARMX_BASE + 162>())
-[[maybe_unused]] static const int g_thread_stack_next_vmv_made = ((void)vmv_get<g_thread_stack_next_vmv, LUNA_VM_ARMX_BASE + 162>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(162, g_thread_stack_next, (THREAD_STACK_BASE), uint32_t);
 /* Stacks of threads that have ended, keyed by size for O(1) reuse. */
-struct g_thread_stack_free_vmv { using type = std::unordered_map<uint32_t, std::vector<uint32_t>>; static void init(void *p) { new (p) type(); } };
-#define g_thread_stack_free (vmv_get<g_thread_stack_free_vmv, LUNA_VM_ARMX_BASE + 163>())
-[[maybe_unused]] static const int g_thread_stack_free_vmv_made = ((void)vmv_get<g_thread_stack_free_vmv, LUNA_VM_ARMX_BASE + 163>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(163, g_thread_stack_free, (), std::unordered_map<uint32_t, std::vector<uint32_t>>);
 
 static void thread_stack_release(ArmThread &t)
 {
@@ -11128,18 +10689,14 @@ static GuestVA guest_pthread_handle(ArmExecCtx &ctx, uint32_t tid) {
 }
 
 // pthread TLS: per-(thread,key) value store.
-struct g_tls_vmv { using type = std::map<std::pair<uint32_t, uint32_t>, GuestVA>; static void init(void *p) { new (p) type(); } };
-#define g_tls (vmv_get<g_tls_vmv, LUNA_VM_ARMX_BASE + 164>())
-[[maybe_unused]] static const int g_tls_vmv_made = ((void)vmv_get<g_tls_vmv, LUNA_VM_ARMX_BASE + 164>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(164, g_tls, (), std::map<std::pair<uint32_t, uint32_t>, GuestVA>);
 /* PTHREAD_KEYS_MAX on Android is 128, and the in-guest getspecific stub
  * reads a table of exactly that many slots (TLS64_MAX_KEYS). A deleted key's
  * slot is reused, which is what bionic does. */
 static constexpr uint32_t GUEST_KEYS_MAX = 128u;
 static constexpr uint32_t GUEST_KEY_VALID_FLAG = 0x80000000u;
 static constexpr uint32_t FAST_TLS_KEY_USED = FAST_SYNC64_PAGE + 0x1A00u;
-struct g_tls_key_used_vmv { using type = bool[GUEST_KEYS_MAX]; static void init(void *p) { new (p) type(); } };
-#define g_tls_key_used (vmv_get<g_tls_key_used_vmv, LUNA_VM_ARMX_BASE + 165>())
-[[maybe_unused]] static const int g_tls_key_used_vmv_made = ((void)vmv_get<g_tls_key_used_vmv, LUNA_VM_ARMX_BASE + 165>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(165, g_tls_key_used, (), bool[GUEST_KEYS_MAX]);
 static uint32_t guest_tls_key_index(uint32_t key)
 {
   const uint32_t index = key & ~GUEST_KEY_VALID_FLAG;
@@ -11151,22 +10708,14 @@ static uint32_t guest_tls_key_index(uint32_t key)
  * whose value is non-null, up to PTHREAD_DESTRUCTOR_ITERATIONS times;
  * callbacks that *unregister* the thread (JNI's DetachCurrentThread is the
  * classic one) depend on it. */
-struct g_tls_dtor_vmv { using type = std::map<uint32_t, GuestVA>; static void init(void *p) { new (p) type(); } }; /* key -> destructor VA */
-#define g_tls_dtor (vmv_get<g_tls_dtor_vmv, LUNA_VM_ARMX_BASE + 166>())
-[[maybe_unused]] static const int g_tls_dtor_vmv_made = ((void)vmv_get<g_tls_dtor_vmv, LUNA_VM_ARMX_BASE + 166>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(166, g_tls_dtor, (), std::map<uint32_t, GuestVA>);  /* key -> destructor VA */
 
 // LUNARIA_WATCH_FLAG: poll one guest word at SVC granularity and log changes.
-struct g_watch_flag_va_vmv { using type = uint32_t; static void init(void *p) { new (p) type(0); } };
-#define g_watch_flag_va (vmv_get<g_watch_flag_va_vmv, LUNA_VM_ARMX_BASE + 167>())
-[[maybe_unused]] static const int g_watch_flag_va_vmv_made = ((void)vmv_get<g_watch_flag_va_vmv, LUNA_VM_ARMX_BASE + 167>(), 0);   /* same moment the static would have been constructed */
-struct g_watch_flag_last_vmv { using type = uint32_t; static void init(void *p) { new (p) type(0); } };
-#define g_watch_flag_last (vmv_get<g_watch_flag_last_vmv, LUNA_VM_ARMX_BASE + 168>())
-[[maybe_unused]] static const int g_watch_flag_last_vmv_made = ((void)vmv_get<g_watch_flag_last_vmv, LUNA_VM_ARMX_BASE + 168>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(167, g_watch_flag_va, (0), uint32_t);
+VM_VAR(168, g_watch_flag_last, (0), uint32_t);
 
 // semaphore counters keyed by guest sem_t VA
-struct g_sems_vmv { using type = std::map<GuestVA, int32_t>; static void init(void *p) { new (p) type(); } };
-#define g_sems (vmv_get<g_sems_vmv, LUNA_VM_ARMX_BASE + 169>())
-[[maybe_unused]] static const int g_sems_vmv_made = ((void)vmv_get<g_sems_vmv, LUNA_VM_ARMX_BASE + 169>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(169, g_sems, (), std::map<GuestVA, int32_t>);
 
 // Signal handler table is declared with the synthetic /proc implementation:
 // both sigaction and /proc/status expose the same process-wide dispositions.
@@ -11204,9 +10753,7 @@ static thread_local A64PendingFault g_a64_fault{};
  * guest thread and not on the host one, because guest threads move between
  * engine workers between slices, so a host-thread-local mask would belong to
  * whichever worker happened to run the call, not to the thread that made it. */
-struct g_signal_mask_tab_vmv { using type = std::array<std::atomic<uint64_t>, 256>; static void init(void *p) { new (p) type {}; } };
-#define g_signal_mask_tab (vmv_get<g_signal_mask_tab_vmv, LUNA_VM_ARMX_BASE + 170>())
-[[maybe_unused]] static const int g_signal_mask_tab_vmv_made = ((void)vmv_get<g_signal_mask_tab_vmv, LUNA_VM_ARMX_BASE + 170>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(170, g_signal_mask_tab, {}, std::array<std::atomic<uint64_t>, 256>);
 
 static uint64_t signal_mask_load(uint32_t tid) {
   if (tid >= g_signal_mask_tab.size()) return 0;
@@ -11222,9 +10769,7 @@ struct GuestAltStack {
   uint64_t size = 0;
   int      flags = 2; /* SS_DISABLE */
 };
-struct g_sigaltstack_vmv { using type = std::array<GuestAltStack, 256>; static void init(void *p) { new (p) type {}; } };
-#define g_sigaltstack (vmv_get<g_sigaltstack_vmv, LUNA_VM_ARMX_BASE + 171>())
-[[maybe_unused]] static const int g_sigaltstack_vmv_made = ((void)vmv_get<g_sigaltstack_vmv, LUNA_VM_ARMX_BASE + 171>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(171, g_sigaltstack, {}, std::array<GuestAltStack, 256>);
 
 /* Android aarch64 ucontext_t / siginfo_t layout (NDK bionic).  uc_mcontext is
  * at 0xb0; within it fault_address@0, regs[31]@8, sp@0x100, pc@0x108. */
@@ -11259,15 +10804,11 @@ static GuestVA a64_sig_restorer(ArmExecCtx &ctx) {
  * by call_guest_abi64. */
 static thread_local GuestVA g_cb_lr_override = 0;
 
-struct g_posix_timers_vmv { using type = struct luna_posix_timers; static void init(void *p) { new (p) type(); } };
-#define g_posix_timers (vmv_get<g_posix_timers_vmv, LUNA_VM_ARMX_BASE + 172>())
-[[maybe_unused]] static const int g_posix_timers_vmv_made = ((void)vmv_get<g_posix_timers_vmv, LUNA_VM_ARMX_BASE + 172>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(172, g_posix_timers, (), struct luna_posix_timers);
 static bool posix_timer_siginfo(ArmExecCtx &,GuestVA,int,uint32_t,bool);
 static void posix_timer_requeue(ArmExecCtx &,uint32_t,int);
 static void posix_timer_poll(ArmExecCtx &);
-struct g_posix_timer_due_ns_vmv { using type = std::atomic<uint64_t>; static void init(void *p) { new (p) type {UINT64_MAX}; } };
-#define g_posix_timer_due_ns (vmv_get<g_posix_timer_due_ns_vmv, LUNA_VM_ARMX_BASE + 173>())
-[[maybe_unused]] static const int g_posix_timer_due_ns_vmv_made = ((void)vmv_get<g_posix_timer_due_ns_vmv, LUNA_VM_ARMX_BASE + 173>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(173, g_posix_timer_due_ns, {UINT64_MAX}, std::atomic<uint64_t>);
 
 static void a64_fill_signal_frame(ArmExecCtx &ctx, int sig, uint32_t target_tid,
                                   GuestVA *si_out, GuestVA *uc_out,
@@ -11394,12 +10935,8 @@ static void a64_fill_signal_frame(ArmExecCtx &ctx, int sig, uint32_t target_tid,
  * g_thread_by_tid is the index. Guest tids are capped at 254 (see
  * pthread_create), so the whole table is a fixed array and every lookup is a
  * load. */
-struct g_thread_by_tid_vmv { using type = std::array<ArmThread *, 256>; static void init(void *p) { new (p) type {}; } };
-#define g_thread_by_tid (vmv_get<g_thread_by_tid_vmv, LUNA_VM_ARMX_BASE + 174>())
-[[maybe_unused]] static const int g_thread_by_tid_vmv_made = ((void)vmv_get<g_thread_by_tid_vmv, LUNA_VM_ARMX_BASE + 174>(), 0);   /* same moment the static would have been constructed */
-struct g_free_thread_slots_vmv { using type = std::vector<ArmThread *>; static void init(void *p) { new (p) type(); } };
-#define g_free_thread_slots (vmv_get<g_free_thread_slots_vmv, LUNA_VM_ARMX_BASE + 175>())
-[[maybe_unused]] static const int g_free_thread_slots_vmv_made = ((void)vmv_get<g_free_thread_slots_vmv, LUNA_VM_ARMX_BASE + 175>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(174, g_thread_by_tid, {}, std::array<ArmThread *, 256>);
+VM_VAR(175, g_free_thread_slots, (), std::vector<ArmThread *>);
 
 /* Ids given back by threads that have ended, oldest first. Linux hands out a
  * tid by walking `last_pid` forward and only reuses a number after the
@@ -11414,15 +10951,9 @@ struct g_free_thread_slots_vmv { using type = std::vector<ArmThread *>; static v
  * so the emulator reuses the number that has been free the longest, as the
  * kernel's wrap does. */
 #define GUEST_FREE_TID_MAX 256u
-struct g_free_tids_vmv { using type = uint8_t[GUEST_FREE_TID_MAX]; static void init(void *p) { new (p) type(); } };
-#define g_free_tids (vmv_get<g_free_tids_vmv, LUNA_VM_ARMX_BASE + 176>())
-[[maybe_unused]] static const int g_free_tids_vmv_made = ((void)vmv_get<g_free_tids_vmv, LUNA_VM_ARMX_BASE + 176>(), 0);   /* same moment the static would have been constructed */
-struct g_free_tid_head_vmv { using type = unsigned; static void init(void *p) { new (p) type(); } }; /* next to hand out */
-#define g_free_tid_head (vmv_get<g_free_tid_head_vmv, LUNA_VM_ARMX_BASE + 177>())
-[[maybe_unused]] static const int g_free_tid_head_vmv_made = ((void)vmv_get<g_free_tid_head_vmv, LUNA_VM_ARMX_BASE + 177>(), 0);   /* same moment the static would have been constructed */
-struct g_free_tid_count_vmv { using type = unsigned; static void init(void *p) { new (p) type(); } };
-#define g_free_tid_count (vmv_get<g_free_tid_count_vmv, LUNA_VM_ARMX_BASE + 178>())
-[[maybe_unused]] static const int g_free_tid_count_vmv_made = ((void)vmv_get<g_free_tid_count_vmv, LUNA_VM_ARMX_BASE + 178>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(176, g_free_tids, (), uint8_t[GUEST_FREE_TID_MAX]);
+VM_VAR(177, g_free_tid_head, (), unsigned);  /* next to hand out */
+VM_VAR(178, g_free_tid_count, (), unsigned);
 
 static void guest_tid_release(uint32_t id) {
   if (id < THREAD_TID_MAX) {
@@ -11475,12 +11006,8 @@ static void thread_index_forget(uint32_t id) {
  * call site) would race the moment both are in play, which is exactly the
  * situation fork() introduces.  0 means "none left" — every caller already
  * treats a live tid as nonzero. */
-struct g_jni_thread_generation_vmv { using type = std::atomic<uint64_t>[256]; static void init(void *p) { new (p) type(); } };
-#define g_jni_thread_generation (vmv_get<g_jni_thread_generation_vmv, LUNA_VM_ARMX_BASE + 179>())
-[[maybe_unused]] static const int g_jni_thread_generation_vmv_made = ((void)vmv_get<g_jni_thread_generation_vmv, LUNA_VM_ARMX_BASE + 179>(), 0);   /* same moment the static would have been constructed */
-struct g_next_jni_thread_generation_vmv { using type = std::atomic<uint64_t>; static void init(void *p) { new (p) type {1}; } };
-#define g_next_jni_thread_generation (vmv_get<g_next_jni_thread_generation_vmv, LUNA_VM_ARMX_BASE + 180>())
-[[maybe_unused]] static const int g_next_jni_thread_generation_vmv_made = ((void)vmv_get<g_next_jni_thread_generation_vmv, LUNA_VM_ARMX_BASE + 180>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(179, g_jni_thread_generation, (), std::atomic<uint64_t>[256]);
+VM_VAR(180, g_next_jni_thread_generation, {1}, std::atomic<uint64_t>);
 extern "C" uint64_t arm_exec_jni_thread_token(void) {
   if (g_current_tid >= 256u) return 0;
   return (g_jni_thread_generation[g_current_tid].load(std::memory_order_relaxed) << 8)
@@ -11563,36 +11090,24 @@ static void thread_retire(uint32_t id) {
  * Mutex/rwlock keep a fallback poll because their uncontended guest-side
  * unlock stubs do not enter an SVC; the direct hand-off normally wins, but
  * the poll is what observes an inline unlock that raced with parking. */
-struct g_ready_queue_vmv { using type = struct luna_run_queue; static void init(void *p) { new (p) type(); } };
-#define g_ready_queue (vmv_get<g_ready_queue_vmv, LUNA_VM_ARMX_BASE + 181>())
-[[maybe_unused]] static const int g_ready_queue_vmv_made = ((void)vmv_get<g_ready_queue_vmv, LUNA_VM_ARMX_BASE + 181>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(181, g_ready_queue, (), struct luna_run_queue);
 /* Newly-created threads also enter the ordinary ready queue.  This side queue
  * only lets an idle engine find a first slice promptly; g_in_ready makes the
  * two queue entries one logical runnable state. */
-struct g_start_queue_vmv { using type = std::deque<uint8_t>; static void init(void *p) { new (p) type(); } };
-#define g_start_queue (vmv_get<g_start_queue_vmv, LUNA_VM_ARMX_BASE + 182>())
-[[maybe_unused]] static const int g_start_queue_vmv_made = ((void)vmv_get<g_start_queue_vmv, LUNA_VM_ARMX_BASE + 182>(), 0);   /* same moment the static would have been constructed */
-struct g_starts_pending_vmv { using type = std::atomic<size_t>; static void init(void *p) { new (p) type {0}; } };
-#define g_starts_pending (vmv_get<g_starts_pending_vmv, LUNA_VM_ARMX_BASE + 183>())
-[[maybe_unused]] static const int g_starts_pending_vmv_made = ((void)vmv_get<g_starts_pending_vmv, LUNA_VM_ARMX_BASE + 183>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(182, g_start_queue, (), std::deque<uint8_t>);
+VM_VAR(183, g_starts_pending, {0}, std::atomic<size_t>);
 static inline void start_queue_publish(void)
 {
   g_starts_pending.store(g_start_queue.size(), std::memory_order_release);
 }
-struct g_wait_poll_vmv { using type = std::deque<uint8_t>; static void init(void *p) { new (p) type(); } };
-#define g_wait_poll (vmv_get<g_wait_poll_vmv, LUNA_VM_ARMX_BASE + 184>())
-[[maybe_unused]] static const int g_wait_poll_vmv_made = ((void)vmv_get<g_wait_poll_vmv, LUNA_VM_ARMX_BASE + 184>(), 0);   /* same moment the static would have been constructed */
-struct g_in_ready_vmv { using type = std::array<bool, 256>; static void init(void *p) { new (p) type {}; } };
-#define g_in_ready (vmv_get<g_in_ready_vmv, LUNA_VM_ARMX_BASE + 185>())
-[[maybe_unused]] static const int g_in_ready_vmv_made = ((void)vmv_get<g_in_ready_vmv, LUNA_VM_ARMX_BASE + 185>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(184, g_wait_poll, (), std::deque<uint8_t>);
+VM_VAR(185, g_in_ready, {}, std::array<bool, 256>);
 /* How many guest threads are runnable and waiting for an engine (g_in_ready
  * set), published where the guest can read it (SCHED_READY_VA, mapped with the
  * futex table).  sched_yield() in liblunaria_guest.so returns at once when it
  * reads 0 -- the kernel's answer when nothing else wants the CPU -- and traps
  * to give the engine up only when somebody is waiting.  ARM lock. */
-struct g_ready_word_vmv { using type = std::atomic<uint32_t> *; static void init(void *p) { new (p) type(nullptr); } };
-#define g_ready_word (vmv_get<g_ready_word_vmv, LUNA_VM_ARMX_BASE + 503>())
-[[maybe_unused]] static const int g_ready_word_vmv_made = ((void)vmv_get<g_ready_word_vmv, LUNA_VM_ARMX_BASE + 503>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(503, g_ready_word, (nullptr), std::atomic<uint32_t> *);
 static inline void ready_flag(uint32_t tid, bool on) {
   if (g_in_ready[tid] == on) return;
   g_in_ready[tid] = on;
@@ -11605,17 +11120,11 @@ static inline void ready_flag(uint32_t tid, bool on) {
  * "Queued and never picked" and "picked and given straight back" are separate
  * faults; the queue flags alone cannot tell them apart.  Reported by the
  * SIGUSR1 dump next to the thread's slice count. */
-struct g_ready_pops_vmv { using type = std::array<uint64_t, 256>; static void init(void *p) { new (p) type {}; } };
-#define g_ready_pops (vmv_get<g_ready_pops_vmv, LUNA_VM_ARMX_BASE + 186>())
-[[maybe_unused]] static const int g_ready_pops_vmv_made = ((void)vmv_get<g_ready_pops_vmv, LUNA_VM_ARMX_BASE + 186>(), 0);   /* same moment the static would have been constructed */
-struct g_in_wait_poll_vmv { using type = std::array<bool, 256>; static void init(void *p) { new (p) type {}; } };
-#define g_in_wait_poll (vmv_get<g_in_wait_poll_vmv, LUNA_VM_ARMX_BASE + 187>())
-[[maybe_unused]] static const int g_in_wait_poll_vmv_made = ((void)vmv_get<g_in_wait_poll_vmv, LUNA_VM_ARMX_BASE + 187>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(186, g_ready_pops, {}, std::array<uint64_t, 256>);
+VM_VAR(187, g_in_wait_poll, {}, std::array<bool, 256>);
 
 typedef struct luna_deadline_entry SleepHeapEntry;
-struct g_sleep_heap_vmv { using type = struct luna_deadline_heap; static void init(void *p) { new (p) type {}; } };
-#define g_sleep_heap (vmv_get<g_sleep_heap_vmv, LUNA_VM_ARMX_BASE + 188>())
-[[maybe_unused]] static const int g_sleep_heap_vmv_made = ((void)vmv_get<g_sleep_heap_vmv, LUNA_VM_ARMX_BASE + 188>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(188, g_sleep_heap, {}, struct luna_deadline_heap);
 
 static inline bool thread_has_sync_wait(const ArmThread &t)
 {
@@ -11696,26 +11205,16 @@ static void thread_mark_blocked(uint32_t tid)
  * the next scheduling pass or a free engine pays that wait on every hop of a
  * producer/consumer chain, which is how a frame made of a dozen hops can take
  * a hundred milliseconds with every CPU idle. */
-struct g_ready_since_ns_vmv { using type = std::atomic<uint64_t>[256]; static void init(void *p) { new (p) type(); } };
-#define g_ready_since_ns (vmv_get<g_ready_since_ns_vmv, LUNA_VM_ARMX_BASE + 189>())
-[[maybe_unused]] static const int g_ready_since_ns_vmv_made = ((void)vmv_get<g_ready_since_ns_vmv, LUNA_VM_ARMX_BASE + 189>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(189, g_ready_since_ns, (), std::atomic<uint64_t>[256]);
 /* The guest thread that last posted a semaphore the GL-owning "UnityGfxDeviceW"
  * thread was parked on: the one that drives the frame. */
-struct g_frame_poster_tid_vmv { using type = std::atomic<uint32_t>; static void init(void *p) { new (p) type {0}; } };
-#define g_frame_poster_tid (vmv_get<g_frame_poster_tid_vmv, LUNA_VM_ARMX_BASE + 190>())
-[[maybe_unused]] static const int g_frame_poster_tid_vmv_made = ((void)vmv_get<g_frame_poster_tid_vmv, LUNA_VM_ARMX_BASE + 190>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(190, g_frame_poster_tid, {0}, std::atomic<uint32_t>);
 
 struct WakeLatency { uint64_t n = 0, sum_ns = 0, max_ns = 0; uint64_t bucket[5] = {0,0,0,0,0}; };
-struct g_wake_lat_all_vmv { using type = WakeLatency; static void init(void *p) { new (p) type(); } };
-#define g_wake_lat_all (vmv_get<g_wake_lat_all_vmv, LUNA_VM_ARMX_BASE + 191>())
-[[maybe_unused]] static const int g_wake_lat_all_vmv_made = ((void)vmv_get<g_wake_lat_all_vmv, LUNA_VM_ARMX_BASE + 191>(), 0);   /* same moment the static would have been constructed */
-struct g_wake_lat_by_name_vmv { using type = std::map<std::string, WakeLatency>; static void init(void *p) { new (p) type(); } };
-#define g_wake_lat_by_name (vmv_get<g_wake_lat_by_name_vmv, LUNA_VM_ARMX_BASE + 192>())
-[[maybe_unused]] static const int g_wake_lat_by_name_vmv_made = ((void)vmv_get<g_wake_lat_by_name_vmv, LUNA_VM_ARMX_BASE + 192>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(191, g_wake_lat_all, (), WakeLatency);
+VM_VAR(192, g_wake_lat_by_name, (), std::map<std::string, WakeLatency>);
 /* One lock for both tables: the engines record while the slice window reads and clears them. */
-struct g_wake_lat_mx_vmv { using type = std::mutex; static void init(void *p) { new (p) type(); } };
-#define g_wake_lat_mx (vmv_get<g_wake_lat_mx_vmv, LUNA_VM_ARMX_BASE + 193>())
-[[maybe_unused]] static const int g_wake_lat_mx_vmv_made = ((void)vmv_get<g_wake_lat_mx_vmv, LUNA_VM_ARMX_BASE + 193>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(193, g_wake_lat_mx, (), std::mutex);
 static const char *thread_name_of(uint32_t tid);
 static void wake_latency_note(uint32_t tid, uint64_t ns) {
   std::lock_guard<std::mutex> lock(g_wake_lat_mx);
@@ -11847,9 +11346,7 @@ static void wake_latency_report_and_reset() {
  * from the SVC entry point, which runs before the execution lock is taken, so
  * a resize here would be a heap-level data race against every reader. */
 enum { GL_TID_BITS = 4096 };
-struct g_gl_tids_vmv { using type = std::atomic<uint64_t>[GL_TID_BITS / 64]; static void init(void *p) { new (p) type(); } };
-#define g_gl_tids (vmv_get<g_gl_tids_vmv, LUNA_VM_ARMX_BASE + 433>())
-[[maybe_unused]] static const int g_gl_tids_vmv_made = ((void)vmv_get<g_gl_tids_vmv, LUNA_VM_ARMX_BASE + 433>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(433, g_gl_tids, (), std::atomic<uint64_t>[GL_TID_BITS / 64]);
 static inline bool gl_tid_marked(uint32_t tid) {
   if (tid >= GL_TID_BITS) return false;
   return (g_gl_tids[tid / 64].load(std::memory_order_relaxed) >>
@@ -12326,16 +11823,10 @@ static int a64_pending_signal(const ArmThread &t) {
  * host's fork() has its own copy of everything, as on a device: only the forking thread
  * survives, which is what POSIX says too.  The child is a Lunaria process whose pid is the
  * host pid and whose parent is the guest pid of the process that forked. */
-struct g_host_fork_child_vmv { using type = bool; static void init(void *p) { new (p) type(false); } };
-#define g_host_fork_child (vmv_get<g_host_fork_child_vmv, LUNA_VM_ARMX_BASE + 194>())
-[[maybe_unused]] static const int g_host_fork_child_vmv_made = ((void)vmv_get<g_host_fork_child_vmv, LUNA_VM_ARMX_BASE + 194>(), 0);   /* same moment the static would have been constructed */
-struct g_host_parent_pid_vmv { using type = pid_t; static void init(void *p) { new (p) type(0); } }; /* child side: the host pid of the parent */
-#define g_host_parent_pid (vmv_get<g_host_parent_pid_vmv, LUNA_VM_ARMX_BASE + 195>())
-[[maybe_unused]] static const int g_host_parent_pid_vmv_made = ((void)vmv_get<g_host_parent_pid_vmv, LUNA_VM_ARMX_BASE + 195>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(194, g_host_fork_child, (false), bool);
+VM_VAR(195, g_host_parent_pid, (0), pid_t);  /* child side: the host pid of the parent */
 struct HostChild { uint32_t pid; bool reaped; };
-struct g_host_children_vmv { using type = std::vector<HostChild>; static void init(void *p) { new (p) type(); } }; /* parent side: guest pid == host pid */
-#define g_host_children (vmv_get<g_host_children_vmv, LUNA_VM_ARMX_BASE + 196>())
-[[maybe_unused]] static const int g_host_children_vmv_made = ((void)vmv_get<g_host_children_vmv, LUNA_VM_ARMX_BASE + 196>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(196, g_host_children, (), std::vector<HostChild>);  /* parent side: guest pid == host pid */
 static bool guest_host_child_live(uint32_t pid) {
   for (const auto &c : g_host_children)
     if (!c.reaped && c.pid == pid) return true;
@@ -12619,9 +12110,7 @@ static bool a64_rt_sigreturn(ArmExecCtx &ctx, uint32_t tid) {
 /* A32 signals use the interrupted thread's stack and TLS, just like A64.
  * Calling a suspend handler synchronously on the sender's stack deadlocks a
  * stop-the-world collector before it can send the matching resume signal. */
-struct g_main_signal32_vmv { using type = ArmThread; static void init(void *p) { new (p) type(); } };
-#define g_main_signal32 (vmv_get<g_main_signal32_vmv, LUNA_VM_ARMX_BASE + 197>())
-[[maybe_unused]] static const int g_main_signal32_vmv_made = ((void)vmv_get<g_main_signal32_vmv, LUNA_VM_ARMX_BASE + 197>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(197, g_main_signal32, (), ArmThread);
 static constexpr uint32_t A32_UC_REGS = 32, A32_UC_CPSR = 96;
 static constexpr uint32_t A32_UC_MASK = 104, A32_UC_VFP = 232;
 static bool guest_memory_access(struct ArmExecCtx *ctx, GuestVA va, size_t size,
@@ -12768,9 +12257,7 @@ struct CondStat {
    * it is a wakeup this side dropped.  Counting it is what separates
    * "nobody signalled" from "we lost it". */
 };
-struct g_cond_stat_vmv { using type = CondStat[COND_STAT_SLOTS]; static void init(void *p) { new (p) type(); } };
-#define g_cond_stat (vmv_get<g_cond_stat_vmv, LUNA_VM_ARMX_BASE + 198>())
-[[maybe_unused]] static const int g_cond_stat_vmv_made = ((void)vmv_get<g_cond_stat_vmv, LUNA_VM_ARMX_BASE + 198>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(198, g_cond_stat, (), CondStat[COND_STAT_SLOTS]);
 
 static CondStat *cond_stat(GuestVA cond)
 {
@@ -12817,15 +12304,9 @@ static uint64_t cond_stat_signals(GuestVA cond)
 /* Main-thread (and other host) waits between scheduler passes.  Without this,
  * a join/cond_wait loop that finds every guest thread blocked spins at full
  * CPU calling schedule_threads() that completes in nanoseconds. */
-struct g_sched_wait_mx_vmv { using type = std::mutex; static void init(void *p) { new (p) type(); } };
-#define g_sched_wait_mx (vmv_get<g_sched_wait_mx_vmv, LUNA_VM_ARMX_BASE + 199>())
-[[maybe_unused]] static const int g_sched_wait_mx_vmv_made = ((void)vmv_get<g_sched_wait_mx_vmv, LUNA_VM_ARMX_BASE + 199>(), 0);   /* same moment the static would have been constructed */
-struct g_sched_wait_cv_vmv { using type = std::condition_variable; static void init(void *p) { new (p) type(); } };
-#define g_sched_wait_cv (vmv_get<g_sched_wait_cv_vmv, LUNA_VM_ARMX_BASE + 200>())
-[[maybe_unused]] static const int g_sched_wait_cv_vmv_made = ((void)vmv_get<g_sched_wait_cv_vmv, LUNA_VM_ARMX_BASE + 200>(), 0);   /* same moment the static would have been constructed */
-struct g_sched_pass_gen_vmv { using type = std::atomic<uint64_t>; static void init(void *p) { new (p) type {0}; } };
-#define g_sched_pass_gen (vmv_get<g_sched_pass_gen_vmv, LUNA_VM_ARMX_BASE + 201>())
-[[maybe_unused]] static const int g_sched_pass_gen_vmv_made = ((void)vmv_get<g_sched_pass_gen_vmv, LUNA_VM_ARMX_BASE + 201>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(199, g_sched_wait_mx, (), std::mutex);
+VM_VAR(200, g_sched_wait_cv, (), std::condition_variable);
+VM_VAR(201, g_sched_pass_gen, {0}, std::atomic<uint64_t>);
 
 static void sched_pass_notify(void)
 {
@@ -12842,9 +12323,7 @@ static void sched_pass_notify(void)
  * not remember FUTEX_WAKE for a future FUTEX_WAIT; the token merely bridges
  * the emulator's main-thread wait, which pumps the cooperative scheduler from
  * inside the SVC instead of owning an ArmThread slot. */
-struct g_futex_wake_tokens_vmv { using type = std::map<GuestVA, uint32_t>; static void init(void *p) { new (p) type(); } };
-#define g_futex_wake_tokens (vmv_get<g_futex_wake_tokens_vmv, LUNA_VM_ARMX_BASE + 202>())
-[[maybe_unused]] static const int g_futex_wake_tokens_vmv_made = ((void)vmv_get<g_futex_wake_tokens_vmv, LUNA_VM_ARMX_BASE + 202>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(202, g_futex_wake_tokens, (), std::map<GuestVA, uint32_t>);
 // LUNARIA_TRACE_FUTEX_ADDR=hexaddr: full WAIT/WAKE/park/unpark trace for one
 // futex word (uaddr-filtered so it stays quiet).
 static bool ftrace_addr(GuestVA uaddr) {
@@ -12881,12 +12360,8 @@ struct MutexHistoryEvent {
   uint32_t tid, lr, before, after;
   char op;
 };
-struct g_mutex_history_vmv { using type = std::array<MutexHistoryEvent, 4096>; static void init(void *p) { new (p) type {}; } };
-#define g_mutex_history (vmv_get<g_mutex_history_vmv, LUNA_VM_ARMX_BASE + 203>())
-[[maybe_unused]] static const int g_mutex_history_vmv_made = ((void)vmv_get<g_mutex_history_vmv, LUNA_VM_ARMX_BASE + 203>(), 0);   /* same moment the static would have been constructed */
-struct g_mutex_history_pos_vmv { using type = uint32_t; static void init(void *p) { new (p) type(); } };
-#define g_mutex_history_pos (vmv_get<g_mutex_history_pos_vmv, LUNA_VM_ARMX_BASE + 204>())
-[[maybe_unused]] static const int g_mutex_history_pos_vmv_made = ((void)vmv_get<g_mutex_history_pos_vmv, LUNA_VM_ARMX_BASE + 204>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(203, g_mutex_history, {}, std::array<MutexHistoryEvent, 4096>);
+VM_VAR(204, g_mutex_history_pos, (), uint32_t);
 static void mutex_history(char op, GuestVA mva, uint32_t before, uint32_t after,
                           uint32_t lr)
 {
@@ -12908,9 +12383,7 @@ static void mutex_history_dump(GuestVA mva)
             e.op, e.tid, e.lr, e.before, e.after);
   }
 }
-struct g_futex_wait_addrs_vmv { using type = std::map<GuestVA, uint32_t>; static void init(void *p) { new (p) type(); } }; /* uaddr -> count of waiting threads */
-#define g_futex_wait_addrs (vmv_get<g_futex_wait_addrs_vmv, LUNA_VM_ARMX_BASE + 205>())
-[[maybe_unused]] static const int g_futex_wait_addrs_vmv_made = ((void)vmv_get<g_futex_wait_addrs_vmv, LUNA_VM_ARMX_BASE + 205>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(205, g_futex_wait_addrs, (), std::map<GuestVA, uint32_t>);  /* uaddr -> count of waiting threads */
 
 /* A guest-readable summary of g_futex_wait_addrs: one counter per 4096th of the
  * address space, so the guest's own FUTEX_WAKE callers (the pthread and heap
@@ -12927,9 +12400,7 @@ struct g_futex_wait_addrs_vmv { using type = std::map<GuestVA, uint32_t>; static
  * either has not compared yet (and will see the new word) or is gone. */
 static constexpr uint32_t FUTEX_TAB_VA = 0x0E310000u;
 static constexpr uint32_t FUTEX_TAB_N  = 4096u;
-struct g_fwa_tab_vmv { using type = std::atomic<uint32_t> *; static void init(void *p) { new (p) type(nullptr); } };
-#define g_fwa_tab (vmv_get<g_fwa_tab_vmv, LUNA_VM_ARMX_BASE + 206>())
-[[maybe_unused]] static const int g_fwa_tab_vmv_made = ((void)vmv_get<g_fwa_tab_vmv, LUNA_VM_ARMX_BASE + 206>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(206, g_fwa_tab, (nullptr), std::atomic<uint32_t> *);
 static inline std::atomic<uint32_t> *fwa_slot(GuestVA a) {
   return g_fwa_tab ? &g_fwa_tab[(a >> 2) & (FUTEX_TAB_N - 1u)] : nullptr;
 }
@@ -12954,12 +12425,8 @@ static inline void futex_wait_addr_add(GuestVA a, uint32_t n = 1u) {
   g_futex_wait_addrs[a] += n;
   fwa_inc(a, n);
 }
-struct g_futex_waiters_vmv { using type = std::map<GuestVA, std::vector<uint8_t>>; static void init(void *p) { new (p) type(); } };
-#define g_futex_waiters (vmv_get<g_futex_waiters_vmv, LUNA_VM_ARMX_BASE + 207>())
-[[maybe_unused]] static const int g_futex_waiters_vmv_made = ((void)vmv_get<g_futex_waiters_vmv, LUNA_VM_ARMX_BASE + 207>(), 0);   /* same moment the static would have been constructed */
-struct g_sem_waiters_vmv { using type = std::map<GuestVA, std::vector<uint8_t>>; static void init(void *p) { new (p) type(); } };
-#define g_sem_waiters (vmv_get<g_sem_waiters_vmv, LUNA_VM_ARMX_BASE + 208>())
-[[maybe_unused]] static const int g_sem_waiters_vmv_made = ((void)vmv_get<g_sem_waiters_vmv, LUNA_VM_ARMX_BASE + 208>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(207, g_futex_waiters, (), std::map<GuestVA, std::vector<uint8_t>>);
+VM_VAR(208, g_sem_waiters, (), std::map<GuestVA, std::vector<uint8_t>>);
 
 static void futex_wait_addr_remove(GuestVA uaddr, uint32_t count = 1u)
 {
@@ -13138,9 +12605,7 @@ static void sem_waiter_remove_tid(uint32_t tid)
   }
 }
 
-struct g_fd_next_deadline_ms_vmv { using type = std::atomic<int64_t>; static void init(void *p) { new (p) type {INT64_MAX}; } };
-#define g_fd_next_deadline_ms (vmv_get<g_fd_next_deadline_ms_vmv, LUNA_VM_ARMX_BASE + 209>())
-[[maybe_unused]] static const int g_fd_next_deadline_ms_vmv_made = ((void)vmv_get<g_fd_next_deadline_ms_vmv, LUNA_VM_ARMX_BASE + 209>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(209, g_fd_next_deadline_ms, {INT64_MAX}, std::atomic<int64_t>);
 
 static uint32_t futex_wake_parked(GuestVA uaddr, uint32_t max_wake)
 {
@@ -13421,19 +12886,11 @@ struct SvcTraceEnt {
   uint32_t svc, lr, r0, tid, raw;
   uint64_t ns;
 };
-struct g_svc_ring_vmv { using type = SvcTraceEnt[1024]; static void init(void *p) { new (p) type(); } };
-#define g_svc_ring (vmv_get<g_svc_ring_vmv, LUNA_VM_ARMX_BASE + 210>())
-[[maybe_unused]] static const int g_svc_ring_vmv_made = ((void)vmv_get<g_svc_ring_vmv, LUNA_VM_ARMX_BASE + 210>(), 0);   /* same moment the static would have been constructed */
-struct g_svc_ring_pos_vmv { using type = uint32_t; static void init(void *p) { new (p) type(0); } };
-#define g_svc_ring_pos (vmv_get<g_svc_ring_pos_vmv, LUNA_VM_ARMX_BASE + 211>())
-[[maybe_unused]] static const int g_svc_ring_pos_vmv_made = ((void)vmv_get<g_svc_ring_pos_vmv, LUNA_VM_ARMX_BASE + 211>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(210, g_svc_ring, (), SvcTraceEnt[1024]);
+VM_VAR(211, g_svc_ring_pos, (0), uint32_t);
 // Dedicated main-thread (tid=0) ring so worker SVC calls don't overwrite it
-struct g_svc_ring_main_vmv { using type = SvcTraceEnt[256]; static void init(void *p) { new (p) type(); } };
-#define g_svc_ring_main (vmv_get<g_svc_ring_main_vmv, LUNA_VM_ARMX_BASE + 212>())
-[[maybe_unused]] static const int g_svc_ring_main_vmv_made = ((void)vmv_get<g_svc_ring_main_vmv, LUNA_VM_ARMX_BASE + 212>(), 0);   /* same moment the static would have been constructed */
-struct g_svc_ring_main_pos_vmv { using type = uint32_t; static void init(void *p) { new (p) type(0); } };
-#define g_svc_ring_main_pos (vmv_get<g_svc_ring_main_pos_vmv, LUNA_VM_ARMX_BASE + 213>())
-[[maybe_unused]] static const int g_svc_ring_main_pos_vmv_made = ((void)vmv_get<g_svc_ring_main_pos_vmv, LUNA_VM_ARMX_BASE + 213>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(212, g_svc_ring_main, (), SvcTraceEnt[256]);
+VM_VAR(213, g_svc_ring_main_pos, (0), uint32_t);
 /* And a short ring per guest thread.  The shared ring above holds 1024 entries
  * across every thread, which at this title's rate is a few milliseconds: by
  * the time a thread reaches abort() the calls that led it there have been
@@ -13442,19 +12899,13 @@ struct g_svc_ring_main_pos_vmv { using type = uint32_t; static void init(void *p
 /* Security/integrity workers often perform hundreds of allocator calls while
  * assembling one report.  Keep enough history that the syscall which caused
  * the report is not overwritten by that formatting work. */
-struct g_svc_ring_by_tid_vmv { using type = struct svc_history[THREAD_TID_MAX]; static void init(void *p) { new (p) type(); } };
-#define g_svc_ring_by_tid (vmv_get<g_svc_ring_by_tid_vmv, LUNA_VM_ARMX_BASE + 214>())
-[[maybe_unused]] static const int g_svc_ring_by_tid_vmv_made = ((void)vmv_get<g_svc_ring_by_tid_vmv, LUNA_VM_ARMX_BASE + 214>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(214, g_svc_ring_by_tid, (), struct svc_history[THREAD_TID_MAX]);
 /* Per-SVC call counts.  A slow guest is usually a guest that leaves the JIT too
  * often, and the ring only shows the last 1024 calls — the histogram says which
  * entry points are actually worth turning into guest-side code. */
-struct g_svc_total_vmv { using type = std::atomic<uint64_t>; static void init(void *p) { new (p) type {0}; } };
-#define g_svc_total (vmv_get<g_svc_total_vmv, LUNA_VM_ARMX_BASE + 215>())
-[[maybe_unused]] static const int g_svc_total_vmv_made = ((void)vmv_get<g_svc_total_vmv, LUNA_VM_ARMX_BASE + 215>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(215, g_svc_total, {0}, std::atomic<uint64_t>);
 // Guest instructions retired, so throughput can be compared run to run.
-struct g_guest_ticks_vmv { using type = uint64_t; static void init(void *p) { new (p) type(0); } };
-#define g_guest_ticks (vmv_get<g_guest_ticks_vmv, LUNA_VM_ARMX_BASE + 216>())
-[[maybe_unused]] static const int g_guest_ticks_vmv_made = ((void)vmv_get<g_guest_ticks_vmv, LUNA_VM_ARMX_BASE + 216>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(216, g_guest_ticks, (0), uint64_t);
 enum { TICKS_TID_MAX = 256 };
 static void pc_histo_report(void);
 static void a64_dump_stack_returns(uint32_t tid, uint64_t sp);
@@ -13555,9 +13006,7 @@ static double emu_uptime_s(void) {
  * is how much of the run they actually cost, and the two orders differ — a
  * handler that opens a file is worth thousands of pthread_getspecific. */
 static constexpr uint32_t SVC_TIME_MAX = 4096u;
-struct g_svc_ns_by_no_vmv { using type = std::atomic<uint64_t>[SVC_TIME_MAX]; static void init(void *p) { new (p) type(); } };
-#define g_svc_ns_by_no (vmv_get<g_svc_ns_by_no_vmv, LUNA_VM_ARMX_BASE + 217>())
-[[maybe_unused]] static const int g_svc_ns_by_no_vmv_made = ((void)vmv_get<g_svc_ns_by_no_vmv, LUNA_VM_ARMX_BASE + 217>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(217, g_svc_ns_by_no, (), std::atomic<uint64_t>[SVC_TIME_MAX]);
 /* Calls per SVC number, always counted.  One relaxed increment into a flat
  * array keeps the count independent of the execution lock and does not change
  * the thing being measured. */
@@ -13593,9 +13042,7 @@ static void svc_time_interval_dump(void) {
  * the JIT are svc 0, which as one bucket says nothing: a raw nanosleep, a raw
  * openat and a raw futex are three different problems. */
 static constexpr uint32_t RAW_NR_MAX = 512u;
-struct g_raw_calls_by_nr_vmv { using type = std::atomic<uint64_t>[RAW_NR_MAX]; static void init(void *p) { new (p) type(); } };
-#define g_raw_calls_by_nr (vmv_get<g_raw_calls_by_nr_vmv, LUNA_VM_ARMX_BASE + 218>())
-[[maybe_unused]] static const int g_raw_calls_by_nr_vmv_made = ((void)vmv_get<g_raw_calls_by_nr_vmv, LUNA_VM_ARMX_BASE + 218>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(218, g_raw_calls_by_nr, (), std::atomic<uint64_t>[RAW_NR_MAX]);
 
 /* LUNARIA_SLICE_DETAIL=1: split the slice preamble into its parts — taking the
  * engine, writing the thread's registers and vector file into it, and pointing
@@ -13818,14 +13265,10 @@ static void svc_ring_dump(void) {
  * of the hottest SVCs there is: every failed or interrupted libc call in
  * every guest thread goes through it. A slot per thread, published once,
  * needs no lock to read at all. */
-struct g_errno_va_vmv { using type = std::atomic<uint32_t>[THREAD_TID_MAX]; static void init(void *p) { new (p) type(); } };
-#define g_errno_va (vmv_get<g_errno_va_vmv, LUNA_VM_ARMX_BASE + 219>())
-[[maybe_unused]] static const int g_errno_va_vmv_made = ((void)vmv_get<g_errno_va_vmv, LUNA_VM_ARMX_BASE + 219>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(219, g_errno_va, (), std::atomic<uint32_t>[THREAD_TID_MAX]);
 /* Bionic supplies separate basename/dirname buffers for each guest thread.
  * Host TLS is unsuitable: the scheduler can run many guests on one worker. */
-struct g_libgen_va_vmv { using type = std::atomic<GuestVA>[THREAD_TID_MAX][2]; static void init(void *p) { new (p) type(); } };
-#define g_libgen_va (vmv_get<g_libgen_va_vmv, LUNA_VM_ARMX_BASE + 220>())
-[[maybe_unused]] static const int g_libgen_va_vmv_made = ((void)vmv_get<g_libgen_va_vmv, LUNA_VM_ARMX_BASE + 220>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(220, g_libgen_va, (), std::atomic<GuestVA>[THREAD_TID_MAX][2]);
 // return guest errno address for current thread (lazy alloc)
 static uint32_t errno_va(ArmExecCtx &ctx, uint32_t tid) {
   if (tid >= THREAD_TID_MAX) return 0;
@@ -13862,9 +13305,7 @@ static uint32_t errno_va_existing(uint32_t tid) {
  * stub, every guest that read h_errno after a failed lookup would
  * dereference NULL). Same shape as errno: one lazily allocated cell per
  * thread. */
-struct g_h_errno_va_vmv { using type = std::atomic<uint32_t>[THREAD_TID_MAX]; static void init(void *p) { new (p) type(); } };
-#define g_h_errno_va (vmv_get<g_h_errno_va_vmv, LUNA_VM_ARMX_BASE + 221>())
-[[maybe_unused]] static const int g_h_errno_va_vmv_made = ((void)vmv_get<g_h_errno_va_vmv, LUNA_VM_ARMX_BASE + 221>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(221, g_h_errno_va, (), std::atomic<uint32_t>[THREAD_TID_MAX]);
 static uint32_t h_errno_va(ArmExecCtx &ctx, uint32_t tid) {
   if (tid >= THREAD_TID_MAX) return 0;
   uint32_t va = g_h_errno_va[tid].load(std::memory_order_acquire);
@@ -13930,9 +13371,7 @@ static uint32_t guest_errno_view(ArmExecCtx &ctx, uint32_t *ptr_out)
 /* sched_setaffinity remembers what it was told, per guest thread, so
  * sched_getaffinity reports it back.  Written and read only from a thread's
  * own SVC, which is the thread itself — no other thread's entry is touched. */
-struct g_sched_affinity_vmv { using type = std::map<uint32_t, uint32_t>; static void init(void *p) { new (p) type(); } };
-#define g_sched_affinity (vmv_get<g_sched_affinity_vmv, LUNA_VM_ARMX_BASE + 222>())
-[[maybe_unused]] static const int g_sched_affinity_vmv_made = ((void)vmv_get<g_sched_affinity_vmv, LUNA_VM_ARMX_BASE + 222>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(222, g_sched_affinity, (), std::map<uint32_t, uint32_t>);
 
 /* setrlimit remembers what it was told, so getrlimit does not contradict it.
  * RLIMIT_NLIMITS on Linux is 16; the table is indexed by the guest's own
@@ -13942,18 +13381,14 @@ struct GuestRlimit {
   uint64_t cur = 0, max = 0;
   bool set = false;
 };
-struct g_guest_rlimit_vmv { using type = GuestRlimit[GUEST_RLIM_MAX]; static void init(void *p) { new (p) type(); } };
-#define g_guest_rlimit (vmv_get<g_guest_rlimit_vmv, LUNA_VM_ARMX_BASE + 223>())
-[[maybe_unused]] static const int g_guest_rlimit_vmv_made = ((void)vmv_get<g_guest_rlimit_vmv, LUNA_VM_ARMX_BASE + 223>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(223, g_guest_rlimit, (), GuestRlimit[GUEST_RLIM_MAX]);
 
 /* __cxa_atexit / atexit registrations, run in reverse on __cxa_finalize. */
 struct GuestAtexit {
   GuestVA fn = 0, arg = 0, dso = 0;
   bool plain = false;
 };
-struct g_guest_atexit_vmv { using type = std::vector<GuestAtexit>; static void init(void *p) { new (p) type(); } };
-#define g_guest_atexit (vmv_get<g_guest_atexit_vmv, LUNA_VM_ARMX_BASE + 224>())
-[[maybe_unused]] static const int g_guest_atexit_vmv_made = ((void)vmv_get<g_guest_atexit_vmv, LUNA_VM_ARMX_BASE + 224>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(224, g_guest_atexit, (), std::vector<GuestAtexit>);
 
 /* pthread_atfork registrations are rare, but SVCs may arrive from parallel
  * guest engines.  A fixed set of independently published slots avoids a
@@ -13962,9 +13397,7 @@ struct GuestAtforkSlot {
   std::atomic<uint8_t> state{0}; /* 0 free, 1 being written, 2 published */
   GuestVA prepare = 0, parent = 0, child = 0;
 };
-struct g_guest_atfork_vmv { using type = std::array<GuestAtforkSlot, GUEST_ATFORK_MAX>; static void init(void *p) { new (p) type(); } };
-#define g_guest_atfork (vmv_get<g_guest_atfork_vmv, LUNA_VM_ARMX_BASE + 225>())
-[[maybe_unused]] static const int g_guest_atfork_vmv_made = ((void)vmv_get<g_guest_atfork_vmv, LUNA_VM_ARMX_BASE + 225>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(225, g_guest_atfork, (), std::array<GuestAtforkSlot, GUEST_ATFORK_MAX>);
 
 /* Child exit records outlive the scheduler slots that execute them. */
 struct GuestForkChild {
@@ -13974,12 +13407,8 @@ struct GuestForkChild {
   int32_t status = 0;
   bool exited = false;
 };
-struct g_fork_children_vmv { using type = std::array<GuestForkChild, 64>; static void init(void *p) { new (p) type(); } };
-#define g_fork_children (vmv_get<g_fork_children_vmv, LUNA_VM_ARMX_BASE + 226>())
-[[maybe_unused]] static const int g_fork_children_vmv_made = ((void)vmv_get<g_fork_children_vmv, LUNA_VM_ARMX_BASE + 226>(), 0);   /* same moment the static would have been constructed */
-struct g_fork_children_mu_vmv { using type = std::mutex; static void init(void *p) { new (p) type(); } };
-#define g_fork_children_mu (vmv_get<g_fork_children_mu_vmv, LUNA_VM_ARMX_BASE + 227>())
-[[maybe_unused]] static const int g_fork_children_mu_vmv_made = ((void)vmv_get<g_fork_children_mu_vmv, LUNA_VM_ARMX_BASE + 227>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(226, g_fork_children, (), std::array<GuestForkChild, 64>);
+VM_VAR(227, g_fork_children_mu, (), std::mutex);
 
 static void fork_child_add(uint32_t parent_pid, uint32_t parent_tid,
                            uint32_t child_tid)
@@ -14041,9 +13470,7 @@ static void fork_child_mark_exited(uint32_t tid, int32_t status)
 
 /* The owning engine may still be completing its final slice when a
  * nonblocking wait consumes the status. Retire only after it releases it. */
-struct g_join_reap_pending_vmv { using type = std::vector<uint32_t>; static void init(void *p) { new (p) type(); } };
-#define g_join_reap_pending (vmv_get<g_join_reap_pending_vmv, LUNA_VM_ARMX_BASE + 228>())
-[[maybe_unused]] static const int g_join_reap_pending_vmv_made = ((void)vmv_get<g_join_reap_pending_vmv, LUNA_VM_ARMX_BASE + 228>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(228, g_join_reap_pending, (), std::vector<uint32_t>);
 
 static bool fork_child_reap(uint32_t tid, int32_t &status)
 {
@@ -14068,17 +13495,11 @@ static bool fork_child_reap(uint32_t tid, int32_t &status)
  * the run would lose its log from that point on.  Record the child's changes
  * instead: nothing but the child can observe them until its image is replaced,
  * and execve() below is where they are applied. */
-struct g_child_fd_lock_vmv { using type = std::mutex; static void init(void *p) { new (p) type(); } };
-#define g_child_fd_lock (vmv_get<g_child_fd_lock_vmv, LUNA_VM_ARMX_BASE + 229>())
-[[maybe_unused]] static const int g_child_fd_lock_vmv_made = ((void)vmv_get<g_child_fd_lock_vmv, LUNA_VM_ARMX_BASE + 229>(), 0);   /* same moment the static would have been constructed */
-struct g_child_fds_vmv { using type = std::map<uint32_t, std::map<int, int>>; static void init(void *p) { new (p) type(); } };
-#define g_child_fds (vmv_get<g_child_fds_vmv, LUNA_VM_ARMX_BASE + 230>())
-[[maybe_unused]] static const int g_child_fds_vmv_made = ((void)vmv_get<g_child_fds_vmv, LUNA_VM_ARMX_BASE + 230>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(229, g_child_fd_lock, (), std::mutex);
+VM_VAR(230, g_child_fds, (), std::map<uint32_t, std::map<int, int>>);
 /* Almost every process never forks, and read/write are hot.  One relaxed load
  * says whether the map can possibly have anything in it. */
-struct g_child_fd_maps_vmv { using type = std::atomic<uint32_t>; static void init(void *p) { new (p) type {0}; } };
-#define g_child_fd_maps (vmv_get<g_child_fd_maps_vmv, LUNA_VM_ARMX_BASE + 231>())
-[[maybe_unused]] static const int g_child_fd_maps_vmv_made = ((void)vmv_get<g_child_fd_maps_vmv, LUNA_VM_ARMX_BASE + 231>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(231, g_child_fd_maps, {0}, std::atomic<uint32_t>);
 
 static void child_fd_set(uint32_t tid, int newfd, int oldfd)
 {
@@ -14119,12 +13540,8 @@ struct GuestThreadAtexitSlot {
   uint64_t order = 0;
   GuestVA fn = 0, arg = 0, dso = 0;
 };
-struct g_guest_thread_atexit_vmv { using type = std::array<GuestThreadAtexitSlot, 512>; static void init(void *p) { new (p) type(); } };
-#define g_guest_thread_atexit (vmv_get<g_guest_thread_atexit_vmv, LUNA_VM_ARMX_BASE + 232>())
-[[maybe_unused]] static const int g_guest_thread_atexit_vmv_made = ((void)vmv_get<g_guest_thread_atexit_vmv, LUNA_VM_ARMX_BASE + 232>(), 0);   /* same moment the static would have been constructed */
-struct g_guest_thread_atexit_order_vmv { using type = std::atomic<uint64_t>; static void init(void *p) { new (p) type {0}; } };
-#define g_guest_thread_atexit_order (vmv_get<g_guest_thread_atexit_order_vmv, LUNA_VM_ARMX_BASE + 233>())
-[[maybe_unused]] static const int g_guest_thread_atexit_order_vmv_made = ((void)vmv_get<g_guest_thread_atexit_order_vmv, LUNA_VM_ARMX_BASE + 233>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(232, g_guest_thread_atexit, (), std::array<GuestThreadAtexitSlot, 512>);
+VM_VAR(233, g_guest_thread_atexit_order, {0}, std::atomic<uint64_t>);
 
 /* ANativeActivity_setWindowFormat's request, reported back by
  * ANativeWindow_getFormat.  The host surface is RGBA8888 either way. */
@@ -14232,9 +13649,7 @@ struct StdioLock {
   uint32_t owner_tid = 0;
   uint32_t count = 0;
 };
-struct g_stdio_locks_vmv { using type = std::map<GuestVA, StdioLock>; static void init(void *p) { new (p) type(); } };
-#define g_stdio_locks (vmv_get<g_stdio_locks_vmv, LUNA_VM_ARMX_BASE + 234>())
-[[maybe_unused]] static const int g_stdio_locks_vmv_made = ((void)vmv_get<g_stdio_locks_vmv, LUNA_VM_ARMX_BASE + 234>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(234, g_stdio_locks, (), std::map<GuestVA, StdioLock>);
 
 static void arm_set_errno(ArmExecCtx &ctx, int host_e) {
   if (uint32_t va = errno_va(ctx, g_current_tid))
@@ -14321,12 +13736,8 @@ struct GuestSysProp {
   uint32_t    serial = 1;
 };
 static std::vector<GuestSysProp> g_sysprops;
-struct g_sysprop_handle_by_name_vmv { using type = std::unordered_map<std::string, GuestVA>; static void init(void *p) { new (p) type(); } };
-#define g_sysprop_handle_by_name (vmv_get<g_sysprop_handle_by_name_vmv, LUNA_VM_ARMX_BASE + 235>())
-[[maybe_unused]] static const int g_sysprop_handle_by_name_vmv_made = ((void)vmv_get<g_sysprop_handle_by_name_vmv, LUNA_VM_ARMX_BASE + 235>(), 0);   /* same moment the static would have been constructed */
-struct g_sysprop_index_by_handle_vmv { using type = std::unordered_map<GuestVA, size_t>; static void init(void *p) { new (p) type(); } };
-#define g_sysprop_index_by_handle (vmv_get<g_sysprop_index_by_handle_vmv, LUNA_VM_ARMX_BASE + 236>())
-[[maybe_unused]] static const int g_sysprop_index_by_handle_vmv_made = ((void)vmv_get<g_sysprop_index_by_handle_vmv, LUNA_VM_ARMX_BASE + 236>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(235, g_sysprop_handle_by_name, (), std::unordered_map<std::string, GuestVA>);
+VM_VAR(236, g_sysprop_index_by_handle, (), std::unordered_map<GuestVA, size_t>);
 
 static const char *sysprop_value_for(const char *name, bool is_arm64) {
   (void)is_arm64;
@@ -14382,12 +13793,8 @@ static const GuestSysProp *sysprop_from_handle(GuestVA handle) {
  * SIGALRM to the process; the thread that called alarm() is where it is
  * raised here, which is the delivery a single-threaded user of alarm()
  * expects and the only one the emulator can name. */
-struct g_alarm_deadline_ms_vmv { using type = std::atomic<int64_t>; static void init(void *p) { new (p) type {0}; } }; /* 0 = nothing armed */
-#define g_alarm_deadline_ms (vmv_get<g_alarm_deadline_ms_vmv, LUNA_VM_ARMX_BASE + 237>())
-[[maybe_unused]] static const int g_alarm_deadline_ms_vmv_made = ((void)vmv_get<g_alarm_deadline_ms_vmv, LUNA_VM_ARMX_BASE + 237>(), 0);   /* same moment the static would have been constructed */
-struct g_alarm_tid_vmv { using type = uint32_t; static void init(void *p) { new (p) type(1u); } };
-#define g_alarm_tid (vmv_get<g_alarm_tid_vmv, LUNA_VM_ARMX_BASE + 238>())
-[[maybe_unused]] static const int g_alarm_tid_vmv_made = ((void)vmv_get<g_alarm_tid_vmv, LUNA_VM_ARMX_BASE + 238>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(237, g_alarm_deadline_ms, {0}, std::atomic<int64_t>);  /* 0 = nothing armed */
+VM_VAR(238, g_alarm_tid, (1u), uint32_t);
 static void guest_raise_signal(ArmExecCtx &ctx, uint32_t tid, int sig);
 /* Fire an expired alarm.  Called once per scheduler pass, which is as often
  * as the emulator has any occasion to look at the clock on the guest's
@@ -14407,12 +13814,8 @@ static void alarm_check(ArmExecCtx &ctx) {
 }
 #ifdef _WIN32
 struct GuestSignalFd { uint32_t pid; uint64_t mask; int reader, writer; };
-struct signal_fd_lock_vmv { using type = std::mutex; static void init(void *p) { new (p) type(); } };
-#define signal_fd_lock (vmv_get<signal_fd_lock_vmv, LUNA_VM_ARMX_BASE + 239>())
-[[maybe_unused]] static const int signal_fd_lock_vmv_made = ((void)vmv_get<signal_fd_lock_vmv, LUNA_VM_ARMX_BASE + 239>(), 0);   /* same moment the static would have been constructed */
-struct signal_fds_vmv { using type = std::vector<GuestSignalFd *>; static void init(void *p) { new (p) type(); } };
-#define signal_fds (vmv_get<signal_fds_vmv, LUNA_VM_ARMX_BASE + 240>())
-[[maybe_unused]] static const int signal_fds_vmv_made = ((void)vmv_get<signal_fds_vmv, LUNA_VM_ARMX_BASE + 240>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(239, signal_fd_lock, (), std::mutex);
+VM_VAR(240, signal_fds, (), std::vector<GuestSignalFd *>);
 static void guest_signal_fd_close(void *p)
 {
   auto *s = static_cast<GuestSignalFd *>(p);
@@ -14481,13 +13884,6 @@ static void guest_raise_signal(ArmExecCtx &ctx, uint32_t tid, int sig) {
     thread_mark_ready(target->id);
 }
 // true when guest thread is blocked — CallSVC yields the slice
-/* Set by an SVC to end the slice of the thread that fired it, and consumed by
- * that thread's own JIT.  Per host thread: with a parallel engine pool the
- * request belongs to one engine, not to all of them. */
-
-static void arm_end_slice(void) {
-  g_yield_requested = true;
-}
 /* An SVC handler that parked the thread and wants the call made again when it
  * wakes, rather than a result written back.  The A64 entry point rewinds the
  * PC onto the svc instruction; x0-x7 were never touched, so the re-issued call
@@ -14514,12 +13910,8 @@ static int main_wait_signal(void)
 static uint64_t g_guest_abort_count = 0;
 static thread_local GuestVA g_active_ctor64;
 static thread_local uint32_t g_active_ctor64_tid;
-struct g_guest_exit_count_vmv { using type = std::atomic<uint64_t>; static void init(void *p) { new (p) type {0}; } };
-#define g_guest_exit_count (vmv_get<g_guest_exit_count_vmv, LUNA_VM_ARMX_BASE + 241>())
-[[maybe_unused]] static const int g_guest_exit_count_vmv_made = ((void)vmv_get<g_guest_exit_count_vmv, LUNA_VM_ARMX_BASE + 241>(), 0);   /* same moment the static would have been constructed */
-struct g_guest_exit_status_vmv { using type = std::atomic<int>; static void init(void *p) { new (p) type {0}; } };
-#define g_guest_exit_status (vmv_get<g_guest_exit_status_vmv, LUNA_VM_ARMX_BASE + 242>())
-[[maybe_unused]] static const int g_guest_exit_status_vmv_made = ((void)vmv_get<g_guest_exit_status_vmv, LUNA_VM_ARMX_BASE + 242>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(241, g_guest_exit_count, {0}, std::atomic<uint64_t>);
+VM_VAR(242, g_guest_exit_status, {0}, std::atomic<int>);
 /* JNI may terminate Java while a native call is still on the guest stack.
  * Its SVC boundary must stop that caller rather than return into native code. */
 static bool process_exit_pending(void) {
@@ -14637,9 +14029,7 @@ static int guest_kill_process(ArmExecCtx &ctx, int32_t selector, int sig)
  * thread looked first, leaving the intended one asleep (a lost wakeup, once
  * Looper threads park with LUNARIA_FD_PARK=1). */
 enum { ALOOPER_TID_BITS = 4096 };
-struct g_alooper_wake_bits_vmv { using type = std::atomic<uint64_t>[ALOOPER_TID_BITS / 64]; static void init(void *p) { new (p) type(); } };
-#define g_alooper_wake_bits (vmv_get<g_alooper_wake_bits_vmv, LUNA_VM_ARMX_BASE + 243>())
-[[maybe_unused]] static const int g_alooper_wake_bits_vmv_made = ((void)vmv_get<g_alooper_wake_bits_vmv, LUNA_VM_ARMX_BASE + 243>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(243, g_alooper_wake_bits, (), std::atomic<uint64_t>[ALOOPER_TID_BITS / 64]);
 
 /* A pthread_cond_signal or _broadcast that reaches no waiter is not an
  * error: POSIX says the notification is simply lost, and code written
@@ -14655,9 +14045,7 @@ struct g_alooper_wake_bits_vmv { using type = std::atomic<uint64_t>[ALOOPER_TID_
 /* The thread-local Looper owns one implicit reference.  acquire/release alter
  * only the extra native references and therefore never drop below one while
  * its guest thread exists. */
-struct g_alooper_refs_vmv { using type = std::atomic<uint32_t>[ALOOPER_TID_BITS]; static void init(void *p) { new (p) type(); } };
-#define g_alooper_refs (vmv_get<g_alooper_refs_vmv, LUNA_VM_ARMX_BASE + 244>())
-[[maybe_unused]] static const int g_alooper_refs_vmv_made = ((void)vmv_get<g_alooper_refs_vmv, LUNA_VM_ARMX_BASE + 244>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(244, g_alooper_refs, (), std::atomic<uint32_t>[ALOOPER_TID_BITS]);
 
 /* Every Looper on a device owns a wake descriptor: an eventfd the Looper
  * itself epolls alongside whatever the application attached, and which
@@ -14672,12 +14060,8 @@ struct g_alooper_refs_vmv { using type = std::atomic<uint32_t>[ALOOPER_TID_BITS]
  * The descriptor is created on first use and never closed while the process
  * lives; guest tids are recycled, but a stale wake byte only costs the next
  * owner one spurious POLL_WAKE return, which the API already permits. */
-struct g_alooper_wake_fd_vmv { using type = std::atomic<int>[ALOOPER_TID_BITS]; static void init(void *p) { new (p) type(); } };
-#define g_alooper_wake_fd (vmv_get<g_alooper_wake_fd_vmv, LUNA_VM_ARMX_BASE + 245>())
-[[maybe_unused]] static const int g_alooper_wake_fd_vmv_made = ((void)vmv_get<g_alooper_wake_fd_vmv, LUNA_VM_ARMX_BASE + 245>(), 0);   /* same moment the static would have been constructed */
-struct g_alooper_wake_fd_init_vmv { using type = std::atomic<bool>; static void init(void *p) { new (p) type {false}; } };
-#define g_alooper_wake_fd_init (vmv_get<g_alooper_wake_fd_init_vmv, LUNA_VM_ARMX_BASE + 246>())
-[[maybe_unused]] static const int g_alooper_wake_fd_init_vmv_made = ((void)vmv_get<g_alooper_wake_fd_init_vmv, LUNA_VM_ARMX_BASE + 246>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(245, g_alooper_wake_fd, (), std::atomic<int>[ALOOPER_TID_BITS]);
+VM_VAR(246, g_alooper_wake_fd_init, {false}, std::atomic<bool>);
 
 static int alooper_wake_fd(uint32_t tid) {
   if (tid >= ALOOPER_TID_BITS) return -1;
@@ -14723,9 +14107,7 @@ static void alooper_wake_set(uint32_t tid) {
  * Waking *everybody* instead is much worse: every Looper thread returns
  * ALOOPER_POLL_WAKE at once and none of them ever blocks again (`ended by:
  * quantum 100%`, with the frame pump starved out entirely). */
-struct g_alooper_wake_unnamed_vmv { using type = std::atomic<bool>; static void init(void *p) { new (p) type {false}; } };
-#define g_alooper_wake_unnamed (vmv_get<g_alooper_wake_unnamed_vmv, LUNA_VM_ARMX_BASE + 247>())
-[[maybe_unused]] static const int g_alooper_wake_unnamed_vmv_made = ((void)vmv_get<g_alooper_wake_unnamed_vmv, LUNA_VM_ARMX_BASE + 247>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(247, g_alooper_wake_unnamed, {false}, std::atomic<bool>);
 static bool alooper_wake_one_parked(void);
 static void alooper_wake_unnamed(uint64_t handle, uint32_t caller_tid) {
   /* One wake wakes one Looper: a parked one when there is one (its wake
@@ -14769,9 +14151,7 @@ static bool alooper_wake_take(uint32_t tid) {
  * demonstrably has one.  That second rule is what keeps a thread the platform
  * prepared a looper for -- the UI thread, and the one android_native_app_glue
  * runs android_main on -- answering the way a device does. */
-struct g_alooper_prepared_vmv { using type = std::set<uint32_t>; static void init(void *p) { new (p) type(); } };
-#define g_alooper_prepared (vmv_get<g_alooper_prepared_vmv, LUNA_VM_ARMX_BASE + 248>())
-[[maybe_unused]] static const int g_alooper_prepared_vmv_made = ((void)vmv_get<g_alooper_prepared_vmv, LUNA_VM_ARMX_BASE + 248>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(248, g_alooper_prepared, (), std::set<uint32_t>);
 
 /* Java Looper.prepare() / prepareMainLooper() and the NDK ALooper for a thread
  * are the same looper on a device.  The bytecode VM prepares the Java side;
@@ -14834,9 +14214,7 @@ struct ALooperFd {
    * not tracked (treated as a wildcard: any thread). */
   uint32_t looper = 0;
 };
-struct g_alooper_fds_vmv { using type = std::vector<ALooperFd>; static void init(void *p) { new (p) type(); } };
-#define g_alooper_fds (vmv_get<g_alooper_fds_vmv, LUNA_VM_ARMX_BASE + 249>())
-[[maybe_unused]] static const int g_alooper_fds_vmv_made = ((void)vmv_get<g_alooper_fds_vmv, LUNA_VM_ARMX_BASE + 249>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(249, g_alooper_fds, (), std::vector<ALooperFd>);
 /* A native Looper callback runs in the caller's guest context. Keeping its
  * continuation in guest state lets a GL call migrate to the pump engine,
  * just as it can outside a callback. A nested host-driven JIT cannot migrate
@@ -14848,15 +14226,9 @@ struct ALooperCallbackFrame {
   GuestVA callback;
   uint32_t looper;
 };
-struct g_alooper_callbacks_vmv { using type = std::map<uint32_t,std::vector<ALooperCallbackFrame>>; static void init(void *p) { new (p) type(); } };
-#define g_alooper_callbacks (vmv_get<g_alooper_callbacks_vmv, LUNA_VM_ARMX_BASE + 250>())
-[[maybe_unused]] static const int g_alooper_callbacks_vmv_made = ((void)vmv_get<g_alooper_callbacks_vmv, LUNA_VM_ARMX_BASE + 250>(), 0);   /* same moment the static would have been constructed */
-struct g_java_looper_waits_vmv { using type = std::map<uint32_t,uintptr_t>; static void init(void *p) { new (p) type(); } };
-#define g_java_looper_waits (vmv_get<g_java_looper_waits_vmv, LUNA_VM_ARMX_BASE + 251>())
-[[maybe_unused]] static const int g_java_looper_waits_vmv_made = ((void)vmv_get<g_java_looper_waits_vmv, LUNA_VM_ARMX_BASE + 251>(), 0);   /* same moment the static would have been constructed */
-struct g_java_looper_wait_count_vmv { using type = std::atomic<size_t>; static void init(void *p) { new (p) type {0}; } };
-#define g_java_looper_wait_count (vmv_get<g_java_looper_wait_count_vmv, LUNA_VM_ARMX_BASE + 252>())
-[[maybe_unused]] static const int g_java_looper_wait_count_vmv_made = ((void)vmv_get<g_java_looper_wait_count_vmv, LUNA_VM_ARMX_BASE + 252>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(250, g_alooper_callbacks, (), std::map<uint32_t,std::vector<ALooperCallbackFrame>>);
+VM_VAR(251, g_java_looper_waits, (), std::map<uint32_t,uintptr_t>);
+VM_VAR(252, g_java_looper_wait_count, {0}, std::atomic<size_t>);
 
 /* Nest depth while call_guest_cb is executing — per host thread, like the
  * JITs and the guest stacks it indexes (see CB_MAX_SLOTS in src/arm.h).  A
@@ -14867,9 +14239,7 @@ static thread_local int g_cb_depth = 0;
  * must still dispatch runnable threads while that callback waits; restricting
  * them to expired sleepers prevents a newly created producer from starting.
  * Count waits, rather than callbacks, so nested/concurrent waits are balanced. */
-struct g_callback_waiters_vmv { using type = unsigned; static void init(void *p) { new (p) type(0); } };
-#define g_callback_waiters (vmv_get<g_callback_waiters_vmv, LUNA_VM_ARMX_BASE + 253>())
-[[maybe_unused]] static const int g_callback_waiters_vmv_made = ((void)vmv_get<g_callback_waiters_vmv, LUNA_VM_ARMX_BASE + 253>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(253, g_callback_waiters, (0), unsigned);
 /* Guest-thread slices nested on this host thread. A callback that waits
  * drives the scheduler while it waits, so a guest thread's slice can run
  * *inside* a callback. The SVCs that slice raises belong to that guest
@@ -15045,12 +14415,8 @@ static std::atomic<uint32_t> g_cb_stack_free{(CB_MAX_SLOTS >= 32) ? ~0u
  * reservation dies with the thread, so the address is cleared on the way
  * out; otherwise the next owner of the slot inherits a stranger's
  * reservation and its first STXR can wrongly succeed. */
-struct g_excl_pe_free_vmv { using type = std::atomic<uint32_t>; static void init(void *p) { new (p) type {(1u << EXCL_PE_MAX) - 1u}; } };
-#define g_excl_pe_free (vmv_get<g_excl_pe_free_vmv, LUNA_VM_ARMX_BASE + 254>())
-[[maybe_unused]] static const int g_excl_pe_free_vmv_made = ((void)vmv_get<g_excl_pe_free_vmv, LUNA_VM_ARMX_BASE + 254>(), 0);   /* same moment the static would have been constructed */
-struct g_excl_pe_key_vmv { using type = pthread_key_t; static void init(void *p) { new (p) type(); } };
-#define g_excl_pe_key (vmv_get<g_excl_pe_key_vmv, LUNA_VM_ARMX_BASE + 255>())
-[[maybe_unused]] static const int g_excl_pe_key_vmv_made = ((void)vmv_get<g_excl_pe_key_vmv, LUNA_VM_ARMX_BASE + 255>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(254, g_excl_pe_free, {(1u << EXCL_PE_MAX) - 1u}, std::atomic<uint32_t>);
+VM_VAR(255, g_excl_pe_key, (), pthread_key_t);
 static pthread_once_t  g_excl_pe_once = PTHREAD_ONCE_INIT;
 
 /* pthread_setspecific stores slot+1 so that "no slot" stays the null value. */
@@ -15137,54 +14503,46 @@ static void cb_release_stack(void) {
  * destroys its own. Entries are unregistered by CbSlot32/CbSlot64's
  * destructor; a registry of bare pointers would keep dangling entries, and
  * the next cacheflush would walk a freed Jit.
- *  - dynarmic's Jit is owned by the host thread that runs it. Invalidating
- * another thread's JIT walks its block table while that thread may be inside
- * Run(). Off-thread ranges are queued instead and replayed by the owner
- * before it next enters Run(), the same contract the pooled A64 engines use. */
-struct g_cb_jits_mx_vmv { using type = std::mutex; static void init(void *p) { new (p) type(); } };
-#define g_cb_jits_mx (vmv_get<g_cb_jits_mx_vmv, LUNA_VM_ARMX_BASE + 256>())
-[[maybe_unused]] static const int g_cb_jits_mx_vmv_made = ((void)vmv_get<g_cb_jits_mx_vmv, LUNA_VM_ARMX_BASE + 256>(), 0);   /* same moment the static would have been constructed */
-template <typename JitT>
-struct CbJitEntry {
-  JitT *jit = nullptr;
-  std::thread::id owner;
-  std::vector<std::pair<GuestVA, size_t>> pending;
-  bool all = false;
-};
-struct g_cb_jits32_vmv { using type = std::vector<CbJitEntry<Dynarmic::A32::Jit>>; static void init(void *p) { new (p) type(); } };
-#define g_cb_jits32 (vmv_get<g_cb_jits32_vmv, LUNA_VM_ARMX_BASE + 257>())
-[[maybe_unused]] static const int g_cb_jits32_vmv_made = ((void)vmv_get<g_cb_jits32_vmv, LUNA_VM_ARMX_BASE + 257>(), 0);   /* same moment the static would have been constructed */
-struct g_cb_jits64_vmv { using type = std::vector<CbJitEntry<Dynarmic::A64::Jit>>; static void init(void *p) { new (p) type(); } };
-#define g_cb_jits64 (vmv_get<g_cb_jits64_vmv, LUNA_VM_ARMX_BASE + 258>())
-[[maybe_unused]] static const int g_cb_jits64_vmv_made = ((void)vmv_get<g_cb_jits64_vmv, LUNA_VM_ARMX_BASE + 258>(), 0);   /* same moment the static would have been constructed */
+ *  - Invalidation comes from any host thread; see cb_invalidate_all. */
+VM_VAR(256, g_cb_jits_mx, (), std::mutex);
+VM_VAR(257, g_cb_jits32, (), std::vector<Dynarmic::A32::Jit *>);
+VM_VAR(258, g_cb_jits64, (), std::vector<Dynarmic::A64::Jit *>);
 
 /* Registration/unregistration; both called with the registry unlocked. */
 template <typename JitT, typename VecT>
 static void cb_jit_register(VecT &vec, JitT *jit) {
   std::lock_guard<std::mutex> lk(g_cb_jits_mx);
-  vec.push_back({jit, std::this_thread::get_id(), {}, false});
-}
-/* A pooled JIT changes hands: the borrower is the thread that replays its queue. */
-template <typename VecT, typename JitT>
-static void cb_jit_set_owner(VecT &vec, JitT *jit) {
-  std::lock_guard<std::mutex> lk(g_cb_jits_mx);
-  for (auto &e : vec)
-    if (e.jit == jit) {
-      e.owner = std::this_thread::get_id();
-      return;
-    }
+  vec.push_back(jit);
 }
 template <typename VecT, typename JitT>
 static void cb_jit_unregister(VecT &vec, JitT *jit) {
   if (!jit) return;
   std::lock_guard<std::mutex> lk(g_cb_jits_mx);
-  for (size_t i = 0; i < vec.size(); ++i)
-    if (vec[i].jit == jit) {
-      vec.erase(vec.begin() + (long)i);
-      return;
-    }
+  std::erase(vec, jit);
 }
 
+
+/* Pages any JIT has fetched instructions from, by page number modulo the table:
+ * a shared bit only costs an invalidation that finds nothing.  Bits are never
+ * cleared.  The mark comes before the fetch, so code replaced around it is
+ * either read in its new form or found marked. */
+static std::atomic<uint64_t> g_translated_pages[1u << 14];
+static constexpr uint64_t TRANSLATED_PAGES = sizeof g_translated_pages * 8u;
+static inline void code_page_mark(uint64_t va) {
+  const uint64_t n = (va >> 12) % TRANSLATED_PAGES, bit = 1ull << (n & 63u);
+  std::atomic<uint64_t> &word = g_translated_pages[n / 64u];
+  if (!(word.load(std::memory_order_acquire) & bit)) word.fetch_or(bit);
+}
+static bool code_pages_translated(uint64_t va, size_t len) {
+  if (!len) return false;
+  const uint64_t first = va >> 12, last = (va + len - 1) >> 12;
+  if (last - first >= TRANSLATED_PAGES) return true;
+  for (uint64_t page = first; page <= last; ++page) {
+    const uint64_t n = page % TRANSLATED_PAGES;
+    if (g_translated_pages[n / 64u].load(std::memory_order_acquire) >> (n & 63u) & 1u) return true;
+  }
+  return false;
+}
 
 /* Every callback JIT drops the range now, including those of other host
  * threads that are inside Run().  dynarmic's InvalidateCacheRange only records
@@ -15197,43 +14555,15 @@ static void cb_jit_unregister(VecT &vec, JitT *jit) {
  * executing the stale translation of code the guest had already replaced. */
 static void cb_invalidate_all(GuestVA va, size_t len) {
   std::lock_guard<std::mutex> lk(g_cb_jits_mx);
-  for (auto &e : g_cb_jits32) e.jit->InvalidateCacheRange((uint32_t)va, len);
-  for (auto &e : g_cb_jits64) e.jit->InvalidateCacheRange(va, len);
+  for (auto *jit : g_cb_jits32) jit->InvalidateCacheRange((uint32_t)va, len);
+  for (auto *jit : g_cb_jits64) jit->InvalidateCacheRange(va, len);
 }
 
-/* Replay what other threads queued for this thread's callback JITs.  Called
- * from the callback entry points, with Run() off the stack. */
-static void cb_drain_inval_self(void) {
-  const std::thread::id self = std::this_thread::get_id();
-  std::lock_guard<std::mutex> lk(g_cb_jits_mx);
-  auto drain = [&](auto &vec, bool narrow) {
-    for (auto &e : vec) {
-      if (e.owner != self) continue;
-      if (e.all) {
-        e.all = false;
-        e.pending.clear();
-        e.jit->ClearCache();
-        continue;
-      }
-      for (const auto &r : e.pending) {
-        if (narrow) e.jit->InvalidateCacheRange((uint32_t)r.first, r.second);
-        else        e.jit->InvalidateCacheRange(r.first, r.second);
-      }
-      e.pending.clear();
-    }
-  };
-  drain(g_cb_jits32, true);
-  drain(g_cb_jits64, false);
-}
 /* This thread's A64 callback JIT at `depth`, or null. */
 
 /* Host zlib streams keyed by their opaque guest state handles. */
-struct g_zstreams_vmv { using type = std::map<GuestVA, z_stream*> *; static void init(void *p) { new (p) type(nullptr); } }; /* inflate */
-#define g_zstreams (vmv_get<g_zstreams_vmv, LUNA_VM_ARMX_BASE + 259>())
-[[maybe_unused]] static const int g_zstreams_vmv_made = ((void)vmv_get<g_zstreams_vmv, LUNA_VM_ARMX_BASE + 259>(), 0);   /* same moment the static would have been constructed */
-struct g_dstreams_vmv { using type = std::map<GuestVA, z_stream*> *; static void init(void *p) { new (p) type(nullptr); } }; /* deflate */
-#define g_dstreams (vmv_get<g_dstreams_vmv, LUNA_VM_ARMX_BASE + 260>())
-[[maybe_unused]] static const int g_dstreams_vmv_made = ((void)vmv_get<g_dstreams_vmv, LUNA_VM_ARMX_BASE + 260>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(259, g_zstreams, (nullptr), std::map<GuestVA, z_stream*> *);  /* inflate */
+VM_VAR(260, g_dstreams, (nullptr), std::map<GuestVA, z_stream*> *);  /* deflate */
 
 /* Public z_stream output fields must describe the same stream as host zlib.
  * In particular Reset resets the totals immediately, before the next inflate:
@@ -15534,9 +14864,7 @@ static GuestAConfiguration acfg_device_default() {
   return c;
 }
 
-struct g_acfgs_vmv { using type = std::unordered_map<GuestVA, GuestAConfiguration>; static void init(void *p) { new (p) type(); } };
-#define g_acfgs (vmv_get<g_acfgs_vmv, LUNA_VM_ARMX_BASE + 261>())
-[[maybe_unused]] static const int g_acfgs_vmv_made = ((void)vmv_get<g_acfgs_vmv, LUNA_VM_ARMX_BASE + 261>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(261, g_acfgs, (), std::unordered_map<GuestVA, GuestAConfiguration>);
 
 static GuestAConfiguration *acfg_lookup(GuestVA h) {
   if (!h) return nullptr;
@@ -15624,9 +14952,7 @@ static int dump_framebuffer(const char *path_hint) {
 static void gl_dump_textures(uint64_t swap_index);   /* LUNARIA_TEX_DUMP */
 
 /* A shot asked for between presents, taken on the next one. */
-struct g_shot_pending_vmv { using type = bool; static void init(void *p) { new (p) type(false); } };
-#define g_shot_pending (vmv_get<g_shot_pending_vmv, LUNA_VM_ARMX_BASE + 262>())
-[[maybe_unused]] static const int g_shot_pending_vmv_made = ((void)vmv_get<g_shot_pending_vmv, LUNA_VM_ARMX_BASE + 262>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(262, g_shot_pending, (false), bool);
 static char g_shot_pending_path[512] = {};
 /* A screenshot the menu asked for (any thread). */
 static std::atomic<bool> g_menu_shot{false};
@@ -15930,6 +15256,11 @@ struct GlBindings {
   GLenum active = 0x84C0; /* GL_TEXTURE0 */
   GLboolean depth_mask = GL_TRUE;
   uint32_t array = 0, default_element = 0, vao = 0;
+
+  GlBindings() = default;
+  GlBindings(const GlBindings &) = delete;
+  GlBindings &operator=(const GlBindings &) = delete;
+  ~GlBindings() { free(textures.items); }
   std::map<uint32_t, uint32_t> vao_element;
 
   uint32_t element() const {
@@ -15955,13 +15286,27 @@ struct GlBindings {
     return it == buffers.end() ? 0 : it->second;
   }
 };
-struct g_gl_bindings_by_ctx_vmv { using type = std::map<uint32_t, GlBindings>; static void init(void *p) { new (p) type(); } };
-#define g_gl_bindings_by_ctx (vmv_get<g_gl_bindings_by_ctx_vmv, LUNA_VM_ARMX_BASE + 263>())
-[[maybe_unused]] static const int g_gl_bindings_by_ctx_vmv_made = ((void)vmv_get<g_gl_bindings_by_ctx_vmv, LUNA_VM_ARMX_BASE + 263>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(263, g_gl_bindings_by_ctx, (), std::map<uint32_t, std::shared_ptr<GlBindings>>);
 static thread_local uint32_t g_gl_bound_array_buf = 0;
 static thread_local uint32_t g_gl_bound_elem_buf = 0;
 static thread_local GLenum g_gl_active_texture = 0x84C0;
-#define g_gl_bindings (g_gl_bindings_by_ctx[g_egl_bound_handle])
+/* The state of the context bound on this host thread (g_egl_bound_handle).  The
+ * thread keeps its own reference: the calls that use it need neither a lookup
+ * nor the lock that guards the map, and a context destroyed by another thread
+ * while it is current here keeps its state until it is released, as in EGL. */
+static thread_local std::shared_ptr<GlBindings> t_gl_bindings_ref;
+static thread_local GlBindings *t_gl_bindings = nullptr;
+static void gl_bindings_select(uint32_t handle) {
+  std::shared_ptr<GlBindings> &state = g_gl_bindings_by_ctx[handle];
+  if (!state) state = std::make_shared<GlBindings>();
+  t_gl_bindings_ref = state;
+  t_gl_bindings = state.get();
+}
+static inline GlBindings &gl_current_bindings(void) {
+  if (__builtin_expect(!t_gl_bindings, 0)) gl_bindings_select(g_egl_bound_handle);
+  return *t_gl_bindings;
+}
+#define g_gl_bindings (gl_current_bindings())
 
 // Maps fake EGL config handles to host EGLConfig (Android-style chooser)
 static constexpr uint32_t ARM_EGL_CFGTAB_BASE = 0x10u;
@@ -16121,7 +15466,8 @@ static void egl_note_bound(uint32_t handle, EGLSurface surf, EGLSurface read) {
   g_egl_bound_handle = handle;
   g_egl_bound_surf = surf;
   g_egl_bound_read_surf = read;
-  const GlBindings &b = g_gl_bindings_by_ctx[handle];
+  gl_bindings_select(handle);
+  const GlBindings &b = *t_gl_bindings;
   g_gl_bound_array_buf = b.array;
   g_gl_bound_elem_buf = b.element();
   g_gl_active_texture = b.active;
@@ -16135,6 +15481,7 @@ static void egl_note_bound(uint32_t handle, EGLSurface surf) {
  * must tell us, or the next slice would restore from a stale ledger. */
 extern "C" void arm_exec_egl_invalidate_current(void) {
   g_egl_bound_handle = 0u;
+  t_gl_bindings = nullptr;
   g_egl_bound_surf = EGL_NO_SURFACE;
   g_egl_bound_read_surf = EGL_NO_SURFACE;
 }
@@ -16331,41 +15678,18 @@ static inline const AnbLayout &anb_layout(bool is_arm64) {
   return is_arm64 ? kAnb64 : kAnb32;
 }
 
-struct g_fake_anw_va_vmv { using type = uint32_t; static void init(void *p) { new (p) type(0); } }; /* guest ANativeWindow (layout above) */
-#define g_fake_anw_va (vmv_get<g_fake_anw_va_vmv, LUNA_VM_ARMX_BASE + 265>())
-[[maybe_unused]] static const int g_fake_anw_va_vmv_made = ((void)vmv_get<g_fake_anw_va_vmv, LUNA_VM_ARMX_BASE + 265>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(265, g_fake_anw_va, (0), uint32_t);  /* guest ANativeWindow (layout above) */
 /* What ANativeWindow_setBuffersGeometry() asked the next buffer to be; 0
  * means "whatever the window itself is".  ANativeWindow_lock() hands out a
  * buffer of exactly this shape. */
-struct g_anw_buf_w_vmv { using type = int32_t; static void init(void *p) { new (p) type(0); } };
-#define g_anw_buf_w (vmv_get<g_anw_buf_w_vmv, LUNA_VM_ARMX_BASE + 266>())
-[[maybe_unused]] static const int g_anw_buf_w_vmv_made = ((void)vmv_get<g_anw_buf_w_vmv, LUNA_VM_ARMX_BASE + 266>(), 0);   /* same moment the static would have been constructed */
-struct g_anw_buf_h_vmv { using type = int32_t; static void init(void *p) { new (p) type(0); } };
-#define g_anw_buf_h (vmv_get<g_anw_buf_h_vmv, LUNA_VM_ARMX_BASE + 267>())
-[[maybe_unused]] static const int g_anw_buf_h_vmv_made = ((void)vmv_get<g_anw_buf_h_vmv, LUNA_VM_ARMX_BASE + 267>(), 0);   /* same moment the static would have been constructed */
-struct g_anw_frame_rate_vmv { using type = float; static void init(void *p) { new (p) type(0.0f); } };
-#define g_anw_frame_rate (vmv_get<g_anw_frame_rate_vmv, LUNA_VM_ARMX_BASE + 268>())
-[[maybe_unused]] static const int g_anw_frame_rate_vmv_made = ((void)vmv_get<g_anw_frame_rate_vmv, LUNA_VM_ARMX_BASE + 268>(), 0);   /* same moment the static would have been constructed */
-struct g_anw_frame_rate_compat_vmv { using type = int8_t; static void init(void *p) { new (p) type(0); } };
-#define g_anw_frame_rate_compat (vmv_get<g_anw_frame_rate_compat_vmv, LUNA_VM_ARMX_BASE + 269>())
-[[maybe_unused]] static const int g_anw_frame_rate_compat_vmv_made = ((void)vmv_get<g_anw_frame_rate_compat_vmv, LUNA_VM_ARMX_BASE + 269>(), 0);   /* same moment the static would have been constructed */
-struct g_anw_frame_rate_strategy_vmv { using type = int8_t; static void init(void *p) { new (p) type(0); } };
-#define g_anw_frame_rate_strategy (vmv_get<g_anw_frame_rate_strategy_vmv, LUNA_VM_ARMX_BASE + 270>())
-[[maybe_unused]] static const int g_anw_frame_rate_strategy_vmv_made = ((void)vmv_get<g_anw_frame_rate_strategy_vmv, LUNA_VM_ARMX_BASE + 270>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(266, g_anw_buf_w, (0), int32_t);
+VM_VAR(267, g_anw_buf_h, (0), int32_t);
 /* The CPU-drawable staging buffer ANativeWindow_lock() hands out, and the
  * shape it was made for.  unlockAndPost() publishes it. */
-struct g_anw_lock_backing_vmv { using type = uint32_t; static void init(void *p) { new (p) type(0); } };
-#define g_anw_lock_backing (vmv_get<g_anw_lock_backing_vmv, LUNA_VM_ARMX_BASE + 271>())
-[[maybe_unused]] static const int g_anw_lock_backing_vmv_made = ((void)vmv_get<g_anw_lock_backing_vmv, LUNA_VM_ARMX_BASE + 271>(), 0);   /* same moment the static would have been constructed */
-struct g_anw_lock_w_vmv { using type = int32_t; static void init(void *p) { new (p) type(0); } };
-#define g_anw_lock_w (vmv_get<g_anw_lock_w_vmv, LUNA_VM_ARMX_BASE + 272>())
-[[maybe_unused]] static const int g_anw_lock_w_vmv_made = ((void)vmv_get<g_anw_lock_w_vmv, LUNA_VM_ARMX_BASE + 272>(), 0);   /* same moment the static would have been constructed */
-struct g_anw_lock_h_vmv { using type = int32_t; static void init(void *p) { new (p) type(0); } };
-#define g_anw_lock_h (vmv_get<g_anw_lock_h_vmv, LUNA_VM_ARMX_BASE + 273>())
-[[maybe_unused]] static const int g_anw_lock_h_vmv_made = ((void)vmv_get<g_anw_lock_h_vmv, LUNA_VM_ARMX_BASE + 273>(), 0);   /* same moment the static would have been constructed */
-struct g_anw_lock_format_vmv { using type = uint32_t; static void init(void *p) { new (p) type(0); } };
-#define g_anw_lock_format (vmv_get<g_anw_lock_format_vmv, LUNA_VM_ARMX_BASE + 274>())
-[[maybe_unused]] static const int g_anw_lock_format_vmv_made = ((void)vmv_get<g_anw_lock_format_vmv, LUNA_VM_ARMX_BASE + 274>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(271, g_anw_lock_backing, (0), uint32_t);
+VM_VAR(272, g_anw_lock_w, (0), int32_t);
+VM_VAR(273, g_anw_lock_h, (0), int32_t);
+VM_VAR(274, g_anw_lock_format, (0), uint32_t);
 /* Locked AndroidBitmap_* images: keyed by the JNI handle the bitmap carried.
  * lockPixels() copies the bitmap into a guest-heap block; unlockPixels()
  * copies the block's bytes back and releases it.  An entry lives exactly as
@@ -16375,9 +15699,7 @@ struct android_bitmap_lock_entry {
   uint32_t size;
   uint32_t depth;
 };
-struct g_bitmap_locks_vmv { using type = std::map<uint32_t, android_bitmap_lock_entry>; static void init(void *p) { new (p) type(); } };
-#define g_bitmap_locks (vmv_get<g_bitmap_locks_vmv, LUNA_VM_ARMX_BASE + 275>())
-[[maybe_unused]] static const int g_bitmap_locks_vmv_made = ((void)vmv_get<g_bitmap_locks_vmv, LUNA_VM_ARMX_BASE + 275>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(275, g_bitmap_locks, (), std::map<uint32_t, android_bitmap_lock_entry>);
 /* The single ANativeWindowBuffer dequeueBuffer() hands back. */
 static uint32_t g_anw_buffer_va = 0;
 
@@ -16426,12 +15748,8 @@ struct AhbBuffer {
   uint32_t references;
   int locked;
 };
-struct g_ahb_list_vmv { using type = struct AhbBuffer *; static void init(void *p) { new (p) type(); } };
-#define g_ahb_list (vmv_get<g_ahb_list_vmv, LUNA_VM_ARMX_BASE + 276>())
-[[maybe_unused]] static const int g_ahb_list_vmv_made = ((void)vmv_get<g_ahb_list_vmv, LUNA_VM_ARMX_BASE + 276>(), 0);   /* same moment the static would have been constructed */
-struct g_ahb_next_id_vmv { using type = uint64_t; static void init(void *p) { new (p) type(1); } };
-#define g_ahb_next_id (vmv_get<g_ahb_next_id_vmv, LUNA_VM_ARMX_BASE + 277>())
-[[maybe_unused]] static const int g_ahb_next_id_vmv_made = ((void)vmv_get<g_ahb_next_id_vmv, LUNA_VM_ARMX_BASE + 277>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(276, g_ahb_list, (), struct AhbBuffer *);
+VM_VAR(277, g_ahb_next_id, (1), uint64_t);
 
 static struct AhbBuffer *ahb_find(uint64_t handle) {
   struct AhbBuffer *b;
@@ -16514,25 +15832,13 @@ static bool ahb_desc_supported(uint32_t width, uint32_t height, uint32_t layers,
 static inline uint32_t anw_geom_off(const AnwLayout &L, unsigned i) {
   return L.oem + i * L.ptr;
 }
-struct g_mono_base_vmv { using type = uint32_t; static void init(void *p) { new (p) type(0); } }; /* libmono.so load base (set in load_elf) */
-#define g_mono_base (vmv_get<g_mono_base_vmv, LUNA_VM_ARMX_BASE + 278>())
-[[maybe_unused]] static const int g_mono_base_vmv_made = ((void)vmv_get<g_mono_base_vmv, LUNA_VM_ARMX_BASE + 278>(), 0);   /* same moment the static would have been constructed */
-struct g_mono_hi_vmv { using type = uint32_t; static void init(void *p) { new (p) type(0); } }; /* libmono.so PT_LOAD high VA (exclusive) */
-#define g_mono_hi (vmv_get<g_mono_hi_vmv, LUNA_VM_ARMX_BASE + 279>())
-[[maybe_unused]] static const int g_mono_hi_vmv_made = ((void)vmv_get<g_mono_hi_vmv, LUNA_VM_ARMX_BASE + 279>(), 0);   /* same moment the static would have been constructed */
-struct g_unity_base_vmv { using type = uint32_t; static void init(void *p) { new (p) type(0); } }; /* libunity.so load base (set in load_elf) */
-#define g_unity_base (vmv_get<g_unity_base_vmv, LUNA_VM_ARMX_BASE + 280>())
-[[maybe_unused]] static const int g_unity_base_vmv_made = ((void)vmv_get<g_unity_base_vmv, LUNA_VM_ARMX_BASE + 280>(), 0);   /* same moment the static would have been constructed */
-struct g_unity_machine_config_vmv { using type = std::string; static void init(void *p) { new (p) type(); } }; /* embedded in libunity.so rodata */
-#define g_unity_machine_config (vmv_get<g_unity_machine_config_vmv, LUNA_VM_ARMX_BASE + 281>())
-[[maybe_unused]] static const int g_unity_machine_config_vmv_made = ((void)vmv_get<g_unity_machine_config_vmv, LUNA_VM_ARMX_BASE + 281>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(278, g_mono_base, (0), uint32_t);  /* libmono.so load base (set in load_elf) */
+VM_VAR(279, g_mono_hi, (0), uint32_t);  /* libmono.so PT_LOAD high VA (exclusive) */
+VM_VAR(280, g_unity_base, (0), uint32_t);  /* libunity.so load base (set in load_elf) */
+VM_VAR(281, g_unity_machine_config, (), std::string);  /* embedded in libunity.so rodata */
 
 static bool unity_guest_ptr(uint32_t va) {
   return va >= 0x1000u && va < 0xf0000000u;
-}
-
-static bool unity_code_ptr(uint32_t va) {
-  return g_unity_base && va >= g_unity_base && va < g_unity_base + 0x1000000u;
 }
 
 static bool unity_callback_ptr(uint32_t va) {
@@ -16775,11 +16081,6 @@ static constexpr uint32_t ARM_ASENSOR_MGR = 7u;
 static constexpr uint32_t ARM_ASENSOR_ACC = 8u; /* TYPE_ACCELEROMETER */
 static constexpr uint32_t ARM_ASENSOR_GYRO= 9u; /* TYPE_GYROSCOPE */
 static constexpr uint32_t ARM_ASENSOR_Q   = 10u;
-static constexpr uint32_t ARM_LIBANDROID  = 0xAB10D000u; /* fake dlopen handle for libandroid.so */
-static constexpr uint32_t ARM_LIBAAUDIO   = 0xAB10D100u; /* fake dlopen handle for libaaudio.so */
-static constexpr uint32_t ARM_LIBC        = 0xAB10D200u; /* fake dlopen handle for libc.so */
-static constexpr uint32_t ARM_LIBOPENSLES = 0xAB10D300u; /* fake dlopen handle for libOpenSLES.so */
-static constexpr uint32_t ARM_LIBVULKAN   = 0xAB10D400u; /* fake dlopen handle for libvulkan.so */
 static constexpr uint32_t ARM_ACHOREOGRAPHER = 0xC0FEBEEFu;
 static constexpr uint32_t ARM_AINPUTQUEUE     = 0xC0FEBE10u; /* opaque AInputQueue* */
 static constexpr uint32_t ARM_AINPUTEVENT     = 0xC0FEBE11u; /* opaque AInputEvent* */
@@ -17038,9 +16339,7 @@ static void guest_atexit_run(ArmExecCtx &ctx, GuestVA dso)
 struct GuestCleanup {
   GuestVA node, routine, arg;
 };
-struct g_thread_cleanup_vmv { using type = std::map<uint32_t, std::vector<GuestCleanup>>; static void init(void *p) { new (p) type(); } };
-#define g_thread_cleanup (vmv_get<g_thread_cleanup_vmv, LUNA_VM_ARMX_BASE + 282>())
-[[maybe_unused]] static const int g_thread_cleanup_vmv_made = ((void)vmv_get<g_thread_cleanup_vmv, LUNA_VM_ARMX_BASE + 282>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(282, g_thread_cleanup, (), std::map<uint32_t, std::vector<GuestCleanup>>);
 
 static void guest_thread_cleanup_run(ArmExecCtx &ctx, uint32_t tid)
 {
@@ -17196,9 +16495,7 @@ struct SlBufferQueue {
   uint64_t play_origin_ns = 0; /* CLOCK_MONOTONIC when the current PLAYING run began */
   uint64_t play_pos_ms = 0;    /* position frozen across pause */
 };
-struct g_sl_queues_vmv { using type = std::map<uint32_t, SlBufferQueue>; static void init(void *p) { new (p) type(); } }; /* key: owner instance */
-#define g_sl_queues (vmv_get<g_sl_queues_vmv, LUNA_VM_ARMX_BASE + 283>())
-[[maybe_unused]] static const int g_sl_queues_vmv_made = ((void)vmv_get<g_sl_queues_vmv, LUNA_VM_ARMX_BASE + 283>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(283, g_sl_queues, (), std::map<uint32_t, SlBufferQueue>);  /* key: owner instance */
 
 /* Open the shared output device; source PCM is mixed by the buffer consumer. */
 extern "C" void arm_exec_audio_service(void);
@@ -17235,13 +16532,6 @@ static bool audio_sink_ready(uint32_t rate, uint32_t channels) {
 }
 // What we told the guest through GetMetaDataInt("audiomanager.
 static uint32_t g_sl_sample_rate = 48000u;
-struct g_sl_channels_vmv { using type = uint32_t; static void init(void *p) { new (p) type(2u); } };
-#define g_sl_channels (vmv_get<g_sl_channels_vmv, LUNA_VM_ARMX_BASE + 284>())
-[[maybe_unused]] static const int g_sl_channels_vmv_made = ((void)vmv_get<g_sl_channels_vmv, LUNA_VM_ARMX_BASE + 284>(), 0);   /* same moment the static would have been constructed */
-// Java Choreographer.
-struct g_java_choreo_pending_vmv { using type = uint32_t; static void init(void *p) { new (p) type(0); } };
-#define g_java_choreo_pending (vmv_get<g_java_choreo_pending_vmv, LUNA_VM_ARMX_BASE + 285>())
-[[maybe_unused]] static const int g_java_choreo_pending_vmv_made = ((void)vmv_get<g_java_choreo_pending_vmv, LUNA_VM_ARMX_BASE + 285>(), 0);   /* same moment the static would have been constructed */
 
 /* Swappy / Unity frame pacing: invoke NDK AChoreographer callbacks from SVC.
  *
@@ -17258,9 +16548,7 @@ struct g_java_choreo_pending_vmv { using type = uint32_t; static void init(void 
  * catch-up loop across the whole gap — the host's uptime, in 16.6 ms steps —
  * on every callback, on two threads, which is where this title's frames went
  * after the world loaded. */
-struct g_choreo_frame_ns_vmv { using type = uint64_t; static void init(void *p) { new (p) type(0ull); } };
-#define g_choreo_frame_ns (vmv_get<g_choreo_frame_ns_vmv, LUNA_VM_ARMX_BASE + 286>())
-[[maybe_unused]] static const int g_choreo_frame_ns_vmv_made = ((void)vmv_get<g_choreo_frame_ns_vmv, LUNA_VM_ARMX_BASE + 286>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(286, g_choreo_frame_ns, (0ull), uint64_t);
 
 /* NDK AChoreographer_postFrameCallback*() registers a one-shot callback and
  * returns immediately; the callback is dispatched later, on the *registering
@@ -17277,18 +16565,14 @@ struct NdkChoreoCb {
   /* A refresh-rate callback takes the vsync *period*, not a frame time. */
   bool     refresh_rate = false;
 };
-struct g_ndk_choreo_q_vmv { using type = std::vector<NdkChoreoCb>; static void init(void *p) { new (p) type(); } };
-#define g_ndk_choreo_q (vmv_get<g_ndk_choreo_q_vmv, LUNA_VM_ARMX_BASE + 287>())
-[[maybe_unused]] static const int g_ndk_choreo_q_vmv_made = ((void)vmv_get<g_ndk_choreo_q_vmv, LUNA_VM_ARMX_BASE + 287>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(287, g_ndk_choreo_q, (), std::vector<NdkChoreoCb>);
 /* AChoreographer* handle -> the tid whose Looper owns it.  A frame callback is
  * dispatched on the Looper the AChoreographer belongs to, not on whichever
  * thread posted it: Swappy's ChoreographerThread creates the instance and polls
  * its Looper, while the *swapping* thread (UE's RHI thread) does the posting and
  * then blocks on a condvar.  Delivering to the poster meant the callback was
  * never run and both threads waited on each other forever. */
-struct g_choreo_owner_tid_vmv { using type = std::unordered_map<uint32_t, uint32_t>; static void init(void *p) { new (p) type(); } };
-#define g_choreo_owner_tid (vmv_get<g_choreo_owner_tid_vmv, LUNA_VM_ARMX_BASE + 288>())
-[[maybe_unused]] static const int g_choreo_owner_tid_vmv_made = ((void)vmv_get<g_choreo_owner_tid_vmv, LUNA_VM_ARMX_BASE + 288>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(288, g_choreo_owner_tid, (), std::unordered_map<uint32_t, uint32_t>);
 
 /* One vsync at the 60 Hz this emulator presents at — the rate
  * android/view/Display.getRefreshRate() also reports (LUNA_REFRESH_HZ in
@@ -17320,9 +16604,7 @@ static constexpr uint64_t A_VSYNC_PERIOD_NS = 16'666'666ull;
  * far in the past turns that into thousands of iterations — a late frame must
  * be a dropped frame, not a debt the guest is asked to repay. */
 static uint64_t host_mono_ns();
-struct g_vsync_epoch_ns_vmv { using type = uint64_t; static void init(void *p) { new (p) type(0); } };
-#define g_vsync_epoch_ns (vmv_get<g_vsync_epoch_ns_vmv, LUNA_VM_ARMX_BASE + 289>())
-[[maybe_unused]] static const int g_vsync_epoch_ns_vmv_made = ((void)vmv_get<g_vsync_epoch_ns_vmv, LUNA_VM_ARMX_BASE + 289>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(289, g_vsync_epoch_ns, (0), uint64_t);
 
 static uint64_t display_vsync_now(void)
 {
@@ -17445,9 +16727,7 @@ static void ndk_choreo_arm_looper(uint32_t tid, uint64_t due_ns)
 }
 
 /* AThermal_registerThermalStatusListener() registrations: (callback, data). */
-struct g_athermal_listeners_vmv { using type = std::vector<std::pair<GuestVA, GuestVA>>; static void init(void *p) { new (p) type(); } };
-#define g_athermal_listeners (vmv_get<g_athermal_listeners_vmv, LUNA_VM_ARMX_BASE + 290>())
-[[maybe_unused]] static const int g_athermal_listeners_vmv_made = ((void)vmv_get<g_athermal_listeners_vmv, LUNA_VM_ARMX_BASE + 290>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(290, g_athermal_listeners, (), std::vector<std::pair<GuestVA, GuestVA>>);
 
 static void post_choreographer_callback(GuestVA fn_va, GuestVA data_va,
                                         bool wide64, uint64_t delay_ms,
@@ -17673,8 +16953,7 @@ struct GlMappedBuf {
   int shared;
   uint32_t offset = 0;    /* into the buffer */
 };
-struct g_gl_mapped_vmv { using type = std::map<uint32_t, GlMappedBuf>; static void init(void *p) { new (p) type(); } }; /* keyed by buffer name */
-#define g_gl_mapped (vmv_get<g_gl_mapped_vmv, LUNA_VM_ARMX_BASE + 291>())
+VM_VAR(291, g_gl_mapped, (), std::map<uint32_t, GlMappedBuf>);  /* keyed by buffer name */
 
 /* What a buffer's data store was last specified as, by name: enough to know
  * whether a map of it is valid without asking the driver. */
@@ -17682,10 +16961,9 @@ struct GlBufferStore {
   uint64_t size;
   uint32_t flags;         /* glBufferStorage's; a BufferData store allows any map */
   bool immutable;
+  uint32_t usage = 0;     /* glBufferData's */
 };
-struct g_gl_buffer_store_vmv { using type = std::unordered_map<uint32_t, GlBufferStore>; static void init(void *p) { new (p) type(); } };
-#define g_gl_buffer_store (vmv_get<g_gl_buffer_store_vmv, LUNA_VM_ARMX_BASE + 505>())
-[[maybe_unused]] static const int g_gl_mapped_vmv_made = ((void)vmv_get<g_gl_mapped_vmv, LUNA_VM_ARMX_BASE + 291>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(505, g_gl_buffer_store, (), std::unordered_map<uint32_t, GlBufferStore>);
 
 /* A low host address looks like an image-window offset to the A64 runtime.
  * Give it a high guest address backed by a no-access reservation, so fastmem
@@ -17752,12 +17030,8 @@ static void *gl_pack_ptr(ArmExecCtx &ctx, GuestVA value) {
 // GLsync handles: guest sees index+1 into this table (host GLsync is 64-bit).
 // Deleted slots are recycled: engines create fences per frame, so an
 // append-only table was both an allocation hot path and an unbounded leak.
-struct g_gl_syncs_vmv { using type = std::vector<void*>; static void init(void *p) { new (p) type(); } };
-#define g_gl_syncs (vmv_get<g_gl_syncs_vmv, LUNA_VM_ARMX_BASE + 292>())
-[[maybe_unused]] static const int g_gl_syncs_vmv_made = ((void)vmv_get<g_gl_syncs_vmv, LUNA_VM_ARMX_BASE + 292>(), 0);   /* same moment the static would have been constructed */
-struct g_gl_sync_free_vmv { using type = std::vector<uint32_t>; static void init(void *p) { new (p) type(); } };
-#define g_gl_sync_free (vmv_get<g_gl_sync_free_vmv, LUNA_VM_ARMX_BASE + 293>())
-[[maybe_unused]] static const int g_gl_sync_free_vmv_made = ((void)vmv_get<g_gl_sync_free_vmv, LUNA_VM_ARMX_BASE + 293>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(292, g_gl_syncs, (), std::vector<void*>);
+VM_VAR(293, g_gl_sync_free, (), std::vector<uint32_t>);
 
 // EGLSync is deliberately a different table.  EGL fence waits are valid from
 // a thread with no current GL context; GLsync/glClientWaitSync is not an
@@ -17786,9 +17060,7 @@ static void swap_pacing_note(void) {
 }
 /* Latched false once the boot card is down, so the SVC dispatch stops paying
  * for it entirely rather than calling across into libjvm.so for ever. */
-struct g_boot_card_up_vmv { using type = bool; static void init(void *p) { new (p) type(true); } };
-#define g_boot_card_up (vmv_get<g_boot_card_up_vmv, LUNA_VM_ARMX_BASE + 294>())
-[[maybe_unused]] static const int g_boot_card_up_vmv_made = ((void)vmv_get<g_boot_card_up_vmv, LUNA_VM_ARMX_BASE + 294>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(294, g_boot_card_up, (true), bool);
 static bool boot_card_pump(void);
 
 /* EGL_ANDROID_get_frame_timestamps. Lunaria presents inside eglSwapBuffers,
@@ -17903,15 +17175,9 @@ static void egl_on_swap_complete() {
   g_egl_pending_present_ns = 0;
   g_egl_next_frame_id = id + 1;
 }
-struct g_guest_gl_clear_count_vmv { using type = uint64_t; static void init(void *p) { new (p) type(0); } };
-#define g_guest_gl_clear_count (vmv_get<g_guest_gl_clear_count_vmv, LUNA_VM_ARMX_BASE + 295>())
-[[maybe_unused]] static const int g_guest_gl_clear_count_vmv_made = ((void)vmv_get<g_guest_gl_clear_count_vmv, LUNA_VM_ARMX_BASE + 295>(), 0);   /* same moment the static would have been constructed */
-struct g_gl_draw_count_vmv { using type = uint64_t; static void init(void *p) { new (p) type(0); } }; /* draw calls since process start */
-#define g_gl_draw_count (vmv_get<g_gl_draw_count_vmv, LUNA_VM_ARMX_BASE + 296>())
-[[maybe_unused]] static const int g_gl_draw_count_vmv_made = ((void)vmv_get<g_gl_draw_count_vmv, LUNA_VM_ARMX_BASE + 296>(), 0);   /* same moment the static would have been constructed */
-struct g_gl_last_viewport_vmv { using type = int[4]; static void init(void *p) { new (p) type {0,0,0,0}; } }; /* last glViewport arguments */
-#define g_gl_last_viewport (vmv_get<g_gl_last_viewport_vmv, LUNA_VM_ARMX_BASE + 297>())
-[[maybe_unused]] static const int g_gl_last_viewport_vmv_made = ((void)vmv_get<g_gl_last_viewport_vmv, LUNA_VM_ARMX_BASE + 297>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(295, g_guest_gl_clear_count, (0), uint64_t);
+VM_VAR(296, g_gl_draw_count, (0), uint64_t);  /* draw calls since process start */
+static auto &g_gl_last_viewport = vm_var<int[4]>(297, [](void *p) { new (p) int[4]{0,0,0,0}; });  /* last glViewport arguments */
 static uint64_t g_host_egl_swap_count = 0;
 /* GL_TEXTURE_EXTERNAL_OES (0x8D65) is a sampler fed by an EGLImage.  Desktop
  * GL / llvmpipe have no such target; the content lives in an ordinary 2D
@@ -17924,9 +17190,7 @@ static inline GLenum gl_host_tex_target(GLenum t) {
  * image comes from the SurfaceTexture's BufferQueue/EGLImage.  Since the host
  * shader uses sampler2D, represent that imported image with a private host 2D
  * texture instead of aliasing it onto unrelated guest-owned storage. */
-struct g_gl_external_backing_vmv { using type = std::map<GLuint, GLuint>; static void init(void *p) { new (p) type(); } };
-#define g_gl_external_backing (vmv_get<g_gl_external_backing_vmv, LUNA_VM_ARMX_BASE + 298>())
-[[maybe_unused]] static const int g_gl_external_backing_vmv_made = ((void)vmv_get<g_gl_external_backing_vmv, LUNA_VM_ARMX_BASE + 298>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(298, g_gl_external_backing, (), std::map<GLuint, GLuint>);
 
 /* ---- EGLImage (OES_EGL_image / KHR_image_base) -------------------------- *
  *
@@ -17980,14 +17244,10 @@ static GuestNativeClientBuf *ncb_lookup(uint32_t h) {
 }
 
 // tex id -> (width,height) from the most recent TexStorage2D/TexImage2D.
-struct g_gl_tex_size_vmv { using type = std::map<GLuint, std::pair<GLsizei, GLsizei>>; static void init(void *p) { new (p) type(); } };
-#define g_gl_tex_size (vmv_get<g_gl_tex_size_vmv, LUNA_VM_ARMX_BASE + 299>())
-[[maybe_unused]] static const int g_gl_tex_size_vmv_made = ((void)vmv_get<g_gl_tex_size_vmv, LUNA_VM_ARMX_BASE + 299>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(299, g_gl_tex_size, (), std::map<GLuint, std::pair<GLsizei, GLsizei>>);
 /* Storage allocated by the frame uploader may follow producer size changes.
  * Guest-defined storage keeps its own size and format. */
-struct g_gl_media_owned_tex_vmv { using type = std::set<GLuint>; static void init(void *p) { new (p) type(); } };
-#define g_gl_media_owned_tex (vmv_get<g_gl_media_owned_tex_vmv, LUNA_VM_ARMX_BASE + 300>())
-[[maybe_unused]] static const int g_gl_media_owned_tex_vmv_made = ((void)vmv_get<g_gl_media_owned_tex_vmv, LUNA_VM_ARMX_BASE + 300>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(300, g_gl_media_owned_tex, (), std::set<GLuint>);
 static GLuint gl_bound_texture(GLenum target) {
   return luna_gl_texture(&g_gl_bindings.textures, g_gl_active_texture, target);
 }
@@ -18000,21 +17260,13 @@ static GLuint gl_guest_texture_storage(GLenum target) {
 
 
 // Unity 4: nativeRender queues GfxDevice work as Java Runnables on a ConcurrentLinkedQueue; Activity.
-struct g_gl_thread_jobs_vmv { using type = std::deque<uint32_t>; static void init(void *p) { new (p) type(); } };
-#define g_gl_thread_jobs (vmv_get<g_gl_thread_jobs_vmv, LUNA_VM_ARMX_BASE + 301>())
-[[maybe_unused]] static const int g_gl_thread_jobs_vmv_made = ((void)vmv_get<g_gl_thread_jobs_vmv, LUNA_VM_ARMX_BASE + 301>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(301, g_gl_thread_jobs, (), std::deque<uint32_t>);
 
-struct g_jproxy_ptrs_vmv { using type = std::map<uint32_t, uint64_t>; static void init(void *p) { new (p) type(); } };
-#define g_jproxy_ptrs (vmv_get<g_jproxy_ptrs_vmv, LUNA_VM_ARMX_BASE + 302>())
-[[maybe_unused]] static const int g_jproxy_ptrs_vmv_made = ((void)vmv_get<g_jproxy_ptrs_vmv, LUNA_VM_ARMX_BASE + 302>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(302, g_jproxy_ptrs, (), std::map<uint32_t, uint64_t>);
 // proxy handle -> interface class name (from newProxyInstance's Class|Class[])
-struct g_jproxy_ifaces_vmv { using type = std::map<uint32_t, std::string>; static void init(void *p) { new (p) type(); } };
-#define g_jproxy_ifaces (vmv_get<g_jproxy_ifaces_vmv, LUNA_VM_ARMX_BASE + 303>())
-[[maybe_unused]] static const int g_jproxy_ifaces_vmv_made = ((void)vmv_get<g_jproxy_ifaces_vmv, LUNA_VM_ARMX_BASE + 303>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(303, g_jproxy_ifaces, (), std::map<uint32_t, std::string>);
 
-struct g_method_stub_names_vmv { using type = std::map<uint32_t, std::string>; static void init(void *p) { new (p) type(); } }; /* Method handle -> name */
-#define g_method_stub_names (vmv_get<g_method_stub_names_vmv, LUNA_VM_ARMX_BASE + 304>())
-[[maybe_unused]] static const int g_method_stub_names_vmv_made = ((void)vmv_get<g_method_stub_names_vmv, LUNA_VM_ARMX_BASE + 304>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(304, g_method_stub_names, (), std::map<uint32_t, std::string>);  /* Method handle -> name */
 
 extern "C" int arm_exec_call6(uint32_t fn_va, uint32_t r0, uint32_t r1,
                               uint32_t r2, uint32_t r3,
@@ -18140,13 +17392,9 @@ extern "C" void arm_exec_drain_gl_thread_jobs(void)
 }
 
 // Host OpenGL ES 2.
-struct g_libgles2_vmv { using type = void *; static void init(void *p) { new (p) type(nullptr); } };
-#define g_libgles2 (vmv_get<g_libgles2_vmv, LUNA_VM_ARMX_BASE + 305>())
-[[maybe_unused]] static const int g_libgles2_vmv_made = ((void)vmv_get<g_libgles2_vmv, LUNA_VM_ARMX_BASE + 305>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(305, g_libgles2, (nullptr), void *);
 // Directory of the main library (e.
-struct g_main_lib_dir_vmv { using type = std::string; static void init(void *p) { new (p) type(); } };
-#define g_main_lib_dir (vmv_get<g_main_lib_dir_vmv, LUNA_VM_ARMX_BASE + 306>())
-[[maybe_unused]] static const int g_main_lib_dir_vmv_made = ((void)vmv_get<g_main_lib_dir_vmv, LUNA_VM_ARMX_BASE + 306>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(306, g_main_lib_dir, (), std::string);
 static bool dvm_load_guest_library(const char *name);
 
 // Helper: reinterpret uint32 register as float
@@ -18201,12 +17449,8 @@ static void *host_gl_promoted_proc(const char *core, int major, int minor,
 /* Query ids this process actually began.  Only used to tell "the driver is
  * still working on it" from "nobody ever ran this query", which is the
  * difference between a wait that ends and one that does not. */
-struct g_gl_begun_queries_vmv { using type = std::set<uint32_t>; static void init(void *p) { new (p) type(); } };
-#define g_gl_begun_queries (vmv_get<g_gl_begun_queries_vmv, LUNA_VM_ARMX_BASE + 307>())
-[[maybe_unused]] static const int g_gl_begun_queries_vmv_made = ((void)vmv_get<g_gl_begun_queries_vmv, LUNA_VM_ARMX_BASE + 307>(), 0);   /* same moment the static would have been constructed */
-struct g_guest_gl_pending_errors_vmv { using type = std::deque<GLenum>; static void init(void *p) { new (p) type(); } };
-#define g_guest_gl_pending_errors (vmv_get<g_guest_gl_pending_errors_vmv, LUNA_VM_ARMX_BASE + 308>())
-[[maybe_unused]] static const int g_guest_gl_pending_errors_vmv_made = ((void)vmv_get<g_guest_gl_pending_errors_vmv, LUNA_VM_ARMX_BASE + 308>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(307, g_gl_begun_queries, (), std::set<uint32_t>);
+VM_VAR(308, g_guest_gl_pending_errors, (), std::deque<GLenum>);
 static void guest_gl_set_error(GLenum err) {
   g_guest_gl_pending_errors.push_back(err);
 }
@@ -18605,8 +17849,7 @@ static void soft_decode_image(const SoftFormat &f, const uint8_t *s, int w, int 
 
 /* tex -> the compressed format the guest allocated it with, for
  * glGetTexLevelParameteriv. */
-struct g_gl_tex_soft_vmv { using type = std::unordered_map<GLuint, GLenum>; static void init(void *p) { new (p) type(); } };
-#define g_gl_tex_soft (vmv_get<g_gl_tex_soft_vmv, LUNA_VM_ARMX_BASE + 504>())
+VM_VAR(504, g_gl_tex_soft, (), std::unordered_map<GLuint, GLenum>);
 
 /* The storage format that stands in for a compressed internal format decoded
  * here, or the format itself. Also keeps the record of which texture is one. */
@@ -18621,6 +17864,23 @@ static GLenum gl_soft_storage(GLenum target, GLenum ifmt) {
   if (tex) g_gl_tex_soft[tex] = ifmt;
   return f.storage;
 }
+
+/* Room for one decoded image. A 4096x4096 one is as large as a small game's
+ * heap: it goes back to the host at once, not into the allocator, which keeps
+ * what a thread frees. */
+class SoftTexels {
+ public:
+  ~SoftTexels() { if (p_) release(); }
+  uint8_t *alloc(size_t n) {
+    n_ = n;
+    return p_ = (uint8_t *)(mapped() ? luna_os_map_anon(nullptr, n, 0, 0) : malloc(n));
+  }
+ private:
+  bool mapped() const { return n_ >= (1u << 20); }
+  void release() { if (mapped()) luna_os_release(p_, n_); else free(p_); }
+  uint8_t *p_ = nullptr;
+  size_t n_ = 0;
+};
 
 /* A compressed (sub-)image upload done as an uncompressed one. image:
  * allocate the level (TexImage); otherwise update a region of it
@@ -18640,15 +17900,14 @@ static bool gl_soft_upload(GLenum target, GLint level, bool image, GLint x, GLin
   const GLenum ifmt = image ? gl_soft_storage(target, fmt) : 0;
   const uint32_t pbo = g_gl_bindings.buffer(0x88ECu);
   const uint8_t *in = (const uint8_t *)data;
-  static thread_local std::vector<uint8_t> texels;
-  const void *pixels = nullptr;
+  SoftTexels texels;
+  uint8_t *pixels = nullptr;
   if (pbo && pfn_glMapBufferRange && pfn_glUnmapBuffer && need)
     in = (const uint8_t *)pfn_glMapBufferRange(0x88ECu, (intptr_t)(uintptr_t)data,
                                                (intptr_t)need, 0x0001u /* READ */);
   if (in && need) {
-    texels.resize((size_t)w * h * layers * f.out_bpp);
-    soft_decode_image(f, in, w, h, layers, texels.data());
-    pixels = texels.data();
+    pixels = texels.alloc((size_t)w * h * layers * f.out_bpp);
+    if (pixels) soft_decode_image(f, in, w, h, layers, pixels);
   }
   if (pbo) {
     if (in && pfn_glUnmapBuffer) pfn_glUnmapBuffer(0x88ECu);
@@ -18718,19 +17977,13 @@ static bool egl_strict(void)
  * tessellation, indexed blending, robust reads and debug APIs; those entry
  * points are translated below. Never upgrade a 2.0/3.0/3.1 host context. */
 static constexpr int GL_ES_ADVERTISED_MAX_MINOR = 2;
-struct g_gl_ctx_major_vmv { using type = int; static void init(void *p) { new (p) type(0); } };
-#define g_gl_ctx_major (vmv_get<g_gl_ctx_major_vmv, LUNA_VM_ARMX_BASE + 494>())
-[[maybe_unused]] static const int g_gl_ctx_major_vmv_made = ((void)vmv_get<g_gl_ctx_major_vmv, LUNA_VM_ARMX_BASE + 494>(), 0);   /* same moment the static would have been constructed */
-struct g_gl_ctx_minor_vmv { using type = int; static void init(void *p) { new (p) type(0); } };
-#define g_gl_ctx_minor (vmv_get<g_gl_ctx_minor_vmv, LUNA_VM_ARMX_BASE + 495>())
-[[maybe_unused]] static const int g_gl_ctx_minor_vmv_made = ((void)vmv_get<g_gl_ctx_minor_vmv, LUNA_VM_ARMX_BASE + 495>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(494, g_gl_ctx_major, (0), int);
+VM_VAR(495, g_gl_ctx_minor, (0), int);
 
 /* A context's version never changes, so the answer is remembered per thread for
  * the context that is current there, and dropped when any context is destroyed
  * (a later one may be handed the same handle at a different level). */
-struct g_gl_ctx_destroyed_vmv { using type = std::atomic<unsigned>; static void init(void *p) { new (p) type {0}; } };
-#define g_gl_ctx_destroyed (vmv_get<g_gl_ctx_destroyed_vmv, LUNA_VM_ARMX_BASE + 309>())
-[[maybe_unused]] static const int g_gl_ctx_destroyed_vmv_made = ((void)vmv_get<g_gl_ctx_destroyed_vmv, LUNA_VM_ARMX_BASE + 309>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(309, g_gl_ctx_destroyed, {0}, std::atomic<unsigned>);
 static thread_local struct { EGLContext ctx; unsigned destroyed; int major, minor; } t_gl_ctx_version;
 
 /* Read the live context without changing its pending GL error.  The version
@@ -19173,10 +18426,8 @@ enum : uint32_t {
   GEGL_SYNC_FENCE                   = 0x30F9u,
 };
 
-static uint32_t gl_sync_create(void)
+static uint32_t gl_sync_insert(void *sync)
 {
-  void *sync = pfn_glFenceSync
-               ? pfn_glFenceSync(GLC_SYNC_GPU_COMMANDS_COMPLETE, 0) : nullptr;
   if (!sync) return 0;
   if (!g_gl_sync_free.empty()) {
     const uint32_t h = g_gl_sync_free.back();
@@ -19503,12 +18754,8 @@ static void gldraw_dump_state() {
 }
 
 // Recent colour attachments (tex ids) for present-time sampling.
-struct g_recent_color_tex_vmv { using type = GLuint[8]; static void init(void *p) { new (p) type(); } };
-#define g_recent_color_tex (vmv_get<g_recent_color_tex_vmv, LUNA_VM_ARMX_BASE + 310>())
-[[maybe_unused]] static const int g_recent_color_tex_vmv_made = ((void)vmv_get<g_recent_color_tex_vmv, LUNA_VM_ARMX_BASE + 310>(), 0);   /* same moment the static would have been constructed */
-struct g_recent_color_tex_n_vmv { using type = int; static void init(void *p) { new (p) type(0); } };
-#define g_recent_color_tex_n (vmv_get<g_recent_color_tex_n_vmv, LUNA_VM_ARMX_BASE + 311>())
-[[maybe_unused]] static const int g_recent_color_tex_n_vmv_made = ((void)vmv_get<g_recent_color_tex_n_vmv, LUNA_VM_ARMX_BASE + 311>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(310, g_recent_color_tex, (), GLuint[8]);
+VM_VAR(311, g_recent_color_tex_n, (0), int);
 
 /* ES 2.0 lets a framebuffer take a depth renderbuffer and a separate stencil
  * renderbuffer (Unity does, for DEPTH_COMPONENT16 + STENCIL_INDEX8).  The host
@@ -19519,15 +18766,9 @@ struct g_recent_color_tex_n_vmv { using type = int; static void init(void *p) { 
  * renderbuffer of the same size instead; the guest's own two stay untouched. */
 struct GlRbInfo { GLsizei w = 0, h = 0; };
 struct GlFboDS { GLuint depth = 0, stencil = 0, packed = 0; };
-struct g_gl_rb_info_vmv { using type = std::unordered_map<GLuint, GlRbInfo>; static void init(void *p) { new (p) type(); } };
-#define g_gl_rb_info (vmv_get<g_gl_rb_info_vmv, LUNA_VM_ARMX_BASE + 312>())
-[[maybe_unused]] static const int g_gl_rb_info_vmv_made = ((void)vmv_get<g_gl_rb_info_vmv, LUNA_VM_ARMX_BASE + 312>(), 0);   /* same moment the static would have been constructed */
-struct g_gl_fbo_ds_vmv { using type = std::unordered_map<GLuint, GlFboDS>; static void init(void *p) { new (p) type(); } };
-#define g_gl_fbo_ds (vmv_get<g_gl_fbo_ds_vmv, LUNA_VM_ARMX_BASE + 313>())
-[[maybe_unused]] static const int g_gl_fbo_ds_vmv_made = ((void)vmv_get<g_gl_fbo_ds_vmv, LUNA_VM_ARMX_BASE + 313>(), 0);   /* same moment the static would have been constructed */
-struct g_gl_bound_rb_vmv { using type = GLuint; static void init(void *p) { new (p) type(0); } };
-#define g_gl_bound_rb (vmv_get<g_gl_bound_rb_vmv, LUNA_VM_ARMX_BASE + 314>())
-[[maybe_unused]] static const int g_gl_bound_rb_vmv_made = ((void)vmv_get<g_gl_bound_rb_vmv, LUNA_VM_ARMX_BASE + 314>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(312, g_gl_rb_info, (), std::unordered_map<GLuint, GlRbInfo>);
+VM_VAR(313, g_gl_fbo_ds, (), std::unordered_map<GLuint, GlFboDS>);
+VM_VAR(314, g_gl_bound_rb, (0), GLuint);
 
 static void gl_packed_ds_storage(const GlFboDS &d)
 {
@@ -19785,21 +19026,17 @@ static void gl_dump_textures(uint64_t swap_index) {
  * scene colour in FBOs 4/7/8 while the textures sampled for FB0 are black —
  * this keeps the window honest while that resolve path is fixed. */
 /* What the engine asked the window buffer to be (SetDesiredViewSize). */
-struct g_desired_view_size_vmv { using type = std::atomic<uint64_t>; static void init(void *p) { new (p) type {0}; } };
-#define g_desired_view_size (vmv_get<g_desired_view_size_vmv, LUNA_VM_ARMX_BASE + 315>())
-[[maybe_unused]] static const int g_desired_view_size_vmv_made = ((void)vmv_get<g_desired_view_size_vmv, LUNA_VM_ARMX_BASE + 315>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(315, g_desired_view_size, {0}, std::atomic<uint64_t>);
+/* The application fixed its buffer size: resizing the window only scales it. */
+static std::atomic<bool> g_view_size_fixed{false};
 /* Set when SetDesiredViewSize changed the size, cleared once the engine has
  * been told. On a device the SurfaceView resize is what triggers
  * surfaceChanged() -> nativeSetSurfaceViewInfo(); here the window is resized
  * directly, so the notification has to be raised explicitly, or the engine
  * keeps normalising touch against the size it was told at startup and every
  * tap lands short of where it was aimed. */
-struct g_view_size_dirty_vmv { using type = std::atomic<bool>; static void init(void *p) { new (p) type {false}; } };
-#define g_view_size_dirty (vmv_get<g_view_size_dirty_vmv, LUNA_VM_ARMX_BASE + 316>())
-[[maybe_unused]] static const int g_view_size_dirty_vmv_made = ((void)vmv_get<g_view_size_dirty_vmv, LUNA_VM_ARMX_BASE + 316>(), 0);   /* same moment the static would have been constructed */
-struct g_requested_view_size_vmv { using type = std::atomic<uint64_t>; static void init(void *p) { new (p) type {0}; } };
-#define g_requested_view_size (vmv_get<g_requested_view_size_vmv, LUNA_VM_ARMX_BASE + 317>())
-[[maybe_unused]] static const int g_requested_view_size_vmv_made = ((void)vmv_get<g_requested_view_size_vmv, LUNA_VM_ARMX_BASE + 317>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(316, g_view_size_dirty, {false}, std::atomic<bool>);
+VM_VAR(317, g_requested_view_size, {0}, std::atomic<uint64_t>);
 
 extern "C" void arm_exec_request_view_resize(int w, int h) {
   if (w > 0 && h > 0)
@@ -19815,6 +19052,63 @@ static void view_size_load(int &w, int &h) {
   const uint64_t size = g_desired_view_size.load(std::memory_order_acquire);
   w = (int)(uint32_t)(size >> 32);
   h = (int)(uint32_t)size;
+}
+
+/* The coordinate space of the guest's touches.  Input is dispatched in window
+ * pixels, whatever size the application gave its buffers (it scales by
+ * ANativeWindow_getWidth() itself).  An engine drawing to a SurfaceView divides
+ * by the size nativeSetSurfaceViewInfo() told it instead. */
+static std::atomic<uint64_t> g_touch_view_size{0};
+extern "C" void arm_exec_view_size(int *w, int *h) {
+  const uint64_t told = g_touch_view_size.load(std::memory_order_acquire);
+  *w = told ? (int)(uint32_t)(told >> 32) : g_fb_w;
+  *h = told ? (int)(uint32_t)told : g_fb_h;
+}
+
+/* The part of the window surface a frame occupies.  SurfaceHolder.setFixedSize()
+ * makes the buffer smaller than the window and the compositor scales it up; the
+ * host surface keeps its size, and the guest draws from its bottom-left corner. */
+static void present_size(EGLint *w, EGLint *h) {
+  int dw, dh;
+  view_size_load(dw, dh);
+  if (dw > 0 && dh > 0 && dw <= *w && dh <= *h) {
+    *w = dw;
+    *h = dh;
+  }
+}
+
+/* Where the compositor puts the guest's picture in the window: as large as fits
+ * in the picture's own shape, centred.  Every pointer conversion goes by this,
+ * so it holds in a dragged window, full screen and either resize mode. */
+static bool picture_rect(double *x, double *y, double *w, double *h) {
+  int ww = 0, wh = 0;
+  EGLint fw = g_fb_w, fh = g_fb_h;
+  if (g_glfw) glfwGetWindowSize(g_glfw, &ww, &wh);
+  else {
+    ww = fw;
+    wh = fh;
+  }
+  present_size(&fw, &fh);
+  if (ww <= 0 || wh <= 0 || fw <= 0 || fh <= 0) return false;
+  const double scale = std::min((double)ww / fw, (double)wh / fh);
+  *w = fw * scale;
+  *h = fh * scale;
+  *x = (ww - *w) / 2;
+  *y = (wh - *h) / 2;
+  return true;
+}
+
+/* The emulator's own windows (dialogs, web pages, the menu) are laid out over
+ * the whole window: takes a guest coordinate back to where the pointer is. */
+static bool overlay_pointer(double x, double y, int action) {
+  double px, py, pw, ph;
+  int vw, vh;
+  arm_exec_view_size(&vw, &vh);
+  if (vw > 0 && vh > 0 && picture_rect(&px, &py, &pw, &ph)) {
+    x = px + x * pw / vw;
+    y = py + y * ph / vh;
+  }
+  return luna_overlay_pointer(x, y, action);
 }
 
 extern "C" int arm_exec_take_view_resize(int *w, int *h) {
@@ -19985,7 +19279,7 @@ static void gl_trace_fb0_draw(const char *what, GLenum mode, GLsizei count) {
   if (!gl_trace_draw_window(&traced_fbo)) return;
   static int n = 0;
   if (n++ >= gl_trace_draw_cap()) return;
-  GLint prog = 0, depth = 0, vp[4] = {}, cm[4] = {}, tex0 = 0;
+  GLint prog = 0, depth = 0, vp[4] = {}, cm[4] = {};
   GLint texu[8] = {};
   pfn_glGetIntegerv(0x8B8D, &prog);
   pfn_glGetIntegerv(0x0BA2, vp);
@@ -20024,7 +19318,6 @@ static void gl_trace_fb0_draw(const char *what, GLenum mode, GLsizei count) {
       if (u < 8) texu[u] = t2d;
     }
     pfn_glActiveTexture(g_gl_active_texture ? g_gl_active_texture : 0x84C0);
-    tex0 = texu[0];
   }
   /* What the *driver* holds for this program, not what the guest thinks it
    * uploaded.  Hand-evaluating a tonemapper from the guest's glUniform4fv
@@ -20342,29 +19635,32 @@ static void gl_dump_fb0_ui_draw(GLsizei count) {
  * (ES 3.1, 6.1.1).  The limits are the driver's, read once. */
 static bool gl_indexed_bind_valid(GLenum target, GLuint index, GLuint buffer, bool range,
                                   int64_t offset, int64_t size) {
-  static GLint limits[4][2] = {{-1, 0}};
-  static const GLenum max_pname[4] = {0x8A2Fu /* MAX_UNIFORM_BUFFER_BINDINGS */,
-                                      0x8C8Bu /* MAX_TRANSFORM_FEEDBACK_SEPARATE_ATTRIBS */,
-                                      0x90DDu /* MAX_SHADER_STORAGE_BUFFER_BINDINGS */,
-                                      0x92DCu /* MAX_ATOMIC_COUNTER_BUFFER_BINDINGS */};
-  static const GLenum align_pname[4] = {0x8A34u /* UNIFORM_BUFFER_OFFSET_ALIGNMENT */, 0,
-                                        0x90DFu /* SHADER_STORAGE_BUFFER_OFFSET_ALIGNMENT */, 0};
-  if (limits[0][0] < 0) {
+  struct Limits { GLint v[4][2]; };
+  /* Several host threads can ask first; the initialiser runs once. */
+  static const Limits known = [] {
+    static const GLenum max_pname[4] = {0x8A2Fu /* MAX_UNIFORM_BUFFER_BINDINGS */,
+                                        0x8C8Bu /* MAX_TRANSFORM_FEEDBACK_SEPARATE_ATTRIBS */,
+                                        0x90DDu /* MAX_SHADER_STORAGE_BUFFER_BINDINGS */,
+                                        0x92DCu /* MAX_ATOMIC_COUNTER_BUFFER_BINDINGS */};
+    static const GLenum align_pname[4] = {0x8A34u /* UNIFORM_BUFFER_OFFSET_ALIGNMENT */, 0,
+                                          0x90DFu /* SHADER_STORAGE_BUFFER_OFFSET_ALIGNMENT */, 0};
+    Limits l = {};
     /* Errors the guest has not read yet stay its own; the ones these
      * queries raise on a 3.0 context (no SSBO or atomic limits) are ours. */
     if (pfn_glGetError)
       for (GLenum e; (e = pfn_glGetError()) != 0;) guest_gl_set_error(e);
     for (int i = 0; i < 4; ++i) {
-      limits[i][0] = 0;
-      limits[i][1] = 4;
+      l.v[i][1] = 4;
       if (!pfn_glGetIntegerv) continue;
-      pfn_glGetIntegerv(max_pname[i], &limits[i][0]);
-      if (align_pname[i]) pfn_glGetIntegerv(align_pname[i], &limits[i][1]);
-      if (limits[i][1] <= 0) limits[i][1] = 1;
+      pfn_glGetIntegerv(max_pname[i], &l.v[i][0]);
+      if (align_pname[i]) pfn_glGetIntegerv(align_pname[i], &l.v[i][1]);
+      if (l.v[i][1] <= 0) l.v[i][1] = 1;
     }
     if (pfn_glGetError)
       while (pfn_glGetError() != 0) {}
-  }
+    return l;
+  }();
+  const auto &limits = known.v;
   int kind;
   switch (target) {
   case 0x8A11u: kind = 0; break; /* UNIFORM_BUFFER */
@@ -20403,11 +19699,9 @@ static bool gl_buffer_map_state(GLenum target, GLenum pname, int64_t *v) {
   }
 }
 
-struct g_dbg_vid_started_vmv { using type = bool; static void init(void *p) { new (p) type(); } };
-#define g_dbg_vid_started (vmv_get<g_dbg_vid_started_vmv, LUNA_VM_ARMX_BASE + 318>())
-[[maybe_unused]] static const int g_dbg_vid_started_vmv_made = ((void)vmv_get<g_dbg_vid_started_vmv, LUNA_VM_ARMX_BASE + 318>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(318, g_dbg_vid_started, (), bool);
 static void dbg_vid_uniforms(void) {
-  static std::set<GLint> seen; static int calls;
+  static std::set<GLint> seen;
   GLint prog=0; pfn_glGetIntegerv(0x8B8D,&prog);
   static int pr; if (!prog || pr>=8) return;
   typedef void (*PFa)(GLuint,GLuint,GLsizei,GLsizei*,GLint*,GLenum*,char*); typedef GLint (*PFl)(GLuint,const char*); typedef void (*PFf)(GLuint,GLint,GLfloat*); typedef void (*PFi)(GLuint,GLenum,GLint*);
@@ -20452,7 +19746,7 @@ static void dbg_vid_p13(const char *kind, long count) {
     for (const char *base : {"hlslcc_mtx4x4unity_ObjectToWorld","hlslcc_mtx4x4unity_MatrixVP"}) for (int r=0;r<4;r++){ char nm[96]; snprintf(nm,sizeof nm,"%s[%d]",base,r); GLint l=loc(prog,nm); GLfloat v[4]={0,0,0,0}; if(l>=0) gf(prog,l,v); fprintf(stderr,"[viddbg]   %s = %g %g %g %g\n",nm,v[0],v[1],v[2],v[3]); } }
   { GLint smp=0, tex=0; pfn_glGetIntegerv(0x8919,&smp); pfn_glGetIntegerv(0x8069,&tex); typedef void (*PFs)(GLuint,GLenum,GLint*); typedef void (*PFsf)(GLuint,GLenum,GLfloat*); typedef void (*PFt)(GLenum,GLenum,GLint*); typedef void (*PFtf)(GLenum,GLenum,GLfloat*);
     auto gs=(PFs)eglGetProcAddress("glGetSamplerParameteriv"); auto gsf=(PFsf)eglGetProcAddress("glGetSamplerParameterfv"); auto gt=(PFt)eglGetProcAddress("glGetTexParameteriv"); auto gtf=(PFtf)eglGetProcAddress("glGetTexParameterfv");
-    GLint smin=0,smag=0,sw=0,swt=0; GLfloat slodmin=0,slodmax=0,sbias=0;
+    GLint smin=0,smag=0,sw=0,swt=0; GLfloat slodmin=0,slodmax=0;
     if (smp) { gs((GLuint)smp,0x2801,&smin); gs((GLuint)smp,0x2800,&smag); gs((GLuint)smp,0x2802,&sw); gs((GLuint)smp,0x2803,&swt); gsf((GLuint)smp,0x813A,&slodmin); gsf((GLuint)smp,0x813B,&slodmax); }
     GLint tmin=0,tmag=0,tbase=0,tmax=0; GLfloat tlmin=0,tlmax=0; gt(0x0DE1,0x2801,&tmin); gt(0x0DE1,0x2800,&tmag); gt(0x0DE1,0x813C,&tbase); gt(0x0DE1,0x813D,&tmax); gtf(0x0DE1,0x813A,&tlmin); gtf(0x0DE1,0x813B,&tlmax);
     fprintf(stderr,"[viddbg]   unit0 sampler=%d (min=0x%x mag=0x%x wrap=0x%x/0x%x lod=%g..%g) tex=%d (min=0x%x mag=0x%x base=%d max=%d lod=%g..%g)\n",smp,smin,smag,sw,swt,slodmin,slodmax,tex,tmin,tmag,tbase,tmax,tlmin,tlmax); }
@@ -20495,6 +19789,75 @@ static void dbg_vid_draw(const char *kind, long count) {
         if (o+3*stv+sz*4 <= (size_t)bsz) { const uint8_t *base=(const uint8_t*)mp(0x8892,0,bsz,1); if (base) { for (int v=0; v<4; v++) { const float *f=(const float*)(base+o+v*stv); fprintf(stderr,"[viddbg]     v%d: %g %g %g %g\n",v,f[0],sz>1?f[1]:0.f,sz>2?f[2]:0.f,sz>3?f[3]:0.f); } um(0x8892); } }
         bb(0x8892,(GLuint)old); } }
   }
+}
+
+/* A valid write-only mapping that is not persistent never needs the driver's
+ * pointer: what the guest writes reaches the buffer at the flush or the unmap.
+ * The driver's map waits for its command thread to drain (tens of microseconds,
+ * a few thousand times a second in a battle); an upload is queued.  Returns the
+ * guest block, or 0 for anything else -- a read, a persistent mapping, or a call
+ * that is an error -- which goes to the driver.  *orphan: the caller has to
+ * respecify the store (gl_buffer_orphan) before the mapping's bytes arrive.
+ * Called with the execution lock held. */
+struct GlOrphan { uint64_t size; uint32_t usage; };
+static uint32_t gl_map_in_guest(ArmExecCtx &ctx, uint32_t buf, uint64_t off, uint64_t len,
+                                uint32_t access, GlOrphan *orphan) {
+  *orphan = {0, 0};
+  if (!buf || !len || (off >> 31) || (len >> 31) ||
+      !(access & 0x0002u) || (access & ~0x003Eu)) return 0;
+  const auto store = g_gl_buffer_store.find(buf);
+  if (store == g_gl_buffer_store.end() || off + len > store->second.size ||
+      (store->second.immutable && !(store->second.flags & 0x0002u)) ||
+      g_gl_mapped.count(buf)) return 0;
+  /* An invalid combination is the driver's to report: a flush needs WRITE
+   * (checked above) and INVALIDATE/UNSYNCHRONIZED exclude READ (ditto). */
+  const uint32_t gva = arm_malloc(ctx, (uint32_t)len);
+  if (!gva) return 0;
+  g_gl_mapped[buf] = {nullptr, gva, (uint32_t)len, access, 0, (uint32_t)off};
+  /* INVALIDATE_BUFFER: the old contents are gone, so the GPU may keep reading
+   * them while the new ones go to fresh memory.  Dropping the bit would turn the
+   * upload into an ordered copy behind every draw still using the buffer.  A
+   * mapping of the whole store does it in one call, at the unmap. */
+  if ((access & 0x0008u) && !store->second.immutable &&
+      ((access & 0x0010u) || len != store->second.size))
+    *orphan = {store->second.size, store->second.usage};
+  return gva;
+}
+
+/* The other end: takes the mapping off the books and says how its bytes go out.
+ * False: the buffer has no such mapping.  Lock held. */
+struct GlUnmap {
+  uint32_t gva, offset, len;
+  bool upload, whole;     /* whole: respecify the store with these bytes */
+  uint32_t usage;
+};
+static bool gl_unmap_take(uint32_t buf, GlUnmap *u) {
+  auto it = g_gl_mapped.find(buf);
+  if (it == g_gl_mapped.end() || it->second.host) return false;
+  const GlMappedBuf &m = it->second;
+  const auto store = g_gl_buffer_store.find(buf);
+  *u = {(uint32_t)m.gva, m.offset, m.len, !(m.access & 0x0010u), false, 0};
+  /* INVALIDATE_RANGE over the whole store says the same as INVALIDATE_BUFFER. */
+  if (u->upload && (m.access & 0x000Cu) && !m.offset &&
+      store != g_gl_buffer_store.end() && !store->second.immutable &&
+      store->second.size == m.len) {
+    u->whole = true;
+    u->usage = store->second.usage;
+  }
+  g_gl_mapped.erase(it);
+  return true;
+}
+static inline void gl_buffer_orphan(GLenum target, const GlOrphan &o) {
+  if (o.size && pfn_glBufferData)
+    pfn_glBufferData(target, (GLsizeiptr)o.size, nullptr, (GLenum)o.usage);
+}
+static void gl_unmap_commit(ArmExecCtx &ctx, GLenum target, const GlUnmap &u) {
+  const void *data = ctx.mem.ptr(u.gva);
+  if (u.whole && pfn_glBufferData)
+    pfn_glBufferData(target, (GLsizeiptr)u.len, data, (GLenum)u.usage);
+  else if (u.upload && pfn_glBufferSubData)
+    pfn_glBufferSubData(target, (GLintptr)u.offset, (GLsizeiptr)u.len, data);
+  arm_free(ctx, u.gva);
 }
 
 static bool gl_before_draw(bool indexed, GLsizei count)
@@ -20540,18 +19903,10 @@ static void gl_restore_texture_units() {
 
 // Touch input: GLFW mouse -> Android MotionEvent bridge.
 typedef luna_touch_event TouchEvent;
-struct g_touch_state_vmv { using type = luna_touch_state; static void init(void *p) { new (p) type {}; } };
-#define g_touch_state (vmv_get<g_touch_state_vmv, LUNA_VM_ARMX_BASE + 319>())
-[[maybe_unused]] static const int g_touch_state_vmv_made = ((void)vmv_get<g_touch_state_vmv, LUNA_VM_ARMX_BASE + 319>(), 0);   /* same moment the static would have been constructed */
-struct g_touch_queue_vmv { using type = std::deque<TouchEvent>; static void init(void *p) { new (p) type(); } };
-#define g_touch_queue (vmv_get<g_touch_queue_vmv, LUNA_VM_ARMX_BASE + 320>())
-[[maybe_unused]] static const int g_touch_queue_vmv_made = ((void)vmv_get<g_touch_queue_vmv, LUNA_VM_ARMX_BASE + 320>(), 0);   /* same moment the static would have been constructed */
-struct g_touch_cur_vmv { using type = TouchEvent; static void init(void *p) { new (p) type {1, 0.f, 0.f, 0, 0}; } }; /* current (last-popped) */
-#define g_touch_cur (vmv_get<g_touch_cur_vmv, LUNA_VM_ARMX_BASE + 321>())
-[[maybe_unused]] static const int g_touch_cur_vmv_made = ((void)vmv_get<g_touch_cur_vmv, LUNA_VM_ARMX_BASE + 321>(), 0);   /* same moment the static would have been constructed */
-struct g_touch_down_vmv { using type = bool; static void init(void *p) { new (p) type(false); } };
-#define g_touch_down (vmv_get<g_touch_down_vmv, LUNA_VM_ARMX_BASE + 322>())
-[[maybe_unused]] static const int g_touch_down_vmv_made = ((void)vmv_get<g_touch_down_vmv, LUNA_VM_ARMX_BASE + 322>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(319, g_touch_state, {}, luna_touch_state);
+VM_VAR(320, g_touch_queue, (), std::deque<TouchEvent>);
+static auto &g_touch_cur = vm_var<TouchEvent>(321, [](void *p) { new (p) TouchEvent{1, 0.f, 0.f, 0, 0}; });  /* current (last-popped) */
+VM_VAR(322, g_touch_down, (false), bool);
 
 static int64_t touch_now_ms(void) {
   struct timespec ts;
@@ -20597,18 +19952,10 @@ struct NdkInputEvent {
   int32_t  edge_flags = 0;
   luna_touch_event touch = {};
 };
-struct g_ndk_input_q_vmv { using type = std::deque<NdkInputEvent>; static void init(void *p) { new (p) type(); } };
-#define g_ndk_input_q (vmv_get<g_ndk_input_q_vmv, LUNA_VM_ARMX_BASE + 323>())
-[[maybe_unused]] static const int g_ndk_input_q_vmv_made = ((void)vmv_get<g_ndk_input_q_vmv, LUNA_VM_ARMX_BASE + 323>(), 0);   /* same moment the static would have been constructed */
-struct g_ndk_input_cur_vmv { using type = NdkInputEvent; static void init(void *p) { new (p) type {}; } };
-#define g_ndk_input_cur (vmv_get<g_ndk_input_cur_vmv, LUNA_VM_ARMX_BASE + 324>())
-[[maybe_unused]] static const int g_ndk_input_cur_vmv_made = ((void)vmv_get<g_ndk_input_cur_vmv, LUNA_VM_ARMX_BASE + 324>(), 0);   /* same moment the static would have been constructed */
-struct g_ndk_input_pipe_vmv { using type = int[2]; static void init(void *p) { new (p) type { -1, -1 }; } };
-#define g_ndk_input_pipe (vmv_get<g_ndk_input_pipe_vmv, LUNA_VM_ARMX_BASE + 325>())
-[[maybe_unused]] static const int g_ndk_input_pipe_vmv_made = ((void)vmv_get<g_ndk_input_pipe_vmv, LUNA_VM_ARMX_BASE + 325>(), 0);   /* same moment the static would have been constructed */
-struct g_ndk_input_attached_vmv { using type = bool; static void init(void *p) { new (p) type(false); } };
-#define g_ndk_input_attached (vmv_get<g_ndk_input_attached_vmv, LUNA_VM_ARMX_BASE + 326>())
-[[maybe_unused]] static const int g_ndk_input_attached_vmv_made = ((void)vmv_get<g_ndk_input_attached_vmv, LUNA_VM_ARMX_BASE + 326>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(323, g_ndk_input_q, (), std::deque<NdkInputEvent>);
+VM_VAR(324, g_ndk_input_cur, {}, NdkInputEvent);
+static auto &g_ndk_input_pipe = vm_var<int[2]>(325, [](void *p) { new (p) int[2]{ -1, -1 }; });
+VM_VAR(326, g_ndk_input_attached, (false), bool);
 
 /* "The guest has stopped reading its input queue."
  *
@@ -20672,7 +20019,7 @@ static bool edge_back_pointer(int overlay_action, float x, float y) {
     const float dx = x - g_edge_back.x0, dy = std::fabs(y - g_edge_back.y0);
     if (dx < commit || dx <= dy) return false;
     g_edge_back.phase = 2;
-    if (!luna_overlay_pointer(x, y, 2 /* cancel */)) touch_contact(0, 3, x, y);
+    if (!overlay_pointer(x, y, 2 /* cancel */)) touch_contact(0, 3, x, y);
     return true;
   }
   if (g_edge_back.phase == 2) {
@@ -20751,57 +20098,19 @@ static bool host_window_scales() {
 }
 
 static void window_to_surface(double *x, double *y) {
-  if (!g_glfw) return;
-  int ww = 0, wh = 0;
-  glfwGetWindowSize(g_glfw, &ww, &wh);
-  if (ww <= 0 || wh <= 0) return;
-  /* The guest's coordinate space is the view it asked for.  Prefer the size
-   * the application named through SetDesiredViewSize, then the EGL surface,
-   * then the tracked framebuffer. */
-  int sw = g_fb_w, sh = g_fb_h;
-  if (g_egl_dpy != EGL_NO_DISPLAY && g_egl_surf != EGL_NO_SURFACE) {
-    EGLint qw = 0, qh = 0;
-    eglQuerySurface(g_egl_dpy, g_egl_surf, EGL_WIDTH, &qw);
-    eglQuerySurface(g_egl_dpy, g_egl_surf, EGL_HEIGHT, &qh);
-    if (qw > 0 && qh > 0) {
-      sw = (int)qw;
-      sh = (int)qh;
-    }
+  double px, py, pw, ph;
+  int vw, vh;
+  arm_exec_view_size(&vw, &vh);
+  if (vw <= 0 || vh <= 0 || !picture_rect(&px, &py, &pw, &ph)) return;
+  static int logged[4];
+  const int now[4] = { vw, vh, (int)pw, (int)ph };
+  if (memcmp(logged, now, sizeof now)) {
+    memcpy(logged, now, sizeof now);
+    fprintf(stderr, "[input] pointer map: picture %.0fx%.0f at %.0f,%.0f -> view %dx%d (fb %dx%d)\n",
+            pw, ph, px, py, vw, vh, g_fb_w, g_fb_h);
   }
-  int desired_w, desired_h;
-  view_size_load(desired_w, desired_h);
-  if (desired_w > 0 && desired_h > 0) {
-    sw = desired_w;
-    sh = desired_h;
-  }
-  static int logged_w = -1, logged_h = -1, logged_ww = -1, logged_wh = -1;
-  if (sw != logged_w || sh != logged_h || ww != logged_ww || wh != logged_wh) {
-    logged_w = sw;
-    logged_h = sh;
-    logged_ww = ww;
-    logged_wh = wh;
-    fprintf(stderr, "[input] pointer map: window %dx%d -> view %dx%d "
-                    "(fb %dx%d, desired %dx%d)\n", ww, wh, sw, sh, g_fb_w, g_fb_h,
-            desired_w, desired_h);
-  }
-  if (sw <= 0 || sh <= 0 || (sw == ww && sh == wh)) return;
-  if (host_window_scales()) {
-    int vw = ww, vh = wh, vx = 0, vy = 0;
-    if ((int64_t)ww * sh > (int64_t)wh * sw) {
-      vw = (int)((int64_t)wh * sw / sh);
-      vx = (ww - vw) / 2;
-    } else {
-      vh = (int)((int64_t)ww * sh / sw);
-      vy = (wh - vh) / 2;
-    }
-    if (vw > 0 && vh > 0) {
-      *x = (*x - vx) * (double)sw / vw;
-      *y = (*y - vy) * (double)sh / vh;
-    }
-    return;
-  }
-  *x = *x * (double)sw / (double)ww;
-  *y = *y * (double)sh / (double)wh;
+  *x = (*x - px) * vw / pw;
+  *y = (*y - py) * vh / ph;
 }
 
 struct NativeSinkWindow {
@@ -20843,8 +20152,10 @@ static void apply_display_size(int w, int h) {
   g_fb_h = h;
   if (g_egl_offscreen_win)
     luna_os_offscreen_resize((void *)(uintptr_t)g_egl_offscreen_win, w, h);
-  g_desired_view_size.store(view_size_pack(w, h), std::memory_order_release);
-  g_view_size_dirty.store(true, std::memory_order_release);
+  if (!g_view_size_fixed.load(std::memory_order_acquire)) {
+    g_desired_view_size.store(view_size_pack(w, h), std::memory_order_release);
+    g_view_size_dirty.store(true, std::memory_order_release);
+  }
   /* The ANativeWindow the guest holds caches the size it was created with;
    * ANativeWindow_getWidth/Height read it back out of that struct. */
   if (g_fake_anw_va && g_ctx) {
@@ -20855,12 +20166,10 @@ static void apply_display_size(int w, int h) {
   }
 }
 
-static void glfw_fb_size_cb(GLFWwindow *window, int w, int h) {
+static void glfw_window_size_cb(GLFWwindow *window, int w, int h) {
   if (w <= 0 || h <= 0) return;            /* minimised: nothing to draw to */
-#if defined(__linux__)
-  /* Keep the Wayland EGL wrapper in sync with the resized GLFW surface. */
+  /* Keep the native surface in step with the window. */
   luna_os_native_window(window);
-#endif
   /* Scaling the host window does not resize the emulated Android display. */
   if (host_window_scales()) {
     luna_comp_wake();
@@ -20871,27 +20180,13 @@ static void glfw_fb_size_cb(GLFWwindow *window, int w, int h) {
 
 static void keymap_release(void);
 
-struct g_pinch_active_vmv { using type = bool; static void init(void *p) { new (p) type(false); } };
-#define g_pinch_active (vmv_get<g_pinch_active_vmv, LUNA_VM_ARMX_BASE + 327>())
-[[maybe_unused]] static const int g_pinch_active_vmv_made = ((void)vmv_get<g_pinch_active_vmv, LUNA_VM_ARMX_BASE + 327>(), 0);   /* same moment the static would have been constructed */
-struct g_pinch_x_vmv { using type = float; static void init(void *p) { new (p) type(); } };
-#define g_pinch_x (vmv_get<g_pinch_x_vmv, LUNA_VM_ARMX_BASE + 496>())
-[[maybe_unused]] static const int g_pinch_x_vmv_made = ((void)vmv_get<g_pinch_x_vmv, LUNA_VM_ARMX_BASE + 496>(), 0);   /* same moment the static would have been constructed */
-struct g_pinch_y_vmv { using type = float; static void init(void *p) { new (p) type(); } };
-#define g_pinch_y (vmv_get<g_pinch_y_vmv, LUNA_VM_ARMX_BASE + 497>())
-[[maybe_unused]] static const int g_pinch_y_vmv_made = ((void)vmv_get<g_pinch_y_vmv, LUNA_VM_ARMX_BASE + 497>(), 0);   /* same moment the static would have been constructed */
-struct g_pinch_radius_vmv { using type = float; static void init(void *p) { new (p) type(); } };
-#define g_pinch_radius (vmv_get<g_pinch_radius_vmv, LUNA_VM_ARMX_BASE + 498>())
-[[maybe_unused]] static const int g_pinch_radius_vmv_made = ((void)vmv_get<g_pinch_radius_vmv, LUNA_VM_ARMX_BASE + 498>(), 0);   /* same moment the static would have been constructed */
-struct g_pinch_until_vmv { using type = long long; static void init(void *p) { new (p) type(); } };
-#define g_pinch_until (vmv_get<g_pinch_until_vmv, LUNA_VM_ARMX_BASE + 328>())
-[[maybe_unused]] static const int g_pinch_until_vmv_made = ((void)vmv_get<g_pinch_until_vmv, LUNA_VM_ARMX_BASE + 328>(), 0);   /* same moment the static would have been constructed */
-struct g_pinch_id_a_vmv { using type = int; static void init(void *p) { new (p) type(30); } };
-#define g_pinch_id_a (vmv_get<g_pinch_id_a_vmv, LUNA_VM_ARMX_BASE + 499>())
-[[maybe_unused]] static const int g_pinch_id_a_vmv_made = ((void)vmv_get<g_pinch_id_a_vmv, LUNA_VM_ARMX_BASE + 499>(), 0);   /* same moment the static would have been constructed */
-struct g_pinch_id_b_vmv { using type = int; static void init(void *p) { new (p) type(31); } };
-#define g_pinch_id_b (vmv_get<g_pinch_id_b_vmv, LUNA_VM_ARMX_BASE + 500>())
-[[maybe_unused]] static const int g_pinch_id_b_vmv_made = ((void)vmv_get<g_pinch_id_b_vmv, LUNA_VM_ARMX_BASE + 500>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(327, g_pinch_active, (false), bool);
+VM_VAR(496, g_pinch_x, (), float);
+VM_VAR(497, g_pinch_y, (), float);
+VM_VAR(498, g_pinch_radius, (), float);
+VM_VAR(328, g_pinch_until, (), long long);
+VM_VAR(499, g_pinch_id_a, (30), int);
+VM_VAR(500, g_pinch_id_b, (31), int);
 static void pinch_finish() {
   if (!g_pinch_active) return;
   touch_contact(g_pinch_id_b, 1, g_pinch_x + g_pinch_radius, g_pinch_y);
@@ -20913,25 +20208,15 @@ static int touch_free_id(int skip = -1) {
   }
   return 29;
 }
-struct g_slide_active_vmv { using type = bool; static void init(void *p) { new (p) type(false); } };
-#define g_slide_active (vmv_get<g_slide_active_vmv, LUNA_VM_ARMX_BASE + 329>())
-[[maybe_unused]] static const int g_slide_active_vmv_made = ((void)vmv_get<g_slide_active_vmv, LUNA_VM_ARMX_BASE + 329>(), 0);   /* same moment the static would have been constructed */
-struct g_slide_id_vmv { using type = int; static void init(void *p) { new (p) type(29); } };
-#define g_slide_id (vmv_get<g_slide_id_vmv, LUNA_VM_ARMX_BASE + 330>())
-[[maybe_unused]] static const int g_slide_id_vmv_made = ((void)vmv_get<g_slide_id_vmv, LUNA_VM_ARMX_BASE + 330>(), 0);   /* same moment the static would have been constructed */
-struct g_slide_x_vmv { using type = float; static void init(void *p) { new (p) type(); } };
-#define g_slide_x (vmv_get<g_slide_x_vmv, LUNA_VM_ARMX_BASE + 501>())
-[[maybe_unused]] static const int g_slide_x_vmv_made = ((void)vmv_get<g_slide_x_vmv, LUNA_VM_ARMX_BASE + 501>(), 0);   /* same moment the static would have been constructed */
-struct g_slide_y_vmv { using type = float; static void init(void *p) { new (p) type(); } };
-#define g_slide_y (vmv_get<g_slide_y_vmv, LUNA_VM_ARMX_BASE + 502>())
-[[maybe_unused]] static const int g_slide_y_vmv_made = ((void)vmv_get<g_slide_y_vmv, LUNA_VM_ARMX_BASE + 502>(), 0);   /* same moment the static would have been constructed */
-struct g_slide_until_vmv { using type = long long; static void init(void *p) { new (p) type(); } };
-#define g_slide_until (vmv_get<g_slide_until_vmv, LUNA_VM_ARMX_BASE + 331>())
-[[maybe_unused]] static const int g_slide_until_vmv_made = ((void)vmv_get<g_slide_until_vmv, LUNA_VM_ARMX_BASE + 331>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(329, g_slide_active, (false), bool);
+VM_VAR(330, g_slide_id, (29), int);
+VM_VAR(501, g_slide_x, (), float);
+VM_VAR(502, g_slide_y, (), float);
+VM_VAR(331, g_slide_until, (), long long);
 static bool g_slide_overlay = false;   /* the slide is driving the overlay's pointer */
 static void slide_finish() {
   if (!g_slide_active) return;
-  if (g_slide_overlay) luna_overlay_pointer(g_slide_x, g_slide_y, 0);
+  if (g_slide_overlay) overlay_pointer(g_slide_x, g_slide_y, 0);
   else touch_contact(g_slide_id, 1, g_slide_x, g_slide_y);
   g_slide_active = false;
   g_slide_overlay = false;
@@ -20972,7 +20257,7 @@ extern "C" void arm_exec_pointer_button(int button, int down, float cx, float cy
    * modal: the compositor delivers the touch to it and the application below
    * gets nothing.  Feeding the guest a touch it should never have seen makes
    * it act on a tap the player aimed at the dialog. */
-  if (luna_overlay_pointer(cx, cy, g_touch_down ? 1 : 0)) return;
+  if (overlay_pointer(cx, cy, g_touch_down ? 1 : 0)) return;
   touch_contact(0, g_touch_down ? 0 : 1, (float)cx, (float)cy);
 }
 
@@ -20990,7 +20275,7 @@ static void glfw_mouse_button_cb(GLFWwindow *w, int button, int action, int) {
 static void glfw_cursor_pos_cb(GLFWwindow *, double cx, double cy) {
   window_to_surface(&cx, &cy);
   if (g_touch_down && edge_back_pointer(-1, (float)cx, (float)cy)) return;
-  if (luna_overlay_pointer(cx, cy, -1)) return;
+  if (overlay_pointer(cx, cy, -1)) return;
   if (!g_touch_down) return;   /* touchscreen semantics: no hover events */
   touch_contact(0, 2, (float)cx, (float)cy);
 }
@@ -21027,11 +20312,7 @@ static void glfw_scroll_cb(GLFWwindow *w, double dx, double dy) {
      * touches through the overlay, which turns a drag into a scroll; the
      * slide drives that pointer instead of a guest contact. */
     int sw, sh;
-    view_size_load(sw, sh);
-    if (sw <= 0 || sh <= 0) {
-      sw = g_fb_w;
-      sh = g_fb_h;
-    }
+    arm_exec_view_size(&sw, &sh);
     const float step = 80.f;   /* pixels of finger travel per wheel notch */
     float nx = (float)cx + (float)dx * step * -1.f;
     float ny = (float)cy + (float)dy * step;
@@ -21044,7 +20325,7 @@ static void glfw_scroll_cb(GLFWwindow *w, double dx, double dy) {
       /* A Java window can contain a native SurfaceView. Its document
        * remains visible while framework/native input owns the touch;
        * route the slide by acceptance, not document visibility. */
-      g_slide_overlay = luna_overlay_pointer(cx, cy, 1);
+      g_slide_overlay = overlay_pointer(cx, cy, 1);
       g_slide_id = touch_free_id();
       if (!g_slide_overlay) touch_contact(g_slide_id, 0, (float)cx, (float)cy);
       g_slide_x = (float)cx;
@@ -21055,7 +20336,7 @@ static void glfw_scroll_cb(GLFWwindow *w, double dx, double dy) {
     }
     g_slide_x = std::min(std::max(nx, 4.f), (float)sw - 4.f);
     g_slide_y = std::min(std::max(ny, 4.f), (float)sh - 4.f);
-    if (g_slide_overlay) luna_overlay_pointer(g_slide_x, g_slide_y, -1);
+    if (g_slide_overlay) overlay_pointer(g_slide_x, g_slide_y, -1);
     else touch_contact(g_slide_id, 2, g_slide_x, g_slide_y);
     g_slide_until = touch_now_ms() + 120;
     return;
@@ -21068,13 +20349,9 @@ static void glfw_scroll_cb(GLFWwindow *w, double dx, double dy) {
     glfwGetCursorPos(w, &cx, &cy);
     window_to_surface(&cx, &cy);
   }
-  if (luna_overlay_pointer(cx, cy, -1)) return;
+  if (overlay_pointer(cx, cy, -1)) return;
   int sw, sh;
-  view_size_load(sw, sh);
-  if (sw <= 0 || sh <= 0) {
-    sw = g_fb_w;
-    sh = g_fb_h;
-  }
+  arm_exec_view_size(&sw, &sh);
   const float room = (float)std::min(std::min(cx, sw - cx),
                                      std::min(cy, sh - cy));
   if (room < 4) return;
@@ -21121,7 +20398,7 @@ extern "C" int arm_exec_touch_next(ArmExecTouchEvent *out) {
 extern "C" void arm_exec_touch_push(int action, float x, float y) {
   const int overlay_action = action == 2 ? -1 : (action == 0 ? 1 : 0);
   if (edge_back_pointer(overlay_action, x, y)) return;
-  if (luna_overlay_pointer(x, y, overlay_action)) return;
+  if (overlay_pointer(x, y, overlay_action)) return;
   touch_contact(0, action, x, y);
 }
 extern "C" int   arm_exec_touch_action(void) {
@@ -21181,25 +20458,19 @@ static int glfw_to_android_meta(int mods) {
   return m;
 }
 
-struct g_keymap_vmv { using type = luna_keymap; static void init(void *p) { new (p) type {}; } };
-#define g_keymap (vmv_get<g_keymap_vmv, LUNA_VM_ARMX_BASE + 332>())
-[[maybe_unused]] static const int g_keymap_vmv_made = ((void)vmv_get<g_keymap_vmv, LUNA_VM_ARMX_BASE + 332>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(332, g_keymap, {}, luna_keymap);
 static void keymap_emit(void *, int id, int action, float x, float y) {
   touch_contact(id, action, x, y);
 }
 static void keymap_size(float &w, float &h) {
   int dw, dh;
-  view_size_load(dw, dh);
-  w = dw > 0 ? dw : g_fb_w;
-  h = dh > 0 ? dh : g_fb_h;
+  arm_exec_view_size(&dw, &dh);
+  w = dw;
+  h = dh;
 }
 static void keymap_apply_pending(void);
-struct g_wheel_release_code_vmv { using type = int; static void init(void *p) { new (p) type(); } }; /* a wheel notch pressed, to be let go at ..._at */
-#define g_wheel_release_code (vmv_get<g_wheel_release_code_vmv, LUNA_VM_ARMX_BASE + 333>())
-[[maybe_unused]] static const int g_wheel_release_code_vmv_made = ((void)vmv_get<g_wheel_release_code_vmv, LUNA_VM_ARMX_BASE + 333>(), 0);   /* same moment the static would have been constructed */
-struct g_wheel_release_at_vmv { using type = long long; static void init(void *p) { new (p) type(); } };
-#define g_wheel_release_at (vmv_get<g_wheel_release_at_vmv, LUNA_VM_ARMX_BASE + 334>())
-[[maybe_unused]] static const int g_wheel_release_at_vmv_made = ((void)vmv_get<g_wheel_release_at_vmv, LUNA_VM_ARMX_BASE + 334>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(333, g_wheel_release_code, (), int);  /* a wheel notch pressed, to be let go at ..._at */
+VM_VAR(334, g_wheel_release_at, (), long long);
 /* Repeat taps, macro steps and replay run on the window thread's clock. */
 static void keymap_tick(void) {
   keymap_apply_pending();
@@ -21248,12 +20519,8 @@ static void glfw_focus_cb(GLFWwindow *, int focused) {
 struct JavaKey {
   int action, keycode, meta, repeat;
 };
-struct g_jkey_lock_vmv { using type = std::mutex; static void init(void *p) { new (p) type(); } };
-#define g_jkey_lock (vmv_get<g_jkey_lock_vmv, LUNA_VM_ARMX_BASE + 335>())
-[[maybe_unused]] static const int g_jkey_lock_vmv_made = ((void)vmv_get<g_jkey_lock_vmv, LUNA_VM_ARMX_BASE + 335>(), 0);   /* same moment the static would have been constructed */
-struct g_jkey_q_vmv { using type = std::deque<JavaKey>; static void init(void *p) { new (p) type(); } };
-#define g_jkey_q (vmv_get<g_jkey_q_vmv, LUNA_VM_ARMX_BASE + 336>())
-[[maybe_unused]] static const int g_jkey_q_vmv_made = ((void)vmv_get<g_jkey_q_vmv, LUNA_VM_ARMX_BASE + 336>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(335, g_jkey_lock, (), std::mutex);
+VM_VAR(336, g_jkey_q, (), std::deque<JavaKey>);
 static void java_key_push(int action, int keycode, int meta, int repeat) {
   std::lock_guard<std::mutex> lk(g_jkey_lock);
   if (g_jkey_q.size() < 64) g_jkey_q.push_back({action, keycode, meta, repeat});
@@ -21340,28 +20607,16 @@ static void glfw_char_cb(GLFWwindow *, unsigned int codepoint) {
  * reaches the desktop on the next poll; neither silently drops the text,
  * which a "not on the main thread" refusal would do. */
 static std::thread::id  g_glfw_thread{};
-struct g_clip_lock_vmv { using type = std::mutex; static void init(void *p) { new (p) type(); } };
-#define g_clip_lock (vmv_get<g_clip_lock_vmv, LUNA_VM_ARMX_BASE + 337>())
-[[maybe_unused]] static const int g_clip_lock_vmv_made = ((void)vmv_get<g_clip_lock_vmv, LUNA_VM_ARMX_BASE + 337>(), 0);   /* same moment the static would have been constructed */
-struct g_clip_text_vmv { using type = std::string; static void init(void *p) { new (p) type(); } };
-#define g_clip_text (vmv_get<g_clip_text_vmv, LUNA_VM_ARMX_BASE + 338>())
-[[maybe_unused]] static const int g_clip_text_vmv_made = ((void)vmv_get<g_clip_text_vmv, LUNA_VM_ARMX_BASE + 338>(), 0);   /* same moment the static would have been constructed */
-struct g_clip_push_vmv { using type = bool; static void init(void *p) { new (p) type(false); } }; /* a write is waiting for the poll */
-#define g_clip_push (vmv_get<g_clip_push_vmv, LUNA_VM_ARMX_BASE + 339>())
-[[maybe_unused]] static const int g_clip_push_vmv_made = ((void)vmv_get<g_clip_push_vmv, LUNA_VM_ARMX_BASE + 339>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(337, g_clip_lock, (), std::mutex);
+VM_VAR(338, g_clip_text, (), std::string);
+VM_VAR(339, g_clip_push, (false), bool);  /* a write is waiting for the poll */
 /* A read from another thread: it asks, the window thread answers on its next
  * poll.  The compositor presents the emulator's UI — and so pastes into the
  * input method — on a thread of its own, and a cached copy is only as fresh
  * as the last time the window thread happened to look, which was never. */
-struct g_clip_want_vmv { using type = bool; static void init(void *p) { new (p) type(false); } };
-#define g_clip_want (vmv_get<g_clip_want_vmv, LUNA_VM_ARMX_BASE + 340>())
-[[maybe_unused]] static const int g_clip_want_vmv_made = ((void)vmv_get<g_clip_want_vmv, LUNA_VM_ARMX_BASE + 340>(), 0);   /* same moment the static would have been constructed */
-struct g_clip_serial_vmv { using type = uint64_t; static void init(void *p) { new (p) type(0); } };
-#define g_clip_serial (vmv_get<g_clip_serial_vmv, LUNA_VM_ARMX_BASE + 341>())
-[[maybe_unused]] static const int g_clip_serial_vmv_made = ((void)vmv_get<g_clip_serial_vmv, LUNA_VM_ARMX_BASE + 341>(), 0);   /* same moment the static would have been constructed */
-struct g_clip_cv_vmv { using type = std::condition_variable; static void init(void *p) { new (p) type(); } };
-#define g_clip_cv (vmv_get<g_clip_cv_vmv, LUNA_VM_ARMX_BASE + 342>())
-[[maybe_unused]] static const int g_clip_cv_vmv_made = ((void)vmv_get<g_clip_cv_vmv, LUNA_VM_ARMX_BASE + 342>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(340, g_clip_want, (false), bool);
+VM_VAR(341, g_clip_serial, (0), uint64_t);
+VM_VAR(342, g_clip_cv, (), std::condition_variable);
 
 static bool on_glfw_thread() {
   return g_glfw && std::this_thread::get_id() == g_glfw_thread;
@@ -21454,6 +20709,9 @@ static bool ensure_glfw_window() {
     return false;
   }
   glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
+#ifdef GLFW_SCALE_FRAMEBUFFER   /* GLFW 3.4: as in launcher_window_open() */
+  glfwWindowHint(GLFW_SCALE_FRAMEBUFFER, GLFW_FALSE);
+#endif
   // Host window keeps OS chrome (title bar / borders) so the operator can move and focus it.
   glfwWindowHint(GLFW_DECORATED, GLFW_TRUE);
   g_glfw = (GLFWwindow *)luna_launcher_take_window();
@@ -21466,7 +20724,7 @@ static bool ensure_glfw_window() {
   if (!g_glfw) fprintf(stderr, "[arm_exec] glfwCreateWindow failed\n");
   else {
     int fbw = 0, fbh = 0;
-    glfwGetFramebufferSize(g_glfw, &fbw, &fbh);
+    glfwGetWindowSize(g_glfw, &fbw, &fbh);
     if (fbw > 0 && fbh > 0 && (fbw != g_fb_w || fbh != g_fb_h)) {
       fprintf(stderr, "[arm_exec] GLFW framebuffer %dx%d (requested %dx%d) — syncing FB\n",
               fbw, fbh, g_fb_w, g_fb_h);
@@ -21482,7 +20740,7 @@ static bool ensure_glfw_window() {
         arm_exec_toggle_fullscreen();
     }
     window_take_app_identity(g_glfw);
-    glfwSetFramebufferSizeCallback(g_glfw, glfw_fb_size_cb);
+    glfwSetWindowSizeCallback(g_glfw, glfw_window_size_cb);
     glfwSetMouseButtonCallback(g_glfw, glfw_mouse_button_cb);
     glfwSetCursorPosCallback(g_glfw, glfw_cursor_pos_cb);
     glfwSetScrollCallback(g_glfw, glfw_scroll_cb);
@@ -21630,12 +20888,8 @@ struct NativeImage {
   uint32_t handle;
   struct AhbBuffer *buffer;
 };
-struct g_image_readers_vmv { using type = struct NativeReader *; static void init(void *p) { new (p) type(); } };
-#define g_image_readers (vmv_get<g_image_readers_vmv, LUNA_VM_ARMX_BASE + 343>())
-[[maybe_unused]] static const int g_image_readers_vmv_made = ((void)vmv_get<g_image_readers_vmv, LUNA_VM_ARMX_BASE + 343>(), 0);   /* same moment the static would have been constructed */
-struct g_reader_images_vmv { using type = struct NativeImage *; static void init(void *p) { new (p) type(); } };
-#define g_reader_images (vmv_get<g_reader_images_vmv, LUNA_VM_ARMX_BASE + 344>())
-[[maybe_unused]] static const int g_reader_images_vmv_made = ((void)vmv_get<g_reader_images_vmv, LUNA_VM_ARMX_BASE + 344>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(343, g_image_readers, (), struct NativeReader *);
+VM_VAR(344, g_reader_images, (), struct NativeImage *);
 
 static uint32_t native_handle(const ArmExecCtx &ctx, GuestVA va) {
   return ctx.is_arm64 ? a64_canon_va(va) : (uint32_t)va;
@@ -21754,13 +21008,9 @@ struct NativeMediaFormat {
   AMediaFormat *format;
   struct NativeMediaFormat *next;
 };
-struct g_media_formats_vmv { using type = struct NativeMediaFormat *; static void init(void *p) { new (p) type(); } };
-#define g_media_formats (vmv_get<g_media_formats_vmv, LUNA_VM_ARMX_BASE + 345>())
-[[maybe_unused]] static const int g_media_formats_vmv_made = ((void)vmv_get<g_media_formats_vmv, LUNA_VM_ARMX_BASE + 345>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(345, g_media_formats, (), struct NativeMediaFormat *);
 struct NativeMediaKey { const char *value; uint32_t cell; struct NativeMediaKey *next; };
-struct g_media_keys_vmv { using type = struct NativeMediaKey *; static void init(void *p) { new (p) type(); } };
-#define g_media_keys (vmv_get<g_media_keys_vmv, LUNA_VM_ARMX_BASE + 346>())
-[[maybe_unused]] static const int g_media_keys_vmv_made = ((void)vmv_get<g_media_keys_vmv, LUNA_VM_ARMX_BASE + 346>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(346, g_media_keys, (), struct NativeMediaKey *);
 static void *native_media_allocate(void *,size_t size,uintptr_t *address)
 {
   if (!g_ctx || size>UINT32_MAX) return nullptr;
@@ -21828,9 +21078,7 @@ struct NativeCodec {
   struct lmc_codec *codec;
   struct NativeCodec *next;
 };
-struct g_native_codecs_vmv { using type = struct NativeCodec *; static void init(void *p) { new (p) type(); } };
-#define g_native_codecs (vmv_get<g_native_codecs_vmv, LUNA_VM_ARMX_BASE + 347>())
-[[maybe_unused]] static const int g_native_codecs_vmv_made = ((void)vmv_get<g_native_codecs_vmv, LUNA_VM_ARMX_BASE + 347>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(347, g_native_codecs, (), struct NativeCodec *);
 static struct NativeCodec *native_codec_find(ArmExecCtx &ctx,GuestVA pointer)
 {
   uint32_t handle=native_handle(ctx,pointer);
@@ -21856,9 +21104,7 @@ struct NativeCodecWait {
   bool output;
   struct NativeCodecWait *next;
 };
-struct g_native_codec_waits_vmv { using type = struct NativeCodecWait *; static void init(void *p) { new (p) type(); } };
-#define g_native_codec_waits (vmv_get<g_native_codec_waits_vmv, LUNA_VM_ARMX_BASE + 348>())
-[[maybe_unused]] static const int g_native_codec_waits_vmv_made = ((void)vmv_get<g_native_codec_waits_vmv, LUNA_VM_ARMX_BASE + 348>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(348, g_native_codec_waits, (), struct NativeCodecWait *);
 static int native_codec_ready(void *context)
 {
   struct NativeCodecWait *wait=(struct NativeCodecWait *)context;
@@ -21880,9 +21126,7 @@ struct NativeMediaSource {
   GuestVA user, read, size, close;
   struct NativeMediaSource *next;
 };
-struct g_native_sources_vmv { using type = struct NativeMediaSource *; static void init(void *p) { new (p) type(); } };
-#define g_native_sources (vmv_get<g_native_sources_vmv, LUNA_VM_ARMX_BASE + 349>())
-[[maybe_unused]] static const int g_native_sources_vmv_made = ((void)vmv_get<g_native_sources_vmv, LUNA_VM_ARMX_BASE + 349>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(349, g_native_sources, (), struct NativeMediaSource *);
 
 struct NativeSourceReader {
   ArmExecCtx *ctx;
@@ -21948,9 +21192,7 @@ struct NativeExtractor {
   bool busy;
   struct NativeExtractor *next;
 };
-struct g_native_extractors_vmv { using type = struct NativeExtractor *; static void init(void *p) { new (p) type(); } };
-#define g_native_extractors (vmv_get<g_native_extractors_vmv, LUNA_VM_ARMX_BASE + 350>())
-[[maybe_unused]] static const int g_native_extractors_vmv_made = ((void)vmv_get<g_native_extractors_vmv, LUNA_VM_ARMX_BASE + 350>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(350, g_native_extractors, (), struct NativeExtractor *);
 
 static uint32_t native_extractor_new(ArmExecCtx &ctx)
 {
@@ -23145,11 +22387,7 @@ static int egl_host_destroy_context(uint32_t h) {
       h - ARM_EGL_CTXTAB_BASE < g_egl_ctx_tab.size()) {
     EGLContext dead = g_egl_ctx_tab[h - ARM_EGL_CTXTAB_BASE];
     g_egl_ctx_tab[h - ARM_EGL_CTXTAB_BASE] = EGL_NO_CONTEXT;
-    auto binding = g_gl_bindings_by_ctx.find(h);
-    if (binding != g_gl_bindings_by_ctx.end()) {
-      free(binding->second.textures.items);
-      g_gl_bindings_by_ctx.erase(binding);
-    }
+    g_gl_bindings_by_ctx.erase(h);
     if (dead != EGL_NO_CONTEXT && dead != g_egl_ctx) {
       g_gl_ctx_destroyed.fetch_add(1, std::memory_order_relaxed);
       eglDestroyContext(g_egl_dpy, dead);
@@ -23675,9 +22913,7 @@ static const uint8_t *scale_rgba(const uint8_t *src, int sw, int sh,
  * own size. So do that: respect the existing storage and scale to fit it. */
 /* Textures whose storage refused a video frame, by host name.  A name is only
  * meaningful while the texture lives, so glDeleteTextures forgets it. */
-struct g_gl_media_rejected_tex_vmv { using type = std::set<GLuint>; static void init(void *p) { new (p) type(); } };
-#define g_gl_media_rejected_tex (vmv_get<g_gl_media_rejected_tex_vmv, LUNA_VM_ARMX_BASE + 351>())
-[[maybe_unused]] static const int g_gl_media_rejected_tex_vmv_made = ((void)vmv_get<g_gl_media_rejected_tex_vmv, LUNA_VM_ARMX_BASE + 351>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(351, g_gl_media_rejected_tex, (), std::set<GLuint>);
 extern "C" void arm_exec_upload_texture_rgba(int tex, const uint8_t *rgba,
     int w, int h)
 {
@@ -23769,23 +23005,17 @@ static void sched64_run_thread(ArmExecCtx &ctx, ArmThread &t, uint64_t slice, ui
 static void a64_dispatch(ArmExecCtx &ctx, ArmThread &t, uint64_t slice, uint32_t prev_tid);
 static void a64_dispatch_join(void);
 static void a64_yield_to_engines(void);
-/* Drop translated code for a guest range from every A64 engine.  Self-modifying
- * guest code and the loader's own patches have to be seen by all of them, not
- * only by whichever JIT happens to be the current one. */
-static void a64_invalidate_engines(GuestVA va, size_t len);
-/* Same job for the main JIT (ctx.jit64), which is not one of the pooled
- * engines. dynarmic's Jit is owned by the host thread that runs it, and
- * InvalidateCacheRange from any other thread walks its block table while
- * that thread is inside Run() (the loader patching a freshly dlopen'd
- * library from a Java thread crashed in exactly that race). Off-thread calls
- * are queued and replayed by the owner in run_arm64, the way the engines do
- * it. */
-static void a64_invalidate_main_jit(ArmExecCtx &ctx, GuestVA va, size_t len);
+/* Guest code in this range was replaced, or stopped being executable: drop its
+ * translations from every JIT, and return once none of them runs any more. */
+static void a64_code_changed(ArmExecCtx &ctx, GuestVA va, size_t len);
 static uint64_t env_ticks(const char *name, uint64_t def);
 static void maybe_schedule_on_wait();
 static void request_cooperative_yield(void);
-/* a64par::self_sched_enabled(), forward-declared for the yield path above it. */
-static bool a64par_self_sched_enabled(void);
+/* The main guest thread has no slice of its own, so its calls into the host are
+ * what gives the other threads a pass: one every so many of them.  The calls
+ * answered outside dispatch_svc() (gl_fast_call) count here as well. */
+static constexpr uint32_t MAIN_SVCS_PER_PASS = 10'000u;
+static thread_local uint32_t g_main_svcs_since_pass = 0;
 /* Re-entrance guard for schedule_threads(), which is a property of the host
  * thread that is inside it, not of the process: as a shared global it would
  * tell every engine worker that *it* was inside the scheduler whenever the
@@ -23795,9 +23025,7 @@ static thread_local bool g_scheduling = false;
  * are different: with only the per-thread guard, a dvm bytecode thread could
  * start a whole second pass while the pump was inside one, and the two would
  * spend their time handing the execution lock back and forth. */
-struct g_pass_active_vmv { using type = std::atomic<bool>; static void init(void *p) { new (p) type {false}; } };
-#define g_pass_active (vmv_get<g_pass_active_vmv, LUNA_VM_ARMX_BASE + 352>())
-[[maybe_unused]] static const int g_pass_active_vmv_made = ((void)vmv_get<g_pass_active_vmv, LUNA_VM_ARMX_BASE + 352>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(352, g_pass_active, {false}, std::atomic<bool>);
 
 /* While a worker is parked in Java, let the pump run the guest producer
  * using the same dispatch path as a blocked native callback. */
@@ -23809,19 +23037,12 @@ extern "C" void arm_exec_worker_wait(int entering)
 }
 /* Set once the frame pump's host thread exists.  Before that, GL-owning
  * guest threads have nowhere to be handed to. */
-struct g_a64_pump_started_vmv { using type = std::atomic<bool>; static void init(void *p) { new (p) type {false}; } };
-#define g_a64_pump_started (vmv_get<g_a64_pump_started_vmv, LUNA_VM_ARMX_BASE + 353>())
-[[maybe_unused]] static const int g_a64_pump_started_vmv_made = ((void)vmv_get<g_a64_pump_started_vmv, LUNA_VM_ARMX_BASE + 353>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(353, g_a64_pump_started, {false}, std::atomic<bool>);
 /* Which kind of host thread is calling, for EGL ownership diagnostics: a
  * context bound on one host thread cannot be bound on another. */
 static const char *egl_diag_host_role(void) {
   return g_a64_is_pump ? "pump" : g_a64_is_worker ? "worker" : "other";
 }
-/* Set by the loader before the engine runs: UE (and similar) keep the game on
- * guest pthread workers; the host pump only calls schedule_threads(). */
-struct g_a64_worker_engine_vmv { using type = bool; static void init(void *p) { new (p) type(false); } };
-#define g_a64_worker_engine (vmv_get<g_a64_worker_engine_vmv, LUNA_VM_ARMX_BASE + 354>())
-[[maybe_unused]] static const int g_a64_worker_engine_vmv_made = ((void)vmv_get<g_a64_worker_engine_vmv, LUNA_VM_ARMX_BASE + 354>(), 0);   /* same moment the static would have been constructed */
 // call_guest_cb forward-declared earlier (with defaults) near AAudio helpers.
 
 /* An uncaught C++ exception ends the process with two lines and no context:
@@ -23869,20 +23090,13 @@ static const bool g_terminate_handler_installed = [] {
  * The halt uses UserDefined3 so it stays distinct from the two reasons the
  * run loop treats as "the guest is done"; dynarmic clears one reason at a
  * time, so this one is cleared where it is handled. */
-struct g_pump_run_jit_vmv { using type = std::atomic<Dynarmic::A64::Jit *>; static void init(void *p) { new (p) type {nullptr}; } };
-#define g_pump_run_jit (vmv_get<g_pump_run_jit_vmv, LUNA_VM_ARMX_BASE + 355>())
-[[maybe_unused]] static const int g_pump_run_jit_vmv_made = ((void)vmv_get<g_pump_run_jit_vmv, LUNA_VM_ARMX_BASE + 355>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(355, g_pump_run_jit, {nullptr}, std::atomic<Dynarmic::A64::Jit *>);
 /* Reported by the SIGUSR1 dump.  "The pump is stuck in guest code" and "the
  * pump is preempted but the pass finds nothing to run" are different faults
  * and look identical from outside; these two counters separate them. */
 static std::atomic<uint64_t> g_pump_preempt_halts{0};
 static std::atomic<uint64_t> g_pump_preempt_passes{0};
-struct g_pump_run_deadline_ns_vmv { using type = std::atomic<uint64_t>; static void init(void *p) { new (p) type {0}; } };
-#define g_pump_run_deadline_ns (vmv_get<g_pump_run_deadline_ns_vmv, LUNA_VM_ARMX_BASE + 356>())
-[[maybe_unused]] static const int g_pump_run_deadline_ns_vmv_made = ((void)vmv_get<g_pump_run_deadline_ns_vmv, LUNA_VM_ARMX_BASE + 356>(), 0);   /* same moment the static would have been constructed */
-struct g_pump_run_seq_vmv { using type = std::atomic<uint64_t>; static void init(void *p) { new (p) type {0}; } };
-#define g_pump_run_seq (vmv_get<g_pump_run_seq_vmv, LUNA_VM_ARMX_BASE + 357>())
-[[maybe_unused]] static const int g_pump_run_seq_vmv_made = ((void)vmv_get<g_pump_run_seq_vmv, LUNA_VM_ARMX_BASE + 357>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(356, g_pump_run_deadline_ns, {0}, std::atomic<uint64_t>);
 static std::mutex              g_pump_watch_mx;
 static std::condition_variable g_pump_watch_cv;
 static std::thread             g_pump_watch_thread;
@@ -23927,7 +23141,6 @@ static void pump_preempt_arm(Dynarmic::A64::Jit *j) {
   std::call_once(once, [] {
     g_pump_watch_thread = std::thread(pump_preempt_watchdog);
   });
-  g_pump_run_seq.fetch_add(1, std::memory_order_acq_rel);
   g_pump_run_deadline_ns.store(host_mono_ns() + cfs_latency_ns(),
                                std::memory_order_relaxed);
   g_pump_run_jit.store(j, std::memory_order_release);
@@ -23982,13 +23195,9 @@ struct AesDecryptState {
   bool ready;
 };
 
-struct aes_decrypt_tls_vmv { using type = pthread_key_t; static void init(void *p) { new (p) type(); } };
-#define aes_decrypt_tls (vmv_get<aes_decrypt_tls_vmv, LUNA_VM_ARMX_BASE + 358>())
-[[maybe_unused]] static const int aes_decrypt_tls_vmv_made = ((void)vmv_get<aes_decrypt_tls_vmv, LUNA_VM_ARMX_BASE + 358>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(358, aes_decrypt_tls, (), pthread_key_t);
 static pthread_once_t aes_decrypt_once = PTHREAD_ONCE_INIT;
-struct aes_decrypt_tls_error_vmv { using type = int; static void init(void *p) { new (p) type(); } };
-#define aes_decrypt_tls_error (vmv_get<aes_decrypt_tls_error_vmv, LUNA_VM_ARMX_BASE + 359>())
-[[maybe_unused]] static const int aes_decrypt_tls_error_vmv_made = ((void)vmv_get<aes_decrypt_tls_error_vmv, LUNA_VM_ARMX_BASE + 359>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(359, aes_decrypt_tls_error, (), int);
 
 static void aes_decrypt_dispose(void *ptr)
 {
@@ -24074,50 +23283,30 @@ struct ApkMetaEntry {
   int32_t i = 0;
   float f = 0.f;
 };
-struct g_apk_meta_vmv { using type = std::map<std::string, ApkMetaEntry>; static void init(void *p) { new (p) type(); } };
-#define g_apk_meta (vmv_get<g_apk_meta_vmv, LUNA_VM_ARMX_BASE + 360>())
-[[maybe_unused]] static const int g_apk_meta_vmv_made = ((void)vmv_get<g_apk_meta_vmv, LUNA_VM_ARMX_BASE + 360>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(360, g_apk_meta, (), std::map<std::string, ApkMetaEntry>);
 /* The same entries, scoped to the component that declares them.  A flat map
  * is what ApplicationInfo.metaData is; PackageManager.getServiceInfo() is
  * the service's own <meta-data>, which is how Firebase finds
  * FirebaseMessagingRegistrar. */
-struct g_apk_component_meta_vmv { using type = std::map<std::string, std::map<std::string, ApkMetaEntry>>; static void init(void *p) { new (p) type(); } };
-#define g_apk_component_meta (vmv_get<g_apk_component_meta_vmv, LUNA_VM_ARMX_BASE + 361>())
-[[maybe_unused]] static const int g_apk_component_meta_vmv_made = ((void)vmv_get<g_apk_component_meta_vmv, LUNA_VM_ARMX_BASE + 361>(), 0);   /* same moment the static would have been constructed */
-struct g_apk_meta_tried_vmv { using type = bool; static void init(void *p) { new (p) type(false); } };
-#define g_apk_meta_tried (vmv_get<g_apk_meta_tried_vmv, LUNA_VM_ARMX_BASE + 362>())
-[[maybe_unused]] static const int g_apk_meta_tried_vmv_made = ((void)vmv_get<g_apk_meta_tried_vmv, LUNA_VM_ARMX_BASE + 362>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(361, g_apk_component_meta, (), std::map<std::string, std::map<std::string, ApkMetaEntry>>);
+VM_VAR(362, g_apk_meta_tried, (false), bool);
 /* The <manifest> element's own attributes.  PackageInfo.versionName is one of
  * the few fields Android guarantees is never null (aapt refuses to build a
  * package without it), so apps put it straight into maps and CRCs — UE's
  * processSystemInfo() does exactly that.  Answering null there is not a missing
  * nicety, it is a value that cannot occur on a device. */
-struct g_apk_version_name_vmv { using type = std::string; static void init(void *p) { new (p) type(); } };
-#define g_apk_version_name (vmv_get<g_apk_version_name_vmv, LUNA_VM_ARMX_BASE + 363>())
-[[maybe_unused]] static const int g_apk_version_name_vmv_made = ((void)vmv_get<g_apk_version_name_vmv, LUNA_VM_ARMX_BASE + 363>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(363, g_apk_version_name, (), std::string);
 /* <application android:label> resolved for the device locale, and the
  * resource id of android:icon: the name and picture the launcher shows. */
-struct g_apk_app_label_vmv { using type = std::string; static void init(void *p) { new (p) type(); } };
-#define g_apk_app_label (vmv_get<g_apk_app_label_vmv, LUNA_VM_ARMX_BASE + 364>())
-[[maybe_unused]] static const int g_apk_app_label_vmv_made = ((void)vmv_get<g_apk_app_label_vmv, LUNA_VM_ARMX_BASE + 364>(), 0);   /* same moment the static would have been constructed */
-struct g_apk_app_icon_vmv { using type = uint32_t; static void init(void *p) { new (p) type(); } };
-#define g_apk_app_icon (vmv_get<g_apk_app_icon_vmv, LUNA_VM_ARMX_BASE + 365>())
-[[maybe_unused]] static const int g_apk_app_icon_vmv_made = ((void)vmv_get<g_apk_app_icon_vmv, LUNA_VM_ARMX_BASE + 365>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(364, g_apk_app_label, (), std::string);
+VM_VAR(365, g_apk_app_icon, (), uint32_t);
 /* <application android:theme>, and each <activity android:theme> by class
  * name (dotted, package-qualified). */
-struct g_apk_app_theme_vmv { using type = uint32_t; static void init(void *p) { new (p) type(); } };
-#define g_apk_app_theme (vmv_get<g_apk_app_theme_vmv, LUNA_VM_ARMX_BASE + 366>())
-[[maybe_unused]] static const int g_apk_app_theme_vmv_made = ((void)vmv_get<g_apk_app_theme_vmv, LUNA_VM_ARMX_BASE + 366>(), 0);   /* same moment the static would have been constructed */
-struct g_apk_activity_theme_vmv { using type = std::map<std::string, uint32_t>; static void init(void *p) { new (p) type(); } };
-#define g_apk_activity_theme (vmv_get<g_apk_activity_theme_vmv, LUNA_VM_ARMX_BASE + 367>())
-[[maybe_unused]] static const int g_apk_activity_theme_vmv_made = ((void)vmv_get<g_apk_activity_theme_vmv, LUNA_VM_ARMX_BASE + 367>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(366, g_apk_app_theme, (), uint32_t);
+VM_VAR(367, g_apk_activity_theme, (), std::map<std::string, uint32_t>);
 /* android:screenOrientation of each <activity>, by dotted class name (ActivityInfo.SCREEN_ORIENTATION_*). */
-struct g_apk_activity_orientation_vmv { using type = std::map<std::string, int32_t>; static void init(void *p) { new (p) type(); } };
-#define g_apk_activity_orientation (vmv_get<g_apk_activity_orientation_vmv, LUNA_VM_ARMX_BASE + 368>())
-[[maybe_unused]] static const int g_apk_activity_orientation_vmv_made = ((void)vmv_get<g_apk_activity_orientation_vmv, LUNA_VM_ARMX_BASE + 368>(), 0);   /* same moment the static would have been constructed */
-struct g_apk_version_code_vmv { using type = int32_t; static void init(void *p) { new (p) type(0); } };
-#define g_apk_version_code (vmv_get<g_apk_version_code_vmv, LUNA_VM_ARMX_BASE + 369>())
-[[maybe_unused]] static const int g_apk_version_code_vmv_made = ((void)vmv_get<g_apk_version_code_vmv, LUNA_VM_ARMX_BASE + 369>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(368, g_apk_activity_orientation, (), std::map<std::string, int32_t>);
+VM_VAR(369, g_apk_version_code, (0), int32_t);
 
 /* One entry of a ResStringPool (resources.arsc, binary XML), as
  * ResStringPool::string8At / stringAt read it. A UTF-8 entry starts with two
@@ -24228,29 +23417,26 @@ static bool axml_load_strings(const uint8_t *data, size_t len,
  * resource id where it expected its version number and declare the manifest
  * broken. Only the default configuration is needed: these are plain
  * integers/strings with no qualifiers. */
-struct g_arsc_vmv { using type = std::vector<uint8_t>; static void init(void *p) { new (p) type(); } };
-#define g_arsc (vmv_get<g_arsc_vmv, LUNA_VM_ARMX_BASE + 370>())
-[[maybe_unused]] static const int g_arsc_vmv_made = ((void)vmv_get<g_arsc_vmv, LUNA_VM_ARMX_BASE + 370>(), 0);   /* same moment the static would have been constructed */
-struct g_arsc_index_vmv { using type = struct arsc_index; static void init(void *p) { new (p) type(); } };
-#define g_arsc_index (vmv_get<g_arsc_index_vmv, LUNA_VM_ARMX_BASE + 371>())
-[[maybe_unused]] static const int g_arsc_index_vmv_made = ((void)vmv_get<g_arsc_index_vmv, LUNA_VM_ARMX_BASE + 371>(), 0);   /* same moment the static would have been constructed */
+/* The application's table: mapped from the installed files, or the heap copy
+ * read out of the APK.  Either lives as long as the process. */
+struct arsc_table {
+  const uint8_t *bytes = nullptr;
+  size_t length = 0;
+  const uint8_t *data() const { return bytes; }
+  size_t size() const { return length; }
+};
+VM_VAR(370, g_arsc, (), struct arsc_table);
+VM_VAR(371, g_arsc_index, (), struct arsc_index);
 /* Each installed split has its own value string pool. Retain its bytes for
  * styled-string spans and give its strings a stable range in the host pool. */
 struct arsc_source {
   struct arsc_source *next;
-  uint8_t *bytes;
+  const uint8_t *bytes;
   size_t size, string_base, string_count;
   struct arsc_index index;
 };
-struct g_arsc_splits_vmv { using type = struct arsc_source *; static void init(void *p) { new (p) type(); } };
-#define g_arsc_splits (vmv_get<g_arsc_splits_vmv, LUNA_VM_ARMX_BASE + 372>())
-[[maybe_unused]] static const int g_arsc_splits_vmv_made = ((void)vmv_get<g_arsc_splits_vmv, LUNA_VM_ARMX_BASE + 372>(), 0);   /* same moment the static would have been constructed */
-struct g_arsc_tried_vmv { using type = bool; static void init(void *p) { new (p) type(false); } };
-#define g_arsc_tried (vmv_get<g_arsc_tried_vmv, LUNA_VM_ARMX_BASE + 373>())
-[[maybe_unused]] static const int g_arsc_tried_vmv_made = ((void)vmv_get<g_arsc_tried_vmv, LUNA_VM_ARMX_BASE + 373>(), 0);   /* same moment the static would have been constructed */
-struct g_arsc_strings_vmv { using type = std::vector<std::string>; static void init(void *p) { new (p) type(); } };
-#define g_arsc_strings (vmv_get<g_arsc_strings_vmv, LUNA_VM_ARMX_BASE + 374>())
-[[maybe_unused]] static const int g_arsc_strings_vmv_made = ((void)vmv_get<g_arsc_strings_vmv, LUNA_VM_ARMX_BASE + 374>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(372, g_arsc_splits, (), struct arsc_source *);
+VM_VAR(373, g_arsc_tried, (false), bool);
 
 static void arsc_read_pool(const uint8_t *p, size_t len,
                            std::vector<std::string> &out) {
@@ -24277,11 +23463,69 @@ static void arsc_read_pool(const uint8_t *p, size_t len,
   }
 }
 
+/* The value strings of every table, as one range of indices.  The framework
+ * alone has a hundred thousand and a process asks for a few hundred, so a
+ * string is decoded from its table, which stays mapped, when it is first used.
+ * It keeps its address from then on: callers hold on to c_str(). */
+struct arsc_strings {
+  struct pool {
+    const uint8_t *bytes;
+    size_t len, base, count;
+    bool framework;
+  };
+  std::vector<pool> pools;
+  size_t total = 0;
+  std::mutex lock;
+  std::unordered_map<size_t, std::string> decoded;
+
+  size_t size() const { return total; }
+  /* `bytes` is a string pool chunk; returns how many strings it adds. */
+  size_t add(const uint8_t *bytes, size_t len, bool framework = false) {
+    if (len < 28) return 0;
+    const size_t header = arsc_u16(bytes + 2), listed = arsc_u32(bytes + 8);
+    if (listed > 1u << 22 || header > len) return 0;
+    const size_t count = std::min(listed, (len - header) / 4u);
+    pools.push_back({bytes, len, total, count, framework});
+    total += count;
+    return count;
+  }
+  const std::string &operator[](size_t index) {
+    std::lock_guard<std::mutex> guard(lock);
+    const auto [it, fresh] = decoded.try_emplace(index);
+    if (!fresh) return it->second;
+    for (const pool &p : pools) {
+      if (index - p.base >= p.count) continue;
+      const uint8_t *entry = p.bytes + arsc_u16(p.bytes + 2) + (index - p.base) * 4u;
+      const bool utf8 = (arsc_u32(p.bytes + 16) & (1u << 8)) != 0;
+      if (!res_pool_string(p.bytes, p.len, (size_t)arsc_u32(p.bytes + 20) + arsc_u32(entry), utf8, it->second))
+        it->second.clear();
+      /* File resources need an asset namespace as well as a numeric package ID:
+       * framework res/color/foo.xml must never open the app's res/color/foo.xml. */
+      if (p.framework && it->second.compare(0, 4, "res/") == 0) it->second.insert(0, "@android/");
+      break;
+    }
+    return it->second;
+  }
+};
+VM_VAR(374, g_arsc_strings, (), struct arsc_strings);
+
+/* Map a resources.arsc, so that every process shares the one copy in the page
+ * cache.  NULL unless it is a table of a sane size. */
+static const uint8_t *arsc_map_file(const char *path, size_t *size)
+{
+  FILE *file=luna_file_fopen(path,"rb");
+  if(!file) return NULL;
+  const long length=fseek(file,0,SEEK_END)==0 ? ftell(file) : 0;
+  const uint8_t *bytes=length>=12 && length<128*1024*1024
+                       ? (const uint8_t *)luna_os_map_file(NULL,(size_t)length,LUNA_PROT_READ,fileno(file),0,0) : NULL;
+  fclose(file);
+  *size=bytes ? (size_t)length : 0;
+  return bytes;
+}
+
 /* The framework is a separate package, never an application overlay. Its
  * compiled resources are installed unmodified from SDK Platform 31. */
-struct g_framework_res_root_vmv { using type = char[PATH_MAX]; static void init(void *p) { new (p) type(); } };
-#define g_framework_res_root (vmv_get<g_framework_res_root_vmv, LUNA_VM_ARMX_BASE + 375>())
-[[maybe_unused]] static const int g_framework_res_root_vmv_made = ((void)vmv_get<g_framework_res_root_vmv, LUNA_VM_ARMX_BASE + 375>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(375, g_framework_res_root, (), char[PATH_MAX]);
 static void arsc_load_framework(struct arsc_source **tail)
 {
   const char *configured=LUNARIA_ENV("LUNARIA_FRAMEWORK_RES");
@@ -24297,39 +23541,25 @@ static void arsc_load_framework(struct arsc_source **tail)
   }
   char path[PATH_MAX];
   if(snprintf(path,sizeof path,"%s/resources.arsc",g_framework_res_root)>=(int)sizeof path) return;
-  FILE *file=luna_file_fopen(path,"rb");
-  if(!file) {
+  size_t length;
+  const uint8_t *bytes=arsc_map_file(path,&length);
+  if(!bytes) {
     fprintf(stderr,"[framework] resources unavailable: %s (scripts/install-framework.sh installs SDK Platform 31)\n",path);
     return;
   }
-  long length=0;
-  if(fseek(file,0,SEEK_END)==0) length=ftell(file);
-  bool good=length>=12 && length<128*1024*1024 && fseek(file,0,SEEK_SET)==0;
-  uint8_t *bytes=good ? (uint8_t *)malloc((size_t)length) : NULL;
-  good=bytes && fread(bytes,1,(size_t)length,file)==(size_t)length;
-  fclose(file);
-  if(!good || arsc_u16(bytes)!=2 || arsc_u32(bytes+4)>(size_t)length ||
-      arsc_u16(bytes+2)<12 || arsc_u16(bytes+2)>(size_t)length-8) {
-    free(bytes);
-    return;
-  }
-  struct arsc_source *source=(struct arsc_source *)calloc(1,sizeof *source);
+  struct arsc_source *source=NULL;
+  if(arsc_u16(bytes)==2 && arsc_u32(bytes+4)<=length && arsc_u16(bytes+2)>=12 && arsc_u16(bytes+2)<=length-8)
+    source=(struct arsc_source *)calloc(1,sizeof *source);
   if(!source) {
-    free(bytes);
+    luna_os_release((void *)bytes,length);
     return;
   }
   source->bytes=bytes;
-  source->size=(size_t)length;
+  source->size=length;
   arsc_index_build(bytes,source->size,&source->index);
   source->string_base=g_arsc_strings.size();
   size_t header=arsc_u16(bytes+2);
-  arsc_read_pool(bytes+header,source->size-header,g_arsc_strings);
-  source->string_count=g_arsc_strings.size()-source->string_base;
-  /* File resources need an asset namespace as well as a numeric package ID:
-   * framework res/color/foo.xml must never open the app's res/color/foo.xml. */
-  for(size_t i=source->string_base; i<g_arsc_strings.size(); ++i)
-    if(g_arsc_strings[i].compare(0,4,"res/")==0)
-      g_arsc_strings[i].insert(0,"@android/");
+  source->string_count=g_arsc_strings.add(bytes+header,source->size-header,true);
   *tail=source;
   fprintf(stderr,"[framework] loaded %s (%zu bytes, %zu strings)\n",path,source->size,source->string_count);
 }
@@ -24341,30 +23571,20 @@ static void arsc_ensure_loaded() {
   if (dir && *dir) {
     char path[PATH_MAX];
     snprintf(path, sizeof path, "%s/resources.arsc", dir);
-    FILE *fp = luna_file_fopen(path, "rb");
-    if (fp) {
-      fseek(fp, 0, SEEK_END);
-      long sz = ftell(fp);
-      fseek(fp, 0, SEEK_SET);
-      if (sz > 0 && sz < 128 * 1024 * 1024) {
-        g_arsc.resize((size_t)sz);
-        if (fread(g_arsc.data(), 1, (size_t)sz, fp) != (size_t)sz)
-          g_arsc.clear();
-      }
-      fclose(fp);
-    }
+    g_arsc.bytes = arsc_map_file(path, &g_arsc.length);
   }
   /* Android loads the resource table from the installed APK.  The unpacked
    * directory is only a cache and may omit this entry; a missing cache file
    * must not make every Resources.getIdentifier() return zero. */
-  if (g_arsc.empty()) {
+  if (!g_arsc.bytes) {
     const char *apk = LUNARIA_ENV("ANDROID_APK_FILE");
     size_t len = 0;
     unsigned char *data = apk ? arm_exec_zip_read(apk, "resources.arsc", &len)
                           : nullptr;
-    if (data) {
-      if (len >= 12 && len < 128u * 1024u * 1024u)
-        g_arsc.assign(data, data + len);
+    if (data && len >= 12 && len < 128u * 1024u * 1024u) {
+      g_arsc.bytes = data;
+      g_arsc.length = len;
+    } else {
       free(data);
     }
   }
@@ -24372,7 +23592,7 @@ static void arsc_ensure_loaded() {
     uint16_t hs;
     memcpy(&hs, g_arsc.data() + 2, 2);
     if (hs + 8u <= g_arsc.size())
-      arsc_read_pool(g_arsc.data() + hs, g_arsc.size() - hs, g_arsc_strings);
+      g_arsc_strings.add(g_arsc.data() + hs, g_arsc.size() - hs);
   }
   arsc_index_build(g_arsc.data(), g_arsc.size(), &g_arsc_index);
   const char *splits = LUNARIA_ENV("ANDROID_SPLIT_APKS");
@@ -24398,8 +23618,7 @@ static void arsc_ensure_loaded() {
           arsc_index_build(bytes,size,&source->index);
           source->string_base=g_arsc_strings.size();
           size_t hs=arsc_u16(bytes+2);
-          arsc_read_pool(bytes+hs,size-hs,g_arsc_strings);
-          source->string_count=g_arsc_strings.size()-source->string_base;
+          source->string_count=g_arsc_strings.add(bytes+hs,size-hs);
           *tail=source;
           tail=&source->next;
           bytes=NULL;
@@ -25770,28 +24989,22 @@ extern "C" const char *arm_exec_apk_component_meta_keys(const char *component) {
 namespace asset_bridge {
 
 struct ZipEntry {
-  uint32_t lho, comp, uncomp;
+  uint32_t lho, comp, uncomp, crc;
   uint16_t method;
 };
 struct ZipSpan {
   const char *path;
   int64_t offset, length;
 };
-struct g_dir_vmv { using type = std::map<std::string, ZipEntry>; static void init(void *p) { new (p) type(); } };
-#define g_dir (vmv_get<g_dir_vmv, LUNA_VM_ARMX_BASE + 376>())
-[[maybe_unused]] static const int g_dir_vmv_made = ((void)vmv_get<g_dir_vmv, LUNA_VM_ARMX_BASE + 376>(), 0);   /* same moment the static would have been constructed */
-struct g_fp_vmv { using type = FILE *; static void init(void *p) { new (p) type(nullptr); } };
-#define g_fp (vmv_get<g_fp_vmv, LUNA_VM_ARMX_BASE + 377>())
-[[maybe_unused]] static const int g_fp_vmv_made = ((void)vmv_get<g_fp_vmv, LUNA_VM_ARMX_BASE + 377>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(376, g_dir, (), std::map<std::string, ZipEntry>);
+VM_VAR(377, g_fp, (nullptr), FILE *);
 /* The same package, as a descriptor.  A read is
  * "seek here, read that many bytes", and the FILE* carries a position shared
  * by every thread: the two halves of that pair are each thread-safe on their
  * own, but the *sequence* is not, so two guest threads reading two entries at
  * once could interleave and each get the other's bytes.  pread(2) takes the
  * offset with the read and has no shared position at all. */
-struct g_apk_fd_vmv { using type = int; static void init(void *p) { new (p) type(-1); } };
-#define g_apk_fd (vmv_get<g_apk_fd_vmv, LUNA_VM_ARMX_BASE + 378>())
-[[maybe_unused]] static const int g_apk_fd_vmv_made = ((void)vmv_get<g_apk_fd_vmv, LUNA_VM_ARMX_BASE + 378>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(378, g_apk_fd, (-1), int);
 static const char *g_apk_file = NULL;
 static pthread_once_t g_apk_once = PTHREAD_ONCE_INIT;
 static bool g_apk_indexed;
@@ -25813,6 +25026,83 @@ static bool apk_pread(void *dst, size_t n, uint64_t off) {
     return false;
   }
   return true;
+}
+
+/* Adds the archive's central directory to `dir`; false if it has none. */
+static bool zip_index_file(FILE *fp, std::map<std::string, ZipEntry> &dir) {
+  fseek(fp, 0, SEEK_END);
+  const long fsz = ftell(fp);
+  if (fsz < 22) return false;
+  const long tail = fsz < 65557 ? fsz : 65557;
+  std::vector<uint8_t> b(tail);
+  if (fseek(fp, fsz - tail, SEEK_SET) ||
+      (long)fread(b.data(), 1, tail, fp) != tail) return false;
+  long e = tail - 22;
+  while (e >= 0 && memcmp(&b[e], "PK\5\6", 4) != 0) --e;
+  if (e < 0) {
+    fprintf(stderr, "[asset] zip EOCD not found\n");
+    return false;
+  }
+  const uint32_t count = arsc_u16(&b[e + 10]);
+  fseek(fp, arsc_u32(&b[e + 16]), SEEK_SET);
+  for (uint32_t i = 0; i < count; ++i) {
+    uint8_t h[46];
+    if (fread(h, 1, 46, fp) != 46 || memcmp(h, "PK\1\2", 4) != 0) break;
+    ZipEntry ze;
+    ze.method = arsc_u16(h + 10);
+    ze.crc = arsc_u32(h + 16);
+    ze.comp = arsc_u32(h + 20);
+    ze.uncomp = arsc_u32(h + 24);
+    ze.lho = arsc_u32(h + 42);
+    const size_t nlen = arsc_u16(h + 28);
+    const long rest = (long)arsc_u16(h + 30) + arsc_u16(h + 32);
+    std::string name(nlen, '\0');
+    if (nlen && fread(&name[0], 1, nlen, fp) != nlen) break;
+    if (rest) fseek(fp, rest, SEEK_CUR);
+    dir.emplace(std::move(name), ze);
+  }
+  return true;
+}
+
+/* An entry's stored bytes, as the file they hold. */
+static bool zip_unpack(const ZipEntry &e, std::vector<uint8_t> &comp, const std::string &name,
+                       std::vector<uint8_t> &out) {
+  if (e.method == 0) {
+    out = std::move(comp);
+    return true;
+  }
+  if (e.method != 8) {
+    fprintf(stderr, "[asset] unsupported compression %u for %s\n", e.method, name.c_str());
+    return false;
+  }
+  out.resize(e.uncomp);
+  z_stream zs{};
+  if (inflateInit2(&zs, -MAX_WBITS) != Z_OK) return false;
+  zs.next_in = comp.data();
+  zs.avail_in = e.comp;
+  zs.next_out = out.data();
+  zs.avail_out = e.uncomp;
+  const int r = inflate(&zs, Z_FINISH);
+  inflateEnd(&zs);
+  if (r != Z_STREAM_END)
+    fprintf(stderr, "[asset] inflate failed for %s (r=%d)\n", name.c_str(), r);
+  return r == Z_STREAM_END;
+}
+
+static bool read_host_regular(const std::string &fp, std::vector<uint8_t> &out) {
+  struct stat sb;
+  if (luna_file_stat_follow(fp.c_str(), &sb) != 0 || !S_ISREG(sb.st_mode)) return false;
+  FILE *f = luna_file_fopen(fp.c_str(), "rb");
+  if (!f) return false;
+  if (sb.st_size < 0) {
+    fclose(f);
+    return false;
+  }
+  out.resize((size_t)sb.st_size);
+  bool ok = (sb.st_size == 0) ||
+            (fread(out.data(), 1, (size_t)sb.st_size, f) == (size_t)sb.st_size);
+  fclose(f);
+  return ok;
 }
 
 static bool apk_index() {
@@ -25837,53 +25127,7 @@ static bool apk_index() {
   }
   g_apk_fd = luna_file_open(path, O_RDONLY | LUNA_FILE_CLOEXEC, 0);
   if (g_apk_fd >= 0) g_apk_file = path;
-  fseek(g_fp, 0, SEEK_END);
-  long fsz = ftell(g_fp);
-  if (fsz < 22) return !g_apk_dir.empty();
-  long tail = fsz < 65557 ? fsz : 65557;
-  std::vector<uint8_t> b(tail);
-  if (fseek(g_fp, fsz - tail, SEEK_SET) ||
-      (long)fread(b.data(), 1, tail, g_fp) != tail) return !g_apk_dir.empty();
-  long e = -1;
-  for (long i = tail - 22; i >= 0; --i)
-    if (b[i]==0x50 && b[i+1]==0x4b && b[i+2]==0x05 && b[i+3]==0x06) {
-      e = i;
-      break;
-    }
-  if (e < 0) {
-    fprintf(stderr, "[asset] zip EOCD not found\n");
-    return !g_apk_dir.empty();
-  }
-  auto rd16 = [&](long o) {
-    return (uint32_t)(b[e+o] | (b[e+o+1]<<8));
-  };
-  auto rd32 = [&](long o) {
-    return (uint32_t)(b[e+o] | (b[e+o+1]<<8) | (b[e+o+2]<<16) | ((uint32_t)b[e+o+3]<<24));
-  };
-  uint32_t count = rd16(10);
-  uint32_t cdoff = rd32(16);
-  fseek(g_fp, cdoff, SEEK_SET);
-  for (uint32_t i = 0; i < count; ++i) {
-    uint8_t h[46];
-    if (fread(h, 1, 46, g_fp) != 46) break;
-    if (!(h[0]==0x50 && h[1]==0x4b && h[2]==0x01 && h[3]==0x02)) break;
-    auto h16 = [&](int o) {
-      return (uint16_t)(h[o] | (h[o+1]<<8));
-    };
-    auto h32 = [&](int o) {
-      return (uint32_t)(h[o] | (h[o+1]<<8) | (h[o+2]<<16) | ((uint32_t)h[o+3]<<24));
-    };
-    ZipEntry ze;
-    ze.method = h16(10);
-    ze.comp = h32(20);
-    ze.uncomp = h32(24);
-    ze.lho = h32(42);
-    uint16_t nlen = h16(28), elen = h16(30), clen = h16(32);
-    std::string name(nlen, '\0');
-    if (nlen && fread(&name[0], 1, nlen, g_fp) != nlen) break;
-    if (elen + clen) fseek(g_fp, elen + clen, SEEK_CUR);
-    g_dir.emplace(std::move(name), ze);
-  }
+  if (!zip_index_file(g_fp, g_dir)) return !g_apk_dir.empty();
   fprintf(stderr, "[asset] APK indexed: %zu entries\n", g_dir.size());
   return true;
 }
@@ -25946,49 +25190,9 @@ static bool apk_read(const std::string &name, std::vector<uint8_t> &out,
     std::vector<uint8_t> comp(e.comp);
     if (e.comp && !apk_pread(comp.data(), e.comp, start))
       return false;
-    if (e.method == 0) {
-      out = std::move(comp);
-      return true;
-    }
-    if (e.method == 8) {
-      out.resize(e.uncomp);
-      z_stream zs{};
-      if (inflateInit2(&zs, -MAX_WBITS) != Z_OK) return false;
-      zs.next_in = comp.data();
-      zs.avail_in = e.comp;
-      zs.next_out = out.data();
-      zs.avail_out = e.uncomp;
-      int r = inflate(&zs, Z_FINISH);
-      inflateEnd(&zs);
-      if (r != Z_STREAM_END) {
-        fprintf(stderr, "[asset] inflate failed for %s (r=%d)\n", name.c_str(), r);
-        return false;
-      }
-      return true;
-    }
-    fprintf(stderr, "[asset] unsupported compression %u for %s\n", e.method, name.c_str());
-    return false;
+    return zip_unpack(e, comp, name, out);
   }
-  if (check_extracted && !g_apk_dir.empty()) {
-    std::string fp = g_apk_dir + "/" + name;
-    struct stat sb;
-    if (luna_file_stat_follow(fp.c_str(), &sb) == 0 && S_ISREG(sb.st_mode)) {
-      FILE *f = luna_file_fopen(fp.c_str(), "rb");
-      if (!f) return false;
-      fseek(f, 0, SEEK_END);
-      long sz = ftell(f);
-      fseek(f, 0, SEEK_SET);
-      if (sz < 0) {
-        fclose(f);
-        return false;
-      }
-      out.resize((size_t)sz);
-      bool ok = (sz == 0) || (fread(out.data(), 1, (size_t)sz, f) == (size_t)sz);
-      fclose(f);
-      return ok;
-    }
-  }
-  return false;
+  return check_extracted && !g_apk_dir.empty() && read_host_regular(g_apk_dir + "/" + name, out);
 }
 
 // Read `name`, or if missing concatenate its .splitN pieces.
@@ -26073,98 +25277,9 @@ static void apk_list_dir(const std::string &name,
 /* Host-side expansion zip (ANDROID_OBB_MAIN).  Real AAssetManager never sees
  * OBB contents, but UE probes AAsset first for many relative paths that only
  * exist in the expansion — index that zip so the emulator can answer them. */
-struct g_obb_dir_vmv { using type = std::map<std::string, ZipEntry>; static void init(void *p) { new (p) type(); } };
-#define g_obb_dir (vmv_get<g_obb_dir_vmv, LUNA_VM_ARMX_BASE + 379>())
-[[maybe_unused]] static const int g_obb_dir_vmv_made = ((void)vmv_get<g_obb_dir_vmv, LUNA_VM_ARMX_BASE + 379>(), 0);   /* same moment the static would have been constructed */
-struct g_obb_fp_vmv { using type = FILE *; static void init(void *p) { new (p) type(nullptr); } };
-#define g_obb_fp (vmv_get<g_obb_fp_vmv, LUNA_VM_ARMX_BASE + 380>())
-[[maybe_unused]] static const int g_obb_fp_vmv_made = ((void)vmv_get<g_obb_fp_vmv, LUNA_VM_ARMX_BASE + 380>(), 0);   /* same moment the static would have been constructed */
-struct g_obb_tried_vmv { using type = bool; static void init(void *p) { new (p) type(false); } };
-#define g_obb_tried (vmv_get<g_obb_tried_vmv, LUNA_VM_ARMX_BASE + 381>())
-[[maybe_unused]] static const int g_obb_tried_vmv_made = ((void)vmv_get<g_obb_tried_vmv, LUNA_VM_ARMX_BASE + 381>(), 0);   /* same moment the static would have been constructed */
-
-/* Persistent OBB index. Empty archives have no usable assets. */
-static bool zip_index_file(FILE *fp, std::map<std::string, ZipEntry> &dir) {
-  if (!fp) return false;
-  fseek(fp, 0, SEEK_END);
-  long fsz = ftell(fp);
-  if (fsz < 22) return false;
-  long tail = fsz < 65557 ? fsz : 65557;
-  std::vector<uint8_t> b(tail);
-  fseek(fp, fsz - tail, SEEK_SET);
-  if ((long)fread(b.data(), 1, tail, fp) != tail) return false;
-  long e = -1;
-  for (long i = tail - 22; i >= 0; --i)
-    if (b[i]==0x50 && b[i+1]==0x4b && b[i+2]==0x05 && b[i+3]==0x06) {
-      e = i;
-      break;
-    }
-  if (e < 0) return false;
-  auto rd16 = [&](long o) {
-    return (uint32_t)(b[e+o] | (b[e+o+1]<<8));
-  };
-  auto rd32 = [&](long o) {
-    return (uint32_t)(b[e+o] | (b[e+o+1]<<8) | (b[e+o+2]<<16) | ((uint32_t)b[e+o+3]<<24));
-  };
-  uint32_t count = rd16(10);
-  uint32_t cdoff = rd32(16);
-  fseek(fp, cdoff, SEEK_SET);
-  for (uint32_t i = 0; i < count; ++i) {
-    uint8_t h[46];
-    if (fread(h, 1, 46, fp) != 46) break;
-    if (!(h[0]==0x50 && h[1]==0x4b && h[2]==0x01 && h[3]==0x02)) break;
-    auto h16 = [&](int o) {
-      return (uint16_t)(h[o] | (h[o+1]<<8));
-    };
-    auto h32 = [&](int o) {
-      return (uint32_t)(h[o] | (h[o+1]<<8) | (h[o+2]<<16) | ((uint32_t)h[o+3]<<24));
-    };
-    ZipEntry ze;
-    ze.method = h16(10);
-    ze.comp = h32(20);
-    ze.uncomp = h32(24);
-    ze.lho = h32(42);
-    uint16_t nlen = h16(28), elen = h16(30), clen = h16(32);
-    std::string name(nlen, '\0');
-    if (nlen && fread(&name[0], 1, nlen, fp) != nlen) break;
-    if (elen + clen) fseek(fp, elen + clen, SEEK_CUR);
-    dir.emplace(std::move(name), ze);
-  }
-  return !dir.empty();
-}
-
-static bool zip_read_entry(FILE *fp, const ZipEntry &e, const std::string &name,
-                           std::vector<uint8_t> &out) {
-  uint8_t lh[30];
-  fseek(fp, e.lho, SEEK_SET);
-  if (fread(lh, 1, 30, fp) != 30) return false;
-  if (!(lh[0]==0x50 && lh[1]==0x4b && lh[2]==0x03 && lh[3]==0x04)) return false;
-  uint16_t nlen = lh[26] | (lh[27]<<8), elen = lh[28] | (lh[29]<<8);
-  fseek(fp, (long)e.lho + 30 + nlen + elen, SEEK_SET);
-  std::vector<uint8_t> comp(e.comp);
-  if (e.comp && fread(comp.data(), 1, e.comp, fp) != e.comp) return false;
-  if (e.method == 0) {
-    out = std::move(comp);
-    return true;
-  }
-  if (e.method == 8) {
-    out.resize(e.uncomp);
-    z_stream zs{};
-    if (inflateInit2(&zs, -MAX_WBITS) != Z_OK) return false;
-    zs.next_in = comp.data();
-    zs.avail_in = e.comp;
-    zs.next_out = out.data();
-    zs.avail_out = e.uncomp;
-    int r = inflate(&zs, Z_FINISH);
-    inflateEnd(&zs);
-    if (r != Z_STREAM_END) {
-      fprintf(stderr, "[asset] inflate failed for OBB:%s (r=%d)\n", name.c_str(), r);
-      return false;
-    }
-    return true;
-  }
-  return false;
-}
+VM_VAR(379, g_obb_dir, (), std::map<std::string, ZipEntry>);
+VM_VAR(380, g_obb_fp, (nullptr), FILE *);
+VM_VAR(381, g_obb_tried, (false), bool);
 
 static bool obb_open() {
   if (g_obb_tried) return g_obb_fp != nullptr;
@@ -26175,7 +25290,8 @@ static bool obb_open() {
     fprintf(stderr, "[asset] cannot open OBB %s\n", path);
     return false;
   }
-  if (!zip_index_file(g_obb_fp, g_obb_dir)) {
+  /* Empty archives have no usable assets. */
+  if (!zip_index_file(g_obb_fp, g_obb_dir) || g_obb_dir.empty()) {
     fprintf(stderr, "[asset] OBB zip index failed for %s\n", path);
     fclose(g_obb_fp);
     g_obb_fp = nullptr;
@@ -26189,7 +25305,14 @@ static bool obb_read(const std::string &name, std::vector<uint8_t> &out) {
   if (!obb_open()) return false;
   auto it = g_obb_dir.find(name);
   if (it == g_obb_dir.end()) return false;
-  return zip_read_entry(g_obb_fp, it->second, name, out);
+  const ZipEntry &e = it->second;
+  uint8_t lh[30];
+  fseek(g_obb_fp, e.lho, SEEK_SET);
+  if (fread(lh, 1, 30, g_obb_fp) != 30 || memcmp(lh, "PK\3\4", 4) != 0) return false;
+  fseek(g_obb_fp, (long)e.lho + 30 + arsc_u16(lh + 26) + arsc_u16(lh + 28), SEEK_SET);
+  std::vector<uint8_t> comp(e.comp);
+  if (e.comp && fread(comp.data(), 1, e.comp, g_obb_fp) != e.comp) return false;
+  return zip_unpack(e, comp, "OBB:" + name, out);
 }
 
 static bool host_regular_stat(const std::string &fp, uint64_t &len_out) {
@@ -26200,34 +25323,14 @@ static bool host_regular_stat(const std::string &fp, uint64_t &len_out) {
   return true;
 }
 
-static bool read_host_regular(const std::string &fp, std::vector<uint8_t> &out) {
-  struct stat sb;
-  if (luna_file_stat_follow(fp.c_str(), &sb) != 0 || !S_ISREG(sb.st_mode)) return false;
-  FILE *f = luna_file_fopen(fp.c_str(), "rb");
-  if (!f) return false;
-  if (sb.st_size < 0) {
-    fclose(f);
-    return false;
-  }
-  out.resize((size_t)sb.st_size);
-  bool ok = (sb.st_size == 0) ||
-            (fread(out.data(), 1, (size_t)sb.st_size, f) == (size_t)sb.st_size);
-  fclose(f);
-  return ok;
-}
-
 /* Loose files under ANDROID_EXTERNAL_FILES_DIR.  FAndroidPlatformFile uses
  * "UE4Game" (UE4) or "UnrealGame" (UE5+).  Discover project roots once; every
  * open used to readdir the tree, and title->world probes thousands of missing
  * Version_*.pak names through AAsset. */
 static const char *const kUeFilesRoots[] = { "UE4Game", "UnrealGame", nullptr };
 
-struct g_files_roots_vmv { using type = char[8][PATH_MAX]; static void init(void *p) { new (p) type(); } };
-#define g_files_roots (vmv_get<g_files_roots_vmv, LUNA_VM_ARMX_BASE + 382>())
-[[maybe_unused]] static const int g_files_roots_vmv_made = ((void)vmv_get<g_files_roots_vmv, LUNA_VM_ARMX_BASE + 382>(), 0);   /* same moment the static would have been constructed */
-struct g_files_nroots_vmv { using type = int; static void init(void *p) { new (p) type(0); } };
-#define g_files_nroots (vmv_get<g_files_nroots_vmv, LUNA_VM_ARMX_BASE + 383>())
-[[maybe_unused]] static const int g_files_nroots_vmv_made = ((void)vmv_get<g_files_nroots_vmv, LUNA_VM_ARMX_BASE + 383>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(382, g_files_roots, (), char[8][PATH_MAX]);
+VM_VAR(383, g_files_nroots, (0), int);
 static std::once_flag g_files_once;
 
 static void files_roots_scan(void)
@@ -26292,15 +25395,9 @@ struct Stream {
   std::vector<uint8_t> data;
   size_t pos = 0;
 };
-struct g_streams_vmv { using type = std::map<uint32_t, Stream>; static void init(void *p) { new (p) type(); } }; /* InputStream handle -> data */
-#define g_streams (vmv_get<g_streams_vmv, LUNA_VM_ARMX_BASE + 384>())
-[[maybe_unused]] static const int g_streams_vmv_made = ((void)vmv_get<g_streams_vmv, LUNA_VM_ARMX_BASE + 384>(), 0);   /* same moment the static would have been constructed */
-struct g_scanner2stream_vmv { using type = std::map<uint32_t, uint32_t>; static void init(void *p) { new (p) type(); } }; /* Scanner handle -> InputStream handle */
-#define g_scanner2stream (vmv_get<g_scanner2stream_vmv, LUNA_VM_ARMX_BASE + 385>())
-[[maybe_unused]] static const int g_scanner2stream_vmv_made = ((void)vmv_get<g_scanner2stream_vmv, LUNA_VM_ARMX_BASE + 385>(), 0);   /* same moment the static would have been constructed */
-struct g_last_stream_vmv { using type = uint32_t; static void init(void *p) { new (p) type(0); } }; /* most recently opened stream */
-#define g_last_stream (vmv_get<g_last_stream_vmv, LUNA_VM_ARMX_BASE + 386>())
-[[maybe_unused]] static const int g_last_stream_vmv_made = ((void)vmv_get<g_last_stream_vmv, LUNA_VM_ARMX_BASE + 386>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(384, g_streams, (), std::map<uint32_t, Stream>);  /* InputStream handle -> data */
+VM_VAR(385, g_scanner2stream, (), std::map<uint32_t, uint32_t>);  /* Scanner handle -> InputStream handle */
+VM_VAR(386, g_last_stream, (0), uint32_t);  /* most recently opened stream */
 
 // Count JNI signature arguments, e.g. "([BII)I" -> 3, "()Z" -> 0.
 static int sig_argc(const char *sig) {
@@ -26407,27 +25504,17 @@ struct GuestAsset {
   std::string name;
   uint64_t n_reads = 0, n_bytes = 0, max_read = 0, read_ns = 0;
 };
-struct g_assets_vmv { using type = std::map<uint32_t, GuestAsset>; static void init(void *p) { new (p) type(); } };
-#define g_assets (vmv_get<g_assets_vmv, LUNA_VM_ARMX_BASE + 387>())
-[[maybe_unused]] static const int g_assets_vmv_made = ((void)vmv_get<g_assets_vmv, LUNA_VM_ARMX_BASE + 387>(), 0);   /* same moment the static would have been constructed */
-struct g_next_asset_handle_vmv { using type = uint32_t; static void init(void *p) { new (p) type(0xA55E7000u); } };
-#define g_next_asset_handle (vmv_get<g_next_asset_handle_vmv, LUNA_VM_ARMX_BASE + 388>())
-[[maybe_unused]] static const int g_next_asset_handle_vmv_made = ((void)vmv_get<g_next_asset_handle_vmv, LUNA_VM_ARMX_BASE + 388>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(387, g_assets, (), std::map<uint32_t, GuestAsset>);
+VM_VAR(388, g_next_asset_handle, (0xA55E7000u), uint32_t);
 
 struct GuestAssetDir {
   std::vector<std::string> names;
   size_t index = 0;
   uint32_t name_va = 0; /* guest scratch for getNextFileName */
 };
-struct g_asset_dirs_vmv { using type = std::map<uint32_t, GuestAssetDir>; static void init(void *p) { new (p) type(); } };
-#define g_asset_dirs (vmv_get<g_asset_dirs_vmv, LUNA_VM_ARMX_BASE + 389>())
-[[maybe_unused]] static const int g_asset_dirs_vmv_made = ((void)vmv_get<g_asset_dirs_vmv, LUNA_VM_ARMX_BASE + 389>(), 0);   /* same moment the static would have been constructed */
-struct g_next_asset_dir_vmv { using type = uint32_t; static void init(void *p) { new (p) type(0xA55ED000u); } };
-#define g_next_asset_dir (vmv_get<g_next_asset_dir_vmv, LUNA_VM_ARMX_BASE + 390>())
-[[maybe_unused]] static const int g_next_asset_dir_vmv_made = ((void)vmv_get<g_next_asset_dir_vmv, LUNA_VM_ARMX_BASE + 390>(), 0);   /* same moment the static would have been constructed */
-struct g_lconv_va_vmv { using type = uint32_t; static void init(void *p) { new (p) type(0u); } };
-#define g_lconv_va (vmv_get<g_lconv_va_vmv, LUNA_VM_ARMX_BASE + 391>())
-[[maybe_unused]] static const int g_lconv_va_vmv_made = ((void)vmv_get<g_lconv_va_vmv, LUNA_VM_ARMX_BASE + 391>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(389, g_asset_dirs, (), std::map<uint32_t, GuestAssetDir>);
+VM_VAR(390, g_next_asset_dir, (0xA55ED000u), uint32_t);
+VM_VAR(391, g_lconv_va, (0u), uint32_t);
 
 // Match guest paths rooted at the APK mount path (ANDROID_APK_FILE).
 static bool apk_path_inner(const char *path, const char **inner_out) {
@@ -26592,7 +25679,11 @@ static bool apk_concat_splits_to_cache(const std::string &base_inner,
  * Open addressing on a 64-bit FNV-1a hash of the name; the name itself is
  * kept and compared, so two names with one hash never answer for each other.
  * A lookup allocates nothing. */
-enum { APK_MEMO_WHERE = 1, APK_MEMO_NO_FILE = 2, APK_MEMO_NO_DIR = 4 };
+/* APK_MEMO_NO_HOST is kept under a whole host path, not a name in the
+ * package: nothing is there on the host.  A path below the package file can
+ * never come to exist (on a device its parent is a regular file), so the
+ * answer stays true. */
+enum { APK_MEMO_WHERE = 1, APK_MEMO_NO_FILE = 2, APK_MEMO_NO_DIR = 4, APK_MEMO_NO_HOST = 8 };
 struct apk_memo_slot {
   uint64_t hash;          /* 0: empty */
   char *name;
@@ -27006,16 +26097,10 @@ extern "C" void arm_exec_note_destructive(const char *what, const char *host_pat
  * chdir, a handful over a run), which is what makes the read side a plain
  * load. */
 static std::atomic<const char *> g_guest_cwd{"/"};
-struct child_directory_lock_vmv { using type = std::mutex; static void init(void *p) { new (p) type(); } };
-#define child_directory_lock (vmv_get<child_directory_lock_vmv, LUNA_VM_ARMX_BASE + 392>())
-[[maybe_unused]] static const int child_directory_lock_vmv_made = ((void)vmv_get<child_directory_lock_vmv, LUNA_VM_ARMX_BASE + 392>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(392, child_directory_lock, (), std::mutex);
 static std::map<uint32_t,const char *> child_directories;
-struct have_child_directories_vmv { using type = std::atomic<bool>; static void init(void *p) { new (p) type {false}; } };
-#define have_child_directories (vmv_get<have_child_directories_vmv, LUNA_VM_ARMX_BASE + 393>())
-[[maybe_unused]] static const int have_child_directories_vmv_made = ((void)vmv_get<have_child_directories_vmv, LUNA_VM_ARMX_BASE + 393>(), 0);   /* same moment the static would have been constructed */
-struct exec_directories_vmv { using type = std::set<std::string>; static void init(void *p) { new (p) type(); } };
-#define exec_directories (vmv_get<exec_directories_vmv, LUNA_VM_ARMX_BASE + 394>())
-[[maybe_unused]] static const int exec_directories_vmv_made = ((void)vmv_get<exec_directories_vmv, LUNA_VM_ARMX_BASE + 394>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(393, have_child_directories, {false}, std::atomic<bool>);
+VM_VAR(394, exec_directories, (), std::set<std::string>);
 static const char *guest_working_directory()
 {
   if (g_current_tid && have_child_directories.load(std::memory_order_acquire)) {
@@ -29457,6 +28542,33 @@ extern "C" char **arm_exec_asset_list(const char *name, size_t *count) {
 
 /* Package archives reuse AssetManager's index. One-off ZIP reads stream
  * directly into the caller's malloc-owned buffer. */
+/* The installed copy of an entry of the package's own APK, mapped, so that the
+ * processes of a package share it.  NULL unless it is, byte for byte, that
+ * entry: installing splits can leave another file under the same name.  The
+ * mapping is never released. */
+extern "C" const unsigned char *arm_exec_apk_map(const char *archive, const char *name, size_t *len) {
+  const char *apk = LUNARIA_ENV("ANDROID_APK_FILE");
+  const char *code = LUNARIA_ENV("ANDROID_PACKAGE_CODE_PATH");
+  if (!archive || !apk || !code || strcmp(archive, apk) != 0) return nullptr;
+  using namespace asset_bridge;
+  if (!apk_open()) return nullptr;
+  const auto it = g_dir.find(name);
+  if (it == g_dir.end() || !it->second.uncomp) return nullptr;
+  const ZipEntry &e = it->second;
+  FILE *f = luna_file_fopen((std::string(code) + "/" + name).c_str(), "rb");
+  if (!f) return nullptr;
+  void *p = nullptr;
+  if (fseek(f, 0, SEEK_END) == 0 && ftell(f) == (long)e.uncomp)
+    p = luna_os_map_file(NULL, e.uncomp, LUNA_PROT_READ, fileno(f), 0, 0);
+  fclose(f);
+  if (p && crc32(0, (const Bytef *)p, e.uncomp) != e.crc) {
+    luna_os_release(p, e.uncomp);
+    p = nullptr;
+  }
+  *len = p ? e.uncomp : 0;
+  return (const unsigned char *)p;
+}
+
 extern "C" unsigned char *arm_exec_zip_read(const char *archive,
     const char *name, size_t *len) {
   if (!archive || !*archive || !name || !*name) return nullptr;
@@ -29738,14 +28850,10 @@ static int jni_marshal_jvalues(ArmExecCtx &ctx, std::array<uint64_t,16> &regs,
 
 /* Guest buffers handed out by Get<Type>ArrayElements, keyed by the address the
  * guest got back, so Release can copy the edits home again. */
-struct g_array_copies_vmv { using type = std::unordered_map<uint32_t, uint32_t>; static void init(void *p) { new (p) type(); } };
-#define g_array_copies (vmv_get<g_array_copies_vmv, LUNA_VM_ARMX_BASE + 395>())
-[[maybe_unused]] static const int g_array_copies_vmv_made = ((void)vmv_get<g_array_copies_vmv, LUNA_VM_ARMX_BASE + 395>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(395, g_array_copies, (), std::unordered_map<uint32_t, uint32_t>);
 /* Guest threads run on their own host threads, and each of them reaches these
  * JNI handlers: the table of pinned-array copies needs its own lock. */
-struct g_array_copies_mu_vmv { using type = std::mutex; static void init(void *p) { new (p) type(); } };
-#define g_array_copies_mu (vmv_get<g_array_copies_mu_vmv, LUNA_VM_ARMX_BASE + 396>())
-[[maybe_unused]] static const int g_array_copies_mu_vmv_made = ((void)vmv_get<g_array_copies_mu_vmv, LUNA_VM_ARMX_BASE + 396>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(396, g_array_copies_mu, (), std::mutex);
 static void array_copy_add(uint32_t addr, uint32_t bytes) {
   std::lock_guard<std::mutex> hold(g_array_copies_mu);
   g_array_copies[addr] = bytes;
@@ -29796,12 +28904,8 @@ static uint32_t jni_array_bytes(struct jvm *jvm, JNIEnv *env, jarray arr) {
 /* Direct ByteBuffers: handle -> (guest address, capacity).  The memory belongs
  * to the guest; the VM only has to remember which region a given buffer
  * object stands for. */
-struct g_direct_buffers_vmv { using type = std::unordered_map<uint32_t, std::pair<GuestVA, uint64_t>>; static void init(void *p) { new (p) type(); } };
-#define g_direct_buffers (vmv_get<g_direct_buffers_vmv, LUNA_VM_ARMX_BASE + 397>())
-[[maybe_unused]] static const int g_direct_buffers_vmv_made = ((void)vmv_get<g_direct_buffers_vmv, LUNA_VM_ARMX_BASE + 397>(), 0);   /* same moment the static would have been constructed */
-struct g_direct_bb_mx_vmv { using type = std::mutex; static void init(void *p) { new (p) type(); } };
-#define g_direct_bb_mx (vmv_get<g_direct_bb_mx_vmv, LUNA_VM_ARMX_BASE + 398>())
-[[maybe_unused]] static const int g_direct_bb_mx_vmv_made = ((void)vmv_get<g_direct_bb_mx_vmv, LUNA_VM_ARMX_BASE + 398>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(397, g_direct_buffers, (), std::unordered_map<uint32_t, std::pair<GuestVA, uint64_t>>);
+VM_VAR(398, g_direct_bb_mx, (), std::mutex);
 
 static jobject jni_new_direct_buffer(ArmExecCtx &ctx, struct jvm *jvm,
                                      JNIEnv *env, GuestVA addr, uint64_t cap) {
@@ -29835,9 +28939,7 @@ extern "C" uint32_t arm_exec_direct_buffer_view(uint32_t source, uint64_t offset
 /* Java-owned direct buffers use the ordinary guest heap. Their JNI handle
  * owns the allocation until the last Java/native owner releases it. No
  * separate address-space pool or artificial aggregate capacity is needed. */
-struct g_direct_bb_owned_vmv { using type = std::unordered_map<uint32_t, uint32_t>; static void init(void *p) { new (p) type(); } };
-#define g_direct_bb_owned (vmv_get<g_direct_bb_owned_vmv, LUNA_VM_ARMX_BASE + 399>())
-[[maybe_unused]] static const int g_direct_bb_owned_vmv_made = ((void)vmv_get<g_direct_bb_owned_vmv, LUNA_VM_ARMX_BASE + 399>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(399, g_direct_bb_owned, (), std::unordered_map<uint32_t, uint32_t>);
 
 extern "C" uint32_t arm_exec_new_guest_direct_buffer(uint64_t cap,
     uint64_t *addr_out) {
@@ -30144,9 +29246,7 @@ static bool try_asset_jni(ArmExecCtx &ctx, uint32_t svc, std::array<uint64_t,16>
 static std::string g_dialog_text;
 
 // Armed 64-bit watchpoint address (see LUNARIA_WATCH64 / LUNARIA_WATCH64_STR).
-struct g_watch64_va_vmv { using type = GuestVA; static void init(void *p) { new (p) type(0); } };
-#define g_watch64_va (vmv_get<g_watch64_va_vmv, LUNA_VM_ARMX_BASE + 400>())
-[[maybe_unused]] static const int g_watch64_va_vmv_made = ((void)vmv_get<g_watch64_va_vmv, LUNA_VM_ARMX_BASE + 400>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(400, g_watch64_va, (0), GuestVA);
 
 // True when jobject `h` is an instance of a class whose name contains `needle`.
 static bool jvm_class_is(struct jvm *jvm, uint32_t h, const char *needle) {
@@ -30709,9 +29809,7 @@ struct ArmDir {
   std::vector<std::pair<std::string,bool>> apk;    /* synthetic APK entries */
   size_t apk_idx = 0;
 };
-struct g_dir_tab_vmv { using type = std::map<uint32_t, ArmDir>; static void init(void *p) { new (p) type(); } };
-#define g_dir_tab (vmv_get<g_dir_tab_vmv, LUNA_VM_ARMX_BASE + 401>())
-[[maybe_unused]] static const int g_dir_tab_vmv_made = ((void)vmv_get<g_dir_tab_vmv, LUNA_VM_ARMX_BASE + 401>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(401, g_dir_tab, (), std::map<uint32_t, ArmDir>);
 
 /* Compiled patterns, keyed by the guest regex_t the caller passed to
  * regcomp. The host's regex_t is both larger and differently shaped than
@@ -30719,9 +29817,7 @@ struct g_dir_tab_vmv { using type = std::map<uint32_t, ArmDir>; static void init
  * handler. regcomp/regexec/regfree name the same object, so a guest that
  * copied its regex_t by value and used the copy (which no caller does) would
  * lose the pattern. */
-struct g_regex_tab_vmv { using type = std::map<GuestVA, regex_t *>; static void init(void *p) { new (p) type(); } };
-#define g_regex_tab (vmv_get<g_regex_tab_vmv, LUNA_VM_ARMX_BASE + 402>())
-[[maybe_unused]] static const int g_regex_tab_vmv_made = ((void)vmv_get<g_regex_tab_vmv, LUNA_VM_ARMX_BASE + 402>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(402, g_regex_tab, (), std::map<GuestVA, regex_t *>);
 
 /* bionic's regcomp flags carry the BSD numbering; glibc's do not. REG_NOSUB
  * and REG_NEWLINE are 004/010 for the guest and 010/004 for the host, so
@@ -30763,9 +29859,7 @@ static std::string regex_quote(const char *s) {
 static int regex_guest_error(int rc) {
   return rc > REG_BADRPT ? REG_BADPAT : rc;
 }
-struct g_dir_next_vmv { using type = uint32_t; static void init(void *p) { new (p) type(1u); } };
-#define g_dir_next (vmv_get<g_dir_next_vmv, LUNA_VM_ARMX_BASE + 403>())
-[[maybe_unused]] static const int g_dir_next_vmv_made = ((void)vmv_get<g_dir_next_vmv, LUNA_VM_ARMX_BASE + 403>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(403, g_dir_next, (1u), uint32_t);
 
 
 static uint32_t arm_vsscanf(ArmExecCtx &ctx, const char *in, const char *fmt,
@@ -30928,18 +30022,10 @@ static uint32_t arm_vsscanf(ArmExecCtx &ctx, const char *in, const char *fmt,
  * POSIX lets getenv's result be invalidated by a later setenv of the same
  * name, and that is exactly what happens: each name owns one guest string,
  * rewritten in place when it fits and reallocated when it does not. */
-struct g_guest_env_vmv { using type = std::map<std::string, std::string>; static void init(void *p) { new (p) type(); } };
-#define g_guest_env (vmv_get<g_guest_env_vmv, LUNA_VM_ARMX_BASE + 404>())
-[[maybe_unused]] static const int g_guest_env_vmv_made = ((void)vmv_get<g_guest_env_vmv, LUNA_VM_ARMX_BASE + 404>(), 0);   /* same moment the static would have been constructed */
-struct g_guest_env_str_vmv { using type = std::map<std::string, GuestVA>; static void init(void *p) { new (p) type(); } }; /* "K=V" in guest memory */
-#define g_guest_env_str (vmv_get<g_guest_env_str_vmv, LUNA_VM_ARMX_BASE + 405>())
-[[maybe_unused]] static const int g_guest_env_str_vmv_made = ((void)vmv_get<g_guest_env_str_vmv, LUNA_VM_ARMX_BASE + 405>(), 0);   /* same moment the static would have been constructed */
-struct g_guest_env_array_vmv { using type = GuestVA; static void init(void *p) { new (p) type(); } }; /* char *[] for environ */
-#define g_guest_env_array (vmv_get<g_guest_env_array_vmv, LUNA_VM_ARMX_BASE + 406>())
-[[maybe_unused]] static const int g_guest_env_array_vmv_made = ((void)vmv_get<g_guest_env_array_vmv, LUNA_VM_ARMX_BASE + 406>(), 0);   /* same moment the static would have been constructed */
-struct g_guest_env_array_n_vmv { using type = uint32_t; static void init(void *p) { new (p) type(); } }; /* slots allocated */
-#define g_guest_env_array_n (vmv_get<g_guest_env_array_n_vmv, LUNA_VM_ARMX_BASE + 407>())
-[[maybe_unused]] static const int g_guest_env_array_n_vmv_made = ((void)vmv_get<g_guest_env_array_n_vmv, LUNA_VM_ARMX_BASE + 407>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(404, g_guest_env, (), std::map<std::string, std::string>);
+VM_VAR(405, g_guest_env_str, (), std::map<std::string, GuestVA>);  /* "K=V" in guest memory */
+VM_VAR(406, g_guest_env_array, (), GuestVA);  /* char *[] for environ */
+VM_VAR(407, g_guest_env_array_n, (), uint32_t);  /* slots allocated */
 
 /* The environment init hands every Android 12 process through zygote
  * (init.environ.rc plus the APEX-derived class paths).  Order is init's. */
@@ -32914,12 +32000,8 @@ extern "C" void arm_exec_set_network_enabled(int enabled)
 /* How many parked poll/select/read waits exist, readable without the
  * execution lock.  The timer thread below asks this several hundred times a
  * second and must not take the lock to find out there is nothing to do. */
-struct g_fd_waits_pending_vmv { using type = std::atomic<size_t>; static void init(void *p) { new (p) type {0}; } };
-#define g_fd_waits_pending (vmv_get<g_fd_waits_pending_vmv, LUNA_VM_ARMX_BASE + 408>())
-[[maybe_unused]] static const int g_fd_waits_pending_vmv_made = ((void)vmv_get<g_fd_waits_pending_vmv, LUNA_VM_ARMX_BASE + 408>(), 0);   /* same moment the static would have been constructed */
-struct g_fd_waits_polled_vmv { using type = std::atomic<size_t>; static void init(void *p) { new (p) type {0}; } };
-#define g_fd_waits_polled (vmv_get<g_fd_waits_polled_vmv, LUNA_VM_ARMX_BASE + 409>())
-[[maybe_unused]] static const int g_fd_waits_polled_vmv_made = ((void)vmv_get<g_fd_waits_polled_vmv, LUNA_VM_ARMX_BASE + 409>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(408, g_fd_waits_pending, {0}, std::atomic<size_t>);
+VM_VAR(409, g_fd_waits_polled, {0}, std::atomic<size_t>);
 static int g_fd_monitor_on = -1;
 static void fd_deadline_republish(void)
 {
@@ -33203,9 +32285,7 @@ static bool guest_disk_submit(const std::shared_ptr<GuestDiskJob> &job) {
   return pool->submit(job);
 }
 
-struct g_disk_jobs_vmv { using type = std::unordered_map<uint32_t, std::shared_ptr<GuestDiskJob>>; static void init(void *p) { new (p) type(); } };
-#define g_disk_jobs (vmv_get<g_disk_jobs_vmv, LUNA_VM_ARMX_BASE + 410>())
-[[maybe_unused]] static const int g_disk_jobs_vmv_made = ((void)vmv_get<g_disk_jobs_vmv, LUNA_VM_ARMX_BASE + 410>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(410, g_disk_jobs, (), std::unordered_map<uint32_t, std::shared_ptr<GuestDiskJob>>);
 
 /* true means the operation completed or parked; false uses the synchronous
  * path (initial thread, callbacks, non-regular files, or allocation failure). */
@@ -33405,9 +32485,7 @@ static int mutexattr_type_of(ArmMemory &mem, GuestVA attr) {
 
 /* Host-side type bookkeeping for the slow error-checking path.  The A64 fast
  * path reads the recursive bit directly from the mutex word. */
-struct g_mutex_type_vmv { using type = std::map<GuestVA, int>; static void init(void *p) { new (p) type(); } }; /* mutex VA  -> type */
-#define g_mutex_type (vmv_get<g_mutex_type_vmv, LUNA_VM_ARMX_BASE + 411>())
-[[maybe_unused]] static const int g_mutex_type_vmv_made = ((void)vmv_get<g_mutex_type_vmv, LUNA_VM_ARMX_BASE + 411>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(411, g_mutex_type, (), std::map<GuestVA, int>);  /* mutex VA  -> type */
 
 /* A mutex that never went through pthread_mutex_init() carries bionic's
  * static initializer, not this emulator's word:
@@ -33624,9 +32702,7 @@ static uint64_t guest_abstime_to_rel_ns(int clockid, uint64_t abs_ns)
  * instead of taking the execution lock ten thousand times a second to scan
  * the thread table for a sleeper whose deadline has passed (the lock every
  * other engine needs at its next SVC). */
-struct g_sleep_next_due_ns_vmv { using type = std::atomic<uint64_t>; static void init(void *p) { new (p) type {UINT64_MAX}; } };
-#define g_sleep_next_due_ns (vmv_get<g_sleep_next_due_ns_vmv, LUNA_VM_ARMX_BASE + 412>())
-[[maybe_unused]] static const int g_sleep_next_due_ns_vmv_made = ((void)vmv_get<g_sleep_next_due_ns_vmv, LUNA_VM_ARMX_BASE + 412>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(412, g_sleep_next_due_ns, {UINT64_MAX}, std::atomic<uint64_t>);
 
 static void sched_wait_for_change(uint64_t gen, uint64_t max_wait_ns)
 {
@@ -33691,9 +32767,7 @@ static void sched_idle_wait(void)
  * taking the execution lock to find out.  Getting this wrong is not a slow
  * path but a deadlock — the pump is inside a callback waiting for the mutex,
  * so nothing else will run the owner. */
-struct g_lock_boosts_vmv { using type = std::atomic<uint32_t>; static void init(void *p) { new (p) type {0}; } };
-#define g_lock_boosts (vmv_get<g_lock_boosts_vmv, LUNA_VM_ARMX_BASE + 413>())
-[[maybe_unused]] static const int g_lock_boosts_vmv_made = ((void)vmv_get<g_lock_boosts_vmv, LUNA_VM_ARMX_BASE + 413>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(413, g_lock_boosts, {0}, std::atomic<uint32_t>);
 
 /* "There may be a thread to claim." A self-scheduling engine with nothing to
  * run must not answer that by taking the ARM execution lock and walking the
@@ -33705,9 +32779,7 @@ struct g_lock_boosts_vmv { using type = std::atomic<uint32_t>; static void init(
  * Set by anything that can make a thread runnable (a64_poke), cleared by a
  * scan that found nothing. A missed set costs latency and not a stall,
  * because an engine rescans anyway once a millisecond. */
-struct g_claim_hint_vmv { using type = std::atomic<bool>; static void init(void *p) { new (p) type {true}; } };
-#define g_claim_hint (vmv_get<g_claim_hint_vmv, LUNA_VM_ARMX_BASE + 414>())
-[[maybe_unused]] static const int g_claim_hint_vmv_made = ((void)vmv_get<g_claim_hint_vmv, LUNA_VM_ARMX_BASE + 414>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(414, g_claim_hint, {true}, std::atomic<bool>);
 static void a64_lock_boost_drop(void) {
   g_lock_boosts.fetch_sub(1, std::memory_order_relaxed);
 }
@@ -33726,18 +32798,10 @@ static void a64_lock_boost_drop(void) {
  * look, so a guest that asked for a millisecond is runnable a millisecond
  * later without an engine having waited for it. The hot path stays one
  * relaxed CAS; this thread only ever reads that value. */
-struct g_sleep_timer_mx_vmv { using type = std::mutex; static void init(void *p) { new (p) type(); } };
-#define g_sleep_timer_mx (vmv_get<g_sleep_timer_mx_vmv, LUNA_VM_ARMX_BASE + 415>())
-[[maybe_unused]] static const int g_sleep_timer_mx_vmv_made = ((void)vmv_get<g_sleep_timer_mx_vmv, LUNA_VM_ARMX_BASE + 415>(), 0);   /* same moment the static would have been constructed */
-struct g_sleep_timer_cv_vmv { using type = std::condition_variable; static void init(void *p) { new (p) type(); } };
-#define g_sleep_timer_cv (vmv_get<g_sleep_timer_cv_vmv, LUNA_VM_ARMX_BASE + 416>())
-[[maybe_unused]] static const int g_sleep_timer_cv_vmv_made = ((void)vmv_get<g_sleep_timer_cv_vmv, LUNA_VM_ARMX_BASE + 416>(), 0);   /* same moment the static would have been constructed */
-struct g_sleep_timer_stop_vmv { using type = std::atomic<bool>; static void init(void *p) { new (p) type {false}; } };
-#define g_sleep_timer_stop (vmv_get<g_sleep_timer_stop_vmv, LUNA_VM_ARMX_BASE + 417>())
-[[maybe_unused]] static const int g_sleep_timer_stop_vmv_made = ((void)vmv_get<g_sleep_timer_stop_vmv, LUNA_VM_ARMX_BASE + 417>(), 0);   /* same moment the static would have been constructed */
-struct g_sleep_timer_host_thread_vmv { using type = std::thread; static void init(void *p) { new (p) type(); } };
-#define g_sleep_timer_host_thread (vmv_get<g_sleep_timer_host_thread_vmv, LUNA_VM_ARMX_BASE + 418>())
-[[maybe_unused]] static const int g_sleep_timer_host_thread_vmv_made = ((void)vmv_get<g_sleep_timer_host_thread_vmv, LUNA_VM_ARMX_BASE + 418>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(415, g_sleep_timer_mx, (), std::mutex);
+VM_VAR(416, g_sleep_timer_cv, (), std::condition_variable);
+VM_VAR(417, g_sleep_timer_stop, {false}, std::atomic<bool>);
+VM_VAR(418, g_sleep_timer_host_thread, (), std::thread);
 /* Virtual Linux tracing state. Host ptrace must never be used for a guest:
  * it would inspect Lunaria rather than the emulated process. PTRACE_TRACEME
  * belongs to a task/process, not to the kernel or emulator: one process-wide
@@ -33746,12 +32810,8 @@ struct g_sleep_timer_host_thread_vmv { using type = std::thread; static void ini
  * this C-shaped because the process model is intended to move out of the C++
  * execution engine. */
 #define GUEST_PTRACE_PROCESS_MAX 64u
-struct g_guest_ptrace_traceme_pids_vmv { using type = uint32_t[GUEST_PTRACE_PROCESS_MAX]; static void init(void *p) { new (p) type(); } };
-#define g_guest_ptrace_traceme_pids (vmv_get<g_guest_ptrace_traceme_pids_vmv, LUNA_VM_ARMX_BASE + 419>())
-[[maybe_unused]] static const int g_guest_ptrace_traceme_pids_vmv_made = ((void)vmv_get<g_guest_ptrace_traceme_pids_vmv, LUNA_VM_ARMX_BASE + 419>(), 0);   /* same moment the static would have been constructed */
-struct g_guest_ptrace_traceme_count_vmv { using type = unsigned; static void init(void *p) { new (p) type(); } };
-#define g_guest_ptrace_traceme_count (vmv_get<g_guest_ptrace_traceme_count_vmv, LUNA_VM_ARMX_BASE + 420>())
-[[maybe_unused]] static const int g_guest_ptrace_traceme_count_vmv_made = ((void)vmv_get<g_guest_ptrace_traceme_count_vmv, LUNA_VM_ARMX_BASE + 420>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(419, g_guest_ptrace_traceme_pids, (), uint32_t[GUEST_PTRACE_PROCESS_MAX]);
+VM_VAR(420, g_guest_ptrace_traceme_count, (), unsigned);
 
 static bool guest_ptrace_traceme_started(uint32_t pid)
 {
@@ -33862,15 +32922,9 @@ static void guest_tracer_clear(uint32_t tracee)
  * CONT and DETACH let it run, and any request on a process that is not our tracee is ESRCH.  Memory
  * and register access is not offered (EIO).  Returns 0 or -errno. */
 #define GUEST_PTRACE_TRACEE_MAX 16u
-struct g_guest_ptrace_tracees_vmv { using type = uint32_t[GUEST_PTRACE_TRACEE_MAX]; static void init(void *p) { new (p) type(); } };
-#define g_guest_ptrace_tracees (vmv_get<g_guest_ptrace_tracees_vmv, LUNA_VM_ARMX_BASE + 421>())
-[[maybe_unused]] static const int g_guest_ptrace_tracees_vmv_made = ((void)vmv_get<g_guest_ptrace_tracees_vmv, LUNA_VM_ARMX_BASE + 421>(), 0);   /* same moment the static would have been constructed */
-struct g_guest_ptrace_stop_seen_vmv { using type = bool[GUEST_PTRACE_TRACEE_MAX]; static void init(void *p) { new (p) type(); } }; /* the tracee's stop was reported to wait4 */
-#define g_guest_ptrace_stop_seen (vmv_get<g_guest_ptrace_stop_seen_vmv, LUNA_VM_ARMX_BASE + 422>())
-[[maybe_unused]] static const int g_guest_ptrace_stop_seen_vmv_made = ((void)vmv_get<g_guest_ptrace_stop_seen_vmv, LUNA_VM_ARMX_BASE + 422>(), 0);   /* same moment the static would have been constructed */
-struct g_guest_ptrace_tracee_count_vmv { using type = unsigned; static void init(void *p) { new (p) type(); } };
-#define g_guest_ptrace_tracee_count (vmv_get<g_guest_ptrace_tracee_count_vmv, LUNA_VM_ARMX_BASE + 423>())
-[[maybe_unused]] static const int g_guest_ptrace_tracee_count_vmv_made = ((void)vmv_get<g_guest_ptrace_tracee_count_vmv, LUNA_VM_ARMX_BASE + 423>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(421, g_guest_ptrace_tracees, (), uint32_t[GUEST_PTRACE_TRACEE_MAX]);
+VM_VAR(422, g_guest_ptrace_stop_seen, (), bool[GUEST_PTRACE_TRACEE_MAX]);  /* the tracee's stop was reported to wait4 */
+VM_VAR(423, g_guest_ptrace_tracee_count, (), unsigned);
 
 static bool guest_ptrace_is_tracee(uint32_t pid)
 {
@@ -34195,25 +33249,13 @@ static uint64_t scheduled_thread_cpu_ns(const ArmThread *thread, uint32_t tid)
  * for.  This is the number the whole parking design turns on — and the number
  * Cross Worlds' security module measures around its own sleeps — so it is
  * counted always and costs three relaxed adds per wake. */
-struct g_sleep_late_ns_vmv { using type = std::atomic<uint64_t>; static void init(void *p) { new (p) type {0}; } };
-#define g_sleep_late_ns (vmv_get<g_sleep_late_ns_vmv, LUNA_VM_ARMX_BASE + 424>())
-[[maybe_unused]] static const int g_sleep_late_ns_vmv_made = ((void)vmv_get<g_sleep_late_ns_vmv, LUNA_VM_ARMX_BASE + 424>(), 0);   /* same moment the static would have been constructed */
-struct g_sleep_late_max_ns_vmv { using type = std::atomic<uint64_t>; static void init(void *p) { new (p) type {0}; } };
-#define g_sleep_late_max_ns (vmv_get<g_sleep_late_max_ns_vmv, LUNA_VM_ARMX_BASE + 425>())
-[[maybe_unused]] static const int g_sleep_late_max_ns_vmv_made = ((void)vmv_get<g_sleep_late_max_ns_vmv, LUNA_VM_ARMX_BASE + 425>(), 0);   /* same moment the static would have been constructed */
-struct g_sleep_wakes_vmv { using type = std::atomic<uint64_t>; static void init(void *p) { new (p) type {0}; } };
-#define g_sleep_wakes (vmv_get<g_sleep_wakes_vmv, LUNA_VM_ARMX_BASE + 426>())
-[[maybe_unused]] static const int g_sleep_wakes_vmv_made = ((void)vmv_get<g_sleep_wakes_vmv, LUNA_VM_ARMX_BASE + 426>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(424, g_sleep_late_ns, {0}, std::atomic<uint64_t>);
+VM_VAR(425, g_sleep_late_max_ns, {0}, std::atomic<uint64_t>);
+VM_VAR(426, g_sleep_wakes, {0}, std::atomic<uint64_t>);
 /* The same three, never reset: the figure for the whole run. */
-struct g_sleep_total_wakes_vmv { using type = std::atomic<uint64_t>; static void init(void *p) { new (p) type {0}; } };
-#define g_sleep_total_wakes (vmv_get<g_sleep_total_wakes_vmv, LUNA_VM_ARMX_BASE + 427>())
-[[maybe_unused]] static const int g_sleep_total_wakes_vmv_made = ((void)vmv_get<g_sleep_total_wakes_vmv, LUNA_VM_ARMX_BASE + 427>(), 0);   /* same moment the static would have been constructed */
-struct g_sleep_total_late_ns_vmv { using type = std::atomic<uint64_t>; static void init(void *p) { new (p) type {0}; } };
-#define g_sleep_total_late_ns (vmv_get<g_sleep_total_late_ns_vmv, LUNA_VM_ARMX_BASE + 428>())
-[[maybe_unused]] static const int g_sleep_total_late_ns_vmv_made = ((void)vmv_get<g_sleep_total_late_ns_vmv, LUNA_VM_ARMX_BASE + 428>(), 0);   /* same moment the static would have been constructed */
-struct g_sleep_total_late_max_ns_vmv { using type = std::atomic<uint64_t>; static void init(void *p) { new (p) type {0}; } };
-#define g_sleep_total_late_max_ns (vmv_get<g_sleep_total_late_max_ns_vmv, LUNA_VM_ARMX_BASE + 429>())
-[[maybe_unused]] static const int g_sleep_total_late_max_ns_vmv_made = ((void)vmv_get<g_sleep_total_late_max_ns_vmv, LUNA_VM_ARMX_BASE + 429>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(427, g_sleep_total_wakes, {0}, std::atomic<uint64_t>);
+VM_VAR(428, g_sleep_total_late_ns, {0}, std::atomic<uint64_t>);
+VM_VAR(429, g_sleep_total_late_max_ns, {0}, std::atomic<uint64_t>);
 static void sleep_totals_print(const char *when)
 {
   const uint64_t n = g_sleep_total_wakes.load(std::memory_order_relaxed);
@@ -34559,24 +33601,18 @@ struct StricmpSite {
   uint8_t w1, w2;
   uint8_t fold[256];
 };
-struct g_stricmp_sites_vmv { using type = std::map<uint32_t, StricmpSite>; static void init(void *p) { new (p) type(); } };
-#define g_stricmp_sites (vmv_get<g_stricmp_sites_vmv, LUNA_VM_ARMX_BASE + 430>())
-[[maybe_unused]] static const int g_stricmp_sites_vmv_made = ((void)vmv_get<g_stricmp_sites_vmv, LUNA_VM_ARMX_BASE + 430>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(430, g_stricmp_sites, (), std::map<uint32_t, StricmpSite>);
 
 /* Where a FString::ReplaceInline hook was installed -> the guest address to
  * resume at when the call is not the in-place shape the handler implements.
  * The stub replays the two displaced instructions and jumps back into the
  * function, so the guest's own growing path is still the one that runs. */
-struct g_ue_replace_resume_vmv { using type = std::map<uint32_t, uint32_t>; static void init(void *p) { new (p) type(); } };
-#define g_ue_replace_resume (vmv_get<g_ue_replace_resume_vmv, LUNA_VM_ARMX_BASE + 431>())
-[[maybe_unused]] static const int g_ue_replace_resume_vmv_made = ((void)vmv_get<g_ue_replace_resume_vmv, LUNA_VM_ARMX_BASE + 431>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(431, g_ue_replace_resume, (), std::map<uint32_t, uint32_t>);
 
 /* Where a TStringViewImpl::FindChar hook was installed, and how wide its
  * character is: one SVC serves the char and char16_t instantiations, and the
  * site the SVC was taken at is what tells them apart. */
-struct g_ue_findchar_sites_vmv { using type = std::map<uint32_t, uint8_t>; static void init(void *p) { new (p) type(); } };
-#define g_ue_findchar_sites (vmv_get<g_ue_findchar_sites_vmv, LUNA_VM_ARMX_BASE + 432>())
-[[maybe_unused]] static const int g_ue_findchar_sites_vmv_made = ((void)vmv_get<g_ue_findchar_sites_vmv, LUNA_VM_ARMX_BASE + 432>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(432, g_ue_findchar_sites, (), std::map<uint32_t, uint8_t>);
 
 /* LUNARIA_JNI_TIME: per-Java-method wall time inside the JNI SVCs, so a
  * Call*Method that averages a millisecond can be named.  Written only from
@@ -35139,6 +34175,7 @@ enum : uint8_t {
                                * cats_vorbis), handled before the dispatcher */
   SVCF_RET_F32  = 1u << 4,  /* kMath* float bank: result in s0 and x0     */
   SVCF_RET_F64  = 1u << 5,  /* kMath* double bank: result in d0 and x0    */
+  SVCF_GL_FAST  = 1u << 6,  /* a GL call gl_fast_call() may answer        */
 };
 
 /* Where an A64 call's float arguments go among the dispatcher's integer
@@ -35192,9 +34229,7 @@ struct SvcInfo {
   const A64SoftFpAbi *softfp;   /* soft-float result width, or null     */
 };
 
-struct g_svc_info_vmv { using type = SvcInfo[SVC_TRAMP_TOTAL]; static void init(void *p) { new (p) type(); } };
-#define g_svc_info (vmv_get<g_svc_info_vmv, LUNA_VM_ARMX_BASE + 434>())
-[[maybe_unused]] static const int g_svc_info_vmv_made = ((void)vmv_get<g_svc_info_vmv, LUNA_VM_ARMX_BASE + 434>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(434, g_svc_info, (), SvcInfo[SVC_TRAMP_TOTAL]);
 
 static void svc_info_build(void)
 {
@@ -35238,6 +34273,25 @@ static void svc_info_build(void)
          SVC_STB_VORBIS_INFO, SVC_STB_VORBIS_READ
        })
     g_svc_info[no].flags |= SVCF_A64_HOOK;
+
+  /* The cases of gl_fast_call(). */
+  for (uint32_t no : {
+         SVC_GL_BindBuffer, SVC_GL_BindTexture, SVC_GL_ActiveTexture, SVC_GL_UseProgram,
+         SVC_GL3_BindSampler, SVC_GL_EnableVertexAttribArray,
+         SVC_GL_DisableVertexAttribArray, SVC_GL3_VertexAttribDivisor,
+         SVC_GL_VertexAttribPointer, SVC_GL_Scissor, SVC_GL_Viewport, SVC_GL_Enable,
+         SVC_GL_Disable, SVC_GL_BlendFuncSeparate, SVC_GL_BlendEquationSeparate,
+         SVC_GL_DepthMask, SVC_GL_DepthFunc, SVC_GL_ColorMask, SVC_GL_CullFace,
+         SVC_GL_FrontFace, SVC_GL_BindFramebuffer, SVC_GL3_BindVertexArray,
+         SVC_GL_TexParameteri, SVC_GL_Uniform1i, SVC_GL3_BindBufferBase,
+         SVC_GL3_BindBufferRange, SVC_GL_Uniform1fv, SVC_GL_Uniform2fv, SVC_GL_Uniform3fv,
+         SVC_GL_Uniform4fv, SVC_GL_Uniform4iv, SVC_GL_UniformMatrix4fv, SVC_GL_DrawArrays,
+         SVC_GL_DrawElements, SVC_GL_DrawRangeElements, SVC_GL_DRAW_INSTANCED,
+         SVC_GL_DRAW_ELEM_INSTANCED, SVC_GL3_DrawElementsBaseVertex, SVC_GL_BufferData,
+         SVC_GL_BufferSubData, SVC_GL3_MapBufferRange, SVC_GL3_UnmapBuffer,
+         SVC_GL_UnmapBufferOES
+       })
+    g_svc_info[no].flags |= SVCF_GL_FAST;
 
   auto fp = [](uint32_t no, uint8_t pos, uint8_t n, uint8_t mode) {
     g_svc_info[no].fp = { pos, n, mode };
@@ -35466,15 +34520,11 @@ struct GlDebugBinding {
   std::vector<GlDebugMessage> messages;
 };
 /* std::map nodes remain stable while a driver holds the user pointer. */
-struct g_gl_debug_vmv { using type = std::map<EGLContext, GlDebugBinding>; static void init(void *p) { new (p) type(); } };
-#define g_gl_debug (vmv_get<g_gl_debug_vmv, LUNA_VM_ARMX_BASE + 435>())
-[[maybe_unused]] static const int g_gl_debug_vmv_made = ((void)vmv_get<g_gl_debug_vmv, LUNA_VM_ARMX_BASE + 435>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(435, g_gl_debug, (), std::map<EGLContext, GlDebugBinding>);
 /* Most applications never register debug output. Avoid querying EGL after
  * every libc/JNI call until a guest has actually registered a callback. Once
  * enabled, keep the normal per-context checks even if it is later removed. */
-struct g_gl_debug_registered_vmv { using type = std::atomic<bool>; static void init(void *p) { new (p) type {false}; } };
-#define g_gl_debug_registered (vmv_get<g_gl_debug_registered_vmv, LUNA_VM_ARMX_BASE + 436>())
-[[maybe_unused]] static const int g_gl_debug_registered_vmv_made = ((void)vmv_get<g_gl_debug_registered_vmv, LUNA_VM_ARMX_BASE + 436>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(436, g_gl_debug_registered, {false}, std::atomic<bool>);
 static void gl_debug_capture(GLenum source, GLenum type, GLuint id,
                              GLenum severity, GLsizei length,
                              const GLchar *message, const void *user)
@@ -35620,12 +34670,8 @@ struct ForkPin {
   uint32_t child;                                          /* scheduler id of the child */
   std::vector<std::pair<uint64_t, uint64_t>> ranges;       /* mappings it inherited */
 };
-struct g_fork_pins_vmv { using type = std::vector<ForkPin>; static void init(void *p) { new (p) type(); } };
-#define g_fork_pins (vmv_get<g_fork_pins_vmv, LUNA_VM_ARMX_BASE + 437>())
-[[maybe_unused]] static const int g_fork_pins_vmv_made = ((void)vmv_get<g_fork_pins_vmv, LUNA_VM_ARMX_BASE + 437>(), 0);   /* same moment the static would have been constructed */
-struct g_fork_pins_mu_vmv { using type = std::mutex; static void init(void *p) { new (p) type(); } };
-#define g_fork_pins_mu (vmv_get<g_fork_pins_mu_vmv, LUNA_VM_ARMX_BASE + 438>())
-[[maybe_unused]] static const int g_fork_pins_mu_vmv_made = ((void)vmv_get<g_fork_pins_mu_vmv, LUNA_VM_ARMX_BASE + 438>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(437, g_fork_pins, (), std::vector<ForkPin>);
+VM_VAR(438, g_fork_pins_mu, (), std::mutex);
 
 static void fork_pin_add(uint32_t child)
 {
@@ -35741,9 +34787,7 @@ static int a64_guest_munmap(ArmExecCtx *ctx, GuestVA address, uint64_t length)
   for (const auto &piece : pieces) {
     if (a64_map_remove(piece.first, piece.second, true)) {
       const size_t size = (size_t)(piece.second - piece.first);
-      a64_invalidate_main_jit(*ctx, piece.first, size);
-      a64_invalidate_engines(piece.first, size);
-      cb_invalidate_all(piece.first, size);
+      a64_code_changed(*ctx, piece.first, size);
     }
   }
   if (LUNARIA_ENV("LUNARIA_TRACE_MMAP"))
@@ -35766,9 +34810,7 @@ static int a64_guest_mprotect(ArmExecCtx *ctx, GuestVA address,
   if (length && a64_map_set_prot(address, address + length, prot, &code_changed)) return -1;
   if (length && code_changed) {
     GuestVA va = a64_mapping_va(address);
-    a64_invalidate_main_jit(*ctx, va, (size_t)length);
-    a64_invalidate_engines(va, (size_t)length);
-    cb_invalidate_all(va, (size_t)length);
+    a64_code_changed(*ctx, va, (size_t)length);
   }
   if (LUNARIA_ENV("LUNARIA_TRACE_MMAP"))
     fprintf(stderr, "[mprotect] 0x%llx+%llu prot=%u\n",
@@ -36020,9 +35062,7 @@ static int guest_cacheflush(ArmExecCtx &ctx, uint32_t r0, uint32_t r1, uint32_t 
       ctx.jit_aux->InvalidateCacheRange(flush_start, flush_end - flush_start);
     for (auto &jit : ctx.jit_aux_nested)
       if (jit) jit->InvalidateCacheRange(flush_start, flush_end - flush_start);
-    a64_invalidate_main_jit(ctx, flush_start, flush_end - flush_start);
-    a64_invalidate_engines(flush_start, flush_end - flush_start);
-    cb_invalidate_all(flush_start, flush_end - flush_start);
+    a64_code_changed(ctx, flush_start, flush_end - flush_start);
   }
   return 0;
 }
@@ -38337,12 +37377,9 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
       g_boot_card_up = false;
   }
   // Cooperative scheduling fallback: specific SVCs (futex, sem_wait, nanosleep) already schedule worker threads.
-  if (g_current_tid == 0 && !g_scheduling && !g_threads.empty()) {
-    static uint32_t svc_sched_ctr = 0;
-    if (++svc_sched_ctr >= 10'000u) {
-      svc_sched_ctr = 0;
-      schedule_threads(500'000ULL);
-    }
+  if (g_current_tid == 0 && !g_scheduling && ++g_main_svcs_since_pass >= MAIN_SVCS_PER_PASS) {
+    g_main_svcs_since_pass = 0;
+    if (!g_threads.empty()) schedule_threads(500'000ULL);
   }
 
   /* LUNARIA_JNI_TIME: where the time inside a JNI call actually goes, by
@@ -40484,9 +39521,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
         if (got && (r3 & 0x10u)) {
           const GuestVA lo = a64_mapping_va(got);
           const size_t size = (size_t)((g_svc_args64[1] + 4095u) & ~4095ull);
-          a64_invalidate_main_jit(ctx, lo, size);
-          a64_invalidate_engines(lo, size);
-          cb_invalidate_all(lo, size);
+          a64_code_changed(ctx, lo, size);
         }
         ret64(got ? got : (uint64_t)guest_syscall_errno(errno ? errno : ENOMEM));
         break;
@@ -42455,6 +41490,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
       if (dw > 0 && dh > 0 && dw <= 4096 && dh <= 4096 &&
           requested != g_desired_view_size.load(std::memory_order_acquire)) {
         g_desired_view_size.store(requested, std::memory_order_release);
+        g_view_size_fixed.store(true, std::memory_order_release);
         g_view_size_dirty.store(true, std::memory_order_release);
         /* The host window change is deliberately deferred to
          * arm_exec_take_view_resize(), called by the main-thread pump.
@@ -42468,7 +41504,10 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
                           "%dx%d)\n", dw, dh, g_fb_w, g_fb_h);
         }
       }
-      break;
+      /* The activity's own method runs setFixedSize() on the UI thread, and the
+       * surfaceChanged() that follows gives the engine the size it divides
+       * touch coordinates by (nativeSetSurfaceViewInfo). */
+      if (!jni_dex_defines(jvm, AS_MID(r2))) break;
     }
     if (mname && luna_streq(mname, "AndroidThunkJava_InitHMDs")) {
       static bool hmd_done = false;
@@ -44775,9 +43814,6 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
       ret32((GuestVA)(int64_t)-EINVAL);
       break;
     }
-    g_anw_frame_rate = rate;
-    g_anw_frame_rate_compat = (int8_t)compat;
-    g_anw_frame_rate_strategy = (int8_t)strategy;
     if (LUNARIA_ENV("LUNARIA_TRACE_EGL"))
       fprintf(stderr, "[egl] ANativeWindow frame-rate %.3f compat=%d strategy=%d\n",
               rate, compat, strategy);
@@ -46519,6 +45555,7 @@ aaudio_write_retry:
         EGLint sw = g_fb_w, sh = g_fb_h;
         eglQuerySurface(g_egl_dpy, g_egl_surf, EGL_WIDTH, &sw);
         eglQuerySurface(g_egl_dpy, g_egl_surf, EGL_HEIGHT, &sh);
+        present_size(&sw, &sh);
         luna_comp_submit(sw, sh, g_guest_swap_interval);
         ok = EGL_TRUE;
       } else {
@@ -46826,11 +45863,9 @@ aaudio_write_retry:
     break;
   }
   // eglGetSystemTimeNV() -> uint64_t nanoseconds since boot
-  case SVC_EGL_SYSTIME: {
-    struct timespec ts = {};
+  case SVC_EGL_SYSTIME:
     ret64(host_mono_ns());
     break;
-  }
 
   case SVC_SIGEMPTYSET:
   case SVC_SIGEMPTYSET64:
@@ -47350,7 +46385,7 @@ aaudio_write_retry:
       auto known = g_gl_buffer_store.find(buf);
       if ((known == g_gl_buffer_store.end() || !known->second.immutable) && (int64_t)r1 >= 0) {
         gl_mapped_release(ctx, buf);
-        g_gl_buffer_store[buf] = {(uint64_t)r1, 0, false};
+        g_gl_buffer_store[buf] = {(uint64_t)r1, 0, false, (uint32_t)r3};
       }
     }
     if (pfn_glBufferData) {
@@ -51184,7 +50219,7 @@ aaudio_write_retry:
                 guest_net::guest_nonblock(fd) ? 1 : 0, g_current_tid);
     }
     if (LUNARIA_ENV("LUNARIA_TRACE_FILE")) {
-      char lp[96] = {0}, proc[64];
+      char lp[96] = {0};
       if (luna_os_fd_path(fd, lp, sizeof lp) != 0) lp[0] = '\0';
       fprintf(stderr, "[read] fd=%d len=%zu -> %zd errno=%d tid=%u path=%s "
                       "lr=0x%08x\n", fd, len, nr, nr < 0 ? errno : 0,
@@ -51271,7 +50306,6 @@ aaudio_write_retry:
     off_t res = lseek((int)r0, off, (int)r2);
     if (LUNARIA_ENV("LUNARIA_TRACE_LSEEK")) {
       char lp[64] = {0};
-      char proc[64];
       if (luna_os_fd_path((int)r0, lp, sizeof lp) != 0) lp[0] = '\0';
       static const char *wnames[] = {"SET","CUR","END"};
       fprintf(stderr, "[lseek] fd=%d off=%lld whence=%s -> %lld  path=%s lr=0x%08x\n",
@@ -51298,7 +50332,6 @@ aaudio_write_retry:
     off_t res = lseek((int)r0, (off_t)off, (int)whence);
     if (LUNARIA_ENV("LUNARIA_TRACE_LSEEK")) {
       char lp[64] = {0};
-      char proc[64];
       if (luna_os_fd_path((int)r0, lp, sizeof lp) != 0) lp[0] = '\0';
       static const char *wnames[] = {"SET","CUR","END"};
       fprintf(stderr, "[lseek64] fd=%d off=%lld whence=%s -> %lld  path=%s lr=0x%08x\n",
@@ -51934,7 +50967,19 @@ aaudio_write_retry:
     }
     memcpy(stable_path, path, path_len + 1);
     path = stable_path;
-    int rc = host_file_infoat_unlocked(LUNA_AT_FDCWD, path, &st, nofollow ? LUNA_AT_NOFOLLOW : 0);
+    /* A name inside the package file: the host has nothing there unless an
+     * earlier look found something, and once it found nothing it never will. */
+    const char *apk_inner = nullptr;
+    const bool in_apk = apk_path_inner(path, &apk_inner);
+    int rc;
+    if (in_apk && apk_known_absent(APK_MEMO_NO_HOST, path)) {
+      errno = ENOENT;
+      rc = -1;
+    } else {
+      rc = host_file_infoat_unlocked(LUNA_AT_FDCWD, path, &st, nofollow ? LUNA_AT_NOFOLLOW : 0);
+      if (rc != 0 && in_apk && (errno == ENOENT || errno == ENOTDIR))
+        apk_memo_add(path, APK_MEMO_NO_HOST, -1);
+    }
     if (rc != 0 && path) {
       /* The cache copy of an APK member is a plain file either way:
        * nothing inside a zip is a symlink, so follow/no-follow is the
@@ -52550,9 +51595,7 @@ aaudio_write_retry:
       if (r3 & 0x10u) {
         const GuestVA lo = a64_mapping_va(got);
         const size_t size = (size_t)((len + 4095u) & ~4095ull);
-        a64_invalidate_main_jit(ctx, lo, size);
-        a64_invalidate_engines(lo, size);
-        cb_invalidate_all(lo, size);
+        a64_code_changed(ctx, lo, size);
       }
       ret64(got);
       break;
@@ -56425,29 +55468,25 @@ fputws_done:
     // Ordinary mappings use a guest copy and commit it on flush or unmap.
     uint32_t off = r1, len = r2, access = r3;
     uint32_t buf = gl_mapping_buffer((GLenum)r0);
-    /* A valid write-only mapping that is not persistent never needs the
-     * driver's pointer: what the guest writes reaches the buffer at the
-     * flush or the unmap, as glBufferSubData of those bytes.  The driver's
-     * map waits for its command thread to drain (tens of microseconds, a
-     * few thousand times a second in a battle); BufferSubData is queued.
-     * Anything else -- a read, a persistent mapping, or a call that is an
-     * error -- goes to the driver, which answers it. */
     {
-      const auto store = buf ? g_gl_buffer_store.find(buf) : g_gl_buffer_store.end();
-      const bool plain_write = (access & 0x0002u) && !(access & ~0x003Eu) &&
-                               !((ctx.is_arm64 ? (uint64_t)regs[1] : off) >> 31) &&
-                               !((ctx.is_arm64 ? (uint64_t)regs[2] : len) >> 31);
-      if (plain_write && len && store != g_gl_buffer_store.end() &&
-          (uint64_t)off + len <= store->second.size &&
-          (!store->second.immutable || (store->second.flags & 0x0002u)) &&
-          !g_gl_mapped.count(buf)) {
-        const uint32_t gva = arm_malloc(ctx, len);
-        if (gva) {
-          g_gl_mapped[buf] = {nullptr, gva, len, access, 0, off};
-          if (ctx.is_arm64) retptr(gva);
-          else ret32(gva);
-          break;
+      GlOrphan orphan;
+      const uint32_t gva = gl_map_in_guest(ctx, buf, ctx.is_arm64 ? (uint64_t)regs[1] : off,
+                                           ctx.is_arm64 ? (uint64_t)regs[2] : len, access, &orphan);
+      if (gva) {
+        if (orphan.size) {
+          ArmLockDropped gl_unlocked;
+          gl_buffer_orphan((GLenum)r0, orphan);
         }
+        if (ctx.is_arm64) retptr(gva);
+        else ret32(gva);
+        break;
+      }
+      /* The driver does not know of a mapping kept in guest memory. */
+      const auto mapped = g_gl_mapped.find(buf);
+      if (mapped != g_gl_mapped.end() && !mapped->second.host) {
+        guest_gl_set_error(0x0502u /* INVALID_OPERATION: already mapped */);
+        retptr(0u);
+        break;
       }
     }
     void *host = nullptr;
@@ -56576,20 +55615,14 @@ fputws_done:
     break;
   case SVC_GL_UnmapBufferOES:
   case SVC_GL3_UnmapBuffer: {
-    auto it = g_gl_mapped.find(gl_mapping_buffer((GLenum)r0));
-    if (it != g_gl_mapped.end() && !it->second.host) {
-      /* A mapping kept in guest memory (MapBufferRange): without
-       * FLUSH_EXPLICIT the whole range is what was written. */
-      const GlMappedBuf m = it->second;
-      if (!(m.access & 0x0010u) && pfn_glBufferSubData) {
-        const void *data = ctx.mem.ptr(m.gva);
-        ArmLockDropped gl_unlocked;
-        pfn_glBufferSubData((GLenum)r0, (GLintptr)m.offset, (GLsizeiptr)m.len, data);
-      }
-      gl_mapped_release(ctx, it->first);
+    GlUnmap kept;
+    if (gl_unmap_take(gl_mapping_buffer((GLenum)r0), &kept)) {
+      ArmLockDropped gl_unlocked;
+      gl_unmap_commit(ctx, (GLenum)r0, kept);
       ret32(1u);
       break;
     }
+    auto it = g_gl_mapped.find(gl_mapping_buffer((GLenum)r0));
     if (it != g_gl_mapped.end()) {
       auto &m = it->second;
       // GL_MAP_WRITE_BIT without GL_MAP_FLUSH_EXPLICIT_BIT
@@ -56737,19 +55770,8 @@ fputws_done:
     break;
   }
   case SVC_GL3_FenceSync: {
-    void *sync = pfn_glFenceSync
-                 ? pfn_glFenceSync((GLenum)r0,(GLbitfield)r1) : nullptr;
-    if (!sync) {
-      ret32(0);
-    } else if (!g_gl_sync_free.empty()) {
-      const uint32_t h = g_gl_sync_free.back();
-      g_gl_sync_free.pop_back();
-      g_gl_syncs[h - 1] = sync;
-      ret32(h);
-    } else {
-      g_gl_syncs.push_back(sync);
-      ret32((uint32_t)g_gl_syncs.size());
-    }
+    ret32(gl_sync_insert(pfn_glFenceSync ? pfn_glFenceSync((GLenum)r0, (GLbitfield)r1)
+                                         : nullptr));
     break;
   }
   case SVC_GL3_ClientWaitSync: {
@@ -58825,9 +57847,7 @@ fputws_done:
       if (flags & 0x10u) {
         const GuestVA lo = a64_mapping_va(got);
         const size_t size = (size_t)((length + 4095u) & ~4095ull);
-        a64_invalidate_main_jit(ctx, lo, size);
-        a64_invalidate_engines(lo, size);
-        cb_invalidate_all(lo, size);
+        a64_code_changed(ctx, lo, size);
       }
       ret64(got);
       break;
@@ -68441,10 +67461,7 @@ static void a32_apply_fastmem(Dynarmic::A32::UserConfig &cfg, ArmExecCtx &ctx)
 {
   cfg.fastmem_pointer = (uintptr_t)ctx.mem.host;
   cfg.recompile_on_fastmem_failure = true;
-  const char *xe = LUNARIA_ENV("LUNARIA_A32_FASTMEM_EXCLUSIVE");
-  cfg.fastmem_exclusive_access = !(xe && (xe[0] == '0' || xe[0] == 'n'));
-  { const char *xr = LUNARIA_ENV("LUNARIA_A64_EXCL_RECOMPILE");
-    cfg.recompile_on_exclusive_fastmem_failure = !(xr && (xr[0] == '0' || xr[0] == 'n')); }
+  jit_inline_exclusives(cfg, LUNARIA_ENV("LUNARIA_A32_FASTMEM_EXCLUSIVE"));
 }
 
 /* A trace at an executed guest PC, not merely a code-cache miss. Packing
@@ -68491,15 +67508,9 @@ static void trace_guest_entry(uint64_t pc_r0, uint64_t r1_r2, uint64_t sp_lr)
  * a running total printed every ten seconds.  TRACE_PC shows the first few
  * hundred entries; this answers "how many times" for a hot function. */
 #define COUNT_PC_MAX 32
-struct g_count_pc_addr_vmv { using type = uint32_t[COUNT_PC_MAX]; static void init(void *p) { new (p) type(); } };
-#define g_count_pc_addr (vmv_get<g_count_pc_addr_vmv, LUNA_VM_ARMX_BASE + 439>())
-[[maybe_unused]] static const int g_count_pc_addr_vmv_made = ((void)vmv_get<g_count_pc_addr_vmv, LUNA_VM_ARMX_BASE + 439>(), 0);   /* same moment the static would have been constructed */
-struct g_count_pc_hits_vmv { using type = uint64_t[COUNT_PC_MAX]; static void init(void *p) { new (p) type(); } };
-#define g_count_pc_hits (vmv_get<g_count_pc_hits_vmv, LUNA_VM_ARMX_BASE + 440>())
-[[maybe_unused]] static const int g_count_pc_hits_vmv_made = ((void)vmv_get<g_count_pc_hits_vmv, LUNA_VM_ARMX_BASE + 440>(), 0);   /* same moment the static would have been constructed */
-struct g_count_pc_n_vmv { using type = unsigned; static void init(void *p) { new (p) type(); } };
-#define g_count_pc_n (vmv_get<g_count_pc_n_vmv, LUNA_VM_ARMX_BASE + 441>())
-[[maybe_unused]] static const int g_count_pc_n_vmv_made = ((void)vmv_get<g_count_pc_n_vmv, LUNA_VM_ARMX_BASE + 441>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(439, g_count_pc_addr, (), uint32_t[COUNT_PC_MAX]);
+VM_VAR(440, g_count_pc_hits, (), uint64_t[COUNT_PC_MAX]);
+VM_VAR(441, g_count_pc_n, (), unsigned);
 static void count_guest_entry(uint64_t index, uint64_t, uint64_t)
 {
   if (index >= g_count_pc_n) return;
@@ -68522,15 +67533,9 @@ static void count_guest_entry(uint64_t index, uint64_t, uint64_t)
  * as a running total every ten seconds ("[count_pc64] <va>=<n> ...").  Entry points of functions, which
  * the translator sees as block starts.  The A32 version above is LUNARIA_COUNT_PC. */
 #include "dynarmic/frontend/A64/translate/a64_translate.h"
-struct g_count64_addr_vmv { using type = uint64_t[COUNT_PC_MAX]; static void init(void *p) { new (p) type(); } };
-#define g_count64_addr (vmv_get<g_count64_addr_vmv, LUNA_VM_ARMX_BASE + 442>())
-[[maybe_unused]] static const int g_count64_addr_vmv_made = ((void)vmv_get<g_count64_addr_vmv, LUNA_VM_ARMX_BASE + 442>(), 0);   /* same moment the static would have been constructed */
-struct g_count64_hits_vmv { using type = uint64_t[COUNT_PC_MAX]; static void init(void *p) { new (p) type(); } };
-#define g_count64_hits (vmv_get<g_count64_hits_vmv, LUNA_VM_ARMX_BASE + 443>())
-[[maybe_unused]] static const int g_count64_hits_vmv_made = ((void)vmv_get<g_count64_hits_vmv, LUNA_VM_ARMX_BASE + 443>(), 0);   /* same moment the static would have been constructed */
-struct g_count64_n_vmv { using type = unsigned; static void init(void *p) { new (p) type(); } };
-#define g_count64_n (vmv_get<g_count64_n_vmv, LUNA_VM_ARMX_BASE + 444>())
-[[maybe_unused]] static const int g_count64_n_vmv_made = ((void)vmv_get<g_count64_n_vmv, LUNA_VM_ARMX_BASE + 444>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(442, g_count64_addr, (), uint64_t[COUNT_PC_MAX]);
+VM_VAR(443, g_count64_hits, (), uint64_t[COUNT_PC_MAX]);
+VM_VAR(444, g_count64_n, (), unsigned);
 static bool count64_match(uint64_t pc, uint64_t *index)
 {
   for (unsigned i = 0; i < g_count64_n; ++i)
@@ -68552,9 +67557,7 @@ static void count64_note_caller(uint64_t index, uint64_t lr)
     if (cur == key) { __atomic_add_fetch(&g_count64_callers[i].n, 1u, __ATOMIC_RELAXED); return; }
   }
 }
-struct g_count64_f32sum_us_vmv { using type = uint64_t[COUNT_PC_MAX]; static void init(void *p) { new (p) type(); } }; /* the first float argument, summed in microunits */
-#define g_count64_f32sum_us (vmv_get<g_count64_f32sum_us_vmv, LUNA_VM_ARMX_BASE + 445>())
-[[maybe_unused]] static const int g_count64_f32sum_us_vmv_made = ((void)vmv_get<g_count64_f32sum_us_vmv, LUNA_VM_ARMX_BASE + 445>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(445, g_count64_f32sum_us, (), uint64_t[COUNT_PC_MAX]);  /* the first float argument, summed in microunits */
 static void count64_hit(uint64_t index, uint64_t lr, uint64_t d0)
 {
   if (index >= g_count64_n) return;
@@ -68658,6 +67661,7 @@ public:
   }
 
   std::optional<uint32_t> MemoryReadCode(uint32_t va) override {
+    code_page_mark(va);
     ArmLockGuard locked;
     // Sentinel return address: halt the JIT (function returned)
     if (pc_in_sentinel(va)) return {};
@@ -68938,17 +67942,7 @@ public:
   // strex/ldrex: dynarmic passes the value observed at ldrex time as `expected`.
   template<typename T>
   bool write_exclusive(uint32_t va, T v, T expected) {
-    uint8_t *p = ctx->mem.ptr(va);
-    bool ok;
-    if (((uintptr_t)p & (sizeof(T) - 1)) == 0) {
-      auto *a = reinterpret_cast<std::atomic<T>*>(p);
-      ok = a->compare_exchange_strong(expected, v);
-    } else {
-      T cur;
-      memcpy(&cur, p, sizeof(T));
-      ok = (cur == expected);
-      if (ok) memcpy(p, &v, sizeof(T));
-    }
+    const bool ok = guest_store_exclusive(ctx->mem.ptr(va), v, expected);
     if (g_xcl_hi && va + sizeof(T) > g_xcl_lo && va < g_xcl_hi) {
       static int xn = 0;
       if (xn++ < 200)
@@ -69559,18 +68553,10 @@ public:
  * nothing from one that returned at the door, and the two are opposite faults:
  * the first says the queues are wrong, the second says somebody else is
  * holding the scheduler.  Reported by the SIGUSR1 dump. */
-struct g_pass_ran_vmv { using type = std::atomic<uint64_t>; static void init(void *p) { new (p) type {0}; } };
-#define g_pass_ran (vmv_get<g_pass_ran_vmv, LUNA_VM_ARMX_BASE + 446>())
-[[maybe_unused]] static const int g_pass_ran_vmv_made = ((void)vmv_get<g_pass_ran_vmv, LUNA_VM_ARMX_BASE + 446>(), 0);   /* same moment the static would have been constructed */
-struct g_pass_refused_worker_vmv { using type = std::atomic<uint64_t>; static void init(void *p) { new (p) type {0}; } };
-#define g_pass_refused_worker (vmv_get<g_pass_refused_worker_vmv, LUNA_VM_ARMX_BASE + 447>())
-[[maybe_unused]] static const int g_pass_refused_worker_vmv_made = ((void)vmv_get<g_pass_refused_worker_vmv, LUNA_VM_ARMX_BASE + 447>(), 0);   /* same moment the static would have been constructed */
-struct g_pass_refused_nested_vmv { using type = std::atomic<uint64_t>; static void init(void *p) { new (p) type {0}; } };
-#define g_pass_refused_nested (vmv_get<g_pass_refused_nested_vmv, LUNA_VM_ARMX_BASE + 448>())
-[[maybe_unused]] static const int g_pass_refused_nested_vmv_made = ((void)vmv_get<g_pass_refused_nested_vmv, LUNA_VM_ARMX_BASE + 448>(), 0);   /* same moment the static would have been constructed */
-struct g_pass_refused_active_vmv { using type = std::atomic<uint64_t>; static void init(void *p) { new (p) type {0}; } };
-#define g_pass_refused_active (vmv_get<g_pass_refused_active_vmv, LUNA_VM_ARMX_BASE + 449>())
-[[maybe_unused]] static const int g_pass_refused_active_vmv_made = ((void)vmv_get<g_pass_refused_active_vmv, LUNA_VM_ARMX_BASE + 449>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(446, g_pass_ran, {0}, std::atomic<uint64_t>);
+VM_VAR(447, g_pass_refused_worker, {0}, std::atomic<uint64_t>);
+VM_VAR(448, g_pass_refused_nested, {0}, std::atomic<uint64_t>);
+VM_VAR(449, g_pass_refused_active, {0}, std::atomic<uint64_t>);
 
 /* A callback can suspend a slice while its scheduler still owns an unconsumed
  * batch. Publish that batch before a nested pass so its threads remain visible. */
@@ -69968,7 +68954,7 @@ static void schedule_pass(uint64_t slice) {
        * slice may clear the suspended slice's exclusive reservation. */
       cfg.processor_id = EXCL_ID_AUX;
       cfg.global_monitor = &ctx.excl_mon;
-      a64_apply_optimizations(cfg);   /* the same LDXR/STXR choice, A32 side */
+      jit_apply_optimizations(cfg);
       if (!g_wrange_hi) a32_apply_fastmem(cfg, ctx);
       install_stub_coprocessors(cfg);
       aux_jit = std::make_unique<Dynarmic::A32::Jit>(cfg);
@@ -70457,14 +69443,13 @@ static void call_guest_abi32(ArmExecCtx &ctx, uint32_t fn_va, const GuestArg *ar
     cfg.callbacks = g_cb32.cb[depth].get();
     cfg.processor_id = excl_pe_id();
     cfg.global_monitor = &ctx.excl_mon;
-    a64_apply_optimizations(cfg);   /* the same LDXR/STXR choice, A32 side */
+    jit_apply_optimizations(cfg);
     if (!g_wrange_hi) a32_apply_fastmem(cfg, ctx);
     install_stub_coprocessors(cfg);
     g_cb32.jit[depth] = std::make_unique<Dynarmic::A32::Jit>(cfg);
     g_cb32.cb[depth]->jit = g_cb32.jit[depth].get();
     cb_jit_register(g_cb_jits32, g_cb32.jit[depth].get());
   }
-  cb_drain_inval_self();
 
   ++g_cb_depth;
   ctx_push(true);
@@ -70547,10 +69532,7 @@ static void call_guest_abi32(ArmExecCtx &ctx, uint32_t fn_va, const GuestArg *ar
       chr = a64_run_or_step(jit);
       arm_lock_relock(depth_before_run);
     }
-    if (Dynarmic::Has(chr, HR::CacheInvalidation)) {
-      jit.ClearHalt(HR::CacheInvalidation);
-      chr &= ~HR::CacheInvalidation;
-    }
+    chr &= ~HR::CacheInvalidation;
     cb.periodic_yield = false;
     if (pc_in_sentinel(jit.Regs()[15])) break;
     if (g_cb_lock_wait.kind != CbLockWait::Idle)
@@ -71186,12 +70168,6 @@ static void build_fast_libc_stubs32(ArmExecCtx &ctx) {
 
 static void build_fast_mutex_stubs(ArmExecCtx &ctx) {
   if (g_fastmutex_lock_va) return;
-  auto movw = [](uint32_t rd, uint32_t imm) {
-    return 0xE3000000u | ((imm & 0xf000u) << 4) | (rd << 12) | (imm & 0x0fffu);
-  };
-  auto movt = [](uint32_t rd, uint32_t imm) {
-    return 0xE3400000u | ((imm & 0xf000u) << 4) | (rd << 12) | (imm & 0x0fffu);
-  };
   ctx.mem.map(FAST_MUTEX_PAGE, 0x1000);
   g_tpidr32_val = arm32_tls_for_tid(ctx, 0);
   ctx.mem.write32(CUR_TID_VA, 1u);            /* main thread = tid 0 -> 1 */
@@ -71628,9 +70604,7 @@ static void ensure_mono_icall_hashes(ArmExecCtx &ctx) {
 
 // mono_assembly_open_full calls mono_assembly_load_from_full for corlib, but mono_defaults.
 static constexpr uint32_t MONO_ASM_WRAP_STUB = 0x4100e000u;
-struct g_mono_wrap_next_vmv { using type = uint32_t; static void init(void *p) { new (p) type(MONO_ASM_WRAP_STUB); } };
-#define g_mono_wrap_next (vmv_get<g_mono_wrap_next_vmv, LUNA_VM_ARMX_BASE + 450>())
-[[maybe_unused]] static const int g_mono_wrap_next_vmv_made = ((void)vmv_get<g_mono_wrap_next_vmv, LUNA_VM_ARMX_BASE + 450>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(450, g_mono_wrap_next, (MONO_ASM_WRAP_STUB), uint32_t);
 
 // Preserve the first 8 bytes of an export before redirect_export overwrites them.
 static uint32_t build_mono_export_trampoline(ArmExecCtx &ctx, uint32_t export_va) {
@@ -71767,15 +70741,6 @@ static uint32_t build_exc_logger_stub(ArmExecCtx &ctx, uint32_t stub_va,
 
 // inline detours (LUNARIA_TRACE_EXC).
 // Redirect a guest function entry to an SVC trampoline by exported symbol name.
-static void hook_va_to_svc(ArmExecCtx &ctx, uint32_t va, uint32_t svc_no, const char *label) {
-  va &= ~1u;
-  uint32_t tramp = TRAMP_BASE + svc_no * TRAMP_STRIDE;
-  ctx.mem.write32(va,     0xE51FF004u); /* ldr pc,[pc,#-4] */
-  ctx.mem.write32(va + 4, tramp);
-  if (ctx.jit) ctx.jit->InvalidateCacheRange(va, 8);
-  fprintf(stderr, "[lunaria] hook %s @0x%08x -> svc %u (tramp 0x%08x)\n",
-          label, va, svc_no, tramp);
-}
 
 static void hook_export_to_svc(ArmExecCtx &ctx, const char *sym, uint32_t svc_no) {
   const uint32_t va = mono_sym_va(sym);
@@ -71826,9 +70791,7 @@ static void install_inline_detour_a64(ArmExecCtx &ctx, uint32_t target_va, const
   uint64_t resume = a64_guest_va(tgt + 4u);
   std::memcpy(ctx.mem.ptr(stub + 0x10u), &resume, sizeof resume);
   ctx.mem.write32(tgt, 0xd4000001u | ((SVC_DETOUR_BASE + n) << 5));
-  a64_invalidate_main_jit(ctx, a64_guest_va(tgt), 4);
-  a64_invalidate_engines(a64_guest_va(tgt), 4);
-  cb_invalidate_all(a64_guest_va(tgt), 4);
+  a64_code_changed(ctx, a64_guest_va(tgt), 4);
   g_detour_names[n]   = name;
   g_detour_targets[n] = tgt;
   g_detour_is_a64[n]  = true;
@@ -72674,7 +71637,7 @@ static int run_arm(ArmExecCtx &ctx, uint32_t entry_va,
     cfg.callbacks = ctx.cb.get();
     cfg.processor_id = EXCL_ID_MAIN;
     cfg.global_monitor = &ctx.excl_mon;
-    a64_apply_optimizations(cfg);   /* the same LDXR/STXR choice, A32 side */
+    jit_apply_optimizations(cfg);
     // Fastmem: flat 4GB arena (LUNARIA_WATCH disables it for store traps).
     if (const char *xr = LUNARIA_ENV("LUNARIA_TRACE_XCL")) {
       sscanf(xr, "%x:%x", &g_xcl_lo, &g_xcl_hi);
@@ -72805,10 +71768,7 @@ static int run_arm(ArmExecCtx &ctx, uint32_t entry_va,
       if (in) {
         ctx.jit->ClearHalt(HR::UserDefined1 | HR::Step);
         hr = ctx.jit->Step();
-        if (Dynarmic::Has(hr, HR::CacheInvalidation)) {
-          ctx.jit->ClearHalt(HR::CacheInvalidation);
-          hr &= ~HR::CacheInvalidation;
-        }
+        hr &= ~HR::CacheInvalidation;
         // Step() returns HR::Step (0x1) as its single-step marker.
         hr &= ~HR::Step;
         cb.periodic_yield = false;
@@ -72846,10 +71806,7 @@ static int run_arm(ArmExecCtx &ctx, uint32_t entry_va,
       sring[sringpos++ & 255] = p & ~1u;
       ctx.jit->ClearHalt(HR::UserDefined1 | HR::Step);
       hr = ctx.jit->Step();
-      if (Dynarmic::Has(hr, HR::CacheInvalidation)) {
-        ctx.jit->ClearHalt(HR::CacheInvalidation);
-        hr &= ~HR::CacheInvalidation;
-      }
+      hr &= ~HR::CacheInvalidation;
       if (hr != Dynarmic::HaltReason{}) break;
       if (pc_in_sentinel((uint32_t)ctx.jit->Regs()[15])) break;
       if (cb.ticks >= max_ticks) break;
@@ -72868,10 +71825,7 @@ static int run_arm(ArmExecCtx &ctx, uint32_t entry_va,
     guest_pause_point();
     hr = ctx.jit->Run();
     // CacheInvalidation is raised when InvalidateCacheRange() is called from within a SVC handler while the JIT is mid-Run (e.
-    if (Dynarmic::Has(hr, HR::CacheInvalidation)) {
-      ctx.jit->ClearHalt(HR::CacheInvalidation);
-      hr &= ~HR::CacheInvalidation;
-    }
+    hr &= ~HR::CacheInvalidation;
     cb.periodic_yield = false;                           /* consumed the yield */
     if (Dynarmic::Has(hr, HR::UserDefined3)) {
       ctx.jit->ClearHalt(HR::UserDefined3);
@@ -72909,7 +71863,6 @@ static int run_arm(ArmExecCtx &ctx, uint32_t entry_va,
         schedule_threads(env_ticks("LUNARIA_THREAD_TICKS", 200'000'000ULL));
     }
   }
-after_run_loop:;
   // LUNARIA_WATCH precise capture: the first wild-store hit arms g_step_mode.
   if (g_steptrace_armed) {
     fprintf(stderr, "[steptrace] armed at pc=0x%08x — single-stepping to null\n",
@@ -73491,28 +72444,6 @@ extern "C" int arm_exec_jni_onload(const char *path, struct jvm *jvm) {
 }
 
 // Load an additional ARM32 ELF library at the given base address.
-// Scan ELF phdrs to find the total span of LOAD segments (max vaddr + memsz).
-static uint32_t elf_load_span(const char *path) {
-  int fd = luna_file_open(path, O_RDONLY, 0);
-  if (fd < 0) return 0;
-  Elf32_Ehdr ehdr;
-  if (luna_fd_read(fd, &ehdr, sizeof(ehdr)) != sizeof(ehdr)) {
-    luna_fd_close(fd);
-    return 0;
-  }
-  uint32_t span = 0;
-  lseek(fd, ehdr.e_phoff, SEEK_SET);
-  for (int i = 0; i < ehdr.e_phnum; i++) {
-    Elf32_Phdr ph;
-    if (luna_fd_read(fd, &ph, sizeof(ph)) != sizeof(ph)) break;
-    if (ph.p_type == PT_LOAD && ph.p_memsz > 0) {
-      uint32_t end = ph.p_vaddr + ph.p_memsz;
-      if (end > span) span = end;
-    }
-  }
-  luna_fd_close(fd);
-  return span;
-}
 
 /* Shared dynamic-linker entry: Java notification is the caller's job. */
 static thread_local std::set<std::string> g_link_loading;
@@ -73535,9 +72466,7 @@ struct GuestLinkScope {
  * The emulator provides what those libraries do, so the image is mapped, listed in
  * /proc/self/maps and dl_iterate_phdr, and nothing of it runs: no relocation, no
  * dependency loading, no constructors. */
-struct g_map_image_only_vmv { using type = bool; static void init(void *p) { new (p) type(false); } };
-#define g_map_image_only (vmv_get<g_map_image_only_vmv, LUNA_VM_ARMX_BASE + 451>())
-[[maybe_unused]] static const int g_map_image_only_vmv_made = ((void)vmv_get<g_map_image_only_vmv, LUNA_VM_ARMX_BASE + 451>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(451, g_map_image_only, (false), bool);
 static bool link_guest_library(ArmExecCtx &ctx, const char *path, uint64_t base,
                                uint64_t *onload, bool via_cb, uint64_t *mapped_base)
 {
@@ -73764,16 +72693,18 @@ static uint32_t lookup_native_uncached(const char *klass, const char *method,
   return va;
 }
 
-static uint32_t lookup_native_impl(const char *klass, const char *method,
-                                   const char *sig, char *sig_out, int sig_max) {
+/* The code address bound to a Java native method, remembered per class, method and
+ * signature.  `isa` keeps 32-bit and 64-bit answers apart; `find` is the lookup. */
+template <typename Find>
+static uint64_t resolve_native(char isa, Find find, const char *klass, const char *method,
+                               const char *sig, char *sig_out, int sig_max) {
   if (!g_ctx || !klass || !method) return 0;
   ArmLockGuard guard;
-  const std::string &key = resolved_native_key('3', klass, method, sig);
+  const std::string &key = resolved_native_key(isa, klass, method, sig);
   uint64_t cached;
-  if (resolved_native_hit(key, &cached, sig_out, sig_max)) return (uint32_t)cached;
+  if (resolved_native_hit(key, &cached, sig_out, sig_max)) return cached;
   char resolved_sig[512] = "";
-  const uint32_t found = lookup_native_uncached(klass, method, sig, resolved_sig,
-                                                (int)sizeof resolved_sig);
+  const uint64_t found = find(klass, method, sig, resolved_sig, (int)sizeof resolved_sig);
   if (found) {
     if (sig_out && sig_max > 0 && resolved_sig[0])
       snprintf(sig_out, (size_t)sig_max, "%s", resolved_sig);
@@ -73782,6 +72713,11 @@ static uint32_t lookup_native_impl(const char *klass, const char *method,
     entry.sig = resolved_sig;
   }
   return found;
+}
+
+static uint32_t lookup_native_impl(const char *klass, const char *method,
+                                   const char *sig, char *sig_out, int sig_max) {
+  return (uint32_t)resolve_native('3', lookup_native_uncached, klass, method, sig, sig_out, sig_max);
 }
 
 extern "C" uint32_t arm_exec_lookup_native(const char *klass, const char *method) {
@@ -73888,8 +72824,8 @@ extern "C" void arm_exec_glfw_poll(void) {
     if (g_glfw) {
       glfwSetWindowSize(g_glfw, w, h);
       int fw = 0, fh = 0;
-      glfwGetFramebufferSize(g_glfw, &fw, &fh);
-      glfw_fb_size_cb(g_glfw, fw, fh);
+      glfwGetWindowSize(g_glfw, &fw, &fh);
+      glfw_window_size_cb(g_glfw, fw, fh);
     }
   }
   if (g_glfw) poll_glfw_events();
@@ -73927,10 +72863,12 @@ extern "C" void arm_exec_glfw_poll(void) {
  * it runs guest code that takes IL2CPP's metadata lock, so it is requested
  * (touch /tmp/lunaria-il2cpp-syms) at a quiet moment rather than from a stall
  * dump, where a descheduled thread may hold that lock. */
-/* The 64-bit counterpart: the same walk of il2cpp's own reflection API, so that an address inside a managed method
- * (a PC in a thread dump, a return address on a stack) can be named.  Each MethodInfo starts with its code pointer. */
-static int a64_il2cpp_symbols(const char *path) {
+extern "C" int arm_exec_il2cpp_symbols(const char *path) {
+  if (!g_ctx) return -1;
   ArmExecCtx &ctx = *g_ctx;
+  const bool wide = ctx.is_arm64;
+  const uint64_t ptr = wide ? 8 : 4;
+  auto load = [&](uint64_t va) -> uint64_t { return wide ? ctx.mem.read64((GuestVA)va) : ctx.mem.read32((GuestVA)va); };
   struct ln64_sym fn[9];
   static const char *const names[9] = {
     "il2cpp_domain_get", "il2cpp_domain_get_assemblies",
@@ -73942,20 +72880,25 @@ static int a64_il2cpp_symbols(const char *path) {
   for (int i = 0; i < 9; ++i)
     if (!ln64_lookup_global(names[i], &fn[i])) return -2;
   auto call = [&](int i, uint64_t a = 0, uint64_t b = 0) -> uint64_t {
-    GuestArg args[2] = { guest_arg_j(a), guest_arg_j(b) };
     GuestRet rv{};
-    call_guest_abi64(ctx, (GuestVA)fn[i].value, args, 2, 'J', &rv);
-    return rv.u;
+    if (wide) {
+      GuestArg args[2] = { guest_arg_j(a), guest_arg_j(b) };
+      call_guest_abi64(ctx, (GuestVA)fn[i].value, args, 2, 'J', &rv);
+      return rv.u;
+    }
+    GuestArg args[2] = { guest_arg_i((uint32_t)a), guest_arg_i((uint32_t)b) };
+    call_guest_abi32(ctx, (uint32_t)fn[i].value, args, 2, 'I', &rv);
+    return (uint32_t)rv.u;
   };
   const GuestVA cell = (GuestVA)arm_malloc(ctx, 16);
   if (!cell) return -3;
   const uint64_t domain = call(0);
   ctx.mem.write64(cell, 0);
   const uint64_t list = call(1, domain, cell);
-  const uint64_t nasm = ctx.mem.read64(cell);
+  const uint64_t nasm = load(cell);
   std::vector<std::pair<uint64_t, std::string>> out;
   for (uint64_t a = 0; list && a < nasm; ++a) {
-    const uint64_t image = call(2, ctx.mem.read64((GuestVA)(list + a * 8u)));
+    const uint64_t image = call(2, load(list + a * ptr));
     const uint64_t ncls = image ? call(3, image) : 0;
     for (uint64_t c = 0; c < ncls; ++c) {
       const uint64_t klass = call(4, image, c);
@@ -73965,7 +72908,7 @@ static int a64_il2cpp_symbols(const char *path) {
       cname += ctx.mem.cstr((GuestVA)call(7, klass));
       ctx.mem.write64(cell, 0);
       for (uint64_t m; (m = call(5, klass, cell)) != 0;) {
-        const uint64_t code = ctx.mem.read64((GuestVA)m);
+        const uint64_t code = load(m) & (wide ? ~0ull : ~1ull);   /* MethodInfo::methodPointer, less the Thumb bit */
         if (code) out.emplace_back(code, cname + "::" + ctx.mem.cstr((GuestVA)call(6, m)));
       }
     }
@@ -73973,7 +72916,7 @@ static int a64_il2cpp_symbols(const char *path) {
   std::sort(out.begin(), out.end());
   FILE *fp = fopen(path, "w");
   if (!fp) return -4;
-  for (const auto &e : out) fprintf(fp, "%llx %s\n", (unsigned long long)e.first, e.second.c_str());
+  for (const auto &e : out) fprintf(fp, "%0*llx %s\n", wide ? 1 : 8, (unsigned long long)e.first, e.second.c_str());
   fclose(fp);
   fprintf(stderr, "[il2cpp-syms] %zu methods from %llu assemblies -> %s\n",
           out.size(), (unsigned long long)nasm, path);
@@ -73983,9 +72926,7 @@ static int a64_il2cpp_symbols(const char *path) {
 /* The platform's Widevine plugin, vendor/lib64/mediadrm/libwvdrmengine.so, linked as the dynamic linker
  * would: MediaDrm is a thin Java face over android::DrmFactory / android::DrmPlugin objects it exports. */
 static GuestVA g_drm_factory;
-struct g_drm_factory_tried_vmv { using type = bool; static void init(void *p) { new (p) type(); } };
-#define g_drm_factory_tried (vmv_get<g_drm_factory_tried_vmv, LUNA_VM_ARMX_BASE + 452>())
-[[maybe_unused]] static const int g_drm_factory_tried_vmv_made = ((void)vmv_get<g_drm_factory_tried_vmv, LUNA_VM_ARMX_BASE + 452>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(452, g_drm_factory_tried, (), bool);
 
 static GuestVA drm_factory(ArmExecCtx &ctx) {
   if (g_drm_factory_tried) return g_drm_factory;
@@ -74237,59 +73178,6 @@ extern "C" int arm_exec_wv_probe(void) {
   fprintf(stderr, "[wv-probe] Widevine=%d video/mp4=%d\n",
           arm_exec_drm_is_scheme_supported(widevine, nullptr),
           arm_exec_drm_is_scheme_supported(widevine, "video/mp4"));
-  return 0;
-}
-
-extern "C" int arm_exec_il2cpp_symbols(const char *path) {
-  if (!g_ctx) return -1;
-  if (g_ctx->is_arm64) return a64_il2cpp_symbols(path);
-  ArmExecCtx &ctx = *g_ctx;
-  struct ln64_sym fn[9];
-  static const char *const names[9] = {
-    "il2cpp_domain_get", "il2cpp_domain_get_assemblies",
-    "il2cpp_assembly_get_image", "il2cpp_image_get_class_count",
-    "il2cpp_image_get_class", "il2cpp_class_get_methods",
-    "il2cpp_method_get_name", "il2cpp_class_get_name",
-    "il2cpp_class_get_namespace",
-  };
-  for (int i = 0; i < 9; ++i)
-    if (!ln64_lookup_global(names[i], &fn[i])) return -2;
-  auto call = [&](int i, uint32_t a = 0, uint32_t b = 0) -> uint32_t {
-    GuestArg args[2] = { guest_arg_i(a), guest_arg_i(b) };
-    GuestRet rv{};
-    call_guest_abi32(ctx, (uint32_t)fn[i].value, args, 2, 'I', &rv);
-    return (uint32_t)rv.u;
-  };
-  const uint32_t cell = arm_malloc(ctx, 8);
-  if (!cell) return -3;
-  const uint32_t domain = call(0);
-  ctx.mem.write32(cell, 0);
-  const uint32_t list = call(1, domain, cell);
-  const uint32_t nasm = ctx.mem.read32(cell);
-  std::vector<std::pair<uint32_t, std::string>> out;
-  for (uint32_t a = 0; list && a < nasm; ++a) {
-    const uint32_t image = call(2, ctx.mem.read32(list + a * 4u));
-    const uint32_t ncls = image ? call(3, image) : 0;
-    for (uint32_t c = 0; c < ncls; ++c) {
-      const uint32_t klass = call(4, image, c);
-      if (!klass) continue;
-      std::string cname = ctx.mem.cstr(call(8, klass));
-      if (!cname.empty()) cname += '.';
-      cname += ctx.mem.cstr(call(7, klass));
-      ctx.mem.write32(cell, 0);
-      for (uint32_t m; (m = call(5, klass, cell)) != 0;) {
-        const uint32_t code = ctx.mem.read32(m);   /* MethodInfo::methodPointer */
-        if (code) out.emplace_back(code & ~1u, cname + "::" + ctx.mem.cstr(call(6, m)));
-      }
-    }
-  }
-  std::sort(out.begin(), out.end());
-  FILE *fp = fopen(path, "w");
-  if (!fp) return -4;
-  for (const auto &e : out) fprintf(fp, "%08x %s\n", e.first, e.second.c_str());
-  fclose(fp);
-  fprintf(stderr, "[il2cpp-syms] %zu methods from %u assemblies -> %s\n",
-          out.size(), nasm, path);
   return 0;
 }
 
@@ -75064,12 +73952,8 @@ struct VorbisDecoder {
   cats_vorbis_stream *v = nullptr;
   int channels = 0;
 };
-struct g_vorbis_mu_vmv { using type = std::mutex; static void init(void *p) { new (p) type(); } };
-#define g_vorbis_mu (vmv_get<g_vorbis_mu_vmv, LUNA_VM_ARMX_BASE + 453>())
-[[maybe_unused]] static const int g_vorbis_mu_vmv_made = ((void)vmv_get<g_vorbis_mu_vmv, LUNA_VM_ARMX_BASE + 453>(), 0);   /* same moment the static would have been constructed */
-struct g_vorbis_by_this_vmv { using type = std::unordered_map<uint64_t, VorbisDecoder>; static void init(void *p) { new (p) type(); } };
-#define g_vorbis_by_this (vmv_get<g_vorbis_by_this_vmv, LUNA_VM_ARMX_BASE + 454>())
-[[maybe_unused]] static const int g_vorbis_by_this_vmv_made = ((void)vmv_get<g_vorbis_by_this_vmv, LUNA_VM_ARMX_BASE + 454>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(453, g_vorbis_mu, (), std::mutex);
+VM_VAR(454, g_vorbis_by_this, (), std::unordered_map<uint64_t, VorbisDecoder>);
 
 static void vorbis_on_read_compressed_info(ArmExecCtx &ctx, uint64_t this_va,
     uint64_t src_va, uint32_t buf_size) {
@@ -75205,9 +74089,7 @@ static const uint32_t kRewardFindWords[] = {
 /* Where the loop goes on, as bytes from the loop's first instruction. */
 static constexpr uint32_t kRewardFoundAt    = 0xf4u;   /* 0xd6e676c */
 static constexpr uint32_t kRewardNotFoundAt = 0x60u;   /* 0xd6e66d8 */
-struct g_reward_fold_vmv { using type = uint8_t[256]; static void init(void *p) { new (p) type(); } };
-#define g_reward_fold (vmv_get<g_reward_fold_vmv, LUNA_VM_ARMX_BASE + 455>())
-[[maybe_unused]] static const int g_reward_fold_vmv_made = ((void)vmv_get<g_reward_fold_vmv, LUNA_VM_ARMX_BASE + 455>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(455, g_reward_fold, (), uint8_t[256]);
 
 /* std::map<FString, T>::emplace (libc++ __tree), the descent from the root to
  * the slot the key belongs in: Stricmp(key, node) < 0 goes left, otherwise
@@ -75406,15 +74288,11 @@ static void a64_bp_dump_maps(ArmExecCtx *ctx, const char *dir)
  * the next time the guest makes a call into the host.  LUNARIA_A64_BP_MAX=<n> bounds the reports. */
 static constexpr uint32_t DEBUG_BRK = 0xd4200000u | (0x4856u << 5);
 
-struct g_bp_hits_vmv { using type = std::atomic<unsigned>; static void init(void *p) { new (p) type {0}; } };
-#define g_bp_hits (vmv_get<g_bp_hits_vmv, LUNA_VM_ARMX_BASE + 456>())
-[[maybe_unused]] static const int g_bp_hits_vmv_made = ((void)vmv_get<g_bp_hits_vmv, LUNA_VM_ARMX_BASE + 456>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(456, g_bp_hits, {0}, std::atomic<unsigned>);
 
 /* Include the ART bridge in addition to the symbol and JNI tables. */
 static_assert(CODE_HOOK_MAX + 1 <= LUNA_HOOK_SLOTS / 2);
-struct g_code_hooks_vmv { using type = struct luna_hook_index; static void init(void *p) { new (p) type(); } };
-#define g_code_hooks (vmv_get<g_code_hooks_vmv, LUNA_VM_ARMX_BASE + 457>())
-[[maybe_unused]] static const int g_code_hooks_vmv_made = ((void)vmv_get<g_code_hooks_vmv, LUNA_VM_ARMX_BASE + 457>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(457, g_code_hooks, (), struct luna_hook_index);
 /* Set by a partial host implementation when this invocation must continue in
  * the guest resume veneer instead of returning to x30.  Host callback entry
  * is serialized per engine, but the flag is thread-local because engines run
@@ -75455,12 +74333,8 @@ static inline const uint8_t *hook_ptr(const ArmMemory &mem, uint64_t va) {
     return mem.host + (BackingOffset)va;
   return (const uint8_t *)(uintptr_t)va;
 }
-struct g_host_hook_sites_vmv { using type = std::vector<HostHookSite>; static void init(void *p) { new (p) type(); } };
-#define g_host_hook_sites (vmv_get<g_host_hook_sites_vmv, LUNA_VM_ARMX_BASE + 458>())
-[[maybe_unused]] static const int g_host_hook_sites_vmv_made = ((void)vmv_get<g_host_hook_sites_vmv, LUNA_VM_ARMX_BASE + 458>(), 0);   /* same moment the static would have been constructed */
-struct g_host_hook_id_by_va_vmv { using type = std::map<uint32_t, uint32_t>; static void init(void *p) { new (p) type(); } };
-#define g_host_hook_id_by_va (vmv_get<g_host_hook_id_by_va_vmv, LUNA_VM_ARMX_BASE + 459>())
-[[maybe_unused]] static const int g_host_hook_id_by_va_vmv_made = ((void)vmv_get<g_host_hook_id_by_va_vmv, LUNA_VM_ARMX_BASE + 459>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(458, g_host_hook_sites, (), std::vector<HostHookSite>);
+VM_VAR(459, g_host_hook_id_by_va, (), std::map<uint32_t, uint32_t>);
 
 /* LUNARIA_HOST_HOOKS=0 puts these back on the SVC path, to measure against. */
 static bool a64_host_hooks_on(void) {
@@ -75623,9 +74497,7 @@ static inline uint32_t a64_code_hook_for(uint32_t canon) {
 static int a64_install_code_hook_at(ArmExecCtx &ctx, uint32_t canon, uint32_t handler) {
   if (!luna_hook_insert(&g_code_hooks, canon, handler)) return 0;
   const GuestVA hook_va = a64_guest_va(canon);
-  a64_invalidate_main_jit(ctx, hook_va, 4u);
-  a64_invalidate_engines(hook_va, 4u);
-  cb_invalidate_all(hook_va, 4u);
+  a64_code_changed(ctx, hook_va, 4u);
   return 1;
 }
 
@@ -75640,9 +74512,7 @@ static int a64_install_code_hook_at(ArmExecCtx &ctx, uint32_t canon, uint32_t ha
  * FNkSleepModeManager says when it sleeps (byte at +0xa: set by _BeginSleepMode,
  * cleared by _ExitSleepMode); AddSystemMessage then returns without queueing.
  * The Cross Worlds launcher enables this for normal launches. */
-struct g_sleep_mgr_va_vmv { using type = std::atomic<uint64_t>; static void init(void *p) { new (p) type {0}; } };
-#define g_sleep_mgr_va (vmv_get<g_sleep_mgr_va_vmv, LUNA_VM_ARMX_BASE + 460>())
-[[maybe_unused]] static const int g_sleep_mgr_va_vmv_made = ((void)vmv_get<g_sleep_mgr_va_vmv, LUNA_VM_ARMX_BASE + 460>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(460, g_sleep_mgr_va, {0}, std::atomic<uint64_t>);
 
 
 /* CityHash64 v1.1 over [s, s+len), as UE4 ships it: FName interning
@@ -75827,15 +74697,9 @@ static uint64_t ue_cityhash64(const char *s, uint32_t len) {
  * whose stem is one of them.  The set is a superset (RemoveKnownMissing never
  * prunes it), so a skipped call is one the guest would have ended without
  * touching anything.  If the FName pool cannot be read, nothing is skipped. */
-struct g_km_mx_vmv { using type = std::mutex; static void init(void *p) { new (p) type(); } };
-#define g_km_mx (vmv_get<g_km_mx_vmv, LUNA_VM_ARMX_BASE + 461>())
-[[maybe_unused]] static const int g_km_mx_vmv_made = ((void)vmv_get<g_km_mx_vmv, LUNA_VM_ARMX_BASE + 461>(), 0);   /* same moment the static would have been constructed */
-struct g_km_leaves_vmv { using type = std::unordered_set<std::u16string>; static void init(void *p) { new (p) type(); } };
-#define g_km_leaves (vmv_get<g_km_leaves_vmv, LUNA_VM_ARMX_BASE + 462>())
-[[maybe_unused]] static const int g_km_leaves_vmv_made = ((void)vmv_get<g_km_leaves_vmv, LUNA_VM_ARMX_BASE + 462>(), 0);   /* same moment the static would have been constructed */
-struct g_km_unsafe_vmv { using type = std::atomic<bool>; static void init(void *p) { new (p) type {false}; } };
-#define g_km_unsafe (vmv_get<g_km_unsafe_vmv, LUNA_VM_ARMX_BASE + 463>())
-[[maybe_unused]] static const int g_km_unsafe_vmv_made = ((void)vmv_get<g_km_unsafe_vmv, LUNA_VM_ARMX_BASE + 463>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(461, g_km_mx, (), std::mutex);
+VM_VAR(462, g_km_leaves, (), std::unordered_set<std::u16string>);
+VM_VAR(463, g_km_unsafe, {false}, std::atomic<bool>);
 static std::atomic<uint64_t>          g_km_skipped{0}, g_km_kept{0};
 
 static GuestVA ue_fname_pool(ArmMemory &mem) {
@@ -75955,9 +74819,7 @@ static bool ue_newfile_may_matter(ArmMemory &mem, GuestVA fstring_va) {
   return false;
 }
 
-struct g_uxcsv_reader_vptr_vmv { using type = std::atomic<GuestVA>; static void init(void *p) { new (p) type(); } };
-#define g_uxcsv_reader_vptr (vmv_get<g_uxcsv_reader_vptr_vmv, LUNA_VM_ARMX_BASE + 464>())
-[[maybe_unused]] static const int g_uxcsv_reader_vptr_vmv_made = ((void)vmv_get<g_uxcsv_reader_vptr_vmv, LUNA_VM_ARMX_BASE + 464>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(464, g_uxcsv_reader_vptr, (), std::atomic<GuestVA>);
 
 static void a64_install_code_hooks(ArmExecCtx &ctx) {
   static const bool enabled = [] {
@@ -76241,6 +75103,267 @@ static bool glq_is_batched_name(const char *name)
   return false;
 }
 
+/* ---- GL calls without the execution lock ---------------------------------
+ *
+ * A frame of a battle or of a shop screen is thousands of draws, each behind a
+ * dozen state changes and an upload or two.  On the general path every one of
+ * them queues for the execution lock, and a draw queues twice: once to enter
+ * the dispatcher and once more on the way out of ArmLockDropped.  The lock is
+ * handed out in order, so with the other engines making calls of their own the
+ * render thread waits a turn behind each of them, thousands of times a frame,
+ * around driver calls that take a fraction of a microsecond.
+ *
+ * None of that is owed by these calls.  What they touch is the driver, the
+ * caller's memory and the state of the context bound on this host thread
+ * (GlBindings and its thread-local mirrors), which no other thread uses while it
+ * is current here.  The buffer tables are shared, so the calls that keep them
+ * take the lock for just that.
+ *
+ * `a` holds the integer arguments at their architectural width.  False: nothing
+ * was done and the general path, which owns every diagnostic and every unusual
+ * case, makes the call.  LUNARIA_GL_FAST=0 sends everything there. */
+static bool gl_fast_allowed(void)
+{
+  static const bool on = [] {
+    const char *e = LUNARIA_ENV("LUNARIA_GL_FAST");
+    if (e && e[0] == '0') return false;
+    /* Each of these looks at individual GL calls or at every service call. */
+    const char *diag[] = {
+      "LUNARIA_TRACE_GL", "LUNARIA_TRACE_GLDRAW", "LUNARIA_GLDRAW_RANGE", "LUNARIA_TRACE_TEXDRAW",
+      "LUNARIA_TRACE_MEDIA_DRAW", "LUNARIA_DRAW_CENSUS", "LUNARIA_DRAW_PIXELS", "LUNARIA_UNIFORM_DUMP",
+      "LUNARIA_TRACE_FBO", "LUNARIA_TRACE_SWAP_LO", "LUNARIA_TRACE_SWAP_HI", "LUNARIA_TRACE_DRAWS",
+      "LUNARIA_GL_RESTORE_TEX", "LUNARIA_DBG_VID", "LUNARIA_TRACE_MATRIX", "LUNARIA_TRACE_CAM",
+      "LUNARIA_TRACE_BLEND", "LUNARIA_TRACE_GLCALLER", "LUNARIA_TRACE_TEX", "LUNARIA_DUMP_SHADERS",
+      "LUNARIA_TRACE_SVC", "LUNARIA_TRACE_SVC_RET", "LUNARIA_SVC_HISTO", "LUNARIA_SVC_TIME",
+      "LUNARIA_TRACE_SLOW_SVC", "LUNARIA_WATCH64", "LUNARIA_TRACE_RECREATE_SVC",
+    };
+    for (const char *d : diag) if (lunaria_env(d)) return false;
+    return true;
+  }();
+  return on;
+}
+
+/* Whether this host thread has a context of the guest's bound and nothing wants
+ * to see its calls one by one.  The first frames keep the general path's log. */
+static inline bool gl_fast_ready(void)
+{
+  return gl_fast_allowed() && t_gl_bindings && g_egl_bound_handle &&
+         g_guest_egl_swap_count > 3 && !g_dbg_vid_started && !g_watch64_va &&
+         !g_gl_debug_registered.load(std::memory_order_acquire);
+}
+
+/* A statistic: threads with contexts of their own may drop each other's counts. */
+static inline void gl_count_draw(void)
+{
+  uint64_t *n = &g_gl_draw_count;
+  __atomic_store_n(n, __atomic_load_n(n, __ATOMIC_RELAXED) + 1u, __ATOMIC_RELAXED);
+}
+
+static bool gl_fast_call(ArmExecCtx &ctx, uint32_t no, const uint64_t a[8], uint64_t *ret)
+{
+  GlBindings &b = *t_gl_bindings;
+  switch (no) {
+  /* ---- state of the bound context ---- */
+  case SVC_GL_BindBuffer: {
+    const uint32_t target = (uint32_t)a[0], buf = (uint32_t)a[1];
+    if (!pfn_glBindBuffer) return false;
+    if (target == 0x8893u) {
+      g_gl_bound_elem_buf = buf;
+      b.bind_element(buf);
+    } else {
+      if (target == 0x8892u) g_gl_bound_array_buf = b.array = buf;
+      b.buffers[target] = buf;
+    }
+    pfn_glBindBuffer((GLenum)target, (GLuint)buf);
+    return true;
+  }
+  case SVC_GL_BindTexture:
+    /* An external texture is backed by another name, from a shared table. */
+    if (!pfn_glBindTexture || (GLenum)a[0] == GL_TEXTURE_EXTERNAL_OES_GUEST) return false;
+    luna_gl_bind(&b.textures, g_gl_active_texture, (GLenum)a[0], (GLuint)a[1]);
+    pfn_glBindTexture((GLenum)a[0], (GLuint)a[1]);
+    return true;
+  case SVC_GL_ActiveTexture:
+    if (!pfn_glActiveTexture) return false;
+    g_gl_active_texture = b.active = (GLenum)a[0];
+    pfn_glActiveTexture((GLenum)a[0]);
+    return true;
+  case SVC_GL3_BindVertexArray:
+    if (!pfn_glBindVertexArray) return false;
+    b.vao = (uint32_t)a[0];
+    g_gl_bound_elem_buf = b.element();
+    pfn_glBindVertexArray((GLuint)a[0]);
+    return true;
+  case SVC_GL3_BindBufferBase:
+    if (!pfn_glBindBufferBase) return false;
+    if (gl_indexed_bind_valid((GLenum)a[0], (GLuint)a[1], (GLuint)a[2], false, 0, 0))
+      b.buffers[(uint32_t)a[0]] = (uint32_t)a[2];
+    pfn_glBindBufferBase((GLenum)a[0], (GLuint)a[1], (GLuint)a[2]);
+    return true;
+  case SVC_GL3_BindBufferRange: {
+    if (!pfn_glBindBufferRange) return false;
+    const uint32_t off = (uint32_t)a[3], size = (uint32_t)a[4];
+    if (gl_indexed_bind_valid((GLenum)a[0], (GLuint)a[1], (GLuint)a[2], true,
+                              (int64_t)(int32_t)off, (int64_t)(int32_t)size))
+      b.buffers[(uint32_t)a[0]] = (uint32_t)a[2];
+    pfn_glBindBufferRange((GLenum)a[0], (GLuint)a[1], (GLuint)a[2], (intptr_t)off, (intptr_t)size);
+    return true;
+  }
+  case SVC_GL_BindFramebuffer:
+    /* Name 0 may have to bring the window surface back first. */
+    if (!pfn_glBindFramebuffer || !(uint32_t)a[1]) return false;
+    pfn_glBindFramebuffer((GLenum)a[0], (GLuint)a[1]);
+    return true;
+  case SVC_GL_VertexAttribPointer:
+    if (!pfn_glVertexAttribPointer || !g_gl_bound_array_buf) return false;
+    pfn_glVertexAttribPointer((GLuint)a[0], (GLint)a[1], (GLenum)a[2], (GLboolean)a[3],
+                              (GLsizei)a[4], (const void *)(uintptr_t)a[5]);
+    return true;
+  case SVC_GL_DepthMask:
+    if (!pfn_glDepthMask) return false;
+    b.depth_mask = (GLboolean)(a[0] != 0);
+    pfn_glDepthMask((GLboolean)a[0]);
+    return true;
+  case SVC_GL_Viewport:
+    if (!pfn_glViewport) return false;
+    for (int i = 0; i < 4; ++i) g_gl_last_viewport[i] = (int)a[i];
+    pfn_glViewport((GLint)a[0], (GLint)a[1], (GLsizei)a[2], (GLsizei)a[3]);
+    return true;
+  case SVC_GL_TexParameteri:
+    if (!pfn_glTexParameteri) return false;
+    pfn_glTexParameteri(gl_host_tex_target((GLenum)a[0]), (GLenum)a[1], (GLint)a[2]);
+    return true;
+#define GL_FAST_STATE(svc, fn, ...) \
+  case svc: if (!pfn_##fn) return false; pfn_##fn(__VA_ARGS__); return true;
+  GL_FAST_STATE(SVC_GL_UseProgram, glUseProgram, (GLuint)a[0])
+  GL_FAST_STATE(SVC_GL3_BindSampler, glBindSampler, (GLuint)a[0], (GLuint)a[1])
+  GL_FAST_STATE(SVC_GL_EnableVertexAttribArray, glEnableVertexAttribArray, (GLuint)a[0])
+  GL_FAST_STATE(SVC_GL_DisableVertexAttribArray, glDisableVertexAttribArray, (GLuint)a[0])
+  GL_FAST_STATE(SVC_GL3_VertexAttribDivisor, glVertexAttribDivisor, (GLuint)a[0], (GLuint)a[1])
+  GL_FAST_STATE(SVC_GL_Scissor, glScissor, (GLint)a[0], (GLint)a[1], (GLsizei)a[2], (GLsizei)a[3])
+  GL_FAST_STATE(SVC_GL_Enable, glEnable, (GLenum)a[0])
+  GL_FAST_STATE(SVC_GL_Disable, glDisable, (GLenum)a[0])
+  GL_FAST_STATE(SVC_GL_BlendFuncSeparate, glBlendFuncSeparate,
+                (GLenum)a[0], (GLenum)a[1], (GLenum)a[2], (GLenum)a[3])
+  GL_FAST_STATE(SVC_GL_BlendEquationSeparate, glBlendEquationSeparate, (GLenum)a[0], (GLenum)a[1])
+  GL_FAST_STATE(SVC_GL_DepthFunc, glDepthFunc, (GLenum)a[0])
+  GL_FAST_STATE(SVC_GL_ColorMask, glColorMask,
+                (GLboolean)a[0], (GLboolean)a[1], (GLboolean)a[2], (GLboolean)a[3])
+  GL_FAST_STATE(SVC_GL_CullFace, glCullFace, (GLenum)a[0])
+  GL_FAST_STATE(SVC_GL_FrontFace, glFrontFace, (GLenum)a[0])
+  GL_FAST_STATE(SVC_GL_Uniform1i, glUniform1i, (GLint)a[0], (GLint)a[1])
+#undef GL_FAST_STATE
+#define GL_FAST_ARRAY(svc, fn, type) \
+  case svc: if (!pfn_##fn || !a[2]) return false; \
+    pfn_##fn((GLint)a[0], (GLsizei)a[1], (const type *)ctx.mem.ptr((GuestVA)a[2])); return true;
+  GL_FAST_ARRAY(SVC_GL_Uniform1fv, glUniform1fv, GLfloat)
+  GL_FAST_ARRAY(SVC_GL_Uniform2fv, glUniform2fv, GLfloat)
+  GL_FAST_ARRAY(SVC_GL_Uniform3fv, glUniform3fv, GLfloat)
+  GL_FAST_ARRAY(SVC_GL_Uniform4fv, glUniform4fv, GLfloat)
+  GL_FAST_ARRAY(SVC_GL_Uniform4iv, glUniform4iv, GLint)
+#undef GL_FAST_ARRAY
+  case SVC_GL_UniformMatrix4fv:
+    if (!pfn_glUniformMatrix4fv || !a[3]) return false;
+    pfn_glUniformMatrix4fv((GLint)a[0], (GLsizei)a[1], (GLboolean)a[2],
+                           (const GLfloat *)ctx.mem.ptr((GuestVA)a[3]));
+    return true;
+  default:
+    break;
+  }
+
+  /* The rest can block in the driver, which must not happen under a lock that a
+   * frame further up this host stack is holding. */
+  if (arm_lock_held()) return false;
+  const void *const indices = (const void *)(uintptr_t)a[3];   /* offset into the element buffer */
+  switch (no) {
+  case SVC_GL_DrawArrays:
+    if (!pfn_glDrawArrays) return false;
+    gl_count_draw();
+    pfn_glDrawArrays((GLenum)a[0], (GLint)a[1], (GLsizei)a[2]);
+    return true;
+  case SVC_GL_DrawElements:
+    if (!pfn_glDrawElements || !g_gl_bound_elem_buf) return false;
+    gl_count_draw();
+    pfn_glDrawElements((GLenum)a[0], (GLsizei)a[1], (GLenum)a[2], indices);
+    return true;
+  case SVC_GL_DrawRangeElements:   /* (mode, start, end, count, type, indices) */
+    if (!pfn_glDrawElements || !g_gl_bound_elem_buf) return false;
+    gl_count_draw();
+    pfn_glDrawElements((GLenum)a[0], (GLsizei)a[3], (GLenum)a[4], (const void *)(uintptr_t)a[5]);
+    return true;
+  case SVC_GL_DRAW_INSTANCED: {
+    typedef void (*Fn)(GLenum, GLint, GLsizei, GLsizei);
+    static const Fn fn = (Fn)luna_os_library_symbol(g_libgles2, "glDrawArraysInstanced");
+    if (!fn) return false;
+    gl_count_draw();
+    fn((GLenum)a[0], (GLint)a[1], (GLsizei)a[2], (GLsizei)a[3]);
+    return true;
+  }
+  case SVC_GL_DRAW_ELEM_INSTANCED: {
+    typedef void (*Fn)(GLenum, GLsizei, GLenum, const void *, GLsizei);
+    static const Fn fn = (Fn)luna_os_library_symbol(g_libgles2, "glDrawElementsInstanced");
+    if (!fn || !g_gl_bound_elem_buf) return false;
+    gl_count_draw();
+    fn((GLenum)a[0], (GLsizei)a[1], (GLenum)a[2], indices, (GLsizei)a[4]);
+    return true;
+  }
+  case SVC_GL3_DrawElementsBaseVertex: {
+    static const auto fn = (decltype(pfn_glDrawElementsBaseVertex))host_gl_promoted_proc(
+                  "glDrawElementsBaseVertex", 3, 2,
+    { {"glDrawElementsBaseVertexEXT", "GL_EXT_draw_elements_base_vertex"},
+      {"glDrawElementsBaseVertexOES", "GL_OES_draw_elements_base_vertex"}
+    });
+    if (!fn || !g_gl_bound_elem_buf) return false;
+    gl_count_draw();
+    fn((GLenum)a[0], (GLsizei)a[1], (GLenum)a[2], indices, (GLint)a[4]);
+    return true;
+  }
+  case SVC_GL_BufferSubData:
+    if (!pfn_glBufferSubData) return false;
+    pfn_glBufferSubData((GLenum)a[0], (GLintptr)a[1], (GLsizeiptr)a[2],
+                        a[3] ? (const void *)ctx.mem.ptr((GuestVA)a[3]) : nullptr);
+    return true;
+  case SVC_GL_BufferData:
+    if (!pfn_glBufferData) return false;
+    if (const uint32_t buf = gl_mapping_buffer((GLenum)a[0])) {
+      ArmLockGuard lock;
+      auto known = g_gl_buffer_store.find(buf);
+      if ((known == g_gl_buffer_store.end() || !known->second.immutable) && (int64_t)a[1] >= 0) {
+        gl_mapped_release(ctx, buf);
+        g_gl_buffer_store[buf] = {a[1], 0, false, (uint32_t)a[3]};
+      }
+    }
+    pfn_glBufferData((GLenum)a[0], (GLsizeiptr)a[1],
+                     a[2] ? (const void *)ctx.mem.ptr((GuestVA)a[2]) : nullptr, (GLenum)a[3]);
+    return true;
+  case SVC_GL3_MapBufferRange: {
+    GlOrphan orphan;
+    uint32_t gva;
+    {
+      ArmLockGuard lock;
+      gva = gl_map_in_guest(ctx, gl_mapping_buffer((GLenum)a[0]), a[1], a[2], (uint32_t)a[3], &orphan);
+    }
+    if (!gva) return false;
+    gl_buffer_orphan((GLenum)a[0], orphan);
+    *ret = a64_guest_va((BackingOffset)gva);
+    return true;
+  }
+  case SVC_GL3_UnmapBuffer:
+  case SVC_GL_UnmapBufferOES: {
+    GlUnmap kept;
+    {
+      ArmLockGuard lock;
+      if (!gl_unmap_take(gl_mapping_buffer((GLenum)a[0]), &kept)) return false;
+    }
+    gl_unmap_commit(ctx, (GLenum)a[0], kept);
+    *ret = 1u;
+    return true;
+  }
+  default:
+    return false;
+  }
+}
+
 static void a64_gl_replay(ArmExecCtx &ctx, bool lock_held)
 {
   const uint64_t tls = a64_canon_va(g_tpidr_el0_val);
@@ -76252,13 +75375,28 @@ static void a64_gl_replay(ArmExecCtx &ctx, bool lock_held)
   /* A thread block shared with a host thread that is pushing right now: its
    * entries are not ours to replay yet, and ours stay queued behind them. */
   if (__atomic_exchange_n(&q[1], 1u, __ATOMIC_ACQUIRE)) return;
-  ArmLockGuardIf lock(!lock_held);
+  /* Taken at the first entry that needs the dispatcher, if any does. */
+  bool locked = false;
   const uint64_t used = q[0] < LUN_GLQ_RING_BYTES / 8u - 2u ? q[0] : 0;
   const auto saved_args = g_svc_args64;
   for (uint64_t pos = 0; pos < used;) {
     const uint64_t *e = q + 2u + pos;
     const uint32_t id = (uint32_t)e[0];
     const uint64_t dbytes = e[0] >> 32;
+    pos += 7u + ((dbytes + 7u) >> 3);
+    /* Asked again for each entry: a dispatched one may have changed the answer. */
+    if ((svc_info(id).flags & SVCF_GL_FAST) && gl_fast_ready()) {
+      const uint64_t a[8] = { e[1], e[2], e[3], e[4], e[5], e[6], 0, 0 };
+      uint64_t ignored;
+      if (gl_fast_call(ctx, id, a, &ignored)) {
+        if (g_current_tid == 0) ++g_main_svcs_since_pass;
+        continue;
+      }
+    }
+    if (!lock_held && !locked) {
+      arm_lock_acquire();
+      locked = true;
+    }
     std::array<uint64_t, 16> regs = {};
     for (unsigned i = 0; i < 6; ++i) {
       regs[i] = e[1 + i];
@@ -76266,8 +75404,8 @@ static void a64_gl_replay(ArmExecCtx &ctx, bool lock_held)
     }
     g_svc_args64[6] = g_svc_args64[7] = 0;
     dispatch_svc(ctx, id, regs);
-    pos += 7u + ((dbytes + 7u) >> 3);
   }
+  if (locked) arm_lock_release();
   g_svc_args64 = saved_args;
   q[0] = 0;
   __atomic_store_n(&q[1], 0u, __ATOMIC_RELEASE);
@@ -76295,17 +75433,10 @@ public:
      * cache line. Translated blocks may straddle it, so invalidate the line
      * through the same range caches used for mapping changes. */
     static const size_t line_size = 4u << (Dynarmic::A64::UserConfig{}.ctr_el0 & 15u);
-    const GuestVA line = a64_mapping_va(address & ~(uint64_t)(line_size - 1));
-    const GuestVA aliases[] = {line, line - A64_GUEST_BASE};
-    const unsigned count = a64_is_guest_va(line) ? 2u : 1u;
-    for (unsigned i = 0; i < count; ++i) {
-      const GuestVA va = aliases[i];
-      if (jit64 && jit64 != ctx->jit64.get())
-        jit64->InvalidateCacheRange(va, line_size);
-      a64_invalidate_main_jit(*ctx, va, line_size);
-      a64_invalidate_engines(va, line_size);
-      cb_invalidate_all(va, line_size);
-    }
+    Dynarmic::A64::Jit *const self = jit64;
+    if (self) self->EnterHost();
+    a64_code_changed(*ctx, a64_mapping_va(address & ~(uint64_t)(line_size - 1)), line_size);
+    if (self) self->LeaveHost();
   }
 
   // Print the full architectural state.
@@ -76575,6 +75706,7 @@ public:
 
   // Refuse to fetch instructions from non-executable pages.
   std::optional<std::uint32_t> MemoryReadCode(uint64_t va) override {
+    code_page_mark(va);
     /* A read-only snapshot when a requested block is first translated.
      * Unlike an instruction probe, this does not replace guest opcodes.
      * The state PC is reported separately: translation can be speculative. */
@@ -76777,22 +75909,11 @@ public:
     uint32_t c = a64_canon_va(va);
     if (guest_range_hits_rx(c, sizeof(T)) || runtime_ro(c, sizeof(T)))
       return true;
-    uint8_t *p = ctx->mem.ptr((GuestVA)va);
-    if (((uintptr_t)p & (sizeof(T) - 1u)) == 0) {
-      auto *a = reinterpret_cast<std::atomic<T> *>(p);
-      const T seen = expected;
-      const bool ok = a->compare_exchange_strong(expected, desired);
-      if (ok) watch_store(va, &desired, sizeof desired);
-      if (g_acq_watch_va)
-        watch_acquire(va, !ok ? 'F' : seen == 0 && desired != 0 ? 'A' : 'T', (uint64_t)seen);
-      return ok;
-    }
-    T current;
-    std::memcpy(&current, p, sizeof current);
-    if (current != expected) return false;
-    watch_store(va, &desired, sizeof desired);
-    std::memcpy(p, &desired, sizeof desired);
-    return true;
+    const bool ok = guest_store_exclusive(ctx->mem.ptr((GuestVA)va), desired, expected);
+    if (ok) watch_store(va, &desired, sizeof desired);
+    if (g_acq_watch_va)
+      watch_acquire(va, !ok ? 'F' : expected == 0 && desired != 0 ? 'A' : 'T', (uint64_t)expected);
+    return ok;
   }
   bool MemoryWriteExclusive8(uint64_t va, uint8_t d, uint8_t e) override
   {
@@ -77740,6 +76861,11 @@ public:
 
   // ---- SVC dispatch (adapter to ARM32 dispatch_svc) ----
   void CallSVC(uint32_t svc_no) override {
+    struct Host {
+      Dynarmic::A64::Jit *jit;
+      explicit Host(Dynarmic::A64::Jit *j) : jit(j) { if (jit) jit->EnterHost(); }
+      ~Host() { if (jit) jit->LeaveHost(); }
+    } host{jit64};
     if (!g_svc_prof_on || (g_svc_prof_tid && g_current_tid != g_svc_prof_tid)) { CallSVCInner(svc_no); return; }
     const uint64_t t0 = svc_prof_now();
     CallSVCInner(svc_no);
@@ -77775,7 +76901,7 @@ public:
     }
     if (g_bp_have && g_bp_skip.load(std::memory_order_relaxed)) {
       const uint64_t va = g_bp_skip.exchange(0);
-      if (va) { jit64->InvalidateCacheRange(va, 4); a64_invalidate_engines((GuestVA)va, 4); }
+      if (va) a64_code_changed(*ctx, (GuestVA)va, 4);
     }
     if (!jit64) return;
     if (SvcLeafFn leaf = svc_leaf_fn(svc_no)) {
@@ -77784,6 +76910,23 @@ public:
                             };
       uint64_t ret;
       if (leaf(ctx, a, &ret)) {
+        jit64->SetRegister(0, ret);
+        ++g_a64_slice_svcs;
+        if (slice_report_interval() > 0.0 || svc_ring_enabled())
+          svc_count_call(svc_no);
+        return;
+      }
+    }
+    /* A signal pending for the main thread is taken on the way out of the general path. */
+    if ((svc_info(svc_no).flags & SVCF_GL_FAST) && gl_fast_ready() &&
+        !(g_current_tid == 0 && g_main_pending_signals.load(std::memory_order_relaxed))) {
+      a64_gl_replay(*ctx, arm_lock_held());
+      uint64_t a[8], ret = jit64->GetRegister(0);
+      for (size_t i = 0; i < 8; ++i) a[i] = jit64->GetRegister(i);
+      /* The call at which a scheduler pass is due goes to the dispatcher, which makes it. */
+      const bool pass_due = g_current_tid == 0 && !g_scheduling &&
+                            ++g_main_svcs_since_pass >= MAIN_SVCS_PER_PASS;
+      if (!pass_due && gl_fast_ready() && gl_fast_call(*ctx, svc_no, a, &ret)) {
         jit64->SetRegister(0, ret);
         ++g_a64_slice_svcs;
         if (slice_report_interval() > 0.0 || svc_ring_enabled())
@@ -77831,6 +76974,9 @@ public:
       host_call ? !(host_call->flags & HOSTCALL_LOCKFREE)
       : svc_no  ? !svc_lockfree(svc_no)
       : !raw_syscall_lockfree(jit64->GetRegister(8));
+    /* What the thread queued goes out before it asks for the lock: those calls
+     * do not need it, and a frame's worth of them would be a long hold. */
+    if (need_lock && gl_fast_ready()) a64_gl_replay(*ctx, arm_lock_held());
     ArmLockGuardIf aelock(need_lock);
     if (aelock.on) arm_lock_tag(ARM_LOCK_TAG_SVC(svc_no));
     /* Runs after the JNI call and its locks are done: republish whether this
@@ -80052,9 +79198,7 @@ extern "C" int arm_exec_a64_image_region(uint64_t address, uint64_t *lo, uint64_
 
 /* Guest code called from the host runs on extra Jit instances, one per nesting depth; they must forget code a
  * protection or mapping change replaces just as the main one does. */
-struct g_image_nested_jits_vmv { using type = std::vector<std::unique_ptr<Dynarmic::A64::Jit>>; static void init(void *p) { new (p) type(); } };
-#define g_image_nested_jits (vmv_get<g_image_nested_jits_vmv, LUNA_VM_ARMX_BASE + 465>())
-[[maybe_unused]] static const int g_image_nested_jits_vmv_made = ((void)vmv_get<g_image_nested_jits_vmv, LUNA_VM_ARMX_BASE + 465>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(465, g_image_nested_jits, (), std::vector<std::unique_ptr<Dynarmic::A64::Jit>>);
 static void image_invalidate_nested(uint64_t address, uint64_t length) {
   for (auto &jit : g_image_nested_jits) jit->InvalidateCacheRange(address, length);
 }
@@ -80130,12 +79274,8 @@ struct ImageThread64 {
   bool report_run_queue{};
   bool runnable() const { return !exited && !parked && !wait_port && !suspend_count; }
 };
-struct image_threads64_vmv { using type = std::vector<ImageThread64>; static void init(void *p) { new (p) type(); } };
-#define image_threads64 (vmv_get<image_threads64_vmv, LUNA_VM_ARMX_BASE + 466>())
-[[maybe_unused]] static const int image_threads64_vmv_made = ((void)vmv_get<image_threads64_vmv, LUNA_VM_ARMX_BASE + 466>(), 0);   /* same moment the static would have been constructed */
-struct image_current64_vmv { using type = size_t; static void init(void *p) { new (p) type(); } };
-#define image_current64 (vmv_get<image_current64_vmv, LUNA_VM_ARMX_BASE + 467>())
-[[maybe_unused]] static const int image_current64_vmv_made = ((void)vmv_get<image_current64_vmv, LUNA_VM_ARMX_BASE + 467>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(466, image_threads64, (), std::vector<ImageThread64>);
+VM_VAR(467, image_current64, (), size_t);
 
 extern "C" uint32_t arm_exec_a64_image_tid(void) {
   return (uint32_t)image_current64 + 1;
@@ -80399,21 +79539,12 @@ static void a64_image_fastmem(Dynarmic::A64::UserConfig &cfg) {
   // The Darwin commpage is outside host userspace. Let Dynarmic retire a
   // faulting fastmem instruction and use its memory callback on later runs.
   cfg.recompile_on_fastmem_failure = true;
-  const char *xe = LUNARIA_ENV("LUNARIA_A64_FASTMEM_EXCLUSIVE");
-  cfg.fastmem_exclusive_access = !(xe && (xe[0] == '0' || xe[0] == 'n'));
-  { const char *xr = LUNARIA_ENV("LUNARIA_A64_EXCL_RECOMPILE");
-    cfg.recompile_on_exclusive_fastmem_failure = !(xr && (xr[0] == '0' || xr[0] == 'n')); }
+  jit_inline_exclusives(cfg, LUNARIA_ENV("LUNARIA_A64_FASTMEM_EXCLUSIVE"));
 }
 
-struct g_image_callbacks_vmv { using type = ImageCallbacks64 *; static void init(void *p) { new (p) type(); } };
-#define g_image_callbacks (vmv_get<g_image_callbacks_vmv, LUNA_VM_ARMX_BASE + 468>())
-[[maybe_unused]] static const int g_image_callbacks_vmv_made = ((void)vmv_get<g_image_callbacks_vmv, LUNA_VM_ARMX_BASE + 468>(), 0);   /* same moment the static would have been constructed */
-struct g_image_config_vmv { using type = Dynarmic::A64::UserConfig; static void init(void *p) { new (p) type(); } };
-#define g_image_config (vmv_get<g_image_config_vmv, LUNA_VM_ARMX_BASE + 469>())
-[[maybe_unused]] static const int g_image_config_vmv_made = ((void)vmv_get<g_image_config_vmv, LUNA_VM_ARMX_BASE + 469>(), 0);   /* same moment the static would have been constructed */
-struct g_nested_depth_vmv { using type = unsigned; static void init(void *p) { new (p) type(); } };
-#define g_nested_depth (vmv_get<g_nested_depth_vmv, LUNA_VM_ARMX_BASE + 470>())
-[[maybe_unused]] static const int g_nested_depth_vmv_made = ((void)vmv_get<g_nested_depth_vmv, LUNA_VM_ARMX_BASE + 470>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(468, g_image_callbacks, (), ImageCallbacks64 *);
+VM_VAR(469, g_image_config, (), Dynarmic::A64::UserConfig);
+VM_VAR(470, g_nested_depth, (), unsigned);
 
 /* Call guest code from inside a host service, on the calling thread's stack, and return x0. The running Jit
  * cannot be re-entered, so the call runs on another instance whose registers start from the arguments; the
@@ -80645,18 +79776,8 @@ struct A64Engine {
   unsigned index   = 0;     /* 0 = the pump's engine; see ArmThread::engine_aff */
   size_t   excl_id = EXCL_ID_AUX;
   uint32_t tid     = 0;     /* guest thread bound right now, 0 = idle */
-  /* Code ranges another engine invalidated while this one was executing. A
-   * dynarmic Jit may not have its block table rewritten from a second host
-   * thread (doing it while the owner was translating corrupts the IR under
-   * construction and comes out as an assert inside the emitter), so the ranges
-   * are queued and applied by the owning thread at its next slice boundary,
-   * which is the first moment its Run() is not on the stack. */
-  std::vector<std::pair<GuestVA, size_t>> pending_inval;
-  bool pending_inval_all = false;
 };
-struct g_a64_engines_vmv { using type = std::vector<std::unique_ptr<A64Engine>>; static void init(void *p) { new (p) type(); } };
-#define g_a64_engines (vmv_get<g_a64_engines_vmv, LUNA_VM_ARMX_BASE + 471>())
-[[maybe_unused]] static const int g_a64_engines_vmv_made = ((void)vmv_get<g_a64_engines_vmv, LUNA_VM_ARMX_BASE + 471>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(471, g_a64_engines, (), std::vector<std::unique_ptr<A64Engine>>);
 
 /* Build the engine's JIT.  Must run on the host thread that will Run() it:
  * dynarmic records &g_tpidr_el0_val at construction. */
@@ -80668,7 +79789,7 @@ static void a64_engine_init(ArmExecCtx &ctx, A64Engine &e) {
   cfg64.callbacks = e.cb.get();
   cfg64.processor_id = e.excl_id;
   cfg64.global_monitor = &ctx.excl_mon;
-  a64_apply_optimizations(cfg64);
+  jit_apply_optimizations(cfg64);
   cfg64.enable_cycle_counting = true;
   /* The frequency the guest divides CNTVCT_EL0 by.  dynarmic's default is
    * 600 MHz, which no Android device reports; the architected timer runs at
@@ -80700,9 +79821,7 @@ static thread_local A64Engine *g_a64_engine_tls = nullptr;
 /* Run() cannot re-enter a suspended JIT. A callback wait uses a separate
  * cached engine for each active slice depth on this same host thread. */
 static thread_local A64Engine *g_a64_nested_engines[CB_MAX_DEPTH] = {};
-struct g_a64_engines_mx_vmv { using type = std::mutex; static void init(void *p) { new (p) type(); } };
-#define g_a64_engines_mx (vmv_get<g_a64_engines_mx_vmv, LUNA_VM_ARMX_BASE + 472>())
-[[maybe_unused]] static const int g_a64_engines_mx_vmv_made = ((void)vmv_get<g_a64_engines_mx_vmv, LUNA_VM_ARMX_BASE + 472>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(472, g_a64_engines_mx, (), std::mutex);
 
 static void a64_release_thread_engine(void) {
   std::lock_guard<std::mutex> lk(g_a64_engines_mx);
@@ -80737,7 +79856,7 @@ static A64Engine *a64_cur_engine(ArmExecCtx &ctx) {
         return nullptr;
       }
     }
-    /* Publish the engine only once its JIT exists: a64_invalidate_engines
+    /* Publish the engine only once its JIT exists: a64_code_changed
      * walks this vector from other host threads, and an entry whose `jit`
      * is being assigned at the same time is a race on the pointer it is
      * about to dereference. */
@@ -80755,125 +79874,45 @@ static A64Engine *a64_cur_engine(ArmExecCtx &ctx) {
 /* How much code invalidation costs.  Reported with the slice window: a title
  * that clears whole caches translates for ever and executes nothing, and from
  * the outside that looks exactly like a hang. */
-static std::atomic<uint64_t> g_inval_ranges{0}, g_inval_clears{0};
+static std::atomic<uint64_t> g_inval_ranges{0};
 
-static void a64_invalidate_engines(GuestVA va, size_t len) {
-  /* Queued ranges are cheap — they are replayed as InvalidateCacheRange on
-   * the owning thread — and throwing the whole cache away is not: every
-   * block the engine had is retranslated, and if that happens once per slice
-   * the JIT never gets ahead of itself.  Keep a generous queue and only fall
-   * back to a full clear when even the coalesced list is unreasonable. */
-  static constexpr size_t kMaxPending = 8192;
-  g_inval_ranges.fetch_add(1, std::memory_order_relaxed);
-  std::lock_guard<std::mutex> lk(g_a64_engines_mx);
-  for (auto &e : g_a64_engines) {
-    if (!e->jit) continue;
-    if (e.get() == g_a64_engine_tls) {
-      /* Our own engine: we are inside its callbacks, which is the
-       * self-modifying-code path dynarmic supports. */
-      e->jit->InvalidateCacheRange(va, len);
-      continue;
+/* Cache maintenance is a cross-core synchronization point: when it completes,
+ * no other core runs the old instructions.  InvalidateCacheRange is safe from
+ * any host thread: under one mutex it records the range and raises the halt
+ * that ends the owner's Run(), and the owner applies the range under the same
+ * mutex.  Do not put a queue in front of it; the owner's Run() takes the halt
+ * down after applying its own list, so a range queued outside could be lost.
+ *
+ * A guest flushes a freshly unpacked library line by line (Madoka: 3.4 million
+ * lines while it starts), and almost none of it has been translated yet. */
+static void a64_code_changed(ArmExecCtx &ctx, GuestVA va, size_t len) {
+  std::atomic_thread_fence(std::memory_order_seq_cst);   /* the guest's stores, then the marks */
+  /* The image arena is also addressed by bare offset. */
+  const GuestVA alias[] = {va, va - A64_GUEST_BASE};
+  bool changed = false;
+  for (unsigned i = 0; i < (a64_is_guest_va(va) ? 2u : 1u); ++i) {
+    if (!code_pages_translated(alias[i], len)) continue;
+    changed = true;
+    g_inval_ranges.fetch_add(1, std::memory_order_relaxed);
+    if (ctx.jit64) ctx.jit64->InvalidateCacheRange(alias[i], len);
+    {
+      std::lock_guard<std::mutex> lk(g_a64_engines_mx);
+      for (auto &e : g_a64_engines)
+        if (e->jit) e->jit->InvalidateCacheRange(alias[i], len);
     }
-    if (e->pending_inval_all) continue;
-    if (e->pending_inval.size() >= kMaxPending) {
-      e->pending_inval.clear();
-      e->pending_inval_all = true;
-    } else {
-      e->pending_inval.push_back({va, len});
-    }
-    /* Cache maintenance is a cross-core synchronization point.  Merely
-     * queueing the range lets this engine continue executing an already
-     * translated block after another core has replaced its instructions.
-     * Cross Worlds' downloaded security modules do exactly that and the
-     * stale block eventually writes through nonsensical pointers.  Stop
-     * Run() at its thread-safe halt point; the owner drains the queue
-     * before its next entry into translated code. */
-    e->jit->HaltExecution(Dynarmic::HaltReason::CacheInvalidation);
+    cb_invalidate_all(alias[i], len);
   }
-}
-
-/* The main JIT's off-thread invalidation queue (see the declaration above). */
-struct g_main_jit_inval_mx_vmv { using type = std::mutex; static void init(void *p) { new (p) type(); } };
-#define g_main_jit_inval_mx (vmv_get<g_main_jit_inval_mx_vmv, LUNA_VM_ARMX_BASE + 473>())
-[[maybe_unused]] static const int g_main_jit_inval_mx_vmv_made = ((void)vmv_get<g_main_jit_inval_mx_vmv, LUNA_VM_ARMX_BASE + 473>(), 0);   /* same moment the static would have been constructed */
-struct g_main_jit_inval_pending_vmv { using type = std::vector<std::pair<GuestVA, size_t>>; static void init(void *p) { new (p) type(); } };
-#define g_main_jit_inval_pending (vmv_get<g_main_jit_inval_pending_vmv, LUNA_VM_ARMX_BASE + 474>())
-[[maybe_unused]] static const int g_main_jit_inval_pending_vmv_made = ((void)vmv_get<g_main_jit_inval_pending_vmv, LUNA_VM_ARMX_BASE + 474>(), 0);   /* same moment the static would have been constructed */
-struct g_main_jit_inval_all_vmv { using type = bool; static void init(void *p) { new (p) type(false); } };
-#define g_main_jit_inval_all (vmv_get<g_main_jit_inval_all_vmv, LUNA_VM_ARMX_BASE + 475>())
-[[maybe_unused]] static const int g_main_jit_inval_all_vmv_made = ((void)vmv_get<g_main_jit_inval_all_vmv, LUNA_VM_ARMX_BASE + 475>(), 0);   /* same moment the static would have been constructed */
-/* True on the host thread that is running (or about to run) ctx.jit64. */
-static thread_local bool tl_owns_main_jit = false;
-
-static void a64_invalidate_main_jit(ArmExecCtx &ctx, GuestVA va, size_t len) {
-  if (!ctx.jit64) return;
-  if (tl_owns_main_jit) {                 /* our own JIT: the SMC path */
-    ctx.jit64->InvalidateCacheRange(va, len);
-    return;
-  }
-  std::lock_guard<std::mutex> lk(g_main_jit_inval_mx);
-  if (g_main_jit_inval_all) return;
-  if (g_main_jit_inval_pending.size() >= 8192) {
-    g_main_jit_inval_pending.clear();
-    g_main_jit_inval_all = true;
-  } else {
-    g_main_jit_inval_pending.push_back({va, len});
-  }
-  ctx.jit64->HaltExecution(Dynarmic::HaltReason::CacheInvalidation);
-}
-
-/* Replay the queue on the owning thread, before it re-enters Run(). */
-static void a64_drain_main_jit_inval(ArmExecCtx &ctx) {
-  std::vector<std::pair<GuestVA, size_t>> todo;
-  bool all = false;
-  {
-    std::lock_guard<std::mutex> lk(g_main_jit_inval_mx);
-    if (g_main_jit_inval_pending.empty() && !g_main_jit_inval_all) return;
-    todo.swap(g_main_jit_inval_pending);
-    all = g_main_jit_inval_all;
-    g_main_jit_inval_all = false;
-  }
-  if (!ctx.jit64) return;
-  if (all) {
-    ctx.jit64->ClearCache();
-    return;
-  }
-  for (const auto &r : todo)
-    ctx.jit64->InvalidateCacheRange(r.first, r.second);
-}
-
-/* Apply what other engines invalidated while this one was busy.  Called by the
- * owning host thread with its Run() off the stack. */
-static void a64_engine_drain_inval(A64Engine &e) {
-  std::vector<std::pair<GuestVA, size_t>> todo;
-  bool all = false;
+  if (!changed) return;
+  /* This thread's own JIT applies the range when the callback returns. */
+  const Dynarmic::A64::Jit *self = Arm64Callbacks::running ? Arm64Callbacks::running->jit64 : nullptr;
+  auto wait = [self](Dynarmic::A64::Jit *jit) { if (jit && jit != self) jit->WaitForGuestExit(); };
+  wait(ctx.jit64.get());
   {
     std::lock_guard<std::mutex> lk(g_a64_engines_mx);
-    if (e.pending_inval.empty() && !e.pending_inval_all) return;
-    todo.swap(e.pending_inval);
-    all = e.pending_inval_all;
-    e.pending_inval_all = false;
+    for (auto &e : g_a64_engines) wait(e->jit.get());
   }
-  if (!e.jit) return;
-  if (all) {
-    g_inval_clears.fetch_add(1, std::memory_order_relaxed);
-    e.jit->ClearCache();
-    return;
-  }
-  /* Coalesce first: the same page is often flushed many times in a row, and
-   * each InvalidateCacheRange walks the block table. */
-  std::sort(todo.begin(), todo.end());
-  GuestVA lo = 0, hi = 0;
-  for (const auto &r : todo) {
-    if (hi && r.first <= hi) {                 /* overlapping or adjacent */
-      if (r.first + r.second > hi) hi = r.first + r.second;
-      continue;
-    }
-    if (hi) e.jit->InvalidateCacheRange(lo, (size_t)(hi - lo));
-    lo = r.first;
-    hi = r.first + r.second;
-  }
-  if (hi) e.jit->InvalidateCacheRange(lo, (size_t)(hi - lo));
+  std::lock_guard<std::mutex> lk(g_cb_jits_mx);
+  for (auto *jit : g_cb_jits64) wait(jit);
 }
 
 // sched64_run_thread — run one A64 thread slice on a pooled engine.
@@ -80911,6 +79950,9 @@ static std::atomic<uint64_t> g_disp_worker{0}, g_disp_inline{0}, g_disp_gl{0};
 static std::atomic<uint64_t> g_slice_n{0}, g_slice_ticks{0};
 /* Where the run time goes by guest thread (id & 255), reset with each report. */
 static std::atomic<uint64_t> g_tid_ns[256], g_tid_insn[256], g_tid_slices[256];
+/* ...and how much of it the pump ran: a thread that owns GL runs only there, and anything else it
+ * runs is time the GL thread could not have. */
+static std::atomic<uint64_t> g_tid_pump_ns[256], g_tid_other_ns[256];
 static std::atomic<uint64_t> g_slice_pro_ns{0}, g_slice_unlock_ns{0},
        g_slice_run_ns{0}, g_slice_relock_ns{0},
        g_slice_epi_ns{0};
@@ -80921,9 +79963,7 @@ static std::atomic<uint64_t> g_slice_pro_ns{0}, g_slice_unlock_ns{0},
  * expiry are three different problems. Ticks left over means the guest
  * blocked; none left means it used its whole quantum. */
 static constexpr uint32_t SLICE_END_QUANTUM = SVC_TIME_MAX - 1u;
-struct g_slice_end_by_vmv { using type = std::atomic<uint32_t>[SVC_TIME_MAX]; static void init(void *p) { new (p) type(); } };
-#define g_slice_end_by (vmv_get<g_slice_end_by_vmv, LUNA_VM_ARMX_BASE + 476>())
-[[maybe_unused]] static const int g_slice_end_by_vmv_made = ((void)vmv_get<g_slice_end_by_vmv, LUNA_VM_ARMX_BASE + 476>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(476, g_slice_end_by, (), std::atomic<uint32_t>[SVC_TIME_MAX]);
 
 /* A readable name for an execution-lock label: the reserved ids, or the SVC
  * the holder was serving. */
@@ -80967,18 +80007,10 @@ static const char *arm_lock_tag_name(uint32_t tg)
  * Samples are taken only from quantum ends.  A slice that ended in an SVC
  * ended where the guest asked the emulator for something, and counting those
  * would measure the SVC table, which the [slice] SVC census already does. */
-struct g_pc_histo_mx_vmv { using type = std::mutex; static void init(void *p) { new (p) type(); } };
-#define g_pc_histo_mx (vmv_get<g_pc_histo_mx_vmv, LUNA_VM_ARMX_BASE + 477>())
-[[maybe_unused]] static const int g_pc_histo_mx_vmv_made = ((void)vmv_get<g_pc_histo_mx_vmv, LUNA_VM_ARMX_BASE + 477>(), 0);   /* same moment the static would have been constructed */
-struct g_pc_histo_vmv { using type = std::map<uint64_t, uint64_t>; static void init(void *p) { new (p) type(); } };
-#define g_pc_histo (vmv_get<g_pc_histo_vmv, LUNA_VM_ARMX_BASE + 478>())
-[[maybe_unused]] static const int g_pc_histo_vmv_made = ((void)vmv_get<g_pc_histo_vmv, LUNA_VM_ARMX_BASE + 478>(), 0);   /* same moment the static would have been constructed */
-struct g_pc_histo_mod_vmv { using type = std::map<uint64_t, uint64_t>; static void init(void *p) { new (p) type(); } };
-#define g_pc_histo_mod (vmv_get<g_pc_histo_mod_vmv, LUNA_VM_ARMX_BASE + 479>())
-[[maybe_unused]] static const int g_pc_histo_mod_vmv_made = ((void)vmv_get<g_pc_histo_mod_vmv, LUNA_VM_ARMX_BASE + 479>(), 0);   /* same moment the static would have been constructed */
-struct g_pc_histo_n_vmv { using type = uint64_t; static void init(void *p) { new (p) type(); } };
-#define g_pc_histo_n (vmv_get<g_pc_histo_n_vmv, LUNA_VM_ARMX_BASE + 480>())
-[[maybe_unused]] static const int g_pc_histo_n_vmv_made = ((void)vmv_get<g_pc_histo_n_vmv, LUNA_VM_ARMX_BASE + 480>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(477, g_pc_histo_mx, (), std::mutex);
+VM_VAR(478, g_pc_histo, (), std::map<uint64_t, uint64_t>);
+VM_VAR(479, g_pc_histo_mod, (), std::map<uint64_t, uint64_t>);
+VM_VAR(480, g_pc_histo_n, (), uint64_t);
 
 static bool pc_histo_on(void) {
   static const bool on = [] {
@@ -81006,17 +80038,13 @@ static const char *pc_histo_file(void) {
  * symbolise outside: LUNARIA_PC_HISTO_FILE=<path> appends one block per
  * report, "tid pc lr count" per line, with the module bases that give the
  * addresses meaning. */
-struct g_pc_histo_full_vmv { using type = std::map<std::array<uint64_t, 3>, uint64_t>; static void init(void *p) { new (p) type(); } };
-#define g_pc_histo_full (vmv_get<g_pc_histo_full_vmv, LUNA_VM_ARMX_BASE + 481>())
-[[maybe_unused]] static const int g_pc_histo_full_vmv_made = ((void)vmv_get<g_pc_histo_full_vmv, LUNA_VM_ARMX_BASE + 481>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(481, g_pc_histo_full, (), std::map<std::array<uint64_t, 3>, uint64_t>);
 
 /* LUNARIA_PC_HISTO_STACK=1: also keep the frame-pointer call chain of each
  * sample ("C tid count pc ra1 ra2 ..." lines in the file).  A flat histogram
  * cannot say that a thousand small functions all belong to one caller; the
  * chains, summed per function offline, give the inclusive share. */
-struct g_pc_histo_stacks_vmv { using type = std::map<std::vector<uint64_t>, uint64_t>; static void init(void *p) { new (p) type(); } };
-#define g_pc_histo_stacks (vmv_get<g_pc_histo_stacks_vmv, LUNA_VM_ARMX_BASE + 482>())
-[[maybe_unused]] static const int g_pc_histo_stacks_vmv_made = ((void)vmv_get<g_pc_histo_stacks_vmv, LUNA_VM_ARMX_BASE + 482>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(482, g_pc_histo_stacks, (), std::map<std::vector<uint64_t>, uint64_t>);
 
 static void pc_histo_add(uint64_t pc, uint64_t lr, uint32_t tid, uint64_t fp) {
   if (!pc) return;
@@ -81246,12 +80274,12 @@ static void slice_report(void) {
               (unsigned long long)pn, (double)pns / 1e6, (double)pns / 1e6 / (double)pn, (double)pmx / 1e6, (double)pb / 1e6);
   }
   {
-    enum { TOP = 8 };
+    enum { TOP = 16 };
     int top[TOP];
     for (int k = 0; k < TOP; ++k) top[k] = -1;
-    uint64_t ns[256], in[256], sl[256];
+    uint64_t ns[256], in[256], sl[256], pu[256], ot[256];
     for (int i = 0; i < 256; ++i) {
-      ns[i] = g_tid_ns[i].exchange(0); in[i] = g_tid_insn[i].exchange(0); sl[i] = g_tid_slices[i].exchange(0);
+      pu[i] = g_tid_pump_ns[i].exchange(0); ot[i] = g_tid_other_ns[i].exchange(0); ns[i] = g_tid_ns[i].exchange(0); in[i] = g_tid_insn[i].exchange(0); sl[i] = g_tid_slices[i].exchange(0);
       for (int k = 0; k < TOP; ++k)
         if (top[k] < 0 || ns[i] > ns[top[k]]) { for (int m = TOP - 1; m > k; --m) top[m] = top[m-1]; top[k] = i; break; }
     }
@@ -81261,6 +80289,8 @@ static void slice_report(void) {
       fprintf(stderr, " tid%d(%s) %.0fms %lluMi %llusl", top[k], thread_name_of((uint32_t)top[k]),
               (double)ns[top[k]] / 1e6, (unsigned long long)(in[top[k]] >> 20),
               (unsigned long long)sl[top[k]]);
+      if (pu[top[k]]) fprintf(stderr, " pump %.0fms", (double)pu[top[k]] / 1e6);
+      if (ot[top[k]]) fprintf(stderr, " off-pool %.0fms", (double)ot[top[k]] / 1e6);
       if (t && t->nice) fprintf(stderr, " nice %d", t->nice);
       fprintf(stderr, ";");
     }
@@ -81487,11 +80517,9 @@ static void slice_report(void) {
   }
   {
     const uint64_t ir = g_inval_ranges.exchange(0, std::memory_order_relaxed);
-    const uint64_t ic = g_inval_clears.exchange(0, std::memory_order_relaxed);
-    if (ir || ic)
-      fprintf(stderr, "[slice]   code invalidation: %llu ranges, "
-                      "%llu whole-cache clears\n",
-              (unsigned long long)ir, (unsigned long long)ic);
+    if (ir)
+      fprintf(stderr, "[slice]   code invalidation: %llu ranges\n",
+              (unsigned long long)ir);
   }
   {
     /* Translating guest code for the first time is work a device never does:
@@ -81552,9 +80580,7 @@ static void slice_report(void) {
 /* Which engine is executing each guest thread right now (0 = none).  A guest
  * thread is one CPU context: two engines resuming it at once run the same
  * stack twice, and each clobbers the other's frames. */
-struct g_tid_on_engine_vmv { using type = std::atomic<uintptr_t>[256]; static void init(void *p) { new (p) type(); } };
-#define g_tid_on_engine (vmv_get<g_tid_on_engine_vmv, LUNA_VM_ARMX_BASE + 483>())
-[[maybe_unused]] static const int g_tid_on_engine_vmv_made = ((void)vmv_get<g_tid_on_engine_vmv, LUNA_VM_ARMX_BASE + 483>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(483, g_tid_on_engine, (), std::atomic<uintptr_t>[256]);
 static bool a64_thread_on_an_engine(uint32_t tid) {
   return tid < 256 &&
          g_tid_on_engine[tid].load(std::memory_order_acquire) != 0;
@@ -81667,21 +80693,9 @@ static void sched64_run_thread(ArmExecCtx &ctx, ArmThread &t, uint64_t slice, ui
   Arm64Callbacks &cb64 = *eng.cb;
   Dynarmic::A64::Jit &j64 = *eng.jit;
 
-  /* Keep CacheInvalidation: Dynarmic applies queued cache work on Run().
-   * Clearing that bit cancels its trigger even when our external queue is
-   * empty (same-host-thread invalidation goes directly into Dynarmic).
-   * Clear the preceding slice's halt before looking at the cross-engine
-   * invalidation queue.  The opposite order loses a cache-maintenance
-   * request in this window:
-   *
-   *   owner:  drain (empty) -------- ClearHalt ---- Run stale block
-   *   writer:             queue + HaltExecution
-   *
-   * With this order an invalidation either lands before the drain and is
-   * applied now, or lands after it and leaves HaltExecution set for Run().
-   * There is no point at which the owner erases another engine's request. */
+  /* Keep CacheInvalidation: Run() applies the invalidations recorded for this
+   * engine only while that bit is up. */
   j64.ClearHalt(~Dynarmic::HaltReason::CacheInvalidation);
-  a64_engine_drain_inval(eng);
 
   if (t.set_tid_on_start_va) {
     ArmLockGuard g;
@@ -82110,6 +81124,8 @@ static void sched64_run_thread(ArmExecCtx &ctx, ArmThread &t, uint64_t slice, ui
     g_slice_relock_ns += sl_t4 - sl_t3;
     g_slice_epi_ns    += host_mono_ns() - sl_t4;
     g_tid_ns[cur_id & 255] += sl_t3 - sl_t2;
+    if (g_a64_is_pump) g_tid_pump_ns[cur_id & 255] += sl_t3 - sl_t2;
+    else if (!g_a64_is_worker) g_tid_other_ns[cur_id & 255] += sl_t3 - sl_t2;
     g_tid_insn[cur_id & 255] += cb64.ticks_total;
     ++g_tid_slices[cur_id & 255];
     g_slice_ticks     += cb64.ticks_total;
@@ -82161,24 +81177,12 @@ struct Worker {
   uint64_t    rescan_ns = 0; /* when this engine may walk the table again */
 };
 
-struct g_workers_vmv { using type = std::vector<std::unique_ptr<Worker>>; static void init(void *p) { new (p) type(); } };
-#define g_workers (vmv_get<g_workers_vmv, LUNA_VM_ARMX_BASE + 484>())
-[[maybe_unused]] static const int g_workers_vmv_made = ((void)vmv_get<g_workers_vmv, LUNA_VM_ARMX_BASE + 484>(), 0);   /* same moment the static would have been constructed */
-struct g_mx_vmv { using type = std::mutex; static void init(void *p) { new (p) type(); } }; /* the job slots and the idle wait */
-#define g_mx (vmv_get<g_mx_vmv, LUNA_VM_ARMX_BASE + 485>())
-[[maybe_unused]] static const int g_mx_vmv_made = ((void)vmv_get<g_mx_vmv, LUNA_VM_ARMX_BASE + 485>(), 0);   /* same moment the static would have been constructed */
-struct g_cv_work_vmv { using type = std::condition_variable; static void init(void *p) { new (p) type(); } }; /* "there is something to run" */
-#define g_cv_work (vmv_get<g_cv_work_vmv, LUNA_VM_ARMX_BASE + 486>())
-[[maybe_unused]] static const int g_cv_work_vmv_made = ((void)vmv_get<g_cv_work_vmv, LUNA_VM_ARMX_BASE + 486>(), 0);   /* same moment the static would have been constructed */
-struct g_cv_idle_vmv { using type = std::condition_variable; static void init(void *p) { new (p) type(); } }; /* "a worker finished its job" */
-#define g_cv_idle (vmv_get<g_cv_idle_vmv, LUNA_VM_ARMX_BASE + 487>())
-[[maybe_unused]] static const int g_cv_idle_vmv_made = ((void)vmv_get<g_cv_idle_vmv, LUNA_VM_ARMX_BASE + 487>(), 0);   /* same moment the static would have been constructed */
-struct g_outstanding_vmv { using type = unsigned; static void init(void *p) { new (p) type(0); } };
-#define g_outstanding (vmv_get<g_outstanding_vmv, LUNA_VM_ARMX_BASE + 488>())
-[[maybe_unused]] static const int g_outstanding_vmv_made = ((void)vmv_get<g_outstanding_vmv, LUNA_VM_ARMX_BASE + 488>(), 0);   /* same moment the static would have been constructed */
-struct g_stop_vmv { using type = std::atomic<bool>; static void init(void *p) { new (p) type {false}; } };
-#define g_stop (vmv_get<g_stop_vmv, LUNA_VM_ARMX_BASE + 489>())
-[[maybe_unused]] static const int g_stop_vmv_made = ((void)vmv_get<g_stop_vmv, LUNA_VM_ARMX_BASE + 489>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(484, g_workers, (), std::vector<std::unique_ptr<Worker>>);
+VM_VAR(485, g_mx, (), std::mutex);  /* the job slots and the idle wait */
+VM_VAR(486, g_cv_work, (), std::condition_variable);  /* "there is something to run" */
+VM_VAR(487, g_cv_idle, (), std::condition_variable);  /* "a worker finished its job" */
+VM_VAR(488, g_outstanding, (0), unsigned);
+VM_VAR(489, g_stop, {false}, std::atomic<bool>);
 /* Round-robin hand into the thread table, so a long-running thread does not
  * keep winning the scan against the ones behind it. */
 static std::atomic<uint32_t>   g_cursor{0};
@@ -82603,9 +81607,6 @@ static void shutdown_workers(void) {
   g_a64_engine_tls = nullptr;
 }
 }  // namespace a64par
-static bool a64par_self_sched_enabled(void) {
-  return a64par::self_sched_enabled();
-}
 
 /* Called by the loader once the guest has finished, before anything static is
  * destroyed.  See a64par::shutdown() for why the process cannot just exit. */
@@ -83210,12 +82211,8 @@ struct Cb64Entry {
   uint64_t tpidr_el0 = 0, tpidrro_el0 = 0;
   size_t pe = 0;
 };
-struct g_cb64_pool_mx_vmv { using type = std::mutex; static void init(void *p) { new (p) type(); } };
-#define g_cb64_pool_mx (vmv_get<g_cb64_pool_mx_vmv, LUNA_VM_ARMX_BASE + 490>())
-[[maybe_unused]] static const int g_cb64_pool_mx_vmv_made = ((void)vmv_get<g_cb64_pool_mx_vmv, LUNA_VM_ARMX_BASE + 490>(), 0);   /* same moment the static would have been constructed */
-struct g_cb64_free_vmv { using type = std::vector<Cb64Entry *>[CB_MAX_DEPTH]; static void init(void *p) { new (p) type(); } };
-#define g_cb64_free (vmv_get<g_cb64_free_vmv, LUNA_VM_ARMX_BASE + 491>())
-[[maybe_unused]] static const int g_cb64_free_vmv_made = ((void)vmv_get<g_cb64_free_vmv, LUNA_VM_ARMX_BASE + 491>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(490, g_cb64_pool_mx, (), std::mutex);
+VM_VAR(491, g_cb64_free, (), std::vector<Cb64Entry *>[CB_MAX_DEPTH]);
 /* Where the last callback on this host thread stopped (its JIT is already back in the pool). */
 static thread_local GuestVA g_cb64_last_pc;
 
@@ -83307,7 +82304,7 @@ static void call_guest_abi64(ArmExecCtx &ctx, GuestVA fn_va, const GuestArg *arg
     cfg.callbacks = entry->cb.get();
     cfg.processor_id = pe;
     cfg.global_monitor = &ctx.excl_mon;
-    a64_apply_optimizations(cfg);
+    jit_apply_optimizations(cfg);
     cfg.enable_cycle_counting = true;
     cfg.cntfrq_el0 = a64_cntfrq_hz(); /* every JIT reports the same timer */
     cfg.wall_clock_cntpct = (a64_cntfrq_hz() == A64_CNTFRQ_HZ);
@@ -83325,8 +82322,6 @@ static void call_guest_abi64(ArmExecCtx &ctx, GuestVA fn_va, const GuestArg *arg
       if (n <= 16u || (n & 15u) == 0u)
         fprintf(stderr, "[cb64] callback JIT #%u built (depth %d, tid %u)\n", n, depth, g_current_tid);
     }
-  } else {
-    cb_jit_set_owner(g_cb_jits64, entry->jit.get());
   }
   struct Cb64Return {
     Cb64Entry *entry;
@@ -83337,7 +82332,6 @@ static void call_guest_abi64(ArmExecCtx &ctx, GuestVA fn_va, const GuestArg *arg
       g_cb64_free[depth].push_back(entry);
     }
   } cb64_return{entry, depth};
-  cb_drain_inval_self();
 
   /* Whose identity is this callback about to borrow? Guest code takes a mutex
    * through the in-guest stub, which reads the owner byte out of the TLS page
@@ -85943,9 +84937,7 @@ static bool load_elf64(ArmExecCtx &ctx, const char *path,
   return true;
 }
 
-struct java_program_needs_engine_vmv { using type = std::atomic<bool>; static void init(void *p) { new (p) type {false}; } };
-#define java_program_needs_engine (vmv_get<java_program_needs_engine_vmv, LUNA_VM_ARMX_BASE + 492>())
-[[maybe_unused]] static const int java_program_needs_engine_vmv_made = ((void)vmv_get<java_program_needs_engine_vmv, LUNA_VM_ARMX_BASE + 492>(), 0);   /* same moment the static would have been constructed */
+VM_VAR(492, java_program_needs_engine, {false}, std::atomic<bool>);
 static void ensure_main_jit(ArmExecCtx &ctx)
 {
   if (!ctx.jit64 || !ctx.cb64) {
@@ -85956,7 +84948,7 @@ static void ensure_main_jit(ArmExecCtx &ctx)
     cfg.callbacks = ctx.cb64.get();
     cfg.processor_id = EXCL_ID_MAIN;
     cfg.global_monitor = &ctx.excl_mon;
-    a64_apply_optimizations(cfg);
+    jit_apply_optimizations(cfg);
     cfg.enable_cycle_counting = true;
     cfg.cntfrq_el0 = a64_cntfrq_hz(); /* every JIT reports the same timer */
     cfg.wall_clock_cntpct = (a64_cntfrq_hz() == A64_CNTFRQ_HZ);
@@ -85985,9 +84977,6 @@ static int64_t run_arm64(ArmExecCtx &ctx, uint64_t entry_va,
 #endif
   }
   ensure_main_jit(ctx);
-
-  tl_owns_main_jit = true;
-  a64_drain_main_jit_inval(ctx);
 
   /* The JIT reads TPIDR_EL0 through a pointer to this host-thread-local
    * value.  A Java/native callback can leave the host thread outside any
@@ -86056,7 +85045,6 @@ static int64_t run_arm64(ArmExecCtx &ctx, uint64_t entry_va,
      * handler finishing its own work, and it is short by construction.
      * The JIT and the guest stack under it belong to this host thread
      * alone (CbSlot32 / CbSlot64), so nothing else can be inside them. */
-    a64_drain_main_jit_inval(ctx);
     const uint64_t main_signal_returns_before = g_main_signal_returns;
     guest_pause_point();
     a64_trace_abort_entry("line 76288", j);
@@ -86184,6 +85172,9 @@ static bool dvm_call_guest_native(const char *klass, const char *method,
                                   const char *sig, bool is_static, jobject self,
                                   const jvalue *args, int nargs, jvalue *out) {
   if (!g_ctx || !klass || !method || !sig) return false;
+  if (nargs >= 2 && args && luna_streq(method, "nativeSetSurfaceViewInfo") &&
+      args[0].i > 0 && args[1].i > 0)
+    g_touch_view_size.store(view_size_pack(args[0].i, args[1].i), std::memory_order_release);
 
   const bool a64 = g_ctx->is_arm64;
   uint64_t fn = a64 ? arm64_exec_lookup_native_isig(klass, method, sig)
@@ -86502,9 +85493,7 @@ struct NativeActivityLink {
   uint64_t activity;
   uint64_t window_handed;
 };
-struct g_native_activity_vmv { using type = NativeActivityLink; static void init(void *p) { new (p) type { false, 0, 0 }; } };
-#define g_native_activity (vmv_get<g_native_activity_vmv, LUNA_VM_ARMX_BASE + 493>())
-[[maybe_unused]] static const int g_native_activity_vmv_made = ((void)vmv_get<g_native_activity_vmv, LUNA_VM_ARMX_BASE + 493>(), 0);   /* same moment the static would have been constructed */
+static auto &g_native_activity = vm_var<NativeActivityLink>(493, [](void *p) { new (p) NativeActivityLink{ false, 0, 0 }; });
 
 /* A Java -> native call made from a host thread that is not running guest
  * code.  Such a thread is an ART thread of its own with its own Linux
@@ -87573,22 +86562,7 @@ static uint64_t lookup_native64_uncached(const char *klass, const char *method,
 
 static uint64_t lookup_native64_impl(const char *klass, const char *method,
                                      const char *sig, char *sig_out, int sig_max) {
-  if (!g_ctx || !klass || !method) return 0;
-  ArmLockGuard guard;
-  const std::string &key = resolved_native_key('6', klass, method, sig);
-  uint64_t cached;
-  if (resolved_native_hit(key, &cached, sig_out, sig_max)) return cached;
-  char resolved_sig[512] = "";
-  const uint64_t found = lookup_native64_uncached(klass, method, sig, resolved_sig,
-                                                  (int)sizeof resolved_sig);
-  if (found) {
-    if (sig_out && sig_max > 0 && resolved_sig[0])
-      snprintf(sig_out, (size_t)sig_max, "%s", resolved_sig);
-    ResolvedNative &entry = g_resolved_natives[key];
-    entry.va = found;
-    entry.sig = resolved_sig;
-  }
-  return found;
+  return resolve_native('6', lookup_native64_uncached, klass, method, sig, sig_out, sig_max);
 }
 
 ArmExecCtx::~ArmExecCtx()
@@ -87797,10 +86771,9 @@ static void guest_watch_start(void) {
   if (!addrs.empty()) std::thread(guest_watch_run, std::move(addrs)).detach();
 }
 
-// The loader declares which of the two shapes above applies before it starts the engine; see g_a64_worker_engine.
+// The loader declares which of the two shapes above applies before it starts the engine.
 extern "C" void arm64_exec_threads_run_engine(int on) {
   guest_watch_start();
-  g_a64_worker_engine = on != 0;
   fprintf(stderr, "[sched64] engine runs on guest threads: %s\n",
           on ? "yes (adaptive slice)" : "no (flat slice)");
 }

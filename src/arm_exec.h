@@ -463,6 +463,10 @@ char **arm_exec_asset_list(const char *name, size_t *count);
  * helper this honours the archive argument and does not add assets/ prefixes. */
 unsigned char *arm_exec_zip_read(const char *archive, const char *name,
                                  size_t *len);
+/* The same member, mapped read-only for the life of the process, when it is
+ * installed unpacked; NULL when only arm_exec_zip_read() can supply it. */
+const unsigned char *arm_exec_apk_map(const char *archive, const char *name,
+                                      size_t *len);
 
 /* Central-directory metadata, without inflating the member. Returns 1 if found. */
 struct arm_zip_metadata {
@@ -489,6 +493,8 @@ int arm_exec_screenshot(const char *path);
  * or the device panel scaled by LUNARIA_SCALE if that or LUNARIA_DEVICE_SCREEN_*
  * is set — see lunaria_screen() in src/jvm/jni_stubs.c). */
 int arm_exec_fb_width(void);
+/* The space arm_exec_touch_push() works in: the view the application asked for. */
+void arm_exec_view_size(int *w, int *h);
 /* NativeWindow buffer geometry can differ from the display's dimensions. */
 bool arm_exec_native_window_size(uint64_t window, int *width, int *height);
 void arm_exec_native_window_ref(uint64_t window, int delta);

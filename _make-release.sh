@@ -279,7 +279,24 @@ ensure_sysroot_glvnd() {
 # qfkey 版と同様、無ければ自動インストールする (Rust は不要)。
 # Windows クロスには UCRT 対応 MinGW + ninja + zip、tar の zstd 展開 (依存取得用) が要る。
 # Ubuntu apt の mingw-w64 (GCC 13) は -mcrtdll=ucrt 非対応なので使わず、後段で llvm-mingw を入れる。
+
+# 依存関係が壊れた apt (python3 だけ消えた等) では、以後の apt-get install がすべて失敗する。
+# 既存パッケージの削除を伴わない場合だけ自動修復し、伴う場合は手動に任せる。
+repair_apt() {
+  local sim
+  sudo apt-get check &>/dev/null && return 0
+  warn "apt の依存関係が壊れています。修復を試みます..."
+  sudo apt-get update -qq || true
+  if sim="$(LC_ALL=C sudo apt-get -s --fix-broken install 2>&1)" && ! grep -q '^Remv' <<<"$sim"; then
+    sudo apt-get --fix-broken install -y && return 0
+  else
+    grep -E '^(Remv|E:)' <<<"$sim" >&2 || true
+  fi
+  warn "apt を自動修復できません。'sudo apt --fix-broken install' の内容 (特に削除対象) を確認して手動で修復してください。"
+}
+
 if [[ "$HOST_OS" == "Linux" ]] && command -v apt-get &>/dev/null; then
+  repair_apt
   APT_PKGS=(
     build-essential nasm cmake ninja-build clang lld libclang-dev pkg-config
     libboost-dev libglfw3-dev libgles2-mesa-dev libegl1-mesa-dev
@@ -289,6 +306,14 @@ if [[ "$HOST_OS" == "Linux" ]] && command -v apt-get &>/dev/null; then
   )
   # python3 は使わない (同梱・依存取得・framework 導入はすべてシェルスクリプト)
   [[ "$LINUX_CROSS" == "true" ]] && APT_PKGS+=("crossbuild-essential-$APT_CROSS_ARCH")
+  # macOS クロス用 (setup-macos-cross.sh が使う)。長いビルドの後で失敗しないよう先に揃える。
+  if [[ ( "$BUILD_MACOS" == true || "$BUILD_MACOS_INTEL" == true ) && -z "$PKG" ]]; then
+    command -v flex &>/dev/null  || APT_PKGS+=(flex)
+    command -v bison &>/dev/null || APT_PKGS+=(bison)
+    for c in llvm-ar llvm-ranlib llvm-objcopy llvm-objdump; do
+      command -v "$c" &>/dev/null || { APT_PKGS+=(llvm); break; }
+    done
+  fi
   APT_MISSING=()
   for p in "${APT_PKGS[@]}"; do
     dpkg -s "$p" &>/dev/null || APT_MISSING+=("$p")

@@ -37,6 +37,10 @@ struct luna_video_api {
   int (*send)(void *decoder, uint8_t *data, int size, int64_t pts_us);
   int (*receive)(void *decoder, struct luna_picture *picture);
 };
+/* A module whose threads finish pictures after send() has returned also exports
+ * luna_video_wait_v1. It is receive() for a caller without more input: it waits
+ * for the next picture that is due and returns 0 only when none is. */
+typedef int luna_video_wait_fn(void *decoder, struct luna_picture *picture);
 
 /* ---- AMediaFormat ---- */
 
@@ -337,6 +341,7 @@ const struct luna_video_api luna_video_v1 = {
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#define CATS_THREADS                      /* pictures are decoded in parallel */
 #include "thirdparty/cats_aac.h"
 #include "thirdparty/cats_avc.h"
 #include "thirdparty/cats_hevc.h"
@@ -345,12 +350,14 @@ const struct luna_video_api luna_video_v1 = {
 
 enum luna_video_kind { LUNA_H264 = 1, LUNA_HEVC, LUNA_VP9, LUNA_MPEG4 };
 
-/* A decoded picture in display order, copied out of the reference buffers. */
+/* A decoded picture in display order: planes held in the decoder, or a copy in data. */
 struct luna_video_frame {
   struct luna_video_frame *next;
   struct luna_picture picture;
   size_t capacity;
   uint8_t *data;
+  void *held[3];
+  void (*release)(void *);
 };
 
 struct luna_video {
@@ -360,13 +367,11 @@ struct luna_video {
   union {
     struct {
       cats_avc *d;
-      int64_t last_poc;
       int poc_step;
-      bool started;
     } avc;
     struct {
       chd_dstate d;
-      int64_t pts[17];     /* by DPB slot */
+      int64_t pts[CHD_DPB]; /* by DPB slot */
       bool ready;
     } hevc;
     cats_vp9d *vp9;
@@ -387,15 +392,31 @@ static enum luna_video_kind video_kind(const char *name)
          !strcmp(name, "vp9") ? LUNA_VP9 : !strcmp(name, "mpeg4") ? LUNA_MPEG4 : 0;
 }
 
-/* An output picture with I420 planes of its own; NULL when out of memory. */
-static struct luna_picture *video_queue(struct luna_video *v, unsigned w, unsigned h, int64_t pts_us)
+/* Decoder threads: LUNARIA_MEDIA_THREADS, else half of the processors, at most
+ * four. The host's other half runs the guest, and every thread may hold one
+ * more picture back. */
+static int video_threads(void)
+{
+  const char *text = getenv("LUNARIA_MEDIA_THREADS");
+  int n = text ? atoi(text) : 0;
+  if (n < 1) {
+    n = cats_cpu_count() / 2;
+    if (n > 4) n = 4;
+  }
+  return n < 1 ? 1 : n > CATS_THREADS_MAX ? CATS_THREADS_MAX : n;
+}
+
+/* An output picture; NULL when out of memory. It gets I420 planes of its own,
+ * or with release the caller fills in planes, strides and held. */
+static struct luna_video_frame *video_queue(struct luna_video *v, unsigned w, unsigned h, int64_t pts_us,
+                                            void (*release)(void *))
 {
   if (!w || !h || w > 8192 || h > 8192) {
     v->error = -EINVAL;
     return NULL;
   }
   const size_t cw = (w + 1) / 2, ch = (h + 1) / 2;
-  const size_t luma = (size_t)w * h, bytes = luma + 2 * cw * ch;
+  const size_t luma = (size_t)w * h, bytes = release ? 0 : luma + 2 * cw * ch;
   struct luna_video_frame *f = v->spare;
   if (f) v->spare = f->next;
   else f = calloc(1, sizeof *f);
@@ -404,21 +425,42 @@ static struct luna_picture *video_queue(struct luna_video *v, unsigned w, unsign
     f->data = malloc(bytes);
     f->capacity = f->data ? bytes : 0;
   }
-  if (!f || !f->data) {
+  if (!f || f->capacity < bytes) {
     free(f);
     v->error = -ENOMEM;
     return NULL;
   }
   f->next = NULL;
+  f->release = release;
   f->picture = (struct luna_picture){
-    .planes = {f->data, f->data + luma, f->data + luma + cw * ch},
     .stride = {(int)w, (int)cw, (int)cw}, .width = (int)w, .height = (int)h,
     .matrix = 2, .range = 1, .pts_us = pts_us
   };
+  if (!release) {
+    f->picture.planes[0] = f->data;
+    f->picture.planes[1] = f->data + luma;
+    f->picture.planes[2] = f->data + luma + cw * ch;
+  }
   if (v->tail) v->tail->next = f;
   else v->head = f;
   v->tail = f;
-  return &f->picture;
+  return f;
+}
+
+static void video_recycle(struct luna_video *v, struct luna_video_frame *f)
+{
+  while (f) {
+    struct luna_video_frame *next = f->next;
+    if (f->release)
+      for (int i = 0; i < 3; ++i) {
+        if (f->held[i]) f->release(f->held[i]);
+        f->held[i] = NULL;
+      }
+    f->release = NULL;
+    f->next = v->spare;
+    v->spare = f;
+    f = next;
+  }
 }
 
 static void plane_copy8(uint8_t *restrict out, size_t out_stride, const uint8_t *restrict in,
@@ -431,15 +473,16 @@ static void plane_copy8(uint8_t *restrict out, size_t out_stride, const uint8_t 
 static void avc_picture(void *opaque, const cats_avc_frame *f)
 {
   struct luna_video *v = opaque;
-  v->avc.last_poc = f->poc;
-  v->avc.started = true;
-  struct luna_picture *p = video_queue(v, f->width, f->height, (int64_t)f->timestamp);
-  if (!p) return;
+  struct luna_video_frame *out = video_queue(v, f->width, f->height, (int64_t)f->timestamp, cats_avc_release);
+  if (!out) return;
+  struct luna_picture *p = &out->picture;
+  out->held[0] = cats_avc_hold(f);
   p->matrix = f->matrix;
   p->range = f->full_range ? 2 : 1;
-  for (int i = 0; i < 3; ++i)
-    plane_copy8(p->planes[i], p->stride[i], f->plane[i], f->stride[i],
-                p->stride[i], i ? (f->height + 1) / 2 : f->height);
+  for (int i = 0; i < 3; ++i) {
+    p->planes[i] = (uint8_t *)f->plane[i];
+    p->stride[i] = (int)f->stride[i];
+  }
 }
 
 /* One access unit is one picture, so it is finished without waiting for the
@@ -459,43 +502,74 @@ static int avc_send(struct luna_video *v, const uint8_t *data, size_t size, int6
         if (d->pics[i].poc & 1) v->avc.poc_step = 1;
         if (d->pics[i].poc < poc) poc = d->pics[i].poc;
       }
-    if (poc == INT64_MAX || poc > (v->avc.started ? v->avc.last_poc + v->avc.poc_step : 0)) break;
+    if (poc == INT64_MAX || poc > (d->shown ? d->shown_poc + v->avc.poc_step : 0)) break;
     cats_avc__bump(d);
   }
   return rc;
 }
 
 /* ---- HEVC ---- */
+static void hevc_show(struct luna_video *v, chd_pic *best)
+{
+  if (best->failed) {
+    v->error = -EINVAL;
+    return;
+  }
+  if (best->fmt != 1) {
+    v->error = -ENOTSUP;
+    return;
+  }
+  struct luna_video_frame *f = video_queue(v, best->width, best->height, v->hevc.pts[best - v->hevc.d.dpb],
+                                           best->hbd ? NULL : chd_buf_release);
+  if (!f) return;
+  struct luna_picture *out = &f->picture;
+  if (best->has_colour) out->matrix = (int)best->matrix;
+  out->range = best->full_range ? 2 : 1;
+  for (int i = 0; i < 3; ++i) {
+    const unsigned sub = i ? 1 : 0;
+    if (!best->hbd) {
+      f->held[i] = chd_buf_hold(best->pl[i]);
+      out->planes[i] = best->pl[i] + (size_t)(best->crop_t >> sub) * best->stride[i] + (best->crop_l >> sub);
+      out->stride[i] = (int)best->stride[i];
+      continue;
+    }
+    for (size_t y = 0; y < (best->height + sub) >> sub; ++y)
+      chd_pic_row8(best, (unsigned)i, best->crop_l >> sub, (best->crop_t >> sub) + y,
+                   out->planes[i] + y * out->stride[i], out->stride[i]);
+  }
+}
+
+/* Copies out the pictures that the threads have finished, or all of them. */
+static void hevc_ready(struct luna_video *v, bool drain)
+{
+  chd_dstate *d = &v->hevc.d;
+  if (!d->mt) return;
+  cats_frame_threads *f = &d->mt->f;
+  while (f->nqueue && chd_pic_ready(d, &d->dpb[f->queue[0]], drain)) {
+    hevc_show(v, &d->dpb[f->queue[0]]);
+    cats_frames_dequeue(f);
+  }
+}
+
 static void hevc_output(struct luna_video *v, bool drain)
 {
   chd_dstate *d = &v->hevc.d;
   for (;;) {
     unsigned waiting = 0;
     chd_pic *best = NULL;
-    for (int i = 0; i < 17; ++i) {
+    for (int i = 0; i < CHD_DPB; ++i) {
       chd_pic *p = &d->dpb[i];
       if (!p->used || !p->out || p == d->cur) continue;
       ++waiting;
       if (!best || p->cvs < best->cvs || (p->cvs == best->cvs && p->poc < best->poc)) best = p;
     }
-    if (!best || (!drain && best->cvs >= d->cvs && waiting <= d->reorder)) return;
-    if (best->fmt != 1) v->error = -ENOTSUP;
-    else {
-      struct luna_picture *out = video_queue(v, best->width, best->height, v->hevc.pts[best - d->dpb]);
-      if (out) {
-        if (best->has_colour) out->matrix = (int)best->matrix;
-        out->range = best->full_range ? 2 : 1;
-        for (int i = 0; i < 3; ++i) {
-          const unsigned sub = i ? 1 : 0;
-          for (size_t y = 0; y < (best->height + sub) >> sub; ++y)
-            chd_pic_row8(best, (unsigned)i, best->crop_l >> sub, (best->crop_t >> sub) + y,
-                         out->planes[i] + y * out->stride[i], out->stride[i]);
-        }
-      }
-    }
+    if (!best || (!drain && best->cvs >= d->cvs && waiting <= d->reorder)) break;
+    if (d->mt) cats_frames_queue(&d->mt->f, (int)(best - d->dpb));
+    else hevc_show(v, best);
     best->out = 0;
     if (!best->ref) chd_pic_release(best);
   }
+  hevc_ready(v, drain);
 }
 
 static int hevc_finish(struct luna_video *v, int64_t pts_us)
@@ -537,19 +611,35 @@ static int hevc_send(struct luna_video *v, const uint8_t *data, size_t size, int
 }
 
 /* ---- VP9 ---- */
+static void vp9_release(void *held)
+{
+  cats_vp9d_frame *f = held;
+  cats_vp9d_frame_unref(&f);
+}
+
 static int vp9_send(struct luna_video *v, const uint8_t *data, size_t size, int64_t pts_us)
 {
   /* The bitstream's color_space in H.273 matrix numbers. */
   static const uint8_t matrix[8] = {2, 5, 1, 6, 7, 9, 2, 0};
   if (!size) return 0;
   const int rc = cats_vp9d_decode(v->vp9, data, size);
-  const cats_vp9d_frame *f = v->vp9->out;
+  cats_vp9d_frame *f = v->vp9->out;
   if (rc || !f) return rc;
   if (f->ssx != 1 || f->ssy != 1) return -ENOTSUP;
-  struct luna_picture *p = video_queue(v, (unsigned)f->w, (unsigned)f->h, pts_us);
-  if (!p) return 0;
+  struct luna_video_frame *out = video_queue(v, (unsigned)f->w, (unsigned)f->h, pts_us, f->hbd ? NULL : vp9_release);
+  if (!out) return 0;
+  struct luna_picture *p = &out->picture;
   p->matrix = matrix[v->vp9->color_space & 7];
   p->range = v->vp9->color_range ? 2 : 1;
+  if (!f->hbd) {
+    ++f->refs;
+    out->held[0] = f;
+    for (int i = 0; i < 3; ++i) {
+      p->planes[i] = f->p[i];
+      p->stride[i] = f->stride[i];
+    }
+    return 0;
+  }
   for (int i = 0; i < 3; ++i)
     for (size_t y = 0, rows = i ? ((size_t)f->h + 1) / 2 : (size_t)f->h; y < rows; ++y)
       cats_vp9d_row8(f, i, y, p->planes[i] + y * p->stride[i], p->stride[i]);
@@ -575,8 +665,9 @@ static void mpeg4_output(struct luna_video *v, int index, int64_t pts_us)
     pts_us = v->mpeg4.pts[0];
     memmove(v->mpeg4.pts, v->mpeg4.pts + 1, --v->mpeg4.pts_count * sizeof pts_us);
   }
-  struct luna_picture *p = video_queue(v, d->w, d->h, pts_us);
-  if (!p) return;
+  struct luna_video_frame *out = video_queue(v, d->w, d->h, pts_us, NULL);
+  if (!out) return;
+  struct luna_picture *p = &out->picture;
   for (int i = 0; i < 3; ++i)
     plane_copy8(p->planes[i], p->stride[i], d->fr[index][i], i ? d->cs : d->ys,
                 p->stride[i], i ? (d->h + 1) / 2 : d->h);
@@ -662,28 +753,23 @@ static bool luna_video_supported(const char *name)
 /* Drops every picture; the parameter sets stay. */
 static void luna_video_flush(struct luna_video *v)
 {
-  if (v->kind == LUNA_H264 && v->avc.d) {
-    (void)cats_avc_flush(v->avc.d, NULL, NULL);
-    v->avc.started = false;
-  } else if (v->kind == LUNA_HEVC) {
+  if (v->kind == LUNA_H264 && v->avc.d) (void)cats_avc_flush(v->avc.d, NULL, NULL);
+  else if (v->kind == LUNA_HEVC) {
     chd_dstate *d = &v->hevc.d;
     chd_reset_picture(d);
-    for (int i = 0; i < 17; ++i) if (d->dpb[i].used) chd_pic_release(&d->dpb[i]);
+    if (d->mt) {
+      cats_threads_wait_all(&d->mt->f.t);
+      while (d->mt->f.nqueue) cats_frames_dequeue(&d->mt->f);
+    }
+    for (int i = 0; i < CHD_DPB; ++i) if (d->dpb[i].used) chd_pic_release(&d->dpb[i]);
     d->after_eos = 1;
   } else if (v->kind == LUNA_MPEG4) {
     v->mpeg4.keyed = v->mpeg4.waiting = false;
     v->mpeg4.references = v->mpeg4.pts_count = 0;
   }
-  if (v->tail) {
-    v->tail->next = v->spare;
-    v->spare = v->head;
-    v->head = v->tail = NULL;
-  }
-  if (v->shown) {
-    v->shown->next = v->spare;
-    v->spare = v->shown;
-    v->shown = NULL;
-  }
+  video_recycle(v, v->head);
+  video_recycle(v, v->shown);
+  v->head = v->tail = v->shown = NULL;
 }
 
 static void luna_video_close(struct luna_video *v)
@@ -713,14 +799,14 @@ static struct luna_video *luna_video_open(const char *name)
   case LUNA_H264:
     v->avc.d = cats_avc_new();
     v->avc.poc_step = 2;
-    ok = v->avc.d != NULL;
+    ok = v->avc.d && !cats_avc_set_threads(v->avc.d, video_threads());
     break;
   case LUNA_HEVC:
-    ok = !chd_dec_init(&v->hevc.d);
+    ok = !chd_dec_init(&v->hevc.d) && !chd_set_threads(&v->hevc.d, video_threads());
     break;
   case LUNA_VP9:
     v->vp9 = cats_vp9d_create();
-    ok = v->vp9 != NULL;
+    ok = v->vp9 && !cats_vp9d_set_threads(v->vp9, video_threads());
     break;
   case LUNA_MPEG4:
     v->mpeg4.d = cats_m4v_new(NULL, 0);
@@ -746,17 +832,37 @@ static int luna_video_send(struct luna_video *v, const uint8_t *data, size_t siz
   return rc ? rc : v->error;
 }
 
-static bool luna_video_receive(struct luna_video *v, struct luna_picture *picture)
+/* Whether a picture that is due is still with the threads; waits until it is finished. */
+static bool video_wait_due(struct luna_video *v)
 {
-  if (v->shown) {
-    v->shown->next = v->spare;
-    v->spare = v->shown;
-    v->shown = NULL;
+  if (v->kind == LUNA_H264 && v->avc.d->mt) {
+    cats_avc *d = v->avc.d;
+    if (!d->mt->f.nqueue) return false;
+    cats_progress_wait(&d->mt->f.t, &d->pics[d->mt->f.queue[0]].lines, INT_MAX);
+    return true;
+  }
+  if (v->kind == LUNA_HEVC && v->hevc.d.mt) {
+    chd_dstate *d = &v->hevc.d;
+    return d->mt->f.nqueue && chd_pic_ready(d, &d->dpb[d->mt->f.queue[0]], 1);
+  }
+  return false;
+}
+
+static bool luna_video_receive(struct luna_video *v, struct luna_picture *picture, bool wait)
+{
+  video_recycle(v, v->shown);
+  v->shown = NULL;
+  while (!v->head) {
+    const bool more = wait && video_wait_due(v);
+    if (v->kind == LUNA_H264 && v->avc.d->mt) cats_avc__drain(v->avc.d, 0);
+    else if (v->kind == LUNA_HEVC) hevc_ready(v, false);
+    if (!more) break;
   }
   struct luna_video_frame *f = v->head;
   if (!f) return false;
   v->head = f->next;
   if (!v->head) v->tail = NULL;
+  f->next = NULL;
   v->shown = f;
   *picture = f->picture;
   return true;
@@ -859,7 +965,12 @@ static int cats_send(void *decoder, uint8_t *data, int size, int64_t pts_us)
 
 static int cats_receive(void *decoder, struct luna_picture *picture)
 {
-  return luna_video_receive(decoder, picture);
+  return luna_video_receive(decoder, picture, false);
+}
+
+int luna_video_wait_v1(void *decoder, struct luna_picture *picture)
+{
+  return luna_video_receive(decoder, picture, true);
 }
 
 const struct luna_video_api luna_video_v1 = {

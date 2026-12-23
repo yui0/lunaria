@@ -10,7 +10,6 @@
 #include "dynarmic/backend/arm64/abi.h"
 #include "dynarmic/backend/arm64/emit_arm64.h"
 #include "dynarmic/backend/arm64/emit_context.h"
-#include "dynarmic/backend/arm64/fpsr_manager.h"
 #include "dynarmic/backend/arm64/reg_alloc.h"
 #include "dynarmic/common/always_false.h"
 #include "dynarmic/ir/basic_block.h"
@@ -51,7 +50,6 @@ static void EmitTwoOpArranged(oaknut::CodeGenerator& code, EmitContext& ctx, IR:
 template<size_t size, typename EmitFn>
 static void EmitTwoOpArrangedSaturated(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst, EmitFn emit) {
     EmitTwoOpArranged<size>(code, ctx, inst, [&](auto Vresult, auto Voperand) {
-        ctx.fpsr.Load();
         emit(Vresult, Voperand);
     });
 }
@@ -89,7 +87,6 @@ static void EmitTwoOpArrangedNarrow(oaknut::CodeGenerator& code, EmitContext& ct
 template<size_t size, typename EmitFn>
 static void EmitTwoOpArrangedSaturatedNarrow(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst, EmitFn emit) {
     EmitTwoOpArrangedNarrow<size>(code, ctx, inst, [&](auto Vresult, auto Voperand) {
-        ctx.fpsr.Load();
         emit(Vresult, Voperand);
     });
 }
@@ -155,7 +152,6 @@ static void EmitThreeOpArranged(oaknut::CodeGenerator& code, EmitContext& ctx, I
 template<size_t size, typename EmitFn>
 static void EmitThreeOpArrangedSaturated(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst, EmitFn emit) {
     EmitThreeOpArranged<size>(code, ctx, inst, [&](auto Vresult, auto Va, auto Vb) {
-        ctx.fpsr.Load();
         emit(Vresult, Va, Vb);
     });
 }
@@ -180,7 +176,6 @@ static void EmitThreeOpArrangedWiden(oaknut::CodeGenerator& code, EmitContext& c
 template<size_t size, typename EmitFn>
 static void EmitThreeOpArrangedSaturatedWiden(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst, EmitFn emit) {
     EmitThreeOpArrangedWiden<size>(code, ctx, inst, [&](auto Vresult, auto Va, auto Vb) {
-        ctx.fpsr.Load();
         emit(Vresult, Va, Vb);
     });
 }
@@ -206,7 +201,6 @@ static void EmitSaturatedAccumulate(oaknut::CodeGenerator&, EmitContext& ctx, IR
     auto Qaccumulator = ctx.reg_alloc.ReadWriteQ(args[1], inst);  // NB: Swapped
     auto Qoperand = ctx.reg_alloc.ReadQ(args[0]);                 // NB: Swapped
     RegAlloc::Realize(Qaccumulator, Qoperand);
-    ctx.fpsr.Load();
 
     if constexpr (size == 8) {
         emit(Qaccumulator->B16(), Qoperand->B16());
@@ -245,7 +239,6 @@ static void EmitImmShift(oaknut::CodeGenerator&, EmitContext& ctx, IR::Inst* ins
 template<size_t size, typename EmitFn>
 static void EmitImmShiftSaturated(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst, EmitFn emit) {
     EmitImmShift<size>(code, ctx, inst, [&](auto Vresult, auto Voperand, u8 shift_amount) {
-        ctx.fpsr.Load();
         emit(Vresult, Voperand, shift_amount);
     });
 }
@@ -271,10 +264,22 @@ static void EmitReduce(oaknut::CodeGenerator&, EmitContext& ctx, IR::Inst* inst,
 }
 
 template<size_t size, typename EmitFn>
-static void EmitGetElement(oaknut::CodeGenerator&, EmitContext& ctx, IR::Inst* inst, EmitFn emit) {
+static void EmitGetElement(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst, EmitFn emit) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     ASSERT(args[1].IsImmediate());
     const u8 index = args[1].GetImmediateU8();
+
+    if constexpr (size >= 32) {
+        if (index == 0) {
+            // A scalar already, and its user is most often floating point again: leave it in a
+            // vector register.  A general-purpose user moves it as UMOV would have.
+            auto Vresult = ctx.reg_alloc.WriteVec<size>(inst);
+            auto Vvalue = ctx.reg_alloc.ReadVec<size>(args[0]);
+            RegAlloc::Realize(Vresult, Vvalue);
+            code.FMOV(Vresult, Vvalue);
+            return;
+        }
+    }
 
     auto Rresult = ctx.reg_alloc.WriteReg<std::max<size_t>(32, size)>(inst);
     auto Qvalue = ctx.reg_alloc.ReadQ(args[0]);
@@ -306,16 +311,28 @@ void EmitIR<IR::Opcode::VectorGetElement64>(oaknut::CodeGenerator& code, EmitCon
 }
 
 template<size_t size, typename EmitFn>
-static void EmitSetElement(oaknut::CodeGenerator&, EmitContext& ctx, IR::Inst* inst, EmitFn emit) {
+static void EmitSetElement(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst, EmitFn emit) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     ASSERT(args[1].IsImmediate());
     const u8 index = args[1].GetImmediateU8();
 
+    if constexpr (size >= 32) {
+        if (args[2].IsInFpr()) {
+            auto Qvector = ctx.reg_alloc.ReadWriteQ(args[0], inst);
+            auto Qvalue = ctx.reg_alloc.ReadQ(args[2]);
+            RegAlloc::Realize(Qvector, Qvalue);
+            if constexpr (size == 32) {
+                code.MOV(Qvector->Selem()[index], Qvalue->Selem()[0]);
+            } else {
+                code.MOV(Qvector->Delem()[index], Qvalue->Delem()[0]);
+            }
+            return;
+        }
+    }
+
     auto Qvector = ctx.reg_alloc.ReadWriteQ(args[0], inst);
     auto Rvalue = ctx.reg_alloc.ReadReg<std::max<size_t>(32, size)>(args[2]);
     RegAlloc::Realize(Qvector, Rvalue);
-
-    // TODO: fpr source
 
     emit(Qvector, Rvalue, index);
 }

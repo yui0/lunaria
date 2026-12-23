@@ -1641,6 +1641,17 @@ dvm-tid-exhaustion-test: lunaria $(BUILD_DIR)/dvm_tid_exhaustion_pkg/classes.dex
 	done
 $(eval $(call GUEST_ABI_TEST,tls_key,test/tls_key_test.c,$(ABI32_CC)))
 
+$(eval $(call GUEST_ABI_TEST,gl_draw_path,test/gl_draw_path_test.c,$(ABI32_CC)))
+
+# Many small draws with their state changes and uploads: what they draw, and ns per
+# draw.  The second run is the general path, for comparison.
+.PHONY: gl-draw-path-test
+gl-draw-path-test: lunaria $(BUILD_DIR)/gl_draw_path32.so $(BUILD_DIR)/gl_draw_path64.so
+	@set -e; for fast in 1 0; do echo "LUNARIA_GL_FAST=$$fast"; \
+	    LUNARIA_GL_FAST=$$fast python3 test/run_guest_results.py $(BUILD_DIR)/gl_draw_path32.so $(BUILD_DIR)/gl_draw_path64.so; \
+	    grep -h "ns/draw" $(BUILD_DIR)/gl_draw_path32.out $(BUILD_DIR)/gl_draw_path64.out; \
+	done
+
 $(eval $(call GUEST_ABI_TEST,svc_cost,test/svc_cost_test.c,$(ABI32_CC)))
 
 # Prints ns per libc call and per plain loop iteration: the cost of leaving the JIT.
@@ -2534,6 +2545,13 @@ $(BUILD_DIR)/test_trace_exit: test/trace_exit_test.cpp $(DYNARMIC_LIB) | $(BUILD
 trace-exit-test: $(BUILD_DIR)/test_trace_exit
 	$(BUILD_DIR)/test_trace_exit
 
+$(BUILD_DIR)/test_fastmem_fault: test/fastmem_fault_test.cpp $(DYNARMIC_LIB) | $(BUILD_DIR)
+	$(CXX) -std=c++20 -O2 -g $(DYNARMIC_INCS) $< \
+	    $(DYNARMIC_LIBS) -lpthread -o $@
+.PHONY: fastmem-fault-test
+fastmem-fault-test: $(BUILD_DIR)/test_fastmem_fault
+	$(BUILD_DIR)/test_fastmem_fault
+
 $(BUILD_DIR)/ndk_media_format64.so: test/ndk_media_format_test.c src/luna_media_codec.h | $(BUILD_DIR)
 	clang -target aarch64-linux-gnu -fPIC -shared -nostdlib -nostdlibinc -ffreestanding -O1 -fuse-ld=lld -Isrc \
 	    -Wl,--unresolved-symbols=ignore-all -std=c11 -Wall -Wextra -Werror $< -o $@
@@ -2588,6 +2606,9 @@ os-event-test: test/test_os_event
 # binary.  This has to sit below the DYNARMIC_LIBS definition — make expands
 # prerequisites as it reads the rule.
 $(LUNARIA_BIN): $(DYNARMIC_LIBS)
+# The same for the object that includes dynarmic's headers: the prerequisite on
+# its own rule is read before DYNARMIC_LIB is defined, and expands to nothing.
+$(BUILD_DIR)/arm_exec.o: $(DYNARMIC_LIB)
 
 dynarmic-build: $(DYNARMIC_LIB)
 
@@ -3888,17 +3909,17 @@ endif
 # built from src/thirdparty alone: no FFmpeg and no download. Like any decoder
 # we compile ourselves, they carry no H.264/HEVC patent licence.
 CATS_DECODER ?= runtime/liblunaria_cats.$(if $(filter Darwin,$(LUNA_OS_NAME)),dylib,$(if $(filter MINGW% MSYS% CYGWIN%,$(LUNA_OS_NAME)),dll,so))
-CATS_DECODER_HDR = $(addprefix src/thirdparty/cats_,$(addsuffix .h,avc h264 ts mkv simd128 hevc mpeg4v vpx aac mdct))
+CATS_DECODER_HDR = $(addprefix src/thirdparty/cats_,$(addsuffix .h,thread avc h264 ts mkv simd128 hevc mpeg4v vpx aac mdct))
 .PHONY: cats-decoder cats-decoder-test
 cats-decoder: $(CATS_DECODER)
 
 $(CATS_DECODER): src/luna_media_codec.h $(CATS_DECODER_HDR)
 	@mkdir -p $(@D)
-	$(CC) -std=c11 -O3 -fPIC -shared -D_GNU_SOURCE -DLUNA_CATS_IMPLEMENTATION -x c $< -x none -lm -o $@.tmp
+	$(CC) -std=c11 -O3 -fPIC -shared -pthread -D_GNU_SOURCE -DLUNA_CATS_IMPLEMENTATION -x c $< -x none -lm -o $@.tmp
 	mv -f $@.tmp $@
 
 cats-decoder-test: $(BUILD_DIR)/media_image_queue_test $(CATS_DECODER)
-	LUNARIA_MEDIA_DECODER=cats LD_LIBRARY_PATH="$(abspath $(dir $(CATS_DECODER)))$${LD_LIBRARY_PATH:+:$$LD_LIBRARY_PATH}" $(BUILD_DIR)/media_image_queue_test --hevc
+	LUNARIA_MEDIA_THREADS=$${LUNARIA_MEDIA_THREADS:-4} LUNARIA_MEDIA_DECODER=cats LD_LIBRARY_PATH="$(abspath $(dir $(CATS_DECODER)))$${LD_LIBRARY_PATH:+:$$LD_LIBRARY_PATH}" $(BUILD_DIR)/media_image_queue_test --hevc
 
 OPENH264_DOWNLOAD_SO = $(OPENH264_SO)
 ifeq ($(OPENH264_SO),runtime/libopenh264.so)

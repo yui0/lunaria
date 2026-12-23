@@ -5,7 +5,13 @@ add_library(dynarmic
     backend/block_range_index.c
     backend/block_range_index.h
     backend/block_range_information.h
+    backend/a32_jit_methods.inc
+    backend/a64_jit_methods.inc
+    backend/compile_stats.cpp
+    backend/compile_stats.h
     backend/exception_handler.h
+    backend/jit_control.h
+    backend/standard_fpcr.h
     common/always_false.h
     common/cast_util.h
     common/crypto/aes.cpp
@@ -92,6 +98,7 @@ add_library(dynarmic
     ir/opt/ir_matcher.h
     ir/opt/naming_pass.cpp
     ir/opt/passes.h
+    ir/opt/pipelines.h
     ir/opt/polyfill_pass.cpp
     ir/opt/verification_pass.cpp
     ir/terminal.h
@@ -348,6 +355,7 @@ if ("arm64" IN_LIST ARCHITECTURE)
         backend/arm64/a64_jitstate.h
         backend/arm64/abi.cpp
         backend/arm64/abi.h
+        backend/arm64/call_trampolines.h
         backend/arm64/address_space.cpp
         backend/arm64/address_space.h
         backend/arm64/devirtualize.h

@@ -199,6 +199,16 @@ void EmitIR<IR::Opcode::TestBit>(oaknut::CodeGenerator& code, EmitContext& ctx, 
     code.UBFX(Xresult, Xoperand, args[1].GetImmediateU8(), 1);
 }
 
+static void LoadGuestFlags(oaknut::CodeGenerator& code, EmitContext& ctx) {
+    if (ctx.reg_alloc.GuestFlagsLive()) {
+        return;
+    }
+    ctx.reg_alloc.SpillFlags();
+    code.LDR(Wscratch0, Xstate, ctx.conf.state_nzcv_offset);
+    code.MSR(oaknut::SystemReg::NZCV, Xscratch0);
+    ctx.reg_alloc.GuestFlagsLoaded();
+}
+
 template<>
 void EmitIR<IR::Opcode::ConditionalSelect32>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
@@ -207,12 +217,9 @@ void EmitIR<IR::Opcode::ConditionalSelect32>(oaknut::CodeGenerator& code, EmitCo
     auto Wthen = ctx.reg_alloc.ReadW(args[1]);
     auto Welse = ctx.reg_alloc.ReadW(args[2]);
     RegAlloc::Realize(Wresult, Wthen, Welse);
-    ctx.reg_alloc.SpillFlags();
-
     // TODO: FSEL for fprs
 
-    code.LDR(Wscratch0, Xstate, ctx.conf.state_nzcv_offset);
-    code.MSR(oaknut::SystemReg::NZCV, Xscratch0);
+    LoadGuestFlags(code, ctx);
     code.CSEL(Wresult, Wthen, Welse, static_cast<oaknut::Cond>(cond));
 }
 
@@ -224,12 +231,9 @@ void EmitIR<IR::Opcode::ConditionalSelect64>(oaknut::CodeGenerator& code, EmitCo
     auto Xthen = ctx.reg_alloc.ReadX(args[1]);
     auto Xelse = ctx.reg_alloc.ReadX(args[2]);
     RegAlloc::Realize(Xresult, Xthen, Xelse);
-    ctx.reg_alloc.SpillFlags();
-
     // TODO: FSEL for fprs
 
-    code.LDR(Wscratch0, Xstate, ctx.conf.state_nzcv_offset);
-    code.MSR(oaknut::SystemReg::NZCV, Xscratch0);
+    LoadGuestFlags(code, ctx);
     code.CSEL(Xresult, Xthen, Xelse, static_cast<oaknut::Cond>(cond));
 }
 
@@ -1356,6 +1360,13 @@ void EmitIR<IR::Opcode::ZeroExtendWordToLong>(oaknut::CodeGenerator&, EmitContex
 template<>
 void EmitIR<IR::Opcode::ZeroExtendLongToQuad>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    if (args[0].IsInFpr()) {
+        auto Dvalue = ctx.reg_alloc.ReadD(args[0]);
+        auto Dresult = ctx.reg_alloc.WriteD(inst);
+        RegAlloc::Realize(Dvalue, Dresult);
+        code.FMOV(Dresult, Dvalue);
+        return;
+    }
     auto Xvalue = ctx.reg_alloc.ReadX(args[0]);
     auto Qresult = ctx.reg_alloc.WriteQ(inst);
     RegAlloc::Realize(Xvalue, Qresult);

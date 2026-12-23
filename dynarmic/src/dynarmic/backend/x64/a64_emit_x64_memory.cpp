@@ -504,11 +504,51 @@ void A64EmitX64::EmitA64ExitIfCond(A64EmitContext& ctx, IR::Inst* inst) {
     const IR::LocationDescriptor target{args[1].GetImmediateU64()};
     const u32 cycles = args[2].GetImmediateU32();
 
-    const bool host_flags_live = nzcv_flags_end == code.getCurr();
-    if (!host_flags_live)
+    if (!GuestFlagsLive())
         ctx.reg_alloc.ScratchGpr(HostLoc::RAX);   // EmitCond reads stored NZCV through it
-    const auto stub = std::make_shared<Xbyak::Label>(EmitCond(cond, true, host_flags_live));
+    const auto stub = std::make_shared<Xbyak::Label>(EmitCond(cond, true));
     EmitSideExitStub(ctx, stub, target, cycles);
+}
+
+/* The exit is the only reader of these flags, so the stub is where they are
+ * stored: the path that stays in the trace is a comparison and a jump. */
+void A64EmitX64::EmitA64ExitIfCondNZCV(A64EmitContext& ctx, IR::Inst* inst) {
+    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    IR::Cond cond = args[1].GetImmediateCond();
+    const IR::LocationDescriptor target{args[2].GetImmediateU64()};
+    const u32 cycles = args[3].GetImmediateU32();
+
+    if (args[0].IsImmediate() || inst->GetArg(0).GetInst() != ctx.exit_nzcv) {
+        // The comparison was folded or emitted some other way: a register has the value.
+        ctx.reg_alloc.ScratchGpr(HostLoc::RAX);
+        const Xbyak::Reg32 nzcv = ctx.reg_alloc.UseGpr(args[0]).cvt32();
+        ForgetGuestNZCV();
+        nzcv_in_reg = nzcv.getIdx();
+        const auto stub = std::make_shared<Xbyak::Label>(EmitCond(cond, true));
+        EmitSideExitStub(ctx, stub, target, cycles);
+        exit_stores->push_back({static_cast<u32>(offsetof(A64JitState, cpsr_nzcv)), true, false, HostLocRegIdx(nzcv.getIdx()), 0});
+        return;
+    }
+
+    bool borrow = ctx.exit_nzcv_borrow;
+    if (cond == IR::Cond::HI || cond == IR::Cond::LS) {
+        if (!borrow) code.cmc();
+        borrow = true;
+    } else if (borrow && cond == IR::Cond::CS) {
+        cond = IR::Cond::CC;
+    } else if (borrow && cond == IR::Cond::CC) {
+        cond = IR::Cond::CS;
+    }
+    const SharedLabel stub = GenSharedLabel();
+    EmitCondJump(cond, *stub, true);
+    EmitSideExitStub(ctx, stub, target, cycles, [this, borrow] {
+        // The exit stores before this are moves, which leave the flags alone.
+        code.mov(eax, 0);
+        if (borrow) code.cmc();
+        code.lahf();
+        code.seto(al);
+        code.mov(dword[r15 + offsetof(A64JitState, cpsr_nzcv)], eax);
+    });
 }
 
 void A64EmitX64::EmitA64ExitIfBit(A64EmitContext& ctx, IR::Inst* inst) {
@@ -533,11 +573,12 @@ void A64EmitX64::EmitA64ExitIfBit(A64EmitContext& ctx, IR::Inst* inst) {
     EmitSideExitStub(ctx, stub, target, cycles);
 }
 
-void A64EmitX64::EmitSideExitStub(A64EmitContext& ctx, SharedLabel stub, IR::LocationDescriptor target, u32 cycles) {
+void A64EmitX64::EmitSideExitStub(A64EmitContext& ctx, SharedLabel stub, IR::LocationDescriptor target, u32 cycles, std::function<void()> store_flags) {
     exit_stores = std::make_shared<ExitStores>();
-    link_stubs.emplace_back([this, &reg_alloc = ctx.reg_alloc, stub, stores = exit_stores, target, cycles] {
+    link_stubs.emplace_back([this, &reg_alloc = ctx.reg_alloc, stub, stores = exit_stores, target, cycles, store_flags = std::move(store_flags)] {
         code.L(*stub);
         EmitExitStores(reg_alloc, *stores);
+        if (store_flags) store_flags();
         if (conf.enable_cycle_counting) {
             EmitAddCycles(cycles);
         }

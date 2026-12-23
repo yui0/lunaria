@@ -574,26 +574,15 @@ static int use_pbuffer;          /* LUNARIA_PBUFFER: no GLFW, stream via qfkey *
 static int fb_w, fb_h;           /* framebuffer size (window or pbuffer) */
 static uint64_t last_frame;
 
-static void pointer_position(GLFWwindow *w, double *x, double *y)
-{
-  int ww,wh,fw,fh;
-  glfwGetWindowSize(w,&ww,&wh);
-  glfwGetFramebufferSize(w,&fw,&fh);
-  if (ww>0 && wh>0) {
-    *x *= (double)fw/ww;
-    *y *= (double)fh/wh;
-  }
-}
 static void cursor(GLFWwindow *w, double x, double y)
 {
-  pointer_position(w,&x,&y);
+  (void)w;
   luna_mouse_move(x, y);
 }
 static void mouse(GLFWwindow *w, int button, int action, int mods)
 {
   double x,y;
   glfwGetCursorPos(w,&x,&y);
-  pointer_position(w,&x,&y);
   luna_mouse_button(button, action, mods, x,y);
 }
 static int pick_select_for = -1;
@@ -742,7 +731,7 @@ static void frame(int force)
   }
   int w = fb_w, h = fb_h;
   if (!use_pbuffer && window)
-    glfwGetFramebufferSize(window, &w, &h);
+    glfwGetWindowSize(window, &w, &h);
   if (w > 0 && h > 0) {
     /* Only when the size changed: a resize re-lays the page out, and a
      * page that is laid out again starts its keyframes over -- the snow
@@ -872,6 +861,11 @@ static int launcher_window_open(int width, int height)
   } else {
     if (!glfwInit()) return 0;
     glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
+    /* One window unit is one surface pixel, on every platform.  The guest is told
+     * one panel size at one density; on a HiDPI display the system scales up. */
+#ifdef GLFW_SCALE_FRAMEBUFFER   /* GLFW 3.4 */
+    glfwWindowHint(GLFW_SCALE_FRAMEBUFFER, GLFW_FALSE);
+#endif
     window = glfwCreateWindow(width, height, "Lunaria — Preparing application", NULL, NULL);
     if (!window) return 0;
     display = eglGetDisplay((EGLNativeDisplayType)luna_os_native_display());

@@ -75,10 +75,8 @@ A64EmitX64::A64EmitX64(BlockOfCode& code, A64::UserConfig conf, A64::Jit* jit_in
 
 A64EmitX64::~A64EmitX64() = default;
 
-A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
-    nzcv_store_end = nullptr;
-    nzcv_flags_end = nullptr;
-    nzcv_in_reg = -1;
+CodePtr A64EmitX64::Emit(IR::Block& block) {
+    ForgetGuestNZCV();
     dispatch_pc = nullptr;
     fused_exit_bit = nullptr;
     if (conf.very_verbose_debugging_output) {
@@ -129,6 +127,7 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
 
     for (auto iter = block.begin(); iter != block.end(); ++iter) {
         IR::Inst* inst = &*iter;
+        const bool keep_flags = BeforeInst(ctx, *inst);
 
         // Call the relevant Emit* member function.
         switch (inst->GetOpcode()) {
@@ -152,6 +151,7 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
         }
 
         ctx.reg_alloc.EndOfAllocScope();
+        AfterInst(ctx, keep_flags);
 
         if (conf.very_verbose_debugging_output) {
             EmitVerboseDebuggingOutput(reg_alloc);
@@ -164,7 +164,7 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
     // instruction stored it from a register, the value is still there.
     nzcv_in_reg = (nzcv_store_end == code.getCurr()) ? nzcv_store_reg : -1;
     if (conf.enable_cycle_counting) {
-        EmitAddCycles(block.CycleCount());   // touches flags and r12 only
+        EmitAddCycles(block.CycleCount());   // touches r12 only
     }
     EmitX64::EmitTerminal(terminal, ctx.Location().SetSingleStepping(false), ctx.IsSingleStep());
     code.int3();
@@ -179,8 +179,6 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
     link_stubs.clear();
     code.int3();
 
-    const size_t size = static_cast<size_t>(code.getCurr() - entrypoint);
-
     const A64::LocationDescriptor descriptor{block.Location()};
     const A64::LocationDescriptor end_location{block.EndLocation()};
 
@@ -194,7 +192,7 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
         }
     }
 
-    return RegisterBlock(descriptor, entrypoint, size);
+    return RegisterBlock(descriptor, entrypoint);
 }
 
 void A64EmitX64::ClearCache() {
@@ -215,7 +213,7 @@ void A64EmitX64::InvalidateCacheRanges(const boost::icl::interval_set<u64>& rang
             // A translation already invalidated in this segment may have
             // been emitted again in another segment with different ranges.
             if (block && (code_segment.used == 1 ||
-                          (static_cast<const u8*>(block->entrypoint) - first) / code_segment.size == index)) {
+                          (static_cast<const u8*>(block) - first) / code_segment.size == index)) {
                 locations.insert(location);
             }
         }
@@ -247,20 +245,17 @@ void A64EmitX64::RetireCodeRange(CodePtr first, CodePtr end) {
     };
 
     // Remove links written inside retired code before unlinking live callers.
-    patch_table.EraseRange(CodeOffset(first), CodeOffset(end));
+    block_table.EraseRange(CodeOffset(first), CodeOffset(end));
 
     tsl::robin_set<IR::LocationDescriptor> retired;
-    for (const auto& [location, block] : block_descriptors) {
-        if (contains(block.entrypoint)) retired.insert(location);
-    }
+    block_table.ForEachEntry([&](const IR::LocationDescriptor& location, u32 entry) {
+        if (contains(code.getCode() + entry)) retired.insert(location);
+    });
     InvalidateBasicBlocks(retired);
 
-    for (auto it = fastmem_patch_info.begin(); it != fastmem_patch_info.end();) {
-        if (CodeOffset(first) <= it.key() && it.key() < CodeOffset(end)) {
-            it = fastmem_patch_info.erase(it);
-        } else {
-            ++it;
-        }
+    // The segment being reused is the oldest, and so are its patches.
+    while (!fastmem_patch_info.empty() && contains(code.getCode() + fastmem_patch_info.front().fault)) {
+        fastmem_patch_info.pop_front();
     }
 }
 
@@ -481,16 +476,7 @@ void A64EmitX64::EmitA64SetNZCVRaw(A64EmitContext& ctx, IR::Inst* inst) {
 }
 
 void A64EmitX64::EmitA64SetNZCV(A64EmitContext& ctx, IR::Inst* inst) {
-    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
-    const Xbyak::Reg32 to_store = ctx.reg_alloc.UseScratchGpr(args[0]).cvt32();
-    const auto value = inst->GetArg(0);
-    // LAHF, SETO and the store itself leave the arithmetic flags intact.
-    const bool host_flags_live = code.getCurr() == ctx.arithmetic_nzcv_end &&
-                                 !value.IsImmediate() && value.GetInst() == ctx.arithmetic_nzcv;
-    code.mov(dword[r15 + offsetof(A64JitState, cpsr_nzcv)], to_store);
-    nzcv_store_end = code.getCurr();
-    nzcv_flags_end = host_flags_live ? nzcv_store_end : nullptr;
-    nzcv_store_reg = to_store.getIdx();
+    EmitSetGuestNZCV(ctx, inst);
 }
 
 void A64EmitX64::EmitA64GetW(A64EmitContext& ctx, IR::Inst* inst) {
@@ -562,14 +548,12 @@ void A64EmitX64::EmitA64GetFPSR(A64EmitContext& ctx, IR::Inst* inst) {
 template<typename Value>
 void A64EmitX64::EmitStateStore(const Xbyak::Address& addr, const Value& value) {
     const bool reg_live = nzcv_store_end == code.getCurr();
-    const bool flags_live = nzcv_flags_end == code.getCurr();
     if constexpr (std::is_same_v<Value, Xbyak::Xmm>) {
         code.movq(addr, value);
     } else {
         code.mov(addr, value);
     }
     if (reg_live) nzcv_store_end = code.getCurr();
-    if (flags_live) nzcv_flags_end = code.getCurr();
 }
 
 void A64EmitX64::EmitA64SetW(A64EmitContext& ctx, IR::Inst* inst) {
@@ -583,9 +567,7 @@ void A64EmitX64::EmitA64SetW(A64EmitContext& ctx, IR::Inst* inst) {
     } else {
         // TODO: xmm variant
         const Xbyak::Reg64 to_store = ctx.reg_alloc.UseScratchGpr(args[1]);
-        const bool host_flags_live = nzcv_flags_end == code.getCurr();
         code.mov(to_store.cvt32(), to_store.cvt32());
-        if (host_flags_live) nzcv_flags_end = code.getCurr();
         EmitStateStore(addr, to_store);
     }
 }
@@ -869,12 +851,12 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::LinkBlock terminal, IR::LocationDesc
          * dispatcher.  Linking rewrites only the jg; when it is unlinked the
          * jg goes to the stub too, the address of which Patch reads back out
          * of the jmp (see EmitPatchJg). */
-        code.cmp(r12, 0);
+        EmitTestCyclesLeft();
 
         const SharedLabel stub = GenSharedLabel();
-        AddPatchSite(terminal.next, PatchTable::Jg);
+        AddPatchSite(terminal.next, BlockTable::Jg);
         if (const auto next_bb = GetBasicBlock(terminal.next)) {
-            EmitJgRel32(next_bb->entrypoint);
+            EmitJgRel32(next_bb);
         } else {
             code.jg(*stub, code.T_NEAR);
         }
@@ -890,9 +872,9 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::LinkBlock terminal, IR::LocationDesc
     } else {
         code.cmp(dword[r15 + offsetof(A64JitState, halt_reason)], 0);
 
-        AddPatchSite(terminal.next, PatchTable::Jz);
+        AddPatchSite(terminal.next, BlockTable::Jz);
         if (const auto next_bb = GetBasicBlock(terminal.next)) {
-            EmitPatchJz(terminal.next, next_bb->entrypoint);
+            EmitPatchJz(terminal.next, next_bb);
         } else {
             EmitPatchJz(terminal.next);
         }

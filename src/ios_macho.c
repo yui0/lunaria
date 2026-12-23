@@ -2708,17 +2708,6 @@ static int64_t ios_net_select(uint32_t nfds, uint64_t read_at, uint64_t write_at
 }
 
 /* ---- mDNSResponder: the client protocol of libsystem_dnssd, answered with the host's resolver ---- */
-static int ios_read_full(int fd, void *buf, size_t n)
-{
-    uint8_t *p = buf;
-    while (n) {
-        ssize_t r = read(fd, p, n);
-        if (r <= 0) { if (r < 0 && errno == EINTR) continue; return -1; }
-        p += r; n -= (size_t)r;
-    }
-    return 0;
-}
-
 /* Read exactly n bytes, keeping the descriptor sent with any of them (the client passes the one it wants its
  * error code on with the last byte of a request). */
 static int ios_read_full_rights(int fd, void *buf, size_t n, int *rights_fd)
@@ -6058,7 +6047,6 @@ static uint8_t *ios_convert_member(uint8_t *file, size_t *size)
     size_t at = (n+delta+7) & ~(size_t)7, rebase_at = at, bind_at = (at+rebase.n+7) & ~(size_t)7;
     size_t trie_at = (bind_at+bind.n+7) & ~(size_t)7;     /* dyld expects rebase, bind, weak, lazy, export in order */
     size_t total = trie_at+trie_len;
-    size_t link_vsize = (total-(linkedit_off+delta)+16383) & ~(size_t)16383;
     uint64_t list_vm = linkedit_vm;
     uint8_t *grown = realloc(file, total);
     if (!grown) goto fail_lists;

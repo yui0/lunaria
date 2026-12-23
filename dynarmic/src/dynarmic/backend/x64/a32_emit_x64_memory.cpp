@@ -255,6 +255,9 @@ void A32EmitX64::EmitCheckMemoryAbort(A32EmitContext& ctx, IR::Inst* inst, Xbyak
     }
     EmitSetUpperLocationDescriptor(current_location, ctx.Location());
     code.mov(dword[r15 + offsetof(A32JitState, Reg) + sizeof(u32) * 15], current_location.PC());
+    if (ctx.standard_fpcr_live) {
+        code.LeaveStandardASIMD();  // on this way out only
+    }
     code.ForceReturnFromRunCode();
     code.L(skip);
 }

@@ -5,6 +5,7 @@
 
 #include "dynarmic/backend/x64/emit_x64.h"
 
+#include <algorithm>
 #include <iterator>
 
 #include <fmt/format.h>
@@ -15,6 +16,7 @@
 #include <mcl/stdint.hpp>
 #include <tsl/robin_set.h>
 
+#include "dynarmic/backend/standard_fpcr.h"
 #include "dynarmic/backend/x64/block_of_code.h"
 #include "dynarmic/backend/x64/nzcv_util.h"
 #include "dynarmic/backend/x64/perf_map.h"
@@ -45,18 +47,14 @@ void EmitContext::EraseInstruction(IR::Inst* inst) {
 
 EmitX64::EmitX64(BlockOfCode& code)
         : code(code) {
-    fastmem_patch_info.max_load_factor(0.75f);
     exception_handler.Register(code);
 }
 
 EmitX64::~EmitX64() = default;
 
-std::optional<EmitX64::BlockDescriptor> EmitX64::GetBasicBlock(IR::LocationDescriptor descriptor) const {
-    const auto iter = block_descriptors.find(descriptor);
-    if (iter == block_descriptors.end()) {
-        return std::nullopt;
-    }
-    return iter->second;
+CodePtr EmitX64::GetBasicBlock(IR::LocationDescriptor descriptor) const {
+    const u32 entry = block_table.Entry(descriptor);
+    return entry == BlockTable::not_emitted ? nullptr : code.getCode() + entry;
 }
 
 void EmitX64::EmitVoid(EmitContext&, IR::Inst*) {
@@ -87,10 +85,7 @@ void EmitX64::EmitCallHostFunction(EmitContext& ctx, IR::Inst* inst) {
 void EmitX64::PushRSBHelper(Xbyak::Reg64 loc_desc_reg, Xbyak::Reg64 index_reg, IR::LocationDescriptor target) {
     using namespace Xbyak::util;
 
-    const auto iter = block_descriptors.find(target);
-    CodePtr target_code_ptr = iter != block_descriptors.end()
-                                ? iter->second.entrypoint
-                                : nullptr;
+    const CodePtr target_code_ptr = GetBasicBlock(target);
 
     if (!code.HasRegisterRSB()) {
         code.mov(index_reg.cvt32(), dword[r15 + code.GetJitStateInfo().offsetof_rsb_ptr]);
@@ -98,7 +93,7 @@ void EmitX64::PushRSBHelper(Xbyak::Reg64 loc_desc_reg, Xbyak::Reg64 index_reg, I
 
     code.mov(loc_desc_reg, target.Value());
 
-    AddPatchSite(target, PatchTable::MovRcx);
+    AddPatchSite(target, BlockTable::MovRcx);
     EmitPatchMovRcx(target_code_ptr);
 
     code.mov(qword[r15 + index_reg * 8 + code.GetJitStateInfo().offsetof_rsb_location_descriptors], loc_desc_reg);
@@ -204,6 +199,13 @@ void EmitX64::EmitGetNZFromOp(EmitContext& ctx, IR::Inst* inst) {
     ctx.reg_alloc.DefineValue(inst, nz);
 }
 
+bool EmitContext::IsNZCVForExit(const IR::Inst* nzcv) const {
+    if (!nzcv || nzcv->UseCount() != 1) return false;
+    const auto next = std::next(IR::Block::iterator(const_cast<IR::Inst*>(nzcv)));
+    return next != block.end() && next->GetOpcode() == IR::Opcode::A64ExitIfCondNZCV
+        && !next->GetArg(0).IsImmediate() && next->GetArg(0).GetInst() == nzcv;
+}
+
 void EmitX64::EmitGetNZCVFromOp(EmitContext& ctx, IR::Inst* inst) {
     if (ctx.reg_alloc.IsValueLive(inst)) {
         ctx.reg_alloc.RegisterPseudoOperation(inst);
@@ -230,9 +232,18 @@ void EmitX64::EmitGetNZCVFromOp(EmitContext& ctx, IR::Inst* inst) {
     const Xbyak::Reg64 nzcv = ctx.reg_alloc.ScratchGpr(HostLoc::RAX);
     const Xbyak::Reg value = ctx.reg_alloc.UseGpr(args[0]).changeBit(bitsize);
     code.test(value, value);
+    if (ctx.IsNZCVForExit(inst)) {
+        ctx.reg_alloc.DefineValue(inst, nzcv);
+        ctx.exit_nzcv = inst;
+        ctx.exit_nzcv_borrow = false;
+        return;
+    }
     code.lahf();
     code.mov(al, 0);
     ctx.reg_alloc.DefineValue(inst, nzcv);
+    // TEST clears CF and OF, as the guest's logical operations do C and V.
+    ctx.arithmetic_nzcv = inst;
+    ctx.arithmetic_nzcv_end = code.getCurr();
 }
 
 void EmitX64::EmitGetCFlagFromNZCV(EmitContext& ctx, IR::Inst* inst) {
@@ -285,17 +296,169 @@ void EmitX64::EmitNZCVFromPackedFlags(EmitContext& ctx, IR::Inst* inst) {
 
 void EmitX64::EmitAddCycles(size_t cycles) {
     ASSERT(cycles < std::numeric_limits<s32>::max());
-    code.sub(r12, static_cast<u32>(cycles));
+    // LEA: the flags may hold the guest NZCV that the terminal is about to test.
+    const bool reg_live = nzcv_store_end == code.getCurr();
+    const bool flags_live = GuestFlagsLive();
+    add_cycles_begin = code.getCurr();
+    add_cycles_count = static_cast<int>(cycles);
+    code.lea(r12, ptr[r12 - add_cycles_count]);
+    add_cycles_end = code.getCurr();
+    if (reg_live) nzcv_store_end = code.getCurr();
+    if (flags_live) nzcv_flags_end = code.getCurr();
 }
 
-Xbyak::Label EmitX64::EmitCond(IR::Cond cond, bool near_jump, bool host_flags_live) {
+void EmitX64::EmitTestCyclesLeft() {
+    if (add_cycles_end == code.getCurr()) {
+        code.SetCodePtr(add_cycles_begin);
+        code.sub(r12, add_cycles_count);
+    } else {
+        code.cmp(r12, 0);
+    }
+    add_cycles_end = nullptr;
+}
+
+bool EmitX64::GuestFlagsLive() const {
+    return nzcv_flags_end == code.getCurr();
+}
+
+void EmitX64::ForgetGuestNZCV() {
+    nzcv_store_end = nullptr;
+    nzcv_flags_end = nullptr;
+    nzcv_in_reg = -1;
+}
+
+void EmitX64::EmitStoreGuestNZCV(Xbyak::Reg32 value, bool host_flags_match) {
+    code.mov(dword[r15 + code.GetJitStateInfo().offsetof_cpsr_nzcv], value);
+    nzcv_store_end = code.getCurr();
+    nzcv_flags_end = host_flags_match ? nzcv_store_end : nullptr;
+    nzcv_store_reg = value.getIdx();
+}
+
+void EmitX64::EmitSetGuestNZCV(EmitContext& ctx, IR::Inst* inst) {
+    const auto value = inst->GetArg(0);
+    // LAHF, SETO, the register moves and the store leave the arithmetic flags intact.
+    const bool host_flags_match = code.getCurr() == ctx.arithmetic_nzcv_end
+                               && !value.IsImmediate() && value.GetInst() == ctx.arithmetic_nzcv;
+    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    EmitStoreGuestNZCV(ctx.reg_alloc.UseScratchGpr(args[0]).cvt32(), host_flags_match);
+}
+
+static bool OnlyMovesData(IR::Opcode op) {
+    switch (op) {
+    case IR::Opcode::ConditionalSelect32:
+    case IR::Opcode::ConditionalSelect64:
+    case IR::Opcode::ConditionalSelectNZCV:
+    case IR::Opcode::A32SetCheckBit:
+    case IR::Opcode::A32GetRegister:
+    case IR::Opcode::A32GetExtendedRegister32:
+    case IR::Opcode::A32GetExtendedRegister64:
+    case IR::Opcode::A32GetVector:
+    case IR::Opcode::A32SetRegister:
+    case IR::Opcode::A32SetExtendedRegister32:
+    case IR::Opcode::A32SetExtendedRegister64:
+    case IR::Opcode::A32SetVector:
+    case IR::Opcode::A64SetCheckBit:
+    case IR::Opcode::A64GetW:
+    case IR::Opcode::A64GetX:
+    case IR::Opcode::A64GetS:
+    case IR::Opcode::A64GetD:
+    case IR::Opcode::A64GetQ:
+    case IR::Opcode::A64GetSP:
+    case IR::Opcode::A64SetW:
+    case IR::Opcode::A64SetX:
+    case IR::Opcode::A64SetS:
+    case IR::Opcode::A64SetD:
+    case IR::Opcode::A64SetQ:
+    case IR::Opcode::A64SetSP:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool EmitX64::BeforeInst(EmitContext& ctx, const IR::Inst& inst) {
+    if (!MayRunUnderStandardFPCR(inst)) {
+        LeaveStandardFPCR(ctx);
+    }
+    const bool keep_flags = GuestFlagsLive() && OnlyMovesData(inst.GetOpcode());
+    ctx.reg_alloc.PreserveHostFlags(keep_flags);
+    return keep_flags;
+}
+
+void EmitX64::AfterInst(EmitContext& ctx, bool keep_flags) {
+    ctx.reg_alloc.PreserveHostFlags(false);
+    if (keep_flags) nzcv_flags_end = code.getCurr();
+}
+
+void EmitX64::LeaveStandardFPCR(EmitContext& ctx) {
+    if (ctx.standard_fpcr_live) {
+        code.LeaveStandardASIMD();
+        ctx.standard_fpcr_live = false;
+    }
+}
+
+/// CF is the guest's C, except for HI and LS: JA and JBE read it as borrow.
+void EmitX64::EmitCondJump(IR::Cond cond, Xbyak::Label& pass, bool near_jump) {
+    const auto type = near_jump ? code.T_NEAR : code.T_AUTO;
+    switch (cond) {
+    case IR::Cond::EQ:
+        code.jz(pass, type);
+        break;
+    case IR::Cond::NE:
+        code.jnz(pass, type);
+        break;
+    case IR::Cond::CS:
+        code.jc(pass, type);
+        break;
+    case IR::Cond::CC:
+        code.jnc(pass, type);
+        break;
+    case IR::Cond::MI:
+        code.js(pass, type);
+        break;
+    case IR::Cond::PL:
+        code.jns(pass, type);
+        break;
+    case IR::Cond::VS:
+        code.jo(pass, type);
+        break;
+    case IR::Cond::VC:
+        code.jno(pass, type);
+        break;
+    case IR::Cond::HI:
+        code.ja(pass, type);
+        break;
+    case IR::Cond::LS:
+        code.jna(pass, type);
+        break;
+    case IR::Cond::GE:
+        code.jge(pass, type);
+        break;
+    case IR::Cond::LT:
+        code.jl(pass, type);
+        break;
+    case IR::Cond::GT:
+        code.jg(pass, type);
+        break;
+    case IR::Cond::LE:
+        code.jle(pass, type);
+        break;
+    default:
+        ASSERT_MSG(false, "Unknown cond {}", static_cast<size_t>(cond));
+        break;
+    }
+}
+
+Xbyak::Label EmitX64::EmitCond(IR::Cond cond, bool near_jump) {
     Xbyak::Label pass;
 
-    if (host_flags_live) {
-        // JA/JBE interpret carry as borrow, unlike ARM HI/LS.
+    if (GuestFlagsLive()) {
         if (cond == IR::Cond::HI || cond == IR::Cond::LS)
             code.cmc();
     } else {
+        if (nzcv_store_end == code.getCurr()) {
+            nzcv_in_reg = nzcv_store_reg;
+        }
         if (nzcv_in_reg < 0) {
             code.mov(eax, dword[r15 + code.GetJitStateInfo().offsetof_cpsr_nzcv]);
         } else if (nzcv_in_reg != Xbyak::Operand::EAX) {
@@ -305,65 +468,18 @@ Xbyak::Label EmitX64::EmitCond(IR::Cond cond, bool near_jump, bool host_flags_li
     }
     nzcv_in_reg = -1;
 
-    switch (cond) {
-    case IR::Cond::EQ:
-        code.jz(pass, near_jump ? code.T_NEAR : code.T_AUTO);
-        break;
-    case IR::Cond::NE:
-        code.jnz(pass, near_jump ? code.T_NEAR : code.T_AUTO);
-        break;
-    case IR::Cond::CS:
-        code.jc(pass, near_jump ? code.T_NEAR : code.T_AUTO);
-        break;
-    case IR::Cond::CC:
-        code.jnc(pass, near_jump ? code.T_NEAR : code.T_AUTO);
-        break;
-    case IR::Cond::MI:
-        code.js(pass, near_jump ? code.T_NEAR : code.T_AUTO);
-        break;
-    case IR::Cond::PL:
-        code.jns(pass, near_jump ? code.T_NEAR : code.T_AUTO);
-        break;
-    case IR::Cond::VS:
-        code.jo(pass, near_jump ? code.T_NEAR : code.T_AUTO);
-        break;
-    case IR::Cond::VC:
-        code.jno(pass, near_jump ? code.T_NEAR : code.T_AUTO);
-        break;
-    case IR::Cond::HI:
-        code.ja(pass, near_jump ? code.T_NEAR : code.T_AUTO);
-        break;
-    case IR::Cond::LS:
-        code.jna(pass, near_jump ? code.T_NEAR : code.T_AUTO);
-        break;
-    case IR::Cond::GE:
-        code.jge(pass, near_jump ? code.T_NEAR : code.T_AUTO);
-        break;
-    case IR::Cond::LT:
-        code.jl(pass, near_jump ? code.T_NEAR : code.T_AUTO);
-        break;
-    case IR::Cond::GT:
-        code.jg(pass, near_jump ? code.T_NEAR : code.T_AUTO);
-        break;
-    case IR::Cond::LE:
-        code.jle(pass, near_jump ? code.T_NEAR : code.T_AUTO);
-        break;
-    default:
-        ASSERT_MSG(false, "Unknown cond {}", static_cast<size_t>(cond));
-        break;
-    }
-
+    EmitCondJump(cond, pass, near_jump);
     return pass;
 }
 
-EmitX64::BlockDescriptor EmitX64::RegisterBlock(const IR::LocationDescriptor& descriptor, CodePtr entrypoint, size_t size) {
+CodePtr EmitX64::RegisterBlock(const IR::LocationDescriptor& descriptor, CodePtr entrypoint) {
     if (PerfMapEnabled())
         PerfMapRegister(entrypoint, code.getCurr(), LocationDescriptorToFriendlyName(descriptor));
     Patch(descriptor, entrypoint);
 
-    BlockDescriptor block_desc{entrypoint, size};
-    block_descriptors.insert({IR::LocationDescriptor{descriptor.Value()}, block_desc});
-    return block_desc;
+    SortFastmemPatches(entrypoint);
+    block_table.SetEntry(IR::LocationDescriptor{descriptor.Value()}, CodeOffset(entrypoint));
+    return entrypoint;
 }
 
 void EmitX64::EmitTerminal(IR::Terminal terminal, IR::LocationDescriptor initial_location, bool is_single_step) {
@@ -381,27 +497,44 @@ u32 EmitX64::CodeOffset(const void* ptr) const {
     return static_cast<u32>(static_cast<const u8*>(ptr) - code.getCode());
 }
 
-void EmitX64::AddPatchSite(const IR::LocationDescriptor& target_desc, PatchTable::Kind kind) {
-    patch_table.Add(target_desc, kind, CodeOffset(code.getCurr()));
+void EmitX64::AddPatchSite(const IR::LocationDescriptor& target_desc, BlockTable::Kind kind) {
+    block_table.Add(target_desc, kind, CodeOffset(code.getCurr()));
 }
 
 void EmitX64::AddFastmemPatch(CodePtr location, void (*callback)(), const DoNotFastmemMarker& marker, bool recompile) {
     const u64 descriptor = std::get<0>(marker).Value();
-    fastmem_patch_info.emplace(CodeOffset(location), FastmemPatchInfo{
-                                                         CodeOffset(code.getCurr()),
-                                                         CodeOffset(reinterpret_cast<const void*>(callback)),
-                                                         static_cast<u32>(descriptor),
-                                                         static_cast<u32>(descriptor >> 32),
-                                                         std::get<1>(marker),
-                                                         recompile,
-                                                     });
+    fastmem_patch_info.push_back({
+        CodeOffset(location),
+        CodeOffset(code.getCurr()),
+        CodeOffset(reinterpret_cast<const void*>(callback)),
+        static_cast<u32>(descriptor),
+        static_cast<u32>(descriptor >> 32),
+        std::get<1>(marker),
+        recompile,
+    });
+}
+
+/// The block just emitted added its patches as it got to them, which is not
+/// quite in the order of their code.
+void EmitX64::SortFastmemPatches(CodePtr entrypoint) {
+    const u32 begin = CodeOffset(entrypoint), end = CodeOffset(code.getCurr());
+    auto first = fastmem_patch_info.end();
+    while (first != fastmem_patch_info.begin() && begin <= std::prev(first)->fault && std::prev(first)->fault < end) {
+        --first;
+    }
+    std::sort(first, fastmem_patch_info.end(), [](const auto& a, const auto& b) { return a.fault < b.fault; });
 }
 
 FakeCall EmitX64::FastmemCallback(u64 rip) {
     const u64 base = mcl::bit_cast<u64>(code.getCode());
-    const auto iter = rip - base <= ~u32{0} ? fastmem_patch_info.find(static_cast<u32>(rip - base)) : fastmem_patch_info.end();
+    const u32 fault = static_cast<u32>(rip - base);
+    // Distances from the oldest patch ascend across the wrap.
+    const auto iter = std::partition_point(fastmem_patch_info.begin(), fastmem_patch_info.end(), [&](const FastmemPatchInfo& p) {
+        const u32 oldest = fastmem_patch_info.front().fault;
+        return p.fault - oldest < fault - oldest;
+    });
 
-    if (iter == fastmem_patch_info.end()) {
+    if (rip - base > ~u32{0} || iter == fastmem_patch_info.end() || iter->fault != fault) {
         fmt::print("dynarmic: Segfault happened within JITted code at rip = {:016x}\n", rip);
         fmt::print("Segfault wasn't at a fastmem patch location!\n");
         fmt::print("Now dumping code.......\n\n");
@@ -409,7 +542,7 @@ FakeCall EmitX64::FastmemCallback(u64 rip) {
         ASSERT_FALSE("iter != fastmem_patch_info.end()");
     }
 
-    const FastmemPatchInfo info = iter->second;
+    const FastmemPatchInfo info = *iter;
     if (info.recompile) {
         const IR::LocationDescriptor location{u64{info.location_hi} << 32 | info.location_lo};
         do_not_fastmem.insert({location, info.inst});
@@ -425,16 +558,16 @@ FakeCall EmitX64::FastmemCallback(u64 rip) {
 void EmitX64::Patch(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr) {
     const CodePtr save_code_ptr = code.getCurr();
 
-    patch_table.ForEach(target_desc, [&](PatchTable::Kind kind, size_t offset) {
+    block_table.ForEach(target_desc, [&](BlockTable::Kind kind, size_t offset) {
         code.SetCodePtr(code.getCode() + offset);
         switch (kind) {
-        case PatchTable::Jg:
+        case BlockTable::Jg:
             EmitPatchJg(target_desc, target_code_ptr);
             break;
-        case PatchTable::Jz:
+        case BlockTable::Jz:
             EmitPatchJz(target_desc, target_code_ptr);
             break;
-        case PatchTable::MovRcx:
+        case BlockTable::MovRcx:
             EmitPatchMovRcx(target_code_ptr);
             break;
         }
@@ -448,8 +581,7 @@ void EmitX64::Unpatch(const IR::LocationDescriptor& target_desc) {
 }
 
 void EmitX64::ClearCache() {
-    block_descriptors.clear();
-    patch_table.Clear();
+    block_table.Clear();
     fastmem_patch_info.clear();
 
     PerfMapClear();
@@ -462,14 +594,10 @@ void EmitX64::InvalidateBasicBlocks(const tsl::robin_set<IR::LocationDescriptor>
     };
 
     for (const auto& descriptor : locations) {
-        const auto it = block_descriptors.find(descriptor);
-        if (it == block_descriptors.end()) {
-            continue;
+        if (GetBasicBlock(descriptor)) {
+            Unpatch(descriptor);
+            block_table.EraseEntry(descriptor);
         }
-
-        Unpatch(descriptor);
-
-        block_descriptors.erase(it);
     }
 }
 

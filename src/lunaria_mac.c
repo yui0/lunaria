@@ -575,50 +575,6 @@ int luna_os_residency(void *addr, size_t len, unsigned char *vector)
   return result;
 }
 
-static size_t mac_resident_bytes(void *addr, size_t len)
-{
-  /* The VM map is a list of regions, each with its resident count, so this
-   * walks a few hundred entries instead of paging through a million. For a
-   * partial region, count only the requested pages. */
-  mach_vm_address_t at = (mach_vm_address_t)(uintptr_t)addr;
-  const mach_vm_address_t end = at + len;
-  uint64_t pages = 0;
-  while (at < end) {
-    mach_vm_address_t region = at;
-    mach_vm_size_t size = 0;
-    vm_region_top_info_data_t info;
-    mach_msg_type_number_t count = VM_REGION_TOP_INFO_COUNT;
-    mach_port_t object = MACH_PORT_NULL;
-    if (mach_vm_region(mach_task_self(), &region, &size, VM_REGION_TOP_INFO,
-                       (vm_region_info_t)&info, &count, &object) != KERN_SUCCESS)
-      break;
-    if (object != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), object);
-    if (region >= end || !size) break;
-    const mach_vm_address_t region_end = region + size;
-    /* TOP_INFO may sum a page in several copy-on-write shadow objects.
-     * Use the page query for those mappings, even for a full region. */
-    if (region >= at && region_end <= end && info.share_mode != SM_COW) {
-      pages += (uint64_t)info.private_pages_resident + info.shared_pages_resident;
-    } else {
-      const mach_vm_address_t limit = region_end < end ? region_end : end;
-      mach_vm_address_t first = region > at ? region : at;
-      unsigned char resident[4096];
-      while (first < limit) {
-        const size_t remaining = (size_t)((limit - first) / vm_page_size);
-        const size_t count_pages = remaining < sizeof resident ? remaining : sizeof resident;
-        if (!count_pages) break;
-        const size_t bytes = count_pages * vm_page_size;
-        /* mach_vm_region already checked that this range is mapped. */
-        if (!mincore((const void *)(uintptr_t)first, bytes, (char *)resident))
-          for (size_t i = 0; i < count_pages; ++i) pages += resident[i] & 1u;
-        first += bytes;
-      }
-    }
-    at = region_end;
-  }
-  return (size_t)(pages * (uint64_t)vm_page_size);
-}
-
 size_t luna_os_process_resident_bytes(void)
 {
   task_vm_info_data_t info;
@@ -627,26 +583,6 @@ size_t luna_os_process_resident_bytes(void)
     return 0;
   /* Pages the process has touched, including ones the compressor holds. */
   return (size_t)info.phys_footprint;
-}
-
-size_t luna_os_resident_bytes(const struct luna_resident_range *ranges, size_t count)
-{
-  size_t total = 0;
-  for (size_t i = 0; i < count;) {
-    const uintptr_t start = (uintptr_t)ranges[i].addr;
-    uintptr_t end = start + ranges[i++].len;
-    /* Rounding adjacent guest mappings to host pages can overlap on
-     * Apple Silicon. Query each covered host page once across the run. */
-    while (i < count) {
-      const uintptr_t next = (uintptr_t)ranges[i].addr;
-      if (next < start || next > end) break;
-      const uintptr_t next_end = next + ranges[i].len;
-      if (next_end > end) end = next_end;
-      ++i;
-    }
-    total += mac_resident_bytes((void *)start, (size_t)(end - start));
-  }
-  return total;
 }
 
 /* ---- anonymous shared memory ------------------------------------------- */
@@ -1223,6 +1159,11 @@ void luna_os_tune_allocator(void)
   /* The system allocator already keeps freed blocks for reuse. */
 }
 
+void luna_os_trim_allocator_after_loads(void)
+{
+  /* ... and returns them under memory pressure. */
+}
+
 int luna_os_current_cpu(void)
 {
   return -1;   /* macOS does not expose the CPU a thread is on */
@@ -1443,7 +1384,10 @@ void *luna_os_native_window(void *glfw_window)
   id view = ((id (*)(id, SEL))objc_msgSend)(window, content_view);
   if (!view) return NULL;
   ((void (*)(id, SEL, int))objc_msgSend)(view, set_wants_layer, 1);
-  return (void *)((id (*)(id, SEL))objc_msgSend)(view, layer_sel);
+  id layer = ((id (*)(id, SEL))objc_msgSend)(view, layer_sel);
+  /* ANGLE sizes its surface by the layer's bounds times this. */
+  if (layer) ((void (*)(id, SEL, double))objc_msgSend)(layer, sel_registerName("setContentsScale:"), 1.0);
+  return (void *)layer;
 }
 
 /* GLFW's Cocoa backend ignores glfwSetWindowIcon: the icon is the

@@ -157,8 +157,8 @@ class RegAlloc final {
 public:
     using ArgumentInfo = std::array<Argument, IR::max_arg_count>;
 
-    explicit RegAlloc(oaknut::CodeGenerator& code, FpsrManager& fpsr_manager, std::vector<int> gpr_order, std::vector<int> fpr_order)
-            : code{code}, fpsr_manager{fpsr_manager}, gpr_order{gpr_order}, fpr_order{fpr_order}, rand_gen{ThreadRandom()} {}
+    explicit RegAlloc(oaknut::CodeGenerator& code, std::vector<int> gpr_order, std::vector<int> fpr_order)
+            : code{code}, gpr_order{gpr_order}, fpr_order{fpr_order}, rand_gen{ThreadRandom()} {}
 
     ArgumentInfo GetArgumentInfo(IR::Inst* inst);
     bool WasValueDefined(IR::Inst* inst) const;
@@ -282,8 +282,17 @@ public:
     void DefineAsRegister(IR::Inst* inst, oaknut::Reg reg);
 
     void ReadWriteFlags(Argument& read, IR::Inst* write);
+    /// To be called before anything that changes the host's flags.
     void SpillFlags();
     void SpillAll();
+
+    /// The guest's NZCV word was replaced by `value`, or by something the host's flags never held.
+    void GuestFlagsStored(const Argument& value) { guest_flags_live = !value.value.IsImmediate() && value.value.GetInst() == host_flags; }
+    void GuestFlagsChanged() { guest_flags_live = false; }
+    /// The host's flags were just loaded from the guest's NZCV word, after SpillFlags().
+    void GuestFlagsLoaded() { guest_flags_live = true; }
+    /// Whether the host's flags are the guest's NZCV at this point.
+    bool GuestFlagsLive() const { return guest_flags_live; }
 
     template<typename... Ts>
     static void Realize(Ts&... rs) {
@@ -323,8 +332,15 @@ private:
     HostLocInfo& ValueInfo(HostLoc host_loc);
     HostLocInfo& ValueInfo(const IR::Inst* value);
 
+    /// The value last computed into the host's flags; stays after the value itself moved on.
+    void SetHostFlags(const IR::Inst* value) {
+        host_flags = value;
+        guest_flags_live = false;
+    }
+    const IR::Inst* host_flags = nullptr;
+    bool guest_flags_live = false;
+
     oaknut::CodeGenerator& code;
-    FpsrManager& fpsr_manager;
     std::vector<int> gpr_order;
     std::vector<int> fpr_order;
 

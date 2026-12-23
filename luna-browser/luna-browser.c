@@ -2455,6 +2455,66 @@ static char *document_base_url(const char *html, const char *url)
   return NULL; /* without a base element, history URL changes remain effective */
 }
 
+/* Declarative shadow trees are laid out in place, so their sheets must not
+ * reach the rest of the page: each becomes rules nested in the host's tag,
+ * :host being that element.  NULL: nothing to change. */
+static char *scope_shadow_styles(const char *html)
+{
+  if (!strcasestr(html, "<template") || !strcasestr(html, "shadowrootmode")) return NULL;
+  struct buf b = { 0 };
+  char hosts[32][40];
+  int depth = 0, shadow[32] = { 0 };
+  char last[40] = "";
+  const char *done = html;
+  for (const char *p = html; (p = strchr(p, '<')) != NULL; ) {
+    if (!strncmp(p, "<!--", 4)) {
+      const char *e = strstr(p, "-->");
+      if (!e) break;
+      p = e + 3;
+      continue;
+    }
+    const char *end = tag_end(p + 1);
+    if (!*end) break;
+    char name[40];
+    size_t n = 0;
+    while (n + 1 < sizeof name && (isalnum((unsigned char)p[1 + n]) || p[1 + n] == '-' || (!n && p[1] == '/'))) {
+      name[n] = (char)tolower((unsigned char)p[1 + n]);
+      n++;
+    }
+    name[n] = 0;
+    const char *next = end + 1;
+    if (!strcmp(name, "template") && depth < 32) {
+      char mode[16];
+      shadow[depth] = tag_attr(p + 1, end, "shadowrootmode", mode, sizeof mode);
+      snprintf(hosts[depth], sizeof hosts[depth], "%s", last);
+      depth++;
+    } else if (!strcmp(name, "/template")) {
+      if (depth) depth--;
+    } else if (!strcmp(name, "style") || !strcmp(name, "script") || !strcmp(name, "textarea") || !strcmp(name, "title")) {
+      const char *close = raw_tag_end(next, name);
+      if (!*close) break;
+      if (!strcmp(name, "style") && depth && shadow[depth - 1] && strchr(hosts[depth - 1], '-')) {
+        buf_put(&b, done, (size_t)(next - done));
+        buf_printf(&b, "%s{", hosts[depth - 1]);
+        for (const char *q = next; q < close; ) {
+          if (!strncmp(q, ":host(", 6)) { buf_puts(&b, "&:is("); q += 6; }
+          else if (!strncmp(q, ":host", 5) && !isalnum((unsigned char)q[5]) && q[5] != '-') { buf_puts(&b, "&"); q += 5; }
+          else buf_put(&b, q++, 1);
+        }
+        buf_puts(&b, "}");
+        done = close;
+      }
+      next = tag_end(close);
+      if (*next) next++;
+    }
+    if (name[0] && name[0] != '/' && strcmp(name, "template")) snprintf(last, sizeof last, "%s", name);
+    p = next;
+  }
+  if (!b.p) return NULL;
+  buf_puts(&b, done);
+  return b.p;
+}
+
 static struct pf_pool prefetch_collect(const char *html, const char *base, int scripts)
 {
   if (!strncmp(base, "file:", 5) || !strncmp(base, "about:", 6)) return (struct pf_pool){ 0 };
@@ -2662,319 +2722,9 @@ void luna_app_request_redraw(void) {
 #endif
 
 /* ======================================================================== *
- * Selectors over the luna-ui document
+ * Selectors over the luna-ui document (luna-ui's engine; what only this
+ * program knows is answered here)
  * ======================================================================== */
-
-enum {
-  PS_FIRST = 1, PS_LAST = 2, PS_ONLY = 4, PS_EMPTY = 8, PS_ROOT = 16,
-  PS_CHECKED = 32, PS_DISABLED = 64, PS_ENABLED = 128, PS_FOCUS = 256,
-  PS_NTH = 512, PS_NTH_LAST = 1024, PS_NEVER = 2048, PS_TARGET = 4096, PS_DEFINED = 8192,
-  PS_SCOPE = 16384,
-};
-
-struct sel_attr {
-  char name[64];
-  char op;
-  char val[192];
-};
-
-struct sel_simple {
-  char tag[32], id[64];
-  char cls[6][64];
-  int ncls;
-  struct sel_attr at[4];
-  int nat;
-  unsigned ps;
-  int nth_a, nth_b;
-  struct sel_simple *neg[6];  /* successive :not(compound) clauses */
-  int nneg;
-  char comb;                  /* combinator on the left: ' ', '>', '+', '~' */
-};
-
-struct sel_complex {
-  struct sel_simple *c;
-  int n;
-};
-struct selector {
-  struct sel_complex *g;
-  int n;
-};
-
-static void sel_simple_clear(struct sel_simple *s)
-{
-  for (int i = 0; i < s->nneg; ++i) {
-    sel_simple_clear(s->neg[i]);
-    free(s->neg[i]);
-  }
-}
-
-static void sel_complex_clear(struct sel_complex *s)
-{
-  for (int i = 0; i < s->n; ++i) sel_simple_clear(&s->c[i]);
-  free(s->c);
-}
-
-static void sel_free(struct selector *s)
-{
-  if (!s) return;
-  for (int i = 0; i < s->n; ++i) sel_complex_clear(&s->g[i]);
-  free(s->g);
-  free(s);
-}
-
-static int sel_ident(const char **pp, char *out, size_t cap)
-{
-  const char *p = *pp;
-  size_t n = 0;
-  while (*p && (isalnum((unsigned char)*p) || *p == '-' || *p == '_' ||
-                (unsigned char)*p >= 0x80 || *p == '\\')) {
-    if (*p == '\\' && p[1]) p++;
-    if (n + 1 < cap) out[n++] = *p;
-    p++;
-  }
-  out[n] = '\0';
-  *pp = p;
-  return n > 0;
-}
-
-static int sel_nth(const char *s, int *a, int *b)
-{
-  while (*s == ' ') s++;
-  if (!strncmp(s, "odd", 3)) {
-    *a = 2;
-    *b = 1;
-    return 0;
-  }
-  if (!strncmp(s, "even", 4)) {
-    *a = 2;
-    *b = 0;
-    return 0;
-  }
-  const char *n = strchr(s, 'n');
-  if (!n) {
-    *a = 0;
-    *b = atoi(s);
-    return 0;
-  }
-  if (n == s || (n == s + 1 && *s == '+')) *a = 1;
-  else if (n == s + 1 && *s == '-') *a = -1;
-  else *a = atoi(s);
-  const char *r = n + 1;
-  while (*r == ' ') r++;
-  *b = (*r == '+' || *r == '-') ? (int)strtol(r, NULL, 10) : 0;
-  if (*r == '+' || *r == '-') {
-    int sign = *r == '-' ? -1 : 1;
-    r++;
-    while (*r == ' ') r++;
-    *b = sign * atoi(r);
-  }
-  return 0;
-}
-
-static int sel_compound(const char **pp, struct sel_simple *s)
-{
-  const char *p = *pp;
-  int any = 0;
-  if (*p == '*') {
-    p++;
-    any = 1;
-  }
-  else if (isalpha((unsigned char)*p)) {
-    sel_ident(&p, s->tag, sizeof s->tag);
-    for (char *t = s->tag; *t; ++t) *t = (char)tolower((unsigned char)*t);
-    any = 1;
-  }
-  for (;;) {
-    if (*p == '#') {
-      p++;
-      if (!sel_ident(&p, s->id, sizeof s->id)) return -1;
-    } else if (*p == '.') {
-      p++;
-      if (s->ncls >= 6) return -1;
-      if (!sel_ident(&p, s->cls[s->ncls++], sizeof s->cls[0])) return -1;
-    } else if (*p == '[') {
-      if (s->nat >= 4) return -1;
-      struct sel_attr *a = &s->at[s->nat++];
-      p++;
-      while (*p == ' ') p++;
-      if (!sel_ident(&p, a->name, sizeof a->name)) return -1;
-      for (char *t = a->name; *t; ++t) *t = (char)tolower((unsigned char)*t);
-      while (*p == ' ') p++;
-      if (*p == ']') {
-        p++;
-        any = 1;
-        continue;
-      }
-      if (strchr("~|^$*", *p) && p[1] == '=') {
-        a->op = *p;
-        p += 2;
-      }
-      else if (*p == '=') {
-        a->op = '=';
-        p++;
-      }
-      else return -1;
-      while (*p == ' ') p++;
-      if (*p == '"' || *p == '\'') {
-        char q = *p++;
-        size_t n = 0;
-        while (*p && *p != q) {
-          if (n + 1 < sizeof a->val) a->val[n++] = *p;
-          p++;
-        }
-        a->val[n] = '\0';
-        if (*p != q) return -1;
-        p++;
-      } else sel_ident(&p, a->val, sizeof a->val);
-      while (*p == ' ' || *p == 'i') p++;
-      if (*p != ']') return -1;
-      p++;
-    } else if (*p == ':') {
-      p++;
-      if (*p == ':') {                  /* pseudo-elements never match nodes */
-        p++;
-        char tmp[32];
-        sel_ident(&p, tmp, sizeof tmp);
-        s->ps |= PS_NEVER;
-        any = 1;
-        continue;
-      }
-      char name[32];
-      if (!sel_ident(&p, name, sizeof name)) return -1;
-      const char *arg = NULL;
-      size_t arglen = 0;
-      if (*p == '(') {
-        int depth = 1;
-        arg = ++p;
-        while (*p && depth) {
-          if (*p == '(') depth++;
-          else if (*p == ')') depth--;
-          p++;
-        }
-        if (depth) return -1;
-        arglen = (size_t)(p - arg - 1);
-      }
-      if (!strcmp(name, "first-child")) s->ps |= PS_FIRST;
-      else if (!strcmp(name, "last-child")) s->ps |= PS_LAST;
-      else if (!strcmp(name, "only-child")) s->ps |= PS_ONLY;
-      else if (!strcmp(name, "empty")) s->ps |= PS_EMPTY;
-      else if (!strcmp(name, "root")) s->ps |= PS_ROOT;
-      else if (!strcmp(name, "scope") && !arg) s->ps |= PS_SCOPE;
-      else if (!strcmp(name, "target")) s->ps |= PS_TARGET;
-      else if (!strcmp(name, "defined") && !arg) s->ps |= PS_DEFINED;
-      else if (!strcmp(name, "checked")) s->ps |= PS_CHECKED;
-      else if (!strcmp(name, "disabled")) s->ps |= PS_DISABLED;
-      else if (!strcmp(name, "enabled")) s->ps |= PS_ENABLED;
-      else if (!strcmp(name, "focus") || !strcmp(name, "focus-within") ||
-               !strcmp(name, "focus-visible")) s->ps |= PS_FOCUS;
-      else if ((!strcmp(name, "nth-child") || !strcmp(name, "nth-last-child")) && arg) {
-        char tmp[64];
-        snprintf(tmp, sizeof tmp, "%.*s", (int)arglen, arg);
-        sel_nth(tmp, &s->nth_a, &s->nth_b);
-        s->ps |= name[4] == 'l' ? PS_NTH_LAST : PS_NTH;
-      } else if (!strcmp(name, "not") && arg && s->nneg < 6) {
-        char tmp[256];
-        if (arglen >= sizeof tmp) return -1;
-        snprintf(tmp, sizeof tmp, "%.*s", (int)arglen, arg);
-        struct sel_simple *neg = calloc(1, sizeof *neg);
-        if (!neg) return -1;
-        s->neg[s->nneg++] = neg;
-        const char *q = tmp;
-        while (isspace((unsigned char)*q)) q++;
-        if (sel_compound(&q, neg) != 0) return -1;
-        while (isspace((unsigned char)*q)) q++;
-        if (*q) return -1;
-      } else if (!strcmp(name, "hover") || !strcmp(name, "active") ||
-                 !strcmp(name, "visited")) {
-        s->ps |= PS_NEVER;
-      } else if (!strcmp(name, "link") || !strcmp(name, "any-link") ||
-                 !strcmp(name, "is") || !strcmp(name, "where")) {
-        /* :link is every <a href>; :is()/:where() are approximated by
-         * their argument's first compound. */
-        if (arg && (!strcmp(name, "is") || !strcmp(name, "where"))) {
-          char tmp[256];
-          snprintf(tmp, sizeof tmp, "%.*s", (int)arglen, arg);
-          const char *q = tmp;
-          while (*q == ' ') q++;
-          struct sel_simple inner = { 0 };
-          if (sel_compound(&q, &inner) != 0) {
-            sel_simple_clear(&inner);
-            return -1;
-          }
-          if (!s->tag[0]) memcpy(s->tag, inner.tag, sizeof s->tag);
-          for (int i = 0; i < inner.ncls && s->ncls < 6; ++i)
-            memcpy(s->cls[s->ncls++], inner.cls[i], sizeof s->cls[0]);
-          sel_simple_clear(&inner);
-        } else if (s->nat < 4) {
-          strcpy(s->at[s->nat++].name, "href");
-        }
-      } else return -1;
-    } else break;
-    any = 1;
-  }
-  *pp = p;
-  return any ? 0 : -1;
-}
-
-static struct selector *sel_parse(const char *text)
-{
-  struct selector *s = calloc(1, sizeof *s);
-  if (!s) return NULL;
-  const char *p = text;
-  for (;;) {
-    while (*p == ' ' || *p == '\t' || *p == '\n') p++;
-    struct sel_complex cx = { 0 };
-    char comb = 0;
-    for (;;) {
-      struct sel_simple one = { 0 };
-      if (sel_compound(&p, &one) != 0) {
-        sel_simple_clear(&one);
-        sel_complex_clear(&cx);
-        sel_free(s);
-        return NULL;
-      }
-      one.comb = comb;
-      struct sel_simple *g = realloc(cx.c, sizeof *g * (size_t)(cx.n + 1));
-      if (!g) {
-        sel_simple_clear(&one);
-        sel_complex_clear(&cx);
-        sel_free(s);
-        return NULL;
-      }
-      cx.c = g;
-      cx.c[cx.n++] = one;
-      int ws = 0;
-      while (*p == ' ' || *p == '\t' || *p == '\n') {
-        p++;
-        ws = 1;
-      }
-      if (*p == '>' || *p == '+' || *p == '~') {
-        comb = *p++;
-        while (*p == ' ' || *p == '\t' || *p == '\n') p++;
-      } else if (*p == ',' || !*p) break;
-      else if (ws) comb = ' ';
-      else {
-        sel_complex_clear(&cx);
-        sel_free(s);
-        return NULL;
-      }
-    }
-    struct sel_complex *g = realloc(s->g, sizeof *g * (size_t)(s->n + 1));
-    if (!g) {
-      sel_complex_clear(&cx);
-      sel_free(s);
-      return NULL;
-    }
-    s->g = g;
-    s->g[s->n++] = cx;
-    if (*p == ',') {
-      p++;
-      continue;
-    }
-    break;
-  }
-  return s;
-}
 
 static int el_node(int i)
 {
@@ -2986,66 +2736,6 @@ static int el_parent(int i)
 {
   if (i < 0 || i >= elem_count || elements[i].dom_detached) return -1;
   return elements[i].parent_idx;
-}
-
-/* Element siblings (text runs are not elements to selectors). */
-static int el_sib_ok(int j)
-{
-  return el_node(j) && !elements[j].anon_text;
-}
-
-static int el_prev(int i)
-{
-  int p = elements[i].parent_idx;
-  if (p >= 0 && p < elem_count) {          /* the parent's child list */
-    int prev = -1;
-    LUNA_FOR_KIDS(c, p) {
-      if (c == i) return prev;
-      if (el_sib_ok(c)) prev = c;
-    }
-    return -1;
-  }
-  for (int j = i - 1; j >= 0; --j)
-    if (elements[j].parent_idx == p && el_node(j) && !elements[j].anon_text &&
-        !(p == -1 && elements[j].dom_detached))
-      return j;
-  return -1;
-}
-
-static int el_next(int i)
-{
-  int p = elements[i].parent_idx;
-  if (p >= 0 && p < elem_count) {
-    luna_kids_sync();
-    for (int c = g_kid_next[i]; c != -1; c = g_kid_next[c])
-      if (el_sib_ok(c)) return c;
-    return -1;
-  }
-  for (int j = i + 1; j < elem_count; ++j)
-    if (elements[j].parent_idx == p && el_node(j) && !elements[j].anon_text &&
-        !(p == -1 && elements[j].dom_detached))
-      return j;
-  return -1;
-}
-
-static int el_has_class(int i, const char *cls)
-{
-  const char *s = elements[i].class_name;
-  size_t n = strlen(cls);
-  while (*s) {
-    while (*s == ' ') s++;
-    const char *e = s;
-    while (*e && *e != ' ') e++;
-    if ((size_t)(e - s) == n && !strncmp(s, cls, n)) return 1;
-    s = e;
-  }
-  return 0;
-}
-
-static int nth_ok(int a, int b, int pos)
-{
-  if (!a) return pos == b;
-  return (pos - b) % a == 0 && (pos - b) / a >= 0;
 }
 
 static int selector_defined(const char *tag)
@@ -3066,125 +2756,34 @@ static int selector_defined(const char *tag)
   return defined;
 }
 
-static int sel_simple_match(const struct sel_simple *s, int i, int scope)
+static int host_pseudo(const char *name, int i)
 {
   const LunaElement *e = &elements[i];
-  if (s->ps & PS_NEVER) return 0;
-  if ((s->ps & PS_SCOPE) && i != scope) return 0;
-  for (int k = 0; k < s->ncls; ++k)        /* the class bloom rules most out */
-    if (!(e->class_bloom & class_bit(s->cls[k], strlen(s->cls[k])))) return 0;
-  if (s->id[0] && (s->id[0] != e->id[0] || strcmp(s->id, e->id))) return 0;
-  if (s->tag[0] && strcasecmp(s->tag, e->type)) return 0;
-  for (int k = 0; k < s->ncls; ++k) if (!el_has_class(i, s->cls[k])) return 0;
-  for (int k = 0; k < s->nat; ++k) {
-    char v[512];
-    const struct sel_attr *a = &s->at[k];
-    if (!luna_dom_get_attr(i, a->name, v, sizeof v)) return 0;
-    size_t vl = strlen(v), al = strlen(a->val);
-    switch (a->op) {
-    case '=':
-      if (strcmp(v, a->val)) return 0;
-      break;
-    case '^':
-      if (!al || strncmp(v, a->val, al)) return 0;
-      break;
-    case '$':
-      if (!al || vl < al || strcmp(v + vl - al, a->val)) return 0;
-      break;
-    case '*':
-      if (!al || !strstr(v, a->val)) return 0;
-      break;
-    case '|':
-      if (strcmp(v, a->val) && (strncmp(v, a->val, al) || v[al] != '-')) return 0;
-      break;
-    case '~': {
-      int found = 0;
-      for (char *t = strtok(v, " \t\n"); t && !found; t = strtok(NULL, " \t\n"))
-        found = !strcmp(t, a->val);
-      if (!found) return 0;
-      break;
-    }
-    default:
-      break;
-    }
+  char v[8];
+  if (!strcmp(name, "defined")) return selector_defined(e->type);
+  if (!strcmp(name, "target")) {
+    const char *hash = g_page.url ? strchr(g_page.url, '#') : NULL;
+    if (!hash || !hash[1] || !luna_dom_is_connected(i)) return 0;
+    char *target = percent_decode(hash + 1, strlen(hash + 1));
+    int matches = target && !strcmp(e->id, target);
+    free(target);
+    return matches;
   }
-  if (s->ps) {
-    if ((s->ps & (PS_FIRST | PS_ONLY)) && el_prev(i) >= 0) return 0;
-    if ((s->ps & (PS_LAST | PS_ONLY)) && el_next(i) >= 0) return 0;
-    if ((s->ps & PS_ROOT) && (e->parent_idx != -1 || e->dom_detached)) return 0;
-    if (s->ps & PS_EMPTY) {
-      if (e->text[0] && !e->is_input) return 0;
-      for (int j = i + 1; j < elem_count; ++j) if (elements[j].parent_idx == i && el_node(j)) return 0;
-    }
-    if (s->ps & PS_CHECKED) {
-      char v[8];
-      if (!luna_dom_get_attr(i, "checked", v, sizeof v) && !luna_dom_get_attr(i, "selected", v, sizeof v))
-        return 0;
-    }
-    if (s->ps & (PS_DISABLED | PS_ENABLED)) {
-      char v[8];
-      int dis = luna_dom_get_attr(i, "disabled", v, sizeof v);
-      if ((s->ps & PS_DISABLED) && !dis) return 0;
-      if ((s->ps & PS_ENABLED) && dis) return 0;
-    }
-    if (s->ps & PS_TARGET) {
-      const char *hash = g_page.url ? strchr(g_page.url, '#') : NULL;
-      if (!hash || !hash[1] || !luna_dom_is_connected(i)) return 0;
-      char *target = percent_decode(hash + 1, strlen(hash + 1));
-      int matches = target && !strcmp(e->id, target);
-      free(target);
-      if (!matches) return 0;
-    }
-    if ((s->ps & PS_FOCUS) && luna_focused_element() != i) return 0;
-    if ((s->ps & PS_DEFINED) && !selector_defined(e->type)) return 0;
-    if (s->ps & (PS_NTH | PS_NTH_LAST)) {
-      int pos = 1;
-      for (int j = i; (j = (s->ps & PS_NTH) ? el_prev(j) : el_next(j)) >= 0; ) pos++;
-      if (!nth_ok(s->nth_a, s->nth_b, pos)) return 0;
-    }
+  /* luna-browser.js marks what its dialogs and popovers show. */
+  if (!strcmp(name, "modal")) return luna_dom_get_attr(i, "data-lb-modal", v, sizeof v);
+  if (!strcmp(name, "popover-open")) return luna_dom_get_attr(i, "data-lb-popover", v, sizeof v);
+  if (!strcmp(name, "open")) return luna_dom_get_attr(i, "open", v, sizeof v);
+  int text = !strcmp(e->type, "input") || !strcmp(e->type, "textarea");
+  int field = text || !strcmp(e->type, "select");
+  if (!strcmp(name, "required")) return field && luna_dom_get_attr(i, "required", v, sizeof v);
+  if (!strcmp(name, "optional")) return field && !luna_dom_get_attr(i, "required", v, sizeof v);
+  if (!strcmp(name, "valid")) return field;
+  if (!strcmp(name, "placeholder-shown")) return text && e->placeholder[0] && !e->text[0];
+  if (!strcmp(name, "read-write") || !strcmp(name, "read-only")) {
+    int writable = (text && !luna_dom_get_attr(i, "readonly", v, sizeof v) && !luna_dom_get_attr(i, "disabled", v, sizeof v)) ||
+                   luna_dom_get_attr(i, "contenteditable", v, sizeof v);
+    return name[5] == 'w' ? writable : !writable;
   }
-  for (int k = 0; k < s->nneg; ++k)
-    if (sel_simple_match(s->neg[k], i, scope)) return 0;
-  return 1;
-}
-
-static int sel_match_from(const struct sel_complex *cx, int k, int i, int scope)
-{
-  if (!sel_simple_match(&cx->c[k], i, scope)) return 0;
-  if (k == 0) return 1;
-  switch (cx->c[k].comb) {
-  case '>': {
-    int p = el_parent(i);
-    return p >= 0 && sel_match_from(cx, k - 1, p, scope);
-  }
-  case '+': {
-    int s = el_prev(i);
-    return s >= 0 && sel_match_from(cx, k - 1, s, scope);
-  }
-  case '~':
-    for (int s = el_prev(i); s >= 0; s = el_prev(s))
-      if (sel_match_from(cx, k - 1, s, scope)) return 1;
-    return 0;
-  default:
-    for (int p = el_parent(i); p >= 0; p = el_parent(p))
-      if (sel_match_from(cx, k - 1, p, scope)) return 1;
-    return 0;
-  }
-}
-
-static int sel_match(const struct selector *s, int i, int scope)
-{
-  if (!el_node(i) || elements[i].anon_text) return 0;
-  for (int g = 0; g < s->n; ++g)
-    if (sel_match_from(&s->g[g], s->g[g].n - 1, i, scope)) return 1;
-  return 0;
-}
-
-/* Is i inside root (root -1: connected to the document)? */
-static int el_within(int i, int root)
-{
-  if (root < 0) return luna_dom_is_connected(i);
-  for (int p = el_parent(i); p >= 0; p = el_parent(p)) if (p == root) return 1;
   return 0;
 }
 
@@ -3268,7 +2867,7 @@ static JSValue lb_query(JSContext *ctx, JSValueConst this_val, int argc, JSValue
   if (root_uid && root < 0) return JS_NULL;
   const char *text = JS_ToCString(ctx, argv[1]);
   if (!text) return JS_EXCEPTION;
-  struct selector *sel = sel_parse(text);
+  const LunaSelector *sel = luna_selector_compile(text);
   if (!sel) {
     JSValue err = JS_ThrowSyntaxError(ctx, "'%s' is not a valid selector", text);
     JS_FreeCString(ctx, text);
@@ -3276,41 +2875,11 @@ static JSValue lb_query(JSContext *ctx, JSValueConst this_val, int argc, JSValue
   }
   JS_FreeCString(ctx, text);
   int all = JS_ToBool(ctx, argv[2]);
-  JSValue out = all ? JS_NewArray(ctx) : JS_NewUint32(ctx, 0);
-  uint32_t n = 0;
-  /* Which elements are inside root (or connected), in one forward pass:
-   * parents come before their children, so each answer is its parent's. */
-  static unsigned char *in;
-  static int in_cap;
-  if (elem_count > in_cap) {
-    unsigned char *g = realloc(in, (size_t)elem_count);
-    if (g) {
-      in = g;
-      in_cap = elem_count;
-    }
-  }
-  int fast = in && in_cap >= elem_count;
-  int from = root >= 0 ? root + 1 : 0;
-  if (fast) {
-    if (root >= 0) in[root] = 0;
-    for (int i = from; i < elem_count; ++i) {
-      int p = elements[i].parent_idx;
-      if (elements[i].dom_detached) in[i] = 0;
-      else if (p == -1) in[i] = root < 0;
-      else if (p == root) in[i] = 1;
-      else if (p >= from && p < i) in[i] = in[p];
-      else in[i] = (unsigned char)el_within(i, root);
-    }
-  }
-  for (int i = fast ? from : 0; i < elem_count; ++i) {
-    if (!(fast ? in[i] : el_within(i, root)) || !sel_match(sel, i, root)) continue;
-    if (!all) {
-      out = js_uid(ctx, i);
-      break;
-    }
+  int i = luna_selector_next(sel, root, -1, root);
+  if (!all) return i >= 0 ? js_uid(ctx, i) : JS_NewUint32(ctx, 0);
+  JSValue out = JS_NewArray(ctx);
+  for (uint32_t n = 0; i >= 0; i = luna_selector_next(sel, root, i, root))
     JS_SetPropertyUint32(ctx, out, n++, js_uid(ctx, i));
-  }
-  sel_free(sel);
   return out;
 }
 
@@ -3321,12 +2890,11 @@ static JSValue lb_matches(JSContext *ctx, JSValueConst this_val, int argc, JSVal
   int i = uid_idx(ctx, argv[0]);
   const char *text = JS_ToCString(ctx, argv[1]);
   if (!text) return JS_EXCEPTION;
-  struct selector *sel = sel_parse(text);
+  const LunaSelector *sel = luna_selector_compile(text);
+  JSValue r = sel ? JS_NewBool(ctx, i >= 0 && luna_selector_matches(sel, i, i))
+              : JS_ThrowSyntaxError(ctx, "'%s' is not a valid selector", text);
   JS_FreeCString(ctx, text);
-  if (!sel) return JS_ThrowSyntaxError(ctx, "invalid selector");
-  int m = i >= 0 && sel_match(sel, i, i);
-  sel_free(sel);
-  return JS_NewBool(ctx, m);
+  return r;
 }
 
 static JSValue lb_create(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
@@ -3400,6 +2968,14 @@ static JSValue lb_selection(JSContext *ctx, JSValueConst this_val, int argc, JSV
   JSValue v = JS_NewString(ctx, t ? t : "");
   free(t);
   return v;
+}
+
+static JSValue lb_quirks(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+  (void)this_val;
+  (void)argc;
+  (void)argv;
+  return JS_NewBool(ctx, g_luna_quirks);
 }
 
 /* __lb.imageSize(url) -> [width, height], or null when it cannot be read as a picture. */
@@ -3615,7 +3191,7 @@ static JSValue lb_attr_names(JSContext *ctx, JSValueConst this_val, int argc, JS
 static void text_of(int i, struct buf *b)
 {
   int kids = 0;
-  for (int j = i + 1; j < elem_count; ++j) if (elements[j].parent_idx == i && el_node(j)) {
+  for (int j = i + 1; j < elem_count && elements[j].parent_idx >= i; ++j) if (elements[j].parent_idx == i && el_node(j)) {
       kids = 1;
       break;
     }
@@ -3711,7 +3287,7 @@ static void html_of(int i, struct buf *b, int outer)
     if (is_void_tag(e->type)) return;
   }
   int kids = 0;
-  for (int j = i + 1; j < elem_count; ++j) if (elements[j].parent_idx == i && el_node(j)) {
+  for (int j = i + 1; j < elem_count && elements[j].parent_idx >= i; ++j) if (elements[j].parent_idx == i && el_node(j)) {
       kids = 1;
       break;
     }
@@ -3722,7 +3298,7 @@ static void html_of(int i, struct buf *b, int outer)
     if (raw) buf_puts(b, own);
     else html_escape(b, own, 0);
   }
-  for (int j = i + 1; j < elem_count; ++j)
+  for (int j = i + 1; j < elem_count && elements[j].parent_idx >= i; ++j)
     if (elements[j].parent_idx == i && el_node(j)) html_of(j, b, 1);
   if (kids && !e->direct_text_before_children) {
     if (raw) buf_puts(b, own);
@@ -3887,6 +3463,67 @@ static JSValue lb_document_scroll(JSContext *ctx, JSValueConst this_val, int arg
   float values[] = {x, y, w, h};
   for (int i = 0; i < 4; ++i) JS_SetPropertyUint32(ctx, out, i, JS_NewFloat64(ctx, values[i]));
   return out;
+}
+
+static JSValue lb_media(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+  (void)this_val;
+  (void)argc;
+  const char *q = JS_ToCString(ctx, argv[0]);
+  if (!q) return JS_EXCEPTION;
+  int m = luna_media_matches(q);
+  JS_FreeCString(ctx, q);
+  return JS_NewBool(ctx, m);
+}
+
+static JSValue lb_computed(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+  (void)this_val;
+  (void)argc;
+  int i = uid_idx(ctx, argv[0]);
+  const char *name = JS_ToCString(ctx, argv[1]);
+  char v[128];
+  if (!name) return JS_EXCEPTION;
+  luna_dom_flush_restyle();
+  JSValue r = i >= 0 && luna_computed_style(i, name, v, sizeof v) ? JS_NewString(ctx, v) : JS_UNDEFINED;
+  JS_FreeCString(ctx, name);
+  return r;
+}
+
+/* The attributes of <html>: read as written, or replaced. */
+static char *g_html_attrs;
+static JSValue lb_html_attrs(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+  (void)this_val;
+  if (argc < 1 || JS_IsUndefined(argv[0])) return JS_NewString(ctx, g_html_attrs ? g_html_attrs : "");
+  const char *s = JS_ToCString(ctx, argv[0]);
+  if (!s) return JS_EXCEPTION;
+  luna_set_html_attrs(s);
+  g_page.dirty = 1;
+  JS_FreeCString(ctx, s);
+  return JS_UNDEFINED;
+}
+
+/* What stands between "<html" and its '>' (owned; NULL without one). */
+static char *html_tag_attrs(const char *html)
+{
+  const char *p = html;
+  while ((p = strchr(p, '<')) != NULL) {
+    if (!strncmp(p, "<!--", 4)) {
+      p = strstr(p, "-->");
+      if (!p) return NULL;
+      continue;
+    }
+    if (p[1] != '!' && p[1] != '?') break;
+    p++;
+  }
+  if (!p || strncasecmp(p, "<html", 5) || !(isspace((unsigned char)p[5]) || p[5] == '>')) return NULL;
+  const char *start = p + 5, *e = start;
+  for (char q = 0; *e && (q || *e != '>'); ++e) {
+    if (q) { if (*e == q) q = 0; }
+    else if ((*e == '"' || *e == '\'') && e[-1] == '=') q = *e;
+  }
+  return lb_strndup(start, (size_t)(e - start));
 }
 
 static JSValue lb_title(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
@@ -4746,9 +4383,20 @@ static JSValue lb_valid_css_rule(JSContext *ctx, JSValueConst this_val, int argc
 {
   const char *text = JS_ToCString(ctx, argv[0]);
   if (!text) return JS_EXCEPTION;
-  CSSStyleSheet *sheet = css_parse(text, 0);
-  int valid = sheet && sheet->rule_count + sheet->at_rule_count == 1;
+  /* The parser drops rules without declarations: test the selector with one. */
+  const char *open = strchr(text, '{'), *p = text;
+  while (isspace((unsigned char)*p)) ++p;
+  struct buf rule = { 0 };
+  if (open && *p != '@') {
+    char *prelude = lb_strndup(text, (size_t)(open - text));
+    buf_puts(&rule, prelude ? prelude : "");
+    free(prelude);
+    buf_puts(&rule, "{color:red}");
+  } else buf_puts(&rule, text);
+  CSSStyleSheet *sheet = css_parse(rule.p ? rule.p : "", 0);
+  int valid = sheet && (sheet->rule_count + sheet->at_rule_count >= 1 || (*p == '@' && open));
   if (sheet) css_free(sheet);
+  free(rule.p);
   JS_FreeCString(ctx, text);
   return JS_NewBool(ctx, valid);
 }
@@ -4768,6 +4416,7 @@ static const JSCFunctionListEntry lb_funcs[] = {
   JS_CFUNC_DEF("insert", 3, lb_insert),
   JS_CFUNC_DEF("remove", 1, lb_remove),
   JS_CFUNC_DEF("setChecked", 2, lb_set_checked),
+  JS_CFUNC_DEF("quirks", 0, lb_quirks),
   JS_CFUNC_DEF("imageSize", 2, lb_image_size),
   JS_CFUNC_DEF("cachePut", 2, lb_cache_put),
   JS_CFUNC_DEF("selection", 0, lb_selection),
@@ -4792,6 +4441,9 @@ static const JSCFunctionListEntry lb_funcs[] = {
   JS_CFUNC_DEF("documentScroll", 2, lb_document_scroll),
   JS_CFUNC_DEF("offset", 1, lb_offset),
   JS_CFUNC_DEF("title", 1, lb_title),
+  JS_CFUNC_DEF("htmlAttrs", 1, lb_html_attrs),
+  JS_CFUNC_DEF("computed", 2, lb_computed),
+  JS_CFUNC_DEF("media", 1, lb_media),
   JS_CFUNC_DEF("css", 1, lb_css),
   JS_CFUNC_DEF("http", 5, lb_http),
   JS_CFUNC_DEF("httpAsync", 5, lb_http_async),
@@ -5224,7 +4876,7 @@ static int scan_scripts(const char *html, struct script_tag **out)
 
 /* The part of the HTML UA stylesheet luna-ui does not build in. */
 static const char lb_ua_css[] =
-  "head,script,style,template,noscript,input[type=hidden],[hidden]{display:none}"
+  "svg>*{display:none}head,script,style,template,noscript,input[type=hidden],[hidden]{display:none}"
   "input,textarea,select{border:1px solid #767676;border-radius:2px;padding:1px 2px;"
   "background:#ffffff;color:#000000;font-size:13.33px}"
   "button{border:1px solid #767676;border-radius:3px;padding:1px 6px;background:#efefef;"
@@ -5233,11 +4885,14 @@ static const char lb_ua_css[] =
   "b,strong,th,h4,h5,h6{font-weight:bold}"
   "i,em,cite,var,dfn{font-style:italic}"
   "u,ins{text-decoration:underline}s,strike,del{text-decoration:line-through}"
-  "h4{margin:21px 0}h5{font-size:13.28px;margin:22px 0}h6{font-size:10.72px;margin:24px 0}"
-  "ul,ol{margin:16px 0;padding-left:40px}"
-  "blockquote{margin:16px 40px}pre{white-space:pre;margin:13px 0}"
+  "h4{margin:1.33em 0}h5{font-size:.83em;margin:1.67em 0}h6{font-size:.67em;margin:2.33em 0}"
+  "ul,ol{margin:16px 0;padding-left:40px}ul ul,ul ol,ol ul,ol ol{margin:0}"
+  "dl{margin:16px 0}dd{margin-left:40px}figure,blockquote{margin:16px 40px}pre{white-space:pre;margin:1em 0}"
+  "address{font-style:italic}mark{background:#ffff00;color:#000000}"
+  "fieldset{border:2px groove #c0c0c0;margin:0 2px;padding:.35em .75em .625em}"
+  "dialog:not([open]),details:not([open])>:not(summary){display:none}summary{cursor:pointer}"
   "code,kbd,samp,pre,tt{font-family:monospace}"
-  "small{font-size:13.33px}sub,sup{font-size:12px}"
+  "small,sub,sup{font-size:smaller}"
   "hr{border-top:1px solid #9a9a9a;margin:8px 0}"
   "table{border-spacing:2px}";
 
@@ -5414,9 +5069,14 @@ static void page_load_document(const char *html, const char *url, struct pf_pool
   }
   LB_LOG("load prefetch %.0fms\n", lb_now_ms() - stage);
   stage = lb_now_ms();
+  free(g_html_attrs);
+  g_html_attrs = html_tag_attrs(html);
+  luna_set_html_attrs(g_html_attrs);
   js_open();
-  luna_parse_css(lb_ua_css);
+  luna_parse_ua_css(lb_ua_css);
   for (int i = 0; i < g_page.nboot; ++i) js_eval(g_page.boot_scripts[i], strlen(g_page.boot_scripts[i]), "boot", 0);
+  char *scoped = scope_shadow_styles(html);
+  if (scoped) html = scoped;
   /* HTML always has a body: content outside one belongs to it. */
   if (!strcasestr(html, "<body")) {
     struct buf wrapped = { 0 };
@@ -5426,6 +5086,7 @@ static void page_load_document(const char *html, const char *url, struct pf_pool
     luna_parse_html(wrapped.p ? wrapped.p : "<body></body>");
     free(wrapped.p);
   } else luna_parse_html(html);
+  free(scoped);
   LB_LOG("load parse %.0fms (%d elements, %d rules)\n", lb_now_ms() - stage, elem_count, rule_count);
   stage = lb_now_ms();
   luna_inject_body_background();
@@ -6773,6 +6434,7 @@ static int headless_init(void)
   luna_set_mouse_release_hook(hook_release);
   luna_set_web_compat(1);
   luna_dom_defer_restyle(1);
+  luna_selector_set_host(host_pseudo);
   luna_set_image_decoder(lb_decode_webp);
   return 0;
 }

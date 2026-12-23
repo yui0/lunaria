@@ -17,7 +17,6 @@
 
 #include "dynarmic/backend/arm64/abi.h"
 #include "dynarmic/backend/arm64/emit_context.h"
-#include "dynarmic/backend/arm64/fpsr_manager.h"
 #include "dynarmic/backend/arm64/verbose_debugging_output.h"
 #include "dynarmic/common/always_false.h"
 
@@ -145,7 +144,6 @@ bool RegAlloc::WasValueDefined(IR::Inst* inst) const {
 }
 
 void RegAlloc::PrepareForCall(std::optional<Argument::copyable_reference> arg0, std::optional<Argument::copyable_reference> arg1, std::optional<Argument::copyable_reference> arg2, std::optional<Argument::copyable_reference> arg3) {
-    fpsr_manager.Spill();
     SpillFlags();
 
     // TODO: Spill into callee-save registers
@@ -396,6 +394,7 @@ int RegAlloc::RealizeWriteImpl(const IR::Inst* value) {
     } else if constexpr (kind == HostLoc::Kind::Flags) {
         SpillFlags();
         flags.SetupLocation(value);
+        SetHostFlags(value);
         return 0;
     } else {
         static_assert(Common::always_false_v<mcl::mp::lift_value<kind>>);
@@ -492,6 +491,7 @@ void RegAlloc::ReadWriteFlags(Argument& read, IR::Inst* write) {
         ASSERT_FALSE("Invalid current location for flags");
     }
 
+    SetHostFlags(write);
     if (write) {
         flags.SetupLocation(write);
         flags.realized = false;
@@ -500,6 +500,7 @@ void RegAlloc::ReadWriteFlags(Argument& read, IR::Inst* write) {
 
 void RegAlloc::SpillFlags() {
     ASSERT(!flags.locked && !flags.realized);
+    SetHostFlags(nullptr);
     if (flags.values.empty()) {
         return;
     }

@@ -737,13 +737,13 @@ class Element extends Node {
       n = String(n).toLowerCase(); v = String(v);
       const oldValue = mutationObservers.size ? this.getAttribute(n) : null;
       if (this._uid) L.setAttr(this._uid, n, v);
-      else { if (!this._attrs) hide(this, '_attrs', new Map()); this._attrs.set(n, v); }
+      else { if (!this._attrs) hide(this, '_attrs', new Map()); this._attrs.set(n, v); if (this === document._html) syncHtmlAttrs(); }
       if (mutationObservers.size) queueMutation({ type: 'attributes', target: this, attributeName: n, oldValue });
    }
    removeAttribute(n) {
       n = String(n).toLowerCase();
       const oldValue = mutationObservers.size ? this.getAttribute(n) : null;
-      if (this._uid) L.removeAttr(this._uid, n); else if (this._attrs) this._attrs.delete(n);
+      if (this._uid) L.removeAttr(this._uid, n); else if (this._attrs) { this._attrs.delete(n); if (this === document._html) syncHtmlAttrs(); }
       if (mutationObservers.size && oldValue !== null) queueMutation({ type: 'attributes', target: this, attributeName: n, oldValue });
    }
    hasAttribute(n) { return this.getAttribute(n) !== null; }
@@ -1258,6 +1258,24 @@ class HTMLBodyElement extends HTMLElement {}
 class HTMLHeadElement extends HTMLElement {}
 class HTMLHtmlElement extends HTMLElement {}
 class HTMLDivElement extends HTMLElement {}
+class HTMLDetailsElement extends HTMLElement {
+   get open() { return this.hasAttribute('open'); }
+   set open(v) { if (!!v !== this.open) { this.toggleAttribute('open', !!v); queueMicrotask(() => dispatch(this, new Event('toggle'))); } }
+}
+class HTMLDialogElement extends HTMLElement {
+   get open() { return this.hasAttribute('open'); }
+   set open(v) { this.toggleAttribute('open', !!v); }
+   get returnValue() { return this._ret || ''; }
+   set returnValue(v) { hide(this, '_ret', String(v)); }
+   show() { this.open = true; }
+   showModal() { this.open = true; }
+   close(v) {
+      if (!this.open) return;
+      if (v !== undefined) this.returnValue = v;
+      this.open = false;
+      queueMicrotask(() => dispatch(this, new Event('close')));
+   }
+}
 class HTMLSpanElement extends HTMLElement {}
 class HTMLParagraphElement extends HTMLElement {}
 class HTMLHeadingElement extends HTMLElement {}
@@ -1277,12 +1295,14 @@ const TAGS = {
    script: HTMLScriptElement, style: HTMLStyleElement, link: HTMLLinkElement, meta: HTMLMetaElement,
    canvas: HTMLCanvasElement, video: HTMLVideoElement, audio: HTMLAudioElement, iframe: HTMLIFrameElement,
    template: HTMLTemplateElement, label: HTMLLabelElement, body: HTMLBodyElement, head: HTMLHeadElement,
-   html: HTMLHtmlElement, div: HTMLDivElement, span: HTMLSpanElement, p: HTMLParagraphElement,
+   html: HTMLHtmlElement, div: HTMLDivElement, details: HTMLDetailsElement, dialog: HTMLDialogElement, span: HTMLSpanElement, p: HTMLParagraphElement,
    h1: HTMLHeadingElement, h2: HTMLHeadingElement, h3: HTMLHeadingElement,
    h4: HTMLHeadingElement, h5: HTMLHeadingElement, h6: HTMLHeadingElement,
    ul: HTMLUListElement, li: HTMLLIElement, title: HTMLTitleElement, svg: SVGSVGElement,
 };
 
+/* <html> has no element of its own: selectors see its attributes (luna-ui). */
+function syncHtmlAttrs() { L.htmlAttrs([...document._html._attrs].map(([k, v]) => k + '="' + escAttr(v) + '"').join(' ')); }
 function virtual(tag) {
    const C = TAGS[tag] || HTMLElement;
    const el = Object.create(C.prototype);
@@ -1405,6 +1425,11 @@ class Document extends Node {
       super();
       hide(this, '_ready', 'loading');
       hide(this, '_html', virtual('html'));
+      hide(this._html, '_attrs', new Map());
+      for (const m of L.htmlAttrs().matchAll(/([^\s=>"'\/]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/g)) {
+         const v = m[2] ?? m[3] ?? m[4] ?? '';
+         this._html._attrs.set(m[1].toLowerCase(), v.replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&#39;/g, "'").replace(/&amp;/g, '&'));
+      }
       hide(this, '_head', virtual('head'));
       hide(this._html, '_vkids', [this._head]);
       hide(this._head, '_vparent', this._html);
@@ -1433,7 +1458,7 @@ class Document extends Node {
    get cookie() { return L.cookie(); } set cookie(v) { L.cookie(String(v)); }
    get characterSet() { return 'UTF-8'; } get charset() { return 'UTF-8'; } get inputEncoding() { return 'UTF-8'; }
    get contentType() { return 'text/html'; }
-   get compatMode() { return 'CSS1Compat'; }
+   get compatMode() { return L.quirks() ? 'BackCompat' : 'CSS1Compat'; }
    get visibilityState() { return 'visible'; } get hidden() { return false; }
    get activeElement() { return W(L.focus()) || this.body; }
    get currentScript() { return this._current || null; }
@@ -1465,7 +1490,7 @@ class Document extends Node {
    }
    get styleSheets() { return []; }
    hasFocus() { return true; }
-   getElementById(id) { return W(L.byId(String(id))) || vquery(this.head, '#' + id, false)[0] || null; }
+   getElementById(id) { return W(L.byId(String(id))) || vquery(this.head, '#' + CSS.escape(String(id)), false)[0] || null; }
    getElementsByName(n) { return this.querySelectorAll('[name="' + String(n).replace(/"/g, '\\"') + '"]'); }
    querySelector(s) { return W(L.query(0, String(s), false)) || vquery(this._html, s, false)[0] || null; }
    querySelectorAll(s) {
@@ -1661,46 +1686,35 @@ g.close = () => { g.closed = true; };
 g.open = (u) => { if (u) location.assign(u); return null; };
 g.postMessage = (data, origin) => setTimeout(() => dispatch(g, new MessageEvent('message', { data, origin: location.origin, source: g })), 0);
 g.getSelection = () => ({ rangeCount: 0, toString: () => L.selection(), removeAllRanges() {}, addRange() {}, getRangeAt() { return document.createRange(); }, collapse() {} });
+/* Kept values come from the engine; anything else is what the style attribute
+ * says, or the initial value of what pages test. */
+const COMPUTED_INITIAL = { visibility: 'visible', transform: 'none', animationName: 'none', transitionDuration: '0s', transitionDelay: '0s',
+   animationDuration: '0s', animationDelay: '0s', transitionProperty: 'all', content: 'none', filter: 'none', contain: 'none', willChange: 'auto',
+   top: 'auto', right: 'auto', bottom: 'auto', left: 'auto', backdropFilter: 'none', perspective: 'none', containerType: 'normal',
+   writingMode: 'horizontal-tb', scrollBehavior: 'auto', gridTemplateColumns: 'none', borderTopStyle: 'none', clipPath: 'none' };
 g.getComputedStyle = (el) => {
    const decl = el && el.style ? el.style : styleProxy(document.createElement('div'));
+   const read = name => {
+      if (el && el._uid) {
+         const v = L.computed(el._uid, name);
+         if (v !== undefined) return v;
+      }
+      const v = decl.getPropertyValue(name);
+      if (v !== '') return v;
+      if (name === 'width') return el ? el.offsetWidth + 'px' : '0px';
+      if (name === 'height') return el ? el.offsetHeight + 'px' : '0px';
+      return COMPUTED_INITIAL[name.replace(/-([a-z])/g, (m, c) => c.toUpperCase())] || '';
+   };
    return new Proxy(decl, {
       get(t, k) {
-         const v = t[k];
-         if (v !== '' || typeof k !== 'string') return v;
-         if (k === 'display') return el && el.localName && /^(span|a|b|i|em|strong|img|label|input|button|select)$/.test(el.localName) ? 'inline' : 'block';
-         if (k === 'visibility') return 'visible';
-         if (k === 'opacity') return '1';
-         if (k === 'position') return 'static';
-         if (k === 'width') return el ? el.offsetWidth + 'px' : '0px';
-         if (k === 'height') return el ? el.offsetHeight + 'px' : '0px';
-         return v;
+         if (k === 'getPropertyValue') return p => read(String(p).trim().toLowerCase());
+         if (typeof k !== 'string' || k === 'length' || k === 'cssText' || typeof t[k] === 'function') return t[k];
+         return read(camel2kebab(k === 'cssFloat' ? 'float' : k));
       },
+      set() { return false; },
    });
 };
-function mediaMatches(q) {
-   const [w, h] = L.viewport();
-   return String(q).split(',').some(part => {
-      let ok = true;
-      part.replace(/\(\s*([a-z-]+)\s*(?::\s*([^)]+))?\)/g, (m, f, v) => {
-         const n = parseFloat(v);
-         switch (f) {
-         case 'min-width': ok = ok && w >= n; break;
-         case 'max-width': ok = ok && w <= n; break;
-         case 'min-height': ok = ok && h >= n; break;
-         case 'max-height': ok = ok && h <= n; break;
-         case 'orientation': ok = ok && (v.trim() === 'landscape') === (w >= h); break;
-         case 'prefers-color-scheme': ok = ok && v.trim() === 'light'; break;
-         case 'prefers-reduced-motion': ok = ok && v.trim() === 'no-preference'; break;
-         case 'hover': ok = ok && v.trim() === 'none'; break;
-         case 'pointer': ok = ok && v.trim() === 'coarse'; break;
-         case 'min-resolution': case '-webkit-min-device-pixel-ratio': ok = ok && n <= 1; break;
-         default: break;
-         }
-      });
-      if (/\bprint\b/.test(part) && !/not\s+print/.test(part)) ok = false;
-      return ok;
-   });
-}
+function mediaMatches(q) { return L.media(String(q)); }
 g.matchMedia = q => {
    const mql = new EventTarget();
    Object.defineProperty(mql, 'matches', { get: () => mediaMatches(q) });
@@ -2490,7 +2504,7 @@ Object.assign(g, {
    HTMLInputElement, HTMLTextAreaElement, HTMLSelectElement, HTMLOptionElement, HTMLButtonElement,
    HTMLAnchorElement, HTMLImageElement, HTMLFormElement, HTMLScriptElement, HTMLStyleElement, HTMLLinkElement,
    HTMLMetaElement, CSSStyleSheet, HTMLCanvasElement, CanvasRenderingContext2D, HTMLMediaElement, HTMLVideoElement, HTMLAudioElement, HTMLIFrameElement,
-   HTMLTemplateElement, HTMLLabelElement, HTMLBodyElement, HTMLHeadElement, HTMLHtmlElement, HTMLDivElement,
+   HTMLTemplateElement, HTMLLabelElement, HTMLBodyElement, HTMLHeadElement, HTMLHtmlElement, HTMLDivElement, HTMLDetailsElement, HTMLDialogElement,
    HTMLSpanElement, HTMLParagraphElement, HTMLHeadingElement, HTMLUListElement, HTMLLIElement, HTMLTitleElement, SVGElement, SVGSVGElement,
    URL, URLSearchParams, TextEncoder, TextDecoder, Blob, File, FileReader, FormData, Headers, Request, Response,
    AbortController, AbortSignal, XMLHttpRequest, WebSocket, Storage,
@@ -2556,6 +2570,11 @@ function activate(t) {
       } else box.checked = !box.checked;
       dispatch(box, new Event('input', { bubbles: true }));
       dispatch(box, new Event('change', { bubbles: true }));
+   }
+   const summary = t.closest ? t.closest('summary') : null;
+   if (summary && !btn && !box) {
+      const d = summary.parentElement;
+      if (d && d.localName === 'details' && Array.from(d.children).find(n => n.localName === 'summary') === summary) d.open = !d.open;
    }
    const label = t.closest ? t.closest('label') : null;
    if (label && !box) { const c = label.control; if (c && c !== t) c.click(); }
