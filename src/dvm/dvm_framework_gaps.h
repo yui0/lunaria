@@ -3466,8 +3466,8 @@ static bool x_text_compound_padding(struct dvm *vm, dvm_ref self, const union dv
   const char *name = builtin_name();
   if (strstr(name, "Left")) RETI(pad[0] + c.left_inset);
   if (strstr(name, "Right")) RETI(pad[2] + c.right_inset);
-  if (strstr(name, "Top")) RETI(pad[1]);
-  RETI(pad[3]);
+  if (strstr(name, "Top")) RETI(pad[1] + c.top_inset);
+  RETI(pad[3] + c.bottom_inset);
 }
 /* Tint applies to the compound drawables now present and is remembered for ones set later. */
 static bool x_text_compound_tint(struct dvm *vm, dvm_ref self, const union dvm_value *args, int nargs,
