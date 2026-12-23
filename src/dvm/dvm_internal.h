@@ -350,6 +350,7 @@ struct dvm {
   dvm_ref *layout_observers;
   size_t nlayout_observers,layout_observer_capacity;
   bool insets_pass_pending;
+  bool sysui_pass_pending;
   bool network_dispatching;
 
   /* Each dex is its own allocation.  Methods and classes keep a
