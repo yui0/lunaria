@@ -30,6 +30,7 @@ RUNTIMEDIR ?= /lunaria
 # sets LUNARIA_PBUFFER=0 itself; `make LUNARIA_PBUFFER=0 <test>` shows any other.
 export LUNARIA_PBUFFER ?= 1
 
+.DEFAULT_GOAL := all
 .SUFFIXES:
 
 RM = rm -f
@@ -818,7 +819,7 @@ $(BUILD_DIR)/loader.o: src/luna_boot.h
 # The window's compositor (luna_boot.h): in libjvm.so beside the
 # overlay it draws, so both sides reach one instance of it.
 $(BUILD_DIR)/luna_compositor.o: | $(BUILD_DIR)
-$(BUILD_DIR)/luna_compositor.o: src/luna_compositor.c src/luna_boot.h src/luna_qfkey.h src/lunaria_os.h
+$(BUILD_DIR)/luna_compositor.o: src/luna_compositor.c src/arm_exec.h src/luna_boot.h src/luna_qfkey.h src/lunaria_os.h
 	$(CC) -std=c11 $(OPTFLAGS) -fPIC $(CPPFLAGS) -D_GNU_SOURCE -Wall -Wextra \
 	    -c src/luna_compositor.c -o $@
 
@@ -830,7 +831,7 @@ $(BUILD_DIR)/luna_boot.o: src/luna_boot.c src/luna_boot.h src/luna_qfkey.h src/l
 
 # lunaria: link with g++ so arm_exec.o (C++) and dynarmic (C++) are handled correctly
 $(BUILD_DIR)/lunaria_os.o: | $(BUILD_DIR)
-$(BUILD_DIR)/lunaria_os.o: $(LUNA_OS_SRC) src/lunaria_os.h src/alsa.h
+$(BUILD_DIR)/lunaria_os.o: $(LUNA_OS_SRC) src/lunaria_os.h src/lunaria_posix.h src/alsa.h
 	$(CC) $(CFLAGS) $(CPPFLAGS) \
 	    -c $(LUNA_OS_SRC) -o $@
 ifneq (,$(filter src/lunaria_windows.c,$(LUNA_OS_SRC)))

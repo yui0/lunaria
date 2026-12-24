@@ -50,6 +50,31 @@ size_t luna_os_stack_remaining(void)
   return current >= low && current < high ? (size_t)(current - low) : SIZE_MAX;
 }
 
+uintptr_t luna_os_stack_high(void)
+{
+  ULONG_PTR low, high;
+  GetCurrentThreadStackLimits(&low, &high);
+  return high;
+}
+
+size_t luna_os_heap_size(const void *block)
+{
+  return _msize((void *)block);
+}
+
+void luna_os_image_data(const void *address, void (*visit)(const void *, size_t, void *), void *context)
+{
+  HMODULE module;
+  if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                          address, &module)) return;
+  const BYTE *base = (const BYTE *)module;
+  const IMAGE_NT_HEADERS *image = (const IMAGE_NT_HEADERS *)(base + ((const IMAGE_DOS_HEADER *)base)->e_lfanew);
+  const IMAGE_SECTION_HEADER *section = IMAGE_FIRST_SECTION(image);
+  for (WORD i = 0; i < image->FileHeader.NumberOfSections; ++i)
+    if (section[i].Characteristics & IMAGE_SCN_MEM_WRITE)
+      visit(base + section[i].VirtualAddress, section[i].Misc.VirtualSize, context);
+}
+
 static wchar_t *luna_file_wide(const char *path);
 static SOCKET lookup(int fd);
 static SRWLOCK socket_lock = SRWLOCK_INIT;
@@ -60,6 +85,7 @@ static int file_status_nonblock(int fd, HANDLE handle, int enabled, int set);
 #include <errno.h>
 #include <fcntl.h>
 #include <io.h>
+#include <malloc.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1020,16 +1046,6 @@ size_t luna_os_process_resident_bytes(void)
   return process_memory().WorkingSetSize;
 }
 
-int luna_os_mem_info(uint64_t *total_bytes, uint64_t *avail_bytes)
-{
-  MEMORYSTATUSEX st;
-  st.dwLength = sizeof st;
-  if (!GlobalMemoryStatusEx(&st)) return -1;
-  if (total_bytes) *total_bytes = st.ullTotalPhys;
-  if (avail_bytes) *avail_bytes = st.ullAvailPhys;
-  return 0;
-}
-
 static int luna_win_statfs(const char *path, luna_os_fs_info *out, int verify)
 {
   char absolute[32768], volume[32768];
@@ -1103,18 +1119,6 @@ int luna_os_fstatfs(int fd, luna_os_fs_info *out)
   char path[32768];
   if (luna_os_fd_path(fd, path, sizeof path) != 0) return -1;
   return luna_win_statfs(path, out, 0);
-}
-
-int luna_os_disk_info(const char *path, uint64_t *total_bytes,
-                      uint64_t *free_bytes, uint64_t *block_size)
-{
-  ULARGE_INTEGER avail, total, freeb;
-  if (!path || !GetDiskFreeSpaceExA(path, &avail, &total, &freeb)) return -1;
-  if (total_bytes) *total_bytes = total.QuadPart;
-  /* The quota-aware figure, which is what the caller can actually write. */
-  if (free_bytes)  *free_bytes  = avail.QuadPart;
-  if (block_size)  *block_size  = luna_os_page_size();
-  return 0;
 }
 
 /* ---- the window --------------------------------------------------------- */

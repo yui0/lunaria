@@ -170,10 +170,6 @@ void     arm_lock_relock(unsigned depth);
  * it back.  For a handler that runs long without blocking. */
 void arm_lock_yield(void);
 
-/* How many host threads are executing guest code right now, lock or no lock.
- * Diagnostics only. */
-unsigned arm_lock_waiters(void);
-
 /* Contention on the execution lock, for the [slice] report: wall time with an
  * owner, summed wait over all threads, and the worst single wait (which is
  * read-and-cleared). */
@@ -220,7 +216,6 @@ unsigned long long arm_lock_tag_take_ns(unsigned tag);
  * the same waits have to give the execution lock up instead of spinning while
  * holding it, and that is what this gates — the parallel path, not a fix for
  * anything the sequential one gets wrong.  Set by the ARM side at startup. */
-bool arm_parallel_engines(void);
 void arm_set_parallel_engines(bool on);
 
 #ifdef __cplusplus

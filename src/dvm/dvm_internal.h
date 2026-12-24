@@ -14,6 +14,7 @@
 #pragma once
 
 #include "dvm/dvm.h"
+#include "lunaria_file.h"
 
 #include <stdatomic.h>
 #include <string.h>
@@ -119,9 +120,8 @@ static inline bool dvm_method_runnable(const struct dvm_method *m)
  * in an unused slot, so the table needs no separate occupancy word. */
 struct dvm_mcache_slot {
   uint32_t hash;
-  const char *name;
-  const char *sig;          /* NULL matches any signature, as in the lookup */
-  struct dvm_method *m;
+  bool any_sig;             /* asked for without a signature */
+  struct dvm_method *m;     /* its own name and signature are the key */
 };
 
 /* Grouped by size (8-byte, 4-byte, then 1-byte fields) so there is no
@@ -247,8 +247,12 @@ struct dvm_object {
   bool string_index_ready;
   bool string_hash_ready;  /* string_hash is valid; an immutable String only */
   char elem_kind;
-  bool live;
+  uint8_t live;            /* enum dvm_live */
+  bool unrooted;           /* touched after a collection had found it unreachable: a root from then on */
 };
+/* A collection condemns what it cannot reach and the next one frees it. Until
+ * then dvm__obj() brings back an object that somebody still names. */
+enum dvm_live { DVM_FREE, DVM_LIVE, DVM_CONDEMNED };
 _Static_assert(sizeof(struct dvm_object) <= 144 || sizeof(void *) != 8,
                "struct dvm_object grew: keep fields grouped by size");
 
@@ -261,6 +265,7 @@ _Static_assert(sizeof(struct dvm_object) <= 144 || sizeof(void *) != 8,
 
 struct dvm_dex {
   struct dex_file file;
+  struct luna_view view;   /* the bytes file points into */
   dvm_ref defining_loader; /* null for the application class path */
   bool unattached;         /* opened through DexFile; no loader has defined from it yet */
   dvm_ref java_dex_file;   /* pinned DexFile backing the published path element */
@@ -269,11 +274,9 @@ struct dvm_dex {
   struct dvm_class **type_cache;
   struct dvm_method **method_cache;
   char **proto_cache;
+  /* A field that resolved to nothing (host-backed classes carry no state
+   * here) has an allocated entry of its own, marked DVM_FIELD_MISSING. */
   struct dvm_field **field_cache;
-  /* Backing for field_cache entries that resolved to nothing (fields of
-   * host-backed classes carry no state here).  Allocated lazily, one slot
-   * per field index; the slot is marked with DVM_FIELD_MISSING. */
-  struct dvm_field *field_miss;
   dvm_ref *string_cache;
 };
 dvm_ref dvm__dex_defining_loader(struct dvm *vm, const struct dvm_dex *dex);
@@ -294,9 +297,10 @@ struct dvm_app_op {
   char package[];
 };
 
-/* Empty a per-thread lookup cache that belongs to an older VM.  A new thread's
- * cache is already zero, so clearing it would only fault all its pages in. */
-#define DVM_TLS_CACHE_SYNC(vm, cache, generation) do {          \
+/* Empty a static lookup cache that belongs to an older VM.  The interpreter lock
+ * covers these caches, so every Java thread shares one and none needs its own.
+ * The first VM finds them zero; clearing would only fault their pages in. */
+#define DVM_CACHE_SYNC(vm, cache, generation) do {          \
     if ((generation) != (vm)->field_cache_generation) {         \
       if (generation) memset(&(cache), 0, sizeof (cache));      \
       (generation) = (vm)->field_cache_generation;              \
@@ -369,7 +373,9 @@ struct dvm {
   struct dvm_object **heap_blocks;
   uint32_t heap_nblocks;
   uint32_t heap_size, heap_cap;
-  uint32_t free_head;
+  uint32_t free_head, free_tail;
+  uint64_t heap_allocated; /* bytes since the last collection, and how many start the next */
+  uint64_t heap_limit, heap_step;
   struct dvm_call_frame *live_frames;
   uint64_t next_frame_serial;
 
@@ -913,16 +919,22 @@ dvm_ref dvm_sqlite_open(struct dvm *vm, const char *path, int flags);
 /* Removes a database file and its -journal/-wal/-shm companions. */
 bool dvm_sqlite_delete_files(const char *path);
 
-/* A Cursor with no columns and no rows. */
-dvm_ref dvm_sqlite_empty_cursor(struct dvm *vm);
-
 /* The file a database name refers to (Context.getDatabasePath). */
 void dvm_sqlite_database_path(const char *name, char *path, size_t cap);
 
 /* Enumerate references stored in native collection payloads. */
 void dvm_runtime_visit_payload_refs(const struct dvm_object *object,
                                     void (*visit)(dvm_ref,void *),void *context);
+void dvm_runtime_visit_native_refs(struct dvm *vm,void (*visit)(dvm_ref,void *),void *context);
 bool dvm_runtime_payload_has_external_roots(const struct dvm_object *object);
+size_t dvm_runtime_payload_bytes(const struct dvm_object *object);
 bool dvm_runtime_enqueue_discovered_reference(struct dvm *vm, dvm_ref ref);
 
 void dvm_keep_managed(struct dvm *vm,dvm_ref ref);
+
+/* Collection (dvm_jni.c). The slot of `ref` whatever its state; NULL out of range. */
+struct dvm_object *dvm__heap_slot(struct dvm *vm, dvm_ref ref);
+void dvm__heap_free(struct dvm *vm, dvm_ref ref);
+size_t dvm__object_bytes(const struct dvm_object *object);
+/* The stack and registers of every thread that has been inside the VM. */
+void dvm__visit_thread_stacks(void (*visit)(const void *, size_t, void *), void *context);

@@ -78,6 +78,7 @@ lunaria game.xapk       # パッケージを直接起動
 | やりたいこと | 方法 |
 |---|---|
 | 解像度、DPI、音声、言語、RAM、グラフィックスAPIを変える | ゲーム画面を右クリック。設定はアプリごとに保存され、一部は再起動後に反映されます。 |
+| 枠なしの全画面にする | **F11**または**Alt+Enter**、右クリック →**Display → Enter Full Screen**、または`lunaria --fullscreen game.xapk` |
 | スクリーンショットを撮る | **F12**。`~/Pictures`に保存されます |
 | FPS、CPU、GPU、メモリを表示する | 右クリック → **Display → Performance HUD** |
 | アプリを探してダウンロードする | ランチャーの*Find an app on APKPure*に名前を入力。開く前にパッケージIDを確認してください。 |

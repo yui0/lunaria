@@ -9,6 +9,7 @@
 #ifndef LUNARIA_DVM_LIB_H
 #define LUNARIA_DVM_LIB_H
 
+#include <string.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -387,6 +388,131 @@ static inline uint32_t luna_blend_argb(uint32_t source,uint32_t destination,int 
   if(!(result>>24))return 0;
   for(int i=0; i<3; ++i)result|=(uint32_t)lroundf(fmaxf(0,fminf(1,p[i]/a))*255)<<(16-8*i);
   return result;
+}
+static inline uint32_t canvas_src_over(uint32_t src,uint32_t dst,bool opaque)
+{
+  unsigned sa=src>>24,da=opaque ? 255 : dst>>24;
+  if (sa==255) return src;
+  if (!sa) return opaque ? dst|0xff000000u : dst;
+  /* Over a fully transparent pixel the divisor is sa*255 and each channel
+   * divides out to itself: the result is the source, exactly. */
+  if (!da) return src;
+  if (da==255) {
+    /* With an opaque destination the alpha denominator is 255 squared.
+     * Cancel one factor before rounding. Each packed 16-bit lane holds
+     * a channel's weighted sum (at most 65025), so red/blue cannot carry
+     * into one another. (n+128+((n+128)>>8))>>8 rounds n/255 exactly. */
+    const unsigned inv=255-sa;
+    uint32_t rb=(src&0x00ff00ffu)*sa+(dst&0x00ff00ffu)*inv+0x00800080u;
+    rb=((rb+((rb>>8)&0x00ff00ffu))>>8)&0x00ff00ffu;
+    unsigned green=((src>>8)&255)*sa+((dst>>8)&255)*inv+128;
+    green=(green+(green>>8))>>8;
+    return 0xff000000u|rb|(green<<8);
+  }
+  unsigned alpha=sa*255+da*(255-sa);
+  uint32_t result=((alpha+127)/255)<<24;
+  for(int shift=0; shift<=16; shift+=8) {
+    unsigned value=((src>>shift)&255)*sa*255+((dst>>shift)&255)*da*(255-sa);
+    result|=((value+alpha/2)/alpha)<<shift;
+  }
+  return result;
+}
+
+/* Coverage interpolates the composited premultiplied result with the
+ * destination. Scaling source alpha alone is incorrect for CLEAR/SRC/IN. */
+static inline uint32_t canvas_blend(uint32_t src,uint32_t dst,int mode,unsigned coverage,bool opaque)
+{
+  if(!coverage) return opaque ? dst|0xff000000u : dst;
+  if(mode==3) {
+    src=(src&0xffffffu)|((((src>>24)*coverage+127)/255)<<24);
+    return canvas_src_over(src,dst,opaque);
+  }
+  if(!opaque && (mode==6 || mode==8)) {
+    /* DST_IN / DST_OUT scale the destination's alpha and leave its colour:
+     * rounded-corner masks over every thumbnail, integers rather than the
+     * general float blend. */
+    unsigned sa=src>>24,da=dst>>24;
+    unsigned ra=mode==6 ? (da*sa+127)/255 : (da*(255-sa)+127)/255;
+    unsigned alpha=ra*coverage+da*(255-coverage);
+    if(!alpha) return 0;
+    return (dst&0xffffffu)|(((alpha+127)/255)<<24);
+  }
+  if(opaque) dst|=0xff000000u;
+  uint32_t result=luna_blend_argb(src,dst,mode);
+  unsigned ra=result>>24,da=dst>>24;
+  unsigned alpha=ra*coverage+da*(255-coverage);
+  if(!alpha) return opaque ? 0xff000000u : 0;
+  uint32_t output=opaque ? 0xff000000u : ((alpha+127)/255)<<24;
+  for(int shift=0; shift<=16; shift+=8) {
+    unsigned value=((result>>shift)&255)*ra*coverage+((dst>>shift)&255)*da*(255-coverage);
+    unsigned divisor=opaque ? 255*255 : alpha;
+    output|=((value+divisor/2)/divisor)<<shift;
+  }
+  return output;
+}
+
+/* The row forms below give exactly what canvas_src_over gives pixel by pixel.
+ * They look at a few pixels at a time: most of a layer or a view's picture is
+ * transparent, most of the rest is opaque, and over an opaque destination the
+ * blend has no branches, so the compiler can vectorise it. */
+enum { CANVAS_ROW_STEP=16 };
+static inline uint32_t canvas_over_opaque(uint32_t src,uint32_t dst)
+{
+  const uint32_t sa=src>>24,inv=255-sa;
+  uint32_t rb=(src&0x00ff00ffu)*sa+(dst&0x00ff00ffu)*inv+0x00800080u;
+  uint32_t g=((src>>8)&255)*sa+((dst>>8)&255)*inv+128;
+  rb=((rb+((rb>>8)&0x00ff00ffu))>>8)&0x00ff00ffu;
+  g=(g+(g>>8))>>8;
+  return 0xff000000u|rb|(g<<8);
+}
+static inline void canvas_over_row(uint32_t *restrict dst,const uint32_t *restrict src,size_t n,bool opaque)
+{
+  size_t i=0;
+  for(; i+CANVAS_ROW_STEP<=n; i+=CANVAS_ROW_STEP) {
+    uint32_t any=0,all=0xffffffffu,under=opaque ? 0xffffffffu : 0xff000000u;
+    for(int k=0; k<CANVAS_ROW_STEP; ++k) {
+      any|=src[i+k];
+      all&=src[i+k];
+      if(!opaque) under&=dst[i+k];
+    }
+    if(!(any>>24) && !opaque) continue;
+    if(all>>24==255) memcpy(dst+i,src+i,CANVAS_ROW_STEP*sizeof *dst);
+    else if(under>>24==255) for(int k=0; k<CANVAS_ROW_STEP; ++k) dst[i+k]=canvas_over_opaque(src[i+k],dst[i+k]);
+    else for(int k=0; k<CANVAS_ROW_STEP; ++k) dst[i+k]=canvas_src_over(src[i+k],dst[i+k],opaque);
+  }
+  for(; i<n; ++i) dst[i]=canvas_src_over(src[i],dst[i],opaque);
+}
+/* canvas_blend of one colour and coverage over a run of pixels. */
+static inline void canvas_blend_run(uint32_t *dst,size_t n,uint32_t src,int mode,unsigned coverage,bool opaque)
+{
+  size_t i=0;
+  if(mode==3) {
+    const uint32_t sa=((src>>24)*coverage+127)/255;
+    src=(src&0xffffffu)|(sa<<24);
+    if(sa==255) {
+      for(; i<n; ++i) dst[i]=src;
+      return;
+    }
+    if(!sa && !opaque) return;
+    for(; i+CANVAS_ROW_STEP<=n; i+=CANVAS_ROW_STEP) {
+      uint32_t under=opaque ? 0xffffffffu : 0xff000000u;
+      if(!opaque) for(int k=0; k<CANVAS_ROW_STEP; ++k) under&=dst[i+k];
+      if(under>>24==255) for(int k=0; k<CANVAS_ROW_STEP; ++k) dst[i+k]=canvas_over_opaque(src,dst[i+k]);
+      else for(int k=0; k<CANVAS_ROW_STEP; ++k) dst[i+k]=canvas_src_over(src,dst[i+k],opaque);
+    }
+    for(; i<n; ++i) dst[i]=canvas_src_over(src,dst[i],opaque);
+    return;
+  }
+  if(mode==6 && coverage==255 && !opaque) {
+    /* DST_IN: a fade or a rounded corner over a whole layer. */
+    const uint32_t sa=src>>24;
+    if(sa!=255) for(; i<n; ++i) {
+      const uint32_t alpha=((dst[i]>>24)*sa+127)/255;
+      dst[i]=alpha ? (dst[i]&0xffffffu)|(alpha<<24) : 0;
+    }
+    return;
+  }
+  for(; i<n; ++i) dst[i]=canvas_blend(src,dst[i],mode,coverage,opaque);
 }
 
 /* ---- Path geometry ---- */

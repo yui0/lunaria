@@ -25,6 +25,7 @@
 #include <stdio.h>
 #define LUNA_GL_SNAPSHOT
 #include "luna_boot.h"
+#include "arm_exec.h"
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -808,6 +809,16 @@ static void reset_state(void)
   glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
 }
 
+/* A finished display smaller than the screen it covers in full screen: take it
+ * from the corner it was drawn in and show it centred, as large as fits. */
+static void draw_inset(GLuint *tex, int dw, int dh, int win_w, int win_h)
+{
+  reset_state();
+  bind_texture(tex);
+  glCopyTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, 0, 0, dw, dh, 0);
+  draw_texture(*tex, dw, dh, win_w, win_h, false);
+}
+
 bool luna_snapshot_save_window(const char *path, int w, int h)
 {
   return snapshot_framebuffer(path, w, h, 0, true);
@@ -1052,6 +1063,7 @@ static void *comp_main(void *arg)
   /* Only the compositor advances this counter. Preserve it across restarts. */
   unsigned long long frames = luna_comp_frames();
   uint64_t last_draw = 0;
+  GLuint inset_tex = 0;   /* goes with the context */
   while (atomic_load(&g_active)) {
     /* A pending frame already schedules a draw. Only the wait path enters
      * take_frame with the queue locked. */
@@ -1107,6 +1119,9 @@ static void *comp_main(void *arg)
       continue;
     }
 
+    /* The guest's frame and the UI above it share the display's own size. */
+    const int win_w = w, win_h = h;
+    const bool inset = arm_exec_display_inset(win_w, win_h, &w, &h);
     reset_state();
     if (shown == FRAME_PIXELS)
       draw_texture(g_px_tex, g_px_uploaded.w, g_px_uploaded.h, w, h, g_px_uploaded.top_first);
@@ -1127,6 +1142,11 @@ static void *comp_main(void *arg)
       continue;
     }
 
+    if (inset) {
+      draw_inset(&inset_tex, w, h, win_w, win_h);
+      w = win_w;
+      h = win_h;
+    }
     comp_maybe_dump(w, h);
     capture_window(w, h);
     eglSwapBuffers(g_dpy, g_win);

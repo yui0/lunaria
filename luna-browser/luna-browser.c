@@ -52,13 +52,16 @@
 #include <unicode/ustring.h>
 #endif
 #include <dlfcn.h>
+#include <iconv.h>
 #ifdef __APPLE__
+#include <CoreText/CoreText.h>
 #include <mach-o/dyld.h>
 #endif
 #include <pthread.h>
 
 /* WebP, which stb_image does not read (Bing's picture of the day, among others). */
 #include "thirdparty/cats_webp.h"
+#include "lb_media.h"
 
 static int is_webp(const unsigned char *b, size_t n)
 {
@@ -710,6 +713,62 @@ static void url_free(struct url *u)
   memset(u, 0, sizeof *u);
 }
 
+/* RFC 3492: a host with letters beyond ASCII as DNS has it (xn--...). */
+static char *host_to_ascii(char *host)
+{
+  const char *p = host;
+  while (*p && (unsigned char)*p < 0x80) p++;
+  if (!*p) return host;
+  struct buf out = { 0 };
+  for (char *label = host; label; ) {
+    char *dot = strchr(label, '.');
+    if (dot) *dot = 0;
+    unsigned cp[64];
+    int n = 0, basic = 0;
+    for (const unsigned char *c = (const unsigned char *)label; *c && n < 64; n++) {
+      int more = *c >= 0xf0 ? 3 : *c >= 0xe0 ? 2 : *c >= 0xc0 ? 1 : 0;
+      cp[n] = more ? *c & (0x3fu >> more) : *c;
+      for (c++; more-- && (*c & 0xc0) == 0x80; c++) cp[n] = cp[n] << 6 | (*c & 0x3fu);
+      if (cp[n] < 0x80) basic++;
+    }
+    if (basic == n) buf_puts(&out, label);
+    else {
+      buf_puts(&out, "xn--");
+      for (int i = 0; i < n; i++) if (cp[i] < 0x80) buf_put(&out, &(char){ (char)cp[i] }, 1);
+      if (basic) buf_puts(&out, "-");
+      unsigned at = 128, delta = 0, bias = 72;
+      for (int done = basic; done < n; at++, delta++) {
+        unsigned next = ~0u;
+        for (int i = 0; i < n; i++) if (cp[i] >= at && cp[i] < next) next = cp[i];
+        delta += (next - at) * (unsigned)(done + 1);
+        at = next;
+        for (int i = 0; i < n; i++) {
+          if (cp[i] < at) delta++;
+          if (cp[i] != at) continue;
+          unsigned q = delta;
+          for (unsigned k = 36; ; k += 36) {
+            const unsigned t = k <= bias ? 1 : k >= bias + 26 ? 26 : k - bias;
+            const unsigned d = q < t ? q : t + (q - t) % (36 - t);
+            buf_put(&out, &(char){ (char)(d < 26 ? 'a' + d : '0' + d - 26) }, 1);
+            if (q < t) break;
+            q = (q - t) / (36 - t);
+          }
+          delta = done == basic ? delta / 700 : delta / 2;
+          delta += delta / (unsigned)(done + 1);
+          for (bias = 0; delta > 455; bias += 36) delta /= 35;
+          bias += 36 * delta / (delta + 38);
+          delta = 0;
+          done++;
+        }
+      }
+    }
+    if (dot) buf_puts(&out, ".");
+    label = dot ? dot + 1 : NULL;
+  }
+  free(host);
+  return buf_take(&out);
+}
+
 static int url_parse(const char *s, struct url *u)
 {
   memset(u, 0, sizeof *u);
@@ -732,6 +791,7 @@ static int url_parse(const char *s, struct url *u)
     const char *hend = colon ? colon : end;
     u->host = lb_strndup(p, (size_t)(hend - p));
     for (char *h = u->host; h && *h; ++h) *h = (char)tolower((unsigned char)*h);
+    if (u->host) u->host = host_to_ascii(u->host);
     if (colon && colon + 1 < end) u->port = atoi(colon + 1);
     p = end;
   }
@@ -1304,7 +1364,9 @@ static void dns_forget(const char *host, const char *port)
   pthread_mutex_unlock(&g_dns_lock);
 }
 
-static int conn_open(struct conn *c, const struct url *u, char **error)
+/* hurry: give up (returning 1) when the server is silent for that many ms in
+ * the TLS handshake.  0: wait for it. */
+static int conn_try(struct conn *c, const struct url *u, char **error, int hurry)
 {
   c->fd = -1;
   c->network_next = NULL;
@@ -1326,7 +1388,9 @@ static int conn_open(struct conn *c, const struct url *u, char **error)
     host[strcspn(host, "]")] = 0;
   }
   struct dns_entry addrs;
+  const double asked = lb_now_ms();
   int rc = dns_resolve(host, port, &addrs);
+  const double resolved = lb_now_ms();
   if (rc != 0) {
     *error = lb_strdup(gai_strerror(rc));
     return -1;
@@ -1354,6 +1418,13 @@ static int conn_open(struct conn *c, const struct url *u, char **error)
     family = addrs.a[pick].family == AF_INET6 ? AF_INET : AF_INET6;
     attempts[n].fd = pf[n].fd = -1;
     pf[n].events = POLLOUT;
+  }
+  /* A lost SYN is only sent again after a second or more: another attempt at
+   * the same address, from another port, gets through sooner. */
+  for (int real = addrs.n; addrs.n < 8; ++addrs.n) {
+    attempts[addrs.n].fd = pf[addrs.n].fd = -1;
+    pf[addrs.n].events = POLLOUT;
+    order[addrs.n] = order[addrs.n - real];
   }
   double deadline = lb_now_ms() + 4000, launch = 0;
   int winner = -1;
@@ -1426,6 +1497,9 @@ static int conn_open(struct conn *c, const struct url *u, char **error)
   for (int i = 0; i < count; ++i)
     if (attempts[i].fd >= 0) conn_close_fd(&attempts[i]);
   if (winner < 0) dns_forget(host, port);
+  if (g_verbose && lb_now_ms() - asked > 700)
+    LB_LOG("slow connection to %s: names %.0fms, connect %.0fms, attempt %d of %d\n", host, resolved - asked,
+           lb_now_ms() - resolved, winner + 1, count);
   if (c->fd < 0) {
     *error = lb_strdup("connection failed");
     return -1;
@@ -1452,7 +1526,18 @@ static int conn_open(struct conn *c, const struct url *u, char **error)
     if (numeric) X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(c->ssl), host);
     else SSL_set1_host(c->ssl, host);
   }
-  if (SSL_connect(c->ssl) != 1) {
+  const double hello = lb_now_ms();
+  struct timeval quick = { hurry / 1000, hurry % 1000 * 1000 }, normal = { 30, 0 };
+  if (hurry) setsockopt(c->fd, SOL_SOCKET, SO_RCVTIMEO, &quick, sizeof quick);
+  const int shaken = SSL_connect(c->ssl);
+  if (hurry && shaken != 1 && SSL_get_error(c->ssl, shaken) == SSL_ERROR_WANT_READ) {
+    conn_close(c);
+    return 1;
+  }
+  if (hurry) setsockopt(c->fd, SOL_SOCKET, SO_RCVTIMEO, &normal, sizeof normal);
+  if (g_verbose && lb_now_ms() - hello > 700)
+    LB_LOG("slow TLS handshake with %s: %.0fms\n", host, lb_now_ms() - hello);
+  if (shaken != 1) {
     char msg[256];
     ERR_error_string_n(ERR_get_error(), msg, sizeof msg);
     *error = lb_strdup(msg);
@@ -1461,6 +1546,14 @@ static int conn_open(struct conn *c, const struct url *u, char **error)
   }
   return 0;
 #endif
+}
+
+/* A packet lost in the handshake costs the server's own, long, wait before it
+ * repeats itself; a second connection is through long before. */
+static int conn_open(struct conn *c, const struct url *u, char **error)
+{
+  const int rc = conn_try(c, u, error, 1500);
+  return rc == 1 ? conn_try(c, u, error, 0) : rc;
 }
 
 /* Set while the page's own document is being fetched: a navigation carries the
@@ -1533,7 +1626,53 @@ static void pool_put(struct conn *c)
   if (drop) conn_destroy(drop);
 }
 
+/* As in browsers, at most six exchanges with a host at a time: the next one
+ * finds a connection already open, and a page's burst of requests does not
+ * lose its connection attempts to a server or router that sees a flood. */
+#define HOST_PARALLEL 6
+static struct { char key[300]; int active; } g_hosts[64];
+static pthread_cond_t g_host_free = PTHREAD_COND_INITIALIZER;
+static int host_enter(const char *key)
+{
+  struct timespec until;
+  clock_gettime(CLOCK_REALTIME, &until);
+  until.tv_sec += 10;                  /* requests a server holds open do not block the host for good */
+  pthread_mutex_lock(&g_pool_lock);
+  int at = -1;
+  for (;;) {
+    int spare = -1;
+    at = -1;
+    for (int i = 0; i < 64 && at < 0; ++i) {
+      if (g_hosts[i].active && !strcmp(g_hosts[i].key, key)) at = i;
+      else if (!g_hosts[i].active) spare = i;
+    }
+    if (at < 0) {
+      at = spare;
+      if (at >= 0) snprintf(g_hosts[at].key, sizeof g_hosts[at].key, "%s", key);
+      break;
+    }
+    if (g_hosts[at].active < HOST_PARALLEL || !atomic_load(&g_network_online)) break;
+    if (pthread_cond_timedwait(&g_host_free, &g_pool_lock, &until) == ETIMEDOUT) break;
+  }
+  if (at >= 0) g_hosts[at].active++;
+  pthread_mutex_unlock(&g_pool_lock);
+  return at;
+}
+static void host_leave(int at)
+{
+  if (at < 0) return;
+  pthread_mutex_lock(&g_pool_lock);
+  g_hosts[at].active--;
+  pthread_cond_broadcast(&g_host_free);
+  pthread_mutex_unlock(&g_pool_lock);
+}
+
 /* One request/response exchange, no redirects. */
+static __thread int t_fetch_raw;            /* the caller wants the bytes */
+static __thread size_t t_fetch_limit;       /* give up on a longer answer; 0: any */
+
+static int http_exchange_on(const char *key, struct url u, const char *url, const char *method, const char *extra_headers,
+                            const unsigned char *body, size_t body_len, struct response *r, const char *ua);
 static int http_exchange(const char *url, const char *method, const char *extra_headers,
                          const unsigned char *body, size_t body_len, struct response *r, const char *ua)
 {
@@ -1545,7 +1684,17 @@ static int http_exchange(const char *url, const char *method, const char *extra_
   }
   char key[300];
   snprintf(key, sizeof key, "%s://%s:%d", u.scheme, u.host, u.port >= 0 ? u.port : !strcmp(u.scheme, "https") ? 443 : 80);
+  const int slot = host_enter(key);
+  const int rc = http_exchange_on(key, u, url, method, extra_headers, body, body_len, r, ua);
+  host_leave(slot);
+  return rc;
+}
+static int http_exchange_on(const char *key, struct url u, const char *url, const char *method, const char *extra_headers,
+                            const unsigned char *body, size_t body_len, struct response *r, const char *ua)
+{
   int reused = 0;
+  const double began = lb_now_ms();
+  double opened = began, answered = 0;
   struct conn *c = pool_take(key);
   if (c) reused = 1;
 retry:
@@ -1558,6 +1707,7 @@ retry:
     }
     snprintf(c->key, sizeof c->key, "%s", key);
   }
+  opened = lb_now_ms();
   char *cookies = cookie_header(url);
   struct buf req = { 0 };
   buf_printf(&req, "%s %s%s%s HTTP/1.1\r\nHost: %s", method, u.path && u.path[0] ? u.path : "/",
@@ -1613,10 +1763,14 @@ retry:
       received_eof = n == 0;
       break;
     }
+    if (!in.len) answered = lb_now_ms();
     buf_put(&in, chunk, (size_t)n);
     framing = http_frame_feed(&frame, in.p, in.len, method);
+    if (!framing && t_fetch_limit && in.len > t_fetch_limit) framing = -1;
     if (framing) break;
   }
+  if (!in.len && reused && g_verbose)
+    LB_LOG("kept connection gone after %.0fms (idle %.0fms): %.100s\n", lb_now_ms() - opened, opened - c->idle_since, url);
   if (!in.len && reused) {                         /* closed before it answered: try a fresh one */
     conn_destroy(c);
     c = NULL;
@@ -1624,6 +1778,9 @@ retry:
     free(in.p);
     goto retry;
   }
+  if (g_verbose && lb_now_ms() - began > 700)
+    LB_LOG("slow fetch %.0fms (%s %.0f, answer %.0f, body %.0f; %zu bytes): %.120s\n", lb_now_ms() - began,
+           reused ? "reused" : "connect", opened - began, answered - opened, lb_now_ms() - answered, in.len, url);
   /* Kept for the next request when the response ended by its own framing
    * and neither side asked to close. */
   int keep = framing > 0 && frame.complete && !frame.close_delimited && in.len >= 12 &&
@@ -1916,8 +2073,184 @@ static int lb_fetch_hops(const char *url, const char *method, const char *header
 /* GET or any method; follows redirects.  Always fills r (r->error on
  * failure).  r->url keeps the fragment: the request's, or the one a
  * redirect's Location gave (fragments never go on the wire). */
+/* ---------------------------------------------------------- encodings --- */
+
+/* The page's own encoding ("" = UTF-8): what scripts and style sheets that
+ * name none are in, and what its forms are sent in. */
+static char g_doc_charset[32];
+static pthread_mutex_t g_doc_charset_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* The iconv name of an HTML encoding label; "" for UTF-8, NULL unknown. */
+static const char *charset_name(const char *label)
+{
+  static const struct {
+    const char *label, *name;
+  } map[] = {
+    { "utf-8", "" }, { "utf8", "" }, { "unicode-1-1-utf-8", "" },
+    { "shift_jis", "CP932" }, { "shift-jis", "CP932" }, { "sjis", "CP932" }, { "x-sjis", "CP932" },
+    { "windows-31j", "CP932" }, { "ms_kanji", "CP932" }, { "ms932", "CP932" },
+    { "euc-jp", "EUC-JP" }, { "x-euc-jp", "EUC-JP" }, { "iso-2022-jp", "ISO-2022-JP" },
+    { "gb2312", "GB18030" }, { "gbk", "GB18030" }, { "gb18030", "GB18030" }, { "x-gbk", "GB18030" },
+    { "big5", "BIG5" }, { "big5-hkscs", "BIG5-HKSCS" },
+    { "euc-kr", "CP949" }, { "ks_c_5601-1987", "CP949" }, { "windows-949", "CP949" },
+    { "iso-8859-1", "CP1252" }, { "latin1", "CP1252" }, { "us-ascii", "CP1252" }, { "ascii", "CP1252" },
+    { "iso-8859-2", "ISO-8859-2" }, { "iso-8859-5", "ISO-8859-5" }, { "iso-8859-7", "ISO-8859-7" },
+    { "iso-8859-9", "CP1254" }, { "iso-8859-15", "ISO-8859-15" },
+    { "windows-1250", "CP1250" }, { "windows-1251", "CP1251" }, { "windows-1252", "CP1252" },
+    { "windows-1253", "CP1253" }, { "windows-1254", "CP1254" }, { "windows-1255", "CP1255" },
+    { "windows-1256", "CP1256" }, { "windows-1257", "CP1257" }, { "windows-1258", "CP1258" },
+    { "koi8-r", "KOI8-R" }, { "koi8-u", "KOI8-U" }, { "windows-874", "CP874" }, { "tis-620", "CP874" },
+    { "utf-16", "UTF-16LE" }, { "utf-16le", "UTF-16LE" }, { "utf-16be", "UTF-16BE" },
+  };
+  for (size_t i = 0; i < sizeof map / sizeof *map; ++i) if (!strcasecmp(label, map[i].label)) return map[i].name;
+  return NULL;
+}
+
+/* The label after "charset" [=] at p, which may be quoted. */
+static int charset_label(const char *p, const char *end, char *out, size_t cap)
+{
+  size_t n = 0;
+  while (p < end && isspace((unsigned char)*p)) p++;
+  if (p >= end || *p++ != '=') return 0;
+  while (p < end && (isspace((unsigned char)*p) || *p == '"' || *p == '\'')) p++;
+  while (p < end && n + 1 < cap && (isalnum((unsigned char)*p) || strchr("-_:.", *p)) && *p) out[n++] = *p++;
+  out[n] = 0;
+  return n > 0;
+}
+
+/* The length of the valid UTF-8 character at s (n > 0 bytes left), else 0. */
+static size_t utf8_char_len(const unsigned char *s, size_t n)
+{
+  if (s[0] < 0x80) return 1;
+  size_t len = s[0] >= 0xc2 && s[0] <= 0xdf ? 2 : (s[0] & 0xf0) == 0xe0 ? 3 : s[0] >= 0xf0 && s[0] <= 0xf4 ? 4 : 0;
+  if (!len || len > n) return 0;
+  for (size_t i = 1; i < len; ++i) if ((s[i] & 0xc0) != 0x80) return 0;
+  if ((s[0] == 0xe0 && s[1] < 0xa0) || (s[0] == 0xf0 && s[1] < 0x90) || (s[0] == 0xf4 && s[1] > 0x8f)) return 0;
+  return len;
+}
+
+/* in as `to`, read as `from`; what cannot be converted becomes bad. */
+static char *charset_convert(const char *to, const char *from, const char *in, size_t n, const char *bad, size_t *outlen)
+{
+  iconv_t cd = iconv_open(to, from);
+  if (cd == (iconv_t)-1) return NULL;
+  struct buf b = { 0 };
+  char chunk[4096];
+  char *src = (char *)in;
+  size_t left = n;
+  while (left) {
+    char *dst = chunk;
+    size_t room = sizeof chunk;
+    size_t rc = iconv(cd, &src, &left, &dst, &room);
+    int err = errno;
+    if (dst > chunk) buf_put(&b, chunk, (size_t)(dst - chunk));
+    if (rc != (size_t)-1 || (err == E2BIG && dst > chunk)) continue;
+    buf_puts(&b, bad);
+    const size_t skip = strcmp(from, "UTF-8") ? 1 : utf8_char_len((const unsigned char *)src, left);
+    src += skip ? skip : 1;
+    left -= skip ? skip : 1;
+  }
+  iconv_close(cd);
+  buf_put(&b, "", 1);
+  if (!b.p) return NULL;
+  *outlen = b.len - 1;
+  return buf_take(&b);
+}
+
+/* Turn a text response into the UTF-8 everything here works in: from the
+ * encoding the server, a byte order mark or the document names. */
+static void response_to_utf8(struct response *r, int document)
+{
+  if (!r->body || !r->length) return;
+  char *type = header_get(r->headers, "content-type"), label[32] = "";
+  const int html = type && strcasestr(type, "html");
+  const int text = type ? html || strcasestr(type, "text/") || strcasestr(type, "script") ||
+                   strcasestr(type, "json") || strcasestr(type, "xml") : 1;
+  const char *cs = type ? strcasestr(type, "charset") : NULL;
+  if (cs) charset_label(cs + 7, type + strlen(type), label, sizeof label);
+  free(type);
+  if (!text) return;
+  const unsigned char *b = r->body;
+  size_t n = r->length;
+  if (n >= 3 && !memcmp(b, "\xef\xbb\xbf", 3)) {
+    memmove(r->body, b + 3, n - 3);
+    r->length = n -= 3;
+    r->body[n] = 0;
+    strcpy(label, "utf-8");
+  } else if (n >= 2 && ((b[0] == 0xff && b[1] == 0xfe) || (b[0] == 0xfe && b[1] == 0xff)))
+    strcpy(label, b[0] == 0xff ? "utf-16le" : "utf-16be");
+  if (!label[0] && (html || document)) {
+    const char *p = (const char *)b, *end = p + (n < 4096 ? n : 4096);
+    while (!label[0] && p < end && (p = memchr(p, '<', (size_t)(end - p))) != NULL) {
+      if (end - p > 6 && !strncasecmp(p, "<meta", 5)) {
+        const char *gt = memchr(p, '>', (size_t)(end - p));
+        for (const char *c = p; gt && c + 7 < gt; ++c)
+          if (!strncasecmp(c, "charset", 7) && charset_label(c + 7, gt, label, sizeof label)) break;
+      }
+      p++;
+    }
+    if (!strncasecmp(label, "utf-16", 6)) strcpy(label, "utf-8");     /* it was read as ASCII */
+  }
+  const char *from = label[0] ? charset_name(label) : NULL;
+  size_t ok = 0;
+  for (size_t k; (!from || !*from) && ok < n; ok += k) if (!(k = utf8_char_len(b + ok, n - ok))) break;
+  if (ok == n) {
+    from = "";
+  } else if (!from) {
+    pthread_mutex_lock(&g_doc_charset_lock);
+    snprintf(label, sizeof label, "%s", document ? "" : g_doc_charset);
+    pthread_mutex_unlock(&g_doc_charset_lock);
+    from = label[0] ? charset_name(label) : document ? "CP1252" : "";
+    if (!from) from = "";
+  }
+  /* Scripts often come unlabelled in the other Japanese encoding. */
+  if (!document && *from && !cs && (!strcmp(from, "EUC-JP") || !strcmp(from, "CP932"))) {
+    int bad[2] = { 0, 0 };
+    for (int k = 0; k < 2; ++k) {
+      size_t len = 0;
+      char *t = charset_convert("UTF-8", k ? "CP932" : "EUC-JP", (const char *)b, n, "\xef\xbf\xbd", &len);
+      for (const char *q = t; q && (q = strstr(q, "\xef\xbf\xbd")) != NULL; q += 3) bad[k]++;
+      free(t);
+    }
+    if (bad[0] != bad[1]) from = bad[0] < bad[1] ? "EUC-JP" : "CP932";
+  }
+  if (document) {
+    pthread_mutex_lock(&g_doc_charset_lock);
+    snprintf(g_doc_charset, sizeof g_doc_charset, "%s", from[0] ? label[0] ? label : "windows-1252" : "");
+    pthread_mutex_unlock(&g_doc_charset_lock);
+  }
+  char *out = NULL;
+  size_t len = 0;
+  if (*from) out = charset_convert("UTF-8", from, (const char *)r->body, n, "\xef\xbf\xbd", &len);
+  else if (ok < n) {
+    struct buf o = { 0 };
+    for (size_t i = 0, k; i < n; i += k ? k : 1) {
+      k = utf8_char_len(b + i, n - i);
+      if (k) buf_put(&o, (const char *)b + i, k);
+      else buf_puts(&o, "\xef\xbf\xbd");
+    }
+    len = o.len;
+    buf_put(&o, "", 1);
+    out = buf_take(&o);
+  }
+  if (!out) return;
+  free(r->body);
+  r->body = (unsigned char *)out;
+  r->length = len;
+}
+
+static int lb_fetch_bytes(const char *url, const char *method, const char *headers,
+                          const unsigned char *body, size_t body_len, struct response *r);
 static int lb_fetch(const char *url, const char *method, const char *headers,
                     const unsigned char *body, size_t body_len, struct response *r)
+{
+  int rc = lb_fetch_bytes(url, method, headers, body, body_len, r);
+  if (rc == 0 && !t_fetch_raw) response_to_utf8(r, t_fetch_navigation);
+  return rc;
+}
+
+static int lb_fetch_bytes(const char *url, const char *method, const char *headers,
+                          const unsigned char *body, size_t body_len, struct response *r)
 {
   if (!url) {
     memset(r, 0, sizeof *r);
@@ -1929,7 +2262,8 @@ static int lb_fetch(const char *url, const char *method, const char *headers,
   memcpy(ua, g_user_agent, sizeof ua);
   pthread_mutex_unlock(&g_user_agent_lock);
   int cacheable = !t_fetch_navigation && (!method || !strcmp(method, "GET")) &&
-                  (!headers || !*headers) && !body_len && !strchr(url, '#') &&
+                  (!headers || !*headers || (!strncmp(headers, "origin: ", 8) && strstr(headers, "\r\n") == headers + strlen(headers) - 2)) &&
+                  !body_len && !strchr(url, '#') &&
                   (!strncmp(url, "https://", 8) || !strncmp(url, "http://", 7));
   char *key = cacheable ? http_cache_key(url, ua) : NULL;
   if (key && atomic_load(&g_network_online) && http_cache_get(key, r)) {
@@ -2212,6 +2546,8 @@ static struct {
   double last_frame;
   char *nav_url;               /* a navigation requested by the page */
   char *nav_body;              /* non-NULL for a queued URL-encoded POST */
+  int nav_kind;                /* NAV_*, of nav_url */
+  int nav_to;                  /* NAV_GO: the history entry */
   char *profile;               /* --user-data-dir */
   char **boot_scripts;         /* Page.addScriptToEvaluateOnNewDocument */
   int nboot;
@@ -2233,6 +2569,88 @@ static struct {
   /* Events for the embedder (CDP), JSON objects without the envelope. */
   void (*emit)(const char *method, const char *params_json);
 } g_page;
+
+/* The session history: entries with the same doc belong to one document. */
+enum { NAV_PUSH, NAV_REPLACE, NAV_GO };
+static struct {
+  struct hist_entry { char *url, *state; unsigned doc; float x, y; int manual; } *e;
+  int n, i;
+  unsigned doc;
+  int kind, to;                /* of the navigation under way */
+  int pushed;                  /* the last change made an entry */
+  int restore;                 /* the entry's scroll position is still to be set */
+  double restore_until;
+} g_hist;
+
+static void hist_leave(void)
+{
+  if (g_hist.i < g_hist.n)
+    luna_document_scroll_state(&g_hist.e[g_hist.i].x, &g_hist.e[g_hist.i].y, NULL, NULL);
+}
+
+static void hist_drop(int from)
+{
+  for (int k = from; k < g_hist.n; ++k) { free(g_hist.e[k].url); free(g_hist.e[k].state); }
+  if (from < g_hist.n) g_hist.n = from;
+}
+
+/* The entry after the current one; what came after that is gone. */
+static struct hist_entry *hist_push(unsigned doc)
+{
+  hist_drop(g_hist.n ? g_hist.i + 1 : 0);
+  if (g_hist.n >= 100) {                      /* a page may push without end */
+    free(g_hist.e[0].url);
+    free(g_hist.e[0].state);
+    memmove(g_hist.e, g_hist.e + 1, sizeof *g_hist.e * (size_t)--g_hist.n);
+  }
+  struct hist_entry *grown = realloc(g_hist.e, sizeof *grown * (size_t)(g_hist.n + 1));
+  if (!grown) return NULL;
+  g_hist.e = grown;
+  g_hist.i = g_hist.n++;
+  memset(&grown[g_hist.i], 0, sizeof *grown);
+  grown[g_hist.i].doc = doc;
+  g_hist.pushed = 1;
+  return &grown[g_hist.i];
+}
+
+static void hist_set(char **slot, const char *text)
+{
+  char *copy = text ? strdup(text) : NULL;
+  free(*slot);
+  *slot = copy;
+}
+
+/* A new document is there, at url. */
+static void hist_commit(const char *url)
+{
+  const int kind = g_hist.kind;
+  const unsigned doc = ++g_hist.doc;
+  struct hist_entry *e = g_hist.i < g_hist.n ? &g_hist.e[g_hist.i] : NULL;
+  g_hist.kind = NAV_PUSH;
+  g_hist.pushed = g_hist.restore = 0;
+  if (kind == NAV_GO && g_hist.to >= 0 && g_hist.to < g_hist.n) {
+    g_hist.i = g_hist.to;
+    e = &g_hist.e[g_hist.i];
+    const unsigned was = e->doc;
+    for (int k = 0; k < g_hist.n; ++k) if (g_hist.e[k].doc == was) g_hist.e[k].doc = doc;
+    g_hist.restore = !e->manual && (e->x > 0 || e->y > 0);
+    g_hist.restore_until = 0;
+  } else if (e && (kind == NAV_REPLACE || (e->url && !strcmp(e->url, url)) ||
+                   (g_hist.n == 1 && e->url && !strcmp(e->url, "about:blank")))) {
+    hist_set(&e->state, NULL);
+    e->doc = doc;
+    e->x = e->y = 0;
+    e->manual = 0;
+  } else e = hist_push(doc);
+  if (e) hist_set(&e->url, url);
+}
+
+/* Where the change left the history, for the browser window's own list. */
+static void hist_json(struct buf *b)
+{
+  buf_printf(b, ",\"historyIndex\":%d,\"historyCount\":%d,\"historyPushed\":%s", g_hist.i, g_hist.n,
+             g_hist.pushed ? "true" : "false");
+}
 
 static const char *page_base(void)
 {
@@ -2269,7 +2687,7 @@ static void cache_add(char *url, unsigned char *body, size_t len)
 
 /* Fetch styles before parsing, and scripts after publishing the first frame.
  * Requests within each group run in parallel and populate the page cache. */
-#define LB_PF_MAX  256
+#define LB_PF_MAX  1024
 #define PF_THREADS 12
 struct pf_job {
   char *url;
@@ -2455,69 +2873,83 @@ static char *document_base_url(const char *html, const char *url)
   return NULL; /* without a base element, history URL changes remain effective */
 }
 
-/* Declarative shadow trees are laid out in place, so their sheets must not
- * reach the rest of the page: each becomes rules nested in the host's tag,
- * :host being that element.  NULL: nothing to change. */
-static char *scope_shadow_styles(const char *html)
+/* A specifier that needs no import map; NULL for the others. */
+static char *module_relative(const char *base, const char *name)
 {
-  if (!strcasestr(html, "<template") || !strcasestr(html, "shadowrootmode")) return NULL;
-  struct buf b = { 0 };
-  char hosts[32][40];
-  int depth = 0, shadow[32] = { 0 };
-  char last[40] = "";
-  const char *done = html;
-  for (const char *p = html; (p = strchr(p, '<')) != NULL; ) {
-    if (!strncmp(p, "<!--", 4)) {
-      const char *e = strstr(p, "-->");
-      if (!e) break;
-      p = e + 3;
-      continue;
-    }
-    const char *end = tag_end(p + 1);
-    if (!*end) break;
-    char name[40];
-    size_t n = 0;
-    while (n + 1 < sizeof name && (isalnum((unsigned char)p[1 + n]) || p[1 + n] == '-' || (!n && p[1] == '/'))) {
-      name[n] = (char)tolower((unsigned char)p[1 + n]);
-      n++;
-    }
-    name[n] = 0;
-    const char *next = end + 1;
-    if (!strcmp(name, "template") && depth < 32) {
-      char mode[16];
-      shadow[depth] = tag_attr(p + 1, end, "shadowrootmode", mode, sizeof mode);
-      snprintf(hosts[depth], sizeof hosts[depth], "%s", last);
-      depth++;
-    } else if (!strcmp(name, "/template")) {
-      if (depth) depth--;
-    } else if (!strcmp(name, "style") || !strcmp(name, "script") || !strcmp(name, "textarea") || !strcmp(name, "title")) {
-      const char *close = raw_tag_end(next, name);
-      if (!*close) break;
-      if (!strcmp(name, "style") && depth && shadow[depth - 1] && strchr(hosts[depth - 1], '-')) {
-        buf_put(&b, done, (size_t)(next - done));
-        buf_printf(&b, "%s{", hosts[depth - 1]);
-        for (const char *q = next; q < close; ) {
-          if (!strncmp(q, ":host(", 6)) { buf_puts(&b, "&:is("); q += 6; }
-          else if (!strncmp(q, ":host", 5) && !isalnum((unsigned char)q[5]) && q[5] != '-') { buf_puts(&b, "&"); q += 5; }
-          else buf_put(&b, q++, 1);
-        }
-        buf_puts(&b, "}");
-        done = close;
-      }
-      next = tag_end(close);
-      if (*next) next++;
-    }
-    if (name[0] && name[0] != '/' && strcmp(name, "template")) snprintf(last, sizeof last, "%s", name);
-    p = next;
-  }
-  if (!b.p) return NULL;
-  buf_puts(&b, done);
-  return b.p;
+  if (strstr(name, "://") || name[0] == '/' || !strncmp(name, "./", 2) || !strncmp(name, "../", 3))
+    return url_resolve(base, name);
+  return NULL;
 }
 
-static struct pf_pool prefetch_collect(const char *html, const char *base, int scripts)
+/* The literal specifiers of `from "x"` and `import "x"` in source; resolve(base, name) gives a malloc'd URL. */
+static void module_specs(const char *src, size_t n, const char *base, char *(*resolve)(const char *, const char *), char ***out, int *count)
 {
-  if (!strncmp(base, "file:", 5) || !strncmp(base, "about:", 6)) return (struct pf_pool){ 0 };
+  for (size_t i = 0; i + 6 < n; ++i) {
+    /* Import-like text inside comments or strings is not a dependency. */
+    if (src[i] == '/' && src[i + 1] == '/') {
+      while (i < n && src[i] != '\n') i++;
+      continue;
+    }
+    if (src[i] == '/' && src[i + 1] == '*') {
+      i += 2;
+      while (i + 1 < n && !(src[i] == '*' && src[i + 1] == '/')) i++;
+      i++;
+      continue;
+    }
+    if (src[i] == '\'' || src[i] == '"' || src[i] == '`') {
+      char quote = src[i++];
+      while (i < n && src[i] != quote) {
+        if (src[i] == '\\' && i + 1 < n) i++;
+        i++;
+      }
+      continue;
+    }
+    size_t k;
+    if (!strncmp(src + i, "from", 4) && (i == 0 || !isalnum((unsigned char)src[i - 1]))) k = i + 4;
+    else if (!strncmp(src + i, "import", 6) && (i == 0 || !isalnum((unsigned char)src[i - 1]))) k = i + 6;
+    else continue;
+    while (k < n && isspace((unsigned char)src[k])) k++;
+    if (k >= n || (src[k] != '"' && src[k] != '\'')) continue;
+    char q = src[k++];
+    size_t e = k;
+    while (e < n && src[e] != q && src[e] != '\n' && e - k < 1000) e++;
+    if (e >= n || src[e] != q || e == k) continue;
+    char *spec = lb_strndup(src + k, e - k);
+    char *abs = spec ? resolve(base, spec) : NULL;
+    free(spec);
+    if (!abs) continue;
+    if (strstr(abs, "://")) {
+      char **g = realloc(*out, sizeof **out * (size_t)(*count + 1));
+      if (g) {
+        *out = g;
+        (*out)[(*count)++] = abs;
+        abs = NULL;
+      }
+    }
+    free(abs);
+    i = e;
+  }
+}
+
+enum { PF_STYLES, PF_SCRIPTS, PF_MODULES };
+
+static void prefetch_add(struct pf_pool *pool, char *abs, int stylesheet)
+{
+  char *hash = abs ? strchr(abs, '#') : NULL;
+  if (hash) *hash = 0;
+  int dup = !abs || pool->n >= LB_PF_MAX;
+  for (int i = 0; !dup && i < pool->n; ++i) dup = !strcmp(pool->jobs[i].url, abs);
+  if (dup) free(abs);
+  else {
+    pool->jobs[pool->n].stylesheet = stylesheet;
+    pool->jobs[pool->n++].url = abs;
+  }
+}
+
+/* What a document needs of one kind.  Runs on network threads: no page state here. */
+static struct pf_pool prefetch_collect(const char *html, const char *base, int what)
+{
+  const int local = !strncmp(base, "file:", 5) || !strncmp(base, "about:", 6);    /* its own files are read as they are met */
   struct pf_pool pool = { calloc(LB_PF_MAX, sizeof(struct pf_job)), 0, 0 };
   if (!pool.jobs) return pool;
   for (const char *p = html; (p = strchr(p, '<')) != NULL && pool.n < LB_PF_MAX; ) {
@@ -2542,20 +2974,34 @@ static struct pf_pool prefetch_collect(const char *html, const char *base, int s
         break;
       }
     }
-    if (!kind || (kind == 2 && !scripts)) {
+    if (!kind || (kind == 2 && what == PF_STYLES)) {
       p = next;
       continue;
     }
-    char val[1024], rel[128];
+    char rel[128];
+    const size_t val_cap = (size_t)(end - p) + 1;       /* shops ask for sheets by kilobytes of names */
+    char *val = calloc(val_cap, 1);
+    if (!val) break;
     const char *attr = kind == 1 ? "href" : "src";
-    int ok = tag_attr(p + 1, end, attr, val, sizeof val) && val[0];
+    int ok = tag_attr(p + 1, end, attr, val, val_cap) && val[0];
     int stylesheet = 0;
     if (ok && kind == 1) {
       ok = tag_attr(p + 1, end, "rel", rel, sizeof rel);
       if (ok) {
         stylesheet = strcasestr(rel, "stylesheet") != NULL;
-        ok = scripts ? !stylesheet && strcasestr(rel, "modulepreload") != NULL : stylesheet;
+        ok = what == PF_STYLES ? stylesheet : what == PF_MODULES && !stylesheet && strcasestr(rel, "modulepreload") != NULL;
       }
+    }
+    if (kind == 2) {
+      const int module = tag_attr(p + 1, end, "type", rel, sizeof rel) && !strcasecmp(rel, "module");
+      if (module && what == PF_MODULES && !tag_attr(p + 1, end, "src", NULL, 0)) {
+        char **urls = NULL;
+        int n = 0;
+        module_specs(end + 1, (size_t)(raw_tag_end(end + 1, "script") - end - 1), base, module_relative, &urls, &n);
+        for (int i = 0; i < n; ++i) prefetch_add(&pool, urls[i], 0);
+        free(urls);
+      }
+      if (module != (what == PF_MODULES)) ok = 0;
     }
     /* async scripts must not hold the first frame behind a slow server. */
     if (ok && kind == 2 && tag_attr(p + 1, end, "async", NULL, 0)) ok = 0;
@@ -2563,16 +3009,10 @@ static struct pf_pool prefetch_collect(const char *html, const char *base, int s
     if (ok) {
       decode_html_entities(val);
       char *abs = url_resolve(base, val);
-      char *hash = abs ? strchr(abs, '#') : NULL;
-      if (hash) *hash = 0;
-      int dup = !abs || (scripts && cache_find(abs) >= 0);
-      for (int i = 0; !dup && i < pool.n; ++i) dup = !strcmp(pool.jobs[i].url, abs);
-      if (dup) free(abs);
-      else {
-        pool.jobs[pool.n].stylesheet = stylesheet;
-        pool.jobs[pool.n++].url = abs;
-      }
+      if (local && abs && strncasecmp(abs, "http", 4)) free(abs);
+      else prefetch_add(&pool, abs, stylesheet);
     }
+    free(val);
     if (!*end) break;
     p = next;
   }
@@ -2722,20 +3162,72 @@ void luna_app_request_redraw(void) {
 #endif
 
 /* ======================================================================== *
- * Selectors over the luna-ui document (luna-ui's engine; what only this
- * program knows is answered here)
+ * Selectors over the luna-ui document
  * ======================================================================== */
+
+/* Parsed selectors by text: a page asks for the same few hundred over and
+ * over.  An entry is in use while a query runs (matching :defined calls into
+ * the page, which may query again), and is then left alone. */
+struct sel_entry {
+  char *text;
+  LunaSel *sel;
+  int busy;
+};
+static struct sel_entry g_sel_cache[512];
+
+/* NULL: not a valid selector.  Hand the entry back with sel_release(). */
+static struct sel_entry *sel_acquire(const char *text)
+{
+  uint32_t h = 2166136261u;
+  for (const char *p = text; *p; ++p) h = (h ^ (unsigned char)*p) * 16777619u;
+  struct sel_entry *e = &g_sel_cache[(h ^ h >> 15) % (sizeof g_sel_cache / sizeof *g_sel_cache)];
+  if (e->text && !strcmp(e->text, text)) {
+    e->busy++;
+    return e;
+  }
+  LunaSel *sel = luna_sel_parse(text);
+  if (!sel) return NULL;
+  if (e->busy) {                       /* the slot is taken: a one-off */
+    e = calloc(1, sizeof *e);
+    if (!e) {
+      luna_sel_free(sel);
+      return NULL;
+    }
+  } else {
+    free(e->text);
+    luna_sel_free(e->sel);
+    e->text = lb_strdup(text);
+  }
+  e->sel = sel;
+  e->busy = 1;
+  return e;
+}
+
+static void sel_release(struct sel_entry *e)
+{
+  e->busy--;
+  if (e >= g_sel_cache && e < g_sel_cache + sizeof g_sel_cache / sizeof *g_sel_cache) return;
+  luna_sel_free(e->sel);
+  free(e);
+}
 
 static int el_node(int i)
 {
   return i >= 0 && i < elem_count && !elements[i].luna_internal &&
-         !elements[i].generated_pseudo && elements[i].dom_uid;
+         !elements[i].generated_pseudo && elements[i].dom_uid && !elements[i].text_cont;
+}
+/* The children scripts see: a shadow host's are its light tree. */
+#define FOR_LIGHT_KIDS(c, parent) \
+  for (int c = luna_light_first(parent); c != -1; c = luna_light_next(parent, c))
+static int is_comment(int i)
+{
+  return elements[i].anon_text && elements[i].type[1] == 'c';
 }
 
 static int el_parent(int i)
 {
   if (i < 0 || i >= elem_count || elements[i].dom_detached) return -1;
-  return elements[i].parent_idx;
+  return luna_light_parent(i);
 }
 
 static int selector_defined(const char *tag)
@@ -2756,34 +3248,24 @@ static int selector_defined(const char *tag)
   return defined;
 }
 
-static int host_pseudo(const char *name, int i)
+/* The pseudo-classes luna-ui cannot answer by itself. */
+static int selector_host_pseudo(int i, const char *name)
 {
-  const LunaElement *e = &elements[i];
-  char v[8];
-  if (!strcmp(name, "defined")) return selector_defined(e->type);
-  if (!strcmp(name, "target")) {
-    const char *hash = g_page.url ? strchr(g_page.url, '#') : NULL;
-    if (!hash || !hash[1] || !luna_dom_is_connected(i)) return 0;
-    char *target = percent_decode(hash + 1, strlen(hash + 1));
-    int matches = target && !strcmp(e->id, target);
-    free(target);
-    return matches;
-  }
-  /* luna-browser.js marks what its dialogs and popovers show. */
-  if (!strcmp(name, "modal")) return luna_dom_get_attr(i, "data-lb-modal", v, sizeof v);
-  if (!strcmp(name, "popover-open")) return luna_dom_get_attr(i, "data-lb-popover", v, sizeof v);
-  if (!strcmp(name, "open")) return luna_dom_get_attr(i, "open", v, sizeof v);
-  int text = !strcmp(e->type, "input") || !strcmp(e->type, "textarea");
-  int field = text || !strcmp(e->type, "select");
-  if (!strcmp(name, "required")) return field && luna_dom_get_attr(i, "required", v, sizeof v);
-  if (!strcmp(name, "optional")) return field && !luna_dom_get_attr(i, "required", v, sizeof v);
-  if (!strcmp(name, "valid")) return field;
-  if (!strcmp(name, "placeholder-shown")) return text && e->placeholder[0] && !e->text[0];
-  if (!strcmp(name, "read-write") || !strcmp(name, "read-only")) {
-    int writable = (text && !luna_dom_get_attr(i, "readonly", v, sizeof v) && !luna_dom_get_attr(i, "disabled", v, sizeof v)) ||
-                   luna_dom_get_attr(i, "contenteditable", v, sizeof v);
-    return name[5] == 'w' ? writable : !writable;
-  }
+  const int html = i == LUNA_HTML_IDX;                   /* it has no place in elements[] */
+  if (!strcmp(name, "defined")) return html || selector_defined(elements[i].type);
+  const char *hash = g_page.url ? strchr(g_page.url, '#') : NULL;      /* :target */
+  if (!hash || !hash[1] || (!html && !luna_dom_is_connected(i))) return 0;
+  char *target = percent_decode(hash + 1, strlen(hash + 1));
+  int matches = target && !strcmp(html ? g_html_el.id : elements[i].id, target);
+  free(target);
+  return matches;
+}
+
+/* Is i inside root (root -1: connected to the document)? */
+static int el_within(int i, int root)
+{
+  if (root < 0) return luna_dom_is_connected(i) && luna_shadow_scope_root(i) < 0;
+  for (int p = el_parent(i); p >= 0; p = el_parent(p)) if (p == root) return 1;
   return 0;
 }
 
@@ -2819,6 +3301,13 @@ static int uid_idx(JSContext *ctx, JSValueConst v)
   return luna_dom_find(uid);
 }
 
+/* uid -1 names the <html> element, which luna-ui keeps outside the tree. */
+static int is_html_uid(JSContext *ctx, JSValueConst v)
+{
+  int32_t uid = 0;
+  return JS_ToInt32(ctx, &uid, v) == 0 && uid == -1;
+}
+
 static JSValue js_uid(JSContext *ctx, int idx)
 {
   return JS_NewUint32(ctx, idx >= 0 ? luna_dom_uid(idx) : 0);
@@ -2843,12 +3332,12 @@ static JSValue lb_by_id(JSContext *ctx, JSValueConst this_val, int argc, JSValue
   const char *id = JS_ToCString(ctx, argv[0]);
   if (!id) return JS_EXCEPTION;
   int i = luna_get_element_by_id(id);
-  if (i < 0 || !el_node(i) || !luna_dom_is_connected(i) || strcmp(elements[i].id, id)) {
+  if (i < 0 || !el_node(i) || !el_within(i, -1) || strcmp(elements[i].id, id)) {
     /* The id map keeps the first element per id; a detached or replaced
      * first one hides a connected duplicate. */
     i = -1;
     for (int j = 0; j < elem_count; ++j)
-      if (el_node(j) && !strcmp(elements[j].id, id) && luna_dom_is_connected(j)) {
+      if (el_node(j) && !strcmp(elements[j].id, id) && el_within(j, -1)) {
         i = j;
         break;
       }
@@ -2867,7 +3356,7 @@ static JSValue lb_query(JSContext *ctx, JSValueConst this_val, int argc, JSValue
   if (root_uid && root < 0) return JS_NULL;
   const char *text = JS_ToCString(ctx, argv[1]);
   if (!text) return JS_EXCEPTION;
-  const LunaSelector *sel = luna_selector_compile(text);
+  struct sel_entry *sel = sel_acquire(text);
   if (!sel) {
     JSValue err = JS_ThrowSyntaxError(ctx, "'%s' is not a valid selector", text);
     JS_FreeCString(ctx, text);
@@ -2875,11 +3364,71 @@ static JSValue lb_query(JSContext *ctx, JSValueConst this_val, int argc, JSValue
   }
   JS_FreeCString(ctx, text);
   int all = JS_ToBool(ctx, argv[2]);
-  int i = luna_selector_next(sel, root, -1, root);
-  if (!all) return i >= 0 ? js_uid(ctx, i) : JS_NewUint32(ctx, 0);
-  JSValue out = JS_NewArray(ctx);
-  for (uint32_t n = 0; i >= 0; i = luna_selector_next(sel, root, i, root))
+  JSValue out = all ? JS_NewArray(ctx) : JS_NewUint32(ctx, 0);
+  uint32_t n = 0;
+  /* Which elements are inside root (or connected), in one forward pass:
+   * parents come before their children, so each answer is its parent's. */
+  static unsigned char *in;
+  static int *up;                      /* the parent as scripts see it, -2 for what is out of the document */
+  static int in_cap;
+  static unsigned up_ver, up_n;        /* up holds until the tree changes, in for one root of it */
+  static int in_root = -2;
+  if (elem_count > in_cap) {
+    int *g = realloc(up, (size_t)elem_count * 2 * (sizeof(int) + 1));
+    if (g) {
+      up = g;
+      in_cap = elem_count * 2;
+      in = (unsigned char *)(up + in_cap);
+      up_n = 0;
+    }
+  }
+  int fast = in && in_cap >= elem_count;
+  int from = root >= 0 ? root + 1 : 0;
+  par_sync();
+  int plain = root >= 0 && !elements[root].shadow_host && !elements[root].shadow_of;
+  if (plain && luna_shadow_live())
+    for (int i = par_next(root, root); i < g_par_n && plain; i = par_next(root, i))
+      plain = !elements[i].shadow_host && !elements[i].shadow_in && !elements[i].shadow_of;
+  if (plain) {                         /* one run of the array */
+    for (int i = par_next(root, root); i < g_par_n; i = par_next(root, i)) {
+      if (!luna_sel_match(sel->sel, i, root)) continue;
+      if (!all) {
+        out = js_uid(ctx, i);
+        break;
+      }
+      JS_SetPropertyUint32(ctx, out, n++, js_uid(ctx, i));
+    }
+    sel_release(sel);
+    return out;
+  }
+  if (fast && (up_ver != g_dom_struct_ver || up_n != (unsigned)elem_count)) {
+    for (int i = 0; i < elem_count; ++i)
+      up[i] = elements[i].dom_detached || elements[i].shadow_of ? -2 : luna_light_parent(i);
+    up_ver = g_dom_struct_ver;
+    up_n = (unsigned)elem_count;
+    in_root = -2;
+  }
+  if (fast && in_root != (root < 0 ? -1 : root)) {
+    in_root = root < 0 ? -1 : root;
+    if (root >= 0) in[root] = 0;
+    for (int i = from; i < elem_count; ++i) {
+      const int p = up[i];
+      if (p == -2) in[i] = 0;
+      else if (p == -1) in[i] = root < 0;
+      else if (p == root) in[i] = 1;
+      else if (p >= from && p < i) in[i] = in[p];
+      else in[i] = (unsigned char)el_within(i, root);
+    }
+  }
+  for (int i = fast ? from : 0; i < elem_count; ++i) {
+    if (!(fast ? in[i] : el_within(i, root)) || !luna_sel_match(sel->sel, i, root)) continue;
+    if (!all) {
+      out = js_uid(ctx, i);
+      break;
+    }
     JS_SetPropertyUint32(ctx, out, n++, js_uid(ctx, i));
+  }
+  sel_release(sel);
   return out;
 }
 
@@ -2890,13 +3439,137 @@ static JSValue lb_matches(JSContext *ctx, JSValueConst this_val, int argc, JSVal
   int i = uid_idx(ctx, argv[0]);
   const char *text = JS_ToCString(ctx, argv[1]);
   if (!text) return JS_EXCEPTION;
-  const LunaSelector *sel = luna_selector_compile(text);
-  JSValue r = sel ? JS_NewBool(ctx, i >= 0 && luna_selector_matches(sel, i, i))
-              : JS_ThrowSyntaxError(ctx, "'%s' is not a valid selector", text);
+  struct sel_entry *sel = sel_acquire(text);
+  if (!sel) {
+    JSValue err = JS_ThrowSyntaxError(ctx, "'%s' is not a valid selector", text);
+    JS_FreeCString(ctx, text);
+    return err;
+  }
   JS_FreeCString(ctx, text);
-  return r;
+  if (is_html_uid(ctx, argv[0])) i = LUNA_HTML_IDX;
+  int m = i != -1 && luna_sel_match(sel->sel, i, i);
+  sel_release(sel);
+  return JS_NewBool(ctx, m);
 }
 
+static JSValue lb_create_comment(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+  (void)this_val;
+  (void)argc;
+  const char *t = JS_ToCString(ctx, argv[0]);
+  if (!t) return JS_EXCEPTION;
+  int i = luna_dom_create_comment(t);
+  JS_FreeCString(ctx, t);
+  return js_uid(ctx, i);
+}
+/* The element at a point of the viewport. */
+/* charset(): the page's encoding label; charset(text): its bytes in it. */
+static JSValue lb_quirks(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+  (void)this_val, (void)argc, (void)argv;
+  return JS_NewBool(ctx, luna_document_quirks());
+}
+
+static JSValue lb_charset(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+  (void)this_val;
+  char label[32];
+  pthread_mutex_lock(&g_doc_charset_lock);
+  memcpy(label, g_doc_charset, sizeof label);
+  pthread_mutex_unlock(&g_doc_charset_lock);
+  if (argc < 1 || !JS_IsString(argv[0])) return JS_NewString(ctx, label[0] ? label : "UTF-8");
+  size_t n = 0, len = 0;
+  const char *s = JS_ToCStringLen(ctx, &n, argv[0]), *to = charset_name(label);
+  if (!s) return JS_EXCEPTION;
+  char *out = to && *to ? charset_convert(to, "UTF-8", s, n, "?", &len) : NULL;
+  JSValue v = JS_NewArrayBufferCopy(ctx, (const uint8_t *)(out ? out : s), out ? len : n);
+  free(out);
+  JS_FreeCString(ctx, s);
+  return v;
+}
+/* decodeText(buffer, offset, length, label): undefined for unknown labels. */
+/* The length of the UTF-8 character at s[0..n): 0 when it is not one (*bad: the
+ * bytes one U+FFFD stands for), -1 when it goes on past the end. */
+static int utf8_char(const uint8_t *s, size_t n, size_t *bad)
+{
+  const uint8_t c = s[0];
+  *bad = 1;
+  if (c < 0x80) return 1;
+  const int len = c >= 0xC2 && c <= 0xDF ? 2 : (c & 0xF0) == 0xE0 ? 3 : c >= 0xF0 && c <= 0xF4 ? 4 : 0;
+  if (!len) return 0;
+  uint8_t lo = c == 0xE0 ? 0xA0 : c == 0xF0 ? 0x90 : 0x80, hi = c == 0xED ? 0x9F : c == 0xF4 ? 0x8F : 0xBF;
+  for (int k = 1; k < len; ++k, lo = 0x80, hi = 0xBF) {
+    if ((size_t)k >= n) return -1;
+    if (s[k] < lo || s[k] > hi) return 0;
+    *bad = (size_t)k + 1;
+  }
+  return len;
+}
+
+/* __lb.utf8(buffer, offset, length, more, fatal): [text, bytes left for later].
+ * null when fatal and the bytes are not UTF-8. */
+static JSValue lb_utf8(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+  (void)this_val;
+  (void)argc;
+  size_t size = 0;
+  uint32_t off = 0, len = 0;
+  const uint8_t *p = JS_GetArrayBuffer(ctx, &size, argv[0]);
+  if (!p) return JS_EXCEPTION;
+  if (JS_ToUint32(ctx, &off, argv[1]) || JS_ToUint32(ctx, &len, argv[2]) || (size_t)off + len > size) return JS_ThrowRangeError(ctx, "bytes outside the buffer");
+  const int more = JS_ToBool(ctx, argv[3]), fatal = JS_ToBool(ctx, argv[4]);
+  struct buf out = { 0 };
+  size_t left = 0, from = off, i = off;
+  const size_t end = (size_t)off + len;
+  while (i < end) {
+    size_t bad = 1;
+    const int n = utf8_char(p + i, end - i, &bad);
+    if (n > 0) { i += (size_t)n; continue; }
+    if (n < 0 && more) { left = end - i; break; }
+    if (fatal) { free(out.p); return JS_NULL; }
+    buf_put(&out, p + from, i - from);
+    buf_put(&out, "\xEF\xBF\xBD", 3);
+    i += bad;
+    from = i;
+  }
+  JSValue v = JS_NewArray(ctx);
+  if (out.p) buf_put(&out, p + from, end - left - from);
+  JS_SetPropertyUint32(ctx, v, 0, out.p ? JS_NewStringLen(ctx, out.p, out.len) : JS_NewStringLen(ctx, (const char *)p + off, len - left));
+  JS_SetPropertyUint32(ctx, v, 1, JS_NewUint32(ctx, (uint32_t)left));
+  free(out.p);
+  return v;
+}
+
+static JSValue lb_decode_text(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+  (void)this_val;
+  (void)argc;
+  size_t size = 0, len = 0;
+  uint32_t off = 0, n = 0;
+  uint8_t *b = JS_GetArrayBuffer(ctx, &size, argv[0]);
+  JS_ToUint32(ctx, &off, argv[1]);
+  JS_ToUint32(ctx, &n, argv[2]);
+  const char *label = JS_ToCString(ctx, argv[3]);
+  const char *from = label ? charset_name(label) : NULL;
+  if (label) JS_FreeCString(ctx, label);
+  if (!b || off > size || n > size - off || !from || !*from) return JS_UNDEFINED;
+  char *out = charset_convert("UTF-8", from, (const char *)b + off, n, "\xef\xbf\xbd", &len);
+  JSValue v = out ? JS_NewStringLen(ctx, out, len) : JS_UNDEFINED;
+  free(out);
+  return v;
+}
+static JSValue lb_hit(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+  (void)this_val;
+  (void)argc;
+  double x = 0, y = 0;
+  JS_ToFloat64(ctx, &x, argv[0]);
+  JS_ToFloat64(ctx, &y, argv[1]);
+  layout_now();
+  int i = luna_element_at_point(x, y);
+  while (i >= 0 && (!el_node(i) || elements[i].anon_text)) i = elements[i].parent_idx;
+  return js_uid(ctx, i);
+}
 static JSValue lb_create(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
 {
   (void)this_val;
@@ -2904,7 +3577,7 @@ static JSValue lb_create(JSContext *ctx, JSValueConst this_val, int argc, JSValu
   const char *tag = JS_ToCString(ctx, argv[0]);
   if (!tag) return JS_EXCEPTION;
   const char *attrs = argc > 1 && JS_IsString(argv[1]) ? JS_ToCString(ctx, argv[1]) : NULL;
-  char lower[32];
+  char lower[64];
   snprintf(lower, sizeof lower, "%s", tag);
   for (char *t = lower; *t; ++t) *t = (char)tolower((unsigned char)*t);
   int i = luna_dom_create(lower, attrs);
@@ -2959,6 +3632,19 @@ static JSValue lb_set_checked(JSContext *ctx, JSValueConst this_val, int argc, J
   return JS_UNDEFINED;
 }
 
+/* __lb.setState(uid, bit, on): :popover-open 1, :modal 2, :indeterminate 4 */
+static JSValue lb_set_state(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+  (void)this_val;
+  (void)argc;
+  int i = uid_idx(ctx, argv[0]);
+  uint32_t bit = 0;
+  JS_ToUint32(ctx, &bit, argv[1]);
+  if (i >= 0) luna_dom_set_state(i, bit, JS_ToBool(ctx, argv[2]) > 0);
+  g_page.dirty = 1;
+  return JS_UNDEFINED;
+}
+
 static JSValue lb_selection(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
 {
   (void)this_val;
@@ -2968,14 +3654,6 @@ static JSValue lb_selection(JSContext *ctx, JSValueConst this_val, int argc, JSV
   JSValue v = JS_NewString(ctx, t ? t : "");
   free(t);
   return v;
-}
-
-static JSValue lb_quirks(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
-{
-  (void)this_val;
-  (void)argc;
-  (void)argv;
-  return JS_NewBool(ctx, g_luna_quirks);
 }
 
 /* __lb.imageSize(url) -> [width, height], or null when it cannot be read as a picture. */
@@ -3066,9 +3744,7 @@ static JSValue lb_children(JSContext *ctx, JSValueConst this_val, int argc, JSVa
   JSValue out = JS_NewArray(ctx);
   if (i < 0) return out;
   uint32_t n = 0;
-  for (int j = i + 1; j < elem_count; ++j)
-    if (elements[j].parent_idx == i && el_node(j))
-      JS_SetPropertyUint32(ctx, out, n++, js_uid(ctx, j));
+  FOR_LIGHT_KIDS(j, i) if (el_node(j)) JS_SetPropertyUint32(ctx, out, n++, js_uid(ctx, j));
   return out;
 }
 
@@ -3078,6 +3754,19 @@ static JSValue lb_tag(JSContext *ctx, JSValueConst this_val, int argc, JSValueCo
   (void)argc;
   int i = uid_idx(ctx, argv[0]);
   return i >= 0 ? JS_NewString(ctx, elements[i].type) : JS_NULL;
+}
+
+/* The name of an element inside <svg> with its capitals, null for others. */
+static JSValue lb_svg_tag(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+  (void)this_val;
+  (void)argc;
+  const int i = uid_idx(ctx, argv[0]);
+  for (int p = i; p >= 0; p = elements[p].parent_idx) {
+    if (!strcmp(elements[p].type, "svg")) return JS_NewString(ctx, luna_svg_name(elements[i].type));
+    if (p != i && !strcmp(elements[p].type, "foreignobject")) break;
+  }
+  return JS_NULL;
 }
 
 static JSValue lb_connected(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
@@ -3123,11 +3812,12 @@ static JSValue lb_get_attr(JSContext *ctx, JSValueConst this_val, int argc, JSVa
   const char *name = JS_ToCString(ctx, argv[1]);
   if (!name) return JS_EXCEPTION;
   JSValue r = JS_NULL;
-  if (i >= 0) {
-    const char *attrs = luna_dom_attrs(i);
+  int root = is_html_uid(ctx, argv[0]);
+  if (i >= 0 || root) {
+    const char *attrs = root ? luna_dom_root_attrs() : luna_dom_attrs(i);
     size_t cap = strlen(attrs) + 1;
     char *v = malloc(cap);
-    if (v && luna_dom_get_attr(i, name, v, (int)cap)) r = JS_NewString(ctx, v);
+    if (v && (root ? html_attr_get(attrs, name, v, (int)cap) >= 0 : luna_dom_get_attr(i, name, v, (int)cap))) r = JS_NewString(ctx, v);
     free(v);
   }
   JS_FreeCString(ctx, name);
@@ -3141,11 +3831,13 @@ static JSValue lb_set_attr(JSContext *ctx, JSValueConst this_val, int argc, JSVa
   int i = uid_idx(ctx, argv[0]);
   const char *name = JS_ToCString(ctx, argv[1]);
   const char *value = JS_ToCString(ctx, argv[2]);
-  if (i >= 0 && name && value) {
+  int root = is_html_uid(ctx, argv[0]);
+  if ((i >= 0 || root) && name && value) {
     char lower[64];
     snprintf(lower, sizeof lower, "%s", name);
     for (char *t = lower; *t; ++t) *t = (char)tolower((unsigned char)*t);
-    luna_dom_set_attr(i, lower, value);
+    if (root) luna_dom_set_root_attr(lower, value);
+    else luna_dom_set_attr(i, lower, value);
     g_page.dirty = 1;
   }
   if (name) JS_FreeCString(ctx, name);
@@ -3159,8 +3851,10 @@ static JSValue lb_remove_attr(JSContext *ctx, JSValueConst this_val, int argc, J
   (void)argc;
   int i = uid_idx(ctx, argv[0]);
   const char *name = JS_ToCString(ctx, argv[1]);
-  if (i >= 0 && name) {
-    luna_dom_remove_attr(i, name);
+  int root = is_html_uid(ctx, argv[0]);
+  if ((i >= 0 || root) && name) {
+    if (root) luna_dom_set_root_attr(name, NULL);
+    else luna_dom_remove_attr(i, name);
     g_page.dirty = 1;
   }
   if (name) JS_FreeCString(ctx, name);
@@ -3173,8 +3867,9 @@ static JSValue lb_attr_names(JSContext *ctx, JSValueConst this_val, int argc, JS
   (void)argc;
   int i = uid_idx(ctx, argv[0]);
   JSValue out = JS_NewArray(ctx);
-  if (i < 0) return out;
-  const char *s = luna_dom_attrs(i);
+  int root = is_html_uid(ctx, argv[0]);
+  if (i < 0 && !root) return out;
+  const char *s = root ? luna_dom_root_attrs() : luna_dom_attrs(i);
   uint32_t n = 0;
   char name[64];
   const char *vb, *ve;
@@ -3183,24 +3878,51 @@ static JSValue lb_attr_names(JSContext *ctx, JSValueConst this_val, int argc, JS
       if (*s) s++;
       continue;
     }
-    JS_SetPropertyUint32(ctx, out, n++, JS_NewString(ctx, name));
+    JS_SetPropertyUint32(ctx, out, n++, JS_NewString(ctx, luna_svg_name(name)));
   }
   return out;
 }
 
+static int el_first_kid(int i)
+{
+  FOR_LIGHT_KIDS(j, i) if (el_node(j)) return j;
+  return -1;
+}
+/* An element's or text node's own text as the page wrote it, its first and
+ * last space included. */
+static void own_text(int i, struct buf *b)
+{
+  const LunaElement *e = &elements[i];
+  if (e->dom_raw_text) {
+    buf_puts(b, e->dom_raw_text);
+    return;
+  }
+  if (!e->text[0] || !strcmp(e->type, "img")) return;     /* alt text is no content */
+  if (e->text_ws & 1) buf_puts(b, " ");
+  buf_puts(b, e->text);
+  int last = i;
+  if (e->anon_text) while (last + 1 < elem_count && elements[last + 1].text_cont) {
+      last++;
+      if (elements[last].text_ws & 1) buf_puts(b, " ");
+      buf_puts(b, elements[last].text);
+    }
+  if (elements[last].text_ws & 2) buf_puts(b, " ");
+}
+/* Whitespace between nodes that no node holds. */
+static int gap_before(int i)
+{
+  return elements[i].ws_before == 1 && !(elements[i].anon_text && elements[i].text_ws & 1);
+}
 static void text_of(int i, struct buf *b)
 {
-  int kids = 0;
-  for (int j = i + 1; j < elem_count && elements[j].parent_idx >= i; ++j) if (elements[j].parent_idx == i && el_node(j)) {
-      kids = 1;
-      break;
-    }
-  const char *own = elements[i].is_input ? "" :
-                    elements[i].dom_raw_text ? elements[i].dom_raw_text : elements[i].text;
-  if (!kids || elements[i].direct_text_before_children) buf_puts(b, own);
-  for (int j = i + 1; j < elem_count; ++j)
-    if (elements[j].parent_idx == i && el_node(j)) text_of(j, b);
-  if (kids && !elements[i].direct_text_before_children) buf_puts(b, own);
+  const int kids = el_first_kid(i) >= 0, own = !elements[i].is_input;
+  if (own && (!kids || elements[i].direct_text_before_children)) own_text(i, b);
+  if (!kids) return;
+  FOR_LIGHT_KIDS(j, i) if (el_node(j)) {
+    if (gap_before(j)) buf_puts(b, " ");
+    if (!is_comment(j)) text_of(j, b);
+  }
+  if (own && !elements[i].direct_text_before_children) own_text(i, b);
 }
 
 static JSValue lb_text(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
@@ -3225,11 +3947,13 @@ static JSValue lb_set_text(JSContext *ctx, JSValueConst this_val, int argc, JSVa
   const char *s = JS_ToCString(ctx, argv[1]);
   if (!s) return JS_EXCEPTION;
   if (i >= 0) {
-    int kids = 0;
-    for (int j = i + 1; j < elem_count; ++j) if (elements[j].parent_idx == i && el_node(j)) {
-        kids = 1;
-        break;
-      }
+    if (elements[i].anon_text) {
+      luna_dom_set_text(i, s);
+      g_page.dirty = 1;
+      JS_FreeCString(ctx, s);
+      return JS_UNDEFINED;
+    }
+    const int kids = el_first_kid(i) >= 0;
     if (kids) {
       luna_dom_set_inner_html(i, "");
       i = uid_idx(ctx, argv[0]);
@@ -3244,8 +3968,14 @@ static JSValue lb_set_text(JSContext *ctx, JSValueConst this_val, int argc, JSVa
         free(elements[i].dom_raw_text);
         elements[i].dom_raw_text = raw;
       }
-      luna_set_text(i, s);
-      elements[i].direct_text_before_children = s[0] != '\0';
+      const int own = strlen(s) < LUNA_UI_TEXT_CAP || elements[i].is_input || elements[i].dom_raw_text;
+      luna_set_text(i, own ? s : "");
+      elements[i].direct_text_before_children = own && s[0] != '\0';
+      if (!own) {                     /* longer than an element holds: a node of its own */
+        int t = luna_dom_create_text(s);
+        i = uid_idx(ctx, argv[0]);
+        if (t >= 0 && i >= 0) luna_dom_insert(i, t, -1);
+      }
     }
     g_page.dirty = 1;
   }
@@ -3273,38 +4003,74 @@ static int is_void_tag(const char *t)
   return 0;
 }
 
+/* The attributes as a browser writes them: name="value", however the page did. */
+static void html_attrs(const char *s, struct buf *b)
+{
+  while (*s) {
+    while (isspace((unsigned char)*s) || *s == '/') ++s;
+    size_t n = strcspn(s, " \t\r\n\f=/>");
+    if (!n) {
+      if (!*s) break;
+      ++s;
+      continue;
+    }
+    buf_puts(b, " ");
+    const size_t at = b->len;
+    for (size_t k = 0; k < n; ++k) { char c = (char)tolower((unsigned char)s[k]); buf_put(b, &c, 1); }
+    if (b->p && b->len == at + n) memcpy(b->p + at, luna_svg_name(b->p + at), n);
+    buf_puts(b, "=\"");
+    s += n;
+    const char *eq = s + strspn(s, " \t\r\n\f");
+    if (*eq == '=') {
+      s = eq + 1 + strspn(eq + 1, " \t\r\n\f");
+      const char quote = *s == '"' || *s == '\'' ? *s : 0;
+      if (quote) ++s;
+      n = quote ? strcspn(s, quote == '"' ? "\"" : "'") : strcspn(s, " \t\r\n\f>");
+      for (size_t k = 0; k < n; ++k) {
+        if (s[k] == '"') buf_puts(b, "&quot;");
+        else buf_put(b, s + k, 1);
+      }
+      s += n;
+      if (quote && *s) ++s;
+    }
+    buf_puts(b, "\"");
+  }
+}
+
 static void html_of(int i, struct buf *b, int outer)
 {
   const LunaElement *e = &elements[i];
+  if (outer && gap_before(i)) buf_puts(b, " ");
+  if (is_comment(i)) {
+    buf_printf(b, "<!--%s-->", e->dom_raw_text ? e->dom_raw_text : "");
+    return;
+  }
+  struct buf own = { 0 };
+  if (!e->is_input || !strcasecmp(e->type, "textarea")) own_text(i, &own);
   if (e->anon_text) {
-    if (e->ws_before) buf_puts(b, " ");
-    html_escape(b, e->text, 0);
+    html_escape(b, own.p ? own.p : "", 0);
+    free(own.p);
     return;
   }
   if (outer) {
-    if (e->ws_before) buf_puts(b, " ");
-    buf_printf(b, "<%s%s>", e->type, luna_dom_attrs(i));
-    if (is_void_tag(e->type)) return;
-  }
-  int kids = 0;
-  for (int j = i + 1; j < elem_count && elements[j].parent_idx >= i; ++j) if (elements[j].parent_idx == i && el_node(j)) {
-      kids = 1;
-      break;
+    buf_printf(b, "<%s", luna_svg_name(e->type));
+    html_attrs(luna_dom_attrs(i), b);
+    buf_puts(b, ">");
+    if (is_void_tag(e->type)) {
+      free(own.p);
+      return;
     }
-  const char *own = e->is_input && strcasecmp(e->type, "textarea") ? "" :
-                    e->dom_raw_text ? e->dom_raw_text : e->text;
+  }
+  const int first = !elements[i].text[0] || e->direct_text_before_children || el_first_kid(i) < 0;
   const int raw = !strcasecmp(e->type, "script") || !strcasecmp(e->type, "style");
-  if (!kids || e->direct_text_before_children) {
-    if (raw) buf_puts(b, own);
-    else html_escape(b, own, 0);
+  if (first && own.p) {
+    if (raw) buf_puts(b, own.p);
+    else html_escape(b, own.p, 0);
   }
-  for (int j = i + 1; j < elem_count && elements[j].parent_idx >= i; ++j)
-    if (elements[j].parent_idx == i && el_node(j)) html_of(j, b, 1);
-  if (kids && !e->direct_text_before_children) {
-    if (raw) buf_puts(b, own);
-    else html_escape(b, own, 0);
-  }
-  if (outer) buf_printf(b, "</%s>", e->type);
+  FOR_LIGHT_KIDS(j, i) if (el_node(j)) html_of(j, b, 1);
+  if (!first && own.p) html_escape(b, own.p, 0);
+  if (outer) buf_printf(b, "</%s>", luna_svg_name(e->type));
+  free(own.p);
 }
 
 static JSValue lb_html(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
@@ -3339,6 +4105,49 @@ static JSValue lb_set_html(JSContext *ctx, JSValueConst this_val, int argc, JSVa
   return JS_UNDEFINED;
 }
 
+/* __lb.textRects(uid, from, to) -> [x, y, w, h, ...] of those bytes of the
+ * node's text, line by line */
+static JSValue lb_text_rects(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+  (void)this_val;
+  (void)argc;
+  int from = 0, to = 0;
+  if (JS_ToInt32(ctx, &from, argv[1]) || JS_ToInt32(ctx, &to, argv[2])) return JS_EXCEPTION;
+  layout_now();
+  JSValue out = JS_NewArray(ctx);
+  uint32_t k = 0;
+  int i = uid_idx(ctx, argv[0]);
+  for (int first = 1; i >= 0 && i < elem_count && (first || elements[i].text_cont); ++i, first = 0) {
+    static float r[2048][4];
+    const int len = (int)strlen(elements[i].text), a = from > 0 ? from : 0, b = to < len ? to : len;
+    const int n = a <= b ? luna_text_rects(i, a, b, r, 2048) : 0;
+    for (int l = 0; l < n; ++l) for (int c = 0; c < 4; ++c) JS_SetPropertyUint32(ctx, out, k++, JS_NewFloat64(ctx, r[l][c]));
+    from -= len;
+    to -= len;
+    if (to < 0 || (to == 0 && k)) break;
+  }
+  return out;
+}
+
+/* __lb.digest("SHA-256", bytes) -> its hash, undefined for an unknown name */
+static JSValue lb_digest(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+  (void)this_val;
+  (void)argc;
+  const char *name = JS_ToCString(ctx, argv[0]);
+  if (!name) return JS_EXCEPTION;
+  const EVP_MD *md = !strcmp(name, "SHA-1") ? EVP_sha1() : !strcmp(name, "SHA-256") ? EVP_sha256() :
+                     !strcmp(name, "SHA-384") ? EVP_sha384() : !strcmp(name, "SHA-512") ? EVP_sha512() : NULL;
+  JS_FreeCString(ctx, name);
+  size_t n = 0;
+  const uint8_t *p = JS_GetArrayBuffer(ctx, &n, argv[1]);
+  if (!p && n) return JS_EXCEPTION;
+  unsigned char out[64];
+  unsigned int len = 0;
+  if (!md || !EVP_Digest(p ? (const void *)p : "", n, out, &len, md, NULL)) return JS_UNDEFINED;
+  return JS_NewArrayBufferCopy(ctx, out, len);
+}
+
 static JSValue lb_rect(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
 {
   (void)this_val;
@@ -3349,10 +4158,15 @@ static JSValue lb_rect(JSContext *ctx, JSValueConst this_val, int argc, JSValueC
   i = uid_idx(ctx, argv[0]);
   float v[4] = { 0, 0, 0, 0 };
   if (i >= 0 && is_visible(i)) {
-    v[0] = elements[i].x;
-    v[1] = elements[i].y;
-    v[2] = elements[i].w;
-    v[3] = elements[i].h;
+    /* A transform without a transition holds now, painted or not. */
+    for (int a = i; a >= 0; a = elements[a].parent_idx) {
+      LunaElement *e = &elements[a];
+      if (e->visual_ready && e->anim_speed > 0.0f && (!e->anim_mask || e->anim_mask & LUNA_TRV_TRANSFORM)) continue;
+      e->cur_tx = e->transform_tx;
+      e->cur_ty = e->transform_ty;
+      e->cur_scale = e->transform_scale;
+    }
+    get_element_draw_bounds(&elements[i], &v[0], &v[1], &v[2], &v[3]);
   }
   for (int k = 0; k < 4; ++k) JS_SetPropertyUint32(ctx, out, (uint32_t)k, JS_NewFloat64(ctx, v[k]));
   return out;
@@ -3385,29 +4199,531 @@ static JSValue lb_focus(JSContext *ctx, JSValueConst this_val, int argc, JSValue
   return js_uid(ctx, luna_focused_element());
 }
 
+/* __lb.cssSupports("(property: value)") */
+static JSValue lb_css_supports(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+  (void)this_val;
+  (void)argc;
+  size_t n = 0;
+  const char *s = JS_ToCStringLen(ctx, &n, argv[0]);
+  if (!s) return JS_EXCEPTION;
+  const int yes = css_supports(s, n);
+  JS_FreeCString(ctx, s);
+  return JS_NewBool(ctx, yes);
+}
+
+static void border_sides(const LunaElement *e, float out[4])
+{
+  const int has[4] = { e->has_border_top, e->has_border_right, e->has_border_bottom, e->has_border_left };
+  const float w[4] = { e->border_top_w, e->border_right_w, e->border_bottom_w, e->border_left_w };
+  for (int k = 0; k < 4; ++k) out[k] = has[k] ? w[k] : e->border_width;
+}
+
+/* How far right and down the contents of i reach, on the page; what an
+ * element clips stays inside it. */
+static void content_reach(int i, int root, float *right, float *bottom, int depth)
+{
+  const LunaElement *e = &elements[i];
+  if (e->text[0] && !e->is_input) {
+    float r[256][4];
+    const float half = (css_used_line_height(e) - e->font_size * 1.17f) * 0.5f;
+    const int n = luna_text_rects(i, 0, (int)strlen(e->text), r, 256);
+    for (int k = 0; k < n; ++k) {
+      *right = fmaxf(*right, r[k][0] + r[k][2]);
+      *bottom = fmaxf(*bottom, r[k][1] + r[k][3] + (i == root || !e->inline_level ? fmaxf(half, 0.0f) : 0.0f));
+    }
+  }
+  if (depth > 60) return;
+  LUNA_FOR_KIDS(c, i) {
+    const LunaElement *k = &elements[c];
+    if (k->display_none || k->dom_detached || k->position_fixed) continue;
+    if (k->position_mode == POS_ABSOLUTE && i == root && !(k->static_pos & 3) && find_containing_block(c) != root) continue;
+    if (!k->display_contents && (k->w > 0.0f || k->h > 0.0f)) {
+      const int flow = i == root && overflow_clips(e->overflow_y) && k->position_mode != POS_ABSOLUTE && !k->inline_level;
+      *right = fmaxf(*right, k->x + k->w + (flow ? fmaxf(k->margin_right, 0.0f) : 0.0f));
+      *bottom = fmaxf(*bottom, k->y + k->h + (flow ? fmaxf(k->margin_bottom, 0.0f) : 0.0f));
+    }
+    if (k->overflow_x == OVERFLOW_VISIBLE && k->overflow_y == OVERFLOW_VISIBLE) content_reach(c, root, right, bottom, depth + 1);
+  }
+}
+
+/* Client width and height, scroll width and height, client left and top, all
+ * as laid out now. */
+static void extent_of(int i, double v[6])
+{
+  memset(v, 0, 6 * sizeof *v);
+  if (i >= 0 && is_visible(i) && (elements[i].inline_level != 1 || elements[i].flex_child)) {
+    LunaElement *e = &elements[i];
+    float b[4];
+    border_sides(e, b);
+    const float w = fmaxf(0.0f, e->w - b[1] - b[3]), h = fmaxf(0.0f, e->h - b[0] - b[2]);
+    v[0] = w; v[1] = h; v[2] = w; v[3] = h; v[4] = b[3]; v[5] = b[0];
+    if (!wl_replaced(e) && !(e->is_input && !e->input_multiline)) {
+      const float x = e->x + b[3], y = e->y + b[0], none = -1e9f;
+      float right = none, bottom = none;
+      content_reach(i, i, &right, &bottom, 0);
+      const float sx = overflow_shifts(e->overflow_x) ? e->scroll_left : 0.0f, sy = overflow_shifts(e->overflow_y) ? e->scroll_top : 0.0f;
+      int flow = e->text[0] != 0;
+      LUNA_FOR_KIDS(c, i) if (elements[c].position_mode != POS_ABSOLUTE && !elements[c].position_fixed && !elements[c].display_none) flow = 1;
+      if (right > none) v[2] = fmaxf(w, right - x + sx + (flow && overflow_clips(e->overflow_x) ? e->pad_r : 0.0f));
+      if (bottom > none) v[3] = fmaxf(h, bottom - y + sy + (flow && overflow_clips(e->overflow_y) ? e->pad_b : 0.0f));
+    }
+  }
+}
+
+/* __lb.extent(uid) -> extent_of() in whole pixels */
+static JSValue lb_extent(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+  (void)this_val;
+  (void)argc;
+  double v[6] = { 0 };
+  layout_now();
+  const int i = uid_idx(ctx, argv[0]);
+  if (i >= 0) extent_of(i, v);
+  JSValue out = JS_NewArray(ctx);
+  for (int k = 0; k < 6; ++k) JS_SetPropertyUint32(ctx, out, (uint32_t)k, JS_NewInt32(ctx, (int)lround(v[k])));
+  return out;
+}
+
 static JSValue lb_scroll(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
 {
   (void)this_val;
   int i = uid_idx(ctx, argv[0]);
   JSValue out = JS_NewArray(ctx);
   if (i < 0) return out;
-  LunaElement *e = &elements[i];
-  double v;
-  if (argc > 1 && !JS_IsUndefined(argv[1]) && JS_ToFloat64(ctx, &v, argv[1]) == 0) {
-    e->scroll_top = e->scroll_dest_top = (float)v;
-    g_page.dirty = 1;
-  }
-  if (argc > 2 && !JS_IsUndefined(argv[2]) && JS_ToFloat64(ctx, &v, argv[2]) == 0) {
-    e->scroll_left = e->scroll_dest_left = (float)v;
-    g_page.dirty = 1;
+  double to[2] = { NAN, NAN };                 /* top, left */
+  for (int k = 0; k < 2; ++k) if (argc > k + 1 && !JS_IsUndefined(argv[k + 1])) JS_ToFloat64(ctx, &to[k], argv[k + 1]);
+  if (!isnan(to[0]) || !isnan(to[1])) {
+    layout_now();
+    i = uid_idx(ctx, argv[0]);
+    if (i < 0) return out;
+    LunaElement *e = &elements[i];
+    double v[6];
+    extent_of(i, v);
+    const float top = overflow_shifts(e->overflow_y) ? (float)fmax(0, fmin(to[0], v[3] - v[1])) : 0, left = overflow_shifts(e->overflow_x) ? (float)fmax(0, fmin(to[1], v[2] - v[0])) : 0;
+    if ((!isnan(to[0]) && top != e->scroll_top) || (!isnan(to[1]) && left != e->scroll_left)) {
+      if (!isnan(to[0])) e->scroll_top = e->scroll_dest_top = top;
+      if (!isnan(to[1])) e->scroll_left = e->scroll_dest_left = left;
+      if (!g_layout_dirty) g_layout_scroll_only = 1;
+      g_layout_dirty = 1;
+      g_page.dirty = 1;
+    }
   }
   layout_now();
-  e = &elements[i];
+  LunaElement *e = &elements[i];
   JS_SetPropertyUint32(ctx, out, 0, JS_NewFloat64(ctx, e->scroll_top));
   JS_SetPropertyUint32(ctx, out, 1, JS_NewFloat64(ctx, e->scroll_left));
   JS_SetPropertyUint32(ctx, out, 2, JS_NewFloat64(ctx, e->scroll_content_h));
   JS_SetPropertyUint32(ctx, out, 3, JS_NewFloat64(ctx, e->scroll_content_w));
   return out;
+}
+
+/* [how often boxes were placed or scrolled, whether they are to be again] */
+static JSValue lb_passes(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+  (void)this_val;
+  (void)argc;
+  (void)argv;
+  JSValue out = JS_NewArray(ctx);
+  JS_SetPropertyUint32(ctx, out, 0, JS_NewUint32(ctx, g_layout_passes));
+  JS_SetPropertyUint32(ctx, out, 1, JS_NewBool(ctx, g_layout_dirty || g_restyle_pending || g_restyle_marks || g_pseudo_pending));
+  return out;
+}
+
+/* The boxes scrolled since the last call. */
+static JSValue lb_scrolled(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+  (void)this_val;
+  (void)argc;
+  (void)argv;
+  JSValue out = JS_NewArray(ctx);
+  uint32_t n = 0;
+  for (int i = 0; i < elem_count; ++i) {
+    LunaElement *e = &elements[i];
+    if (e->scroll_top == e->told_scroll_top && e->scroll_left == e->told_scroll_left) continue;
+    e->told_scroll_top = e->scroll_top;
+    e->told_scroll_left = e->scroll_left;
+    if (n < 64 && !e->luna_internal) JS_SetPropertyUint32(ctx, out, n++, js_uid(ctx, i));
+  }
+  return out;
+}
+
+/* [content width, height, padding left, top, border box width, height] */
+static JSValue lb_box_size(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+  (void)this_val;
+  (void)argc;
+  layout_now();
+  const int i = uid_idx(ctx, argv[0]);
+  float v[6] = { 0 };
+  if (i >= 0 && is_visible(i)) {
+    const LunaElement *e = &elements[i];
+    if (e->inline_level != 1 || wl_replaced(e)) {
+      v[0] = fmaxf(0.0f, e->w - e->pad_l - e->pad_r - 2.0f * e->border_width);
+      v[1] = fmaxf(0.0f, e->h - e->pad_t - e->pad_b - 2.0f * e->border_width);
+      v[2] = e->pad_l;
+      v[3] = e->pad_t;
+      v[4] = e->w;
+      v[5] = e->h;
+    }
+  }
+  JSValue out = JS_NewArray(ctx);
+  for (int k = 0; k < 6; ++k) JS_SetPropertyUint32(ctx, out, (uint32_t)k, JS_NewFloat64(ctx, v[k]));
+  return out;
+}
+
+/* __lb.sight(uid, root, margins px, margins as parts of the root): the box, what of
+ * it shows in the root (0: the window), whether they touch at all, the root's box. */
+static JSValue lb_sight(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+  (void)this_val;
+  (void)argc;
+  layout_now();
+  const int i = uid_idx(ctx, argv[0]), root = uid_idx(ctx, argv[1]);
+  float t[4] = { 0 }, seen[4] = { 0 }, r[4] = { 0, 0, (float)window_width, (float)window_height };
+  double px[4], part[4];
+  int hit = i >= 0 && is_visible(i);
+  for (int k = 0; k < 4; ++k) {
+    JSValue a = JS_GetPropertyUint32(ctx, argv[2], (uint32_t)k), b = JS_GetPropertyUint32(ctx, argv[3], (uint32_t)k);
+    if (JS_ToFloat64(ctx, &px[k], a) != 0) px[k] = 0;
+    if (JS_ToFloat64(ctx, &part[k], b) != 0) part[k] = 0;
+  }
+  if (root >= 0) get_element_draw_bounds(&elements[root], &r[0], &r[1], &r[2], &r[3]);
+  if (hit) {
+    get_element_draw_bounds(&elements[i], &t[0], &t[1], &t[2], &t[3]);
+    float x1 = t[0], y1 = t[1], x2 = t[0] + t[2], y2 = t[1] + t[3];
+    int a = i, inside = root < 0;
+    while (a >= 0 && !elements[a].position_fixed) {
+      a = elements[a].position_mode == POS_ABSOLUTE ? find_containing_block(a) : wl_parent(a);
+      if (a < 0) break;
+      const LunaElement *e = &elements[a];
+      if (a == root) { inside = 1; break; }
+      if (is_document_root(e)) continue;
+      const int cx = overflow_clips(e->overflow_x), cy = overflow_clips(e->overflow_y);
+      if (!cx && !cy) continue;
+      float b[4];
+      get_element_draw_bounds((LunaElement *)e, &b[0], &b[1], &b[2], &b[3]);
+      if (cx) { x1 = fmaxf(x1, b[0]); x2 = fminf(x2, b[0] + b[2]); }
+      if (cy) { y1 = fmaxf(y1, b[1]); y2 = fminf(y2, b[1] + b[3]); }
+    }
+    const float w = r[2], h = r[3];
+    const float mt = (float)(px[0] + part[0] * h), mr = (float)(px[1] + part[1] * w), mb = (float)(px[2] + part[2] * h), ml = (float)(px[3] + part[3] * w);
+    r[0] -= ml; r[1] -= mt; r[2] += ml + mr; r[3] += mt + mb;
+    x1 = fmaxf(x1, r[0]); y1 = fmaxf(y1, r[1]);
+    x2 = fminf(x2, r[0] + r[2]); y2 = fminf(y2, r[1] + r[3]);
+    hit = inside && x2 >= x1 && y2 >= y1;
+    if (hit) { seen[0] = x1; seen[1] = y1; seen[2] = x2 - x1; seen[3] = y2 - y1; }
+  }
+  JSValue out = JS_NewArray(ctx);
+  for (uint32_t k = 0; k < 4; ++k) {
+    JS_SetPropertyUint32(ctx, out, k, JS_NewFloat64(ctx, t[k]));
+    JS_SetPropertyUint32(ctx, out, k + 4, JS_NewFloat64(ctx, seen[k]));
+    JS_SetPropertyUint32(ctx, out, k + 9, JS_NewFloat64(ctx, r[k]));
+  }
+  JS_SetPropertyUint32(ctx, out, 8, JS_NewInt32(ctx, hit));
+  return out;
+}
+
+static const char *css_px(char *out, size_t cap, float v)
+{
+  snprintf(out, cap, "%.6g%s", v, "px");
+  return out;
+}
+
+static const char *css_rgba(char *out, size_t cap, float r, float g, float b, float a)
+{
+  int c[3] = { (int)(r * 255.0f + 0.5f), (int)(g * 255.0f + 0.5f), (int)(b * 255.0f + 0.5f) };
+  if (a >= 1.0f) snprintf(out, cap, "rgb(%d, %d, %d)", c[0], c[1], c[2]);
+  else snprintf(out, cap, "rgba(%d, %d, %d, %.3g)", c[0], c[1], c[2], a);
+  return out;
+}
+
+/* __lb.computed(uid, property): what getComputedStyle() reports, or null for a
+ * property that is not tracked. */
+/* A font-family list as getComputedStyle() writes it: names that are no
+ * identifier in quotes. */
+static const char *font_list_text(int list)
+{
+  static char out[1024];
+  size_t n = 0;
+  for (const char *p = g_font_lists[list - 1]; *p && n + 8 < sizeof out;) {
+    size_t len = strcspn(p, ","), k = 0, w;
+    const char *next = p[len] ? p + len + 1 : p + len;
+    while (len && (isspace((unsigned char)*p) || *p == '"' || *p == '\'')) p++, len--;
+    while (len && (isspace((unsigned char)p[len - 1]) || p[len - 1] == '"' || p[len - 1] == '\'')) len--;
+    while (k < len && (isalnum((unsigned char)p[k]) || p[k] == '-' || p[k] == '_' || (p[k] & 0x80))) k++;
+    const char *q = k < len || isdigit((unsigned char)*p) ? "\"" : "";
+    w = (size_t)snprintf(out + n, sizeof out - n, "%s%s%.*s%s", n ? ", " : "", q, (int)len, p, q);
+    n = n + w < sizeof out ? n + w : sizeof out - 1;
+    p = next;
+  }
+  out[n] = '\0';
+  return out;
+}
+
+static JSValue lb_computed(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+  (void)this_val;
+  (void)argc;
+  luna_dom_flush_restyle();
+  int i = uid_idx(ctx, argv[0]), part = 0;
+  const char *p = JS_ToCString(ctx, argv[1]);
+  if (!p) return JS_EXCEPTION;
+  JSValue out = JS_NULL;
+  if (argc > 2) JS_ToInt32(ctx, &part, argv[2]);
+  if (i >= 0 && part) {                 /* the ::before (1) or ::after (2) box */
+    int host = i, k = host + 1;
+    layout_now();
+    host = uid_idx(ctx, argv[0]);
+    for (k = 0; k < elem_count && (elements[k].parent_idx != host || elements[k].generated_pseudo != part); ++k) {}
+    i = k < elem_count ? k : -1;
+    if (i < 0 && !strcmp(p, "content")) out = JS_NewString(ctx, "none");
+  }
+  if (i < 0) goto done;
+  static const char *const overflow[] = { "visible", "hidden", "auto", "scroll", "clip" };
+  static const char *const sides[] = { "top", "right", "bottom", "left" };
+  if (!strncmp(p, "--", 2)) {
+    size_t n = 0;
+    const char *v = css_var_lookup(&elements[i], p, strlen(p), &n);
+    while (v && n && isspace((unsigned char)*v)) v++, n--;
+    out = JS_NewStringLen(ctx, v ? v : "", v ? n : 0);
+    goto done;
+  }
+  /* boxes need a layout; everything else must not pay for one */
+  if (!part && (!strcmp(p, "width") || !strcmp(p, "height") || !strcmp(p, "inline-size") || !strcmp(p, "block-size") ||
+      !strcmp(p, "top") || !strcmp(p, "left") || !strcmp(p, "right") || !strcmp(p, "bottom"))) {
+    layout_now();
+    i = uid_idx(ctx, argv[0]);
+    if (i < 0) goto done;
+  }
+  const LunaElement *e = &elements[i];
+  char b[96];
+  const char *v = NULL;
+  const int box = wl_parent(i);
+  const int item = box >= 0 && !e->shadow_of && (elements[box].display_mode == DISPLAY_FLEX || elements[box].display_mode == DISPLAY_GRID);
+  int flat = e->inline_level == 1 || (e->split_inline && !item);
+  if (!strcmp(p, "display")) {
+    /* items of a flex or grid container, floats and positioned boxes are blocks */
+    int blockified = item || e->flex_child || e->grid_child || e->css_float || e->position_fixed || e->position_mode == POS_ABSOLUTE;
+    static const char *const modes[] = { "block", "none", "flex", "grid", "table", "table-row-group", "table-row", "table-cell", "table-caption" };
+    if (e->display_none) v = "none";
+    else if (e->display_contents) v = "contents";
+    else if (e->list_item) v = "list-item";
+    else if (e->flow_root) v = "flow-root";
+    else if (e->tbl_block) v = "block";
+    else if (e->display_mode == DISPLAY_TABLE_GROUP && (!strcmp(e->type, "thead") || !strcmp(e->type, "tfoot")))
+      v = e->type[1] == 'h' ? "table-header-group" : "table-footer-group";
+    else if (e->display_mode == DISPLAY_BLOCK) v = blockified ? "block" : flat ? "inline" : e->inline_level == 2 ? "inline-block" : "block";
+    else if (blockified) v = modes[e->display_mode];
+    else if (e->inline_level && e->display_mode == DISPLAY_FLEX) v = "inline-flex";
+    else if (e->inline_level && e->display_mode == DISPLAY_GRID) v = "inline-grid";
+    else v = e->display_mode >= 0 && e->display_mode < 9 ? modes[e->display_mode] : "block";
+  } else if (!strcmp(p, "position"))
+    v = e->position_fixed ? "fixed" : e->position_sticky ? "sticky" : e->position_mode == POS_RELATIVE ? "relative" :
+        e->position_mode == POS_ABSOLUTE ? "absolute" : "static";
+  else if (!strcmp(p, "visibility")) {
+    v = "visible";
+    for (int a = i; a >= 0 && !elements[a].visibility_shown; a = elements[a].parent_idx)
+      if (elements[a].visibility_hidden) { v = "hidden"; break; }
+  } else if (!strcmp(p, "opacity")) { snprintf(b, sizeof b, "%.3g", e->opacity); v = b; }
+  else if (!strcmp(p, "box-shadow")) {
+    struct buf s = { 0 };
+    for (int k = 0; e->has_shadow && k < e->shadow_count; ++k) {
+      const LunaShadow *h = &e->shadows[k];
+      char color[64];
+      css_rgba(color, sizeof color, h->r, h->g, h->b, h->a);
+      buf_printf(&s, "%s%s %gpx %gpx %gpx %gpx%s", k ? ", " : "", color, h->dx, h->dy, h->blur, h->spread, h->inset ? " inset" : "");
+    }
+    out = JS_NewString(ctx, s.p ? s.p : "none");
+    free(s.p);
+  }
+  else if (!strcmp(p, "overflow-x") || !strcmp(p, "overflow-y") || !strcmp(p, "overflow")) {
+    int ox = e->overflow_x, oy = e->overflow_y;
+    if (p[8] == '-') v = overflow[p[9] == 'x' ? ox : oy];
+    else if (ox == oy) v = overflow[ox];
+    else { snprintf(b, sizeof b, "%s %s", overflow[ox], overflow[oy]); v = b; }
+  } else if (!strcmp(p, "color")) v = css_rgba(b, sizeof b, e->t_r, e->t_g, e->t_b, e->t_a);
+  else if (!strcmp(p, "background-color")) v = css_rgba(b, sizeof b, e->r, e->g, e->b, e->a);
+  else if (!strcmp(p, "font-size")) v = css_px(b, sizeof b, e->font_size);
+  else if (!strcmp(p, "font-weight")) v = e->font_bold ? "700" : e->font_medium ? "500" : "400";
+  else if (!strcmp(p, "font-style")) v = e->font_italic ? "italic" : "normal";
+  else if (!strcmp(p, "font-family")) v = e->font_list ? font_list_text(e->font_list) : e->font_face == 3 ? "monospace" : "sans-serif";
+  else if (!strcmp(p, "font-variation-settings") && e->font_wdth > 0.0f) {
+    snprintf(b, sizeof b, "\"wdth\" %g", (double)e->font_wdth);
+    v = b;
+  }
+  else if (!strcmp(p, "line-height")) v = css_px(b, sizeof b, css_used_line_height(e));
+  else if (!strcmp(p, "text-align")) v = e->text_align == 1 ? "center" : e->text_align == 2 ? "right" : "start";
+  else if (!strcmp(p, "white-space")) {
+    static const char *const names[] = { "normal", "nowrap", "pre", "pre-wrap", "pre-line" };
+    v = names[e->white_space >= 0 && e->white_space < 5 ? e->white_space : 0];
+  }
+  else if (!strcmp(p, "direction")) v = "ltr";
+  else if (!strcmp(p, "writing-mode")) v = "horizontal-tb";
+  else if (!strcmp(p, "box-sizing")) v = e->box_sizing == BOX_BORDER ? "border-box" : "content-box";
+  else if (!strcmp(p, "pointer-events")) v = e->pointer_events_none ? "none" : "auto";
+  else if (!strcmp(p, "cursor")) v = e->cursor_pointer ? "pointer" : "auto";
+  else if (!strcmp(p, "float")) v = e->css_float == 1 ? "left" : e->css_float == 2 ? "right" : "none";
+  else if (!strcmp(p, "flex-direction")) v = e->flex_direction == FLEX_DIR_COLUMN ? (e->flex_reverse ? "column-reverse" : "column") : e->flex_reverse ? "row-reverse" : "row";
+  else if (!strcmp(p, "z-index")) { snprintf(b, sizeof b, "%d", e->z_index); v = e->z_index ? b : "auto"; }
+  else if (!strcmp(p, "column-gap") || !strcmp(p, "row-gap") || !strcmp(p, "gap")) v = css_px(b, sizeof b, p[0] == 'r' ? e->grid_row_gap : e->grid_col_gap);
+  else if (!strcmp(p, "transform")) {
+    if (e->transform_scale == 1.0f && !e->transform_rotate && !e->transform_tx && !e->transform_ty) v = "none";
+    else {
+      float c = cosf(e->transform_rotate) * e->transform_scale, s = sinf(e->transform_rotate) * e->transform_scale;
+      snprintf(b, sizeof b, "matrix(%.6g, %.6g, %.6g, %.6g, %.6g, %.6g)", c, s, s ? -s : s, c, e->transform_tx, e->transform_ty);
+      v = b;
+    }
+  } else if (!strcmp(p, "filter")) v = e->has_filter ? NULL : "none";
+  else if (!strcmp(p, "backdrop-filter")) v = e->has_backdrop_blur ? NULL : "none";
+  else if (!strcmp(p, "perspective") || !strcmp(p, "contain") || !strcmp(p, "will-change") || !strcmp(p, "container-type") ||
+           !strcmp(p, "translate") || !strcmp(p, "scale") || !strcmp(p, "rotate"))
+    v = p[0] == 'w' ? "auto" : p[0] == 'c' && p[4] == 'a' && p[7] == 'n' ? "none" : p[0] == 'c' ? "normal" : "none";
+  else if (!strcmp(p, "animation-name")) v = e->has_css_animation && e->anim_name[0] ? e->anim_name : "none";
+  else if (!strcmp(p, "animation-duration") || !strcmp(p, "transition-duration") || !strcmp(p, "animation-delay") || !strcmp(p, "transition-delay")) v = "0s";
+  else if (!strcmp(p, "width") || !strcmp(p, "inline-size") || !strcmp(p, "height") || !strcmp(p, "block-size")) {
+    int wide = p[0] == 'w' || p[0] == 'i';
+    if (!is_visible(i) || flat) v = "auto";
+    else {
+      float n = wide ? e->w : e->h;
+      if (e->box_sizing != BOX_BORDER)
+        n -= wide ? e->pad_l + e->pad_r + (e->has_border_left ? e->border_left_w : e->border_width) + (e->has_border_right ? e->border_right_w : e->border_width)
+                  : e->pad_t + e->pad_b + (e->has_border_top ? e->border_top_w : e->border_width) + (e->has_border_bottom ? e->border_bottom_w : e->border_width);
+      v = css_px(b, sizeof b, n > 0 ? n : 0);
+    }
+  } else if (!strcmp(p, "min-width")) v = e->has_min_width ? css_px(b, sizeof b, e->css_min_width) : e->flex_child || e->grid_child ? "auto" : "0px";
+  else if (!strcmp(p, "min-height")) v = e->has_min_height ? css_px(b, sizeof b, e->css_min_height) : e->flex_child || e->grid_child ? "auto" : "0px";
+  else if (!strcmp(p, "max-width")) v = e->has_max_width && !e->max_width_pct ? css_px(b, sizeof b, e->css_max_width) : "none";
+  else if (!strcmp(p, "max-height")) v = e->has_max_height && !e->max_height_pct ? css_px(b, sizeof b, e->css_max_height) : "none";
+  else if (!strcmp(p, "content")) {
+    if (!part) v = "normal";
+    else if (!e->gen_content) v = "none";
+    else {
+      struct buf q = { 0 };
+      buf_puts(&q, "\"");
+      for (const char *c = e->text; *c; ++c) {
+        if (*c == '"' || *c == '\\') buf_puts(&q, "\\");
+        buf_put(&q, c, 1);
+      }
+      buf_puts(&q, "\"");
+      if (q.p) out = JS_NewStringLen(ctx, q.p, q.len);
+      free(q.p);
+    }
+  } else if (!strcmp(p, "flex-wrap")) v = e->flex_wrap ? "wrap" : "nowrap";
+  else if (!strcmp(p, "justify-content")) {
+    static const char *const names[] = { "normal", "center", "flex-end", "space-between", "space-around", "space-evenly" };
+    v = names[e->justify_content >= 0 && e->justify_content < 6 ? e->justify_content : 0];
+  } else if (!strcmp(p, "align-items") || !strcmp(p, "align-self") || !strcmp(p, "align-content")) {
+    static const char *const names[] = { "flex-start", "center", "flex-end", "stretch", "space-between", "space-around", "baseline" };
+    int k = p[6] == 'i' ? e->align_items : p[6] == 's' ? e->align_self : e->align_content;
+    v = p[6] == 's' && k == ALIGN_SELF_AUTO ? "auto" : k == FLEX_ALIGN_STRETCH && p[6] != 's' ? "normal" : k >= 0 && k < 7 ? names[k] : "normal";
+  } else if (!strcmp(p, "flex-grow") || !strcmp(p, "flex-shrink")) {
+    snprintf(b, sizeof b, "%g", p[5] == 'g' ? e->flex_grow : e->flex_shrink);
+    v = b;
+  } else if (!strcmp(p, "flex-basis")) {
+    if (!e->has_flex_basis || e->flex_basis_auto) v = "auto";
+    else if (e->flex_basis_pct) { snprintf(b, sizeof b, "%g%%", e->flex_basis_pct * 100.0f); v = b; }
+    else v = css_px(b, sizeof b, e->flex_basis);
+  } else if (!strcmp(p, "order")) { snprintf(b, sizeof b, "%d", e->css_order); v = b; }
+  else if (!strcmp(p, "background-image") || !strcmp(p, "mask-image")) {
+    if (!e->has_bg_image && !(e->has_gradient && p[0] == 'b')) v = "none";
+    else if (!strcmp(e->type, "img") || !e->has_bg_image || e->mask_tint != (p[0] == 'm')) v = e->has_gradient && p[0] == 'b' ? "linear-gradient(rgba(0, 0, 0, 0), rgba(0, 0, 0, 0))" : "none";
+    else {
+      char *abs = url_resolve(page_base(), e->bg_image_path);
+      struct buf q = { 0 };
+      buf_puts(&q, "url(\"");
+      buf_puts(&q, abs ? abs : e->bg_image_path);
+      buf_puts(&q, "\")");
+      if (q.p) out = JS_NewStringLen(ctx, q.p, q.len);
+      free(q.p);
+      free(abs);
+    }
+  } else if (!strcmp(p, "text-overflow")) v = e->text_overflow ? "ellipsis" : "clip";
+  else if (!strcmp(p, "text-transform")) {
+    static const char *const names[] = { "none", "uppercase", "lowercase", "capitalize" };
+    v = names[e->text_transform & 3];
+  } else if (!strcmp(p, "text-decoration-line"))
+    v = !e->text_decoration ? "none" : e->text_decoration == 1 ? "underline" : e->text_decoration == 2 ? "line-through" : "underline line-through";
+  else if (!strcmp(p, "letter-spacing")) v = e->letter_spacing ? css_px(b, sizeof b, e->letter_spacing) : "normal";
+  else if (!strcmp(p, "overflow-wrap")) v = e->overflow_wrap ? "break-word" : "normal";
+  else if (!strcmp(p, "text-indent") && !e->text_indent_unit) v = css_px(b, sizeof b, e->text_indent);
+  else if (!strcmp(p, "-webkit-line-clamp") && e->line_clamp > 0) { snprintf(b, sizeof b, "%d", e->line_clamp); v = b; }
+  else if (!strncmp(p, "border-", 7) && strstr(p, "-radius") && strlen(p) > 15) {
+    int k = p[7] == 't' ? p[11] == 'r' : p[14] == 'r' ? 2 : 3;
+    if (e->rad_pct[k]) { snprintf(b, sizeof b, "%g%%", e->rad_c[k] * (e->rad_c[k] <= 1.0f ? 100.0f : 1.0f)); v = b; }
+    else v = css_px(b, sizeof b, e->rad_c[k]);
+  } else if (!strcmp(p, "clear")) v = e->css_clear == 1 ? "left" : e->css_clear == 2 ? "right" : e->css_clear ? "both" : "none";
+  else if (!strcmp(p, "list-style-type") && !e->list_style) v = "none";
+  else if (!strcmp(p, "aspect-ratio") && e->has_aspect_ratio && strcmp(e->type, "img")) { snprintf(b, sizeof b, "%g / 1", e->aspect_ratio); v = b; }
+  else for (int k = 0; k < 4 && !v; ++k) {
+    const float pad[] = { e->pad_t - e->tbl_pad_t0, e->pad_r, e->pad_b - e->tbl_pad_b0, e->pad_l };
+    const float margin[] = { e->margin_top, e->margin_right, e->margin_bottom, e->margin_left };
+    const int has[] = { e->has_border_top, e->has_border_right, e->has_border_bottom, e->has_border_left };
+    const float bw[] = { e->border_top_w, e->border_right_w, e->border_bottom_w, e->border_left_w };
+    const int set[] = { e->has_top, e->has_right, e->has_bottom, e->has_left };
+    char name[32];
+    snprintf(name, sizeof name, "padding-%s", sides[k]);
+    if (!strcmp(p, name)) v = css_px(b, sizeof b, pad[k] - e->side_pad[k]);
+    snprintf(name, sizeof name, "margin-%s", sides[k]);
+    if (!strcmp(p, name)) v = css_px(b, sizeof b, margin[k]);
+    snprintf(name, sizeof name, "border-%s-width", sides[k]);
+    if (!strcmp(p, name)) v = css_px(b, sizeof b, has[k] ? bw[k] : e->border_width);
+    snprintf(name, sizeof name, "border-%s-color", sides[k]);
+    if (!strcmp(p, name)) {
+      const float c[4][4] = {
+        { e->border_top_r, e->border_top_g, e->border_top_b, e->border_top_a }, { e->border_right_r, e->border_right_g, e->border_right_b, e->border_right_a },
+        { e->border_bottom_r, e->border_bottom_g, e->border_bottom_b, e->border_bottom_a }, { e->border_left_r, e->border_left_g, e->border_left_b, e->border_left_a }
+      };
+      if (has[k]) v = css_rgba(b, sizeof b, c[k][0], c[k][1], c[k][2], c[k][3]);
+      else if (e->border_width > 0) v = css_rgba(b, sizeof b, e->bd_r, e->bd_g, e->bd_b, e->bd_a);
+    }
+    snprintf(name, sizeof name, "border-%s-style", sides[k]);
+    if (!strcmp(p, name)) v = (has[k] ? bw[k] : e->border_width) > 0 ? "solid" : "none";
+    if (!strcmp(p, sides[k])) {
+      if (!set[k]) v = "auto";
+      else if (e->parent_idx >= 0 && (e->position_mode == POS_ABSOLUTE || e->position_fixed)) {
+        const LunaElement *a = &elements[e->parent_idx];
+        float ox = e->position_fixed ? 0 : a->x, oy = e->position_fixed ? 0 : a->y;
+        float ow = e->position_fixed ? window_width : a->w, oh = e->position_fixed ? window_height : a->h;
+        const float inset[] = { e->y - oy, ox + ow - e->x - e->w, oy + oh - e->y - e->h, e->x - ox };
+        v = css_px(b, sizeof b, inset[k]);
+      } else v = NULL;
+      if (!v) break;
+    }
+  }
+  if (v) out = JS_NewString(ctx, v);
+done:
+  JS_FreeCString(ctx, p);
+  return out;
+}
+
+static JSValue lb_media_matches(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+  (void)this_val;
+  (void)argc;
+  const char *q = JS_ToCString(ctx, argv[0]);
+  if (!q) return JS_EXCEPTION;
+  int m = css_media_matches(q);
+  JS_FreeCString(ctx, q);
+  return JS_NewBool(ctx, m);
+}
+
+/* The system's IANA time zone name. */
+static JSValue lb_time_zone(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+  (void)this_val;
+  (void)argc;
+  (void)argv;
+  const char *tz = getenv("TZ");
+  char path[512];
+  if (tz && strchr(tz, '/') && tz[0] != ':' && tz[0] != '/') return JS_NewString(ctx, tz);
+  ssize_t n = readlink("/etc/localtime", path, sizeof path - 1);
+  if (n > 0) {
+    path[n] = '\0';
+    const char *name = strstr(path, "zoneinfo/");
+    if (name) return JS_NewString(ctx, name + 9);
+  }
+  return JS_NewString(ctx, "UTC");
 }
 
 static JSValue lb_offset(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
@@ -3465,67 +4781,6 @@ static JSValue lb_document_scroll(JSContext *ctx, JSValueConst this_val, int arg
   return out;
 }
 
-static JSValue lb_media(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
-{
-  (void)this_val;
-  (void)argc;
-  const char *q = JS_ToCString(ctx, argv[0]);
-  if (!q) return JS_EXCEPTION;
-  int m = luna_media_matches(q);
-  JS_FreeCString(ctx, q);
-  return JS_NewBool(ctx, m);
-}
-
-static JSValue lb_computed(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
-{
-  (void)this_val;
-  (void)argc;
-  int i = uid_idx(ctx, argv[0]);
-  const char *name = JS_ToCString(ctx, argv[1]);
-  char v[128];
-  if (!name) return JS_EXCEPTION;
-  luna_dom_flush_restyle();
-  JSValue r = i >= 0 && luna_computed_style(i, name, v, sizeof v) ? JS_NewString(ctx, v) : JS_UNDEFINED;
-  JS_FreeCString(ctx, name);
-  return r;
-}
-
-/* The attributes of <html>: read as written, or replaced. */
-static char *g_html_attrs;
-static JSValue lb_html_attrs(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
-{
-  (void)this_val;
-  if (argc < 1 || JS_IsUndefined(argv[0])) return JS_NewString(ctx, g_html_attrs ? g_html_attrs : "");
-  const char *s = JS_ToCString(ctx, argv[0]);
-  if (!s) return JS_EXCEPTION;
-  luna_set_html_attrs(s);
-  g_page.dirty = 1;
-  JS_FreeCString(ctx, s);
-  return JS_UNDEFINED;
-}
-
-/* What stands between "<html" and its '>' (owned; NULL without one). */
-static char *html_tag_attrs(const char *html)
-{
-  const char *p = html;
-  while ((p = strchr(p, '<')) != NULL) {
-    if (!strncmp(p, "<!--", 4)) {
-      p = strstr(p, "-->");
-      if (!p) return NULL;
-      continue;
-    }
-    if (p[1] != '!' && p[1] != '?') break;
-    p++;
-  }
-  if (!p || strncasecmp(p, "<html", 5) || !(isspace((unsigned char)p[5]) || p[5] == '>')) return NULL;
-  const char *start = p + 5, *e = start;
-  for (char q = 0; *e && (q || *e != '>'); ++e) {
-    if (q) { if (*e == q) q = 0; }
-    else if ((*e == '"' || *e == '\'') && e[-1] == '=') q = *e;
-  }
-  return lb_strndup(start, (size_t)(e - start));
-}
-
 static JSValue lb_title(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
 {
   (void)this_val;
@@ -3549,10 +4804,160 @@ static JSValue lb_css(JSContext *ctx, JSValueConst this_val, int argc, JSValueCo
   const char *base = argc > 1 && JS_IsString(argv[1]) ? JS_ToCString(ctx, argv[1]) : NULL;
   size_t len = 0;
   unsigned char *css = base ? css_rebase((const unsigned char *)s, strlen(s), base, &len) : NULL;
+  const int first = luna_css_rule_count();
   luna_parse_css(css ? (const char *)css : s);
   free(css);
   if (base) JS_FreeCString(ctx, base);
   JS_FreeCString(ctx, s);
+  g_page.dirty = 1;
+  JSValue at = JS_NewArray(ctx);              /* [first rule, how many] */
+  JS_SetPropertyUint32(ctx, at, 0, JS_NewInt32(ctx, first));
+  JS_SetPropertyUint32(ctx, at, 1, JS_NewInt32(ctx, luna_css_rule_count() - first));
+  return at;
+}
+/* cssOf(uid): the rules a parsed <style> brought, as css() returns them. */
+/* attachShadow(host): the root's uid. */
+static JSValue lb_attach_shadow(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+  (void)this_val;
+  (void)argc;
+  const int i = uid_idx(ctx, argv[0]);
+  g_page.dirty = 1;
+  return js_uid(ctx, i >= 0 ? luna_shadow_attach(i) : -1);
+}
+/* scopeRoot(uid): the shadow root it is in, or 0. */
+static JSValue lb_scope_root(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+  (void)this_val;
+  (void)argc;
+  const int i = uid_idx(ctx, argv[0]);
+  return js_uid(ctx, i >= 0 ? luna_shadow_scope_root(i) : -1);
+}
+/* slotOf(uid): the slot a light node is shown in, or 0. */
+static JSValue lb_slot_of(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+  (void)this_val;
+  (void)argc;
+  const int i = uid_idx(ctx, argv[0]);
+  return js_uid(ctx, i >= 0 ? luna_shadow_slot_of(i) : -1);
+}
+/* slotted(uid): the light nodes a slot shows. */
+static JSValue lb_slotted(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+  (void)this_val;
+  (void)argc;
+  JSValue out = JS_NewArray(ctx);
+  uint32_t n = 0;
+  luna_shadow_sync();
+  const int i = uid_idx(ctx, argv[0]);
+  if (i >= 0) LUNA_FOR_KIDS(j, i)
+    if (el_node(j) && elements[j].shadow_in) JS_SetPropertyUint32(ctx, out, n++, js_uid(ctx, j));
+  return out;
+}
+/* slotChanges(): the slots whose nodes are others than when last asked. */
+static JSValue lb_slot_changes(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+  (void)this_val;
+  (void)argc;
+  (void)argv;
+  JSValue out = JS_NewArray(ctx);
+  uint32_t n = 0;
+  luna_shadow_sync();
+  for (unsigned uid; (uid = luna_shadow_slot_changed()) != 0;)
+    if (luna_dom_find(uid) >= 0) JS_SetPropertyUint32(ctx, out, n++, JS_NewUint32(ctx, uid));
+  return out;
+}
+/* special(uid): what a subtree new to the document wants done, in order: its
+ * custom elements and the <style>s not applied yet, shadow trees included.
+ * uid 0: the custom elements of the whole document. */
+static JSValue lb_special(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+  (void)this_val;
+  (void)argc;
+  JSValue out = JS_NewArray(ctx);
+  uint32_t n = 0;
+  const int root = uid_idx(ctx, argv[0]);
+  unsigned char *in = calloc((size_t)elem_count + 1, 1);
+  if (!in) return out;
+  for (int i = root < 0 ? 0 : root; i < elem_count; ++i) {
+    const int p = elements[i].parent_idx;
+    in[i] = i == root || (p < 0 ? root < 0 && !elements[i].dom_detached : p < i && in[p]);
+    if (!in[i] || i == root || !el_node(i) || elements[i].shadow_of) continue;
+    const int loose = elements[i].css_rules == -1 && root >= 0;
+    if (!loose && !strchr(elements[i].type, '-') && strcmp(elements[i].type, "video") && strcmp(elements[i].type, "audio")) continue;
+    JS_SetPropertyUint32(ctx, out, n++, js_uid(ctx, i));
+  }
+  free(in);
+  return out;
+}
+static JSValue lb_shadow_css(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+  (void)this_val;
+  const int i = uid_idx(ctx, argv[0]);
+  const char *s = JS_ToCString(ctx, argv[1]);
+  if (!s) return JS_EXCEPTION;
+  const char *base = argc > 2 && JS_IsString(argv[2]) ? JS_ToCString(ctx, argv[2]) : NULL;
+  size_t len = 0;
+  unsigned char *css = base ? css_rebase((const unsigned char *)s, strlen(s), base, &len) : NULL;
+  const int id = i >= 0 ? luna_shadow_add_css(i, css ? (const char *)css : s) : 0;
+  free(css);
+  if (base) JS_FreeCString(ctx, base);
+  JS_FreeCString(ctx, s);
+  g_page.dirty = 1;
+  return JS_NewInt32(ctx, id);
+}
+static JSValue lb_shadow_css_drop(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+  (void)this_val;
+  (void)argc;
+  const int i = uid_idx(ctx, argv[0]);
+  int id = 0;
+  JS_ToInt32(ctx, &id, argv[1]);
+  if (i >= 0) luna_shadow_drop_css(i, id);
+  g_page.dirty = 1;
+  return JS_UNDEFINED;
+}
+static JSValue lb_css_of(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+  (void)this_val;
+  (void)argc;
+  int i = uid_idx(ctx, argv[0]);
+  if (i < 0 || elements[i].css_rules < 0 || (!elements[i].css_rules && strcmp(elements[i].type, "link"))) return JS_NULL;
+  JSValue at = JS_NewArray(ctx);
+  JS_SetPropertyUint32(ctx, at, 0, JS_NewInt32(ctx, elements[i].css_first));
+  JS_SetPropertyUint32(ctx, at, 1, JS_NewInt32(ctx, elements[i].css_rules));
+  elements[i].css_rules = 0;                  /* the script's to manage now */
+  return at;
+}
+static JSValue lb_css_drop(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+  (void)this_val;
+  (void)argc;
+  int first = 0, n = 0;
+  JS_ToInt32(ctx, &first, argv[0]);
+  JS_ToInt32(ctx, &n, argv[1]);
+  luna_css_drop_rules(first, n);
+  g_page.dirty = 1;
+  return JS_UNDEFINED;
+}
+static JSValue lb_css_order(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+  (void)this_val;
+  (void)argc;
+  uint32_t n = 0;
+  JSValue len = JS_GetPropertyStr(ctx, argv[0], "length");
+  JS_ToUint32(ctx, &n, len);
+  JS_FreeValue(ctx, len);
+  int *rules = n && n < 1u << 24 ? malloc(n * sizeof *rules) : NULL;
+  if (!rules) return JS_UNDEFINED;
+  for (uint32_t i = 0; i < n; ++i) {
+    JSValue v = JS_GetPropertyUint32(ctx, argv[0], i);
+    rules[i] = -1;
+    JS_ToInt32(ctx, &rules[i], v);
+    JS_FreeValue(ctx, v);
+  }
+  luna_css_order_rules(rules, (int)n);
+  free(rules);
   g_page.dirty = 1;
   return JS_UNDEFINED;
 }
@@ -3567,12 +4972,15 @@ static JSValue lb_http(JSContext *ctx, JSValueConst this_val, int argc, JSValueC
   const char *headers = argc > 2 && JS_IsString(argv[2]) ? JS_ToCString(ctx, argv[2]) : NULL;
   size_t body_len = 0;
   const char *body = argc > 3 && JS_IsString(argv[3]) ? JS_ToCStringLen(ctx, &body_len, argv[3]) : NULL;
+  const uint8_t *bytes = argc > 3 && JS_IsObject(argv[3]) ? JS_GetArrayBuffer(ctx, &body_len, argv[3]) : NULL;
   int binary = argc > 4 && JS_ToBool(ctx, argv[4]);
   JSValue out = JS_NewObject(ctx);
   if (method && rel) {
     char *url = url_resolve(page_base(), rel);
     struct response r;
-    lb_fetch(url, method, headers, (const unsigned char *)body, body_len, &r);
+    t_fetch_raw = binary;
+    lb_fetch(url, method, headers, bytes ? bytes : (const unsigned char *)body, body_len, &r);
+    t_fetch_raw = 0;
     LB_LOG("%s %s -> %d %s\n", method, url, r.status, r.error ? r.error : "");
     JS_SetPropertyStr(ctx, out, "status", JS_NewInt32(ctx, r.status));
     JS_SetPropertyStr(ctx, out, "url", JS_NewString(ctx, r.url ? r.url : url));
@@ -3646,14 +5054,170 @@ static void js_run_jobs(void)
 
 static void module_prefetch(const char *root_url, const unsigned char *root_src, size_t root_len);
 
+/* import.meta.resolve(specifier) */
+static JSValue js_meta_resolve(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic, JSValue *data)
+{
+  (void)this_val;
+  (void)magic;
+  const char *base = JS_ToCString(ctx, data[0]), *ref = argc ? JS_ToCString(ctx, argv[0]) : NULL;
+  char *abs = base && ref ? url_resolve(base, ref) : NULL;
+  JSValue v = abs ? JS_NewString(ctx, abs) : JS_ThrowTypeError(ctx, "import.meta.resolve needs a module specifier");
+  free(abs);
+  if (base) JS_FreeCString(ctx, base);
+  if (ref) JS_FreeCString(ctx, ref);
+  return v;
+}
+
+/* Whether a '/' after code[0..i) begins a regular expression. */
+static int js_regex_place(const char *code, size_t i)
+{
+  while (i && isspace((unsigned char)code[i - 1])) i--;
+  if (!i) return 1;
+  const char c = code[i - 1];
+  if (c == ')' || c == ']' || c == '}' || c == '"' || c == '\'' || c == '`') return 0;
+  if ((c == '+' || c == '-') && i > 1 && code[i - 2] == c) return 0;
+  if (!isalnum((unsigned char)c) && c != '_' && c != '$' && !(c & 0x80)) return 1;
+  size_t b = i;
+  while (b && (isalnum((unsigned char)code[b - 1]) || code[b - 1] == '_' || code[b - 1] == '$' || (code[b - 1] & 0x80))) b--;
+  static const char *words[] = { "return", "typeof", "case", "in", "of", "do", "else", "void", "delete", "throw", "new", "instanceof",
+                                 "await", "yield", NULL };
+  for (int k = 0; words[k]; ++k)
+    if (strlen(words[k]) == i - b && !strncmp(code + b, words[k], i - b)) return !(b && code[b - 1] == '.');
+  return 0;
+}
+
+/* The end of the string, template text, comment or regular expression that
+ * begins at i; i when nothing does, SIZE_MAX when it never ends.  A template stops
+ * behind its "${" as well. */
+static size_t js_skip_text(const char *code, size_t i, size_t len)
+{
+  const char c = code[i];
+  size_t k = i + 1;
+  if (c == '"' || c == '\'') {
+    for (; k < len && code[k] != '\n'; ++k) {
+      if (code[k] == '\\') k++;
+      else if (code[k] == c) return k + 1;
+    }
+    return SIZE_MAX;
+  }
+  if (c == '`') {
+    for (; k < len; ++k) {
+      if (code[k] == '\\') k++;
+      else if (code[k] == '`' || (code[k] == '$' && k + 1 < len && code[k + 1] == '{')) return k + 1 + (code[k] == '$');
+    }
+    return SIZE_MAX;
+  }
+  if (c != '/' || k >= len) return i;
+  if (code[k] == '/') {
+    const char *nl = memchr(code + k, '\n', len - k);
+    return nl ? (size_t)(nl - code) : len;
+  }
+  if (code[k] == '*') {
+    for (++k; k + 1 < len; ++k) if (code[k] == '*' && code[k + 1] == '/') return k + 2;
+    return SIZE_MAX;
+  }
+  if (!js_regex_place(code, i)) return i;
+  for (int set = 0; k < len && code[k] != '\n'; ++k) {
+    if (code[k] == '\\') k++;
+    else if (code[k] == '[') set = 1;
+    else if (code[k] == ']') set = 0;
+    else if (code[k] == '/' && !set) return k + 1;
+  }
+  return SIZE_MAX;
+}
+
+/* A copy of the source in which import(name) reads __lbim(name), the same
+ * length, for lb_import() to answer; NULL when there is nothing to change, or
+ * the source is not understood.  The engine's own import() works as well, but
+ * the page stands still meanwhile. */
+static char *js_async_imports(const char *code, size_t len)
+{
+  int any = 0;
+  for (const char *p = code; !any && (p = memchr(p, '(', len - (size_t)(p - code))); ++p)
+    any = p - code >= 6 && !memcmp(p - 6, "import", 6);
+  if (!any) return NULL;
+  char *own = lb_strndup(code, len), *open = NULL;    /* open brackets; '`': the "${" of a template */
+  size_t cap = 0, calls[64];                          /* where import( was, by bracket */
+  int depth = 0, changed = 0, ncalls = 0, at[64];
+  for (size_t i = 0; own && i < len; ) {
+    size_t next = js_skip_text(code, i, len);
+    if (next == SIZE_MAX) goto lost;
+    char c = code[i];
+    if (next > i && !(c == '`' && code[next - 1] == '{')) { i = next; continue; }
+    if (next > i) { i = next; c = '`'; }              /* `...${ */
+    else i++;
+    if (c == '(' || c == '[' || c == '{' || c == '`') {
+      if ((size_t)depth >= cap) {
+        char *g = realloc(open, cap = cap ? cap * 2 : 256);
+        if (!g) goto lost;
+        open = g;
+      }
+      if (c == '(' && i >= 7 && ncalls < 64 && !memcmp(code + i - 7, "import", 6) &&
+          (i == 7 || !(isalnum((unsigned char)code[i - 8]) || strchr("_$.#\\", code[i - 8])))) {
+        at[ncalls] = depth;
+        calls[ncalls++] = i - 7;
+      }
+      open[depth++] = c;
+    } else if (c == ',' && ncalls && at[ncalls - 1] == depth - 1) {
+      ncalls--;                                       /* import(name, options) */
+    } else if (c == ')' || c == ']' || c == '}') {
+      if (!depth--) goto lost;
+      if (c == '}' && open[depth] == '`') {           /* back in the template */
+        size_t k = i;
+        for (; k < len; ++k) {
+          if (code[k] == '\\') k++;
+          else if (code[k] == '`') break;
+          else if (code[k] == '$' && k + 1 < len && code[k + 1] == '{') { open[depth++] = '`'; k++; break; }
+        }
+        if (k >= len) goto lost;
+        i = k + 1;
+      } else if (ncalls && at[ncalls - 1] == depth) {
+        size_t k = i;
+        while (k < len && isspace((unsigned char)code[k])) k++;
+        ncalls--;
+        if (k >= len || code[k] != '{') {             /* { a method of that name */
+          memcpy(own + calls[ncalls], "__lbim", 6);
+          changed = 1;
+        }
+      }
+    }
+  }
+  if (depth) goto lost;
+  free(open);
+  if (changed) return own;
+  free(own);
+  return NULL;
+lost:
+  free(open);
+  free(own);
+  return NULL;
+}
+
+/* A module compiled, not run: import.meta knows where it came from. */
+static JSValue module_compile(JSContext *ctx, const char *code, size_t len, const char *url)
+{
+  char *own = js_async_imports(code, len);
+  JSValue f = JS_Eval(ctx, own ? own : code, len, url, JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY);
+  free(own);
+  if (JS_IsException(f)) return f;
+  JSValue meta = JS_GetImportMeta(ctx, JS_VALUE_GET_PTR(f)), at = JS_NewString(ctx, url);
+  JS_DefinePropertyValueStr(ctx, meta, "resolve", JS_NewCFunctionData(ctx, js_meta_resolve, 1, 0, 1, &at), JS_PROP_C_W_E);
+  JS_DefinePropertyValueStr(ctx, meta, "url", at, JS_PROP_C_W_E);
+  JS_FreeValue(ctx, meta);
+  return f;
+}
+
 static int js_eval(const char *code, size_t len, const char *filename, int module)
 {
   if (!g_page.ctx) return -1;
   if (module) module_prefetch(filename, (const unsigned char *)code, len);
   js_arm();
   double t0 = lb_now_ms();
-  JSValue v = JS_Eval(g_page.ctx, code, len, filename,
-                      module ? JS_EVAL_TYPE_MODULE : JS_EVAL_TYPE_GLOBAL);
+  char *own = module ? NULL : js_async_imports(code, len);
+  JSValue v = module ? module_compile(g_page.ctx, code, len, filename)
+                     : JS_Eval(g_page.ctx, own ? own : code, len, filename, JS_EVAL_TYPE_GLOBAL);
+  free(own);
+  if (module && !JS_IsException(v)) v = JS_EvalFunction(g_page.ctx, v);
   int ok = !JS_IsException(v);
   if (!ok) js_report(g_page.ctx, filename);
   JS_FreeValue(g_page.ctx, v);
@@ -3668,6 +5232,18 @@ static int js_eval_url(const char *rel, int module)
   char *url = url_resolve(page_base(), rel);
   struct response r;
   int hit = cache_find(url), ok;
+  if (module && g_page.ctx && hit >= 0 && g_page.cache[hit].data) {      /* the same instance an import of it gets */
+    module_prefetch(url, g_page.cache[hit].data, g_page.cache[hit].len);
+    js_arm();
+    JSValue v = JS_LoadModule(g_page.ctx, url, url);
+    js_run_jobs();
+    ok = !JS_IsException(v) && JS_PromiseState(g_page.ctx, v) != JS_PROMISE_REJECTED;
+    if (JS_IsException(v)) js_report(g_page.ctx, url);
+    JS_FreeValue(g_page.ctx, v);
+    LB_LOG("module script %s -> %d\n", url, ok);
+    free(url);
+    return ok ? 0 : -1;
+  }
   if (hit >= 0) {
     memset(&r, 0, sizeof r);
     r.body = g_page.cache[hit].data ? (unsigned char *)lb_strndup((const char *)g_page.cache[hit].data, g_page.cache[hit].len) : NULL;
@@ -3695,7 +5271,7 @@ static JSValue lb_eval_url(JSContext *ctx, JSValueConst this_val, int argc, JSVa
   return JS_NewBool(ctx, ok);
 }
 
-/* __lb.isCached(url): is the script/stylesheet already in the page cache? */
+/* __lb.isCached(url[, good]): is the script/stylesheet already in the page cache (and was it there)? */
 static JSValue lb_is_cached(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
 {
   (void)this_val;
@@ -3704,9 +5280,24 @@ static JSValue lb_is_cached(JSContext *ctx, JSValueConst this_val, int argc, JSV
   if (!u) return JS_EXCEPTION;
   char *abs = url_resolve(page_base(), u);
   JS_FreeCString(ctx, u);
-  int hit = abs && cache_find(abs) >= 0;
+  const int at = abs ? cache_find(abs) : -1;
+  const int hit = at >= 0 && (argc < 2 || g_page.cache[at].data);
   free(abs);
   return JS_NewBool(ctx, hit);
+}
+
+/* __lb.cachedText(url): what the page cache holds of it, or null. */
+static JSValue lb_cached_text(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+  (void)this_val;
+  (void)argc;
+  const char *u = JS_ToCString(ctx, argv[0]);
+  if (!u) return JS_EXCEPTION;
+  char *abs = url_resolve(page_base(), u);
+  JS_FreeCString(ctx, u);
+  const int hit = abs ? cache_find(abs) : -1;
+  free(abs);
+  return hit < 0 || !g_page.cache[hit].data ? JS_NULL : JS_NewStringLen(ctx, (const char *)g_page.cache[hit].data, g_page.cache[hit].len);
 }
 
 /* __lb.evalCode(source, url, module): run source fetched elsewhere, as script `url`. */
@@ -3725,7 +5316,12 @@ static JSValue lb_eval_code(JSContext *ctx, JSValueConst this_val, int argc, JSV
   char *name = url_resolve(page_base(), u);
   JS_FreeCString(ctx, code);
   JS_FreeCString(ctx, u);
-  int ok = src && js_eval(src, n, name ? name : "script", argc > 2 && JS_ToBool(ctx, argv[2])) == 0;
+  const int module = argc > 2 && JS_ToBool(ctx, argv[2]), inlined = argc > 3 && JS_ToBool(ctx, argv[3]);
+  int ok;
+  if (src && name && module && !inlined) {
+    if (cache_find(name) < 0) { cache_add(lb_strdup(name), (unsigned char *)src, n); src = NULL; }
+    ok = js_eval_url(name, 1) == 0;
+  } else ok = src && js_eval(src, n, name ? name : "script", module) == 0;
   free(src);
   free(name);
   return JS_NewBool(ctx, ok);
@@ -3790,6 +5386,7 @@ static JSValue lb_navigate(JSContext *ctx, JSValueConst this_val, int argc, JSVa
   free(g_page.nav_url);
   g_page.nav_url = url_resolve(page_base(), u);
   g_page.nav_body = body ? lb_strdup(body) : NULL;
+  g_page.nav_kind = argc > 2 && JS_ToBool(ctx, argv[2]) ? NAV_REPLACE : NAV_PUSH;
   if (body) JS_FreeCString(ctx, body);
   JS_FreeCString(ctx, u);
   return JS_UNDEFINED;
@@ -3940,16 +5537,20 @@ static JSValue lb_random(JSContext *ctx, JSValueConst this_val, int argc, JSValu
  * fetch() and XMLHttpRequest run on worker threads, as a browser's network
  * stack does, so a slow server never stalls timers, input or the embedder.
  * A finished request waits in g_done until the page's event loop takes it. */
+struct pending_scripts;
+struct modules_ahead;
 struct http_job {
   int id;
   unsigned gen;                 /* the page it belongs to */
   char *method, *url, *headers, *body;
   size_t body_len;
   int binary;
-  enum { HTTP_SCRIPT, HTTP_IMAGE, HTTP_NAVIGATION } kind;
+  enum { HTTP_SCRIPT, HTTP_IMAGE, HTTP_NAVIGATION, HTTP_MODULE } kind;
   char *path;                   /* ... as the renderer named it */
   struct response r;
   struct pf_pool styles;
+  struct pending_scripts *scripts;  /* fetched next to the styles */
+  struct modules_ahead *modules;
   struct http_job *next;
 };
 static pthread_mutex_t g_done_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -3960,6 +5561,165 @@ static int g_jobs_out;
 static unsigned g_navigation_id;
 static int g_navigation_pending;
 static struct http_job *g_navigation_ready;
+
+struct script_tag {
+  char *src, *code;
+  int module, ordinal, async, defer;
+};
+
+/* Keep the parsed page interactive while external scripts download. The
+ * page and worker hold independent references so navigation never joins an
+ * obsolete fetch or applies its results to the next document. */
+struct pending_scripts {
+  struct pf_pool pool;
+  struct script_tag *scripts;
+  int count;
+  double started, stage;
+  atomic_int refs, done;
+};
+static void pending_scripts_release(struct pending_scripts *pending)
+{
+  if (atomic_fetch_sub(&pending->refs, 1) != 1) return;
+  for (int i = 0; i < pending->count; ++i) {
+    free(pending->scripts[i].src);
+    free(pending->scripts[i].code);
+  }
+  free(pending->scripts);
+  prefetch_free(&pending->pool);
+  free(pending);
+}
+
+static void *pending_scripts_worker(void *arg)
+{
+  struct pending_scripts *pending = arg;
+  prefetch_run(&pending->pool);
+  atomic_store(&pending->done, 1);
+  if (g_wake[1] >= 0) {
+    ssize_t written = write(g_wake[1], "x", 1);
+    (void)written;
+  }
+  pending_scripts_release(pending);
+  return NULL;
+}
+
+/* The module scripts of a document and all they import, fetched while its styles
+ * and classic scripts are: a graph costs its depth in round trips, and nothing
+ * waits for it before the first module runs.  Names of an import map are left
+ * to module_prefetch_all(). */
+struct modules_ahead {
+  struct pf_pool pool;
+  pthread_mutex_t lock;
+  pthread_cond_t more;
+  int active;
+  atomic_int refs, done;
+};
+
+static void modules_ahead_release(struct modules_ahead *m)
+{
+  if (!m || atomic_fetch_sub(&m->refs, 1) != 1) return;
+  prefetch_free(&m->pool);
+  pthread_cond_destroy(&m->more);
+  pthread_mutex_destroy(&m->lock);
+  free(m);
+}
+
+static void *modules_ahead_worker(void *arg)
+{
+  struct modules_ahead *m = arg;
+  pthread_mutex_lock(&m->lock);
+  for (;;) {
+    if (m->pool.next >= m->pool.n) {
+      if (!m->active) break;
+      pthread_cond_wait(&m->more, &m->lock);
+      continue;
+    }
+    struct pf_job *j = &m->pool.jobs[m->pool.next++];     /* the array never moves */
+    m->active++;
+    pthread_mutex_unlock(&m->lock);
+    char **urls = NULL;
+    int n = 0;
+    lb_fetch(j->url, "GET", NULL, NULL, 0, &j->r);
+    if (j->r.body && j->r.status >= 200 && j->r.status < 300)
+      module_specs((const char *)j->r.body, j->r.length, j->url, module_relative, &urls, &n);
+    pthread_mutex_lock(&m->lock);
+    for (int i = 0; i < n; ++i) prefetch_add(&m->pool, urls[i], 0);
+    free(urls);
+    m->active--;
+    pthread_cond_broadcast(&m->more);
+  }
+  if (!atomic_exchange(&m->done, 1) && g_wake[1] >= 0) {      /* an import() may wait for them */
+    ssize_t written = write(g_wake[1], "x", 1);
+    (void)written;
+  }
+  pthread_mutex_unlock(&m->lock);
+  modules_ahead_release(m);
+  return NULL;
+}
+
+static struct modules_ahead *modules_ahead_begin(const char *html, const char *base)
+{
+  struct pf_pool pool = prefetch_collect(html, base, PF_MODULES);
+  struct modules_ahead *m = pool.n ? calloc(1, sizeof *m) : NULL;
+  if (!m) {
+    prefetch_free(&pool);
+    return NULL;
+  }
+  m->pool = pool;
+  pthread_mutex_init(&m->lock, NULL);
+  pthread_cond_init(&m->more, NULL);
+  atomic_init(&m->refs, 1);
+  atomic_init(&m->done, 0);
+  int started = 0;
+  for (int i = 0; i < PF_THREADS; ++i) {
+    pthread_t thread;
+    atomic_fetch_add(&m->refs, 1);
+    if (pthread_create(&thread, NULL, modules_ahead_worker, m) == 0) {
+      pthread_detach(thread);
+      started++;
+    } else atomic_fetch_sub(&m->refs, 1);
+  }
+  if (started) return m;
+  modules_ahead_release(m);
+  return NULL;
+}
+
+static struct modules_ahead *g_modules_ahead;       /* of the page */
+
+/* The modules are needed now. */
+static void modules_ahead_join(void)
+{
+  struct modules_ahead *m = g_modules_ahead;
+  if (!m) return;
+  g_modules_ahead = NULL;
+  double began = lb_now_ms();
+  struct timespec ts = { 0, 1000000L };
+  while (!atomic_load(&m->done)) nanosleep(&ts, NULL);
+  pthread_mutex_lock(&m->lock);
+  LB_LOG("modules ahead: %d, waited %.0fms\n", m->pool.n, lb_now_ms() - began);
+  prefetch_apply(&m->pool);
+  pthread_mutex_unlock(&m->lock);
+  modules_ahead_release(m);
+}
+
+/* Starts fetching what the scripts of a document need; NULL when nothing does. */
+static struct pending_scripts *pending_scripts_begin(const char *html, const char *base)
+{
+  struct pf_pool pool = prefetch_collect(html, base, PF_SCRIPTS);
+  struct pending_scripts *pending = pool.n ? calloc(1, sizeof *pending) : NULL;
+  pthread_t thread;
+  if (pending) {
+    pending->pool = pool;
+    atomic_init(&pending->refs, 2);
+    atomic_init(&pending->done, 0);
+    if (pthread_create(&thread, NULL, pending_scripts_worker, pending) == 0) {
+      pthread_detach(thread);
+      return pending;
+    }
+    free(pending);
+  }
+  prefetch_free(&pool);
+  return NULL;
+}
 
 static JSValue js_hook(const char *name, int argc, JSValueConst *argv);
 
@@ -3980,6 +5740,7 @@ static void *http_worker(void *arg)
 {
   struct http_job *j = arg;
   t_fetch_navigation = j->kind == HTTP_NAVIGATION;
+  t_fetch_raw = j->binary;
   lb_fetch(j->url, j->method, j->headers, (const unsigned char *)j->body, j->body_len, &j->r);
   t_fetch_navigation = 0;
   if (j->kind == HTTP_NAVIGATION && j->r.body && !j->r.error) {
@@ -3988,7 +5749,9 @@ static void *http_worker(void *arg)
         (strncasecmp(mime, "text/", 5) && strncasecmp(mime, "image/", 6))) {
       const char *url = j->r.url ? j->r.url : j->url;
       char *base = document_base_url((const char *)j->r.body, url);
-      j->styles = prefetch_collect((const char *)j->r.body, base ? base : url, 0);
+      j->styles = prefetch_collect((const char *)j->r.body, base ? base : url, PF_STYLES);
+      j->scripts = pending_scripts_begin((const char *)j->r.body, base ? base : url);
+      j->modules = modules_ahead_begin((const char *)j->r.body, base ? base : url);
       free(base);
       prefetch_run(&j->styles);
     }
@@ -4006,6 +5769,8 @@ static void http_job_free(struct http_job *j)
   free(j->body);
   free(j->path);
   prefetch_free(&j->styles);
+  if (j->scripts) pending_scripts_release(j->scripts);
+  modules_ahead_release(j->modules);
   response_free(&j->r);
   free(j);
 }
@@ -4022,23 +5787,46 @@ static int http_job_start(struct http_job *j)
   return started;
 }
 
-static char **g_inflight;
+/* Pictures and fonts on their way.  One request serves everyone who asked:
+ * the names the renderer knows the resource by, and the <img> elements. */
+struct inflight {
+  char *url;
+  char **paths;
+  int npaths, wanted;            /* wanted: tell the page when it is here */
+};
+static struct inflight *g_inflight;
 static int g_ninflight;
 
-static int inflight_has(const char *url)
+static struct inflight *inflight_find(const char *url)
 {
-  for (int i = 0; i < g_ninflight; ++i) if (!strcmp(g_inflight[i], url)) return 1;
-  return 0;
+  for (int i = 0; i < g_ninflight; ++i) if (!strcmp(g_inflight[i].url, url)) return &g_inflight[i];
+  return NULL;
 }
 
-static void inflight_remove(const char *url)
+static void inflight_path(struct inflight *f, const char *path)
 {
-  for (int i = 0; i < g_ninflight; ++i)
-    if (!strcmp(g_inflight[i], url)) {
-      free(g_inflight[i]);
-      g_inflight[i] = g_inflight[--g_ninflight];
-      return;
-    }
+  for (int i = 0; i < f->npaths; ++i) if (!strcmp(f->paths[i], path)) return;
+  char **grown = realloc(f->paths, sizeof *grown * (size_t)(f->npaths + 1));
+  if (!grown) return;
+  f->paths = grown;
+  if ((f->paths[f->npaths] = lb_strdup(path))) f->npaths++;
+}
+
+static void inflight_free(struct inflight *f)
+{
+  for (int i = 0; i < f->npaths; ++i) free(f->paths[i]);
+  free(f->paths);
+  free(f->url);
+}
+
+/* Takes the entry out; the caller frees it. */
+static struct inflight inflight_take(const char *url)
+{
+  struct inflight none = { 0 }, *f = inflight_find(url);
+  if (!f) return none;
+  struct inflight out = *f;
+  *f = g_inflight[--g_ninflight];
+  return out;
 }
 
 /* Start fetching `abs` for the renderer.  Returns 0 when the resource is one
@@ -4049,12 +5837,16 @@ static int resource_fetch_async(const char *abs, const char *path)
   if (!g_page.ctx || g_wake[1] < 0) return 0;
   const char *q = strpbrk(abs, "?#");
   size_t n = q ? (size_t)(q - abs) : strlen(abs);
-  static const char *sync_ext[] = { ".css", ".js", ".mjs", ".json", ".woff", ".woff2", ".ttf", ".otf", ".html", NULL };
+  static const char *sync_ext[] = { ".css", ".js", ".mjs", ".json", ".html", NULL };
   for (int i = 0; sync_ext[i]; ++i) {
     size_t l = strlen(sync_ext[i]);
     if (n >= l && !strncasecmp(abs + n - l, sync_ext[i], l)) return 0;
   }
-  if (inflight_has(abs)) return 1;
+  struct inflight *f = inflight_find(abs);
+  if (f) {
+    inflight_path(f, path);
+    return 1;
+  }
   struct http_job *j = calloc(1, sizeof *j);
   if (!j) return 0;
   j->id = 0;
@@ -4063,19 +5855,123 @@ static int resource_fetch_async(const char *abs, const char *path)
   j->method = lb_strdup("GET");
   j->url = lb_strdup(abs);
   j->path = lb_strdup(path);
-  char **grown = realloc(g_inflight, sizeof *g_inflight * (size_t)(g_ninflight + 1));
+  struct inflight *grown = realloc(g_inflight, sizeof *g_inflight * (size_t)(g_ninflight + 1));
   if (!grown) {
     http_job_free(j);
     return 0;
   }
   g_inflight = grown;
-  g_inflight[g_ninflight++] = lb_strdup(abs);
+  f = &g_inflight[g_ninflight++];
+  *f = (struct inflight) { .url = lb_strdup(abs) };
+  inflight_path(f, path);
   if (!http_job_start(j)) {
-    inflight_remove(abs);
+    struct inflight gone = inflight_take(abs);
+    inflight_free(&gone);
     http_job_free(j);
     return 0;
   }
   return 1;
+}
+
+/* __lb.imageFetch(url) -> the absolute URL __lb_image_done() will name, or
+ * undefined when the page has to read this one itself. */
+static JSValue lb_image_fetch(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+  (void)this_val;
+  (void)argc;
+  const char *u = JS_ToCString(ctx, argv[0]);
+  if (!u) return JS_EXCEPTION;
+  char *abs = url_resolve(page_base(), u);
+  JSValue out = JS_UNDEFINED;
+  if (abs && cache_find(abs) < 0 && resource_fetch_async(abs, u)) {
+    struct inflight *f = inflight_find(abs);
+    if (f) {
+      f->wanted = 1;
+      out = JS_NewString(ctx, abs);
+    }
+  }
+  free(abs);
+  JS_FreeCString(ctx, u);
+  return out;
+}
+
+#ifndef LB_NO_ZLIB
+struct zip {
+  z_stream z;
+  int pack, done;
+};
+static void zip_free(JSRuntime *rt, void *opaque, void *ptr)
+{
+  (void)rt;
+  (void)opaque;
+  struct zip *z = ptr;
+  if (z->pack) deflateEnd(&z->z); else inflateEnd(&z->z);
+  free(z);
+}
+#endif
+
+/* __lb.zipOpen("gzip" | "deflate" | "deflate-raw", compress?) -> a stream's
+ * state, in an ArrayBuffer so that it goes with its last reference */
+static JSValue lb_zip_open(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+  (void)this_val;
+  (void)argc;
+#ifndef LB_NO_ZLIB
+  const char *format = JS_ToCString(ctx, argv[0]);
+  if (!format) return JS_EXCEPTION;
+  const int bits = !strcmp(format, "gzip") ? 31 : !strcmp(format, "deflate") ? 15 : -15;
+  JS_FreeCString(ctx, format);
+  struct zip *z = calloc(1, sizeof *z);
+  if (!z) return JS_ThrowOutOfMemory(ctx);
+  z->pack = JS_ToBool(ctx, argv[1]);
+  if ((z->pack ? deflateInit2(&z->z, Z_DEFAULT_COMPRESSION, Z_DEFLATED, bits, 8, Z_DEFAULT_STRATEGY) : inflateInit2(&z->z, bits)) != Z_OK) {
+    free(z);
+    return JS_ThrowOutOfMemory(ctx);
+  }
+  return JS_NewArrayBuffer(ctx, (uint8_t *)z, sizeof *z, zip_free, NULL, 0);
+#else
+  (void)argv;
+  return JS_ThrowTypeError(ctx, "built without zlib");
+#endif
+}
+
+/* __lb.zip(state, bytes, end?) -> what came out, null if the data is broken */
+static JSValue lb_zip(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+  (void)this_val;
+  (void)argc;
+#ifndef LB_NO_ZLIB
+  size_t size = 0, len = 0;
+  struct zip *z = (struct zip *)JS_GetArrayBuffer(ctx, &size, argv[0]);
+  if (!z) return JS_EXCEPTION;
+  if (size != sizeof *z) return JS_ThrowTypeError(ctx, "not a stream");
+  const char *text = JS_IsString(argv[1]) ? JS_ToCStringLen(ctx, &len, argv[1]) : NULL;
+  const uint8_t *in = text ? (const uint8_t *)text : JS_GetArrayBuffer(ctx, &len, argv[1]);
+  const int end = JS_ToBool(ctx, argv[2]);
+  if (!in && len) return JS_EXCEPTION;
+  struct buf out = { 0 };
+  uint8_t part[16384];
+  int ok = !(z->done && len);                    /* bytes after the end */
+  z->z.next_in = (Bytef *)in;
+  z->z.avail_in = (uInt)len;
+  while (ok && !z->done) {
+    z->z.next_out = part;
+    z->z.avail_out = sizeof part;
+    const int rc = z->pack ? deflate(&z->z, end ? Z_FINISH : Z_NO_FLUSH) : inflate(&z->z, Z_NO_FLUSH);
+    buf_put(&out, part, sizeof part - z->z.avail_out);
+    if (rc == Z_STREAM_END) z->done = 1, ok = !z->z.avail_in;
+    else if (rc != Z_OK && rc != Z_BUF_ERROR) ok = 0;
+    else if (z->z.avail_out) break;              /* wants more input */
+  }
+  if (end && !z->done) ok = 0;
+  if (text) JS_FreeCString(ctx, text);
+  JSValue v = ok ? JS_NewArrayBufferCopy(ctx, (const uint8_t *)(out.p ? out.p : ""), out.len) : JS_NULL;
+  free(out.p);
+  return v;
+#else
+  (void)argv;
+  return JS_ThrowTypeError(ctx, "built without zlib");
+#endif
 }
 
 /* __lb.httpAsync(method, url, headers, body, binary) -> request id */
@@ -4090,13 +5986,14 @@ static JSValue lb_http_async(JSContext *ctx, JSValueConst this_val, int argc, JS
   const char *headers = argc > 2 && JS_IsString(argv[2]) ? JS_ToCString(ctx, argv[2]) : NULL;
   size_t body_len = 0;
   const char *body = argc > 3 && JS_IsString(argv[3]) ? JS_ToCStringLen(ctx, &body_len, argv[3]) : NULL;
+  const uint8_t *bytes = argc > 3 && JS_IsObject(argv[3]) ? JS_GetArrayBuffer(ctx, &body_len, argv[3]) : NULL;
   j->id = ++seq;
   j->gen = g_page_gen;
   j->method = lb_strdup(method ? method : "GET");
   j->url = url_resolve(page_base(), rel ? rel : "");
   j->headers = headers ? lb_strdup(headers) : NULL;
-  j->body = body ? lb_strndup(body, body_len) : NULL;
-  j->body_len = body_len;
+  j->body = body ? lb_strndup(body, body_len) : bytes ? lb_strndup((const char *)bytes, body_len) : NULL;
+  j->body_len = j->body ? body_len : 0;
   j->binary = argc > 4 && JS_ToBool(ctx, argv[4]);
   if (method) JS_FreeCString(ctx, method);
   if (rel) JS_FreeCString(ctx, rel);
@@ -4108,6 +6005,200 @@ static JSValue lb_http_async(JSContext *ctx, JSValueConst this_val, int argc, JS
     http_complete(j);
   }
   return JS_NewInt32(ctx, j->id);
+}
+
+/* ES modules: specifiers resolve against the importing module's URL or the page's
+ * import map; the source is fetched when first imported. */
+struct imap_entry {
+  char *spec, *url;
+};
+static struct imap_entry *g_imap;
+static int g_nimap;
+
+static void importmap_clear(void)
+{
+  for (int i = 0; i < g_nimap; ++i) {
+    free(g_imap[i].spec);
+    free(g_imap[i].url);
+  }
+  free(g_imap);
+  g_imap = NULL;
+  g_nimap = 0;
+}
+
+/* <script type="importmap">{"imports":{"name":"url", "prefix/":"url/"}}</script> */
+static void importmap_add(const char *json)
+{
+  struct jv *root = json_parse(json);
+  const struct jv *imports = jget(root, "imports");
+  if (imports && imports->type == J_OBJ)
+    for (const struct jv *k = imports->kid; k; k = k->next) {
+      if (!k->key || k->type != J_STR) continue;
+      struct imap_entry *g = realloc(g_imap, sizeof *g * (size_t)(g_nimap + 1));
+      if (!g) break;
+      g_imap = g;
+      g_imap[g_nimap].spec = lb_strdup(k->key);
+      g_imap[g_nimap].url = url_resolve(page_base(), k->str);
+      g_nimap++;
+    }
+  jv_free(root);
+}
+
+static char *module_resolve(const char *base, const char *name)
+{
+  char *out = module_relative(base && strstr(base, "://") ? base : page_base(), name);
+  for (int i = 0; i < g_nimap && !out; ++i)
+    if (!strcmp(g_imap[i].spec, name)) out = lb_strdup(g_imap[i].url);
+  for (int i = 0; i < g_nimap && !out; ++i) {
+    size_t l = strlen(g_imap[i].spec);
+    if (l && g_imap[i].spec[l - 1] == '/' && !strncmp(name, g_imap[i].spec, l)) {
+      struct buf b = { 0 };
+      buf_puts(&b, g_imap[i].url);
+      buf_puts(&b, name + l);
+      out = buf_take(&b);
+    }
+  }
+  return out ? out : lb_strdup(name);
+}
+
+/* The modules whose imports have been looked for. */
+static char **g_modscan;
+static int g_nmodscan;
+
+static int modscan_has(const char *url)
+{
+  for (int i = 0; i < g_nmodscan; ++i) if (!strcmp(g_modscan[i], url)) return 1;
+  return 0;
+}
+
+static int modscan_seen(const char *url)
+{
+  if (modscan_has(url)) return 1;
+  char **g = realloc(g_modscan, sizeof *g * (size_t)(g_nmodscan + 1));
+  if (!g) return 1;
+  g_modscan = g;
+  g_modscan[g_nmodscan++] = lb_strdup(url);
+  return 0;
+}
+
+static void modscan_clear(void)
+{
+  for (int i = 0; i < g_nmodscan; ++i) free(g_modscan[i]);
+  free(g_modscan);
+  g_modscan = NULL;
+  g_nmodscan = 0;
+}
+
+/* import() of modules that are not here yet.  They and all they import are
+ * fetched while the page goes on; the engine, whose loader has to answer at
+ * once, is asked when they are in the cache. */
+struct import_wait {
+  int id, n, failed;
+  char **urls;                   /* the graph as far as it is known */
+  char *here;                    /* per URL: arrived, and its imports are in the list */
+};
+static struct import_wait *g_imports;
+static int g_nimports;
+
+static void import_free(struct import_wait *w)
+{
+  for (int i = 0; i < w->n; ++i) free(w->urls[i]);
+  free(w->urls);
+  free(w->here);
+}
+
+static void imports_clear(void)
+{
+  for (int i = 0; i < g_nimports; ++i) import_free(&g_imports[i]);
+  free(g_imports);
+  g_imports = NULL;
+  g_nimports = 0;
+}
+
+static void imports_failed(const char *url)
+{
+  for (int i = 0; i < g_nimports; ++i)
+    for (int k = 0; k < g_imports[i].n; ++k) if (!strcmp(g_imports[i].urls[k], url)) g_imports[i].failed = 1;
+}
+
+/* Takes url. */
+static void import_add(struct import_wait *w, char *url)
+{
+  int known = !url;
+  for (int i = 0; i < w->n && !known; ++i) known = !strcmp(w->urls[i], url);
+  char **urls = known ? NULL : realloc(w->urls, sizeof *urls * (size_t)(w->n + 1));
+  if (urls) w->urls = urls;
+  char *here = urls ? realloc(w->here, (size_t)(w->n + 1)) : NULL;
+  if (here) {
+    w->here = here;
+    here[w->n] = 0;
+    urls[w->n++] = url;
+  } else free(url);
+}
+
+static int import_request(const char *url)
+{
+  if (inflight_find(url)) return 1;
+  struct http_job *j = calloc(1, sizeof *j);
+  struct inflight *grown = j ? realloc(g_inflight, sizeof *g_inflight * (size_t)(g_ninflight + 1)) : NULL;
+  if (grown) g_inflight = grown;
+  if (!grown) {
+    free(j);
+    return 0;
+  }
+  j->kind = HTTP_MODULE;
+  j->gen = g_page_gen;
+  j->method = lb_strdup("GET");
+  j->url = lb_strdup(url);
+  g_inflight[g_ninflight++] = (struct inflight) { .url = lb_strdup(url) };
+  if (http_job_start(j)) return 1;
+  struct inflight gone = inflight_take(url);
+  inflight_free(&gone);
+  http_job_free(j);
+  return 0;
+}
+
+/* Asks for what is missing; whether anything still is. */
+static int import_waits(struct import_wait *w)
+{
+  if (w->failed) return 0;
+  if (g_modules_ahead) {
+    if (!atomic_load(&g_modules_ahead->done)) return 1;
+    modules_ahead_join();
+  }
+  int waits = 0;
+  for (int i = 0; i < w->n; ++i) {
+    if (w->here[i]) continue;
+    int hit = modscan_has(w->urls[i]) ? -1 : cache_find(w->urls[i]);
+    if (hit < 0 && !modscan_has(w->urls[i])) {
+      waits |= import_request(w->urls[i]);
+      continue;
+    }
+    w->here[i] = 1;
+    if (hit < 0 || !g_page.cache[hit].data) continue;
+    char **next = NULL;
+    int n = 0;
+    module_specs((const char *)g_page.cache[hit].data, g_page.cache[hit].len, w->urls[i], module_resolve, &next, &n);
+    for (int k = 0; k < n; ++k) import_add(w, next[k]);
+    free(next);
+  }
+  return waits;
+}
+
+/* The imports whose modules have all come (or cannot) go on. */
+static void imports_pump(void)
+{
+  for (int i = 0; i < g_nimports; ) {
+    if (import_waits(&g_imports[i])) {
+      i++;
+      continue;
+    }
+    struct import_wait w = g_imports[i];
+    memmove(&g_imports[i], &g_imports[i + 1], sizeof w * (size_t)(--g_nimports - i));
+    JSValue args[2] = { JS_NewInt32(g_page.ctx, w.id), JS_NewBool(g_page.ctx, w.failed) };
+    import_free(&w);
+    JS_FreeValue(g_page.ctx, js_hook("__lb_import_ready", 2, args));
+  }
 }
 
 /* Hands finished requests to the page (main thread). */
@@ -4136,7 +6227,7 @@ static int http_drain(void)
       }
     } else if (j->kind == HTTP_IMAGE) {
       if (j->gen == g_page_gen) {
-        inflight_remove(j->url);
+        struct inflight f = inflight_take(j->url);
         int ok = j->r.body && j->r.length && j->r.status >= 200 && j->r.status < 300;
         char *abs = lb_strdup(j->url);
         if (ok) {
@@ -4145,10 +6236,28 @@ static int http_drain(void)
           j->r.body = NULL;
         }
         else cache_add(lb_strdup(j->url), NULL, 0);          /* do not ask again */
-        luna_invalidate_texture(j->path);
+        for (int i = 0; i < f.npaths; ++i) {
+          luna_invalidate_texture(f.paths[i]);
+          luna_web_font_arrived(f.paths[i]);
+        }
         if (ok && abs) images_arrived(abs);
-        free(abs);
         g_page.dirty = 1;
+        if (f.wanted && abs && g_page.ctx) {
+          JSValue a = JS_NewString(g_page.ctx, abs);
+          JS_FreeValue(g_page.ctx, js_hook("__lb_image_done", 1, &a));
+        }
+        inflight_free(&f);
+        free(abs);
+      }
+    } else if (j->kind == HTTP_MODULE) {
+      if (j->gen == g_page_gen) {
+        struct inflight f = inflight_take(j->url);
+        inflight_free(&f);
+        if (j->r.body && j->r.status >= 200 && j->r.status < 300) {
+          cache_add(j->url, j->r.body, j->r.length);
+          j->url = NULL;
+          j->r.body = NULL;
+        } else imports_failed(j->url);
       }
     } else if (j->gen == g_page_gen && g_page.ctx) {
       JSContext *ctx = g_page.ctx;
@@ -4182,30 +6291,87 @@ static int http_drain(void)
 static int g_page_loading;
 static int g_evaluate_depth;
 
+static void emit_same_document(int replace)
+{
+  if (g_page_loading || g_navigation_pending) return;
+  struct buf event = { 0 };
+  buf_puts(&event, "{\"frameId\":\"" FRAME_ID "\",\"url\":");
+  buf_json_str(&event, g_page.url);
+  buf_puts(&event, replace ? ",\"navigationType\":\"historyApi\",\"replace\":true" :
+           ",\"navigationType\":\"historyApi\"");
+  hist_json(&event);
+  buf_puts(&event, "}");
+  page_emit("Page.navigatedWithinDocument", event.p);
+  free(event.p);
+}
+
+/* setURL(url, replace, state): pushState and replaceState. */
 static JSValue lb_set_url(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
 {
   (void)this_val;
   const char *u = JS_ToCString(ctx, argv[0]);
   if (!u) return JS_EXCEPTION;
-  if (!g_page.url || strcmp(g_page.url, u)) {
-    char *url = lb_strdup(u);
-    if (url) {
-      free(g_page.url);
-      g_page.url = url;
-      if (!g_page_loading && !g_navigation_pending) {
-        struct buf event = { 0 };
-        buf_puts(&event, "{\"frameId\":\"" FRAME_ID "\",\"url\":");
-        buf_json_str(&event, url);
-        buf_puts(&event, argc > 1 && JS_ToBool(ctx, argv[1]) ?
-                 ",\"navigationType\":\"historyApi\",\"replace\":true}" :
-                 ",\"navigationType\":\"historyApi\"}");
-        page_emit("Page.navigatedWithinDocument", event.p);
-        free(event.p);
-      }
-    }
+  const char *state = argc > 2 && JS_IsString(argv[2]) ? JS_ToCString(ctx, argv[2]) : NULL;
+  const int replace = argc > 1 && JS_ToBool(ctx, argv[1]);
+  const int moved = !g_page.url || strcmp(g_page.url, u) != 0;
+  if (moved) hist_set(&g_page.url, u);
+  struct hist_entry *e = g_hist.i < g_hist.n ? &g_hist.e[g_hist.i] : NULL;
+  g_hist.pushed = 0;
+  if (!replace || !e) {
+    const unsigned doc = e ? e->doc : g_hist.doc;
+    const int manual = e && e->manual;
+    hist_leave();
+    if ((e = hist_push(doc))) e->manual = manual;
   }
+  if (e) {
+    hist_set(&e->url, u);
+    hist_set(&e->state, state);
+  }
+  if (moved || !replace) emit_same_document(replace);
+  if (state) JS_FreeCString(ctx, state);
   JS_FreeCString(ctx, u);
   return JS_UNDEFINED;
+}
+
+/* history([manual]) -> [length, state as JSON or null, manual scroll restoration] */
+static JSValue lb_history(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+  (void)this_val;
+  struct hist_entry *e = g_hist.i < g_hist.n ? &g_hist.e[g_hist.i] : NULL;
+  if (e && argc > 0 && !JS_IsUndefined(argv[0])) e->manual = JS_ToBool(ctx, argv[0]);
+  JSValue out = JS_NewArray(ctx);
+  JS_SetPropertyUint32(ctx, out, 0, JS_NewInt32(ctx, g_hist.n));
+  JS_SetPropertyUint32(ctx, out, 1, e && e->state ? JS_NewString(ctx, e->state) : JS_NULL);
+  JS_SetPropertyUint32(ctx, out, 2, JS_NewBool(ctx, e && e->manual));
+  return out;
+}
+
+/* historyGo(delta) -> [the URL left, x, y] when the entry is of this document;
+ * another document is loaded, and nothing returned. */
+static JSValue lb_history_go(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+  (void)this_val;
+  int32_t delta = 0;
+  if (argc > 0) JS_ToInt32(ctx, &delta, argv[0]);
+  const int64_t to = (int64_t)g_hist.i + delta;
+  if (to < 0 || to >= g_hist.n || !g_hist.e[to].url) return JS_NULL;
+  if (!delta || g_hist.e[to].doc != g_hist.e[g_hist.i].doc) {
+    hist_set(&g_page.nav_url, g_hist.e[to].url);
+    hist_set(&g_page.nav_body, NULL);
+    g_page.nav_kind = NAV_GO;
+    g_page.nav_to = (int)to;
+    return JS_NULL;
+  }
+  hist_leave();
+  JSValue out = JS_NewArray(ctx);
+  JS_SetPropertyUint32(ctx, out, 0, JS_NewString(ctx, g_page.url ? g_page.url : ""));
+  JS_SetPropertyUint32(ctx, out, 1, JS_NewFloat64(ctx, g_hist.e[to].x));
+  JS_SetPropertyUint32(ctx, out, 2, JS_NewFloat64(ctx, g_hist.e[to].y));
+  g_hist.i = (int)to;
+  g_hist.pushed = 0;
+  hist_set(&g_page.url, g_hist.e[to].url);
+  emit_same_document(0);
+  return out;
 }
 
 static JSValue lb_load_complete(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
@@ -4383,42 +6549,404 @@ static JSValue lb_valid_css_rule(JSContext *ctx, JSValueConst this_val, int argc
 {
   const char *text = JS_ToCString(ctx, argv[0]);
   if (!text) return JS_EXCEPTION;
-  /* The parser drops rules without declarations: test the selector with one. */
-  const char *open = strchr(text, '{'), *p = text;
-  while (isspace((unsigned char)*p)) ++p;
-  struct buf rule = { 0 };
-  if (open && *p != '@') {
-    char *prelude = lb_strndup(text, (size_t)(open - text));
-    buf_puts(&rule, prelude ? prelude : "");
-    free(prelude);
-    buf_puts(&rule, "{color:red}");
-  } else buf_puts(&rule, text);
-  CSSStyleSheet *sheet = css_parse(rule.p ? rule.p : "", 0);
-  int valid = sheet && (sheet->rule_count + sheet->at_rule_count >= 1 || (*p == '@' && open));
+  CSSStyleSheet *sheet = css_parse(text, 0);
+  int valid = sheet && sheet->rule_count + sheet->at_rule_count == 1;
   if (sheet) css_free(sheet);
-  free(rule.p);
   JS_FreeCString(ctx, text);
   return JS_NewBool(ctx, valid);
 }
 
+/* ---- <video>, <audio> and MediaSource: lb_media.h plays, this passes on ---- */
+struct media {
+  int id;
+  struct lbm *p;
+  char key[24];                  /* the texture of its pictures */
+  uint32_t uid;                  /* the <video> that shows it */
+  int w, h;
+  int controls;                  /* 1: its controls are drawn over the picture */
+  double told, moved;            /* when the page last heard of it; when the pointer moved over it */
+  struct lbm_state st;
+};
+static struct media *g_media;
+static int g_nmedia, g_media_seq, g_mute;
+
+static int media_fetch(const char *url, int64_t from, int64_t count, unsigned char **data, size_t *len, int64_t *at, int64_t *total)
+{
+  *at = 0;
+  *total = -1;
+  if (!strncasecmp(url, "data:", 5)) {
+    const char *body = strchr(url, ',');
+    if (!body) return 404;
+    const char *b64 = strcasestr(url, ";base64");
+    if (b64 && b64 < body) *data = base64_decode(body + 1, strlen(body + 1), len);
+    else {
+      *data = (unsigned char *)percent_decode(body + 1, strlen(body + 1));
+      *len = *data ? strlen((char *)*data) : 0;
+    }
+    return *data ? 200 : 404;
+  }
+  char range[96];
+  snprintf(range, sizeof range, "Range: bytes=%lld-%lld\r\n", (long long)from, (long long)(from + count - 1));
+  struct response r;
+  t_fetch_raw = 1;
+  t_fetch_limit = (size_t)256 << 20;
+  const int rc = lb_fetch(url, "GET", range, NULL, 0, &r);
+  t_fetch_raw = 0;
+  t_fetch_limit = 0;
+  int status = rc == 0 && !r.error ? r.status ? r.status : 200 : 0;
+  *len = 0;
+  *data = NULL;
+  if (status == 206) {
+    char *cr = header_get(r.headers, "content-range");
+    long long a = 0, b = 0, t = -1;
+    if (!cr || sscanf(cr, "bytes %lld-%lld/%lld", &a, &b, &t) < 2 || a < 0) status = 502;
+    *at = a;
+    *total = t;
+    free(cr);
+  }
+  if (status == 200 || status == 206) {
+    *data = r.body;
+    *len = r.length;
+    r.body = NULL;
+  }
+  LB_LOG("media %d %.80s from %lld: %zu bytes of %lld\n", status, url, (long long)from, *len, (long long)*total);
+  response_free(&r);
+  return status;
+}
+
+static void media_wake(void)
+{
+  if (g_wake[1] >= 0) {
+    ssize_t w = write(g_wake[1], "m", 1);
+    (void)w;
+  }
+}
+
+static struct media *media_find(JSContext *ctx, JSValueConst v)
+{
+  int32_t id = 0;
+  JS_ToInt32(ctx, &id, v);
+  for (int i = 0; i < g_nmedia; ++i) if (g_media[i].id == id) return &g_media[i];
+  return NULL;
+}
+
+static void media_drop(struct media *m)
+{
+  lbm_close(m->p);
+  const int i = m->uid ? luna_dom_find(m->uid) : -1;
+  if (i >= 0) luna_set_picture(i, NULL);
+  luna_invalidate_texture(m->key);
+  *m = g_media[--g_nmedia];
+}
+
+/* __lb.mediaOpen(url | null) -> the player's number, 0 when there is none. */
+static JSValue lb_media_open(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+  (void)this_val;
+  (void)argc;
+  static int ready;
+  if (!ready) {
+    static const struct lbm_host host = { media_fetch, media_wake };
+    lbm_init(&host);
+    ready = 1;
+  }
+  char *abs = NULL;
+  if (JS_IsString(argv[0])) {
+    const char *u = JS_ToCString(ctx, argv[0]);
+    abs = u ? url_resolve(page_base(), u) : NULL;
+    if (u) JS_FreeCString(ctx, u);
+    if (!abs) return JS_NewInt32(ctx, 0);
+  }
+  struct media *grown = realloc(g_media, sizeof *grown * (size_t)(g_nmedia + 1));
+  if (grown) g_media = grown;
+  struct lbm *p = grown ? lbm_open(abs) : NULL;
+  free(abs);
+  if (!p) return JS_NewInt32(ctx, 0);
+  struct media *m = &g_media[g_nmedia++];
+  *m = (struct media) { .id = ++g_media_seq, .p = p };
+  snprintf(m->key, sizeof m->key, "lb-media:%d", m->id);
+  return JS_NewInt32(ctx, m->id);
+}
+
+static JSValue lb_media_close(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+  (void)this_val;
+  (void)argc;
+  struct media *m = media_find(ctx, argv[0]);
+  if (m) media_drop(m);
+  return JS_UNDEFINED;
+}
+
+/* __lb.mediaShow(id, uid, controls): the element that shows the pictures. */
+static JSValue lb_media_show(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+  (void)this_val;
+  (void)argc;
+  struct media *m = media_find(ctx, argv[0]);
+  uint32_t uid = 0;
+  JS_ToUint32(ctx, &uid, argv[1]);
+  if (!m) return JS_UNDEFINED;
+  m->controls = JS_ToBool(ctx, argv[2]);
+  if (m->uid == uid) return JS_UNDEFINED;
+  int i = m->uid ? luna_dom_find(m->uid) : -1;
+  if (i >= 0) luna_set_picture(i, NULL);
+  m->uid = uid;
+  i = uid && m->w ? luna_dom_find(uid) : -1;
+  if (i >= 0) luna_set_picture(i, m->key);
+  g_page.dirty = 1;
+  return JS_UNDEFINED;
+}
+
+/* __lb.mediaDo(id, what, value, value2) */
+static JSValue lb_media_do(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+  (void)this_val;
+  struct media *m = media_find(ctx, argv[0]);
+  int32_t what = 0;
+  double a = 0, b = 0;
+  JS_ToInt32(ctx, &what, argv[1]);
+  if (argc > 2) JS_ToFloat64(ctx, &a, argv[2]);
+  if (argc > 3) JS_ToFloat64(ctx, &b, argv[3]);
+  if (!m) return JS_UNDEFINED;
+  switch (what) {
+  case 0: lbm_play(m->p, a != 0); break;
+  case 1: lbm_seek(m->p, a); break;
+  case 2: lbm_set(m->p, a, b); break;
+  case 3: return JS_NewFloat64(ctx, lbm_time(m->p));
+  case 4: lbm_set_duration(m->p, a); break;
+  case 5: lbm_end_of_stream(m->p, a != 0); break;
+  case 6: lbm_sb_reset(m->p, (int)a); break;
+  case 7: lbm_sb_drop(m->p, (int)a); break;
+  case 8: return JS_NewFloat64(ctx, (double)lbm_sb_bytes(m->p, (int)a));
+  }
+  m->told = 0;
+  media_wake();
+  return JS_UNDEFINED;
+}
+
+/* __lb.mediaRanges(id, source buffer or -1) -> [start, end, ...] */
+static JSValue lb_media_ranges(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+  (void)this_val;
+  (void)argc;
+  JSValue out = JS_NewArray(ctx);
+  struct media *m = media_find(ctx, argv[0]);
+  int32_t sb = -1;
+  JS_ToInt32(ctx, &sb, argv[1]);
+  double r[64];
+  const int n = m ? lbm_buffered(m->p, sb, r, 32) : 0;
+  for (int i = 0; i < n * 2; ++i) JS_SetPropertyUint32(ctx, out, (uint32_t)i, JS_NewFloat64(ctx, r[i]));
+  return out;
+}
+
+/* __lb.mediaSupports(type, for MediaSource) -> 0 no, 1 maybe, 2 probably */
+static JSValue lb_media_supports(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+  (void)this_val;
+  (void)argc;
+  const char *s = JS_ToCString(ctx, argv[0]);
+  if (!s) return JS_EXCEPTION;
+  const int k = lbm_supports(s, JS_ToBool(ctx, argv[1]));
+  JS_FreeCString(ctx, s);
+  return JS_NewInt32(ctx, k);
+}
+
+static JSValue lb_media_sb(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+  (void)this_val;
+  (void)argc;
+  struct media *m = media_find(ctx, argv[0]);
+  const char *s = JS_ToCString(ctx, argv[1]);
+  if (!s) return JS_EXCEPTION;
+  const int k = m ? lbm_sb_add(m->p, s) : -1;
+  JS_FreeCString(ctx, s);
+  return JS_NewInt32(ctx, k);
+}
+
+/* __lb.mediaAppend(id, sb, buffer, offset, length, timestampOffset, windowStart, windowEnd, sequence) -> understood */
+static JSValue lb_media_append(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+  (void)this_val;
+  if (argc < 9) return JS_UNDEFINED;
+  struct media *m = media_find(ctx, argv[0]);
+  int32_t sb = -1;
+  uint32_t off = 0, len = 0;
+  size_t size = 0;
+  struct lbm_append o = { 0 };
+  const uint8_t *b = JS_GetArrayBuffer(ctx, &size, argv[2]);
+  if (!b && size) return JS_EXCEPTION;
+  JS_ToInt32(ctx, &sb, argv[1]);
+  JS_ToUint32(ctx, &off, argv[3]);
+  JS_ToUint32(ctx, &len, argv[4]);
+  JS_ToFloat64(ctx, &o.offset, argv[5]);
+  JS_ToFloat64(ctx, &o.from, argv[6]);
+  JS_ToFloat64(ctx, &o.to, argv[7]);
+  o.sequence = JS_ToBool(ctx, argv[8]);
+  if (!m || (size_t)off + len > size) return JS_NewBool(ctx, 0);
+  m->told = 0;
+  const int ok = !len || lbm_append(m->p, sb, b + off, len, &o);
+  media_wake();
+  return JS_NewBool(ctx, ok);
+}
+
+static JSValue lb_media_remove(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+  (void)this_val;
+  (void)argc;
+  struct media *m = media_find(ctx, argv[0]);
+  int32_t sb = -1;
+  double a = 0, b = 0;
+  JS_ToInt32(ctx, &sb, argv[1]);
+  JS_ToFloat64(ctx, &a, argv[2]);
+  JS_ToFloat64(ctx, &b, argv[3]);
+  if (m) lbm_sb_remove(m->p, sb, a, b);
+  return JS_UNDEFINED;
+}
+
+/* A filled rectangle, y from the top, blended over rows that go bottom-up. */
+static void media_box(unsigned char *px, int w, int h, int x0, int y0, int x1, int y1, unsigned rgb, int alpha)
+{
+  if (x0 < 0) x0 = 0;
+  if (y0 < 0) y0 = 0;
+  if (x1 > w) x1 = w;
+  if (y1 > h) y1 = h;
+  for (int y = y0; y < y1; ++y)
+    for (int x = x0; x < x1; ++x) {
+      unsigned char *p = px + ((size_t)(h - 1 - y) * (size_t)w + (size_t)x) * 4;
+      for (int c = 0; c < 3; ++c) p[c] = (unsigned char)((p[c] * (255 - alpha) + (int)(rgb >> (16 - 8 * c) & 255) * alpha) / 255);
+      p[3] = (unsigned char)(p[3] + (255 - p[3]) * alpha / 255);
+    }
+}
+
+/* Play or pause, and how far it is: the controls of <video controls>. */
+static void media_controls(unsigned char *px, int w, int h, const struct lbm_state *st)
+{
+  const int u = (h < w ? h : w) / 24 > 2 ? (h < w ? h : w) / 24 : 2, y = h - 2 * u;
+  media_box(px, w, h, 0, h - 5 * u, w, h, 0, 110);
+  const double part = st->duration > 0 ? st->time / st->duration : 0;
+  const int from = 5 * u, to = w - 2 * u, at = from + (int)((to - from) * (part < 1 ? part : 1));
+  media_box(px, w, h, from, y - u / 2, to, y, 0xffffff, 90);
+  media_box(px, w, h, from, y - u / 2, at, y, 0xffffff, 240);
+  if (st->playing && !st->ended) {
+    media_box(px, w, h, 3 * u / 2, h - 7 * u / 2, 9 * u / 4, h - u, 0xffffff, 240);
+    media_box(px, w, h, 3 * u, h - 7 * u / 2, 15 * u / 4, h - u, 0xffffff, 240);
+  } else {
+    for (int i = 0; i < 5 * u / 2; ++i) {
+      const int half = i < 5 * u / 4 ? i : 5 * u / 2 - i;
+      media_box(px, w, h, 3 * u / 2, h - 7 * u / 2 + i, 3 * u / 2 + half * 2, h - 7 * u / 2 + i + 1, 0xffffff, 240);
+    }
+    const int r = 2 * u;
+    media_box(px, w, h, w / 2 - 2 * r, h / 2 - r, w / 2 + 2 * r, h / 2 + r, 0, 130);
+    for (int i = 0; i < 5 * r / 4; ++i) {
+      const int half = i < 5 * r / 8 ? i : 5 * r / 4 - i;
+      media_box(px, w, h, w / 2 - r / 2, h / 2 - 5 * r / 8 + i, w / 2 - r / 2 + half * 2, h / 2 - 5 * r / 8 + i + 1, 0xffffff, 240);
+    }
+  }
+}
+
+/* The picture as it is shown.  Returns whether there is one. */
+static void media_picture(struct media *m, const unsigned char *px, int w, int h)
+{
+  const int bar = m->controls && (!m->st.playing || m->st.ended || lb_now_ms() - m->moved < 2500);
+  unsigned char *copy = NULL;
+  if (bar && (copy = malloc((size_t)w * (size_t)h * 4))) {
+    memcpy(copy, px, (size_t)w * (size_t)h * 4);
+    media_controls(copy, w, h, &m->st);
+    px = copy;
+  }
+  const int i = m->uid ? luna_dom_find(m->uid) : -1;
+  luna_update_texture_rgba(m->key, w, h, px);
+  if (i >= 0 && (w != m->w || h != m->h)) {
+    luna_set_picture(i, m->key);
+    luna_update_element_style(i);                   /* sizes the box after the picture */
+  }
+  m->w = w;
+  m->h = h;
+  free(copy);
+  g_page.dirty = 1;
+}
+
+/* Shows the pictures that are due and tells the page what changed.  Returns
+ * the milliseconds until the next picture, -1: none. */
+static double media_pump(void)
+{
+  double next = -1;
+  for (int k = 0; k < g_nmedia; ++k) {
+    struct media *m = &g_media[k];
+    const struct lbm_state was = m->st;
+    const double wait = lbm_tick(m->p, &m->st), now = lb_now_ms();
+    const struct lbm_state *st = &m->st;
+    if (wait >= 0 && (next < 0 || wait < next)) next = wait;
+    int w = 0, h = 0;
+    const unsigned char *px = lbm_frame(m->p, &w, &h);
+    if (!px && m->controls && (st->playing != was.playing || st->ended != was.ended)) px = lbm_shown(m->p, &w, &h);
+    if (px) media_picture(m, px, w, h);
+    const int changed = st->ready != was.ready || st->error != was.error || st->ended != was.ended || st->seeking != was.seeking ||
+                        st->stalled != was.stalled || st->duration != was.duration || st->width != was.width || st->height != was.height;
+    if (!changed && m->told && now - m->told < (st->playing ? 250 : 1000)) continue;
+    m->told = now;
+    JSContext *ctx = g_page.ctx;
+    const double v[] = { m->id, st->ready, st->error, st->ended, st->seeking, st->stalled, st->time, st->duration, st->width,
+                         st->height, st->has_video, st->has_audio, st->frames, st->dropped, st->idle };
+    JSValue args[sizeof v / sizeof v[0]];
+    for (size_t i = 0; i < sizeof v / sizeof v[0]; ++i) args[i] = JS_NewFloat64(ctx, v[i]);
+    const int id = m->id;
+    JS_FreeValue(ctx, js_hook("__lb_media", (int)(sizeof v / sizeof v[0]), args));
+    if (k >= g_nmedia || g_media[k].id != id) --k;  /* a handler closed it: another took its place */
+  }
+  return next;
+}
+
+static void media_clear(void)
+{
+  while (g_nmedia) media_drop(&g_media[0]);
+}
+
 static const JSCFunctionListEntry lb_funcs[] = {
+  JS_CFUNC_DEF("mediaOpen", 1, lb_media_open),
+  JS_CFUNC_DEF("mediaClose", 1, lb_media_close),
+  JS_CFUNC_DEF("mediaShow", 3, lb_media_show),
+  JS_CFUNC_DEF("mediaDo", 4, lb_media_do),
+  JS_CFUNC_DEF("mediaRanges", 2, lb_media_ranges),
+  JS_CFUNC_DEF("mediaSupports", 2, lb_media_supports),
+  JS_CFUNC_DEF("mediaSourceBuffer", 2, lb_media_sb),
+  JS_CFUNC_DEF("mediaAppend", 9, lb_media_append),
+  JS_CFUNC_DEF("mediaRemove", 4, lb_media_remove),
 #ifdef LB_ICU
   JS_CFUNC_DEF("dateParts", 5, lb_date_parts),
   JS_CFUNC_DEF("segmentBoundaries", 3, lb_segment_boundaries),
 #endif
   JS_CFUNC_DEF("body", 0, lb_body),
+  JS_CFUNC_DEF("attachShadow", 1, lb_attach_shadow),
+  JS_CFUNC_DEF("scopeRoot", 1, lb_scope_root),
+  JS_CFUNC_DEF("slotOf", 1, lb_slot_of),
+  JS_CFUNC_DEF("slotted", 1, lb_slotted),
+  JS_CFUNC_DEF("slotChanges", 0, lb_slot_changes),
+  JS_CFUNC_DEF("special", 1, lb_special),
+  JS_CFUNC_DEF("shadowCSS", 3, lb_shadow_css),
+  JS_CFUNC_DEF("shadowCSSDrop", 2, lb_shadow_css_drop),
   JS_CFUNC_DEF("validCSSRule", 1, lb_valid_css_rule),
   JS_CFUNC_DEF("byId", 1, lb_by_id),
   JS_CFUNC_DEF("query", 3, lb_query),
   JS_CFUNC_DEF("matches", 2, lb_matches),
   JS_CFUNC_DEF("create", 2, lb_create),
   JS_CFUNC_DEF("createText", 1, lb_create_text),
+  JS_CFUNC_DEF("createComment", 1, lb_create_comment),
+  JS_CFUNC_DEF("hit", 2, lb_hit),
+  JS_CFUNC_DEF("charset", 1, lb_charset),
+  JS_CFUNC_DEF("quirks", 0, lb_quirks),
+  JS_CFUNC_DEF("decodeText", 4, lb_decode_text),
+  JS_CFUNC_DEF("utf8", 5, lb_utf8),
   JS_CFUNC_DEF("insert", 3, lb_insert),
   JS_CFUNC_DEF("remove", 1, lb_remove),
   JS_CFUNC_DEF("setChecked", 2, lb_set_checked),
-  JS_CFUNC_DEF("quirks", 0, lb_quirks),
+  JS_CFUNC_DEF("setState", 3, lb_set_state),
+  JS_CFUNC_DEF("computed", 2, lb_computed),
+  JS_CFUNC_DEF("mediaMatches", 1, lb_media_matches),
+  JS_CFUNC_DEF("timeZone", 0, lb_time_zone),
   JS_CFUNC_DEF("imageSize", 2, lb_image_size),
   JS_CFUNC_DEF("cachePut", 2, lb_cache_put),
+  JS_CFUNC_DEF("imageFetch", 1, lb_image_fetch),
   JS_CFUNC_DEF("selection", 0, lb_selection),
   JS_CFUNC_DEF("parent", 1, lb_parent),
   JS_CFUNC_DEF("children", 1, lb_children),
@@ -4430,31 +6958,45 @@ static const JSCFunctionListEntry lb_funcs[] = {
   JS_CFUNC_DEF("setAttr", 3, lb_set_attr),
   JS_CFUNC_DEF("removeAttr", 2, lb_remove_attr),
   JS_CFUNC_DEF("attrNames", 1, lb_attr_names),
+  JS_CFUNC_DEF("svgTag", 1, lb_svg_tag),
   JS_CFUNC_DEF("text", 1, lb_text),
   JS_CFUNC_DEF("setText", 2, lb_set_text),
   JS_CFUNC_DEF("html", 2, lb_html),
   JS_CFUNC_DEF("setHTML", 2, lb_set_html),
   JS_CFUNC_DEF("rect", 1, lb_rect),
+  JS_CFUNC_DEF("textRects", 3, lb_text_rects),
+  JS_CFUNC_DEF("digest", 2, lb_digest),
   JS_CFUNC_DEF("value", 2, lb_value),
   JS_CFUNC_DEF("focus", 1, lb_focus),
   JS_CFUNC_DEF("scroll", 3, lb_scroll),
+  JS_CFUNC_DEF("extent", 1, lb_extent),
+  JS_CFUNC_DEF("cssSupports", 1, lb_css_supports),
+  JS_CFUNC_DEF("passes", 0, lb_passes),
+  JS_CFUNC_DEF("scrolled", 0, lb_scrolled),
+  JS_CFUNC_DEF("boxSize", 1, lb_box_size),
+  JS_CFUNC_DEF("sight", 4, lb_sight),
   JS_CFUNC_DEF("documentScroll", 2, lb_document_scroll),
   JS_CFUNC_DEF("offset", 1, lb_offset),
   JS_CFUNC_DEF("title", 1, lb_title),
-  JS_CFUNC_DEF("htmlAttrs", 1, lb_html_attrs),
-  JS_CFUNC_DEF("computed", 2, lb_computed),
-  JS_CFUNC_DEF("media", 1, lb_media),
   JS_CFUNC_DEF("css", 1, lb_css),
+  JS_CFUNC_DEF("cssDrop", 2, lb_css_drop),
+  JS_CFUNC_DEF("cssOf", 1, lb_css_of),
+  JS_CFUNC_DEF("cssOrder", 1, lb_css_order),
   JS_CFUNC_DEF("http", 5, lb_http),
   JS_CFUNC_DEF("httpAsync", 5, lb_http_async),
+  JS_CFUNC_DEF("zipOpen", 2, lb_zip_open),
+  JS_CFUNC_DEF("zip", 3, lb_zip),
   JS_CFUNC_DEF("evalURL", 2, lb_eval_url),
   JS_CFUNC_DEF("evalCode", 3, lb_eval_code),
   JS_CFUNC_DEF("isCached", 1, lb_is_cached),
+  JS_CFUNC_DEF("cachedText", 1, lb_cached_text),
   JS_CFUNC_DEF("now", 0, lb_now),
   JS_CFUNC_DEF("log", 2, lb_log),
   JS_CFUNC_DEF("url", 0, lb_url),
   JS_CFUNC_DEF("baseURL", 0, lb_base_url),
   JS_CFUNC_DEF("navigate", 1, lb_navigate),
+  JS_CFUNC_DEF("history", 1, lb_history),
+  JS_CFUNC_DEF("historyGo", 1, lb_history_go),
   JS_CFUNC_DEF("viewport", 0, lb_viewport),
   JS_CFUNC_DEF("storage", 1, lb_storage),
   JS_CFUNC_DEF("cookie", 1, lb_cookie),
@@ -4467,8 +7009,8 @@ static const JSCFunctionListEntry lb_funcs[] = {
 };
 
 /* Calls a prelude hook: globalThis[name](args...).  Returns the result
- * (caller frees) or JS_UNDEFINED. */
-static JSValue js_hook(const char *name, int argc, JSValueConst *argv)
+ * (caller frees) or JS_UNDEFINED.  Jobs that are due stay queued. */
+static JSValue js_hook_alone(const char *name, int argc, JSValueConst *argv)
 {
   if (!g_page.ctx) return JS_UNDEFINED;
   JSValue global = JS_GetGlobalObject(g_page.ctx);
@@ -4484,14 +7026,120 @@ static JSValue js_hook(const char *name, int argc, JSValueConst *argv)
   }
   JS_FreeValue(g_page.ctx, fn);
   JS_FreeValue(g_page.ctx, global);
-  js_run_jobs();
   return r;
 }
+
+static JSValue js_hook(const char *name, int argc, JSValueConst *argv)
+{
+  JSValue r = js_hook_alone(name, argc, argv);
+  if (g_page.ctx) js_run_jobs();
+  return r;
+}
+
+/* ── The scripts' heap ──
+ * QuickJS keeps small values in arenas of 4 KB and asks for larger ones one by
+ * one, both by the ten thousand while a page loads.  Blocks up to 4 KB are cut
+ * from slabs and used again; the system's malloc() is slow at that, and so is
+ * asking it for a block's size. */
+typedef union JshHead { size_t size; union JshHead *next; char align[16]; } JshHead;
+enum { JSH_STEP = 256, JSH_BINS = 16, JSH_SLAB = 128 << 10 };
+static JshHead *g_jsh_free[JSH_BINS + 1], *g_jsh_slabs;
+
+/* 1..JSH_BINS for blocks of that many steps, 0 for the system's. */
+static size_t jsh_bin(size_t size)
+{
+#if defined(__SANITIZE_ADDRESS__)
+  return 0;
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+  return 0;
+#endif
+#endif
+  return size && size <= JSH_STEP * JSH_BINS ? (size + JSH_STEP - 1) / JSH_STEP : 0;
+}
+
+static JshHead *jsh_take(size_t size)
+{
+  const size_t bin = jsh_bin(size);
+  if (!bin) return size > SIZE_MAX - sizeof(JshHead) ? NULL : malloc(sizeof(JshHead) + size);
+  if (!g_jsh_free[bin]) {
+    const size_t step = 1 + bin * JSH_STEP / sizeof(JshHead), n = JSH_SLAB / sizeof(JshHead) / step;
+    JshHead *slab = malloc((1 + step * n) * sizeof *slab);
+    if (!slab) return NULL;
+    slab->next = g_jsh_slabs;
+    g_jsh_slabs = slab;
+    for (size_t k = n; k-- > 0; ) {
+      JshHead *b = slab + 1 + k * step;
+      b->next = g_jsh_free[bin];
+      g_jsh_free[bin] = b;
+    }
+  }
+  JshHead *b = g_jsh_free[bin];
+  g_jsh_free[bin] = b->next;
+  return b;
+}
+
+static void jsh_give(JshHead *b)
+{
+  const size_t bin = jsh_bin(b->size);
+  if (!bin) { free(b); return; }
+  b->next = g_jsh_free[bin];
+  g_jsh_free[bin] = b;
+}
+
+static void *jsh_malloc(JSMallocState *s, size_t size)
+{
+  if (size > s->malloc_limit || s->malloc_size > s->malloc_limit - size) return NULL;
+  JshHead *b = jsh_take(size);
+  if (!b) return NULL;
+  b->size = size;
+  s->malloc_count++;
+  s->malloc_size += size;
+  return b + 1;
+}
+
+static void jsh_free(JSMallocState *s, void *ptr)
+{
+  if (!ptr) return;
+  JshHead *b = (JshHead *)ptr - 1;
+  s->malloc_count--;
+  s->malloc_size -= b->size;
+  jsh_give(b);
+}
+
+static void *jsh_realloc(JSMallocState *s, void *ptr, size_t size)
+{
+  if (!ptr) return size ? jsh_malloc(s, size) : NULL;
+  if (!size) { jsh_free(s, ptr); return NULL; }
+  JshHead *b = (JshHead *)ptr - 1;
+  const size_t old = b->size;
+  if (size > old && (size - old > s->malloc_limit || s->malloc_size > s->malloc_limit - (size - old))) return NULL;
+  JshHead *to;
+  if (jsh_bin(old) || jsh_bin(size)) {
+    if (jsh_bin(old) == jsh_bin(size)) to = b;
+    else if (!(to = jsh_take(size))) return NULL;
+    if (to != b) { memcpy(to + 1, b + 1, old < size ? old : size); jsh_give(b); }
+  } else if (size > SIZE_MAX - sizeof *b || !(to = realloc(b, sizeof *b + size))) return NULL;
+  to->size = size;
+  s->malloc_size += size - old;
+  return to + 1;
+}
+
+static size_t jsh_size(const void *ptr) { return ((const JshHead *)ptr - 1)->size; }
+
+/* Only once the runtime is gone. */
+static void jsh_release(void)
+{
+  while (g_jsh_slabs) { JshHead *next = g_jsh_slabs->next; free(g_jsh_slabs); g_jsh_slabs = next; }
+  memset(g_jsh_free, 0, sizeof g_jsh_free);
+}
+
+static const JSMallocFunctions g_js_heap = { jsh_malloc, jsh_free, jsh_realloc, jsh_size };
 
 static void js_close(void)
 {
   if (g_page.ctx) JS_FreeContext(g_page.ctx);
-  if (g_page.rt) JS_FreeRuntime(g_page.rt);
+  if (g_page.rt) { JS_FreeRuntime(g_page.rt); jsh_release(); }
   g_page.ctx = NULL;
   g_page.rt = NULL;
 }
@@ -4500,8 +7148,16 @@ static void js_close(void)
 static void js_rejection(JSContext *ctx, JSValueConst promise, JSValueConst reason,
                          JS_BOOL is_handled, void *opaque)
 {
-  (void)promise;
   (void)opaque;
+  JSValue global = JS_GetGlobalObject(ctx), hook = JS_GetPropertyStr(ctx, global, "__lb_rejected");
+  if (JS_IsFunction(ctx, hook)) {
+    JSValueConst args[] = { promise, reason, is_handled ? JS_TRUE : JS_FALSE };
+    JSValue r = JS_Call(ctx, hook, JS_UNDEFINED, 3, args);
+    if (JS_IsException(r)) JS_FreeValue(ctx, JS_GetException(ctx));
+    JS_FreeValue(ctx, r);
+  }
+  JS_FreeValue(ctx, hook);
+  JS_FreeValue(ctx, global);
   if (is_handled) return;
   const char *msg = JS_ToCString(ctx, reason);
   JSValue stack = JS_IsObject(reason) ? JS_GetPropertyStr(ctx, reason, "stack") : JS_UNDEFINED;
@@ -4512,148 +7168,21 @@ static void js_rejection(JSContext *ctx, JSValueConst promise, JSValueConst reas
   JS_FreeValue(ctx, stack);
 }
 
-/* ES modules: specifiers resolve against the importing module's URL or the page's
- * import map; the source is fetched when first imported. */
-struct imap_entry {
-  char *spec, *url;
-};
-static struct imap_entry *g_imap;
-static int g_nimap;
-
-static void importmap_clear(void)
-{
-  for (int i = 0; i < g_nimap; ++i) {
-    free(g_imap[i].spec);
-    free(g_imap[i].url);
-  }
-  free(g_imap);
-  g_imap = NULL;
-  g_nimap = 0;
-}
-
-/* <script type="importmap">{"imports":{"name":"url", "prefix/":"url/"}}</script> */
-static void importmap_add(const char *json)
-{
-  struct jv *root = json_parse(json);
-  const struct jv *imports = jget(root, "imports");
-  if (imports && imports->type == J_OBJ)
-    for (const struct jv *k = imports->kid; k; k = k->next) {
-      if (!k->key || k->type != J_STR) continue;
-      struct imap_entry *g = realloc(g_imap, sizeof *g * (size_t)(g_nimap + 1));
-      if (!g) break;
-      g_imap = g;
-      g_imap[g_nimap].spec = lb_strdup(k->key);
-      g_imap[g_nimap].url = url_resolve(page_base(), k->str);
-      g_nimap++;
-    }
-  jv_free(root);
-}
-
 static char *lb_mod_normalize(JSContext *ctx, const char *base, const char *name, void *opaque)
 {
   (void)opaque;
-  char *out = NULL;
-  if (strstr(name, "://") || name[0] == '/' || !strncmp(name, "./", 2) || !strncmp(name, "../", 3)) {
-    out = url_resolve(strstr(base, "://") ? base : page_base(), name);
-  } else {
-    for (int i = 0; i < g_nimap && !out; ++i)
-      if (!strcmp(g_imap[i].spec, name)) out = lb_strdup(g_imap[i].url);
-    for (int i = 0; i < g_nimap && !out; ++i) {
-      size_t l = strlen(g_imap[i].spec);
-      if (l && g_imap[i].spec[l - 1] == '/' && !strncmp(name, g_imap[i].spec, l)) {
-        struct buf b = { 0 };
-        buf_puts(&b, g_imap[i].url);
-        buf_puts(&b, name + l);
-        out = buf_take(&b);
-      }
-    }
-  }
-  if (!out) out = lb_strdup(name);
-  char *r = js_strdup(ctx, out);
+  char *out = module_resolve(base, name);
+  char *r = js_strdup(ctx, out ? out : name);
   free(out);
   return r;
 }
 
 /* A module's static imports are found in its source and fetched together, level
  * by level, into the page cache: a graph of dozens of modules costs its depth in
- * round trips, not its size. */
-static char **g_modscan;
-static int g_nmodscan;
-
-static int modscan_seen(const char *url)
+ * round trips, not its size.
+ * This fetches the modules in queue (taken over) and all they import. */
+static void module_fetch_graph(char **queue, int nq)
 {
-  for (int i = 0; i < g_nmodscan; ++i) if (!strcmp(g_modscan[i], url)) return 1;
-  char **g = realloc(g_modscan, sizeof *g * (size_t)(g_nmodscan + 1));
-  if (!g) return 1;
-  g_modscan = g;
-  g_modscan[g_nmodscan++] = lb_strdup(url);
-  return 0;
-}
-
-static void modscan_clear(void)
-{
-  for (int i = 0; i < g_nmodscan; ++i) free(g_modscan[i]);
-  free(g_modscan);
-  g_modscan = NULL;
-  g_nmodscan = 0;
-}
-
-/* The literal specifiers of `from "x"` and `import "x"` in source. */
-static void module_specs(const char *src, size_t n, const char *base, char ***out, int *count)
-{
-  for (size_t i = 0; i + 6 < n; ++i) {
-    /* Import-like text inside comments or strings is not a dependency. */
-    if (src[i] == '/' && src[i + 1] == '/') {
-      while (i < n && src[i] != '\n') i++;
-      continue;
-    }
-    if (src[i] == '/' && src[i + 1] == '*') {
-      i += 2;
-      while (i + 1 < n && !(src[i] == '*' && src[i + 1] == '/')) i++;
-      i++;
-      continue;
-    }
-    if (src[i] == '\'' || src[i] == '"' || src[i] == '`') {
-      char quote = src[i++];
-      while (i < n && src[i] != quote) {
-        if (src[i] == '\\' && i + 1 < n) i++;
-        i++;
-      }
-      continue;
-    }
-    size_t k;
-    if (!strncmp(src + i, "from", 4) && (i == 0 || !isalnum((unsigned char)src[i - 1]))) k = i + 4;
-    else if (!strncmp(src + i, "import", 6) && (i == 0 || !isalnum((unsigned char)src[i - 1]))) k = i + 6;
-    else continue;
-    while (k < n && isspace((unsigned char)src[k])) k++;
-    if (k >= n || (src[k] != '"' && src[k] != '\'')) continue;
-    char q = src[k++];
-    size_t e = k;
-    while (e < n && src[e] != q && src[e] != '\n' && e - k < 1000) e++;
-    if (e >= n || src[e] != q || e == k) continue;
-    char *spec = lb_strndup(src + k, e - k);
-    char *abs = spec ? lb_mod_normalize(g_page.ctx, base, spec, NULL) : NULL;
-    free(spec);
-    if (!abs) continue;
-    if (strstr(abs, "://")) {
-      char **g = realloc(*out, sizeof **out * (size_t)(*count + 1));
-      if (g) {
-        *out = g;
-        (*out)[(*count)++] = lb_strdup(abs);
-      }
-    }
-    js_free(g_page.ctx, abs);
-    i = e;
-  }
-}
-
-static void module_prefetch(const char *root_url, const unsigned char *root_src, size_t root_len)
-{
-  char **queue = NULL;
-  int nq = 0;
-  if (modscan_seen(root_url)) return;
-  module_specs((const char *)root_src, root_len, root_url, &queue, &nq);
-  LB_LOG("module imports of %s: %d\n", root_url, nq);
   while (nq > 0) {
     struct pf_job *jobs = calloc((size_t)nq, sizeof *jobs);
     if (!jobs) {
@@ -4703,7 +7232,7 @@ static void module_prefetch(const char *root_url, const unsigned char *root_src,
     for (int i = 0; i < nq; ++i) {
       int hit = modscan_seen(queue[i]) ? -1 : cache_find(queue[i]);
       if (hit >= 0 && g_page.cache[hit].data)
-        module_specs((const char *)g_page.cache[hit].data, g_page.cache[hit].len, queue[i], &next, &nn);
+        module_specs((const char *)g_page.cache[hit].data, g_page.cache[hit].len, queue[i], module_resolve, &next, &nn);
       free(queue[i]);
     }
     free(queue);
@@ -4713,15 +7242,51 @@ static void module_prefetch(const char *root_url, const unsigned char *root_src,
   free(queue);
 }
 
+static void module_prefetch(const char *root_url, const unsigned char *root_src, size_t root_len)
+{
+  char **queue = NULL;
+  int nq = 0;
+  if (modscan_seen(root_url)) return;
+  module_specs((const char *)root_src, root_len, root_url, module_resolve, &queue, &nq);
+  LB_LOG("module imports of %s: %d\n", root_url, nq);
+  module_fetch_graph(queue, nq);
+}
+
+/* The imports of all module scripts of a document at once: one after another,
+ * dozens of small modules would each wait for the network. */
+static void module_prefetch_all(const struct script_tag *scripts, int n)
+{
+  modules_ahead_join();
+  char **queue = NULL;
+  int nq = 0;
+  for (int i = 0; i < n; ++i) {
+    if (!scripts[i].module || scripts[i].async) continue;
+    if (!scripts[i].src) {
+      if (scripts[i].code) module_specs(scripts[i].code, strlen(scripts[i].code), page_base(), module_resolve, &queue, &nq);
+      continue;
+    }
+    char *abs = url_resolve(page_base(), scripts[i].src);
+    int hit = abs ? cache_find(abs) : -1;
+    if (hit >= 0 && g_page.cache[hit].data && !modscan_seen(abs))
+      module_specs((const char *)g_page.cache[hit].data, g_page.cache[hit].len, abs, module_resolve, &queue, &nq);
+    free(abs);
+  }
+  module_fetch_graph(queue, nq);
+}
+
 static JSModuleDef *lb_mod_load(JSContext *ctx, const char *name, void *opaque)
 {
   (void)opaque;
-  if (!strstr(name, "://")) {
-    JS_ThrowReferenceError(ctx, "cannot resolve module '%s'", name);
+  if (!strstr(name, "://") && strncmp(name, "data:", 5)) {
+    JS_ThrowTypeError(ctx, "Failed to resolve module specifier '%s'", name);
     return NULL;
   }
   struct response r;
   int hit = cache_find(name), ok;
+  if (hit < 0 && g_modules_ahead) {
+    modules_ahead_join();
+    hit = cache_find(name);
+  }
   if (hit >= 0) {
     memset(&r, 0, sizeof r);
     r.body = g_page.cache[hit].data ? (unsigned char *)lb_strndup((const char *)g_page.cache[hit].data, g_page.cache[hit].len) : NULL;
@@ -4731,19 +7296,47 @@ static JSModuleDef *lb_mod_load(JSContext *ctx, const char *name, void *opaque)
   LB_LOG("module %s -> %d\n", name, r.status);
   JSModuleDef *m = NULL;
   if (ok) module_prefetch(name, r.body, r.length);
-  if (!ok) JS_ThrowReferenceError(ctx, "could not load module '%s' (%d %s)", name, r.status, r.error ? r.error : "");
+  if (!ok) JS_ThrowTypeError(ctx, "Failed to fetch dynamically imported module: %s (%d %s)", name, r.status, r.error ? r.error : "");
   else {
-    JSValue f = JS_Eval(ctx, (const char *)r.body, r.length, name, JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY);
-    if (!JS_IsException(f)) {
-      m = JS_VALUE_GET_PTR(f);
-      JSValue meta = JS_GetImportMeta(ctx, m);
-      JS_DefinePropertyValueStr(ctx, meta, "url", JS_NewString(ctx, name), JS_PROP_C_W_E);
-      JS_FreeValue(ctx, meta);
-    }
+    JSValue f = module_compile(ctx, (const char *)r.body, r.length, name);
+    if (!JS_IsException(f)) m = JS_VALUE_GET_PTR(f);
     JS_FreeValue(ctx, f);
   }
   response_free(&r);
   return m;
+}
+
+/* What import(name) is compiled to: see js_async_imports(). */
+static JSValue lb_import(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+  (void)this_val;
+  static int seq;
+  JSAtom from = JS_GetScriptOrModuleName(ctx, 1);
+  const char *base = from == JS_ATOM_NULL ? NULL : JS_AtomToCString(ctx, from);
+  JS_FreeAtom(ctx, from);
+  const char *name = JS_ToCString(ctx, argc ? argv[0] : JS_UNDEFINED);
+  char *url = name ? module_resolve(base, name) : NULL;
+  if (base) JS_FreeCString(ctx, base);
+  if (name) JS_FreeCString(ctx, name);
+  if (!url) return JS_EXCEPTION;
+  JSValue args[2] = { JS_NewString(ctx, url), JS_NewInt32(ctx, 0) };
+  struct import_wait w = { 0 };
+  if (!strncmp(url, "http", 4) && g_wake[1] >= 0) import_add(&w, url);
+  else free(url);
+  if (w.n && import_waits(&w)) {
+    struct import_wait *grown = realloc(g_imports, sizeof w * (size_t)(g_nimports + 1));
+    if (grown) {
+      g_imports = grown;
+      w.id = ++seq;
+      args[1] = JS_NewInt32(ctx, w.id);
+      g_imports[g_nimports++] = w;
+      memset(&w, 0, sizeof w);
+    }
+  }
+  import_free(&w);
+  JSValue promise = js_hook_alone("__lb_import", 2, args);
+  JS_FreeValue(ctx, args[0]);
+  return promise;
 }
 
 static JSValue js_window_get(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
@@ -4754,7 +7347,7 @@ static JSValue js_window_get(JSContext *ctx, JSValueConst this_val, int argc, JS
 static int js_open(void)
 {
   js_close();
-  g_page.rt = JS_NewRuntime();
+  g_page.rt = JS_NewRuntime2(&g_js_heap, NULL);
   if (!g_page.rt) return -1;
   JS_SetMaxStackSize(g_page.rt, 4u << 20);
   JS_SetInterruptHandler(g_page.rt, js_interrupt, NULL);
@@ -4775,6 +7368,7 @@ static int js_open(void)
   JS_SetPropertyStr(g_page.ctx, lb, "userAgent", JS_NewString(g_page.ctx, g_user_agent));
   JS_SetPropertyStr(g_page.ctx, lb, "verbose", JS_NewBool(g_page.ctx, g_verbose));
   JS_SetPropertyStr(g_page.ctx, global, "__lb", lb);
+  JS_DefinePropertyValueStr(g_page.ctx, global, "__lbim", JS_NewCFunction(g_page.ctx, lb_import, "import", 1), 0);
   JS_FreeValue(g_page.ctx, global);
   if (js_eval(lb_prelude, sizeof lb_prelude - 1, "luna-browser.js", 0) != 0) return -1;
   if (!atomic_load(&g_network_online)) {
@@ -4793,10 +7387,6 @@ static int js_open(void)
  * Loading a document
  * ======================================================================== */
 
-struct script_tag {
-  char *src, *code;
-  int module, ordinal, async, defer;
-};
 
 /* Collect executable scripts; classic, deferred and async execution differ. */
 static int scan_scripts(const char *html, struct script_tag **out)
@@ -4836,12 +7426,16 @@ static int scan_scripts(const char *html, struct script_tag **out)
     const char *end = close ? close : gt + 1 + strlen(gt + 1);
     struct script_tag t = { 0 };
     t.ordinal = ordinal++;
-    char type[64] = "", src[1024] = "";
+    char type[64] = "";
+    const size_t src_cap = (size_t)(gt - p) + 1;          /* a data: URL has any length */
+    char *src = calloc(src_cap, 1);
+    if (!src) break;
     tag_attr(p + 1, gt, "type", type, sizeof type);
-    tag_attr(p + 1, gt, "src", src, sizeof src);
+    tag_attr(p + 1, gt, "src", src, src_cap);
     t.async = src[0] && tag_attr(p + 1, gt, "async", NULL, 0);
     t.defer = src[0] && tag_attr(p + 1, gt, "defer", NULL, 0);
     if (!strcasecmp(type, "importmap")) {            /* before any module runs */
+      free(src);
       char *map = lb_strndup(gt + 1, (size_t)(end - gt - 1));
       if (map) {
         importmap_add(map);
@@ -4869,6 +7463,7 @@ static int scan_scripts(const char *html, struct script_tag **out)
         free(t.code);
       }
     }
+    free(src);
     p = close ? close + 8 : end;
   }
   return n;
@@ -4876,84 +7471,133 @@ static int scan_scripts(const char *html, struct script_tag **out)
 
 /* The part of the HTML UA stylesheet luna-ui does not build in. */
 static const char lb_ua_css[] =
-  "svg>*{display:none}head,script,style,template,noscript,input[type=hidden],[hidden]{display:none}"
+  "head,link,meta,script,style,template,noscript,input[type=hidden],[hidden]{display:none}shadow-root,slot{display:contents}"
   "input,textarea,select{border:1px solid #767676;border-radius:2px;padding:1px 2px;"
-  "background:#ffffff;color:#000000;font-size:13.33px}"
+  "background:#ffffff;color:#000000;font-size:13.33px;text-align:start}"
   "button{border:1px solid #767676;border-radius:3px;padding:1px 6px;background:#efefef;"
   "color:#000000;font-size:13.33px}"
-  "a{color:#0000ee;text-decoration:underline;cursor:pointer}"
+  "input[type=submit],input[type=button],input[type=reset]{text-align:center}"
+  "select{cursor:pointer}optgroup{font-weight:bold}optgroup:before{content:attr(label)}option{padding:0 2px;font-weight:normal;white-space:nowrap}"
+  "a[href]{color:#0000ee;text-decoration:underline;cursor:pointer}"
   "b,strong,th,h4,h5,h6{font-weight:bold}"
   "i,em,cite,var,dfn{font-style:italic}"
   "u,ins{text-decoration:underline}s,strike,del{text-decoration:line-through}"
+  "h1{font-size:2em}h2{font-size:1.5em}h3{font-size:1.17em}"      /* their margins: luna-ui */
   "h4{margin:1.33em 0}h5{font-size:.83em;margin:1.67em 0}h6{font-size:.67em;margin:2.33em 0}"
-  "ul,ol{margin:16px 0;padding-left:40px}ul ul,ul ol,ol ul,ol ol{margin:0}"
+  "ul,ol{margin:16px 0;padding-left:40px}"
   "dl{margin:16px 0}dd{margin-left:40px}figure,blockquote{margin:16px 40px}pre{white-space:pre;margin:1em 0}"
   "address{font-style:italic}mark{background:#ffff00;color:#000000}"
   "fieldset{border:2px groove #c0c0c0;margin:0 2px;padding:.35em .75em .625em}"
-  "dialog:not([open]),details:not([open])>:not(summary){display:none}summary{cursor:pointer}"
   "code,kbd,samp,pre,tt{font-family:monospace}"
   "small,sub,sup{font-size:smaller}"
   "hr{border-top:1px solid #9a9a9a;margin:8px 0}"
-  "table{border-spacing:2px}";
+  "table{border-spacing:2px}"
+  "ul ul,ul ol,ol ul,ol ol,dl ul,dl ol{margin-top:0;margin-bottom:0}details:not([open])>:not(summary){display:none!important}summary{cursor:pointer}"
+  "dialog:not([open]),[popover]:not(:popover-open){display:none}"
+  "dialog{position:absolute;left:0;right:0;width:fit-content;height:fit-content;margin:auto;"
+  "border:2px solid #000000;padding:16px;background:#ffffff;color:#000000}"
+  "[popover]{position:fixed;top:0;right:0;bottom:0;left:0;width:fit-content;height:fit-content;margin:auto;"
+  "border:2px solid #000000;padding:4px;overflow:auto;background:#ffffff;color:#000000}"
+  "dialog:modal{position:fixed;top:0;bottom:0;overflow:auto;max-width:calc(100% - 38px);max-height:calc(100% - 38px)}"
+  "dialog:modal,:popover-open{z-index:2147483000}";
 
-/* Keep the parsed page interactive while external scripts download. The
- * page and worker hold independent references so navigation never joins an
- * obsolete fetch or applies its results to the next document. */
-struct pending_scripts {
-  struct pf_pool pool;
-  struct script_tag *scripts;
-  int count;
-  double started, stage;
-  atomic_int refs, done;
-};
-static struct pending_scripts *g_pending_scripts;
-static int cast_active(void);
-
-static void pending_scripts_release(struct pending_scripts *pending)
+/* Where the body of a document without a <body> tag starts: after what can
+ * only be in the head. */
+static const char *html_head_end(const char *p)
 {
-  if (atomic_fetch_sub(&pending->refs, 1) != 1) return;
-  for (int i = 0; i < pending->count; ++i) {
-    free(pending->scripts[i].src);
-    free(pending->scripts[i].code);
+  static const char *const head[] = { "html", "head", "/head", "meta", "link", "base", "title", "style", "script", "noscript", "template", NULL };
+  for (;;) {
+    const char *q = p + strspn(p, " \t\r\n\f");
+    if (*q != '<') return p;
+    if (!strncmp(q, "<!--", 4)) {
+      const char *e = strstr(q, "-->");
+      if (!e) return p;
+      p = e + 3;
+      continue;
+    }
+    size_t n = 1;
+    if (q[1] == '/') n++;
+    while (isalnum((unsigned char)q[n])) n++;
+    int k = 0;
+    while (head[k] && (strlen(head[k]) != n - 1 || strncasecmp(q + 1, head[k], n - 1))) k++;
+    if (!head[k] && q[1] != '!') return p;
+    const char *e = strchr(q, '>');
+    if (!e) return p;
+    if (k >= 6 && head[k]) {
+      char close[16];
+      snprintf(close, sizeof close, "</%s", head[k]);
+      const char *c = strcasestr(e, close);
+      e = c ? strchr(c, '>') : NULL;
+      if (!e) return p;
+    }
+    p = e + 1;
   }
-  free(pending->scripts);
-  prefetch_free(&pending->pool);
-  free(pending);
 }
 
-static void *pending_scripts_worker(void *arg)
+/* The first <name ...> tag from p on, skipping comments, or NULL. */
+static const char *html_tag_at(const char *p, const char *name)
 {
-  struct pending_scripts *pending = arg;
-  prefetch_run(&pending->pool);
-  atomic_store(&pending->done, 1);
-  if (g_wake[1] >= 0) {
-    ssize_t written = write(g_wake[1], "x", 1);
-    (void)written;
+  const size_t n = strlen(name);
+  while ((p = strchr(p, '<'))) {
+    if (!strncmp(p, "<!--", 4)) {
+      const char *e = strstr(p, "-->");
+      if (!e) return NULL;
+      p = e + 3;
+    } else if (!strncasecmp(p + 1, name, n) && strchr(" \t\r\n\f/>", p[n + 1])) return p;
+    else ++p;
   }
-  pending_scripts_release(pending);
   return NULL;
 }
 
-static int pending_scripts_start(struct pf_pool pool, struct script_tag *scripts, int count,
-                                 double started, double stage)
+/* A document always has a head and a body, whether or not it names them:
+ * the text with their tags put in, or NULL when they are there. */
+static char *html_with_parts(const char *html)
 {
-  struct pending_scripts *pending = calloc(1, sizeof *pending);
-  if (!pending) return 0;
-  pending->pool = pool;
-  pending->scripts = scripts;
-  pending->count = count;
-  pending->started = started;
-  pending->stage = stage;
-  atomic_init(&pending->refs, 2);
-  atomic_init(&pending->done, 0);
-  pthread_t thread;
-  if (pthread_create(&thread, NULL, pending_scripts_worker, pending) != 0) {
-    free(pending);
-    return 0;
+  const int body = html_tag_at(html, "body") != NULL || html_tag_at(html, "frameset") != NULL;
+  const char *rest = html_head_end(html), *at = html;
+  int head = 0;
+  for (const char *p = html; p < rest && (p = strchr(p, '<')) && p < rest && !head; ++p)
+    head = !strncasecmp(p, "<head", 5) && strchr(" \t\r\n\f/>", p[5]);
+  if (body && head) return NULL;
+  struct buf b = { 0 };
+  if (!head) {
+    for (;;) {                                /* after the doctype, comments and <html> */
+      const char *q = at + strspn(at, " \t\r\n\f"), *e = NULL;
+      if (!strncmp(q, "<!--", 4)) e = (e = strstr(q, "-->")) ? e + 2 : NULL;
+      else if (!strncmp(q, "<!", 2) || (!strncasecmp(q, "<html", 5) && strchr(" \t\r\n\f>", q[5]))) e = strchr(q, '>');
+      if (!e || e >= rest) break;
+      at = e + 1;
+    }
+    buf_put(&b, html, (size_t)(at - html));
+    buf_puts(&b, "<head>");
   }
-  pthread_detach(thread);
-  g_pending_scripts = pending;
-  return 1;
+  buf_put(&b, at, (size_t)(rest - at));
+  if (!head) buf_puts(&b, "</head>");
+  if (!body) buf_puts(&b, "<body>");
+  buf_puts(&b, rest);
+  if (!body) buf_puts(&b, "</body>");
+  return b.p;
+}
+
+static struct pending_scripts *g_pending_scripts;
+static int cast_active(void);
+
+/* The parser's scripts, in turn: the immediate ones, then the deferred. */
+static struct parser_run {
+  struct script_tag *scripts;
+  int n, pass, i;
+  double total, stage;
+} g_parser_run;
+
+static void parser_run_drop(void)
+{
+  struct parser_run *run = &g_parser_run;
+  for (int i = 0; i < run->n; ++i) {
+    free(run->scripts[i].src);
+    free(run->scripts[i].code);
+  }
+  free(run->scripts);
+  memset(run, 0, sizeof *run);
 }
 
 static void page_teardown(void)
@@ -4962,10 +7606,15 @@ static void page_teardown(void)
     pending_scripts_release(g_pending_scripts);
     g_pending_scripts = NULL;
   }
+  parser_run_drop();
+  imports_clear();
+  modules_ahead_release(g_modules_ahead);
+  g_modules_ahead = NULL;
+  media_clear();
   free(g_page.base_url);
   g_page.base_url = NULL;
   g_page_gen++;              /* requests still in flight belong to the old page */
-  for (int i = 0; i < g_ninflight; ++i) free(g_inflight[i]);
+  for (int i = 0; i < g_ninflight; ++i) inflight_free(&g_inflight[i]);
   g_ninflight = 0;
   js_close();
   luna_reset_document();
@@ -4994,10 +7643,29 @@ static void ready_state(int stage)
 
 static void run_parser_scripts(struct script_tag *scripts, int n, double total, double stage)
 {
+  parser_run_drop();
+  g_parser_run = (struct parser_run) { scripts, n, 0, 0, total, stage };
   JS_FreeValue(g_page.ctx, js_hook("__lb_parser_scripts", 0, NULL));
-  for (int pass = 0; pass < 2; ++pass) for (int i = 0; i < n; ++i) {
+}
+
+/* Runs them for about `slice` ms (0: to the end).  Returns whether some are
+ * left: a page with a window is drawn and can be scrolled in between. */
+static int parser_run_step(double slice)
+{
+  struct parser_run *run = &g_parser_run;
+  const double began = lb_now_ms(), total = run->total;
+  double stage = run->stage;
+  struct script_tag *scripts = run->scripts;
+  for (; run->pass < 2; run->pass++, run->i = 0) while (run->i < run->n) {
+      if (slice > 0 && lb_now_ms() - began >= slice) {
+        JSValue none = JS_NewInt32(g_page.ctx, -1);
+        JS_FreeValue(g_page.ctx, js_hook("__lb_current_script", 1, &none));
+        return 1;
+      }
+      const int i = run->i++;
+      if (run->pass == 1 && i == 0) module_prefetch_all(scripts, run->n);
       int deferred = !scripts[i].async && (scripts[i].defer || scripts[i].module);
-      if (deferred != pass) continue;
+      if (deferred != run->pass) continue;
       JSValue index = JS_NewInt32(g_page.ctx, scripts[i].module ? -1 : scripts[i].ordinal);
       if (scripts[i].async) {
         JSValue args[3] = { JS_NewInt32(g_page.ctx, scripts[i].ordinal),
@@ -5013,11 +7681,12 @@ static void run_parser_scripts(struct script_tag *scripts, int n, double total, 
       JS_FreeValue(g_page.ctx, index);
       free(scripts[i].src);
       free(scripts[i].code);
+      scripts[i].src = scripts[i].code = NULL;
     }
   JSValue no_script = JS_NewInt32(g_page.ctx, -1);
   JS_FreeValue(g_page.ctx, js_hook("__lb_current_script", 1, &no_script));
   JS_FreeValue(g_page.ctx, no_script);
-  free(scripts);
+  parser_run_drop();
   ready_state(1);
   LB_LOG("load scripts %.0fms\n", lb_now_ms() - stage);
   stage = lb_now_ms();
@@ -5034,12 +7703,30 @@ static void run_parser_scripts(struct script_tag *scripts, int n, double total, 
   g_page.dirty = 1;
   g_page_loading--;
   LB_LOG("load events %.0fms, total %.0fms\n", lb_now_ms() - stage, lb_now_ms() - total);
+  return 0;
 }
 
-static void page_load_document(const char *html, const char *url, struct pf_pool *styles)
+/* The fetches are done: their results go to the cache, the scripts to the caller. */
+static struct script_tag *pending_scripts_take(int *count)
+{
+  struct pending_scripts *pending = g_pending_scripts;
+  struct script_tag *scripts = pending->scripts;
+  g_pending_scripts = NULL;
+  prefetch_apply(&pending->pool);
+  *count = pending->count;
+  pending->scripts = NULL;
+  pending->count = 0;
+  pending_scripts_release(pending);
+  return scripts;
+}
+
+/* styles, pending: already under way for a navigation; pending is taken over. */
+static void page_load_document(const char *html, const char *url, struct pf_pool *styles, struct pending_scripts *pending,
+                               struct modules_ahead *modules)
 {
   double stage = lb_now_ms(), total = stage;
   g_page_loading++;
+  hist_leave();
   page_teardown();
   free(g_page.nav_body);
   g_page.nav_body = NULL;
@@ -5047,6 +7734,7 @@ static void page_load_document(const char *html, const char *url, struct pf_pool
   g_page.nav_url = NULL;
   free(g_page.url);
   g_page.url = lb_strdup(url && url[0] ? url : "about:blank");
+  hist_commit(g_page.url);
   g_page.base_url = document_base_url(html, g_page.url);
   /* luna-ui joins relative references onto this base; lb_read_resource then
    * resolves the result against the page URL. */
@@ -5060,33 +7748,26 @@ static void page_load_document(const char *html, const char *url, struct pf_pool
     url_free(&u);
   } else luna_set_html_base_dir(page_base());
   snprintf(luna_doc_title, sizeof luna_doc_title, "%s", "");
+  if (!pending) pending = pending_scripts_begin(html, page_base());
+  modules_ahead_release(g_modules_ahead);
+  g_modules_ahead = modules ? modules : modules_ahead_begin(html, page_base());
   if (styles) prefetch_apply(styles);
   else {
-    struct pf_pool pool = prefetch_collect(html, page_base(), 0);
+    struct pf_pool pool = prefetch_collect(html, page_base(), PF_STYLES);
     prefetch_run(&pool);
     prefetch_apply(&pool);
     prefetch_free(&pool);
   }
   LB_LOG("load prefetch %.0fms\n", lb_now_ms() - stage);
   stage = lb_now_ms();
-  free(g_html_attrs);
-  g_html_attrs = html_tag_attrs(html);
-  luna_set_html_attrs(g_html_attrs);
   js_open();
-  luna_parse_ua_css(lb_ua_css);
+  luna_css_set_ua_origin(1);
+  luna_parse_css(lb_ua_css);
+  luna_css_set_ua_origin(0);
   for (int i = 0; i < g_page.nboot; ++i) js_eval(g_page.boot_scripts[i], strlen(g_page.boot_scripts[i]), "boot", 0);
-  char *scoped = scope_shadow_styles(html);
-  if (scoped) html = scoped;
-  /* HTML always has a body: content outside one belongs to it. */
-  if (!strcasestr(html, "<body")) {
-    struct buf wrapped = { 0 };
-    buf_puts(&wrapped, "<body>");
-    buf_puts(&wrapped, html);
-    buf_puts(&wrapped, "</body>");
-    luna_parse_html(wrapped.p ? wrapped.p : "<body></body>");
-    free(wrapped.p);
-  } else luna_parse_html(html);
-  free(scoped);
+  char *whole = html_with_parts(html);
+  luna_parse_html(whole ? whole : html);
+  free(whole);
   LB_LOG("load parse %.0fms (%d elements, %d rules)\n", lb_now_ms() - stage, elem_count, rule_count);
   stage = lb_now_ms();
   luna_inject_body_background();
@@ -5096,43 +7777,59 @@ static void page_load_document(const char *html, const char *url, struct pf_pool
   cast_pump();
   struct script_tag *scripts = NULL;
   int n = scan_scripts(html, &scripts);
-  struct pf_pool pool = prefetch_collect(html, page_base(), 1);
-  if (pool.n && cast_active() && pending_scripts_start(pool, scripts, n, total, stage)) {
-    g_page_loading--;
-    return;
+  if (pending) {
+    pending->scripts = scripts;
+    pending->count = n;
+    pending->started = total;
+    pending->stage = stage;
+    g_pending_scripts = pending;
+    if (cast_active()) {
+      g_page_loading--;
+      if (g_wake[1] >= 0) {                 /* the fetches may have ended long ago */
+        ssize_t written = write(g_wake[1], "x", 1);
+        (void)written;
+      }
+      return;
+    }
+    struct timespec ts = { 0, 1000000L };
+    while (!atomic_load(&pending->done)) nanosleep(&ts, NULL);
+    scripts = pending_scripts_take(&n);
   }
-  prefetch_run(&pool);
-  prefetch_apply(&pool);
-  prefetch_free(&pool);
   run_parser_scripts(scripts, n, total, stage);
+  if (n && cast_active()) g_page_loading--;       /* finish_pending_scripts() runs them */
+  else (void)parser_run_step(0);
 }
 
 static void page_load_html(const char *html, const char *url)
 {
-  page_load_document(html, url, NULL);
+  page_load_document(html, url, NULL, NULL, NULL);
 }
+
+enum { PARSER_SLICE_MS = 100 };
 
 static void finish_pending_scripts(void)
 {
   struct pending_scripts *pending = g_pending_scripts;
-  if (!pending || !atomic_load(&pending->done)) return;
-  g_pending_scripts = NULL;
-  prefetch_apply(&pending->pool);
-  struct script_tag *scripts = pending->scripts;
-  int count = pending->count;
-  double started = pending->started, stage = pending->stage;
-  pending->scripts = NULL;
-  pending->count = 0;
-  pending_scripts_release(pending);
+  if (g_page_loading || (!g_parser_run.scripts && (!pending || !atomic_load(&pending->done)))) return;
   g_page_loading++;
-  run_parser_scripts(scripts, count, started, stage);
+  if (!g_parser_run.scripts) {
+    double started = pending->started, stage = pending->stage;
+    int count;
+    struct script_tag *scripts = pending_scripts_take(&count);
+    run_parser_scripts(scripts, count, started, stage);
+  }
+  if (parser_run_step(PARSER_SLICE_MS)) {
+    g_page_loading--;
+    return;
+  }
   if (g_page.ready == 2) {
     page_emit("Page.loadEventFired", "{}");
     page_emit("Page.frameStoppedLoading", "{}");
   }
 }
 
-static void page_commit_response(const char *abs, const struct response *response, struct pf_pool *styles)
+static void page_commit_response(const char *abs, const struct response *response, struct pf_pool *styles, struct pending_scripts **scripts,
+                                 struct modules_ahead **modules)
 {
   struct response r = *response;
   LB_LOG("navigate %s -> %d %s\n", abs, r.status, r.error ? r.error : "");
@@ -5161,7 +7858,13 @@ static void page_commit_response(const char *abs, const struct response *respons
       buf_puts(&b, "\"></body>");
       page_load_html(b.p, r.url ? r.url : abs);
       free(b.p);
-    } else page_load_document((const char *)r.body, r.url ? r.url : abs, styles);
+    } else {
+      struct pending_scripts *pending = scripts ? *scripts : NULL;
+      struct modules_ahead *ahead = modules ? *modules : NULL;
+      if (scripts) *scripts = NULL;
+      if (modules) *modules = NULL;
+      page_load_document((const char *)r.body, r.url ? r.url : abs, styles, pending, ahead);
+    }
     free(ctype);
   }
 }
@@ -5175,7 +7878,7 @@ static int page_navigate_request(const char *url, const char *post_body)
                     post_body ? "Content-Type: application/x-www-form-urlencoded\r\n" : NULL,
                     (const unsigned char *)post_body, post_body ? strlen(post_body) : 0, &r);
   t_fetch_navigation = 0;
-  page_commit_response(abs ? abs : url, &r, NULL);
+  page_commit_response(abs ? abs : url, &r, NULL, NULL, NULL);
   response_free(&r);
   free(abs);
   return rc;
@@ -5275,6 +7978,7 @@ static void page_set_cursor(int type) {
 
 static void page_pointer(double x, double y, int action, int touch, int button, int mods)
 {
+  layout_now();                     /* a script's last change may not have boxes yet */
   int visual_change = luna_mouse_move_changed(x, y);
   if (action < 0) {
     if (g_page.pressed && g_page.ctx) {
@@ -5323,6 +8027,7 @@ static void page_wheel(double x, double y, double dx, double dy)
 {
   layout_now();
   luna_mouse_move(x, y);
+  layout_now();                     /* :hover may have moved something */
   /* CDP deltas are pixels; luna-ui's wheel unit is a notch. */
   luna_scroll(-dx / 18.0, -dy / 18.0);
   if (g_page.ctx) {
@@ -5446,7 +8151,7 @@ static void page_key(const char *key, int vk, int down, const char *text, int mo
 /* Runs due timers and animation callbacks and any navigation the page asked
  * for.  Returns milliseconds until the next timer (-1: none). */
 static void cdp_navigate_now(const char *url);
-static void cdp_navigate_request(const char *url, const char *post_body);
+static void cdp_navigate_request(const char *url, const char *post_body, int kind, int to);
 
 /* Detached nodes no script can reach any more are freed: luna-ui keeps every
  * element in one array, and a page that rebuilds its lists with innerHTML
@@ -5482,13 +8187,15 @@ static void page_gc(int force)
   }
   double t0 = lb_now_ms();
   g_gc_busy = 1;
+  /* No script of the page may run from here on: it could move elements, or
+   * take hold of one that was counted as free. */
   JSValue phase = JS_NewInt32(g_page.ctx, 0);
-  JS_FreeValue(g_page.ctx, js_hook("__lb_gc", 1, &phase));
+  JS_FreeValue(g_page.ctx, js_hook_alone("__lb_gc", 1, &phase));
   JS_RunGC(JS_GetRuntime(g_page.ctx));
   phase = JS_NewInt32(g_page.ctx, 1);
-  JSValue held = js_hook("__lb_gc", 1, &phase);
+  JSValue held = js_hook_alone("__lb_gc", 1, &phase);
   unsigned char *keep = calloc((size_t)n + 1, 1);
-  int ok = keep && JS_IsArray(g_page.ctx, held);
+  int ok = keep && elem_count == n && JS_IsArray(g_page.ctx, held);
   if (ok) {
     uint32_t len = 0;
     JSValue lv = JS_GetPropertyStr(g_page.ctx, held, "length");
@@ -5516,6 +8223,7 @@ static void page_gc(int force)
      * their subtrees along */
     for (int i = 0; i < n; ++i)
       conn[i] = !conn[i] && elements[i].dom_detached && !keep[i] && !elements[i].luna_internal;
+    for (int i = 1; i < n; ++i) if (elements[i].text_cont) conn[i] = conn[i - 1];   /* one text */
     freed = luna_dom_compact(conn);
   }
   free(keep);
@@ -5538,7 +8246,8 @@ static void page_render(void)
   if (gl_surface(fb_w(), fb_h()) != 0) return;
   luna_resize((float)g_page.w, (float)g_page.h);
   double now = lb_now_ms() / 1000.0;
-  double dt = g_page.last_frame > 0 ? now - g_page.last_frame : 0.0;
+  /* The first frame shows the page as styled, not on its way there. */
+  double dt = g_page.last_frame > 0 ? now - g_page.last_frame : 1.0;
   g_page.last_frame = now;
   luna_update(now, dt);
   g_gl.viewport(0, 0, fb_w(), fb_h());
@@ -5565,6 +8274,7 @@ static void png_sink(void *ctx, void *data, int size) {
   buf_put(ctx, data, (size_t)size);
 }
 
+#define CAST_LOADING_MS 250  /* and four while its scripts are run */
 #define CAST_MS 16          /* ~60 frames a second while things move */
 #define CAST_CARET_MS 500   /* a focused field's caret alone */
 static struct {
@@ -5725,7 +8435,9 @@ static void cdp_navigated(void)
   struct buf b = { 0 };
   buf_puts(&b, "{\"frame\":");
   frame_info(&b);
-  buf_puts(&b, ",\"type\":\"Navigation\"}");
+  buf_puts(&b, ",\"type\":\"Navigation\"");
+  hist_json(&b);
+  buf_puts(&b, "}");
   cdp_emit("Page.frameNavigated", b.p);
   free(b.p);
 }
@@ -5738,7 +8450,9 @@ static char *cdp_evaluate(const char *expr, int by_value, int await_promise)
   if (!ctx) return lb_strdup("{\"result\":{\"type\":\"undefined\"}}");
   g_evaluate_depth++;  /* keep this context alive while evaluation waits */
   js_arm();
-  JSValue v = JS_Eval(ctx, expr, strlen(expr), "<evaluate>", JS_EVAL_TYPE_GLOBAL);
+  char *own = js_async_imports(expr, strlen(expr));
+  JSValue v = JS_Eval(ctx, own ? own : expr, strlen(expr), "<evaluate>", JS_EVAL_TYPE_GLOBAL);
+  free(own);
   int threw = JS_IsException(v);
   if (threw) v = JS_GetException(ctx);
   if (!threw && await_promise && JS_IsObject(v) && (int)JS_PromiseState(ctx, v) >= 0) {
@@ -5800,10 +8514,12 @@ static void cancel_pending_navigation(void)
   }
 }
 
-static void cdp_navigate_request(const char *url, const char *post_body)
+static void cdp_navigate_request(const char *url, const char *post_body, int kind, int to)
 {
   g_loader_seq++;
   cancel_pending_navigation();
+  g_hist.kind = kind;
+  g_hist.to = to;
   cdp_emit("Page.frameStartedLoading", "{}");
   char *abs = url_resolve(page_base(), url);
   if (abs && cast_active() && g_wake[1] >= 0 &&
@@ -5838,7 +8554,26 @@ static void cdp_navigate_request(const char *url, const char *post_body)
 
 static void cdp_navigate_now(const char *url)
 {
-  cdp_navigate_request(url, NULL);
+  cdp_navigate_request(url, NULL, NAV_PUSH, 0);
+}
+
+/* Back at an entry, the page is scrolled to where it was left, as soon as it is
+ * long enough; not if it has been scrolled meanwhile. */
+static int hist_restore_scroll(void)
+{
+  if (!g_hist.restore || g_navigation_pending) return 0;
+  const struct hist_entry *e = &g_hist.e[g_hist.i];
+  float x, y, w, h;
+  luna_document_scroll_state(&x, &y, &w, &h);
+  if (g_page.ready == 2 && !g_hist.restore_until) g_hist.restore_until = lb_now_ms() + 2000;
+  const int late = g_hist.restore_until && lb_now_ms() > g_hist.restore_until;
+  if (e->manual || x > 0 || y > 0) g_hist.restore = 0;
+  else if (h - (float)g_page.h >= e->y || late) {
+    luna_document_scroll(e->x, e->y);
+    g_page.dirty = 1;
+    g_hist.restore = 0;
+  } else layout_now();
+  return g_hist.restore;
 }
 
 static double page_pump(void)
@@ -5848,7 +8583,9 @@ static double page_pump(void)
     char *body = g_page.nav_body;
     g_page.nav_url = NULL;
     g_page.nav_body = NULL;
-    cdp_navigate_request(u, body);
+    const int kind = g_page.nav_kind;
+    g_page.nav_kind = NAV_PUSH;
+    cdp_navigate_request(u, body, kind, g_page.nav_to);
     free(body);
     free(u);
   }
@@ -5857,22 +8594,31 @@ static double page_pump(void)
     struct http_job *j = g_navigation_ready;
     g_navigation_ready = NULL;
     g_navigation_pending = 0;
-    page_commit_response(j->url, &j->r, &j->styles);
+    page_commit_response(j->url, &j->r, &j->styles, &j->scripts, &j->modules);
     http_job_free(j);
     cdp_navigation_committed();
   }
   finish_pending_scripts();
+  if (g_page.ctx) imports_pump();
   if (!g_page.ctx) return more_http ? 0 : -1;
   JSValue a = JS_NewFloat64(g_page.ctx, lb_now_ms());
   g_in_tick++;
-  JSValue r = js_hook("__lb_tick", 1, &a);
+  JS_FreeValue(g_page.ctx, js_hook("__lb_tick", 1, &a));
   g_in_tick--;
-  double next = -1;
-  JS_ToFloat64(g_page.ctx, &next, r);
-  JS_FreeValue(g_page.ctx, r);
   sync_focus_and_value();
   if (!g_in_tick) page_gc(0);
-  return more_http || JS_IsJobPending(g_page.rt) ? 0 : next;
+  double next = -1;
+  JSValue r = js_hook("__lb_next", 0, NULL);
+  JS_ToFloat64(g_page.ctx, &next, r);
+  JS_FreeValue(g_page.ctx, r);
+  if (g_nmedia) {
+    const double due = media_pump();
+    if (due >= 0 && (next < 0 || due < next)) next = due;
+  }
+  if (hist_restore_scroll() && (next < 0 || next > 100)) next = 100;
+  /* a script that just asked for another page is not to wait for the next event */
+  if (g_page.nav_url && !g_page_loading && !g_evaluate_depth) return 0;
+  return more_http || g_parser_run.scripts || JS_IsJobPending(g_page.rt) ? 0 : next;
 }
 
 /* One CDP Network.CookieParam into the jar. */
@@ -5989,6 +8735,7 @@ static void cdp_handle(const char *text)
       g_page.nav_body = NULL;
       free(g_page.nav_url);
       g_page.nav_url = lb_strdup(url);
+      g_page.nav_kind = NAV_PUSH;
     }
   } else if (!strcmp(method, "Target.attachToTarget")) {
     const char *tid = jstr(params, "targetId");
@@ -6020,12 +8767,13 @@ static void cdp_handle(const char *text)
   } else if (!strcmp(method, "Page.reload")) {
     cdp_reply(id, in_session, "{}");
     char *u = lb_strdup(g_page.url ? g_page.url : "about:blank");
-    cdp_navigate_now(u);
+    cdp_navigate_request(u, NULL, NAV_GO, g_hist.i);
     free(u);
   } else if (!strcmp(method, "Page.setDocumentContent")) {
     const char *html = jstr(params, "html");
     cdp_reply(id, in_session, "{}");
     cancel_pending_navigation();
+    g_hist.kind = NAV_REPLACE;
     char *u = lb_strdup(g_page.url ? g_page.url : "about:blank");
     page_load_html(html ? html : "", u);
     free(u);
@@ -6052,11 +8800,13 @@ static void cdp_handle(const char *text)
     g_cast.quality = fmt && !strcmp(fmt, "png") ? 0 : cast_quality(params);
     g_cast.on = 1;
     g_cast.acked = 1;
+    lbm_allow_sound(!g_mute);       /* somebody is watching */
     g_cast.pending_gap = 0;
     g_page.dirty = 1;               /* the first frame right away */
     cdp_reply(id, in_session, "{}");
   } else if (!strcmp(method, "Page.stopScreencast")) {
     g_cast.on = 0;
+    lbm_allow_sound(0);
     cdp_reply(id, in_session, "{}");
   } else if (!strcmp(method, "Page.screencastFrameAck")) {
     g_cast.acked = 1;
@@ -6071,12 +8821,31 @@ static void cdp_handle(const char *text)
     buf_printf(&r, "{\"identifier\":\"%d\"}", g_page.nboot);
     cdp_reply(id, in_session, r.p);
   } else if (!strcmp(method, "Page.getNavigationHistory")) {
-    buf_puts(&r, "{\"currentIndex\":0,\"entries\":[{\"id\":0,\"url\":");
-    buf_json_str(&r, g_page.url ? g_page.url : "about:blank");
-    buf_puts(&r, ",\"userTypedURL\":\"\",\"title\":");
-    buf_json_str(&r, luna_doc_title);
-    buf_puts(&r, ",\"transitionType\":\"typed\"}]}");
+    buf_printf(&r, "{\"currentIndex\":%d,\"entries\":[", g_hist.i);
+    for (int k = 0; k < g_hist.n; ++k) {
+      buf_printf(&r, "%s{\"id\":%d,\"url\":", k ? "," : "", k);
+      buf_json_str(&r, g_hist.e[k].url ? g_hist.e[k].url : "about:blank");
+      buf_puts(&r, ",\"userTypedURL\":\"\",\"title\":");
+      buf_json_str(&r, k == g_hist.i ? luna_doc_title : "");
+      buf_puts(&r, ",\"transitionType\":\"typed\"}");
+    }
+    buf_puts(&r, "]}");
     cdp_reply(id, in_session, r.p);
+  } else if (!strcmp(method, "Page.navigateToHistoryEntry")) {
+    const int to = (int)jnum(params, "entryId", -1);
+    if (to < 0 || to >= g_hist.n) cdp_error(id, in_session, -32602, "No entry with passed id");
+    else {
+      cdp_reply(id, in_session, "{}");
+      if (g_page.ctx && to != g_hist.i && g_hist.e[to].doc == g_hist.e[g_hist.i].doc) {
+        char code[48];
+        int len = snprintf(code, sizeof code, "history.go(%d)", to - g_hist.i);
+        js_eval(code, (size_t)len, "history", 0);
+      } else {
+        char *u = lb_strdup(g_hist.e[to].url ? g_hist.e[to].url : "about:blank");
+        cdp_navigate_request(u, NULL, NAV_GO, to);
+        free(u);
+      }
+    }
   } else if (!strcmp(method, "Runtime.evaluate") || !strcmp(method, "Runtime.callFunctionOn")) {
     const char *expr = jstr(params, "expression");
     const char *decl = jstr(params, "functionDeclaration");
@@ -6323,7 +9092,8 @@ static int cast_pump(void)
   }
   if (!g_cast.pending_gap) return -1;
   double wait = g_cast.pending_gap - (now - g_cast.last_ms);
-  if (g_page.ready && wait > 0) return (int)ceil(wait);
+  if (g_parser_run.scripts && g_cast.last_ms > g_parser_run.stage) wait = CAST_LOADING_MS - (now - g_cast.last_ms);
+  if ((g_page.ready || g_parser_run.scripts) && wait > 0) return (int)ceil(wait);
   size_t len = 0;
   unsigned char *img = page_capture(&len, g_cast.quality);
   if (!img) return -1;
@@ -6379,6 +9149,7 @@ static void usage(void)
         "  --virtual-time-budget=MS  time timers get before --screenshot/--dump-dom\n"
         "  --user-data-dir=DIR       profile (localStorage)\n"
         "  --user-agent=UA\n"
+        "  --mute-audio              play no sound\n"
         "  -v                        log\n", stderr);
 }
 
@@ -6404,6 +9175,56 @@ static char *lb_get_clipboard(void) {
 static char *lb_resolve_href(const char *href) {
   return url_resolve(page_base(), href);
 }
+
+#ifdef __APPLE__
+/* WOFF 2 through CoreText: the system decodes and checks the file, the tables
+ * are put together again as a plain font. */
+static unsigned char *lb_decode_font(const unsigned char *data, size_t size, size_t *out_size)
+{
+  unsigned char *out = NULL;
+  CFDataRef src = CFDataCreate(NULL, data, (CFIndex)size);
+  CTFontDescriptorRef desc = src ? CTFontManagerCreateFontDescriptorFromData(src) : NULL;
+  CTFontRef font = desc ? CTFontCreateWithFontDescriptor(desc, 16.0, NULL) : NULL;
+  CFArrayRef tags = font ? CTFontCopyAvailableTables(font, kCTFontTableOptionNoOptions) : NULL;
+  CFIndex n = tags ? CFArrayGetCount(tags) : 0;
+  if (n > 0 && n <= 64) {
+    CFDataRef table[64];
+    size_t total = 12 + 16 * (size_t)n;
+    int cff = 0;
+    for (CFIndex i = 0; i < n; ++i) {
+      CTFontTableTag tag = (CTFontTableTag)(uintptr_t)CFArrayGetValueAtIndex(tags, i);
+      table[i] = CTFontCopyTable(font, tag, kCTFontTableOptionNoOptions);
+      if (tag == kCTFontTableCFF) cff = 1;
+      if (table[i]) total += ((size_t)CFDataGetLength(table[i]) + 3) & ~(size_t)3;
+    }
+    out = calloc(1, total + 64);
+    size_t at = 12 + 16 * (size_t)n;
+    int k = 0;
+    for (CFIndex i = 0; i < n; ++i) {
+      if (!table[i]) continue;
+      if (out) {
+        uint32_t tag = (uint32_t)(uintptr_t)CFArrayGetValueAtIndex(tags, i);
+        size_t len = (size_t)CFDataGetLength(table[i]);
+        uint32_t f[4] = { htonl(tag), 0, htonl((uint32_t)at), htonl((uint32_t)len) };
+        memcpy(out + 12 + 16 * k++, f, sizeof f);
+        memcpy(out + at, CFDataGetBytePtr(table[i]), len);
+        at += (len + 3) & ~(size_t)3;
+      }
+      CFRelease(table[i]);
+    }
+    if (out) {
+      memcpy(out, cff ? "OTTO" : "\0\1\0\0", 4);
+      out[5] = (unsigned char)k;
+      *out_size = total;
+    }
+  }
+  if (tags) CFRelease(tags);
+  if (font) CFRelease(font);
+  if (desc) CFRelease(desc);
+  if (src) CFRelease(src);
+  return out;
+}
+#endif
 
 static void setup_luna_platform(void)
 {
@@ -6433,9 +9254,12 @@ static int headless_init(void)
   luna_set_mouse_press_hook(hook_press);
   luna_set_mouse_release_hook(hook_release);
   luna_set_web_compat(1);
+  luna_sel_host_pseudo = selector_host_pseudo;
   luna_dom_defer_restyle(1);
-  luna_selector_set_host(host_pseudo);
   luna_set_image_decoder(lb_decode_webp);
+#ifdef __APPLE__
+  luna_set_font_decoder(lb_decode_font);
+#endif
   return 0;
 }
 
@@ -6577,6 +9401,7 @@ struct ui_tab {
   size_t frame_len;
   char **hist;                      /* back/forward list and where we are */
   int nhist, cur, going;            /* going: index a back/forward is loading */
+  int base, low, count;             /* the page process's entry 0 is hist[base]; it has count, from hist[low] on */
   unsigned history_id;
   char history_loader[32];
   int sent_w, sent_h;
@@ -6901,7 +9726,13 @@ static void ui_go(int delta)
   int to = g_ui.t->cur + delta;
   if (g_ui.t->going >= 0 || (g_ui.t->loading && !g_ui.t->committed) ||
       to < 0 || to >= g_ui.t->nhist) return;
-  g_ui.t->history_id = ui_navigate(g_ui.t->hist[to]);
+  if (to >= g_ui.t->low && to - g_ui.t->base >= 0 && to - g_ui.t->base < g_ui.t->count) {
+    char entry[48];
+    snprintf(entry, sizeof entry, "{\"entryId\":%d}", to - g_ui.t->base);
+    ui_send("Page.navigateToHistoryEntry", entry, 1);
+    return;
+  }
+  g_ui.t->history_id = ui_navigate(g_ui.t->hist[to]);       /* left by an earlier process of the tab */
   if (g_ui.t->history_id) g_ui.t->going = to;
 }
 
@@ -6937,38 +9768,37 @@ static void ui_on_reload(LunaElement *e) {
 }
 
 /* A page committed: the address bar, the history, then its title. */
-static void ui_committed(const char *url, const char *loader, int replace)
+static void ui_committed(const char *url, const char *loader, const struct jv *params)
 {
-  int u = ui_el("url");
-  g_ui.t->committed = 1;
+  struct ui_tab *t = g_ui.t;
+  const int index = (int)jnum(params, "historyIndex", 0);
+  int u = ui_el("url"), pos;
+  t->committed = 1;
   if (ui_is_active() && u >= 0 && luna_focused_element() != u)
     luna_set_value(u, ui_display_url(url));
-  if (g_ui.t->going >= 0 && loader && g_ui.t->history_loader[0] &&
-      !strcmp(loader, g_ui.t->history_loader)) {
-    g_ui.t->history_loader[0] = '\0';
-    g_ui.t->cur = g_ui.t->going;
-    g_ui.t->going = -1;
-    char *entry = lb_strdup(url);
-    if (entry) {
-      free(g_ui.t->hist[g_ui.t->cur]);
-      g_ui.t->hist[g_ui.t->cur] = entry;
-    }
-  } else if (replace && g_ui.t->cur < g_ui.t->nhist) {
-    char *entry = lb_strdup(url);
-    if (entry) {
-      free(g_ui.t->hist[g_ui.t->cur]);
-      g_ui.t->hist[g_ui.t->cur] = entry;
-    }
-  } else if (g_ui.t->going < 0 && !(g_ui.t->cur < g_ui.t->nhist && !strcmp(g_ui.t->hist[g_ui.t->cur], url))) {
-    for (int i = g_ui.t->cur + 1; i < g_ui.t->nhist; ++i) free(g_ui.t->hist[i]);
-    g_ui.t->nhist = g_ui.t->nhist ? g_ui.t->cur + 1 : 0;
-    char **h = realloc(g_ui.t->hist, sizeof *h * (size_t)(g_ui.t->nhist + 1));
-    if (h) {
-      g_ui.t->hist = h;
-      h[g_ui.t->nhist] = lb_strdup(url);
-      g_ui.t->cur = g_ui.t->nhist++;
-    }
+  t->count = (int)jnum(params, "historyCount", 1);
+  if (t->going >= 0 && loader && t->history_loader[0] && !strcmp(loader, t->history_loader)) {
+    t->history_loader[0] = '\0';
+    pos = t->low = t->going;
+    t->base = pos - index;
+    t->going = -1;
+  } else {
+    pos = t->base + index;
+    if (pos < 0) pos = 0;
+    if (jbool(params, "historyPushed")) while (t->nhist > pos) free(t->hist[--t->nhist]);
   }
+  while (t->nhist <= pos) {
+    char **h = realloc(t->hist, sizeof *h * (size_t)(t->nhist + 1));
+    if (!h) return;
+    t->hist = h;
+    h[t->nhist++] = lb_strdup(url);
+  }
+  char *entry = lb_strdup(url);
+  if (entry) {
+    free(t->hist[pos]);
+    t->hist[pos] = entry;
+  }
+  t->cur = pos;
   ui_buttons();
 }
 
@@ -7019,10 +9849,10 @@ static void ui_message(const char *text)
   } else if (method && !strcmp(method, "Page.frameNavigated")) {
     const struct jv *frame = jget(params, "frame");
     const char *url = jstr(frame, "url");
-    if (url) ui_committed(url, jstr(frame, "loaderId"), 0);
+    if (url) ui_committed(url, jstr(frame, "loaderId"), params);
   } else if (method && !strcmp(method, "Page.navigatedWithinDocument")) {
     const char *url = jstr(params, "url");
-    if (url) ui_committed(url, NULL, jbool(params, "replace"));
+    if (url) ui_committed(url, NULL, params);
   } else if (method && !strcmp(method, "Lunaria.hover")) {
     ui_show_hover(jstr(params, "url"));
   } else if (method && !strcmp(method, "Lunaria.findResult")) {
@@ -7174,6 +10004,8 @@ static int ui_spawn(void)
 {
   int in[2], out[2];
   const char *exe = self_exe();
+  g_ui.t->base = g_ui.t->low = g_ui.t->cur;       /* it starts at this entry */
+  g_ui.t->count = 0;
   if (pipe(in) != 0) return -1;
   if (pipe(out) != 0) {
     close(in[0]);
@@ -8173,6 +11005,7 @@ int main(int argc, char **argv)
   for (int i = 1; i < argc; ++i) {
     const char *a = argv[i];
     if (!strcmp(a, "--remote-debugging-pipe")) pipe_mode = 1;
+    else if (!strcmp(a, "--mute-audio")) g_mute = 1;
     else if (!strcmp(a, "--screenshot")) shot = "screenshot.png";
     else if (!strncmp(a, "--screenshot=", 13)) shot = a + 13;
     else if (!strcmp(a, "--dump-dom")) dump = 1;

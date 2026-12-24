@@ -1806,6 +1806,12 @@ void luna_os_library_close(void *handle);
 /* Remaining bytes on the current downward-growing native thread stack.
  * SIZE_MAX means the host could not determine its boundary. */
 size_t luna_os_stack_remaining(void);
+/* The address just above that stack, or 0 when it is unknown. */
+uintptr_t luna_os_stack_high(void);
+/* Bytes usable in a block from malloc(). */
+size_t luna_os_heap_size(const void *block);
+/* The writable data of the loaded image that contains `address`. */
+void luna_os_image_data(const void *address, void (*visit)(const void *, size_t, void *), void *context);
 
 /* Fatal-error diagnostics for the host stack.  Capture returns the number
  * of addresses written; print writes them to stderr (symbolized where the
@@ -2051,16 +2057,8 @@ static inline void luna_timer_destroy(struct luna_posix_timers *s)
   memset(s,0,sizeof *s);
 }
 
-/* ---- what the machine has ----------------------------------------------
- *
- * The guest sizes its caches and its texture pools from these, so a wrong
- * answer here is a guest that either thrashes or reserves memory the host
- * does not have.  Both return 0 on success. */
-int luna_os_mem_info(uint64_t *total_bytes, uint64_t *avail_bytes);
 /* Peak host resident memory, in Android/Linux's KiB units. */
 uint64_t luna_os_peak_rss_kb(void);
-int luna_os_disk_info(const char *path, uint64_t *total_bytes,
-                      uint64_t *free_bytes, uint64_t *block_size);
 
 /* Host filesystem counters, copied into the guest's own ABI by the core.
  * A host without inode quotas reports zero for the inode counters. */
@@ -2376,19 +2374,6 @@ static inline int luna_vma_map(struct luna_vma_table *t, uint64_t lo,
     piece[k++].lo = hi;
   }
   return luna_vma_splice(t, first, last - first, piece, k);
-}
-
-/* True when every byte of [lo,hi) is in the table. */
-static inline bool luna_vma_covered(const struct luna_vma_table *t,
-                                    uint64_t lo, uint64_t hi)
-{
-  size_t i = 0;
-  while (i < t->n && t->v[i].hi <= lo) ++i;
-  while (lo < hi) {
-    if (i == t->n || t->v[i].lo > lo) return false;
-    lo = t->v[i++].hi;
-  }
-  return true;
 }
 
 /* Change the protection of the tabled part of [lo,hi). */

@@ -55,31 +55,13 @@ size_t luna_os_stack_remaining(void)
 #include <mach-o/loader.h>
 #include <mach-o/dyld.h>
 #include <mach-o/nlist.h>
+#include <mach-o/getsect.h>
+#include <malloc/malloc.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <dlfcn.h>
 #include <execinfo.h>
-
-int luna_os_setenv(const char *name, const char *value, int overwrite)
-{
-  if (!name || !*name || strchr(name, '=') || !value) {
-    errno = EINVAL;
-    return -1;
-  }
-  return setenv(name, value, overwrite);
-}
-
-static unsigned netif_prefix(const struct sockaddr *mask, size_t len)
-{
-  if (!mask) return 0;
-  const uint8_t *bytes = mask->sa_family == AF_INET
-                         ? (const uint8_t *)&((const struct sockaddr_in *)mask)->sin_addr
-                         : (const uint8_t *)&((const struct sockaddr_in6 *)mask)->sin6_addr;
-  unsigned bits = 0;
-  for (size_t i = 0; i < len; ++i)
-    for (int b = 7; b >= 0 && (bytes[i] >> b & 1); --b) ++bits;
-  return bits;
-}
+#include "lunaria_posix.h"
 
 int luna_os_net_list(struct luna_os_netif *out, int capacity)
 {
@@ -120,50 +102,6 @@ int luna_os_net_list(struct luna_os_netif *out, int capacity)
   return count;
 }
 
-int luna_os_random(void *buffer, size_t length)
-{
-  if (length && !buffer) {
-    errno = EFAULT;
-    return -1;
-  }
-  if (length) arc4random_buf(buffer, length);
-  return 0;
-}
-
-void *luna_os_library_open(const char *path)
-{
-  return dlopen(path, RTLD_LAZY | RTLD_GLOBAL);
-}
-
-void *luna_os_library_open_local(const char *path)
-{
-  return dlopen(path, RTLD_NOW | RTLD_LOCAL);
-}
-const char *luna_os_library_error(void)
-{
-  const char *error = dlerror();
-  return error ? error : "unknown loader error";
-}
-
-void *luna_os_library_symbol(void *handle, const char *name)
-{
-  return dlsym(handle ? handle : RTLD_DEFAULT, name);
-}
-
-void luna_os_library_close(void *handle)
-{
-  if (handle) dlclose(handle);
-}
-
-int luna_os_backtrace(void **frames, int capacity)
-{
-  return frames && capacity > 0 ? backtrace(frames, capacity) : 0;
-}
-
-void luna_os_backtrace_print(void *const *frames, int count)
-{
-  if (frames && count > 0) backtrace_symbols_fd(frames, count, 2);
-}
 #include <sys/mman.h>
 #include <sys/event.h>
 #include <sys/socket.h>
@@ -286,15 +224,6 @@ int luna_file_flock(int fd, int operation)
 
 /* ---- virtual memory ---------------------------------------------------- */
 
-static int luna_prot_to_host(int prot)
-{
-  int p = 0;
-  if (prot & LUNA_PROT_READ)  p |= PROT_READ;
-  if (prot & LUNA_PROT_WRITE) p |= PROT_WRITE;
-  if (prot & LUNA_PROT_EXEC)  p |= PROT_EXEC;
-  return p ? p : PROT_NONE;
-}
-
 void *luna_os_reserve(void *want, size_t len, int exact)
 {
   int flags = MAP_PRIVATE | MAP_ANON;
@@ -309,11 +238,6 @@ void *luna_os_reserve(void *want, size_t len, int exact)
     return NULL;
   }
   return p;
-}
-
-int luna_os_release(void *addr, size_t len)
-{
-  return munmap(addr, len);
 }
 
 void *luna_os_map_anon(void *want, size_t len, int replace, int shared)
@@ -355,11 +279,6 @@ void *luna_os_map_file_flags(void *want, size_t len, int prot, int policy,
   return p;
 }
 
-int luna_os_protect(void *addr, size_t len, int prot)
-{
-  return mprotect(addr, len, luna_prot_to_host(prot));
-}
-
 void *luna_os_map_file(void *want, size_t len, int prot, int fd,
                        uint64_t off, int fixed)
 {
@@ -382,12 +301,6 @@ void *luna_os_remap(void *addr, size_t old_len, size_t new_len, int may_move)
   (void)may_move;
   errno = ENOTSUP;
   return NULL;
-}
-
-size_t luna_os_page_size(void)
-{
-  long v = sysconf(_SC_PAGESIZE);
-  return v > 0 ? (size_t)v : 4096u;
 }
 
 /* Validate mapped host ranges using Mach rather than a shadow mapping table. */
@@ -556,11 +469,6 @@ int luna_os_memory_sync(void *addr, size_t len, int flags)
                (flags & LUNA_MS_INVALIDATE ? MS_INVALIDATE : 0) |
                (flags & LUNA_MS_SYNC ? MS_SYNC : 0);
   return msync(addr, len, native);
-}
-
-int luna_os_memory_lock(void *addr, size_t len, int unlock)
-{
-  return unlock ? munlock(addr, len) : mlock(addr, len);
 }
 
 int luna_os_residency(void *addr, size_t len, unsigned char *vector)
@@ -1169,12 +1077,6 @@ int luna_os_current_cpu(void)
   return -1;   /* macOS does not expose the CPU a thread is on */
 }
 
-int luna_os_sync_all(void)
-{
-  sync();
-  return 0;
-}
-
 int luna_os_cpu_count(void)
 {
   int n = 0;
@@ -1236,19 +1138,26 @@ int luna_os_thread_nice(uint64_t token,int niceness)
   return luna_os_thread_priority(token,luna_nice_java_priority(niceness));
 }
 
-void luna_os_yield(void)
+uintptr_t luna_os_stack_high(void)
 {
-  sched_yield();
+  return (uintptr_t)pthread_get_stackaddr_np(pthread_self());
+}
+
+size_t luna_os_heap_size(const void *block)
+{
+  return malloc_size(block);
+}
+
+void luna_os_image_data(const void *address, void (*visit)(const void *, size_t, void *), void *context)
+{
+  Dl_info info;
+  if (!dladdr(address, &info)) return;
+  unsigned long size = 0;
+  const uint8_t *data = getsegmentdata((const struct mach_header_64 *)info.dli_fbase, "__DATA", &size);
+  if (data) visit(data, size, context);
 }
 
 /* ---- time --------------------------------------------------------------- */
-
-uint64_t luna_os_monotonic_ns(void)
-{
-  struct timespec ts;
-  clock_gettime(CLOCK_MONOTONIC, &ts);
-  return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
-}
 
 bool luna_os_boot_id(char *out, size_t cap)
 {
@@ -1266,18 +1175,12 @@ uint64_t luna_os_boottime_ns(void)
   return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 
+/* Android's uptimeMillis() is CLOCK_MONOTONIC, and an app adds a delay to it to
+ * name the time a message is due. CLOCK_UPTIME_RAW is some seconds apart from
+ * CLOCK_MONOTONIC here, and every such message was late by that much. */
 uint64_t luna_os_uptime_ns(void)
 {
-  struct timespec ts;
-  clock_gettime(CLOCK_UPTIME_RAW, &ts);
-  return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
-}
-
-uint64_t luna_os_realtime_ns(void)
-{
-  struct timespec ts;
-  clock_gettime(CLOCK_REALTIME, &ts);
-  return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+  return luna_os_monotonic_ns();
 }
 
 /* ---- what the machine has ----------------------------------------------- */
@@ -1286,83 +1189,6 @@ uint64_t luna_os_peak_rss_kb(void)
 {
   struct rusage usage;
   return getrusage(RUSAGE_SELF, &usage) == 0 ? (uint64_t)usage.ru_maxrss / 1024 : 0;
-}
-
-int luna_os_mem_info(uint64_t *total_bytes, uint64_t *avail_bytes)
-{
-  uint64_t total = 0;
-  size_t len = sizeof total;
-  vm_statistics64_data_t vm;
-  mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
-  vm_size_t page = 0;
-
-  if (sysctlbyname("hw.memsize", &total, &len, NULL, 0) != 0 || !total)
-    return -1;
-  if (total_bytes) *total_bytes = total;
-  if (!avail_bytes) return 0;
-
-  if (host_page_size(mach_host_self(), &page) != KERN_SUCCESS) page = 4096;
-  if (host_statistics64(mach_host_self(), HOST_VM_INFO64,
-                        (host_info64_t)&vm, &count) != KERN_SUCCESS) {
-    *avail_bytes = total / 2u;
-    return 0;
-  }
-  /* Free plus what the pager can reclaim without pushing anything out —
-   * the same intent as Linux's MemAvailable. */
-  *avail_bytes = ((uint64_t)vm.free_count + (uint64_t)vm.inactive_count +
-                  (uint64_t)vm.purgeable_count) * (uint64_t)page;
-  return 0;
-}
-
-static void luna_fs_copy(luna_os_fs_info *out, const struct statvfs *st)
-{
-  out->f_bsize = st->f_bsize;
-  out->f_frsize = st->f_frsize;
-  out->f_blocks = st->f_blocks;
-  out->f_bfree = st->f_bfree;
-  out->f_bavail = st->f_bavail;
-  out->f_files = st->f_files;
-  out->f_ffree = st->f_ffree;
-  out->f_favail = st->f_favail;
-  out->f_fsid = st->f_fsid;
-  out->f_flag = st->f_flag;
-  out->f_namemax = st->f_namemax;
-}
-
-int luna_os_statfs(const char *path, luna_os_fs_info *out)
-{
-  if (!path || !out) {
-    errno = EINVAL;
-    return -1;
-  }
-  struct statvfs st;
-  if (statvfs(path, &st) != 0) return -1;
-  luna_fs_copy(out, &st);
-  return 0;
-}
-
-int luna_os_fstatfs(int fd, luna_os_fs_info *out)
-{
-  if (!out) {
-    errno = EINVAL;
-    return -1;
-  }
-  struct statvfs st;
-  if (fstatvfs(fd, &st) != 0) return -1;
-  luna_fs_copy(out, &st);
-  return 0;
-}
-
-int luna_os_disk_info(const char *path, uint64_t *total_bytes,
-                      uint64_t *free_bytes, uint64_t *block_size)
-{
-  struct statvfs st;
-  if (!path || statvfs(path, &st) != 0) return -1;
-  uint64_t frag = st.f_frsize ? st.f_frsize : st.f_bsize;
-  if (total_bytes) *total_bytes = (uint64_t)st.f_blocks * frag;
-  if (free_bytes)  *free_bytes  = (uint64_t)st.f_bavail * frag;
-  if (block_size)  *block_size  = st.f_bsize;
-  return 0;
 }
 
 /* ---- the window --------------------------------------------------------- */
@@ -1695,13 +1521,6 @@ void luna_os_audio_close(void)
   g_aq_ring = NULL;
 }
 
-uint32_t luna_os_lrand48(void) {
-  return (uint32_t)lrand48();
-}
-void luna_os_srand48(int32_t seed) {
-  srand48((long)seed);
-}
-
 int luna_os_pipe_open(int fds[2], int nonblocking, int close_on_exec)
 {
   if (pipe(fds)) return -1;
@@ -1733,80 +1552,8 @@ luna_os_locale luna_os_locale_clone(luna_os_locale locale)
   }
   return (luna_os_locale)duplocale((locale_t)locale);
 }
-void luna_os_locale_free(luna_os_locale locale)
-{
-  if (locale) freelocale((locale_t)locale);
-}
-int luna_os_locale_use(luna_os_locale locale)
-{
-  return uselocale(locale ? (locale_t)locale : LC_GLOBAL_LOCALE) ? 0 : -1;
-}
 
-int luna_os_time_break(int64_t seconds, int local, struct tm *result, int64_t *offset)
-{
-  time_t value = (time_t)seconds;
-  if ((int64_t)value != seconds) {
-    errno = EOVERFLOW;
-    return -1;
-  }
-  if (!(local ? localtime_r(&value, result) : gmtime_r(&value, result))) return -1;
-  *offset = (int64_t)result->tm_gmtoff;
-  return 0;
-}
-char *luna_os_strptime(const char *input, const char *format, struct tm *value, long *gmtoff)
-{
-  value->tm_gmtoff = *gmtoff;
-  char *end = strptime(input, format, value);
-  *gmtoff = value->tm_gmtoff;
-  return end;
-}
-
-int luna_os_time_make(struct tm *value, int64_t *seconds, int64_t *offset)
-{
-  int saved = errno;
-  errno = 0;
-  time_t result = mktime(value);
-  if (result == (time_t)-1 && errno) return -1;
-  *seconds = (int64_t)result;
-  *offset = (int64_t)value->tm_gmtoff;
-  errno = saved;
-  return 0;
-}
-
-int luna_os_time_make_utc(struct tm *value, int64_t *seconds)
-{
-  int saved = errno;
-  errno = 0;
-  value->tm_isdst = 0;
-  time_t result = timegm(value);
-  if (result == (time_t)-1 && errno) return -1;
-  *seconds = (int64_t)result;
-  errno = saved;
-  return 0;
-}
-
-
-int luna_os_unsetenv(const char *name) {
-  return unsetenv(name);
-}
-intptr_t luna_os_command_pipe_open(const char *path)
-{
-  if (mkfifo(path, 0600) && errno != EEXIST) return -1;
-  return open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
-}
 ptrdiff_t luna_os_command_pipe_read(intptr_t pipe, void *buffer, size_t capacity)
 {
   return read((int)pipe, buffer, capacity);
-}
-void luna_os_command_pipe_close(intptr_t pipe) {
-  close((int)pipe);
-}
-
-void *luna_os_library_loaded_symbol(const char *module, const char *name)
-{
-  void *handle = dlopen(module, RTLD_LAZY | RTLD_NOLOAD);
-  if (!handle) return NULL;
-  void *symbol = dlsym(handle, name);
-  dlclose(handle);
-  return symbol;
 }

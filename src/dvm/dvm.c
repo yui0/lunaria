@@ -253,11 +253,31 @@ static struct dvm_object *heap_slot(struct dvm *vm, dvm_ref ref)
   return &vm->heap_blocks[i / DVM_HEAP_BLOCK][i % DVM_HEAP_BLOCK];
 }
 
+struct dvm_object *dvm__heap_slot(struct dvm *vm, dvm_ref ref)
+{
+  return ref && ref <= vm->heap_size ? heap_slot(vm, ref) : NULL;
+}
+
+/* A condemned object that is used after all was named by something the
+ * collector does not trace. It stays, and so does everything it refers to. */
+static __attribute__((noinline)) struct dvm_object *heap_revive(struct dvm *vm, dvm_ref ref, struct dvm_object *o)
+{
+  if (o->live != DVM_CONDEMNED) return NULL;
+  o->live = DVM_LIVE;
+  o->unrooted = true;
+  if (dvm__env("LUNARIA_TRACE_GC")) {
+    const struct dvm_method *m = vm->invoke_frame ? vm->invoke_frame->method : NULL;
+    fprintf(stderr, "[gc] revived %s@%u in %s.%s\n", o->cls && o->cls->name ? o->cls->name : "?", ref,
+            m && m->cls ? m->cls->name : "?", m && m->name ? m->name : "?");
+  }
+  return o;
+}
+
 struct dvm_object *dvm__obj(struct dvm *vm, dvm_ref ref)
 {
   if (!ref || ref > vm->heap_size) return NULL;
   struct dvm_object *o = heap_slot(vm, ref);
-  return o->live ? o : NULL;
+  return __builtin_expect(o->live == DVM_LIVE, 1) ? o : heap_revive(vm, ref, o);
 }
 
 /* The same lookup for the interpreter's own use, where it is worth inlining. */
@@ -266,7 +286,7 @@ struct dvm_object *obj_fast(struct dvm *vm, dvm_ref ref)
 {
   if (__builtin_expect(!ref || ref > vm->heap_size, 0)) return NULL;
   struct dvm_object *o = &vm->heap_blocks[(ref - 1u) / DVM_HEAP_BLOCK][(ref - 1u) % DVM_HEAP_BLOCK];
-  return o->live ? o : NULL;
+  return __builtin_expect(o->live == DVM_LIVE, 1) ? o : heap_revive(vm, ref, o);
 }
 
 static dvm_ref heap_alloc(struct dvm *vm)
@@ -290,7 +310,8 @@ static dvm_ref heap_alloc(struct dvm *vm)
     vm->free_head = o->next_free;
     o->pins = 0;
   }
-  o->live = true;
+  o->live = DVM_LIVE;
+  vm->heap_allocated += sizeof *o;
   if (vm->invoke_frame && vm->invoke_frame->method && vm->invoke_frame->method->builtin)
     o->builtin_frame = vm->invoke_frame->serial;
   return r;
@@ -314,13 +335,8 @@ void dvm_unpin(struct dvm *vm, dvm_ref ref)
   if (o && o->pins) --o->pins;
 }
 
-/* No collector.  The VM runs short bursts of app glue code (an activity
- * callback, a lifecycle hook) between returns to native code, and the heap is
- * freed with the VM.  A collector would have to trace the guest's JNI handle
- * table as well, which the stub layer does not model; getting that wrong
- * would free objects the game still holds.  Objects are reclaimed only where
- * the VM can prove it: string temporaries created and dropped inside one
- * builtin. */
+/* Objects go when a builtin drops its own temporary, or when a collection
+ * finds them unreachable (see collect_garbage() in dvm_jni.c). */
 static void object_release(struct dvm_object *o)
 {
   free(o->utf8);
@@ -334,10 +350,28 @@ static void heap_free(struct dvm *vm, dvm_ref ref)
 {
   struct dvm_object *o = dvm__obj(vm, ref);
   if (!o || o->pins || o->managed_retained) return;
+  dvm__heap_free(vm, ref);
+}
+
+/* A freed slot goes to the end of the list, so a number that C code compares
+ * without holding the object does not name another one straight away. */
+void dvm__heap_free(struct dvm *vm, dvm_ref ref)
+{
+  struct dvm_object *o = heap_slot(vm, ref);
   object_release(o);
   memset(o, 0, sizeof *o);
-  o->next_free = vm->free_head;
-  vm->free_head = ref;
+  if (vm->free_head) heap_slot(vm, vm->free_tail)->next_free = ref;
+  else vm->free_head = ref;
+  vm->free_tail = ref;
+}
+
+/* About how much memory an object holds: what starts a collection. */
+size_t dvm__object_bytes(const struct dvm_object *o)
+{
+  size_t bytes = sizeof *o + o->utf8_len + dvm_runtime_payload_bytes(o);
+  if (o->kind == DVM_OBJ_ARRAY) bytes += (size_t)o->length * (size_t)dvm__elem_width(o->elem_kind);
+  else if (o->slots && o->cls) bytes += (size_t)o->cls->islots * sizeof *o->slots;
+  return bytes;
 }
 
 void dvm__discard_temporary(struct dvm *vm,dvm_ref ref)
@@ -441,6 +475,7 @@ dvm_ref dvm_new_array(struct dvm *vm, char elem, const char *elem_desc, uint32_t
   o->elem_kind = elem;
   size_t bytes = (size_t)length * width;
   o->data = calloc(bytes ? bytes : 1, 1);
+  vm->heap_allocated += bytes;
   if (!o->data) {
     heap_free(vm, r);
     dvm__throw(vm,"java/lang/OutOfMemoryError","array data");
@@ -860,16 +895,6 @@ const char *dvm_class_super_name(const struct dvm_class *c)
 {
   return (c && c->super) ? c->super->name : NULL;
 }
-const char *dvm_method_name(const struct dvm_method *m) {
-  return m ? m->name : "?";
-}
-const char *dvm_method_sig(const struct dvm_method *m) {
-  return m ? m->sig : "?";
-}
-bool dvm_method_is_static(const struct dvm_method *m)
-{
-  return m && (m->access & DEX_ACC_STATIC);
-}
 
 /* --- loading ------------------------------------------------------------ */
 
@@ -1057,10 +1082,8 @@ static uint32_t mcache_hash(const char *name, const char *sig)
 static bool mcache_key_eq(const struct dvm_mcache_slot *s, uint32_t h,
                           const char *name, const char *sig)
 {
-  if (s->hash != h) return false;
-  if (strcmp(s->name, name)) return false;
-  if ((sig == NULL) != (s->sig == NULL)) return false;
-  return sig == NULL || !strcmp(s->sig, sig);
+  return s->hash == h && s->any_sig == !sig && !strcmp(s->m->name, name) &&
+         (!sig || !strcmp(s->m->sig, sig));
 }
 
 static struct dvm_method *mcache_get(const struct dvm_class *c, uint32_t h,
@@ -1085,25 +1108,22 @@ static void mcache_insert(struct dvm_mcache_slot *tab, uint32_t cap,
   tab[i] = *e;
 }
 
-/* The key is stored as the strings the *found method* owns, never as the
- * caller's.  A call site resolves its signature into a scratch buffer on the
- * interpreter's C stack, and remembering that pointer would leave the table
- * comparing against a stack frame that has since been reused.  The method's
- * own name and signature are allocated with the class, compare equal to the
- * query by construction, and live exactly as long as the entry does.  A
- * lookup with no signature (the wildcard) is stored as one. */
-static void mcache_put(struct dvm_class *c, uint32_t h, const char *name,
-                       const char *sig, struct dvm_method *m)
+/* The key is the found method's own name and signature, never the caller's
+ * strings: a call site resolves its signature into a scratch buffer on the
+ * interpreter's C stack.  The method's are allocated with the class and compare
+ * equal to the query by construction.  A lookup with no signature (the
+ * wildcard) is marked as one.  Most classes are asked for a few methods only,
+ * so the table starts small. */
+static void mcache_put(struct dvm_class *c, uint32_t h, const char *sig,
+                       struct dvm_method *m)
 {
   /* Equal by content to the query — class_own_method() matched them with
    * strcmp — so the hash computed from the query still describes the key.
    * The one exception is a method declared with no signature at all, which
    * matches any query: there is nothing to key that on, so it is not cached. */
   if (!m->name || (sig && !m->sig)) return;
-  name = m->name;
-  sig  = sig ? m->sig : NULL;
   if (c->mcache_len + 1u > c->mcache_cap - c->mcache_cap / 4u) {
-    const uint32_t cap = c->mcache_cap ? c->mcache_cap * 2u : 16u;
+    const uint32_t cap = c->mcache_cap ? c->mcache_cap * 2u : 4u;
     struct dvm_mcache_slot *tab = calloc(cap, sizeof *tab);
     if (!tab) return;                          /* a cache, not a ledger */
     for (uint32_t i = 0; i < c->mcache_cap; ++i)
@@ -1112,7 +1132,7 @@ static void mcache_put(struct dvm_class *c, uint32_t h, const char *name,
     c->mcache = tab;
     c->mcache_cap = cap;
   }
-  struct dvm_mcache_slot e = { h, name, sig, m };
+  struct dvm_mcache_slot e = { h, !sig, m };
   mcache_insert(c->mcache, c->mcache_cap, &e);
   ++c->mcache_len;
 }
@@ -1145,7 +1165,7 @@ struct dvm_method *(dvm_find_method)(struct dvm *vm, struct dvm_class *cls,
 
   struct dvm_method *m = class_own_method(cls, name, sig);
   if (m) {
-    mcache_put(cls, h, name, sig, m);
+    mcache_put(cls, h, sig, m);
     return m;
   }
 
@@ -1160,7 +1180,7 @@ struct dvm_method *(dvm_find_method)(struct dvm *vm, struct dvm_class *cls,
   for (struct dvm_class *c = cls->super; c; c = c->super) {
     m = class_own_method(c, name, sig);
     if (m) {
-      mcache_put(cls, h, name, sig, m);
+      mcache_put(cls, h, sig, m);
       return m;
     }
   }
@@ -1171,7 +1191,7 @@ struct dvm_method *(dvm_find_method)(struct dvm *vm, struct dvm_class *cls,
       if (!c->ifaces[i]) continue;
       struct dvm_method *m = dvm_find_method(vm, c->ifaces[i], name, sig);
       if (m && (m->has_code || m->builtin)) {
-        mcache_put(cls, h, name, sig, m);
+        mcache_put(cls, h, sig, m);
         return m;
       }
       if (m && !declaration) declaration = m;
@@ -1181,7 +1201,7 @@ struct dvm_method *(dvm_find_method)(struct dvm *vm, struct dvm_class *cls,
    * whether the receiver implements it; generated proxies dispatch it to
    * InvocationHandler. Prefer a concrete default above when one exists. */
   if (declaration) {
-    mcache_put(cls, h, name, sig, declaration);
+    mcache_put(cls, h, sig, declaration);
     return declaration;
   }
   return NULL;
@@ -1239,8 +1259,7 @@ struct field_hit {
  * strings (the caller's may live on a stack that is reused).  Callers probe
  * "I" and then "Z" for the same name, so every boolean read paid for a full
  * walk of the class chain that could only fail.  The copies are bulky and the
- * misses few, so they have a small table of their own: every Java thread owns
- * one of these caches. */
+ * misses few, so they have a small table of their own. */
 struct field_miss {
   struct dvm_class *cls;
   bool statics;
@@ -1283,12 +1302,12 @@ static _Atomic uint64_t field_cache_generation = 1;
 static struct dvm_field *class_find_field(struct dvm *vm, struct dvm_class *cls,
     const char *name, const char *type, bool statics)
 {
-  static _Thread_local struct {
+  static struct {
     struct field_hit hit[2048];
     struct field_miss miss[256];
   } cache;
-  static _Thread_local uint64_t generation;
-  DVM_TLS_CACHE_SYNC(vm, cache, generation);
+  static uint64_t generation;
+  DVM_CACHE_SYNC(vm, cache, generation);
   const uintptr_t key = (((uintptr_t)cls >> 4) * 2654435761u ^ ((uintptr_t)name >> 3) ^
                          ((uintptr_t)type >> 2) * 40503u ^ (statics ? 1u : 0u)) * 2246822519u >> 7;
   struct field_hit *hit = &cache.hit[key & 2047u];
@@ -1680,13 +1699,13 @@ static void ic_remember(struct dvm_field_ic *ic, const struct dvm_class *lookup,
 static struct dvm_field *class_find_field_literal(struct dvm *vm, struct dvm_class *cls,
     const char *name, const char *type)
 {
-  static _Thread_local struct {
+  static struct {
     const struct dvm_class *cls;
     const char *name, *type;
     struct dvm_field *field;
   } cache[1024];
-  static _Thread_local uint64_t generation;
-  DVM_TLS_CACHE_SYNC(vm, cache, generation);
+  static uint64_t generation;
+  DVM_CACHE_SYNC(vm, cache, generation);
   const size_t at = (((uintptr_t)cls >> 4) * 2654435761u ^ ((uintptr_t)name >> 3) * 40503u ^ ((uintptr_t)type >> 2)) & 1023u;
   if (cache[at].cls == cls && cache[at].name == name && cache[at].type == type)
     return cache[at].field;
@@ -2018,7 +2037,7 @@ static bool class_assignable_slow(struct dvm *vm, struct dvm_class *from,
 /* instanceof / check-cast / the host's ui_is_a() ask the same (class, class)
  * question over and over, and answering it walks the superclass chain and every
  * interface comparing descriptors with strcmp.  Remember the "yes" answers, per
- * thread and per VM generation: a class's hierarchy does not change once it is
+ * VM generation: a class's hierarchy does not change once it is
  * built, and a "no" is not kept because a class can still gain its superclass
  * link after registration. */
 static bool class_assignable(struct dvm *vm, struct dvm_class *from,
@@ -2026,11 +2045,11 @@ static bool class_assignable(struct dvm *vm, struct dvm_class *from,
 {
   if (!from || !to) return true;   /* unknown: do not block the app */
   if (from == to) return true;
-  static _Thread_local struct {
+  static struct {
     const struct dvm_class *from, *to;
   } cache[1024];
-  static _Thread_local uint64_t generation;
-  DVM_TLS_CACHE_SYNC(vm, cache, generation);
+  static uint64_t generation;
+  DVM_CACHE_SYNC(vm, cache, generation);
   const size_t slot = ((((uintptr_t)from >> 4) * 2654435761u) ^ ((uintptr_t)to >> 4)) & 1023u;
   if (cache[slot].from == from && cache[slot].to == to) return true;
   if (!class_assignable_slow(vm, from, to)) return false;
@@ -2368,10 +2387,8 @@ static struct dvm_field *resolve_field_slow(struct dvm *vm, struct dvm_dex *dd,
       /* Remember the miss too: a field the class does not have is probed
        * on every execution of the instruction, and each probe was a class
        * lookup plus string compares up the whole super chain. */
-      if (!dd->field_miss)
-        dd->field_miss = calloc(dd->file.field_ids_size + 1u, sizeof *dd->field_miss);
-      if (dd->field_miss) {
-        struct dvm_field *miss = &dd->field_miss[idx];
+      struct dvm_field *miss = calloc(1, sizeof *miss);
+      if (miss) {
         miss->name = *out_name;
         miss->type = *out_type;
         miss->cls = cls;
@@ -2429,7 +2446,7 @@ static dvm_ref const_string(struct dvm *vm, struct dvm_dex *dd, uint32_t idx)
   return r;
 }
 
-static dvm_ref class_object(struct dvm *vm, struct dvm_class *cls)
+dvm_ref dvm_class_object(struct dvm *vm, struct dvm_class *cls)
 {
   if (!cls) return 0;
   if (cls->class_object) return cls->class_object;
@@ -2442,11 +2459,6 @@ static dvm_ref class_object(struct dvm *vm, struct dvm_class *cls)
   }
   cls->class_object = r;
   return r;
-}
-
-dvm_ref dvm_class_object(struct dvm *vm, struct dvm_class *cls)
-{
-  return class_object(vm, cls);
 }
 
 /* Array element access shared by aget/aput. */
@@ -3023,7 +3035,7 @@ L_1c: { /* const-class */
                      t && t->name ? t->name : "?");
           goto exception;
         }
-        r[AA(u0)] = class_object(vm, t);
+        r[AA(u0)] = dvm_class_object(vm, t);
         fr->pc = pc + 2;
         DISPATCH();
       }
@@ -4711,7 +4723,7 @@ static bool annotation_value_to_dvm(struct dvm *vm, struct dex_file *dex,
   }
   case DEX_VALUE_TYPE: {
     const char *desc = dex_type(dex, (uint32_t)value->bits);
-    out->l = desc ? class_object(vm, dvm__class_by_desc(vm, desc)) : 0;
+    out->l = desc ? dvm_class_object(vm, dvm__class_by_desc(vm, desc)) : 0;
     return desc != NULL;
   }
   case DEX_VALUE_ENUM: {
@@ -5203,7 +5215,7 @@ static bool invoke_body(struct dvm *vm, struct dvm_method *m, dvm_ref self,
   const bool synchronized = (m->access & DEX_ACC_SYNCHRONIZED) != 0;
   dvm_ref monitor = 0;
   if (synchronized) {
-    monitor = is_static ? class_object(vm, m->cls) : self;
+    monitor = is_static ? dvm_class_object(vm, m->cls) : self;
     if (!dvm__monitor_enter(vm, monitor)) return false;
   }
 
@@ -6001,6 +6013,82 @@ static __thread unsigned  t_gil_id;
 static __thread const char *t_gil_what = "?";
 static _Atomic unsigned   g_gil_next_id;
 
+/* What a collection has to know about a thread that has been inside the VM.
+ * Builtins keep references in C locals, so the stack is searched for them. */
+struct gil_thread {
+  struct gil_thread *next, *previous;
+  uintptr_t top, base;      /* the stack in use when the lock was last given up */
+  const struct dvm_tstate *state;
+  size_t nsaved;
+  uint8_t saved[1024];      /* the frame that holds the caller's registers */
+};
+static struct gil_thread *g_gil_threads;
+static pthread_mutex_t g_gil_threads_m = PTHREAD_MUTEX_INITIALIZER;
+static pthread_key_t g_gil_thread_key;
+static pthread_once_t g_gil_thread_once = PTHREAD_ONCE_INIT;
+static _Thread_local struct gil_thread *t_gil_thread;
+
+static void gil_thread_exit(void *data)
+{
+  struct gil_thread *t = data;
+  pthread_mutex_lock(&g_gil_threads_m);
+  if (t->next) t->next->previous = t->previous;
+  if (t->previous) t->previous->next = t->next;
+  else g_gil_threads = t->next;
+  pthread_mutex_unlock(&g_gil_threads_m);
+  t_gil_thread = NULL;
+  free(t);
+}
+
+static void gil_thread_key(void)
+{
+  if (pthread_key_create(&g_gil_thread_key, gil_thread_exit)) abort();
+}
+
+static struct gil_thread *gil_thread_new(void)
+{
+  pthread_once(&g_gil_thread_once, gil_thread_key);
+  struct gil_thread *t = calloc(1, sizeof *t);
+  if (!t || pthread_setspecific(g_gil_thread_key, t)) abort();
+  t->base = luna_os_stack_high();
+  t->state = &g_tstate;
+  pthread_mutex_lock(&g_gil_threads_m);
+  t->next = g_gil_threads;
+  if (t->next) t->next->previous = t;
+  g_gil_threads = t;
+  pthread_mutex_unlock(&g_gil_threads_m);
+  return t_gil_thread = t;
+}
+
+/* `frame` belongs to the caller, which has spilled its registers around it. */
+static __attribute__((noinline, no_sanitize("address"))) void gil_thread_mark(uintptr_t frame)
+{
+  struct gil_thread *t = t_gil_thread ? t_gil_thread : gil_thread_new();
+  const uintptr_t top = (uintptr_t)__builtin_frame_address(0) & ~(uintptr_t)7;
+  if (!t->base) return;
+  t->top = top;
+  size_t n = (size_t)(frame - top) + 192;
+  if (n > t->base - top) n = t->base - top;
+  if (n > sizeof t->saved) n = sizeof t->saved;
+  for (size_t i = 0; i < n / 8; ++i) ((uint64_t *)(void *)t->saved)[i] = ((const volatile uint64_t *)top)[i];
+  t->nsaved = n & ~(size_t)7;
+}
+
+/* Callee-saved registers may hold the callers' references. */
+#define GIL_THREAD_MARK() do { __builtin_unwind_init(); gil_thread_mark((uintptr_t)__builtin_frame_address(0)); } while (0)
+
+void dvm__visit_thread_stacks(void (*visit)(const void *, size_t, void *), void *context)
+{
+  GIL_THREAD_MARK();
+  pthread_mutex_lock(&g_gil_threads_m);
+  for (const struct gil_thread *t = g_gil_threads; t; t = t->next) {
+    if (t->top) visit((const void *)t->top, t->base - t->top, context);
+    visit(t->saved, t->nsaved, context);
+    visit(t->state, sizeof *t->state, context);
+  }
+  pthread_mutex_unlock(&g_gil_threads_m);
+}
+
 static unsigned gil_self_id(void)
 {
   if (!t_gil_id)
@@ -6580,6 +6668,7 @@ void dvm_gil_release(struct dvm *vm)
    * a VM no other thread can be touching. */
   dvm__tstate_save(vm, &g_tstate);
   g_tstate_valid = true;
+  GIL_THREAD_MARK();
   {
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
@@ -6702,6 +6791,7 @@ bool dvm_call(struct dvm *vm, struct dvm_method *m, dvm_ref self,
     vm->call_steps = 0;
     vm->parked = false;
   }
+  if (vm->heap_allocated >= vm->heap_limit && vm->hooks.collect) vm->hooks.collect(vm);
   bool ok = invoke(vm, m, self, slots, n, out);
   if (!ok && vm->exception && !vm->quiet_uncaught) {
     char buf[512];
@@ -6917,6 +7007,11 @@ struct dvm *dvm_create(const struct dvm_hooks *hooks)
   /* No budget: a call on the main thread runs until it returns, as it does
    * on a device.  dvm_set_step_limit() sets one for diagnosis. */
   vm->step_limit = 0;
+  /* The least to allocate between two collections. LUNARIA_DVM_GC=<MB> collects
+   * more often, to bring out a reference the collector misses; 0 never does. */
+  const char *step = getenv("LUNARIA_DVM_GC");
+  vm->heap_step = (step && *step ? strtoull(step, NULL, 10) : 48) << 20;
+  vm->heap_limit = vm->heap_step ? vm->heap_step : UINT64_MAX;
 
   const char *t = dvm__env("LUNARIA_DVM_TRACE");
   if (t) vm->trace = atoi(t);
@@ -6953,10 +7048,14 @@ static void dex_destroy(struct dvm_dex *dd)
     for (uint32_t j = 0; j < dd->file.proto_ids_size; ++j)
       free(dd->proto_cache[j]);
   free(dd->proto_cache);
+  if (dd->field_cache)
+    for (uint32_t j = 0; j < dd->file.field_ids_size; ++j)
+      if (dd->field_cache[j] && dd->field_cache[j]->slot == DVM_FIELD_MISSING)
+        free(dd->field_cache[j]);
   free(dd->field_cache);
-  free(dd->field_miss);
   free(dd->string_cache);
   dex_close(&dd->file);
+  luna_view_release(&dd->view);
   free(dd);
 }
 
@@ -6994,6 +7093,11 @@ void dvm_destroy(struct dvm *vm)
   for (uint32_t b = 0; b < vm->heap_nblocks; ++b) free(vm->heap_blocks[b]);
   free(vm->heap_blocks);
 
+  /* The caches point into the classes: they go first. */
+  for (int i = 0; i < vm->ndexes; ++i)
+    dex_destroy(vm->dexes[i]);
+  free(vm->dexes);
+
   for (int i = 0; i < vm->nclasses; ++i) {
     struct dvm_class *c = vm->classes[i];
     for (int k = 0; k < c->nmethods; ++k)
@@ -7010,9 +7114,6 @@ void dvm_destroy(struct dvm *vm)
   }
   free(vm->classes);
 
-  for (int i = 0; i < vm->ndexes; ++i)
-    dex_destroy(vm->dexes[i]);
-  free(vm->dexes);
 
   /* intern keys alias their pinned String objects' utf8 storage. */
   free(vm->interns);
@@ -7037,10 +7138,25 @@ unsigned dvm_jni_dex_epoch(void)
   return atomic_load_explicit(&g_dex_epoch, memory_order_relaxed);
 }
 
-/* Consume the opened file on both success and failure. Only publish a DEX
- * once all its resolution tables are usable. */
-static bool dex_publish(struct dvm *vm, struct dex_file file)
+/* Parse and publish one DEX, once all its resolution tables are usable.
+ * Consumes the view on both success and failure. */
+static struct dvm_dex *dex_publish(struct dvm *vm, struct luna_view view, const char *name)
 {
+  struct dvm_dex *dd = vm ? calloc(1, sizeof *dd) : NULL;
+  if (!dd) {
+    luna_view_release(&view);
+    return NULL;
+  }
+  dd->view = view;
+  struct dex_file *file = &dd->file;
+  if (!dex_open_memory(file, view.data, view.size, name)) goto fail;
+  dd->type_cache = calloc((size_t)file->type_ids_size + 1, sizeof *dd->type_cache);
+  dd->method_cache = calloc((size_t)file->method_ids_size + 1, sizeof *dd->method_cache);
+  dd->proto_cache = calloc((size_t)file->proto_ids_size + 1, sizeof *dd->proto_cache);
+  dd->field_cache = calloc((size_t)file->field_ids_size + 1, sizeof *dd->field_cache);
+  dd->string_cache = calloc((size_t)file->string_ids_size + 1, sizeof *dd->string_cache);
+  if (!dd->type_cache || !dd->method_cache || !dd->proto_cache ||
+      !dd->field_cache || !dd->string_cache) goto fail;
   if (vm->ndexes == vm->dexes_cap) {
     if (vm->dexes_cap > INT_MAX / 2) goto fail;
     int cap = vm->dexes_cap ? vm->dexes_cap * 2 : 8;
@@ -7050,56 +7166,48 @@ static bool dex_publish(struct dvm *vm, struct dex_file file)
     vm->dexes = n;
     vm->dexes_cap = cap;
   }
-  struct dvm_dex *dd = calloc(1, sizeof *dd);
-  if (!dd) goto fail;
-  dd->file = file;
-  dd->type_cache = calloc((size_t)file.type_ids_size + 1, sizeof *dd->type_cache);
-  dd->method_cache = calloc((size_t)file.method_ids_size + 1, sizeof *dd->method_cache);
-  dd->proto_cache = calloc((size_t)file.proto_ids_size + 1, sizeof *dd->proto_cache);
-  dd->field_cache = calloc((size_t)file.field_ids_size + 1, sizeof *dd->field_cache);
-  dd->string_cache = calloc((size_t)file.string_ids_size + 1, sizeof *dd->string_cache);
-  if (!dd->type_cache || !dd->method_cache || !dd->proto_cache ||
-      !dd->field_cache || !dd->string_cache) {
-    dex_destroy(dd);
-    return false;
-  }
   vm->dexes[vm->ndexes++] = dd;
   atomic_fetch_add_explicit(&g_dex_epoch, 1, memory_order_relaxed);
-  return true;
+  fprintf(stderr, "[dvm] loaded %s (%zu bytes): %u classes, %u methods\n",
+          name, view.size, file->class_defs_size, file->method_ids_size);
+  return dd;
 
 fail:
-  dex_close(&file);
-  return false;
+  dex_destroy(dd);
+  return NULL;
+}
+
+static uint8_t *dex_read_file(const char *path, size_t *size)
+{
+  FILE *f = luna_file_fopen(path, "rb");
+  if (!f) return NULL;
+  uint8_t *data = NULL;
+  long length = fseek(f, 0, SEEK_END) == 0 ? ftell(f) : 0;
+  if (length > 0 && fseek(f, 0, SEEK_SET) == 0 && (data = malloc((size_t)length)) &&
+      fread(data, 1, (size_t)length, f) != (size_t)length) {
+    free(data);
+    data = NULL;
+  }
+  fclose(f);
+  *size = (size_t)length;
+  return data;
 }
 
 bool dvm_add_dex(struct dvm *vm, const char *path)
 {
-  struct dex_file file;
-  if (!vm || !path || !dex_open(&file, path) || !dex_publish(vm, file)) return false;
-  fprintf(stderr, "[dvm] loaded %s: %u classes, %u methods\n",
-          path, file.class_defs_size, file.method_ids_size);
-  luna_boot_dex_loaded(path, file.class_defs_size, file.method_ids_size, file.len);
+  /* An app may rewrite a file it loads, so keep a copy. */
+  size_t size = 0;
+  uint8_t *data = vm && path ? dex_read_file(path, &size) : NULL;
+  if (!data) return false;
+  const struct dvm_dex *dd = dex_publish(vm, (struct luna_view) {
+    .data = data, .size = size, .base = data
+  }, path);
+  if (!dd) return false;
+  luna_boot_dex_loaded(path, dd->file.class_defs_size, dd->file.method_ids_size, size);
   (void)arm_exec_boot_present();
   return true;
 }
 
-/* `owned` is the malloc'd buffer behind `data`, consumed on success and
- * failure, or NULL when `data` is mapped for the life of the process. */
-static bool dex_add(struct dvm *vm, const uint8_t *data, uint8_t *owned, size_t len, const char *name)
-{
-  struct dex_file file;
-  if (!vm || !dex_open_memory(&file, data, len, name)) {
-    free(owned);
-    return false;
-  }
-  file.owned = owned;
-  if (!dex_publish(vm, file)) return false;
-  fprintf(stderr, "[dvm] loaded %s (%zu bytes): %u classes, %u methods\n",
-          name, len, file.class_defs_size, file.method_ids_size);
-  return true;
-}
-
-/* Guest ByteBuffers may be reused as soon as the class loader returns. */
 bool dvm_add_dex_memory(struct dvm *vm, const void *data, size_t len, const char *name)
 {
   if (!vm || !data || len < 112u) return false;
@@ -7108,39 +7216,35 @@ bool dvm_add_dex_memory(struct dvm *vm, const void *data, size_t len, const char
     fprintf(stderr, "[dvm] %s: not a dex (magic %.4s)\n", name, (const char *)data);
     return false;
   }
+  /* Guest ByteBuffers may be reused as soon as the class loader returns. */
   uint8_t *copy = malloc(len);
   if (!copy) return false;
   memcpy(copy, data, len);
-  return dex_add(vm, copy, copy, len, name);
+  return dex_publish(vm, (struct luna_view) {
+    .data = copy, .size = len, .base = copy
+  }, name) != NULL;
 }
 
 /* Preserve the Android archive origin of every DEX. Flattening split DEXes
  * into one directory loses both collision handling and ClassLoader metadata. */
-int dvm_add_apk_archive(struct dvm *vm, const char *host_path, const char *guest_path)
+int dvm_add_apk_archive(struct dvm *vm, const char *host_path, const char *guest_path,
+                        bool installed)
 {
   int loaded = 0;
   for (unsigned i = 1; i <= 64; ++i) {
-    char entry[48];
+    char entry[48], origin[PATH_MAX];
     if (i == 1) snprintf(entry, sizeof entry, "classes.dex");
     else snprintf(entry, sizeof entry, "classes%u.dex", i);
-    size_t size = 0;
-    unsigned char *owned = NULL;
-    const unsigned char *data = arm_exec_apk_map(host_path, entry, &size);
-    if (!data) data = owned = arm_exec_zip_read(host_path, entry, &size);
-    if (!data) {
+    struct luna_view view;
+    if (!arm_exec_zip_view(host_path, entry, installed, &view)) {
       if (i == 1) continue;
       break;
     }
-    size_t length = strlen(guest_path) + strlen(entry) + 2;
-    char *origin = malloc(length);
-    if (!origin) {
-      free(owned);
+    if (snprintf(origin, sizeof origin, "%s!%s", guest_path, entry) >= (int)sizeof origin) {
+      luna_view_release(&view);
       return -1;
     }
-    snprintf(origin, length, "%s!%s", guest_path, entry);
-    bool ok = dex_add(vm, data, owned, size, origin);
-    free(origin);
-    if (!ok) return -1;
+    if (!dex_publish(vm, view, origin)) return -1;
     ++loaded;
   }
   return loaded;
@@ -7188,9 +7292,6 @@ int dvm_add_apk_dir(struct dvm *vm, const char *dir)
   return loaded;
 }
 
-void dvm_set_trace(struct dvm *vm, int level) {
-  if (vm) vm->trace = level;
-}
 uint64_t dvm_instructions(const struct dvm *vm) {
   return vm ? vm->steps : 0;
 }

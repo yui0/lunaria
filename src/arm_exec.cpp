@@ -667,12 +667,6 @@ static void guest_pipe_forget(int fd) {
   }
 }
 
-extern "C" int arm_exec_guest_pipe_pair(int read_fd, int write_fd) {
-  std::lock_guard<std::mutex> lock(g_guest_pipe_mutex);
-  auto it = g_guest_pipe_write_by_read.find(read_fd);
-  return it != g_guest_pipe_write_by_read.end() && it->second == write_fd;
-}
-
 static int host_pipe2(int fds[2], bool nonblocking, bool close_on_exec) {
   int rc = luna_os_pipe_open(fds, nonblocking, close_on_exec);
   if (rc == 0) guest_pipe_track(fds);
@@ -5384,7 +5378,6 @@ static void arm_heap_thread_exit(ArmExecCtx &ctx, uint32_t tid) {
   lh_tc_drop(hold.h);
   hold.h->tid = saved;
 }
-
 /* The small-mmap fallback arena comes down from the top of the heap window;
  * it may not pass what malloc has bumped to (src/arm.h). */
 uint32_t arm_heap_take_top(uint32_t len, uint32_t align_mask) {
@@ -6652,11 +6645,11 @@ static const char *guest_signal_name(int sig)
   }
 }
 /* sigaction flags, as <signal.h> numbers them on AArch64 Linux. */
-static constexpr uint64_t GUEST_SA_NOCLDSTOP = 0x00000001u;
 static constexpr uint64_t GUEST_SA_ONSTACK   = 0x08000000u;
 static constexpr uint64_t GUEST_SA_RESTART   = 0x10000000u;
 static constexpr uint64_t GUEST_SA_NODEFER   = 0x40000000u;
 static constexpr uint64_t GUEST_SA_RESETHAND = 0x80000000u;
+
 
 static void signal_handlers_exec_reset(uint32_t pid)
 {
@@ -6859,6 +6852,14 @@ static const char *synthetic_proc_name(const char *host, char *out, size_t cap)
   snprintf(out, cap, "%s", it->second.c_str());
   return out;
 }
+/* A large per-thread buffer that few threads need. A plain thread_local would
+ * be part of every thread's TLS block; this one is made by its first user. */
+template <typename T> static T &thread_lazy() {
+  static thread_local std::unique_ptr<T> value;
+  if (!value) value.reset(new T());
+  return *value;
+}
+
 static const char *map_guest_path(const char *path, char *buf, size_t bufsz);
 static const std::string &guest_env_initial_block(void);
 static uint64_t guest_auxv_value(ArmExecCtx &ctx, uint64_t type, bool *present_out);
@@ -9912,6 +9913,11 @@ static void guest_vm_pages(unsigned long long *vsize_pages,
   }
   *vsize_pages = cached_v.load(std::memory_order_relaxed);
   *rss_pages = cached_r.load(std::memory_order_relaxed);
+}
+
+extern "C" void arm_exec_guest_vm_pages(unsigned long long *size, unsigned long long *resident)
+{
+  guest_vm_pages(size, resident);
 }
 
 static const char *synth_guest_statm(void)
@@ -13884,6 +13890,10 @@ static void guest_raise_signal(ArmExecCtx &ctx, uint32_t tid, int sig) {
     thread_mark_ready(target->id);
 }
 // true when guest thread is blocked — CallSVC yields the slice
+/* Set by an SVC to end the slice of the thread that fired it, and consumed by
+ * that thread's own JIT.  Per host thread: with a parallel engine pool the
+ * request belongs to one engine, not to all of them. */
+
 /* An SVC handler that parked the thread and wants the call made again when it
  * wakes, rather than a result written back.  The A64 entry point rewinds the
  * PC onto the svc instruction; x0-x7 were never touched, so the re-issued call
@@ -19098,13 +19108,31 @@ static bool picture_rect(double *x, double *y, double *w, double *h) {
   return true;
 }
 
+static std::atomic<bool> g_fullscreen{false};
+/* Whether the display is shown inside a larger full screen, and its size. */
+extern "C" bool arm_exec_display_inset(int win_w, int win_h, int *w, int *h) {
+  const int dw = g_fb_w, dh = g_fb_h;
+  if (!g_fullscreen.load() || dw <= 0 || dh <= 0 || dw > win_w || dh > win_h || (dw == win_w && dh == win_h))
+    return false;
+  *w = dw;
+  *h = dh;
+  return true;
+}
+
 /* The emulator's own windows (dialogs, web pages, the menu) are laid out over
- * the whole window: takes a guest coordinate back to where the pointer is. */
+ * the whole window, or over an inset display: takes a guest coordinate back to
+ * where the pointer is. */
 static bool overlay_pointer(double x, double y, int action) {
   double px, py, pw, ph;
-  int vw, vh;
+  int vw, vh, ww, wh, dw, dh;
   arm_exec_view_size(&vw, &vh);
   if (vw > 0 && vh > 0 && picture_rect(&px, &py, &pw, &ph)) {
+    if (g_glfw) glfwGetWindowSize(g_glfw, &ww, &wh);
+    if (g_glfw && arm_exec_display_inset(ww, wh, &dw, &dh)) {
+      px = py = 0;
+      pw = dw;
+      ph = dh;
+    }
     x = px + x * pw / vw;
     y = py + y * ph / vh;
   }
@@ -20401,21 +20429,6 @@ extern "C" void arm_exec_touch_push(int action, float x, float y) {
   if (overlay_pointer(x, y, overlay_action)) return;
   touch_contact(0, action, x, y);
 }
-extern "C" int   arm_exec_touch_action(void) {
-  return g_touch_cur.action;
-}
-extern "C" float arm_exec_touch_x(void)      {
-  return g_touch_cur.x;
-}
-extern "C" float arm_exec_touch_y(void)      {
-  return g_touch_cur.y;
-}
-extern "C" long long arm_exec_touch_time(void) {
-  return g_touch_cur.event_ms;
-}
-extern "C" long long arm_exec_touch_down_time(void) {
-  return g_touch_cur.down_ms;
-}
 
 /* Text input is routed to the IME first. An optional keymap turns gameplay
  * keys into touchscreen contacts; remaining keys go to the NDK key queue. */
@@ -20537,8 +20550,8 @@ extern "C" int arm_exec_java_key_next(int *action, int *keycode, int *meta, int 
   return 1;
 }
 static void glfw_key_cb(GLFWwindow *, int key, int scancode, int action, int mods) {
-  /* Alt+Enter: full screen on and off, whoever has the keyboard. */
-  if (key == GLFW_KEY_ENTER && (mods & GLFW_MOD_ALT)) {
+  /* Alt+Enter or F11: full screen on and off, whoever has the keyboard. */
+  if (key == GLFW_KEY_F11 || (key == GLFW_KEY_ENTER && (mods & GLFW_MOD_ALT))) {
     if (action == GLFW_PRESS) arm_exec_toggle_fullscreen();
     return;
   }
@@ -22779,22 +22792,6 @@ extern "C" uint32_t arm_exec_egl_create_context(uint32_t share,
   return egl_host_create_context(ARM_EGL_CONFIG, share, attribs);
 }
 
-/* Android's eglCreatePbufferSurface returns a distinct guest handle backed by a
- * real host pbuffer — reusing the window surface breaks offscreen sizing. */
-extern "C" uint32_t arm_exec_egl_create_pbuffer_surface(void) {
-  if (g_egl_dpy == EGL_NO_DISPLAY || !g_egl_cfg) {
-    ensure_glfw_window();
-    init_host_egl();
-  }
-  if (g_egl_dpy == EGL_NO_DISPLAY || !g_egl_cfg) return 0u;
-  const EGLint pb_attribs[] = {
-    EGL_WIDTH, 32, EGL_HEIGHT, 32, EGL_NONE
-  };
-  EGLSurface surf = eglCreatePbufferSurface(g_egl_dpy, g_egl_cfg, pb_attribs);
-  if (surf == EGL_NO_SURFACE) return 0u;
-  return egl_register_guest_surface(surf, false, 32, 32);
-}
-
 extern "C" int arm_exec_egl_make_current(uint32_t draw, uint32_t read,
     uint32_t ctx) {
   return egl_host_make_current(draw, read, ctx, 0u);
@@ -23417,27 +23414,19 @@ static bool axml_load_strings(const uint8_t *data, size_t len,
  * resource id where it expected its version number and declare the manifest
  * broken. Only the default configuration is needed: these are plain
  * integers/strings with no qualifiers. */
-/* The application's table: mapped from the installed files, or the heap copy
- * read out of the APK.  Either lives as long as the process. */
+/* The base package, then each installed split, then the framework. A string
+ * index in the host pool is a table's string_base plus the index in its pool. */
 struct arsc_table {
-  const uint8_t *bytes = nullptr;
-  size_t length = 0;
-  const uint8_t *data() const { return bytes; }
-  size_t size() const { return length; }
-};
-VM_VAR(370, g_arsc, (), struct arsc_table);
-VM_VAR(371, g_arsc_index, (), struct arsc_index);
-/* Each installed split has its own value string pool. Retain its bytes for
- * styled-string spans and give its strings a stable range in the host pool. */
-struct arsc_source {
-  struct arsc_source *next;
-  const uint8_t *bytes;
-  size_t size, string_base, string_count;
+  struct arsc_table *next;
+  struct luna_view view;
+  bool framework;
+  size_t string_base, string_count;
+  /* Strings that are not usable in place, converted on first use. */
+  std::atomic<const char *> *converted;
   struct arsc_index index;
 };
-VM_VAR(372, g_arsc_splits, (), struct arsc_source *);
+VM_VAR(370, g_arsc_tables, (), struct arsc_table *);
 VM_VAR(373, g_arsc_tried, (false), bool);
-
 static void arsc_read_pool(const uint8_t *p, size_t len,
                            std::vector<std::string> &out) {
   if (len < 28) return;
@@ -23463,176 +23452,123 @@ static void arsc_read_pool(const uint8_t *p, size_t len,
   }
 }
 
-/* The value strings of every table, as one range of indices.  The framework
- * alone has a hundred thousand and a process asks for a few hundred, so a
- * string is decoded from its table, which stays mapped, when it is first used.
- * It keeps its address from then on: callers hold on to c_str(). */
-struct arsc_strings {
-  struct pool {
-    const uint8_t *bytes;
-    size_t len, base, count;
-    bool framework;
-  };
-  std::vector<pool> pools;
-  size_t total = 0;
-  std::mutex lock;
-  std::unordered_map<size_t, std::string> decoded;
-
-  size_t size() const { return total; }
-  /* `bytes` is a string pool chunk; returns how many strings it adds. */
-  size_t add(const uint8_t *bytes, size_t len, bool framework = false) {
-    if (len < 28) return 0;
-    const size_t header = arsc_u16(bytes + 2), listed = arsc_u32(bytes + 8);
-    if (listed > 1u << 22 || header > len) return 0;
-    const size_t count = std::min(listed, (len - header) / 4u);
-    pools.push_back({bytes, len, total, count, framework});
-    total += count;
-    return count;
-  }
-  const std::string &operator[](size_t index) {
-    std::lock_guard<std::mutex> guard(lock);
-    const auto [it, fresh] = decoded.try_emplace(index);
-    if (!fresh) return it->second;
-    for (const pool &p : pools) {
-      if (index - p.base >= p.count) continue;
-      const uint8_t *entry = p.bytes + arsc_u16(p.bytes + 2) + (index - p.base) * 4u;
-      const bool utf8 = (arsc_u32(p.bytes + 16) & (1u << 8)) != 0;
-      if (!res_pool_string(p.bytes, p.len, (size_t)arsc_u32(p.bytes + 20) + arsc_u32(entry), utf8, it->second))
-        it->second.clear();
-      /* File resources need an asset namespace as well as a numeric package ID:
-       * framework res/color/foo.xml must never open the app's res/color/foo.xml. */
-      if (p.framework && it->second.compare(0, 4, "res/") == 0) it->second.insert(0, "@android/");
-      break;
-    }
-    return it->second;
-  }
-};
-VM_VAR(374, g_arsc_strings, (), struct arsc_strings);
-
-/* Map a resources.arsc, so that every process shares the one copy in the page
- * cache.  NULL unless it is a table of a sane size. */
-static const uint8_t *arsc_map_file(const char *path, size_t *size)
-{
-  FILE *file=luna_file_fopen(path,"rb");
-  if(!file) return NULL;
-  const long length=fseek(file,0,SEEK_END)==0 ? ftell(file) : 0;
-  const uint8_t *bytes=length>=12 && length<128*1024*1024
-                       ? (const uint8_t *)luna_os_map_file(NULL,(size_t)length,LUNA_PROT_READ,fileno(file),0,0) : NULL;
-  fclose(file);
-  *size=bytes ? (size_t)length : 0;
-  return bytes;
-}
-
 /* The framework is a separate package, never an application overlay. Its
  * compiled resources are installed unmodified from SDK Platform 31. */
 VM_VAR(375, g_framework_res_root, (), char[PATH_MAX]);
-static void arsc_load_framework(struct arsc_source **tail)
+static bool arsc_framework_path(char *path, size_t capacity)
 {
   const char *configured=LUNARIA_ENV("LUNARIA_FRAMEWORK_RES");
   if(configured && *configured) {
-    if(strlen(configured)>=sizeof g_framework_res_root) return;
+    if(strlen(configured)>=sizeof g_framework_res_root) return false;
     memcpy(g_framework_res_root,configured,strlen(configured)+1);
   } else {
-    if(luna_os_resource_dir(g_framework_res_root,sizeof g_framework_res_root)!=0) return;
+    if(luna_os_resource_dir(g_framework_res_root,sizeof g_framework_res_root)!=0) return false;
     size_t offset=strlen(g_framework_res_root);
     const char suffix[]="/runtime/framework-res";
-    if(offset+sizeof suffix>sizeof g_framework_res_root) return;
+    if(offset+sizeof suffix>sizeof g_framework_res_root) return false;
     memcpy(g_framework_res_root+offset,suffix,sizeof suffix);
   }
-  char path[PATH_MAX];
-  if(snprintf(path,sizeof path,"%s/resources.arsc",g_framework_res_root)>=(int)sizeof path) return;
-  size_t length;
-  const uint8_t *bytes=arsc_map_file(path,&length);
-  if(!bytes) {
-    fprintf(stderr,"[framework] resources unavailable: %s (scripts/install-framework.sh installs SDK Platform 31)\n",path);
-    return;
+  return snprintf(path,capacity,"%s/resources.arsc",g_framework_res_root)<(int)capacity;
+}
+
+/* Append a table to the list. Consumes the view on both success and failure. */
+static bool arsc_add_table(struct luna_view view, bool framework, const char *what)
+{
+  const uint8_t *b=view.data;
+  const size_t n=view.size;
+  struct arsc_table *table=NULL;
+  if(b && n>=12 && n<128u*1024u*1024u && arsc_u16(b)==2 && arsc_u32(b+4)<=n &&
+      arsc_u16(b+2)>=12 && arsc_u16(b+2)<=n-8)
+    table=(struct arsc_table *)calloc(1,sizeof *table);
+  if(!table) {
+    luna_view_release(&view);
+    return false;
   }
-  struct arsc_source *source=NULL;
-  if(arsc_u16(bytes)==2 && arsc_u32(bytes+4)<=length && arsc_u16(bytes+2)>=12 && arsc_u16(bytes+2)<=length-8)
-    source=(struct arsc_source *)calloc(1,sizeof *source);
-  if(!source) {
-    luna_os_release((void *)bytes,length);
-    return;
+  table->view=view;
+  table->framework=framework;
+  arsc_index_build(b,n,&table->index);
+  const size_t pool=arsc_u16(b+2);
+  if(n-pool>=28) {
+    const size_t header=arsc_u16(b+pool+2), count=arsc_u32(b+pool+8);
+    if(count<=1u<<22 && header<=n-pool && count<=(n-pool-header)/4) table->string_count=count;
   }
-  source->bytes=bytes;
-  source->size=length;
-  arsc_index_build(bytes,source->size,&source->index);
-  source->string_base=g_arsc_strings.size();
-  size_t header=arsc_u16(bytes+2);
-  source->string_count=g_arsc_strings.add(bytes+header,source->size-header,true);
-  *tail=source;
-  fprintf(stderr,"[framework] loaded %s (%zu bytes, %zu strings)\n",path,source->size,source->string_count);
+  struct arsc_table **tail=&g_arsc_tables;
+  for(; *tail; tail=&(*tail)->next)
+    table->string_base=(*tail)->string_base+(*tail)->string_count;
+  /* Zero pages: only the parts of the array that get used take memory. */
+  table->converted=(std::atomic<const char *> *)calloc(table->string_count+1,sizeof *table->converted);
+  if(!table->converted) table->string_count=0;
+  *tail=table;
+  fprintf(stderr,"[apk-meta] resources: %s (%zu bytes, %zu strings)\n",what,n,table->string_count);
+  return true;
+}
+
+/* String `index` of the host pool, or NULL. The result stays valid. */
+static const char *arsc_string(uint32_t index)
+{
+  const struct arsc_table *table=g_arsc_tables;
+  while(table && index-table->string_base>=table->string_count) table=table->next;
+  if(!table) return NULL;
+  index-=(uint32_t)table->string_base;
+  if(const char *known=table->converted[index].load(std::memory_order_acquire)) return known;
+
+  const size_t header=arsc_u16(table->view.data+2);
+  const uint8_t *p=table->view.data+header;
+  const size_t len=table->view.size-header;
+  const bool utf8=(arsc_u32(p+16)&(1u<<8))!=0;
+  const size_t at=(size_t)arsc_u32(p+20)+arsc_u32(p+arsc_u16(p+2)+(size_t)index*4u);
+  std::string text;
+  if(!res_pool_string(p,len,at,utf8,text)) return NULL;
+  /* File resources need an asset namespace as well as a numeric package ID:
+   * framework res/color/foo.xml must never open the app's res/color/foo.xml. */
+  if(table->framework && text.compare(0,4,"res/")==0) {
+    text.insert(0,"@android/");
+  } else if(utf8) {
+    /* A UTF-8 pool entry is its two lengths, the text and a NUL. */
+    const uint8_t *q=p+at;
+    q+=q[0]&0x80u ? 2 : 1;
+    q+=q[0]&0x80u ? 2 : 1;
+    if((size_t)(q-p)+text.size()<len && !q[text.size()]) return (const char *)q;
+  }
+  const char *copy=strdup(text.c_str()), *known=NULL;
+  if(copy && !table->converted[index].compare_exchange_strong(known,copy,std::memory_order_acq_rel)) {
+    free((void *)copy);
+    copy=known;
+  }
+  return copy;
 }
 
 static void arsc_ensure_loaded() {
   if (g_arsc_tried) return;
   g_arsc_tried = true;
-  const char *dir = LUNARIA_ENV("ANDROID_PACKAGE_CODE_PATH");
-  if (dir && *dir) {
-    char path[PATH_MAX];
-    snprintf(path, sizeof path, "%s/resources.arsc", dir);
-    g_arsc.bytes = arsc_map_file(path, &g_arsc.length);
-  }
   /* Android loads the resource table from the installed APK.  The unpacked
    * directory is only a cache and may omit this entry; a missing cache file
    * must not make every Resources.getIdentifier() return zero. */
-  if (!g_arsc.bytes) {
-    const char *apk = LUNARIA_ENV("ANDROID_APK_FILE");
-    size_t len = 0;
-    unsigned char *data = apk ? arm_exec_zip_read(apk, "resources.arsc", &len)
-                          : nullptr;
-    if (data && len >= 12 && len < 128u * 1024u * 1024u) {
-      g_arsc.bytes = data;
-      g_arsc.length = len;
-    } else {
-      free(data);
-    }
-  }
-  if (g_arsc.size() > 12) {
-    uint16_t hs;
-    memcpy(&hs, g_arsc.data() + 2, 2);
-    if (hs + 8u <= g_arsc.size())
-      g_arsc_strings.add(g_arsc.data() + hs, g_arsc.size() - hs);
-  }
-  arsc_index_build(g_arsc.data(), g_arsc.size(), &g_arsc_index);
+  char path[PATH_MAX];
+  struct luna_view view = {};
+  const char *dir = LUNARIA_ENV("ANDROID_PACKAGE_CODE_PATH");
+  if (dir && *dir && snprintf(path, sizeof path, "%s/resources.arsc", dir) < (int)sizeof path)
+    (void)luna_view_map(&view, path, 0, 0);
+  const char *apk = LUNARIA_ENV("ANDROID_APK_FILE");
+  if (!view.data && apk) (void)arm_exec_zip_view(apk, "resources.arsc", true, &view);
+  if (view.data) (void)arsc_add_table(view, false, "base package");
+
   const char *splits = LUNARIA_ENV("ANDROID_SPLIT_APKS");
-  struct arsc_source **tail = &g_arsc_splits;
   for (const char *p = splits; p && *p;) {
     const char *end = strchr(p, ';');
     if (!end) end = p + strlen(p);
     const char *bar = (const char *)memchr(p, '|', (size_t)(end-p));
-    if (bar && (size_t)(end-bar-1) < PATH_MAX) {
-      char path[PATH_MAX];
+    if (bar && (size_t)(end-bar-1) < sizeof path) {
       size_t plen = (size_t)(end-bar-1);
       memcpy(path, bar+1, plen);
       path[plen] = 0;
-      size_t size = 0;
-      uint8_t *bytes = arm_exec_zip_read(path, "resources.arsc", &size);
-      if (bytes && size >= 12 && size < 128u*1024u*1024u &&
-          arsc_u16(bytes) == 2 && arsc_u32(bytes+4) <= size &&
-          arsc_u16(bytes+2) >= 12 && arsc_u16(bytes+2) <= size-8) {
-        struct arsc_source *source = (struct arsc_source *)calloc(1, sizeof *source);
-        if (source) {
-          source->bytes=bytes;
-          source->size=size;
-          arsc_index_build(bytes,size,&source->index);
-          source->string_base=g_arsc_strings.size();
-          size_t hs=arsc_u16(bytes+2);
-          source->string_count=g_arsc_strings.add(bytes+hs,size-hs);
-          *tail=source;
-          tail=&source->next;
-          bytes=NULL;
-          fprintf(stderr,"[apk-meta] split resources: %s (%zu bytes, %zu strings)\n",
-                  path,size,source->string_count);
-        }
-      }
-      free(bytes);
+      if (arm_exec_zip_view(path, "resources.arsc", true, &view)) (void)arsc_add_table(view, false, path);
     }
     p = *end ? end+1 : end;
   }
-  arsc_load_framework(tail);
-  fprintf(stderr, "[apk-meta] resources.arsc: %zu bytes, %zu strings\n",
-          g_arsc.size(), g_arsc_strings.size());
+  if (arsc_framework_path(path, sizeof path) &&
+      !(luna_view_map(&view, path, 0, 0) && arsc_add_table(view, true, path)))
+    fprintf(stderr,"[framework] resources unavailable: %s (scripts/install-framework.sh installs SDK Platform 31)\n",path);
 }
 
 // Returns the Res_value dataType, or 0 when the id cannot be resolved.
@@ -23746,9 +23682,10 @@ static std::string arsc_best_bitmap_path(uint32_t resid)
 {
   arsc_ensure_loaded();
   std::string best;
-  if (g_arsc.size() < 12 || !resid) return best;
-  const uint8_t *b = g_arsc.data();
-  const size_t n = g_arsc.size();
+  const struct arsc_table *base = g_arsc_tables;
+  if (!base || base->framework || !resid) return best;
+  const uint8_t *b = base->view.data;
+  const size_t n = base->view.size;
   const uint8_t want_pkg = (uint8_t)(resid >> 24);
   const uint8_t want_type = (uint8_t)((resid >> 16) & 0xff);
   const uint16_t want_entry = (uint16_t)(resid & 0xffff);
@@ -23794,17 +23731,15 @@ static std::string arsc_best_bitmap_path(uint32_t resid)
         uint32_t sv;
         if (!(eflags & 1u) && v + 8 <= j + s2 && b[v + 3] == 0x03) {
           memcpy(&sv, b + v + 4, 4);
-          const std::string *path = sv < g_arsc_strings.size()
-                                    ? &g_arsc_strings[sv] : nullptr;
-          const size_t pl = path ? path->size() : 0;
-          const bool bitmap = pl > 4 &&
-                              (!path->compare(pl - 4, 4, ".png") ||
-                               !path->compare(pl - 4, 4, ".jpg"));
+          const char *path = arsc_string(sv);
+          const size_t pl = path ? strlen(path) : 0;
+          const bool bitmap = pl > 4 && (!strcmp(path + pl - 4, ".png") ||
+                                         !strcmp(path + pl - 4, ".jpg"));
           /* 0xfffe/0xffff are anydpi/nodpi: no pixel density. */
           const int d = density >= 0xfffe ? 0 : (int)density;
           if (bitmap && d > best_density) {
             best_density = d;
-            best = *path;
+            best = path;
           }
         }
       }
@@ -23818,39 +23753,51 @@ static std::string arsc_best_bitmap_path(uint32_t resid)
 static bool arsc_select_entry_uncached(uint32_t resid,struct arsc_entry_view *best,
                                        size_t *string_base,size_t *string_count);
 
-/* The table, the splits and the device configuration are fixed once loaded, so a
- * resource id always selects the same entry: a layout inflate asks for the same
- * few hundred ids thousands of times (every attribute of every view).  Keep the
- * answers per thread; the key includes what the answer depends on, so a table
- * that is reloaded or a changed orientation starts a fresh cache. */
+static bool arsc_select_entry_uncached(uint32_t resid,struct arsc_entry_view *best,
+                                       size_t *string_base,size_t *string_count)
+{
+  struct arsc_entry_view candidate= {0};
+  const uint8_t orientation=arsc_device_orientation();
+  bool found=false;
+  for(const struct arsc_table *table=g_arsc_tables; table; table=table->next) {
+    if(arsc_find_entry_indexed(&table->index,table->view.data,table->view.size,resid,orientation,arsc_config_score,&candidate) &&
+        (!found || candidate.score>=best->score)) {
+      *best=candidate;
+      found=true;
+      *string_base=table->string_base;
+      *string_count=table->string_count;
+    }
+  }
+  return found;
+}
+
+/* The tables and the device configuration are fixed once loaded, so a resource
+ * id always selects the same entry: a layout inflate asks for the same few
+ * hundred ids thousands of times (every attribute of every view).  Keep the
+ * answers per thread that asks; another VM's tables or a changed orientation
+ * start a fresh cache. */
 static bool arsc_select_entry(uint32_t resid,struct arsc_entry_view *best,
                               size_t *string_base,size_t *string_count)
 {
   arsc_ensure_loaded();
-  struct slot {
-    uint32_t resid;
-    bool found;
-    struct arsc_entry_view view;
-    size_t base,count;
+  struct selection_cache {
+    const struct arsc_table *tables;
+    uint8_t orientation;
+    struct {
+      uint32_t resid;
+      bool found;
+      struct arsc_entry_view view;
+      size_t base,count;
+    } slot[2048];
   };
-  static thread_local slot cache[2048];
-  static thread_local const void *table;
-  static thread_local size_t splits;
-  static thread_local size_t table_size;
-  static thread_local uint8_t orientation_seen;
+  selection_cache &cache=thread_lazy<selection_cache>();
   const uint8_t orientation=arsc_device_orientation();
-  size_t split_sig=0;   /* a split added later changes the answer */
-  for(const struct arsc_source *source=g_arsc_splits; source; source=source->next)
-    split_sig=split_sig*31u+source->size+1u;
-  if(table!=(const void *)g_arsc.data() || table_size!=g_arsc.size() ||
-      splits!=split_sig || orientation_seen!=orientation) {
-    memset(cache,0,sizeof cache);
-    table=g_arsc.data();
-    table_size=g_arsc.size();
-    splits=split_sig;
-    orientation_seen=orientation;
+  if(cache.tables!=g_arsc_tables || cache.orientation!=orientation) {
+    memset(&cache,0,sizeof cache);
+    cache.tables=g_arsc_tables;
+    cache.orientation=orientation;
   }
-  slot &e=cache[(resid*2654435761u)>>21];
+  auto &e=cache.slot[(resid*2654435761u)>>21];
   if(e.resid!=resid || !resid) {
     e.found=arsc_select_entry_uncached(resid,&e.view,&e.base,&e.count);
     e.resid=resid;
@@ -23859,29 +23806,6 @@ static bool arsc_select_entry(uint32_t resid,struct arsc_entry_view *best,
   *string_base=e.base;
   *string_count=e.count;
   return e.found;
-}
-
-static bool arsc_select_entry_uncached(uint32_t resid,struct arsc_entry_view *best,
-                                       size_t *string_base,size_t *string_count)
-{
-  arsc_ensure_loaded();
-  struct arsc_entry_view candidate= {0};
-  *string_base=0;
-  *string_count=g_arsc.size()>=12 && arsc_u16(g_arsc.data()+2)+12u<=g_arsc.size()
-                ? arsc_u32(g_arsc.data()+arsc_u16(g_arsc.data()+2)+8) : 0;
-  const uint8_t orientation=arsc_device_orientation();
-  bool found=arsc_find_entry_indexed(&g_arsc_index,g_arsc.data(),g_arsc.size(),resid,
-                                     orientation,arsc_config_score,best)!=0;
-  for(struct arsc_source *source=g_arsc_splits; source; source=source->next) {
-    if(arsc_find_entry_indexed(&source->index,source->bytes,source->size,resid,orientation,arsc_config_score,&candidate) &&
-        (!found || candidate.score>=best->score)) {
-      *best=candidate;
-      found=true;
-      *string_base=source->string_base;
-      *string_count=source->string_count;
-    }
-  }
-  return found;
 }
 
 static uint8_t arsc_lookup(uint32_t resid,uint32_t *data_out)
@@ -24063,9 +23987,8 @@ static const ArscNames &arsc_names() {
   arsc_ensure_loaded();
   static const ArscNames index = [] {
     ArscNames result;
-    arsc_index_names(g_arsc.data(), g_arsc.size(), result);
-    for (auto *source = g_arsc_splits; source; source = source->next)
-      arsc_index_names(source->bytes, source->size, result);
+    for (auto *table = g_arsc_tables; table; table = table->next)
+      arsc_index_names(table->view.data, table->view.size, result);
     return result;
   }();
   return index;
@@ -24155,11 +24078,10 @@ static uint32_t arsc_chunk_entry_key(const uint8_t *b, size_t j, uint32_t entry)
 static bool arsc_name_of(uint32_t id, std::string &type, std::string &name) {
   arsc_ensure_loaded();
   static const std::vector<ArscTable> tables = [] {
-    std::vector<ArscTable> result(1);
-    arsc_scan_packages(g_arsc.data(), g_arsc.size(), result[0]);
-    for (auto *source = g_arsc_splits; source; source = source->next) {
+    std::vector<ArscTable> result;
+    for (auto *table = g_arsc_tables; table; table = table->next) {
       result.emplace_back();
-      arsc_scan_packages(source->bytes, source->size, result.back());
+      arsc_scan_packages(table->view.data, table->view.size, result.back());
     }
     return result;
   }();
@@ -24212,9 +24134,11 @@ extern "C" int arm_exec_apk_resource_value(uint32_t id, int32_t *iv,
   uint32_t value = 0;
   uint8_t kind = arsc_lookup(id, &value);
   if (!kind) return 0;
-  if (kind == 0x03 && value < g_arsc_strings.size()) {
-    if (sv) *sv = g_arsc_strings[value].c_str();
-    return 'L';
+  if (kind == 0x03) {
+    if (const char *text = arsc_string(value)) {
+      if (sv) *sv = text;
+      return 'L';
+    }
   }
   if (iv) *iv = (int32_t)value;
   return kind;
@@ -24260,26 +24184,17 @@ extern "C" int arm_exec_apk_resource_span(uint32_t id, size_t index,
     const char **tag, uint32_t *first,
     uint32_t *last) {
   uint32_t string=0;
-  if (arsc_lookup(id,&string) != 3 || g_arsc.size() < 12) return 0;
-  const unsigned char *table=g_arsc.data();
-  size_t size=g_arsc.size(), base=0;
-  for (struct arsc_source *source=g_arsc_splits; source; source=source->next) {
-    if (string >= source->string_base && string-source->string_base < source->string_count) {
-      table=source->bytes;
-      size=source->size;
-      base=source->string_base;
-      string-=(uint32_t)base;
-      break;
-    }
-  }
-  size_t header=arsc_u16(table+2);
-  if (header > size) return -1;
+  if (arsc_lookup(id,&string) != 3) return 0;
+  const struct arsc_table *table=g_arsc_tables;
+  while (table && string-table->string_base >= table->string_count) table=table->next;
+  if (!table) return 0;
+  const size_t header=arsc_u16(table->view.data+2);
   struct luna_pool_span span;
-  int result=luna_pool_span_at(table+header,size-header,string,index,&span);
-  if (result == 1) span.name+=(uint32_t)base;
+  int result=luna_pool_span_at(table->view.data+header,table->view.size-header,
+                               string-(uint32_t)table->string_base,index,&span);
   if (result != 1) return result;
-  if (span.name >= g_arsc_strings.size()) return -1;
-  *tag=g_arsc_strings[span.name].c_str();
+  *tag=arsc_string(span.name+(uint32_t)table->string_base);
+  if (!*tag) return -1;
   *first=span.first;
   *last=span.last;
   return 1;
@@ -24376,13 +24291,13 @@ extern "C" int arm_exec_apk_resource_bag(uint32_t id,ArmExecResourceValue **entr
     values[i].data=items[i].data;
     values[i].type=items[i].type;
     if (items[i].type==3) {
-      if (items[i].data>=g_arsc_strings.size()) {
+      values[i].type='L';
+      values[i].text=arsc_string(items[i].data);
+      if (!values[i].text) {
         free(items);
         free(values);
         return 0;
       }
-      values[i].type='L';
-      values[i].text=g_arsc_strings[items[i].data].c_str();
     }
   }
   free(items);
@@ -24420,12 +24335,12 @@ extern "C" int arm_exec_apk_string_array(uint32_t id, const char ***values, size
       return 0;
     }
     if (type==3) {
-      if (data>=g_arsc_strings.size()) {
+      strings[i]=arsc_string(data);
+      if (!strings[i]) {
         free(strings);
         free(items);
         return 0;
       }
-      strings[i]=g_arsc_strings[data].c_str();
     }
   }
   free(items);
@@ -24440,9 +24355,11 @@ extern "C" int arm_exec_apk_style_value(uint32_t style_id, uint32_t attr_id,
   uint8_t kind = arsc_style_lookup(style_id, attr_id, &value, 0);
   if (iv) *iv = (int32_t)value;
   if (sv) *sv = nullptr;
-  if (kind == 0x03 && value < g_arsc_strings.size()) {
-    if (sv) *sv = g_arsc_strings[value].c_str();
-    return 'L';
+  if (kind == 0x03) {
+    if (const char *text = arsc_string(value)) {
+      if (sv) *sv = text;
+      return 'L';
+    }
   }
   return kind;
 }
@@ -24625,9 +24542,8 @@ static void apk_meta_ensure_loaded() {
               /* A version name given as @string/... — resolve it
                * the way the framework does. */
               uint32_t rv = 0;
-              if (arsc_lookup(dval, &rv) == 0x03 &&
-                  rv < g_arsc_strings.size())
-                g_apk_version_name = g_arsc_strings[rv];
+              const char *text = arsc_lookup(dval, &rv) == 0x03 ? arsc_string(rv) : nullptr;
+              if (text) g_apk_version_name = text;
             }
           } else if (luna_streq(an, "versionCode") && typ == 0x10) {
             g_apk_version_code = (int32_t)dval;
@@ -24646,11 +24562,11 @@ static void apk_meta_ensure_loaded() {
                            ? strings[(size_t)an_idx].c_str() : "";
           if (luna_streq(an, "label")) {
             uint32_t rv = 0;
+            const char *text = typ == 0x01 && arsc_lookup(dval, &rv) == 0x03 ? arsc_string(rv) : nullptr;
             if (typ == 0x03 && dval < strings.size())
               g_apk_app_label = strings[dval];
-            else if (typ == 0x01 && arsc_lookup(dval, &rv) == 0x03 &&
-                     rv < g_arsc_strings.size())
-              g_apk_app_label = g_arsc_strings[rv];
+            else if (text)
+              g_apk_app_label = text;
           } else if (luna_streq(an, "icon") && typ == 0x01) {
             g_apk_app_icon = dval;
           } else if (luna_streq(an, "theme") && typ == 0x01) {
@@ -24734,15 +24650,16 @@ static void apk_meta_ensure_loaded() {
               // Resource ref: resolve it the way a device does.
               uint32_t rv = 0;
               uint8_t rt = arsc_lookup(dval, &rv);
+              const char *text = rt == 0x03 ? arsc_string(rv) : nullptr;
               if (rt == 0x10) {
                 ent.kind = ApkMetaEntry::KindInt;
                 ent.i = (int32_t)rv;
               } else if (rt == 0x12) {
                 ent.kind = ApkMetaEntry::KindBool;
                 ent.b = (rv != 0);
-              } else if (rt == 0x03 && rv < g_arsc_strings.size()) {
+              } else if (text) {
                 ent.kind = ApkMetaEntry::KindStr;
-                ent.str = g_arsc_strings[rv];
+                ent.str = text;
               } else {
                 ent.kind = ApkMetaEntry::KindStr;
                 char tmp[32];
@@ -25424,12 +25341,6 @@ static int sig_argc(const char *sig) {
 }
 
 } // namespace asset_bridge
-
-// Does the package file the guest is told to open (ANDROID_APK_FILE) contain this zip entry?
-extern "C" int arm_exec_apk_has_entry(const char *name) {
-  if (!name || !*name) return 0;
-  return asset_bridge::apk_has_entry(name) ? 1 : 0;
-}
 
 /* The host path of a package entry, when the package is a directory the
  * launcher already unpacked (which is how lunaria-apk.sh always presents
@@ -28540,13 +28451,10 @@ extern "C" char **arm_exec_asset_list(const char *name, size_t *count) {
   return names;
 }
 
-/* Package archives reuse AssetManager's index. One-off ZIP reads stream
- * directly into the caller's malloc-owned buffer. */
 /* The installed copy of an entry of the package's own APK, mapped, so that the
  * processes of a package share it.  NULL unless it is, byte for byte, that
- * entry: installing splits can leave another file under the same name.  The
- * mapping is never released. */
-extern "C" const unsigned char *arm_exec_apk_map(const char *archive, const char *name, size_t *len) {
+ * entry: installing splits can leave another file under the same name. */
+static const uint8_t *apk_map_unpacked(const char *archive, const char *name, size_t *len) {
   const char *apk = LUNARIA_ENV("ANDROID_APK_FILE");
   const char *code = LUNARIA_ENV("ANDROID_PACKAGE_CODE_PATH");
   if (!archive || !apk || !code || strcmp(archive, apk) != 0) return nullptr;
@@ -28566,9 +28474,27 @@ extern "C" const unsigned char *arm_exec_apk_map(const char *archive, const char
     p = nullptr;
   }
   *len = p ? e.uncomp : 0;
-  return (const unsigned char *)p;
+  return (const uint8_t *)p;
 }
 
+extern "C" bool arm_exec_zip_view(const char *archive, const char *name, bool installed,
+                                  struct luna_view *view) {
+  memset(view, 0, sizeof *view);
+  char mapped[PATH_MAX];
+  const char *host = installed && archive && name ? map_guest_path(archive, mapped, sizeof mapped) : nullptr;
+  if (host && luna_archive_view(view, host, name)) return true;
+  if (host && (view->data = apk_map_unpacked(archive, name, &view->size)) != nullptr) {
+    view->base = (void *)view->data;
+    view->mapped = view->size;
+    return true;
+  }
+  view->base = arm_exec_zip_read(archive, name, &view->size);
+  view->data = (const uint8_t *)view->base;
+  return view->data != nullptr;
+}
+
+/* Package archives reuse AssetManager's index. One-off ZIP reads stream
+ * directly into the caller's malloc-owned buffer. */
 extern "C" unsigned char *arm_exec_zip_read(const char *archive,
     const char *name, size_t *len) {
   if (!archive || !*archive || !name || !*name) return nullptr;
@@ -50919,7 +50845,7 @@ aaudio_write_retry:
   }
   case SVC_LIBC_STAT:
   case SVC_LIBC_LSTAT: {
-    /* luna_file_stat_nofollow() answers about the link itself; sharing the luna_file_stat_follow() case (following
+    /* lstat() answers about the link itself; sharing the luna_file_stat_follow() case (following
      * the link) would make a file manager, an APK unpacker or a tamper check
      * read "there are no symlinks here". */
     const bool nofollow = svc_no == SVC_LIBC_LSTAT;
@@ -51094,7 +51020,7 @@ aaudio_write_retry:
   }
   case SVC_LIBC_FSTATAT: {
     /* fstatat(dirfd, path, struct stat *, flags): the same question as
-     * luna_file_stat_follow()/luna_file_stat_nofollow() relative to a directory descriptor (AT_FDCWD for the
+     * stat()/lstat() relative to a directory descriptor (AT_FDCWD for the
      * working directory) with AT_SYMLINK_NOFOLLOW in flags. */
     const int dfd = ctx.is_arm64 ? (int)(int64_t)g_svc_args64[0] : (int)(int32_t)r0;
     const char *guest_path = ctx.is_arm64 ? ctx.mem.cstr(g_svc_args64[1]) : ctx.mem.cstr(r1);
@@ -70739,9 +70665,6 @@ static uint32_t build_exc_logger_stub(ArmExecCtx &ctx, uint32_t stub_va,
   return stub_va;
 }
 
-// inline detours (LUNARIA_TRACE_EXC).
-// Redirect a guest function entry to an SVC trampoline by exported symbol name.
-
 static void hook_export_to_svc(ArmExecCtx &ctx, const char *sym, uint32_t svc_no) {
   const uint32_t va = mono_sym_va(sym);
   if (!va) {
@@ -72443,8 +72366,6 @@ extern "C" int arm_exec_jni_onload(const char *path, struct jvm *jvm) {
   return ver;
 }
 
-// Load an additional ARM32 ELF library at the given base address.
-
 /* Shared dynamic-linker entry: Java notification is the caller's job. */
 static thread_local std::set<std::string> g_link_loading;
 struct GuestLinkScope {
@@ -72579,26 +72500,6 @@ extern "C" int arm_exec_load_library(const char *path, uint32_t base_addr) {
   fprintf(stderr,"[arm_exec] %s: JNI_OnLoad returned 0x%x\n", path, ver);
   ln64_java_load_end(module, ver);
   return ver;
-}
-
-extern "C" int arm_exec_call_native(uint32_t fn_va, JNIEnv *env, jobject obj,
-                                    const jvalue *args, int nargs, jvalue *ret) {
-  if(!g_ctx) return -1;
-  (void)env;
-  // ARM32 JNI calling convention: r0=JNIEnv* r1=jobject r2.
-  uint32_t r2 = 0, r3 = 0;
-  if (nargs > 0 && args) r2 = (uint32_t)args[0].i;
-  if (nargs > 1 && args) r3 = (uint32_t)args[1].i;
-  // run_arm always resets SP to STACK_BASE+STACK_SIZE-16.
-  if (nargs > 2 && args) {
-    int extra = nargs - 2;
-    uint32_t sp = STACK_BASE + STACK_SIZE - 16 - (uint32_t)(extra * 4);
-    for (int i = 0; i < extra; ++i)
-      g_ctx->mem.write32(sp + (uint32_t)(i * 4), (uint32_t)args[2 + i].i);
-  }
-  int rv = run_arm(*g_ctx, fn_va, ENV_SLOT_BASE, (uint32_t)(uintptr_t)obj, r2, r3);
-  if(ret) ret->i=rv;
-  return 0;
 }
 
 // JNI name mangling (JNI spec 2.
@@ -72762,17 +72663,6 @@ extern "C" int arm_exec_call6(uint32_t fn_va, uint32_t r0, uint32_t r1,
   return arm_exec_call(fn_va, r0, r1, r2, r3);
 }
 
-extern "C" int arm_exec_calln(uint32_t fn_va, const uint32_t *args, int nargs) {
-  if (!g_ctx || !fn_va || (nargs > 0 && !args)) return 0;
-  // AAPCS: r0-r3, then the rest on the stack at the SP run_arm starts with.
-  const uint32_t sp = STACK_BASE + STACK_SIZE - 16;
-  for (int i = 4; i < nargs; ++i)
-    g_ctx->mem.write32(sp + (uint32_t)((i - 4) * 4), args[i]);
-  uint32_t r[4] = {0, 0, 0, 0};
-  for (int i = 0; i < nargs && i < 4; ++i) r[i] = args[i];
-  return arm_exec_call(fn_va, r[0], r[1], r[2], r[3]);
-}
-
 extern "C" int arm_exec_call_unlimited(uint32_t fn_va, uint32_t r0, uint32_t r1,
                                        uint32_t r2, uint32_t r3) {
   if (!g_ctx || !fn_va) return 0;
@@ -72787,7 +72677,8 @@ extern "C" uint32_t arm_exec_env_va(void) {
 }
 
 static std::atomic<bool> g_fullscreen_toggle{false};
-static std::atomic<bool> g_fullscreen{false};
+static std::atomic<int> g_requested_turn{0};   /* one of the TURN_ values, plus TURN_ANY */
+enum { TURN_PORTRAIT = 1, TURN_LANDSCAPE = 2, TURN_ANY = 4 };
 static int g_windowed_rect[4];
 
 extern "C" void arm_exec_request_screenshot(const char *path) {
@@ -72803,6 +72694,9 @@ extern "C" void arm_exec_toggle_fullscreen(void) {
 extern "C" int arm_exec_is_fullscreen(void) {
   return g_fullscreen.load() ? 1 : 0;
 }
+extern "C" void arm_exec_fullscreen_orientation(bool landscape, bool any) {
+  g_requested_turn.store((landscape ? TURN_LANDSCAPE : TURN_PORTRAIT) | (any ? TURN_ANY : 0));
+}
 extern "C" void arm_exec_android_key(int keycode) {
   if (luna_overlay_guest_keys_captured()) {
     java_key_push(0, keycode, 0, 0);
@@ -72813,41 +72707,101 @@ extern "C" void arm_exec_android_key(int keycode) {
   ndk_input_push_key(1, keycode, 0);
 }
 
+/* Full screen is the window without its frame, covering the screen it is on at
+ * that screen's own size. */
+static GLFWmonitor *window_monitor(void) {
+  int x, y, w, h, count = 0;
+  glfwGetWindowPos(g_glfw, &x, &y);
+  glfwGetWindowSize(g_glfw, &w, &h);
+  GLFWmonitor **monitors = glfwGetMonitors(&count), *best = glfwGetPrimaryMonitor();
+  long long most = 0;
+  for (int i = 0; i < count; ++i) {
+    const GLFWvidmode *mode = glfwGetVideoMode(monitors[i]);
+    if (!mode) continue;
+    int mx, my;
+    glfwGetMonitorPos(monitors[i], &mx, &my);
+    const long long across = std::min(x + w, mx + mode->width) - std::max(x, mx);
+    const long long down = std::min(y + h, my + mode->height) - std::max(y, my);
+    if (across > 0 && down > 0 && across * down > most) {
+      most = across * down;
+      best = monitors[i];
+    }
+  }
+  return best;
+}
+
+static void fullscreen_toggle(void) {
+  int *r = g_windowed_rect;
+  if (glfwGetWindowMonitor(g_glfw)) {
+    g_fullscreen.store(false);
+    /* The frame comes back in steps; the app is told the last size only. */
+    glfwSetWindowSizeCallback(g_glfw, nullptr);
+    glfwSetWindowMonitor(g_glfw, nullptr, r[0], r[1], r[2], r[3], GLFW_DONT_CARE);
+    glfwSetWindowSizeCallback(g_glfw, glfw_window_size_cb);
+    int w, h;
+    glfwGetWindowSize(g_glfw, &w, &h);
+    glfw_window_size_cb(g_glfw, w, h);
+    return;
+  }
+  GLFWmonitor *monitor = window_monitor();
+  const GLFWvidmode *mode = monitor ? glfwGetVideoMode(monitor) : nullptr;
+  if (!mode) return;
+  glfwGetWindowPos(g_glfw, &r[0], &r[1]);
+  glfwGetWindowSize(g_glfw, &r[2], &r[3]);
+  g_fullscreen.store(true);
+  /* It stays on its screen while another window is in use. */
+  glfwSetWindowAttrib(g_glfw, GLFW_AUTO_ICONIFY, GLFW_FALSE);
+  glfwSetWindowMonitor(g_glfw, monitor, 0, 0, mode->width, mode->height, mode->refreshRate);
+}
+
+/* Turning the display in full screen: the window keeps covering the screen and
+ * shows the display as large as fits, in the shape the window had. An app that
+ * takes any orientation gets the whole screen. */
+static void fullscreen_turn(bool landscape, bool any) {
+  int *r = g_windowed_rect, w, h;
+  if ((r[2] >= r[3]) != landscape) std::swap(r[2], r[3]);
+  glfwGetWindowSize(g_glfw, &w, &h);
+  if (host_window_scales()) {
+    w = r[2];
+    h = r[3];
+  } else if (!any && (w >= h) != landscape) {
+    if (landscape) h = w * r[3] / r[2];
+    else w = h * r[2] / r[3];
+  }
+  apply_display_size(w, h);
+}
+
+/* A new display size for the app; the window takes that size. */
+static void display_request(int w, int h) {
+  if (g_glfw && glfwGetWindowMonitor(g_glfw)) {
+    g_windowed_rect[2] = w;
+    g_windowed_rect[3] = h;
+    fullscreen_turn(w >= h, false);
+    return;
+  }
+  if (!g_glfw || host_window_scales()) apply_display_size(w, h);
+  if (g_glfw) {
+    glfwSetWindowSize(g_glfw, w, h);
+    int fw = 0, fh = 0;
+    glfwGetWindowSize(g_glfw, &fw, &fh);
+    glfw_window_size_cb(g_glfw, fw, fh);
+  }
+}
+
 extern "C" void arm_exec_glfw_poll(void) {
   luna_qfkey_pump_input();
   pinch_poll();
   keymap_apply_pending();
   const uint64_t requested = g_requested_view_size.exchange(0);
-  if (requested) {
-    const int w = (int)(requested >> 32), h = (int)(uint32_t)requested;
-    if (!g_glfw || host_window_scales()) apply_display_size(w, h);
-    if (g_glfw) {
-      glfwSetWindowSize(g_glfw, w, h);
-      int fw = 0, fh = 0;
-      glfwGetWindowSize(g_glfw, &fw, &fh);
-      glfw_window_size_cb(g_glfw, fw, fh);
-    }
-  }
+  if (requested) display_request((int)(requested >> 32), (int)(uint32_t)requested);
+  const int turn = g_requested_turn.exchange(0);
+  if (turn && g_glfw && glfwGetWindowMonitor(g_glfw))
+    fullscreen_turn(turn & TURN_LANDSCAPE, turn & TURN_ANY);
   if (g_glfw) poll_glfw_events();
   if (luna_ime_active() || luna_overlay_guest_keys_captured() || luna_overlay_menu_showing())
     keymap_release();
   clipboard_flush_pending();
-  if (g_glfw && g_fullscreen_toggle.exchange(false)) {
-    GLFWmonitor *mon = glfwGetWindowMonitor(g_glfw);
-    if (mon) {
-      glfwSetWindowMonitor(g_glfw, nullptr, g_windowed_rect[0], g_windowed_rect[1],
-                           g_windowed_rect[2], g_windowed_rect[3], GLFW_DONT_CARE);
-      g_fullscreen.store(false);
-    } else if ((mon = glfwGetPrimaryMonitor()) != nullptr) {
-      glfwGetWindowPos(g_glfw, &g_windowed_rect[0], &g_windowed_rect[1]);
-      glfwGetWindowSize(g_glfw, &g_windowed_rect[2], &g_windowed_rect[3]);
-      const GLFWvidmode *mode = glfwGetVideoMode(mon);
-      if (mode) {
-        glfwSetWindowMonitor(g_glfw, mon, 0, 0, mode->width, mode->height, mode->refreshRate);
-        g_fullscreen.store(true);
-      }
-    }
-  }
+  if (g_glfw && g_fullscreen_toggle.exchange(false)) fullscreen_toggle();
   luna_menu_tick();
   keymap_tick();
   // F12 / touch-file even when the guest is not swapping yet
@@ -73181,10 +73135,6 @@ extern "C" int arm_exec_wv_probe(void) {
   return 0;
 }
 
-extern "C" int arm_exec_screenshot(const char *path) {
-  return dump_framebuffer(path);
-}
-
 /* The guest asked to be shut down (AndroidThunkJava_ForceQuit).  Honoured the
  * same way a closed window is: the pump loop notices and returns, so the exit
  * runs the ordinary teardown rather than a bare _exit(). */
@@ -73249,11 +73199,6 @@ extern "C" void arm_exec_ensure_mono_trampolines(void) {
   }
   fprintf(stderr, "[arm_exec] ensure_mono_trampolines: ready (%u/12 slots)\n", filled);
   done = true;
-}
-
-// Trampolines first; do NOT call mono_jit_init_version from the host.
-extern "C" void arm_exec_ensure_mono_jit_init(void) {
-  arm_exec_ensure_mono_trampolines();
 }
 
 // After initJni / before mjiv: register libunity's machine.
@@ -77399,7 +77344,7 @@ public:
       if (!elems || !ks) { resume_guest(); return; }
       uint8_t kbuf[2 * 255];
       memcpy(kbuf, ks, 2 * kn);
-      static thread_local struct luna_utf16_hints hints;
+      struct luna_utf16_hints &hints = thread_lazy<struct luna_utf16_hints>();
       size_t probe;
       uint32_t *hint = luna_utf16_hint(&hints, g_reward_fold, key_type, kbuf, kn, &probe);
       const uint32_t candidate = *hint;
@@ -77605,8 +77550,7 @@ public:
           for (CsvField &field : fields) free(field.p);
         }
       };
-      static thread_local CsvScratch scratch;
-      CsvField *fields = scratch.fields;
+      CsvField *fields = thread_lazy<CsvScratch>().fields;
       bool parsed = true;
       size_t pos = (size_t)(current - base);
       const size_t start_pos = pos;
@@ -81607,7 +81551,6 @@ static void shutdown_workers(void) {
   g_a64_engine_tls = nullptr;
 }
 }  // namespace a64par
-
 /* Called by the loader once the guest has finished, before anything static is
  * destroyed.  See a64par::shutdown() for why the process cannot just exit. */
 extern "C" void arm_exec_shutdown_engines(void) {
@@ -86488,40 +86431,6 @@ extern "C" int arm64_exec_jni_onload(const char *path, struct jvm *jvm) {
   return (int)ver;
 }
 
-extern "C" int64_t arm64_exec_call(uint64_t fn_va, uint64_t x0, uint64_t x1,
-                                   uint64_t x2, uint64_t x3) {
-  if (!g_ctx) return -1;
-  return run_arm64(*g_ctx, fn_va, x0, x1, x2, x3,
-                   env_ticks("LUNARIA_CALL_TICKS", 500'000'000ULL));
-}
-
-extern "C" int64_t arm64_exec_call6(uint64_t fn_va, uint64_t x0, uint64_t x1,
-                                    uint64_t x2, uint64_t x3,
-                                    uint64_t x4, uint64_t x5) {
-  if (!g_ctx) return -1;
-  return run_arm64(*g_ctx, fn_va, x0, x1, x2, x3,
-                   env_ticks("LUNARIA_CALL_TICKS", 500'000'000ULL),
-                   x4, x5, 0, 0);
-}
-
-extern "C" int64_t arm64_exec_call8(uint64_t fn_va, const uint64_t *x, int n) {
-  if (!g_ctx || !x || n < 0 || n > 8) return -1;
-  uint64_t a[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-  for (int i = 0; i < n; ++i) a[i] = x[i];
-  return run_arm64(*g_ctx, fn_va, a[0], a[1], a[2], a[3],
-                   env_ticks("LUNARIA_CALL_TICKS", 500'000'000ULL),
-                   a[4], a[5], a[6], a[7]);
-}
-
-extern "C" int64_t arm64_exec_call_unlimited(uint64_t fn_va, uint64_t x0,
-    uint64_t x1, uint64_t x2, uint64_t x3) {
-  if (!g_ctx) return -1;
-  /* The frame pump's call into the engine: it may run for a whole frame, so
-   * its tick-chunk boundaries are scheduling points (see run_arm64). */
-  return run_arm64(*g_ctx, fn_va, x0, x1, x2, x3, UINT64_MAX / 2,
-                   0, 0, 0, 0, true);
-}
-
 extern "C" uint64_t arm64_exec_lookup_export(const char *sym) {
   ArmLockGuard guard;
   return ln64_export_address(LN64_EXPORT_ARM64, sym);
@@ -86575,18 +86484,9 @@ extern "C" uint64_t arm64_exec_lookup_native(const char *klass, const char *meth
   return lookup_native64_impl(klass, method, nullptr, nullptr, 0);
 }
 
-extern "C" uint64_t arm64_exec_lookup_native_sig(const char *klass, const char *method,
-    char *sig_out, int sig_max) {
-  return lookup_native64_impl(klass, method, nullptr, sig_out, sig_max);
-}
-
 extern "C" uint64_t arm64_exec_lookup_native_isig(const char *klass, const char *method,
                                                  const char *sig) {
   return lookup_native64_impl(klass, method, sig, nullptr, 0);
-}
-
-extern "C" uint64_t arm64_exec_env_va(void) {
-  return a64_guest_va(ENV_SLOT64_BASE);
 }
 
 extern "C" uint64_t arm64_exec_native_activity_create(uint64_t clazz_handle) {
@@ -86639,60 +86539,19 @@ extern "C" uint64_t arm64_exec_native_window_va(void) {
   return a64_guest_va(ensure_fake_anative_window(*g_ctx));
 }
 
-extern "C" uint32_t arm64_exec_read32(uint64_t va) {
-  if (!g_ctx) return 0;
-  return g_ctx->mem.read32((GuestVA)va);
-}
 extern "C" uint64_t arm64_exec_read64(uint64_t va) {
   if (!g_ctx) return 0;
   return g_ctx->mem.read64((GuestVA)va);
 }
-extern "C" void arm64_exec_write32(uint64_t va, uint32_t val) {
-  if (g_ctx) {
-    uint32_t backing = a64_canon_va(va);
-    g_ctx->mem.write32(backing, val);
-  }
-}
-extern "C" void arm64_exec_write64(uint64_t va, uint64_t val) {
-  if (g_ctx) g_ctx->mem.write64((GuestVA)va, val);
-}
-
-extern "C" uint64_t arm64_exec_malloc(uint64_t size) {
-  if (!g_ctx) return 0;
-  BackingOffset backing = arm_malloc(*g_ctx, (uint32_t)size);
-  return backing ? a64_guest_va(backing) : 0;
-}
-extern "C" uint64_t arm64_exec_strdup(const char *s) {
-  BackingOffset backing = arm_exec_strdup(s);
-  return backing ? a64_guest_va(backing) : 0;
-}
 
 extern "C" int  arm64_exec_host_egl_init(void)          {
   return arm_exec_host_egl_init();
-}
-extern "C" void arm64_exec_glfw_poll(void)               {
-  arm_exec_glfw_poll();
 }
 extern "C" uint64_t arm_exec_guest_swap_count(void)      {
   return g_guest_egl_swap_count;
 }
 extern "C" void arm64_exec_egl_swap(void)                {
   arm_exec_egl_swap();
-}
-extern "C" int  arm64_exec_screenshot(const char *path)  {
-  return arm_exec_screenshot(path);
-}
-extern "C" int  arm64_exec_fb_width(void)                {
-  return arm_exec_fb_width();
-}
-extern "C" int  arm64_exec_fb_height(void)               {
-  return arm_exec_fb_height();
-}
-extern "C" void arm64_exec_touch_push(int a, float x, float y) {
-  arm_exec_touch_push(a,x,y);
-}
-extern "C" int  arm64_exec_glfw_should_close(void)       {
-  return arm_exec_glfw_should_close();
 }
 
 /* LUNARIA_WATCH_GUEST=<hex address>[,<hex address>...]: a diagnostic that reports when a guest

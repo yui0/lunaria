@@ -345,11 +345,6 @@ bool arm_loader_load_needed(const char *path, bool elf64)
   return ok;
 }
 
-void arm64_loader_load_needed(const char *path)
-{
-  (void)arm_loader_load_needed(path, true);
-}
-
 /* Mono must precede Unity on ARM32. Both ABIs bind libc++ before IL2CPP
  * and Swappy, then load their respective Unreal companion libraries. */
 static void preload_companions(const char *path, bool elf64)
@@ -555,6 +550,16 @@ static void touch_fifo_line(const char *line, int frame_count)
       luna_ime_char(cp);
     }
     fprintf(stderr, "[loader] TOUCH_FIFO text frame %d\n", frame_count);
+    return;
+  }
+  /* "fullscreen": on and off. "turn portrait|landscape|any": what an app's
+   * orientation request does there. */
+  if (!strncmp(line, "fullscreen", 10)) {
+    arm_exec_toggle_fullscreen();
+    return;
+  }
+  if (!strncmp(line, "turn ", 5)) {
+    arm_exec_fullscreen_orientation(line[5] == 'l', line[5] == 'a');
     return;
   }
   if (!strncmp(line, "enter", 5)) {

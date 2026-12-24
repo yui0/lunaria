@@ -363,14 +363,6 @@ void arm_lock_yield(void)
   arm_lock_relock(d);
 }
 
-unsigned arm_lock_waiters(void)
-{
-  return atomic_load_explicit(&g_waiters, memory_order_relaxed);
-}
-
-bool arm_parallel_engines(void) {
-  return g_parallel;
-}
 void arm_set_parallel_engines(bool on) {
   g_parallel = on;
 }

@@ -3657,11 +3657,3 @@ const struct dvm_sqlite_field dvm_sqlite_helper_fields[] = {
   { "name", "Ljava/lang/String;" }, { "database", "Landroid/database/sqlite/SQLiteDatabase;" },
   { "version", "I" }, { "wal", "Z" }, { NULL, NULL }
 };
-
-/* A Cursor with no columns and no rows: what a provider that has nothing to
- * say answers a query with (never null, so callers can move and close it). */
-dvm_ref dvm_sqlite_empty_cursor(struct dvm *vm)
-{
-  struct sq_cursor *c = calloc(1, sizeof *c);
-  return c ? cursor_wrap(vm, c) : 0;
-}

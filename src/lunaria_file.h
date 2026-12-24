@@ -97,7 +97,6 @@ int luna_symlink_chmodat(int dirfd,const char *path,unsigned mode,int flags);
 int luna_symlink_timesat(int dirfd,const char *path,const luna_file_time times[2],int flags);
 int luna_symlink_set_modified(const char *path,int64_t milliseconds);
 int luna_file_stat_follow(const char *path,struct stat *info);
-int luna_file_stat_nofollow(const char *path,struct stat *info);
 FILE *luna_symlink_fopen(const char *path,const char *mode);
 int luna_symlink_fd_info(int fd,luna_file_info *info);
 int luna_symlink_fd_chmod(int fd,unsigned mode);
@@ -187,6 +186,50 @@ static inline ptrdiff_t luna_read_cache_read(struct luna_read_cache *cache,
   }
   return (ptrdiff_t)done;
 }
+
+/* Read-only bytes of a file or archive member. Installed packages are mapped:
+ * their pages are clean, shared with the page cache and cost no private memory.
+ * Bytes that had to be inflated, or whose file may change, are a heap copy. */
+struct luna_view {
+  const uint8_t *data;
+  size_t size;
+  void *base;      /* the mapping when mapped != 0, otherwise the heap block */
+  size_t mapped;
+};
+static inline void luna_view_release(struct luna_view *view)
+{
+  if (view->mapped) (void)luna_os_release(view->base, view->mapped);
+  else free(view->base);
+  memset(view, 0, sizeof *view);
+}
+/* Map size bytes (0: up to the end) from offset. The file must not change. */
+static inline bool luna_view_map(struct luna_view *view, const char *path,
+                                 uint64_t offset, uint64_t size)
+{
+  memset(view, 0, sizeof *view);
+  luna_file_info info;
+  if (luna_file_infoat(LUNA_AT_FDCWD, path, &info, 0) || (info.mode & 0170000) != 0100000 ||
+      info.size <= 0 || offset >= (uint64_t)info.size) return false;
+  const uint64_t rest = (uint64_t)info.size - offset;
+  if (!size) size = rest;
+  /* Windows places views on 64 KiB boundaries; that suits every page size. */
+  const uint64_t skip = offset & 0xffffu;
+  if (size > rest || size > SIZE_MAX - skip) return false;
+  int fd = luna_file_open(path, O_RDONLY, 0);
+  if (fd < 0) return false;
+  const size_t length = (size_t)(size + skip);
+  void *base = luna_os_map_file(NULL, length, LUNA_PROT_READ, fd, offset - skip, 0);
+  (void)luna_fd_close(fd);
+  if (!base) return false;
+  view->base = base;
+  view->mapped = length;
+  view->data = (const uint8_t *)base + skip;
+  view->size = (size_t)size;
+  return true;
+}
+/* The first member with this name: mapped in place when it is stored on a
+ * four-byte boundary (as zipalign leaves it), otherwise read into memory. */
+bool luna_archive_view(struct luna_view *view, const char *archive, const char *name);
 #ifdef __cplusplus
 }
 #endif

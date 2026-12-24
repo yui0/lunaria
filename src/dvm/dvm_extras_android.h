@@ -188,17 +188,6 @@ static const struct rt_method rt_x_component[] = {
  * Action, category and data matching exactly as the framework does it, so a
  * receiver registered for an action (or a scheme/type) hears what it should. */
 
-static dvm_ref x_if_list(struct dvm *vm, dvm_ref self, const char *field, bool create)
-{
-  union dvm_value v = { 0 };
-  (void)(dvm_get_field)(vm, self, field, "Ljava/util/List;", &v);
-  if (!v.l && create) {
-    v.l = coll_new_list(vm, "Ljava/util/ArrayList;");
-    (void)(dvm_set_field)(vm, self, field, "Ljava/util/List;", v);
-  }
-  return v.l;
-}
-
 static bool x_if_str_in(struct dvm *vm, dvm_ref list, const char *s, bool fold)
 {
   struct rt_list *l = list ? list_of(vm, list) : NULL;
@@ -2351,7 +2340,7 @@ static const struct rt_method rt_x_file_observer[] = {
  * rotate-device).  Landscape/portrait requests rotate when the window is the
  * other way round; unspecified and sensor-driven requests return to the
  * orientation the window had when the app started, which is what a device
- * held in its natural position reports.  The layout, Configuration and
+ * held in its natural position reports; in full screen, the whole screen.  The layout, Configuration and
  * onConfigurationChanged follow from the display-size change in the UI tick,
  * exactly as for any other display change. */
 static int g_natural_landscape = -1;
@@ -2369,8 +2358,9 @@ static bool act_set_requested_orientation(struct dvm *vm, dvm_ref self,
   if (w <= 0 || h <= 0) {
     RETV();
   }
-  if (g_natural_landscape < 0) g_natural_landscape = w >= h;
-  bool landscape;
+  const bool full = arm_exec_is_fullscreen();
+  if (g_natural_landscape < 0 && !full) g_natural_landscape = w >= h;
+  bool landscape, any = false;
   switch (o) {
   case 0:
   case 6:
@@ -2385,10 +2375,13 @@ static bool act_set_requested_orientation(struct dvm *vm, dvm_ref self,
     landscape = false;
     break;  /* PORTRAIT, SENSOR/REVERSE/USER */
   default:
+    if (g_natural_landscape < 0) RETV();   /* nothing has turned the display yet */
     landscape = g_natural_landscape != 0;
+    any = true;
     break;
   }
-  if (landscape != (w >= h)) arm_exec_request_view_resize(h, w);
+  if (full) arm_exec_fullscreen_orientation(landscape, any);
+  else if (landscape != (w >= h)) arm_exec_request_view_resize(h, w);
   RETV();
 }
 static bool act_get_requested_orientation(struct dvm *vm, dvm_ref self,

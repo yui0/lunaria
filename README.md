@@ -78,6 +78,7 @@ lunaria game.xapk       # or run a package directly
 | To do this | Do this |
 |---|---|
 | Change resolution, DPI, sound, language, RAM or graphics API | Right-click in the game. Settings are saved per app; some apply after a restart. |
+| Fill the screen, without a window frame | **F11** or **Alt+Enter**, right-click → **Display → Enter Full Screen**, or `lunaria --fullscreen game.xapk` |
 | Take a screenshot | **F12**, saved in `~/Pictures` |
 | Show FPS, CPU, GPU and memory | Right-click → **Display → Performance HUD** |
 | Find and download an app | Type its name under *Find an app on APKPure* in the launcher. Check the package ID before opening it. |
@@ -331,7 +332,7 @@ Optional extras:
 
 ```bash
 make fetch-video              # HEVC, VP9, MPEG-4 and full H.264 decoder
-make cats-decoder             # FFmpeg-free decoders, used with LUNARIA_MEDIA_DECODER=cats
+make cats-decoder             # FFmpeg-free decoders: AAC when nothing else decodes it, all with LUNARIA_MEDIA_DECODER=cats
 make luna-browser             # WebView without Chrome
 make dist                     # package as .tar.gz
 ```

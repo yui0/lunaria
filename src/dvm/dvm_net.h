@@ -143,27 +143,6 @@ struct dvm_tls;
 #define DVM_TLS_VERIFY_CHAIN 1   /* against the host trust store */
 #define DVM_TLS_VERIFY_HOST  2   /* the certificate names `host` */
 
-/* TLS client handshake over a connected fd.  `host` is the server name sent
- * in SNI.  `verify` says what the handshake itself checks: the chain against
- * the host's trust store (what Android's default TrustManagerImpl does against
- * its own) and, only when asked, the name — on a device an SSLSocket leaves
- * the name to the HostnameVerifier unless the endpoint identification
- * algorithm is set.  `alpn` is the ALPN protocol list in wire format (length-
- * prefixed), or NULL.  `min_version`/`max_version` are TLS1_x_VERSION values,
- * 0 for the library default.  `ciphers` are IANA/Java cipher-suite names, or
- * NULL for the default set.  Returns NULL with err filled on failure;
- * *verify_failed says whether it was the certificate that was rejected. */
-struct dvm_tls *dvm_tls_connect(int fd, const char *host, int verify,
-                                const uint8_t *alpn, size_t alpn_len,
-                                int min_version, int max_version,
-                                const char *const *ciphers, int nciphers,
-                                bool *verify_failed, char *err, size_t errsz);
-
-/* 0 at end of stream, -1 on error, -2 when timeout_ms (> 0) passed with
- * nothing to read.  Safe against a concurrent dvm_tls_write(). */
-long dvm_tls_read(struct dvm_tls *t, void *buf, size_t n, int timeout_ms);
-/* Bytes written, or -1. */
-long dvm_tls_write(struct dvm_tls *t, const void *buf, size_t n);
 /* Decrypted bytes available without touching the socket. */
 size_t dvm_tls_pending(struct dvm_tls *t);
 /* Sends close_notify and frees the session.  Does not close the fd.  No other
@@ -199,7 +178,6 @@ struct dvm_tls_engine *dvm_tls_engine_new(bool client, const char *host, int ver
     const uint8_t *alpn, size_t alpn_len,
     int min_version, int max_version,
     const char *const *ciphers, int nciphers);
-void dvm_tls_engine_free(struct dvm_tls_engine *e);
 /* Starts (or continues) the handshake.  1 = complete, 0 = needs more I/O,
  * -1 = failed (err filled). */
 int dvm_tls_engine_handshake(struct dvm_tls_engine *e, char *err, size_t errsz);
@@ -249,10 +227,6 @@ void nsd_event_clear(struct nsd_event *);
 /* Readiness wait with a process cancellation descriptor.  Cancellation is
  * persistent (the descriptor is never drained); -2 means timeout. */
 int dvm_socket_wait(int fd, short events, int timeout_ms, int cancel_fd);
-long dvm_tls_read_cancel(struct dvm_tls *t, void *buf, size_t n,
-                         int timeout_ms, int cancel_fd);
-long dvm_tls_write_cancel(struct dvm_tls *t, const void *buf, size_t n,
-                          int cancel_fd);
 
 /* Per-call error text: safe when a reader and writer share one session.
  * error_size == 0 permits a NULL error buffer. */

@@ -67,6 +67,8 @@ union dvm_value {
  * against Lunaria's JNI layer; the unit tests fill in a smaller set.
  */
 struct dvm_hooks {
+  /* Free unreachable objects. Called under the interpreter lock once enough has been allocated. */
+  void (*collect)(struct dvm *vm);
   void *user;
 
   /* A method on a class with no dex definition (android.*, java.* that the
@@ -174,7 +176,8 @@ bool dvm_add_dex_memory(struct dvm *vm, const void *data, size_t len,
  * its base/ subdirectory, which is where an App Bundle split keeps them).
  * Returns how many were loaded. */
 int dvm_add_apk_dir(struct dvm *vm, const char *dir);
-int dvm_add_apk_archive(struct dvm *vm, const char *host_path, const char *guest_path);
+/* installed: the archive never changes, so its DEXes are used in place. */
+int dvm_add_apk_archive(struct dvm *vm, const char *host_path, const char *guest_path, bool installed);
 dvm_ref dvm_get_class_loader(struct dvm *vm, dvm_ref class_object);
 
 /* --- classes and methods ------------------------------------------------ */
@@ -209,12 +212,9 @@ struct dvm_method *dvm_find_method_by_params(struct dvm *vm, struct dvm_class *c
 struct dvm_method *dvm_lookup(struct dvm *vm, const char *class_name,
                               const char *method, const char *sig);
 
-const char *dvm_method_name(const struct dvm_method *m);
-const char *dvm_method_sig(const struct dvm_method *m);
 const char *dvm_class_name(const struct dvm_class *c);
 /* Declared superclass, slash-separated, or NULL for java/lang/Object. */
 const char *dvm_class_super_name(const struct dvm_class *c);
-bool dvm_method_is_static(const struct dvm_method *m);
 
 /* --- invocation --------------------------------------------------------- */
 
@@ -292,8 +292,6 @@ bool dvm_set_static(struct dvm *vm, struct dvm_class *cls, const char *name,
 
 /* --- diagnostics -------------------------------------------------------- */
 
-/* 0 = quiet, 1 = calls in/out, 2 = every instruction. */
-void dvm_set_trace(struct dvm *vm, int level);
 /* Instructions executed since creation. */
 uint64_t dvm_instructions(const struct dvm *vm);
 
@@ -328,7 +326,6 @@ void dvm_browser_switch_screen(bool show_webview);
 bool dvm_main_work_due(struct dvm *vm);
 void dvm_pump_wake(void);
 bool dvm_pump_wait_us(unsigned us);
-bool dvm_ui_input_pending(void);
 void dvm_media_start_event_thread(struct dvm *vm);
 void dvm_main_looper_tick(struct dvm *vm);
 
@@ -549,7 +546,6 @@ struct dex_file {
   const uint8_t *p;
   size_t len;
   char *path;      /* owned; for diagnostics */
-  uint8_t *owned;  /* owned mapping when dex_open() read the file */
 
   uint32_t string_ids_size, string_ids_off;
   uint32_t type_ids_size, type_ids_off;
@@ -649,8 +645,6 @@ struct dex_value {
 /* Takes ownership of nothing; `data` must outlive the view. */
 bool dex_open_memory(struct dex_file *d, const uint8_t *data, size_t len,
                      const char *path);
-/* Reads the whole file; dex_close() frees it. */
-bool dex_open(struct dex_file *d, const char *path);
 void dex_close(struct dex_file *d);
 
 /* --- pools -------------------------------------------------------------- */

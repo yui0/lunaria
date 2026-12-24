@@ -675,7 +675,7 @@ static dvm_ref class_for_type_desc(struct dvm *vm, const char *desc, size_t len)
   if (len >= sizeof buf) return 0;
   memcpy(buf, desc, len);
   buf[len] = '\0';
-  return class_object_for(vm, dvm__class_by_desc(vm, buf));
+  return dvm_class_object(vm, dvm__class_by_desc(vm, buf));
 }
 
 static const char *type_desc_skip(const char *p)
@@ -1050,7 +1050,7 @@ static dvm_ref proxy_make_method(struct dvm *vm, struct dvm_class *decl,
   struct dvm_class *mc = dvm__class_by_desc(vm, "Ljava/lang/reflect/Method;");
   dvm_ref m = mc ? dvm_new_object(vm, mc) : 0;
   if (!m) return 0;
-  union dvm_value v = { .l = class_object_for(vm, decl) };
+  union dvm_value v = { .l = dvm_class_object(vm, decl) };
   (void)(dvm_set_field)(vm, m, "owner", "Ljava/lang/Class;", v);
   v.l = dvm_new_string(vm, name ? name : "");
   (void)(dvm_set_field)(vm, m, "name", "Ljava/lang/String;", v);
@@ -1072,7 +1072,7 @@ static dvm_ref proxy_make_method(struct dvm *vm, struct dvm_class *decl,
   for (int i = 0; pti && i < np; ++i) {
     char one[128];
     if (!dvm__sig_param(sig, i, one, sizeof one)) break;
-    pti[i] = class_object_for(vm, dvm__class_by_desc(vm, one));
+    pti[i] = dvm_class_object(vm, dvm__class_by_desc(vm, one));
   }
   v.l = pt;
   dvm_pin(vm, pt);
@@ -2191,8 +2191,7 @@ static bool reflect_param_sig(struct dvm *vm, dvm_ref types, char *buf,
  * A DexFile keeps the path it opened so the object is not a bare token. */
 static const struct rt_field rt_dexfile_fields[] = {
   { "path", "Ljava/lang/String;" },
-  { "classes", "Ljava/util/List;" },
-  { "firstDex", "I" }, { "dexCount", "I" }, F_END
+  { "firstDex", "I" }, { "dexCount", "I" }, F_END   /* its run in vm->dexes */
 };
 
 static const char *file_path(struct dvm *vm, dvm_ref self);
@@ -2297,17 +2296,39 @@ static bool dexfile_open(struct dvm *vm, dvm_ref self, const char *guest_path)
   (void)(dvm_set_field)(vm, self, "dexCount", "I", v);
   v.l = dvm_new_string(vm, guest_path);
   (void)(dvm_set_field)(vm, self, "path", "Ljava/lang/String;", v);
-  dvm_ref classes = coll_new_list(vm, "Ljava/util/ArrayList;");
-  if (!classes) return false;
+  return true;
+}
+
+static void dexfile_range(struct dvm *vm, dvm_ref self, int *first, int *end)
+{
+  union dvm_value start = { 0 }, count = { 0 };
+  (void)(dvm_get_field)(vm, self, "firstDex", "I", &start);
+  (void)(dvm_get_field)(vm, self, "dexCount", "I", &count);
+  *first = start.i;
+  *end = start.i + count.i < vm->ndexes ? start.i + count.i : vm->ndexes;
+}
+
+/* The binary names of the classes the file defines, sorted and unique as ART
+ * lists them.  Made on request: an application has tens of thousands. */
+static bool dexfile_entries(struct dvm *vm, dvm_ref self,
+                            const union dvm_value *args, int nargs,
+                            union dvm_value *out)
+{
+  (void)args;
+  (void)nargs;
+  int first, end;
+  dexfile_range(vm, self, &first, &end);
+  union dvm_value classes = { .l = coll_new_list(vm, "Ljava/util/ArrayList;") };
+  if (!classes.l) return false;
   size_t capacity = 0, count = 0;
-  for (int index = first_dex; index < vm->ndexes; ++index)
+  for (int index = first; index < end; ++index)
     capacity += vm->dexes[index]->file.class_defs_size;
   const char **descriptors = calloc(capacity ? capacity : 1, sizeof *descriptors);
   if (!descriptors) {
     dvm__throw(vm, "java/lang/OutOfMemoryError", "dex classes");
     return false;
   }
-  for (int index = first_dex; index < vm->ndexes; ++index) {
+  for (int index = first; index < end; ++index) {
     struct dex_file *dex = &vm->dexes[index]->file;
     for (uint32_t i = 0; i < dex->class_defs_size; ++i) {
       struct dex_class_def def;
@@ -2331,25 +2352,12 @@ static bool dexfile_open(struct dvm *vm, dvm_ref self, const char *guest_path)
     for (char *p = name; *p; ++p) if (*p == '/') *p = '.';
     union dvm_value item = { .l = dvm_new_string(vm, name) }, ignored;
     free(name);
-    if (!item.l || !list_add(vm, classes, &item, 1, &ignored)) {
+    if (!item.l || !list_add(vm, classes.l, &item, 1, &ignored)) {
       free(descriptors);
       return false;
     }
   }
   free(descriptors);
-  v.l = classes;
-  (void)(dvm_set_field)(vm, self, "classes", "Ljava/util/List;", v);
-  return true;
-}
-
-static bool dexfile_entries(struct dvm *vm, dvm_ref self,
-                            const union dvm_value *args, int nargs,
-                            union dvm_value *out)
-{
-  (void)args;
-  (void)nargs;
-  union dvm_value classes = { 0 };
-  (void)(dvm_get_field)(vm, self, "classes", "Ljava/util/List;", &classes);
   dvm_ref enumeration = dvm_new_object(vm, dvm_find_class(vm, "lunaria/util/ResourceKeys"));
   if (!enumeration) return false;
   (void)(dvm_set_field)(vm, enumeration, "target", "Ljava/lang/Object;", classes);
@@ -2392,47 +2400,33 @@ static bool dexfile_loadClass(struct dvm *vm, dvm_ref self,
 {
   (void)nargs;
   const char *n = ARG(0).l ? dvm_string_utf8(vm, ARG(0).l) : NULL;
+  /* ART's DexFile.loadClass() takes either spelling: it rewrites '.' to '/'
+   * before looking the descriptor up. */
+  char desc[512];
+  if (!n || snprintf(desc, sizeof desc, "L%s;", n) >= (int)sizeof desc) RETL(0);
+  for (char *q = desc; *q; ++q) if (*q == '.') *q = '/';
   /* loadClass() answers null for a class this dex does not define — that is
    * its documented behaviour, and the caller checks for it. */
-  union dvm_value classes = { 0 };
-  (void)(dvm_get_field)(vm, self, "classes", "Ljava/util/List;", &classes);
-  struct rt_list *list = list_of(vm, classes.l);
+  int first, end;
+  dexfile_range(vm, self, &first, &end);
   bool defined = false;
-  for (uint32_t i = 0; n && list && i < list->size; ++i) {
-    const char *entry = dvm_string_utf8(vm, list->items[i]);
-    /* ART's DexFile.loadClass() takes either spelling: it rewrites '.' to '/'
-     * before looking the descriptor up. */
-    size_t k = 0;
-    while (entry && n[k] && entry[k] &&
-           (n[k] == entry[k] ||
-            ((n[k] == '.' || n[k] == '/') && (entry[k] == '.' || entry[k] == '/')))) ++k;
-    if (entry && !n[k] && !entry[k]) {
-      defined = true;
-      break;
-    }
-  }
+  for (int i = first; i < end && !defined; ++i)
+    defined = dex_find_class(&vm->dexes[i]->file, desc) >= 0;
   if (!defined) RETL(0);
   /* defineClass(): the loader passed in becomes the defining loader of what
    * this dex holds.  A ClassLoader subclass that decrypts a payload and
    * defines it through DexFile is that loader's child as far as
    * Class.getClassLoader().getParent() is concerned. */
-  if (ARG(1).l) {
-    union dvm_value first = { 0 }, count = { 0 };
-    (void)(dvm_get_field)(vm, self, "firstDex", "I", &first);
-    (void)(dvm_get_field)(vm, self, "dexCount", "I", &count);
-    for (int i = first.i; i < first.i + count.i && i < vm->ndexes; ++i) {
-      vm->dexes[i]->unattached = false;
-      if (!vm->dexes[i]->defining_loader) {
-        vm->dexes[i]->defining_loader = ARG(1).l;
-        dvm_pin(vm, ARG(1).l);
-      }
+  for (int i = first; ARG(1).l && i < end; ++i) {
+    if (!vm->dexes[i]->unattached) continue;
+    vm->dexes[i]->unattached = false;
+    if (!vm->dexes[i]->defining_loader) {
+      vm->dexes[i]->defining_loader = ARG(1).l;
+      dvm_pin(vm, ARG(1).l);
     }
   }
-  char desc[512];
-  snprintf(desc, sizeof desc, "L%s;", n);
-  for (char *q = desc; *q; ++q) if (*q == '.') *q = '/';
   struct dvm_class *c = dvm__class_by_desc(vm, desc);
-  RETL(class_object_for(vm, c));
+  RETL(dvm_class_object(vm, c));
 }
 
 static bool dexfile_getName(struct dvm *vm, dvm_ref self,
@@ -2734,7 +2728,7 @@ static bool cl_getComponentType(struct dvm *vm, dvm_ref self,
   struct dvm_object *co = dvm__obj(vm, self);
   const char *desc = co && co->klass ? co->klass->desc : NULL;
   RETL(desc && desc[0] == '['
-       ? class_object_for(vm, dvm__class_by_desc(vm, desc + 1)) : 0);
+       ? dvm_class_object(vm, dvm__class_by_desc(vm, desc + 1)) : 0);
 }
 
 static bool cl_isInterface(struct dvm *vm, dvm_ref self,
@@ -2768,7 +2762,7 @@ static bool java_annotation_type(struct dvm *vm, dvm_ref self,
     dvm__throw(vm, "java/lang/IllegalStateException", "not a materialised annotation");
     return false;
   }
-  RETL(class_object_for(vm, type));
+  RETL(dvm_class_object(vm, type));
 }
 
 static const struct rt_method rt_java_annotation[] = {
@@ -2976,7 +2970,7 @@ static bool cl_getSuperclass(struct dvm *vm, dvm_ref self,
   /* Object, interfaces and primitives have no superclass; everything else
    * does, and reflective walkers stop on the null. */
   if (!c || c->is_interface || c->is_primitive) RETL(0);
-  RETL(class_object_for(vm, c->super));
+  RETL(dvm_class_object(vm, c->super));
 }
 
 static uint32_t class_java_modifiers(struct dvm_class *c)
@@ -3242,7 +3236,7 @@ static bool cl_getEnclosingClass(struct dvm *vm, dvm_ref self,
   struct dvm_class *c = o ? o->klass : NULL;
   const char *desc = c && c->dex
                      ? dex_class_enclosing_type(c->dex, c->class_def_idx) : NULL;
-  RETL(desc ? class_object_for(vm, dvm__class_by_desc(vm, desc)) : 0);
+  RETL(desc ? dvm_class_object(vm, dvm__class_by_desc(vm, desc)) : 0);
 }
 
 static bool cl_getEnclosingExecutable(struct dvm *vm, dvm_ref self,
@@ -3289,7 +3283,7 @@ static bool cl_getEnclosingExecutable(struct dvm *vm, dvm_ref self,
     dvm__throw(vm, "java/lang/NoSuchMethodError", "%s.%s", owner->name, name);
     return false;
   }
-  dvm_ref owner_ref = class_object_for(vm, owner);
+  dvm_ref owner_ref = dvm_class_object(vm, owner);
   if (constructor) RETL(reflect_constructor(vm, owner_ref, method));
   struct dvm_class *mc = dvm__class_by_desc(vm, "Ljava/lang/reflect/Method;");
   dvm_ref result = mc ? dvm_new_object(vm, mc) : 0;
@@ -3341,7 +3335,7 @@ static bool cl_getDeclaredClasses(struct dvm *vm, dvm_ref self,
       free(types);
       return false;
     }
-    dvm_ref ref = member ? class_object_for(vm, member) : 0;
+    dvm_ref ref = member ? dvm_class_object(vm, member) : 0;
     if (!ref) {
       dvm_unpin(vm, array);
       free(types);
@@ -3365,7 +3359,7 @@ static bool cl_getClasses(struct dvm *vm, dvm_ref self, const union dvm_value *a
   struct dvm_object *o = dvm__obj(vm, self);
   for (struct dvm_class *c = o ? o->klass : NULL; c && n < 256; c = c->super) {
     union dvm_value declared = { 0 };
-    dvm_ref cref = class_object_for(vm, c);
+    dvm_ref cref = dvm_class_object(vm, c);
     if (!cref || !cl_getDeclaredClasses(vm, cref, NULL, 0, &declared) || !declared.l) return false;
     dvm_pin(vm, declared.l);
     const uint32_t m = dvm_array_length(vm, declared.l);
@@ -3733,7 +3727,7 @@ static void generic_sig_formals(struct generic_sig_parser *sp)
       if (bound && nbounds < 16) bounds[nbounds++] = bound;
     }
     if (!nbounds)
-      bounds[nbounds++] = class_object_for(sp->vm,
+      bounds[nbounds++] = dvm_class_object(sp->vm,
                                            dvm__class_by_desc(sp->vm, "Ljava/lang/Object;"));
     union dvm_value v = { .l = generic_type_array(sp->vm, bounds, nbounds) };
     (void)(dvm_set_field)(sp->vm, variable, "bounds",
@@ -3757,7 +3751,7 @@ static void generic_sig_formals(struct generic_sig_parser *sp)
 static dvm_ref generic_wildcard(struct generic_sig_parser *sp, char variance)
 {
   struct dvm *vm = sp->vm;
-  dvm_ref object_type = class_object_for(
+  dvm_ref object_type = dvm_class_object(
                           vm, dvm__class_by_desc(vm, "Ljava/lang/Object;"));
   dvm_ref bound = variance == '*' ? object_type : generic_sig_type(sp);
   if (!bound) bound = object_type;
@@ -3785,7 +3779,7 @@ static dvm_ref generic_class_type(struct generic_sig_parser *sp)
     raw[used++] = *sp->p++;
   raw[used++] = ';';
   raw[used] = '\0';
-  dvm_ref raw_type = class_object_for(sp->vm,
+  dvm_ref raw_type = dvm_class_object(sp->vm,
                                       dvm__class_by_desc(sp->vm, raw));
   if (*sp->p != '<') {
     if (*sp->p == ';') ++sp->p;
@@ -3867,7 +3861,7 @@ static dvm_ref generic_sig_type(struct generic_sig_parser *sp)
   }
   default: {
     char primitive[2] = { *sp->p++, '\0' };
-    result = class_object_for(sp->vm,
+    result = dvm_class_object(sp->vm,
                               dvm__class_by_desc(sp->vm, primitive));
     break;
   }
@@ -3900,7 +3894,7 @@ static bool rf_getGenericType(struct dvm *vm, dvm_ref self,
                              signature, sizeof signature))
       break;
 
-    dvm_ref declaration = class_object_for(vm, c);
+    dvm_ref declaration = dvm_class_object(vm, c);
     if (!c->type_parameters) {
       char class_signature[4096];
       if (dex_class_signature(c->dex, c->class_def_idx, class_signature,
@@ -4168,7 +4162,7 @@ static bool rm_generic(struct dvm *vm, dvm_ref self, const union dvm_value *args
       if (dex_class_signature(c->dex, c->class_def_idx, class_signature,
                               sizeof class_signature)) {
         struct generic_sig_parser cp = {
-          .vm = vm, .p = class_signature, .declaration = class_object_for(vm, c),
+          .vm = vm, .p = class_signature, .declaration = dvm_class_object(vm, c),
           .declaring_class = c
         };
         generic_sig_formals(&cp);
@@ -4248,7 +4242,7 @@ static bool cl_getGenericSuperclass(struct dvm *vm, dvm_ref self,
       RETL(type);
     }
   }
-  dvm_ref type = class_object_for(vm, c->super);
+  dvm_ref type = dvm_class_object(vm, c->super);
   if (vm->trace)
     fprintf(stderr, "[dvm] Class.getGenericSuperclass %s -> %s @%x\n",
             c->name ? c->name : "?",
@@ -4291,7 +4285,7 @@ static bool cl_getGenericInterfaces(struct dvm *vm, dvm_ref self,
                               (uint32_t)n);
   dvm_ref *dst = arr ? dvm_array_data(vm, arr) : NULL;
   for (int i = 0; dst && i < n; ++i)
-    dst[i] = class_object_for(vm, c->ifaces[i]);
+    dst[i] = dvm_class_object(vm, c->ifaces[i]);
   RETL(arr);
 }
 
@@ -4332,7 +4326,7 @@ static bool cl_getInterfaces(struct dvm *vm, dvm_ref self,
   dvm_ref arr = dvm_new_array(vm, 'L', "Ljava/lang/Class;", (uint32_t)n);
   dvm_ref *items = arr ? (dvm_ref *)dvm_array_data(vm, arr) : NULL;
   for (int i = 0; items && i < n; ++i)
-    items[i] = class_object_for(vm, c->ifaces[i]);
+    items[i] = dvm_class_object(vm, c->ifaces[i]);
   RETL(arr);
 }
 
@@ -4826,7 +4820,7 @@ static bool clsl_findLoadedClass(struct dvm *vm, dvm_ref self,
   for (int i = 0; c->dex && i < vm->ndexes; ++i)
     if (&vm->dexes[i]->file == c->dex && vm->dexes[i]->unattached) RETL(0);
   struct dvm_object *lo = dvm__obj(vm, self);
-  dvm_ref clazz = class_object_for(vm, c);
+  dvm_ref clazz = dvm_class_object(vm, c);
   if (lo && lo->cls && lo->cls->dex && dvm_get_class_loader(vm, clazz) != self)
     RETL(0);
   RETL(clazz);
@@ -5005,7 +4999,7 @@ static bool dexcl_init(struct dvm *vm, dvm_ref self, const union dvm_value *args
           fclose(f);
         }
         if (magic[0] == 'P' && magic[1] == 'K')
-          (void)dvm_add_apk_archive(vm, hp, tok);
+          (void)dvm_add_apk_archive(vm, hp, tok, false);
         else if (hp)
           (void)dvm_add_dex(vm, hp);
       }
@@ -5194,9 +5188,8 @@ static bool dex_path_list_build(struct dvm *vm, dvm_ref loader,
   for (int i = 0; i < count; ++i) {
     dvm_ref element = dvm_new_object(vm, dvm_find_class(vm, "dalvik/system/DexPathList$Element"));
     dvm_ref dexfile = dvm_new_object(vm, dvm_find_class(vm, "dalvik/system/DexFile"));
-    dvm_ref classes = coll_new_list(vm, "Ljava/util/ArrayList;");
     dvm_ref file = loader_file(vm, origins[i]);
-    if (!element || !dexfile || !classes || !file) goto failed;
+    if (!element || !dexfile || !file) goto failed;
     ((dvm_ref *)dvm_array_data(vm, elements.l))[i] = element;
     (void)(dvm_set_field)(vm, element, "path", "Ljava/io/File;", (union dvm_value) {
       .l = file
@@ -5207,32 +5200,23 @@ static bool dex_path_list_build(struct dvm *vm, dvm_ref loader,
     (void)(dvm_set_field)(vm, dexfile, "path", "Ljava/lang/String;", (union dvm_value) {
       .l = dvm_new_string(vm, origins[i])
     });
-    (void)(dvm_set_field)(vm, dexfile, "classes", "Ljava/util/List;", (union dvm_value) {
-      .l = classes
-    });
+    /* An archive's DEXes were published one after the other. */
     size_t length = strlen(origins[i]);
+    union dvm_value start = { .i = -1 }, run = { 0 };
     for (int j = first; j < end; ++j) {
-      struct dex_file *dex = &vm->dexes[j]->file;
-      if (!dex->path || strncmp(dex->path, origins[i], length) ||
-          (dex->path[length] && dex->path[length] != '!')) continue;
+      const char *name = vm->dexes[j]->file.path;
+      if (!name || strncmp(name, origins[i], length) || (name[length] && name[length] != '!')) {
+        if (run.i) break;
+        continue;
+      }
+      if (!run.i++) start.i = j;
       if (!vm->dexes[j]->java_dex_file) {
         vm->dexes[j]->java_dex_file = dexfile;
         dvm_pin(vm, dexfile);
       }
-      for (uint32_t k = 0; k < dex->class_defs_size; ++k) {
-        struct dex_class_def def;
-        if (!dex_class_def(dex, k, &def)) goto failed;
-        const char *desc = dex_type(dex, def.class_idx);
-        size_t n = desc ? strlen(desc) : 0;
-        if (n < 2 || desc[0] != 'L' || desc[n-1] != ';') continue;
-        char *name = luna_strndup(desc + 1, n - 2);
-        if (!name) goto failed;
-        for (char *p = name; *p; ++p) if (*p == '/') *p = '.';
-        union dvm_value value = {.l = dvm_new_string(vm, name)}, ignored = {0};
-        free(name);
-        if (!value.l || !list_add(vm, classes, &value, 1, &ignored)) goto failed;
-      }
     }
+    (void)(dvm_set_field)(vm, dexfile, "firstDex", "I", start);
+    (void)(dvm_set_field)(vm, dexfile, "dexCount", "I", run);
   }
   dvm_ref native = coll_new_list(vm, "Ljava/util/ArrayList;");
   dvm_ref system = coll_new_list(vm, "Ljava/util/ArrayList;");

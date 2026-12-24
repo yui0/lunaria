@@ -540,9 +540,9 @@ static struct {
 static pthread_once_t fdk_once = PTHREAD_ONCE_INIT;
 enum { FDK_RAW = 0, FDK_NOT_ENOUGH_BITS = 0x1002, FDK_CLEAR_BUFFER = 0x0603, FDK_CLEAR_HISTORY = 8 };
 
-/* LUNARIA_MEDIA_DECODER=cats selects the decoders of cats-codec for video and
- * AAC in place of the default ones. NULL when they are not selected or not
- * built; the default decoders are used then. */
+/* The decoders of cats-codec (`make cats-decoder`). LUNARIA_MEDIA_DECODER=cats
+ * selects them for video and AAC in place of the default ones; without it they
+ * only decode AAC, on a host that has no other AAC decoder. */
 static void *cats_module;
 static pthread_once_t cats_once = PTHREAD_ONCE_INIT;
 
@@ -555,25 +555,29 @@ static void cats_load(void)
 #else
   static const char name[] = "liblunaria_cats.so";
 #endif
-  const char *choice = getenv("LUNARIA_MEDIA_DECODER");
-  if (!choice || !*choice || !strcasecmp(choice, "default")) return;
-  if (strcasecmp(choice, "cats")) {
-    fprintf(stderr, "[media] LUNARIA_MEDIA_DECODER=%s is unknown (default, cats)\n", choice);
-    return;
-  }
   char self[PATH_MAX], path[PATH_MAX];
   if (luna_os_resource_dir(self, sizeof self) == 0 &&
       (size_t)snprintf(path, sizeof path, "%s/runtime/%s", self, name) < sizeof path)
     cats_module = luna_os_library_open_local(path);
   if (!cats_module) cats_module = luna_os_library_open_local(name);
-  if (cats_module) fprintf(stderr, "[media] cats-codec decoders selected\n");
-  else fprintf(stderr, "[media] no %s: run `make cats-decoder`; using the default decoders\n", name);
+  if (cats_module) fprintf(stderr, "[media] cats-codec decoders loaded\n");
+  else fprintf(stderr, "[media] no %s: run `make cats-decoder`\n", name);
 }
 
-static void *cats_selected(void)
+static void *cats_open(void)
 {
   pthread_once(&cats_once, cats_load);
   return cats_module;
+}
+
+/* The module when it was asked for, else NULL. */
+static void *cats_selected(void)
+{
+  const char *choice = getenv("LUNARIA_MEDIA_DECODER");
+  if (!choice || !*choice || !strcasecmp(choice, "default")) return NULL;
+  if (!strcasecmp(choice, "cats")) return cats_open();
+  fprintf(stderr, "[media] LUNARIA_MEDIA_DECODER=%s is unknown (default, cats)\n", choice);
+  return NULL;
 }
 
 static void fdk_load(void)
@@ -583,6 +587,7 @@ static void fdk_load(void)
   };
   void *library = cats_selected();
   if (!library) library = dlopen_any(names, sizeof names / sizeof *names);
+  if (!library && !avcodec_aac_ready()) library = cats_open();
   if (!library) return;
 #define FDK_SYMBOL(member, name) do { \
   void *symbol = luna_os_library_symbol(library, "aacDecoder_" name); \

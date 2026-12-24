@@ -1335,9 +1335,6 @@ static int sym_stat(const char *path,struct stat *info,int follow)
 int luna_file_stat_follow(const char *p,struct stat *info) {
   return sym_stat(p,info,1);
 }
-int luna_file_stat_nofollow(const char *p,struct stat *info) {
-  return sym_stat(p,info,0);
-}
 char *luna_symlink_realpath(const char *path,char *out,size_t cap)
 {
   sym_enter();

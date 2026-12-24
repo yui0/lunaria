@@ -1487,17 +1487,6 @@ struct dvm_tls *dvm_tls_connect_cancel(int fd, const char *host, int verify,
   return t;
 }
 
-struct dvm_tls *dvm_tls_connect(int fd, const char *host, int verify,
-                                const uint8_t *alpn, size_t alpn_len,
-                                int min_version, int max_version,
-                                const char *const *ciphers, int nciphers,
-                                bool *verify_failed, char *err, size_t errsz)
-{
-  return dvm_tls_connect_cancel(fd, host, verify, alpn, alpn_len,
-                                min_version, max_version, ciphers, nciphers, verify_failed, err, errsz,
-                                0, -1);
-}
-
 /* ---- TLS session over memory BIOs (SSLEngine) ---------------------------- */
 struct dvm_tls_engine {
   SSL_CTX *ctx;
@@ -1560,14 +1549,6 @@ fail:
   if (e->ctx) SSL_CTX_free(e->ctx);
   free(e);
   return NULL;
-}
-
-void dvm_tls_engine_free(struct dvm_tls_engine *e)
-{
-  if (!e) return;
-  SSL_free(e->ssl);
-  SSL_CTX_free(e->ctx);
-  free(e);
 }
 
 static void tls_engine_error(char *err, size_t errsz)
@@ -1779,11 +1760,6 @@ long dvm_tls_read_error_cancel(struct dvm_tls *t, void *buf, size_t n,
   }
 }
 
-long dvm_tls_read(struct dvm_tls *t, void *buf, size_t n, int timeout_ms)
-{
-  return dvm_tls_read_cancel(t, buf, n, timeout_ms, -1);
-}
-
 long dvm_tls_write_error_cancel(struct dvm_tls *t, const void *buf, size_t n,
                                 int cancel_fd, char *error, size_t error_size)
 {
@@ -1840,23 +1816,6 @@ long dvm_tls_write_error_cancel(struct dvm_tls *t, const void *buf, size_t n,
     return -1;
   }
   return (long)done;
-}
-
-long dvm_tls_write(struct dvm_tls *t, const void *buf, size_t n)
-{
-  return dvm_tls_write_cancel(t, buf, n, -1);
-}
-
-long dvm_tls_read_cancel(struct dvm_tls *t, void *buf, size_t n,
-                         int timeout_ms, int cancel_fd)
-{
-  return dvm_tls_read_error_cancel(t, buf, n, timeout_ms, cancel_fd, NULL, 0);
-}
-
-long dvm_tls_write_cancel(struct dvm_tls *t, const void *buf, size_t n,
-                          int cancel_fd)
-{
-  return dvm_tls_write_error_cancel(t, buf, n, cancel_fd, NULL, 0);
 }
 
 size_t dvm_tls_pending(struct dvm_tls *t)

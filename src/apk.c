@@ -720,6 +720,24 @@ unsigned char *luna_archive_read_path(const char *path, const char *name, size_t
   return data;
 }
 
+bool luna_archive_view(struct luna_view *view, const char *path, const char *name)
+{
+  memset(view, 0, sizeof *view);
+  struct zip z;
+  struct zip_listing list = {.wanted = name};
+  if (zip_open_range(&z, path, 0, 0, &list)) return false;
+  const struct zip_entry *e = &list.match;
+  uint64_t at;
+  if (e->name && !e->encrypted && !e->method && e->size && zip_data_offset(&z, e, &at) && at % 4 == 0)
+    (void)luna_view_map(view, path, at, e->size);
+  if (!view->data && e->name) {
+    view->base = zip_entry_memory(&z, e, &view->size, SIZE_MAX);
+    view->data = view->base;
+  }
+  zip_close(&z);
+  return view->data != NULL;
+}
+
 /* Host package readers share one checked central-directory index. */
 struct zip *luna_archive_open(const char *path)
 {
@@ -3343,7 +3361,10 @@ static int host_driver_defaults(void)
   };
   for (size_t i = 0; i < sizeof driver_manifests / sizeof driver_manifests[0]; i++)
     if (!path_join(path, sizeof path, exedir, driver_manifests[i]) && exists(path))
-      return env_default("VK_ICD_FILENAMES", path);
+      /* A GPU timeout (another program can cause one) otherwise loses the
+       * device, and with it every later frame; MoltenVK can drop the one
+       * command buffer and go on. */
+      return env_default("MVK_CONFIG_RESUME_LOST_DEVICE", "1") || env_default("VK_ICD_FILENAMES", path);
 #endif
   return 0;
 }
@@ -3557,7 +3578,7 @@ static const struct lunaria_device *apk_device_find(const char *name)
 
 static void apk_help(void)
 {
-  puts("Usage: lunaria [--config FILE] [--data-root DIR] [--device NAME] [--profile NAME] APP.apk|APP.apkm|APP.aab|APP.xapk|APP.apks\n"
+  puts("Usage: lunaria [--config FILE] [--data-root DIR] [--device NAME] [--profile NAME] [--fullscreen] APP.apk|APP.apkm|APP.aab|APP.xapk|APP.apks\n"
        "       lunaria --list-devices\n"
        "       lunaria [--list-profiles | --choose-profile | --prepare-profile | --install-only] APP.apk\n"
        "       lunaria --install-system APP.apk\n"
@@ -3902,6 +3923,10 @@ static int apk_prepare_inner(int *argc, const char ***argv)
     }
     if (luna_streq(arg, "--service-host")) {
       service_host = true;
+      continue;
+    }
+    if (luna_streq(arg, "--fullscreen")) {
+      if (env_set("LUNARIA_FULLSCREEN", "1", true)) return -1;
       continue;
     }
     if (luna_streq(arg, "--install-only")) {

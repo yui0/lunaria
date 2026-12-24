@@ -267,7 +267,7 @@ static bool span_init(struct dvm *vm,dvm_ref self,const union dvm_value *args,in
   struct dvm_class *cls=dvm_object_class(vm,source);
   if(cls && dvm__class_assignable(vm,cls,spanned)) {
     struct dvm_class *object=dvm__class_by_desc(vm,"Ljava/lang/Object;");
-    dvm_ref classref=class_object_for(vm,object);
+    dvm_ref classref=dvm_class_object(vm,object);
     union dvm_value query[]= {{.i=start},{.i=end},{.l=classref}},items= {0};
     struct dvm_method *get=dvm_find_method(vm,cls,"getSpans","(IILjava/lang/Class;)[Ljava/lang/Object;");
     if(!get || !dvm_call(vm,get,source,query,3,&items)) return false;
@@ -427,7 +427,7 @@ static struct span_builder_buffer *span_builder_buffer(struct dvm *vm,dvm_ref se
 }
 static bool span_recipients(struct dvm *vm,dvm_ref self,int start,int end,const char *type,dvm_ref *recipients)
 {
-  dvm_ref klass=class_object_for(vm,dvm_find_class(vm,type));
+  dvm_ref klass=dvm_class_object(vm,dvm_find_class(vm,type));
   union dvm_value args[]= {{.i=start},{.i=end},{.l=klass}},result= {0};
   if(!klass || !am_vcall(vm,self,"getSpans","(IILjava/lang/Class;)[Ljava/lang/Object;",args,3,&result)) return false;
   *recipients=result.l;
@@ -3467,7 +3467,7 @@ static dvm_ref text_make_editable(struct dvm *vm, dvm_ref view, dvm_ref source)
 static bool text_attach_watcher(struct dvm *vm, dvm_ref view, dvm_ref editable)
 {
   struct dvm_class *wc = dvm__class_by_desc(vm, "Llunaria/TextChangeWatcher;");
-  dvm_ref klass = wc ? class_object_for(vm, wc) : 0;
+  dvm_ref klass = wc ? dvm_class_object(vm, wc) : 0;
   union dvm_value length = { 0 }, spans = { 0 }, ignored = { 0 };
   if (!klass || !am_vcall(vm, editable, "length", "()I", NULL, 0, &length)) return false;
   union dvm_value q[3] = { { .i = 0 }, { .i = length.i }, { .l = klass } };
@@ -9137,18 +9137,6 @@ static bool cw_attachBaseContext(struct dvm *vm, dvm_ref self,
   RETV();
 }
 
-static bool application_get_process_name(struct dvm *vm, dvm_ref self,
-    const union dvm_value *args,
-    int nargs, union dvm_value *out)
-{
-  (void)self;
-  (void)args;
-  (void)nargs;
-  const char *name = getenv("ANDROID_PROCESS_NAME");
-  if(!name || !*name)name=getenv("ANDROID_PACKAGE_NAME");
-  RETL(dvm_new_string(vm, name && *name ? name : "com.lunaria.app"));
-}
-
 /* android.app.AppGlobals.getInitialApplication() — the same process
  * Application ActivityThread published.  SDKs reach for it when they were
  * handed no Context of their own (AppsFlyer's AFb1uSDK does), and a null here
@@ -9170,7 +9158,7 @@ static const struct rt_method rt_app_globals[] = {
   SM("getInitialApplication", "()Ljava/lang/Object;",
   app_globals_initial_application),
   SM("getInitialPackage", "()Ljava/lang/String;",
-  application_get_process_name),
+  proc_myProcessName),
   M_END,
 };
 
@@ -9199,7 +9187,7 @@ static const struct rt_field rt_component_callbacks2_sfields[] = {
 
 static const struct rt_method rt_application[] = {
   M("<init>", "()V", empty_void),
-  SM("getProcessName", "()Ljava/lang/String;", application_get_process_name),
+  SM("getProcessName", "()Ljava/lang/String;", proc_myProcessName),
   /* Application.onCreate()'s own body is empty; the app's override is what
    * does the work, and this is the super() call reaching the base. */
   M("onCreate", "()V", empty_void),
@@ -19540,13 +19528,6 @@ static void ui_scroll_from_overlay(double x, double y, double dx, double dy)
   };
   pthread_mutex_unlock(&g_ui_click_lock);
   dvm_pump_wake();
-}
-
-/* Input the main thread has not handled yet: the pump starts its Java half
- * for it at once instead of finishing its sleep. */
-bool dvm_ui_input_pending(void)
-{
-  return g_webview_npointers > 0 || g_ui_nclicks > 0 || g_ui_nscrolls > 0;
 }
 
 /* Content may be a subtree below PhoneWindow's content parent and DecorView.

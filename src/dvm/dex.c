@@ -55,15 +55,6 @@ size_t dex_sleb(const struct dex_file *d, size_t off, int32_t *out)
   return off;
 }
 
-/* uleb128p1: the encoded value is the real one plus one, so 0 means -1. */
-static size_t dex_ulebp1(const struct dex_file *d, size_t off, int32_t *out)
-{
-  uint32_t v;
-  off = dex_uleb(d, off, &v);
-  *out = (int32_t)v - 1;
-  return off;
-}
-
 /* --- container ---------------------------------------------------------- */
 
 static bool dex_parse_header(struct dex_file *d)
@@ -138,40 +129,6 @@ bool dex_open_memory(struct dex_file *d, const uint8_t *data, size_t len,
   return true;
 }
 
-bool dex_open(struct dex_file *d, const char *path)
-{
-  memset(d, 0, sizeof *d);
-  FILE *f = fopen(path, "rb");
-  if (!f) return false;
-  if (fseek(f, 0, SEEK_END) != 0) {
-    fclose(f);
-    return false;
-  }
-  long size = ftell(f);
-  if (size <= 0) {
-    fclose(f);
-    return false;
-  }
-  rewind(f);
-  uint8_t *buf = malloc((size_t)size);
-  if (!buf) {
-    fclose(f);
-    return false;
-  }
-  size_t got = fread(buf, 1, (size_t)size, f);
-  fclose(f);
-  if (got != (size_t)size) {
-    free(buf);
-    return false;
-  }
-  if (!dex_open_memory(d, buf, got, path)) {
-    free(buf);
-    return false;
-  }
-  d->owned = buf;
-  return true;
-}
-
 struct dex_fixup {
   struct dex_fixup *next;
   char text[];
@@ -188,7 +145,6 @@ void dex_close(struct dex_file *d)
   free(d->strings);
   free(d->cls_hash);
   free(d->path);
-  free(d->owned);
   memset(d, 0, sizeof *d);
 }
 
@@ -1320,8 +1276,3 @@ int dex_value_array(const struct dex_file *d, const struct dex_value *array,
 
 /* Silence "defined but not used" for the p1 helper: it is part of the format
  * and used by the debug_info decoder that lives in the interpreter. */
-size_t dex_ulebp1_(const struct dex_file *d, size_t off, int32_t *out);
-size_t dex_ulebp1_(const struct dex_file *d, size_t off, int32_t *out)
-{
-  return dex_ulebp1(d, off, out);
-}

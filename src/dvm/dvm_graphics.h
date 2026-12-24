@@ -165,6 +165,7 @@ static dvm_ref bitmap_new(struct dvm *vm, int32_t w, int32_t h)
   bm->w = w;
   bm->h = h;
   bm->px = px;
+  vm->heap_allocated += (uint64_t)w * (uint64_t)h * sizeof *px;
   bm->density = device_density_dpi();
   bm->has_alpha = true;
   bm->config_index = 3; /* ARGB_8888 */
@@ -2463,67 +2464,6 @@ static bool canvas_clip_rect(struct dvm *vm, dvm_ref self,
   return canvas_clip_push_rect(vm,self,s,operation,rect,out);
 }
 
-static uint32_t canvas_src_over(uint32_t src,uint32_t dst,bool opaque)
-{
-  unsigned sa=src>>24,da=opaque ? 255 : dst>>24;
-  if (sa==255) return src;
-  if (!sa) return opaque ? dst|0xff000000u : dst;
-  /* Over a fully transparent pixel the divisor is sa*255 and each channel
-   * divides out to itself: the result is the source, exactly. */
-  if (!da) return src;
-  if (da==255) {
-    /* With an opaque destination the alpha denominator is 255 squared.
-     * Cancel one factor before rounding. Each packed 16-bit lane holds
-     * a channel's weighted sum (at most 65025), so red/blue cannot carry
-     * into one another. (n+128+((n+128)>>8))>>8 rounds n/255 exactly. */
-    const unsigned inv=255-sa;
-    uint32_t rb=(src&0x00ff00ffu)*sa+(dst&0x00ff00ffu)*inv+0x00800080u;
-    rb=((rb+((rb>>8)&0x00ff00ffu))>>8)&0x00ff00ffu;
-    unsigned green=((src>>8)&255)*sa+((dst>>8)&255)*inv+128;
-    green=(green+(green>>8))>>8;
-    return 0xff000000u|rb|(green<<8);
-  }
-  unsigned alpha=sa*255+da*(255-sa);
-  uint32_t result=((alpha+127)/255)<<24;
-  for(int shift=0; shift<=16; shift+=8) {
-    unsigned value=((src>>shift)&255)*sa*255+((dst>>shift)&255)*da*(255-sa);
-    result|=((value+alpha/2)/alpha)<<shift;
-  }
-  return result;
-}
-
-/* Coverage interpolates the composited premultiplied result with the
- * destination. Scaling source alpha alone is incorrect for CLEAR/SRC/IN. */
-static uint32_t canvas_blend(uint32_t src,uint32_t dst,int mode,unsigned coverage,bool opaque)
-{
-  if(!coverage) return opaque ? dst|0xff000000u : dst;
-  if(mode==3) {
-    src=(src&0xffffffu)|((((src>>24)*coverage+127)/255)<<24);
-    return canvas_src_over(src,dst,opaque);
-  }
-  if(!opaque && (mode==6 || mode==8)) {
-    /* DST_IN / DST_OUT scale the destination's alpha and leave its colour:
-     * rounded-corner masks over every thumbnail, integers rather than the
-     * general float blend. */
-    unsigned sa=src>>24,da=dst>>24;
-    unsigned ra=mode==6 ? (da*sa+127)/255 : (da*(255-sa)+127)/255;
-    unsigned alpha=ra*coverage+da*(255-coverage);
-    if(!alpha) return 0;
-    return (dst&0xffffffu)|(((alpha+127)/255)<<24);
-  }
-  if(opaque) dst|=0xff000000u;
-  uint32_t result=luna_blend_argb(src,dst,mode);
-  unsigned ra=result>>24,da=dst>>24;
-  unsigned alpha=ra*coverage+da*(255-coverage);
-  if(!alpha) return opaque ? 0xff000000u : 0;
-  uint32_t output=opaque ? 0xff000000u : ((alpha+127)/255)<<24;
-  for(int shift=0; shift<=16; shift+=8) {
-    unsigned value=((result>>shift)&255)*ra*coverage+((dst>>shift)&255)*da*(255-coverage);
-    unsigned divisor=opaque ? 255*255 : alpha;
-    output|=((value+divisor/2)/divisor)<<shift;
-  }
-  return output;
-}
 static bool canvas_porter_mode(struct dvm *vm,dvm_ref ref,int *mode)
 {
   if(!ref) {
@@ -2563,6 +2503,34 @@ struct canvas_layer_rows {
   int left, right;
 };
 
+/* Draws a row of straight-alpha pixels source-over, after the paint's alpha and
+ * colour filter.  `clip` is one byte per `step`, zero outside; NULL for none. */
+static void canvas_compose_row(uint32_t *dst,const uint32_t *src,size_t n,unsigned alpha,
+                               const struct color_filter_state *filter,uint32_t force,bool opaque,
+                               const unsigned char *clip,size_t step)
+{
+  if(alpha==255 && !filter->active && !force && !clip) {
+    canvas_over_row(dst,src,n,opaque);
+    return;
+  }
+  const bool keeps_empty=!force && !color_filter_pixel(filter,0);
+  uint32_t part[64],last_in=0,last_out=color_filter_pixel(filter,0);
+  for(size_t at=0; at<n; at+=64) {
+    const size_t count=n-at<64 ? n-at : 64;
+    uint32_t any=0;
+    for(size_t i=0; i<count; ++i) any|=part[i]=src[at+i]|force;
+    if(!any && keeps_empty && !opaque) continue;
+    if(alpha!=255) for(size_t i=0; i<count; ++i)
+      part[i]=(part[i]&0xffffffu)|((((part[i]>>24)*alpha+127)/255)<<24);
+    if(filter->active) for(size_t i=0; i<count; ++i) {
+      if(part[i]!=last_in) last_out=color_filter_pixel(filter,last_in=part[i]);
+      part[i]=last_out;
+    }
+    if(clip) for(size_t i=0; i<count; ++i) if(!clip[(at+i)*step]) part[i]=0;
+    canvas_over_row(dst+at,part,count,opaque);
+  }
+}
+
 static void canvas_composite_layer_rows(void *context, int begin, int end)
 {
   const struct canvas_layer_rows *job=context;
@@ -2573,6 +2541,11 @@ static void canvas_composite_layer_rows(void *context, int begin, int end)
   for(int y=limits[1]; y<limits[3]; ++y) {
     size_t row=(size_t)y*job->dst->w;
     const unsigned char *alpha=canvas_clip_mask_row(&clip,y);
+    if(saved->mode==3 && !clip.general) {
+      canvas_compose_row(job->dst->px+row+limits[0],saved->layer->px+row+limits[0],(size_t)(limits[2]-limits[0]),
+                         saved->alpha,&saved->filter,0,opaque,alpha,clip.step);
+      continue;
+    }
     for(int x=limits[0]; x<limits[2]; ++x) {
       if(alpha && !alpha[(size_t)(x-limits[0])*clip.step]) continue;
       if(clip.general && !canvas_clip_contains(clip.general,x+.5f,y+.5f)) continue;
@@ -2592,7 +2565,9 @@ static void canvas_restore_layer(struct dvm *vm,dvm_ref self,struct canvas_state
 {
   struct rt_bitmap *layer=saved->layer;
   s->target=saved->parent;
-  struct rt_bitmap *dst=canvas_bitmap(vm,self);
+  /* A layer nothing was drawn on (its generation says so) changes nothing. */
+  const bool empty=layer->gen==1 && saved->mode==3 && !color_filter_pixel(&saved->filter,0);
+  struct rt_bitmap *dst=empty ? NULL : canvas_bitmap(vm,self);
   if(dst && !dst->recycled) {
     int limits[4];
     canvas_clip_limits(s,dst,limits);
@@ -3142,6 +3117,40 @@ static bool canvas_path_row_gradient(const struct canvas_shader *shader,const st
   return true;
 }
 
+struct canvas_run {
+  int end;
+  unsigned coverage;
+};
+
+/* Paints one colour through a row's coverage runs, inside the clip's mask. */
+static void canvas_paint_runs(uint32_t *row,int left,const struct canvas_run *runs,size_t count,
+                              const unsigned char *clip,size_t step,uint32_t color,int mode,bool opaque)
+{
+  int x=left;
+  for(size_t i=0; i<count; x=runs[i++].end) {
+    if(!runs[i].coverage) continue;
+    if(!clip) {
+      canvas_blend_run(row+x,(size_t)(runs[i].end-x),color,mode,runs[i].coverage,opaque);
+      continue;
+    }
+    for(int from=x; from<runs[i].end; ) {
+      if(!clip[(size_t)(from-left)*step]) {
+        ++from;
+        continue;
+      }
+      int to=from+1;
+      while(to<runs[i].end && clip[(size_t)(to-left)*step]) ++to;
+      canvas_blend_run(row+from,(size_t)(to-from),color,mode,runs[i].coverage,opaque);
+      from=to;
+    }
+  }
+}
+
+static bool canvas_same_mask_row(const unsigned char *a,const unsigned char *b,int width)
+{
+  return a==b || (a && b && !memcmp(a,b,4*(size_t)width));
+}
+
 static void canvas_path_rows_draw(void *context, int begin, int end)
 {
   const struct canvas_path_rows *job = context;
@@ -3159,7 +3168,6 @@ static void canvas_path_rows_draw(void *context, int begin, int end)
   const bool gradient_by_row=job->gradient_by_row;
   const bool simple_clip = state->clip_simple, opaque_dst = !dst->has_alpha;
   const float *cb = state->clip_bounds;
-  const unsigned solid_alpha = color >> 24;
   /* Only a scale and a translation: then x does not reach y or the other way
    * round (inverse[1] and [3] are zero, so those terms add an exact zero), the
    * row's y-side is one value, and so is the mask row it reads. */
@@ -3174,6 +3182,16 @@ static void canvas_path_rows_draw(void *context, int begin, int end)
   }
   int clipped[4]={x_begin,begin,x_end,end};
   const struct canvas_mask_rows clip=canvas_clip_mask_rows(simple_clip ? NULL : state,clipped);
+  /* One colour per row and columns that map alike on every row: the row is a
+   * few runs of equal coverage, and rows inside a shape share the same runs. */
+  struct canvas_run stack_runs[128],*runs=NULL;
+  size_t run_count=0;
+  const unsigned char *run_mask=NULL,*run_next=NULL;
+  float run_fraction=-1;
+  if(job->columns && !clip.general && clipped[2]>clipped[0]) {
+    const size_t most=(size_t)(clipped[2]-clipped[0]);
+    runs=most<=128 ? stack_runs : malloc(most*sizeof *runs);
+  }
   for(int y=clipped[1]; y<clipped[3]; ++y) {
     if(simple_clip && !(y+.5f>=cb[1] && y+.5f<cb[3])) continue;
     float row_ly=0, row_fraction=0;
@@ -3193,18 +3211,31 @@ static void canvas_path_rows_draw(void *context, int begin, int end)
     }
     const uint32_t row_color=gradient_by_row ? gradient_lut_sample(&shader,lut,job->gradient_x,row_ly) : 0;
     const unsigned char *alpha=canvas_clip_mask_row(&clip,y);
+    if(runs) {
+      if(!run_count || row_fraction!=run_fraction || !canvas_same_mask_row(row_mask,run_mask,width) ||
+         !canvas_same_mask_row(next_mask,run_next,width)) {
+        run_count=0;
+        for(int x=clipped[0]; x<clipped[2]; ++x) {
+          const struct canvas_mask_column column=job->columns[x-limits[0]];
+          const unsigned covered=column.left<0 && column.right<0 ? 0 :
+              interpolate ? canvas_mask_sample_row(row_mask,next_mask,column,row_fraction) : row_mask[4*(size_t)column.left+3];
+          if(!run_count || runs[run_count-1].coverage!=covered) runs[run_count++].coverage=covered;
+          runs[run_count-1].end=x+1;
+        }
+      }
+      run_mask=row_mask;
+      run_next=next_mask;
+      run_fraction=row_fraction;
+      canvas_paint_runs(dst->px+(size_t)y*dst->w,clipped[0],runs,run_count,alpha,clip.step,
+                        solid ? color : row_color,mode,opaque_dst);
+      continue;
+    }
     for(int x=clipped[0]; x<clipped[2]; ++x) {
       if(alpha && !alpha[(size_t)(x-clipped[0])*clip.step]) continue;
       if(clip.general && !canvas_clip_contains(clip.general,x+.5f,y+.5f)) continue;
       float lx,ly;
       unsigned coverage;
-      if(job->columns) {
-        struct canvas_mask_column column=job->columns[x-limits[0]];
-        if(column.left<0 && column.right<0) continue;
-        coverage=interpolate ? canvas_mask_sample_row(row_mask,next_mask,column,row_fraction)
-                             : row_mask[4*(size_t)column.left+3];
-        lx=ly=0; /* Solid paint and vertical gradients have no per-pixel color coordinates. */
-      } else if(axis) {
+      if(axis) {
         const float column_x=x+.5f;
         lx=inverse[0]*column_x+inverse[1]*0.0f+inverse[2];
         ly=row_ly;
@@ -3224,20 +3255,12 @@ static void canvas_path_rows_draw(void *context, int begin, int end)
       }
       if(!coverage) continue;
       size_t index=(size_t)y*dst->w+x;
-      if(solid && coverage==255 && solid_alpha==255) {
-        /* An opaque, fully covered pixel: SRC_OVER replaces it, and
-         * DST_IN (a rounded-corner mask) leaves it as it is. */
-        if(mode==3) {
-          dst->px[index]=color;
-          continue;
-        }
-        if(mode==6 && !opaque_dst) continue;
-      }
       uint32_t sample=solid ? color : gradient_by_row ? row_color : use_lut ? gradient_lut_sample(&shader,lut,lx,ly)
                       : canvas_shader_sample(&shader,lx,ly,color);
       dst->px[index]=canvas_blend(sample,dst->px[index],mode,coverage,opaque_dst);
     }
   }
+  if(runs!=stack_runs) free(runs);
 }
 
 static bool canvas_path_color(struct dvm *vm,dvm_ref self,const luna_path *path,uint32_t color,
@@ -3248,9 +3271,12 @@ static bool canvas_path_color(struct dvm *vm,dvm_ref self,const luna_path *path,
   if(!canvas_paint_mode(vm,paint,&mode)) return false;
   struct canvas_shader shader;
   if(!canvas_shader_prepare(vm,paint,&shader)) return false;
-  struct rt_bitmap *dst=canvas_bitmap(vm,self);
+  struct rt_bitmap *dst=canvas_bitmap_peek(vm,self);
   if(!dst) RETV();
   if(!bitmap_live(vm,dst)) return false;
+  const bool solid=!shader.gradient && !shader.bitmap;
+  if(solid && mode==3 && !(color>>24) && dst->has_alpha) RETV();  /* as in canvas_fill_color */
+  dst=canvas_bitmap(vm,self);
   struct canvas_state *state=canvas_state(vm,self);
   if(!state) return false;
   float matrix[9],inverse[9];
@@ -3329,7 +3355,6 @@ static bool canvas_path_color(struct dvm *vm,dvm_ref self,const luna_path *path,
   }
   /* A rectangular clip is a bounds test; only a complex one needs the per-pixel query. */
   canvas_prepare_clip(state);
-  const bool solid=!shader.gradient && !shader.bitmap;
   struct canvas_gradient_lut lut;
   const bool use_lut=!solid && shader.gradient && !shader.bitmap && shader.gradient->type==0 &&
                      shader.gradient->count>=2 && shader.gradient->colors &&
@@ -3341,7 +3366,7 @@ static bool canvas_path_color(struct dvm *vm,dvm_ref self,const luna_path *path,
   struct canvas_mask_column *columns=NULL;
   /* An axis-aligned transform maps each device column to the same mask
    * column on every row. Prepare it once, including the bilinear weights. */
-  if((solid || gradient_by_row) && axis && limits[3]-limits[1]>4) {
+  if((solid || gradient_by_row) && axis) {
     columns=malloc((size_t)(limits[2]-limits[0])*sizeof *columns);
     if(columns) for(int x=limits[0]; x<limits[2]; ++x) {
       const float center=x+.5f;
@@ -3689,7 +3714,7 @@ static bool canvas_fill_color(struct dvm *vm,dvm_ref self,const float *rect,
     for(int y=y0; y<y1; ++y) {
       uint32_t *row=dst->px+(size_t)y*dst->w;
       if(replace) for(int x=x0; x<x1; ++x) row[x]=value;
-      else for(int x=x0; x<x1; ++x) row[x]=canvas_blend(color,row[x],mode,255,!dst->has_alpha);
+      else if(x1>x0) canvas_blend_run(row+x0,(size_t)(x1-x0),color,mode,255,!dst->has_alpha);
     }
     ++dst->gen;
     RETV();
@@ -3929,7 +3954,8 @@ static inline uint32_t blit_lerp(uint32_t a, uint32_t b, unsigned w)
 static void canvas_blit_scaled(const struct rt_bitmap *src, struct rt_bitmap *dst,
                                const int subset[4], const float inverse[9],
                                const float clip[4], int x0, int y0, int x1, int y1,
-                               bool filter, unsigned paint_alpha, struct canvas_state *clip_state)
+                               bool filter, unsigned paint_alpha,
+                               const struct color_filter_state *tint, struct canvas_state *clip_state)
 {
   /* Pixel centres inside the clip, and the source rectangle in destination x. */
   /* An unclipped axis has infinite bounds: compare as floats before casting. */
@@ -3970,8 +3996,8 @@ static void canvas_blit_scaled(const struct rt_bitmap *src, struct rt_bitmap *ds
    * blends two source rows once (vrow), and each pixel then blends two texels
    * of that row, two channels per 32-bit multiply. */
   const bool separable = filter && !src_alpha;
-  const bool copy_rows = !clip_state && !src_alpha && paint_alpha == 255 && du == one &&
-                         col[0].inside && col[cols - 1].inside && col[0].exact;
+  const bool unit = du == one && col[0].inside && col[cols - 1].inside && col[0].exact;
+  uint32_t last_in = 0, last_out = color_filter_pixel(tint, 0);
   uint32_t stack_row[2048], *vrow = stack_row;
   if (separable && src->w > 2048) vrow = malloc((size_t)src->w * sizeof *vrow);
   if (separable && !vrow) {
@@ -3991,11 +4017,11 @@ static void canvas_blit_scaled(const struct rt_bitmap *src, struct rt_bitmap *ds
     iy1 = iy1 < subset[1] ? subset[1] : iy1 >= subset[3] ? subset[3] - 1 : iy1;
     const uint32_t *r0 = &src->px[(size_t)iy0 * src->w], *r1 = &src->px[(size_t)iy1 * src->w];
     uint32_t *row = &dst->px[(size_t)y * dst->w];
-    if (copy_rows && !wy) {
-      /* Opaque texels at 1:1 are a row copy. */
-      const uint32_t *from = r0 + col[0].ix0;
-      uint32_t *to = row + x0;
-      for (int i = 0; i < cols; ++i) to[i] = from[i] | 0xff000000u;
+    const unsigned char *alpha=canvas_clip_mask_row(&mask_clip,y);
+    if (unit && !wy && !mask_clip.general) {
+      /* 1:1: the row as it is, tinted, faded or clipped. */
+      canvas_compose_row(row+clipped[0],r0+col[clipped[0]-x0].ix0,(size_t)(clipped[2]-clipped[0]),paint_alpha,tint,
+                         src_alpha ? 0 : 0xff000000u,!dst_alpha,alpha,mask_clip.step);
       continue;
     }
     const uint32_t *vr = r0;
@@ -4004,7 +4030,6 @@ static void canvas_blit_scaled(const struct rt_bitmap *src, struct rt_bitmap *ds
         vrow[ix] = blit_lerp(r0[ix], r1[ix], wy);
       vr = vrow;
     }
-    const unsigned char *alpha=canvas_clip_mask_row(&mask_clip,y);
     for (int x = clipped[0]; x < clipped[2]; ++x) {
       if (alpha && !alpha[(size_t)(x-clipped[0])*mask_clip.step]) continue;
       if (mask_clip.general && !canvas_clip_contains(mask_clip.general,x+.5f,y+.5f)) continue;
@@ -4021,7 +4046,9 @@ static void canvas_blit_scaled(const struct rt_bitmap *src, struct rt_bitmap *ds
         const unsigned w00 = (256 - wx) * (256 - wy), w10 = wx * (256 - wy),
                                                       w01 = (256 - wx) * wy, w11 = wx * wy;
         const uint32_t p00 = r0[c->ix0], p10 = r0[c->ix1], p01 = r1[c->ix0], p11 = r1[c->ix1];
-        if (!src_alpha) {
+        if (src_alpha && !((p00 | p10 | p01 | p11) >> 24)) {
+          s = 0;
+        } else if (!src_alpha) {
           /* Opaque texels: the weights sum to 65536, so no division. */
           unsigned c0 = w00 * ((p00 >> 16) & 255) + w10 * ((p10 >> 16) & 255) +
                         w01 * ((p01 >> 16) & 255) + w11 * ((p11 >> 16) & 255);
@@ -4038,7 +4065,6 @@ static void canvas_blit_scaled(const struct rt_bitmap *src, struct rt_bitmap *ds
           unsigned a00 = w00 * (p00 >> 24), a10 = w10 * (p10 >> 24),
                                             a01 = w01 * (p01 >> 24), a11 = w11 * (p11 >> 24);
           unsigned a = a00 + a10 + a01 + a11;
-          if (!a) continue;
           unsigned c0 = a00 * ((p00 >> 16) & 255) + a10 * ((p10 >> 16) & 255) +
                         a01 * ((p01 >> 16) & 255) + a11 * ((p11 >> 16) & 255);
           unsigned c1 = a00 * ((p00 >> 8) & 255) + a10 * ((p10 >> 8) & 255) +
@@ -4053,6 +4079,10 @@ static void canvas_blit_scaled(const struct rt_bitmap *src, struct rt_bitmap *ds
       if (paint_alpha != 255) {
         unsigned sa = ((s >> 24) * paint_alpha + 127) / 255;
         s = (s & 0x00ffffffu) | sa << 24;
+      }
+      if (tint->active) {
+        if (s != last_in) last_out = color_filter_pixel(tint, last_in = s);
+        s = last_out;
       }
       if (s >> 24) row[x] = canvas_src_over(s, row[x], !dst_alpha);
     }
@@ -4084,7 +4114,7 @@ static void canvas_bitmap_rows_draw(void *context, int begin, int end)
   if (job->scaled) {
     canvas_blit_scaled(job->src,job->dst,job->subset,job->inverse,job->clip,
                        job->x0,begin,job->x1,end,job->filtered,
-                       (unsigned)lroundf(job->paint_alpha*255.f),
+                       (unsigned)lroundf(job->paint_alpha*255.f),&job->filter_state,
                        job->state->clip_simple ? NULL : job->state);
     return;
   }
@@ -4236,13 +4266,13 @@ static bool canvas_draw_bitmap_with(struct dvm *vm, dvm_ref self, dvm_ref bitmap
       y1=(int)ceilf(fminf(y1,fmaxf(0,max_y)));
     }
   }
-  /* An image scaled and translated, drawn source-over with no colour filter,
+  /* An image scaled and translated, drawn source-over,
    * needs no per-pixel matrix or float blend: its source row and column are linear
    * in the destination, so they are stepped in 16.16 fixed point and the
    * pixel is blended in integers. Complex clips retain their exact per-pixel
    * membership check. Everything else takes the general loop. */
   canvas_prepare_clip(state);
-  const bool scaled = mode==3 && !filter_state.active &&
+  const bool scaled = mode==3 &&
       transform[1]==0 && transform[3]==0 && transform[6]==0 && transform[7]==0 && transform[8]==1;
   const float bounds[4] = {(float)x0,(float)y0,(float)x1,(float)y1};
   struct canvas_bitmap_rows job = {

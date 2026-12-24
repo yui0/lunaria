@@ -938,7 +938,7 @@ static const struct rt_method rt_x_simple_gesture_listener[] = {
 
 
 /* A List field of any object, created on first use when asked. */
-static dvm_ref x_if_list_for(struct dvm *vm, dvm_ref self, const char *field, bool create)
+static dvm_ref x_if_list(struct dvm *vm, dvm_ref self, const char *field, bool create)
 {
   union dvm_value v = { 0 };
   (void)(dvm_get_field)(vm, self, field, "Ljava/util/List;", &v);
@@ -1323,7 +1323,7 @@ static bool x_vto_listener(struct dvm *vm, dvm_ref self, const union dvm_value *
     dvm__throw(vm, "java/lang/NullPointerException", "listener");
     return false;
   }
-  dvm_ref list = x_if_list_for(vm, self, x_vto_list(name), !remove);
+  dvm_ref list = x_if_list(vm, self, x_vto_list(name), !remove);
   union dvm_value ignored = { 0 };
   if (remove) {
     if (list && !list_remove_obj(vm, list, args, 1, &ignored)) return false;
@@ -1372,7 +1372,7 @@ static bool x_window_frameMetrics(struct dvm *vm, dvm_ref self, const union dvm_
   (void)nargs;
   (void)out;
   const bool remove = !strncmp(builtin_name(), "remove", 6);
-  dvm_ref list = x_if_list_for(vm, self, "frameMetricsListeners", !remove);
+  dvm_ref list = x_if_list(vm, self, "frameMetricsListeners", !remove);
   union dvm_value ignored = { 0 };
   if (remove) {
     if (list && !list_remove_obj(vm, list, args, 1, &ignored)) return false;
@@ -1395,7 +1395,7 @@ static bool x_a11y_listener(struct dvm *vm, dvm_ref self, const union dvm_value 
   const char *name = builtin_name();
   const bool remove = !strncmp(name, "remove", 6);
   const char *field = strstr(name, "TouchExploration") ? "touchListeners" : "stateListeners";
-  dvm_ref list = x_if_list_for(vm, self, field, !remove);
+  dvm_ref list = x_if_list(vm, self, field, !remove);
   union dvm_value ignored = { 0 }, had = { 0 };
   if (!ARG(0).l) {
     dvm__throw(vm, "java/lang/NullPointerException", "listener");

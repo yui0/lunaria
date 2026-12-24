@@ -306,18 +306,6 @@ int arm_elf_is_arm32(const char *path);
  */
 int arm_exec_jni_onload(const char *path, struct jvm *jvm);
 
-/*
- * Call an ARM native method previously registered via RegisterNatives.
- * `fn_va` is the ARM virtual address of the function.
- * `args`  is the jvalue array (A-variant of the JNI call).
- * `ret`   receives the return value as a jvalue.
- *
- * The caller is responsible for marshalling the correct argument types.
- * Returns 0 on success, -1 if no ARM execution context is active.
- */
-int arm_exec_call_native(uint32_t fn_va, JNIEnv *env, jobject obj,
-                         const jvalue *args, int nargs, jvalue *ret);
-
 /* Look up the ARM virtual address of a native method registered via RegisterNatives.
  * Returns 0 if no ARM context is active or the method is not found. */
 uint32_t arm_exec_lookup_native(const char *klass, const char *method);
@@ -340,11 +328,6 @@ int arm_exec_call(uint32_t fn_va, uint32_t r0, uint32_t r1,
  * nativeResize(IIII) など、レジスタ 4 本に収まらないシグネチャ用。 */
 int arm_exec_call6(uint32_t fn_va, uint32_t r0, uint32_t r1,
                    uint32_t r2, uint32_t r3, uint32_t stk0, uint32_t stk1);
-
-/* 任意個数の 32bit 引数で ARM 関数を呼ぶ (AAPCS: r0-r3 + スタック)。
- * nativeSetGlobalActivity(ZZLjava/lang/String;Ljava/lang/String;ZLjava/lang/String;)
- * のように引数が 8 個ある JNI ネイティブ用。 */
-int arm_exec_calln(uint32_t fn_va, const uint32_t *args, int nargs);
 
 /* arm_exec_lookup_native と同じだが、オーバーロード時の long-form
  * (Java_Cls_method__SIG) 解決のために JNI シグネチャを渡せる。 */
@@ -389,7 +372,6 @@ uint32_t arm_exec_egl_create_pbuffer_config(uint32_t config, const int32_t *attr
 int      arm_exec_egl_choose_config(const int32_t *attribs, uint32_t *out,
                                     int max, int32_t *num);
 uint32_t arm_exec_egl_create_context(uint32_t share, const int32_t *attribs);
-uint32_t arm_exec_egl_create_pbuffer_surface(void);
 uint32_t arm_exec_egl_create_context_config(uint32_t config, uint32_t share, const int32_t *attribs);
 uint32_t arm_exec_egl_create_window_surface(uint32_t config, const int32_t *attribs);
 int      arm_exec_egl_make_current(uint32_t draw, uint32_t read, uint32_t ctx);
@@ -459,14 +441,18 @@ int arm_exec_vorbis_decode(const unsigned char *data, size_t len, int *channels,
 /* Immediate asset children (files and directories), sorted and deduplicated.
  * Both the array and its names are allocated with malloc; caller frees them. */
 char **arm_exec_asset_list(const char *name, size_t *count);
+/* The guest's mapped and resident memory in 4 KiB pages. */
+void arm_exec_guest_vm_pages(unsigned long long *size, unsigned long long *resident);
 /* Read a named member from a guest-visible zip/jar/apk.  Unlike the asset
  * helper this honours the archive argument and does not add assets/ prefixes. */
 unsigned char *arm_exec_zip_read(const char *archive, const char *name,
                                  size_t *len);
-/* The same member, mapped read-only for the life of the process, when it is
- * installed unpacked; NULL when only arm_exec_zip_read() can supply it. */
-const unsigned char *arm_exec_apk_map(const char *archive, const char *name,
-                                      size_t *len);
+
+/* The same member as a view. installed: the archive never changes, so a stored
+ * member is mapped instead of copied. Release it with luna_view_release(). */
+struct luna_view;
+bool arm_exec_zip_view(const char *archive, const char *name, bool installed,
+                       struct luna_view *view);
 
 /* Central-directory metadata, without inflating the member. Returns 1 if found. */
 struct arm_zip_metadata {
@@ -484,10 +470,6 @@ char **arm_exec_zip_entries(const char *archive, struct arm_zip_metadata **meta,
 
 /* The member names of a zip/jar/apk, malloc'd array of malloc'd strings. */
 char **arm_exec_zip_list(const char *archive, size_t *count);
-
-/* Dump current framebuffer to PPM.  path may be NULL → /tmp/lunaria_NNNN.ppm.
- * Returns 1 on success.  Also: F12 in the window, or `touch /tmp/lunaria-shot`. */
-int arm_exec_screenshot(const char *path);
 
 /* Framebuffer / window size (LUNARIA_WIDTH / LUNARIA_HEIGHT, default 1024x768,
  * or the device panel scaled by LUNARIA_SCALE if that or LUNARIA_DEVICE_SCREEN_*
@@ -860,11 +842,6 @@ int       arm_exec_touch_next(ArmExecTouchEvent *out);
  * the NDK input queue; the frame pump pops them into the focused window's
  * dispatchKeyEvent().  *action is 0 (down) or 1 (up).  Returns 0 when empty. */
 int       arm_exec_java_key_next(int *action, int *keycode, int *meta, int *repeat);
-int       arm_exec_touch_action(void);
-float     arm_exec_touch_x(void);
-float     arm_exec_touch_y(void);
-long long arm_exec_touch_time(void);
-long long arm_exec_touch_down_time(void);
 void      arm_exec_touch_push(int action, float x, float y);
 /* Host pointer buttons: 0=left, 1=middle, 2=right; surface coordinates. */
 void      arm_exec_pointer_button(int button, int down, float x, float y);
@@ -892,6 +869,11 @@ void arm_exec_request_quit(void);
 void arm_exec_request_screenshot(const char *path);
 void arm_exec_toggle_fullscreen(void);
 int  arm_exec_is_fullscreen(void);
+/* The orientation the app asks for while in full screen; `any` when it takes
+ * whatever the screen has, `landscape` then being the one its window returns to. */
+void arm_exec_fullscreen_orientation(bool landscape, bool any);
+/* Full screen with a display smaller than the screen: true, and its size. */
+bool arm_exec_display_inset(int win_w, int win_h, int *w, int *h);
 unsigned arm_exec_engine_count(void); /* engines in use; resolves "automatic" */
 /* An Android key press (down then up), as a hardware key would send it. */
 void arm_exec_android_key(int keycode);
@@ -918,9 +900,6 @@ void arm_exec_run_pending_threads(void);
 uint64_t arm_exec_sched_ticks(void);
 /* Pre-create Mono generic JIT trampolines before initJni maps mscorlib. */
 void arm_exec_ensure_mono_trampolines(void);
-
-/* Alias: trampolines only (no host mono_jit_init_version). */
-void arm_exec_ensure_mono_jit_init(void);
 
 /* Register libunity machine.config + mono etc paths before mjiv. */
 void arm_exec_prepare_mono_config(void);
@@ -1017,11 +996,6 @@ uint32_t arm_exec_native_activity_create(uint32_t clazz_handle);
 /* Ensure a fake ANativeWindow exists; return its guest VA (for onNativeWindowCreated). */
 uint32_t arm_exec_native_window_va(void);
 
-/* True if ANDROID_APK_FILE — the package path handed to the guest — contains
- * this zip entry.  Answers "is the expansion file inside the APK?" without
- * guessing from which env vars happen to be set. */
-int arm_exec_apk_has_entry(const char *name);
-
 /* The host path of that entry when the package was unpacked to a directory,
  * else NULL.  The widget layer resolves a drawable resource to an entry name
  * and needs a file the overlay's image loader can open.  Static buffer, valid
@@ -1056,7 +1030,6 @@ int arm64_exec_map_interpreter(void);
  * library, from LUNARIA_SYSLIB_DIR.  Implemented by the loader (loader.c);
  * arm64_exec_load_library runs it for every load — the main library,
  * System.loadLibrary, System.load and dlopen alike. */
-void arm64_loader_load_needed(const char *path);
 bool arm_loader_load_needed(const char *path, bool elf64);
 /* Dynamic-linker load: constructors, without Java's JNI_OnLoad notification. */
 int arm_exec_link_library(const char *path);
@@ -1077,22 +1050,6 @@ int arm_exec_system_load(const char *path);
 /* Load an ARM64 ELF and call JNI_OnLoad. Returns JNI version or -1. */
 int arm64_exec_jni_onload(const char *path, struct jvm *jvm);
 
-/* Call an ARM64 function with up to 4 register arguments (x0-x3). */
-int64_t arm64_exec_call(uint64_t fn_va, uint64_t x0, uint64_t x1,
-                        uint64_t x2, uint64_t x3);
-
-/* A64: nativeResize etc. — first 8 args in x0–x7 (no stack needed for 6). */
-int64_t arm64_exec_call6(uint64_t fn_va, uint64_t x0, uint64_t x1,
-                         uint64_t x2, uint64_t x3, uint64_t x4, uint64_t x5);
-
-/* AArch64 call with up to eight integer arguments (x0..x7).  UE4's
- * GameActivity natives take more than the six arm64_exec_call6 carries. */
-int64_t arm64_exec_call8(uint64_t fn_va, const uint64_t *x, int n);
-
-/* Like arm64_exec_call but with no tick limit. */
-int64_t arm64_exec_call_unlimited(uint64_t fn_va, uint64_t x0, uint64_t x1,
-                                  uint64_t x2, uint64_t x3);
-
 /* Look up an exported symbol VA by name. Returns 0 if not found. */
 uint64_t arm64_exec_lookup_export(const char *sym);
 
@@ -1102,15 +1059,9 @@ uint64_t arm64_exec_lookup_native(const char *klass, const char *method);
  * (UE) or only its idle worker pool does (Unity).  See a64_thread_slice(). */
 void arm64_exec_threads_run_engine(int on);
 
-/* Like arm64_exec_lookup_native but also fills sig_out. */
-uint64_t arm64_exec_lookup_native_sig(const char *klass, const char *method,
-                                      char *sig_out, int sig_max);
 /* Resolve the exact descriptor, including JNI's long overload name. */
 uint64_t arm64_exec_lookup_native_isig(const char *klass, const char *method,
                                       const char *sig);
-
-/* Return the A64 JNIEnv* guest VA (ENV_SLOT64_BASE). */
-uint64_t arm64_exec_env_va(void);
 
 /* Build and return an ANativeActivity guest struct for UE NativeActivity. */
 uint64_t arm64_exec_native_activity_create(uint64_t clazz_handle);
@@ -1119,46 +1070,18 @@ uint64_t arm64_exec_native_activity_create(uint64_t clazz_handle);
 uint64_t arm64_exec_native_window_va(void);
 
 /* Read / write guest memory (64-bit addresses). */
-uint32_t arm64_exec_read32(uint64_t va);
 uint64_t arm64_exec_read64(uint64_t va);
-void     arm64_exec_write32(uint64_t va, uint32_t val);
-void     arm64_exec_write64(uint64_t va, uint64_t val);
-
-/* True when read_fd/write_fd are the two ends of a pipe created for the
- * guest.  Pipe endpoints do not share an inode on every host (Darwin is one),
- * so NativeActivity lifecycle delivery must not infer this with fstat(). */
-int arm_exec_guest_pipe_pair(int read_fd, int write_fd);
-
-/* Allocate `size` bytes in the A64 guest heap. Returns guest VA or 0. */
-uint64_t arm64_exec_malloc(uint64_t size);
-
-/* Copy a host C string into A64 guest memory. Returns VA or 0. */
-uint64_t arm64_exec_strdup(const char *s);
 
 /* Initialize host EGL+GLES2 context (shared with A32 path). */
 int arm64_exec_host_egl_init(void);
 
-/* Poll GLFW events. */
-void arm64_exec_glfw_poll(void);
-
 /* Present host EGL surface. */
 void arm64_exec_egl_swap(void);
 
-/* Dump framebuffer to PPM. */
-int arm64_exec_screenshot(const char *path);
-
 /* Window dimensions. */
-int arm64_exec_fb_width(void);
-int arm64_exec_fb_height(void);
-
-/* Touch input. */
-void arm64_exec_touch_push(int action, float x, float y);
 
 /* Run queued guest threads (cooperative scheduler). */
 void arm64_exec_run_pending_threads(void);
-
-/* GLFW window close requested? */
-int arm64_exec_glfw_should_close(void);
 
 /* Dump recent SVC ring for diagnostics. */
 void arm64_exec_svc_ring_dump(void);

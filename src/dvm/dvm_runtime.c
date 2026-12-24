@@ -425,13 +425,13 @@ static const struct {
 
 static union dvm_value *sf_slot(struct dvm *vm, struct dvm_object *o, int f)
 {
-  static _Thread_local struct {
+  static struct {
     struct dvm_class *cls;
     int slot[SF_N];
   } cache[64];
-  static _Thread_local uint64_t generation;
+  static uint64_t generation;
   if (!o || !o->cls || !o->slots) return NULL;
-  DVM_TLS_CACHE_SYNC(vm, cache, generation);
+  DVM_CACHE_SYNC(vm, cache, generation);
   __typeof__(cache[0]) *e = &cache[((uintptr_t)o->cls >> 6) & 63];
   if (e->cls != o->cls) {
     e->cls = o->cls;
@@ -737,14 +737,13 @@ static bool o_toString(struct dvm *vm, dvm_ref self, const union dvm_value *args
   RETL(dvm_new_string(vm, buf));
 }
 
-static dvm_ref class_object_for(struct dvm *vm, struct dvm_class *cls);
 
 static bool o_getClass(struct dvm *vm, dvm_ref self, const union dvm_value *args,
                        int nargs, union dvm_value *out)
 {
   (void)args;
   (void)nargs;
-  RETL(class_object_for(vm, dvm_object_class(vm, self)));
+  RETL(dvm_class_object(vm, dvm_object_class(vm, self)));
 }
 
 /* Object.clone().  Arrays override it publicly and app code leans on that —
@@ -5004,21 +5003,6 @@ static bool tokenizer_next(struct dvm *vm, dvm_ref self,
  * java.lang.Class
  * ------------------------------------------------------------------------ */
 
-static dvm_ref class_object_for(struct dvm *vm, struct dvm_class *cls)
-{
-  if (!cls) return 0;
-  if (cls->class_object) return cls->class_object;
-  dvm_ref r = dvm_new_object(vm, dvm__class_by_desc(vm, "Ljava/lang/Class;"));
-  struct dvm_object *o = dvm__obj(vm, r);
-  if (o) {
-    o->kind = DVM_OBJ_CLASS;
-    o->klass = cls;
-    ++o->pins;
-  }
-  cls->class_object = r;
-  return r;
-}
-
 static bool cl_getName(struct dvm *vm, dvm_ref self, const union dvm_value *args,
                        int nargs, union dvm_value *out)
 {
@@ -5042,7 +5026,7 @@ static bool cl_getSimpleName(struct dvm *vm, dvm_ref self, const union dvm_value
   struct dvm_class *c = o ? o->klass : NULL;
   if (c && c->is_array) {
     union dvm_value component = {0};
-    if (!cl_getSimpleName(vm, class_object_for(vm, c->elem), args, nargs, &component)) return false;
+    if (!cl_getSimpleName(vm, dvm_class_object(vm, c->elem), args, nargs, &component)) return false;
     const char *name = dvm_string_utf8(vm, component.l);
     if (!name) return false;
     size_t length = strlen(name);
@@ -5110,7 +5094,7 @@ static bool cl_forName(struct dvm *vm, dvm_ref self, const union dvm_value *args
    * "this class must inherit Contents.Global". */
   if (c && (nargs < 2 || args[1].i))
     (void)dvm_init_class(vm, c);
-  dvm_ref result = class_object_for(vm, c);
+  dvm_ref result = dvm_class_object(vm, c);
   if (dvm__env("LUNARIA_TRACE_CLASS_FLOW") && vm->cur_method &&
       vm->cur_method->cls &&
       strstr(vm->cur_method->cls->name, "ReflectionHelper")) {
@@ -5539,7 +5523,7 @@ static bool en_getDeclaringClass(struct dvm *vm, dvm_ref self,
   struct dvm_class *cls = dvm_object_class(vm, self);
   if (cls && cls->super && strcmp(cls->super->desc, "Ljava/lang/Enum;"))
     cls = cls->super;
-  RETL(class_object_for(vm, cls));
+  RETL(dvm_class_object(vm, cls));
 }
 
 static bool en_valueOf(struct dvm *vm, dvm_ref self, const union dvm_value *args,
@@ -7746,11 +7730,34 @@ static bool cdt_start(struct dvm *vm, dvm_ref self, const union dvm_value *args,
 
 #define MAP_INDEX_MIN 16u
 
+static void uuid_bits(struct dvm *vm, dvm_ref self, uint64_t *msb, uint64_t *lsb)
+{
+  union dvm_value v;
+  memset(&v, 0, sizeof v);
+  (void)(dvm_get_field)(vm, self, "msb", "J", &v);
+  *msb = (uint64_t)v.j;
+  memset(&v, 0, sizeof v);
+  (void)(dvm_get_field)(vm, self, "lsb", "J", &v);
+  *lsb = (uint64_t)v.j;
+}
+
+/* A final built-in class whose equals() compares nothing but these bits. */
+static bool map_value_key(struct dvm *vm, dvm_ref key, const char *type, uint64_t bits[2])
+{
+  bits[0] = bits[1] = 0;
+  if (!strcmp(type, "java/util/UUID")) uuid_bits(vm, key, &bits[0], &bits[1]);
+  else if (!strcmp(type, "java/lang/Integer")) bits[0] = box_get(vm, key).u;
+  else if (!strcmp(type, "java/lang/Long")) bits[0] = box_get(vm, key).ju;
+  else return false;
+  return true;
+}
+
 /* The hash of a key whose equality map_find_key can decide without running
  * guest code, matching key_eq() exactly: a String is equal to a String with the
- * same bytes, and an object whose equals() is Object's is equal to itself only.
- * A key that overrides equals() (Integer, a dex value class) has no hash here
- * and is found by the linear scan, as before. */
+ * same bytes, a UUID, Integer or Long to one of its class with the same value,
+ * and an object whose equals() is Object's is equal to itself only.  Any other
+ * key that overrides equals() (a dex value class) has no hash here and is found
+ * by the linear scan. */
 static bool map_key_hash(struct dvm *vm, dvm_ref key, uint32_t *hash)
 {
   if (!key) {
@@ -7771,9 +7778,13 @@ static bool map_key_hash(struct dvm *vm, dvm_ref key, uint32_t *hash)
     if (c && (c->access & DEX_ACC_ANNOTATION)) return false;
     struct dvm_method *equals = c
                                 ? dvm_find_method(vm, c, "equals", "(Ljava/lang/Object;)Z") : NULL;
-    if (equals && equals->cls && strcmp(equals->cls->name, "java/lang/Object"))
+    uint64_t bits[2];
+    if (c && map_value_key(vm, key, c->name, bits)) {
+      const uint64_t mixed = (bits[0] ^ (bits[1] * UINT64_C(0x9e3779b97f4a7c15))) * UINT64_C(0xff51afd7ed558ccd);
+      h = (uint32_t)(mixed >> 32);
+    } else if (equals && equals->cls && strcmp(equals->cls->name, "java/lang/Object"))
       return false;
-    h = (uint32_t)key * 2654435761u;
+    else h = (uint32_t)key * 2654435761u;
   }
   *hash = h ^ (h >> 15);
   return true;
@@ -7785,8 +7796,12 @@ static bool map_hashed_key_eq(struct dvm *vm, dvm_ref a, dvm_ref b)
   if (a == b) return true;
   if (!a || !b) return false;
   const struct dvm_object *ao = dvm__obj(vm, a), *bo = dvm__obj(vm, b);
-  return ao && bo && ao->kind == DVM_OBJ_STRING && bo->kind == DVM_OBJ_STRING &&
-         ao->utf8_len == bo->utf8_len && !memcmp(ao->utf8, bo->utf8, ao->utf8_len);
+  if (!ao || !bo) return false;
+  if (ao->kind == DVM_OBJ_STRING || bo->kind == DVM_OBJ_STRING)
+    return ao->kind == bo->kind && ao->utf8_len == bo->utf8_len && !memcmp(ao->utf8, bo->utf8, ao->utf8_len);
+  uint64_t x[2], y[2];
+  return ao->cls && ao->cls == bo->cls && map_value_key(vm, a, ao->cls->name, x) &&
+         map_value_key(vm, b, bo->cls->name, y) && x[0] == y[0] && x[1] == y[1];
 }
 
 static void map_index_insert(uint32_t *index, uint32_t cap, uint32_t hash,
@@ -17903,7 +17918,7 @@ static bool property_typed_init(struct dvm *vm, dvm_ref self, const union dvm_va
 {
   (void)out;
   struct dvm_class *c = dvm__class_by_desc(vm, box);
-  union dvm_value type = { .l = c ? class_object_for(vm, c) : 0 };
+  union dvm_value type = { .l = c ? dvm_class_object(vm, c) : 0 };
   union dvm_value name = { .l = args[0].l };
   (void)(dvm_set_field)(vm, self, "type", "Ljava/lang/Class;", type);
   (void)(dvm_set_field)(vm, self, "name", "Ljava/lang/String;", name);
@@ -20939,17 +20954,6 @@ static bool arrays_asList(struct dvm *vm,dvm_ref self,const union dvm_value *arg
  * with UUID.randomUUID().toString(); with the class unmodelled randomUUID()
  * answered null and session initialisation died there.  Held as the two 64-bit
  * halves, exactly like the platform class. */
-static void uuid_bits(struct dvm *vm, dvm_ref self, uint64_t *msb, uint64_t *lsb)
-{
-  union dvm_value v;
-  memset(&v, 0, sizeof v);
-  (void)(dvm_get_field)(vm, self, "msb", "J", &v);
-  *msb = (uint64_t)v.j;
-  memset(&v, 0, sizeof v);
-  (void)(dvm_get_field)(vm, self, "lsb", "J", &v);
-  *lsb = (uint64_t)v.j;
-}
-
 static bool uuid_init(struct dvm *vm, dvm_ref self,
                       const union dvm_value *args, int nargs,
                       union dvm_value *out)
@@ -32157,7 +32161,7 @@ struct rt_conn {
    * -1 means "not chosen". */
   int chunk_len, fixed_len;
   bool performed;
-  bool failed;
+  dvm_ref failure;                 /* what ended the exchange, for every later call */
   struct dvm_http_response resp;
 };
 
@@ -33836,12 +33840,11 @@ static bool conn_getOutputStream(struct dvm *vm, dvm_ref self,
   RETL(c->out_stream);
 }
 
-/* Runs the exchange, once.  Every accessor that needs a reply funnels through
- * here, which is what connect()/getResponseCode()/getInputStream() all do on a
+/* The exchange itself.  Every accessor that needs a reply funnels through
+ * conn_perform() below, which is what connect()/getResponseCode()/getInputStream() all do on a
  * real HttpURLConnection. */
-static bool conn_perform(struct dvm *vm, dvm_ref self, struct rt_conn *c)
+static bool conn_exchange(struct dvm *vm, dvm_ref self, struct rt_conn *c)
 {
-  if (!c || c->performed) return c && !c->failed;
   c->connected = true;
   c->performed = true;
 
@@ -33884,10 +33887,7 @@ static bool conn_perform(struct dvm *vm, dvm_ref self, struct rt_conn *c)
   char *default_agent=NULL;
   if(!have_agent) {
     union dvm_value key= {.l=dvm_new_string(vm,"http.agent")},agent= {0};
-    if(!key.l || !sys_getProperty(vm,0,&key,1,&agent)) {
-      c->failed=true;
-      return false;
-    }
+    if(!key.l || !sys_getProperty(vm,0,&key,1,&agent)) return false;
     if(agent.l) {
       const char *text=dvm_string_utf8(vm,agent.l);
       size_t length=dvm_string_utf8_length(vm,agent.l);
@@ -33908,10 +33908,7 @@ static bool conn_perform(struct dvm *vm, dvm_ref self, struct rt_conn *c)
     } else {
       key.l=dvm_new_string(vm,"java.version");
       union dvm_value version= {0};
-      if(!key.l || !sys_getProperty(vm,0,&key,1,&version)) {
-        c->failed=true;
-        return false;
-      }
+      if(!key.l || !sys_getProperty(vm,0,&key,1,&version)) return false;
       const char *text=version.l ? dvm_string_utf8(vm,version.l) : "null";
       size_t length=strlen(text);
       default_agent=malloc(length+5);
@@ -33921,7 +33918,6 @@ static bool conn_perform(struct dvm *vm, dvm_ref self, struct rt_conn *c)
       }
     }
     if(!default_agent) {
-      c->failed=true;
       dvm__throw(vm,"java/lang/OutOfMemoryError","HTTP User-Agent");
       return false;
     }
@@ -33934,7 +33930,6 @@ static bool conn_perform(struct dvm *vm, dvm_ref self, struct rt_conn *c)
     wire_headers=malloc(((size_t)wire_count+(unsigned)extra)*sizeof *wire_headers);
     if(!wire_headers) {
       free(default_agent);
-      c->failed=true;
       dvm__throw(vm,"java/lang/OutOfMemoryError","HTTP request headers");
       return false;
     }
@@ -33961,7 +33956,6 @@ static bool conn_perform(struct dvm *vm, dvm_ref self, struct rt_conn *c)
         if (*tok && strstr(c->url, tok)) {
           free(default_agent);
           if (wire_headers != c->hdrs) free(wire_headers);
-          c->failed = true;
           fprintf(stderr, "[http] %s %s refused (LUNARIA_HTTP_REFUSE)\n", c->method, c->url);
           dvm__throw(vm, "java/net/UnknownHostException", "refused: %s", tok);
           return false;
@@ -34007,12 +34001,8 @@ static bool conn_perform(struct dvm *vm, dvm_ref self, struct rt_conn *c)
   arm_lock_relock(armd);
   if (wire_headers != c->hdrs) free(wire_headers);
   free(default_agent);
-  if(dvm_exception(vm)) {
-    c->failed=true;
-    return false;
-  }
+  if(dvm_exception(vm)) return false;
   if (!ok) {
-    c->failed = true;
     fprintf(stderr, "[http] %s %s failed: %s\n", c->method, c->url,
             c->resp.error);
     dvm__throw(vm, "java/io/IOException", "%s", c->resp.error);
@@ -34054,6 +34044,34 @@ static bool conn_perform(struct dvm *vm, dvm_ref self, struct rt_conn *c)
   return true;
 }
 
+/* A connection fails once: a later call for the reply throws the same
+ * exception again instead of trying the server a second time. */
+static bool conn_fail(struct dvm *vm, struct rt_conn *c)
+{
+  if (c->failure) vm->exception = c->failure;
+  else c->failure = dvm_exception(vm);
+  return false;
+}
+
+static bool conn_perform(struct dvm *vm, dvm_ref self, struct rt_conn *c)
+{
+  if (!c) {
+    dvm__throw(vm, "java/io/IOException", "connection was not opened");
+    return false;
+  }
+  if (c->failure) return conn_fail(vm, c);
+  return c->performed || conn_exchange(vm, self, c) || conn_fail(vm, c);
+}
+
+/* The header getters declare no exception: without a reply there are no headers. */
+static bool conn_headers(struct dvm *vm, dvm_ref self, struct rt_conn *c)
+{
+  if (conn_perform(vm, self, c)) return true;
+  if (!c || !object_is_a(vm, dvm_exception(vm), "Ljava/io/IOException;")) return false;
+  dvm_clear_exception(vm);
+  return true;
+}
+
 static bool conn_connect(struct dvm *vm, dvm_ref self,
                          const union dvm_value *args, int nargs,
                          union dvm_value *out)
@@ -34063,6 +34081,7 @@ static bool conn_connect(struct dvm *vm, dvm_ref self,
   (void)out;
   struct rt_conn *c = conn_of(vm, self);
   if (!c) RETV();
+  if (c->failure) return conn_fail(vm, c);
   if (c->connected || c->performed) RETV();
   /* connect establishes transport. Sending here loses a body written to
    * getOutputStream after an explicit connect, which Android permits. */
@@ -34076,9 +34095,8 @@ static bool conn_connect(struct dvm *vm, dvm_ref self,
   arm_lock_relock(arm_depth);
   if (!c->transport) {
     fprintf(stderr, "[http] %s %s: connect failed: %s\n", c->method, c->url, c->resp.error);
-    if(dvm_exception(vm))return false;
-    dvm__throw(vm, "java/io/IOException", "%s", c->resp.error);
-    return false;
+    if(!dvm_exception(vm)) dvm__throw(vm, "java/io/IOException", "%s", c->resp.error);
+    return conn_fail(vm, c);
   }
   c->connected = true;
   RETV();
@@ -34303,7 +34321,7 @@ static bool conn_getErrorStream(struct dvm *vm, dvm_ref self,
   (void)args;
   (void)nargs;
   struct rt_conn *c = conn_of(vm, self);
-  if (!c || !c->performed || c->failed || c->resp.status < 400) RETL(0);
+  if (!c || !c->performed || c->failure || c->resp.status < 400) RETL(0);
   return conn_response_stream(vm, self, c, out);
 }
 
@@ -34316,7 +34334,7 @@ static bool conn_getHeaderField(struct dvm *vm, dvm_ref self,
 {
   (void)nargs;
   struct rt_conn *c = conn_of(vm, self);
-  if (!conn_perform(vm, self, c)) return false;
+  if (!conn_headers(vm, self, c)) return false;
   const char *k = ARG(0).l ? dvm_string_utf8(vm, ARG(0).l) : NULL;
   for (int i = 0; k && i < c->resp.nheaders; ++i)
     if (!strcasecmp(c->resp.headers[i].name, k)) {
@@ -34409,7 +34427,7 @@ static bool conn_getHeaderFieldAt(struct dvm *vm, dvm_ref self,
 {
   (void)nargs;
   struct rt_conn *c = conn_of(vm, self);
-  if (!conn_perform(vm, self, c)) return false;
+  if (!conn_headers(vm, self, c)) return false;
   int idx = ARG(0).i - 1;
   if (idx < 0 || idx >= c->resp.nheaders) RETL(0);
   RETL(dvm_new_string(vm, c->resp.headers[idx].value));
@@ -34422,7 +34440,7 @@ static bool conn_getContentType(struct dvm *vm, dvm_ref self,
   (void)args;
   (void)nargs;
   struct rt_conn *c = conn_of(vm, self);
-  if (!conn_perform(vm, self, c)) return false;
+  if (!conn_headers(vm, self, c)) return false;
   for (int i = 0; i < c->resp.nheaders; ++i)
     if (!strcasecmp(c->resp.headers[i].name, "Content-Type"))
       RETL(dvm_new_string(vm, c->resp.headers[i].value));
@@ -34440,7 +34458,7 @@ static bool conn_getContentEncoding(struct dvm *vm, dvm_ref self,
   (void)args;
   (void)nargs;
   struct rt_conn *c = conn_of(vm, self);
-  if (!conn_perform(vm, self, c)) return false;
+  if (!conn_headers(vm, self, c)) return false;
   for (int i = 0; i < c->resp.nheaders; ++i)
     if (!strcasecmp(c->resp.headers[i].name, "Content-Encoding"))
       RETL(dvm_new_string(vm, c->resp.headers[i].value));
@@ -34465,7 +34483,7 @@ static bool conn_getHeaderFieldKey(struct dvm *vm, dvm_ref self,
 {
   (void)nargs;
   struct rt_conn *c = conn_of(vm, self);
-  if (!conn_perform(vm, self, c)) return false;
+  if (!conn_headers(vm, self, c)) return false;
   int idx = ARG(0).i - 1;
   if (idx < 0 || idx >= c->resp.nheaders) RETL(0);
   RETL(dvm_new_string(vm, c->resp.headers[idx].name));
@@ -34478,7 +34496,7 @@ static bool conn_getHeaderFields(struct dvm *vm, dvm_ref self,
   (void)args;
   (void)nargs;
   struct rt_conn *c = conn_of(vm, self);
-  if (!conn_perform(vm, self, c)) return false;
+  if (!conn_headers(vm, self, c)) return false;
   dvm_ref m = coll_new_map(vm);
   if (!m) RETL(0);
   /* Header names are case-insensitive, and so is the map a device hands back
@@ -52994,20 +53012,12 @@ static bool activity_getLargeMemoryClass(struct dvm *vm, dvm_ref self,
   RETI(guest_memory_class_mb(true));
 }
 
+/* The same resident size /proc/self/statm shows the guest, in 4 KiB pages. */
 static int32_t process_rss_kib(void)
 {
-  char mapped[DVM_PATH_MAX];
-  const char *path = arm_exec_map_guest_path("/proc/self/statm", mapped, sizeof mapped);
-  FILE *f = path ? luna_file_fopen(path, "r") : NULL;
-  long total = 0, resident = 0;
-  if (f) {
-    if (fscanf(f, "%ld %ld", &total, &resident) != 2)
-      total = resident = 0;
-    fclose(f);
-  }
-  long page = 4096; /* Guest ARM page size, independent of the host. */
-  return (resident > 0 && page > 0)
-         ? (int32_t)(((int64_t)resident * page) / 1024) : 0;
+  unsigned long long size = 0, resident = 0;
+  arm_exec_guest_vm_pages(&size, &resident);
+  return resident < INT32_MAX / 4 ? (int32_t)resident * 4 : INT32_MAX;
 }
 
 static bool activity_getMemoryInfo(struct dvm *vm, dvm_ref self,
@@ -57124,7 +57134,7 @@ static bool cl_getMethods(struct dvm *vm, dvm_ref self,
   dvm_ref *items = (dvm_ref *)dvm_array_data(vm, arr);
   int k = 0;
   for (struct dvm_class *c = start; c && k < n; c = c->super) {
-    dvm_ref owner = class_object_for(vm, c);
+    dvm_ref owner = dvm_class_object(vm, c);
     for (int i = 0; i < c->nmethods && k < n; ++i) {
       if (!(c->methods[i].access & DEX_ACC_PUBLIC)) continue;
       dvm_ref m = dvm_new_object(vm, mc);
@@ -74205,22 +74215,8 @@ static const struct rt_method rt_usage_stats_manager[] = {
   M_END,
 };
 
-/* RestrictionsManager: no restrictions provider, so an application's
- * restrictions are an empty Bundle. */
-static bool restrictions_bundle(struct dvm *vm, dvm_ref self, const union dvm_value *args,
-                                int nargs, union dvm_value *out)
-{
-  (void)self;
-  (void)args;
-  (void)nargs;
-  struct dvm_class *c = dvm__class_by_desc(vm, "Landroid/os/Bundle;");
-  dvm_ref bundle = c ? dvm_new_object(vm, c) : 0;
-  union dvm_value ignored = {0};
-  if (bundle && !map_init(vm, bundle, NULL, 0, &ignored)) return false;
-  RETL(bundle);
-}
 static const struct rt_method rt_restrictions_manager[] = {
-  M("getApplicationRestrictions", "()Landroid/os/Bundle;", restrictions_bundle),
+  M("getApplicationRestrictions", "()Landroid/os/Bundle;", um_empty_bundle),
   M("hasRestrictionsProvider", "()Z", dpm_false),
   M_END,
 };
@@ -85409,32 +85405,32 @@ static bool raf_range(struct dvm *vm, const union dvm_value *args, int nargs,
  *
  * Chunked so that a huge read does not ask for a huge temporary. */
 #define DVM_IO_CHUNK (16u * 1024u)
+/* Thread-local, not on the stack: a DVM thread's stack is not sized for a
+ * buffer this large.  Live only across one syscall, so one per thread serves
+ * every reader and writer below. */
+static _Thread_local uint8_t io_stage[DVM_IO_CHUNK];
 
 static ssize_t dvm_io_read_unlocked(struct dvm *vm, int fd, uint8_t *dst,
                                     size_t count)
 {
-  /* Thread-local, not on the stack: a DVM thread's stack is not sized for a
-   * buffer this large. */
-  static __thread uint8_t stage[DVM_IO_CHUNK];
-  if (count > sizeof stage) count = sizeof stage;
+  if (count > sizeof io_stage) count = sizeof io_stage;
   unsigned g = dvm_gil_unlock_all(vm);
   ssize_t n;
-  do n = luna_fd_read(fd, stage, count);
+  do n = luna_fd_read(fd, io_stage, count);
   while (n < 0 && errno == EINTR);
   dvm_gil_relock(vm, g);
-  if (n > 0) memcpy(dst, stage, (size_t)n);
+  if (n > 0) memcpy(dst, io_stage, (size_t)n);
   return n;
 }
 
 static ssize_t dvm_io_write_unlocked(struct dvm *vm, int fd,
                                      const uint8_t *src, size_t count)
 {
-  static __thread uint8_t stage[DVM_IO_CHUNK];
-  if (count > sizeof stage) count = sizeof stage;
-  memcpy(stage, src, count);
+  if (count > sizeof io_stage) count = sizeof io_stage;
+  memcpy(io_stage, src, count);
   unsigned g = dvm_gil_unlock_all(vm);
   ssize_t n;
-  do n = luna_fd_write(fd, stage, count);
+  do n = luna_fd_write(fd, io_stage, count);
   while (n < 0 && errno == EINTR);
   dvm_gil_relock(vm, g);
   return n;
@@ -85996,13 +85992,12 @@ static bool file_channel_read(struct dvm *vm, dvm_ref self,
   if (!remaining) RETI(0);
   /* No VM pointer survives the unlocked syscall. Re-resolve the backing
    * after acquiring the GIL, so a concurrent GC cannot invalidate it. */
-  static _Thread_local uint8_t stage[DVM_IO_CHUNK];
   size_t count = (size_t)remaining;
-  if (count > sizeof stage) count = sizeof stage;
+  if (count > sizeof io_stage) count = sizeof io_stage;
   unsigned gil = dvm_gil_unlock_all(vm);
   ssize_t n;
-  do n = positional ? luna_file_pread(fd.i,stage,count,position)
-                    : luna_fd_read(fd.i,stage,count);
+  do n = positional ? luna_file_pread(fd.i,io_stage,count,position)
+                    : luna_fd_read(fd.i,io_stage,count);
   while (n < 0 && errno == EINTR);
   int saved_errno = errno;
   dvm_gil_relock(vm, gil);
@@ -86015,7 +86010,7 @@ static bool file_channel_read(struct dvm *vm, dvm_ref self,
     dvm__throw(vm, "java/lang/IllegalArgumentException", "buffer changed during read");
     return false;
   }
-  memcpy(data + pos, stage, (size_t)n);
+  memcpy(data + pos, io_stage, (size_t)n);
   stream_set_field(vm, ARG(0).l, "pos", pos + (int32_t)n);
   dvm__note_io_progress(vm, (size_t)n);
   RETI((int32_t)n);
@@ -86044,13 +86039,12 @@ static bool file_channel_write(struct dvm *vm, dvm_ref self,
     return false;
   }
   if (!remaining) RETI(0);
-  static _Thread_local uint8_t stage[DVM_IO_CHUNK];
   size_t count = (size_t)remaining;
-  if (count > sizeof stage) count = sizeof stage;
-  memcpy(stage, data + pos, count);
+  if (count > sizeof io_stage) count = sizeof io_stage;
+  memcpy(io_stage, data + pos, count);
   unsigned gil = dvm_gil_unlock_all(vm);
   ssize_t n;
-  do n = luna_fd_write(fd, stage, count);
+  do n = luna_fd_write(fd, io_stage, count);
   while (n < 0 && errno == EINTR);
   int saved_errno = errno;
   dvm_gil_relock(vm, gil);
@@ -96152,20 +96146,6 @@ static bool os_file_operation(struct dvm *vm,dvm_ref self,const union dvm_value 
 
 /* android.system.Os.getenv/setenv/unsetenv: the process environment the guest's libc
  * reads, not a copy. */
-static bool os_getenv(struct dvm *vm, dvm_ref self, const union dvm_value *args, int nargs,
-                      union dvm_value *out)
-{
-  (void)self;
-  (void)nargs;
-  const char *name = ARG(0).l ? dvm_string_utf8(vm, ARG(0).l) : NULL;
-  if (!name) {
-    dvm__throw(vm, "java/lang/NullPointerException", "name == null");
-    return false;
-  }
-  const char *value = arm_exec_guest_getenv(name);
-  RETL(value ? dvm_new_string(vm, value) : 0);
-}
-
 static bool os_setenv(struct dvm *vm, dvm_ref self, const union dvm_value *args, int nargs,
                       union dvm_value *out)
 {
@@ -96206,7 +96186,7 @@ static bool os_unsetenv(struct dvm *vm, dvm_ref self, const union dvm_value *arg
 }
 
 static const struct rt_method rt_android_os[] = {
-  SM("getenv", "(Ljava/lang/String;)Ljava/lang/String;", os_getenv),
+  SM("getenv", "(Ljava/lang/String;)Ljava/lang/String;", sys_getenv),
   SM("setenv", "(Ljava/lang/String;Ljava/lang/String;Z)V", os_setenv),
   SM("unsetenv", "(Ljava/lang/String;)V", os_unsetenv),
   SM("symlink","(Ljava/lang/String;Ljava/lang/String;)V",os_file_operation),
@@ -106243,7 +106223,7 @@ struct dvm_class *dvm_runtime_define(struct dvm *vm, const char *desc)
       c->sfields[k].access = DEX_ACC_STATIC;
       c->sfields[k].slot = (uint16_t)k;
       c->sslots[k].l =
-        class_object_for(vm, dvm__class_by_desc(vm, prims[i].prim));
+        dvm_class_object(vm, dvm__class_by_desc(vm, prims[i].prim));
       c->nsfields = k + 1;
       c->nsslots = k + 1;
       break;
@@ -107007,36 +106987,103 @@ bool dvm__builtin_borrows_jni_payloads(const struct dvm_method *method)
                     method->builtin==prefs_contains || method->builtin==prefs_getString);
 }
 
-/* Native lists implement Lists, Sets, Maps and queues. Their live size, not
- * capacity or stale removed entries, defines their managed reference edges. */
-bool dvm_runtime_payload_has_external_roots(const struct dvm_object *object)
+/* Payloads that are plain memory of their object: the object may go as soon as
+ * nothing names it. The others own a descriptor, a connection or a producer
+ * that native code still uses, and stay until that is closed. */
+static bool payload_is_memory(const struct dvm_object *object)
 {
-  /* A list backing store is owned by its Java object. Iterators and views
-   * keep the backing list reachable just like other Java references. */
-  return object->data && object->kind != DVM_OBJ_ARRAY && object->data_destroy != list_destroy;
+  static void (*const memory[])(void *)= {
+    NULL,free,list_destroy,map_destroy,sparse_destroy,bitmap_destroy,canvas_destroy,bitset_destroy,
+    regex_pattern_destroy,regex_matcher_destroy,tokenizer_destroy,x_region_destroy,mac_destroy,
+    luna_path_free,luna_path_measure_free,shader_gradient_destroy,vector_destroy,throwable_trace_destroy,
+    span_builder_destroy,break_cursor_destroy,textview_layout_destroy,x_gesture_destroy,cipher_state_destroy,
+    ce_destroy,ps_destroy,
+  };
+  for (size_t i=0; i<sizeof memory/sizeof *memory; ++i) if (object->data_destroy==memory[i]) return !object->data_owner;
+  return false;
 }
 
+bool dvm_runtime_payload_has_external_roots(const struct dvm_object *object)
+{
+  return object->data && object->kind != DVM_OBJ_ARRAY && !payload_is_memory(object);
+}
+
+size_t dvm_runtime_payload_bytes(const struct dvm_object *object)
+{
+  if (!object->data) return 0;
+  if (object->data_destroy==bitmap_destroy) {
+    const struct rt_bitmap *bitmap=object->data;
+    return bitmap->px ? (size_t)bitmap->w*(size_t)bitmap->h*sizeof *bitmap->px : 0;
+  }
+  if (object->data_destroy==list_destroy) return ((const struct rt_list *)object->data)->cap*sizeof(dvm_ref);
+  if (object->data_destroy==map_destroy) return ((const struct rt_map *)object->data)->cap*sizeof *((struct rt_map *)0)->e;
+  return 0;
+}
+
+static void payload_scan(const void *data,size_t size,void (*visit)(dvm_ref,void *),void *context)
+{
+  const dvm_ref *words=data;
+  for (size_t i=0; i<size/sizeof *words; ++i) visit(words[i],context);
+}
+
+/* The references in the lists and tables this library allocates for itself.
+ * What it keeps in static storage the collector searches on its own. */
+void dvm_runtime_visit_native_refs(struct dvm *vm,void (*visit)(dvm_ref,void *),void *context)
+{
+  for (int i=0; i<g_nprefs; ++i) visit(g_prefs[i].instance,context);
+  for (int i=0; i<g_nmp_active; ++i) visit(g_mp_active[i].self,context);
+  for (size_t i=0; i<g_nlifecycle_callbacks; ++i) visit(g_lifecycle_callbacks[i].owner,context);
+  for (const struct svc_rec *s=g_services; s; s=s->next) {
+    visit(s->obj,context);
+    for (int i=0; i<s->nbinds; ++i) {
+      visit(s->binds[i].intent,context);
+      visit(s->binds[i].binder,context);
+    }
+  }
+  for (const struct svc_conn *c=g_service_conns; c; c=c->next) {
+    visit(c->conn,context);
+    visit(c->intent,context);
+  }
+  for (const struct rt_codec *c=vm->active_codecs; c; c=c->next) visit(c->self,context);
+  for (const struct rt_surface_texture *t=vm->surface_textures; t; t=t->next) visit(t->self,context);
+  for (const struct glview_state *g=glviews; g; g=g->next) {
+    visit(g->view,context);
+    visit(g->renderer,context);
+    visit(g->java_thread,context);
+  }
+}
+
+/* The references in a native payload. Lists and maps name theirs exactly: the
+ * live size, not capacity or stale removed entries. Any other payload is
+ * searched word by word, where a number that looks like a reference only
+ * keeps an object too long. */
 void dvm_runtime_visit_payload_refs(const struct dvm_object *object,
                                     void (*visit)(dvm_ref,void *),void *context)
 {
-  if (object->data && object->data_destroy==list_destroy) {
+  if (!object->data || object->kind==DVM_OBJ_ARRAY) return;
+  if (object->data_destroy==list_destroy) {
     const struct rt_list *list=object->data;
     for (uint32_t i=0; i<list->size; ++i) visit(list->items[i],context);
-  } else if (object->data && object->data_destroy==map_destroy) {
+  } else if (object->data_destroy==map_destroy) {
     const struct rt_map *map=object->data;
+    for (size_t i=0; i<sizeof map->views/sizeof *map->views; ++i) visit(map->views[i],context);
     for (uint32_t i=0; i<map->size; ++i) {
       visit(map->e[i].k,context);
       visit(map->e[i].v,context);
       visit(map->e[i].node,context);
     }
-  } else if (object->data && object->data_destroy==sparse_destroy) {
+  } else if (object->data_destroy==sparse_destroy) {
     const struct rt_sparse *sparse=object->data;
     if (sparse->references)
       for (uint32_t i=0; i<sparse->size; ++i) visit(sparse->e[i].v,context);
-  } else if (object->data && object->cls &&
-             dvm_streq(object->cls->name,"java/util/ArrayList$SubList")) {
-    const struct rt_sublist *sublist=object->data;
-    visit(sublist->root,context);
-    visit(sublist->parent,context);
+  } else if (object->data_destroy==canvas_destroy) {
+    const struct canvas_state *canvas=object->data;
+    payload_scan(canvas,sizeof *canvas,visit,context);
+    for (size_t i=0; i<canvas->command_count; ++i)
+      payload_scan(canvas->commands[i].args,sizeof canvas->commands[i].args,visit,context);
+    for (size_t i=0; i<canvas->ndeps; ++i) visit(canvas->deps[i].ref,context);
+    payload_scan(canvas->saved,canvas->count*sizeof *canvas->saved,visit,context);
+  } else if (object->data_destroy!=nio_mapping_destroy && !object->data_owner) {
+    payload_scan(object->data,luna_os_heap_size(object->data),visit,context);
   }
 }

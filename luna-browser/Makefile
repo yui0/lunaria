@@ -23,6 +23,13 @@ WARN     := -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare \
 WARN     += -Wno-pedantic -Wno-overlength-strings
 # Where EGL comes from: the system's, or ANGLE's on macOS (the emulator's own
 # Makefile passes its HOST_GL_LIBS and include flags for a packaged build).
+ifeq ($(shell uname -s),Darwin)
+LB_DEPS ?= $(abspath ../.deps)
+ifneq ($(wildcard $(LB_DEPS)/lib/libEGL.dylib),)
+LB_GL_LIBS  ?= $(LB_DEPS)/lib/libEGL.dylib $(LB_DEPS)/lib/libGLESv2.dylib -Wl,-rpath,$(LB_DEPS)/lib
+LB_CPPFLAGS ?= -DEGL_NO_PLATFORM_SPECIFIC_TYPES -I$(LB_DEPS)/khronos/include
+endif
+endif
 LB_GL_LIBS ?= -lEGL
 CFLAGS   += $(LB_CPPFLAGS)
 LIBS     := $(LB_GL_LIBS) -ldl -lm -lpthread
@@ -39,7 +46,7 @@ ifeq ($(shell uname -s),Darwin)
 LB_GLFW_CFLAGS ?= -I$(abspath ../.deps/glfw/include)
 LB_GLFW_LIBS   ?= $(abspath ../.deps/lib/libglfw3.a)
 CFLAGS   += -DLUNA_UI_BACKEND_GLFW $(LB_GLFW_CFLAGS)
-LIBS     += $(LB_GLFW_LIBS) -framework Cocoa -framework IOKit -framework CoreFoundation -framework QuartzCore
+LIBS     += $(LB_GLFW_LIBS) -framework Cocoa -framework IOKit -framework CoreFoundation -framework CoreText -framework QuartzCore
 else
 LIBS     += $(shell pkg-config --libs glfw3 2>/dev/null || echo -lglfw)
 endif
@@ -66,6 +73,12 @@ else
 LIBS     += -lz
 endif
 
+# iconv (legacy page encodings) is a library of its own on macOS; AudioToolbox
+# plays sound there (ALSA is opened at run time on Linux).
+ifeq ($(shell uname -s),Darwin)
+LIBS     += -liconv -framework AudioToolbox
+endif
+
 LB_ICU ?= $(shell pkg-config --exists icu-i18n 2>/dev/null && echo 1 || echo 0)
 ifeq ($(LB_ICU),1)
 CFLAGS   += -DLB_ICU $(shell pkg-config --cflags icu-i18n)
@@ -83,7 +96,7 @@ all: $(OUT)
 # file changes only when one of those does, and every object depends on it, so
 # objects left by another target, by a packaged (-flto) build or by a build
 # against a system OpenSSL are never linked into this one.
-CONFIG := $(CC) $(shell $(CC) -dumpmachine) | $(OPT) | $(CFLAGS) | $(LDFLAGS) | $(LIBS)
+CONFIG := $(CC) $(shell $(CC) -dumpmachine) | $(OPT) | $(CFLAGS) | $(LDFLAGS) | $(LIBS) | $(QJS_DEFS)
 STAMP  := $(BUILD)/config
 $(shell mkdir -p $(BUILD))
 $(STAMP): FORCE
@@ -106,10 +119,14 @@ $(BUILD)/run_cat.png.h: run_cat.png
 	@mkdir -p $(BUILD)
 	od -An -v -tx1 $< | sed -e 's/ \([0-9a-f][0-9a-f]\)/0x\1,/g' > $@
 
-$(BUILD)/luna-browser.o: luna-browser.c $(BUILD)/luna-browser.js.h $(BUILD)/run_cat.png.h $(wildcard $(LUNA_UI)/*.h) $(LB_TLS_HDR) $(STAMP)
+$(BUILD)/luna-browser.o: luna-browser.c lb_media.h $(BUILD)/luna-browser.js.h $(BUILD)/run_cat.png.h $(wildcard $(LUNA_UI)/*.h) $(LB_TLS_HDR) Makefile $(STAMP)
 	$(CC) $(CFLAGS) $(WARN) -I$(BUILD) -I$(QJS) -I../src -I$(LUNA_UI) -c $< -o $@
 
-$(BUILD)/tls/%.o: $(LB_TLS_DIR)/%.c $(LB_TLS_HDR) $(STAMP)
+# Playback and its decoders (cats-codec), built once: hot loops, hence -O3.
+$(BUILD)/lb_media.o: lb_media.h ../src/luna_media_codec.h $(wildcard ../src/thirdparty/cats_*.h) $(STAMP)
+	$(CC) $(CFLAGS) -O3 $(WARN) -Wno-unused-function -Wno-missing-braces -DLB_MEDIA_IMPLEMENTATION -x c -c lb_media.h -o $@
+
+$(BUILD)/tls/%.o: $(LB_TLS_DIR)/%.c $(LB_TLS_HDR) Makefile $(STAMP)
 	@mkdir -p $(dir $@)
 	$(CC) $(OPT) -std=gnu11 -fPIC -ffunction-sections -fdata-sections -w -I$(LB_TLS_DIR)/mbedtls/include -I$(LB_TLS_DIR)/mbedtls/library -I$(LB_TLS_DIR)/luna_ossl -c $< -o $@
 
@@ -117,10 +134,25 @@ $(BUILD)/libluna_tls.a: $(LB_TLS_OBJ)
 	$(RM) $@
 	$(AR) rcs $@ $^
 
-$(OUT): $(BUILD)/luna-browser.o $(QJS_OBJ) $(LB_TLS_DEP) $(STAMP)
-	$(CC) $(CFLAGS) $(LDFLAGS) $(BUILD)/luna-browser.o $(QJS_OBJ) -o $@ $(LIBS)
+$(OUT): $(BUILD)/luna-browser.o $(BUILD)/lb_media.o $(QJS_OBJ) $(LB_TLS_DEP) $(STAMP)
+	$(CC) $(CFLAGS) $(LDFLAGS) $(BUILD)/luna-browser.o $(BUILD)/lb_media.o $(QJS_OBJ) -o $@ $(LIBS)
 
-test: mutation-observer-test xhr-lifecycle-test form-navigation-test page-resources-test page-loading-test script-dom-test http-framing-test document-layout-test css-robust-test text-edit-test image-loading-test
+test: mutation-observer-test xhr-lifecycle-test form-navigation-test page-resources-test page-loading-test script-dom-test http-framing-test document-layout-test css-robust-test text-edit-test image-loading-test media-test request-body-test late-styles-test shared-requests-test dynamic-import-test
+
+late-styles-test: luna-browser
+	python3 test/late_styles.py
+
+shared-requests-test: luna-browser
+	python3 test/shared_requests.py
+
+dynamic-import-test: luna-browser
+	python3 test/dynamic_import.py
+
+request-body-test: luna-browser
+	python3 test/request_body.py
+
+media-test: luna-browser
+	python3 test/media.py
 
 script-dom-test: luna-browser
 	python3 test/script_dom.py
@@ -143,7 +175,7 @@ image-loading-test: luna-browser
 clean:
 	rm -rf $(BUILD) $(OUT)
 
-.PHONY: all test script-dom-test http-framing-test document-layout-test css-robust-test text-edit-test image-loading-test clean
+.PHONY: all test script-dom-test http-framing-test document-layout-test css-robust-test text-edit-test image-loading-test media-test request-body-test late-styles-test shared-requests-test dynamic-import-test clean
 
 page-loading-test: luna-browser
 	python3 test/page_loading.py
