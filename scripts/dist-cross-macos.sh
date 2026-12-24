@@ -46,5 +46,5 @@ if [[ -z "$prepared" ]]; then
     sh scripts/build-macos-glfw.sh
 fi
 make -j"$2" dist "DIST_NAME=$1" "DIST_ARCH=$MAC_TARGET_ARCH" LUNA_OS_NAME=Darwin \
-    LB_ICU=0 CMAKE=cmake MACOS_CROSS=1 "CC=$cc" "CXX=$cxx" "MAC_SDK=$SDKROOT" \
+    LB_ICU=0 CMAKE=cmake MACOS_CROSS=1 "CC=$cc" "CXX=$cxx" "AR=$MAC_AR" "MAC_SDK=$SDKROOT" \
     "MAC_DEPS=$MAC_DEPS" OPENH264_SO=runtime/libopenh264.dylib

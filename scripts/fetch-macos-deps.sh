@@ -11,13 +11,23 @@ sha256() {
     if command -v sha256sum >/dev/null; then sha256sum "$@"; else shasum -a 256 "$@"; fi
 }
 
-# Print the failed URL: curl's own error line ("error: 504") does not say
-# which download died, so say it here before the script exits.
+# Plain curl --retry misses receive errors (56). Restart the download
+# with a fresh connection, even on older macOS versions of curl.
 fetch() {
-    curl --location --silent --show-error --fail "$@" || {
-        echo "fetch-macos-deps: curl failed with: $*" >&2
-        return 1
-    }
+    delay=1
+    while :; do
+        curl --location --silent --show-error --fail --connect-timeout 20 "$@" && return 0
+        status=$?
+        case "$status" in
+            6|7|18|28|35|52|55|56|92) [ "$delay" -le 4 ] || break ;;
+            *) break ;;
+        esac
+        echo "fetch-macos-deps: curl ($status), retrying in ${delay}s: $1" >&2
+        sleep "$delay"
+        delay=$((delay * 2))
+    done
+    echo "fetch-macos-deps: curl ($status) failed: $1" >&2
+    return 1
 }
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
@@ -82,9 +92,11 @@ fetch_header() {
     out=$2
     fallback=${3:-}
     if [ -s "$out" ]; then return 0; fi
-    if ! fetch "$url" --output "$out" && [ -n "$fallback" ]; then
-        fetch "$fallback" --output "$out"
+    if ! fetch "$url" --output "$out.part"; then
+        [ -n "$fallback" ] || return 1
+        fetch "$fallback" --output "$out.part" || return 1
     fi
+    mv -f "$out.part" "$out"
 }
 
 egl=https://raw.githubusercontent.com/KhronosGroup/EGL-Registry/main/api

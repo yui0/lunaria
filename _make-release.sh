@@ -304,7 +304,7 @@ if [[ "$HOST_OS" == "Linux" ]] && command -v apt-get &>/dev/null; then
     libxcb1-dev libxcb-shm0-dev libxcb-randr0-dev
     curl jq zip unzip bzip2 xz-utils zstd git
   )
-  # python3 は使わない (同梱・依存取得・framework 導入はすべてシェルスクリプト)
+  # SPIRV-Tools の生成済みテーブルを同梱するため、Python 3 は不要。
   [[ "$LINUX_CROSS" == "true" ]] && APT_PKGS+=("crossbuild-essential-$APT_CROSS_ARCH")
   # macOS クロス用 (setup-macos-cross.sh が使う)。長いビルドの後で失敗しないよう先に揃える。
   if [[ ( "$BUILD_MACOS" == true || "$BUILD_MACOS_INTEL" == true ) && -z "$PKG" ]]; then

@@ -1,0 +1,37 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -244,4 +244,5 @@
+ endif()
+ 
++if(NOT LUNARIA_SPIRV_TABLES)
+ # Tests require Python3
+ find_host_package(Python3 REQUIRED)
+@@ -260,4 +261,5 @@
+ 	WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/utils
+ )
++endif()
+ 
+ # Check for symbol exports on Linux.
+--- a/source/CMakeLists.txt
++++ b/source/CMakeLists.txt
+@@ -39,4 +39,14 @@
+ set(CORE_TABLES_BODY_INC_FILE ${spirv-tools_BINARY_DIR}/core_tables_body.inc)
+ set(CORE_TABLES_HEADER_INC_FILE ${spirv-tools_BINARY_DIR}/core_tables_header.inc)
++if(LUNARIA_SPIRV_TABLES)
++  set(tables_dir "${spirv-tools_BINARY_DIR}/pregenerated")
++  file(ARCHIVE_EXTRACT INPUT "${LUNARIA_SPIRV_TABLES}" DESTINATION "${tables_dir}")
++  foreach(table DebugInfo.h OpenCLDebugInfo100.h build-version.inc core_tables_body.inc core_tables_header.inc generators.inc)
++    configure_file("${tables_dir}/${table}" "${spirv-tools_BINARY_DIR}/${table}" COPYONLY)
++  endforeach()
++  set(SPIRV_TOOLS_BUILD_VERSION_INC "${spirv-tools_BINARY_DIR}/build-version.inc")
++  add_custom_target(core_tables)
++  add_custom_target(extinst_tables)
++else()
+ add_custom_command(OUTPUT ${CORE_TABLES_BODY_INC_FILE} ${CORE_TABLES_HEADER_INC_FILE}
+     COMMAND Python3::Interpreter ${GGT_SCRIPT}
+@@ -155,4 +165,5 @@
+            ${SPIRV_TOOLS_CHANGES_FILE}
+    COMMENT "Update build-version.inc in the SPIRV-Tools build directory (if necessary).")
++endif()
+ 
+ list(APPEND PCH_DEPENDS

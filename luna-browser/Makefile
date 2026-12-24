@@ -8,6 +8,8 @@
 #   make test            headless self-tests
 
 CC       ?= cc
+# The release build passes the target OS when cross-compiling.
+LUNA_OS_NAME ?= $(shell uname -s)
 LUNA_UI  ?= ../../luna-ui
 # Objects and the program; both can go elsewhere (make BUILD=/tmp/lb OUT=/tmp/lb/luna-browser).
 BUILD    ?= build
@@ -23,7 +25,7 @@ WARN     := -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare \
 WARN     += -Wno-pedantic -Wno-overlength-strings
 # Where EGL comes from: the system's, or ANGLE's on macOS (the emulator's own
 # Makefile passes its HOST_GL_LIBS and include flags for a packaged build).
-ifeq ($(shell uname -s),Darwin)
+ifeq ($(LUNA_OS_NAME),Darwin)
 LB_DEPS ?= $(abspath ../.deps)
 ifneq ($(wildcard $(LB_DEPS)/lib/libEGL.dylib),)
 LB_GL_LIBS  ?= $(LB_DEPS)/lib/libEGL.dylib $(LB_DEPS)/lib/libGLESv2.dylib -Wl,-rpath,$(LB_DEPS)/lib
@@ -34,19 +36,19 @@ LB_GL_LIBS ?= -lEGL
 CFLAGS   += $(LB_CPPFLAGS)
 LIBS     := $(LB_GL_LIBS) -ldl -lm -lpthread
 
-ifeq ($(shell uname -s),Darwin)
+ifeq ($(LUNA_OS_NAME),Darwin)
 LB_WINDOW ?= $(shell test -f ../.deps/lib/libglfw3.a && echo 1 || echo 0)
 endif
 LB_WINDOW ?= $(shell pkg-config --exists glfw3 2>/dev/null && echo 1 || echo 0)
 ifeq ($(LB_WINDOW),1)
 CFLAGS   += -DLB_WINDOW
-ifeq ($(shell uname -s),Darwin)
+ifeq ($(LUNA_OS_NAME),Darwin)
 # GLFW (lunaria's .deps/, or LB_GLFW_*) with an EGL context: the page renders
 # through ANGLE, and the window must use the same GL.
 LB_GLFW_CFLAGS ?= -I$(abspath ../.deps/glfw/include)
 LB_GLFW_LIBS   ?= $(abspath ../.deps/lib/libglfw3.a)
 CFLAGS   += -DLUNA_UI_BACKEND_GLFW $(LB_GLFW_CFLAGS)
-LIBS     += $(LB_GLFW_LIBS) -framework Cocoa -framework IOKit -framework CoreFoundation -framework CoreText -framework QuartzCore
+LIBS     += $(LB_GLFW_LIBS) -framework Cocoa -framework IOKit -framework QuartzCore
 else
 LIBS     += $(shell pkg-config --libs glfw3 2>/dev/null || echo -lglfw)
 endif
@@ -75,8 +77,9 @@ endif
 
 # iconv (legacy page encodings) is a library of its own on macOS; AudioToolbox
 # plays sound there (ALSA is opened at run time on Linux).
-ifeq ($(shell uname -s),Darwin)
-LIBS     += -liconv -framework AudioToolbox
+# WOFF 2 decoding uses CoreText and CoreFoundation even without a window.
+ifeq ($(LUNA_OS_NAME),Darwin)
+LIBS     += -liconv -framework AudioToolbox -framework CoreFoundation -framework CoreText
 endif
 
 LB_ICU ?= $(shell pkg-config --exists icu-i18n 2>/dev/null && echo 1 || echo 0)

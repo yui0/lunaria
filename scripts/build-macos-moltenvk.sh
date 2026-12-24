@@ -1,6 +1,5 @@
 #!/bin/sh
 # Rebuild the existing MoltenVK dependency with its fragment-output compiler fix.
-# Uses the CMake, compiler and Python already required by the macOS build.
 set -eu
 sha256() {
     if command -v sha256sum >/dev/null; then sha256sum "$@"; else shasum -a 256 "$@"; fi
@@ -15,13 +14,18 @@ sources="$deps/moltenvk-sources"
 cache="$deps/moltenvk-source-archives"
 build="$deps/moltenvk-build"
 patch_file="$root/scripts/patches/spirv-cross-fragment-output-mask.patch"
+tools_patch="$root/scripts/patches/spirv-tools-pregenerated.patch"
+tables="$root/scripts/macos-moltenvk/spirv-tables.tar.gz"
 cmake_file="$root/scripts/macos-moltenvk/CMakeLists.txt"
 version=1.4.2
 arch=${MAC_TARGET_ARCH:-$(uname -m)}
 cmake="$deps/bin/cmake"
 stamp="$deps/lib/.moltenvk-version"
 out="$deps/lib/libMoltenVK.dylib"
-fingerprint=$( { for file in "$0" "$patch_file" "$cmake_file"; do sha256 "$file" | awk '{print $1}'; done; printf '%s\n' "$arch"; } | sha256 | awk '{print $1}')
+for file in "$tools_patch" "$tables"; do
+    [ -s "$file" ] || { echo "Missing MoltenVK build input: $file" >&2; exit 1; }
+done
+fingerprint=$( { for file in "$0" "$patch_file" "$cmake_file" "$tools_patch" "$tables"; do sha256 "$file" | awk '{print $1}'; done; printf '%s\n' "$arch"; } | sha256 | awk '{print $1}')
 expected="$version-privateapi-fragment-output-$fingerprint"
 if [ -f "$out" ] && [ -f "$deps/moltenvk/include/vulkan/vulkan.h" ] && \
    [ -f "$deps/moltenvk/include/vk_video/vulkan_video_codecs_common.h" ] && \
@@ -56,6 +60,7 @@ fetch_source MoltenVK KhronosGroup/MoltenVK refs/tags/v1.4.2 \
     6864db532f1dbbdb621a8d0ec13f24edae318fd9269dd3dd0cdff791334bb1cb
 fetch_source SPIRV-Cross KhronosGroup/SPIRV-Cross 6c09849fe88c48eaed08413aa022aaa136a3a057 \
     b81b9956289950570953738e666a031ca32ff64e4fc925eba89f227c42109518
+# Regenerate spirv-tables.tar.gz when either SPIRV-Tools or SPIRV-Headers changes.
 fetch_source SPIRV-Tools KhronosGroup/SPIRV-Tools 0d6fd73ca73830ccab5fa1f00ed5ed40124e2c55 \
     20219c0962dffb0d7644bb3116a5923cfcf0526a569baa0b2a17343dd2fa6e5d
 fetch_source SPIRV-Headers KhronosGroup/SPIRV-Headers 29981f65241605e08b0ede4cfeb999fe3b723c6a \
@@ -71,7 +76,15 @@ if [ ! -f "$cross/spirv_msl.cpp.lunaria-original" ]; then
 fi
 cp "$cross/spirv_msl.cpp.lunaria-original" "$cross/spirv_msl.cpp"
 patch -s -p1 -d "$cross" -i "$patch_file"
+tools="$sources/SPIRV-Tools"
+for file in CMakeLists.txt source/CMakeLists.txt; do
+    original="$tools/$file.lunaria-original"
+    [ -f "$original" ] || cp "$tools/$file" "$original"
+    cp "$original" "$tools/$file"
+done
+patch -s -p1 -d "$tools" -i "$tools_patch"
 "$cmake" -S "$root/scripts/macos-moltenvk" -B "$build" \
+    -DLUNARIA_SPIRV_TABLES:FILEPATH="$tables" \
     -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES="$arch" \
     -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \
     -DCMAKE_C_FLAGS=-w -DCMAKE_CXX_FLAGS=-w -DCMAKE_OBJC_FLAGS=-w -DCMAKE_OBJCXX_FLAGS=-w \
