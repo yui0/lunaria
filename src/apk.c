@@ -1335,6 +1335,7 @@ static int parse_manifest_events(const unsigned char *data, size_t size, struct 
   int result = -1, depth = 0, activity_depth = -1, provider_depth = -1, queries_depth = -1, intent_depth = -1;
   struct text provider = {0}, filter_actions = {0}, filter_categories = {0}, filter_specs = {0}, service_actions = {0}, receiver_actions = {0};
   char activity[512] = "", target[512] = "", orient[32] = "", theme[32] = "", app_theme[32] = "", changes[32] = "";
+  char parent_activity[512] = "";
   bool main = false, launcher = false, activity_launch = false;
   int activity_enabled = 1, activity_exported = -1, filter_data = 0, filter_priority = 0;
   bool activity_filter = false;
@@ -1486,7 +1487,8 @@ static int parse_manifest_events(const unsigned char *data, size_t size, struct 
           if(n<0 || (size_t)n>=sizeof activity_process)goto done;
         } else if(copy_text(activity_process,sizeof activity_process,proc))goto done;
         if (attr_number(changes, sizeof changes, a, count, "configChanges")) goto done;
-        if (copy_text(activity, sizeof activity, attr_text(a, count, "name")) || copy_text(target, sizeof target, attr_text(a, count, "targetActivity")) || attr_number(orient, sizeof orient, a, count, "screenOrientation") || attr_number(theme, sizeof theme, a, count, "theme"))
+        if (copy_text(activity, sizeof activity, attr_text(a, count, "name")) || copy_text(target, sizeof target, attr_text(a, count, "targetActivity")) || attr_number(orient, sizeof orient, a, count, "screenOrientation") || attr_number(theme, sizeof theme, a, count, "theme") ||
+            class_name(parent_activity, sizeof parent_activity, m->package, attr_text(a, count, "parentActivityName")))
           goto done;
         const struct attr *av = attribute(a, count, "enabled");
         activity_enabled = app_enabled && (!av || attr_boolean(av));
@@ -1621,9 +1623,10 @@ static int parse_manifest_events(const unsigned char *data, size_t size, struct 
             (*target && class_name(target_class, sizeof target_class, m->package, target))) goto done;
         if (*target_class && alias_process(m, target_class, activity_process, sizeof activity_process))
           goto done;
-        if (text_add_row(&m->activities, "\n", "%s|%s|%d|%d|%s|%s|%s", component, target_class, activity_enabled,
+        if (text_add_row(&m->activities, "\n", "%s|%s|%d|%d|%s|%s|%s|%s", component, target_class, activity_enabled,
                          activity_exported < 0 ? activity_filter : activity_exported, activity_process,
-                         *activity_launch_mode ? activity_launch_mode : "0", activity_permission))
+                         *activity_launch_mode ? activity_launch_mode : "0", activity_permission,
+                         parent_activity))
           goto done;
         if (activity_launch && activity_enabled && !*m->activity) {
           if (copy_text(m->config_changes, sizeof m->config_changes, changes) ||

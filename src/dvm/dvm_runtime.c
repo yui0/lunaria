@@ -49889,7 +49889,38 @@ static bool intent_clone_value(struct dvm *vm,dvm_ref self,const union dvm_value
   if(!copy || !intent_copy_into(vm,copy,self,builtin_is("cloneFilter"))) return false;
   RETL(copy);
 }
+/* Intent.makeMainActivity(ComponentName): ACTION_MAIN + CATEGORY_LAUNCHER for
+ * the component, the intent NavUtils builds for a manifest parent. */
+static bool intent_make_main_activity(struct dvm *vm, dvm_ref self,
+                                      const union dvm_value *args, int nargs,
+                                      union dvm_value *out)
+{
+  (void)self;
+  if (!nargs || !ARG(0).l) RETL(0);
+  dvm_ref intent = dvm_new_object(vm, dvm__class_by_desc(vm, "Landroid/content/Intent;"));
+  if (!intent) return false;
+  dvm_pin(vm, intent);
+  union dvm_value action = { .l = dvm_new_string(vm, "android.intent.action.MAIN") };
+  union dvm_value category = { .l = dvm_new_string(vm, "android.intent.category.LAUNCHER") };
+  union dvm_value ignored = { 0 };
+  bool ok = action.l && category.l &&
+            intent_setAction(vm, intent, &action, 1, &ignored) &&
+            intent_setComponent(vm, intent, args, 1, &ignored) &&
+            intent_addCategory(vm, intent, &category, 1, &ignored);
+  if (ok && builtin_is("makeRestartActivityTask")) {
+    union dvm_value flags = { .i = 0x10008000 }; /* NEW_TASK | CLEAR_TASK */
+    ok = intent_add_flags(vm, intent, &flags, 1, &ignored);
+  }
+  dvm_unpin(vm, intent);
+  if (!ok) return false;
+  RETL(intent);
+}
+
 static const struct rt_method rt_intent[] = {
+  SM("makeMainActivity", "(Landroid/content/ComponentName;)Landroid/content/Intent;",
+     intent_make_main_activity),
+  SM("makeRestartActivityTask", "(Landroid/content/ComponentName;)Landroid/content/Intent;",
+     intent_make_main_activity),
   M("toUri", "(I)Ljava/lang/String;", intent_toUri),
   M("filterEquals", "(Landroid/content/Intent;)Z", intent_filter_equals),
   M("filterHashCode", "()I", intent_filter_hash),
