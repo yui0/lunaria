@@ -16665,6 +16665,8 @@ static void ui_emit_background_shape(struct dvm *vm, struct ui_buf *css,
     dvm__class_by_desc(vm, "Landroid/graphics/drawable/BitmapDrawable;");
   struct dvm_class *nc =
     dvm__class_by_desc(vm, "Landroid/graphics/drawable/NinePatchDrawable;");
+  struct dvm_class *msc =
+    dvm__class_by_desc(vm, "Lcom/google/android/material/shape/MaterialShapeDrawable;");
   struct dvm_class *oc = dvm_object_class(vm, bg);
   if (oc && nc && dvm__class_assignable(vm, oc, nc)) {
     char bi[DVM_PATH_MAX + 160];
@@ -16710,6 +16712,29 @@ static void ui_emit_background_shape(struct dvm *vm, struct ui_buf *css,
     if (png)
       ui_printf(css, "background-image:url('%s');background-size:100%% 100%%;",
                 png);
+  } else if (oc && msc && dvm__class_assignable(vm, oc, msc)) {
+    /* MaterialShapeDrawable paints its fill itself on device; this layer
+     * draws backgrounds as CSS, so read the fill/tint colour from its state.
+     * Bottom-sheet containers and toolbars use it, and without the fill the
+     * sheet was transparent over the map. */
+    dvm_ref state = ui_obj(vm, bg, "drawableState",
+      "Lcom/google/android/material/shape/MaterialShapeDrawable$MaterialShapeDrawableState;");
+    dvm_ref list = state ? ui_obj(vm, state, "fillColor",
+      "Landroid/content/res/ColorStateList;") : 0;
+    if (!list && state)
+      list = ui_obj(vm, state, "tintList", "Landroid/content/res/ColorStateList;");
+    int32_t argb = 0;
+    if (list) {
+      static const int32_t enabled[1] = { 0x0101009e /* state_enabled */ };
+      union dvm_value def = { 0 };
+      (void)(dvm_get_field)(vm, list, "color", "I", &def);
+      argb = color_state_lookup(vm, list, enabled, 1, def.i);
+    }
+    if (argb) {
+      char c[64];
+      ui_color_css(c, sizeof c, argb);
+      ui_printf(css, "background:%s;", c);
+    }
   } else {
     ui_emit_background_resource(vm, css, view);
   }
