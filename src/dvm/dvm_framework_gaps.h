@@ -1451,6 +1451,40 @@ static const struct rt_method rt_gap_animator_inflater[] = {
 
 /* AnimationUtils.loadInterpolator(Context, id): the <...Interpolator> element made into the
  * stock interpolator it names, with the attributes the constructor takes. */
+/* PathInterpolator attributes are read with TypedArray.getFloat(): scalar
+ * resources such as @dimen control points are followed, and a dimension's
+ * stored float is used without density scaling or pixel rounding. */
+static float x_interpolator_scalar(struct dvm *vm, const struct dx *x,
+                                   const struct dx_tag *t, const char *name,
+                                   float fallback)
+{
+  (void)vm;
+  uint8_t type = 0;
+  uint32_t data = 0;
+  if (!dx_attr(x, t, name, &type, &data)) return fallback;
+  int kind = type;
+  int32_t value = (int32_t)data;
+  for (unsigned hop = 0; kind == AX_REFERENCE && value && hop < 32; ++hop) {
+    int32_t resolved = 0;
+    const char *text = NULL;
+    int next = res_value_resolved((uint32_t)value, &resolved, &text);
+    if (!next) break;
+    kind = next;
+    value = resolved;
+  }
+  if (kind == AX_FLOAT) {
+    float f = 0;
+    memcpy(&f, &value, sizeof f);
+    return f;
+  }
+  if (kind == AX_DIMENSION || kind == AX_FRACTION) {
+    static const float radix[] = { 1.0f, 1.0f / 128.0f,
+                                   1.0f / 32768.0f, 1.0f / 8388608.0f };
+    return (float)(value >> 8) * radix[((uint32_t)value >> 4) & 3u];
+  }
+  return (float)value;
+}
+
 static bool x_load_interpolator(struct dvm *vm, dvm_ref self, const union dvm_value *args, int nargs,
                                 union dvm_value *out)
 {
@@ -1503,13 +1537,43 @@ static bool x_load_interpolator(struct dvm *vm, dvm_ref self, const union dvm_va
     uint8_t type;
     uint32_t data;
     if (!strcmp(t.name, "pathInterpolator")) {
-      if (dx_attr(&x, &t, "controlX2", &type, &data)) {
-        union dvm_value a[4] = { { .f = dx_float(&x, &t, "controlX1", 0) }, { .f = dx_float(&x, &t, "controlY1", 0) },
-          { .f = dx_float(&x, &t, "controlX2", 0) }, { .f = dx_float(&x, &t, "controlY2", 0) }
+      uint8_t ptype = 0;
+      uint32_t pdata = 0;
+      const char *path_data = NULL;
+      if (dx_attr(&x, &t, "pathData", &ptype, &pdata)) {
+        if (ptype == AX_STRING && pdata < x.ns) path_data = x.s[pdata];
+        else if (ptype == AX_REFERENCE && pdata) {
+          int32_t resolved = 0;
+          const char *text = NULL;
+          if (res_value_resolved(pdata, &resolved, &text) == 'L') path_data = text;
+        }
+      }
+      if (path_data && *path_data) {
+        dvm_ref path_obj = dx_new(vm, "Landroid/graphics/Path;");
+        if (!path_obj) ok = false;
+        else {
+          dvm_pin(vm, path_obj);
+          luna_path *path = path_of(vm, path_obj);
+          ok = path && luna_path_parse(path, path_data);
+          if (ok) {
+            union dvm_value a = { .l = path_obj };
+            ok = am_vcall(vm, obj, "<init>", "(Landroid/graphics/Path;)V", &a, 1, &ign);
+          }
+          dvm_unpin(vm, path_obj);
+        }
+      } else if (dx_attr(&x, &t, "controlX2", &type, &data)) {
+        union dvm_value a[4] = {
+          { .f = x_interpolator_scalar(vm, &x, &t, "controlX1", 0) },
+          { .f = x_interpolator_scalar(vm, &x, &t, "controlY1", 0) },
+          { .f = x_interpolator_scalar(vm, &x, &t, "controlX2", 0) },
+          { .f = x_interpolator_scalar(vm, &x, &t, "controlY2", 0) }
         };
         ok = am_vcall(vm, obj, "<init>", "(FFFF)V", a, 4, &ign);
       } else {
-        union dvm_value a[2] = { { .f = dx_float(&x, &t, "controlX1", 0) }, { .f = dx_float(&x, &t, "controlY1", 0) } };
+        union dvm_value a[2] = {
+          { .f = x_interpolator_scalar(vm, &x, &t, "controlX1", 0) },
+          { .f = x_interpolator_scalar(vm, &x, &t, "controlY1", 0) }
+        };
         ok = am_vcall(vm, obj, "<init>", "(FF)V", a, 2, &ign);
       }
     } else if (dx_attr(&x, &t, "factor", &type, &data) || dx_attr(&x, &t, "tension", &type, &data) ||
