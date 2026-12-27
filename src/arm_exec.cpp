@@ -24053,6 +24053,14 @@ extern "C" int arm_exec_apk_resource_value(uint32_t id, int32_t *iv,
   return kind;
 }
 
+extern "C" int arm_exec_apk_resource_density(uint32_t id) {
+  struct arsc_entry_view best = {0};
+  size_t base = 0, count = 0;
+  if (!arsc_select_entry(id, &best, &base, &count)) return 0;
+  if (best.density >= 0xfffe) return 0;   /* anydpi / nodpi: no pixel density */
+  return best.density ? (int)best.density : 160;
+}
+
 struct luna_pool_span {
   uint32_t name, first, last;
 };

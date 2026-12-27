@@ -885,8 +885,10 @@ static bool bf_decodeResource(struct dvm *vm, dvm_ref self,
   size_t len = 0;
   uint8_t *data = path ? read_host_file(path, &len) : NULL;
   if (!data) RETL(0);
+  int32_t density = arm_exec_apk_resource_density(ARG(1).i);
+  if (density <= 0) density = resource_density(path);
   dvm_ref r = bitmap_decode(vm, data, len, nargs >= 3 ? ARG(2).l : 0,
-                            resource_density(path));
+                            density);
   free(data);
   if (dvm_exception(vm)) return false;
   RETL(r);
