@@ -65,7 +65,7 @@ protected:
 
     /// A guest state write that a side exit's stub makes (A64ExitStore*).
     struct ExitStore {
-        u32 offset;         // of the destination in A64JitState
+        size_t offset;      // of the destination, relative to r15
         bool dword;         // the destination is 32 bits wide, not 64
         bool zero_extend;   // the source is 32 bits wide, the destination 64
         std::optional<HostLoc> source;  // empty: imm
@@ -82,15 +82,27 @@ protected:
     void EmitStateStore(const Xbyak::Address& addr, const Value& value);
     // A final SetPC that feeds the dispatch's destination directly in rbp.
     const IR::Inst* dispatch_pc = nullptr;
+    // The register a 64-bit constant was just stored from, up to that point.
+    CodePtr constant_store_end = nullptr;
+    HostLoc constant_store_loc{};
+    u64 constant_store_value = 0;
 
     const A64::UserConfig conf;
     A64::Jit* jit_interface;
     std::array<BlockRangeInformation<u64>, DYNARMIC_CODE_CACHE_SEGMENTS> block_ranges;
     dynarmic_code_cache_segment code_segment;
+    /// Where the next cold exit goes: a segment holds the code of its blocks in
+    /// its first half and everything they seldom run in its second, so that the
+    /// instruction cache is not filled with the latter.  Null in a cache too
+    /// small to divide; there the cold part follows its block.
+    CodePtr cold_next = nullptr;
+    void BeginSegment(CodePtr first);
+    static constexpr size_t minimum_split_segment = 8 * 1024 * 1024;
     void RetireCodeRange(CodePtr first, CodePtr end);
 
     /// The table is 4 MB per engine and mostly unused, so an empty entry is all
-    /// zeroes, which costs no memory until it is written.  Zero is also a
+    /// zeroes and the table is mapped, not allocated: calloc writes the zeroes
+    /// itself where a thread's heap has the room already.  Zero is also a
     /// descriptor, but only slot 0 can hold that one: it starts out as `{}`.
     struct alignas(16) FastDispatchEntry {
         u64 location_descriptor = 0xFFFF'FFFF'FFFF'FFFFull;
@@ -98,10 +110,10 @@ protected:
     };
     static_assert(sizeof(FastDispatchEntry) == 0x10);
     static constexpr size_t fast_dispatch_table_size = size_t{1} << 18;
-    struct Free {
-        void operator()(void* ptr) const { std::free(ptr); }
+    struct Unmap {
+        void operator()(void* ptr) const;
     };
-    std::unique_ptr<FastDispatchEntry[], Free> fast_dispatch_table;
+    std::unique_ptr<FastDispatchEntry[], Unmap> fast_dispatch_table;
     void ClearFastDispatchTable();
 
     void (*memory_read_128)();
@@ -128,7 +140,6 @@ protected:
 
     const void* terminal_handler_pop_rsb_hint;
     const void* terminal_handler_fast_dispatch_hint = nullptr;
-    const void* terminal_handler_dispatch_stop;
     const void* terminal_handler_rsb_unlinked;
     void GenTerminalHandlers();
 
@@ -141,6 +152,10 @@ protected:
     void EmitTestBit(EmitContext& ctx, IR::Inst* inst);
     bool IsFusedWithExit(EmitContext& ctx, IR::Inst* inst);
     const IR::Inst* fused_exit_bit = nullptr;
+    // The block's last instruction left the check bit in ZF for the terminal.
+    bool check_bit_in_flags = false;
+    void FoldAddresses(A64EmitContext& ctx);
+    void EmitAdd64(EmitContext& ctx, IR::Inst* inst);
 #define OPCODE(...)
 #define A32OPC(...)
 #define A64OPC(name, type, ...) void EmitA64##name(A64EmitContext& ctx, IR::Inst* inst);
@@ -154,6 +169,7 @@ protected:
 
     // Fastmem information
     std::optional<DoNotFastmemMarker> ShouldFastmem(A64EmitContext& ctx, IR::Inst* inst) const;
+    void EmitFastmemFallback(Xbyak::Label& abort, void (*wrapped_fn)(), Xbyak::Reg64 vaddr, s32 disp, CodePtr location, const DoNotFastmemMarker& marker);
 
     // Memory access helpers
     void EmitCheckMemoryAbort(A64EmitContext& ctx, IR::Inst* inst, Xbyak::Label* end = nullptr);

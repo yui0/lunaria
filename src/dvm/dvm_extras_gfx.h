@@ -763,12 +763,6 @@ static bool x_view_clip_to_outline(struct dvm *vm, dvm_ref view, dvm_ref canvas)
   return good;
 }
 
-/* RenderNode's outline state. */
-static const struct rt_field rt_x_render_node_fields[] = {
-  { "outline", "Landroid/graphics/Outline;" }, { "clipToOutline", "Z" },
-  { "hasOverlappingRendering", "Z" }, { "usesCompositingLayer", "Z" }, F_END
-};
-
 static bool x_rn_set(struct dvm *vm, dvm_ref self, const union dvm_value *args,
                      int nargs, union dvm_value *out)
 {
@@ -1111,10 +1105,6 @@ static const struct rt_method rt_x_region[] = {
  * Tinting is a colour filter the drawable applies when it draws: the tint
  * colour, composited by the tint mode (SRC_IN unless the caller says so). */
 
-static const struct rt_field rt_x_drawable_tint_fields[] = {
-  { "tintList", "Landroid/content/res/ColorStateList;" }, { "tintColor", "I" },
-  { "tintMode", "Landroid/graphics/PorterDuff$Mode;" }, { "tintSet", "Z" }, F_END
-};
 
 static bool x_drawable_apply_tint(struct dvm *vm, dvm_ref self)
 {

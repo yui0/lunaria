@@ -10459,7 +10459,7 @@ static void chd_init_tables(chd_ctx *d)
         d->dct_pair[lg - 3][y][i] = (int32_t)((uint32_t)(uint16_t)chd_dct_m(a * step, y) | (uint32_t)(uint16_t)chd_dct_m((a + 2) * step, y) << 16);
       }
 #ifdef CATS_SSSE3_FN
-  d->ssse3 = __builtin_cpu_supports("ssse3") != 0;
+  d->ssse3 = CATS_SSSE3 != 0;
 #endif
 }
 

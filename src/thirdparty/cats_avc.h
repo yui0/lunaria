@@ -1488,13 +1488,12 @@ CATS_SSSE3_FN static void cats_avc__biweight_s(uint8_t *dst, const uint8_t *a, p
       cats_avc__st(dst + c, _mm_packus_epi16(v, v), w - c);
     }
 }
-#define CATS_AVC_SSSE3 __builtin_cpu_supports("ssse3")
 #endif
 /* The three half-sample planes. avg: a block whose samples are averaged with the plane, or NULL */
 static inline void cats_avc__plane_b(const uint8_t *src, ptrdiff_t ss, int w, int h, const uint8_t *avg, ptrdiff_t as, uint8_t *dst, ptrdiff_t ds)
 {
 #ifdef CATS_SSSE3_FN
-  if (CATS_AVC_SSSE3) { cats_avc__plane_bs(src, ss, w, h, avg, as, dst, ds); return; }
+  if (CATS_SSSE3) { cats_avc__plane_bs(src, ss, w, h, avg, as, dst, ds); return; }
 #endif
   for (; h > 0; h--, src += ss, dst += ds) {
     __m128i v = cats_avc__half(cats_avc__tap6(src));
@@ -1530,7 +1529,7 @@ static inline void cats_avc__plane_j(const uint8_t *src, ptrdiff_t ss, int w, in
   for (int c = 0; c < w; c += 8) {
     __m128i R[21];
 #ifdef CATS_SSSE3_FN
-    if (CATS_AVC_SSSE3) cats_avc__tap6s_col(src - 2 * ss + c, ss, h + 5, R);
+    if (CATS_SSSE3) cats_avc__tap6s_col(src - 2 * ss + c, ss, h + 5, R);
     else
 #endif
     for (int r = 0; r < h + 5; r++) R[r] = cats_avc__tap6(src + (r - 2) * ss + c);
@@ -1705,7 +1704,7 @@ static inline void cats_avc__mc_chroma(const uint8_t *ref, int stride, int W, in
       return;
     }
 #ifdef CATS_SSSE3_FN
-    if (CATS_AVC_SSSE3) { cats_avc__chroma_s(p, stride, fx, fy, w, h, dst, ds); return; }
+    if (CATS_SSSE3) { cats_avc__chroma_s(p, stride, fx, fy, w, h, dst, ds); return; }
 #endif
     {
       const __m128i kx = _mm_set1_epi16((short)fx), ky = _mm_set1_epi16((short)fy), rnd = _mm_set1_epi16(32);
@@ -2279,7 +2278,7 @@ static inline void cats_avc__avg_block(uint8_t *dst, const uint8_t *a, ptrdiff_t
 #ifdef CATS_SSSE3_FN
   {
     const int pos = (w0 > 0 ? w0 : 0) + (w1 > 0 ? w1 : 0), neg = (w0 < 0 ? w0 : 0) + (w1 < 0 ? w1 : 0);
-    if (CATS_AVC_SSSE3 && w >= 4 && w0 >= -128 && w0 <= 127 && w1 >= -128 && w1 <= 127 && pos * 255 + (1 << logwd) <= 32767 && neg * 255 >= -32768) {
+    if (CATS_SSSE3 && w >= 4 && w0 >= -128 && w0 <= 127 && w1 >= -128 && w1 <= 127 && pos * 255 + (1 << logwd) <= 32767 && neg * 255 >= -32768) {
       cats_avc__biweight_s(dst, a, as, b, bs, ds, w, h, logwd, w0, w1, o);
       return;
     }
@@ -2329,7 +2328,7 @@ static inline void cats_avc__mc_chroma2(const cats_avc__pic *ref, int W, int H, 
 {
 #ifdef CATS_SSSE3_FN
   const int xi = x + (mvx >> 3), yi = y + (mvy >> 3), stride = ref->stride[1];
-  if (((mvx | mvy) & 7) && w <= 8 && CATS_AVC_SSSE3) {
+  if (((mvx | mvy) & 7) && w <= 8 && CATS_SSSE3) {
     if (!(xi >= 0 && xi + 9 <= W && yi >= 0 && yi + h + 1 <= H)) {
       uint8_t tmp[9 * 32];
       for (int c = 0; c < 2; c++) {

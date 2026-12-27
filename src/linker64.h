@@ -149,8 +149,6 @@ void ln64_mark_initialized(struct ln64_module *module);
 bool ln64_java_load_begin(struct ln64_module *module, int *cached_version);
 void ln64_java_load_end(struct ln64_module *module, int version);
 
-/* Diagnostics: one line per image with what was found in it. */
-void ln64_dump(void);
 void ln64_diagnose(struct ln64_module *module, const char *name);
 
 #ifdef __cplusplus

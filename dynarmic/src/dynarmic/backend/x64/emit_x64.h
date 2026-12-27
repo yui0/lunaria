@@ -77,6 +77,12 @@ struct EmitContext {
     bool IsNZCVForExit(const IR::Inst* nzcv) const;
     /// MXCSR holds the standard (ASIMD) value instead of the guest's.
     bool standard_fpcr_live = false;
+    /// Additions of a constant that only memory accesses use, as their address:
+    /// each access adds the constant itself, and the value defined for the
+    /// addition is its base.
+    std::vector<const IR::Inst*> folded_addresses;
+    bool IsFoldedAddress(const IR::Inst* inst) const;
+    s32 FoldedDisplacement(const IR::Value& address) const;
     std::vector<std::function<void()>> deferred_emits;
 };
 
@@ -145,7 +151,7 @@ protected:
     void AfterInst(EmitContext& ctx, bool keep_flags);
     void LeaveStandardFPCR(EmitContext& ctx);
     CodePtr RegisterBlock(const IR::LocationDescriptor& location_descriptor, CodePtr entrypoint);
-    void PushRSBHelper(Xbyak::Reg64 loc_desc_reg, Xbyak::Reg64 index_reg, IR::LocationDescriptor target);
+    void PushRSBHelper(Xbyak::Reg64 loc_desc_reg, Xbyak::Reg64 index_reg, IR::LocationDescriptor target, bool target_loaded = false);
 
     void EmitVerboseDebuggingOutput(RegAlloc& reg_alloc);
 

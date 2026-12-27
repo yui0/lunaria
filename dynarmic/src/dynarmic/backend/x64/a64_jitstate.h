@@ -24,6 +24,8 @@ class BlockOfCode;
 struct A64JitState {
     using ProgramCounterType = u64;
 
+    static constexpr size_t BaseBias = 128;
+
     A64JitState() { ResetRSB(); }
 
     std::array<u64, 31> reg{};

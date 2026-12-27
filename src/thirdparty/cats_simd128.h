@@ -16,9 +16,15 @@
 #include <emmintrin.h>
 #define CATS_SIMD128 1
 #if defined(__GNUC__) || defined(__clang__)
-/* functions that need SSSE3; call them only when __builtin_cpu_supports("ssse3") */
+/* functions that need SSSE3; call them only when CATS_SSSE3 */
 #include <tmmintrin.h>
 #define CATS_SSSE3_FN __attribute__((target("ssse3")))
+/* Always true when the target has it (Intel macOS): no run-time check, and no __cpu_model from libgcc / compiler-rt to link. */
+#ifdef __SSSE3__
+#define CATS_SSSE3 1
+#else
+#define CATS_SSSE3 __builtin_cpu_supports("ssse3")
+#endif
 #endif
 #elif (defined(__GNUC__) || defined(__clang__)) && defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
 #define CATS_SIMD128 1

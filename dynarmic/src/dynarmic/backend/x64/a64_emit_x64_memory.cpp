@@ -526,7 +526,7 @@ void A64EmitX64::EmitA64ExitIfCondNZCV(A64EmitContext& ctx, IR::Inst* inst) {
         nzcv_in_reg = nzcv.getIdx();
         const auto stub = std::make_shared<Xbyak::Label>(EmitCond(cond, true));
         EmitSideExitStub(ctx, stub, target, cycles);
-        exit_stores->push_back({static_cast<u32>(offsetof(A64JitState, cpsr_nzcv)), true, false, HostLocRegIdx(nzcv.getIdx()), 0});
+        exit_stores->push_back({JIT_STATE_OFFSET(A64JitState, cpsr_nzcv), true, false, HostLocRegIdx(nzcv.getIdx()), 0});
         return;
     }
 
@@ -547,7 +547,7 @@ void A64EmitX64::EmitA64ExitIfCondNZCV(A64EmitContext& ctx, IR::Inst* inst) {
         if (borrow) code.cmc();
         code.lahf();
         code.seto(al);
-        code.mov(dword[r15 + offsetof(A64JitState, cpsr_nzcv)], eax);
+        code.mov(dword[r15 + JIT_STATE_OFFSET(A64JitState, cpsr_nzcv)], eax);
     });
 }
 
@@ -589,7 +589,7 @@ void A64EmitX64::EmitSideExitStub(A64EmitContext& ctx, SharedLabel stub, IR::Loc
 /* Nothing is emitted between the exit's jump and its A64ExitStore*, so where
  * the values are now is where they are when the jump is taken. */
 void A64EmitX64::AddExitStore(A64EmitContext& ctx, Argument& arg, size_t offset, bool dword, bool zero_extend) {
-    ExitStore store{static_cast<u32>(offset), dword, zero_extend, std::nullopt, 0};
+    ExitStore store{offset, dword, zero_extend, std::nullopt, 0};
     if (arg.IsImmediate()) {
         store.imm = arg.GetImmediateU64();
     } else {
@@ -651,27 +651,27 @@ void A64EmitX64::EmitA64ExitStoreW(A64EmitContext& ctx, IR::Inst* inst) {
     // A narrow value in a GPR is stored whole when its upper half is known zero.
     const bool zero_extended = args[1].IsImmediate()
                             || (args[1].IsInGpr() && IsZeroExtendedBelow(inst->GetArg(1), 32));
-    AddExitStore(ctx, args[1], offsetof(A64JitState, reg) + sizeof(u64) * reg, false, !zero_extended);
+    AddExitStore(ctx, args[1], JIT_STATE_OFFSET(A64JitState, reg) + sizeof(u64) * reg, false, !zero_extended);
 }
 
 void A64EmitX64::EmitA64ExitStoreX(A64EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     const size_t reg = static_cast<size_t>(inst->GetArg(0).GetA64RegRef());
-    AddExitStore(ctx, args[1], offsetof(A64JitState, reg) + sizeof(u64) * reg, false, false);
+    AddExitStore(ctx, args[1], JIT_STATE_OFFSET(A64JitState, reg) + sizeof(u64) * reg, false, false);
 }
 
 void A64EmitX64::EmitA64ExitStoreSP(A64EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
-    AddExitStore(ctx, args[0], offsetof(A64JitState, sp), false, false);
+    AddExitStore(ctx, args[0], JIT_STATE_OFFSET(A64JitState, sp), false, false);
 }
 
 void A64EmitX64::EmitA64ExitStoreNZCV(A64EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
-    AddExitStore(ctx, args[0], offsetof(A64JitState, cpsr_nzcv), true, false);
+    AddExitStore(ctx, args[0], JIT_STATE_OFFSET(A64JitState, cpsr_nzcv), true, false);
 }
 
 void A64EmitX64::EmitA64ClearExclusive(A64EmitContext&, IR::Inst*) {
-    code.mov(code.byte[r15 + offsetof(A64JitState, exclusive_state)], u8(0));
+    code.mov(code.byte[r15 + JIT_STATE_OFFSET(A64JitState, exclusive_state)], u8(0));
 }
 
 void A64EmitX64::EmitA64ExclusiveReadMemory8(A64EmitContext& ctx, IR::Inst* inst) {
@@ -763,14 +763,14 @@ void A64EmitX64::EmitCheckMemoryAbort(A64EmitContext&, IR::Inst* inst, Xbyak::La
 
     const A64::LocationDescriptor current_location{IR::LocationDescriptor{inst->GetArg(0).GetU64()}};
 
-    code.test(dword[r15 + offsetof(A64JitState, halt_reason)], static_cast<u32>(HaltReason::MemoryAbort));
+    code.test(dword[r15 + JIT_STATE_OFFSET(A64JitState, halt_reason)], static_cast<u32>(HaltReason::MemoryAbort));
     if (end) {
         code.jz(*end, code.T_NEAR);
     } else {
         code.jz(skip, code.T_NEAR);
     }
     code.mov(rax, current_location.PC());
-    code.mov(qword[r15 + offsetof(A64JitState, pc)], rax);
+    code.mov(qword[r15 + JIT_STATE_OFFSET(A64JitState, pc)], rax);
     code.ForceReturnFromRunCode();
     code.L(skip);
 }

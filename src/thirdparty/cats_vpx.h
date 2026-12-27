@@ -11433,7 +11433,7 @@ static inline cats_vp9d *cats_vp9d_create(void)
     }
   cats_vp9d_scan_init(d);
 #ifdef CATS_SSSE3_FN
-  d->ssse3 = __builtin_cpu_supports("ssse3") != 0;
+  d->ssse3 = CATS_SSSE3 != 0;
 #endif
   return d;
 }

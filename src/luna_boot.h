@@ -16,7 +16,7 @@
 #include <stdint.h>
 #include <string.h>
 #if defined(__x86_64__) && defined(__GNUC__)
-#include <tmmintrin.h>
+#include "thirdparty/cats_simd128.h"
 #endif
 #ifdef __cplusplus
 extern "C" {
@@ -278,7 +278,7 @@ static inline void luna_swap_rb_groups(uint8_t *dst, const uint8_t *src, size_t 
 static inline void luna_swap_rb(uint8_t *dst, const uint8_t *src, size_t count)
 {
 #if defined(__x86_64__) && defined(__GNUC__)
-    if (count >= 4 && __builtin_cpu_supports("ssse3")) {
+    if (count >= 4 && CATS_SSSE3) {
         luna_swap_rb_groups(dst, src, count);
         return;
     }
@@ -726,7 +726,7 @@ static inline void snapshot_rgb_row(uint8_t *dst, const uint8_t *src, size_t wid
   src += 4;
   --width;
 #if defined(__x86_64__) && defined(__GNUC__)
-  if (width >= 6 && __builtin_cpu_supports("ssse3")) {
+  if (width >= 6 && CATS_SSSE3) {
     size_t groups = (width - 2) / 4;
     snapshot_rgb_groups(dst, src, groups);
     dst += groups * 12;

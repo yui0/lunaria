@@ -149,7 +149,6 @@ void ns_dict_set(ios_va dict, ios_va key, ios_va value);
 ios_va ns_dict_get(ios_va dict, ios_va key);
 ios_va ns_number_double(double value);   /* autoreleased NSNumber */
 ios_va ns_number_int(int64_t value);     /* autoreleased NSNumber */
-int ns_is_string(ios_va object);
 ios_va ns_data(const void *bytes, uint32_t length);   /* autoreleased NSData */
 ios_va ns_data_read(FILE *file, uint64_t length);  /* UINT64_MAX reads to EOF */
 const uint8_t *ns_data_bytes(ios_va data, uint32_t *length);

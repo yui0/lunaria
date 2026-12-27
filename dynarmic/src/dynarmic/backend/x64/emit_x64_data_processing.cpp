@@ -1295,7 +1295,9 @@ void EmitX64::EmitAnd64(EmitContext& ctx, IR::Inst* inst) {
 
     const Xbyak::Reg64 result = ctx.reg_alloc.UseScratchGpr(args[0]);
 
-    if (args[1].FitsInImmediateS32()) {
+    if (args[1].IsImmediate() && args[1].GetImmediateU64() == 0xFFFF'FFFF) {
+        code.mov(result.cvt32(), result.cvt32());
+    } else if (args[1].FitsInImmediateS32()) {
         const u32 op_arg = u32(args[1].GetImmediateS32());
 
         code.and_(result, op_arg);
@@ -1533,6 +1535,14 @@ bool IsZeroExtendedBelow(const IR::Value& value, size_t bits) {
     case IR::Opcode::A32ReadMemory32:
     case IR::Opcode::A64ReadMemory32:
     case IR::Opcode::A64ExclusiveReadMemory32:
+    // Their emitters end in an instruction with a 32-bit destination.
+    case IR::Opcode::A64GetW:
+    case IR::Opcode::LeastSignificantWord:
+    case IR::Opcode::Add32:
+    case IR::Opcode::Sub32:
+    case IR::Opcode::And32:
+    case IR::Opcode::Eor32:
+    case IR::Opcode::Or32:
         return bits >= 32;
     default:
         return false;

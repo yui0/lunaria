@@ -346,7 +346,6 @@ static const struct rt_method rt_x_window_more[] = {
 };
 
 /* MessageDigest(String algorithm): a provider's own digest keeps the name it was given. */
-static const struct rt_field rt_unused_fields[] = { F_END };
 static bool x_md_init(struct dvm *vm, dvm_ref self, const union dvm_value *args,
                       int nargs, union dvm_value *out)
 {
@@ -436,10 +435,6 @@ static const struct rt_method rt_x_asset_manager_more[] = {
  * instance of it.  Play services and the Play Store carry their own TLS
  * (Conscrypt) and reach it only this way.  A context made without a provider
  * keeps the built-in engine. */
-static const struct rt_field rt_ssl_context_spi_fields[] = {
-  { "spi", "Ljavax/net/ssl/SSLContextSpi;" }, { "provider", "Ljava/security/Provider;" },
-  { "protocol", "Ljava/lang/String;" }, F_END,
-};
 static dvm_ref ssl_spi_of(struct dvm *vm, dvm_ref context)
 {
   union dvm_value v = { 0 };

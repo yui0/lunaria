@@ -43080,7 +43080,6 @@ static bool sfxt_getTransformMatrix(struct dvm *vm, dvm_ref self,
     0, 1, 0, 1,
   };
   memcpy(m, flip_t, sizeof flip_t);
-  if (getenv("LUNARIA_DBG_VID")) fprintf(stderr,"[viddbg] getTransformMatrix len=%d arr=%p m5=%g m13=%g\n",(int)dvm_array_length(vm, ARG(0).l),(void*)m,m[5],m[13]);
   RETV();
 }
 
@@ -76928,11 +76927,11 @@ void dvm__ui_tick(struct dvm *vm)
     ui_layout_changed();
     activity_display_changed(vm, old_w, old_h, w, h);
   }
-  static bool prof_started;
-  if (!prof_started && getenv("LUNARIA_PROF_JAVA")) {
+  static bool prof_checked;
+  if (!prof_checked) {
+    prof_checked = true;
     pthread_t t;
-    prof_started = pthread_create(&t, NULL, prof_thread, vm) == 0;
-    if (prof_started) pthread_detach(t);
+    if (getenv("LUNARIA_PROF_JAVA") && pthread_create(&t, NULL, prof_thread, vm) == 0) pthread_detach(t);
   }
   static int stage_trace = -1;
   static uint64_t stage_ns[6], stage_turns;

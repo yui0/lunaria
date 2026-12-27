@@ -6,6 +6,7 @@
 #include <mcl/bit_cast.hpp>
 #include <xbyak/xbyak.h>
 
+#include "dynarmic/backend/x64/jitstate_info.h"
 #include "dynarmic/backend/x64/a32_emit_x64.h"
 #include "dynarmic/backend/x64/a64_emit_x64.h"
 #include "dynarmic/backend/x64/exclusive_monitor_friend.h"
@@ -386,7 +387,7 @@ void EmitExclusiveRecordGeneration(BlockOfCode& code, const UserConfig& conf, Xb
         return;
     }
     code.mov(tmp, dword[pointer + offsetof(ExclusiveStripe, gen)]);
-    code.mov(dword[r15 + offsetof(JitState, exclusive_gen)], tmp);
+    code.mov(dword[r15 + JIT_STATE_OFFSET(JitState, exclusive_gen)], tmp);
 }
 
 template<typename UserConfig>

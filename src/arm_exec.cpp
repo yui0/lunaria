@@ -19727,98 +19727,6 @@ static bool gl_buffer_map_state(GLenum target, GLenum pname, int64_t *v) {
   }
 }
 
-VM_VAR(318, g_dbg_vid_started, (), bool);
-static void dbg_vid_uniforms(void) {
-  static std::set<GLint> seen;
-  GLint prog=0; pfn_glGetIntegerv(0x8B8D,&prog);
-  static int pr; if (!prog || pr>=8) return;
-  typedef void (*PFa)(GLuint,GLuint,GLsizei,GLsizei*,GLint*,GLenum*,char*); typedef GLint (*PFl)(GLuint,const char*); typedef void (*PFf)(GLuint,GLint,GLfloat*); typedef void (*PFi)(GLuint,GLenum,GLint*);
-  auto act=(PFa)eglGetProcAddress("glGetActiveUniform"); auto loc=(PFl)eglGetProcAddress("glGetUniformLocation"); auto gf=(PFf)eglGetProcAddress("glGetUniformfv"); auto pi=(PFi)eglGetProcAddress("glGetProgramiv");
-  GLint n=0; pi(prog,0x8B86,&n); if (loc(prog,"_MainTex_ST")<0) return; ++pr; fprintf(stderr,"[viddbg] prog %d (has _MainTex_ST) draw after video start, %d uniforms\n",prog,n);
-  for (GLint i=0;i<n;i++){ char nm[96]; GLsizei l=0; GLint sz=0; GLenum ty=0; act(prog,i,sizeof nm,&l,&sz,&ty,nm); if (ty==0x8B52||ty==0x8B51) { GLint lc=loc(prog,nm); GLfloat v[4]={0,0,0,0}; if (lc>=0) gf(prog,lc,v); fprintf(stderr,"[viddbg]   %s = %g %g %g %g\n",nm,v[0],v[1],v[2],v[3]); } else if (ty==0x8B5E||ty==0x8D66) fprintf(stderr,"[viddbg]   sampler %s\n",nm); }
-}
-static void dbg_vid_dump_after(const char *kind) {
-  static uint64_t target; if (!target) target = g_guest_egl_swap_count + 200;
-  if (g_guest_egl_swap_count != target) return;
-  static int seq;
-  GLint prog=0, vp[4]; pfn_glGetIntegerv(0x8B8D,&prog); pfn_glGetIntegerv(0x0BA2,vp);
-  int w=vp[2], h=vp[3]; if (w<=0||h<=0||w>4096||h>4096) return;
-  pfn_glFinish();
-  std::vector<uint8_t> px((size_t)w*h*4);
-  typedef void (*PFr)(GLint,GLint,GLsizei,GLsizei,GLenum,GLenum,void*);
-  ((PFr)eglGetProcAddress("glReadPixels"))(vp[0],vp[1],w,h,0x1908,0x1401,px.data());
-  char n[96]; snprintf(n,sizeof n,"/tmp/vidseq%02d_p%d.ppm",seq++,prog);
-  if (FILE*fp=fopen(n,"wb")) { fprintf(fp,"P6 %d %d 255\n",w,h); for(int i=0;i<w*h;i++) fwrite(&px[(size_t)i*4],1,3,fp); fclose(fp); }
-  fprintf(stderr,"[viddbg] dumped %s (%s %dx%d)\n",n,kind,w,h);
-  if (prog==13) { GLint t=0; pfn_glGetIntegerv(0x8069,&t); auto itz=g_gl_tex_size.find((GLuint)t); if (t && itz!=g_gl_tex_size.end()) { int tw=itz->second.first, th=itz->second.second; GLint oldfb=0; pfn_glGetIntegerv(0x8CA6,&oldfb); typedef void (*PFg)(GLsizei,GLuint*); typedef void (*PFb)(GLenum,GLuint); typedef void (*PFt)(GLenum,GLenum,GLenum,GLuint,GLint);
-      GLuint f=0; ((PFg)eglGetProcAddress("glGenFramebuffers"))(1,&f); ((PFb)eglGetProcAddress("glBindFramebuffer"))(0x8D40,f); ((PFt)eglGetProcAddress("glFramebufferTexture2D"))(0x8D40,0x8CE0,0x0DE1,(GLuint)t,0);
-      std::vector<uint8_t> q((size_t)tw*th*4); ((PFr)eglGetProcAddress("glReadPixels"))(0,0,tw,th,0x1908,0x1401,q.data()); ((PFb)eglGetProcAddress("glBindFramebuffer"))(0x8D40,(GLuint)oldfb);
-      if (FILE*fp=fopen("/tmp/vidsrc_p13.ppm","wb")) { fprintf(fp,"P6 %d %d 255\n",tw,th); for(int i=0;i<tw*th;i++) fwrite(&q[(size_t)i*4],1,3,fp); fclose(fp);} fprintf(stderr,"[viddbg] source tex %d (%dx%d) dumped\n",t,tw,th); } }
-}
-static void dbg_vid_frame(const char *kind, long count) {
-  static uint64_t first_swap; if (!first_swap) first_swap = g_guest_egl_swap_count + 200;
-  if (g_guest_egl_swap_count != first_swap) return;
-  GLint prog=0, fb=0, vp[4]; pfn_glGetIntegerv(0x8B8D,&prog); pfn_glGetIntegerv(0x8CA6,&fb); pfn_glGetIntegerv(0x0BA2,vp);
-  GLint t0=0; pfn_glGetIntegerv(0x8069,&t0);
-  fprintf(stderr,"[viddbg] FRAME %lu %s n=%ld prog=%d fb=%d vp=%dx%d tex2d=%d\n",(unsigned long)g_guest_egl_swap_count,kind,count,prog,fb,vp[2],vp[3],t0);
-}
-static void dbg_vid_p13(const char *kind, long count) {
-  static int n;
-  if (n >= 6) return;
-  GLint prog=0, fb=0, vp[4]; pfn_glGetIntegerv(0x8B8D,&prog); pfn_glGetIntegerv(0x8CA6,&fb); pfn_glGetIntegerv(0x0BA2,vp);
-  if (prog != 13) return;
-  ++n;
-  GLint sc[4]; pfn_glGetIntegerv(0x0C10,sc); typedef GLboolean (*PFe)(GLenum); auto ie=(PFe)eglGetProcAddress("glIsEnabled");
-  fprintf(stderr,"[viddbg] P13 %s count=%ld fb=%d vp=%d,%d,%d,%d scissor_en=%d box=%d,%d,%d,%d blend=%d depth=%d\n",kind,count,fb,vp[0],vp[1],vp[2],vp[3],(int)ie(0x0C11),sc[0],sc[1],sc[2],sc[3],(int)ie(0x0BE2),(int)ie(0x0B71));
-  { typedef GLint (*PFl)(GLuint,const char*); typedef void (*PFf)(GLuint,GLint,GLfloat*); auto loc=(PFl)eglGetProcAddress("glGetUniformLocation"); auto gf=(PFf)eglGetProcAddress("glGetUniformfv");
-    for (const char *base : {"hlslcc_mtx4x4unity_ObjectToWorld","hlslcc_mtx4x4unity_MatrixVP"}) for (int r=0;r<4;r++){ char nm[96]; snprintf(nm,sizeof nm,"%s[%d]",base,r); GLint l=loc(prog,nm); GLfloat v[4]={0,0,0,0}; if(l>=0) gf(prog,l,v); fprintf(stderr,"[viddbg]   %s = %g %g %g %g\n",nm,v[0],v[1],v[2],v[3]); } }
-  { GLint smp=0, tex=0; pfn_glGetIntegerv(0x8919,&smp); pfn_glGetIntegerv(0x8069,&tex); typedef void (*PFs)(GLuint,GLenum,GLint*); typedef void (*PFsf)(GLuint,GLenum,GLfloat*); typedef void (*PFt)(GLenum,GLenum,GLint*); typedef void (*PFtf)(GLenum,GLenum,GLfloat*);
-    auto gs=(PFs)eglGetProcAddress("glGetSamplerParameteriv"); auto gsf=(PFsf)eglGetProcAddress("glGetSamplerParameterfv"); auto gt=(PFt)eglGetProcAddress("glGetTexParameteriv"); auto gtf=(PFtf)eglGetProcAddress("glGetTexParameterfv");
-    GLint smin=0,smag=0,sw=0,swt=0; GLfloat slodmin=0,slodmax=0;
-    if (smp) { gs((GLuint)smp,0x2801,&smin); gs((GLuint)smp,0x2800,&smag); gs((GLuint)smp,0x2802,&sw); gs((GLuint)smp,0x2803,&swt); gsf((GLuint)smp,0x813A,&slodmin); gsf((GLuint)smp,0x813B,&slodmax); }
-    GLint tmin=0,tmag=0,tbase=0,tmax=0; GLfloat tlmin=0,tlmax=0; gt(0x0DE1,0x2801,&tmin); gt(0x0DE1,0x2800,&tmag); gt(0x0DE1,0x813C,&tbase); gt(0x0DE1,0x813D,&tmax); gtf(0x0DE1,0x813A,&tlmin); gtf(0x0DE1,0x813B,&tlmax);
-    fprintf(stderr,"[viddbg]   unit0 sampler=%d (min=0x%x mag=0x%x wrap=0x%x/0x%x lod=%g..%g) tex=%d (min=0x%x mag=0x%x base=%d max=%d lod=%g..%g)\n",smp,smin,smag,sw,swt,slodmin,slodmax,tex,tmin,tmag,tbase,tmax,tlmin,tlmax); }
-  for (GLenum at : {0x8D00u,0x8D20u,0x821Au}) { GLint ty=0,nm=0; pfn_glGetFramebufferAttachmentParameteriv(0x8D40,at,0x8CD0,&ty); pfn_glGetFramebufferAttachmentParameteriv(0x8D40,at,0x8CD1,&nm); fprintf(stderr,"[viddbg]   attachment 0x%x type=0x%x name=%d\n",at,ty,nm);
-    if (ty==0x8D41 && nm) { typedef void (*PFb)(GLenum,GLuint); typedef void (*PFq)(GLenum,GLenum,GLint*); GLint ob=0; pfn_glGetIntegerv(0x8CA7,&ob); ((PFb)eglGetProcAddress("glBindRenderbuffer"))(0x8D41,(GLuint)nm); GLint rw=0,rh=0; auto q=(PFq)eglGetProcAddress("glGetRenderbufferParameteriv"); q(0x8D41,0x8D42,&rw); q(0x8D41,0x8D43,&rh); ((PFb)eglGetProcAddress("glBindRenderbuffer"))(0x8D41,(GLuint)ob); fprintf(stderr,"[viddbg]     renderbuffer %d storage %dx%d\n",nm,rw,rh); } }
-  { GLint ct=0; pfn_glGetFramebufferAttachmentParameteriv(0x8D40,0x8CE0,0x8CD1,&ct); GLint prevb=0; pfn_glGetIntegerv(0x8069,&prevb); typedef void (*PFq)(GLenum,GLint,GLenum,GLint*); auto q=(PFq)eglGetProcAddress("glGetTexLevelParameteriv"); GLint tw=0,th=0,tf=0; pfn_glBindTexture(0x0DE1,(GLuint)ct); q(0x0DE1,0,0x1000,&tw); q(0x0DE1,0,0x1001,&th); q(0x0DE1,0,0x1003,&tf); pfn_glBindTexture(0x0DE1,(GLuint)prevb); fprintf(stderr,"[viddbg]   fb color attachment tex=%d host storage %dx%d ifmt=0x%x\n",ct,tw,th,tf); }
-  const luna_gl_textures *textures = &g_gl_bindings.textures;
-  for (size_t i = 0; i < textures->count; ++i) {
-    const luna_gl_binding *b = &textures->items[i];
-    if (!b->texture) continue;
-    auto sz = g_gl_tex_size.find(b->texture);
-    fprintf(stderr, "[viddbg]   unit 0x%x target 0x%x tex %u size %dx%d\n", b->unit, b->target,
-            b->texture, sz != g_gl_tex_size.end() ? sz->second.first : -1,
-            sz != g_gl_tex_size.end() ? sz->second.second : -1);
-  }
-}
-static void dbg_vid_draw(const char *kind, long count) {
-  static int n;
-  if (n >= 12 || !pfn_glGetVertexAttribiv) return;
-  bool hit = false; GLuint unit_hit = 0;
-  const luna_gl_textures *textures = &g_gl_bindings.textures;
-  for (size_t i = 0; i < textures->count; ++i)
-    if (textures->items[i].texture == 74u) { hit = true; unit_hit = textures->items[i].unit; }
-  if (!hit) return;
-  ++n;
-  GLint prog = 0, fb = 0, vp[4] = {0,0,0,0}, abuf = 0;
-  pfn_glGetIntegerv(0x8B8D, &prog); pfn_glGetIntegerv(0x8CA6, &fb); pfn_glGetIntegerv(0x0BA2, vp); pfn_glGetIntegerv(0x8894,&abuf);
-  fprintf(stderr, "[viddbg] %s count=%ld prog=%d fb=%d vp=%d,%d,%d,%d unit=%u arraybuf=%d\n", kind, count, prog, fb, vp[0],vp[1],vp[2],vp[3], unit_hit, abuf);
-  for (GLuint a = 0; a < 6; ++a) {
-    GLint en=0,sz=0,ty=0,nm=0,st=0,bf=0,dv=0;
-    pfn_glGetVertexAttribiv(a,0x8622,&en); pfn_glGetVertexAttribiv(a,0x8623,&sz); pfn_glGetVertexAttribiv(a,0x8624,&st);
-    pfn_glGetVertexAttribiv(a,0x8625,&ty); pfn_glGetVertexAttribiv(a,0x886A,&nm); pfn_glGetVertexAttribiv(a,0x889F,&bf);
-    pfn_glGetVertexAttribiv(a,0x88FE,&dv);
-    if (en) { fprintf(stderr, "[viddbg]   attr%u size=%d type=0x%x norm=%d stride=%d buf=%d divisor=%d\n", a, sz, ty, nm, st, bf, dv);
-      typedef void (*PFp)(GLuint,GLenum,void**); typedef void* (*PFm)(GLenum,GLintptr,GLsizeiptr,GLbitfield); typedef GLboolean (*PFu)(GLenum);
-      auto gp=(PFp)eglGetProcAddress("glGetVertexAttribPointerv"); auto mp=(PFm)eglGetProcAddress("glMapBufferRange"); auto um=(PFu)eglGetProcAddress("glUnmapBuffer");
-      void *off=nullptr; gp(a,0x8645,&off);
-      if (bf && sz>0 && mp) { GLint old=0; pfn_glGetIntegerv(0x8894,&old); typedef void (*PFb)(GLenum,GLuint); auto bb=(PFb)eglGetProcAddress("glBindBuffer"); bb(0x8892,(GLuint)bf); GLint bsz=0; typedef void (*PFg)(GLenum,GLenum,GLint*); ((PFg)eglGetProcAddress("glGetBufferParameteriv"))(0x8892,0x8764,&bsz);
-        size_t o=(size_t)(uintptr_t)off; size_t stv= st? (size_t)st : (size_t)sz*4;
-        if (o+3*stv+sz*4 <= (size_t)bsz) { const uint8_t *base=(const uint8_t*)mp(0x8892,0,bsz,1); if (base) { for (int v=0; v<4; v++) { const float *f=(const float*)(base+o+v*stv); fprintf(stderr,"[viddbg]     v%d: %g %g %g %g\n",v,f[0],sz>1?f[1]:0.f,sz>2?f[2]:0.f,sz>3?f[3]:0.f); } um(0x8892); } }
-        bb(0x8892,(GLuint)old); } }
-  }
-}
-
 /* A valid write-only mapping that is not persistent never needs the driver's
  * pointer: what the guest writes reaches the buffer at the flush or the unmap.
  * The driver's map waits for its command thread to drain (tens of microseconds,
@@ -19875,6 +19783,19 @@ static bool gl_unmap_take(uint32_t buf, GlUnmap *u) {
   g_gl_mapped.erase(it);
   return true;
 }
+/* glFlushMappedBufferRange on such a mapping: the GL error it raises, or 0 and
+ * the bytes to upload.  False: the buffer has no such mapping.  Lock held. */
+struct GlFlush { uint32_t error, gva; GLintptr at; };
+static bool gl_flush_take(uint32_t buf, uint64_t off, uint64_t len, GlFlush *f) {
+  const auto it = g_gl_mapped.find(buf);
+  if (it == g_gl_mapped.end() || it->second.host) return false;
+  const GlMappedBuf &m = it->second;
+  const bool in_range = off <= m.len && len <= m.len - off;
+  *f = {!(m.access & 0x0010u) ? 0x0502u /* INVALID_OPERATION: not FLUSH_EXPLICIT */
+        : !in_range ? 0x0501u /* INVALID_VALUE */ : 0u,
+        (uint32_t)(m.gva + off), (GLintptr)m.offset + (GLintptr)off};
+  return true;
+}
 static inline void gl_buffer_orphan(GLenum target, const GlOrphan &o) {
   if (o.size && pfn_glBufferData)
     pfn_glBufferData(target, (GLsizeiptr)o.size, nullptr, (GLenum)o.usage);
@@ -19891,12 +19812,6 @@ static void gl_unmap_commit(ArmExecCtx &ctx, GLenum target, const GlUnmap &u) {
 static bool gl_before_draw(bool indexed, GLsizei count)
 {
   const char *name = indexed ? "DrawElements" : "DrawArrays";
-  if (g_dbg_vid_started) {
-    dbg_vid_draw(name, count);
-    dbg_vid_p13(name, count);
-    dbg_vid_frame(indexed ? "DE" : "DA", count);
-    dbg_vid_uniforms();
-  }
   gldraw_trace_texture(name);
   const bool trace = gldraw_traced();
   /* Only diagnostics may consume the guest's pending errors. */
@@ -22609,6 +22524,11 @@ static uint32_t egl_host_create_window_surface(uint32_t config_handle,
     pb_attribs.push_back(EGL_NONE);
     g_egl_surf = eglCreatePbufferSurface(g_egl_dpy, cfg,
                                          pb_attribs.data());
+    if (g_egl_surf == EGL_NO_SURFACE && pb_attribs.size() > 5) {
+      /* Mesa without a window system has no sRGB pbuffers (EGL_BAD_MATCH). */
+      pb_attribs[4] = EGL_NONE;
+      g_egl_surf = eglCreatePbufferSurface(g_egl_dpy, cfg, pb_attribs.data());
+    }
   }
   fprintf(stderr, "[arm_exec] eglCreateWindowSurface -> %p "
                   "(glfw=%d, backing=%s)\n", g_egl_surf, g_glfw != nullptr,
@@ -22915,8 +22835,6 @@ extern "C" void arm_exec_upload_texture_rgba(int tex, const uint8_t *rgba,
     int w, int h)
 {
   if (tex <= 0 || !rgba || w <= 0 || h <= 0) return;
-  g_dbg_vid_started = w == 1560 && LUNARIA_ENV("LUNARIA_DBG_VID");
-  { static int dbg=0; if (g_dbg_vid_started && dbg<2 && ++dbg) { char n[64]; snprintf(n,sizeof n,"/tmp/vid%d.ppm",dbg); FILE*f=fopen(n,"wb"); if(f){fprintf(f,"P6 %d %d 255\n",w,h); for(int i=0;i<w*h;i++) fwrite(rgba+i*4,1,3,f); fclose(f);} fprintf(stderr,"[viddbg] tex=%d %dx%d\n",tex,w,h);} }
   if (!pfn_glBindTexture || !pfn_glTexImage2D) return;
   if (g_egl_dpy == EGL_NO_DISPLAY || g_egl_ctx == EGL_NO_CONTEXT) return;
   egl_ensure_window_surface_current();
@@ -22974,15 +22892,6 @@ extern "C" void arm_exec_upload_texture_rgba(int tex, const uint8_t *rgba,
     if (external == g_gl_external_backing.end()) {
       g_gl_tex_size[(GLuint)tex] = { (GLsizei)w, (GLsizei)h };
       g_gl_media_owned_tex.insert((GLuint)tex);
-    }
-  }
-  if (LUNARIA_ENV("LUNARIA_DBG_VID") && w == 1560) {
-    static int rb; if (rb++ == 5) {
-      typedef void (*PFg)(GLsizei, GLuint*); typedef void (*PFb)(GLenum, GLuint); typedef void (*PFt)(GLenum, GLenum, GLenum, GLuint, GLint); typedef void (*PFr)(GLint,GLint,GLsizei,GLsizei,GLenum,GLenum,void*);
-      auto gen=(PFg)eglGetProcAddress("glGenFramebuffers"); auto bind=(PFb)eglGetProcAddress("glBindFramebuffer"); auto att=(PFt)eglGetProcAddress("glFramebufferTexture2D"); auto rd=(PFr)eglGetProcAddress("glReadPixels");
-      GLint oldfb=0; pfn_glGetIntegerv(0x8CA6,&oldfb); GLuint f=0; gen(1,&f); bind(0x8D40,f); att(0x8D40,0x8CE0,target,host_tex,0);
-      std::vector<uint8_t> px((size_t)w*h*4); rd(0,0,w,h,0x1908,0x1401,px.data()); bind(0x8D40,(GLuint)oldfb);
-      FILE*fp=fopen("/tmp/vidtex.ppm","wb"); if(fp){fprintf(fp,"P6 %d %d 255\n",w,h); for(int i=0;i<w*h;i++) fwrite(&px[i*4],1,3,fp); fclose(fp);} fprintf(stderr,"[viddbg] readback host_tex=%u ext=%d\n",host_tex,(int)(external!=g_gl_external_backing.end()));
     }
   }
   pfn_glBindTexture(target, (GLuint)prev);
@@ -28451,9 +28360,10 @@ extern "C" char **arm_exec_asset_list(const char *name, size_t *count) {
   return names;
 }
 
-/* The installed copy of an entry of the package's own APK, mapped, so that the
- * processes of a package share it.  NULL unless it is, byte for byte, that
- * entry: installing splits can leave another file under the same name. */
+/* The installed copy of a compressed entry of the package's own APK, mapped, so
+ * that it is not inflated again and the processes of a package share it.  NULL
+ * unless it is, byte for byte, that entry: installing splits can leave another
+ * file under the same name.  A stored entry is mapped from the APK itself. */
 static const uint8_t *apk_map_unpacked(const char *archive, const char *name, size_t *len) {
   const char *apk = LUNARIA_ENV("ANDROID_APK_FILE");
   const char *code = LUNARIA_ENV("ANDROID_PACKAGE_CODE_PATH");
@@ -28461,7 +28371,7 @@ static const uint8_t *apk_map_unpacked(const char *archive, const char *name, si
   using namespace asset_bridge;
   if (!apk_open()) return nullptr;
   const auto it = g_dir.find(name);
-  if (it == g_dir.end() || !it->second.uncomp) return nullptr;
+  if (it == g_dir.end() || !it->second.uncomp || !it->second.method) return nullptr;
   const ZipEntry &e = it->second;
   FILE *f = luna_file_fopen((std::string(code) + "/" + name).c_str(), "rb");
   if (!f) return nullptr;
@@ -28482,12 +28392,12 @@ extern "C" bool arm_exec_zip_view(const char *archive, const char *name, bool in
   memset(view, 0, sizeof *view);
   char mapped[PATH_MAX];
   const char *host = installed && archive && name ? map_guest_path(archive, mapped, sizeof mapped) : nullptr;
-  if (host && luna_archive_view(view, host, name)) return true;
   if (host && (view->data = apk_map_unpacked(archive, name, &view->size)) != nullptr) {
     view->base = (void *)view->data;
     view->mapped = view->size;
     return true;
   }
+  if (host && luna_archive_view(view, host, name)) return true;
   view->base = arm_exec_zip_read(archive, name, &view->size);
   view->data = (const uint8_t *)view->base;
   return view->data != nullptr;
@@ -34214,7 +34124,7 @@ static void svc_info_build(void)
          SVC_GL_Uniform4fv, SVC_GL_Uniform4iv, SVC_GL_UniformMatrix4fv, SVC_GL_DrawArrays,
          SVC_GL_DrawElements, SVC_GL_DrawRangeElements, SVC_GL_DRAW_INSTANCED,
          SVC_GL_DRAW_ELEM_INSTANCED, SVC_GL3_DrawElementsBaseVertex, SVC_GL_BufferData,
-         SVC_GL_BufferSubData, SVC_GL3_MapBufferRange, SVC_GL3_UnmapBuffer,
+         SVC_GL_BufferSubData, SVC_GL3_MapBufferRange, SVC_GL3_FlushMappedBufferRange, SVC_GL3_UnmapBuffer,
          SVC_GL_UnmapBufferOES
        })
     g_svc_info[no].flags |= SVCF_GL_FAST;
@@ -42303,7 +42213,6 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
           break;
         }
         if (auto *p = ctx.mem.ptr(addr)) memcpy(p, host, bytes);
-        if (t == 6 && alen == 16 && LUNARIA_ENV("LUNARIA_DBG_VID")) { const float *fv=(const float*)host; fprintf(stderr,"[viddbg] GetFloatArrayElements 16: %g %g %g %g | %g %g %g %g | %g %g %g %g | %g %g %g %g\n",fv[0],fv[1],fv[2],fv[3],fv[4],fv[5],fv[6],fv[7],fv[8],fv[9],fv[10],fv[11],fv[12],fv[13],fv[14],fv[15]); }
         GuestVA is_copy = ctx.is_arm64 ? g_svc_args64[2] : (GuestVA)r2;
         if (is_copy)
           if (auto *q = ctx.mem.ptr(is_copy)) *q = 1;  /* JNI_TRUE */
@@ -42329,7 +42238,6 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
 
     /* Get/Set<Type>ArrayRegion(env, array, start, len, buf) */
     uint32_t start = r2, count = r3;
-    if (t == 6 && LUNARIA_ENV("LUNARIA_DBG_VID")) { static int n; if (n++<40) fprintf(stderr,"[viddbg] %s alen=%u start=%u count=%u\n",kElemName(group,t),alen,start,count); }
     GuestVA buf = ctx.is_arm64 ? g_svc_args64[4] : (GuestVA)arg32(4);
     if ((int32_t)start < 0 || (int32_t)count < 0 ||
         (uint64_t)start + count > alen) {
@@ -42349,7 +42257,6 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
     }
     uint8_t *p = ctx.mem.ptr(buf);
     if (p) {
-      if (group == 3 && t == 6 && count == 16 && LUNARIA_ENV("LUNARIA_DBG_VID")) { const float *fv=(const float*)(host+(size_t)start*width); static int n; if (n++<6) fprintf(stderr,"[viddbg] GetFloatArrayRegion 16: %g %g %g %g | %g %g %g %g | %g %g %g %g | %g %g %g %g\n",fv[0],fv[1],fv[2],fv[3],fv[4],fv[5],fv[6],fv[7],fv[8],fv[9],fv[10],fv[11],fv[12],fv[13],fv[14],fv[15]); }
       if (group == 3) memcpy(p, host + (size_t)start * width, (size_t)count * width);
       else            memcpy(host + (size_t)start * width, p, (size_t)count * width);
     }
@@ -42449,7 +42356,6 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
       break;
     }
     if (auto *p = ctx.mem.ptr(addr)) memcpy(p, host, bytes);
-    if (bytes == 64 && LUNARIA_ENV("LUNARIA_DBG_VID")) { const float *fv=(const float*)host; static int n; if (n++<6) fprintf(stderr,"[viddbg] GetPrimCritical 64B: %g %g %g %g | %g %g %g %g | %g %g %g %g | %g %g %g %g\n",fv[0],fv[1],fv[2],fv[3],fv[4],fv[5],fv[6],fv[7],fv[8],fv[9],fv[10],fv[11],fv[12],fv[13],fv[14],fv[15]); }
     GuestVA is_copy = ctx.is_arm64 ? g_svc_args64[2] : (GuestVA)r2;
     if (is_copy)
       if (auto *q = ctx.mem.ptr(is_copy)) *q = 1;   /* JNI_TRUE */
@@ -47049,7 +46955,6 @@ aaudio_write_retry:
       {
         static const char *kExternal = "samplerExternalOES";
         bool rewrote = false;
-        if (LUNARIA_ENV("LUNARIA_DBG_VID") && src.find("textureCoord")!=std::string::npos) fprintf(stderr,"[viddbg] SHADER>>>\n%s\n<<<\n",src.c_str());
         for (size_t at = src.find(kExternal); at != std::string::npos;
              at = src.find(kExternal, at)) {
           src.replace(at, strlen(kExternal), "sampler2D");
@@ -47332,7 +47237,6 @@ aaudio_write_retry:
   case SVC_GL_Uniform4fv: {
     const GLfloat *uv = (r2 && pfn_glUniform4fv)
                         ? (const GLfloat*)ctx.mem.ptr(r2) : nullptr;
-    if (uv && r1==1 && LUNARIA_ENV("LUNARIA_DBG_VID")) { static std::set<std::string> seen; GLint prog=0; if (pfn_glGetIntegerv) pfn_glGetIntegerv(0x8B8D,&prog); char k[160]; snprintf(k,sizeof k,"p%d l%d %g %g %g %g",prog,(int)r0,uv[0],uv[1],uv[2],uv[3]); if (seen.size()<400 && seen.insert(k).second && (uv[1]!=1.f||uv[0]!=1.f)) fprintf(stderr,"[viddbg] U4 %s lr=0x%08x\n",k,(unsigned)lr); if (prog==4 && uv[0]==1.f && uv[1]==0.f) { static int bt; if (bt++<2) { uint64_t fp=regs[29]; for (int i=0;i<10 && fp;i++){ uint64_t l=ctx.mem.read64(fp+8); fprintf(stderr,"[viddbg]   bt%d lr=0x%llx (off in libunity 0x%llx)\n",i,(unsigned long long)l,(unsigned long long)(l-0x118a0000ull)); fp=ctx.mem.read64(fp);} } } }
     if (g_guest_egl_swap_count <= 2 && uv && LUNARIA_ENV("LUNARIA_TRACE_GL")) {
       static int u4n = 0;
       if (u4n++ < 48) {
@@ -47364,7 +47268,6 @@ aaudio_write_retry:
   case SVC_GL_UniformMatrix4fv: {
     if (pfn_glUniformMatrix4fv && r3) {
       const GLfloat *m = (const GLfloat*)ctx.mem.ptr(r3);
-      if (LUNARIA_ENV("LUNARIA_DBG_VID") && m[5]==-1.f && m[13]==1.f) { static int n; if (n++<5) fprintf(stderr,"[viddbg] UniformMatrix4fv loc=%d cnt=%d transpose=%d\n",(int)r0,(int)r1,(int)r2); }
       static int mm4log = 0;
       static const char *const trace_matrix = LUNARIA_ENV("LUNARIA_TRACE_MATRIX");
       static const bool trace_cam = LUNARIA_ENV("LUNARIA_TRACE_CAM") != nullptr;
@@ -47479,7 +47382,6 @@ aaudio_write_retry:
       ArmLockDropped gl_unlocked;   /* see SVC_GL_Flush */
       pfn_glDrawArrays((GLenum)r0,(GLint)r1,(GLsizei)r2);
     }
-    if (g_dbg_vid_started) dbg_vid_dump_after("DA");
     gl_trace_fb0_draw_after();
     if (trace_draw && pfn_glGetError) {
       GLenum e = pfn_glGetError();
@@ -47561,9 +47463,6 @@ aaudio_write_retry:
           pfn_glDrawElements((GLenum)r0,(GLsizei)r1,(GLenum)r2,
                              idx);
         }
-        if (g_dbg_vid_started) {
-          dbg_vid_dump_after("DE");
-          GLint pg=0; pfn_glGetIntegerv(0x8B8D,&pg); GLint vp[4]; pfn_glGetIntegerv(0x0BA2,vp); static int rbn; if (pg==13 && vp[2]==2340 && rbn++==3) { int w=2340,h=1080; std::vector<uint8_t> px((size_t)w*h*4); pfn_glFinish(); typedef void (*PFr)(GLint,GLint,GLsizei,GLsizei,GLenum,GLenum,void*); ((PFr)eglGetProcAddress("glReadPixels"))(0,0,w,h,0x1908,0x1401,px.data()); FILE*fp=fopen("/tmp/vidrt13.ppm","wb"); if(fp){fprintf(fp,"P6 %d %d 255\n",w,h); for(int i=0;i<w*h;i++) fwrite(&px[i*4],1,3,fp); fclose(fp);} fprintf(stderr,"[viddbg] RT readback written\n"); } }
       }
       if (trace_draw && g_guest_egl_swap_count <= 3) {
         GLenum e = pfn_glGetError ? pfn_glGetError() : 0;
@@ -47797,7 +47696,6 @@ aaudio_write_retry:
   case SVC_GL_Uniform4f: {
     // (loc, v0,v1,v2,v3) — A64: x4 holds bits of 5th float; A32: [sp]
     uint32_t v3 = ctx.is_arm64 ? regs[4] : ctx.mem.read32(regs[13]);
-    if (g_dbg_vid_started) { static int n; if (n++<20) { GLint prog=0; pfn_glGetIntegerv(0x8B8D,&prog); fprintf(stderr,"[viddbg] Uniform4f prog=%d loc=%d %g %g %g %g (raw %08x %08x %08x %08x)\n",prog,(int)r0,rf(r1),rf(r2),rf(r3),rf(v3),(unsigned)r1,(unsigned)r2,(unsigned)r3,v3);} }
     if (pfn_glUniform4f) pfn_glUniform4f((GLint)r0, rf(r1), rf(r2), rf(r3), rf(v3));
     break;
   }
@@ -55570,23 +55468,19 @@ fputws_done:
     break;
   }
   case SVC_GL3_FlushMappedBufferRange: {
-    auto it = g_gl_mapped.find(gl_mapping_buffer((GLenum)r0));
-    if (it != g_gl_mapped.end() && !it->second.host) {
-      const GlMappedBuf &m = it->second;
-      const uint64_t off = ctx.is_arm64 ? (uint64_t)regs[1] : r1;
-      const uint64_t len = ctx.is_arm64 ? (uint64_t)regs[2] : r2;
-      if (!(m.access & 0x0010u))
-        guest_gl_set_error(0x0502u /* INVALID_OPERATION: not FLUSH_EXPLICIT */);
-      else if ((int64_t)off < 0 || (int64_t)len < 0 || off > m.len || len > m.len - off)
-        guest_gl_set_error(0x0501u /* INVALID_VALUE */);
-      else if (len && pfn_glBufferSubData) {
-        const void *data = ctx.mem.ptr(m.gva + (uint32_t)off);
-        const GLintptr at = (GLintptr)m.offset + (GLintptr)off;
+    const GLuint flushed = gl_mapping_buffer((GLenum)r0);
+    const uint64_t flush_len = ctx.is_arm64 ? (uint64_t)regs[2] : r2;
+    GlFlush f;
+    if (gl_flush_take(flushed, ctx.is_arm64 ? (uint64_t)regs[1] : r1, flush_len, &f)) {
+      if (f.error) guest_gl_set_error(f.error);
+      else if (flush_len && pfn_glBufferSubData) {
+        const void *data = ctx.mem.ptr(f.gva);
         ArmLockDropped gl_unlocked;
-        pfn_glBufferSubData((GLenum)r0, at, (GLsizeiptr)len, data);
+        pfn_glBufferSubData((GLenum)r0, f.at, (GLsizeiptr)flush_len, data);
       }
       break;
     }
+    const auto it = g_gl_mapped.find(flushed);
     if (it != g_gl_mapped.end()) {
       auto &m = it->second;
       uint32_t off = r1, len = r2;
@@ -70985,22 +70879,66 @@ static void relink_pending_a64_relocs(ArmExecCtx &ctx) {
             fixed, keep);
 }
 
+/* The ELF file being loaded.  It is mapped, not read: a libil2cpp.so is 260 MB
+ * and the loader itself looks at only its headers, symbols and relocations. */
+class ElfFile {
+  int fd = -1;
+  uint8_t *base = nullptr;
+  uint64_t placed_end = 0;   /* end of the last page a segment occupies */
+public:
+  struct stat st {};
+  ElfFile() = default;
+  ElfFile(const ElfFile &) = delete;
+  ElfFile &operator=(const ElfFile &) = delete;
+  ~ElfFile() {
+    if (base) luna_os_release(base, size());
+    if (fd >= 0) luna_fd_close(fd);
+  }
+  bool open(const char *path, size_t header) {
+    fd = luna_file_open(path, O_RDONLY, 0);
+    if (fd < 0) {
+      perror("arm_exec: open");
+      return false;
+    }
+    if (fstat(fd, &st) != 0 || st.st_size < (off_t)header ||
+        (uintmax_t)st.st_size > SIZE_MAX) return false;
+    base = (uint8_t *)luna_os_map_file(NULL, size(), LUNA_PROT_READ, fd, 0, 0);
+    return base != nullptr;
+  }
+  const uint8_t *data() const { return base; }
+  size_t size() const { return (size_t)st.st_size; }
+
+  /* Put one PT_LOAD segment (in ascending order) at va.  As on Android it is a
+   * private file mapping, so only the pages something writes cost memory.  A
+   * segment that shares a page with its neighbour, or whose file offset does
+   * not agree with its address, is copied. */
+  void place(ArmMemory &mem, uint32_t va, uint64_t off, uint64_t filesz, uint64_t memsz) {
+    mem.map(va, (uint32_t)memsz);
+    const uint64_t page = a64_host_page_size();
+    const uint64_t first = va & ~(page - 1), start = std::exchange(
+                             placed_end, (va + memsz + page - 1) & ~(page - 1));
+    if (!filesz || off > size() || filesz > size() - off) return;
+#ifdef __linux__
+    const uint64_t skip = va - first, end = (va + filesz + page - 1) & ~(page - 1);
+    if (first >= start && (off & (page - 1)) == skip &&
+        luna_os_map_file_flags(mem.host + first, (size_t)(end - first),
+                               LUNA_PROT_READ | LUNA_PROT_WRITE,
+                               LUNA_MAP_PRIVATE | LUNA_MAP_FIXED | LUNA_MAP_NORESERVE,
+                               fd, off - skip)) {
+      if (memsz > filesz) memset(mem.host + va + filesz, 0, (size_t)(end - va - filesz));
+      return;
+    }
+#endif
+    memcpy(mem.host + va, base + off, (size_t)filesz);
+  }
+};
+
 static bool load_elf(ArmExecCtx &ctx, const char *path,
                      uint32_t &jni_onload_va, uint32_t base_addr,
                      bool ctors_via_cb) {
-  int fd = luna_file_open(path, O_RDONLY, 0);
-  if(fd<0) {
-    perror("arm_exec: open");
-    return false;
-  }
-  struct stat st;
-  fstat(fd,&st);
-  std::vector<uint8_t> buf(st.st_size);
-  if(luna_fd_read(fd,buf.data(),st.st_size)!=(ssize_t)st.st_size) {
-    luna_fd_close(fd);
-    return false;
-  }
-  luna_fd_close(fd);
+  ElfFile buf;
+  if (!buf.open(path, sizeof(Elf32_Ehdr))) return false;
+  const struct stat &st = buf.st;
 
   const auto *ehdr = reinterpret_cast<const Elf32_Ehdr *>(buf.data());
   if(memcmp(ehdr->e_ident,ELFMAG,SELFMAG)||
@@ -71018,10 +70956,9 @@ static bool load_elf(ArmExecCtx &ctx, const char *path,
     if(!is_exidx && phdrs[i].p_type != PT_LOAD) continue;
     if(phdrs[i].p_memsz == 0) continue;
     uint32_t va=base_addr+phdrs[i].p_vaddr, msz=phdrs[i].p_memsz,
-                                            fsz=phdrs[i].p_filesz, off=phdrs[i].p_offset;
-    ctx.mem.map(va,msz);
-    if(fsz>0&&off+fsz<=(uint32_t)buf.size())
-      memcpy(ctx.mem.ptr(va), buf.data()+off, fsz);
+                                            fsz=phdrs[i].p_filesz;
+    /* The unwind index lies inside a PT_LOAD segment. */
+    if(!is_exidx) buf.place(ctx.mem, va, phdrs[i].p_offset, fsz, msz);
     // Update high-water mark (page-aligned)
     uint32_t seg_end = (va + msz + 0xffffu) & ~0xffffu;
     if(seg_end > g_lib_load_end) g_lib_load_end = seg_end;
@@ -75077,7 +75014,7 @@ static bool gl_fast_allowed(void)
       "LUNARIA_TRACE_GL", "LUNARIA_TRACE_GLDRAW", "LUNARIA_GLDRAW_RANGE", "LUNARIA_TRACE_TEXDRAW",
       "LUNARIA_TRACE_MEDIA_DRAW", "LUNARIA_DRAW_CENSUS", "LUNARIA_DRAW_PIXELS", "LUNARIA_UNIFORM_DUMP",
       "LUNARIA_TRACE_FBO", "LUNARIA_TRACE_SWAP_LO", "LUNARIA_TRACE_SWAP_HI", "LUNARIA_TRACE_DRAWS",
-      "LUNARIA_GL_RESTORE_TEX", "LUNARIA_DBG_VID", "LUNARIA_TRACE_MATRIX", "LUNARIA_TRACE_CAM",
+      "LUNARIA_GL_RESTORE_TEX", "LUNARIA_TRACE_MATRIX", "LUNARIA_TRACE_CAM",
       "LUNARIA_TRACE_BLEND", "LUNARIA_TRACE_GLCALLER", "LUNARIA_TRACE_TEX", "LUNARIA_DUMP_SHADERS",
       "LUNARIA_TRACE_SVC", "LUNARIA_TRACE_SVC_RET", "LUNARIA_SVC_HISTO", "LUNARIA_SVC_TIME",
       "LUNARIA_TRACE_SLOW_SVC", "LUNARIA_WATCH64", "LUNARIA_TRACE_RECREATE_SVC",
@@ -75093,7 +75030,7 @@ static bool gl_fast_allowed(void)
 static inline bool gl_fast_ready(void)
 {
   return gl_fast_allowed() && t_gl_bindings && g_egl_bound_handle &&
-         g_guest_egl_swap_count > 3 && !g_dbg_vid_started && !g_watch64_va &&
+         g_guest_egl_swap_count > 3 && !g_watch64_va &&
          !g_gl_debug_registered.load(std::memory_order_acquire);
 }
 
@@ -75291,6 +75228,16 @@ static bool gl_fast_call(ArmExecCtx &ctx, uint32_t no, const uint64_t a[8], uint
     if (!gva) return false;
     gl_buffer_orphan((GLenum)a[0], orphan);
     *ret = a64_guest_va((BackingOffset)gva);
+    return true;
+  }
+  case SVC_GL3_FlushMappedBufferRange: {
+    GlFlush f;
+    {
+      ArmLockGuard lock;
+      if (!gl_flush_take(gl_mapping_buffer((GLenum)a[0]), a[1], a[2], &f)) return false;
+    }
+    if (f.error || !pfn_glBufferSubData) return false;
+    if (a[2]) pfn_glBufferSubData((GLenum)a[0], f.at, (GLsizeiptr)a[2], ctx.mem.ptr(f.gva));
     return true;
   }
   case SVC_GL3_UnmapBuffer:
@@ -83826,23 +83773,9 @@ static void decode_relr(const uint64_t *relr, size_t n,
 static bool load_elf64(ArmExecCtx &ctx, const char *path,
                        uint64_t &jni_onload_va, uint64_t &base_addr,
                        bool ctors_via_cb, bool program_image) {
-  int fd = luna_file_open(path, O_RDONLY, 0);
-  if (fd < 0) {
-    perror("arm64: open");
-    return false;
-  }
-  struct stat st;
-  if (fstat(fd, &st) != 0 || st.st_size < (off_t)sizeof(Elf64_Ehdr) ||
-      (uintmax_t)st.st_size > SIZE_MAX) {
-    luna_fd_close(fd);
-    return false;
-  }
-  std::vector<uint8_t> buf((size_t)st.st_size);
-  if (luna_fd_read(fd, buf.data(), (size_t)st.st_size) != st.st_size) {
-    luna_fd_close(fd);
-    return false;
-  }
-  luna_fd_close(fd);
+  ElfFile buf;
+  if (!buf.open(path, sizeof(Elf64_Ehdr))) return false;
+  const struct stat &st = buf.st;
 
   const auto *ehdr = reinterpret_cast<const Elf64_Ehdr *>(buf.data());
   if (memcmp(ehdr->e_ident, ELFMAG, SELFMAG) ||
@@ -83924,10 +83857,7 @@ static bool load_elf64(ArmExecCtx &ctx, const char *path,
     uint32_t va   = backing_base + (uint32_t)phdrs[i].p_vaddr;
     uint32_t msz  = (uint32_t)phdrs[i].p_memsz;
     uint64_t fsz  = phdrs[i].p_filesz;
-    uint64_t off  = phdrs[i].p_offset;
-    ctx.mem.map(va, msz);
-    if (fsz > 0 && off + fsz <= (uint64_t)buf.size())
-      memcpy(ctx.mem.ptr(va), buf.data() + off, (size_t)fsz);
+    buf.place(ctx.mem, va, phdrs[i].p_offset, fsz, msz);
     if (va < lib_lo) lib_lo = va;
     if (va + msz > lib_hi) lib_hi = va + msz;
     g_loaded_regions.push_back({va & ~0xfffu, ((va+msz)+0xfffu)&~0xfffu,

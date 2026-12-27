@@ -619,7 +619,6 @@ static void array_sync_back(struct dvm *vm, JNIEnv *env, jobject o, dvm_ref r)
     return;
   void *src = dvm_array_data(vm, r);
   jsize n = (jsize)dvm_array_length(vm, r);
-  if (getenv("LUNARIA_DBG_VID") && kind=='F' && n==16) fprintf(stderr,"[viddbg] sync_back F16 src=%p m5=%g hostlen=%d\n",src,src?((float*)src)[5]:0.f,(int)(*env)->GetArrayLength(env, o));
   if (src && n > 0 && n == (*env)->GetArrayLength(env, o))
     ARRAY_REGION(env, Set, kind, o, n, src);
 }

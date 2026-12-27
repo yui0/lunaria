@@ -2546,6 +2546,13 @@ $(BUILD_DIR)/test_trace_exit: test/trace_exit_test.cpp $(DYNARMIC_LIB) | $(BUILD
 trace-exit-test: $(BUILD_DIR)/test_trace_exit
 	$(BUILD_DIR)/test_trace_exit
 
+$(BUILD_DIR)/test_fastmem_fold: test/fastmem_fold_test.cpp $(DYNARMIC_LIB) | $(BUILD_DIR)
+	$(CXX) -std=c++20 -O2 -g $(DYNARMIC_INCS) $< \
+	    $(DYNARMIC_LIBS) -lpthread -o $@
+.PHONY: fastmem-fold-test
+fastmem-fold-test: $(BUILD_DIR)/test_fastmem_fold
+	$(BUILD_DIR)/test_fastmem_fold
+
 $(BUILD_DIR)/test_fastmem_fault: test/fastmem_fault_test.cpp $(DYNARMIC_LIB) | $(BUILD_DIR)
 	$(CXX) -std=c++20 -O2 -g $(DYNARMIC_INCS) $< \
 	    $(DYNARMIC_LIBS) -lpthread -o $@

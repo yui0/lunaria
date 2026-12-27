@@ -109,6 +109,7 @@ protected:
 
     // Fastmem information
     std::optional<DoNotFastmemMarker> ShouldFastmem(A32EmitContext& ctx, IR::Inst* inst) const;
+    void EmitFastmemFallback(Xbyak::Label& abort, void (*wrapped_fn)(), Xbyak::Reg64 vaddr, s32 disp, CodePtr location, const DoNotFastmemMarker& marker);
 
     // Memory access helpers
     void EmitCheckMemoryAbort(A32EmitContext& ctx, IR::Inst* inst, Xbyak::Label* end = nullptr);

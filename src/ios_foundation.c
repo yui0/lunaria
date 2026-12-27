@@ -4102,7 +4102,6 @@ ios_va ns_dict_get(ios_va d, ios_va k)
     return i >= 0 ? h->u.dict.val[i] : 0;
 }
 ios_va ns_number_int(int64_t v) { return num_new(0, v, 0); }
-int ns_is_string(ios_va o) { return is_string(o); }
 
 ios_va ns_data(const void *p, uint32_t n)
 {

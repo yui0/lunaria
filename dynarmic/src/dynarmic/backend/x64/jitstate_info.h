@@ -9,20 +9,28 @@
 
 namespace Dynarmic::Backend::X64 {
 
+/// r15 points this far into the guest state.  An x64 displacement of -128..127
+/// takes one byte and any other four, so for A64 the bias puts all of X0-X30 and
+/// SP in reach of the short form: code size is what guest code is limited by.
+#define JIT_STATE_OFFSET(type, member) (static_cast<size_t>(offsetof(type, member)) - type::BaseBias)
+
 struct JitStateInfo {
     template<typename JitStateType>
     JitStateInfo(const JitStateType&)
-            : offsetof_guest_MXCSR(offsetof(JitStateType, guest_MXCSR))
-            , offsetof_asimd_MXCSR(offsetof(JitStateType, asimd_MXCSR))
-            , offsetof_rsb_ptr(offsetof(JitStateType, rsb_ptr))
+            : base_bias(JitStateType::BaseBias)
+            , offsetof_guest_MXCSR(JIT_STATE_OFFSET(JitStateType, guest_MXCSR))
+            , offsetof_asimd_MXCSR(JIT_STATE_OFFSET(JitStateType, asimd_MXCSR))
+            , offsetof_rsb_ptr(JIT_STATE_OFFSET(JitStateType, rsb_ptr))
             , rsb_ptr_mask(JitStateType::RSBPtrMask)
-            , offsetof_rsb_location_descriptors(offsetof(JitStateType, rsb_location_descriptors))
-            , offsetof_rsb_codeptrs(offsetof(JitStateType, rsb_codeptrs))
-            , offsetof_cpsr_nzcv(offsetof(JitStateType, cpsr_nzcv))
-            , offsetof_fpsr_exc(offsetof(JitStateType, fpsr_exc))
-            , offsetof_fpsr_qc(offsetof(JitStateType, fpsr_qc))
-            , offsetof_halt_reason(offsetof(JitStateType, halt_reason)) {}
+            , offsetof_rsb_location_descriptors(JIT_STATE_OFFSET(JitStateType, rsb_location_descriptors))
+            , offsetof_rsb_codeptrs(JIT_STATE_OFFSET(JitStateType, rsb_codeptrs))
+            , offsetof_cpsr_nzcv(JIT_STATE_OFFSET(JitStateType, cpsr_nzcv))
+            , offsetof_fpsr_exc(JIT_STATE_OFFSET(JitStateType, fpsr_exc))
+            , offsetof_fpsr_qc(JIT_STATE_OFFSET(JitStateType, fpsr_qc))
+            , offsetof_halt_reason(JIT_STATE_OFFSET(JitStateType, halt_reason)) {}
 
+    const size_t base_bias;
+    // Relative to r15.
     const size_t offsetof_guest_MXCSR;
     const size_t offsetof_asimd_MXCSR;
     const size_t offsetof_rsb_ptr;

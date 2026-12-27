@@ -82,7 +82,7 @@ void EmitX64::EmitCallHostFunction(EmitContext& ctx, IR::Inst* inst) {
     code.call(rax);
 }
 
-void EmitX64::PushRSBHelper(Xbyak::Reg64 loc_desc_reg, Xbyak::Reg64 index_reg, IR::LocationDescriptor target) {
+void EmitX64::PushRSBHelper(Xbyak::Reg64 loc_desc_reg, Xbyak::Reg64 index_reg, IR::LocationDescriptor target, bool target_loaded) {
     using namespace Xbyak::util;
 
     const CodePtr target_code_ptr = GetBasicBlock(target);
@@ -91,7 +91,7 @@ void EmitX64::PushRSBHelper(Xbyak::Reg64 loc_desc_reg, Xbyak::Reg64 index_reg, I
         code.mov(index_reg.cvt32(), dword[r15 + code.GetJitStateInfo().offsetof_rsb_ptr]);
     }
 
-    code.mov(loc_desc_reg, target.Value());
+    if (!target_loaded) code.mov(loc_desc_reg, target.Value());
 
     AddPatchSite(target, BlockTable::MovRcx);
     EmitPatchMovRcx(target_code_ptr);
@@ -197,6 +197,15 @@ void EmitX64::EmitGetNZFromOp(EmitContext& ctx, IR::Inst* inst) {
     code.lahf();
     code.movzx(eax, ah);
     ctx.reg_alloc.DefineValue(inst, nz);
+}
+
+bool EmitContext::IsFoldedAddress(const IR::Inst* inst) const {
+    return std::find(folded_addresses.begin(), folded_addresses.end(), inst) != folded_addresses.end();
+}
+
+s32 EmitContext::FoldedDisplacement(const IR::Value& address) const {
+    if (address.IsImmediate() || !IsFoldedAddress(address.GetInst())) return 0;
+    return static_cast<s32>(address.GetInst()->GetArg(1).GetU64());
 }
 
 bool EmitContext::IsNZCVForExit(const IR::Inst* nzcv) const {

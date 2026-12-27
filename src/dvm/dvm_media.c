@@ -31,7 +31,7 @@
 #if defined(__SSE2__)
 #include <emmintrin.h>
 #if defined(__GNUC__) && (defined(__i386__) || defined(__x86_64__))
-#include <tmmintrin.h>
+#include "thirdparty/cats_simd128.h"
 #define LM_SSSE3 1
 #endif
 #endif
@@ -959,7 +959,7 @@ void lm_rgba_to_argb(uint32_t *dst,const uint8_t *src,size_t count)
 {
   size_t i=0;
 #ifdef LM_SSSE3
-  if (count>=4 && __builtin_cpu_supports("ssse3")) i=shuffle_argb(dst,src,count);
+  if (count>=4 && CATS_SSSE3) i=shuffle_argb(dst,src,count);
 #endif
 #if defined(__SSE2__)
   const __m128i green_alpha=_mm_set1_epi32((int)0xff00ff00u);

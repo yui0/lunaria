@@ -961,21 +961,6 @@ bool ln64_depends_on(struct ln64_module *module, const char *soname)
   return false;
 }
 
-void ln64_dump(void)
-{
-  struct linker64_vm_state *vm = linker64_vm();
-  for (size_t i = 0; i < vm->mods_n; ++i) {
-    const struct ln64_module *m = vm->mods[i];
-    fprintf(stderr, "[ln64] %-28s base=0x%08x %s hash=%s%s%s ver=%s "
-                    "needed=%u\n",
-            m->soname, m->bias, m->is_main ? "main  " :
-            (m->is_global ? "global" : "local "),
-            m->gnu_bucket ? "gnu" : "", (m->gnu_bucket && m->bucket) ? "+" : "",
-            m->bucket ? "sysv" : "",
-            m->versym ? "yes" : "no", m->needed_n);
-  }
-}
-
 /* DT_INIT precedes DT_INIT_ARRAY for both ELF classes (bionic call_constructors). */
 void ln64_mark_initialized(struct ln64_module *m)
 {

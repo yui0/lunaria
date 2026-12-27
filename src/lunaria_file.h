@@ -202,7 +202,25 @@ static inline void luna_view_release(struct luna_view *view)
   else free(view->base);
   memset(view, 0, sizeof *view);
 }
-/* Map size bytes (0: up to the end) from offset. The file must not change. */
+/* Map size bytes of an open file from offset. The range must lie in the file,
+ * and the file must not change. */
+static inline bool luna_view_map_fd(struct luna_view *view, int fd,
+                                    uint64_t offset, uint64_t size)
+{
+  memset(view, 0, sizeof *view);
+  /* Windows places views on 64 KiB boundaries; that suits every page size. */
+  const uint64_t skip = offset & 0xffffu;
+  if (!size || size > SIZE_MAX - skip) return false;
+  const size_t length = (size_t)(size + skip);
+  void *base = luna_os_map_file(NULL, length, LUNA_PROT_READ, fd, offset - skip, 0);
+  if (!base) return false;
+  view->base = base;
+  view->mapped = length;
+  view->data = (const uint8_t *)base + skip;
+  view->size = (size_t)size;
+  return true;
+}
+/* The same by path; size 0 means up to the end. */
 static inline bool luna_view_map(struct luna_view *view, const char *path,
                                  uint64_t offset, uint64_t size)
 {
@@ -212,20 +230,12 @@ static inline bool luna_view_map(struct luna_view *view, const char *path,
       info.size <= 0 || offset >= (uint64_t)info.size) return false;
   const uint64_t rest = (uint64_t)info.size - offset;
   if (!size) size = rest;
-  /* Windows places views on 64 KiB boundaries; that suits every page size. */
-  const uint64_t skip = offset & 0xffffu;
-  if (size > rest || size > SIZE_MAX - skip) return false;
+  if (size > rest) return false;
   int fd = luna_file_open(path, O_RDONLY, 0);
   if (fd < 0) return false;
-  const size_t length = (size_t)(size + skip);
-  void *base = luna_os_map_file(NULL, length, LUNA_PROT_READ, fd, offset - skip, 0);
+  const bool mapped = luna_view_map_fd(view, fd, offset, size);
   (void)luna_fd_close(fd);
-  if (!base) return false;
-  view->base = base;
-  view->mapped = length;
-  view->data = (const uint8_t *)base + skip;
-  view->size = (size_t)size;
-  return true;
+  return mapped;
 }
 /* The first member with this name: mapped in place when it is stored on a
  * four-byte boundary (as zipalign leaves it), otherwise read into memory. */

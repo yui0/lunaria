@@ -21,6 +21,8 @@ class BlockOfCode;
 struct A32JitState {
     using ProgramCounterType = u32;
 
+    static constexpr size_t BaseBias = 0;
+
     A32JitState() { ResetRSB(); }
 
     std::array<u32, 16> Reg{};  // Current register file.

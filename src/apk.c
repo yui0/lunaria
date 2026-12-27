@@ -703,10 +703,6 @@ static unsigned char *zip_entry_memory(struct zip *z, const struct zip_entry *e,
   if (size) *size = (size_t)e->size;
   return data;
 }
-static unsigned char *zip_memory_limit(struct zip *z, const char *name, size_t *size, size_t limit)
-{
-  return zip_entry_memory(z, zip_find(z, name), size, limit);
-}
 
 /* One-off ZipFile reads retain only the first matching directory record. */
 unsigned char *luna_archive_read_path(const char *path, const char *name, size_t *size)
@@ -720,22 +716,29 @@ unsigned char *luna_archive_read_path(const char *path, const char *name, size_t
   return data;
 }
 
+/* A stored member that lies on this boundary of the file is mapped, any other is
+ * read. */
+static bool zip_entry_view(struct zip *z, const struct zip_entry *e, struct luna_view *view,
+                           unsigned align, size_t limit)
+{
+  memset(view, 0, sizeof *view);
+  uint64_t at;
+  if (!e || e->size > limit) return false;
+  if (!e->encrypted && !e->method && zip_data_offset(z, e, &at) && (z->origin + at) % align == 0 &&
+      luna_view_map_fd(view, fileno(z->f), z->origin + at, e->size)) return true;
+  view->base = zip_entry_memory(z, e, &view->size, limit);
+  view->data = view->base;
+  return view->data != NULL;
+}
 bool luna_archive_view(struct luna_view *view, const char *path, const char *name)
 {
   memset(view, 0, sizeof *view);
   struct zip z;
   struct zip_listing list = {.wanted = name};
   if (zip_open_range(&z, path, 0, 0, &list)) return false;
-  const struct zip_entry *e = &list.match;
-  uint64_t at;
-  if (e->name && !e->encrypted && !e->method && e->size && zip_data_offset(&z, e, &at) && at % 4 == 0)
-    (void)luna_view_map(view, path, at, e->size);
-  if (!view->data && e->name) {
-    view->base = zip_entry_memory(&z, e, &view->size, SIZE_MAX);
-    view->data = view->base;
-  }
+  const bool found = list.match.name && zip_entry_view(&z, &list.match, view, 4, SIZE_MAX);
   zip_close(&z);
-  return view->data != NULL;
+  return found;
 }
 
 /* Host package readers share one checked central-directory index. */
@@ -759,7 +762,7 @@ const char *luna_archive_name(const struct zip *archive, size_t index)
 }
 unsigned char *luna_archive_read(struct zip *archive, const char *name, size_t *size)
 {
-  return zip_memory_limit(archive, name, size, SIZE_MAX);
+  return zip_entry_memory(archive, zip_find(archive, name), size, SIZE_MAX);
 }
 static bool zip_name_seen(const struct zip *z, const char *name, uint32_t *seen, size_t slots)
 {
@@ -1207,7 +1210,8 @@ static bool registered_resource(const unsigned char *table, size_t size, uint32_
  * and copy only results that must survive the resource table. */
 struct manifest_resources {
   struct zip *zip;
-  unsigned char *table;
+  struct luna_view file;       /* tens of megabytes in a large app */
+  const unsigned char *table;
   size_t size;
   struct axml pool;
   unsigned sdk;
@@ -1218,15 +1222,16 @@ struct manifest_resources {
 static void manifest_resources_free(struct manifest_resources *r)
 {
   axml_free(&r->pool);
-  free(r->table);
+  luna_view_release(&r->file);
 }
 static bool manifest_resources_load(struct manifest_resources *r)
 {
   if (r->attempted) return r->pool.data != NULL;
   r->attempted = true;
-  r->table = zip_memory_limit(r->zip, "resources.arsc", &r->size, 512u*1024u*1024u);
-  const unsigned char *table = r->table;
-  if (!table || r->size < 12 || le16(table) != 2 || le32(table + 4) < 12 || le32(table + 4) > r->size) return false;
+  if (!zip_entry_view(r->zip, zip_find(r->zip, "resources.arsc"), &r->file, 1, 512u*1024u*1024u)) return false;
+  const unsigned char *table = r->table = r->file.data;
+  r->size = r->file.size;
+  if (r->size < 12 || le16(table) != 2 || le32(table + 4) < 12 || le32(table + 4) > r->size) return false;
   r->size = le32(table + 4);
   for (size_t at = le16(table + 2); at + 8 <= r->size;) {
     const unsigned char *p = table + at;
