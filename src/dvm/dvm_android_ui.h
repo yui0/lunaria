@@ -3717,6 +3717,22 @@ static bool image_set_drawable(struct dvm *vm, dvm_ref self,
   });
   (void)(dvm_set_field)(vm, self, "drawable",
                       "Landroid/graphics/drawable/Drawable;", drawable);
+  if (drawable.l) {
+    /* ImageView applies its android:tint / app:tint to every drawable it
+     * shows.  Vector icon resources are white by default, so without this
+     * they vanish on the light bottom-sheet background. */
+    union dvm_value tint = {0}, mode = {0}, ignored = {0};
+    (void)(dvm_get_field)(vm, self, "imageTintList",
+                          "Landroid/content/res/ColorStateList;", &tint);
+    (void)(dvm_get_field)(vm, self, "imageTintMode",
+                          "Landroid/graphics/PorterDuff$Mode;", &mode);
+    if (tint.l)
+      (void)am_vcall(vm, drawable.l, "setTintList",
+                     "(Landroid/content/res/ColorStateList;)V", &tint, 1, &ignored);
+    if (mode.l)
+      (void)am_vcall(vm, drawable.l, "setTintMode",
+                     "(Landroid/graphics/PorterDuff$Mode;)V", &mode, 1, &ignored);
+  }
   if (resource.i || dimensions[0][0] != dimensions[1][0] || dimensions[0][1] != dimensions[1][1]) {
     if (!view_request_layout(vm,self,NULL,0,out)) return false;
   }
@@ -15081,6 +15097,18 @@ static void ax_apply_attribute(struct dvm *vm, dvm_ref view, const char *name,
   if (!strcmp(name, "src") || !strcmp(name, "srcCompat"))
   {
     ax_set_int(vm, view, "imageResource", (int32_t)data);
+    return;
+  }
+  if (!strcmp(name, "tint"))
+  {
+    int32_t argb = 0;
+    if (ax_color_with_theme(vm, context.l, type, data, &argb)) {
+      dvm_ref colors = color_state_list_new(vm, argb);
+      if (colors)
+        (void)(dvm_set_field)(vm, view, "imageTintList",
+                              "Landroid/content/res/ColorStateList;",
+                              (union dvm_value){ .l = colors });
+    }
     return;
   }
   if (!strcmp(name, "cropToPadding")) {
