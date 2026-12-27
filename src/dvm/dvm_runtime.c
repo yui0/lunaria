@@ -72889,6 +72889,46 @@ static bool wrapper_callback(struct dvm *vm,dvm_ref self,const union dvm_value *
   if(ARG(0).l!=dc_current(vm,self)) RETV();
   return drawable_child_callback(vm,self,args,nargs,out);
 }
+static bool avd_forward(struct dvm *vm,dvm_ref self,const union dvm_value *args,
+                        int nargs,union dvm_value *out)
+{
+  dvm_ref child=dc_current(vm,self);
+  const struct dvm_method *method=dvm__builtin_method();
+  if(!child) {
+    const char *ret=strchr(method->sig,')');
+    if(ret && ret[1]=='Z') RETI(0);
+    if(ret && ret[1]=='I') RETI(0);
+    RETL(0);
+  }
+  return am_vcall(vm,child,method->name,method->sig,args,nargs,out);
+}
+static bool avd_state_get(struct dvm *vm,dvm_ref self,const union dvm_value *args,
+                          int nargs,union dvm_value *out)
+{
+  dvm_ref child=dc_current(vm,self);
+  if(!child) RETL(0);
+  return am_vcall(vm,child,"getConstantState","()Landroid/graphics/drawable/Drawable$ConstantState;",NULL,0,out);
+}
+static const struct rt_field rt_animated_vector_drawable_fields[]= {
+  { "current", "Landroid/graphics/drawable/Drawable;" }, F_END
+};
+static const struct rt_method rt_animated_vector_drawable[]= {
+  M("getCurrent","()Landroid/graphics/drawable/Drawable;",dc_getCurrent),
+  M("draw","(Landroid/graphics/Canvas;)V",dc_draw),
+  M("onBoundsChange","(Landroid/graphics/Rect;)V",dc_bounds),
+  M("onStateChange","([I)Z",dc_state),M("onLevelChange","(I)Z",dc_level),
+  M("setAlpha","(I)V",dc_alpha),M("getAlpha","()I",wrapper_get_int),
+  M("getIntrinsicWidth","()I",wrapper_get_int),M("getIntrinsicHeight","()I",wrapper_get_int),
+  M("getMinimumWidth","()I",wrapper_get_int),M("getMinimumHeight","()I",wrapper_get_int),
+  M("setAutoMirrored","(Z)V",avd_forward),M("isAutoMirrored","()Z",avd_forward),
+  M("setTint","(I)V",avd_forward),M("setTintList","(Landroid/content/res/ColorStateList;)V",avd_forward),
+  M("setTintMode","(Landroid/graphics/PorterDuff$Mode;)V",avd_forward),
+  M("getConstantState","()Landroid/graphics/drawable/Drawable$ConstantState;",avd_state_get),
+  M("start","()V",nop_void),M("stop","()V",nop_void),M("isRunning","()Z",ret_false),
+  M("registerAnimationCallback","(Landroid/graphics/drawable/Animatable2$AnimationCallback;)V",nop_void),
+  M("unregisterAnimationCallback","(Landroid/graphics/drawable/Animatable2$AnimationCallback;)Z",ret_true),
+  M("clearAnimationCallbacks","()V",nop_void),M_END
+};
 static const char *const rt_wrapper_ifaces[]= {"Landroid/graphics/drawable/Drawable$Callback;",NULL};
 static const struct rt_method rt_drawable_wrapper[]= {
   M("<init>","(Landroid/graphics/drawable/Drawable;)V",wrapper_init),
@@ -105363,7 +105403,8 @@ static const struct rt_class rt_classes[] = {
     "Landroid/graphics/drawable/Drawable;", rt_vector_drawable, rt_vector_drawable_fields, NULL
   },
   { "Landroid/graphics/drawable/AnimatedVectorDrawable;",
-    "Landroid/graphics/drawable/Drawable;", NULL, NULL, NULL
+    "Landroid/graphics/drawable/Drawable;", rt_animated_vector_drawable,
+    rt_animated_vector_drawable_fields, NULL
   },
   { "Llunaria/DrawableLayer;", "Ljava/lang/Object;", NULL, rt_layer_item_fields, NULL },
   { "Landroid/graphics/drawable/LayerDrawable;",

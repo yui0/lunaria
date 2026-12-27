@@ -14158,11 +14158,20 @@ static bool vector_parse_children(struct dvm *vm,struct dx *x,struct vector_node
     }
     uint8_t type;
     uint32_t value;
-    if(!dx_attr(x,&tag,"pathData",&type,&value) || type!=AX_STRING || value>=x->ns || !x->s[value]) {
+    const char *path_data = NULL;
+    if(dx_attr(x,&tag,"pathData",&type,&value)) {
+      if(type==AX_STRING && value<x->ns) path_data=x->s[value];
+      else if(type==AX_REFERENCE && value) {
+        int32_t resolved=0;
+        const char *text=NULL;
+        if(res_value_resolved(value,&resolved,&text)=='L') path_data=text;
+      }
+    }
+    if(!path_data || !*path_data) {
       dvm__throw(vm,"org/xmlpull/v1/XmlPullParserException","Vector pathData is required");
       return false;
     }
-    if(!luna_path_parse(&node->path,x->s[value])) {
+    if(!luna_path_parse(&node->path,path_data)) {
       dvm__throw(vm,"org/xmlpull/v1/XmlPullParserException","Invalid vector pathData");
       return false;
     }
@@ -14326,6 +14335,20 @@ static dvm_ref dx_build(struct dvm *vm, struct dx *x, const struct dx_tag *t,
       d = drawable_from_resource(vm, data, depth + 1, x->theme);
     if (d) dvm_pin(vm, d);
     dx_skip(x);
+    if (d && !dvm_exception(vm)) {
+      dvm_ref wrapper = dx_new(vm, "Landroid/graphics/drawable/AnimatedVectorDrawable;");
+      if (wrapper) {
+        dvm_pin(vm, wrapper);
+        union dvm_value input = { .l = d }, ignored = {0};
+        if (drawable_init(vm, wrapper, NULL, 0, &ignored) &&
+            wrapper_set_drawable(vm, wrapper, &input, 1, &ignored)) {
+          dvm_unpin(vm, wrapper);
+          dvm_unpin(vm, d);
+          return wrapper;
+        }
+        dvm_unpin(vm, wrapper);
+      }
+    }
     if (d) dvm_unpin(vm, d);
     if (!d && !dvm_exception(vm))
       dvm__throw(vm, "org/xmlpull/v1/XmlPullParserException",
