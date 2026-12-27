@@ -59207,7 +59207,60 @@ static const struct rt_field rt_async_task_fields[] = {
  *
  * The work runs on a queued worker thread, as the platform's pool does; the
  * generic parameters erase to Object[] and Object, so the descriptors below
- * are the ones d8 emits for the subclass. */
+ * are the ones d8 emits for the subclass.
+ *
+ * AsyncTask's result callbacks are posted back to the main Looper: callbacks
+ * update progress animations, which refuse to start from a background thread. */
+static const struct rt_field rt_at_delivery_fields[] = {
+  { "task", "Landroid/os/AsyncTask;" },
+  { "result", "Ljava/lang/Object;" },
+  { "args", "[Ljava/lang/Object;" },
+  { "kind", "I" }, F_END
+};
+static bool at_delivery_run(struct dvm *vm, dvm_ref self,
+                            const union dvm_value *args, int nargs,
+                            union dvm_value *out)
+{
+  (void)args;
+  (void)nargs;
+  (void)out;
+  union dvm_value task = { 0 }, result = { 0 }, call_args = { 0 }, ignored = { 0 };
+  (void)(dvm_get_field)(vm, self, "task", "Landroid/os/AsyncTask;", &task);
+  if (!task.l) RETV();
+  const int kind = rt_get_int(vm, self, "kind");
+  struct dvm_class *c = dvm_object_class(vm, task.l);
+  if (kind == 0) {
+    (void)(dvm_get_field)(vm, self, "result", "Ljava/lang/Object;", &result);
+    struct dvm_method *m = c ? dvm_find_method(vm, c, "onPostExecute", "(Ljava/lang/Object;)V") : NULL;
+    if (m && !dvm_call(vm, m, task.l, &result, 1, &ignored)) return false;
+    rt_set_int(vm, task.l, "status", 2);
+    dvm_gil_notify_for((uintptr_t)task.l);
+  } else {
+    (void)(dvm_get_field)(vm, self, "args", "[Ljava/lang/Object;", &call_args);
+    struct dvm_method *m = c ? dvm_find_method(vm, c, "onProgressUpdate", "([Ljava/lang/Object;)V") : NULL;
+    if (m && !dvm_call(vm, m, task.l, &call_args, 1, &ignored)) return false;
+  }
+  RETV();
+}
+static const struct rt_method rt_at_delivery[] = { M("run", "()V", at_delivery_run), M_END };
+static bool at_deliver_main(struct dvm *vm, dvm_ref task, int kind, dvm_ref result, dvm_ref args)
+{
+  struct dvm_class *dc = dvm__class_by_desc(vm, "Llunaria/AsyncTaskDelivery;");
+  dvm_ref delivery = dc ? dvm_new_object(vm, dc) : 0;
+  if (!delivery) return false;
+  dvm_pin(vm, delivery);
+  (void)(dvm_set_field)(vm, delivery, "task", "Landroid/os/AsyncTask;",
+                        (union dvm_value){ .l = task });
+  (void)(dvm_set_field)(vm, delivery, "result", "Ljava/lang/Object;",
+                        (union dvm_value){ .l = result });
+  (void)(dvm_set_field)(vm, delivery, "args", "[Ljava/lang/Object;",
+                        (union dvm_value){ .l = args });
+  rt_set_int(vm, delivery, "kind", kind);
+  const bool queued = queue_runnable_for(vm, delivery, false, 0, 0, 0, 0);
+  dvm_unpin(vm, delivery);
+  return queued;
+}
+
 static bool at_run(struct dvm *vm, dvm_ref self, const union dvm_value *args,
                    int nargs, union dvm_value *out)
 {
@@ -59231,9 +59284,14 @@ static bool at_run(struct dvm *vm, dvm_ref self, const union dvm_value *args,
   (void)(dvm_set_field)(vm, self, "taskResult", "Ljava/lang/Object;", result);
   m = dvm_find_method(vm, c, "onPostExecute", "(Ljava/lang/Object;)V");
   if (m) {
-    union dvm_value a = { .l = result.l }, ignored = { 0 };
-    if (!dvm_call(vm, m, self, &a, 1, &ignored)) return false;
+    if (!at_deliver_main(vm, self, 0, result.l, 0)) {
+      dvm_unpin(vm, result.l);
+      return false;
+    }
+    dvm_unpin(vm, result.l);
+    RETV();
   }
+  dvm_unpin(vm, result.l);
   /* FINISHED once onPostExecute() has run; a get() waiting for the result is woken. */
   rt_set_int(vm, self, "status", 2);
   dvm_gil_notify_for((uintptr_t)self);
@@ -59410,10 +59468,7 @@ static bool at_publishProgress(struct dvm *vm, dvm_ref self,
   struct dvm_method *m =
     c ? dvm_find_method(vm, c, "onProgressUpdate", "([Ljava/lang/Object;)V")
     : NULL;
-  if (m) {
-    union dvm_value a = { .l = ARG(0).l }, ignored = { 0 };
-    if (!dvm_call(vm, m, self, &a, 1, &ignored)) return false;
-  }
+  if (m && !at_deliver_main(vm, self, 1, 0, nargs ? ARG(0).l : 0)) return false;
   RETV();
 }
 
@@ -104884,6 +104939,9 @@ static const struct rt_class rt_classes[] = {
   },
   { "Landroid/os/AsyncTask;", "Ljava/lang/Object;", rt_async_task,
     rt_async_task_fields, NULL, rt_async_task_sfields
+  },
+  { "Llunaria/AsyncTaskDelivery;", "Ljava/lang/Object;", rt_at_delivery,
+    rt_at_delivery_fields, rt_iface_runnable
   },
   { "Landroid/content/ComponentCallbacks;", "Ljava/lang/Object;",
     rt_component_callbacks, NULL, NULL, NULL, true
