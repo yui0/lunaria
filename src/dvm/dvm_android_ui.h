@@ -11939,6 +11939,34 @@ static bool act_getTaskId(struct dvm *vm, dvm_ref self, const union dvm_value *a
 }
 
 
+/* Activity.navigateUpTo(Intent): navigate to the parent activity named by
+ * the up intent.  The parent is reused when it is already in this task
+ * (singleTask/clear-top), otherwise it is started here; either way this
+ * activity finishes. */
+static bool act_navigate_up_to(struct dvm *vm, dvm_ref self,
+                               const union dvm_value *args, int nargs,
+                               union dvm_value *out)
+{
+  (void)out;
+  if (!nargs || !ARG(0).l) RETI(0);
+  union dvm_value comp = { 0 }, cur = { 0 };
+  (void)(dvm_get_field)(vm, ARG(0).l, "component", "Landroid/content/ComponentName;", &comp);
+  if (!comp.l || !act_get_component_name(vm, self, NULL, 0, &cur) || !cur.l) RETI(0);
+  union dvm_value cpkg = { 0 }, ccls = { 0 }, tpkg = { 0 }, tcls = { 0 };
+  (void)(dvm_get_field)(vm, cur.l, "pkg", "Ljava/lang/String;", &cpkg);
+  (void)(dvm_get_field)(vm, cur.l, "cls", "Ljava/lang/String;", &ccls);
+  (void)(dvm_get_field)(vm, comp.l, "pkg", "Ljava/lang/String;", &tpkg);
+  (void)(dvm_get_field)(vm, comp.l, "cls", "Ljava/lang/String;", &tcls);
+  const char *cp = dvm_string_utf8(vm, cpkg.l), *cc = dvm_string_utf8(vm, ccls.l);
+  const char *tp = dvm_string_utf8(vm, tpkg.l), *tc = dvm_string_utf8(vm, tcls.l);
+  if (!cp || !cc || !tp || !tc) RETI(0);
+  if (!strcmp(cp, tp) && !strcmp(cc, tc)) RETI(0);
+  union dvm_value ignored = { 0 };
+  if (!act_start_common(vm, self, ARG(0).l, true, false, -1) ||
+      !act_finish(vm, self, NULL, 0, &ignored)) return false;
+  RETI(1);
+}
+
 static bool fm_find(struct dvm *vm, dvm_ref self,
                     const union dvm_value *args, int nargs,
                     union dvm_value *out)
@@ -12485,6 +12513,7 @@ static const struct rt_method rt_activity[] = {
   act_startActivityForResult),
   M("finish", "()V", act_finish),
   M("finishAndRemoveTask", "()V", act_finishAndRemoveTask),
+  M("navigateUpTo", "(Landroid/content/Intent;)Z", act_navigate_up_to),
   M("isFinishing", "()Z", act_isFinishing),
   /* There are no window transitions to override, and a configuration change
    * (rotation, resize) never tears an activity down here. */

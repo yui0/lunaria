@@ -1092,7 +1092,8 @@ static bool pm_activity_candidates(struct dvm *vm, dvm_ref intent, int flags,
     char *enabled_text=luna_strsep(&row,"|"), *exported_text=luna_strsep(&row,"|");
     char *process=luna_strsep(&row,"|");
     (void)luna_strsep(&row,"|");   /* launchMode: act_start_common reads it from the table */
-    const char *permission=row ? row : "";
+    char *permission=luna_strsep(&row,"|");
+    const char *parent_activity=row ? row : "";
     bool enabled=enabled_text && atoi(enabled_text)!=0;
     if (!enabled && !(flags & 0x200)) continue;
     int priority=0;
@@ -1123,8 +1124,12 @@ static bool pm_activity_candidates(struct dvm *vm, dvm_ref intent, int flags,
       .l=dvm_new_string(vm,process && *process ? process : package)
     });
     (dvm_set_field)(vm,info,"permission","Ljava/lang/String;",(union dvm_value) {
-      .l=*permission ? dvm_new_string(vm,permission) : 0
+      .l=permission && *permission ? dvm_new_string(vm,permission) : 0
     });
+    if (parent_activity && *parent_activity)
+      (dvm_set_field)(vm,info,"parentActivityName","Ljava/lang/String;",(union dvm_value) {
+        .l=dvm_new_string(vm,parent_activity)
+      });
     struct lunaria_android_package installed;
     if (lunaria_android_package_find(package,&installed))
       (dvm_set_field)(vm,info,"applicationInfo","Landroid/content/pm/ApplicationInfo;",
