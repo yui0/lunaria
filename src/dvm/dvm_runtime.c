@@ -71189,26 +71189,55 @@ static int typed_array_style_value(struct dvm *vm,dvm_ref self,int index,
   /* Resource reference zero encodes @null in XML/style bags. Resolve it
    * to TYPE_NULL after precedence selection, so it blocks lower styles
    * without being reported as a populated value. */
-  if(kind!=2) return kind==1 && !*value ? 0 : kind;
+  if(kind!=2) {
+    if(kind==1 && !*value) return 0;
+    goto resolve_resource;
+  }
   union dvm_value theme= {0};
   (dvm_get_field)(vm,self,"themeSnapshot","Landroid/content/res/Resources$Theme;",&theme);
-  if(!theme.l) return kind;
-  /* Attribute aliases resolve against the acquisition-time theme, whatever
-   * layer supplied the value (XML, an explicit style or a default style).
-   * Keep an unresolved attribute typed as such so getters can report it. */
-  uint32_t visited[64];
-  unsigned count=0;
-  while(kind==2 && count<sizeof visited/sizeof *visited) {
-    uint32_t attr=(uint32_t)*value;
-    for(unsigned i=0; i<count; ++i) if(visited[i]==attr) return kind;
-    visited[count++]=attr;
-    int32_t resolved=0;
-    const char *text=NULL;
-    int next=theme_style_value(vm,theme.l,attr,&resolved,&text);
-    if(!next) return kind;
-    kind=next;
-    *value=resolved;
-    *string=text;
+  if(theme.l) {
+    /* Attribute aliases resolve against the acquisition-time theme, whatever
+     * layer supplied the value (XML, an explicit style or a default style).
+     * Keep an unresolved attribute typed as such so getters can report it. */
+    uint32_t visited[64];
+    unsigned count=0;
+    while(kind==2 && count<sizeof visited/sizeof *visited) {
+      uint32_t attr=(uint32_t)*value;
+      for(unsigned i=0; i<count; ++i) if(visited[i]==attr) return kind;
+      visited[count++]=attr;
+      int32_t resolved=0;
+      const char *text=NULL;
+      int next=theme_style_value(vm,theme.l,attr,&resolved,&text);
+      if(!next) return kind;
+      kind=next;
+      *value=resolved;
+      *string=text;
+    }
+  }
+  if (kind == 2) return kind;
+resolve_resource:
+  /* TypedArray obtained from a theme resolves references to scalar resources
+   * (a color or number, including alias chains), while references to complex
+   * bags such as arrays and XML selectors stay TYPE_REFERENCE for
+   * getResourceId()/getIntArray()/getColorStateList(). */
+  for (unsigned hop = 0; kind == 1 && *value && hop < 32; ++hop) {
+    int32_t resolved = 0;
+    const char *text = NULL;
+    uint32_t id = (uint32_t)*value;
+    int next = arm_exec_apk_resource_value(id, &resolved, &text);
+    if (next == 1) {
+      if (resolved == (int32_t)id) break;
+      *value = resolved;
+      continue;
+    }
+    if (next >= 0x1c && next <= 0x1f) {
+      kind = next;
+      *value = resolved;
+      *string = text;
+    }
+    /* Keep references to ids, strings, arrays/drawables and other resources
+     * typed as TYPE_REFERENCE for getResourceId() and their own loaders. */
+    break;
   }
   return kind==1 && !*value ? 0 : kind;
 }
@@ -71334,8 +71363,37 @@ static bool typed_array_resource_id(struct dvm *vm,dvm_ref self,
 {
   int32_t value=0;
   const char *text=NULL;
-  int kind=typed_array_style_value(vm,self,ARG(0).i,&value,&text);
+  int kind=typed_array_raw_value(vm,self,ARG(0).i,&value,&text);
   if (dvm_exception(vm)) return false;
+  /* Follow ?attr indirections through the acquisition theme, but keep a
+   * resource reference itself intact: Material widgets ask for the resource
+   * ID of attributes such as colorSecondary and resolve the color later. */
+  if (kind==2) {
+    union dvm_value theme= {0};
+    (void)(dvm_get_field)(vm,self,"themeSnapshot","Landroid/content/res/Resources$Theme;",&theme);
+    if (theme.l) {
+      uint32_t visited[64];
+      unsigned count=0;
+      while (kind==2 && count<sizeof visited/sizeof *visited) {
+        uint32_t attr=(uint32_t)value;
+        bool seen=false;
+        for (unsigned i=0; i<count; ++i) if (visited[i]==attr) {
+          seen=true;
+          break;
+        }
+        if (seen) break;
+        visited[count++]=attr;
+        int32_t resolved=0;
+        const char *next_text=NULL;
+        int next=theme_style_value(vm,theme.l,attr,&resolved,&next_text);
+        if (!next) break;
+        kind=next;
+        value=resolved;
+        text=next_text;
+      }
+    }
+  }
+  if (kind==1 && !value) kind=0;
   RETI(kind==1 && value ? value : nargs>1 ? ARG(1).i : 0);
 }
 
