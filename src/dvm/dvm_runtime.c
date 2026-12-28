@@ -70752,21 +70752,30 @@ static bool linear_params_init(struct dvm *vm, dvm_ref self,
       (void)(dvm_set_field)(vm, self, "weight", "F", weight);
   } else if (strstr(builtin_sig(), "AttributeSet;")) {
     if (!layout_params_init_xml(vm, self, args, nargs, out)) return false;
-    union dvm_value names = {0}, data = {0};
-    (void)(dvm_get_field)(vm, ARG(1).l, "attributeNameStrings", "[Ljava/lang/String;", &names);
-    (void)(dvm_get_field)(vm, ARG(1).l, "attributeData", "[I", &data);
-    const dvm_ref *keys = dvm_array_data(vm, names.l);
-    const int32_t *values = dvm_array_data(vm, data.l);
-    uint32_t n = dvm_array_length(vm, names.l);
-    if (keys && values && dvm_array_length(vm, data.l) >= n)
-      for (uint32_t i = 0; i < n; ++i) {
-        const char *key = dvm_string_utf8(vm, keys[i]);
-        union dvm_value value = {.i = values[i]};
-        if (key && !strcmp(key, "layout_gravity"))
-          (void)(dvm_set_field)(vm, self, "gravity", "I", value);
-        else if (key && !strcmp(key, "layout_weight"))
-          (void)(dvm_set_field)(vm, self, "weight", "F", value);
-      }
+    /* LinearLayout.LayoutParams resolves these through a TypedArray so a
+     * layout_weight or layout_gravity supplied by a style is seen too, not
+     * only an attribute written directly on the element. */
+    const uint32_t attrs[] = {0x01010181u, 0x010100b3u}; /* layout_weight, layout_gravity */
+    dvm_ref ids = dvm_new_array(vm, 'I', "I", 2);
+    if (!ids) return false;
+    memcpy(dvm_array_data(vm, ids), attrs, sizeof attrs);
+    union dvm_value input[] = {{.l = ARG(1).l}, {.l = ids}}, array = {0}, ignored = {0};
+    bool good = am_vcall(vm, ARG(0).l, "obtainStyledAttributes",
+                         "(Landroid/util/AttributeSet;[I)Landroid/content/res/TypedArray;",
+                         input, 2, &array);
+    if (!good) return false;
+    dvm_pin(vm, array.l);
+    union dvm_value weight = {.f = 0.f}, weight_index = {.i = 0}, weight_default = {.f = 0.f};
+    union dvm_value gravity_value = {.i = -1}, gravity_index = {.i = 1}, gravity_default = {.i = -1};
+    union dvm_value weight_args[] = {weight_index, weight_default};
+    union dvm_value gravity_args[] = {gravity_index, gravity_default};
+    good = am_vcall(vm, array.l, "getFloat", "(IF)F", weight_args, 2, &weight) &&
+           am_vcall(vm, array.l, "getInt", "(II)I", gravity_args, 2, &gravity_value);
+    if (good) good = am_vcall(vm, array.l, "recycle", "()V", NULL, 0, &ignored);
+    dvm_unpin(vm, array.l);
+    if (!good) return false;
+    (void)(dvm_set_field)(vm, self, "weight", "F", weight);
+    (void)(dvm_set_field)(vm, self, "gravity", "I", gravity_value);
   } else if (nargs == 3) {
     return linear_layout_params_init_weight(vm, self, args, nargs, out);
   } else {
