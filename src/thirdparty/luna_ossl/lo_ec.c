@@ -41,19 +41,6 @@ static const struct curve *curve_by_nid(int nid)
     if (CURVES[i].nid == nid) return &CURVES[i];
   return NULL;
 }
-int lo_curve_nid_from_id(mbedtls_ecp_group_id id)
-{
-  for (size_t i = 0; i < LO_ARRAY(CURVES); ++i)
-    if (CURVES[i].id == id) return CURVES[i].nid;
-  return 0;
-}
-int lo_curve_oid(int nid, const unsigned char **oid)
-{
-  const struct curve *c = curve_by_nid(nid);
-  if (!c) return 0;
-  *oid = c->oid;
-  return c->oidlen;
-}
 int lo_curve_nid_from_oid(const unsigned char *oid, size_t len)
 {
   for (size_t i = 0; i < LO_ARRAY(CURVES); ++i)

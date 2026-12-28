@@ -1041,7 +1041,9 @@ static void *luna_audio_thread(void *arg)
       atomic_fetch_add_explicit(&g_audio_played, retire, memory_order_release);
       submitted += retire;
       off_retired += retire;
-      if (getenv("LUNARIA_TRACE_AUDIO_CLOCK")) {
+      static int trace = -1;
+      if (trace < 0) trace = getenv("LUNARIA_TRACE_AUDIO_CLOCK") != NULL;
+      if (trace) {
         static uint64_t ticks, dropped, retired_sum, last;
         ++ticks;
         dropped += drop;

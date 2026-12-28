@@ -33,7 +33,6 @@ int lo_der_expect(struct lo_der *r, int tag, struct lo_der *body)
   }
   return 1;
 }
-int lo_der_len(struct lo_der *r) { return (int)(r->end - r->p); }
 
 static int buf_room(struct lo_buf *b, size_t more)
 {

@@ -57,12 +57,11 @@ public:
 
     bool IsIdentity() const;
     bool IsEmpty() const;
-    // Called for every argument by every pass and emitter.  A value that is not
-    // Opaque (an immediate, or empty) is answered here without a call; only an
-    // Opaque value, which refers to an instruction, takes the out-of-line path
-    // that follows Identity chains.
-    bool IsImmediate() const { return type != Type::Opaque || IsImmediateOpaque(); }
-    Type GetType() const { return type != Type::Opaque ? type : GetTypeOpaque(); }
+    // Called for every argument by every pass and emitter, so these are inline
+    // (in microinstruction.h, as they look at the instruction).  Only a chain of
+    // Identity instructions, which is rare, is followed out of line.
+    bool IsImmediate() const;
+    Type GetType() const;
 
     Inst* GetInst() const;
     Inst* GetInstRecursive() const;
@@ -135,8 +134,8 @@ public:
     bool IsZero() const;
 
 private:
-    bool IsImmediateOpaque() const;
-    Type GetTypeOpaque() const;
+    bool IsImmediateIdentity() const;
+    Type GetTypeIdentity() const;
 
     Type type;
 
@@ -192,3 +191,5 @@ using NZCV = TypedValue<Type::NZCVFlags>;
 using Table = TypedValue<Type::Table>;
 
 }  // namespace Dynarmic::IR
+
+#include "dynarmic/ir/microinstruction.h"  // the inline members of Value

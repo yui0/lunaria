@@ -193,19 +193,6 @@ int X509_STORE_add_cert(X509_STORE *s, X509 *x)
   }
   return 1;
 }
-int luna_x509_load_pem(X509_STORE *s, const char *pem, size_t len)
-{
-  BIO *b = BIO_new_mem_buf(pem, (int)len);
-  int added = 0;
-  X509 *x;
-  while (b && (x = PEM_read_bio_X509(b, NULL, NULL, NULL))) {
-    if (X509_STORE_add_cert(s, x)) ++added;
-    X509_free(x);
-  }
-  BIO_free(b);
-  ERR_clear_error();
-  return added;
-}
 
 /* A bundle file and/or a directory of PEM files (hashed names included), read now rather than on demand. */
 int X509_STORE_load_locations(X509_STORE *s, const char *file, const char *dir)

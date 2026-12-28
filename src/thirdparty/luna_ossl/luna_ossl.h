@@ -681,7 +681,6 @@ int PEM_write_bio_X509(BIO *b, const X509 *x);
 /* the OpenSSL-ish extras luna needs between the .c files */
 X509 *luna_x509_from_der(const unsigned char *der, size_t len);
 int luna_x509_der(const X509 *x, const unsigned char **der, size_t *len);
-int luna_x509_load_pem(X509_STORE *s, const char *pem, size_t len);   /* number of certificates added */
 
 
 /* ---- TLS ----------------------------------------------------------------- */

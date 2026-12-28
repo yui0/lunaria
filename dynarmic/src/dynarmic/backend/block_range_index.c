@@ -2,142 +2,113 @@
 #include "dynarmic/backend/block_range_index.h"
 
 #include <stdlib.h>
+#include <string.h>
 
-struct dynarmic_block_range_node {
-    struct dynarmic_block_range_node *left, *right;
-    uint64_t first, last, location, max_last;
-    unsigned height;
+enum { GRANULE_BITS = 7, CHUNK_BITS = 10, FIRST_BUCKETS = 256 };
+
+struct node {
+    uint64_t first, location;
+    uint32_t length;                          /* last - first */
+    uint32_t next;                            /* node number + 1 */
 };
-
 struct dynarmic_block_range_chunk {
-    struct dynarmic_block_range_chunk *next;
-    unsigned used;
-    struct dynarmic_block_range_node nodes[256];
+    struct node nodes[1u << CHUNK_BITS];
 };
 
-static struct dynarmic_block_range_node *allocate_node(struct dynarmic_block_range_index *index) {
-    struct dynarmic_block_range_chunk *chunk = index->chunks;
-    if (!chunk || chunk->used == sizeof chunk->nodes / sizeof chunk->nodes[0]) {
-        chunk = malloc(sizeof *chunk);
-        if (!chunk) return NULL;
-        chunk->next = index->chunks;
-        chunk->used = 0;
-        index->chunks = chunk;
-    }
-    return &chunk->nodes[chunk->used++];
+static struct node *node_at(const struct dynarmic_block_range_index *index, uint32_t number) {
+    return &index->chunks[number >> CHUNK_BITS]->nodes[number & ((1u << CHUNK_BITS) - 1)];
 }
 
-static unsigned height(const struct dynarmic_block_range_node *node) {
-    return node ? node->height : 0;
+static uint32_t *bucket(const struct dynarmic_block_range_index *index, uint64_t granule) {
+    return &index->heads[(uint32_t)((granule * 0x9E3779B97F4A7C15u) >> 32) & index->bucket_mask];
 }
 
-static void update(struct dynarmic_block_range_node *node) {
-    const unsigned left = height(node->left), right = height(node->right);
-    node->height = 1 + (left > right ? left : right);
-    node->max_last = node->last;
-    if (node->left && node->left->max_last > node->max_last)
-        node->max_last = node->left->max_last;
-    if (node->right && node->right->max_last > node->max_last)
-        node->max_last = node->right->max_last;
-}
-
-static struct dynarmic_block_range_node *rotate_left(struct dynarmic_block_range_node *node) {
-    struct dynarmic_block_range_node *next = node->right;
-    node->right = next->left;
-    next->left = node;
-    update(node);
-    update(next);
-    return next;
-}
-
-static struct dynarmic_block_range_node *rotate_right(struct dynarmic_block_range_node *node) {
-    struct dynarmic_block_range_node *next = node->left;
-    node->left = next->right;
-    next->right = node;
-    update(node);
-    update(next);
-    return next;
-}
-
-static int compare(uint64_t first, uint64_t last, uint64_t location,
-                   const struct dynarmic_block_range_node *node) {
-    if (first != node->first) return first < node->first ? -1 : 1;
-    if (last != node->last) return last < node->last ? -1 : 1;
-    if (location != node->location) return location < node->location ? -1 : 1;
-    return 0;
-}
-
-static struct dynarmic_block_range_node *insert(struct dynarmic_block_range_index *index,
-                                               struct dynarmic_block_range_node *node,
-                                               uint64_t first, uint64_t last,
-                                               uint64_t location, int *success) {
-    if (!node) {
-        node = allocate_node(index);
-        if (!node) {
-            *success = 0;
-            return NULL;
+/* Room for one more node, and at most one node per bucket on average. */
+static int grow(struct dynarmic_block_range_index *index) {
+    const uint32_t chunk = index->count >> CHUNK_BITS;
+    if (!(index->count & ((1u << CHUNK_BITS) - 1))) {
+        if (chunk == index->chunk_capacity) {
+            const uint32_t capacity = chunk ? chunk * 2 : 16;
+            void *chunks = realloc(index->chunks, capacity * sizeof *index->chunks);
+            if (!chunks) return 0;
+            index->chunks = chunks;
+            index->chunk_capacity = capacity;
         }
-        *node = (struct dynarmic_block_range_node){
-            .first = first, .last = last, .location = location,
-            .max_last = last, .height = 1,
-        };
-        return node;
+        if (!(index->chunks[chunk] = malloc(sizeof **index->chunks))) return 0;
     }
-    const int order = compare(first, last, location, node);
-    if (order < 0)
-        node->left = insert(index, node->left, first, last, location, success);
-    else if (order > 0)
-        node->right = insert(index, node->right, first, last, location, success);
-    else
-        return node;
-    if (!*success) return node;
-    if (last > node->max_last) node->max_last = last;
-    const unsigned left = height(node->left), right = height(node->right);
-    node->height = 1 + (left > right ? left : right);
-    if (left > right + 1) {
-        if (height(node->left->right) > height(node->left->left))
-            node->left = rotate_left(node->left);
-        return rotate_right(node);
+    if (!index->heads || index->count > index->bucket_mask) {
+        const uint32_t buckets = index->heads ? (index->bucket_mask + 1) * 2 : FIRST_BUCKETS;
+        uint32_t *heads = calloc(buckets, sizeof *heads);
+        if (!heads) {
+            if (!(index->count & ((1u << CHUNK_BITS) - 1))) free(index->chunks[chunk]);
+            return 0;
+        }
+        free(index->heads);
+        index->heads = heads;
+        index->bucket_mask = buckets - 1;
+        for (uint32_t i = 0; i < index->count; ++i) {
+            struct node *node = node_at(index, i);
+            uint32_t *head = bucket(index, node->first >> GRANULE_BITS);
+            node->next = *head;
+            *head = i + 1;
+        }
     }
-    if (right > left + 1) {
-        if (height(node->right->left) > height(node->right->right))
-            node->right = rotate_right(node->right);
-        return rotate_left(node);
+    return 1;
+}
+
+static int add(struct dynarmic_block_range_index *index,
+               uint64_t first, uint32_t length, uint64_t location) {
+    if (index->heads) {
+        for (uint32_t i = *bucket(index, first >> GRANULE_BITS); i;) {
+            const struct node *node = node_at(index, i - 1);
+            if (node->first == first && node->location == location && node->length == length) return 1;
+            i = node->next;
+        }
     }
-    return node;
+    if (!grow(index)) return 0;
+    uint32_t *head = bucket(index, first >> GRANULE_BITS);
+    *node_at(index, index->count) = (struct node){first, location, length, *head};
+    *head = ++index->count;
+    if (length > index->longest) index->longest = length;
+    return 1;
 }
 
 int dynarmic_block_range_add(struct dynarmic_block_range_index *index,
                             uint64_t first, uint64_t last, uint64_t location) {
-    int success = 1;
-    if (first <= last)
-        index->root = insert(index, index->root, first, last, location, &success);
-    return success;
+    if (first > last) return 1;
+    /* No block is 4 GiB long; a caller's range still may be. */
+    for (; last - first > UINT32_MAX; first += (uint64_t)UINT32_MAX + 1)
+        if (!add(index, first, UINT32_MAX, location)) return 0;
+    return add(index, first, (uint32_t)(last - first), location);
 }
 
 void dynarmic_block_range_clear(struct dynarmic_block_range_index *index) {
-    struct dynarmic_block_range_chunk *chunk = index->chunks;
-    while (chunk) {
-        struct dynarmic_block_range_chunk *next = chunk->next;
-        free(chunk);
-        chunk = next;
-    }
-    index->chunks = NULL;
-    index->root = NULL;
-}
-
-static void query(const struct dynarmic_block_range_node *node,
-                  uint64_t first, uint64_t last,
-                  dynarmic_block_range_visit visit, void *context) {
-    if (!node || node->max_last < first) return;
-    query(node->left, first, last, visit, context);
-    if (node->first > last) return;
-    if (node->last >= first) visit(node->location, context);
-    query(node->right, first, last, visit, context);
+    for (uint32_t i = 0; i << CHUNK_BITS < index->count; ++i) free(index->chunks[i]);
+    free(index->chunks);
+    free(index->heads);
+    memset(index, 0, sizeof *index);
 }
 
 void dynarmic_block_range_query(const struct dynarmic_block_range_index *index,
                                uint64_t first, uint64_t last,
                                dynarmic_block_range_visit visit, void *context) {
-    if (first <= last) query(index->root, first, last, visit, context);
+    if (first > last || !index->count) return;
+    const uint64_t begin = (first > index->longest ? first - index->longest : 0) >> GRANULE_BITS;
+    const uint64_t end = last >> GRANULE_BITS;
+    if (end - begin >= index->count) {        /* fewer ranges than granules: look at them all */
+        for (uint32_t i = 0; i < index->count; ++i) {
+            const struct node *node = node_at(index, i);
+            if (node->first <= last && node->first + node->length >= first) visit(node->location, context);
+        }
+        return;
+    }
+    for (uint64_t granule = begin; granule <= end; ++granule) {
+        for (uint32_t i = *bucket(index, granule); i;) {
+            const struct node *node = node_at(index, i - 1);
+            /* The chain may hold other granules' ranges: each is seen from its own. */
+            if (node->first >> GRANULE_BITS == granule && node->first <= last &&
+                node->first + node->length >= first) visit(node->location, context);
+            i = node->next;
+        }
+    }
 }

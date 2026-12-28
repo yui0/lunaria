@@ -50,8 +50,6 @@ void lo_md_final(union lo_mdstate *s, const EVP_MD *md, unsigned char *out);
 int lo_md_oneshot(const EVP_MD *md, const void *d, size_t n, unsigned char *out);
 int lo_hmac_begin(EVP_MD_CTX *c, const EVP_MD *md, const void *key, size_t klen);
 int lo_hmac_end(EVP_MD_CTX *c, unsigned char *out, size_t *outlen);
-int lo_hmac(const EVP_MD *md, const void *key, size_t klen, const void *d1, size_t n1,
-            const void *d2, size_t n2, unsigned char *out);
 
 /* ---- keys -------------------------------------------------------------- */
 struct ec_point_st { mbedtls_ecp_point p; };
@@ -106,7 +104,6 @@ void lo_ed25519_pub(const unsigned char seed[32], unsigned char pub[32]);
 struct lo_der { const unsigned char *p, *end; };
 int lo_der_next(struct lo_der *r, int *tag, struct lo_der *body);       /* 1 ok */
 int lo_der_expect(struct lo_der *r, int tag, struct lo_der *body);
-int lo_der_len(struct lo_der *r);
 struct lo_buf { unsigned char *p; size_t n, cap; int err; };
 void lo_buf_put(struct lo_buf *b, const void *d, size_t n);
 void lo_buf_tlv(struct lo_buf *b, int tag, const void *d, size_t n);    /* appends tag+len+d */
@@ -118,10 +115,8 @@ void lo_buf_free(struct lo_buf *b);
 EC_GROUP *lo_ec_group_dup(const EC_GROUP *g);
 int lo_ec_group_encode(const EC_GROUP *g, struct lo_buf *out);
 EC_GROUP *lo_ec_group_decode(struct lo_der *r);
-int lo_curve_nid_from_id(mbedtls_ecp_group_id id);
 int lo_md_oid(const EVP_MD *md, const unsigned char **oid);
 int lo_buf_emit(struct lo_buf *b, unsigned char **pp);
-int lo_curve_oid(int nid, const unsigned char **oid);
 int lo_curve_nid_from_oid(const unsigned char *oid, size_t len);
 
 /* Names of the OIDs we handle */

@@ -5,14 +5,16 @@
 
 #pragma once
 
+#include <array>
 #include <string>
 
 #include <fmt/format.h>
+#include <mcl/assert.hpp>
 #include <mcl/stdint.hpp>
 
-namespace Dynarmic::IR {
+#include "dynarmic/ir/type.h"
 
-enum class Type;
+namespace Dynarmic::IR {
 
 /**
  * The Opcodes of our intermediate representation.
@@ -31,14 +33,35 @@ enum class Opcode {
 
 constexpr size_t OpcodeCount = static_cast<size_t>(Opcode::NUM_OPCODE);
 
+constexpr size_t max_arg_count = 4;
+
+struct OpcodeSignature {
+    Type type;
+    u32 num_args;
+    std::array<Type, max_arg_count> arg_types;
+};
+
+/// One entry per Opcode.  Every pass and emitter asks for every argument of
+/// every instruction, so the table is flat and the lookups are inline.
+extern const std::array<OpcodeSignature, OpcodeCount> opcode_signatures;
+
 /// Get return type of an opcode
-Type GetTypeOf(Opcode op);
+inline Type GetTypeOf(Opcode op) {
+    DEBUG_ASSERT(static_cast<size_t>(op) < OpcodeCount);
+    return opcode_signatures[static_cast<size_t>(op)].type;
+}
 
 /// Get the number of arguments an opcode accepts
-size_t GetNumArgsOf(Opcode op);
+inline size_t GetNumArgsOf(Opcode op) {
+    DEBUG_ASSERT(static_cast<size_t>(op) < OpcodeCount);
+    return opcode_signatures[static_cast<size_t>(op)].num_args;
+}
 
 /// Get the required type of an argument of an opcode
-Type GetArgTypeOf(Opcode op, size_t arg_index);
+inline Type GetArgTypeOf(Opcode op, size_t arg_index) {
+    DEBUG_ASSERT(arg_index < GetNumArgsOf(op));
+    return opcode_signatures[static_cast<size_t>(op)].arg_types[arg_index];
+}
 
 /// Get the name of an opcode.
 std::string GetNameOf(Opcode op);

@@ -11445,20 +11445,23 @@ static void cfs_enqueue(ArmThread &w) {
     }
     return;
   }
-  unsigned running = 0;
+  ArmThread *running[16];                 /* one per engine, and there are at most 8 */
+  unsigned running_n = 0;
   uint64_t total = cfs_weight(w);
-  for (const ArmThread &c : g_threads) {
+  for (ArmThread &c : g_threads) {
     if (c.finished || &c == &w || gl_tid_marked(c.id)) continue;
-    if (c.running) { ++running; total += cfs_weight(c); }
-    else if (c.id < 256 && g_in_ready[c.id]) total += cfs_weight(c);
+    if (c.running) {
+      if (running_n < 16) running[running_n++] = &c;
+      total += cfs_weight(c);
+    } else if (c.id < 256 && g_in_ready[c.id]) total += cfs_weight(c);
   }
   const unsigned workers = a64_engine_count() > 1 ? a64_engine_count() - 1 : 1;
-  if (running < workers) return;    /* an idle worker will take it */
+  if (running_n < workers) return;    /* an idle worker will take it */
   const uint64_t now = host_mono_ns();
   ArmThread *victim = nullptr;
   uint64_t victim_v = 0;
-  for (ArmThread &c : g_threads) {
-    if (c.finished || !c.running || gl_tid_marked(c.id)) continue;
+  for (unsigned i = 0; i < running_n; ++i) {
+    ArmThread &c = *running[i];
     uint64_t *deadline = __atomic_load_n(&c.slice_deadline, __ATOMIC_ACQUIRE);
     if (!deadline) continue;
     const uint64_t start = __atomic_load_n(&c.slice_start_ns, __ATOMIC_RELAXED);
@@ -23663,9 +23666,6 @@ static std::string arsc_best_bitmap_path(uint32_t resid)
 }
 
 static bool arsc_select_entry_uncached(uint32_t resid,struct arsc_entry_view *best,
-                                       size_t *string_base,size_t *string_count);
-
-static bool arsc_select_entry_uncached(uint32_t resid,struct arsc_entry_view *best,
                                        size_t *string_base,size_t *string_count)
 {
   struct arsc_entry_view candidate= {0};
@@ -25840,38 +25840,42 @@ static const char *guest_app_data_dir() {
  * realpath is a syscall walk made while the execution lock is held.  Resolve a
  * root once and remember it; a root that does not resolve yet (not created)
  * is retried, never remembered. */
-static const char *host_root_canonical(const char *root, char *out, size_t cap) {
-  struct entry {
-    std::string root, canonical;
-  };
-  static std::mutex mu;
-  static std::vector<entry> cache;
-  {
-    std::lock_guard<std::mutex> lk(mu);
-    for (const entry &e : cache)
-      if (e.root == root) {
-        if (e.canonical.size() >= cap) return nullptr;
-        memcpy(out, e.canonical.c_str(), e.canonical.size() + 1);
-        return out;
-      }
-  }
+struct host_root {
+  struct host_root *next;
+  size_t root_len, len;
+  const char *canonical;
+  char root[];                            /* the canonical spelling follows it */
+};
+static const struct host_root *host_root_canonical(const char *root, size_t root_len) {
+  /* Entries never change and are never freed, so a reader takes no lock.  Two
+   * threads may add the same root; either answer is right. */
+  static std::atomic<struct host_root *> roots;
+  struct host_root *first = roots.load(std::memory_order_acquire);
+  for (const struct host_root *r = first; r; r = r->next)
+    if (r->root_len == root_len && !memcmp(r->root, root, root_len)) return r;
   char resolved[PATH_MAX];
-  if (!luna_host_realpath(root, resolved, sizeof resolved) || strlen(resolved) >= cap)
-    return nullptr;
-  {
-    std::lock_guard<std::mutex> lk(mu);
-    cache.push_back({root, resolved});
-  }
-  memcpy(out, resolved, strlen(resolved) + 1);
-  return out;
+  if (!luna_host_realpath(root, resolved, sizeof resolved)) return nullptr;
+  const size_t len = strlen(resolved);
+  struct host_root *r = (struct host_root *)malloc(sizeof *r + root_len + len + 2);
+  if (!r) return nullptr;
+  r->root_len = root_len;
+  r->len = len;
+  memcpy(r->root, root, root_len + 1);
+  r->canonical = (const char *)memcpy(r->root + root_len + 1, resolved, len + 1);
+  do r->next = first;
+  while (!roots.compare_exchange_weak(first, r, std::memory_order_acq_rel));
+  return r;
 }
 
-static bool path_under_staged_root(const char *path,const char *root) {
-  if (!path || !root || !*root) return false;
-  if (path_under(path,root,strlen(root))) return true;
-  char canonical[PATH_MAX];
-  return host_root_canonical(root,canonical,sizeof canonical) &&
-         path_under(path,canonical,strlen(canonical));
+/* How much of `path` names the directory `root`, as it is spelled or as the host
+ * resolves it: descriptor paths may be canonical while configured mounts contain
+ * symlinks.  0 when the path is not under it. */
+static size_t path_under_root(const char *path,const char *root) {
+  if (!path || !root || !*root) return 0;
+  const size_t root_len = strlen(root);
+  if (path_under(path,root,root_len)) return root_len;
+  const struct host_root *r = host_root_canonical(root,root_len);
+  return r && path_under(path,r->canonical,r->len) ? r->len : 0;
 }
 
 static bool path_is_host_staging(const char *path) {
@@ -25885,7 +25889,7 @@ static bool path_is_host_staging(const char *path) {
   };
   for (const char *v : vars) {
     const char *d = lunaria_env(v);
-    if (path_under_staged_root(path,d)) return true;
+    if (path_under_root(path,d)) return true;
   }
   /* The whole staged app-data tree, not just the five leaves above (files,
    * cache, databases, no_backup, shared_prefs): an app writes elsewhere under
@@ -25897,7 +25901,7 @@ static bool path_is_host_staging(const char *path) {
    * (AppsFlyer decrypts a dex to a temp file under its data directory and
    * loads it with DexFile.loadDex(); the load saw a 0-byte file). */
   if (const char *app = guest_app_data_dir())
-    if (path_under_staged_root(path,app)) return true;
+    if (path_under_root(path,app)) return true;
   /* The script derives most of those from its working directory, and some
    * paths reach us relative to it rather than through one of the vars. */
   static char cwd[PATH_MAX];
@@ -25906,8 +25910,7 @@ static bool path_is_host_staging(const char *path) {
     cwd_ready = true;
     if (!getcwd(cwd, sizeof cwd)) cwd[0] = '\0';
   }
-  if (cwd[0] && cwd[1] && path_under_staged_root(path,cwd)) return true;
-  return false;
+  return cwd[0] && cwd[1] && path_under_root(path,cwd);
 }
 
 /* Defined below, next to the namespace it checks against. */
@@ -26460,14 +26463,9 @@ static const char *unmap_guest_package_file(const char *path,char *buf,size_t ca
       break;
     }
   const char *libdir=LUNARIA_ENV("ANDROID_NATIVE_LIB_DIR");
-  if (n<0 && libdir && *libdir) {
-    char canonical[PATH_MAX];
-    const char *root=libdir;
-    if (!path_under(path,root,strlen(root)) &&
-        host_root_canonical(libdir,canonical,sizeof canonical)) root=canonical;
-    if (path_under(path,root,strlen(root)))
-      n=snprintf(buf,capacity,"%s%s",lunaria_android_native_lib_path(),path+strlen(root));
-  }
+  if (n<0)
+    if (const size_t length=path_under_root(path,libdir))
+      n=snprintf(buf,capacity,"%s%s",lunaria_android_native_lib_path(),path+length);
   if (n<0) return nullptr;
   if ((size_t)n>=capacity) {
     errno=ENAMETOOLONG;
@@ -26492,20 +26490,10 @@ static const char *unmap_guest_file(const char *path,char *buf,size_t capacity)
   int selected=-1;
   size_t selected_length=0;
   for (unsigned i=0; i<6; ++i) {
-    const char *root=roots[i];
-    if (!root || !*root) continue;
-    /* Descriptor paths may be canonical while configured mounts contain
-     * symlinks. Compare all mounts in the same spelling as this path. */
-    char resolved[PATH_MAX];
-    if (!path_under(path,root,strlen(root))) {
-      if (!host_root_canonical(root,resolved,sizeof resolved) ||
-          !path_under(path,resolved,strlen(resolved))) continue;
-      root=resolved;
-    }
-    size_t length=strlen(root);
+    const size_t length=path_under_root(path,roots[i]);
     /* Like forward lookup, reverse lookup must prefer the most specific
      * mount. A device root can be nested inside the app's backing tree. */
-    if (selected<0 || length>selected_length) {
+    if (length>selected_length) {
       selected=(int)i;
       selected_length=length;
     }
@@ -68506,37 +68494,34 @@ static void schedule_pass(uint64_t slice) {
 
   /* Reap the TLS of threads that have ended.  pthread_exit() marks the
    * thread finished from inside its own SVC, where its TLS is still the
-   * running one; here it is nobody's. */
-  if (g_ctx)
-    for (auto &t : g_threads) {
-      /* Not while an engine still has it. pthread_exit() marks the thread finished
-       * from inside its own SVC and the slice keeps running to the halt, so
-       * freeing the TLS and the stack here would pull them out from under guest
-       * code that is still executing on them. The engine releases both itself when
-       * the slice ends.
-       * A retired slot is emptied in place (id 0, finished) and owns nothing. Id 0
-       * is also how the TLS table names the loader's main thread, so releasing
-       * "its" TLS would hand the main thread's page to the next pthread_create,
-       * which zeroes it: every pthread_setspecific the main thread had made would
-       * vanish the first time any thread slot was retired (Unity's player then
-       * finds no per-thread state and stops reading its input queue). */
-      if (t.id && t.finished && !t.running) {
-        arm64_tls_release(*g_ctx, t.id);
-        thread_stack_release(t);
-        /* Nobody may join a detached thread, so nobody will free its
-         * slot: the runtime does it, here, once it has ended. */
-        if (t.detached) join_reap.push_back(t.id);
-      }
+   * running one; here it is nobody's.  The same walk registers threads created
+   * before the ready/wait lists existed, and any a path forgot to enqueue. */
+  for (auto &t : g_threads) {
+    if (!t.id || t.running) continue;
+    if (!t.finished) {
+      if (!g_in_ready[t.id] && !g_in_wait_poll[t.id] &&
+          !luna_deadline_heap_contains(&g_sleep_heap, t.id)) thread_sched_update(t);
+      continue;
     }
+    /* Not while an engine still has it (skipped above). pthread_exit() marks the thread
+     * finished from inside its own SVC and the slice keeps running to the halt, so
+     * freeing the TLS and the stack here would pull them out from under guest
+     * code that is still executing on them. The engine releases both itself when
+     * the slice ends.
+     * A retired slot is emptied in place (id 0, finished) and owns nothing. Id 0
+     * is also how the TLS table names the loader's main thread, so releasing
+     * "its" TLS would hand the main thread's page to the next pthread_create,
+     * which zeroes it: every pthread_setspecific the main thread had made would
+     * vanish the first time any thread slot was retired (Unity's player then
+     * finds no per-thread state and stops reading its input queue). */
+    arm64_tls_release(ctx, t.id);
+    thread_stack_release(t);
+    /* Nobody may join a detached thread, so nobody will free its
+     * slot: the runtime does it, here, once it has ended. */
+    if (t.detached) join_reap.push_back(t.id);
+  }
 
   using HR = Dynarmic::HaltReason;
-  /* Threads created before the ready/wait lists existed, or any path that
-   * forgot to enqueue, are registered here once per pass. */
-  for (auto &t : g_threads) {
-    if (!t.id || t.finished || t.running) continue;
-    if (g_in_ready[t.id] || g_in_wait_poll[t.id] || luna_deadline_heap_contains(&g_sleep_heap, t.id)) continue;
-    thread_sched_update(t);
-  }
   /* A thread parked on a condition must not own the mutex it passed to
    * pthread_cond_wait: whoever has to hold that mutex to signal the
    * condition can then never get it, and the wait ends the process.  The

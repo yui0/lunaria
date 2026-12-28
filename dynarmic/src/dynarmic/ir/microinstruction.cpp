@@ -643,16 +643,6 @@ Inst* Inst::GetAssociatedPseudoOperation(Opcode opcode) {
     return nullptr;
 }
 
-Type Inst::GetType() const {
-    if (op == Opcode::Identity)
-        return args[0].GetType();
-    return GetTypeOf(op);
-}
-
-size_t Inst::NumArgs() const {
-    return GetNumArgsOf(op);
-}
-
 #ifndef NDEBUG
 // Release builds inline GetArg() from the header (see microinstruction.h); this
 // is the checked version for debug builds.

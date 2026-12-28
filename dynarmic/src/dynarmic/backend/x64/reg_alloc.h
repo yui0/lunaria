@@ -8,6 +8,7 @@
 #include <array>
 #include <functional>
 #include <optional>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -18,6 +19,7 @@
 #include "dynarmic/backend/x64/hostloc.h"
 #include "dynarmic/backend/x64/oparg.h"
 #include "dynarmic/backend/x64/reg_location_index.h"
+#include "dynarmic/backend/x64/stack_layout.h"
 #include "dynarmic/ir/cond.h"
 #include "dynarmic/ir/microinstruction.h"
 #include "dynarmic/ir/value.h"
@@ -54,20 +56,20 @@ public:
 
 private:
     // Current instruction state
-    size_t is_being_used_count = 0;
+    u32 is_being_used_count = 0;
     bool is_scratch = false;
     bool is_set_last_use = false;
 
     // Block state
-    size_t current_references = 0;
-    size_t accumulated_uses = 0;
-    size_t total_uses = 0;
+    u32 current_references = 0;
+    u32 accumulated_uses = 0;
+    u32 total_uses = 0;
+    u32 max_bit_width = 0;
 
     // Value state
     // Most locations carry one value. Allocate storage only for aliases.
     IR::Inst* first_value = nullptr;
     std::vector<IR::Inst*> aliases;
-    size_t max_bit_width = 0;
 };
 
 struct Argument {
@@ -111,7 +113,8 @@ class RegAlloc final {
 public:
     using ArgumentInfo = std::array<Argument, IR::max_arg_count>;
 
-    explicit RegAlloc(BlockOfCode& code, std::vector<HostLoc> gpr_order, std::vector<HostLoc> xmm_order);
+    /// The orders in which registers are handed out.  Both must outlive the allocator.
+    explicit RegAlloc(BlockOfCode& code, std::span<const HostLoc> gpr_order, std::span<const HostLoc> xmm_order);
 
     ArgumentInfo GetArgumentInfo(IR::Inst* inst);
     void RegisterPseudoOperation(IR::Inst* inst);
@@ -163,17 +166,17 @@ public:
 private:
     friend struct Argument;
 
-    std::vector<HostLoc> gpr_order;
-    std::vector<HostLoc> xmm_order;
+    std::span<const HostLoc> gpr_order;
+    std::span<const HostLoc> xmm_order;
     bool preserve_host_flags = false;
 
-    HostLoc SelectARegister(const std::vector<HostLoc>& desired_locations) const;
+    HostLoc SelectARegister(std::span<const HostLoc> desired_locations) const;
     std::optional<HostLoc> ValueLocation(const IR::Inst* value) const;
 
-    HostLoc UseImpl(IR::Value use_value, const std::vector<HostLoc>& desired_locations,
+    HostLoc UseImpl(IR::Value use_value, std::span<const HostLoc> desired_locations,
                     bool allow_dword_spill = false);
-    HostLoc UseScratchImpl(IR::Value use_value, const std::vector<HostLoc>& desired_locations);
-    HostLoc ScratchImpl(const std::vector<HostLoc>& desired_locations);
+    HostLoc UseScratchImpl(IR::Value use_value, std::span<const HostLoc> desired_locations);
+    HostLoc ScratchImpl(std::span<const HostLoc> desired_locations);
     void DefineValueImpl(IR::Inst* def_inst, HostLoc host_loc);
     void DefineValueImpl(IR::Inst* def_inst, const IR::Value& use_inst);
 
@@ -186,7 +189,7 @@ private:
     void SpillRegister(HostLoc loc);
     HostLoc FindFreeSpill() const;
 
-    std::vector<HostLocInfo> hostloc_info;
+    std::array<HostLocInfo, NonSpillHostLocCount + SpillCount> hostloc_info;
     // The non-const LocInfo records changes to locations and to the current scope.
     mutable dynarmic_reg_location_index locations{};
     HostLocInfo& LocInfo(HostLoc loc);
@@ -197,5 +200,24 @@ private:
     void EmitMove(size_t bit_width, HostLoc to, HostLoc from);
     void EmitExchange(HostLoc a, HostLoc b);
 };
+
+/// any_gpr without the registers that `conf` gives a fixed use.
+template<typename UserConfig>
+std::vector<HostLoc> GprOrder(const UserConfig& conf) {
+    std::vector<HostLoc> gprs{any_gpr};
+    if (conf.page_table) {
+        std::erase(gprs, HostLoc::R14);
+    }
+    if (conf.fastmem_pointer) {
+        std::erase(gprs, HostLoc::R13);
+    }
+    if (conf.enable_cycle_counting) {
+        // R12 holds the cycles remaining: a counter in memory is a
+        // read-modify-write chain through store forwarding that every
+        // block pays, a register is one cycle.
+        std::erase(gprs, HostLoc::R12);
+    }
+    return gprs;
+}
 
 }  // namespace Dynarmic::Backend::X64

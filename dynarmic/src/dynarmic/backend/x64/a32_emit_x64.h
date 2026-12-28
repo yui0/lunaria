@@ -16,6 +16,7 @@
 #include "dynarmic/backend/block_range_information.h"
 #include "dynarmic/backend/x64/a32_jitstate.h"
 #include "dynarmic/backend/x64/emit_x64.h"
+#include "dynarmic/backend/x64/reg_alloc.h"
 #include "dynarmic/frontend/A32/a32_location_descriptor.h"
 #include "dynarmic/interface/A32/a32.h"
 #include "dynarmic/interface/A32/config.h"
@@ -57,6 +58,7 @@ public:
 
 protected:
     const A32::UserConfig conf;
+    const std::vector<HostLoc> gpr_order = GprOrder(conf);
     A32::Jit* jit_interface;
     BlockRangeInformation<u32> block_ranges;
 

@@ -17,6 +17,7 @@
 #include "dynarmic/backend/code_cache_segment.h"
 #include "dynarmic/backend/x64/a64_jitstate.h"
 #include "dynarmic/backend/x64/emit_x64.h"
+#include "dynarmic/backend/x64/reg_alloc.h"
 #include "dynarmic/frontend/A64/a64_location_descriptor.h"
 #include "dynarmic/interface/A64/a64.h"
 #include "dynarmic/interface/A64/config.h"
@@ -88,6 +89,7 @@ protected:
     u64 constant_store_value = 0;
 
     const A64::UserConfig conf;
+    const std::vector<HostLoc> gpr_order = GprOrder(conf);
     A64::Jit* jit_interface;
     std::array<BlockRangeInformation<u64>, DYNARMIC_CODE_CACHE_SEGMENTS> block_ranges;
     dynarmic_code_cache_segment code_segment;

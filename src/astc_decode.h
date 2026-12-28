@@ -220,41 +220,39 @@ static void astc_quints(uint32_t Q, unsigned q[3]) {
   }
 }
 
-/* n encoded values of level q from bit pos; out[i] = trit/quint << bits | m. */
+/* The next n bits of a group already loaded into *g. */
+static inline uint32_t astc_take(uint64_t *g, int n) {
+  uint32_t r = (uint32_t)*g & ((1u << n) - 1u);
+  *g >>= n;
+  return r;
+}
+
+/* n encoded values of level q from bit pos; out[i] = trit/quint << bits | m.
+ * A group is at most 5*6+8 bits, so one 64-bit load covers it. */
 static void astc_ise_read(const uint64_t v[2], int pos, int n, int q, uint8_t *out) {
-  int b = astc_ise_bits[q], i, k;
-  if (astc_ise_trit[q]) {
-    for (i = 0; i < n; i += 5) {
-      unsigned m[5], t[5];
-      uint32_t T;
-      m[0] = astc_bits(v, pos, b); pos += b;
-      T = astc_bits(v, pos, 2); pos += 2;
-      m[1] = astc_bits(v, pos, b); pos += b;
-      T |= astc_bits(v, pos, 2) << 2; pos += 2;
-      m[2] = astc_bits(v, pos, b); pos += b;
-      T |= astc_bits(v, pos, 1) << 4; pos += 1;
-      m[3] = astc_bits(v, pos, b); pos += b;
-      T |= astc_bits(v, pos, 2) << 5; pos += 2;
-      m[4] = astc_bits(v, pos, b); pos += b;
-      T |= astc_bits(v, pos, 1) << 7; pos += 1;
-      astc_trits(T, t);
-      for (k = 0; k < 5 && i + k < n; ++k) out[i + k] = (uint8_t)((t[k] << b) | m[k]);
-    }
-  } else if (astc_ise_quint[q]) {
-    for (i = 0; i < n; i += 3) {
-      unsigned m[3], qq[3];
-      uint32_t Q;
-      m[0] = astc_bits(v, pos, b); pos += b;
-      Q = astc_bits(v, pos, 3); pos += 3;
-      m[1] = astc_bits(v, pos, b); pos += b;
-      Q |= astc_bits(v, pos, 2) << 3; pos += 2;
-      m[2] = astc_bits(v, pos, b); pos += b;
-      Q |= astc_bits(v, pos, 2) << 5; pos += 2;
-      astc_quints(Q, qq);
-      for (k = 0; k < 3 && i + k < n; ++k) out[i + k] = (uint8_t)((qq[k] << b) | m[k]);
-    }
-  } else {
+  static const uint8_t trit_bits[5] = {2, 2, 1, 2, 1}, quint_bits[3] = {3, 2, 2};
+  const int b = astc_ise_bits[q], trit = astc_ise_trit[q];
+  const int per = trit ? 5 : astc_ise_quint[q] ? 3 : 0;
+  const uint8_t *extra = trit ? trit_bits : quint_bits;
+  int i, k;
+  if (!per) {
     for (i = 0; i < n; ++i, pos += b) out[i] = (uint8_t)astc_bits(v, pos, b);
+    return;
+  }
+  for (i = 0; i < n; i += per, pos += per * b + (trit ? 8 : 7)) {
+    uint64_t g = pos >= 128 ? 0 : pos >= 64 ? v[1] >> (pos - 64)
+                 : pos ? v[0] >> pos | v[1] << (64 - pos) : v[0];
+    unsigned m[5], d[5];
+    uint32_t packed = 0;
+    int at = 0;
+    for (k = 0; k < per; ++k) {
+      m[k] = astc_take(&g, b);
+      packed |= astc_take(&g, extra[k]) << at;
+      at += extra[k];
+    }
+    if (trit) astc_trits(packed, d);
+    else astc_quints(packed, d);
+    for (k = 0; k < per && i + k < n; ++k) out[i + k] = (uint8_t)((d[k] << b) | m[k]);
   }
 }
 
@@ -414,25 +412,33 @@ static int astc_endpoints(int cem, const uint8_t *in, int e0[4], int e1[4]) {
   }
 }
 
-static void astc_error_block(int bw, int bh, uint8_t *out) {
-  int i;
-  for (i = 0; i < bw * bh; ++i) {
-    out[4 * i + 0] = 255;
-    out[4 * i + 1] = 0;
-    out[4 * i + 2] = 255;
-    out[4 * i + 3] = 255;
-  }
+/* A block of one colour; the error colour is magenta. */
+static void astc_fill_block(int bw, int bh, const uint8_t rgba[4], uint8_t *out, size_t stride) {
+  int x, y;
+  for (y = 0; y < bh; ++y, out += stride)
+    for (x = 0; x < bw; ++x) memcpy(out + 4 * x, rgba, 4);
+}
+static void astc_error_block(int bw, int bh, uint8_t *out, size_t stride) {
+  static const uint8_t magenta[4] = {255, 0, 255, 255};
+  astc_fill_block(bw, bh, magenta, out, stride);
 }
 
-/* One 16-byte block into bw*bh RGBA8 texels, row-major. */
-static void astc_decode_block(const uint8_t *blk, int bw, int bh, int srgb, uint8_t *out) {
+/* The four channels of a texel. */
+typedef int16_t astc_v4 __attribute__((vector_size(8)));
+typedef uint8_t astc_b4 __attribute__((vector_size(4)));
+
+/* One 16-byte block into bw*bh RGBA8 texels, rows `stride` bytes apart. */
+static void astc_decode_block(const uint8_t *blk, int bw, int bh, int srgb, uint8_t *out,
+                              size_t stride) {
   uint64_t v[2], w[2], c[2];
   unsigned mode, gw, gh, dual, prec, R, A, B;
   int q, nw, wbits, parts, below, cfg_end, cem[4], nints = 0, cq, i, p, x, y;
   int ccs = -1, seed = 0, ds, dt;
-  int jx[12], fx[12], jy[12], fy[12], lo[4][4], hi[4][4];
+  int jx[12], fx[12];
   uint8_t raw[64], wt[2][13 * 13], ints[18], unq[18];
   int ep[4][2][4];
+  astc_v4 base[4], step[4], second = {0, 0, 0, 0};
+  const int16_t linear = srgb ? 0 : -1, round = srgb ? 32 : 0;
   astc_part pt = {0, 0, {0}, {0}, {0}};
 
   memcpy(v, blk, 16);
@@ -440,20 +446,15 @@ static void astc_decode_block(const uint8_t *blk, int bw, int bh, int srgb, uint
   if ((mode & 0x1FFu) == 0x1FCu) {
     unsigned mins = astc_bits(v, 12, 13), maxs = astc_bits(v, 25, 13);
     unsigned mint = astc_bits(v, 38, 13), maxt = astc_bits(v, 51, 13);
-    int ch[4];
+    uint8_t ch[4];
     if ((mode & 0x200u) || astc_bits(v, 10, 2) != 3u ||
         (!(mins == 0x1FFFu && maxs == 0x1FFFu && mint == 0x1FFFu && maxt == 0x1FFFu) &&
          (mins >= maxs || mint >= maxt))) {
-      astc_error_block(bw, bh, out);
+      astc_error_block(bw, bh, out, stride);
       return;
     }
-    for (i = 0; i < 4; ++i) ch[i] = (int)(astc_bits(v, 64 + 16 * i, 16) >> 8);
-    for (i = 0; i < bw * bh; ++i) {
-      out[4 * i + 0] = (uint8_t)ch[0];
-      out[4 * i + 1] = (uint8_t)ch[1];
-      out[4 * i + 2] = (uint8_t)ch[2];
-      out[4 * i + 3] = (uint8_t)ch[3];
-    }
+    for (i = 0; i < 4; ++i) ch[i] = blk[9 + 2 * i];
+    astc_fill_block(bw, bh, ch, out, stride);
     return;
   }
 
@@ -476,7 +477,7 @@ static void astc_decode_block(const uint8_t *blk, int bw, int bh, int srgb, uint
   } else {
     R = (((mode >> 2) & 3u) << 1) | ((mode >> 4) & 1u);
     if (((mode >> 2) & 3u) == 0u) {
-      astc_error_block(bw, bh, out);
+      astc_error_block(bw, bh, out, stride);
       return;
     }
     A = (mode >> 5) & 3u;
@@ -488,7 +489,7 @@ static void astc_decode_block(const uint8_t *blk, int bw, int bh, int srgb, uint
     default:
       if (((mode >> 5) & 3u) == 0u) { gw = 6; gh = 10; }
       else if (((mode >> 5) & 3u) == 1u) { gw = 10; gh = 6; }
-      else { astc_error_block(bw, bh, out); return; }
+      else { astc_error_block(bw, bh, out, stride); return; }
       break;
     }
   }
@@ -498,7 +499,7 @@ static void astc_decode_block(const uint8_t *blk, int bw, int bh, int srgb, uint
   wbits = nw <= 64 ? astc_ise_size(nw, q) : 0;
   if ((int)gw > bw || (int)gh > bh || nw > 64 || wbits < 24 || wbits > 96 ||
       (dual && parts == 4)) {
-    astc_error_block(bw, bh, out);
+    astc_error_block(bw, bh, out, stride);
     return;
   }
 
@@ -527,13 +528,13 @@ static void astc_decode_block(const uint8_t *blk, int bw, int bh, int srgb, uint
   }
   for (p = 0; p < parts; ++p) nints += 2 * ((cem[p] >> 2) + 1);
   if (nints > 18 || below < cfg_end) {
-    astc_error_block(bw, bh, out);
+    astc_error_block(bw, bh, out, stride);
     return;
   }
   for (cq = 20; cq >= 0; --cq)
     if (astc_ise_size(nints, cq) <= below - cfg_end) break;
   if (cq < 4) {
-    astc_error_block(bw, bh, out);
+    astc_error_block(bw, bh, out, stride);
     return;
   }
 
@@ -544,7 +545,7 @@ static void astc_decode_block(const uint8_t *blk, int bw, int bh, int srgb, uint
   for (i = 0; i < nints; ++i) unq[i] = astc_colour_unq[cq][ints[i]];
   for (p = 0, i = 0; p < parts; ++p) {
     if (!astc_endpoints(cem[p], unq + i, ep[p][0], ep[p][1])) {
-      astc_error_block(bw, bh, out);
+      astc_error_block(bw, bh, out, stride);
       return;
     }
     i += 2 * ((cem[p] >> 2) + 1);
@@ -557,21 +558,25 @@ static void astc_decode_block(const uint8_t *blk, int bw, int bh, int srgb, uint
   /* Rows of 13: one zero past each row and a zero row below the grid, as
    * the infill reads a texel's right and lower neighbours (with a zero
    * factor) at the far edges. */
-  memset(wt, 0, sizeof wt);
-  for (i = 0; i < (int)(gw * gh); ++i) {
-    int gx = i % (int)gw, gy = i / (int)gw;
-    wt[0][gy * 13 + gx] = astc_weight_unq[q][raw[dual ? 2 * i : i]];
-    if (dual) wt[1][gy * 13 + gx] = astc_weight_unq[q][raw[2 * i + 1]];
-  }
+  memset(wt, 0, dual ? sizeof wt : sizeof wt[0]);
+  for (y = 0, i = 0; y < (int)gh; ++y)
+    for (x = 0; x < (int)gw; ++x) {
+      wt[0][y * 13 + x] = astc_weight_unq[q][raw[i++]];
+      if (dual) wt[1][y * 13 + x] = astc_weight_unq[q][raw[i++]];
+    }
 
   /* Everything below is per texel; what does not depend on the texel is
-   * done once: the expanded endpoints, the partition hash, the infill
-   * positions along each axis. */
+   * done once: the endpoints, the partition hash, the infill positions along
+   * each axis.  A channel is e = e0*64 + (e1-e0)*w, at most 255*64, and its
+   * 8-bit value is ((e0' * (64-w) + e1' * w + 32) >> 6) >> 8 for the 16-bit
+   * endpoints e' = e*257 (linear) or e*256+128 (sRGB); both reduce to shifts
+   * of e that fit 16 bits. */
   for (p = 0; p < parts; ++p)
     for (i = 0; i < 4; ++i) {
-      lo[p][i] = srgb ? (ep[p][0][i] << 8) | 0x80 : ep[p][0][i] * 257;
-      hi[p][i] = srgb ? (ep[p][1][i] << 8) | 0x80 : ep[p][1][i] * 257;
+      base[p][i] = (int16_t)(ep[p][0][i] * 64);
+      step[p][i] = (int16_t)(ep[p][1][i] - ep[p][0][i]);
     }
+  if (dual) second[ccs] = -1;
   if (parts > 1) astc_partition_setup(&pt, seed, parts, bw * bh < 31);
   ds = (1024 + bw / 2) / (bw - 1);
   dt = (1024 + bh / 2) / (bh - 1);
@@ -580,29 +585,26 @@ static void astc_decode_block(const uint8_t *blk, int bw, int bh, int srgb, uint
     jx[x] = gs >> 4;
     fx[x] = gs & 15;
   }
-  for (y = 0; y < bh; ++y) {
-    int gt = (dt * y * (int)(gh - 1) + 32) >> 6;
-    jy[y] = gt >> 4;
-    fy[y] = gt & 15;
-  }
-  for (y = 0; y < bh; ++y) {
-    int ft = fy[y];
+  for (y = 0; y < bh; ++y, out += stride) {
+    const int gt = (dt * y * (int)(gh - 1) + 32) >> 6, ft = gt & 15;
+    const uint8_t *row = wt[0] + (gt >> 4) * 13;
     for (x = 0; x < bw; ++x) {
-      int fs = fx[x], w11 = (fs * ft + 8) >> 4, w10 = ft - w11, w01 = fs - w11;
-      int w00 = 16 - fs - ft + w11, o = jy[y] * 13 + jx[x], ch;
-      const uint8_t *g = wt[0];
-      int w0 = (g[o] * w00 + g[o + 1] * w01 + g[o + 13] * w10 + g[o + 14] * w11 + 8) >> 4;
-      int w1 = w0;
-      uint8_t *t = out + 4 * (y * bw + x);
+      const int fs = fx[x], w11 = (fs * ft + 8) >> 4, w10 = ft - w11, w01 = fs - w11;
+      const int w00 = 16 - fs - ft + w11;
+      const uint8_t *g = row + jx[x];
+      const int16_t w0 = (int16_t)((g[0] * w00 + g[1] * w01 + g[13] * w10 + g[14] * w11 + 8) >> 4);
+      astc_v4 weight = {w0, w0, w0, w0}, e;
+      astc_b4 texel;
       if (dual) {
-        g = wt[1];
-        w1 = (g[o] * w00 + g[o + 1] * w01 + g[o + 13] * w10 + g[o + 14] * w11 + 8) >> 4;
+        g += sizeof wt[0];
+        const int16_t w1 = (int16_t)((g[0] * w00 + g[1] * w01 + g[13] * w10 + g[14] * w11 + 8) >> 4);
+        const astc_v4 other = {w1, w1, w1, w1};
+        weight = (weight & ~second) | (other & second);
       }
       p = parts > 1 ? astc_partition(&pt, x, y) : 0;
-      for (ch = 0; ch < 4; ++ch) {
-        int wgt = ch == ccs ? w1 : w0;
-        t[ch] = (uint8_t)(((lo[p][ch] * (64 - wgt) + hi[p][ch] * wgt + 32) >> 6) >> 8);
-      }
+      e = base[p] + step[p] * weight;
+      texel = __builtin_convertvector((e + (((e + 32) >> 8) & linear) + round) >> 6, astc_b4);
+      memcpy(out + 4 * x, &texel, 4);
     }
   }
 }
@@ -611,16 +613,23 @@ static void astc_decode_block(const uint8_t *blk, int bw, int bh, int srgb, uint
  * rows of w*4 bytes. */
 static void astc_decode_rows(const uint8_t *src, int bw, int bh, int w, int h,
                              int srgb, uint8_t *dst, int by0, int by1) {
-  int nbx = (w + bw - 1) / bw, bx, by, y;
-  uint8_t tmp[12 * 12 * 4];
+  const int nbx = (w + bw - 1) / bw;
+  const size_t stride = (size_t)w * 4;
+  int bx, by, y;
+  src += (size_t)by0 * nbx * 16;
   for (by = by0; by < by1; ++by)
-    for (bx = 0; bx < nbx; ++bx) {
-      int cw = w - bx * bw < bw ? w - bx * bw : bw;
-      int chh = h - by * bh < bh ? h - by * bh : bh;
-      astc_decode_block(src + ((size_t)by * nbx + bx) * 16, bw, bh, srgb, tmp);
-      for (y = 0; y < chh; ++y)
-        memcpy(dst + ((size_t)(by * bh + y) * w + bx * bw) * 4, tmp + y * bw * 4,
-               (size_t)cw * 4);
+    for (bx = 0; bx < nbx; ++bx, src += 16) {
+      const int cw = w - bx * bw, ch = h - by * bh;
+      uint8_t *to = dst + (size_t)by * bh * stride + (size_t)bx * bw * 4;
+      uint8_t edge[12 * 12 * 4];
+      if (cw >= bw && ch >= bh) {
+        astc_decode_block(src, bw, bh, srgb, to, stride);
+        continue;
+      }
+      /* The image ends inside this block. */
+      astc_decode_block(src, bw, bh, srgb, edge, (size_t)bw * 4);
+      for (y = 0; y < (ch < bh ? ch : bh); ++y)
+        memcpy(to + y * stride, edge + y * bw * 4, (size_t)(cw < bw ? cw : bw) * 4);
     }
 }
 

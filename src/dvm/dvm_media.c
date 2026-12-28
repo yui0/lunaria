@@ -3490,7 +3490,9 @@ void luna_at_advance(unsigned frames, unsigned rate, unsigned channels)
 {
   pthread_mutex_lock(&tracks_mutex);
   const uint64_t now=now_ns();
-  if (getenv("LUNARIA_TRACE_AUDIO_CLOCK")) {
+  static int trace=-1;
+  if (trace<0) trace=getenv("LUNARIA_TRACE_AUDIO_CLOCK")!=NULL;
+  if (trace) {
     static uint64_t sum, last_ns, calls;
     sum+=frames;
     ++calls;

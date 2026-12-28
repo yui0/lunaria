@@ -101,23 +101,6 @@ CodePtr A64EmitX64::Emit(IR::Block& block) {
         code.DisableWriting();
     };
 
-    const std::vector<HostLoc> gpr_order = [this] {
-        std::vector<HostLoc> gprs{any_gpr};
-        if (conf.page_table) {
-            gprs.erase(std::find(gprs.begin(), gprs.end(), HostLoc::R14));
-        }
-        if (conf.fastmem_pointer) {
-            gprs.erase(std::find(gprs.begin(), gprs.end(), HostLoc::R13));
-        }
-        if (conf.enable_cycle_counting) {
-            // R12 holds the cycles remaining: a counter in memory is a
-            // read-modify-write chain through store forwarding that every
-            // block pays, a register is one cycle.
-            gprs.erase(std::find(gprs.begin(), gprs.end(), HostLoc::R12));
-        }
-        return gprs;
-    }();
-
     RegAlloc reg_alloc{code, gpr_order, any_xmm};
     A64EmitContext ctx{conf, reg_alloc, block};
     const auto& terminal = block.GetTerminal();

@@ -4916,6 +4916,9 @@ bool dvm__monitor_exit(struct dvm *vm, dvm_ref ref)
   }
   const uint64_t me = monitor_thread_token(vm);
   if (o->monitor_owner != me || !o->monitor_depth) {
+    /* A wait that the end of the process cut short did not take the monitor
+     * back, and its caller is unwinding: there is nothing to give up. */
+    if (dvm_is_stopping(vm)) return false;
     dvm__throw(vm, "java/lang/IllegalMonitorStateException",
                "monitor-exit without ownership");
     return false;

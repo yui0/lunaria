@@ -3113,7 +3113,7 @@ static bool box_longValue(struct dvm *vm, dvm_ref self, const union dvm_value *a
   (void)args;
   (void)nargs;
   union dvm_value v = box_get(vm, self);
-  if (getenv("LUNARIA_TRACE_BOX"))
+  if (dvm__env("LUNARIA_TRACE_BOX"))
     fprintf(stderr, "[box] longValue @%x prim=%c value=0x%llx\n", (unsigned)self, box_prim(vm, self),
             (unsigned long long)v.ju);
   switch (box_prim(vm, self)) {
@@ -99106,7 +99106,7 @@ static bool path_interpolator_init(struct dvm *vm,dvm_ref self,
     error="The Path must start at (0,0) and end at (1,1)";
   for(size_t i=1; i<count && !error; ++i) {
     float *a=points+(i-1)*3,*b=points+i*3;
-    if(a[1]==b[1] && a[2]!=b[2]) error="The Path cannot have discontinuity in the X axis";
+    if(a[0]==b[0] && a[1]!=b[1]) error="The Path cannot have discontinuity in the X axis";
     else if(b[1]<a[1]) error="The Path cannot loop back on itself";
   }
   if(error) {

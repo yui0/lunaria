@@ -269,7 +269,11 @@ jobject
 java_lang_Class_getClassLoader(JNIEnv *env, jobject object)
 {
   assert(env && object);
-  return dvm_jni_get_class_loader(env, object);
+  if (dvm_jni_vm()) return dvm_jni_get_class_loader(env, object);
+  /* A native library run without a package has no bytecode VM.  An Android process has an
+   * application loader all the same: the one object, a new local reference to it per call. */
+  static jobject sv;
+  return jvm_cached_object(env, &sv, "dalvik/system/PathClassLoader");
 }
 
 jclass

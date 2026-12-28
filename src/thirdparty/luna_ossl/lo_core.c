@@ -752,17 +752,6 @@ static void hmac_finish(const EVP_MD *md, union lo_mdstate *inner, const uint8_t
   lo_md_update(&o, md, ih, (size_t)md->size);
   lo_md_final(&o, md, out);
 }
-int lo_hmac(const EVP_MD *md, const void *key, size_t klen, const void *d1, size_t n1,
-            const void *d2, size_t n2, unsigned char *out)
-{
-  union lo_mdstate st;
-  uint8_t opad[128];
-  hmac_start(md, key, klen, &st, opad);
-  lo_md_update(&st, md, d1, n1);
-  lo_md_update(&st, md, d2, n2);
-  hmac_finish(md, &st, opad, out);
-  return 1;
-}
 /* HMAC through EVP_DigestSign with an HMAC "key" — see lo_pkey.c. */
 int lo_hmac_begin(EVP_MD_CTX *c, const EVP_MD *md, const void *key, size_t klen)
 {

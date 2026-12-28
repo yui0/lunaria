@@ -5,24 +5,13 @@
 
 #include "dynarmic/ir/opcodes.h"
 
-#include <array>
-#include <vector>
-
-#include <mcl/assert.hpp>
-
-#include "dynarmic/ir/type.h"
+#include <initializer_list>
 
 namespace Dynarmic::IR {
 
 // Opcode information
 
 namespace OpcodeInfo {
-
-struct Meta {
-    const char* name;
-    Type type;
-    std::vector<Type> arg_types;
-};
 
 constexpr Type Void = Type::Void;
 constexpr Type A32Reg = Type::A32Reg;
@@ -42,39 +31,32 @@ constexpr Type Cond = Type::Cond;
 constexpr Type Table = Type::Table;
 constexpr Type AccType = Type::AccType;
 
-static const std::array opcode_info{
-#define OPCODE(name, type, ...) Meta{#name, type, {__VA_ARGS__}},
-#define A32OPC(name, type, ...) Meta{#name, type, {__VA_ARGS__}},
-#define A64OPC(name, type, ...) Meta{#name, type, {__VA_ARGS__}},
+static constexpr std::array<const char*, OpcodeCount> names{
+#define OPCODE(name, type, ...) #name,
+#define A32OPC(name, type, ...) #name,
+#define A64OPC(name, type, ...) #name,
 #include "./opcodes.inc"
 #undef OPCODE
 #undef A32OPC
 #undef A64OPC
 };
 
+static constexpr std::array<OpcodeSignature, OpcodeCount> signatures{{
+#define OPCODE(name, type, ...) {type, static_cast<u32>(std::initializer_list<Type>{__VA_ARGS__}.size()), {__VA_ARGS__}},
+#define A32OPC OPCODE
+#define A64OPC OPCODE
+#include "./opcodes.inc"
+#undef OPCODE
+#undef A32OPC
+#undef A64OPC
+}};
+
 }  // namespace OpcodeInfo
 
-// These three run for every instruction argument in every optimisation pass and
-// every emitter, so they index the table directly: an Opcode is an enum with
-// one table entry per value, and the bounds-checked at() only added a compare
-// and an exception path to each call.  Debug builds keep the check.
-Type GetTypeOf(Opcode op) {
-    DEBUG_ASSERT(static_cast<size_t>(op) < OpcodeInfo::opcode_info.size());
-    return OpcodeInfo::opcode_info[static_cast<size_t>(op)].type;
-}
-
-size_t GetNumArgsOf(Opcode op) {
-    DEBUG_ASSERT(static_cast<size_t>(op) < OpcodeInfo::opcode_info.size());
-    return OpcodeInfo::opcode_info[static_cast<size_t>(op)].arg_types.size();
-}
-
-Type GetArgTypeOf(Opcode op, size_t arg_index) {
-    DEBUG_ASSERT(static_cast<size_t>(op) < OpcodeInfo::opcode_info.size());
-    return OpcodeInfo::opcode_info[static_cast<size_t>(op)].arg_types.at(arg_index);
-}
+constinit const std::array<OpcodeSignature, OpcodeCount> opcode_signatures = OpcodeInfo::signatures;
 
 std::string GetNameOf(Opcode op) {
-    return OpcodeInfo::opcode_info.at(static_cast<size_t>(op)).name;
+    return OpcodeInfo::names.at(static_cast<size_t>(op));
 }
 
 }  // namespace Dynarmic::IR

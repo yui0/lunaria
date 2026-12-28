@@ -85,29 +85,16 @@ Value Value::EmptyNZCVImmediateMarker() {
     return result;
 }
 
-bool Value::IsIdentity() const {
-    if (type == Type::Opaque)
-        return inner.inst->GetOpcode() == Opcode::Identity;
-    return false;
-}
-
-bool Value::IsImmediateOpaque() const {
-    // type == Type::Opaque here: an instruction result is immediate only when
-    // it is an Identity of something that is.
-    if (IsIdentity())
-        return inner.inst->GetArg(0).IsImmediate();
-    return false;
+bool Value::IsImmediateIdentity() const {
+    return inner.inst->GetArg(0).IsImmediate();
 }
 
 bool Value::IsEmpty() const {
     return type == Type::Void;
 }
 
-Type Value::GetTypeOpaque() const {
-    // type == Type::Opaque here.
-    if (IsIdentity())
-        return inner.inst->GetArg(0).GetType();
-    return inner.inst->GetType();
+Type Value::GetTypeIdentity() const {
+    return inner.inst->GetArg(0).GetType();
 }
 
 A32::Reg Value::GetA32RegRef() const {
