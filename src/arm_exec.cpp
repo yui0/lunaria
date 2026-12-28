@@ -20287,12 +20287,15 @@ static void glfw_scroll_cb(GLFWwindow *w, double dx, double dy) {
   if (!std::isfinite(dy) || dy == 0 || (!g_pinch_active && g_touch_state.count) ||
       (glfwGetKey(w, GLFW_KEY_LEFT_CONTROL) != GLFW_PRESS &&
        glfwGetKey(w, GLFW_KEY_RIGHT_CONTROL) != GLFW_PRESS)) return;
+  if (luna_guest_paused() || luna_overlay_menu_showing()) return;
   double cx = g_pinch_x, cy = g_pinch_y;
   if (!g_pinch_active) {
     glfwGetCursorPos(w, &cx, &cy);
     window_to_surface(&cx, &cy);
   }
-  if (overlay_pointer(cx, cy, -1)) return;
+  /* A pinch is a two-pointer framework gesture.  The overlay pointer queue
+   * carries one pointer only, so send the contacts directly to the Android
+   * UI queue (dvm_ui_dispatch_touch builds a multi-pointer MotionEvent). */
   int sw, sh;
   arm_exec_view_size(&sw, &sh);
   const float room = (float)std::min(std::min(cx, sw - cx),
