@@ -597,6 +597,7 @@ struct arsc_entry_view {
   const uint8_t *entry;
   size_t available;
   int score;
+  uint16_t density;
 };
 /* One RES_TABLE_TYPE chunk: pick the entry for `id` (when this chunk holds its
  * type) and keep it if its configuration scores at least as well as the best
@@ -641,6 +642,7 @@ static inline int arsc_type_chunk(const uint8_t *b, size_t j, uint32_t ts, uint1
       out->entry=e;
       out->available=available;
       out->score=score;
+      out->density=th>=36 ? arsc_u16(b+j+20+14) : 0;
     }
   }
   return 0;
@@ -805,6 +807,10 @@ int arm_exec_apk_resource_name(uint32_t id, char *type, size_t type_cap,
 /* Value lookup returns the Res_value type, 'L' for a borrowed UTF-8 string,
  * or 0 if absent.  Preserve the type: dimensions are not integer literals. */
 int arm_exec_apk_resource_value(uint32_t id, int32_t *iv, const char **sv);
+/* Density bucket (dpi) of the resource entry selected for `id`, or 0 when the
+ * entry is unqualified/anydpi/absent.  BitmapFactory scales by this, which
+ * cannot be recovered from obfuscated APK paths ("res/-2.webp"). */
+int arm_exec_apk_resource_density(uint32_t id);
 /* Compiled string style, inclusive UTF-16 bounds. tag is borrowed; 1 span,
  * 0 end/unstyled, -1 malformed. No text or APK modification. */
 int arm_exec_apk_resource_span(uint32_t id, size_t index, const char **tag,
