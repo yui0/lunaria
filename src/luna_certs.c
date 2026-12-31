@@ -4,9 +4,51 @@
 #include <errno.h>
 #include <limits.h>
 #include <stdlib.h>
+#ifdef _WIN32
+#include <windows.h>
+#include <wincrypt.h>
+#endif
 #include <openssl/err.h>
 #include <openssl/pem.h>
 #include <openssl/x509.h>
+
+#ifdef _WIN32
+static FILE *open_windows_root_bundle(void)
+{
+  static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+  static char cached_path[PATH_MAX];
+  BOOL pending = FALSE;
+  if (InitOnceBeginInitialize(&once, 0, &pending, NULL) && pending) {
+    char temp_path[PATH_MAX];
+    if (!luna_temp_path(temp_path, sizeof temp_path, "win-cacerts.pem")) {
+      HCERTSTORE store = CertOpenSystemStoreA(0, "ROOT");
+      if (store) {
+        FILE *out = luna_file_fopen(temp_path, "wb");
+        if (out) {
+          int count = 0;
+          PCCERT_CONTEXT ctx = NULL;
+          while ((ctx = CertEnumCertificatesInStore(store, ctx)) != NULL) {
+            const unsigned char *der = ctx->pbCertEncoded;
+            X509 *cert = d2i_X509(NULL, &der, (long)ctx->cbCertEncoded);
+            if (cert) {
+              if (PEM_write_X509(out, cert)) ++count;
+              X509_free(cert);
+            }
+          }
+          ERR_clear_error();
+          if (fclose(out) == 0 && count > 0)
+            snprintf(cached_path, sizeof cached_path, "%s", temp_path);
+          else
+            luna_file_unlink(temp_path);
+        }
+        CertCloseStore(store, 0);
+      }
+    }
+    InitOnceComplete(&once, 0, NULL);
+  }
+  return cached_path[0] ? luna_file_fopen(cached_path, "rb") : NULL;
+}
+#endif
 
 FILE *luna_certs_open_system_bundle(void)
 {
@@ -18,7 +60,11 @@ FILE *luna_certs_open_system_bundle(void)
     FILE *file=luna_file_fopen(files[i],"rb");
     if(file)return file;
   }
+#ifdef _WIN32
+  return open_windows_root_bundle();
+#else
   return NULL;
+#endif
 }
 static int write_hash(X509 *cert,unsigned long hash,const char *directory)
 {

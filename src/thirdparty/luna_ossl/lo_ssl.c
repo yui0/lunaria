@@ -16,6 +16,8 @@
 #include <sys/stat.h>
 #ifdef _WIN32
 #include <winsock2.h>
+#include <windows.h>
+#include <wincrypt.h>
 #else
 #include <sys/socket.h>
 #include <unistd.h>
@@ -128,6 +130,31 @@ static int fill_default_store(X509_STORE *store)
     for (int i = 0; g_bundle.certs && i < g_bundle.certs->n; ++i)
       if (X509_STORE_add_cert(store, g_bundle.certs->d[i])) ++added;
   }
+#ifdef _WIN32
+  else {
+    if (!g_bundle.certs || strcmp(g_bundle.path, "wincrypt://ROOT")) {
+      sk_X509_pop_free(g_bundle.certs, X509_free);
+      g_bundle.certs = luna_sk_new();
+      snprintf(g_bundle.path, sizeof g_bundle.path, "%s", "wincrypt://ROOT");
+      g_bundle.stamp = 1;
+      HCERTSTORE hs = CertOpenSystemStoreA(0, "ROOT");
+      if (hs && g_bundle.certs) {
+        PCCERT_CONTEXT ctx = NULL;
+        while ((ctx = CertEnumCertificatesInStore(hs, ctx)) != NULL) {
+          const unsigned char *der = ctx->pbCertEncoded;
+          X509 *cert = d2i_X509(NULL, &der, (long)ctx->cbCertEncoded);
+          if (cert) {
+            if (!luna_sk_push(g_bundle.certs, cert)) X509_free(cert);
+          }
+        }
+        CertCloseStore(hs, 0);
+      }
+      ERR_clear_error();
+    }
+    for (int i = 0; g_bundle.certs && i < g_bundle.certs->n; ++i)
+      if (X509_STORE_add_cert(store, g_bundle.certs->d[i])) ++added;
+  }
+#endif
   pthread_mutex_unlock(&g_lock);
   if (dir && *dir) {                                              /* a directory of PEM files (hashed names too) */
     DIR *d = opendir(dir);
