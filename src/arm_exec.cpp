@@ -26570,6 +26570,38 @@ extern "C" void arm_exec_note_destructive(const char *what, const char *host_pat
  * /proc/self/maps has to be that same name and not the host copy's.  An APK is
  * hard-linked into the staged view, so it is matched by device and inode, not
  * by spelling.  Returns nullptr when the file is none of these. */
+#ifdef _WIN32
+static bool pkg_file_id(const char *path, uint64_t *dev, uint64_t *ino)
+{
+  if (!path || !*path) return false;
+  int wlen = MultiByteToWideChar(CP_UTF8, 0, path, -1, nullptr, 0);
+  if (wlen <= 0) return false;
+  std::wstring wide((size_t)wlen, L'\0');
+  if (!MultiByteToWideChar(CP_UTF8, 0, path, -1, wide.data(), wlen)) return false;
+  HANDLE h = CreateFileW(wide.c_str(), FILE_READ_ATTRIBUTES,
+                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                         nullptr, OPEN_EXISTING,
+                         FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+  if (h == INVALID_HANDLE_VALUE) return false;
+  BY_HANDLE_FILE_INFORMATION info;
+  BOOL ok = GetFileInformationByHandle(h, &info);
+  CloseHandle(h);
+  if (!ok) return false;
+  *dev = (uint64_t)info.dwVolumeSerialNumber;
+  *ino = ((uint64_t)info.nFileIndexHigh << 32) | (uint64_t)info.nFileIndexLow;
+  return *ino != 0;
+}
+#else
+static bool pkg_file_id(const char *path, uint64_t *dev, uint64_t *ino)
+{
+  struct stat st;
+  if (!path || !*path || stat(path, &st)) return false;
+  *dev = (uint64_t)st.st_dev;
+  *ino = (uint64_t)st.st_ino;
+  return *ino != 0;
+}
+#endif
+
 static const char *unmap_guest_package_file(const char *path,char *buf,size_t capacity)
 {
   /* The staged package files and the device names they stand for, by
@@ -26577,13 +26609,14 @@ static const char *unmap_guest_package_file(const char *path,char *buf,size_t ca
    * they are looked up once: this runs for every component of every path a
    * /proc/self/task listing touches, and stat()ing each package file there
    * was most of the cost of the listing. */
-  struct PackageFile { dev_t dev; ino_t ino; std::string guest; };
+  struct PackageFile { uint64_t dev; uint64_t ino; std::string guest; };
   static std::once_flag once;
   static std::vector<PackageFile> files;
   std::call_once(once,[] {
     auto add=[](const char *host,std::string guest) {
-      struct stat o;
-      if (host && *host && !stat(host,&o)) files.push_back({o.st_dev,o.st_ino,std::move(guest)});
+      uint64_t dev = 0, ino = 0;
+      if (pkg_file_id(host,&dev,&ino))
+        files.push_back({dev,ino,std::move(guest)});
     };
     add(LUNARIA_ENV("ANDROID_APK_FILE"),std::string(lunaria_android_apk_dir())+"/base.apk");
     /* ANDROID_SPLIT_APKS is "<name>|<host path>;..." (see map_guest_path). */
@@ -26599,11 +26632,11 @@ static const char *unmap_guest_package_file(const char *path,char *buf,size_t ca
       e=(*sep==';') ? sep+1 : sep;
     }
   });
-  struct stat st;
-  if (stat(path,&st)) return nullptr;
+  uint64_t dev = 0, ino = 0;
+  if (!pkg_file_id(path,&dev,&ino)) return nullptr;
   int n=-1;
   for (const PackageFile &f : files)
-    if (f.dev==st.st_dev && f.ino==st.st_ino) {
+    if (f.dev==dev && f.ino==ino) {
       n=snprintf(buf,capacity,"%s",f.guest.c_str());
       break;
     }
