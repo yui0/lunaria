@@ -431,6 +431,10 @@ void luna_overlay_set_web_text_handlers(luna_overlay_web_char_fn char_fn,
                                         luna_overlay_web_text_fn text_fn);
 /* Host keyboard callbacks use these after a WebView was focused by touch. */
 bool luna_overlay_web_char(uint32_t codepoint);
+/* A WebView touched through the guest's own dispatch sets the browser
+ * keyboard focus itself (the overlay pointer path never saw the press). */
+void luna_overlay_web_focus_set(unsigned view);
+void luna_overlay_web_focus_clear(unsigned view);
 bool luna_overlay_host_key(int key, int action, int mods);
 bool luna_overlay_host_char(uint32_t codepoint);
 bool luna_overlay_web_key(int key, int action, int mods);

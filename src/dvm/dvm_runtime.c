@@ -63812,6 +63812,7 @@ static bool webview_host_open(struct webview_host_view *slot)
 
 static void webview_host_shut(struct webview_host_view *slot)
 {
+  if (slot->view) luna_overlay_web_focus_clear((unsigned)slot->view);
   while (slot->cookie_callbacks) {
     struct webview_cookie_callback *cb = slot->cookie_callbacks;
     slot->cookie_callbacks = cb->next;
@@ -64444,6 +64445,10 @@ static void webview_host_tick(struct dvm *vm)
       if (polled < 0) {
         fprintf(stderr, "[webview] browser pipe closed view=%u\n",
                 (unsigned)slot->view);
+        /* This path tears the slot down itself and must not leak the
+         * browser keyboard focus webview_on_touch() set: a dead page
+         * would keep swallowing the game's keys. */
+        luna_overlay_web_focus_clear((unsigned)slot->view);
         lunaria_cdp_host_close(&slot->host);
         dvm_unpin(vm, slot->view);
         free(slot->pending_url);
@@ -64987,11 +64992,17 @@ static bool webview_on_touch(struct dvm *vm,dvm_ref self,const union dvm_value *
   luna_touch_event sample;
   if (!nargs || !dvm_motion_event_read(vm,ARG(0).l,&sample)) RETI(0);
   int action=sample.action&255;
+  struct webview_host_view *slot=webview_host_find(self);
   if (action==0) {
     union dvm_value ignored= {0};
+    /* Every DOWN requests the guest's focus, slot or no slot: a WebView
+     * without a browser engine still participates in view focus. */
     if(!view_request_focus(vm,self,NULL,0,&ignored)) return false;
+    /* A NativeActivity game's touches bypass the overlay's pointer path, so
+     * the browser keyboard focus would never be set by a press. Every DOWN
+     * that reaches a hosted WebView here is that press: focus the view. */
+    if (slot) luna_overlay_web_focus_set((unsigned)self);
   }
-  struct webview_host_view *slot=webview_host_find(self);
   if (slot && action<=3) {
     int host_action=action==0 ? 1 : action==1 ? 0 : action==3 ? 2 : -1;
     webview_host_touch(slot, sample.x, sample.y, host_action);

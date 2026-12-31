@@ -2039,6 +2039,36 @@ bool luna_overlay_web_text(const char *utf8)
   return true;
 }
 
+/* Shared by set/clear: focus ids are the overlay element's "v<ref>" form. */
+static void overlay_web_focus_update(unsigned view, bool clear)
+{
+  char id[32];
+  snprintf(id, sizeof id, "v%u", view);
+  pthread_mutex_lock(&g_ptr_lock);
+  if (clear) {
+    if (!strcmp(g_web_focus, id)) g_web_focus[0] = 0;
+  } else {
+    snprintf(g_web_focus, sizeof g_web_focus, "%s", id);
+  }
+  pthread_mutex_unlock(&g_ptr_lock);
+}
+
+/* Touches a NativeActivity game receives never reach the overlay's pointer
+ * path (native input focus is up, so the overlay declines them), which is
+ * where the browser keyboard focus is otherwise set. When the guest's touch
+ * dispatch lands on a WebView anyway, it says so here. */
+void luna_overlay_web_focus_set(unsigned view)
+{
+  overlay_web_focus_update(view, false);
+}
+
+/* The touched WebView went away (destroyed, engine restart, browser pipe
+ * closed): drop the focus only if it still points at this view. */
+void luna_overlay_web_focus_clear(unsigned view)
+{
+  overlay_web_focus_update(view, true);
+}
+
 bool luna_overlay_web_key(int key, int action, int mods)
 {
   if (luna_guest_paused()) return true;
