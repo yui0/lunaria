@@ -12902,7 +12902,7 @@ static std::atomic<uint64_t> g_fx_wake_calls{0}, g_fx_wake_nowaiter{0},
  * dropped; the last 256 WAIT/WAKE records can. */
 struct FutexEvent { GuestVA uaddr; uint32_t tid, arg; uint8_t op, result; };
 VM_VAR(506, g_futex_events, {}, std::array<FutexEvent, 256>);
-VM_VAR(507, g_futex_events_pos, (), uint32_t);
+VM_VAR(507, g_futex_events_pos, {0}, std::atomic<uint32_t>);
 static void futex_event(uint8_t op, GuestVA uaddr, uint32_t arg, uint8_t result)
 {
   if (!g_current_tid) return;
