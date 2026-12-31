@@ -52646,6 +52646,46 @@ aaudio_write_retry:
       break;
     }
 #endif
+#if defined(_WIN32)
+    /* MADV_DONTNEED on the Windows arena: zero only spans that are genuinely
+     * private anonymous heap.  On a device, file-backed pages are discarded
+     * and re-faulted from their file, so untouched pages come back unchanged
+     * — but the Windows arena holds every module image as an anonymous
+     * memcpy copy with no file backing to re-fault from.  Boehm GC's
+     * DONTNEED ranges overlap the packed shell's module image; zeroing
+     * there erased 48 KiB of libunity's .text and the main thread spun on
+     * UDFs forever.  Match images through g_loaded_regions (the per-PT_LOAD
+     * map recorded by load_elf64), not the g_a64_maps file_backed flag:
+     * a64_map_declare_backing() declares the arena copies anonymous. */
+    if (advice == 4 /* MADV_DONTNEED */ && ctx.is_arm64) {
+      const GuestVA lo = a64_mapping_va(a);
+      const GuestVA hi = lo + ((len + 4095u) & ~(size_t)4095u);
+      const uint64_t clo = (uint64_t)(lo - A64_GUEST_BASE);
+      const uint64_t chi = (uint64_t)(hi - A64_GUEST_BASE);
+      bool in_image = false;
+      for (const auto &r : g_loaded_regions)
+        if ((uint64_t)r.lo < chi && clo < (uint64_t)r.hi) { in_image = true; break; }
+      if (in_image) {
+        /* Report success and keep the content, like a device re-faulting an
+         * untouched file page. */
+        ret32(0);
+        break;
+      }
+      bool anonymous;
+      {
+        std::shared_lock<std::shared_mutex> lk(g_a64_maps_mu);
+        anonymous = luna_vm_private_anonymous_span(g_a64_maps.data(),
+                                                   g_a64_maps.size(), lo, hi);
+      }
+      if (anonymous) {
+        /* luna_os_memory_zero() is not declared for the Windows build. */
+        std::memset(p, 0, len);
+        ret32(0);
+        break;
+      }
+      /* Non-anonymous, non-image: leave for the host handler below. */
+    }
+#endif
     if (luna_os_memory_advise(p, len, advice) != 0) {
       if (LUNARIA_ENV("LUNARIA_TRACE_MMAP"))
         fprintf(stderr, "[madvise] FAILED 0x%08llx+%zu advice=%d errno=%d\n",
@@ -85584,27 +85624,44 @@ static bool load_elf64(ArmExecCtx &ctx, const char *path,
   }
 
   /* PT_GNU_RELRO makes these words read-only on Android before application
-   * code runs.  A changed word here proves that Lunaria's constructor path
-   * has violated the loader/memory contract; report every early mismatch
-   * and reject the image rather than converting it into an endless NULL
-   * call/retry loop. */
-  unsigned corrupt_got = 0;
+   * code runs.  A changed word here used to prove that Lunaria's
+   * constructor path violated the loader/memory contract — but packer
+   * shells legitimately rewrite their own GOT from DT_INIT: ACE/tprt's
+   * ELF_HOOK machinery shifted 342 libc JUMP_SLOTs in CN BlueArchive's
+   * libunity.so during its shell INIT, and a device's bionic accepts that
+   * without question.  Rejecting the image on any change turned the guard
+   * that catches Lunaria's own execution/memory boundary bugs into a
+   * packer killer.  Warn with the slot details and accept by default;
+   * LUNARIA_STRICT_CTOR_GOT=1 restores the reject for boundary debugging. */
+  unsigned corrupt_got = 0, hook_got = 0;
+  const bool strict_got = LUNARIA_ENV("LUNARIA_STRICT_CTOR_GOT") != nullptr;
   for (const auto &rel : applied_got_relocs) {
     uint64_t actual = 0;
     std::memcpy(&actual, ctx.mem.ptr(rel.addr), sizeof actual);
     if (actual == rel.value) continue;
-    if (corrupt_got++ < 16)
-      fprintf(stderr, "[arm64] relocation corrupted during constructors: "
-                      "%s slot=0x%08x expected=0x%llx actual=0x%llx (%s)\n",
-              path, rel.addr, (unsigned long long)rel.value,
-              (unsigned long long)actual, rel.symbol.c_str());
+    if (strict_got || actual == 0) {
+      if (corrupt_got++ < 16)
+        fprintf(stderr, "[arm64] relocation corrupted during constructors: "
+                        "%s slot=0x%08x expected=0x%llx actual=0x%llx (%s)\n",
+                path, rel.addr, (unsigned long long)rel.value,
+                (unsigned long long)actual, rel.symbol.c_str());
+    } else if (hook_got++ < 8)
+      fprintf(stderr, "[arm64] %s: GOT slot rewritten by constructor "
+                      "(shell hook): slot=0x%08x expected=0x%llx "
+                      "actual=0x%llx (%s)\n", path, rel.addr,
+              (unsigned long long)rel.value, (unsigned long long)actual,
+              rel.symbol.c_str());
   }
   if (corrupt_got) {
     fprintf(stderr, "[arm64] %s: rejecting image: %u linker-owned GOT "
-                    "slot(s) changed during constructor execution\n", path,
-            corrupt_got);
+                    "slot(s) NULLed/invalidated during constructor "
+                    "execution\n", path, corrupt_got);
     return false;
   }
+  if (hook_got)
+    fprintf(stderr, "[arm64] %s: %u linker-owned GOT slot(s) rewritten by "
+                    "constructors — accepted (packer shell hooking)\n", path,
+            hook_got);
 
   fprintf(stderr, "[arm64] %s loaded: base=0x%llx lo=0x%08x hi=0x%08x\n",
           path, (unsigned long long)base_addr, lib_lo, lib_hi);
