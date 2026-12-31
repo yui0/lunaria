@@ -93,11 +93,11 @@ static const char *cmd_name(unsigned i)
   return (const char *)&lvk_names + lvk_cmds[i].name_offset;
 }
 
-/* The generic call below relies on the host ABI assigning integer and float
- * arguments to separate register files and the remaining integers to the
- * stack in order — SysV x86-64 and the non-variadic AArch64 ABI do. */
-#if (defined(__x86_64__) && !defined(_WIN32)) || \
-    defined(__aarch64__)
+/* The generic call below relies on the host ABI assigning integer arguments
+ * in order (and float arguments in a separate bank on SysV x86-64 / AArch64;
+ * on Win64 x86-64, the 5 commands with float parameters use explicit handlers
+ * below so every command going through vk_generic/vk_extended is integer-only). */
+#if defined(__x86_64__) || defined(__aarch64__)
 #define LVK_ABI_OK 1
 #else
 #define LVK_ABI_OK 0
@@ -178,6 +178,13 @@ typedef uint64_t (*lvk_any_fn)(float, float, float, float, float, float,
                                uint64_t, uint64_t, uint64_t, uint64_t,
                                uint64_t, uint64_t, uint64_t, uint64_t);
 
+#ifdef _WIN32
+typedef uint64_t (*lvk_win64_any_fn)(uint64_t, uint64_t, uint64_t, uint64_t,
+                                     uint64_t, uint64_t, uint64_t, uint64_t,
+                                     uint64_t, uint64_t, uint64_t, uint64_t,
+                                     uint64_t, uint64_t, uint64_t, uint64_t);
+#endif
+
 /* Keep the stack and floating-point scratch space off the common path. */
 static __attribute__((noinline)) uint64_t vk_extended(const HostCallArgs *a, const struct lvk_cmd *c,
                                                       PFN_vkVoidFunction fn)
@@ -188,6 +195,10 @@ static __attribute__((noinline)) uint64_t vk_extended(const HostCallArgs *a, con
   if (c->n_int > 8)
     memcpy(x + 8, (const void *)(uintptr_t)a->sp, (c->n_int - 8) * sizeof *x);
   if (c->alloc >= 0) x[c->alloc] = 0;
+#ifdef _WIN32
+  return ((lvk_win64_any_fn)fn)(x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7],
+                                x[8], x[9], x[10], x[11], x[12], x[13], x[14], x[15]);
+#else
   float f[8] = {0};
   for (unsigned i = 0; i < c->n_float; ++i) {
     uint32_t bits = (uint32_t)a->v[i];
@@ -196,6 +207,7 @@ static __attribute__((noinline)) uint64_t vk_extended(const HostCallArgs *a, con
   return ((lvk_any_fn)fn)(f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7],
                           x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7],
                           x[8], x[9], x[10], x[11], x[12], x[13], x[14], x[15]);
+#endif
 }
 
 static void vk_generic(HostCallArgs *a, uintptr_t idx)
@@ -1836,10 +1848,61 @@ static void h_swapchain_status(HostCallArgs *a, uintptr_t idx)
   a->ret = vk_ret(VK_SUCCESS);
 }
 
+static float lvk_float_arg(const HostCallArgs *a, unsigned i)
+{
+  uint32_t bits = (uint32_t)a->v[i];
+  float value;
+  memcpy(&value, &bits, sizeof value);
+  return value;
+}
+
+static void h_cmd_set_depth_bias(HostCallArgs *a, uintptr_t idx)
+{
+  PFN_vkCmdSetDepthBias fn = (PFN_vkCmdSetDepthBias)host_fn_at((int)idx);
+  if (fn)
+    fn((VkCommandBuffer)(uintptr_t)a->x[0],
+       lvk_float_arg(a, 0), lvk_float_arg(a, 1), lvk_float_arg(a, 2));
+}
+
+static void h_cmd_set_depth_bounds(HostCallArgs *a, uintptr_t idx)
+{
+  PFN_vkCmdSetDepthBounds fn = (PFN_vkCmdSetDepthBounds)host_fn_at((int)idx);
+  if (fn)
+    fn((VkCommandBuffer)(uintptr_t)a->x[0],
+       lvk_float_arg(a, 0), lvk_float_arg(a, 1));
+}
+
+static void h_cmd_set_extra_primitive_overestimation_size_ext(HostCallArgs *a, uintptr_t idx)
+{
+  typedef void (VKAPI_PTR *PFN_fn)(VkCommandBuffer, float);
+  PFN_fn fn = (PFN_fn)host_fn_at((int)idx);
+  if (fn) fn((VkCommandBuffer)(uintptr_t)a->x[0], lvk_float_arg(a, 0));
+}
+
+static void h_cmd_set_line_width(HostCallArgs *a, uintptr_t idx)
+{
+  PFN_vkCmdSetLineWidth fn = (PFN_vkCmdSetLineWidth)host_fn_at((int)idx);
+  if (fn) fn((VkCommandBuffer)(uintptr_t)a->x[0], lvk_float_arg(a, 0));
+}
+
+static void h_set_device_memory_priority_ext(HostCallArgs *a, uintptr_t idx)
+{
+  typedef void (VKAPI_PTR *PFN_fn)(VkDevice, VkDeviceMemory, float);
+  PFN_fn fn = (PFN_fn)host_fn_at((int)idx);
+  if (fn)
+    fn((VkDevice)(uintptr_t)a->x[0], (VkDeviceMemory)(uintptr_t)a->x[1],
+       lvk_float_arg(a, 0));
+}
+
 /* ---- setup ----------------------------------------------------------------- */
 
 static const struct vk_handler k_handlers[] = {
   { .fn = vk_generic },
+  { LVK_vkCmdSetDepthBias, h_cmd_set_depth_bias },
+  { LVK_vkCmdSetDepthBounds, h_cmd_set_depth_bounds },
+  { LVK_vkCmdSetExtraPrimitiveOverestimationSizeEXT, h_cmd_set_extra_primitive_overestimation_size_ext },
+  { LVK_vkCmdSetLineWidth, h_cmd_set_line_width },
+  { LVK_vkSetDeviceMemoryPriorityEXT, h_set_device_memory_priority_ext },
   { LVK_vkGetInstanceProcAddr, h_get_instance_proc_addr },
   { LVK_vkGetDeviceProcAddr, h_get_device_proc_addr },
   { LVK_vkEnumerateInstanceExtensionProperties, h_enum_instance_ext },
