@@ -1189,13 +1189,18 @@ static inline void luna_directory_rewind(luna_directory *directory) {
 
 /* ---- Android socket ABI ---- */
 #include <errno.h>
+#include <stdio.h>
 #include <string.h>
 
 enum { LUNA_ANDROID_MSG_CTRUNC = 8, LUNA_ANDROID_MSG_DONTWAIT = 0x40,
-       LUNA_ANDROID_MSG_ERRQUEUE = 0x2000, LUNA_ANDROID_MSG_NOSIGNAL = 0x4000
+       LUNA_ANDROID_MSG_CONFIRM = 0x800,
+       LUNA_ANDROID_MSG_ERRQUEUE = 0x2000, LUNA_ANDROID_MSG_NOSIGNAL = 0x4000,
+       LUNA_ANDROID_MSG_MORE = 0x8000
      };
 /* Scheduler-owned guest sockets are nonblocking on the host. DONTWAIT is
- * handled by the guest scheduler rather than a Windows message flag. */
+ * handled by the guest scheduler rather than a Windows message flag.
+ * MSG_CONFIRM and MSG_MORE are advisory Linux send hints with no Winsock
+ * equivalent and are safe to ignore. */
 static inline int luna_message_flags_from_android(int flags, int *native)
 {
 #ifdef _WIN32
@@ -1203,7 +1208,11 @@ static inline int luna_message_flags_from_android(int flags, int *native)
     errno = EAGAIN;
     return -1;
   }
-  if (flags & ~0x4147) {
+  const int allowed = 0x4147 | LUNA_ANDROID_MSG_CONFIRM | LUNA_ANDROID_MSG_MORE;
+  if (flags & ~allowed) {
+    static int unknown_reported = 0;
+    if (unknown_reported++ < 16)
+      fprintf(stderr, "[net] unsupported Android MSG flags 0x%x on Windows\n", flags);
     errno = EOPNOTSUPP;
     return -1;
   }

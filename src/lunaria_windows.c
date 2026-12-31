@@ -672,14 +672,19 @@ int luna_os_memory_advise(void *addr, size_t len, int advice)
       return -1;
     }
     uintptr_t end = (uintptr_t)info.BaseAddress + info.RegionSize - 1;
+    if (advice == 4 && info.Type == MEM_PRIVATE &&
+        (info.Protect & (PAGE_READWRITE | PAGE_WRITECOPY |
+                         PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) &&
+        !(info.Protect & PAGE_GUARD)) {
+      uintptr_t stop = end < last ? end : last;
+      memset((void *)cursor, 0, (size_t)(stop - cursor + 1));
+    }
     if (end >= last) break;
     cursor = end + 1;
   }
   /* Access-pattern advice is a hint; Windows keeps its own paging policy. */
-  if (advice <= 2) return 0;
+  if (advice <= 2 || advice == 4) return 0;
   if (advice != 3) {
-    /* DiscardVirtualMemory does not promise zero-filled anonymous pages,
-     * so it cannot implement Linux MADV_DONTNEED. Preserve the mapping. */
     errno = ENOTSUP;
     return -1;
   }
@@ -5375,9 +5380,12 @@ rescan:
     }
     ReleaseSRWLockShared(&socket_lock);
     if (socket != INVALID_SOCKET) {
+      short ev = (short)(fds[i].events & (POLLIN | POLLOUT));
+      if (fds[i].events & POLLPRI) ev |= POLLRDBAND;
+      if (!ev) continue;
       indices[used] = i;
       native[used].fd = socket;
-      native[used].events = fds[i].events;
+      native[used].events = ev;
       ++used;
       continue;
     }
