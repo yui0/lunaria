@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: Apache-2.0 */
 #include "lo_internal.h"
 #include <ctype.h>
+#include <limits.h>
 #include <pthread.h>
 #include <strings.h>
 
@@ -123,14 +124,14 @@ long ASN1_INTEGER_get(const ASN1_INTEGER *a)
 {
   if (!a || !a->data) return 0;
   if (a->length > 8) return -1;
-  unsigned long v = 0;
+  uint64_t v = 0;
   for (int i = 0; i < a->length; ++i) v = v << 8 | a->data[i];
-  if (v > 0x7fffffffffffffffUL) return -1;
+  if (v > (uint64_t)LONG_MAX) return -1;
   return (a->type & LO_NEG) ? -(long)v : (long)v;
 }
 int ASN1_INTEGER_set(ASN1_INTEGER *a, long v)
 {
-  unsigned long m = v < 0 ? 0UL - (unsigned long)v : (unsigned long)v;
+  uint64_t m = v < 0 ? 0ULL - (uint64_t)(int64_t)v : (uint64_t)v;
   unsigned char buf[8];
   int n = 0;
   for (int i = 7; i >= 0; --i) buf[7 - i] = (unsigned char)(m >> (8 * i));
