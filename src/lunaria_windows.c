@@ -1077,7 +1077,9 @@ static int luna_win_statfs(const char *path, luna_os_fs_info *out, int verify)
     errno = ENAMETOOLONG;
     return -1;
   }
-  if (!GetVolumePathNameA(absolute, volume, sizeof volume) ||
+  /* Avoid 32768 * sizeof(WCHAR) == 65536 overflowing uint16_t to 0 inside
+   * Windows' GetVolumePathNameA UNICODE_STRING conversion. */
+  if (!GetVolumePathNameA(absolute, volume, sizeof volume - 1) ||
       !GetDiskFreeSpaceExA(volume, &avail, &total, &freeb) ||
       !GetDiskFreeSpaceA(volume, &sectors, &bytes, &free_clusters, &clusters) ||
       !GetVolumeInformationA(volume, NULL, 0, &serial, &names, &flags, NULL, 0))
