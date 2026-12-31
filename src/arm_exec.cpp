@@ -84410,6 +84410,8 @@ static void decode_relr(const uint64_t *relr, size_t n,
 }
 
 // load_elf64 — load an AArch64 ELF shared object into the guest address space.
+static bool g_diag_unity_got = false;   /* [diag] ACE shell GOT slot watch */
+static ArmExecCtx *g_diag_load_ctx = nullptr;   /* [diag] ctx of the load in flight */
 static bool load_elf64(ArmExecCtx &ctx, const char *path,
                        uint64_t &jni_onload_va, uint64_t &base_addr,
                        bool ctors_via_cb, bool program_image) {
@@ -84481,6 +84483,7 @@ static bool load_elf64(ArmExecCtx &ctx, const char *path,
   /* What an address in the file is added to: for a backing offset, modulo 2^32. */
   const BackingOffset backing_base = image_base - (uint32_t)low_vaddr;
   const GuestVA guest_base = a64_guest_va(image_base) - low_vaddr;
+  g_diag_unity_got = strstr(path, "libunity.so") != nullptr;   /* [diag] */
 
   if (const char *dir = LUNARIA_ENV("LUNARIA_DUMP_ELF")) {
     const char *name = strrchr(path, '/');
@@ -84756,6 +84759,33 @@ static bool load_elf64(ArmExecCtx &ctx, const char *path,
       }
     } else if (d_symtab && d_strtab > d_symtab) {
       nsyms = (size_t)((d_strtab - d_symtab) / sizeof(Elf64_Sym));
+    }
+    /* Packer shells (ACE/tprt and friends) append their own imports to
+     * .dynsym after building .hash, so DT_HASH's nchain can undercount the
+     * table: CN BlueArchive's libunity.so ships nchain=356 with 369 dynsym
+     * entries, and the appended imports (getpagesize, mprotect,
+     * g_tprt_pfn_array, ...) index 356..368.  nchain bounds *name lookups*
+     * only — relocation symbol indices address symtab directly, and bionic
+     * resolves them fine — so a naive `si >= dynsym_n` guard here silently
+     * skipped those JUMP_SLOTs, left their GOT entries authored (raw,
+     * load-bias-less), and the shell crashed on its first PLT call the
+     * moment BIND_NOW handed control to DT_INIT.  The section headers carry
+     * the authoritative .dynsym size; take it when they are sane. */
+    if (d_symtab && ehdr->e_shoff && ehdr->e_shnum &&
+        ehdr->e_shoff < buf.size() &&
+        (uint64_t)ehdr->e_shnum * sizeof(Elf64_Shdr) <= buf.size() - ehdr->e_shoff) {
+      const auto *shdrs = reinterpret_cast<const Elf64_Shdr *>(
+                          buf.data() + ehdr->e_shoff);
+      for (int i = 0; i < ehdr->e_shnum; ++i) {
+        if (shdrs[i].sh_type != SHT_DYNSYM ||
+            shdrs[i].sh_entsize != sizeof(Elf64_Sym))
+          continue;
+        const size_t sh_nsyms = (size_t)(shdrs[i].sh_size / shdrs[i].sh_entsize);
+        if (sh_nsyms > nsyms &&
+            file_ptr(d_symtab, sh_nsyms * sizeof(Elf64_Sym)))
+          nsyms = sh_nsyms;
+        break;
+      }
     }
     if (d_symtab && d_strtab && nsyms &&
         file_ptr(d_symtab, nsyms * sizeof(Elf64_Sym))) {
@@ -85172,7 +85202,15 @@ static bool load_elf64(ArmExecCtx &ctx, const char *path,
             warn_unknown_reloc("arm64-reloc", rt, nullptr);
           continue;
         }
-        if (si >= dynsym_n) continue;
+        if (si >= dynsym_n) {
+          /* Out-of-range relocation symbols used to be skipped silently;
+           * that hid the packed-shell .hash/.dynsym mismatch for days. */
+          static std::atomic<unsigned> warned{0};
+          if (warned.fetch_add(1, std::memory_order_relaxed) < 8)
+            fprintf(stderr, "[arm64] %s: relocation symbol index %u >= "
+                    "dynsym count %zu — skipped\n", path, si, dynsym_n);
+          continue;
+        }
 
         const char *sname = str + stab[si].st_name;
         uint64_t sym_va = 0;
@@ -85482,6 +85520,20 @@ static bool load_elf64(ArmExecCtx &ctx, const char *path,
       const uint32_t previous_tid = g_active_ctor64_tid;
       g_active_ctor64 = a64_guest_va(fn);
       g_active_ctor64_tid = g_current_tid;
+      /* [diag] Snapshot the ACE shell's PLT GOT slot at the exact moment
+       * before each constructor runs.  Resolved here but raw inside the
+       * constructor means the clobber happens while guest code runs. */
+      if (g_diag_unity_got && g_ctx) {
+        uint64_t v = 0, v2 = 0;
+        std::memcpy(&v, g_ctx->mem.ptr(0x116ab640u), 8);
+        if (g_diag_load_ctx)
+          std::memcpy(&v2, g_diag_load_ctx->mem.ptr(0x116ab640u), 8);
+        fprintf(stderr, "[diag] pre-ctor fn=0x%x tid=%u g_ctx=%p load_ctx=%p "
+                "same=%d GOTviaG=%llx GOTviaL=%llx\n", fn, g_current_tid,
+                (void *)g_ctx, (void *)g_diag_load_ctx,
+                (int)(g_ctx == g_diag_load_ctx),
+                (unsigned long long)v, (unsigned long long)v2);
+      }
       const bool ok = (*call->run)(g_active_ctor64, "ctor", 0, 1);
       g_active_ctor64 = previous_entry;
       g_active_ctor64_tid = previous_tid;
@@ -85489,6 +85541,44 @@ static bool load_elf64(ArmExecCtx &ctx, const char *path,
     };
     ln64_module *module = ln64_module_by_path(path);
     if (skip_init) ln64_mark_initialized(module);
+    g_diag_load_ctx = &ctx;   /* [diag] */
+    /* Pre-init readback of every GOT slot this loader installed.  The
+     * post-constructor check below catches a violated contract after the
+     * fact; this one proves the software view still holds the resolved
+     * values before any guest code of this image runs at all.  A mismatch
+     * here means the relocation write itself went astray; a clean readback
+     * with guest-visible raw values instead indicts the execution view
+     * (fastmem / callback / arena identity), not the loader. */
+    {
+      unsigned pre_mismatch = 0;
+      for (const auto &rel : applied_got_relocs) {
+        uint64_t actual = 0, actual_guest = 0;
+        std::memcpy(&actual, ctx.mem.ptr(rel.addr), sizeof actual);
+        /* Same word through the guest-VA pointer form the execution
+         * callbacks use.  A difference between the two views at this point
+         * means ArmMemory's two pointer paths disagree about the arena. */
+        std::memcpy(&actual_guest,
+                    ctx.mem.ptr((GuestVA)(A64_GUEST_BASE + rel.addr)),
+                    sizeof actual_guest);
+        if (actual_guest != actual)
+          fprintf(stderr, "[arm64] pre-init VIEW SPLIT: %s slot=0x%08x "
+                  "narrow=0x%llx guest=0x%llx (%s)\n", path, rel.addr,
+                  (unsigned long long)actual, (unsigned long long)actual_guest,
+                  rel.symbol.c_str());
+        if (actual != rel.value && pre_mismatch++ < 16)
+          fprintf(stderr, "[arm64] pre-init GOT mismatch: %s slot=0x%08x "
+                  "expected=0x%llx actual=0x%llx (%s)\n", path, rel.addr,
+                  (unsigned long long)rel.value, (unsigned long long)actual,
+                  rel.symbol.c_str());
+      }
+      if (pre_mismatch)
+        fprintf(stderr, "[arm64] %s: %u GOT slot(s) diverged before INIT "
+                "(A64_GUEST_BASE=0x%llx)\n", path, pre_mismatch,
+                (unsigned long long)A64_GUEST_BASE);
+      fprintf(stderr, "[arm64] %s: pre-init GOT readback: %zu slot(s) "
+              "applied, %u diverged\n", path, applied_got_relocs.size(),
+              pre_mismatch);
+    }
     if (!skip_init && module && !ln64_call_init(module, invoke_ctor, &call))
       return false;
   }
