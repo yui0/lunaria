@@ -3639,31 +3639,28 @@ jint java_lang_Class_getRotation(JNIEnv *e, jobject o, va_list a)
  * libswappy.so) derive the vsync period as 1e9 / getRefreshRate(); with the
  * method unimplemented the rate came back 0, the period became infinite and the
  * pacer never decided a frame was due — the RHI thread parked inside
- * SwappyGL_swap forever.  Report the 60 Hz the emulator actually presents at,
- * with the offsets a typical device reports. */
-#define LUNA_REFRESH_HZ 60.0f
-#define LUNA_REFRESH_NS 16666667LL
+ * SwappyGL_swap forever.  The offsets are those a typical device reports. */
 
 jfloat android_view_Display_getRefreshRate(JNIEnv *e, jobject o, va_list a)
 {
   (void)e;
   (void)o;
   (void)a;
-  return LUNA_REFRESH_HZ;
+  return (jfloat)lunaria_refresh_hz();
 }
 jfloat java_lang_Object_getRefreshRate(JNIEnv *e, jobject o, va_list a)
 {
   (void)e;
   (void)o;
   (void)a;
-  return LUNA_REFRESH_HZ;
+  return (jfloat)lunaria_refresh_hz();
 }
 jfloat java_lang_Class_getRefreshRate(JNIEnv *e, jobject o, va_list a)
 {
   (void)e;
   (void)o;
   (void)a;
-  return LUNA_REFRESH_HZ;
+  return (jfloat)lunaria_refresh_hz();
 }
 
 /* Time from vsync to when the app's buffer is sampled; 0 is a valid answer and
@@ -3697,21 +3694,21 @@ jlong android_view_Display_getPresentationDeadlineNanos(JNIEnv *e, jobject o, va
   (void)e;
   (void)o;
   (void)a;
-  return LUNA_REFRESH_NS + 1000000LL;
+  return 1000000000LL / lunaria_refresh_hz() + 1000000LL;
 }
 jlong java_lang_Object_getPresentationDeadlineNanos(JNIEnv *e, jobject o, va_list a)
 {
   (void)e;
   (void)o;
   (void)a;
-  return LUNA_REFRESH_NS + 1000000LL;
+  return 1000000000LL / lunaria_refresh_hz() + 1000000LL;
 }
 jlong java_lang_Class_getPresentationDeadlineNanos(JNIEnv *e, jobject o, va_list a)
 {
   (void)e;
   (void)o;
   (void)a;
-  return LUNA_REFRESH_NS + 1000000LL;
+  return 1000000000LL / lunaria_refresh_hz() + 1000000LL;
 }
 
 /* Display.getRealMetrics(DisplayMetrics outMetrics) — populate w/h/density.

@@ -244,7 +244,7 @@
 # this choice per app; restart the app to apply. GLES-only apps still use GLES.
 # LUNARIA_VULKAN=1
 
-# Movie and AAC decoders: "default" uses FFmpeg / OpenH264 / FDK AAC, whichever is installed;
+# "default" uses FFmpeg / OpenH264 / FDK AAC with cats-codec as a fallback for HEVC and AAC.
 # "cats" uses the FFmpeg-free cats-codec decoders (build them once with `make cats-decoder`).
 # LUNARIA_MEDIA_DECODER=cats
 # Threads of the cats-codec movie decoders, 1 to 16 (default: half of the processors, at most 4).

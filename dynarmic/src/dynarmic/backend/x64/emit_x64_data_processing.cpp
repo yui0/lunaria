@@ -933,6 +933,13 @@ static Xbyak::Reg64 DoNZCV(BlockOfCode& code, RegAlloc& reg_alloc, IR::Inst* nzc
     return nzcv;
 }
 
+/// `arg` as the immediate operand of an instruction, which extends its sign to 64 bits.
+static std::optional<u32> AluImmediate(const Argument& arg) {
+    if (arg.IsImmediate() && arg.GetType() == IR::Type::U32) return arg.GetImmediateU32();
+    if (arg.FitsInImmediateS32()) return static_cast<u32>(arg.GetImmediateS32());
+    return std::nullopt;
+}
+
 static void EmitAdd(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, int bitsize) {
     const auto carry_inst = inst->GetAssociatedPseudoOperation(IR::Opcode::GetCarryFromOp);
     const auto overflow_inst = inst->GetAssociatedPseudoOperation(IR::Opcode::GetOverflowFromOp);
@@ -948,6 +955,15 @@ static void EmitAdd(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, int bit
             const Xbyak::Reg result = ctx.reg_alloc.ScratchGpr().changeBit(bitsize);
 
             code.lea(result, code.ptr[op1 + args[1].GetImmediateS32()]);
+
+            ctx.reg_alloc.DefineValue(inst, result);
+        } else if (args[0].IsInMemory() || args[1].IsInMemory()) {
+            // Add from the spill slot: the value needs no register of its own.
+            const size_t spilled = args[1].IsInMemory() ? 1 : 0;
+            const Xbyak::Reg result = ctx.reg_alloc.UseScratchGpr(args[1 - spilled]).changeBit(bitsize);
+            OpArg op_arg = ctx.reg_alloc.UseOpArg(args[spilled], bitsize);
+
+            code.add(result, *op_arg);
 
             ctx.reg_alloc.DefineValue(inst, result);
         } else {
@@ -968,8 +984,8 @@ static void EmitAdd(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, int bit
     const Xbyak::Reg8 carry = DoCarry(ctx.reg_alloc, carry_in, carry_inst);
     const Xbyak::Reg8 overflow = overflow_inst ? ctx.reg_alloc.ScratchGpr().cvt8() : Xbyak::Reg8{-1};
 
-    if (args[1].IsImmediate() && args[1].GetType() == IR::Type::U32) {
-        const u32 op_arg = args[1].GetImmediateU32();
+    if (const auto imm = AluImmediate(args[1])) {
+        const u32 op_arg = *imm;
         if (carry_in.IsImmediate()) {
             if (carry_in.GetImmediateU1()) {
                 code.stc();
@@ -1056,17 +1072,17 @@ static void EmitSub(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, int bit
     // Note that x64 CF is inverse of what the ARM carry flag is here.
 
     bool invert_output_carry = true;
+    const auto imm = AluImmediate(args[1]);
 
     if (is_cmp) {
-        if (args[1].IsImmediate() && args[1].GetType() == IR::Type::U32) {
-            const u32 op_arg = args[1].GetImmediateU32();
-            code.cmp(result, op_arg);
+        if (imm) {
+            code.cmp(result, *imm);
         } else {
             OpArg op_arg = ctx.reg_alloc.UseOpArg(args[1], bitsize);
             code.cmp(result, *op_arg);
         }
-    } else if (args[1].IsImmediate() && args[1].GetType() == IR::Type::U32) {
-        const u32 op_arg = args[1].GetImmediateU32();
+    } else if (imm) {
+        const u32 op_arg = *imm;
         if (carry_in.IsImmediate()) {
             if (carry_in.GetImmediateU1()) {
                 code.sub(result, op_arg);

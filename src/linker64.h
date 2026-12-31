@@ -128,6 +128,9 @@ bool ln64_lookup_global(const char *name, struct ln64_sym *out);
 const char *ln64_module_path(const struct ln64_module *m);
 const char *ln64_module_soname(const struct ln64_module *m);
 uint32_t    ln64_module_bias(const struct ln64_module *m);
+/* For an image whose addresses do not start near 0: where its lowest page is
+ * mapped and the address the file gives that page.  The bias then wraps. */
+void        ln64_module_set_low(struct ln64_module *m, uint32_t low, uint64_t low_vaddr);
 struct ln64_module *ln64_module_by_path(const char *path);
 struct ln64_module *ln64_module_by_soname(const char *soname);
 struct ln64_module *ln64_module_by_address(uint32_t address);
@@ -210,13 +213,11 @@ static int elf_read_needed(FILE *f, bool elf32, char *names[LUNA_NEEDED_MAX])
   int count = 0;
   if (elf32) {
     Elf32_Ehdr h;
-    if (fread(&h, sizeof h, 1, f) != 1 ||
-        h.e_phentsize != sizeof(Elf32_Phdr)) goto out;
+    if (fread(&h, sizeof h, 1, f) != 1) goto out;
     eh.e_phnum = h.e_phnum;
     eh.e_phoff = h.e_phoff;
   } else {
-    if (fread(&eh, sizeof eh, 1, f) != 1 ||
-        eh.e_phentsize != sizeof(Elf64_Phdr)) goto out;
+    if (fread(&eh, sizeof eh, 1, f) != 1) goto out;
   }
   ph = elf_read_table(f, eh.e_phoff, eh.e_phnum, elf32 ? sizeof(Elf32_Phdr) : sizeof(Elf64_Phdr));
   if (!ph) goto out;

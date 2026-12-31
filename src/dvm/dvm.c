@@ -1961,7 +1961,6 @@ static int values_to_slots(const char *sig, const union dvm_value *vals, int nva
  * The interpreter
  * ------------------------------------------------------------------------ */
 
-#define A_HI(u) ((uint8_t)((u) >> 12))
 #define OPCODE(u) ((uint8_t)((u) & 0xff))
 #define AA(u) ((uint8_t)((u) >> 8))
 #define A4(u) ((uint8_t)(((u) >> 8) & 0x0f))
@@ -6510,7 +6509,32 @@ static void gil_wait_channel(struct dvm *vm, uintptr_t channel, uint64_t ns,bool
     }
   }
 
+  /* The host's main thread also reads what other processes of the application
+   * send.  A Java wait on it can be for exactly such a message (Unreal Engine 5
+   * waits for its shader compiler service on the thread that owns GL), so it
+   * keeps reading.  What a delivered message runs may wait again; that inner
+   * wait leaves the reading to the outer one. */
+  static _Thread_local bool pumping;
+  const bool pump = g_is_main_thread && !pumping;
   pthread_mutex_lock(&g_gil.m);
+  while (pump && w.channel == channel && !dvm_is_stopping(vm)) {
+    pthread_mutex_unlock(&g_gil.m);
+    pumping = true;
+    const bool pumped = dvm__binder_pump_idle();
+    pumping = false;
+    pthread_mutex_lock(&g_gil.m);
+    if (!pumped || w.channel != channel) break;
+    enum { SLICE_NS = 4000000 };
+    struct timespec until;
+    clock_gettime(clock, &until);
+    until.tv_nsec += SLICE_NS;
+    if (until.tv_nsec >= 1000000000L) {
+      until.tv_nsec -= 1000000000L;
+      ++until.tv_sec;
+    }
+    if (ns != UINT64_MAX && (ts.tv_sec < until.tv_sec || (ts.tv_sec == until.tv_sec && ts.tv_nsec <= until.tv_nsec))) break;
+    (void)pthread_cond_timedwait(&w.cv, &g_gil.m, &until);
+  }
   while (w.channel == channel && !dvm_is_stopping(vm)) {
     int rc = ns == UINT64_MAX ? pthread_cond_wait(&w.cv, &g_gil.m)
              : pthread_cond_timedwait(&w.cv, &g_gil.m, &ts);

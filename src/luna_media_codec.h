@@ -234,6 +234,9 @@ int lmc_dequeue_output(struct lmc_codec *,struct lmc_buffer_info *);
 void *lmc_output(struct lmc_codec *,size_t index,size_t *size,uintptr_t *address);
 int lmc_release_output(struct lmc_codec *,size_t index,bool render);
 AMediaFormat *lmc_output_format(struct lmc_codec *);
+AMediaFormat *lmc_input_format(struct lmc_codec *);
+bool lmc_is_started(const struct lmc_codec *);
+const char *lmc_name(const struct lmc_codec *);
 
 /* ---- FDK AAC encoder ---- */
 struct luna_aac;
@@ -1771,6 +1774,12 @@ struct lmc_codec *lmc_encoder(const char *mime,const struct luna_mf_allocator *m
   return c;
 }
 #ifdef LUNA_MEDIA_CODEC_DECODERS
+static const struct { const char *name,*mime; } decoder_names[] = {
+  {"c2.lunaria.avc.decoder","video/avc"},
+  {"c2.lunaria.hevc.decoder","video/hevc"},
+  {"c2.lunaria.vp9.decoder","video/x-vnd.on2.vp9"},
+  {"c2.lunaria.aac.decoder","audio/mp4a-latm"},
+};
 struct lmc_codec *lmc_decoder(const char *mime,const struct luna_mf_allocator *memory)
 {
   if (!mime || (memory && (!memory->allocate || !memory->release))) return NULL;
@@ -1788,14 +1797,8 @@ struct lmc_codec *lmc_decoder(const char *mime,const struct luna_mf_allocator *m
 struct lmc_codec *lmc_create_by_name(const char *name,const struct luna_mf_allocator *memory)
 {
   if (!name) return NULL;
-  static const struct { const char *name,*mime; } codecs[] = {
-    {"c2.lunaria.avc.decoder","video/avc"},
-    {"c2.lunaria.hevc.decoder","video/hevc"},
-    {"c2.lunaria.vp9.decoder","video/x-vnd.on2.vp9"},
-    {"c2.lunaria.aac.decoder","audio/mp4a-latm"},
-  };
-  for (size_t i=0;i<sizeof codecs/sizeof *codecs;++i)
-    if (!strcmp(name,codecs[i].name)) return lmc_decoder(codecs[i].mime,memory);
+  for (size_t i=0;i<sizeof decoder_names/sizeof *decoder_names;++i)
+    if (!strcmp(name,decoder_names[i].name)) return lmc_decoder(decoder_names[i].mime,memory);
   return NULL;
 }
 #endif
@@ -2150,6 +2153,24 @@ int lmc_release_output_at(struct lmc_codec *c,size_t idx,int64_t timestamp_ns)
 }
 #endif
 
+bool lmc_is_started(const struct lmc_codec *c) { return c && c->started; }
+const char *lmc_name(const struct lmc_codec *c)
+{
+  LMC_DECODER(if (c->decoder) {
+    for (size_t i=0;i<sizeof decoder_names/sizeof *decoder_names;++i)
+      if (!strcasecmp(c->mime,decoder_names[i].mime)) return decoder_names[i].name;
+    return "c2.lunaria.decoder";
+  })
+  (void)c;
+  return "c2.lunaria.aac.encoder";
+}
+AMediaFormat *lmc_input_format(struct lmc_codec *c)
+{
+  if (!c || !c->configured) return NULL;
+  AMediaFormat *copy=luna_media_format_new(&c->memory);
+  if (copy) AMediaFormat_copy(copy,c->format);
+  return copy;
+}
 AMediaFormat *lmc_output_format(struct lmc_codec *c)
 {
   if (!c || !c->started) return NULL;

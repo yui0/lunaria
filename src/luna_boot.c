@@ -786,6 +786,7 @@ static void frame(int force)
 static void progress_document(void)
 {
   luna_reset_document();
+  luna_dom_set_root_attr("translate", "no");     /* only the file dialog has translations */
   luna_reset_css();
   luna_parse_css(boot_css());
   luna_parse_html(boot_html());
@@ -914,23 +915,25 @@ fail:
   return 0;
 }
 
-static void archive_error_close(LunaElement *element)
+static void launcher_error_close(LunaElement *element)
 {
   (void)element;
   cancelled = 1;
 }
 
-void luna_launcher_archive_error(const char *detail)
+void luna_launcher_error(const char *heading, const char *detail)
 {
   const char *pb = getenv("LUNARIA_PBUFFER");
   if ((pb && *pb && *pb != '0') || !launcher_window_open(0, 0)) return;
   choosing = 1;
   luna_reset_document();
+  luna_dom_set_root_attr("translate", "no");     /* only the file dialog has translations */
   luna_reset_css();
-  luna_parse_css("body{background:#f4f5f7;color:#202532;padding:32px;} h1{font-size:24px;} p{font-size:18px;} button{padding:12px;}");
-  luna_parse_html("<body><h1>Cannot open damaged archive</h1><p id='archive-item'></p><button id='dismiss'>Close</button></body>");
-  luna_set_text(luna_get_element_by_id("archive-item"), detail);
-  luna_set_on_click(luna_get_element_by_id("dismiss"), archive_error_close);
+  luna_parse_css("body{background:#f4f5f7;color:#202532;padding:32px;} h1{font-size:24px;} p{font-size:18px;overflow-wrap:anywhere;} button{padding:12px 28px;border:1px solid #b8bec9;border-radius:8px;background:#fff;color:#202532;}");
+  luna_parse_html("<body><h1 id='heading'></h1><p id='detail'></p><button id='dismiss'>Close</button></body>");
+  luna_set_text(luna_get_element_by_id("heading"), heading);
+  luna_set_text(luna_get_element_by_id("detail"), detail);
+  luna_set_on_click(luna_get_element_by_id("dismiss"), launcher_error_close);
   while (!cancelled) {
     frame(1);
     if (!cancelled) glfwWaitEventsTimeout((double)launcher_wait_ms / 1000.0);
@@ -1630,6 +1633,7 @@ static int launcher_form(char *path, size_t capacity,
   snprintf(css, sizeof boot_css_base + sizeof pick_css_extra + strlen(dialog_css) + 1,
            "%s%s%s", boot_css_base, pick_css_extra, dialog_css);
   luna_reset_document();
+  luna_dom_set_root_attr("translate", "no");     /* only the file dialog has translations */
   luna_reset_css();
   luna_parse_css(css);
   luna_parse_html(html);

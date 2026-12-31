@@ -1686,9 +1686,22 @@ __attribute__((visibility("default")))
 char *strchr(const char *s, int c)
 {
   const char ch = (char)c;
-  for (;; ++s) {
+  for (; (uintptr_t)s & 7u; ++s) {
     if (*s == ch) return (char *)s;
     if (!*s) return 0;
+  }
+  /* An aligned word never reaches into a page the string does not. */
+  const uint64_t ones = 0x0101010101010101ull, tops = 0x8080808080808080ull;
+  const uint64_t all = ones * (unsigned char)c;
+  for (;; s += 8) {
+    uint64_t w;
+    __builtin_memcpy(&w, s, 8);
+    const uint64_t x = w ^ all;
+    /* The lowest bit set is that of the first byte that is 0 in w or in x. */
+    const uint64_t hit = (((w - ones) & ~w) | ((x - ones) & ~x)) & tops;
+    if (!hit) continue;
+    s += __builtin_ctzll(hit) >> 3;
+    return *s == ch ? (char *)s : 0;
   }
 }
 
@@ -1964,7 +1977,16 @@ LUN_EXPORT size_t strlcat(char *d, const char *s, size_t n)
 LUN_EXPORT int memcmp(const void *a, const void *b, size_t n)
 {
   const unsigned char *x = (const unsigned char *)a, *y = (const unsigned char *)b;
-  for (size_t i = 0; i < n; ++i)
+  size_t i = 0;
+  for (; n - i >= 8; i += 8) {
+    uint64_t v, w;
+    __builtin_memcpy(&v, x + i, 8);
+    __builtin_memcpy(&w, y + i, 8);
+    if (v == w) continue;
+    i += (size_t)__builtin_ctzll(v ^ w) >> 3;
+    return (int)x[i] - (int)y[i];
+  }
+  for (; i < n; ++i)
     if (x[i] != y[i]) return (int)x[i] - (int)y[i];
   return 0;
 }

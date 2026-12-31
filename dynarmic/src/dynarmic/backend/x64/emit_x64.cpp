@@ -203,6 +203,10 @@ bool EmitContext::IsFoldedAddress(const IR::Inst* inst) const {
     return std::find(folded_addresses.begin(), folded_addresses.end(), inst) != folded_addresses.end();
 }
 
+bool EmitContext::IsFoldedShift(const IR::Inst* inst) const {
+    return std::find(folded_shifts.begin(), folded_shifts.end(), inst) != folded_shifts.end();
+}
+
 s32 EmitContext::FoldedDisplacement(const IR::Value& address) const {
     if (address.IsImmediate() || !IsFoldedAddress(address.GetInst())) return 0;
     return static_cast<s32>(address.GetInst()->GetArg(1).GetU64());
@@ -389,7 +393,8 @@ bool EmitX64::BeforeInst(EmitContext& ctx, const IR::Inst& inst) {
     if (!MayRunUnderStandardFPCR(inst)) {
         LeaveStandardFPCR(ctx);
     }
-    const bool keep_flags = GuestFlagsLive() && OnlyMovesData(inst.GetOpcode());
+    const bool scaled_add = inst.GetOpcode() == IR::Opcode::Add64 && !inst.GetArg(1).IsImmediate() && ctx.IsFoldedShift(inst.GetArg(1).GetInst());
+    const bool keep_flags = GuestFlagsLive() && (OnlyMovesData(inst.GetOpcode()) || scaled_add || ctx.IsFoldedShift(&inst));
     ctx.reg_alloc.PreserveHostFlags(keep_flags);
     return keep_flags;
 }
@@ -486,7 +491,7 @@ CodePtr EmitX64::RegisterBlock(const IR::LocationDescriptor& descriptor, CodePtr
         PerfMapRegister(entrypoint, code.getCurr(), LocationDescriptorToFriendlyName(descriptor));
     Patch(descriptor, entrypoint);
 
-    SortFastmemPatches(entrypoint);
+    FinishFastmemPatches(descriptor);
     block_table.SetEntry(IR::LocationDescriptor{descriptor.Value()}, CodeOffset(entrypoint));
     return entrypoint;
 }
@@ -510,58 +515,94 @@ void EmitX64::AddPatchSite(const IR::LocationDescriptor& target_desc, BlockTable
     block_table.Add(target_desc, kind, CodeOffset(code.getCurr()));
 }
 
-void EmitX64::AddFastmemPatch(CodePtr location, void (*callback)(), const DoNotFastmemMarker& marker, bool recompile) {
-    const u64 descriptor = std::get<0>(marker).Value();
-    fastmem_patch_info.push_back({
-        CodeOffset(location),
-        CodeOffset(code.getCurr()),
-        CodeOffset(reinterpret_cast<const void*>(callback)),
-        static_cast<u32>(descriptor),
-        static_cast<u32>(descriptor >> 32),
-        std::get<1>(marker),
-        recompile,
-    });
+/// Where a faulting access goes on.  Every register but the result keeps its
+/// value, and the flags are those the fallback returns.
+void EmitX64::GenFastmemResume() {
+    fastmem_fault = static_cast<FastmemFault*>(code.AllocateFromCodeSpace(sizeof(FastmemFault)));
+    for (int i = 0; i < 16; ++i) {
+        if (i == rsp.getIdx()) {
+            continue;
+        }
+        const Xbyak::Reg64 vaddr{i};
+        fastmem_resume[i] = code.getCurr();
+        code.push(vaddr);
+        code.push(vaddr);  // twice, to keep the stack aligned
+        code.add(vaddr, qword[rip + &fastmem_fault->disp]);
+        code.call(qword[rip + &fastmem_fault->fallback]);
+        code.pop(vaddr);
+        code.pop(vaddr);
+        code.jmp(qword[rip + &fastmem_fault->end]);
+    }
 }
 
 /// The block just emitted added its patches as it got to them, which is not
 /// quite in the order of their code.
-void EmitX64::SortFastmemPatches(CodePtr entrypoint) {
-    const u32 begin = CodeOffset(entrypoint), end = CodeOffset(code.getCurr());
-    auto first = fastmem_patch_info.end();
-    while (first != fastmem_patch_info.begin() && begin <= std::prev(first)->fault && std::prev(first)->fault < end) {
-        --first;
+void EmitX64::FinishFastmemPatches(const IR::LocationDescriptor& descriptor) {
+    std::sort(new_fastmem_patches.begin(), new_fastmem_patches.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    std::optional<u32> begin;
+    for (auto& [fault, patch] : new_fastmem_patches) {
+        // A block of more than 64 KiB counts from here on.
+        if (!begin || fault - *begin > 0xFFFF) {
+            begin = fault;
+            fastmem_blocks.push_back({fault, fastmem_first_patch + static_cast<u32>(fastmem_patches.size()), static_cast<u32>(descriptor.Value()), static_cast<u32>(descriptor.Value() >> 32)});
+        }
+        patch.fault = static_cast<u16>(fault - *begin);
+        fastmem_patches.push_back(patch);
     }
-    std::sort(first, fastmem_patch_info.end(), [](const auto& a, const auto& b) { return a.fault < b.fault; });
+    new_fastmem_patches.clear();
+}
+
+void EmitX64::DropFastmemPatches(u32 first, u32 end) {
+    while (!fastmem_blocks.empty() && first <= fastmem_blocks.front().fault && fastmem_blocks.front().fault < end) {
+        fastmem_blocks.pop_front();
+    }
+    const u32 keep = fastmem_blocks.empty() ? fastmem_first_patch + static_cast<u32>(fastmem_patches.size()) : fastmem_blocks.front().first_patch;
+    fastmem_patches.erase(fastmem_patches.begin(), fastmem_patches.begin() + (keep - fastmem_first_patch));
+    fastmem_first_patch = keep;
 }
 
 FakeCall EmitX64::FastmemCallback(u64 rip) {
     const u64 base = mcl::bit_cast<u64>(code.getCode());
     const u32 fault = static_cast<u32>(rip - base);
-    // Distances from the oldest patch ascend across the wrap.
-    const auto iter = std::partition_point(fastmem_patch_info.begin(), fastmem_patch_info.end(), [&](const FastmemPatchInfo& p) {
-        const u32 oldest = fastmem_patch_info.front().fault;
-        return p.fault - oldest < fault - oldest;
+    // The last block at or before `fault`.  Distances from the oldest ascend across the wrap.
+    const auto after = std::partition_point(fastmem_blocks.begin(), fastmem_blocks.end(), [&](const FastmemBlock& x) {
+        return x.fault - fastmem_blocks.front().fault <= fault - fastmem_blocks.front().fault;
     });
+    const FastmemPatch* patch = nullptr;
+    IR::LocationDescriptor location{0};
+    if (rip - base <= ~u32{0} && after != fastmem_blocks.begin()) {
+        const FastmemBlock& block = *std::prev(after);
+        const auto first = fastmem_patches.begin() + (block.first_patch - fastmem_first_patch);
+        const auto last = after == fastmem_blocks.end() ? fastmem_patches.end() : fastmem_patches.begin() + (after->first_patch - fastmem_first_patch);
+        const auto it = std::find_if(first, last, [&](const FastmemPatch& x) { return x.fault == fault - block.fault; });
+        if (it != last) {
+            patch = &*it;
+            location = IR::LocationDescriptor{u64{block.location_hi} << 32 | block.location_lo};
+        }
+    }
 
-    if (rip - base > ~u32{0} || iter == fastmem_patch_info.end() || iter->fault != fault) {
+    if (!patch) {
         fmt::print("dynarmic: Segfault happened within JITted code at rip = {:016x}\n", rip);
         fmt::print("Segfault wasn't at a fastmem patch location!\n");
         fmt::print("Now dumping code.......\n\n");
         Common::DumpDisassembledX64((void*)(rip & ~u64(0xFFF)), 0x1000);
-        ASSERT_FALSE("iter != fastmem_patch_info.end()");
+        ASSERT_FALSE("no fastmem patch");
     }
 
-    const FastmemPatchInfo info = *iter;
-    if (info.recompile) {
-        const IR::LocationDescriptor location{u64{info.location_hi} << 32 | info.location_lo};
-        do_not_fastmem.insert({location, info.inst});
+    if (patch->access.recompile) {
+        do_not_fastmem.insert({location, patch->inst});
         InvalidateBasicBlocks({location});
     }
 
-    return FakeCall{
-        .call_rip = base + info.callback,
-        .ret_rip = base + info.resume,
-    };
+    if (patch->access.emitted) {
+        return FakeCall{rip + static_cast<s64>(patch->fallback.distance)};
+    }
+    const FastmemAccess access = patch->access;
+    const CodePtr end = mcl::bit_cast<CodePtr>(rip + patch->length);
+    code.EnableWriting();
+    *fastmem_fault = {mcl::bit_cast<CodePtr>(FastmemFallback(access)), end, access.disp};
+    code.DisableWriting();
+    return FakeCall{mcl::bit_cast<u64>(fastmem_resume[access.vaddr])};
 }
 
 void EmitX64::Patch(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr) {
@@ -591,7 +632,9 @@ void EmitX64::Unpatch(const IR::LocationDescriptor& target_desc) {
 
 void EmitX64::ClearCache() {
     block_table.Clear();
-    fastmem_patch_info.clear();
+    fastmem_patches.clear();
+    fastmem_blocks.clear();
+    fastmem_first_patch = 0;
 
     PerfMapClear();
 }

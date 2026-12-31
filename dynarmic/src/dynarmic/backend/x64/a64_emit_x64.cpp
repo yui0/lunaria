@@ -71,6 +71,7 @@ A64EmitX64::A64EmitX64(BlockOfCode& code, A64::UserConfig conf, A64::Jit* jit_in
         ClearFastDispatchTable();
     }
     GenMemory128Accessors();
+    GenFastmemResume();
     fallback_next = code.getCurr();
     fallback_end = code.getCurr<const u8*>() + fallback_space;
     code.SetCodePtr(fallback_end);
@@ -86,11 +87,24 @@ A64EmitX64::A64EmitX64(BlockOfCode& code, A64::UserConfig conf, A64::Jit* jit_in
 
 A64EmitX64::~A64EmitX64() = default;
 
+/// Whether an exit of the block goes back to its start.
+static bool LoopsToItself(const IR::Block& block) {
+    const auto links_back = [&](const IR::Terminal& terminal, const auto& self) -> bool {
+        if (const auto* link = boost::get<IR::Term::LinkBlock>(&terminal)) return link->next == block.Location();
+        if (const auto* link = boost::get<IR::Term::LinkBlockFast>(&terminal)) return link->next == block.Location();
+        if (const auto* if_ = boost::get<IR::Term::If>(&terminal)) return self(if_->then_, self) || self(if_->else_, self);
+        if (const auto* bit = boost::get<IR::Term::CheckBit>(&terminal)) return self(bit->then_, self) || self(bit->else_, self);
+        if (const auto* halt = boost::get<IR::Term::CheckHalt>(&terminal)) return self(halt->else_, self);
+        return false;
+    };
+    return links_back(block.GetTerminal(), links_back);
+}
+
 CodePtr A64EmitX64::Emit(IR::Block& block) {
     ForgetGuestNZCV();
     dispatch_pc = nullptr;
     fused_exit_bit = nullptr;
-    check_bit_in_flags = false;
+    check_bit_clear.reset();
     constant_store_end = nullptr;
     if (conf.very_verbose_debugging_output) {
         std::puts(IR::DumpBlock(block).c_str());
@@ -117,8 +131,9 @@ CodePtr A64EmitX64::Emit(IR::Block& block) {
     FoldAddresses(ctx);
 
     // Start emitting.  The CPU fetches decoded code in 32-byte lines; a hot loop
-    // that starts in the middle of one runs up to 10% slower.
-    code.align(32);
+    // that starts in the middle of one runs up to 10% slower.  For everything
+    // else more code in the instruction cache is worth more than the padding.
+    code.align(LoopsToItself(block) ? 32 : 16);
     const u8* const entrypoint = code.getCurr();
 
     ASSERT(block.GetCondition() == IR::Cond::AL);
@@ -162,9 +177,10 @@ CodePtr A64EmitX64::Emit(IR::Block& block) {
     // instruction stored it from a register, the value is still there.
     nzcv_in_reg = (nzcv_store_end == code.getCurr()) ? nzcv_store_reg : -1;
     if (conf.enable_cycle_counting) {
-        EmitAddCycles(block.CycleCount());   // touches r12 only
+        terminal_cycles = block.CycleCount();
     }
     EmitX64::EmitTerminal(terminal, ctx.Location().SetSingleStepping(false), ctx.IsSingleStep());
+    terminal_cycles = 0;
     code.int3();
 
     const CodePtr hot_end = code.getCurr();
@@ -175,11 +191,11 @@ CodePtr A64EmitX64::Emit(IR::Block& block) {
     for (auto& deferred_emit : ctx.deferred_emits) {
         deferred_emit();
     }
-    // A stub can emit further stubs (a side exit is a block link).
-    for (size_t i = 0; i < link_stubs.size(); ++i) {
-        link_stubs[i]();
+    // After the side exits, which are block links too.
+    for (const auto& site : link_sites) {
+        EmitLinkStub(site);
     }
-    link_stubs.clear();
+    link_sites.clear();
     code.int3();
     if (cold_next) {
         cold_next = code.getCurr();
@@ -273,9 +289,7 @@ void A64EmitX64::RetireCodeRange(CodePtr first, CodePtr end) {
     InvalidateBasicBlocks(retired);
 
     // The segment being reused is the oldest, and so are its patches.
-    while (!fastmem_patch_info.empty() && contains(code.getCode() + fastmem_patch_info.front().fault)) {
-        fastmem_patch_info.pop_front();
-    }
+    DropFastmemPatches(CodeOffset(first), CodeOffset(end));
 }
 
 void A64EmitX64::ClearFastDispatchTable() {
@@ -305,10 +319,10 @@ void A64EmitX64::GenTerminalHandlers() {
     const auto calculate_location_descriptor = [this] {
         // This calculation has to match up with A64::LocationDescriptor::UniqueHash
         // TODO: Optimization is available here based on known state of fpcr.
-        code.mov(rcx, A64::LocationDescriptor::pc_mask);
-        code.and_(rcx, rbp);
-        code.mov(rbx, qword[r15 + JIT_STATE_OFFSET(A64JitState, fpcr_location_bits)]);
-        code.or_(rbx, rcx);
+        code.mov(rbx, rbp);
+        code.shl(rbx, 64 - A64::LocationDescriptor::pc_bit_count);
+        code.shr(rbx, 64 - A64::LocationDescriptor::pc_bit_count);
+        code.or_(rbx, qword[r15 + JIT_STATE_OFFSET(A64JitState, fpcr_location_bits)]);
     };
     // Same fold as dynarmic_fast_dispatch_index. Keep the raw PC in rbp
     // until a cache miss needs to publish it for the block lookup.
@@ -427,6 +441,15 @@ void A64EmitX64::GenTerminalHandlers() {
     terminal_handler_rsb_unlinked = code.getCurr<const void*>();
     code.mov(qword[r15 + JIT_STATE_OFFSET(A64JitState, pc)], rbp);
     code.jmp(code.GetReturnFromRunCodeAddress());
+
+    // Called by EmitLinkExit: the return address is where the guest pc is.
+    terminal_handler_link_exit = code.getCurr<const void*>();
+    code.pop(rax);
+    code.mov(rax, qword[rax]);
+    code.shl(rax, 64 - A64::LocationDescriptor::pc_bit_count);
+    code.sar(rax, 64 - A64::LocationDescriptor::pc_bit_count);
+    code.mov(qword[r15 + JIT_STATE_OFFSET(A64JitState, pc)], rax);
+    code.ReturnFromRunCode();
 }
 
 void A64EmitX64::EmitPushRSB(EmitContext& ctx, IR::Inst* inst) {
@@ -444,11 +467,17 @@ void A64EmitX64::EmitPushRSB(EmitContext& ctx, IR::Inst* inst) {
     PushRSBHelper(loc_desc_reg, index_reg, IR::LocationDescriptor{target}, have_target);
 }
 
+/// Whether `inst` sets the check bit right before the terminal that reads it.
+static bool IsForTerminal(const EmitContext& ctx, const IR::Inst* inst) {
+    const IR::Terminal& terminal = ctx.block.GetTerminal();
+    return inst->GetOpcode() == IR::Opcode::A64SetCheckBit && inst == &ctx.block.back() && boost::get<IR::Term::CheckBit>(&terminal);
+}
+
 bool A64EmitX64::IsFusedWithExit(EmitContext& ctx, IR::Inst* inst) {
     const auto next = std::next(IR::Block::iterator(inst));
     if (inst->UseCount() != 1 || next == ctx.block.end()
-        || next->GetOpcode() != IR::Opcode::A64ExitIfBit || next->GetArg(0).IsImmediate()
-        || next->GetArg(0).GetInst() != inst) {
+        || (next->GetOpcode() != IR::Opcode::A64ExitIfBit && !IsForTerminal(ctx, &*next))
+        || next->GetArg(0).IsImmediate() || next->GetArg(0).GetInst() != inst) {
         return false;
     }
     fused_exit_bit = inst;
@@ -458,6 +487,22 @@ bool A64EmitX64::IsFusedWithExit(EmitContext& ctx, IR::Inst* inst) {
 /// Finds the additions of ctx.folded_addresses.  Only where the guest address is
 /// the operand itself, not something computed from it.
 void A64EmitX64::FoldAddresses(A64EmitContext& ctx) {
+    // base + (index << 1..3), an array element: LEA does it all, and unlike SHL
+    // leaves the flags alone.
+    for (const IR::Inst& add : ctx.block) {
+        if (add.GetOpcode() != IR::Opcode::Add64 || add.HasAssociatedPseudoOperation()
+            || add.GetArg(0).IsImmediate() || add.GetArg(1).IsImmediate()
+            || !add.GetArg(2).IsImmediate() || add.GetArg(2).GetU1()) {
+            continue;
+        }
+        const IR::Inst* const shift = add.GetArg(1).GetInst();
+        if (shift->GetOpcode() == IR::Opcode::LogicalShiftLeft64 && shift->UseCount() == 1
+            && !shift->GetArg(0).IsImmediate() && shift->GetArg(1).IsImmediate()
+            && shift->GetArg(1).GetU8() >= 1 && shift->GetArg(1).GetU8() <= 3) {
+            ctx.folded_shifts.push_back(shift);
+        }
+    }
+
     if (!conf.fastmem_pointer || conf.fastmem_address_space_bits != 64) return;
     std::vector<std::pair<const IR::Inst*, size_t>> uses;
     for (const IR::Inst& access : ctx.block) {
@@ -482,7 +527,7 @@ void A64EmitX64::FoldAddresses(A64EmitContext& ctx) {
         if (add->GetOpcode() != IR::Opcode::Add64 || add->HasAssociatedPseudoOperation()
             || add->GetArg(0).IsImmediate() || !add->GetArg(1).IsImmediate()
             || !add->GetArg(2).IsImmediate() || add->GetArg(2).GetU1()
-            || static_cast<s64>(add->GetArg(1).GetU64()) != static_cast<s32>(add->GetArg(1).GetU64())
+            || static_cast<s64>(add->GetArg(1).GetU64()) != static_cast<s16>(add->GetArg(1).GetU64())
             || !ShouldFastmem(ctx, const_cast<IR::Inst*>(&access))) {
             continue;
         }
@@ -492,7 +537,23 @@ void A64EmitX64::FoldAddresses(A64EmitContext& ctx) {
     }
 }
 
+void A64EmitX64::EmitLogicalShiftLeft64(EmitContext& ctx, IR::Inst* inst) {
+    if (!ctx.IsFoldedShift(inst)) return EmitX64::EmitLogicalShiftLeft64(ctx, inst);
+    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    ctx.reg_alloc.DefineValue(inst, args[0]);
+}
+
 void A64EmitX64::EmitAdd64(EmitContext& ctx, IR::Inst* inst) {
+    if (!inst->GetArg(1).IsImmediate() && ctx.IsFoldedShift(inst->GetArg(1).GetInst())) {
+        const int scale = 1 << inst->GetArg(1).GetInst()->GetArg(1).GetU8();
+        auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+        const Xbyak::Reg64 base = ctx.reg_alloc.UseGpr(args[0]);
+        const Xbyak::Reg64 index = ctx.reg_alloc.UseGpr(args[1]);
+        const Xbyak::Reg64 result = ctx.reg_alloc.ScratchGpr();
+        code.lea(result, ptr[base + index * scale]);
+        ctx.reg_alloc.DefineValue(inst, result);
+        return;
+    }
     if (!ctx.IsFoldedAddress(inst)) return EmitX64::EmitAdd64(ctx, inst);
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     ctx.reg_alloc.DefineValue(inst, args[0]);
@@ -527,10 +588,14 @@ void A64EmitX64::EmitTestBit(EmitContext& ctx, IR::Inst* inst) {
 void A64EmitX64::EmitA64SetCheckBit(A64EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     const Xbyak::Reg8 to_store = ctx.reg_alloc.UseGpr(args[0]).cvt8();
-    const IR::Terminal& terminal = ctx.block.GetTerminal();
-    if (inst == &ctx.block.back() && boost::get<IR::Term::CheckBit>(&terminal)) {
-        code.test(to_store, to_store);
-        check_bit_in_flags = true;   // only EmitAddCycles comes before the terminal
+    if (IsForTerminal(ctx, inst)) {
+        // Nothing comes between this and the terminal.
+        if (args[0].IsImmediate() || inst->GetArg(0).GetInst() != fused_exit_bit) {
+            code.test(to_store, to_store);
+            check_bit_clear = IR::Cond::EQ;
+        } else {
+            check_bit_clear = fused_exit_bit->GetOpcode() == IR::Opcode::TestBit ? IR::Cond::CC : IR::Cond::NE;
+        }
         return;
     }
     code.mov(code.byte[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, check_bit)], to_store);
@@ -924,7 +989,12 @@ std::string A64EmitX64::LocationDescriptorToFriendlyName(const IR::LocationDescr
                        descriptor.FPCR().Value());
 }
 
+void A64EmitX64::EmitTerminalCycles() {
+    if (terminal_cycles) EmitAddCycles(terminal_cycles);
+}
+
 void A64EmitX64::EmitTerminalImpl(IR::Term::Interpret terminal, IR::LocationDescriptor, bool) {
+    EmitTerminalCycles();
     code.SwitchMxcsrOnExit();
     Devirtualize<&A64::UserCallbacks::InterpreterFallback>(conf.callbacks).EmitCall(code, [&](RegList param) {
         code.mov(param[0], A64::LocationDescriptor{terminal.next}.PC());
@@ -935,11 +1005,13 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::Interpret terminal, IR::LocationDesc
 }
 
 void A64EmitX64::EmitTerminalImpl(IR::Term::ReturnToDispatch, IR::LocationDescriptor, bool) {
+    EmitTerminalCycles();
     code.ReturnFromRunCode();
 }
 
 void A64EmitX64::EmitTerminalImpl(IR::Term::LinkBlock terminal, IR::LocationDescriptor, bool is_single_step) {
     if (!conf.HasOptimization(OptimizationFlag::BlockLinking) || is_single_step) {
+        EmitTerminalCycles();
         code.mov(rax, A64::LocationDescriptor{terminal.next}.PC());
         code.mov(qword[r15 + JIT_STATE_OFFSET(A64JitState, pc)], rax);
         code.ReturnFromRunCode();
@@ -957,27 +1029,19 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::LinkBlock terminal, IR::LocationDesc
          * but share cache lines with the ones that are make that worse.
          *
          * Layout, 11 bytes:  jg rel32 ; jmp rel32 stub
-         * The stub, at the end of the block, sets pc and goes to the
-         * dispatcher.  Linking rewrites only the jg; when it is unlinked the
-         * jg goes to the stub too, the address of which Patch reads back out
-         * of the jmp (see EmitPatchJg). */
-        EmitTestCyclesLeft();
-
-        const SharedLabel stub = GenSharedLabel();
-        AddPatchSite(terminal.next, BlockTable::Jg);
-        if (const auto next_bb = GetBasicBlock(terminal.next)) {
-            EmitJgRel32(next_bb);
+         * The stub (EmitLinkExit), at the end of the block, sets pc and goes
+         * to the dispatcher.  A side exit is cold already and has the stub in
+         * place of the jmp.  Linking rewrites only the jg; when it is unlinked
+         * the jg goes to the stub too (see EmitPatchJg). */
+        if (terminal_cycles) {
+            code.sub(r12, static_cast<u32>(terminal_cycles));
         } else {
-            code.jg(*stub, code.T_NEAR);
+            code.cmp(r12, 0);
         }
-        code.jmp(*stub, code.T_NEAR);
-        const u64 next_pc = A64::LocationDescriptor{terminal.next}.PC();
-        link_stubs.emplace_back([this, stub, next_pc] {
-            code.L(*stub);
-            code.mov(rax, next_pc);
-            code.mov(qword[r15 + JIT_STATE_OFFSET(A64JitState, pc)], rax);
-            code.ReturnFromRunCode();
-        });
+
+        AddPatchSite(terminal.next, BlockTable::Jg);
+        link_sites.push_back({code.getCurr(), terminal.next});
+        code.SetCodePtr(code.getCurr<const u8*>() + link_site_size);
         return;
     } else {
         code.cmp(dword[r15 + JIT_STATE_OFFSET(A64JitState, halt_reason)], 0);
@@ -1019,6 +1083,7 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::LinkBlockFast terminal, IR::Location
  * over; see GenTerminalHandlers), and go there from an indirect jump that
  * belongs to this site alone. */
 void A64EmitX64::EmitDispatchSite(const void* handler) {
+    EmitTerminalCycles();
     if (!dispatch_pc) {
         code.mov(rbp, qword[r15 + JIT_STATE_OFFSET(A64JitState, pc)]);
     }
@@ -1028,6 +1093,7 @@ void A64EmitX64::EmitDispatchSite(const void* handler) {
 
 void A64EmitX64::EmitTerminalImpl(IR::Term::PopRSBHint, IR::LocationDescriptor, bool is_single_step) {
     if (!conf.HasOptimization(OptimizationFlag::ReturnStackBuffer) || is_single_step) {
+        EmitTerminalCycles();
         code.ReturnFromRunCode();
         return;
     }
@@ -1037,6 +1103,7 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::PopRSBHint, IR::LocationDescriptor, 
 
 void A64EmitX64::EmitTerminalImpl(IR::Term::FastDispatchHint, IR::LocationDescriptor, bool is_single_step) {
     if (!conf.HasOptimization(OptimizationFlag::FastDispatch) || is_single_step) {
+        EmitTerminalCycles();
         code.ReturnFromRunCode();
         return;
     }
@@ -1061,22 +1128,48 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::If terminal, IR::LocationDescriptor 
 
 void A64EmitX64::EmitTerminalImpl(IR::Term::CheckBit terminal, IR::LocationDescriptor initial_location, bool is_single_step) {
     Xbyak::Label fail;
-    if (!std::exchange(check_bit_in_flags, false)) {
+    if (!check_bit_clear) {
         code.cmp(code.byte[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, check_bit)], u8(0));
     }
-    code.jz(fail);
+    EmitCondJump(std::exchange(check_bit_clear, std::nullopt).value_or(IR::Cond::EQ), fail, false);
     EmitTerminal(terminal.then_, initial_location, is_single_step);
     code.L(fail);
     EmitTerminal(terminal.else_, initial_location, is_single_step);
 }
 
 void A64EmitX64::EmitTerminalImpl(IR::Term::CheckHalt terminal, IR::LocationDescriptor initial_location, bool is_single_step) {
+    EmitTerminalCycles();
+    const size_t cycles = std::exchange(terminal_cycles, 0);
     code.cmp(dword[r15 + JIT_STATE_OFFSET(A64JitState, halt_reason)], 0);
     code.jne(code.GetForceReturnFromRunCodeAddress());
     EmitTerminal(terminal.else_, initial_location, is_single_step);
+    terminal_cycles = cycles;   // for the other side of an If around this
+}
+
+/* Leaves for the dispatcher with pc = target.  There is one per block link and a
+ * game has several hundred thousand of those, so it is a call with the pc behind
+ * it, 12 bytes, and the handler does the rest. */
+void A64EmitX64::EmitLinkExit(IR::LocationDescriptor target) {
+    static_assert(A64::LocationDescriptor::pc_bit_count == 56);
+    code.call(terminal_handler_link_exit);
+    code.db(target.Value() & A64::LocationDescriptor::pc_mask, 7);
 }
 
 /* `jg rel32`, always the six-byte form: the patcher rewrites in place. */
+void A64EmitX64::EmitLinkStub(const LinkSite& site) {
+    const auto jump = static_cast<const u8*>(site.jump);
+    const auto stub = code.getCurr<const u8*>();
+    EmitLinkExit(site.target);
+
+    const CodePtr next = code.getCurr();
+    code.SetCodePtr(jump + link_jump_size);
+    code.db(0xE9);
+    code.dd(static_cast<u32>(stub - (jump + link_site_size)));
+    code.SetCodePtr(jump);
+    EmitPatchJg(site.target, GetBasicBlock(site.target));
+    code.SetCodePtr(next);
+}
+
 void A64EmitX64::EmitJgRel32(CodePtr target) {
     const s64 rel = reinterpret_cast<const u8*>(target) - (reinterpret_cast<const u8*>(code.getCurr()) + 6);
     ASSERT(rel >= INT32_MIN && rel <= INT32_MAX);
@@ -1086,14 +1179,19 @@ void A64EmitX64::EmitJgRel32(CodePtr target) {
 }
 
 void A64EmitX64::EmitPatchJg(const IR::LocationDescriptor&, CodePtr target_code_ptr) {
-    // Only ever called to re-patch a site LinkBlock emitted: `jg rel32` at the
-    // current position, `jmp rel32 stub` right after it.
-    const u8* const site = reinterpret_cast<const u8*>(code.getCurr());
-    ASSERT(site[6] == 0xE9);
-    s32 stub_rel;
-    std::memcpy(&stub_rel, site + 7, sizeof stub_rel);
-    const CodePtr stub = reinterpret_cast<CodePtr>(site + 11 + stub_rel);
-    EmitJgRel32(target_code_ptr ? target_code_ptr : stub);
+    // Only ever called for a block link: `jg rel32` at the current position and
+    // right after it either `jmp rel32 stub` or the stub itself.
+    if (!target_code_ptr) {
+        const u8* stub = code.getCurr<const u8*>() + link_jump_size;
+        ASSERT(*stub == 0xE9 || *stub == 0xE8);
+        if (*stub == 0xE9) {
+            s32 rel;
+            std::memcpy(&rel, stub + 1, sizeof rel);
+            stub += link_site_size - link_jump_size + rel;
+        }
+        target_code_ptr = stub;
+    }
+    EmitJgRel32(target_code_ptr);
 }
 
 void A64EmitX64::EmitPatchJz(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr) {

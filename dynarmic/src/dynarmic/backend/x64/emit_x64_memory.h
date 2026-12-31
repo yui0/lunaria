@@ -152,16 +152,18 @@ template<>
     return page + tmp;
 }
 
+/// Creates `abort` if the address may turn out not to be one fastmem can serve:
+/// the code then jumps there.
 template<typename EmitContext>
-Xbyak::RegExp EmitFastmemVAddr(BlockOfCode& code, EmitContext& ctx, Xbyak::Label& abort, Xbyak::Reg64 vaddr, bool& require_abort_handling, std::optional<Xbyak::Reg64> tmp = std::nullopt);
+Xbyak::RegExp EmitFastmemVAddr(BlockOfCode& code, EmitContext& ctx, SharedLabel& abort, Xbyak::Reg64 vaddr, std::optional<Xbyak::Reg64> tmp = std::nullopt);
 
 template<>
-[[maybe_unused]] Xbyak::RegExp EmitFastmemVAddr<A32EmitContext>(BlockOfCode&, A32EmitContext&, Xbyak::Label&, Xbyak::Reg64 vaddr, bool&, std::optional<Xbyak::Reg64>) {
+[[maybe_unused]] Xbyak::RegExp EmitFastmemVAddr<A32EmitContext>(BlockOfCode&, A32EmitContext&, SharedLabel&, Xbyak::Reg64 vaddr, std::optional<Xbyak::Reg64>) {
     return r13 + vaddr;
 }
 
 template<>
-[[maybe_unused]] Xbyak::RegExp EmitFastmemVAddr<A64EmitContext>(BlockOfCode& code, A64EmitContext& ctx, Xbyak::Label& abort, Xbyak::Reg64 vaddr, bool& require_abort_handling, std::optional<Xbyak::Reg64> tmp) {
+[[maybe_unused]] Xbyak::RegExp EmitFastmemVAddr<A64EmitContext>(BlockOfCode& code, A64EmitContext& ctx, SharedLabel& abort, Xbyak::Reg64 vaddr, std::optional<Xbyak::Reg64> tmp) {
     const size_t unused_top_bits = 64 - ctx.conf.fastmem_address_space_bits;
     const auto host_address = [&ctx](Xbyak::Reg64 address) -> Xbyak::RegExp {
         return ctx.conf.fastmem_pointer == 0 ? Xbyak::RegExp{address} : r13 + address;
@@ -185,10 +187,10 @@ template<>
         }
         return host_address(*tmp);
     } else {
+        abort = GenSharedLabel();
         if (ctx.conf.fastmem_address_space_bits < 32) {
             code.test(vaddr, u32(-(1 << ctx.conf.fastmem_address_space_bits)));
-            code.jnz(abort, code.T_NEAR);
-            require_abort_handling = true;
+            code.jnz(*abort, code.T_NEAR);
         } else {
             // TODO: Consider having TEST as above but coalesce 64-bit constant in register allocator
             if (!tmp) {
@@ -196,8 +198,7 @@ template<>
             }
             code.mov(*tmp, vaddr);
             code.shr(*tmp, int(ctx.conf.fastmem_address_space_bits));
-            code.jnz(abort, code.T_NEAR);
-            require_abort_handling = true;
+            code.jnz(*abort, code.T_NEAR);
         }
         return host_address(vaddr);
     }

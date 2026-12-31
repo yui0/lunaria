@@ -574,6 +574,10 @@ int arm_exec_java_spawn(const char *const *argv, int argc, const char *cwd);
 int arm_exec_java_child(int tid, int terminate);
 #ifdef _WIN32
 int arm_exec_local_connect(const char *path);
+#else
+/* A listening socket on an abstract Unix name, where the guest's own connect()
+ * to that name arrives; -1 with errno. */
+int arm_exec_local_listen(const char *name);
 #endif
 int arm_exec_guest_tid(void);
 int arm_exec_thread_priority(int set, int tid, int nice);

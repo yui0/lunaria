@@ -286,7 +286,9 @@ static bool nio_io_error(struct dvm *vm,dvm_ref path,int error)
 {
   dvm_ref text=nio_path_text(vm,path);
   if(!text) return false;
-  const char *type=error==ENOENT ? "java/nio/file/NoSuchFileException" : error==EACCES ? "java/nio/file/AccessDeniedException" : "java/nio/file/FileSystemException";
+  const char *type=error==ENOENT ? "java/nio/file/NoSuchFileException" : error==EACCES ? "java/nio/file/AccessDeniedException" :
+                   error==EEXIST ? "java/nio/file/FileAlreadyExistsException" : error==ENOTDIR ? "java/nio/file/NotDirectoryException" :
+                   error==ENOTEMPTY ? "java/nio/file/DirectoryNotEmptyException" : "java/nio/file/FileSystemException";
   dvm__throw(vm,type,"%s: %s",sref(vm,text),strerror(error));
   dvm_ref exception=dvm_exception(vm);
   (dvm_set_field)(vm,exception,"file","Ljava/lang/String;",(union dvm_value) {
@@ -682,6 +684,26 @@ static bool nio_path_resolve(struct dvm *vm,dvm_ref self,const union dvm_value *
   free(joined);
   RETL(result);
 }
+/* startsWith / endsWith compare whole names, never parts of one. */
+static bool nio_path_edge(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
+{
+  (void)nargs;
+  if(!ARG(0).l) {
+    dvm__throw(vm,"java/lang/NullPointerException","other");
+    return false;
+  }
+  dvm_ref other=object_is_a(vm,ARG(0).l,"Ljava/lang/String;") ? nio_path_from_string(vm,ARG(0).l) : ARG(0).l;
+  if(!other) return false;
+  other=nio_path_text(vm,other);
+  dvm_ref text=nio_path_text(vm,self);
+  if(!other || !text) return false;
+  const char *a=sref(vm,text),*b=sref(vm,other);
+  const size_t na=strlen(a),nb=strlen(b);
+  if(!nb || nb>na) RETI(na==nb);
+  if(na==nb) RETI(!strcmp(a,b));
+  if(dvm_streq(builtin_name(),"startsWith")) RETI(!memcmp(a,b,nb) && (a[nb]=='/' || (nb==1 && *b=='/')));
+  RETI(*b!='/' && !strcmp(a+na-nb,b) && a[na-nb-1]=='/');
+}
 static const struct rt_field rt_nio_path_fields[]= {{"path","Ljava/lang/String;"},F_END};
 static const char *const rt_nio_path_ifaces[]= {"Ljava/nio/file/Path;",NULL};
 static const char *const rt_nio_path_superifaces[]= {"Ljava/lang/Comparable;","Ljava/lang/Iterable;","Ljava/nio/file/Watchable;",NULL};
@@ -693,6 +715,8 @@ static const struct rt_method rt_nio_path[]= {
   M("getFileSystem","()Ljava/nio/file/FileSystem;",nio_path_file_system),
   M("getFileName","()Ljava/nio/file/Path;",nio_path_part),M("getParent","()Ljava/nio/file/Path;",nio_path_part),
   M("getNameCount","()I",nio_path_count),
+  M("startsWith","(Ljava/lang/String;)Z",nio_path_edge),M("startsWith","(Ljava/nio/file/Path;)Z",nio_path_edge),
+  M("endsWith","(Ljava/lang/String;)Z",nio_path_edge),M("endsWith","(Ljava/nio/file/Path;)Z",nio_path_edge),
   M("resolve","(Ljava/lang/String;)Ljava/nio/file/Path;",nio_path_resolve),M("resolve","(Ljava/nio/file/Path;)Ljava/nio/file/Path;",nio_path_resolve),M_END
 };
 static const struct rt_method rt_nio_paths[]= {SM("get","(Ljava/lang/String;[Ljava/lang/String;)Ljava/nio/file/Path;",nio_paths_get),M_END};
@@ -726,6 +750,8 @@ static const struct rt_method rt_nio_path_interface[]= {
   NIO_ATTR_ABSTRACT("getFileSystem","()Ljava/nio/file/FileSystem;",NULL),
   NIO_ATTR_ABSTRACT("getFileName","()Ljava/nio/file/Path;",NULL),NIO_ATTR_ABSTRACT("getParent","()Ljava/nio/file/Path;",NULL),
   NIO_ATTR_ABSTRACT("getNameCount","()I",NULL),
+  NIO_ATTR_ABSTRACT("startsWith","(Ljava/lang/String;)Z",NULL),NIO_ATTR_ABSTRACT("startsWith","(Ljava/nio/file/Path;)Z",NULL),
+  NIO_ATTR_ABSTRACT("endsWith","(Ljava/lang/String;)Z",NULL),NIO_ATTR_ABSTRACT("endsWith","(Ljava/nio/file/Path;)Z",NULL),
   NIO_ATTR_ABSTRACT("resolve","(Ljava/lang/String;)Ljava/nio/file/Path;",NULL),NIO_ATTR_ABSTRACT("resolve","(Ljava/nio/file/Path;)Ljava/nio/file/Path;",NULL),M_END
 };
 #undef NIO_ATTR_ABSTRACT

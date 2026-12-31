@@ -72,10 +72,8 @@ struct rt_bitmap {
   dvm_ref color_space;
   bool recycled, is_mutable, has_alpha;
   bool unpremultiplied;    /* setPremultiplied(false) */
-  unsigned gen, png_gen;   /* png[] is current when png_gen == gen */
-  char png[DVM_PATH_MAX];
+  unsigned gen, overlay_gen; /* the renderer's copy is current when they are equal */
   char overlay_key[64];
-  unsigned overlay_gen;
   struct lm_sink *native_sink;
   uint64_t native_serial;
   bool surface_frame;      /* the picture lives in the renderer; px[] is not kept current */
@@ -1158,7 +1156,6 @@ static bool bm_recycle(struct dvm *vm, dvm_ref self,
     luna_overlay_image_forget(bm->overlay_key);
     bm->overlay_key[0]=0;
     bitmap_release_pixels(bm);
-    if (bm->png[0]) luna_file_unlink(bm->png);
   }
   RETV();
 }

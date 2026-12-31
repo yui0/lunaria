@@ -42,15 +42,16 @@ public:
 
     void ReadLock();
     void WriteLock();
-    void AddArgReference();
+    void AddArgReference(u32 now);
     void ReleaseOne();
     void ReleaseAll();
 
     bool ContainsValue(const IR::Inst* inst) const;
     bool IsInert() const;
     size_t GetMaxBitWidth() const;
+    u32 LastUsed() const { return last_used; }
 
-    void AddValue(IR::Inst* inst);
+    void AddValue(IR::Inst* inst, u32 now);
 
     void EmitVerboseDebuggingOutput(BlockOfCode& code, size_t host_loc_index) const;
 
@@ -65,6 +66,7 @@ private:
     u32 accumulated_uses = 0;
     u32 total_uses = 0;
     u32 max_bit_width = 0;
+    u32 last_used = 0;
 
     // Value state
     // Most locations carry one value. Allocate storage only for aliases.
@@ -122,6 +124,7 @@ public:
 
     Xbyak::Reg64 UseGpr(Argument& arg);
     Xbyak::Xmm UseXmm(Argument& arg);
+    /// A register, or the value's spill slot if that is where it is.
     OpArg UseOpArg(Argument& arg, int bits = 64);
     void Use(Argument& arg, HostLoc host_loc);
 
@@ -169,12 +172,13 @@ private:
     std::span<const HostLoc> gpr_order;
     std::span<const HostLoc> xmm_order;
     bool preserve_host_flags = false;
+    u32 now = 0;  // counts instructions: the age of a location's last use
 
     HostLoc SelectARegister(std::span<const HostLoc> desired_locations) const;
     std::optional<HostLoc> ValueLocation(const IR::Inst* value) const;
 
     HostLoc UseImpl(IR::Value use_value, std::span<const HostLoc> desired_locations,
-                    bool allow_dword_spill = false);
+                    bool allow_spill = false);
     HostLoc UseScratchImpl(IR::Value use_value, std::span<const HostLoc> desired_locations);
     HostLoc ScratchImpl(std::span<const HostLoc> desired_locations);
     void DefineValueImpl(IR::Inst* def_inst, HostLoc host_loc);

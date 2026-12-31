@@ -951,13 +951,58 @@ static inline unsigned cats_aac__all_cost(const int *q, unsigned n, unsigned boo
   }
   return cost + 1u; /* zero scalefactor delta */
 }
+/* cats_aac__all_cost() of every book in one pass. */
+static inline void cats_aac__all_costs(const int *q, unsigned n, unsigned cost[12])
+{
+  unsigned max = 0, nonzero = 0, sum[12] = {0};
+  if (n & 3u) {
+    for (unsigned b = 0; b < 12; b++)cost[b] = cats_aac__all_cost(q, n, b);
+    return;
+  }
+  for (unsigned i = 0; i < n; i++) {
+    unsigned a = (unsigned)abs(q[i]);
+    max = a > max ? a : max;
+    nonzero += a != 0;
+  }
+  if (max <= 2)for (unsigned i = 0; i < n; i += 4) {
+      unsigned a = (unsigned)(((abs(q[i]) * 3 + abs(q[i + 1])) * 3 + abs(q[i + 2])) * 3 + abs(q[i + 3]));
+      sum[3] += cats_aac__bits3[a];
+      sum[4] += cats_aac__bits4[a];
+      if (max <= 1) {
+        a = (unsigned)(((q[i] * 3 + q[i + 1]) * 3 + q[i + 2]) * 3 + q[i + 3] + 40);
+        sum[1] += cats_aac__bits1[a];
+        sum[2] += cats_aac__bits2[a];
+      }
+    }
+  for (unsigned i = 0; i < n; i += 2) {
+    unsigned x = (unsigned)abs(q[i]), y = (unsigned)abs(q[i + 1]);
+    if (max <= 4) {
+      unsigned a = (unsigned)(q[i] * 9 + q[i + 1] + 40);
+      sum[5] += cats_aac__bits5[a];
+      sum[6] += cats_aac__bits6[a];
+    }
+    if (max <= 7) {
+      sum[7] += cats_aac__bits7[x * 8 + y];
+      sum[8] += cats_aac__bits8[x * 8 + y];
+    }
+    if (max <= 12) {
+      sum[9] += cats_aac__bits9[x * 13 + y];
+      sum[10] += cats_aac__bits10[x * 13 + y];
+    }
+    sum[11] += cats_aac__bits11[(x > 16 ? 16 : x) * 17 + (y > 16 ? 16 : y)];
+    if (max > 15)sum[11] += cats_aac__esc_bits(x) + cats_aac__esc_bits(y);
+  }
+  cost[0] = max ? CATS_AAC__INF : 0;
+  for (unsigned b = 1; b < 12; b++) {
+    const cats_aac__book_desc *d = &cats_aac__books[b];
+    cost[b] = b != 11 && max > d->limit ? CATS_AAC__INF : sum[b] + (d->bias ? 0 : nonzero) + 1u;
+  }
+}
 static inline unsigned cats_aac__best_cost(const int *q, unsigned n)
 {
-  unsigned best = CATS_AAC__INF;
-  for (unsigned b = 0; b < 12; b++) {
-    unsigned c = cats_aac__all_cost(q, n, b);
-    if (c < best)best = c;
-  }
+  unsigned best = CATS_AAC__INF, cost[12];
+  cats_aac__all_costs(q, n, cost);
+  for (unsigned b = 0; b < 12; b++)if (cost[b] < best)best = cost[b];
   return best;
 }
 /* Exact dynamic programming for sections using all 11 spectral books + ZERO. */
@@ -965,7 +1010,7 @@ static inline unsigned cats_aac__all_sections(const int *q, const uint16_t *offs
 {
   unsigned cost[64][12], dp[65], prev[65], chosen[65];
   dp[0] = 0;
-  for (unsigned i = 0; i < max; i++)for (unsigned b = 0; b < 12; b++)cost[i][b] = cats_aac__all_cost(q + offset[i], offset[i + 1] - offset[i], b);
+  for (unsigned i = 0; i < max; i++)cats_aac__all_costs(q + offset[i], offset[i + 1] - offset[i], cost[i]);
   for (unsigned end = 1; end <= max; end++) {
     dp[end] = ~0u;
     for (unsigned b = 0; b < 12; b++) {
@@ -1529,7 +1574,27 @@ static inline size_t cats_aac__rate_budget(const cats_aac__rate_work *r, size_t 
   }
   return cap < available ? cap : available;
 }
-static inline int cats_aac__encode_adts_enhanced_rate(const void*pcm, unsigned high, size_t pcm_samples, const cats_aac_config*c, uint8_t**out, size_t*out_bytes, cats_aac_stats*stats, cats_aac_enhanced_stats*enhanced, cats_aac_band_stats*bands, cats_aac_tns_stats*tns, const cats_aac__rate_work *rate)
+/* Encodes only some access units of a longer track, so that its parts can be made at the same time. Access unit k covers
+ * the samples [1024(k-1), 1024(k+1)); pcm is the window of the track that starts at sample 1024(first-1) (or 0) and also
+ * has the 512 samples that follow the last unit, unless the track ends before. */
+typedef struct cats_aac_part {
+  size_t skip, count;           /* units of the window to leave out in front (0 or 1), units to encode */
+  unsigned seq;                 /* window sequence before the first one, 0 at the start; the caller */
+  int want;                     /* gets both for the next part from cats_aac_part_next() */
+} cats_aac_part;
+static inline unsigned cats_aac__sequence(unsigned seq, int want, int next)
+{
+  return seq == 1 ? 2u : seq == 2 ? (want || next ? 2u : 3u) : next ? 1u : 0u;
+}
+static inline void cats_aac_part_next(const int16_t *pcm, size_t samples, unsigned channels, cats_aac_part *part)
+{
+  for (size_t f = 0; f < part->count; f++) {
+    int next = cats_aac__attack(pcm, 0, samples, channels, part->skip + f + 1u);
+    part->seq = cats_aac__sequence(part->seq, part->want, next);
+    part->want = next;
+  }
+}
+static inline int cats_aac__encode_adts_enhanced_rate(const void*pcm, unsigned high, size_t pcm_samples, const cats_aac_config*c, uint8_t**out, size_t*out_bytes, cats_aac_stats*stats, cats_aac_enhanced_stats*enhanced, cats_aac_band_stats*bands, cats_aac_tns_stats*tns, const cats_aac__rate_work *rate, cats_aac_part *part)
 {
   if (!pcm || !c || !out || !out_bytes || !c->channels || c->channels > 8 || !pcm_samples || pcm_samples % c->channels || pcm_samples > SIZE_MAX / sizeof(double))return -1;
   unsigned fi = 0;
@@ -1539,7 +1604,7 @@ static inline int cats_aac__encode_adts_enhanced_rate(const void*pcm, unsigned h
   if (budget < 24u || budget > 768u * c->channels + 7u)return -1;
   size_t samples = pcm_samples / c->channels, blocks = samples / 1024u+(samples % 1024u != 0u);
   if (blocks > SIZE_MAX / 1024u-2u)return -1;
-  size_t aus = blocks + 1u;
+  size_t first = part ? part->skip : 0, aus = part ? part->count : blocks + 1u;
   if (aus > SIZE_MAX / budget)return -1;
   uint8_t*result = (uint8_t*)malloc(rate ? rate->limit : aus * budget);
   if (!result)return -2;
@@ -1554,13 +1619,13 @@ static inline int cats_aac__encode_adts_enhanced_rate(const void*pcm, unsigned h
   cats_aac_stats st = {aus, 0, 0, 1024, (unsigned)(blocks * 1024u-samples)};
   cats_aac_tns_stats tstats;
   memset(&tstats, 0, sizeof(tstats));
-  unsigned seq = 0;
-  int want = 0;
+  unsigned seq = part ? part->seq : 0;
+  int want = part ? part->want : 0;
   size_t at = 0;
-  for (size_t f = 0; f < aus; f++) {
+  for (size_t f = first; f < first + aus; f++) {
     if (rate)budget = cats_aac__rate_budget(rate, f, aus, at);
     int next = cats_aac__attack(pcm, high, samples, c->channels, f + 1u);
-    seq = seq == 1 ? 2u : seq == 2 ? (want || next ? 2u : 3u) : next ? 1u : 0u;
+    seq = cats_aac__sequence(seq, want, next);
     want = next;
     en.window_counts[seq]++;
     double peak = 0;
@@ -1632,13 +1697,19 @@ static inline int cats_aac__encode_adts_enhanced_rate(const void*pcm, unsigned h
 }
 static inline int cats_aac__encode_adts_enhanced_ex2(const int16_t*pcm, size_t pcm_samples, const cats_aac_config*c, uint8_t**out, size_t*out_bytes, cats_aac_stats*stats, cats_aac_enhanced_stats*enhanced, cats_aac_band_stats*bands, cats_aac_tns_stats*tns)
 {
-  return cats_aac__encode_adts_enhanced_rate(pcm, 0, pcm_samples, c, out, out_bytes, stats, enhanced, bands, tns, NULL);
+  return cats_aac__encode_adts_enhanced_rate(pcm, 0, pcm_samples, c, out, out_bytes, stats, enhanced, bands, tns, NULL, NULL);
 }
 static inline int cats_aac__encode_adts_enhanced_ex(const int16_t*pcm, size_t pcm_samples, const cats_aac_config*c, uint8_t**out, size_t*out_bytes, cats_aac_stats*stats, cats_aac_enhanced_stats*enhanced, cats_aac_band_stats*bands)
 {
   return cats_aac__encode_adts_enhanced_ex2(pcm, pcm_samples, c, out, out_bytes, stats, enhanced, bands, NULL);
 }
 
+static inline int cats_aac_encode_part(const int16_t *pcm, size_t pcm_samples, const cats_aac_config *c, cats_aac_part *part, uint8_t **out, size_t *out_bytes)
+{
+  cats_aac_band_stats bands;
+  if (!part || !part->count || part->skip > 1)return -1;
+  return cats_aac__encode_adts_enhanced_rate(pcm, 0, pcm_samples, c, out, out_bytes, NULL, NULL, &bands, NULL, NULL, part);
+}
 static inline int cats_aac_encode_adts_bandwise(const int16_t*pcm, size_t pcm_samples, const cats_aac_config*c, uint8_t**out, size_t*out_bytes, cats_aac_stats*stats, cats_aac_enhanced_stats*enhanced, cats_aac_band_stats*bands)
 {
   cats_aac_band_stats tmp;
@@ -7263,7 +7334,7 @@ static inline int cats_aac__audio_encode(const cats_audio *in, const cats_option
     if (m4a) { /* as cats_aac_encode_m4a() mode 0 */
       cats_aac_band_stats bands;
       uint8_t *adts = NULL;
-      rc = cats_aac__encode_adts_enhanced_rate(f64, 1, samples, &c, &adts, &n, &st, NULL, &bands, NULL, NULL);
+      rc = cats_aac__encode_adts_enhanced_rate(f64, 1, samples, &c, &adts, &n, &st, NULL, &bands, NULL, NULL, NULL);
       if (!rc) {
         rc = cats_aac_mux_m4a(adts, n, st.priming_samples, st.end_padding, out, out_n, NULL);
       }

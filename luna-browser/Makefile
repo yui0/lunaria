@@ -122,8 +122,14 @@ $(BUILD)/run_cat.png.h: run_cat.png
 	@mkdir -p $(BUILD)
 	od -An -v -tx1 $< | sed -e 's/ \([0-9a-f][0-9a-f]\)/0x\1,/g' > $@
 
-$(BUILD)/luna-browser.o: luna-browser.c lb_media.h $(BUILD)/luna-browser.js.h $(BUILD)/run_cat.png.h $(wildcard $(LUNA_UI)/*.h) $(LB_TLS_HDR) Makefile $(STAMP)
-	$(CC) $(CFLAGS) $(WARN) -I$(BUILD) -I$(QJS) -I../src -I$(LUNA_UI) -c $< -o $@
+# Translations of the text field menu (pages themselves are never translated).
+LANG_CSV := $(wildcard $(LUNA_UI)/lang/luna-ui.csv)
+LANG_LIB :=
+LANG_OUT := $(BUILD)/luna-lang.h
+-include $(LUNA_UI)/lang/lang.mk
+
+$(BUILD)/luna-browser.o: luna-browser.c lb_media.h $(BUILD)/luna-browser.js.h $(BUILD)/run_cat.png.h $(wildcard $(LUNA_UI)/*.h) $(LB_TLS_HDR) Makefile $(STAMP) $(LANG_HEADER)
+	$(CC) $(CFLAGS) $(LANG_FLAGS) $(WARN) -I$(BUILD) -I$(QJS) -I../src -I$(LUNA_UI) -c $< -o $@
 
 # Playback and its decoders (cats-codec), built once: hot loops, hence -O3.
 $(BUILD)/lb_media.o: lb_media.h ../src/luna_media_codec.h $(wildcard ../src/thirdparty/cats_*.h) $(STAMP)

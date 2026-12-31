@@ -156,13 +156,13 @@ SigHandler::SigHandler() {
         supports_fast_mem = false;
         return;
     }
-#ifdef __APPLE__
+    // Not only on macOS: x86 reports a non-canonical address based on rbp as a
+    // stack fault, which Linux delivers as SIGBUS.
     if (sigaction(SIGBUS, &sa, &old_sa_bus) != 0) {
         fmt::print(stderr, "dynarmic: POSIX SigHandler: could not set SIGBUS handler\n");
         supports_fast_mem = false;
         return;
     }
-#endif
 }
 
 void SigHandler::AddCodeBlock(CodeBlockInfo cbi) {
@@ -205,19 +205,14 @@ void SigHandler::SigAction(int sig, siginfo_t* info, void* raw_context) {
 
 #    if defined(__APPLE__)
 #        define CTX_RIP (mctx->__ss.__rip)
-#        define CTX_RSP (mctx->__ss.__rsp)
 #    elif defined(__linux__)
 #        define CTX_RIP (mctx.gregs[REG_RIP])
-#        define CTX_RSP (mctx.gregs[REG_RSP])
 #    elif defined(__FreeBSD__)
 #        define CTX_RIP (mctx.mc_rip)
-#        define CTX_RSP (mctx.mc_rsp)
 #    elif defined(__NetBSD__)
 #        define CTX_RIP (mctx.__gregs[_REG_RIP])
-#        define CTX_RSP (mctx.__gregs[_REG_RSP])
 #    elif defined(__OpenBSD__)
 #        define CTX_RIP (ucontext->sc_rip)
-#        define CTX_RSP (ucontext->sc_rsp)
 #    else
 #        error "Unknown platform"
 #    endif
@@ -227,12 +222,7 @@ void SigHandler::SigAction(int sig, siginfo_t* info, void* raw_context) {
 
         const auto iter = sig_handler->FindCodeBlockInfo(CTX_RIP);
         if (iter != sig_handler->code_block_infos.end()) {
-            FakeCall fc = iter->cb(CTX_RIP);
-
-            CTX_RSP -= sizeof(u64);
-            *mcl::bit_cast<u64*>(CTX_RSP) = fc.ret_rip;
-            CTX_RIP = fc.call_rip;
-
+            CTX_RIP = iter->cb(CTX_RIP).call_pc;
             return;
         }
     }

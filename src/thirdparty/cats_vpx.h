@@ -11962,29 +11962,7 @@ static inline void cats__rgba_to_i420(const uint8_t *rgba, uint32_t w, uint32_t 
     }
   }
 }
-/* planar Y,U,V (8-bit, chroma subsampled by hs x vs) -> RGBA8, BT.601 limited range */
-static inline void cats__planar_to_rgba(const uint8_t *yuv, uint32_t w, uint32_t h, unsigned hs, unsigned vs, uint8_t *rgba)
-{
-  uint32_t x, y, cw = (w + hs - 1) / hs, ch = (h + vs - 1) / vs;
-  const uint8_t *py = yuv, *pu = yuv + (size_t)w * h, *pv = pu + (size_t)cw * ch;
-  for (y = 0; y < h; y++) {
-    for (x = 0; x < w; x++) {
-      size_t c = (size_t)(y / vs) * cw + x / hs;
-      int Y = py[(size_t)y * w + x] - 16, U = pu[c] - 128, V = pv[c] - 128, r, g, b;
-      uint8_t *o = rgba + ((size_t)y * w + x) * 4;
-      if (Y < 0) {
-        Y = 0;
-      }
-      r = (298 * Y + 409 * V + 128) >> 8;
-      g = (298 * Y - 100 * U - 208 * V + 128) >> 8;
-      b = (298 * Y + 516 * U + 128) >> 8;
-      o[0] = (uint8_t)(r < 0 ? 0 : r > 255 ? 255 : r);
-      o[1] = (uint8_t)(g < 0 ? 0 : g > 255 ? 255 : g);
-      o[2] = (uint8_t)(b < 0 ? 0 : b > 255 ? 255 : b);
-      o[3] = 255;
-    }
-  }
-}
+#include "cats_yuv.h" /* cats__planar_to_rgba */
 #endif
 #ifndef CATS_VPX_API_V1
 #define CATS_VPX_API_V1
@@ -12303,12 +12281,248 @@ static inline int cats_vpx_video_decode(const uint8_t *src, size_t n, cats_video
   return CATS_OK;
 }
 
-/* ---- Streaming VP8/VP9 decode (WebM/Matroska or IVF, local files) ----
+/* ---- sample table of one MP4 track, for the streaming decoders. Plain files (stbl tables) and
+ * fragmented ones (moof/trun: DASH, MediaRecorder of the browsers) give the same list of samples.
+ *   static const char *const types[] = {"vp09", NULL};
+ *   cats_mp4s t;
+ *   if (!cats_mp4s_open(file, n, "vide", types, &t)) { ... t.s[i].off, t.s[i].n, t.s[i].pts ...; cats_mp4s_free(&t); }
+ * The samples are in decoding order and lie inside the file; a truncated file gives the samples that are there.
+ */
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct {
+  uint64_t off;                 /* position in the file */
+  uint32_t n, dur;
+  int64_t pts;                  /* in units of 1/rate s */
+} cats_mp4s_sample;
+
+typedef struct {
+  cats_mp4s_sample *s;
+  size_t count, cap;
+  uint32_t rate;                /* time scale of the track */
+  char type[5];                 /* sample entry found: "vp09", "Opus" ... */
+  const uint8_t *entry;         /* its body (points into the file) */
+  size_t entry_n;
+  int64_t start;                /* media time at which the edit list starts the presentation (0: no edit list) */
+  int64_t delay;                /* empty time before that, in units of 1/rate s */
+} cats_mp4s;
+
+typedef struct { const uint8_t *p; size_t n; } cats_mp4s__box;
+
+static inline uint32_t cats_mp4s__u32(const uint8_t *p)
+{
+  return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+}
+static inline uint64_t cats_mp4s__u64(const uint8_t *p) { return (uint64_t)cats_mp4s__u32(p) << 32 | cats_mp4s__u32(p + 4); }
+
+static inline void cats_mp4s_free(cats_mp4s *t)
+{
+  free(t->s);
+  memset(t, 0, sizeof *t);
+}
+
+/* Next box of b at *at; a box that runs past the end is cut there. Returns its type, NULL at the end. */
+static inline const uint8_t *cats_mp4s__next(cats_mp4s__box b, size_t *at, cats_mp4s__box *v)
+{
+  if (*at > b.n || b.n - *at < 8) return NULL;
+  const uint8_t *p = b.p + *at;
+  size_t left = b.n - *at, head = 8;
+  uint64_t n = cats_mp4s__u32(p);
+  if (n == 1) {
+    if (left < 16) return NULL;
+    n = cats_mp4s__u64(p + 8);
+    head = 16;
+  } else if (!n) n = left;
+  if (n < head) return NULL;
+  if (n > left) n = left;
+  v->p = p + head;
+  v->n = (size_t)n - head;
+  *at += (size_t)n;
+  return p + 4;
+}
+
+/* First child box of that type. 1 if found (otherwise *v is empty). */
+static inline int cats_mp4s__find(cats_mp4s__box b, const char *type, cats_mp4s__box *v)
+{
+  size_t at = 0;
+  const uint8_t *t;
+  while ((t = cats_mp4s__next(b, &at, v)))
+    if (!memcmp(t, type, 4)) return 1;
+  v->p = NULL; v->n = 0;
+  return 0;
+}
+
+static inline int cats_mp4s__add(cats_mp4s *t, uint64_t off, uint32_t n, int64_t pts, uint32_t dur)
+{
+  if (t->count == t->cap) {
+    size_t c = t->cap ? t->cap * 2 : 1024;
+    cats_mp4s_sample *s = (cats_mp4s_sample *)realloc(t->s, c * sizeof *s);
+    if (!s) return -1;
+    t->s = s; t->cap = c;
+  }
+  cats_mp4s_sample *s = &t->s[t->count++];
+  s->off = off; s->n = n; s->pts = pts; s->dur = dur;
+  return 0;
+}
+
+/* Samples of the stbl tables. 0 when there are none (fragmented file), -1 on error. */
+static inline int cats_mp4s__tables(cats_mp4s *t, cats_mp4s__box stbl, size_t bytes, int64_t *dts)
+{
+  cats_mp4s__box sz, sc, co, ts, ct;
+  int wide = 0;
+  if (!cats_mp4s__find(stbl, "stsz", &sz) || sz.n < 12 || !cats_mp4s__find(stbl, "stsc", &sc) || sc.n < 8 ||
+      !cats_mp4s__find(stbl, "stts", &ts) || ts.n < 8) return 0;
+  if (!cats_mp4s__find(stbl, "stco", &co)) { wide = 1; cats_mp4s__find(stbl, "co64", &co); }
+  if (co.n < 8) return 0;
+  uint32_t fixed = cats_mp4s__u32(sz.p + 4), count = cats_mp4s__u32(sz.p + 8), runs = cats_mp4s__u32(sc.p + 4);
+  uint32_t chunks = cats_mp4s__u32(co.p + 4), times = cats_mp4s__u32(ts.p + 4), comps = 0;
+  if (!count) return 0;
+  if (cats_mp4s__find(stbl, "ctts", &ct) && ct.n >= 8) comps = cats_mp4s__u32(ct.p + 4);
+  if ((!fixed && count > (sz.n - 12) / 4) || runs > (sc.n - 8) / 12 || !runs || chunks > (co.n - 8) / (wide ? 8 : 4) ||
+      times > (ts.n - 8) / 8 || (comps && comps > (ct.n - 8) / 8)) return -1;
+  uint32_t i = 0, run = 0, ti = 0, tl = 0, dur = 0, ci = 0, cl = 0;
+  int32_t comp = 0;
+  for (uint32_t c = 0; c < chunks && i < count; c++) {
+    while (run + 1 < runs && cats_mp4s__u32(sc.p + 8 + (size_t)(run + 1) * 12) <= c + 1) run++;
+    uint32_t per = cats_mp4s__u32(sc.p + 12 + (size_t)run * 12);
+    uint64_t off = wide ? cats_mp4s__u64(co.p + 8 + (size_t)c * 8) : cats_mp4s__u32(co.p + 8 + (size_t)c * 4);
+    for (uint32_t k = 0; k < per && i < count; k++, i++) {
+      uint32_t n = fixed ? fixed : cats_mp4s__u32(sz.p + 12 + (size_t)i * 4);
+      while (!tl && ti < times) { tl = cats_mp4s__u32(ts.p + 8 + (size_t)ti * 8); dur = cats_mp4s__u32(ts.p + 12 + (size_t)ti * 8); ti++; }
+      while (!cl && ci < comps) { cl = cats_mp4s__u32(ct.p + 8 + (size_t)ci * 8); comp = (int32_t)cats_mp4s__u32(ct.p + 12 + (size_t)ci * 8); ci++; }
+      if (off > bytes || n > bytes - off) return 0;         /* truncated file */
+      if (cats_mp4s__add(t, off, n, *dts + (cl ? comp : 0), dur)) return -1;
+      off += n; *dts += dur;
+      if (tl) tl--;
+      if (cl) cl--;
+    }
+  }
+  return 0;
+}
+
+/* Samples of one traf box. 1: the file ends inside it. */
+static inline int cats_mp4s__traf(cats_mp4s *t, cats_mp4s__box traf, uint64_t moof, uint64_t *prev_end, uint32_t id, uint32_t def_dur,
+                                  uint32_t def_size, size_t bytes, int64_t *dts)
+{
+  cats_mp4s__box h, td, r;
+  const uint8_t *type;
+  size_t at = 0, o = 8;
+  if (!cats_mp4s__find(traf, "tfhd", &h) || h.n < 8) return -1;
+  uint32_t fl = cats_mp4s__u32(h.p) & 0xffffffu;
+  int mine = cats_mp4s__u32(h.p + 4) == id;
+  uint64_t base = fl & 0x20000u ? moof : *prev_end, pos;
+  if (h.n < 8u + (fl & 1 ? 8 : 0) + (fl & 2 ? 4 : 0) + (fl & 8 ? 4 : 0) + (fl & 16 ? 4 : 0)) return -1;
+  if (fl & 1) { base = cats_mp4s__u64(h.p + o); o += 8; }
+  if (fl & 2) o += 4;
+  if (fl & 8) { def_dur = cats_mp4s__u32(h.p + o); o += 4; }
+  if (fl & 16) def_size = cats_mp4s__u32(h.p + o);
+  if (mine && cats_mp4s__find(traf, "tfdt", &td) && td.n >= 8) {
+    if (!td.p[0]) *dts = cats_mp4s__u32(td.p + 4);
+    else if (td.n >= 12) *dts = (int64_t)(cats_mp4s__u64(td.p + 4) & INT64_MAX);
+  }
+  pos = base;
+  while ((type = cats_mp4s__next(traf, &at, &r))) {
+    if (memcmp(type, "trun", 4)) continue;
+    if (r.n < 8) return -1;
+    uint32_t rf = cats_mp4s__u32(r.p) & 0xffffffu, cnt = cats_mp4s__u32(r.p + 4);
+    size_t words = (rf >> 8 & 1) + (rf >> 9 & 1) + (rf >> 10 & 1) + (rf >> 11 & 1);
+    o = 8;
+    if (r.n < 8u + (rf & 1 ? 4 : 0) + (rf & 4 ? 4 : 0)) return -1;
+    if (rf & 1) { pos = base + (uint64_t)(int64_t)(int32_t)cats_mp4s__u32(r.p + o); o += 4; }
+    if (rf & 4) o += 4;
+    if (words ? cnt > (r.n - o) / (words * 4) : cnt > bytes) return -1;
+    for (uint32_t i = 0; i < cnt; i++) {
+      uint32_t dur = def_dur, n = def_size;
+      int32_t comp = 0;
+      if (rf & 0x100) { dur = cats_mp4s__u32(r.p + o); o += 4; }
+      if (rf & 0x200) { n = cats_mp4s__u32(r.p + o); o += 4; }
+      if (rf & 0x400) o += 4;
+      if (rf & 0x800) { comp = (int32_t)cats_mp4s__u32(r.p + o); o += 4; }
+      if (pos > bytes || n > bytes - pos) return 1;
+      if (mine) {
+        if (cats_mp4s__add(t, pos, n, *dts + comp, dur)) return -1;
+        *dts += dur;
+      }
+      pos += n;
+    }
+  }
+  *prev_end = pos;
+  return 0;
+}
+
+/* Track number nth (from 0) of those with that handler ("vide", "soun"; NULL: any) and one of the sample entry
+ * types (NULL-terminated list). 0 on success; free with cats_mp4s_free(). */
+static inline int cats_mp4s_open_nth(const uint8_t *file, size_t bytes, const char *handler, const char *const *types, unsigned nth, cats_mp4s *t)
+{
+  cats_mp4s__box f = {file, bytes}, moov, trak, mdia, b, stbl, mvex;
+  const uint8_t *type;
+  size_t at = 0;
+  uint32_t id = 0, def_dur = 0, def_size = 0, movie = 0;
+  int64_t dts = 0;
+  memset(t, 0, sizeof *t);
+  if (!file || bytes < 16 || memcmp(file + 4, "ftyp", 4) || !cats_mp4s__find(f, "moov", &moov)) return -1;
+  if (cats_mp4s__find(moov, "mvhd", &b) && b.n >= 24) movie = cats_mp4s__u32(b.p + (b.p[0] ? 20 : 12));
+  while (!t->entry && (type = cats_mp4s__next(moov, &at, &trak))) {
+    size_t e = 8;
+    if (memcmp(type, "trak", 4) || !cats_mp4s__find(trak, "mdia", &mdia) || !cats_mp4s__find(mdia, "hdlr", &b) || b.n < 12 ||
+        (handler && memcmp(b.p + 8, handler, 4)) || !cats_mp4s__find(mdia, "mdhd", &b) || b.n < 24) continue;
+    t->rate = cats_mp4s__u32(b.p + (b.p[0] ? 20 : 12));
+    if (!t->rate || !cats_mp4s__find(trak, "tkhd", &b) || b.n < 24) continue;
+    id = cats_mp4s__u32(b.p + (b.p[0] ? 20 : 12));
+    if (!cats_mp4s__find(mdia, "minf", &b) || !cats_mp4s__find(b, "stbl", &stbl) || !cats_mp4s__find(stbl, "stsd", &b) ||
+        !(type = cats_mp4s__next(b, &e, &b))) continue;
+    const char *const *want = types;
+    while (*want && memcmp(type, *want, 4)) want++;
+    if (!*want || nth--) continue;
+    memcpy(t->type, type, 4);
+    t->entry = b.p; t->entry_n = b.n;
+    if (cats_mp4s__find(trak, "edts", &b) && cats_mp4s__find(b, "elst", &b) && b.n >= 8) {
+      size_t w = b.p[0] ? 20 : 12;
+      uint32_t n = cats_mp4s__u32(b.p + 4);
+      for (uint32_t i = 0; i < n && 8 + (i + 1) * w <= b.n; i++) {      /* first edit that is not empty */
+        const uint8_t *p = b.p + 8 + i * w;
+        int64_t m = b.p[0] ? (int64_t)cats_mp4s__u64(p + 8) : (int32_t)cats_mp4s__u32(p + 4);
+        if (m >= 0) { t->start = m; break; }
+        if (movie) t->delay += (int64_t)((double)(b.p[0] ? cats_mp4s__u64(p) & 0xffffffffffffu : cats_mp4s__u32(p)) * t->rate / movie);
+      }
+    }
+  }
+  if (!t->entry || cats_mp4s__tables(t, stbl, bytes, &dts)) goto fail;
+  if (cats_mp4s__find(moov, "mvex", &mvex)) {
+    for (at = 0; (type = cats_mp4s__next(mvex, &at, &b));)
+      if (!memcmp(type, "trex", 4) && b.n >= 24 && cats_mp4s__u32(b.p + 4) == id) { def_dur = cats_mp4s__u32(b.p + 12); def_size = cats_mp4s__u32(b.p + 16); }
+    for (at = 0;;) {
+      size_t moof = at, in = 0;
+      uint64_t prev_end = moof;
+      cats_mp4s__box traf;
+      if (!(type = cats_mp4s__next(f, &at, &b))) break;
+      if (memcmp(type, "moof", 4)) continue;
+      while ((type = cats_mp4s__next(b, &in, &traf)))
+        if (!memcmp(type, "traf", 4) && cats_mp4s__traf(t, traf, moof, &prev_end, id, def_dur, def_size, bytes, &dts)) goto done;   /* damaged or cut: keep what is there */
+    }
+  }
+done:
+  if (t->count) return 0;
+fail:
+  cats_mp4s_free(t);
+  return -1;
+}
+
+static inline int cats_mp4s_open(const uint8_t *file, size_t bytes, const char *handler, const char *const *types, cats_mp4s *t)
+{
+  return cats_mp4s_open_nth(file, bytes, handler, types, 0, t);
+}
+
+/* ---- Streaming VP8/VP9 decode (WebM/Matroska, MP4 or IVF, local files) ----
  * Incremental counterpart of cats_vpx_video_decode: only the packet table is built at open and frames are
  * decoded on demand (O(1) memory), restarting at the previous keyframe for backward/far seeks.
  *   cats_vpxs *v = cats_vpxs_open(file, n);          // NULL if there is no VP8/VP9 track
  *   cats_vpxs_get(v, display_frame, rgba);           // RGBA, width*height*4
- * Only the video track is read (audio blocks of the container are ignored). */
+ * Only the video track is read (audio blocks of the container are ignored).
+ * An MP4 with a variable frame rate (screen or canvas recordings) is presented at a constant 60 or 120 fps:
+ * a display frame is then the picture that is on screen at that time, so it stays in step with the audio. */
 typedef struct {
   const uint8_t *p;
   size_t n;
@@ -12320,6 +12534,8 @@ typedef struct {
   uint32_t *base;               /* base[k]: display index of the first frame shown at or after packet k */
   size_t count, cap;
   size_t frames;                /* shown frames */
+  uint32_t *grid;               /* variable frame rate: shown frame at each of the ngrid display frames, else NULL */
+  size_t ngrid;
   int codec;                    /* 8 = VP8, 9 = VP9 */
   int64_t vtrack, cur_track;    /* Matroska video track number (-1 unknown) */
   int64_t pts0, pts1;
@@ -12337,11 +12553,11 @@ static inline void cats_vpxs_close(cats_vpxs *v)
   if (!v) return;
   cats_vp8d_free(v->d8);
   cats_vp9d_free(v->d9);
-  free(v->pk); free(v->base); free(v->yuv); free(v->tmp);
+  free(v->pk); free(v->base); free(v->grid); free(v->yuv); free(v->tmp);
   free(v);
 }
 
-static inline uint64_t cats_vpxs_frames(const cats_vpxs *v) { return v->frames; }
+static inline uint64_t cats_vpxs_frames(const cats_vpxs *v) { return v->grid ? v->ngrid : v->frames; }
 
 static inline int cats_vpxs__add(cats_vpxs *v, const uint8_t *p, size_t n, int64_t pts)
 {
@@ -12502,8 +12718,8 @@ static inline int cats_vpxs__step(cats_vpxs *v)
 
 static inline int cats_vpxs_get(cats_vpxs *v, uint64_t frame, uint8_t *rgba)
 {
-  if (frame >= v->frames) return -1;
-  int64_t want = (int64_t)frame;
+  if (frame >= cats_vpxs_frames(v)) return -1;
+  int64_t want = v->grid ? (int64_t)v->grid[frame] : (int64_t)frame;
   if (!v->d8 && !v->d9 && cats_vpxs__reset(v, 0)) return -1;
   if (want != v->have) {
     /* nearest keyframe at or before the wanted display frame */
@@ -12525,11 +12741,46 @@ static inline int cats_vpxs_get(cats_vpxs *v, uint64_t frame, uint8_t *rgba)
   return cats_vpxs__rgba(v, rgba);
 }
 
+/* Frame rate of an MP4 track, and the display grid if its frames are not evenly spaced (v->base is set). */
+static inline int cats_vpxs__mp4_time(cats_vpxs *v, const cats_mp4s *t)
+{
+  int64_t t0 = t->s[0].pts;
+  double span = (double)(t->s[t->count - 1].pts - t0) + t->s[t->count - 1].dur, fps, off = 0;
+  if (!(span > 0)) return 0;
+  fps = (double)v->frames * t->rate / span;
+  for (size_t i = 0; i < t->count; i++) {
+    double d = (double)(t->s[i].pts - t0) / t->rate - v->base[i] / fps;
+    if (d < 0) d = -d;
+    if (d > off) off = d;
+  }
+  if (off * fps < 0.75) {                        /* constant, up to rounding */
+    v->fps_num = (uint32_t)(fps * 1000 + 0.5);
+    v->fps_den = 1000;
+    return v->fps_num ? 0 : -1;
+  }
+  v->fps_num = fps > 61 ? 120 : 60;
+  v->fps_den = 1;
+  double n = span * v->fps_num / t->rate + 0.5;
+  if (n > 50e6) return -1;
+  v->ngrid = n < 1 ? 1 : (size_t)n;
+  v->grid = (uint32_t *)malloc(v->ngrid * sizeof *v->grid);
+  if (!v->grid) return -1;
+  size_t i = 0;
+  uint32_t cur = 0;
+  for (size_t g = 0; g < v->ngrid; g++) {        /* last frame that starts before the middle of the display frame */
+    double at = ((double)g + 0.5) * t->rate / v->fps_num;
+    for (; i < t->count && (double)(t->s[i].pts - t0) <= at; i++) if (v->pk[i].shown) cur = v->base[i];
+    v->grid[g] = cur;
+  }
+  return 0;
+}
+
 static inline cats_vpxs *cats_vpxs_open(const uint8_t *src, size_t n)
 {
   if (!src || n < 32) return NULL;
   cats_vpxs *v = (cats_vpxs *)calloc(1, sizeof *v);
   if (!v) return NULL;
+  cats_mp4s mp4 = {0};
   v->vtrack = -1; v->cur_track = -1; v->pts0 = -1; v->pts1 = 0;
   if (src[0] == 0x1A && src[1] == 0x45 && src[2] == 0xDF && src[3] == 0xA3) {
     if (cats_vpxs__walk(v, src, n, 0, 0) || !v->count) goto fail;
@@ -12548,6 +12799,17 @@ static inline cats_vpxs *cats_vpxs_open(const uint8_t *src, size_t n)
     }
     v->fps_num = den && num ? den : 30;
     v->fps_den = den && num ? num : 1;
+  } else if (!memcmp(src + 4, "ftyp", 4)) {
+    static const char *const types[] = {"vp09", "vp08", NULL};
+    size_t k = 0;
+    if (cats_mp4s_open(src, n, "vide", types, &mp4)) goto fail;
+    v->codec = mp4.type[3] - '0';
+    for (size_t i = 0; i < mp4.count; i++) {     /* pk[] and mp4.s[] keep the same indexes */
+      if (!mp4.s[i].n) continue;
+      if (cats_vpxs__add(v, src + mp4.s[i].off, mp4.s[i].n, mp4.s[i].pts)) goto fail;
+      mp4.s[k++] = mp4.s[i];
+    }
+    mp4.count = k;
   } else goto fail;
   if (!v->codec || !v->count) goto fail;
   v->base = (uint32_t *)malloc(v->count * sizeof *v->base);
@@ -12561,6 +12823,8 @@ static inline cats_vpxs *cats_vpxs_open(const uint8_t *src, size_t n)
     v->frames = v->count;
   }
   if (!v->frames) goto fail;
+  if (mp4.count && cats_vpxs__mp4_time(v, &mp4)) goto fail;
+  cats_mp4s_free(&mp4);
   if (v->fps_num == 0) {                         /* Matroska: millisecond timecodes */
     int64_t span = v->pts1 - v->pts0;
     if (span > 0 && v->frames > 1) { v->fps_num = (uint32_t)((v->frames - 1) * 1000); v->fps_den = (uint32_t)span; }
@@ -12577,6 +12841,7 @@ static inline cats_vpxs *cats_vpxs_open(const uint8_t *src, size_t n)
   if (!v->width || !v->height) goto fail;
   return v;
 fail:
+  cats_mp4s_free(&mp4);
   cats_vpxs_close(v);
   return NULL;
 }

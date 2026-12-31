@@ -9478,29 +9478,7 @@ static inline void cats__rgba_to_i420(const uint8_t *rgba, uint32_t w, uint32_t 
     }
   }
 }
-/* planar Y,U,V (8-bit, chroma subsampled by hs x vs) -> RGBA8, BT.601 limited range */
-static inline void cats__planar_to_rgba(const uint8_t *yuv, uint32_t w, uint32_t h, unsigned hs, unsigned vs, uint8_t *rgba)
-{
-  uint32_t x, y, cw = (w + hs - 1) / hs, ch = (h + vs - 1) / vs;
-  const uint8_t *py = yuv, *pu = yuv + (size_t)w * h, *pv = pu + (size_t)cw * ch;
-  for (y = 0; y < h; y++) {
-    for (x = 0; x < w; x++) {
-      size_t c = (size_t)(y / vs) * cw + x / hs;
-      int Y = py[(size_t)y * w + x] - 16, U = pu[c] - 128, V = pv[c] - 128, r, g, b;
-      uint8_t *o = rgba + ((size_t)y * w + x) * 4;
-      if (Y < 0) {
-        Y = 0;
-      }
-      r = (298 * Y + 409 * V + 128) >> 8;
-      g = (298 * Y - 100 * U - 208 * V + 128) >> 8;
-      b = (298 * Y + 516 * U + 128) >> 8;
-      o[0] = (uint8_t)(r < 0 ? 0 : r > 255 ? 255 : r);
-      o[1] = (uint8_t)(g < 0 ? 0 : g > 255 ? 255 : g);
-      o[2] = (uint8_t)(b < 0 ? 0 : b > 255 ? 255 : b);
-      o[3] = 255;
-    }
-  }
-}
+#include "cats_yuv.h" /* cats__planar_to_rgba */
 #endif
 #ifndef CATS_HEVC_API_V1
 #define CATS_HEVC_API_V1
@@ -10354,6 +10332,7 @@ typedef struct {
   unsigned fmt, bdy, bdc, width, height, crop_l, crop_t, has_colour, full_range, matrix;
   int poc, ref, out, used; /* ref: 0 unused, 1 short-term, 2 long-term */
   unsigned cvs;
+  int64_t tag;
   int rows, lines, failed; /* threads: luma lines decoded, luma lines that are final (INT_MAX: finished), damaged */
 } chd_pic;
 
@@ -12525,6 +12504,7 @@ typedef struct {
   uint16_t *plane[3]; /* cropped views are described by crop_*; planes hold the full coded picture */
   unsigned crop_l, crop_t; /* luma units; width/height are the cropped size */
   int poc; /* picture order count (video decoding) */
+  int64_t tag; /* chd_dstate.tag when the picture was started, e.g. its time stamp */
 } cats_hevc_picture;
 
 #ifdef CATS_THREADS
@@ -12553,6 +12533,7 @@ typedef struct {
   unsigned cvs, n_before, n_after, n_lt, reorder;
   chd_pic *st_before[16], *st_after[16], *lt_curr[16];
   int prev_lsb, prev_msb, first_pic, after_eos, no_rasl_out, cur_poc, cur_output;
+  int64_t tag; /* set by the caller before the NAL units of a picture */
 } chd_dstate;
 
 /* Planes are counted: they stay valid and unchanged until everyone who holds them has released them.
@@ -12779,7 +12760,7 @@ static int chd_pic_begin(chd_dstate *D, const chd_sps *sps, const chd_slice *sl,
   if (chd_pic_alloc(D->cur, sps)) return CATS_HEVC_DEC_NOMEM;
   for (i = 0; i < 3; i++) { D->c->pl[i] = D->cur->pl[i]; D->c->pw[i] = D->cur->pw[i]; D->c->ph[i] = D->cur->ph[i]; D->c->stride[i] = D->cur->stride[i]; }
   D->c->mf = D->cur->mf; D->c->hbd = D->cur->hbd;
-  D->cur->used = 1; D->cur->poc = poc; D->cur->cvs = D->cvs;
+  D->cur->used = 1; D->cur->poc = poc; D->cur->cvs = D->cvs; D->cur->tag = D->tag;
   D->cur_output = sl->pic_output && !((type == 8 || type == 9) && D->no_rasl_out);
   D->reorder = sps->max_reorder;
   return CATS_HEVC_DEC_OK;
@@ -13040,7 +13021,7 @@ static int chd_pic_export(const chd_pic *p, cats_hevc_picture *pic)
   memset(pic, 0, sizeof *pic);
   pic->chroma_format_idc = p->fmt; pic->bit_depth_y = p->bdy; pic->bit_depth_c = p->bdc;
   pic->crop_l = p->crop_l; pic->crop_t = p->crop_t; pic->width = p->width; pic->height = p->height;
-  pic->has_colour = p->has_colour; pic->full_range = p->full_range; pic->matrix = p->matrix; pic->poc = p->poc;
+  pic->has_colour = p->has_colour; pic->full_range = p->full_range; pic->matrix = p->matrix; pic->poc = p->poc; pic->tag = p->tag;
   for (i = 0; i < 3; i++) {
     unsigned x, y;
     if (!p->pw[i]) continue;

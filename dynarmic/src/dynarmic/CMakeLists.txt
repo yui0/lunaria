@@ -306,7 +306,6 @@ if ("x86_64" IN_LIST ARCHITECTURE)
         backend/x64/exclusive_monitor.cpp
         backend/x64/exclusive_monitor_friend.h
         backend/x64/host_feature.h
-        backend/x64/hostloc.cpp
         backend/x64/hostloc.h
         backend/x64/jitstate_info.h
         backend/x64/oparg.h
@@ -511,6 +510,11 @@ set_target_properties(dynarmic PROPERTIES
     SOVERSION ${dynarmic_VERSION_MAJOR}.${dynarmic_VERSION_MINOR}
 )
 target_compile_options(dynarmic PRIVATE ${DYNARMIC_CXX_FLAGS})
+if (NOT MSVC)
+    # Translation runs a lot of code once per guest block: a smaller translator
+    # misses the instruction cache less and is faster than an -O3 one.
+    target_compile_options(dynarmic PRIVATE $<$<CONFIG:Release>:-O2>)
+endif()
 target_link_libraries(dynarmic
     PRIVATE
         Boost::boost

@@ -635,6 +635,7 @@ struct dvm_method *dvm__find_method_ic(struct dvm *vm, struct dvm_class *cls,
 bool dvm__monitor_enter(struct dvm *vm, dvm_ref ref);
 bool dvm__monitor_try_enter(struct dvm *vm, dvm_ref ref);
 bool dvm__monitor_exit(struct dvm *vm, dvm_ref ref);
+bool dvm__binder_pump_idle(void);
 bool dvm__monitor_wait(struct dvm *vm, dvm_ref ref, uint64_t timeout_ms,
                        bool *notified);
 /* Thread interruption.  take_interrupt answers and clears the current

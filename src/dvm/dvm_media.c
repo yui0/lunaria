@@ -542,7 +542,7 @@ enum { FDK_RAW = 0, FDK_NOT_ENOUGH_BITS = 0x1002, FDK_CLEAR_BUFFER = 0x0603, FDK
 
 /* The decoders of cats-codec (`make cats-decoder`). LUNARIA_MEDIA_DECODER=cats
  * selects them for video and AAC in place of the default ones; without it they
- * only decode AAC, on a host that has no other AAC decoder. */
+ * provide fallback decoders for AAC and HEVC. */
 static void *cats_module;
 static pthread_once_t cats_once = PTHREAD_ONCE_INIT;
 
@@ -617,27 +617,43 @@ static const struct luna_video_api *video_api;
 static luna_video_wait_fn *video_wait; /* only for a module that decodes in threads */
 static pthread_once_t video_once = PTHREAD_ONCE_INIT;
 
+static bool legacy_video_ready(const char *name)
+{
+  return avcodec_ready() && av.decode_video2 && av.frame_best_effort_ts &&
+         av.flush_buffers && av.find_decoder_by_name(name);
+}
+
+static bool fallback_hevc;
+
 static void load_video_api(void)
 {
   void *cats = cats_selected();
-  if (cats) video_api = luna_os_library_symbol(cats, "luna_video_v1");
-  if (video_api) {
-    void *symbol = luna_os_library_symbol(cats, "luna_video_wait_v1");
-    memcpy(&video_wait, &symbol, sizeof symbol);
-    return;
-  }
+  if (!cats) {
 #ifdef __linux__
-  void *lib = luna_os_library_open_local("liblunaria_video.so");
-  if (!lib) return;
-  video_api = luna_os_library_symbol(lib, "luna_video_v1");
-  if (!video_api) luna_os_library_close(lib);
+    void *lib = luna_os_library_open_local("liblunaria_video.so");
+    if (lib) {
+      video_api = luna_os_library_symbol(lib, "luna_video_v1");
+      if (video_api) return;
+      luna_os_library_close(lib);
+    }
 #endif
+    /* Without a video track, a player can buffer the entire soundtrack
+     * and wait forever for its first picture. Keep existing decoders for
+     * other formats, including OpenH264 on low-memory hosts. */
+    if (legacy_video_ready("hevc")) return;
+    fallback_hevc = true;
+    cats = cats_open();
+  }
+  if (!cats) return;
+  video_api = luna_os_library_symbol(cats, "luna_video_v1");
+  void *symbol = luna_os_library_symbol(cats, "luna_video_wait_v1");
+  memcpy(&video_wait, &symbol, sizeof symbol);
 }
 
 static bool host_video_ready(const char *name)
 {
   pthread_once(&video_once, load_video_api);
-  return video_api && video_api->supports(name);
+  return video_api && (!fallback_hevc || !strcmp(name, "hevc")) && video_api->supports(name);
 }
 
 /* A device's MediaCodec decodes every H.264 profile a movie is mastered in —
@@ -646,9 +662,7 @@ static bool host_video_ready(const char *name)
  * h264 is used whenever it is present. */
 static bool avcodec_video_ready(const char *name)
 {
-  if (host_video_ready(name)) return true;
-  return avcodec_ready() && av.decode_video2 && av.frame_best_effort_ts &&
-         av.flush_buffers && av.find_decoder_by_name(name);
+  return host_video_ready(name) || legacy_video_ready(name);
 }
 
 static bool avcodec_h264_ready(void)

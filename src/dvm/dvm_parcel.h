@@ -1806,6 +1806,15 @@ static bool binder_pump_once(struct binder_pending *wait, unsigned wait_ms)
   return true;
 }
 
+/* For a wait of any other kind on the thread that normally runs the pump: a
+ * one-way reply that ends the wait is still read by nobody else.  Returns whether
+ * there is a pump at all; another thread may be running it just now. */
+bool dvm__binder_pump_idle(void)
+{
+  (void)binder_pump_once(NULL, 0);
+  return g_binder_pump != NULL;
+}
+
 /* Waits for `wait` to complete, up to BINDER_WAIT_MS, with the interpreter lock
  * released.  Whoever waits drives the pump, one thread at a time: that thread
  * sleeps in the pump's own wait (a poll on the channels) and wakes when a

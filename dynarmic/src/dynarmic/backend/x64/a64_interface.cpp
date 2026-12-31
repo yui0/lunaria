@@ -170,7 +170,9 @@ private:
         const auto phase_t0 = phase_now();
         const auto get_code = [this](u64 vaddr) { return conf.callbacks->MemoryReadCode(vaddr); };
         IR::Block ir_block = A64::Translate(A64::LocationDescriptor{current_location}, get_code,
-                                            {conf.define_unpredictable_behaviour, conf.wall_clock_cntpct, conf.hook_hint_instructions, conf.enable_traces});
+                                            {conf.define_unpredictable_behaviour, conf.wall_clock_cntpct, conf.hook_hint_instructions, conf.enable_traces,
+                                             conf.fastmem_exclusive_access && conf.fastmem_pointer.has_value()
+                                                 && (conf.fastmem_address_space_bits == 64 || conf.silently_mirror_fastmem)});
         const auto phase_t1 = phase_now();
         Optimization::OptimizeA64(ir_block, conf, polyfill_options, true);
         const auto phase_t2 = phase_now();

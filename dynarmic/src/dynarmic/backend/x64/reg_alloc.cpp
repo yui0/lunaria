@@ -104,8 +104,9 @@ void HostLocInfo::WriteLock() {
     is_scratch = true;
 }
 
-void HostLocInfo::AddArgReference() {
+void HostLocInfo::AddArgReference(u32 now) {
     current_references++;
+    last_used = now;
     ASSERT(accumulated_uses + current_references <= total_uses);
 }
 
@@ -158,7 +159,8 @@ size_t HostLocInfo::GetMaxBitWidth() const {
     return max_bit_width;
 }
 
-void HostLocInfo::AddValue(IR::Inst* inst) {
+void HostLocInfo::AddValue(IR::Inst* inst, u32 now) {
+    last_used = now;
     if (is_set_last_use) {
         is_set_last_use = false;
         first_value = nullptr;
@@ -291,7 +293,7 @@ RegAlloc::ArgumentInfo RegAlloc::GetArgumentInfo(IR::Inst* inst) {
             // Resolve each argument once, including on a location cache miss.
             const auto loc = ValueLocation(arg.GetInst());
             ASSERT_MSG(loc, "argument must already been defined");
-            LocInfo(*loc).AddArgReference();
+            LocInfo(*loc).AddArgReference(now);
         }
     }
     return ret;
@@ -305,7 +307,7 @@ void RegAlloc::RegisterPseudoOperation(IR::Inst* inst) {
         if (!arg.IsImmediate() && !IsValuelessType(arg.GetType())) {
             if (const auto loc = ValueLocation(arg.GetInst())) {
                 // May not necessarily have a value (e.g. CMP variant of Sub32).
-                LocInfo(*loc).AddArgReference();
+                LocInfo(*loc).AddArgReference(now);
             }
         }
     }
@@ -333,10 +335,11 @@ OpArg RegAlloc::UseOpArg(Argument& arg, int bits) {
     arg.allocated = true;
     // Narrow spills initialize the low word only. An x86 dword operand
     // reads exactly those bytes, even when the slot previously held a qword.
-    const HostLoc loc = UseImpl(arg.value, gpr_order, bits == 32);
+    // A 64-bit value was spilled whole.
+    const HostLoc loc = UseImpl(arg.value, gpr_order, bits == 32 || arg.GetType() == IR::Type::U64);
     if (HostLocIsSpill(loc)) {
         auto address = SpillToOpArg(loc);
-        address.setBit(32);
+        address.setBit(bits);
         return address;
     }
     return HostLocToReg64(loc).changeBit(bits);
@@ -406,7 +409,7 @@ Xbyak::Xmm RegAlloc::ScratchXmm(HostLoc desired_location) {
 }
 
 HostLoc RegAlloc::UseImpl(IR::Value use_value, std::span<const HostLoc> desired_locations,
-                         bool allow_dword_spill) {
+                         bool allow_spill) {
     if (use_value.IsImmediate()) {
         return LoadImmediate(use_value, ScratchImpl(desired_locations));
     }
@@ -415,7 +418,7 @@ HostLoc RegAlloc::UseImpl(IR::Value use_value, std::span<const HostLoc> desired_
     const HostLoc current_location = *ValueLocation(use_inst);
     const size_t max_bit_width = LocInfo(current_location).GetMaxBitWidth();
 
-    const bool can_use_current_location = (allow_dword_spill && HostLocIsSpill(current_location)) ||
+    const bool can_use_current_location = (allow_spill && HostLocIsSpill(current_location)) ||
         std::find(desired_locations.begin(), desired_locations.end(), current_location) != desired_locations.end();
     if (can_use_current_location) {
         LocInfo(current_location).ReadLock();
@@ -456,15 +459,15 @@ HostLoc RegAlloc::UseScratchImpl(IR::Value use_value, std::span<const HostLoc> d
             // register is a move; taking this register for the scratch use
             // instead spills the value to the stack and reloads it for its
             // next use -- a store-forwarding round trip in the middle of a
-            // dependency chain.  Do that only when nothing is free.
-            for (const HostLoc& loc : desired_locations) {
-                if (loc != current_location && !LocInfo(loc).IsLocked() && LocInfo(loc).IsEmpty()) {
-                    CopyToScratch(bit_width, loc, current_location);
-                    LocInfo(loc).WriteLock();
-                    return loc;
-                }
+            // dependency chain.  If something has to be spilled, this value,
+            // in use right now, is the last choice.
+            const HostLoc loc = SelectARegister(desired_locations);
+            MoveOutOfTheWay(loc);
+            if (loc != current_location) {
+                CopyToScratch(bit_width, loc, current_location);
+                LocInfo(loc).WriteLock();
+                return loc;
             }
-            MoveOutOfTheWay(current_location);
         } else {
             LocInfo(current_location).SetLastUse();
         }
@@ -481,8 +484,11 @@ HostLoc RegAlloc::UseScratchImpl(IR::Value use_value, std::span<const HostLoc> d
 
 HostLoc RegAlloc::ScratchImpl(std::span<const HostLoc> desired_locations) {
     const HostLoc location = SelectARegister(desired_locations);
-    MoveOutOfTheWay(location);
-    LocInfo(location).WriteLock();
+    HostLocInfo& info = LocInfo(location);
+    if (!info.IsEmpty()) {
+        SpillRegister(location);
+    }
+    info.WriteLock();
     return location;
 }
 
@@ -551,6 +557,7 @@ void RegAlloc::ReleaseStackSpace(size_t stack_space) {
 }
 
 void RegAlloc::EndOfAllocScope() {
+    now++;
     // A live location with no changes in this scope has nothing to release.
     for (size_t w = 0; w < DYNARMIC_REG_LOCATION_WORDS; w++) {
         u64 bits = std::exchange(locations.pending[w], 0);
@@ -565,7 +572,8 @@ void RegAlloc::EndOfAllocScope() {
 }
 
 void RegAlloc::AssertNoMoreUses() {
-    ASSERT(std::all_of(hostloc_info.begin(), hostloc_info.end(), [](const auto& i) { return i.IsEmpty(); }));
+    // EndOfAllocScope keeps a location live for as long as it holds a value.
+    ASSERT(std::all_of(std::begin(locations.live), std::end(locations.live), [](u64 bits) { return bits == 0; }));
 }
 
 void RegAlloc::EmitVerboseDebuggingOutput() {
@@ -576,11 +584,13 @@ void RegAlloc::EmitVerboseDebuggingOutput() {
 
 HostLoc RegAlloc::SelectARegister(std::span<const HostLoc> desired_locations) const {
     // The first location, in the caller's order, that is free and holds no
-    // value; failing that the first that is free.  The order is the caller's
+    // value; failing that the one whose value has not been used for longest,
+    // which is the likeliest to do well in memory.  The order is the caller's
     // preference (see any_gpr): std::partition used here before does not keep
     // it, and handed out the register the order puts last -- RDX, which the
     // very next shift or multiply needs -- before any other.
-    const HostLoc* first_free = nullptr;
+    const HostLoc* oldest = nullptr;
+    u32 oldest_use = 0;
     for (const HostLoc& loc : desired_locations) {
         const auto& info = this->LocInfo(loc);
         if (info.IsLocked()) {
@@ -589,12 +599,13 @@ HostLoc RegAlloc::SelectARegister(std::span<const HostLoc> desired_locations) co
         if (info.IsEmpty()) {
             return loc;
         }
-        if (!first_free) {
-            first_free = &loc;
+        if (!oldest || info.LastUsed() < oldest_use) {
+            oldest = &loc;
+            oldest_use = info.LastUsed();
         }
     }
-    ASSERT_MSG(first_free, "All candidate registers have already been allocated");
-    return *first_free;
+    ASSERT_MSG(oldest, "All candidate registers have already been allocated");
+    return *oldest;
 }
 
 std::optional<HostLoc> RegAlloc::ValueLocation(const IR::Inst* value) const {
@@ -622,7 +633,7 @@ void RegAlloc::DefineValueImpl(IR::Inst* def_inst, HostLoc host_loc) {
     // front end never defines a value twice, so release builds skip it.
     ASSERT_MSG(!ValueLocation(def_inst), "def_inst has already been defined");
 #endif
-    LocInfo(host_loc).AddValue(def_inst);
+    LocInfo(host_loc).AddValue(def_inst, now);
     *dynarmic_reg_location_hint(&locations, def_inst->GetName()) =
         static_cast<uint8_t>(static_cast<unsigned>(host_loc) + 1u);
 }
@@ -714,8 +725,9 @@ void RegAlloc::Exchange(HostLoc a, HostLoc b) {
 }
 
 void RegAlloc::MoveOutOfTheWay(HostLoc reg) {
-    ASSERT(!LocInfo(reg).IsLocked());
-    if (!LocInfo(reg).IsEmpty()) {
+    const HostLocInfo& info = LocInfo(reg);
+    ASSERT(!info.IsLocked());
+    if (!info.IsEmpty()) {
         SpillRegister(reg);
     }
 }

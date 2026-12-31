@@ -123,25 +123,20 @@ void HandleNaNs(BlockOfCode& code, EmitContext& ctx, bool fpcr_controlled, std::
     ctx.deferred_emits.emplace_back([=, &code, &ctx] {
         code.L(*nan);
 
-        const Xbyak::Xmm result = xmms[0];
+        using Frame = BlockOfCode::VectorFallbackFrame;
+        const u64 function = reinterpret_cast<u64>(nan_handler);
+        const u32 frame_size = static_cast<u32>(sizeof(Frame) + xmms.size() * 16);
 
-        code.sub(rsp, 8);
-        ABI_PushCallerSaveRegistersAndAdjustStackExcept(code, HostLocXmmIdx(result.getIdx()));
-
-        const size_t stack_space = xmms.size() * 16;
-        code.sub(rsp, static_cast<u32>(stack_space + ABI_SHADOW_SPACE));
+        code.sub(rsp, frame_size);
+        code.mov(dword[rsp + offsetof(Frame, function)], static_cast<u32>(function));
+        code.mov(dword[rsp + offsetof(Frame, function) + 4], static_cast<u32>(function >> 32));
+        code.mov(dword[rsp + offsetof(Frame, fpcr)], ctx.FPCR(fpcr_controlled).Value());
         for (size_t i = 0; i < xmms.size(); ++i) {
-            code.movaps(xword[rsp + ABI_SHADOW_SPACE + i * 16], xmms[i]);
+            code.movaps(xword[rsp + sizeof(Frame) + i * 16], xmms[i]);
         }
-        code.lea(code.ABI_PARAM1, ptr[rsp + ABI_SHADOW_SPACE + 0 * 16]);
-        code.mov(code.ABI_PARAM2, ctx.FPCR(fpcr_controlled).Value());
-
-        code.CallFunction(nan_handler);
-
-        code.movaps(result, xword[rsp + ABI_SHADOW_SPACE + 0 * 16]);
-        code.add(rsp, static_cast<u32>(stack_space + ABI_SHADOW_SPACE));
-        ABI_PopCallerSaveRegistersAndAdjustStackExcept(code, HostLocXmmIdx(result.getIdx()));
-        code.add(rsp, 8);
+        code.CallVectorFallback();
+        code.movaps(xmms[0], xword[rsp + sizeof(Frame)]);
+        code.add(rsp, frame_size);
         code.jmp(*end, code.T_NEAR);
     });
 }

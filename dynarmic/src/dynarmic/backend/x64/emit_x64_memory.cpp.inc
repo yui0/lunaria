@@ -14,44 +14,74 @@ namespace {
 using Vector = std::array<u64, 2>;
 }
 
-std::optional<AxxEmitX64::DoNotFastmemMarker> AxxEmitX64::ShouldFastmem(AxxEmitContext& ctx, IR::Inst* inst) const {
-    if (!conf.fastmem_pointer || !exception_handler.SupportsFastmem()) {
-        return std::nullopt;
-    }
-
-    const auto marker = std::make_tuple(ctx.Location(), inst->GetName());
-    if (do_not_fastmem.count(marker) > 0) {
-        return std::nullopt;
-    }
-    return marker;
+bool AxxEmitX64::ShouldFastmem(AxxEmitContext& ctx, IR::Inst* inst) const {
+    return conf.fastmem_pointer && exception_handler.SupportsFastmem()
+        && !do_not_fastmem.contains({ctx.Location(), inst->GetName()});
 }
 
-/// Out of line: the access at `location`, made by a call instead.
-void AxxEmitX64::EmitFastmemFallback(Xbyak::Label& abort, void (*wrapped_fn)(), Xbyak::Reg64 vaddr, s32 disp, CodePtr location, const DoNotFastmemMarker& marker) {
-    if (disp == 0) {
-        code.L(abort);
-        code.call(wrapped_fn);
-        AddFastmemPatch(location, wrapped_fn, marker, conf.recompile_on_fastmem_failure);
+void (*AxxEmitX64::FastmemFallback(FastmemAccess access))() {
+    const bool ordered = access.ordered;
+    const size_t bitsize = size_t{8} << access.size_index;
+    switch (access.kind) {
+    case FastmemAccess::Read:
+        return ReadFallback(ordered, bitsize, access.vaddr, access.value);
+    case FastmemAccess::Write:
+        return WriteFallback(ordered, bitsize, access.vaddr, access.value);
+    default:
+        return ExclusiveWriteFallback(ordered, bitsize, access.vaddr, access.value);
+    }
+}
+
+/// Called right after the code that makes `access`, whose instruction at
+/// `location` may fault.  Code for the call that replaces it is needed only if
+/// something besides a fault goes there, or if the call can end the run.
+void AxxEmitX64::FinishFastmemAccess(AxxEmitContext& ctx, IR::Inst* inst, CodePtr location, const SharedLabel& abort, FastmemAccess access, bool recompile, bool check_halt) {
+    const CodePtr end = code.getCurr();
+    const u32 fault = CodeOffset(location), length = CodeOffset(end) - fault;
+    FastmemPatch patch{};
+    patch.access = access;
+    // In a block with more instructions than this, the last ones fault every time.
+    patch.access.recompile = recompile && inst->GetName() <= FastmemPatch::max_inst;
+    patch.inst = static_cast<u16>(inst->GetName());
+
+    check_halt = check_halt && conf.check_halt_on_memory_access;
+    if (!abort && !check_halt && length <= FastmemPatch::max_length) {
+        patch.length = static_cast<u16>(length);
+        AddFastmemPatch(fault, patch);
         return;
     }
-    // The fault handler makes a call to the address it is given.  The function
-    // wants the whole address in vaddr, which holds the base: come here first.
-    const auto entry = code.getCurr<void (*)()>();
-    code.lea(rsp, ptr[rsp + 8]);
-    code.L(abort);
-    code.lea(vaddr, ptr[vaddr + disp]);
-    code.call(wrapped_fn);
-    code.lea(vaddr, ptr[vaddr - disp]);
-    AddFastmemPatch(location, entry, marker, conf.recompile_on_fastmem_failure);
+
+    ctx.deferred_emits.emplace_back([=, this, &ctx, standard_fpcr_live = ctx.standard_fpcr_live]() mutable {
+        patch.fallback.distance = static_cast<s32>(CodeOffset(code.getCurr()) - fault);
+        patch.access.emitted = true;
+        AddFastmemPatch(fault, patch);
+        if (abort) {
+            code.L(*abort);
+        }
+        // The function wants the whole address in vaddr, which holds the base.
+        const Xbyak::Reg64 vaddr{access.vaddr};
+        if (access.disp != 0) {
+            code.lea(vaddr, ptr[vaddr + access.disp]);
+        }
+        code.call(FastmemFallback(access));
+        if (access.disp != 0) {
+            code.lea(vaddr, ptr[vaddr - access.disp]);
+        }
+        if (check_halt) {
+            ctx.standard_fpcr_live = standard_fpcr_live;
+            EmitCheckMemoryAbort(ctx, inst, end);
+        }
+        code.jmp(end);
+    });
 }
 
 template<std::size_t bitsize, auto callback>
 void AxxEmitX64::EmitMemoryRead(AxxEmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     const bool ordered = IsOrdered(args[2].GetImmediateAccType());
-    const auto fastmem_marker = ShouldFastmem(ctx, inst);
+    const bool fastmem = ShouldFastmem(ctx, inst);
 
-    if (!conf.page_table && !fastmem_marker) {
+    if (!conf.page_table && !fastmem) {
         // Neither fastmem nor page table: Use callbacks
         if constexpr (bitsize == 128) {
             ctx.reg_alloc.HostCall(nullptr, {}, args[1]);
@@ -83,40 +113,32 @@ void AxxEmitX64::EmitMemoryRead(AxxEmitContext& ctx, IR::Inst* inst) {
     const Xbyak::Reg64 vaddr = ctx.reg_alloc.UseGpr(args[1]);
     const int value_idx = bitsize == 128 ? ctx.reg_alloc.ScratchXmm().getIdx() : ctx.reg_alloc.ScratchGpr().getIdx();
 
-    const auto wrapped_fn = ReadFallback(ordered, bitsize, vaddr.getIdx(), value_idx);
+    SharedLabel abort;
 
-    SharedLabel abort = GenSharedLabel(), end = GenSharedLabel();
-
-    if (fastmem_marker) {
+    if (fastmem) {
         // Use fastmem
-        bool require_abort_handling;
-        const s32 disp = ctx.FoldedDisplacement(inst->GetArg(1));
-        const auto src_ptr = EmitFastmemVAddr(code, ctx, *abort, vaddr, require_abort_handling) + disp;
+        const s16 disp = ctx.FoldedDisplacement(inst->GetArg(1));
+        const auto src_ptr = EmitFastmemVAddr(code, ctx, abort, vaddr) + disp;
 
         const auto location = EmitReadMemoryMov<bitsize>(code, value_idx, src_ptr, ordered);
-
-        ctx.deferred_emits.emplace_back([=, this, &ctx, standard_fpcr_live = ctx.standard_fpcr_live] {
-            ctx.standard_fpcr_live = standard_fpcr_live;
-            EmitFastmemFallback(*abort, wrapped_fn, vaddr, disp, location, *fastmem_marker);
-
-            EmitCheckMemoryAbort(ctx, inst, end.get());
-            code.jmp(*end, code.T_NEAR);
-        });
+        FinishFastmemAccess(ctx, inst, location, abort, MakeFastmemAccess(bitsize, FastmemAccess::Read, ordered, vaddr, disp, value_idx), conf.recompile_on_fastmem_failure, true);
     } else {
         // Use page table
         ASSERT(conf.page_table);
+        abort = GenSharedLabel();
         const auto src_ptr = EmitVAddrLookup(code, ctx, bitsize, *abort, vaddr);
         EmitReadMemoryMov<bitsize>(code, value_idx, src_ptr, ordered);
+        const CodePtr end = code.getCurr();
+        const auto wrapped_fn = ReadFallback(ordered, bitsize, vaddr.getIdx(), value_idx);
 
         ctx.deferred_emits.emplace_back([=, this, &ctx, standard_fpcr_live = ctx.standard_fpcr_live] {
             ctx.standard_fpcr_live = standard_fpcr_live;
             code.L(*abort);
             code.call(wrapped_fn);
-            EmitCheckMemoryAbort(ctx, inst, end.get());
-            code.jmp(*end, code.T_NEAR);
+            EmitCheckMemoryAbort(ctx, inst, end);
+            code.jmp(end);
         });
     }
-    code.L(*end);
 
     if constexpr (bitsize == 128) {
         ctx.reg_alloc.DefineValue(inst, Xbyak::Xmm{value_idx});
@@ -129,9 +151,9 @@ template<std::size_t bitsize, auto callback>
 void AxxEmitX64::EmitMemoryWrite(AxxEmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     const bool ordered = IsOrdered(args[3].GetImmediateAccType());
-    const auto fastmem_marker = ShouldFastmem(ctx, inst);
+    const bool fastmem = ShouldFastmem(ctx, inst);
 
-    if (!conf.page_table && !fastmem_marker) {
+    if (!conf.page_table && !fastmem) {
         // Neither fastmem nor page table: Use callbacks
         if constexpr (bitsize == 128) {
             ctx.reg_alloc.Use(args[1], ABI_PARAM2);
@@ -163,7 +185,7 @@ void AxxEmitX64::EmitMemoryWrite(AxxEmitContext& ctx, IR::Inst* inst) {
                             ? ctx.reg_alloc.UseXmm(args[2]).getIdx()
                             : (ordered ? ctx.reg_alloc.UseScratchGpr(args[2]).getIdx() : ctx.reg_alloc.UseGpr(args[2]).getIdx());
 
-    s32 disp = ctx.FoldedDisplacement(inst->GetArg(1));
+    s16 disp = ctx.FoldedDisplacement(inst->GetArg(1));
     if (disp != 0 && bitsize != 128 && vaddr.getIdx() == value_idx) {
         // The base is stored too: the fallback cannot turn its register into the address.
         vaddr = ctx.reg_alloc.ScratchGpr();
@@ -171,39 +193,31 @@ void AxxEmitX64::EmitMemoryWrite(AxxEmitContext& ctx, IR::Inst* inst) {
         disp = 0;
     }
 
-    const auto wrapped_fn = WriteFallback(ordered, bitsize, vaddr.getIdx(), value_idx);
+    SharedLabel abort;
 
-    SharedLabel abort = GenSharedLabel(), end = GenSharedLabel();
-
-    if (fastmem_marker) {
+    if (fastmem) {
         // Use fastmem
-        bool require_abort_handling;
-        const auto dest_ptr = EmitFastmemVAddr(code, ctx, *abort, vaddr, require_abort_handling) + disp;
+        const auto dest_ptr = EmitFastmemVAddr(code, ctx, abort, vaddr) + disp;
 
         const auto location = EmitWriteMemoryMov<bitsize>(code, dest_ptr, value_idx, ordered);
-
-        ctx.deferred_emits.emplace_back([=, this, &ctx, standard_fpcr_live = ctx.standard_fpcr_live] {
-            ctx.standard_fpcr_live = standard_fpcr_live;
-            EmitFastmemFallback(*abort, wrapped_fn, vaddr, disp, location, *fastmem_marker);
-
-            EmitCheckMemoryAbort(ctx, inst, end.get());
-            code.jmp(*end, code.T_NEAR);
-        });
+        FinishFastmemAccess(ctx, inst, location, abort, MakeFastmemAccess(bitsize, FastmemAccess::Write, ordered, vaddr, disp, value_idx), conf.recompile_on_fastmem_failure, true);
     } else {
         // Use page table
         ASSERT(conf.page_table);
+        abort = GenSharedLabel();
         const auto dest_ptr = EmitVAddrLookup(code, ctx, bitsize, *abort, vaddr);
         EmitWriteMemoryMov<bitsize>(code, dest_ptr, value_idx, ordered);
+        const CodePtr end = code.getCurr();
+        const auto wrapped_fn = WriteFallback(ordered, bitsize, vaddr.getIdx(), value_idx);
 
         ctx.deferred_emits.emplace_back([=, this, &ctx, standard_fpcr_live = ctx.standard_fpcr_live] {
             ctx.standard_fpcr_live = standard_fpcr_live;
             code.L(*abort);
             code.call(wrapped_fn);
-            EmitCheckMemoryAbort(ctx, inst, end.get());
-            code.jmp(*end, code.T_NEAR);
+            EmitCheckMemoryAbort(ctx, inst, end);
+            code.jmp(end);
         });
     }
-    code.L(*end);
 }
 
 template<std::size_t bitsize, auto callback>
@@ -357,8 +371,6 @@ void AxxEmitX64::EmitExclusiveReadMemoryInline(AxxEmitContext& ctx, IR::Inst* in
     const Xbyak::Reg64 tmp = ctx.reg_alloc.ScratchGpr();
     const Xbyak::Reg64 tmp2 = ctx.reg_alloc.ScratchGpr();
 
-    const auto wrapped_fn = ReadFallback(ordered, bitsize, vaddr.getIdx(), value_idx);
-
     EmitExclusiveLock(code, conf, tmp, tmp2.cvt32(), vaddr);
     EmitExclusiveRecordGeneration<AxxUserConfig, AxxJitState>(code, conf, tmp, tmp2.cvt32());
 
@@ -366,28 +378,14 @@ void AxxEmitX64::EmitExclusiveReadMemoryInline(AxxEmitContext& ctx, IR::Inst* in
     code.mov(tmp, mcl::bit_cast<u64>(GetExclusiveMonitorAddressPointer(conf.global_monitor, conf.processor_id)));
     code.mov(qword[tmp], vaddr);
 
-    const auto fastmem_marker = ShouldFastmem(ctx, inst);
-    if (fastmem_marker) {
-        SharedLabel abort = GenSharedLabel(), end = GenSharedLabel();
-        bool require_abort_handling = false;
-
-        const auto src_ptr = EmitFastmemVAddr(code, ctx, *abort, vaddr, require_abort_handling);
-
+    const bool fastmem = ShouldFastmem(ctx, inst);
+    if (fastmem) {
+        SharedLabel abort;
+        const auto src_ptr = EmitFastmemVAddr(code, ctx, abort, vaddr);
         const auto location = EmitReadMemoryMov<bitsize>(code, value_idx, src_ptr, ordered);
-
-        AddFastmemPatch(location, wrapped_fn, *fastmem_marker, conf.recompile_on_exclusive_fastmem_failure);
-
-        code.L(*end);
-
-        if (require_abort_handling) {
-            ctx.deferred_emits.emplace_back([=, this] {
-                code.L(*abort);
-                code.call(wrapped_fn);
-                code.jmp(*end, code.T_NEAR);
-            });
-        }
+        FinishFastmemAccess(ctx, inst, location, abort, MakeFastmemAccess(bitsize, FastmemAccess::Read, ordered, vaddr, 0, value_idx), conf.recompile_on_exclusive_fastmem_failure, false);
     } else {
-        code.call(wrapped_fn);
+        code.call(ReadFallback(ordered, bitsize, vaddr.getIdx(), value_idx));
     }
 
     code.mov(tmp, mcl::bit_cast<u64>(GetExclusiveMonitorValuePointer(conf.global_monitor, conf.processor_id)));
@@ -435,8 +433,6 @@ void AxxEmitX64::EmitExclusiveWriteMemoryInline(AxxEmitContext& ctx, IR::Inst* i
     const Xbyak::Reg32 status = ctx.reg_alloc.ScratchGpr().cvt32();
     const Xbyak::Reg64 tmp = ctx.reg_alloc.ScratchGpr();
 
-    const auto wrapped_fn = ExclusiveWriteFallback(ordered, bitsize, vaddr.getIdx(), value.getIdx());
-
     EmitExclusiveLock(code, conf, tmp, eax, vaddr);
 
     SharedLabel end = GenSharedLabel();
@@ -482,12 +478,10 @@ void AxxEmitX64::EmitExclusiveWriteMemoryInline(AxxEmitContext& ctx, IR::Inst* i
         EmitReadMemoryMov<bitsize>(code, rax.getIdx(), tmp, false);
     }
 
-    const auto fastmem_marker = ShouldFastmem(ctx, inst);
-    if (fastmem_marker) {
-        SharedLabel abort = GenSharedLabel();
-        bool require_abort_handling = false;
-
-        const auto dest_ptr = EmitFastmemVAddr(code, ctx, *abort, vaddr, require_abort_handling, tmp);
+    const bool fastmem = ShouldFastmem(ctx, inst);
+    if (fastmem) {
+        SharedLabel abort;
+        const auto dest_ptr = EmitFastmemVAddr(code, ctx, abort, vaddr, tmp);
 
         const auto location = code.getCurr();
 
@@ -517,25 +511,12 @@ void AxxEmitX64::EmitExclusiveWriteMemoryInline(AxxEmitContext& ctx, IR::Inst* i
             }
         }
 
-        code.setnz(status.cvt8());
-
-        ctx.deferred_emits.emplace_back([=, this] {
-            code.L(*abort);
-            code.call(wrapped_fn);
-
-            AddFastmemPatch(location, wrapped_fn, *fastmem_marker, conf.recompile_on_exclusive_fastmem_failure);
-
-            code.cmp(al, 0);
-            code.setz(status.cvt8());
-            code.movzx(status.cvt32(), status.cvt8());
-            code.jmp(*end, code.T_NEAR);
-        });
+        FinishFastmemAccess(ctx, inst, location, abort, MakeFastmemAccess(bitsize, FastmemAccess::ExclusiveWrite, ordered, vaddr, 0, value.getIdx()), conf.recompile_on_exclusive_fastmem_failure, false);
     } else {
-        code.call(wrapped_fn);
-        code.cmp(al, 0);
-        code.setz(status.cvt8());
-        code.movzx(status.cvt32(), status.cvt8());
+        code.call(ExclusiveWriteFallback(ordered, bitsize, vaddr.getIdx(), value.getIdx()));
     }
+    // ZF, from the cmpxchg or the fallback: stored.  The rest of status is clear.
+    code.setnz(status.cvt8());
 
     code.L(*end);
 

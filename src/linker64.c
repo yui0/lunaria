@@ -201,7 +201,9 @@ struct ln64_module {
   const char *filename;       /* basename within path */
   const char *soname;         /* into strtab, or path's basename */
 
-  uint32_t    bias;           /* backing offset the image was mapped at */
+  uint32_t    bias;           /* backing offset of virtual address 0, modulo 2^32 */
+  uint32_t    low;            /* backing offset of the image's lowest page ... */
+  uint64_t    low_vaddr;      /* ... and the address the file gives it (0: bias == low) */
   bool        is_global;      /* member of the global group */
   bool        is_main;        /* executable/main object: global-scope head */
   bool        elf32;         /* table layout; lookup rules are shared */
@@ -493,7 +495,7 @@ struct ln64_module *ln64_add_elf(const char *path, uint32_t load_bias,
   if (!m) return NULL;
   memcpy(m->path, path, length);
   m->filename = basename_of(m->path);
-  m->bias = load_bias;
+  m->bias = m->low = load_bias;
   m->elf32 = elf32;
   m->is_global = is_global;
   m->is_main = is_main;
@@ -726,8 +728,8 @@ static bool symbol_covers(const Elf64_Sym *s, uint64_t address)
 bool ln64_symbol_at_address(const struct ln64_module *m, uint32_t addr,
                             uint32_t *name, uint32_t *value)
 {
-  if (!m || addr < m->bias) return false;
-  uint64_t relative = addr - m->bias;
+  if (!m || addr < m->low) return false;
+  uint64_t relative = m->low_vaddr + (addr - m->low);
   const uint32_t buckets = m->gnu_bucket ? m->gnu_nbucket : 1;
   for (uint32_t i = 0; i < buckets; ++i) {
     uint32_t n = m->gnu_bucket ? m->gnu_bucket[i] : 0;
@@ -899,6 +901,12 @@ const char *ln64_module_soname(const struct ln64_module *m)
 {
   return m ? m->soname : NULL;
 }
+void ln64_module_set_low(struct ln64_module *m, uint32_t low, uint64_t low_vaddr)
+{
+  m->low = low;
+  m->low_vaddr = low_vaddr;
+}
+
 uint32_t ln64_module_bias(const struct ln64_module *m)
 {
   return m ? m->bias : 0u;
@@ -927,7 +935,7 @@ struct ln64_module *ln64_module_by_address(uint32_t address)
   struct linker64_vm_state *vm = linker64_vm();
   struct ln64_module *best = NULL;
   for (size_t i = 0; i < vm->mods_n; ++i)
-    if (vm->mods[i]->bias <= address && (!best || best->bias < vm->mods[i]->bias))
+    if (vm->mods[i]->low <= address && (!best || best->low < vm->mods[i]->low))
       best = vm->mods[i];
   return best;
 }

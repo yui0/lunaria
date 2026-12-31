@@ -5,6 +5,8 @@
 
 #include "dynarmic/frontend/A64/translate/a64_translate.h"
 
+#include <utility>
+
 #include "dynarmic/frontend/A64/a64_location_descriptor.h"
 #include "dynarmic/frontend/A64/decoder/a64.h"
 #include "dynarmic/frontend/A64/translate/impl/impl.h"
@@ -23,6 +25,7 @@ IR::Block Translate(LocationDescriptor descriptor, MemoryReadCodeFuncType memory
     TranslatorVisitor visitor{block, descriptor, std::move(options)};
 
     visitor.trace.segment_begin = descriptor.PC();
+    if (!single_step) visitor.read_code = &memory_read_code;
 
     bool should_continue = true;
     do {
@@ -55,7 +58,9 @@ IR::Block Translate(LocationDescriptor descriptor, MemoryReadCodeFuncType memory
             visitor.ir.current_location = visitor.ir.current_location->SetPC(*visitor.trace.redirect);
             visitor.trace.redirect.reset();
         } else {
-            visitor.ir.current_location = visitor.ir.current_location->AdvancePC(4);
+            const size_t fused = std::exchange(visitor.fused_instructions, 0);
+            block.CycleCount() += fused;
+            visitor.ir.current_location = visitor.ir.current_location->AdvancePC(static_cast<int>(4 + 4 * fused));
         }
     } while (should_continue && !single_step);
 

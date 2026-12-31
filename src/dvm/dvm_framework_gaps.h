@@ -2853,7 +2853,328 @@ static bool x_dir_stream(struct dvm *vm, dvm_ref self, const union dvm_value *ar
 static const struct rt_method rt_directory_stream[] = {
   M("iterator", "()Ljava/util/Iterator;", x_dir_stream), M("close", "()V", x_dir_stream), M_END,
 };
+
+/* ---- Files / FileChannel.open: opening, whole-file access, deletion, listing and tree walks ------------ */
+static const struct rt_field rt_open_option_sfields[] = {
+  { "READ", "Ljava/nio/file/StandardOpenOption;" }, { "WRITE", "Ljava/nio/file/StandardOpenOption;" },
+  { "APPEND", "Ljava/nio/file/StandardOpenOption;" }, { "TRUNCATE_EXISTING", "Ljava/nio/file/StandardOpenOption;" },
+  { "CREATE", "Ljava/nio/file/StandardOpenOption;" }, { "CREATE_NEW", "Ljava/nio/file/StandardOpenOption;" },
+  { "DELETE_ON_CLOSE", "Ljava/nio/file/StandardOpenOption;" }, { "SPARSE", "Ljava/nio/file/StandardOpenOption;" },
+  { "SYNC", "Ljava/nio/file/StandardOpenOption;" }, { "DSYNC", "Ljava/nio/file/StandardOpenOption;" }, F_END,
+};
+static const char *const rt_iface_open_option[] = { "Ljava/nio/file/OpenOption;", NULL };
+static const struct rt_method rt_enum_open_option[] = {
+  SM("values", "()[Ljava/nio/file/StandardOpenOption;", builtin_enum_values),
+  SM("valueOf", "(Ljava/lang/String;)Ljava/nio/file/StandardOpenOption;", builtin_enum_values), M_END,
+};
+static const struct rt_field rt_visit_result_sfields[] = {
+  { "CONTINUE", "Ljava/nio/file/FileVisitResult;" }, { "TERMINATE", "Ljava/nio/file/FileVisitResult;" },
+  { "SKIP_SUBTREE", "Ljava/nio/file/FileVisitResult;" }, { "SKIP_SIBLINGS", "Ljava/nio/file/FileVisitResult;" }, F_END,
+};
+static const struct rt_method rt_enum_visit_result[] = {
+  SM("values", "()[Ljava/nio/file/FileVisitResult;", builtin_enum_values),
+  SM("valueOf", "(Ljava/lang/String;)Ljava/nio/file/FileVisitResult;", builtin_enum_values), M_END,
+};
+
+/* Opens `path` as the OpenOptions ask.  `writer`: without options the file is created and emptied
+ * (Files.write, Files.newOutputStream); everything else reads by default.  Returns -1 with an exception. */
+static int x_nio_open(struct dvm *vm, dvm_ref path, dvm_ref options, bool writer)
+{
+  if (!path || !options) {
+    dvm__throw(vm, "java/lang/NullPointerException", path ? "options" : "path");
+    return -1;
+  }
+  bool read = false, write = writer, append = false, truncate = false, create = false, fresh = false, unlink_now = false;
+  int sync = 0;
+  const uint32_t count = dvm_array_length(vm, options);
+  for (uint32_t i = 0; i < count; ++i) {
+    const dvm_ref option = ((dvm_ref *)dvm_array_data(vm, options))[i];
+    if (!option) {
+      dvm__throw(vm, "java/lang/NullPointerException", "option");
+      return -1;
+    }
+    union dvm_value name = { 0 };
+    (void)(dvm_get_field)(vm, option, "name", "Ljava/lang/String;", &name);
+    const char *n = sref(vm, name.l);
+    if (!strcmp(n, "READ")) read = true;
+    else if (!strcmp(n, "WRITE")) write = true;
+    else if (!strcmp(n, "APPEND")) write = append = true;
+    else if (!strcmp(n, "TRUNCATE_EXISTING")) truncate = true;
+    else if (!strcmp(n, "CREATE")) create = true;
+    else if (!strcmp(n, "CREATE_NEW")) fresh = true;
+    else if (!strcmp(n, "DELETE_ON_CLOSE")) unlink_now = true;
+    else if (!strcmp(n, "SYNC")) sync = LUNA_FILE_SYNC;
+    else if (!strcmp(n, "DSYNC")) sync = LUNA_FILE_DSYNC;
+    else if (strcmp(n, "SPARSE") && strcmp(n, "NOFOLLOW_LINKS")) {
+      dvm__throw(vm, "java/lang/UnsupportedOperationException", "%s", n);
+      return -1;
+    }
+  }
+  if (writer && !count) create = truncate = true;
+  if ((read && append) || (append && truncate) || (writer && read)) {
+    dvm__throw(vm, "java/lang/IllegalArgumentException", writer && read ? "READ not allowed" :
+               read ? "READ + APPEND not allowed" : "APPEND + TRUNCATE_EXISTING not allowed");
+    return -1;
+  }
+  int flags = (write ? read ? O_RDWR : O_WRONLY : O_RDONLY) | LUNA_FILE_CLOEXEC | sync;
+  /* Creating and truncating are ignored for a file opened only for reading. */
+  if (write) flags |= (append ? O_APPEND : 0) | (truncate ? O_TRUNC : 0) | (create || fresh ? O_CREAT : 0) | (fresh ? O_EXCL : 0);
+  const char *host = file_host_path(vm, path);
+  if (host && *host && (flags & O_TRUNC)) arm_exec_note_destructive("Files.open truncate", host, NULL);
+  const int fd = host && *host ? luna_file_open(host, flags, 0666) : (errno = ENOENT, -1);
+  if (fd < 0) (void)nio_io_error(vm, path, errno);
+  else if (unlink_now) (void)luna_file_unlink(host);   /* what the platform's Unix provider does */
+  return fd;
+}
+/* A java.io object that owns the descriptor, as the constructors of the class leave it. */
+static dvm_ref x_nio_owner(struct dvm *vm, const char *desc, int fd)
+{
+  struct dvm_class *c = dvm__class_by_desc(vm, desc);
+  const dvm_ref owner = c ? dvm_new_object(vm, c) : 0;
+  if (!owner) luna_fd_close(fd);
+  else (void)(dvm_set_field)(vm, owner, "fd", "I", (union dvm_value) { .i = fd });
+  return owner;
+}
+static bool x_channel_open(struct dvm *vm, dvm_ref self, const union dvm_value *args, int nargs,
+                           union dvm_value *out)
+{
+  (void)self;
+  union dvm_value options = { .l = nargs > 1 ? ARG(1).l : 0 };
+  if (nargs > 2 && options.l && !am_vcall(vm, options.l, "toArray", "()[Ljava/lang/Object;", NULL, 0, &options)) return false;
+  const int fd = x_nio_open(vm, ARG(0).l, options.l, false);
+  if (fd < 0) return false;
+  const dvm_ref owner = x_nio_owner(vm, "Ljava/io/RandomAccessFile;", fd);
+  if (!owner) return false;
+  dvm_pin(vm, owner);
+  const bool ok = file_output_channel(vm, owner, NULL, 0, out);
+  dvm_unpin(vm, owner);
+  return ok;
+}
+static const struct rt_method rt_gap_file_channel[] = {
+  SM("open", "(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/nio/channels/FileChannel;", x_channel_open),
+  SM("open", "(Ljava/nio/file/Path;Ljava/util/Set;[Ljava/nio/file/attribute/FileAttribute;)Ljava/nio/channels/FileChannel;", x_channel_open),
+  M_END,
+};
+static bool x_files_stream(struct dvm *vm, dvm_ref self, const union dvm_value *args, int nargs,
+                           union dvm_value *out)
+{
+  (void)self;
+  (void)nargs;
+  const bool writer = builtin_is("newOutputStream");
+  const int fd = x_nio_open(vm, ARG(0).l, ARG(1).l, writer);
+  if (fd < 0) return false;
+  const dvm_ref stream = x_nio_owner(vm, writer ? "Ljava/io/FileOutputStream;" : "Ljava/io/FileInputStream;", fd);
+  if (!stream) return false;
+  RETL(stream);
+}
+static bool x_files_write(struct dvm *vm, dvm_ref self, const union dvm_value *args, int nargs,
+                          union dvm_value *out)
+{
+  (void)self;
+  (void)nargs;
+  if (!ARG(1).l) {
+    dvm__throw(vm, "java/lang/NullPointerException", "bytes");
+    return false;
+  }
+  const int fd = x_nio_open(vm, ARG(0).l, ARG(2).l, true);
+  if (fd < 0) return false;
+  const size_t length = dvm_array_length(vm, ARG(1).l);
+  const uint8_t *bytes = dvm_array_data(vm, ARG(1).l);
+  int error = 0;
+  for (size_t at = 0; at < length && !error; ) {
+    const ptrdiff_t n = luna_fd_write(fd, bytes + at, length - at);
+    if (n > 0) at += (size_t)n;
+    else if (n == 0 || errno != EINTR) error = n ? errno : EIO;
+  }
+  luna_fd_close(fd);
+  if (error) return nio_io_error(vm, ARG(0).l, error);
+  RETL(ARG(0).l);
+}
+static bool x_files_read_all(struct dvm *vm, dvm_ref self, const union dvm_value *args, int nargs,
+                             union dvm_value *out)
+{
+  (void)self;
+  (void)nargs;
+  luna_file_info info;
+  int error = 0;
+  if (!nio_stat(vm, ARG(0).l, 0, &info, &error)) return false;
+  if (error) return nio_io_error(vm, ARG(0).l, error);
+  if (builtin_is("size")) RETJ((int64_t)info.size);
+  if ((info.mode & 0170000) == 0040000) return nio_io_error(vm, ARG(0).l, EISDIR);
+  const char *host = file_host_path(vm, ARG(0).l);
+  const int fd = luna_file_open(host, O_RDONLY | LUNA_FILE_CLOEXEC, 0);
+  if (fd < 0) return nio_io_error(vm, ARG(0).l, errno);
+  /* The size is a hint: a file in /proc reports 0 and another writer can change it. */
+  size_t capacity = (size_t)info.size + 1, length = 0;
+  uint8_t *bytes = NULL;
+  for (;;) {
+    if (!bytes || length == capacity) {
+      if (bytes) capacity = capacity < 4096 ? 8192 : capacity * 2;
+      uint8_t *grown = capacity <= INT32_MAX ? realloc(bytes, capacity) : NULL;
+      if (!grown) {
+        error = ENOMEM;
+        break;
+      }
+      bytes = grown;
+    }
+    const ptrdiff_t n = luna_fd_read(fd, bytes + length, capacity - length);
+    if (n > 0) length += (size_t)n;
+    else if (n == 0) break;
+    else if (errno != EINTR) {
+      error = errno;
+      break;
+    }
+  }
+  luna_fd_close(fd);
+  dvm_ref array = 0;
+  if (error == ENOMEM) dvm__throw(vm, "java/lang/OutOfMemoryError", "Required array size too large");
+  else if (error) (void)nio_io_error(vm, ARG(0).l, error);
+  else if ((array = dvm_new_array(vm, 'B', "B", (uint32_t)length)) && length) memcpy(dvm_array_data(vm, array), bytes, length);
+  free(bytes);
+  if (!array) return false;
+  RETL(array);
+}
+static bool x_files_delete(struct dvm *vm, dvm_ref self, const union dvm_value *args, int nargs,
+                           union dvm_value *out)
+{
+  (void)self;
+  (void)nargs;
+  if (!ARG(0).l) {
+    dvm__throw(vm, "java/lang/NullPointerException", "path");
+    return false;
+  }
+  const char *host = file_host_path(vm, ARG(0).l);
+  if (host && *host) arm_exec_note_destructive("Files.delete", host, NULL);
+  const int error = host && *host ? remove(host) ? errno : 0 : ENOENT;
+  if (error == ENOENT && builtin_is("deleteIfExists")) RETI(0);
+  if (error) return nio_io_error(vm, ARG(0).l, error);
+  RETI(1);
+}
+static bool x_files_list(struct dvm *vm, dvm_ref self, const union dvm_value *args, int nargs,
+                         union dvm_value *out)
+{
+  union dvm_value entries = { 0 };
+  if (!x_new_directory_stream(vm, self, args, nargs, out)) return false;
+  (void)(dvm_get_field)(vm, out->l, "entries", "Ljava/util/List;", &entries);
+  RETL(st_new(vm, "Ljava/util/stream/Stream;", entries.l));
+}
+/* One step of Files.walkFileTree: 0 CONTINUE, 1 TERMINATE, 2 SKIP_SUBTREE, 3 SKIP_SIBLINGS, -1 thrown. */
+static int x_visit(struct dvm *vm, dvm_ref visitor, const char *name, dvm_ref path, dvm_ref extra)
+{
+  const bool failed = !strcmp(name, "visitFileFailed") || !strcmp(name, "postVisitDirectory");
+  const union dvm_value a[2] = { { .l = path }, { .l = extra } };
+  union dvm_value result = { 0 }, label = { 0 };
+  if (!am_vcall(vm, visitor, name, failed ? "(Ljava/lang/Object;Ljava/io/IOException;)Ljava/nio/file/FileVisitResult;" :
+                "(Ljava/lang/Object;Ljava/nio/file/attribute/BasicFileAttributes;)Ljava/nio/file/FileVisitResult;", a, 2, &result)) return -1;
+  if (!result.l) {
+    dvm__throw(vm, "java/lang/NullPointerException", "%s returned null", name);
+    return -1;
+  }
+  (void)(dvm_get_field)(vm, result.l, "name", "Ljava/lang/String;", &label);
+  const char *n = sref(vm, label.l);
+  return !strcmp(n, "TERMINATE") ? 1 : !strcmp(n, "SKIP_SUBTREE") ? 2 : !strcmp(n, "SKIP_SIBLINGS") ? 3 : 0;
+}
+static int x_visit_failed(struct dvm *vm, dvm_ref visitor, dvm_ref path)
+{
+  const dvm_ref reason = dvm_exception(vm);
+  dvm_pin(vm, reason);
+  dvm_clear_exception(vm);
+  const int step = x_visit(vm, visitor, "visitFileFailed", path, reason);
+  dvm_unpin(vm, reason);
+  return step;
+}
+static int x_walk(struct dvm *vm, dvm_ref path, dvm_ref visitor, int depth)
+{
+  luna_file_info info;
+  int error = 0;
+  if (!nio_stat(vm, path, LUNA_AT_NOFOLLOW, &info, &error)) return -1;
+  if (error) {
+    (void)nio_io_error(vm, path, error);
+    return x_visit_failed(vm, visitor, path);
+  }
+  const dvm_ref attributes = dvm_new_object(vm, dvm_find_class(vm, "sun/nio/fs/UnixFileAttributes$UnixAsBasicFileAttributes"));
+  luna_file_info *copy = attributes ? malloc(sizeof *copy) : NULL;
+  if (!copy) {
+    dvm__throw(vm, "java/lang/OutOfMemoryError", "file attributes");
+    return -1;
+  }
+  *copy = info;
+  dvm__obj(vm, attributes)->data = copy;
+  dvm_pin(vm, attributes);
+  int step;
+  if ((info.mode & 0170000) != 0040000 || depth == 0) {
+    step = x_visit(vm, visitor, "visitFile", path, attributes);
+    dvm_unpin(vm, attributes);
+    return step == 2 ? 0 : step;
+  }
+  union dvm_value listing = { 0 }, entries = { 0 };
+  const union dvm_value a = { .l = path };
+  if (!x_new_directory_stream(vm, 0, &a, 1, &listing)) {
+    dvm_unpin(vm, attributes);
+    return x_visit_failed(vm, visitor, path);
+  }
+  dvm_pin(vm, listing.l);
+  (void)(dvm_get_field)(vm, listing.l, "entries", "Ljava/util/List;", &entries);
+  step = x_visit(vm, visitor, "preVisitDirectory", path, attributes);
+  dvm_unpin(vm, attributes);
+  if (step == 0) {
+    const struct rt_list *list = list_of(vm, entries.l);
+    for (uint32_t i = 0; step == 0 && list && i < (uint32_t)list->size; ++i) step = x_walk(vm, list->items[i], visitor, depth - 1);
+    if (step == 0 || step == 3) step = x_visit(vm, visitor, "postVisitDirectory", path, 0);
+    if (step == 2) step = 0;
+  } else if (step == 2) step = 0;
+  dvm_unpin(vm, listing.l);
+  return step;
+}
+static bool x_walk_file_tree(struct dvm *vm, dvm_ref self, const union dvm_value *args, int nargs,
+                             union dvm_value *out)
+{
+  (void)self;
+  const dvm_ref visitor = ARG(nargs > 2 ? 3 : 1).l;
+  if (!ARG(0).l || !visitor) {
+    dvm__throw(vm, "java/lang/NullPointerException", visitor ? "start" : "visitor");
+    return false;
+  }
+  if (nargs > 2 && ARG(2).i < 0) {
+    dvm__throw(vm, "java/lang/IllegalArgumentException", "'maxDepth' is negative");
+    return false;
+  }
+  if (x_walk(vm, ARG(0).l, visitor, nargs > 2 ? ARG(2).i : INT32_MAX) < 0) return false;
+  RETL(ARG(0).l);
+}
+/* SimpleFileVisitor goes on everywhere and passes failures on. */
+static bool x_simple_visitor(struct dvm *vm, dvm_ref self, const union dvm_value *args, int nargs,
+                             union dvm_value *out)
+{
+  (void)self;
+  (void)nargs;
+  if ((builtin_is("visitFileFailed") || builtin_is("postVisitDirectory")) && ARG(1).l) {
+    vm->exception = ARG(1).l;
+    return false;
+  }
+  return dvm_get_static(vm, dvm_find_class(vm, "java/nio/file/FileVisitResult"), "CONTINUE", "Ljava/nio/file/FileVisitResult;", out);
+}
+#define FILE_VISITOR_ABSTRACT(n, s, f) { n, s, f, DEX_ACC_PUBLIC | DEX_ACC_ABSTRACT }
+#define FILE_VISITOR(entry, fn) \
+  entry("preVisitDirectory", "(Ljava/lang/Object;Ljava/nio/file/attribute/BasicFileAttributes;)Ljava/nio/file/FileVisitResult;", fn), \
+  entry("visitFile", "(Ljava/lang/Object;Ljava/nio/file/attribute/BasicFileAttributes;)Ljava/nio/file/FileVisitResult;", fn), \
+  entry("visitFileFailed", "(Ljava/lang/Object;Ljava/io/IOException;)Ljava/nio/file/FileVisitResult;", fn), \
+  entry("postVisitDirectory", "(Ljava/lang/Object;Ljava/io/IOException;)Ljava/nio/file/FileVisitResult;", fn)
+static const struct rt_method rt_file_visitor[] = { FILE_VISITOR(FILE_VISITOR_ABSTRACT, NULL), M_END };
+static const struct rt_method rt_simple_visitor[] = { M("<init>", "()V", empty_void), FILE_VISITOR(M, x_simple_visitor), M_END };
+static const char *const rt_iface_file_visitor[] = { "Ljava/nio/file/FileVisitor;", NULL };
+
 static const struct rt_method rt_gap_files[] = {
+  SM("newInputStream", "(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/io/InputStream;", x_files_stream),
+  SM("newOutputStream", "(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/io/OutputStream;", x_files_stream),
+  SM("write", "(Ljava/nio/file/Path;[B[Ljava/nio/file/OpenOption;)Ljava/nio/file/Path;", x_files_write),
+  SM("readAllBytes", "(Ljava/nio/file/Path;)[B", x_files_read_all),
+  SM("size", "(Ljava/nio/file/Path;)J", x_files_read_all),
+  SM("delete", "(Ljava/nio/file/Path;)V", x_files_delete),
+  SM("deleteIfExists", "(Ljava/nio/file/Path;)Z", x_files_delete),
+  SM("list", "(Ljava/nio/file/Path;)Ljava/util/stream/Stream;", x_files_list),
+  SM("walkFileTree", "(Ljava/nio/file/Path;Ljava/nio/file/FileVisitor;)Ljava/nio/file/Path;", x_walk_file_tree),
+  SM("walkFileTree", "(Ljava/nio/file/Path;Ljava/util/Set;ILjava/nio/file/FileVisitor;)Ljava/nio/file/Path;", x_walk_file_tree),
   SM("createDirectory", "(Ljava/nio/file/Path;[Ljava/nio/file/attribute/FileAttribute;)Ljava/nio/file/Path;", x_files_create_directory),
   SM("newDirectoryStream", "(Ljava/nio/file/Path;)Ljava/nio/file/DirectoryStream;", x_new_directory_stream),
   SM("newDirectoryStream", "(Ljava/nio/file/Path;Ljava/lang/String;)Ljava/nio/file/DirectoryStream;", x_new_directory_stream),

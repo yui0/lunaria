@@ -141,11 +141,7 @@ kern_return_t MachHandler::HandleRequest(x86_thread_state64_t* ts) {
         return KERN_FAILURE;
     }
 
-    FakeCall fc = iter->cb(ts->__rip);
-
-    ts->__rsp -= sizeof(u64);
-    *mcl::bit_cast<u64*>(ts->__rsp) = fc.ret_rip;
-    ts->__rip = fc.call_rip;
+    ts->__rip = iter->cb(ts->__rip).call_pc;
 
     return KERN_SUCCESS;
 }

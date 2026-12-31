@@ -796,9 +796,13 @@ $(BUILD_DIR)/loader.o: src/loader.c src/linker64.h src/lunaria_os.h src/arm_exec
 # the project's own warning set relaxed — luna-ui.h is a 680 KB single-header
 # library from another tree, and its diagnostics are not this build's to fix.
 LUNA_UI_DIR ?= src/luna-ui
+# Translations of its file dialog.
+LANG_CSV := $(wildcard $(LUNA_UI_DIR)/lang/luna-window.csv)
+LANG_OUT := $(BUILD_DIR)/luna-lang.h
+-include $(LUNA_UI_DIR)/lang/lang.mk
 $(BUILD_DIR)/luna_overlay.o: | $(BUILD_DIR)
-$(BUILD_DIR)/luna_overlay.o: src/luna_overlay.c src/luna_boot.h src/lunaria_os.h src/arm_exec.h src/dvm/dvm.h $(LUNA_UI_DIR)/luna-ui.h $(LUNA_UI_DIR)/luna-window.h
-	$(CC) -std=c11 $(OPTFLAGS) -fPIC $(CPPFLAGS) -I$(LUNA_UI_DIR) -D_GNU_SOURCE \
+$(BUILD_DIR)/luna_overlay.o: src/luna_overlay.c src/luna_boot.h src/lunaria_os.h src/arm_exec.h src/dvm/dvm.h $(LUNA_UI_DIR)/luna-ui.h $(LUNA_UI_DIR)/luna-window.h $(LANG_HEADER)
+	$(CC) -std=c11 $(OPTFLAGS) $(LANG_FLAGS) -fPIC $(CPPFLAGS) -I$(LUNA_UI_DIR) -D_GNU_SOURCE \
 	    -Wno-unused-function -Wno-unused-variable -Wno-sign-compare \
 	    -c src/luna_overlay.c -o $@
 
@@ -3359,6 +3363,25 @@ thread-tls-test: lunaria $(BUILD_DIR)/thread_tls_test.so $(BUILD_DIR)/thread_tls
 	@grep -q 'threadtls.*RESULT PASS' $(BUILD_DIR)/thread_tls_test32.log && \
 	    ! grep -q 'no caller stack.*skipped' $(BUILD_DIR)/thread_tls_test32.log
 
+# What the applications of issue 75 needed: ELF TLS of any size in a dlopen()ed
+# library, fstatat() relative to a directory, asynchronous MediaCodec, the UE5
+# metadata names, and program headers whose e_phentsize a packer has scrambled.
+.PHONY: app-load-test
+$(BUILD_DIR)/dynamic_tls64.so: test/dynamic_tls_test.c | $(BUILD_DIR)
+	$(ABI64_CC) -std=gnu11 -o $@ $<
+# Linked at an address beyond any image range: Android maps it like any other.
+$(BUILD_DIR)/high_base64.so: test/dynamic_tls_test.c | $(BUILD_DIR)
+	$(ABI64_CC) -std=gnu11 -Wl,--image-base=0x280000000 -o $@ $<
+$(eval $(call GUEST_ABI_TEST,dirfd_stat,test/dirfd_stat_test.c,$(ABI32_CC),-std=gnu11))
+$(eval $(call GUEST_ABI_TEST,ndk_media_async,test/ndk_media_async_test.c src/luna_media_codec.h,$(ABI32_CC),-std=gnu11))
+$(eval $(call GUEST_ABI_TEST,ue_display_metrics,test/ue_display_metrics_test.c,$(ABI32_CC),-std=gnu11))
+$(BUILD_DIR)/phentsize64.so: $(BUILD_DIR)/ue_display_metrics64.so
+	cp $< $@ && printf '\377\377' | dd of=$@ bs=1 seek=54 conv=notrunc status=none
+APP_LOAD_TESTS = $(addprefix $(BUILD_DIR)/,dynamic_tls64.so high_base64.so phentsize64.so \
+	$(foreach t,dirfd_stat ndk_media_async ue_display_metrics,$(t)64.so $(t)32.so))
+app-load-test: lunaria $(APP_LOAD_TESTS)
+	LUNARIA_PACKAGES=none LUNARIA_AUDIO=0 python3 test/run_guest_results.py $(APP_LOAD_TESTS)
+
 .PHONY: yield-hint-test
 $(BUILD_DIR)/test_yield_hint: test/yield_hint_test.cpp $(DYNARMIC_LIB) | $(BUILD_DIR)
 	$(CXX) -std=c++20 -O2 -g $(DYNARMIC_INCS) $< \
@@ -3423,6 +3446,13 @@ $(eval $(call GUEST_ABI_TEST,callback-mutex-wait,test/callback_mutex_wait_test.c
 .PHONY: callback-mutex-wait-test
 callback-mutex-wait-test: lunaria $(BUILD_DIR)/callback-mutex-wait64.so $(BUILD_DIR)/callback-mutex-wait32.so
 	@LUNARIA_CB_SECONDS=0.002 python3 test/run_guest_results.py $(BUILD_DIR)/callback-mutex-wait64.so $(BUILD_DIR)/callback-mutex-wait32.so
+
+$(eval $(call GUEST_ABI_TEST,callback-wait-idle,test/callback_wait_idle_test.c,$(ABI32_CC),-std=c11))
+
+# One engine more than there are waiters, so that each blocks an engine of its own.
+.PHONY: callback-wait-idle-test
+callback-wait-idle-test: lunaria $(BUILD_DIR)/callback-wait-idle64.so
+	@LUNARIA_A64_ENGINES=4 LUNARIA_TEST_CPU_SECONDS=1.5 python3 test/run_guest_results.py $(BUILD_DIR)/callback-wait-idle64.so
 
 $(eval $(call GUEST_ABI_TEST,callback-yield,test/callback_yield_test.c,$(ABI32_CC),-std=c11))
 
@@ -3709,7 +3739,7 @@ multi-array-test: test/test_dvm
 	./test/test_dvm --multi-array-test
 
 .PHONY: vector-test
-test/test_dvm: test/vector_tests.h
+test/test_dvm: test/vector_tests.h test/rwlock_tests.h
 vector-test: test/test_dvm
 	./test/test_dvm --vector-test
 
@@ -3917,7 +3947,11 @@ endif
 # built from src/thirdparty alone: no FFmpeg and no download. Like any decoder
 # we compile ourselves, they carry no H.264/HEVC patent licence.
 CATS_DECODER ?= runtime/liblunaria_cats.$(if $(filter Darwin,$(LUNA_OS_NAME)),dylib,$(if $(filter MINGW% MSYS% CYGWIN%,$(LUNA_OS_NAME)),dll,so))
-CATS_DECODER_HDR = $(addprefix src/thirdparty/cats_,$(addsuffix .h,thread avc h264 ts mkv simd128 hevc mpeg4v vpx aac mdct))
+CATS_DECODER_HDR = $(addprefix src/thirdparty/cats_,$(addsuffix .h,thread avc h264 ts mkv simd128 hevc mpeg4v vpx aac mdct yuv))
+ifeq ($(LUNA_OS_NAME),Linux)
+# Loaded at runtime when the host has no HEVC decoder.
+$(LUNARIA_BIN): | $(CATS_DECODER)
+endif
 .PHONY: cats-decoder cats-decoder-test
 cats-decoder: $(CATS_DECODER)
 
@@ -3927,6 +3961,7 @@ $(CATS_DECODER): src/luna_media_codec.h $(CATS_DECODER_HDR)
 	mv -f $@.tmp $@
 
 cats-decoder-test: $(BUILD_DIR)/media_image_queue_test $(CATS_DECODER)
+	LUNARIA_MEDIA_DECODER=default LD_LIBRARY_PATH="$(abspath $(dir $(CATS_DECODER)))$${LD_LIBRARY_PATH:+:$$LD_LIBRARY_PATH}" $(BUILD_DIR)/media_image_queue_test --hevc
 	LUNARIA_MEDIA_THREADS=$${LUNARIA_MEDIA_THREADS:-4} LUNARIA_MEDIA_DECODER=cats LD_LIBRARY_PATH="$(abspath $(dir $(CATS_DECODER)))$${LD_LIBRARY_PATH:+:$$LD_LIBRARY_PATH}" $(BUILD_DIR)/media_image_queue_test --hevc
 
 OPENH264_DOWNLOAD_SO = $(OPENH264_SO)

@@ -191,11 +191,7 @@ struct ExceptionHandler::Impl final {
         code.mov(code.ABI_PARAM2, code.ABI_PARAM3);
         code.CallLambda(
             [](const std::function<FakeCall(u64)>& cb_, PCONTEXT ctx) {
-                FakeCall fc = cb_(ctx->Rip);
-
-                ctx->Rsp -= sizeof(u64);
-                *mcl::bit_cast<u64*>(ctx->Rsp) = fc.ret_rip;
-                ctx->Rip = fc.call_rip;
+                ctx->Rip = cb_(ctx->Rip).call_pc;
             });
         code.add(code.rsp, 8);
         code.mov(code.eax, static_cast<u32>(ExceptionContinueExecution));

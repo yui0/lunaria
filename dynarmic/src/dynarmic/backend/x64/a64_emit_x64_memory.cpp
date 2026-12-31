@@ -288,6 +288,7 @@ void (*A64EmitX64::ExclusiveWriteFallback(bool ordered, size_t bitsize, int vadd
             EmitCallMemoryWriteExclusive(code, conf.callbacks, bitsize);
         }
         ABI_PopCallerSaveRegistersAndAdjustStackExcept(code, HostLoc::RAX);
+        code.cmp(al, 1);  // ZF: stored, as after cmpxchg
     });
 }
 
@@ -341,11 +342,94 @@ void A64EmitX64::EmitA64WriteMemory128(A64EmitContext& ctx, IR::Inst* inst) {
 // instruction for (clear, or, exclusive-or, min, max) retry a compare-exchange
 // until the value it was computed from is still the one in memory.
 
+/// The same operation through the callbacks, for memory that cannot be reached
+/// directly.  Returns the old value, zero-extended.
+template<typename T, IR::AtomicOp op>
+static u64 AtomicRMWCallback(A64::UserCallbacks* callbacks, u64 vaddr, u64 operand) {
+    using S = std::make_signed_t<T>;
+    const T value = static_cast<T>(operand);
+    for (;;) {
+        T old;
+        if constexpr (sizeof(T) == 1) old = callbacks->MemoryRead8(vaddr);
+        else if constexpr (sizeof(T) == 2) old = callbacks->MemoryRead16(vaddr);
+        else if constexpr (sizeof(T) == 4) old = callbacks->MemoryRead32(vaddr);
+        else old = callbacks->MemoryRead64(vaddr);
+
+        T result;
+        if constexpr (op == IR::AtomicOp::Add) result = static_cast<T>(old + value);
+        else if constexpr (op == IR::AtomicOp::Clr) result = static_cast<T>(old & ~value);
+        else if constexpr (op == IR::AtomicOp::Eor) result = static_cast<T>(old ^ value);
+        else if constexpr (op == IR::AtomicOp::Set) result = static_cast<T>(old | value);
+        else if constexpr (op == IR::AtomicOp::Smax) result = static_cast<S>(old) > static_cast<S>(value) ? old : value;
+        else if constexpr (op == IR::AtomicOp::Smin) result = static_cast<S>(old) < static_cast<S>(value) ? old : value;
+        else if constexpr (op == IR::AtomicOp::Umax) result = old > value ? old : value;
+        else if constexpr (op == IR::AtomicOp::Umin) result = old < value ? old : value;
+        else result = value;
+
+        bool stored;
+        if constexpr (sizeof(T) == 1) stored = callbacks->MemoryWriteExclusive8(vaddr, result, old);
+        else if constexpr (sizeof(T) == 2) stored = callbacks->MemoryWriteExclusive16(vaddr, result, old);
+        else if constexpr (sizeof(T) == 4) stored = callbacks->MemoryWriteExclusive32(vaddr, result, old);
+        else stored = callbacks->MemoryWriteExclusive64(vaddr, result, old);
+        if (stored) return old;
+    }
+}
+
+template<typename T>
+static auto AtomicRMWCallbackFor(IR::AtomicOp op) {
+    switch (op) {
+    case IR::AtomicOp::Add: return &AtomicRMWCallback<T, IR::AtomicOp::Add>;
+    case IR::AtomicOp::Clr: return &AtomicRMWCallback<T, IR::AtomicOp::Clr>;
+    case IR::AtomicOp::Eor: return &AtomicRMWCallback<T, IR::AtomicOp::Eor>;
+    case IR::AtomicOp::Set: return &AtomicRMWCallback<T, IR::AtomicOp::Set>;
+    case IR::AtomicOp::Smax: return &AtomicRMWCallback<T, IR::AtomicOp::Smax>;
+    case IR::AtomicOp::Smin: return &AtomicRMWCallback<T, IR::AtomicOp::Smin>;
+    case IR::AtomicOp::Umax: return &AtomicRMWCallback<T, IR::AtomicOp::Umax>;
+    case IR::AtomicOp::Umin: return &AtomicRMWCallback<T, IR::AtomicOp::Umin>;
+    default: return &AtomicRMWCallback<T, IR::AtomicOp::Swap>;
+    }
+}
+
+/// A fault at any of `accesses`, which leave `vaddr` and `operand` as they were,
+/// makes the call instead and goes on at the current position with the old value
+/// in `result`.
+void A64EmitX64::EmitAtomicFallback(A64EmitContext& ctx, IR::Inst* inst, std::initializer_list<CodePtr> accesses, AtomicCallback callback, Xbyak::Reg64 vaddr, Xbyak::Reg64 operand, Xbyak::Reg64 result) {
+    ctx.deferred_emits.emplace_back([=, this, accesses = std::vector<CodePtr>(accesses), end = code.getCurr<CodePtr>(), name = inst->GetName()] {
+        for (const CodePtr access : accesses) {
+            FastmemPatch patch{};
+            patch.fallback.distance = static_cast<s32>(CodeOffset(code.getCurr()) - CodeOffset(access));
+            patch.access.emitted = true;
+            patch.access.recompile = conf.recompile_on_fastmem_failure && name <= FastmemPatch::max_inst;
+            patch.inst = static_cast<u16>(name);
+            AddFastmemPatch(CodeOffset(access), patch);
+        }
+        code.lea(rsp, ptr[rsp - 8]);  // where a call would leave it, as the next line expects
+        ABI_PushCallerSaveRegistersAndAdjustStackExcept(code, HostLocRegIdx(result.getIdx()));
+        code.push(vaddr);
+        code.push(operand);
+        code.pop(code.ABI_PARAM3);
+        code.pop(code.ABI_PARAM2);
+        code.mov(code.ABI_PARAM1, mcl::bit_cast<u64>(conf.callbacks));
+        code.CallFunction(callback);
+        if (result != code.ABI_RETURN) code.mov(result, code.ABI_RETURN);
+        ABI_PopCallerSaveRegistersAndAdjustStackExcept(code, HostLocRegIdx(result.getIdx()));
+        code.lea(rsp, ptr[rsp + 8]);
+        code.jmp(end);
+    });
+}
+
 template<size_t bitsize>
-static void EmitAtomicRMW(bool fastmem, BlockOfCode& code, A64EmitContext& ctx, IR::Inst* inst) {
+void A64EmitX64::EmitAtomicRMW(A64EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     const auto op = static_cast<IR::AtomicOp>(args[3].GetImmediateU8());
-    ASSERT(fastmem);
+    const AtomicCallback callback = AtomicRMWCallbackFor<mcl::unsigned_integer_of_size<bitsize>>(op);
+
+    if (!ShouldFastmem(ctx, inst)) {
+        ctx.reg_alloc.HostCall(inst, {}, args[1], args[2]);
+        code.mov(code.ABI_PARAM1, mcl::bit_cast<u64>(conf.callbacks));
+        code.CallFunction(callback);
+        return;
+    }
 
     const auto sized = [](Xbyak::Reg64 r) -> Xbyak::Reg {
         if constexpr (bitsize == 8) return r.cvt8();
@@ -359,14 +443,14 @@ static void EmitAtomicRMW(bool fastmem, BlockOfCode& code, A64EmitContext& ctx, 
         else if constexpr (bitsize == 32) return dword[addr];
         else return qword[addr];
     };
-    bool require_abort_handling = false;
-    Xbyak::Label unused;
+    SharedLabel abort;
 
     if (op == IR::AtomicOp::Add || op == IR::AtomicOp::Swap) {
         const Xbyak::Reg64 operand = ctx.reg_alloc.UseScratchGpr(args[2]);
         const Xbyak::Reg64 vaddr = ctx.reg_alloc.UseGpr(args[1]);
-        const auto addr = EmitFastmemVAddr(code, ctx, unused, vaddr, require_abort_handling);
-        ASSERT(!require_abort_handling);
+        const auto addr = EmitFastmemVAddr(code, ctx, abort, vaddr);
+        ASSERT(!abort);
+        const CodePtr access = code.getCurr();
         if (op == IR::AtomicOp::Add) {
             code.lock();
             code.xadd(mem(addr), sized(operand));
@@ -375,6 +459,7 @@ static void EmitAtomicRMW(bool fastmem, BlockOfCode& code, A64EmitContext& ctx, 
         }
         if constexpr (bitsize == 8) code.movzx(operand.cvt32(), operand.cvt8());
         else if constexpr (bitsize == 16) code.movzx(operand.cvt32(), operand.cvt16());
+        EmitAtomicFallback(ctx, inst, {access}, callback, vaddr, operand, operand);
         ctx.reg_alloc.DefineValue(inst, operand);
         return;
     }
@@ -384,12 +469,13 @@ static void EmitAtomicRMW(bool fastmem, BlockOfCode& code, A64EmitContext& ctx, 
     const Xbyak::Reg64 vaddr = ctx.reg_alloc.UseGpr(args[1]);
     const Xbyak::Reg64 tmp = ctx.reg_alloc.ScratchGpr();
     const Xbyak::Reg64 tmp2 = ctx.reg_alloc.ScratchGpr();
-    const auto addr = EmitFastmemVAddr(code, ctx, unused, vaddr, require_abort_handling, tmp);
-    ASSERT(!require_abort_handling);
+    const auto addr = EmitFastmemVAddr(code, ctx, abort, vaddr);
+    ASSERT(!abort);
 
     const bool is_signed = op == IR::AtomicOp::Smax || op == IR::AtomicOp::Smin;
     const bool is_minmax = is_signed || op == IR::AtomicOp::Umax || op == IR::AtomicOp::Umin;
 
+    const CodePtr load = code.getCurr();
     if constexpr (bitsize == 8) code.movzx(eax, code.byte[addr]);
     else if constexpr (bitsize == 16) code.movzx(eax, word[addr]);
     else if constexpr (bitsize == 32) code.mov(eax, dword[addr]);
@@ -449,9 +535,11 @@ static void EmitAtomicRMW(bool fastmem, BlockOfCode& code, A64EmitContext& ctx, 
     }
     }
     (void)is_minmax;
+    const CodePtr store = code.getCurr();
     code.lock();
     code.cmpxchg(mem(addr), sized(tmp));
     code.jne(retry);
+    EmitAtomicFallback(ctx, inst, {load, store}, callback, vaddr, operand, rax);
     ctx.reg_alloc.DefineValue(inst, rax);
 }
 
@@ -463,10 +551,9 @@ static void EmitAtomicCAS(bool fastmem, BlockOfCode& code, A64EmitContext& ctx, 
     ctx.reg_alloc.UseScratch(args[2], HostLoc::RAX);
     const Xbyak::Reg64 desired = ctx.reg_alloc.UseGpr(args[3]);
     const Xbyak::Reg64 vaddr = ctx.reg_alloc.UseGpr(args[1]);
-    bool require_abort_handling = false;
-    Xbyak::Label unused;
-    const auto addr = EmitFastmemVAddr(code, ctx, unused, vaddr, require_abort_handling);
-    ASSERT(!require_abort_handling);
+    SharedLabel abort;
+    const auto addr = EmitFastmemVAddr(code, ctx, abort, vaddr);
+    ASSERT(!abort);
 
     code.lock();
     if constexpr (bitsize == 8) {
@@ -484,10 +571,10 @@ static void EmitAtomicCAS(bool fastmem, BlockOfCode& code, A64EmitContext& ctx, 
     ctx.reg_alloc.DefineValue(inst, rax);
 }
 
-void A64EmitX64::EmitA64AtomicRMW8(A64EmitContext& ctx, IR::Inst* inst) { EmitAtomicRMW<8>(exception_handler.SupportsFastmem(), code, ctx, inst); }
-void A64EmitX64::EmitA64AtomicRMW16(A64EmitContext& ctx, IR::Inst* inst) { EmitAtomicRMW<16>(exception_handler.SupportsFastmem(), code, ctx, inst); }
-void A64EmitX64::EmitA64AtomicRMW32(A64EmitContext& ctx, IR::Inst* inst) { EmitAtomicRMW<32>(exception_handler.SupportsFastmem(), code, ctx, inst); }
-void A64EmitX64::EmitA64AtomicRMW64(A64EmitContext& ctx, IR::Inst* inst) { EmitAtomicRMW<64>(exception_handler.SupportsFastmem(), code, ctx, inst); }
+void A64EmitX64::EmitA64AtomicRMW8(A64EmitContext& ctx, IR::Inst* inst) { EmitAtomicRMW<8>(ctx, inst); }
+void A64EmitX64::EmitA64AtomicRMW16(A64EmitContext& ctx, IR::Inst* inst) { EmitAtomicRMW<16>(ctx, inst); }
+void A64EmitX64::EmitA64AtomicRMW32(A64EmitContext& ctx, IR::Inst* inst) { EmitAtomicRMW<32>(ctx, inst); }
+void A64EmitX64::EmitA64AtomicRMW64(A64EmitContext& ctx, IR::Inst* inst) { EmitAtomicRMW<64>(ctx, inst); }
 void A64EmitX64::EmitA64AtomicCAS8(A64EmitContext& ctx, IR::Inst* inst) { EmitAtomicCAS<8>(exception_handler.SupportsFastmem(), code, ctx, inst); }
 void A64EmitX64::EmitA64AtomicCAS16(A64EmitContext& ctx, IR::Inst* inst) { EmitAtomicCAS<16>(exception_handler.SupportsFastmem(), code, ctx, inst); }
 void A64EmitX64::EmitA64AtomicCAS32(A64EmitContext& ctx, IR::Inst* inst) { EmitAtomicCAS<32>(exception_handler.SupportsFastmem(), code, ctx, inst); }
@@ -575,14 +662,24 @@ void A64EmitX64::EmitA64ExitIfBit(A64EmitContext& ctx, IR::Inst* inst) {
 
 void A64EmitX64::EmitSideExitStub(A64EmitContext& ctx, SharedLabel stub, IR::LocationDescriptor target, u32 cycles, std::function<void()> store_flags) {
     exit_stores = std::make_shared<ExitStores>();
-    link_stubs.emplace_back([this, &reg_alloc = ctx.reg_alloc, stub, stores = exit_stores, target, cycles, store_flags = std::move(store_flags)] {
+    ctx.deferred_emits.emplace_back([this, &reg_alloc = ctx.reg_alloc, stub, stores = exit_stores, target, cycles, store_flags = std::move(store_flags)] {
         code.L(*stub);
         EmitExitStores(reg_alloc, *stores);
         if (store_flags) store_flags();
-        if (conf.enable_cycle_counting) {
-            EmitAddCycles(cycles);
+        if (!conf.enable_cycle_counting || !conf.HasOptimization(OptimizationFlag::BlockLinking)) {
+            if (conf.enable_cycle_counting) EmitAddCycles(cycles);
+            EmitTerminalImpl(IR::Term::LinkBlock{target}, target, false);
+            return;
         }
-        EmitTerminalImpl(IR::Term::LinkBlock{target}, target, false);
+        code.sub(r12, cycles);
+        const auto jump = code.getCurr<const u8*>();
+        AddPatchSite(target, BlockTable::Jg);
+        code.SetCodePtr(jump + link_jump_size);
+        EmitLinkExit(target);
+        const CodePtr next = code.getCurr();
+        code.SetCodePtr(jump);
+        EmitPatchJg(target, GetBasicBlock(target));
+        code.SetCodePtr(next);
     });
 }
 
@@ -754,7 +851,7 @@ void A64EmitX64::EmitA64ExclusiveWriteMemory128(A64EmitContext& ctx, IR::Inst* i
     }
 }
 
-void A64EmitX64::EmitCheckMemoryAbort(A64EmitContext&, IR::Inst* inst, Xbyak::Label* end) {
+void A64EmitX64::EmitCheckMemoryAbort(A64EmitContext&, IR::Inst* inst, CodePtr end) {
     if (!conf.check_halt_on_memory_access) {
         return;
     }
@@ -765,7 +862,7 @@ void A64EmitX64::EmitCheckMemoryAbort(A64EmitContext&, IR::Inst* inst, Xbyak::La
 
     code.test(dword[r15 + JIT_STATE_OFFSET(A64JitState, halt_reason)], static_cast<u32>(HaltReason::MemoryAbort));
     if (end) {
-        code.jz(*end, code.T_NEAR);
+        code.jz(end);
     } else {
         code.jz(skip, code.T_NEAR);
     }

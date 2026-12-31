@@ -100,6 +100,16 @@ public:
         }
     }
 
+    /// What a CallVectorFallback() site leaves at the top of the stack.  The
+    /// function gets a pointer to the vectors, which follow, and `fpcr`.
+    struct VectorFallbackFrame {
+        u64 function;
+        u64 fpcr;
+    };
+    static_assert(sizeof(VectorFallbackFrame) % 16 == 0);
+    /// Code emitter: Calls the frame's function; every register is preserved.
+    void CallVectorFallback() { call(vector_fallback); }
+
     /// Code emitter: Calls the lambda. Lambda must not have any captures.
     template<typename Lambda>
     void CallLambda(Lambda l) {
@@ -200,6 +210,8 @@ private:
     static constexpr size_t FORCE_RETURN = 1 << 1;
     std::array<const void*, 4> return_from_run_code;
     void GenRunCode(std::function<void(BlockOfCode&)> rcp);
+    const void* vector_fallback = nullptr;
+    void GenVectorFallback();
 
     const HostFeature host_features;
 };

@@ -13448,7 +13448,6 @@ static bool uri_getter(struct dvm *vm, dvm_ref self, const union dvm_value *args
 
 /* The names java.net.URI shares with this class. */
 #define uri_getScheme uri_getter
-#define uri_getHost uri_getter
 #define uri_getPath uri_getter
 
 static bool uri_parse(struct dvm *vm, dvm_ref self, const union dvm_value *args,
@@ -14384,12 +14383,7 @@ static const struct rt_method rt_display_mode[] = {
 
 /* android.view.Display.
  *
- * The rate the emulator actually presents at.  Keep it the same number the
- * JNI-side Display.getRefreshRate() answers (LUNA_REFRESH_HZ in
- * src/jvm/jni_stubs.c) and the same one AChoreographer paces to
- * (A_VSYNC_PERIOD_NS in src/arm_exec.cpp): a frame pacer reads the period
- * through several of these paths at once and compares them. */
-#define LUNA_DVM_REFRESH_HZ 60.0f
+ * Its rate is lunaria_refresh_hz(), as for JNI and AChoreographer. */
 
 /* The framebuffer the emulator presents; defined with the surface helpers
  * further down, which is where the geometry lives. */
@@ -14425,7 +14419,7 @@ static dvm_ref display_new_mode(struct dvm *vm)
   rt_set_int(vm, m, "physicalHeight", rt_surface_h());
   {
     union dvm_value v = { 0 };
-    v.f = LUNA_DVM_REFRESH_HZ;
+    v.f = (float)lunaria_refresh_hz();
     (void)(dvm_set_field)(vm, m, "refreshRate", "F", v);
   }
   return m;
@@ -14465,7 +14459,7 @@ static bool display_getRefreshRate(struct dvm *vm, dvm_ref self,
   (void)self;
   (void)args;
   (void)nargs;
-  RETF(LUNA_DVM_REFRESH_HZ);
+  RETF((float)lunaria_refresh_hz());
 }
 
 static bool display_getWidth(struct dvm *vm, dvm_ref self,
@@ -14591,7 +14585,7 @@ static dvm_ref display_default(struct dvm *vm)
   rt_set_int(vm, info, "largestNominalAppHeight", w > h ? w : h);
   rt_set_int(vm, info, "smallestNominalAppWidth", w < h ? w : h);
   rt_set_int(vm, info, "smallestNominalAppHeight", w < h ? w : h);
-  v.f = LUNA_DVM_REFRESH_HZ;
+  v.f = (float)lunaria_refresh_hz();
   (void)(dvm_set_field)(vm, info, "refreshRate", "F", v);
   v.l = info;
   (void)(dvm_set_field)(vm, d, "mDisplayInfo", "Landroid/view/DisplayInfo;", v);
@@ -22631,9 +22625,8 @@ static bool coll_reverse(struct dvm *vm, dvm_ref self, const union dvm_value *ar
 }
 
 /* java.util.concurrent.locks.  Back these objects with the same reentrant
- * monitors as synchronized bytecode.  Read/write views currently serialize
- * through their parent monitor (safe, though conservative) instead of silently
- * allowing races as the former no-op implementation did. */
+ * monitors as synchronized bytecode.  The write view of a read/write lock is its
+ * parent's monitor; the read view is shared, see rw_acquire(). */
 static dvm_ref lock_new(struct dvm *vm, const char *desc)
 {
   struct dvm_class *c = dvm__class_by_desc(vm, desc);
@@ -22712,7 +22705,192 @@ static const struct rt_field rt_lock_view_fields[] = {
   { "lock", "Ljava/lang/Object;" }, F_END,
 };
 
+/* Readers share a ReentrantReadWriteLock: a thread may hold the read lock while
+ * it waits for another thread that needs the read lock as well.  The parent
+ * keeps [thread, count] pairs of the read holds.  Every waiter, reader or writer,
+ * sleeps on the parent's rw_channel().  All of this runs under the GIL. */
+static uintptr_t rw_channel(dvm_ref parent)
+{
+  return ((uintptr_t)parent << 2) | 3u; /* 1 and 2 are the monitor's own */
+}
+
+static int64_t *rw_pairs(struct dvm *vm, dvm_ref parent, uint32_t *n)
+{
+  union dvm_value v = { 0 };
+  *n = 0;
+  if (!(dvm_get_field)(vm, parent, "readHolds", "[J", &v) || !v.l) return NULL;
+  *n = (uint32_t)dvm_array_length(vm, v.l);
+  return dvm_array_data(vm, v.l);
+}
+
+/* Read holds of the calling thread, or of every thread. */
+static int64_t rw_read_holds(struct dvm *vm, dvm_ref parent, bool mine)
+{
+  uint32_t n;
+  const int64_t *p = rw_pairs(vm, parent, &n);
+  const int64_t me = (int64_t)dvm__current_thread_id(vm);
+  int64_t total = 0;
+  for (uint32_t i = 0; i + 1 < n; i += 2) if (!mine || p[i] == me) total += p[i + 1];
+  return total;
+}
+
+/* Adds delta to the calling thread's read holds. */
+static bool rw_read_add(struct dvm *vm, dvm_ref parent, int delta)
+{
+  uint32_t n;
+  int64_t *p = rw_pairs(vm, parent, &n);
+  const int64_t me = (int64_t)dvm__current_thread_id(vm);
+  uint32_t at = n;
+  for (uint32_t i = 0; i + 1 < n; i += 2) {
+    if (p[i + 1] && p[i] == me) {
+      at = i;
+      break;
+    }
+    if (!p[i + 1] && at == n) at = i;
+  }
+  if (at == n) {
+    union dvm_value grown = { .l = dvm_new_array(vm, 'J', "J", n + 8) };
+    int64_t *q = grown.l ? dvm_array_data(vm, grown.l) : NULL;
+    if (!q) return false;
+    p = rw_pairs(vm, parent, &n);
+    if (n) memcpy(q, p, n * sizeof *q);
+    (void)(dvm_set_field)(vm, parent, "readHolds", "[J", grown);
+    p = q;
+  }
+  p[at] = me;
+  p[at + 1] += delta;
+  return true;
+}
+
+static int32_t rw_writers_waiting(struct dvm *vm, dvm_ref parent, int delta)
+{
+  union dvm_value v = { 0 };
+  (void)(dvm_get_field)(vm, parent, "writersWaiting", "I", &v);
+  v.i += delta;
+  if (delta) (void)(dvm_set_field)(vm, parent, "writersWaiting", "I", v);
+  return v.i;
+}
+
+/* Takes the read or write lock.  until_ms: 0 waits without limit, otherwise the
+ * time to give up; 1 is long past and only tries.  A reader that already holds
+ * the lock passes a waiting writer; a new one queues behind it.  Returns
+ * whether the lock is held. */
+static bool rw_acquire(struct dvm *vm, dvm_ref parent, bool write, uint64_t until_ms)
+{
+  for (;;) {
+    if (dvm_is_stopping(vm)) return false;
+    const bool owner = dvm__monitor_state(vm, parent, true, NULL);
+    const bool written = !owner && dvm__monitor_state(vm, parent, false, NULL);
+    if (write) {
+      if (owner || (!written && !rw_read_holds(vm, parent, false))) return dvm__monitor_try_enter(vm, parent);
+    } else if (!written && (owner || until_ms == 1 || !rw_writers_waiting(vm, parent, 0) ||
+                            rw_read_holds(vm, parent, true))) {
+      return rw_read_add(vm, parent, 1);
+    }
+    const uint64_t now = dvm__now_ms();
+    if (until_ms && now >= until_ms) return false;
+    uint64_t left = until_ms ? until_ms - now : 60000u;
+    if (left > 60000u) left = 60000u;
+    const dvm_ref thread = dvm__current_thread(vm);
+    if (write) (void)rw_writers_waiting(vm, parent, 1);
+    dvm__thread_set_state(vm, thread, until_ms ? DVM_THREAD_TIMED_WAITING : DVM_THREAD_WAITING);
+    dvm_gil_wait_for(vm, rw_channel(parent), (unsigned)left);
+    dvm__thread_set_state(vm, thread, DVM_THREAD_RUNNABLE);
+    /* A writer that gives up lets the readers behind it in. */
+    if (write && !rw_writers_waiting(vm, parent, -1)) dvm_gil_notify_for(rw_channel(parent));
+  }
+}
+
+static bool rw_is_read(struct dvm *vm, dvm_ref self)
+{
+  struct dvm_class *c = dvm_object_class(vm, self);
+  return c && dvm__class_assignable(vm, c, dvm__class_by_desc(vm, "Ljava/util/concurrent/locks/ReentrantReadWriteLock$ReadLock;"));
+}
+
+static bool rw_lock(struct dvm *vm, dvm_ref self, const union dvm_value *args, int nargs, union dvm_value *out)
+{
+  (void)args;
+  (void)nargs;
+  if (!rw_acquire(vm, lock_target(vm, self), !rw_is_read(vm, self), 0)) return false;
+  RETV();
+}
+
+static bool rw_try(struct dvm *vm, dvm_ref self, const union dvm_value *args, int nargs, union dvm_value *out)
+{
+  uint64_t until = 1;
+  if (nargs >= 2 && ARG(1).l && ARG(0).j > 0) {
+    const int64_t ms = tu_rescale(ARG(0).j, tu_scale(vm, ARG(1).l), 1000000LL);
+    until = dvm__now_ms() + (uint64_t)(ms > 0 ? ms : 1);
+  }
+  const bool held = rw_acquire(vm, lock_target(vm, self), !rw_is_read(vm, self), until);
+  if (!held && dvm_exception(vm)) return false;
+  RETI(held);
+}
+
+static bool rw_unlock(struct dvm *vm, dvm_ref self, const union dvm_value *args, int nargs, union dvm_value *out)
+{
+  (void)args;
+  (void)nargs;
+  const dvm_ref parent = lock_target(vm, self);
+  if (!rw_is_read(vm, self)) {
+    if (!dvm__monitor_exit(vm, parent)) return false;
+  } else if (!rw_read_holds(vm, parent, true)) {
+    dvm__throw(vm, "java/lang/IllegalMonitorStateException", "attempt to unlock read lock, not locked by current thread");
+    return false;
+  } else if (!rw_read_add(vm, parent, -1)) return false;
+  dvm_gil_notify_for(rw_channel(parent));
+  RETV();
+}
+
+/* Condition.await() on a write lock: waiting gives the lock to readers too, and
+ * the monitor alone does not say that they have left again. */
+static bool rw_condition_wait(struct dvm *vm, dvm_ref parent, uint64_t timeout, bool *notified)
+{
+  uint32_t depth = 0;
+  (void)dvm__monitor_state(vm, parent, true, &depth);
+  dvm_gil_notify_for(rw_channel(parent));
+  const bool good = dvm__monitor_wait(vm, parent, timeout, notified);
+  if (dvm_is_stopping(vm) || !dvm__monitor_state(vm, parent, true, NULL) ||
+      rw_read_holds(vm, parent, false) == rw_read_holds(vm, parent, true)) return good;
+  for (uint32_t i = 0; i < depth; ++i) (void)dvm__monitor_exit(vm, parent);
+  for (uint32_t i = 0; i < depth; ++i) if (!rw_acquire(vm, parent, true, 0)) return false;
+  return good;
+}
+
+static bool rw_no_condition(struct dvm *vm, dvm_ref self, const union dvm_value *args, int nargs, union dvm_value *out)
+{
+  (void)self;
+  (void)args;
+  (void)nargs;
+  (void)out;
+  dvm__throw(vm, "java/lang/UnsupportedOperationException", NULL);
+  return false;
+}
+
+static bool rw_read_count(struct dvm *vm, dvm_ref self, const union dvm_value *args, int nargs, union dvm_value *out)
+{
+  (void)args;
+  (void)nargs;
+  RETI((int32_t)rw_read_holds(vm, self, builtin_is("getReadHoldCount")));
+}
+
+#define RW_VIEW_METHODS \
+  M("lock", "()V", rw_lock), \
+  M("lockInterruptibly", "()V", rw_lock), \
+  M("unlock", "()V", rw_unlock), \
+  M("tryLock", "()Z", rw_try), \
+  M("tryLock", "(JLjava/util/concurrent/TimeUnit;)Z", rw_try)
+static const struct rt_method rt_rw_read[] = {
+  RW_VIEW_METHODS,
+  M("newCondition", "()Ljava/util/concurrent/locks/Condition;", rw_no_condition),
+  M_END,
+};
+static const struct rt_method rt_rw_write[] = { RW_VIEW_METHODS, M_END };
+#undef RW_VIEW_METHODS
+
 static const struct rt_field rt_rwlock_fields[] = {
+  { "readHolds", "[J" },
+  { "writersWaiting", "I" },
   { "readLock", "Ljava/lang/Object;" },
   { "writeLock", "Ljava/lang/Object;" }, F_END,
 };
@@ -22787,8 +22965,8 @@ static const struct rt_method rt_lock[] = {
 
 static const struct rt_method rt_rwlock[] = {
   /* The read and write views are built on first use by readLock() and
-   * writeLock(), so the constructor has nothing left to do.  The fairness
-   * flag has no meaning where the locks never block. */
+   * writeLock(), so the constructor has nothing left to do.  A new reader
+   * always queues behind a waiting writer, fair or not. */
   M("<init>", "()V", empty_void),
   M("<init>", "(Z)V", empty_void),
   M("readLock", "()Ljava/util/concurrent/locks/ReentrantReadWriteLock$ReadLock;",
@@ -22797,12 +22975,11 @@ static const struct rt_method rt_rwlock[] = {
   rwlock_writeLock),
   M("readLock", "()Ljava/util/concurrent/locks/Lock;", rwlock_readLock),
   M("writeLock", "()Ljava/util/concurrent/locks/Lock;", rwlock_writeLock),
-  /* One thread runs at a time and the locks never block, so no hold is ever
-   * outstanding when a caller asks. */
-  M("getWriteHoldCount", "()I", ret_zero),
-  M("getReadHoldCount", "()I", ret_zero),
-  M("getReadLockCount", "()I", ret_zero),
-  M("isWriteLocked", "()Z", ret_false),
+  M("getWriteHoldCount", "()I", lock_hold_count),
+  M("getReadHoldCount", "()I", rw_read_count),
+  M("getReadLockCount", "()I", rw_read_count),
+  M("isWriteLocked", "()Z", lock_is_locked),
+  M("isWriteLockedByCurrentThread", "()Z", lock_is_mine),
   M_END,
 };
 
@@ -22980,7 +23157,9 @@ static bool condition_await(struct dvm *vm, dvm_ref self,
     if (!timeout) timeout = 1;
   }
   bool notified = false;
-  if (!dvm__monitor_wait(vm, lock, timeout, &notified)) return false;
+  union dvm_value holds;
+  const bool rw = (dvm_get_field)(vm, lock, "readHolds", "[J", &holds);
+  if (!(rw ? rw_condition_wait : dvm__monitor_wait)(vm, lock, timeout, &notified)) return false;
   if (nargs >= 2) RETI(notified ? 1 : 0);
   RETV();
 }
@@ -45411,6 +45590,20 @@ static bool vc_heights(struct dvm *vm, dvm_ref self,
   RETL(range_ints(vm, VC_MIN_SIZE, VC_MAX_SIZE));
 }
 
+/* Width and height are limited independently, so the other one only has to be possible. */
+static bool vc_range_for(struct dvm *vm, dvm_ref self,
+                         const union dvm_value *args, int nargs,
+                         union dvm_value *out)
+{
+  (void)self;
+  (void)nargs;
+  if (!vc_size_ok(ARG(0).i, ARG(0).i)) {
+    dvm__throw(vm, "java/lang/IllegalArgumentException", "unsupported size");
+    return false;
+  }
+  RETL(range_ints(vm, VC_MIN_SIZE, VC_MAX_SIZE));
+}
+
 static bool vc_frame_rates(struct dvm *vm, dvm_ref self,
                            const union dvm_value *args, int nargs,
                            union dvm_value *out)
@@ -45458,6 +45651,8 @@ static bool vc_alignment(struct dvm *vm, dvm_ref self,
 static const struct rt_method rt_videocaps[] = {
   M("getSupportedWidths", "()Landroid/util/Range;", vc_widths),
   M("getSupportedHeights", "()Landroid/util/Range;", vc_heights),
+  M("getSupportedHeightsFor", "(I)Landroid/util/Range;", vc_range_for),
+  M("getSupportedWidthsFor", "(I)Landroid/util/Range;", vc_range_for),
   M("getSupportedFrameRatesFor", "(II)Landroid/util/Range;", vc_frame_rates),
   M("getWidthAlignment", "()I", vc_alignment),
   M("getHeightAlignment", "()I", vc_alignment),
@@ -48259,6 +48454,8 @@ static GLenum gl_target(int32_t t)
 
 RT_GLV(gl_activeTexture,   glActiveTexture((GLenum)ARG(0).i))
 RT_GLV(gl_attachShader,    glAttachShader((GLuint)ARG(0).i, (GLuint)ARG(1).i))
+RT_GLV(gl_detachShader,    glDetachShader((GLuint)ARG(0).i, (GLuint)ARG(1).i))
+RT_GLV(gl_programParameteri, glProgramParameteri((GLuint)ARG(0).i, (GLenum)ARG(1).i, ARG(2).i))
 RT_GLV(gl_bindBuffer,      glBindBuffer((GLenum)ARG(0).i, (GLuint)ARG(1).i))
 RT_GLV(gl_bindFramebuffer, glBindFramebuffer((GLenum)ARG(0).i, (GLuint)ARG(1).i))
 RT_GLV(gl_bindTexture,     glBindTexture(gl_target(ARG(0).i), (GLuint)ARG(1).i))
@@ -48508,7 +48705,38 @@ static bool gl_readPixels(struct dvm *vm, dvm_ref self,
   RETV();
 }
 
+/* glGetProgramBinary(program, bufSize, length[], offset, format[], offset, binary) */
+static bool gl_getProgramBinary(struct dvm *vm, dvm_ref self,
+                                const union dvm_value *args, int nargs,
+                                union dvm_value *out)
+{
+  (void)self;
+  (void)nargs;
+  int32_t *results[2] = { NULL, NULL };
+  for (int i = 0; i < 2; ++i) {
+    const dvm_ref array = ARG(2 + 2 * i).l;
+    const int32_t offset = ARG(3 + 2 * i).i;
+    if (!array) continue;
+    if (offset < 0 || (uint32_t)offset >= dvm_array_length(vm, array)) {
+      dvm__throw(vm, "java/lang/IllegalArgumentException", "offset out of range");
+      return false;
+    }
+    results[i] = (int32_t *)dvm_array_data(vm, array) + offset;
+  }
+  uint8_t *binary = NULL;
+  int32_t position = 0, remaining = 0;
+  if (!results[1] || !ARG(6).l || !chan_buffer_window(vm, ARG(6).l, &binary, &position, &remaining) || ARG(1).i > remaining) {
+    dvm__throw(vm, "java/lang/IllegalArgumentException", "binary buffer");
+    return false;
+  }
+  glGetProgramBinary((GLuint)ARG(0).i, ARG(1).i, (GLsizei *)results[0], (GLenum *)results[1], binary + position);
+  RETV();
+}
+
 static const struct rt_method rt_gles[] = {
+  SM("glDetachShader", "(II)V", gl_detachShader),
+  SM("glProgramParameteri", "(III)V", gl_programParameteri),
+  SM("glGetProgramBinary", "(II[II[IILjava/nio/Buffer;)V", gl_getProgramBinary),
   SM("glActiveTexture", "(I)V", gl_activeTexture),
   SM("glAttachShader", "(II)V", gl_attachShader),
   SM("glBindBuffer", "(II)V", gl_bindBuffer),
@@ -56870,7 +57098,20 @@ static bool scanner_next_int(struct dvm *vm, dvm_ref self,
   RETI(v);
 }
 
+static bool scanner_init_file(struct dvm *vm, dvm_ref self,
+                              const union dvm_value *args, int nargs,
+                              union dvm_value *out)
+{
+  struct dvm_class *c = dvm__class_by_desc(vm, "Ljava/io/FileInputStream;");
+  struct dvm_method *open = c ? dvm_find_method(vm, c, "<init>", "(Ljava/io/File;)V") : NULL;
+  union dvm_value stream = { .l = open ? dvm_new_object(vm, c) : 0 }, ignored = { 0 };
+  if (!stream.l || !dvm_call(vm, open, stream.l, args, 1, &ignored)) return false;
+  const bool ok = scanner_init_stream(vm, self, &stream, nargs, out);
+  return am_vcall(vm, stream.l, "close", "()V", NULL, 0, &ignored) && ok;
+}
+
 static const struct rt_method rt_scanner[] = {
+  M("<init>", "(Ljava/io/File;)V", scanner_init_file),
   M("<init>", "(Ljava/lang/Readable;)V", scanner_init_readable),
   M("<init>", "(Ljava/io/InputStream;)V", scanner_init_stream),
   M("<init>", "(Ljava/io/InputStream;Ljava/lang/String;)V", scanner_init_stream),
@@ -61408,6 +61649,69 @@ static bool pm_get_permission_info(struct dvm *vm, dvm_ref self,
   RETL(info);
 }
 
+/* PermissionInfo: the level without its flags, and the flags. */
+static bool permission_info_protection(struct dvm *vm, dvm_ref self,
+                                       const union dvm_value *args, int nargs,
+                                       union dvm_value *out)
+{
+  (void)args;
+  (void)nargs;
+  const int32_t level = rt_get_int(vm, self, "protectionLevel");
+  RETI(builtin_is("getProtection") ? level & 0xf : level & ~0xf);
+}
+
+static const struct rt_method rt_permission_info[] = {
+  M("<init>", "()V", empty_void),
+  M("getProtection", "()I", permission_info_protection),
+  M("getProtectionFlags", "()I", permission_info_protection),
+  M_END,
+};
+
+/* PackageManager.hasSigningCertificate(package, certificate, type): whether the
+ * package is, or before a key rotation was, signed with this certificate, given
+ * as DER (CERT_INPUT_RAW_X509) or as its SHA-256. Several signers never match. */
+static bool pm_has_signing_certificate(struct dvm *vm, dvm_ref self,
+                                       const union dvm_value *args, int nargs,
+                                       union dvm_value *out)
+{
+  (void)self;
+  (void)nargs;
+  const char *name = ARG(0).l ? dvm_string_utf8(vm, ARG(0).l) : NULL;
+  const char *own = getenv("ANDROID_PACKAGE_NAME");
+  const struct dvm_object *wanted = dvm__obj(vm, ARG(1).l);
+  struct lunaria_android_package record;
+  const char *source = NULL;
+  if (!name || !wanted) RETI(0);
+  if (!own || strcmp(own, name)) {
+    if (!lunaria_android_package_find(name, &record) || !lunaria_android_package_visible(&record)) RETI(0);
+    source = record.source_dir;
+    if (!source) RETI(0);
+  }
+  struct dvm_class *c = dvm__class_by_desc(vm, "Landroid/content/pm/PackageInfo;");
+  const dvm_ref info = c ? dvm_new_object(vm, c) : 0;
+  union dvm_value signing = { 0 }, history = { 0 };
+  if (!info || !dvm_package_info_add_signatures(vm, info, 0x08000000u, source)) RETI(0);
+  (void)(dvm_get_field)(vm, info, "signingInfo", "Landroid/content/pm/SigningInfo;", &signing);
+  if (signing.l)
+    (void)(dvm_get_field)(vm, signing.l, "history", "[Landroid/content/pm/Signature;", &history);
+  const int count = history.l ? (int)dvm_array_length(vm, history.l) : 0;
+  for (int i = 0; i < count; ++i) {
+    union dvm_value bytes = { 0 };
+    (void)(dvm_get_field)(vm, ((dvm_ref *)dvm_array_data(vm, history.l))[i], "bytes", "[B", &bytes);
+    const struct dvm_object *der = dvm__obj(vm, bytes.l);
+    if (!der) continue;
+    const void *data = der->data;
+    unsigned length = der->length;
+    unsigned char digest[EVP_MAX_MD_SIZE];
+    if (ARG(2).i == 1) {
+      if (!EVP_Digest(data, length, digest, &length, EVP_sha256(), NULL)) RETI(0);
+      data = digest;
+    } else if (ARG(2).i != 0) RETI(0);
+    if (wanted->length == length && !memcmp(wanted->data, data, length)) RETI(1);
+  }
+  RETI(0);
+}
+
 static const struct rt_field rt_permission_info_fields[] = {
   { "name", "Ljava/lang/String;" }, { "packageName", "Ljava/lang/String;" },
   { "protectionLevel", "I" }, { "flags", "I" }, { "group", "Ljava/lang/String;" },
@@ -61415,6 +61719,7 @@ static const struct rt_field rt_permission_info_fields[] = {
 };
 
 static const struct rt_method rt_package_manager[] = {
+  M("hasSigningCertificate", "(Ljava/lang/String;[BI)Z", pm_has_signing_certificate),
   M("canRequestPackageInstalls", "()Z", pm_can_request_installs),
   M("getApplicationLabel",
   "(Landroid/content/pm/ApplicationInfo;)Ljava/lang/CharSequence;",
@@ -80678,6 +80983,9 @@ static const struct rt_method rt_location_criteria[]= {
 static const struct rt_method rt_sensor_manager[] = {
   M("getSensorList", "(I)Ljava/util/List;", sensor_getList),
   M("getDefaultSensor", "(I)Landroid/hardware/Sensor;", ret_zero),
+  /* Without a sensor nothing was ever registered. */
+  M("unregisterListener", "(Landroid/hardware/SensorEventListener;)V", empty_void),
+  M("unregisterListener", "(Landroid/hardware/SensorEventListener;Landroid/hardware/Sensor;)V", empty_void),
   M_END,
 };
 
@@ -82529,6 +82837,24 @@ static bool notification_get_channels(struct dvm *vm, dvm_ref self,
   RETL(channels.l);
 }
 
+/* The registered channel with this id, or null. */
+static bool notification_get_channel(struct dvm *vm, dvm_ref self,
+                                     const union dvm_value *args, int nargs,
+                                     union dvm_value *out)
+{
+  (void)nargs;
+  union dvm_value channels = { 0 };
+  (void)(dvm_get_field)(vm, self, "channels", "Ljava/util/List;", &channels);
+  const struct rt_list *list = channels.l ? list_of(vm, channels.l) : NULL;
+  const char *wanted = ARG(0).l ? dvm_string_utf8(vm, ARG(0).l) : NULL;
+  for (uint32_t i = 0; wanted && list && i < list->size; ++i) {
+    union dvm_value id = { 0 };
+    (void)(dvm_get_field)(vm, list->items[i], "id", "Ljava/lang/String;", &id);
+    if (id.l && !strcmp(dvm_string_utf8(vm, id.l), wanted)) RETL(list->items[i]);
+  }
+  RETL(0);
+}
+
 static bool notification_active(struct dvm *vm, dvm_ref self,
                                 const union dvm_value *args, int nargs,
                                 union dvm_value *out)
@@ -82568,12 +82894,16 @@ static const struct rt_field rt_notification_manager_fields[] = {
 static const struct rt_method rt_notification_manager[] = {
   /* There is no shade on this device and notify() posts nothing, so there is
      never a notification for cancel() to take down. */
+  M("notify", "(ILandroid/app/Notification;)V", empty_void),
+  M("notify", "(Ljava/lang/String;ILandroid/app/Notification;)V", empty_void),
   M("cancel", "(I)V", empty_void),
   M("cancel", "(Ljava/lang/String;I)V", empty_void),
   M("cancelAll", "()V", empty_void),
   M("createNotificationChannel", "(Landroid/app/NotificationChannel;)V",
   notification_create_channel),
   M("getNotificationChannels", "()Ljava/util/List;", notification_get_channels),
+  M("getNotificationChannel", "(Ljava/lang/String;)Landroid/app/NotificationChannel;",
+  notification_get_channel),
   M("getActiveNotifications",
   "()[Landroid/service/notification/StatusBarNotification;",
   notification_active),
@@ -82947,7 +83277,7 @@ static struct choreographer_state *choreographer_state(struct dvm *vm,dvm_ref se
   s->vm=vm;
   s->owner=self;
   s->looper=looper.l;
-  s->interval=(int64_t)(1000000000.0/LUNA_DVM_REFRESH_HZ);
+  s->interval=(int64_t)(1000000000.0/lunaria_refresh_hz());
   s->dispatcher=dvm_new_object(vm,dvm_find_class(vm,"lunaria/ChoreographerFrame"));
   if(!s->dispatcher) {
     free(s);
@@ -86212,7 +86542,13 @@ static bool file_channel_write(struct dvm *vm, dvm_ref self,
                                const union dvm_value *args, int nargs,
                                union dvm_value *out)
 {
-  (void)nargs;
+  /* write(src, position) leaves the channel's own position alone. */
+  const bool positional = nargs > 1;
+  int64_t at = positional ? ARG(1).j : 0;
+  if (at < 0) {
+    dvm__throw(vm, "java/lang/IllegalArgumentException", "Negative position");
+    return false;
+  }
   int fd = file_channel_fd(vm, self);
   if (fd < 0) return false;
   int flags = luna_fd_get_status(fd);
@@ -86230,23 +86566,32 @@ static bool file_channel_write(struct dvm *vm, dvm_ref self,
     dvm__throw(vm, "java/lang/IllegalArgumentException", "invalid buffer");
     return false;
   }
-  if (!remaining) RETI(0);
-  size_t count = (size_t)remaining;
-  if (count > sizeof io_stage) count = sizeof io_stage;
-  memcpy(io_stage, data + pos, count);
-  unsigned gil = dvm_gil_unlock_all(vm);
-  ssize_t n;
-  do n = luna_fd_write(fd, io_stage, count);
-  while (n < 0 && errno == EINTR);
-  int saved_errno = errno;
-  dvm_gil_relock(vm, gil);
-  if (n < 0) {
-    dvm__throw(vm, "java/io/IOException", "write: %s", strerror(saved_errno));
-    return false;
+  /* A file takes the whole buffer in one call, and callers rely on it. The
+   * bytes are copied out piece by piece because the lock is not held while
+   * writing and the array may move or change meanwhile. */
+  int32_t written = 0;
+  while (written < remaining) {
+    size_t count = (size_t)(remaining - written);
+    if (count > sizeof io_stage) count = sizeof io_stage;
+    memcpy(io_stage, data + pos + written, count);
+    unsigned gil = dvm_gil_unlock_all(vm);
+    ssize_t n;
+    do n = positional ? luna_file_pwrite(fd, io_stage, count, at + written) : luna_fd_write(fd, io_stage, count);
+    while (n < 0 && errno == EINTR);
+    int saved_errno = errno;
+    dvm_gil_relock(vm, gil);
+    if (n < 0 && !written) {
+      dvm__throw(vm, "java/io/IOException", "write: %s", strerror(saved_errno));
+      return false;
+    }
+    if (n <= 0) break;
+    written += (int32_t)n;
+    dvm__note_io_progress(vm, (size_t)n);
+    int32_t now = 0, left = 0;
+    if (written < remaining && (!chan_buffer_window(vm, ARG(0).l, &data, &now, &left) || now != pos || left != remaining)) break;
   }
-  stream_set_field(vm, ARG(0).l, "pos", pos + (int32_t)n);
-  dvm__note_io_progress(vm, (size_t)n);
-  RETI((int32_t)n);
+  stream_set_field(vm, ARG(0).l, "pos", pos + written);
+  RETI(written);
 }
 
 /* Positional reads preserve the source offset, including when the target is
@@ -86783,6 +87128,7 @@ static const struct rt_method rt_file_channel[] = {
   M("read", "(Ljava/nio/ByteBuffer;)I", file_channel_read),
   M("read", "(Ljava/nio/ByteBuffer;J)I", file_channel_read),
   M("write", "(Ljava/nio/ByteBuffer;)I", file_channel_write),
+  M("write", "(Ljava/nio/ByteBuffer;J)I", file_channel_write),
   M("transferTo", "(JJLjava/nio/channels/WritableByteChannel;)J", file_channel_transfer_to),
   M("transferFrom", "(Ljava/nio/channels/ReadableByteChannel;JJ)J", file_channel_transfer_from),
   M("truncate", "(J)Ljava/nio/channels/FileChannel;", file_channel_truncate),
@@ -89019,43 +89365,28 @@ static bool audiotrack_release(struct dvm *vm, dvm_ref self,
 bool dvm_host_can_defer_sleep(void);
 void dvm_host_defer_sleep(uint64_t ns);
 
-static bool audiotrack_write(struct dvm *vm, dvm_ref self,
-                             const union dvm_value *args, int nargs,
-                             union dvm_value *out)
+/* Borrow the input only until conversion. A blocking write can release the
+ * VM lock, so the queue must own its samples before that point. */
+static int audiotrack_write_samples(struct dvm *vm, dvm_ref self, const uint8_t *src,
+                                    int count, unsigned unit, bool nonblocking)
 {
-  if (rt_get_int(vm,self,"mState")!=AT_STATE_INITIALIZED)
-    RETI(AT_ERROR_INVALID_OPERATION);
-  const char *sig=builtin_sig();
-  int unit=sig && sig[1]=='[' && sig[2]=='S' ? 2 :
-           sig && sig[1]=='[' && sig[2]=='F' ? 4 : 1;
-  dvm_ref arr=ARG(0).l;
-  int offset=ARG(1).i, count=ARG(2).i;
-  if (!arr || offset<0 || count<0 || (nargs>3 && (ARG(3).i<0 || ARG(3).i>1)))
-    RETI(AT_ERROR_BAD_VALUE);
-  uint32_t len=dvm_array_length(vm,arr);
-  if ((uint32_t)offset>len || (uint32_t)count>len-(uint32_t)offset)
-    RETI(AT_ERROR_BAD_VALUE);
   int encoding=rt_get_int(vm,self,"mAudioFormat");
   unsigned channels=(unsigned)audiotrack_channel_count(rt_get_int(vm,self,"mChannelConfig"));
   unsigned bps=(unsigned)audiotrack_bytes_per_sample(encoding);
   unsigned frame_bytes=channels*bps;
   uint64_t bytes=(uint64_t)(unsigned)count*(unsigned)unit;
   unsigned frames=frame_bytes ? (unsigned)(bytes/frame_bytes) : 0;
-  if (!frames) RETI(0);
-  if (bytes>INT_MAX) RETI(AT_ERROR_BAD_VALUE);
-  const uint8_t *src=dvm_array_data(vm,arr);
-  if (!src) RETI(AT_ERROR_BAD_VALUE);
-  src+=(size_t)(unsigned)offset*(unsigned)unit;
+  if (!frames) return 0;
+  if (bytes>INT_MAX) return AT_ERROR_BAD_VALUE;
   struct luna_audio_track *track=audiotrack_data(vm,self);
-  bool nonblocking=nargs>3 && ARG(3).i==1;
   if (nonblocking) {
     unsigned space=luna_at_space(track);
     if (frames>space) frames=space;
-    if (!frames) RETI(0);
+    if (!frames) return 0;
   }
   size_t samples=(size_t)frames*channels;
   int16_t *pcm=malloc(samples*sizeof *pcm);
-  if (!pcm) RETI(AT_ERROR);
+  if (!pcm) return AT_ERROR;
   if (encoding==AT_ENCODING_PCM_8BIT) {
     for (size_t i=0; i<samples; ++i) pcm[i]=(int16_t)(((int)src[i]-128)*256);
   } else if (encoding==AT_ENCODING_PCM_FLOAT) {
@@ -89092,7 +89423,30 @@ static bool audiotrack_write(struct dvm *vm, dvm_ref self,
     if (rt_get_int(vm,self,"mState")!=AT_STATE_INITIALIZED) break;
   }
   free(pcm);
-  RETI((int)((uint64_t)written*frame_bytes/(unsigned)unit));
+  return ((int)((uint64_t)written*frame_bytes/(unsigned)unit));
+}
+
+static bool audiotrack_write(struct dvm *vm, dvm_ref self,
+                             const union dvm_value *args, int nargs,
+                             union dvm_value *out)
+{
+  if (rt_get_int(vm,self,"mState")!=AT_STATE_INITIALIZED)
+    RETI(AT_ERROR_INVALID_OPERATION);
+  const char *sig=builtin_sig();
+  int unit=sig && sig[1]=='[' && sig[2]=='S' ? 2 :
+           sig && sig[1]=='[' && sig[2]=='F' ? 4 : 1;
+  dvm_ref arr=ARG(0).l;
+  int offset=ARG(1).i, count=ARG(2).i;
+  if (!arr || offset<0 || count<0 || (nargs>3 && (ARG(3).i<0 || ARG(3).i>1)))
+    RETI(AT_ERROR_BAD_VALUE);
+  uint32_t len=dvm_array_length(vm,arr);
+  if ((uint32_t)offset>len || (uint32_t)count>len-(uint32_t)offset)
+    RETI(AT_ERROR_BAD_VALUE);
+  if (!count) RETI(0);
+  const uint8_t *src=dvm_array_data(vm,arr);
+  if (!src) RETI(AT_ERROR_BAD_VALUE);
+  src+=(size_t)(unsigned)offset*(unsigned)unit;
+  RETI(audiotrack_write_samples(vm,self,src,count,unit,nargs>3 && ARG(3).i==1));
 }
 
 /* Source frames consumed by the output mixer, rather than bytes accepted
@@ -91632,12 +91986,9 @@ static bool ss_bind(struct dvm *vm, dvm_ref self,
   RETV();
 }
 
-static bool ss_accept(struct dvm *vm, dvm_ref self,
-                      const union dvm_value *args, int nargs,
-                      union dvm_value *out)
+static bool ss_accept_as(struct dvm *vm, dvm_ref self, const char *desc,
+                         union dvm_value *out)
 {
-  (void)args;
-  (void)nargs;
   struct rt_sock *s = sock_of(vm, self);
   if (!s || s->closed) {
     sock_throw_closed(vm);
@@ -91690,7 +92041,7 @@ static bool ss_accept(struct dvm *vm, dvm_ref self,
     dvm__throw(vm, "java/net/SocketException", "%s", strerror(err));
     return false;
   }
-  dvm_ref c = new_socket(vm, "Ljava/net/Socket;");
+  dvm_ref c = new_socket(vm, desc);
   struct rt_sock *cs = c ? sock_of(vm, c) : NULL;
   if (!cs) {
     luna_fd_close(fd);
@@ -91712,6 +92063,15 @@ static bool ss_accept(struct dvm *vm, dvm_ref self,
   s = sock_of(vm, self);
   cs->local_port = s->local_port;
   RETL(c);
+}
+
+static bool ss_accept(struct dvm *vm, dvm_ref self,
+                      const union dvm_value *args, int nargs,
+                      union dvm_value *out)
+{
+  (void)args;
+  (void)nargs;
+  return ss_accept_as(vm, self, "Ljava/net/Socket;", out);
 }
 
 /* SO_REUSEADDR is applied when the socket is created (on by default); the
@@ -91812,6 +92172,118 @@ static const struct rt_method rt_server_socket[] = {
   M("getReceiveBufferSize", "()I", sock_getBufferSize),
   M_END,
 };
+
+#ifndef _WIN32
+/* --- LocalServerSocket --------------------------------------------------- */
+/* A listener on an abstract name and the connections it accepts. Beyond the
+ * address they are sockets like any other, so they share java.net's state and
+ * streams. Unreal Engine 5 hands its early config rules to the native side this
+ * way ("ue.earlyconfigrules"). */
+static bool local_server_init(struct dvm *vm, dvm_ref self,
+                              const union dvm_value *args, int nargs,
+                              union dvm_value *out)
+{
+  (void)nargs;
+  (void)out;
+  const char *name = ARG(0).l ? dvm_string_utf8(vm, ARG(0).l) : NULL;
+  if (!name) {
+    dvm__throw(vm, "java/lang/NullPointerException", "name");
+    return false;
+  }
+  struct rt_sock *s = sock_of(vm, self);
+  if (!s) {
+    dvm__throw(vm, "java/lang/OutOfMemoryError", "LocalServerSocket");
+    return false;
+  }
+  const int fd = arm_exec_local_listen(name);
+  if (fd < 0 || luna_socket_nonblock(fd, 1) < 0) {
+    const int e = errno;
+    if (fd >= 0) luna_fd_close(fd);
+    dvm__throw(vm, "java/io/IOException", "%s", strerror(e));
+    return false;
+  }
+  s->fd = fd;
+  s->connected = true;   /* "bound", for a server socket */
+  RETV();
+}
+static bool local_server_accept(struct dvm *vm, dvm_ref self,
+                                const union dvm_value *args, int nargs,
+                                union dvm_value *out)
+{
+  (void)args;
+  (void)nargs;
+  return ss_accept_as(vm, self, "Landroid/net/LocalSocket;", out);
+}
+/* An abstract name is reachable only from this application's own processes (see
+ * map_unix_socket_path), so the peer is the application. */
+static bool local_peer_credentials(struct dvm *vm, dvm_ref self,
+                                   const union dvm_value *args, int nargs,
+                                   union dvm_value *out)
+{
+  (void)args;
+  (void)nargs;
+  struct rt_sock *s = sock_of(vm, self);
+  if (!s || s->closed || !s->connected) {
+    dvm__throw(vm, "java/io/IOException", "socket not created");
+    return false;
+  }
+  struct dvm_class *c = dvm__class_by_desc(vm, "Landroid/net/Credentials;");
+  dvm_ref credentials = c ? dvm_new_object(vm, c) : 0;
+  if (!credentials) return false;
+  dvm_set_field(vm, credentials, "pid", "I", (union dvm_value) { .i = arm_exec_guest_pid() });
+  dvm_set_field(vm, credentials, "uid", "I", (union dvm_value) { .i = arm_exec_guest_uid() });
+  dvm_set_field(vm, credentials, "gid", "I", (union dvm_value) { .i = arm_exec_guest_uid() });
+  RETL(credentials);
+}
+static bool credentials_init(struct dvm *vm, dvm_ref self,
+                             const union dvm_value *args, int nargs,
+                             union dvm_value *out)
+{
+  (void)nargs;
+  (void)out;
+  dvm_set_field(vm, self, "pid", "I", ARG(0));
+  dvm_set_field(vm, self, "uid", "I", ARG(1));
+  dvm_set_field(vm, self, "gid", "I", ARG(2));
+  RETV();
+}
+static bool credentials_get(struct dvm *vm, dvm_ref self,
+                            const union dvm_value *args, int nargs,
+                            union dvm_value *out)
+{
+  (void)args;
+  (void)nargs;
+  const char *name = builtin_name();
+  union dvm_value v = { 0 };
+  dvm_get_field(vm, self, dvm_streq(name, "getPid") ? "pid" : dvm_streq(name, "getUid") ? "uid" : "gid",
+                "I", &v);
+  RETI(v.i);
+}
+static const struct rt_method rt_local_server[] = {
+  M("<init>", "(Ljava/lang/String;)V", local_server_init),
+  M("accept", "()Landroid/net/LocalSocket;", local_server_accept),
+  M("close", "()V", sock_close),
+  M_END,
+};
+static const struct rt_method rt_local_socket[] = {
+  M("getInputStream", "()Ljava/io/InputStream;", sock_getInputStream),
+  M("getOutputStream", "()Ljava/io/OutputStream;", sock_getOutputStream),
+  M("getPeerCredentials", "()Landroid/net/Credentials;", local_peer_credentials),
+  M("setSoTimeout", "(I)V", sock_setSoTimeout),
+  M("getSoTimeout", "()I", sock_getSoTimeout),
+  M("close", "()V", sock_close),
+  M_END,
+};
+static const struct rt_method rt_credentials[] = {
+  M("<init>", "(III)V", credentials_init),
+  M("getPid", "()I", credentials_get),
+  M("getUid", "()I", credentials_get),
+  M("getGid", "()I", credentials_get),
+  M_END,
+};
+static const struct rt_field rt_credentials_fields[] = {
+  { "pid", "I" }, { "uid", "I" }, { "gid", "I" }, F_END
+};
+#endif
 
 /* --- SSLSocket ----------------------------------------------------------- */
 
@@ -102422,6 +102894,7 @@ static const struct rt_extra rt_extras[] = {
   { "Landroid/widget/ImageView;", rt_gap_image_view },
   { "Ljava/time/LocalDateTime;", rt_gap_ldt },
   { "Ljava/nio/file/Files;", rt_gap_files },
+  { "Ljava/nio/channels/FileChannel;", rt_gap_file_channel },
   { "Ljava/nio/file/spi/FileSystemProvider;", rt_gap_fs_provider },
   { "Landroid/content/res/Resources;", rt_gap_resources2 },
   { "Landroid/content/res/Resources;", rt_gap_resources3 },
@@ -102946,6 +103419,12 @@ static const struct rt_class rt_classes[] = {
   { "Landroid/renderscript/RenderScript;", "Ljava/lang/Object;", rt_renderscript, NULL, NULL },
   { "Ljavax/net/ssl/SSLServerSocketFactory;", "Ljava/lang/Object;", rt_gap_ssl_server_static, NULL, NULL },
   { "Ljava/util/concurrent/DelayQueue;", "Ljava/lang/Object;", rt_delay_queue, rt_delay_queue_fields, rt_iface_delay_queue },
+  { "Ljava/nio/file/StandardOpenOption;", "Ljava/lang/Enum;", rt_enum_open_option, NULL, rt_iface_open_option, rt_open_option_sfields },
+  { "Ljava/nio/file/FileVisitResult;", "Ljava/lang/Enum;", rt_enum_visit_result, NULL, NULL, rt_visit_result_sfields },
+  { .desc = "Ljava/nio/file/FileVisitor;", .super = "Ljava/lang/Object;", .methods = rt_file_visitor, .is_interface = true },
+  { "Ljava/nio/file/SimpleFileVisitor;", "Ljava/lang/Object;", rt_simple_visitor, NULL, rt_iface_file_visitor },
+  { "Ljava/nio/file/NotDirectoryException;", "Ljava/nio/file/FileSystemException;", rt_nio_exception, NULL, NULL },
+  { "Ljava/nio/file/DirectoryNotEmptyException;", "Ljava/nio/file/FileSystemException;", rt_nio_exception, NULL, NULL },
   { "Llunaria/DirectoryStream;", "Ljava/lang/Object;", rt_directory_stream, rt_dir_stream_fields, rt_iface_dir_stream },
   { "Landroid/util/StatsEvent$Builder;", "Ljava/lang/Object;", rt_stats_builder, rt_stats_builder_fields, NULL },
   { "Landroid/util/StatsEvent;", "Ljava/lang/Object;", rt_stats_event, rt_stats_event_fields, NULL },
@@ -103552,10 +104031,10 @@ static const struct rt_class rt_classes[] = {
     rt_rwlock, rt_rwlock_fields, NULL
   },
   { "Ljava/util/concurrent/locks/ReentrantReadWriteLock$ReadLock;",
-    "Ljava/util/concurrent/locks/Lock;", NULL, rt_lock_view_fields, NULL
+    "Ljava/util/concurrent/locks/Lock;", rt_rw_read, rt_lock_view_fields, NULL
   },
   { "Ljava/util/concurrent/locks/ReentrantReadWriteLock$WriteLock;",
-    "Ljava/util/concurrent/locks/Lock;", NULL, rt_lock_view_fields, NULL
+    "Ljava/util/concurrent/locks/Lock;", rt_rw_write, rt_lock_view_fields, NULL
   },
   { "Ljava/util/concurrent/locks/Condition;", "Ljava/lang/Object;",
     rt_condition, rt_condition_fields, NULL
@@ -105099,7 +105578,7 @@ static const struct rt_class rt_classes[] = {
   { "Landroid/content/pm/PackageManager;", "Ljava/lang/Object;",
     rt_package_manager, NULL, NULL
   },
-  { "Landroid/content/pm/PermissionInfo;", "Ljava/lang/Object;", rt_empty_ctor, rt_permission_info_fields, NULL },
+  { "Landroid/content/pm/PermissionInfo;", "Ljava/lang/Object;", rt_permission_info, rt_permission_info_fields, NULL },
   { "Landroid/content/pm/PackageInfo;", "Ljava/lang/Object;", rt_package_info,
     rt_package_info_fields, NULL
   },
@@ -105702,6 +106181,10 @@ static const struct rt_class rt_classes[] = {
   { "Landroid/net/LocalSocketAddress;", "Ljava/lang/Object;", rt_local_address, rt_local_addr_fields, NULL },
   { "Landroid/net/LocalSocketImpl$SocketOutputStream;", "Ljava/io/OutputStream;", rt_local_out, rt_local_out_fields, NULL },
   { "Landroid/net/VpnService$Builder;", "Ljava/lang/Object;", rt_vpn_builder, NULL, NULL },
+#else
+  { "Landroid/net/LocalServerSocket;", "Ljava/lang/Object;", rt_local_server, NULL, rt_iface_closeable },
+  { "Landroid/net/LocalSocket;", "Ljava/lang/Object;", rt_local_socket, NULL, rt_iface_closeable },
+  { "Landroid/net/Credentials;", "Ljava/lang/Object;", rt_credentials, rt_credentials_fields, NULL },
 #endif
   { "Landroid/os/IBinder;", "Ljava/lang/Object;", NULL, NULL, NULL },
   { .desc="Landroid/content/ServiceConnection;", .super="Ljava/lang/Object;",
@@ -106334,6 +106817,18 @@ struct dvm_class *dvm_runtime_define(struct dvm *vm, const char *desc)
     }
   }
   free(merged);       /* every entry was copied into c->methods above */
+  /* What an application sees when it lists the members of these two: Unreal
+   * Engine 5 builds its screen description from every public field of
+   * DisplayMetrics and every public getter of Display, and stops at a null.
+   * The three getters below are not part of the public API. */
+  if (!strcmp(desc, "Landroid/util/DisplayMetrics;") || !strcmp(desc, "Landroid/view/Display;")) {
+    const bool metrics = !strcmp(desc, "Landroid/util/DisplayMetrics;");
+    for (int i = 0; metrics && i < c->nifields; ++i) c->ifields[i].access |= DEX_ACC_PUBLIC;
+    for (int i = 0; c->methods && i < c->nmethods; ++i)
+      if (strcmp(c->methods[i].name, "getOwnerPackageName") &&
+          strcmp(c->methods[i].name, "getOwnerUid") && strcmp(c->methods[i].name, "getType"))
+        c->methods[i].access |= DEX_ACC_PUBLIC;
+  }
 
   /* Static int constants, for the classes that expose their field numbers or
    * enum-like values to bytecode through sget. */

@@ -308,7 +308,7 @@ Lunaria is research software. Expect missing APIs, title-specific failures and b
 - **CPU:** [dynarmic](https://github.com/merryhime/dynarmic) translates ARM code. ARM64 threads run on two host threads by default (`LUNARIA_A64_ENGINES`), with Linux-style fair scheduling.
 - **Graphics:** OpenGL ES and Vulkan calls go to the host driver. On iOS, OpenGL ES 1 and Metal are translated to the host's OpenGL ES.
 - **Java:** `classes*.dex` runs in the interpreter in `src/dvm/`; Android views and text are drawn by the host.
-- **Video:** H.264 uses OpenH264. An optional FFmpeg-based decoder adds HEVC, VP9, MPEG-4 and full H.264 on Linux.
+- **Video:** Linux builds include cats-codec for HEVC when FFmpeg is unavailable. H.264 uses OpenH264. An optional FFmpeg-based decoder adds VP9, MPEG-4 and full H.264 support.
 - **WebView:** pages render in an installed Chrome or Chromium, or in the bundled [luna-browser](luna-browser/).
 
 ## Build from source
@@ -388,6 +388,7 @@ LUNARIA_TRACE_EXC=1 LUNARIA_DUMP_LAST_SVC=1 lunaria game.apk 2>&1 | tee lunaria.
 | `LUNARIA_ARCH` | auto | `armeabi-v7a` or `arm64-v8a` |
 | `LUNARIA_WIDTH` / `LUNARIA_HEIGHT` | per device profile | Window size in pixels |
 | `LUNARIA_SCALE` | off | Scale the device's own screen size (`0.5` is half) |
+| `LUNARIA_REFRESH_HZ` | `60` | Display refresh rate the app is told (30 to 240) |
 | `LUNARIA_DEVICE` | `desktop` (Pixel 6) | Device profile |
 | `LUNARIA_DATA_ROOT` | startup directory | App data location |
 | `LUNARIA_CACHE_DIR` | `cache/packages/` | Unpacked package cache |

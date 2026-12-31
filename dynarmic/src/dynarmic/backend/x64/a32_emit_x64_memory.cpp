@@ -125,6 +125,7 @@ void A32EmitX64::GenFastmemFallbacks() {
                     code.ZeroExtendFrom(bitsize, code.ABI_PARAM4);
                     callback.EmitCall(code);
                     ABI_PopCallerSaveRegistersAndAdjustStackExcept(code, HostLoc::RAX);
+                    code.cmp(al, 1);  // ZF: stored, as after cmpxchg
                     code.ret();
                     if (PerfMapEnabled())
                         PerfMapRegister(exclusive_write_fallbacks[ordered][FastmemFallbackSizeIndex(bitsize)][vaddr_idx][value_idx], code.getCurr(), fmt::format("a32_exclusive_write_fallback_{}", bitsize));
@@ -238,7 +239,7 @@ void A32EmitX64::EmitA32ExclusiveWriteMemory64(A32EmitContext& ctx, IR::Inst* in
     }
 }
 
-void A32EmitX64::EmitCheckMemoryAbort(A32EmitContext& ctx, IR::Inst* inst, Xbyak::Label* end) {
+void A32EmitX64::EmitCheckMemoryAbort(A32EmitContext& ctx, IR::Inst* inst, CodePtr end) {
     if (!conf.check_halt_on_memory_access) {
         return;
     }
@@ -249,7 +250,7 @@ void A32EmitX64::EmitCheckMemoryAbort(A32EmitContext& ctx, IR::Inst* inst, Xbyak
 
     code.test(dword[r15 + offsetof(A32JitState, halt_reason)], static_cast<u32>(HaltReason::MemoryAbort));
     if (end) {
-        code.jz(*end, code.T_NEAR);
+        code.jz(end);
     } else {
         code.jz(skip, code.T_NEAR);
     }

@@ -2457,6 +2457,8 @@ static bool overlay_apply_updates(int w, int h, int screen)
      * one on screen — with its ids, its click wiring and its animations
      * still live. */
     luna_reset_document();
+    /* What the guest shows is the guest's; luna-ui's file dialog opts back in. */
+    luna_dom_set_root_attr("translate", "no");
     /* Styles are resolved while the HTML is parsed, so the sheet has to
      * be in place first. */
     luna_reset_css();

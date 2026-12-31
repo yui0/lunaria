@@ -828,7 +828,58 @@ static const struct rt_method rt_stream[] = {
   M_END,
 };
 
+static bool int_stream_range(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
+{
+  (void)self; (void)nargs;
+  const int64_t last=(int64_t)ARG(1).i+(builtin_is("rangeClosed") ? 1 : 0);
+  const int64_t count=last>ARG(0).i ? last-ARG(0).i : 0;
+  dvm_ref array=count<=INT32_MAX ? dvm_new_array(vm,'I',NULL,(uint32_t)count) : 0;
+  if (!array) {
+    if (!dvm_exception(vm)) dvm__throw(vm,"java/lang/OutOfMemoryError","int range");
+    return false;
+  }
+  for (int64_t i=0;i<count;++i) ((int32_t *)dvm_array_data(vm,array))[i]=(int32_t)(ARG(0).i+i);
+  dvm_pin(vm,array);
+  dvm_ref stream=dvm_new_object(vm,dvm_find_class(vm,"java/util/stream/IntStream"));
+  dvm_unpin(vm,array);
+  if (!stream) return false;
+  (void)(dvm_set_field)(vm,stream,"array","Ljava/lang/Object;",(union dvm_value){.l=array});
+  rt_set_int(vm,stream,"end",(int32_t)count);
+  RETL(stream);
+}
+/* mapToObj / forEach: one call of the function per value. */
+static bool int_stream_each(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
+{
+  (void)nargs;
+  if (!ARG(0).l) {
+    dvm__throw(vm,"java/lang/NullPointerException","function");
+    return false;
+  }
+  if (!primitive_stream_consume(vm,self)) return false;
+  const bool map=builtin_is("mapToObj");
+  const dvm_ref list=map ? coll_new_list(vm,ST_LIST_DESC) : 0;
+  if (map && !list) return false;
+  if (list) dvm_pin(vm,list);
+  struct primitive_stream_slice slice=primitive_stream_slice(vm,self);
+  bool good=true;
+  for (uint32_t i=slice.start;good && i<slice.end;++i) {
+    union dvm_value value={0},result={0};
+    if (slice.array) value.i=((const int32_t *)slice.array->data)[i];
+    else good=am_vcall(vm,slice.items->items[i],"intValue","()I",NULL,0,&value);
+    good=good && am_vcall(vm,ARG(0).l,map ? "apply" : "accept",map ? "(I)Ljava/lang/Object;" : "(I)V",&value,1,&result);
+    if (good && map) good=st_add(vm,list,result.l);
+  }
+  const dvm_ref stream=good && map ? st_new(vm,"Ljava/util/stream/Stream;",list) : 0;
+  if (list) dvm_unpin(vm,list);
+  if (!good) return false;
+  RETL(stream);
+}
+
 static const struct rt_method rt_int_stream[] = {
+  SM("range","(II)Ljava/util/stream/IntStream;",int_stream_range),
+  SM("rangeClosed","(II)Ljava/util/stream/IntStream;",int_stream_range),
+  M("mapToObj","(Ljava/util/function/IntFunction;)Ljava/util/stream/Stream;",int_stream_each),
+  M("forEach","(Ljava/util/function/IntConsumer;)V",int_stream_each),
   M("iterator","()Ljava/util/PrimitiveIterator$OfInt;",primitive_stream_iterator),
   M("iterator","()Ljava/util/Iterator;",primitive_stream_iterator),
   M("sum","()I",primitive_stream_terminal),

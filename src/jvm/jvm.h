@@ -169,6 +169,17 @@ struct lunaria_screen {
 };
 const struct lunaria_screen *lunaria_screen(void);
 
+/* The display's refresh rate, LUNARIA_REFRESH_HZ.  A frame pacer (Swappy) reads
+ * it through Display, Display.Mode and AChoreographer and compares them, so all
+ * of them take it from here.  It shows a frame on a refresh only: at 60 Hz one
+ * that took 34 ms lasts for three of them, 50 ms, at 120 Hz for five, 42 ms. */
+static inline int lunaria_refresh_hz(void)
+{
+  const char *e = getenv("LUNARIA_REFRESH_HZ");
+  const int hz = e ? atoi(e) : 0;
+  return hz >= 30 && hz <= 240 ? hz : 60;
+}
+
 /* The active profile, after LUNARIA_DEVICE and the per-field overrides. */
 const struct lunaria_device *lunaria_device(void);
 /* Every built-in profile, for `--devices`-style listing.  NULL-terminated. */

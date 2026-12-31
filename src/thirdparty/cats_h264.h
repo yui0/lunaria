@@ -35,6 +35,7 @@
  * v1722 adds native transform-bypass lossless multi-reference I/P encoding.
  * v1721 adds adaptive signed weighted P prediction and per-AU RD selection.
  * v1720 adds explicit weighted P prediction to the full-depth multiple-ref I/P encoder.
+ * cats_h264e_* is the fast encoder for long videos.
  * This remains a constrained AVC subset, not a general AVC codec.
  *
  * Basic usage:
@@ -52,6 +53,9 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __SSE2__
+#include <emmintrin.h>
+#endif
 /* v1723: immutable per-stream options. All-zero preserves legacy syntax.
  * CICP values are H.273 identifiers, not a pixel conversion. */
 typedef struct {
@@ -9955,29 +9959,7 @@ static inline void cats__rgba_to_i420(const uint8_t *rgba, uint32_t w, uint32_t 
     }
   }
 }
-/* planar Y,U,V (8-bit, chroma subsampled by hs x vs) -> RGBA8, BT.601 limited range */
-static inline void cats__planar_to_rgba(const uint8_t *yuv, uint32_t w, uint32_t h, unsigned hs, unsigned vs, uint8_t *rgba)
-{
-  uint32_t x, y, cw = (w + hs - 1) / hs, ch = (h + vs - 1) / vs;
-  const uint8_t *py = yuv, *pu = yuv + (size_t)w * h, *pv = pu + (size_t)cw * ch;
-  for (y = 0; y < h; y++) {
-    for (x = 0; x < w; x++) {
-      size_t c = (size_t)(y / vs) * cw + x / hs;
-      int Y = py[(size_t)y * w + x] - 16, U = pu[c] - 128, V = pv[c] - 128, r, g, b;
-      uint8_t *o = rgba + ((size_t)y * w + x) * 4;
-      if (Y < 0) {
-        Y = 0;
-      }
-      r = (298 * Y + 409 * V + 128) >> 8;
-      g = (298 * Y - 100 * U - 208 * V + 128) >> 8;
-      b = (298 * Y + 516 * U + 128) >> 8;
-      o[0] = (uint8_t)(r < 0 ? 0 : r > 255 ? 255 : r);
-      o[1] = (uint8_t)(g < 0 ? 0 : g > 255 ? 255 : g);
-      o[2] = (uint8_t)(b < 0 ? 0 : b > 255 ? 255 : b);
-      o[3] = 255;
-    }
-  }
-}
+#include "cats_yuv.h" /* cats__planar_to_rgba */
 #endif
 #ifndef CATS_H264_API_V1
 #define CATS_H264_API_V1
@@ -10495,9 +10477,857 @@ static inline int cats_h264_video_decode(const uint8_t *src, size_t n, cats_vide
   return CATS_OK;
 }
 
+/* ---- Fast encoder for long videos: Constrained Baseline, constant quantizer, 16x16 blocks with quarter-sample motion,
+ * deblocking filter. One call encodes one closed group of pictures and shares nothing with the others, so groups can be
+ * encoded by several threads and written one after the other. (The cats_h264_encode_* functions above guarantee a maximum
+ * error per sample instead, and are far slower.)
+ *	uint8_t avcc[64];
+ *	size_t n = cats_h264e_avcc(width, height, fps_num, fps_den, avcc);
+ *	cats_h264e_group(i420, width, height, frames, qp, group & 1, &out, &out_n, sizes);
+ *	// out: one NAL unit per frame with a 4-byte length in front (sizes[f] bytes in all), as in MP4
+ *	cats_h264e_annexb(avcc, n, out, out_n, &es, &es_n);   // the same group as Annex B, with its parameter sets
+ */
+#define CATS_H264E_PAD 32        /* luma border around the reference */
+
+typedef struct { int x, y; } cats_h264e__mv;
+typedef struct {
+  unsigned w, h, mw, mh;
+  int qp, qpc, lambda;
+  int stride, cstride;
+  uint8_t *mem;
+  uint8_t *ref[4], *refc[2];     /* reference: full, horizontal, vertical and centre half samples; chroma */
+  uint8_t *rec[3];               /* picture being decoded alongside */
+  uint8_t *cur[3];
+  cats_h264__mv1373 *mv;         /* one per 4x4 block, for the predictor of cats_h264.h */
+  cats_h264e__mv *old;           /* motion of the previous picture, per macroblock */
+  uint8_t *nz, *intra;
+  int16_t *tmp;
+  cats_h264__bits b;
+} cats_h264e;
+
+static const uint16_t cats_h264e__mf[6][3] = {{13107,5243,8066},{11916,4660,7490},{10082,4194,6554},{9362,3647,5825},{8192,3355,5243},{7282,2893,4559}};
+static const uint8_t cats_h264e__v[6][3] = {{10,16,13},{11,18,14},{13,20,16},{14,23,18},{16,25,20},{18,29,23}};
+
+static inline int cats_h264e__clip(int v) { return v < 0 ? 0 : v > 255 ? 255 : v; }
+static inline int cats_h264e__class(int i) { return (i & 1) && (i & 4) ? 1 : (i & 1) || (i & 4) ? 2 : 0; }
+
+/* ---- transform and quantizer (raster order) ---- */
+static inline void cats_h264e__fdct(const uint8_t *s, int ss, const uint8_t *p, int ps, int c[16])
+{
+  int t[16];
+  for (int y = 0; y < 4; y++, s += ss, p += ps) {
+    int a = s[0] - p[0], b = s[1] - p[1], d = s[2] - p[2], e = s[3] - p[3];
+    int q = a + e, r = b + d, u = b - d, v = a - e;
+    t[y * 4] = q + r; t[y * 4 + 1] = 2 * v + u; t[y * 4 + 2] = q - r; t[y * 4 + 3] = v - 2 * u;
+  }
+  for (int x = 0; x < 4; x++) {
+    int q = t[x] + t[12 + x], r = t[4 + x] + t[8 + x], u = t[4 + x] - t[8 + x], v = t[x] - t[12 + x];
+    c[x] = q + r; c[4 + x] = 2 * v + u; c[8 + x] = q - r; c[12 + x] = v - 2 * u;
+  }
+}
+static inline void cats_h264e__idct_add(const int c[16], const uint8_t *p, int ps, uint8_t *d, int ds)
+{
+  int t[16];
+  for (int y = 0; y < 4; y++) {
+    const int *i = c + y * 4;
+    int a = i[0] + i[2], b = i[0] - i[2], e = (i[1] >> 1) - i[3], f = i[1] + (i[3] >> 1);
+    t[y * 4] = a + f; t[y * 4 + 1] = b + e; t[y * 4 + 2] = b - e; t[y * 4 + 3] = a - f;
+  }
+  for (int x = 0; x < 4; x++) {
+    int a = t[x] + t[8 + x], b = t[x] - t[8 + x], e = (t[4 + x] >> 1) - t[12 + x], f = t[4 + x] + (t[12 + x] >> 1);
+    d[x] = (uint8_t)cats_h264e__clip(p[x] + ((a + f + 32) >> 6));
+    d[ds + x] = (uint8_t)cats_h264e__clip(p[ps + x] + ((b + e + 32) >> 6));
+    d[2 * ds + x] = (uint8_t)cats_h264e__clip(p[2 * ps + x] + ((b - e + 32) >> 6));
+    d[3 * ds + x] = (uint8_t)cats_h264e__clip(p[3 * ps + x] + ((a - f + 32) >> 6));
+  }
+}
+/* Quantizes c[first..15] into level, returns whether anything is left and leaves the rescaled values in c. */
+static inline int cats_h264e__quant(int c[16], int level[16], int qp, int first, int intra)
+{
+  const uint16_t *mf = cats_h264e__mf[qp % 6];
+  const uint8_t *v = cats_h264e__v[qp % 6];
+  int sh = 15 + qp / 6, f = (1 << sh) / (intra ? 3 : 6), any = 0;
+#ifdef __SSE2__
+  const __m128i zero = _mm_setzero_si128(), round = _mm_set1_epi32(f), shift = _mm_cvtsi32_si128(sh), most = _mm_set1_epi16(2000);
+  const __m128i up = _mm_cvtsi32_si128(qp / 6);
+  const int c0 = c[0], l0 = level[0];
+  __m128i seen = zero;
+  for (int i = 0; i < 16; i += 8) {                     /* rows 0 and 1, then 2 and 3: the same factors */
+    const __m128i m = _mm_setr_epi16((short)mf[0], (short)mf[2], (short)mf[0], (short)mf[2], (short)mf[2], (short)mf[1], (short)mf[2], (short)mf[1]);
+    const __m128i w = _mm_setr_epi16(v[0], v[2], v[0], v[2], v[2], v[1], v[2], v[1]);
+    __m128i x = _mm_packs_epi32(_mm_loadu_si128((const __m128i *)(const void *)(c + i)), _mm_loadu_si128((const __m128i *)(const void *)(c + i + 4)));
+    __m128i sign = _mm_srai_epi16(x, 15), a = _mm_sub_epi16(_mm_xor_si128(x, sign), sign);
+    __m128i lo = _mm_mullo_epi16(a, m), hi = _mm_mulhi_epu16(a, m);
+    __m128i l = _mm_packs_epi32(_mm_srl_epi32(_mm_add_epi32(_mm_unpacklo_epi16(lo, hi), round), shift),
+                                _mm_srl_epi32(_mm_add_epi32(_mm_unpackhi_epi16(lo, hi), round), shift));
+    l = _mm_min_epi16(l, most);
+    l = _mm_sub_epi16(_mm_xor_si128(l, sign), sign);
+    seen = _mm_or_si128(seen, i || !first ? l : _mm_slli_si128(_mm_srli_si128(l, 2), 2));
+    sign = _mm_srai_epi16(l, 15);
+    _mm_storeu_si128((__m128i *)(void *)(level + i), _mm_unpacklo_epi16(l, sign));
+    _mm_storeu_si128((__m128i *)(void *)(level + i + 4), _mm_unpackhi_epi16(l, sign));
+    lo = _mm_mullo_epi16(l, w); hi = _mm_mulhi_epi16(l, w);
+    _mm_storeu_si128((__m128i *)(void *)(c + i), _mm_sll_epi32(_mm_unpacklo_epi16(lo, hi), up));
+    _mm_storeu_si128((__m128i *)(void *)(c + i + 4), _mm_sll_epi32(_mm_unpackhi_epi16(lo, hi), up));
+  }
+  if (first) { c[0] = c0; level[0] = l0; }
+  any = _mm_movemask_epi8(_mm_cmpeq_epi8(seen, zero)) != 0xffff;
+  return any;
+#endif
+  for (int i = first; i < 16; i++) {
+    int k = cats_h264e__class(i), a = c[i] < 0 ? -c[i] : c[i], l = (a * mf[k] + f) >> sh;
+    if (l > 2000) l = 2000;
+    if (c[i] < 0) l = -l;
+    level[i] = l;
+    any |= l;
+    c[i] = l * v[k] * (1 << (qp / 6));
+  }
+  return any != 0;
+}
+static inline int cats_h264e__qdc(int c, int qp, int intra)      /* DC after the second transform */
+{
+  int sh = 16 + qp / 6, a = c < 0 ? -c : c, l = (int)(((int64_t)a * cats_h264e__mf[qp % 6][0] + (1 << sh) / (intra ? 3 : 6)) >> sh);
+  if (l > 2000) l = 2000;
+  return c < 0 ? -l : l;
+}
+
+/* ---- block comparison ---- */
+static inline int cats_h264e__sad(const uint8_t *a, int as, const uint8_t *b, int bs, const uint8_t *b2)
+{
+#ifdef __SSE2__
+  __m128i s = _mm_setzero_si128();
+  for (int y = 0; y < 16; y++, a += as, b += bs) {
+    __m128i q = _mm_loadu_si128((const __m128i *)(const void *)b);
+    if (b2) { q = _mm_avg_epu8(q, _mm_loadu_si128((const __m128i *)(const void *)b2)); b2 += bs; }
+    s = _mm_add_epi64(s, _mm_sad_epu8(q, _mm_loadu_si128((const __m128i *)(const void *)a)));
+  }
+  return _mm_cvtsi128_si32(s) + _mm_cvtsi128_si32(_mm_srli_si128(s, 8));
+#else
+  int s = 0;
+  for (int y = 0; y < 16; y++, a += as, b += bs) {
+    for (int x = 0; x < 16; x++) {
+      int q = b2 ? (b[x] + b2[x] + 1) >> 1 : b[x], d = a[x] - q;
+      s += d < 0 ? -d : d;
+    }
+    if (b2) b2 += bs;
+  }
+  return s;
+#endif
+}
+
+/* ---- reference: borders and half-sample planes ---- */
+static inline void cats_h264e__pad(uint8_t *p, int stride, int w, int h, int pad)
+{
+  for (int y = 0; y < h; y++) {
+    memset(p + y * stride - pad, p[y * stride], (size_t)pad);
+    memset(p + y * stride + w, p[y * stride + w - 1], (size_t)pad);
+  }
+  for (int y = 1; y <= pad; y++) {
+    memcpy(p - y * stride - pad, p - pad, (size_t)(w + 2 * pad));
+    memcpy(p + (h - 1 + y) * stride - pad, p + (h - 1) * stride - pad, (size_t)(w + 2 * pad));
+  }
+}
+#ifdef __SSE2__
+/* a - 5 b + 20 c + 20 d - 5 e + f of eight samples */
+static inline __m128i cats_h264e__tap(__m128i a, __m128i b, __m128i c, __m128i d, __m128i e, __m128i f)
+{
+  __m128i m = _mm_add_epi16(c, d), o = _mm_add_epi16(b, e);
+  m = _mm_sub_epi16(_mm_slli_epi16(m, 2), o);           /* 4 (c + d) - (b + e) */
+  return _mm_add_epi16(_mm_add_epi16(a, f), _mm_add_epi16(m, _mm_slli_epi16(m, 2)));
+}
+#define CATS_H264E__L8(p) _mm_unpacklo_epi8(_mm_loadl_epi64((const __m128i *)(const void *)(p)), _mm_setzero_si128())
+#define CATS_H264E__L16(p) _mm_loadu_si128((const __m128i *)(const void *)(p))
+#endif
+static inline void cats_h264e__half(cats_h264e *e)
+{
+  const int s = e->stride, m = CATS_H264E_PAD - 4, w = (int)e->mw * 16 + 2 * m, h = (int)e->mh * 16;
+  int16_t *t = e->tmp + 8;
+  for (int y = -m; y < h + m; y++) {
+    const uint8_t *f = e->ref[0] + y * s - m;
+    uint8_t *H = e->ref[1] + y * s - m, *V = e->ref[2] + y * s - m, *C = e->ref[3] + y * s - m;
+    int x0 = 0, x1 = -2, x2 = 0;
+#ifdef __SSE2__
+    const __m128i r16 = _mm_set1_epi16(16), r512 = _mm_set1_epi32(512);
+    for (; x0 + 8 <= w; x0 += 8) {
+      const uint8_t *p = f + x0;
+      __m128i a = cats_h264e__tap(CATS_H264E__L8(p - 2), CATS_H264E__L8(p - 1), CATS_H264E__L8(p), CATS_H264E__L8(p + 1), CATS_H264E__L8(p + 2), CATS_H264E__L8(p + 3));
+      a = _mm_srai_epi16(_mm_add_epi16(a, r16), 5);
+      _mm_storel_epi64((__m128i *)(void *)(H + x0), _mm_packus_epi16(a, a));
+    }
+    for (; x1 + 8 <= w + 3; x1 += 8) {
+      const uint8_t *p = f + x1;
+      _mm_storeu_si128((__m128i *)(void *)(t + x1), cats_h264e__tap(CATS_H264E__L8(p - 2 * s), CATS_H264E__L8(p - s), CATS_H264E__L8(p), CATS_H264E__L8(p + s), CATS_H264E__L8(p + 2 * s), CATS_H264E__L8(p + 3 * s)));
+    }
+#endif
+    for (int x = x0; x < w; x++) H[x] = (uint8_t)cats_h264e__clip((f[x - 2] - 5 * f[x - 1] + 20 * f[x] + 20 * f[x + 1] - 5 * f[x + 2] + f[x + 3] + 16) >> 5);
+    for (int x = x1; x < w + 3; x++) t[x] = (int16_t)(f[x - 2 * s] - 5 * f[x - s] + 20 * f[x] + 20 * f[x + s] - 5 * f[x + 2 * s] + f[x + 3 * s]);
+#ifdef __SSE2__
+    for (; x2 + 8 <= w; x2 += 8) {
+      const int16_t *p = t + x2;
+      __m128i a = _mm_srai_epi16(_mm_add_epi16(CATS_H264E__L16(p), r16), 5);
+      _mm_storel_epi64((__m128i *)(void *)(V + x2), _mm_packus_epi16(a, a));
+      __m128i k1 = _mm_set1_epi32((int)0xfffb0001), k2 = _mm_set1_epi32(0x00140014), k3 = _mm_set1_epi32(0x0001fffb);
+      __m128i q0 = CATS_H264E__L16(p - 2), q1 = CATS_H264E__L16(p - 1), q2 = CATS_H264E__L16(p), q3 = CATS_H264E__L16(p + 1), q4 = CATS_H264E__L16(p + 2), q5 = CATS_H264E__L16(p + 3);
+      __m128i lo = _mm_add_epi32(_mm_add_epi32(_mm_madd_epi16(_mm_unpacklo_epi16(q0, q1), k1), _mm_madd_epi16(_mm_unpacklo_epi16(q2, q3), k2)), _mm_madd_epi16(_mm_unpacklo_epi16(q4, q5), k3));
+      __m128i hi = _mm_add_epi32(_mm_add_epi32(_mm_madd_epi16(_mm_unpackhi_epi16(q0, q1), k1), _mm_madd_epi16(_mm_unpackhi_epi16(q2, q3), k2)), _mm_madd_epi16(_mm_unpackhi_epi16(q4, q5), k3));
+      a = _mm_packs_epi32(_mm_srai_epi32(_mm_add_epi32(lo, r512), 10), _mm_srai_epi32(_mm_add_epi32(hi, r512), 10));
+      _mm_storel_epi64((__m128i *)(void *)(C + x2), _mm_packus_epi16(a, a));
+    }
+#endif
+    for (int x = x2; x < w; x++) V[x] = (uint8_t)cats_h264e__clip((t[x] + 16) >> 5);
+    for (int x = x2; x < w; x++) C[x] = (uint8_t)cats_h264e__clip((t[x - 2] - 5 * t[x - 1] + 20 * t[x] + 20 * t[x + 1] - 5 * t[x + 2] + t[x + 3] + 512) >> 10);
+  }
+}
+/* The one or two half-sample planes whose (average) block is the prediction for a motion vector in quarter samples. */
+static inline const uint8_t *cats_h264e__luma(const cats_h264e *e, int px, int py, int mx, int my, const uint8_t **second)
+{
+  static const uint8_t r0[16] = {0,1,1,1,0,1,1,1,2,3,3,3,0,1,1,1}, r1[16] = {0,0,1,0,2,2,3,2,2,2,3,2,2,2,3,2};
+  int i = (my & 3) * 4 + (mx & 3), o = (py + (my >> 2)) * e->stride + px + (mx >> 2);
+  *second = i & 5 ? e->ref[r1[i]] + o + ((mx & 3) == 3) : NULL;
+  return e->ref[r0[i]] + o + ((my & 3) == 3 ? e->stride : 0);
+}
+static inline void cats_h264e__predict(const cats_h264e *e, unsigned bx, unsigned by, int mx, int my, uint8_t pr[3][256])
+{
+  const uint8_t *b, *a = cats_h264e__luma(e, (int)bx * 16, (int)by * 16, mx, my, &b);
+  for (int y = 0; y < 16; y++, a += e->stride) {
+    if (b) { for (int x = 0; x < 16; x++) pr[0][y * 16 + x] = (uint8_t)((a[x] + b[x] + 1) >> 1); b += e->stride; }
+    else memcpy(pr[0] + y * 16, a, 16);
+  }
+  int dx = mx & 7, dy = my & 7, s = e->cstride;
+  for (int c = 0; c < 2; c++) {
+    const uint8_t *p = e->refc[c] + ((int)by * 8 + (my >> 3)) * s + (int)bx * 8 + (mx >> 3);
+    for (int y = 0; y < 8; y++, p += s)
+      for (int x = 0; x < 8; x++)
+        pr[c + 1][y * 16 + x] = (uint8_t)(((8 - dx) * (8 - dy) * p[x] + dx * (8 - dy) * p[x + 1] + (8 - dx) * dy * p[s + x] + dx * dy * p[s + x + 1] + 32) >> 6);
+  }
+}
+
+/* ---- motion search ---- */
+static inline int cats_h264e__sebits(int v)
+{
+  unsigned u = (unsigned)(v <= 0 ? -2 * v : 2 * v - 1) + 1, n = 0;
+  while (u >>= 1) n++;
+  return (int)(2 * n + 1);
+}
+static inline int cats_h264e__cost(const cats_h264e *e, const uint8_t *s, unsigned bx, unsigned by, int mx, int my, cats_h264__mv1373 p)
+{
+  const uint8_t *b, *a = cats_h264e__luma(e, (int)bx * 16, (int)by * 16, mx, my, &b);
+  return cats_h264e__sad(s, (int)e->mw * 16, a, e->stride, b) + e->lambda * (cats_h264e__sebits(mx - p.x) + cats_h264e__sebits(my - p.y));
+}
+static inline int cats_h264e__search(const cats_h264e *e, unsigned bx, unsigned by, cats_h264__mv1373 p, cats_h264e__mv *best)
+{
+  const uint8_t *s = e->cur[0] + (size_t)by * 16 * e->mw * 16 + bx * 16;
+  const int m = CATS_H264E_PAD - 8;
+  int x0 = -((int)bx * 16 + m), x1 = ((int)(e->mw - 1 - bx)) * 16 + m, y0 = -((int)by * 16 + m), y1 = ((int)(e->mh - 1 - by)) * 16 + m;
+  if (x0 < -500) x0 = -500;
+  if (x1 > 500) x1 = 500;
+  if (y0 < -120) y0 = -120;
+  if (y1 > 120) y1 = 120;
+  size_t k = (size_t)by * e->mw + bx;
+  const cats_h264__mv1373 *row = e->mv + (size_t)by * 4 * e->mw * 4 + bx * 4;
+  int cand[8][2] = {{p.x, p.y}, {0, 0}, {e->old[k].x, e->old[k].y}}, n = 3, bc = INT32_MAX, x = 0, y = 0;
+  if (bx) { cand[n][0] = row[-1].x; cand[n++][1] = row[-1].y; }
+  if (by) { cand[n][0] = row[-(int)(e->mw * 4)].x; cand[n++][1] = row[-(int)(e->mw * 4)].y; }
+  if (by && bx + 1 < e->mw) { cand[n][0] = row[4 - (int)(e->mw * 4)].x; cand[n++][1] = row[4 - (int)(e->mw * 4)].y; }
+  if (bx + 1 < e->mw) { cand[n][0] = e->old[k + 1].x; cand[n++][1] = e->old[k + 1].y; }
+  if (by + 1 < e->mh) { cand[n][0] = e->old[k + e->mw].x; cand[n++][1] = e->old[k + e->mw].y; }
+  for (int i = 0; i < n; i++) {
+    int cx = (cand[i][0] + 2) >> 2, cy = (cand[i][1] + 2) >> 2;
+    cx = cx < x0 ? x0 : cx > x1 ? x1 : cx;
+    cy = cy < y0 ? y0 : cy > y1 ? y1 : cy;
+    if (i && cx == x && cy == y) continue;
+    int c = cats_h264e__cost(e, s, bx, by, cx * 4, cy * 4, p);
+    if (c < bc) { bc = c; x = cx; y = cy; }
+  }
+  /* A poor match also looks further away before the refinement. */
+  if (bc > 256 * 6) {
+    int ox = x, oy = y;
+    for (int r = 4; r <= 24; r += 4)
+      for (int i = 0; i < 16; i++) {
+        static const int8_t ring[16][2] = {{4,0},{4,2},{3,3},{2,4},{0,4},{-2,4},{-3,3},{-4,2},{-4,0},{-4,-2},{-3,-3},{-2,-4},{0,-4},{2,-4},{3,-3},{4,-2}};
+        int cx = ox + ring[i][0] * r / 4, cy = oy + ring[i][1] * r / 4;
+        if (cx < x0 || cx > x1 || cy < y0 || cy > y1) continue;
+        int c = cats_h264e__cost(e, s, bx, by, cx * 4, cy * 4, p);
+        if (c < bc) { bc = c; x = cx; y = cy; }
+      }
+  }
+  static const int8_t d8[8][2] = {{1,0},{-1,0},{0,1},{0,-1},{1,1},{-1,1},{1,-1},{-1,-1}};
+  for (int step = 2; step; step--)
+    for (int it = 0; it < 16; it++) {
+      int bx0 = x, by0 = y;
+      for (int i = 0; i < 4; i++) {
+        int cx = bx0 + d8[i][0] * step, cy = by0 + d8[i][1] * step;
+        if (cx < x0 || cx > x1 || cy < y0 || cy > y1) continue;
+        int c = cats_h264e__cost(e, s, bx, by, cx * 4, cy * 4, p);
+        if (c < bc) { bc = c; x = cx; y = cy; }
+      }
+      if (x == bx0 && y == by0) break;
+    }
+  int qx = x * 4, qy = y * 4;
+  for (int step = 2; step; step--) {
+    int cx0 = qx, cy0 = qy;
+    for (int i = 0; i < 8; i++) {
+      int cx = cx0 + d8[i][0] * step, cy = cy0 + d8[i][1] * step;
+      if (cx < x0 * 4 || cx > x1 * 4 || cy < y0 * 4 || cy > y1 * 4) continue;
+      int c = cats_h264e__cost(e, s, bx, by, cx, cy, p);
+      if (c < bc) { bc = c; qx = cx; qy = cy; }
+    }
+  }
+  best->x = qx;
+  best->y = qy;
+  return bc;
+}
+
+/* ---- intra prediction: 0 vertical, 1 horizontal, 2 DC, 3 plane; n is 16 or 8 ---- */
+static inline int cats_h264e__intra(const uint8_t *r, int s, int n, unsigned bx, unsigned by, int mode, uint8_t *p)
+{
+  if ((mode == 0 && !by) || (mode == 1 && !bx) || (mode == 3 && (!bx || !by))) return 0;
+  if (mode < 2) {
+    for (int y = 0; y < n; y++)
+      for (int x = 0; x < n; x++) p[y * 16 + x] = mode ? r[y * s - 1] : r[x - s];
+  } else if (mode == 3) {
+    int h = 0, v = 0, k = n / 2;
+    for (int i = 1; i <= k; i++) {
+      h += i * (r[k - 1 + i - s] - r[k - 1 - i - s]);
+      v += i * (r[(k - 1 + i) * s - 1] - r[(k - 1 - i) * s - 1]);
+    }
+    int a = 16 * (r[(n - 1) * s - 1] + r[n - 1 - s]);
+    if (n == 16) { h = (5 * h + 32) >> 6; v = (5 * v + 32) >> 6; }
+    else { h = (17 * h + 16) >> 5; v = (17 * v + 16) >> 5; }
+    for (int y = 0; y < n; y++)
+      for (int x = 0; x < n; x++) p[y * 16 + x] = (uint8_t)cats_h264e__clip((a + h * (x - k + 1) + v * (y - k + 1) + 16) >> 5);
+  } else if (n == 16) {
+    int t = 0, l = 0, d;
+    for (int i = 0; i < 16; i++) { if (by) t += r[i - s]; if (bx) l += r[i * s - 1]; }
+    d = bx && by ? (t + l + 16) >> 5 : bx || by ? (t + l + 8) >> 4 : 128;
+    for (int y = 0; y < 16; y++) memset(p + y * 16, d, 16);
+  } else {
+    for (int q = 0; q < 4; q++) {
+      int ox = (q & 1) * 4, oy = (q >> 1) * 4, t = 0, l = 0, d;
+      for (int i = 0; i < 4; i++) { if (by) t += r[ox + i - s]; if (bx) l += r[(oy + i) * s - 1]; }
+      if (bx && by && (q == 0 || q == 3)) d = (t + l + 4) >> 3;
+      else if (by && (q != 2 || !bx)) d = (t + 2) >> 2;
+      else if (bx) d = (l + 2) >> 2;
+      else d = 128;
+      for (int y = 0; y < 4; y++) memset(p + (oy + y) * 16 + ox, d, 4);
+    }
+  }
+  return 1;
+}
+
+/* ---- residual of both chroma blocks; returns the coded block pattern bits (0, 16, 32) ---- */
+static inline unsigned cats_h264e__chroma(cats_h264e *e, unsigned bx, unsigned by, uint8_t pr[3][256], int intra, cats_h264__chroma1376 *out)
+{
+  int c[2][4][16], ac = 0, dc = 0;
+  const int cw = (int)e->mw * 8, q = e->qpc;
+  for (int p = 0; p < 2; p++) {
+    int t[4], l[4];
+    const uint8_t *s = e->cur[p + 1] + (size_t)by * 8 * cw + bx * 8;
+    for (int i = 0; i < 4; i++) {
+      cats_h264e__fdct(s + (i >> 1) * 4 * cw + (i & 1) * 4, cw, pr[p + 1] + (i >> 1) * 64 + (i & 1) * 4, 16, c[p][i]);
+      t[i] = c[p][i][0];
+      out->ac[p][i][0] = 0;
+      ac |= cats_h264e__quant(c[p][i], out->ac[p][i], q, 1, intra);
+    }
+    l[0] = t[0] + t[1] + t[2] + t[3]; l[1] = t[0] - t[1] + t[2] - t[3];
+    l[2] = t[0] + t[1] - t[2] - t[3]; l[3] = t[0] - t[1] - t[2] + t[3];
+    for (int i = 0; i < 4; i++) dc |= out->dc[p][i] = l[i] = cats_h264e__qdc(l[i], q, intra);
+    t[0] = l[0] + l[1] + l[2] + l[3]; t[1] = l[0] - l[1] + l[2] - l[3];
+    t[2] = l[0] + l[1] - l[2] - l[3]; t[3] = l[0] - l[1] - l[2] + l[3];
+    for (int i = 0; i < 4; i++) c[p][i][0] = (t[i] * cats_h264e__v[q % 6][0] * (1 << (q / 6))) >> 1;
+  }
+  for (int p = 0; p < 2; p++)
+    for (int i = 0; i < 4; i++) {
+      if (!ac) memset(c[p][i] + 1, 0, 15 * sizeof(int));
+      cats_h264e__idct_add(c[p][i], pr[p + 1] + (i >> 1) * 64 + (i & 1) * 4, 16,
+                           e->rec[p + 1] + ((int)by * 8 + (i >> 1) * 4) * e->cstride + (int)bx * 8 + (i & 1) * 4, e->cstride);
+    }
+  return ac ? 32u : dc ? 16u : 0u;
+}
+
+/* ---- deblocking of the finished picture ---- */
+static inline void cats_h264e__edge(uint8_t *p, int across, int along, int n, const uint8_t *bs, int qp, int chroma)
+{
+  int al = cats_h264__alpha1383[qp], be = cats_h264__beta1383[qp];
+  if (!al || !be) return;
+  for (int i = 0; i < n; i++, p += along) {
+    int b = bs[i * 4 / n];
+    if (!b) continue;
+    int p0 = p[-across], p1 = p[-2 * across], q0 = p[0], q1 = p[across];
+    if (abs(p0 - q0) >= al || abs(p1 - p0) >= be || abs(q1 - q0) >= be) continue;
+    if (chroma) {
+      if (b == 4) {
+        p[-across] = (uint8_t)((2 * p1 + p0 + q1 + 2) >> 2);
+        p[0] = (uint8_t)((2 * q1 + q0 + p1 + 2) >> 2);
+      } else {
+        int tc = cats_h264__tc01383[b - 1][qp] + 1, d = (((q0 - p0) * 4) + (p1 - q1) + 4) >> 3;
+        d = d < -tc ? -tc : d > tc ? tc : d;
+        p[-across] = (uint8_t)cats_h264e__clip(p0 + d);
+        p[0] = (uint8_t)cats_h264e__clip(q0 - d);
+      }
+      continue;
+    }
+    int p2 = p[-3 * across], q2 = p[2 * across], ap = abs(p2 - p0) < be, aq = abs(q2 - q0) < be;
+    if (b == 4) {
+      int small = abs(p0 - q0) < (al >> 2) + 2;
+      if (ap && small) {
+        p[-across] = (uint8_t)((p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3);
+        p[-2 * across] = (uint8_t)((p2 + p1 + p0 + q0 + 2) >> 2);
+        p[-3 * across] = (uint8_t)((2 * p[-4 * across] + 3 * p2 + p1 + p0 + q0 + 4) >> 3);
+      } else p[-across] = (uint8_t)((2 * p1 + p0 + q1 + 2) >> 2);
+      if (aq && small) {
+        p[0] = (uint8_t)((q2 + 2 * q1 + 2 * q0 + 2 * p0 + p1 + 4) >> 3);
+        p[across] = (uint8_t)((q2 + q1 + q0 + p0 + 2) >> 2);
+        p[2 * across] = (uint8_t)((2 * p[3 * across] + 3 * q2 + q1 + q0 + p0 + 4) >> 3);
+      } else p[0] = (uint8_t)((2 * q1 + q0 + p1 + 2) >> 2);
+    } else {
+      int t0 = cats_h264__tc01383[b - 1][qp], tc = t0 + ap + aq, d = (((q0 - p0) * 4) + (p1 - q1) + 4) >> 3;
+      d = d < -tc ? -tc : d > tc ? tc : d;
+      if (ap) { int k = (p2 + ((p0 + q0 + 1) >> 1) - 2 * p1) >> 1; p[-2 * across] = (uint8_t)(p1 + (k < -t0 ? -t0 : k > t0 ? t0 : k)); }
+      if (aq) { int k = (q2 + ((p0 + q0 + 1) >> 1) - 2 * q1) >> 1; p[across] = (uint8_t)(q1 + (k < -t0 ? -t0 : k > t0 ? t0 : k)); }
+      p[-across] = (uint8_t)cats_h264e__clip(p0 + d);
+      p[0] = (uint8_t)cats_h264e__clip(q0 - d);
+    }
+  }
+}
+static inline void cats_h264e__deblock(cats_h264e *e)
+{
+  const int w4 = (int)e->mw * 4;
+  for (unsigned by = 0; by < e->mh; by++)
+    for (unsigned bx = 0; bx < e->mw; bx++)
+      for (int dir = 0; dir < 2; dir++)            /* 0: vertical edges */
+        for (int ed = 0; ed < 4; ed++) {
+          uint8_t bs[4];
+          if (!ed && !(dir ? by : bx)) continue;
+          size_t mb = (size_t)by * e->mw + bx, nb = ed ? mb : dir ? mb - e->mw : mb - 1;
+          if (e->intra[mb] || e->intra[nb]) memset(bs, ed ? 3 : 4, 4);
+          else
+            for (int i = 0; i < 4; i++) {
+              int at = ((int)by * 4 + (dir ? ed : i)) * w4 + (int)bx * 4 + (dir ? i : ed), to = at - (dir ? w4 : 1);
+              cats_h264__mv1373 a = e->mv[at], b = e->mv[to];
+              bs[i] = e->nz[at] || e->nz[to] ? 2 : !ed && (abs(a.x - b.x) >= 4 || abs(a.y - b.y) >= 4);
+            }
+          if (!(bs[0] | bs[1] | bs[2] | bs[3])) continue;
+          uint8_t *l = e->rec[0] + (int)by * 16 * e->stride + (int)bx * 16;
+          cats_h264e__edge(l + ed * 4 * (dir ? e->stride : 1), dir ? e->stride : 1, dir ? 1 : e->stride, 16, bs, e->qp, 0);
+          if (ed & 1) continue;
+          for (int c = 1; c < 3; c++) {
+            uint8_t *p = e->rec[c] + (int)by * 8 * e->cstride + (int)bx * 8;
+            cats_h264e__edge(p + ed * 2 * (dir ? e->cstride : 1), dir ? e->cstride : 1, dir ? 1 : e->cstride, 8, bs, e->qpc, 1);
+          }
+        }
+}
+
+/* ---- macroblock ---- */
+static inline void cats_h264e__setmv(cats_h264e *e, unsigned bx, unsigned by, int x, int y, int ref)
+{
+  cats_h264__mv1373 v = {0, 0, -1};
+  v.x = x; v.y = y; v.ref = ref;
+  for (unsigned j = 0; j < 4; j++)
+    for (unsigned i = 0; i < 4; i++) e->mv[(size_t)(by * 4 + j) * e->mw * 4 + bx * 4 + i] = v;
+}
+static inline void cats_h264e__clearnz(cats_h264e *e, unsigned bx, unsigned by)
+{
+  for (unsigned j = 0; j < 4; j++) memset(e->nz + (size_t)(by * 4 + j) * e->mw * 4 + bx * 4, 0, 4);
+  cats_h264__cnz1376(e->nz, e->mw, e->mh, bx, by, 0);
+}
+/* Inter residual into the reconstruction; returns the coded block pattern. */
+static inline unsigned cats_h264e__inter(cats_h264e *e, unsigned bx, unsigned by, uint8_t pr[3][256], int lv[256], cats_h264__chroma1376 *ch)
+{
+  const int w = (int)e->mw * 16;
+  unsigned cbp = 0;
+  int c[16][16];
+  for (int i = 0; i < 16; i++) {
+    int x = (int)cats_h264__dc_x1374((unsigned)i) * 4, y = (int)cats_h264__dc_y1374((unsigned)i) * 4;
+    cats_h264e__fdct(e->cur[0] + ((size_t)by * 16 + y) * w + bx * 16 + x, w, pr[0] + y * 16 + x, 16, c[i]);
+    if (cats_h264e__quant(c[i], lv + i * 16, e->qp, 0, 0)) cbp |= 1u << (i / 4);
+  }
+  for (int i = 0; i < 16; i++) {
+    int x = (int)cats_h264__dc_x1374((unsigned)i) * 4, y = (int)cats_h264__dc_y1374((unsigned)i) * 4;
+    uint8_t *d = e->rec[0] + ((int)by * 16 + y) * e->stride + (int)bx * 16 + x;
+    if (cbp & (1u << (i / 4))) cats_h264e__idct_add(c[i], pr[0] + y * 16 + x, 16, d, e->stride);
+    else for (int k = 0; k < 4; k++) memcpy(d + k * e->stride, pr[0] + (y + k) * 16 + x, 4);
+  }
+  return cbp | cats_h264e__chroma(e, bx, by, pr, 0, ch);
+}
+static inline void cats_h264e__intra_mb(cats_h264e *e, unsigned bx, unsigned by, int mode, uint8_t pr[3][256], unsigned base)
+{
+  const int w = (int)e->mw * 16, qp = e->qp;
+  int c[16][16], lv[16][16], d[16], t[16], any = 0, cm = 0, best = INT32_MAX;
+  uint8_t alt[3][256];
+  cats_h264__chroma1376 ch;
+  static const uint8_t order[4] = {2, 1, 0, 3};      /* chroma mode numbers: DC, horizontal, vertical, plane */
+  for (int m = 0; m < 4; m++) {
+    int s = 0;
+    for (int p = 1; p < 3; p++) {
+      if (!cats_h264e__intra(e->rec[p] + (int)by * 8 * e->cstride + (int)bx * 8, e->cstride, 8, bx, by, order[m], alt[p])) { s = -1; break; }
+      const uint8_t *o = e->cur[p] + (size_t)by * 8 * e->mw * 8 + bx * 8;
+      for (int y = 0; y < 8; y++) for (int x = 0; x < 8; x++) s += abs(o[y * (int)e->mw * 8 + x] - alt[p][y * 16 + x]);
+    }
+    if (s >= 0 && s + e->lambda * cats_h264e__sebits(m) < best) {
+      best = s + e->lambda * cats_h264e__sebits(m);
+      cm = m;
+      memcpy(pr[1], alt[1], sizeof alt[1]);
+      memcpy(pr[2], alt[2], sizeof alt[2]);
+    }
+  }
+  for (int i = 0; i < 16; i++) {                      /* raster order of the 4x4 blocks */
+    int x = (i & 3) * 4, y = (i >> 2) * 4;
+    cats_h264e__fdct(e->cur[0] + ((size_t)by * 16 + y) * w + bx * 16 + x, w, pr[0] + y * 16 + x, 16, c[i]);
+    d[i] = c[i][0];
+    lv[i][0] = 0;
+    any |= cats_h264e__quant(c[i], lv[i], qp, 1, 1);
+  }
+#define CATS_H264E__HAD(in, out) \
+  for (int i = 0; i < 4; i++) { const int *q = in + i * 4; int a = q[0] + q[3], b = q[1] + q[2], f = q[1] - q[2], g = q[0] - q[3]; \
+    t[i * 4] = a + b; t[i * 4 + 1] = g + f; t[i * 4 + 2] = a - b; t[i * 4 + 3] = g - f; } \
+  for (int i = 0; i < 4; i++) { int a = t[i] + t[12 + i], b = t[4 + i] + t[8 + i], f = t[4 + i] - t[8 + i], g = t[i] - t[12 + i]; \
+    out[i] = a + b; out[4 + i] = g + f; out[8 + i] = a - b; out[12 + i] = g - f; }
+  CATS_H264E__HAD(d, d)
+  int dl[16];
+  for (int i = 0; i < 16; i++) dl[i] = d[i] = cats_h264e__qdc((d[i] + 1) >> 1, qp, 1);
+  CATS_H264E__HAD(d, d)
+#undef CATS_H264E__HAD
+  for (int i = 0; i < 16; i++) {
+    int x = (i & 3) * 4, y = (i >> 2) * 4, v = d[i] * cats_h264e__v[qp % 6][0] * 16;
+    if (!any) memset(c[i] + 1, 0, 15 * sizeof(int));
+    c[i][0] = qp >= 36 ? v * (1 << (qp / 6 - 6)) : (v + (1 << (5 - qp / 6))) >> (6 - qp / 6);
+    cats_h264e__idct_add(c[i], pr[0] + y * 16 + x, 16, e->rec[0] + ((int)by * 16 + y) * e->stride + (int)bx * 16 + x, e->stride);
+  }
+  unsigned cc = cats_h264e__chroma(e, bx, by, pr, 1, &ch);
+  cats_h264__ue(&e->b, base + 1u + (unsigned)mode + cc / 16u * 4u + (any ? 12u : 0u));
+  cats_h264__ue(&e->b, (unsigned)cm);
+  cats_h264__se1373(&e->b, 0);
+  uint8_t dummy;
+  const unsigned stride = e->mw * 4;
+  cats_h264__write_coeff1376(&e->b, cats_h264__nc1374(e->nz, stride, bx * 4, by * 4), dl, &dummy, 16);
+  for (unsigned i = 0; i < 16; i++) {
+    unsigned x = cats_h264__dc_x1374(i), y = cats_h264__dc_y1374(i);
+    uint8_t *n = e->nz + (size_t)(by * 4 + y) * stride + bx * 4 + x;
+    if (any) cats_h264__write_coeff1376(&e->b, cats_h264__nc1374(e->nz, stride, bx * 4 + x, by * 4 + y), lv[y * 4 + x], n, 15);
+    else *n = 0;
+  }
+  cats_h264__write_chroma1376(&e->b, e->nz, e->mw, e->mh, bx, by, &ch, cc);
+  cats_h264e__setmv(e, bx, by, 0, 0, -1);
+  e->intra[(size_t)by * e->mw + bx] = 1;
+}
+
+static inline void cats_h264e__picture(cats_h264e *e, unsigned num, unsigned idr_id)
+{
+  cats_h264__bits *b = &e->b;
+  unsigned run = 0;
+  cats_h264__ue(b, 0);
+  cats_h264__ue(b, num ? 5 : 7);
+  cats_h264__ue(b, 0);
+  cats_h264__put(b, 8, num);
+  if (!num) { cats_h264__ue(b, idr_id); cats_h264__put(b, 2, 0); }
+  else cats_h264__put(b, 3, 0);              /* default references, no list changes, sliding window */
+  cats_h264__se1373(b, e->qp - 26);
+  cats_h264__ue(b, 0);                        /* deblocking on */
+  cats_h264__se1373(b, 0);
+  cats_h264__se1373(b, 0);
+  cats_h264__mvreset1382(e->mv, (size_t)e->mw * e->mh * 16);
+  for (unsigned by = 0; by < e->mh; by++)
+    for (unsigned bx = 0; bx < e->mw; bx++) {
+      uint8_t pr[3][256], alt[256];
+      const uint8_t *s = e->cur[0] + (size_t)by * 16 * e->mw * 16 + bx * 16;
+      const size_t k = (size_t)by * e->mw + bx;
+      int inter = INT32_MAX, best = INT32_MAX, mode = 2;
+      cats_h264e__mv v = {0, 0};
+      cats_h264__mv1373 p = {0, 0, 0};
+      e->intra[k] = 0;
+      if (num) {
+        int lv[256];
+        cats_h264__chroma1376 ch;
+        cats_h264__mv1373 sk = cats_h264__mvp1382(e->mv, e->mw * 4, bx * 4, by * 4, 4, 4, 1);
+        int far = sk.x < -4 * ((int)bx * 16 + 24) || sk.x > 4 * ((int)(e->mw - 1 - bx) * 16 + 24) ||
+                  sk.y < -4 * ((int)by * 16 + 24) || sk.y > 4 * ((int)(e->mh - 1 - by) * 16 + 24);
+        if (!far) {
+          const uint8_t *second, *first = cats_h264e__luma(e, (int)bx * 16, (int)by * 16, sk.x, sk.y, &second);
+          if (cats_h264e__sad(s, (int)e->mw * 16, first, e->stride, second) < 256 * (1 + e->lambda / 2)) {
+            cats_h264e__predict(e, bx, by, sk.x, sk.y, pr);
+            if (!cats_h264e__inter(e, bx, by, pr, lv, &ch)) {
+              cats_h264e__setmv(e, bx, by, sk.x, sk.y, 0);
+              cats_h264e__clearnz(e, bx, by);
+              e->old[k].x = sk.x; e->old[k].y = sk.y;
+              run++;
+              continue;
+            }
+          }
+        }
+        p = cats_h264__mvp1382(e->mv, e->mw * 4, bx * 4, by * 4, 4, 4, 0);
+        inter = cats_h264e__search(e, bx, by, p, &v);
+      }
+      for (int m = 0; m < 4 && inter > 256; m++) {
+        if (!cats_h264e__intra(e->rec[0] + (int)by * 16 * e->stride + (int)bx * 16, e->stride, 16, bx, by, m, alt)) continue;
+        int c = cats_h264e__sad(s, (int)e->mw * 16, alt, 16, NULL) + e->lambda * (num ? 24 : 2 * m);
+        if (c < best) { best = c; mode = m; if (c < inter) memcpy(pr[0], alt, sizeof alt); }
+      }
+      if (num) cats_h264__ue(b, run);
+      run = 0;
+      if (best < inter) {
+        cats_h264e__intra_mb(e, bx, by, mode, pr, num ? 5 : 0);
+        e->old[k].x = e->old[k].y = 0;
+        continue;
+      }
+      int lv[256];
+      cats_h264__chroma1376 ch;
+      cats_h264e__predict(e, bx, by, v.x, v.y, pr);
+      unsigned cbp = cats_h264e__inter(e, bx, by, pr, lv, &ch);
+      cats_h264__ue(b, 0);
+      cats_h264__se1373(b, v.x - p.x);
+      cats_h264__se1373(b, v.y - p.y);
+      cats_h264__ue(b, cats_h264__cbpenc1376(cbp));
+      if (cbp) cats_h264__se1373(b, 0);
+      cats_h264__write_mb1375(b, e->nz, e->mw * 4, bx, by, lv, cbp & 15u);
+      cats_h264__write_chroma1376(b, e->nz, e->mw, e->mh, bx, by, &ch, cbp & 48u);
+      cats_h264e__setmv(e, bx, by, v.x, v.y, 0);
+      e->old[k] = v;
+    }
+  if (run) cats_h264__ue(b, run);
+  cats_h264__put(b, 1, 1);
+  cats_h264__align(b);
+}
+
+/* ---- parameter sets ---- */
+static inline size_t cats_h264e__escape(const uint8_t *p, size_t n, uint8_t *o)
+{
+  size_t k = 0;
+  unsigned z = 0;
+  for (size_t i = 0; i < n; i++) {
+    if (z >= 2 && p[i] <= 3) { o[k++] = 3; z = 0; }
+    o[k++] = p[i];
+    z = p[i] ? 0 : z + 1;
+  }
+  return k;
+}
+/* Writes the avcC record (at most 64 bytes) and returns its size. */
+static inline size_t cats_h264e_avcc(unsigned w, unsigned h, uint32_t fps_num, uint32_t fps_den, uint8_t out[64])
+{
+  static const struct { uint8_t level; uint32_t rate, size; } lv[] = {{30, 40500, 1620}, {31, 108000, 3600}, {32, 216000, 5120}, {40, 245760, 8192},
+    {42, 522240, 8704}, {50, 589824, 22080}, {51, 983040, 36864}, {52, 2073600, 36864}};
+  uint8_t r[40];
+  cats_h264__bits b = {r, sizeof r, 0, 0};
+  unsigned mw = (w + 15) / 16, mh = (h + 15) / 16, level = 52;
+  if (!fps_num || !fps_den) { fps_num = 25; fps_den = 1; }
+  for (size_t i = 0; i < sizeof lv / sizeof *lv; i++)
+    if (mw * mh <= lv[i].size && (double)mw * mh * fps_num / fps_den <= lv[i].rate) { level = lv[i].level; break; }
+  cats_h264__put(&b, 8, 66); cats_h264__put(&b, 8, 0xc0); cats_h264__put(&b, 8, level);
+  cats_h264__ue(&b, 0);
+  cats_h264__ue(&b, 4);                       /* 8-bit frame_num */
+  cats_h264__ue(&b, 2);                       /* output in decoding order */
+  cats_h264__ue(&b, 1); cats_h264__put(&b, 1, 0);
+  cats_h264__ue(&b, mw - 1); cats_h264__ue(&b, mh - 1);
+  cats_h264__put(&b, 2, 3);                   /* frames only, direct_8x8 */
+  unsigned cr = (mw * 16 - w) / 2, cb = (mh * 16 - h) / 2;
+  cats_h264__put(&b, 1, cr || cb);
+  if (cr || cb) { cats_h264__ue(&b, 0); cats_h264__ue(&b, cr); cats_h264__ue(&b, 0); cats_h264__ue(&b, cb); }
+  cats_h264__put(&b, 1, 1);                   /* VUI: BT.601 matrix, limited range, frame rate, no reordering */
+  cats_h264__put(&b, 2, 0);
+  cats_h264__put(&b, 1, 1); cats_h264__put(&b, 3, 5); cats_h264__put(&b, 2, 1);
+  cats_h264__put(&b, 8, 1); cats_h264__put(&b, 8, 1); cats_h264__put(&b, 8, 6);
+  cats_h264__put(&b, 1, 0);
+  int timed = fps_num <= UINT32_MAX / 2;
+  cats_h264__put(&b, 1, (unsigned)timed);
+  if (timed) { cats_h264__put(&b, 32, fps_den); cats_h264__put(&b, 32, fps_num * 2); cats_h264__put(&b, 1, 1); }
+  cats_h264__put(&b, 3, 0);
+  cats_h264__put(&b, 1, 1); cats_h264__put(&b, 1, 1);
+  cats_h264__ue(&b, 0); cats_h264__ue(&b, 0); cats_h264__ue(&b, 11); cats_h264__ue(&b, 11); cats_h264__ue(&b, 0); cats_h264__ue(&b, 1);
+  cats_h264__put(&b, 1, 1); cats_h264__align(&b);
+  uint8_t *o = out;
+  *o++ = 1; *o++ = 66; *o++ = 0xc0; *o++ = (uint8_t)level; *o++ = 0xff; *o++ = 0xe1;
+  size_t n = 1 + cats_h264e__escape(r, b.pos / 8, o + 3);
+  o[0] = 0; o[1] = (uint8_t)n; o[2] = 0x67; o += 2 + n;
+  b.pos = 0;
+  cats_h264__ue(&b, 0); cats_h264__ue(&b, 0); cats_h264__put(&b, 2, 0);
+  cats_h264__ue(&b, 0); cats_h264__ue(&b, 0); cats_h264__ue(&b, 0);
+  cats_h264__put(&b, 3, 0);
+  cats_h264__se1373(&b, 0); cats_h264__se1373(&b, 0); cats_h264__se1373(&b, 0);
+  cats_h264__put(&b, 3, 4);                   /* deblocking control in the slice header */
+  cats_h264__put(&b, 1, 1); cats_h264__align(&b);
+  *o++ = 1;
+  n = 1 + cats_h264e__escape(r, b.pos / 8, o + 3);
+  o[0] = 0; o[1] = (uint8_t)n; o[2] = 0x68; o += 2 + n;
+  return (size_t)(o - out);
+}
+
+/* ---- one group of pictures (at most 250): an IDR picture and P pictures ---- */
+static inline int cats_h264e_group(const uint8_t *i420, unsigned w, unsigned h, size_t frames, int qp, unsigned idr_id,
+                                   uint8_t **out, size_t *out_n, uint32_t *sizes)
+{
+  cats_h264e e;
+  *out = NULL;
+  *out_n = 0;
+  if (!i420 || !w || !h || (w & 1) || (h & 1) || w > 8192 || h > 8192 || !frames || frames > 250) return CATS_ERR_ARG;
+  memset(&e, 0, sizeof e);
+  e.w = w; e.h = h; e.mw = (w + 15) / 16; e.mh = (h + 15) / 16;
+  e.qp = qp < 10 ? 10 : qp > 51 ? 51 : qp;
+  e.qpc = (int)cats_h264__qpc1377((unsigned)e.qp);
+  static const uint8_t lam[6] = {8, 9, 10, 11, 13, 14};
+  e.lambda = e.qp < 12 ? 1 : (lam[e.qp % 6] << (e.qp / 6 - 2)) >> 3;
+  const int P = CATS_H264E_PAD, W = (int)e.mw * 16, H = (int)e.mh * 16;
+  e.stride = W + 2 * P; e.cstride = W / 2 + P;
+  size_t lp = (size_t)e.stride * (size_t)(H + 2 * P), cp = (size_t)e.cstride * (size_t)(H / 2 + P), mb = (size_t)e.mw * e.mh;
+  size_t src = (size_t)W * H, rb = mb * 1024 + 256;    /* level limits keep a block well below this */
+  uint8_t *m = e.mem = (uint8_t *)malloc(5 * lp + 4 * cp + src * 3 / 2 + mb * 25 + rb);
+  e.mv = (cats_h264__mv1373 *)malloc(mb * 16 * sizeof *e.mv);
+  e.old = (cats_h264e__mv *)calloc(mb, sizeof *e.old);
+  e.tmp = (int16_t *)malloc(((size_t)e.stride + 32) * sizeof *e.tmp);
+  size_t cap = 0, n = 0, fb = (size_t)w * h * 3 / 2;
+  uint8_t *o = NULL;
+  int rc = CATS_ERR_NOMEM;
+  size_t lo = (size_t)P * e.stride + P, co = (size_t)(P / 2) * e.cstride + P / 2;
+  if (!m || !e.mv || !e.old || !e.tmp) goto done;
+  for (int i = 0; i < 4; i++, m += lp) e.ref[i] = m + lo;
+  e.rec[0] = m + lo; m += lp;
+  for (int i = 0; i < 2; i++, m += cp) e.refc[i] = m + co;
+  for (int i = 1; i < 3; i++, m += cp) e.rec[i] = m + co;
+  e.cur[0] = m; e.cur[1] = m + src; e.cur[2] = m + src * 5 / 4; m += src * 3 / 2;
+  e.nz = m; e.intra = m + mb * 24; m += mb * 25;
+  e.b.p = m; e.b.cap = rb;
+  for (size_t f = 0; f < frames; f++) {
+    const uint8_t *s = i420 + f * fb;
+    for (int c = 0; c < 3; c++) {                      /* whole macroblocks: repeat the last column and row */
+      int cw = c ? (int)w / 2 : (int)w, chh = c ? (int)h / 2 : (int)h, dw = c ? W / 2 : W, dh = c ? H / 2 : H;
+      for (int y = 0; y < dh; y++) {
+        uint8_t *d = e.cur[c] + (size_t)y * dw;
+        if (y < chh) { memcpy(d, s, (size_t)cw); memset(d + cw, d[cw - 1], (size_t)(dw - cw)); s += cw; }
+        else memcpy(d, d - dw, (size_t)dw);
+      }
+    }
+    memset(e.nz, 0, mb * 24);
+    e.b.pos = 0; e.b.bad = 0;
+    cats_h264e__picture(&e, (unsigned)f, idr_id);
+    if (e.b.bad) { rc = CATS_ERR_ENCODE; goto done; }
+    size_t len = e.b.pos / 8, need = n + 5 + len + len / 2 + 16;
+    if (need > cap) {
+      uint8_t *t = (uint8_t *)realloc(o, cap = need * 2);
+      if (!t) goto done;
+      o = t;
+    }
+    size_t z = 1 + cats_h264e__escape(e.b.p, len, o + n + 5);
+    o[n] = (uint8_t)(z >> 24); o[n + 1] = (uint8_t)(z >> 16); o[n + 2] = (uint8_t)(z >> 8); o[n + 3] = (uint8_t)z;
+    o[n + 4] = f ? 0x61 : 0x65;
+    n += 4 + z;
+    if (sizes) sizes[f] = (uint32_t)(4 + z);
+    if (f + 1 == frames) break;
+    cats_h264e__deblock(&e);
+    { uint8_t *t = e.ref[0]; e.ref[0] = e.rec[0]; e.rec[0] = t; }
+    for (int c = 0; c < 2; c++) { uint8_t *t = e.refc[c]; e.refc[c] = e.rec[c + 1]; e.rec[c + 1] = t; }
+    cats_h264e__pad(e.ref[0], e.stride, W, H, P);
+    for (int c = 0; c < 2; c++) cats_h264e__pad(e.refc[c], e.cstride, W / 2, H / 2, P / 2);
+    cats_h264e__half(&e);
+  }
+  *out = o;
+  *out_n = n;
+  o = NULL;
+  rc = CATS_OK;
+done:
+  free(o); free(e.mem); free(e.mv); free(e.old); free(e.tmp);
+  return rc;
+}
+/* Annex B copy of one group: parameter sets, then start codes instead of the lengths. */
+static inline int cats_h264e_annexb(const uint8_t *avcc, size_t avcc_n, const uint8_t *p, size_t n, uint8_t **out, size_t *out_n)
+{
+  static const uint8_t start[4] = {0, 0, 0, 1};
+  size_t sps = (size_t)avcc[6] << 8 | avcc[7], pps = avcc_n - 11 - sps, k = 0;
+  uint8_t *o = (uint8_t *)malloc(n + sps + pps + 8);
+  if (!o) return CATS_ERR_NOMEM;
+  memcpy(o, start, 4); memcpy(o + 4, avcc + 8, sps); k = 4 + sps;
+  memcpy(o + k, start, 4); memcpy(o + k + 4, avcc + 11 + sps, pps); k += 4 + pps;
+  memcpy(o + k, p, n);
+  for (size_t i = 0; i + 4 <= n;) {
+    size_t len = (size_t)p[i] << 24 | (size_t)p[i + 1] << 16 | (size_t)p[i + 2] << 8 | p[i + 3];
+    memcpy(o + k + i, start, 4);
+    i += 4 + len;
+  }
+  *out = o;
+  *out_n = k + n;
+  return CATS_OK;
+}
+#define CATS_H264E_QP 23         /* default quantizer */
+
+/* opt->quality: quantizer 10 (best) to 51, 0 = CATS_H264E_QP. */
+static inline int cats_h264__fast_encode(const cats_video *in, const cats_options *opt, uint8_t **out, size_t *out_n, int mp4)
+{
+  if (!in || !in->rgba || !in->frames || !out || !out_n ||
+      !in->width || !in->height || in->width > 8192 || in->height > 8192 ||
+      (in->width & 1) || (in->height & 1) || in->frames > UINT32_MAX / 2) {
+    return CATS_ERR_ARG;
+  }
+  const size_t pixels = (size_t)in->width * in->height, stride = pixels * 3 / 2, gop = 60;
+  uint32_t fps_num = in->fps_num && in->fps_den ? in->fps_num : 25;
+  uint32_t fps_den = in->fps_num && in->fps_den ? in->fps_den : 1;
+  int qp = opt && opt->quality ? opt->quality : CATS_H264E_QP, rc = CATS_ERR_NOMEM;
+  uint8_t avcc[64], *all = NULL;
+  size_t avcc_n = cats_h264e_avcc(in->width, in->height, fps_num, fps_den, avcc), used = 0, cap = 0;
+  uint32_t sizes[60];
+  cats_h264__mp4_buf1474 b = {NULL, 0, 0, 0};
+  cats_h264__mp4_sample1474 *s = mp4 ? (cats_h264__mp4_sample1474 *)calloc(in->frames, sizeof *s) : NULL;
+  uint8_t *yuv = (uint8_t *)malloc(stride * (in->frames < gop ? in->frames : gop));
+  if (!yuv || (mp4 && !s)) goto done;
+  for (size_t at = 0; at < in->frames; at += gop) {
+    size_t n = in->frames - at < gop ? in->frames - at : gop, bytes = 0;
+    uint8_t *part = NULL, *es = NULL;
+    for (size_t i = 0; i < n; i++)
+      cats__rgba_to_i420(in->rgba + (at + i) * pixels * 4, in->width, in->height, yuv + i * stride);
+    rc = cats_h264e_group(yuv, in->width, in->height, n, qp, (unsigned)(at / gop & 1), &part, &bytes, sizes);
+    if (rc) goto done;
+    if (!mp4) {
+      rc = cats_h264e_annexb(avcc, avcc_n, part, bytes, &es, &bytes);
+      free(part);
+      if (rc) goto done;
+      part = es;
+    } else
+      for (size_t i = 0; i < n; i++) {
+        s[at + i].len = sizes[i] - 4;              /* the writer counts an access unit delimiter and the length itself */
+        s[at + i].display = (uint32_t)(at + i);
+        s[at + i].aud = i ? 0x30 : 0x10;
+      }
+    rc = cats_h264__append1373(&all, &used, &cap, part, bytes, 0) ? CATS_ERR_NOMEM : CATS_OK;
+    free(part);
+    if (rc) goto done;
+  }
+  if (!mp4) {
+    *out = all;
+    *out_n = used;
+    all = NULL;
+    goto done;
+  }
+  {
+    size_t sps = (size_t)avcc[6] << 8 | avcc[7], pps = avcc_n - 11 - sps, payload = used + in->frames * 6, at = 0;
+    rc = CATS_ERR_NOMEM;
+    cats_h264__mp4_header1474(&b, s, in->frames, in->width, in->height, (unsigned)gop, fps_num, fps_den, avcc + 8, sps, avcc + 11 + sps, pps, 0, 0);
+    size_t header = b.n;
+    if (b.bad || !(b.p = (uint8_t *)malloc(b.cap = header + 16 + payload))) goto done;
+    b.n = 0;
+    cats_h264__mp4_header1474(&b, s, in->frames, in->width, in->height, (unsigned)gop, fps_num, fps_den, avcc + 8, sps, avcc + 11 + sps, pps, 0, header + 16);
+    cats_h264__mp4_be1474(&b, 1, 4);
+    cats_h264__mp4_put1474(&b, "mdat", 4);
+    cats_h264__mp4_be1474(&b, payload + 16, 8);
+    for (size_t i = 0; i < in->frames; at += 4 + s[i++].len) {
+      cats_h264__mp4_be1474(&b, 2, 4);
+      cats_h264__mp4_be1474(&b, 9, 1);
+      cats_h264__mp4_be1474(&b, s[i].aud, 1);
+      cats_h264__mp4_put1474(&b, all + at, 4 + (size_t)s[i].len);
+    }
+    if (b.bad || b.n != b.cap) { rc = CATS_ERR_ENCODE; goto done; }
+    *out = b.p;
+    *out_n = b.n;
+    b.p = NULL;
+    rc = CATS_OK;
+  }
+done:
+  free(all);
+  free(b.p);
+  free(s);
+  free(yuv);
+  return rc;
+}
+
+/* At most 128 MiB of 4:2:0 pictures: every sample within 4 of the source. Longer videos: the fast encoder. */
 static inline int cats_h264__video_encode(const cats_video *in, const cats_options *opt, uint8_t **out, size_t *out_n, int mp4)
 {
-  (void)opt;
   if (!in || !in->rgba || !in->frames || !out || !out_n ||
       !in->width || !in->height || in->width > 3840 || in->height > 2160 ||
       (in->width & 1) || (in->height & 1)) {
@@ -10507,7 +11337,7 @@ static inline int cats_h264__video_encode(const cats_video *in, const cats_optio
   size_t stride = pixels * 3 / 2;
   const size_t limit = (size_t)1 << 27;
   if (in->frames > limit / stride) {
-    return CATS_ERR_ARG;
+    return cats_h264__fast_encode(in, opt, out, out_n, mp4);
   }
   size_t size = stride * in->frames;
   uint8_t *yuv = (uint8_t *)malloc(size);

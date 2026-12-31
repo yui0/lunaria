@@ -16429,6 +16429,11 @@ static const struct rt_method rt_native_activity[] = {
   M("onCreate", "(Landroid/os/Bundle;)V", na_onCreate),
   M("onStart", "()V", na_onStart),
   M("onResume", "()V", na_onResume),
+  /* Native code receives its window, at the size it keeps, when the Activity
+   * resumes, so an unchanged surface has nothing to add here. Unreal's
+   * GameActivity calls up from its own overrides. */
+  M("surfaceCreated", "(Landroid/view/SurfaceHolder;)V", empty_void),
+  M("surfaceChanged", "(Landroid/view/SurfaceHolder;III)V", empty_void),
   M_END,
 };
 

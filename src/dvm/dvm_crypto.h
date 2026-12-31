@@ -3777,6 +3777,7 @@ static const struct rt_method rt_kgs_builder[] = {
   kgs_set_user_auth),
   /* Settings that do not change what this software keystore generates: the
    * Builder keeps its place in a chained call and says nothing else. */
+  M("setAttestKeyAlias", "(Ljava/lang/String;)Landroid/security/keystore/KeyGenParameterSpec$Builder;", return_self),
   M("setAttestationChallenge", "([B)Landroid/security/keystore/KeyGenParameterSpec$Builder;", return_self),
   M("setIsStrongBoxBacked", "(Z)Landroid/security/keystore/KeyGenParameterSpec$Builder;", return_self),
   M("setCertificateSubject", "(Ljavax/security/auth/x500/X500Principal;)Landroid/security/keystore/KeyGenParameterSpec$Builder;", return_self),

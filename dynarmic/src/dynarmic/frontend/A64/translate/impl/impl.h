@@ -35,6 +35,14 @@ struct TranslatorVisitor final {
         u64 segment_begin = 0;
     } trace;
 
+    /// The code being translated, where instructions are looked at ahead of time.
+    const MemoryReadCodeFuncType* read_code = nullptr;
+    /// Instructions after the current one that its translation includes.
+    size_t fused_instructions = 0;
+    /// Translates the loop that the LDXR/LDAXR being translated begins, if it is
+    /// one of TranslationOptions::fuse_exclusive_loops.
+    bool FuseExclusiveLoop(size_t size, Reg Rn, Reg Rt);
+
     /// Whether the translation may continue at `next_pc` from the branch being
     /// translated: enabled, not single-stepping, within budget, not already
     /// translated into this block.

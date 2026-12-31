@@ -1161,7 +1161,6 @@ inline bool mmap_prot_none_budget_ok(uint32_t len) {
 
 #define HEAP_SIZE  (g_heap_size)
 #define MMAP2_BASE (g_mmap2_base)
-#define MMAP2_END  (g_mmap2_end)
 inline uint64_t mmap2_end_excl(void) {
   return g_mmap2_end ? (uint64_t)g_mmap2_end : 0x100000000ull;
 }
@@ -1583,12 +1582,6 @@ inline uint32_t misc_stdio(void)      {
 inline uint32_t misc_environ(void)    {
   return MISC_DATA + 0x300u;
 }
-inline uint32_t misc_env_array(void)  {
-  return MISC_DATA + 0x320u;
-}
-inline uint32_t misc_env_strings(void) {
-  return MISC_DATA + 0x380u;
-}
 /* getopt(3) process state.  Between daylight and the stack-guard cookie.
  * optarg is a pointer; the ints follow.  Defaults match bionic: optind=1,
  * opterr=1, optopt=0, optarg=NULL. */
@@ -1632,9 +1625,6 @@ inline constexpr uint32_t MISC_PROGNAME_MAX = 0x100u;
  * at something that could never be mapped. */
 inline uint32_t misc_athermal(void)    {
   return MISC_DATA + 0x1E0u;
-}
-inline uint32_t misc_locale_name(bool utf8) {
-  return MISC_DATA + (utf8 ? 0x1F4u : 0x1F0u);
 }
 // glGetString/eglQueryString ring (8 × 8 KiB) — see stash_gl_c_string().
 inline uint32_t GL_STR_RING_BASE = 0x41020000u;

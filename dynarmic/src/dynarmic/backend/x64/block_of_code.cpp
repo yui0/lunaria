@@ -228,6 +228,7 @@ BlockOfCode::BlockOfCode(RunCodeCallbacks cb, JitStateInfo jsi, size_t total_cod
     EnableWriting();
     EnsureMemoryCommitted(PRELUDE_COMMIT_SIZE);
     GenRunCode(rcp);
+    GenVectorFallback();
 }
 
 void BlockOfCode::PreludeComplete() {
@@ -418,6 +419,25 @@ void BlockOfCode::GenRunCode(std::function<void(BlockOfCode&)> rcp) {
     ret();
 
     PerfMapRegister(run_code, getCurr(), "dynarmic_dispatcher");
+}
+
+void BlockOfCode::GenVectorFallback() {
+    align();
+    vector_fallback = getCurr<const void*>();
+
+    push(rbx);
+    lea(rbx, ptr[rsp + 16]);  // the frame, past rbx and the return address
+    sub(rsp, 8);              // what a function finds on entry
+    ABI_PushCallerSaveRegistersAndAdjustStack(*this);
+    lea(ABI_PARAM1, ptr[rbx + sizeof(VectorFallbackFrame)]);
+    mov(ABI_PARAM2.cvt32(), dword[rbx + offsetof(VectorFallbackFrame, fpcr)]);
+    call(qword[rbx + offsetof(VectorFallbackFrame, function)]);
+    ABI_PopCallerSaveRegistersAndAdjustStack(*this);
+    add(rsp, 8);
+    pop(rbx);
+    ret();
+
+    PerfMapRegister(vector_fallback, getCurr(), "dynarmic_vector_fallback");
 }
 
 void BlockOfCode::SwitchMxcsrOnEntry() {

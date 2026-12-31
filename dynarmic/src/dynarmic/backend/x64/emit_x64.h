@@ -82,6 +82,10 @@ struct EmitContext {
     /// addition is its base.
     std::vector<const IR::Inst*> folded_addresses;
     bool IsFoldedAddress(const IR::Inst* inst) const;
+    /// Shifts that the addition using them does as part of its LEA: the value
+    /// defined for the shift is its operand.
+    std::vector<const IR::Inst*> folded_shifts;
+    bool IsFoldedShift(const IR::Inst* inst) const;
     s32 FoldedDisplacement(const IR::Value& address) const;
     std::vector<std::function<void()>> deferred_emits;
 };
@@ -189,26 +193,78 @@ protected:
     BlockTable block_table;
 
     // Fastmem information
-    using DoNotFastmemMarker = std::tuple<IR::LocationDescriptor, unsigned>;
-    /// One per emitted guest memory access; `fault` is the host instruction that
-    /// may fault.  All offsets are from the start of the code buffer, and the
-    /// location is split so that nothing here needs padding.
-    struct FastmemPatchInfo {
-        u32 fault;
-        u32 resume;
-        u32 callback;
-        u32 location_lo, location_hi;
-        u32 inst : 31;
+    /// What a guest memory access does, so that a call can make it instead.
+    struct FastmemAccess {
+        enum Kind : u32 { Read,
+                          Write,
+                          ExclusiveWrite };
+        /// The address is register `vaddr` plus `disp`.
+        s32 disp : 16;
+        u32 kind : 2;
+        u32 ordered : 1;
+        u32 size_index : 3;
+        u32 vaddr : 4;
+        u32 value : 4;
+        /// Not the access's own: see FastmemPatch.
+        u32 emitted : 1;
         u32 recompile : 1;
     };
-    /// In the order the code was placed: ascending `fault`, wrapping around where
-    /// the cache starts over.  There are hundreds of thousands of them and only
-    /// a fault looks one up, so they are a sorted list rather than a table.
-    std::deque<FastmemPatchInfo> fastmem_patch_info;
-    void SortFastmemPatches(CodePtr entrypoint);
-    std::set<DoNotFastmemMarker> do_not_fastmem;
-    /// A fault at `location` calls `callback` and resumes at the current position.
-    void AddFastmemPatch(CodePtr location, void (*callback)(), const DoNotFastmemMarker& marker, bool recompile);
+    static FastmemAccess MakeFastmemAccess(size_t bitsize, FastmemAccess::Kind kind, bool ordered, Xbyak::Reg64 vaddr, s16 disp, int value_idx) {
+        return {disp, kind, ordered, static_cast<u32>(FastmemFallbackSizeIndex(bitsize)), static_cast<u32>(vaddr.getIdx()), static_cast<u32>(value_idx), 0, 0};
+    }
+    /// One per emitted guest memory access.  A host fault at `fault`, counted from
+    /// its FastmemBlock's, calls the fallback for `access` and goes on `length`
+    /// bytes further; with access.emitted that code is in the block, and the rest
+    /// of `access` is its distance from the fault.  With access.recompile, the
+    /// block is also compiled again without fastmem for instruction `inst`.
+    struct FastmemPatch {
+        static constexpr u32 max_inst = (1 << 11) - 1, max_length = (1 << 5) - 1;
+        u16 fault;
+        u16 inst : 11;
+        u16 length : 5;
+        union {
+            FastmemAccess access;
+            struct {
+                s32 distance : 30;
+                u32 flags : 2;
+            } fallback;
+        };
+    };
+    static_assert(sizeof(FastmemPatch) == 8);
+    /// The block that the accesses from `fault` onwards belong to, the first of
+    /// which is number `first_patch`.  The location is split so that nothing here
+    /// needs padding.
+    struct FastmemBlock {
+        u32 fault;
+        u32 first_patch;
+        u32 location_lo, location_hi;
+    };
+    /// Both in the order the code was placed: ascending `fault`, an offset from the
+    /// start of the code buffer, wrapping around where the cache starts over.
+    /// There are hundreds of thousands of them and only a fault looks one up, so
+    /// they are sorted lists rather than tables.
+    std::deque<FastmemPatch> fastmem_patches;
+    std::deque<FastmemBlock> fastmem_blocks;
+    /// The number of fastmem_patches.front().
+    u32 fastmem_first_patch = 0;
+    /// Those of the block being emitted, by offset in the code buffer.
+    std::vector<std::pair<u32, FastmemPatch>> new_fastmem_patches;
+    void AddFastmemPatch(u32 fault, FastmemPatch patch) { new_fastmem_patches.emplace_back(fault, patch); }
+    /// Forgets the oldest, as long as they are within [first, end).
+    void DropFastmemPatches(u32 first, u32 end);
+    /// Accesses that faulted, by block and instruction.
+    std::set<std::pair<IR::LocationDescriptor, unsigned>> do_not_fastmem;
+    /// What fastmem_resume[access.vaddr] is to do for the access that faulted.
+    struct FastmemFault {
+        CodePtr fallback, end;
+        s64 disp;
+    };
+    FastmemFault* fastmem_fault = nullptr;
+    std::array<CodePtr, 16> fastmem_resume{};
+    void GenFastmemResume();
+    /// A function that makes `access`, whose `vaddr` register holds the whole address.
+    virtual void (*FastmemFallback(FastmemAccess access))() = 0;
+    void FinishFastmemPatches(const IR::LocationDescriptor& descriptor);
     FakeCall FastmemCallback(u64 rip);
 
     /// Position in the code buffer, which holds the prelude too.

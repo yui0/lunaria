@@ -146,7 +146,14 @@ const HostLocList any_xmm = {
     HostLoc::XMM15,
 };
 
-Xbyak::Reg64 HostLocToReg64(HostLoc loc);
-Xbyak::Xmm HostLocToXmm(HostLoc loc);
+inline Xbyak::Reg64 HostLocToReg64(HostLoc loc) {
+    ASSERT(HostLocIsGPR(loc));
+    return Xbyak::Reg64(static_cast<int>(loc));
+}
+
+inline Xbyak::Xmm HostLocToXmm(HostLoc loc) {
+    ASSERT(HostLocIsXMM(loc));
+    return Xbyak::Xmm(static_cast<int>(loc) - static_cast<int>(HostLoc::XMM0));
+}
 
 }  // namespace Dynarmic::Backend::X64

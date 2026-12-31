@@ -47,14 +47,17 @@ extern char **environ;
 static int android_system_fonts(const char *root);
 static int android_system_bin(const char *root);
 static int copy_system_image(const char *src, const char *dst);
+/* The reason a launch failed, for the window: started from an icon, stderr is
+ * read by nobody. */
+static _Thread_local char last_error[APK_PATH * 2 + 256];
+static bool launch_in_window;
 static int apk_error(const char *format, ...)
 {
   va_list ap;
   va_start(ap, format);
-  fprintf(stderr, "[apk] ");
-  vfprintf(stderr, format, ap);
-  fputc('\n', stderr);
+  vsnprintf(last_error, sizeof last_error, format, ap);
   va_end(ap);
+  fprintf(stderr, "[apk] %s\n", last_error);
   return -1;
 }
 static _Thread_local char corrupt_member[APK_PATH];
@@ -67,8 +70,11 @@ static int archive_corrupt(const char *detail)
 
 void luna_archive_show_failure(void)
 {
-  if (*corrupt_member) luna_launcher_archive_error(corrupt_member);
+  if (*corrupt_member) luna_launcher_error("Cannot open damaged archive", corrupt_member);
+  else if (launch_in_window)
+    luna_launcher_error("Cannot start the application", *last_error ? last_error : "Start lunaria from a terminal to see the log.");
   corrupt_member[0] = 0;
+  launch_in_window = false;
 }
 static int path_join(char *out, size_t cap, const char *first, const char *second)
 {
@@ -111,8 +117,13 @@ static int mkdirs(const char *path)
       if (error != EEXIST || !directory(p)) {
         luna_file_info info;
         if (error == EEXIST && !luna_file_infoat(LUNA_AT_FDCWD, p, &info, LUNA_AT_NOFOLLOW) &&
-            (info.mode & 0170000) == 0120000)
-          return apk_error("cannot access directory symlink %s: target is unavailable or is not a directory; check the target drive", p);
+            (info.mode & 0170000) == 0120000) {
+          char target[APK_PATH];
+          const long n = (long)luna_file_readlink(p, target, sizeof target - 1);
+          target[n > 0 ? n : 0] = 0;
+          return apk_error("cannot access directory symlink %s%s%s: target is unavailable or is not a directory; check the target drive",
+                           p, n > 0 ? " -> " : "", target);
+        }
         return apk_error("cannot create %s: %s", p, strerror(error));
       }
     }
@@ -4008,9 +4019,11 @@ static int apk_prepare_inner(int *argc, const char ***argv)
       return apk_error("APK options require an APK archive");
     return 0;
   }
+  launch_in_window = ((!list && !prepare && !install) || choose || google_setup) && !service_host;
   char input[APK_PATH], decrypted[APK_PATH] = "", cwd[APK_PATH], exedir[APK_PATH], conf[APK_PATH], root[APK_PATH], cache_root[APK_PATH], cache[APK_PATH], pkgdir[APK_PATH], inst[APK_PATH], base[APK_PATH], ready[APK_PATH];
-  if (!luna_file_realpath(argument, input, sizeof input) || !apk_getcwd(cwd, sizeof cwd) || luna_os_executable_path(exedir, sizeof exedir))
-    return apk_error("cannot resolve APK or executable path");
+  if (!luna_file_realpath(argument, input, sizeof input)) return apk_error("cannot open %s: %s", argument, strerror(errno));
+  if (!apk_getcwd(cwd, sizeof cwd) || luna_os_executable_path(exedir, sizeof exedir))
+    return apk_error("cannot resolve the executable path");
   /* APKPure's XAPK endpoint also serves ordinary APKs. The extension is a
    * download label, not the archive structure: inspect the central directory
    * before both launcher metadata and installation choose a parsing path. */
@@ -4745,7 +4758,11 @@ int luna_apk_prepare(int *argc, const char ***argv)
 {
   int result = apk_prepare_inner(argc, argv);
   if (result == 0 && host_driver_defaults()) result = apk_error("cannot configure host driver");
-  if (result == 0 && luna_launcher_cancelled()) result = apk_error("installation cancelled");
+  if (luna_launcher_cancelled()) {
+    if (result == 0) result = apk_error("installation cancelled");
+    launch_in_window = false; /* whoever closed the window knows why */
+  }
+  if (!launch_in_window) corrupt_member[0] = 0; /* a command-line task reports on stderr only */
   luna_launcher_end(result == 0);
   return result;
 }

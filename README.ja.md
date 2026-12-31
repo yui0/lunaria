@@ -308,7 +308,7 @@ Lunariaは研究段階のソフトウェアです。未対応のAPI、タイト�
 - **CPU：** [dynarmic](https://github.com/merryhime/dynarmic)がARMコードを変換します。ARM64のスレッドは標準で2つのホストスレッド上で動き（`LUNARIA_A64_ENGINES`）、Linuxと同様の公平な方式で切り替わります。
 - **グラフィックス：** OpenGL ESとVulkanの呼び出しをホストのドライバーへ渡します。iOSのOpenGL ES 1とMetalは、ホストのOpenGL ESに変換します。
 - **Java：** `classes*.dex`を`src/dvm/`のインタプリタで実行します。Androidの画面部品と文字はホスト側で描画します。
-- **動画：** H.264の再生にはOpenH264を使います。Linuxでは、FFmpegベースのデコーダーを追加すると、HEVC、VP9、MPEG-4と、H.264の全プロファイルに対応します。
+- **動画：** Linuxでは、FFmpegでHEVCを再生できない場合に、同梱のcats-codecを自動で使います。H.264にはOpenH264を利用できます。FFmpegベースのデコーダーを追加すると、VP9、MPEG-4とH.264の全プロファイルにも対応します。
 - **WebView：** インストール済みのChrome／Chromium、または同梱の[luna-browser](luna-browser/)で表示します。
 
 ## ソースからビルド
@@ -388,6 +388,7 @@ LUNARIA_TRACE_EXC=1 LUNARIA_DUMP_LAST_SVC=1 lunaria game.apk 2>&1 | tee lunaria.
 | `LUNARIA_ARCH` | 自動 | `armeabi-v7a`または`arm64-v8a` |
 | `LUNARIA_WIDTH` / `LUNARIA_HEIGHT` | 端末プロファイルによる | ウィンドウの大きさ（ピクセル） |
 | `LUNARIA_SCALE` | オフ | 端末本来の画面サイズに対する倍率（`0.5`で半分） |
+| `LUNARIA_REFRESH_HZ` | `60` | アプリに伝える画面の更新頻度（30〜240） |
 | `LUNARIA_DEVICE` | `desktop`（Pixel 6） | 端末プロファイル |
 | `LUNARIA_DATA_ROOT` | 起動ディレクトリ | アプリデータの保存先 |
 | `LUNARIA_CACHE_DIR` | `cache/packages/` | 展開したパッケージのキャッシュ |

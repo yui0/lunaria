@@ -62,7 +62,16 @@ public:
 
 protected:
     // Cold exits of the block being emitted, placed after its code.
-    std::vector<std::function<void()>> link_stubs;
+    /// Where a block link was left room, to be filled in with its stub.
+    struct LinkSite {
+        CodePtr jump;
+        IR::LocationDescriptor target;
+    };
+    std::vector<LinkSite> link_sites;
+    static constexpr size_t link_jump_size = 6;                    // jg rel32
+    static constexpr size_t link_site_size = link_jump_size + 5;   // and jmp rel32
+    void EmitLinkStub(const LinkSite& site);
+    void EmitLinkExit(IR::LocationDescriptor target);
 
     /// A guest state write that a side exit's stub makes (A64ExitStore*).
     struct ExitStore {
@@ -143,20 +152,23 @@ protected:
     const void* terminal_handler_pop_rsb_hint;
     const void* terminal_handler_fast_dispatch_hint = nullptr;
     const void* terminal_handler_rsb_unlinked;
+    const void* terminal_handler_link_exit;
     void GenTerminalHandlers();
 
     // Microinstruction emitters
     void EmitPushRSB(EmitContext& ctx, IR::Inst* inst);
-    // A test whose only use is the A64ExitIfBit right after it leaves its result
-    // in the host flags; the others go to the generic emitters.
+    // A test whose only use is the A64ExitIfBit or the terminal right after it
+    // leaves its result in the host flags; the others go to the generic emitters.
     void EmitIsZero32(EmitContext& ctx, IR::Inst* inst);
     void EmitIsZero64(EmitContext& ctx, IR::Inst* inst);
     void EmitTestBit(EmitContext& ctx, IR::Inst* inst);
     bool IsFusedWithExit(EmitContext& ctx, IR::Inst* inst);
     const IR::Inst* fused_exit_bit = nullptr;
-    // The block's last instruction left the check bit in ZF for the terminal.
-    bool check_bit_in_flags = false;
+    // The host condition that the check bit is clear, if the block's last
+    // instruction left it in the flags for the terminal.
+    std::optional<IR::Cond> check_bit_clear;
     void FoldAddresses(A64EmitContext& ctx);
+    void EmitLogicalShiftLeft64(EmitContext& ctx, IR::Inst* inst);
     void EmitAdd64(EmitContext& ctx, IR::Inst* inst);
 #define OPCODE(...)
 #define A32OPC(...)
@@ -170,11 +182,12 @@ protected:
     std::string LocationDescriptorToFriendlyName(const IR::LocationDescriptor&) const override;
 
     // Fastmem information
-    std::optional<DoNotFastmemMarker> ShouldFastmem(A64EmitContext& ctx, IR::Inst* inst) const;
-    void EmitFastmemFallback(Xbyak::Label& abort, void (*wrapped_fn)(), Xbyak::Reg64 vaddr, s32 disp, CodePtr location, const DoNotFastmemMarker& marker);
+    bool ShouldFastmem(A64EmitContext& ctx, IR::Inst* inst) const;
+    void (*FastmemFallback(FastmemAccess access))() override;
+    void FinishFastmemAccess(A64EmitContext& ctx, IR::Inst* inst, CodePtr location, const SharedLabel& abort, FastmemAccess access, bool recompile, bool check_halt);
 
     // Memory access helpers
-    void EmitCheckMemoryAbort(A64EmitContext& ctx, IR::Inst* inst, Xbyak::Label* end = nullptr);
+    void EmitCheckMemoryAbort(A64EmitContext& ctx, IR::Inst* inst, CodePtr end = nullptr);
     template<std::size_t bitsize, auto callback>
     void EmitMemoryRead(A64EmitContext& ctx, IR::Inst* inst);
     template<std::size_t bitsize, auto callback>
@@ -203,6 +216,14 @@ protected:
     void Unpatch(const IR::LocationDescriptor& target_desc) override;
     void EmitJgRel32(CodePtr target);
     void EmitDispatchSite(const void* handler);
+    using AtomicCallback = u64 (*)(A64::UserCallbacks* callbacks, u64 vaddr, u64 operand);
+    template<size_t bitsize>
+    void EmitAtomicRMW(A64EmitContext& ctx, IR::Inst* inst);
+    void EmitAtomicFallback(A64EmitContext& ctx, IR::Inst* inst, std::initializer_list<CodePtr> accesses, AtomicCallback callback, Xbyak::Reg64 vaddr, Xbyak::Reg64 operand, Xbyak::Reg64 result);
+    /// What the block costs, for the exits of its terminal to subtract: at a block
+    /// link that is also the test whether any cycles are left.
+    size_t terminal_cycles = 0;
+    void EmitTerminalCycles();
     void EmitSideExitStub(A64EmitContext& ctx, SharedLabel stub, IR::LocationDescriptor target, u32 cycles, std::function<void()> store_flags = {});
     void EmitPatchJg(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr = nullptr) override;
     void EmitPatchJz(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr = nullptr) override;

@@ -2471,7 +2471,14 @@ static void *service_process_io(void *user)
     if (rc > 0) rc = luna_process_channel_tick(process->channel, service_process_receive, process);
 #endif
     if (rc < 0) {
+      /* The application is gone.  The main thread sees `fatal` at its next turn, but it may be
+       * waiting in Java for something only the application could have answered. */
       atomic_store(&process->fatal, 1);
+      for (int n = 0; n < 20 && !atomic_load(&process->io_stop); ++n) usleep(100000);
+      if (!atomic_load(&process->io_stop)) {
+        fprintf(stderr, "[service-process] the application is gone\n");
+        _exit(EXIT_FAILURE);
+      }
       break;
     }
   }
@@ -3361,7 +3368,7 @@ lunaria_main(int argc, const char *argv[])
   startup_mark("main: before apk_prepare");
   int launch = luna_apk_prepare(&argc, &argv);
   startup_mark("main: after apk_prepare");
-  if (launch < 0 && argc == 2 && argv[1][0] != '-') luna_archive_show_failure();
+  if (launch < 0) luna_archive_show_failure();
   if (launch) return launch < 0 ? EXIT_FAILURE : EXIT_SUCCESS;
 
 #ifdef LUNARIA_IOS

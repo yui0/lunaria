@@ -2180,17 +2180,12 @@ static bool at_write_buffer(struct dvm *vm, dvm_ref self, const union dvm_value 
   int32_t size = args[1].i;
   if (size < 0 || size > remaining) RETI(AT_ERROR_BAD_VALUE);
   if (!size) RETI(0);
-  dvm_ref copy = dvm_new_array(vm, 'B', "B", (uint32_t)size);
-  if (!copy) return false;
-  dvm_pin(vm, copy);
-  memcpy(dvm_array_data(vm, copy), bytes, (size_t)size);
-  union dvm_value w[4] = { { .l = copy }, { .i = 0 }, { .i = size }, { .i = nargs > 2 ? args[2].i : 0 } };
-  union dvm_value written = {0};
-  const bool ok = audiotrack_write(vm, self, w, 4, &written);
-  dvm_unpin(vm, copy);
-  if (!ok) return false;
-  if (written.i > 0) stream_set_field(vm, buffer, "pos", pos + written.i);
-  RETI(written.i);
+  if (rt_get_int(vm,self,"mState") != AT_STATE_INITIALIZED) RETI(AT_ERROR_INVALID_OPERATION);
+  int mode = nargs > 2 ? args[2].i : 0;
+  if (mode < 0 || mode > 1) RETI(AT_ERROR_BAD_VALUE);
+  int written = audiotrack_write_samples(vm,self,(const uint8_t *)bytes,size,1,mode == 1);
+  if (written > 0) stream_set_field(vm, buffer, "pos", pos + written);
+  RETI(written);
 }
 
 static bool at_false(struct dvm *vm, dvm_ref self, const union dvm_value *args,
@@ -3349,6 +3344,10 @@ static const struct rt_method rt_notification_builder[] = {
   M("setShortcutId", "(Ljava/lang/String;)Landroid/app/Notification$Builder;", nb_ignore),
   M("setGroupAlertBehavior", "(I)Landroid/app/Notification$Builder;", nb_ignore),
   M("setLargeIcon", "(Landroid/graphics/Bitmap;)Landroid/app/Notification$Builder;", nb_ignore),
+  M("setLargeIcon", "(Landroid/graphics/drawable/Icon;)Landroid/app/Notification$Builder;", nb_ignore),
+  M("setSettingsText", "(Ljava/lang/CharSequence;)Landroid/app/Notification$Builder;", nb_ignore),
+  M("setAllowSystemGeneratedContextualActions", "(Z)Landroid/app/Notification$Builder;", nb_ignore),
+  M("setBubbleMetadata", "(Landroid/app/Notification$BubbleMetadata;)Landroid/app/Notification$Builder;", nb_ignore),
   M("setColor", "(I)Landroid/app/Notification$Builder;", nb_ignore),
   M("setVisibility", "(I)Landroid/app/Notification$Builder;", nb_ignore),
   M("setSound", "(Landroid/net/Uri;)Landroid/app/Notification$Builder;", nb_ignore),

@@ -30,21 +30,10 @@ class CodeBlock;
 
 namespace Dynarmic::Backend {
 
-#if defined(MCL_ARCHITECTURE_X86_64)
-struct FakeCall {
-    u64 call_rip;
-    u64 ret_rip;
-};
-#elif defined(MCL_ARCHITECTURE_ARM64)
+/// Where the host goes on after a fault: code that makes the access by a call.
 struct FakeCall {
     u64 call_pc;
 };
-#elif defined(MCL_ARCHITECTURE_RISCV)
-struct FakeCall {
-};
-#else
-#    error "Invalid architecture"
-#endif
 
 class ExceptionHandler final {
 public:

@@ -110,11 +110,12 @@ protected:
     std::string LocationDescriptorToFriendlyName(const IR::LocationDescriptor&) const override;
 
     // Fastmem information
-    std::optional<DoNotFastmemMarker> ShouldFastmem(A32EmitContext& ctx, IR::Inst* inst) const;
-    void EmitFastmemFallback(Xbyak::Label& abort, void (*wrapped_fn)(), Xbyak::Reg64 vaddr, s32 disp, CodePtr location, const DoNotFastmemMarker& marker);
+    bool ShouldFastmem(A32EmitContext& ctx, IR::Inst* inst) const;
+    void (*FastmemFallback(FastmemAccess access))() override;
+    void FinishFastmemAccess(A32EmitContext& ctx, IR::Inst* inst, CodePtr location, const SharedLabel& abort, FastmemAccess access, bool recompile, bool check_halt);
 
     // Memory access helpers
-    void EmitCheckMemoryAbort(A32EmitContext& ctx, IR::Inst* inst, Xbyak::Label* end = nullptr);
+    void EmitCheckMemoryAbort(A32EmitContext& ctx, IR::Inst* inst, CodePtr end = nullptr);
     template<std::size_t bitsize, auto callback>
     void EmitMemoryRead(A32EmitContext& ctx, IR::Inst* inst);
     template<std::size_t bitsize, auto callback>

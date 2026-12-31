@@ -38,6 +38,10 @@ struct TranslationOptions {
 
     /// See UserConfig::enable_traces.
     bool enable_traces = false;
+
+    /// Translate an exclusive load/store loop that adds to a word or sets, clears
+    /// or flips bits of it as one atomic operation (AtomicRMW*).
+    bool fuse_exclusive_loops = false;
 };
 
 /**

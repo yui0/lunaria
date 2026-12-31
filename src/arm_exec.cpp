@@ -2495,6 +2495,21 @@ static const std::pair<const char *, uint32_t> kSymbolSvcMap[] = {
   {"AMediaCodec_releaseOutputBuffer", SVC_MC_RELEASE_OUTPUT},
   {"AMediaCodec_releaseOutputBufferAtTime", SVC_MC_RELEASE_OUTPUT_AT},
   {"AMediaCodec_setOutputSurface",          SVC_MEDIA_UNSUPPORTED},
+  {"AMediaCodec_setAsyncNotifyCallback", SVC_MC_SET_ASYNC},
+  {"AMediaCodec_getName", SVC_MC_GET_NAME},
+  {"AMediaCodec_releaseName", SVC_MC_RELEASE_NAME},
+  {"AMediaCodec_getInputFormat", SVC_MC_INPUT_FORMAT},
+  {"AMediaCodec_getBufferFormat", SVC_MC_OUTPUT_FORMAT},
+  {"AMediaCodecActionCode_isRecoverable", SVC_MC_ACTION_RECOVERABLE},
+  {"AMediaCodecActionCode_isTransient", SVC_MC_ACTION_TRANSIENT},
+  /* No surface input, secure buffers or parameters that change while running. */
+  {"AMediaCodec_setParameters",              SVC_MEDIA_UNSUPPORTED},
+  {"AMediaCodec_setInputSurface",            SVC_MEDIA_UNSUPPORTED},
+  {"AMediaCodec_createInputSurface",         SVC_MEDIA_UNSUPPORTED},
+  {"AMediaCodec_createPersistentInputSurface", SVC_MEDIA_UNSUPPORTED},
+  {"AMediaCodec_signalEndOfInputStream",     SVC_MEDIA_UNSUPPORTED},
+  {"AMediaCodec_queueSecureInputBuffer",     SVC_MEDIA_UNSUPPORTED},
+  {"AMediaCodec_releaseCrypto",              SVC_MEDIA_UNSUPPORTED},
   {"AMediaDataSource_new",                  SVC_MEDIA_SOURCE_NEW},
   {"AMediaDataSource_delete",               SVC_MEDIA_SOURCE_DELETE},
   {"AMediaDataSource_setUserdata",          SVC_MEDIA_SOURCE_USER},
@@ -2511,6 +2526,7 @@ static const std::pair<const char *, uint32_t> kSymbolSvcMap[] = {
 
   // C++ runtime
   {"__cxa_thread_atexit_impl",  SVC_CXA_THREAD_ATEXIT},
+  {"__tls_get_addr",            SVC_TLS_GET_ADDR},
   // __aeabi_memmove4/8: word-aligned memmove ABI variants
   {"__aeabi_memmove4",          SVC_MEMMOVE},
   {"__aeabi_memmove8",          SVC_MEMMOVE},
@@ -2860,6 +2876,11 @@ static inline uint32_t image_reader_callback_stub(void) { return pthread_once_st
 static inline uint32_t cxx_guard_acquire_stub(void) { return pthread_once_stub() + 0x400u; }
 static inline uint32_t cxx_guard_release_stub(void) { return pthread_once_stub() + 0x500u; }
 static inline uint32_t cxx_guard_abort_stub(void) { return pthread_once_stub() + 0x600u; }
+/* TLS descriptor resolvers (R_AARCH64_TLSDESC). */
+static inline uint32_t tlsdesc_static_stub(void) { return pthread_once_stub() + 0x710u; }
+static inline uint32_t tlsdesc_undefined_stub(void) { return tlsdesc_static_stub() + 0x08u; }
+static inline uint32_t tlsdesc_dynamic_stub(void) { return tlsdesc_static_stub() + 0x20u; }
+static inline uint32_t media_codec_callback_stub(void) { return pthread_once_stub() + 0x780u; }
 static constexpr uint32_t MJIV_STUB         = 0x41009000u; /* mono_jit_init_version wrapper */
 static constexpr uint32_t MONO_CFG_PARSE_STUB = 0x41009100u; /* mono_config_parse: noop (done in prepare) */
 static constexpr uint32_t MONO_CFG_ASM_STUB   = 0x41009110u; /* mono_config_for_assembly: noop ret0 */
@@ -2935,9 +2956,24 @@ static constexpr uint32_t TLS64_ERRNO_OFF  = 0xBFCu;
  * call a Unity title makes most often after its GL calls is a load off
  * TPIDR_EL0 rather than an exit from the JIT. */
 static constexpr uint32_t TLS64_SELF_OFF   = 0xBE0u;
+/* This thread's dynamic thread vector: the blocks of the ELF TLS modules that
+ * are not part of the static area below, indexed by module id.  Zero until the
+ * thread first touches such a variable. */
+static constexpr uint32_t TLS64_DTV_OFF    = 0xBD8u;
 /* Android reserves TP slots 0 through 7. Keep ELF TLS between those
  * slots and Lunaria's per-thread fast-path state. */
 static constexpr uint32_t TLS64_ELF_START = 8u * sizeof(uint64_t);
+/* An ELF image's thread-local segment.  static_offset is its place relative to
+ * TPIDR_EL0 when it lives in the TLS page; zero means each thread allocates its
+ * copy on first use, which is where Android puts the TLS of a dlopen()ed library
+ * and the only place a segment larger than the page can go. */
+struct A64TlsModule {
+  uint32_t bias;            /* backing offset of the owning image */
+  uint32_t static_offset;
+  uint32_t memsz, align, skew;   /* skew: p_vaddr modulo the alignment */
+  uint8_t *image;           /* initial contents, memsz bytes */
+};
+static constexpr uint32_t A64_TLS_MODULE_MAX = 256u;
 /* Non-zero while this thread has a JNI exception pending.  Native code asks
  * ExceptionCheck()/ExceptionOccurred() after nearly every call it makes into
  * Java (a measured 35% of all SVCs during an Adjust signature burst), and the
@@ -4275,9 +4311,12 @@ struct ArmExecCtx {
    * executing at once would see each other's TLS pointer. The tid -> TLS-page
    * map stays here because it is process state. */
   std::map<uint32_t, uint64_t>         tpidr_by_tid;         /* cooperative thread TLS */
-  uint8_t a64_static_tls[TLS64_SELF_OFF - TLS64_ELF_START] = {};
+  uint8_t a64_static_tls[TLS64_DTV_OFF - TLS64_ELF_START] = {};
   uint32_t a64_static_tls_end = TLS64_ELF_START;
-  std::map<uint32_t, uint32_t> a64_static_tls_offsets;
+  /* Every image with a PT_TLS segment, static or not; a module's id is its
+   * index plus one, as in Android's linker.  Entries are never removed. */
+  struct A64TlsModule a64_tls_modules[A64_TLS_MODULE_MAX] = {};
+  uint32_t a64_tls_module_count = 0;
 };
 
 /* Contiguous guest bytes available for C-string walks (A32/A64). */
@@ -4961,19 +5000,6 @@ static uint64_t arm64_tls_for_tid(ArmExecCtx &ctx, uint32_t tid, bool fatal = tr
   return guest_tls;
 }
 
-/* A finished thread's TLS goes back to the window, as its TCB would on exit. */
-static void arm64_tls_release(ArmExecCtx &ctx, uint32_t tid) {
-  std::lock_guard<std::recursive_mutex> tls_lk(g_a64_tls_mx);
-  uint32_t key = tid ? tid : 1u;
-  auto it = ctx.tpidr_by_tid.find(key);
-  if (it == ctx.tpidr_by_tid.end()) return;
-  uint32_t tls = a64_canon_va(it->second);
-  ctx.tpidr_by_tid.erase(it);
-  if (tls < TLS_WINDOW_BASE || tls >= TLS_WINDOW_END) return;
-  size_t page = (tls - TLS_WINDOW_BASE) / 0x1000u;
-  if (page < g_tls_page_used.size()) g_tls_page_used[page] = false;
-  if (LUNARIA_ENV("LUNARIA_TRACE_THREADS")) fprintf(stderr, "[tls] release tid=%u page=%zu\n", key, page);
-}
 static void arm64_setup_tls(ArmExecCtx &ctx) {
   if (g_tpidr_el0_val) return;
   uint64_t tls = arm64_tls_for_tid(ctx, 0);
@@ -5364,6 +5390,61 @@ static uint32_t arm_memalign(ArmExecCtx &ctx, uint64_t align, uint64_t size) {
   if (!lh_memalign_alignment(a, &a)) return 0;
   GuestHeapLock hold(ctx);
   return lh_memalign(hold.h, a, n);
+}
+/* ELF TLS outside the static area.  The vector is one guest block: the address
+ * of each module's copy, then the allocation that copy sits in (the two differ
+ * by the alignment). Only the owning thread touches it until it has ended. */
+static GuestVA a64_dynamic_tls_block(ArmExecCtx &ctx, GuestVA tls, uint32_t id) {
+  struct A64TlsModule module;
+  {
+    std::lock_guard<std::recursive_mutex> lk(g_a64_tls_mx);
+    if (!id || id > ctx.a64_tls_module_count) return 0;
+    module = ctx.a64_tls_modules[id - 1u];
+  }
+  if (module.static_offset) return tls + module.static_offset;
+  if (!a64_has_private_tls(tls)) return 0;
+  GuestVA dtv = ctx.mem.read64(tls + TLS64_DTV_OFF);
+  if (!dtv) {
+    const uint32_t vector = arm_calloc(ctx, 2u * (A64_TLS_MODULE_MAX + 1u) * 8u);
+    if (!vector) return 0;
+    dtv = a64_guest_va(vector);
+    ctx.mem.write64(tls + TLS64_DTV_OFF, dtv);
+  }
+  const GuestVA slot = dtv + 8u * id;
+  GuestVA block = ctx.mem.read64(slot);
+  if (block) return block;
+  const uint32_t owner = arm_malloc(ctx, (uint64_t)module.memsz + 2u * (uint64_t)module.align);
+  if (!owner) return 0;
+  const uint32_t at = ((owner + module.align - 1u) & ~(module.align - 1u)) + module.skew;
+  memcpy(ctx.mem.ptr(at), module.image, module.memsz);
+  block = a64_guest_va(at);
+  ctx.mem.write64(slot + 8u * (A64_TLS_MODULE_MAX + 1u), owner);
+  ctx.mem.write64(slot, block);
+  return block;
+}
+
+static void a64_dynamic_tls_release(ArmExecCtx &ctx, uint32_t tls) {
+  const GuestVA dtv = ctx.mem.read64(tls + TLS64_DTV_OFF);
+  if (!dtv) return;
+  ctx.mem.write64(tls + TLS64_DTV_OFF, 0);
+  for (uint32_t id = 1; id <= ctx.a64_tls_module_count; ++id)
+    arm_free(ctx, (uint32_t)ctx.mem.read64(dtv + 8u * (A64_TLS_MODULE_MAX + 1u + id)));
+  arm_free(ctx, a64_canon_va(dtv));
+}
+
+/* A finished thread's TLS goes back to the window, as its TCB would on exit. */
+static void arm64_tls_release(ArmExecCtx &ctx, uint32_t tid) {
+  std::lock_guard<std::recursive_mutex> tls_lk(g_a64_tls_mx);
+  uint32_t key = tid ? tid : 1u;
+  auto it = ctx.tpidr_by_tid.find(key);
+  if (it == ctx.tpidr_by_tid.end()) return;
+  uint32_t tls = a64_canon_va(it->second);
+  ctx.tpidr_by_tid.erase(it);
+  if (tls < TLS_WINDOW_BASE || tls >= TLS_WINDOW_END) return;
+  a64_dynamic_tls_release(ctx, tls);
+  size_t page = (tls - TLS_WINDOW_BASE) / 0x1000u;
+  if (page < g_tls_page_used.size()) g_tls_page_used[page] = false;
+  if (LUNARIA_ENV("LUNARIA_TRACE_THREADS")) fprintf(stderr, "[tls] release tid=%u page=%zu\n", key, page);
 }
 static uint32_t arm_malloc_usable_size(ArmExecCtx &ctx, uint32_t va) {
   GuestHeapLock hold(ctx);
@@ -7475,7 +7556,7 @@ static bool guest_platform_library_name(const char *leaf) {
     "libm.so", "libz.so", "libstdc++.so",
     "libEGL.so", "libGLESv1_CM.so", "libGLESv2.so", "libGLESv3.so",
     "libnativewindow.so", "libOpenSLES.so", "libvulkan.so", "liblog.so",
-    "libmediandk.so"
+    "libmediandk.so", "libjnigraphics.so"
   };
   if (!leaf) return false;
   for (const char *n : names) if (!strcmp(leaf, n)) return true;
@@ -16587,11 +16668,13 @@ VM_VAR(287, g_ndk_choreo_q, (), std::vector<NdkChoreoCb>);
  * never run and both threads waited on each other forever. */
 VM_VAR(288, g_choreo_owner_tid, (), std::unordered_map<uint32_t, uint32_t>);
 
-/* One vsync at the 60 Hz this emulator presents at — the rate
- * android/view/Display.getRefreshRate() also reports (LUNA_REFRESH_HZ in
- * jni_stubs.c).  Frame pacers read the period through both paths and compare
- * them, so the two must not disagree. */
-static constexpr uint64_t A_VSYNC_PERIOD_NS = 16'666'666ull;
+/* One refresh of the display, by the same rate Display.getRefreshRate() reports. */
+static uint64_t vsync_period_ns(void)
+{
+  /* On first use: the configuration file is read after static initialization. */
+  static const uint64_t period = 1'000'000'000ull / lunaria_refresh_hz();
+  return period;
+}
 
 /* The display's vsync time base: one CLOCK_MONOTONIC grid for the whole
  * process, not a clock per Looper.
@@ -16624,7 +16707,7 @@ static uint64_t display_vsync_now(void)
   const uint64_t now = host_mono_ns();
   if (!g_vsync_epoch_ns) g_vsync_epoch_ns = now;
   return g_vsync_epoch_ns +
-         ((now - g_vsync_epoch_ns) / A_VSYNC_PERIOD_NS) * A_VSYNC_PERIOD_NS;
+         ((now - g_vsync_epoch_ns) / vsync_period_ns()) * vsync_period_ns();
 }
 
 static uint64_t display_next_vsync(uint64_t t)
@@ -16632,7 +16715,7 @@ static uint64_t display_next_vsync(uint64_t t)
   if (!g_vsync_epoch_ns) g_vsync_epoch_ns = t;
   if (t < g_vsync_epoch_ns) return g_vsync_epoch_ns;
   return g_vsync_epoch_ns +
-         ((t - g_vsync_epoch_ns) / A_VSYNC_PERIOD_NS + 1) * A_VSYNC_PERIOD_NS;
+         ((t - g_vsync_epoch_ns) / vsync_period_ns() + 1) * vsync_period_ns();
 }
 
 /* The architected counter's current value: the wall clock in CNTFRQ ticks.
@@ -16795,7 +16878,7 @@ static void post_refresh_rate_callback(GuestVA fn_va, GuestVA data_va,
   fprintf(stderr, "[achoreo] refresh-rate callback cb=0x%llx registered from "
                   "tid=%u -> deliver on tid=%u (period %llu ns)\n",
           (unsigned long long)fn_va, g_current_tid, c.tid,
-          (unsigned long long)A_VSYNC_PERIOD_NS);
+          (unsigned long long)vsync_period_ns());
   g_ndk_choreo_q.push_back(c);
   ndk_choreo_arm_looper(c.tid, c.due_ns);
 }
@@ -16835,7 +16918,7 @@ static void fire_choreographer_callback(ArmExecCtx &ctx, GuestVA fn_va,
   uint64_t first;
   if (refresh_rate) {
     /* void (*)(int64_t vsyncPeriodNanos, void* data) — always 64-bit. */
-    first = A_VSYNC_PERIOD_NS;
+    first = vsync_period_ns();
     wide64 = true;
   } else {
     /* The caller's ideal delivery time, not raw host_mono_ns(): see
@@ -19084,6 +19167,11 @@ extern "C" void arm_exec_view_size(int *w, int *h) {
 static void present_size(EGLint *w, EGLint *h) {
   int dw, dh;
   view_size_load(dw, dh);
+  /* ANativeWindow_setBuffersGeometry() asks for the same without a SurfaceHolder, and comes later. */
+  if (g_anw_buf_w > 0 && g_anw_buf_h > 0) {
+    dw = g_anw_buf_w;
+    dh = g_anw_buf_h;
+  }
   if (dw > 0 && dh > 0 && dw <= *w && dh <= *h) {
     *w = dw;
     *h = dh;
@@ -21007,10 +21095,30 @@ static uint32_t media_format_key_va(const char *name)
   return cell;
 }
 
+static uint32_t native_media_format_adopt(ArmExecCtx &ctx,AMediaFormat *format)
+{
+  if (!format) return 0;
+  struct NativeMediaFormat *f=(struct NativeMediaFormat *)calloc(1,sizeof *f);
+  uint32_t handle=f ? arm_malloc(ctx,4) : 0;
+  if (!handle) { AMediaFormat_delete(format); free(f); return 0; }
+  f->handle=handle; f->format=format; f->next=g_media_formats; g_media_formats=f;
+  return handle;
+}
+
+/* AMediaCodecOnAsyncNotifyCallback, in member order. */
+enum { CODEC_ON_INPUT, CODEC_ON_OUTPUT, CODEC_ON_FORMAT, CODEC_ON_ERROR, CODEC_CALLBACKS };
 struct NativeCodec {
   uint32_t handle;
   struct lmc_codec *codec;
   struct NativeCodec *next;
+  /* Asynchronous mode (setAsyncNotifyCallback): one guest thread per codec
+   * plays the looper, asks for the next event and calls the application. */
+  bool async;
+  bool running;       /* started, and not flushed or failed since */
+  bool in_callback;   /* the application is inside a callback on the worker */
+  GuestVA callbacks[CODEC_CALLBACKS], userdata;
+  uint32_t worker;    /* guest thread id, 0 = none yet */
+  uint32_t arguments; /* five words, then an AMediaCodecBufferInfo, then text */
 };
 VM_VAR(347, g_native_codecs, (), struct NativeCodec *);
 static struct NativeCodec *native_codec_find(ArmExecCtx &ctx,GuestVA pointer)
@@ -21031,6 +21139,47 @@ static uint32_t native_codec_new(ArmExecCtx &ctx,const char *name,uint32_t opera
   c->handle=handle; c->codec=codec; c->next=g_native_codecs; g_native_codecs=c;
   return handle;
 }
+/* The next event for the application, as the callback and its argument block.
+ * Returns 0 when there is none. Output goes first, so that a client which
+ * queues input from its input callback cannot starve its output. */
+static GuestVA native_codec_event(ArmExecCtx &ctx,struct NativeCodec *c)
+{
+  static const char detail[]="codec error";
+  const uint32_t word=ctx.is_arm64 ? 8u : 4u, info_at=5u*8u, text_at=info_at+24u;
+  if (!c->running || !c->arguments) return 0;
+  uint64_t values[5]={native_pointer(ctx,c->handle),c->userdata,0,0,0};
+  int event=-1,status=0;
+  if (lmc_output_ready(c->codec)) {
+    struct lmc_buffer_info info={0};
+    status=lmc_dequeue_output(c->codec,&info);
+    if (status>=0) {
+      const uint32_t at=c->arguments+info_at;
+      ctx.mem.write32(at,(uint32_t)info.offset); ctx.mem.write32(at+4,(uint32_t)info.size);
+      ctx.mem.write64(at+8,(uint64_t)info.time_us); ctx.mem.write32(at+16,info.flags);
+      event=CODEC_ON_OUTPUT; values[2]=(uint32_t)status; values[3]=native_pointer(ctx,at);
+    } else if (status==-2) {
+      /* The application owns the format, as on Android. */
+      event=CODEC_ON_FORMAT;
+      values[2]=native_pointer(ctx,native_media_format_adopt(ctx,lmc_output_format(c->codec)));
+    }
+  }
+  if (event<0 && (status==0 || status==-1 || status==-3) && lmc_input_ready(c->codec)) {
+    status=lmc_dequeue_input(c->codec);
+    if (status>=0) { event=CODEC_ON_INPUT; values[2]=(uint32_t)status; }
+  }
+  if (event<0) {
+    if (status==0 || status==-1 || status==-3) return 0;
+    c->running=false;
+    memcpy(ctx.mem.ptr(c->arguments+text_at),detail,sizeof detail);
+    event=CODEC_ON_ERROR; values[2]=(uint32_t)status; /* values[3]: ACTION_CODE_FATAL */
+    values[4]=native_pointer(ctx,c->arguments+text_at);
+  }
+  for (unsigned i=0;i<5;++i) {
+    if (ctx.is_arm64) ctx.mem.write64(c->arguments+i*word,values[i]);
+    else ctx.mem.write32(c->arguments+i*word,(uint32_t)values[i]);
+  }
+  return c->callbacks[event];
+}
 struct NativeCodecWait {
   uint32_t tid,handle,svc;
   GuestVA sp;
@@ -21045,16 +21194,12 @@ static int native_codec_ready(void *context)
   struct NativeCodec *c=g_ctx ? native_codec_find(*g_ctx,wait->handle) : nullptr;
   return !c || (wait->output ? lmc_output_ready(c->codec) : lmc_input_ready(c->codec));
 }
-static uint32_t native_media_format_adopt(ArmExecCtx &ctx,AMediaFormat *format)
+/* The worker's wait, by handle: the codec may be deleted meanwhile. */
+static int native_codec_async_ready(void *context)
 {
-  if (!format) return 0;
-  struct NativeMediaFormat *f=(struct NativeMediaFormat *)calloc(1,sizeof *f);
-  uint32_t handle=f ? arm_malloc(ctx,4) : 0;
-  if (!handle) { AMediaFormat_delete(format); free(f); return 0; }
-  f->handle=handle; f->format=format; f->next=g_media_formats; g_media_formats=f;
-  return handle;
+  struct NativeCodec *c=g_ctx ? native_codec_find(*g_ctx,(uint32_t)(uintptr_t)context) : nullptr;
+  return !c || (c->running && (lmc_output_ready(c->codec) || lmc_input_ready(c->codec)));
 }
-
 struct NativeMediaSource {
   uint32_t handle;
   GuestVA user, read, size, close;
@@ -24528,7 +24673,7 @@ static void apk_meta_ensure_loaded() {
         }
       }
       if (luna_streq(ename, "meta-data") && attr_size >= 20) {
-        std::string key, val_str;
+        std::string key;
         ApkMetaEntry ent;
         bool have_key = false, have_val = false;
         size_t base = i + 16 + attr_start;
@@ -27877,6 +28022,16 @@ static int guest_openat_path(int dirfd, const char *path, int flags, mode_t mode
   return fd;
 }
 
+
+/* The host path for fstatat(dirfd, path): a name relative to an open directory
+ * stays relative to it. Mapping it would resolve it against the working
+ * directory, and a file readdir() just reported would not exist. */
+static const char *map_guest_at_path(int dirfd, const char *path, char *buf, size_t capacity) {
+  if (dirfd != LUNA_AT_FDCWD && path && path[0] != '/') return path;
+  path = map_guest_path(path, buf, capacity);
+  const char *synthetic = synthetic_proc_path(path);
+  return synthetic ? synthetic : path;
+}
 
 static int guest_mkdirat_path(int dirfd, const char *path, unsigned mode) {
   if (!path) {
@@ -32541,7 +32696,6 @@ VM_VAR(412, g_sleep_next_due_ns, {UINT64_MAX}, std::atomic<uint64_t>);
 
 static void sched_wait_for_change(uint64_t gen, uint64_t max_wait_ns)
 {
-  if (g_a64_is_worker) return;
   const uint64_t now = host_mono_ns();
   uint64_t wait_ns = max_wait_ns;
   const uint64_t sleep_due = g_sleep_next_due_ns.load(std::memory_order_relaxed);
@@ -38143,8 +38297,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
         break;
       }
       char mapped[PATH_MAX];
-      const char *path = map_guest_path(guest_path, mapped, sizeof mapped);
-      if (const char *subst = synthetic_proc_path(path)) path = subst;
+      const char *path = map_guest_at_path(dfd, guest_path, mapped, sizeof mapped);
       luna_file_info st{};
       int rc = path ? host_file_infoat_unlocked(dfd, path, &st, guest_flags) : -1;
       if (rc == 0 && !write_guest_stat(ctx, out, st)) {
@@ -40516,7 +40669,9 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
                         : nullptr;
       char val[256];
       val[0] = '\0';
-      if (key && luna_streq(key, "ue4.displaymetrics.dpi")) {
+      bool known = true;
+      if (key && (luna_streq(key, "ue4.displaymetrics.dpi") ||
+                  luna_streq(key, "unreal.displaymetrics.dpi"))) {
         // "xdpi,ydpi,densityDpi" — one answer for the whole
         // process, from the emulated display.
         long dpi = lunaria_screen_dpi();
@@ -40538,12 +40693,20 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
           snprintf(val, sizeof val, "%s", e->b ? "true" : "false");
         else
           snprintf(val, sizeof val, "%d", e->i);
-      }
-      fprintf(stderr, "[arm_jni] GetMetaDataString(\"%s\") -> \"%s\"\n",
+      } else known = false;
+      /* The manifest has no such entry.  GameActivity itself makes up the
+       * answer to many keys (display modes, safe zone, proxy, ...; UE5 calls
+       * them "unreal.*") and the engine indexes the split text without looking,
+       * so an empty one is a crash: ask the application's own method. */
+      if (!known && jni_dex_defines(jvm, mid)) {
+        if (key) jvm->native.ReleaseStringUTFChars(env, AS_STR(key_h), key);
+      } else {
+        fprintf(stderr, "[arm_jni] GetMetaDataString(\"%s\") -> \"%s\"\n",
               key ? key : "(null)", val);
-      if (key) jvm->native.ReleaseStringUTFChars(env, AS_STR(key_h), key);
-      RET_OBJ(jvm->native.NewStringUTF(env, val));
-      break;
+        if (key) jvm->native.ReleaseStringUTFChars(env, AS_STR(key_h), key);
+        RET_OBJ(jvm->native.NewStringUTF(env, val));
+        break;
+      }
     }
     if (luna_streq(mname, "getDir") && msig && luna_streq(msig, "(Ljava/lang/String;I)Ljava/io/File;")) {
       int variant = (int)svc_no - 34;
@@ -44426,7 +44589,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
           uint64_t until = wait_deadline_ns;
           if (const uint64_t due = ndk_choreo_next_due_for(g_current_tid))
             if (!until || due < until) until = due;
-          if (!until) until = now_ns + A_VSYNC_PERIOD_NS;
+          if (!until) until = now_ns + vsync_period_ns();
           if (until > now_ns)
             for (auto &t : g_threads)
               if (t.id == g_current_tid) {
@@ -45543,6 +45706,14 @@ aaudio_write_retry:
       EGLSurface hs = egl_resolve_guest_surface((uint32_t)r1);
       if (hs != EGL_NO_SURFACE)
         eglQuerySurface(g_egl_dpy, hs, (EGLint)r2, &val);
+      /* The window surface is as large as its buffers, not as the window. */
+      if (hs != EGL_NO_SURFACE && hs == g_egl_surf && ((EGLint)r2 == EGL_WIDTH || (EGLint)r2 == EGL_HEIGHT)) {
+        EGLint buf_w = 0, buf_h = 0;
+        eglQuerySurface(g_egl_dpy, hs, EGL_WIDTH, &buf_w);
+        eglQuerySurface(g_egl_dpy, hs, EGL_HEIGHT, &buf_h);
+        present_size(&buf_w, &buf_h);
+        val = (EGLint)r2 == EGL_WIDTH ? buf_w : buf_h;
+      }
     }
     {
       static int qs_log = 0;
@@ -50929,8 +51100,7 @@ aaudio_write_retry:
       break;
     }
     char mapped[PATH_MAX];
-    const char *path = map_guest_path(guest_path, mapped, sizeof mapped);
-    if (const char *subst = synthetic_proc_path(path)) path = subst;
+    const char *path = map_guest_at_path(dfd, guest_path, mapped, sizeof mapped);
     luna_file_info st{};
     int rc = path ? host_file_infoat_unlocked(dfd, path, &st, guest_flags) : -1;
     if (rc == 0 && !write_guest_stat(ctx, out, st)) {
@@ -52419,9 +52589,9 @@ sigmask_done:
       }
       if (addr < lo || addr >= hi) continue;
       memset(out, 0, n);
-      const uint32_t bias = ctx.is_arm64 ? a64_canon_va(m.load_bias) : (uint32_t)m.load_bias;
+      const uint32_t bias = (uint32_t)m.load_bias;   /* A64_GUEST_BASE has no low bits */
       const uint32_t address = ctx.is_arm64 ? a64_canon_va(addr) : (uint32_t)addr;
-      const ln64_module *module = ln64_module_by_address(bias);
+      const ln64_module *module = ln64_module_by_address(address);
       uint32_t symbol_name = 0, symbol_value = 0;
       if (module && ln64_module_bias(module) == bias)
         ln64_symbol_at_address(module, address, &symbol_name, &symbol_value);
@@ -53224,13 +53394,89 @@ sigmask_done:
   case SVC_MC_BY_NAME:
     retptr(native_codec_new(ctx,ctx.mem.cstr(r0),svc_no));
     break;
+  case SVC_MC_SET_ASYNC: {
+    /* The callback structure is passed by value: four words, which A64 hands
+     * over as a pointer to a copy and A32 spreads over r1-r3 and the stack. */
+    struct NativeCodec *c=native_codec_find(ctx,argp(0));
+    if (!c) { ret32((uint32_t)-10003); break; }
+    GuestVA callbacks[CODEC_CALLBACKS];
+    for (unsigned i=0;i<CODEC_CALLBACKS;++i)
+      callbacks[i]=ctx.is_arm64 ? ctx.mem.read64(argp_n(1)+i*8u) : argp_n(1+i);
+    const GuestVA userdata=argp_n(ctx.is_arm64 ? 2 : 1+CODEC_CALLBACKS);
+    /* As in the NDK, a null userdata only stores the callbacks. */
+    if (!c->async && userdata) {
+      if (lmc_is_started(c->codec)) { ret32((uint32_t)-38); break; }
+      if (!c->arguments && !(c->arguments=arm_calloc(ctx,128))) { ret32((uint32_t)-10000); break; }
+      c->async=true;
+    }
+    memcpy(c->callbacks,callbacks,sizeof callbacks);
+    c->userdata=userdata;
+    ret32(0); break;
+  }
+  case SVC_MC_ASYNC_WAIT: {
+    struct NativeCodec *c;
+    for (;;) {
+      c=native_codec_find(ctx,argp(0));
+      if (!c || c->worker!=g_current_tid) { ret_pair(0,0); break; }
+      c->in_callback=false;
+      const GuestVA callback=native_codec_event(ctx,c);
+      if (callback) {
+        c->in_callback=true;
+        ret_pair(callback,native_pointer(ctx,c->arguments));
+        break;
+      }
+      if (guest_net::can_park_current()) {
+        guest_net::GuestFdWait wait;
+        wait.ready=native_codec_async_ready; wait.ctx=(void *)(uintptr_t)c->handle; wait.retry=true;
+        wait.deadline_ms=-1;
+        wait.what="MediaCodec callback"; wait.started_ms=wait.last_report_ms=guest_net::now_ms();
+        guest_net::g_fd_waits[g_current_tid]=std::move(wait);
+        if (ArmThread *thread=arm_thread_by_tid(g_current_tid)) thread->waiting_fds=true;
+        fd_deadline_republish(); g_svc_retry=true; g_yield_requested=true;
+        break;
+      }
+      guest_net::wait_slice();
+      usleep(50);
+    }
+    break;
+  }
+  case SVC_MC_GET_NAME: {
+    struct NativeCodec *c=native_codec_find(ctx,argp(0));
+    const GuestVA out=argp(1);
+    if (!c || !out) { ret32((uint32_t)(c ? -10004 : -10003)); break; }
+    const char *name=lmc_name(c->codec);
+    const uint32_t copy=arm_malloc(ctx,strlen(name)+1);
+    if (copy) memcpy(ctx.mem.ptr(copy),name,strlen(name)+1);
+    if (ctx.is_arm64) ctx.mem.write64(out,native_pointer(ctx,copy));
+    else ctx.mem.write32(out,(uint32_t)native_pointer(ctx,copy));
+    ret32(copy ? 0u : (uint32_t)-10000); break;
+  }
+  case SVC_MC_RELEASE_NAME:
+    if (argp(1)) arm_free(ctx,native_handle(ctx,argp(1)));
+    ret32(0); break;
+  case SVC_MC_INPUT_FORMAT: {
+    struct NativeCodec *c=native_codec_find(ctx,argp(0));
+    retptr(native_media_format_adopt(ctx,c ? lmc_input_format(c->codec) : nullptr));
+    break;
+  }
+  case SVC_MC_ACTION_RECOVERABLE: ret32(arg32(0)==2u); break;
+  case SVC_MC_ACTION_TRANSIENT: ret32(arg32(0)==1u); break;
   case SVC_MC_DELETE: {
+native_codec_delete_retry:
     struct NativeCodec **at=&g_native_codecs;
     uint32_t handle=native_handle(ctx,r0);
     while (*at && (*at)->handle!=handle) at=&(*at)->next;
     if (!*at) { ret32((uint32_t)-10003); break; }
-    struct NativeCodec *c=*at; *at=c->next;
-    lmc_delete(c->codec); arm_free(ctx,c->handle); free(c);
+    struct NativeCodec *c=*at;
+    /* Android stops the looper here, which waits for a callback in progress
+     * unless this is the callback. */
+    c->running=false;
+    if (c->in_callback && c->worker!=g_current_tid) {
+      if (guest_svc_retry_after_ns(1000000)) goto native_codec_delete_retry;
+      break;
+    }
+    *at=c->next;
+    lmc_delete(c->codec); arm_free(ctx,c->arguments); arm_free(ctx,c->handle); free(c);
     ret32(0); break;
   }
   case SVC_MC_CONFIGURE:
@@ -53251,9 +53497,26 @@ sigmask_done:
                                      window ? window->sink : nullptr,arg32(4));
       break;
     }
-    case SVC_MC_START: result=lmc_start(c->codec); break;
-    case SVC_MC_STOP: result=lmc_stop(c->codec); break;
-    case SVC_MC_FLUSH: result=lmc_flush(c->codec); break;
+    case SVC_MC_START:
+      /* After a flush, an asynchronous codec resumes with start(). */
+      result=c->async && !c->running && lmc_is_started(c->codec) ? 0 : lmc_start(c->codec);
+      if (result || !c->async) break;
+      if (!c->worker) {
+        if (guest_pthread_create(ctx,0,0,native_pointer(ctx,media_codec_callback_stub()),
+                                 native_pointer(ctx,c->handle),lr,true,&c->worker)) {
+          c->worker=0; lmc_stop(c->codec);
+          result=-10000;
+          break;
+        }
+        thread_name_set(c->worker,"NDK MediaCodec_");
+      }
+      c->running=true;
+      break;
+    case SVC_MC_STOP: c->running=false; result=lmc_stop(c->codec); break;
+    case SVC_MC_FLUSH:
+      result=lmc_flush(c->codec);
+      if (!result) c->running=false;
+      break;
     case SVC_MC_RELEASE_OUTPUT: result=lmc_release_output(c->codec,(size_t)argp_n(1),r2!=0); break;
     case SVC_MC_RELEASE_OUTPUT_AT: {
       const int64_t timestamp=ctx.is_arm64 ? (int64_t)argp_n(2) :
@@ -53310,7 +53573,7 @@ sigmask_done:
     int result;
     for (;;) {
       struct NativeCodec *c=native_codec_find(ctx,r0);
-      result=!c ? -10003 : output ? (r1 ? lmc_dequeue_output(c->codec,&info) : -10004) : lmc_dequeue_input(c->codec);
+      result=!c ? -10003 : c->async ? -38 : output ? (r1 ? lmc_dequeue_output(c->codec,&info) : -10004) : lmc_dequeue_input(c->codec);
       if (result != -1 || timeout == 0 ||
           (deadline != UINT64_MAX && host_mono_ns() >= deadline)) break;
       if (guest_net::can_park_current()) {
@@ -54302,7 +54565,7 @@ fputws_done:
       break;
     }
     const int64_t now = (int64_t)host_mono_ns();
-    const int64_t period = (int64_t)A_VSYNC_PERIOD_NS;
+    const int64_t period = (int64_t)vsync_period_ns();
     const int64_t deadline = ((now / period) + 1) * period;
     for (EGLint i = 0; i < n; ++i) {
       EGLint name = (EGLint)ctx.mem.read32(names_va + (GuestVA)i * 4u);
@@ -58164,6 +58427,41 @@ fputws_done:
       }
     }
     retptr(handle);
+    break;
+  }
+  case SVC_TLSDESC_DYNAMIC: {
+    /* First use by this thread of a dynamic TLS module, from the descriptor
+     * resolver: x0 is {module id, offset}, the answer is relative to
+     * TPIDR_EL0 and every other register belongs to the caller. */
+    const uint64_t argument = g_svc_args64[0];
+    const GuestVA block = a64_dynamic_tls_block(ctx, g_tpidr_el0_val, (uint32_t)(argument >> 32));
+    if (!block) {
+      fprintf(stderr, "[arm64] no memory for thread-local storage (module %u, tid=%u)\n",
+              (uint32_t)(argument >> 32), g_current_tid);
+      dispatch_svc_general(ctx, SVC_ABORT, regs);
+      break;
+    }
+    regs[0] = block + (uint32_t)argument - g_tpidr_el0_val;
+    g_svc_ret64 = true;
+    break;
+  }
+  case SVC_TLS_GET_ADDR: {
+    /* void *__tls_get_addr(const tls_index *): {module id, offset}. */
+    if (!ctx.is_arm64) {
+      dispatch_svc_general(ctx, SVC_ABORT, regs);
+      break;
+    }
+    const GuestVA index = g_svc_args64[0];
+    const uint64_t module = ctx.mem.read64(index);
+    const GuestVA block = module <= A64_TLS_MODULE_MAX
+                          ? a64_dynamic_tls_block(ctx, g_tpidr_el0_val, (uint32_t)module) : 0;
+    if (!block) {
+      fprintf(stderr, "[arm64] __tls_get_addr: no storage for module %llu (tid=%u)\n",
+              (unsigned long long)module, g_current_tid);
+      dispatch_svc_general(ctx, SVC_ABORT, regs);
+      break;
+    }
+    retptr(block + ctx.mem.read64(index + 8u));
     break;
   }
   case SVC_PTHREAD_KEY_CREATE: {
@@ -70353,6 +70651,12 @@ static void build_jni_tables(ArmExecCtx &ctx) {
                                 };
   ctx.mem.map(image_reader_callback_stub(),sizeof reader_stub);
   for(size_t i=0; i<sizeof reader_stub/4; ++i)ctx.mem.write32(image_reader_callback_stub()+(uint32_t)(i*4),reader_stub[i]);
+  /* The same loop for AMediaCodec, whose error callback takes five arguments. */
+  const uint32_t codec_stub[]= {0xe92d4010u,0xe24dd008u,0xe1a04000u,0xe1a00004u,0xef000000u|SVC_MC_ASYNC_WAIT,
+                                0xe3500000u,0x0a000005u,0xe1a0c000u,0xe5912010u,0xe58d2000u,
+                                0xe891000fu,0xe12fff3cu,0xeafffff5u,0xe28dd008u,0xe8bd8010u};
+  ctx.mem.map(media_codec_callback_stub(),sizeof codec_stub);
+  for(size_t i=0; i<sizeof codec_stub/4; ++i)ctx.mem.write32(media_codec_callback_stub()+(uint32_t)(i*4),codec_stub[i]);
 
   /* ARM Linux kernel_user_helpers ABI. Both compare-exchange helpers
    * return zero on success and set C on success. RSBS converts the host
@@ -75385,10 +75689,7 @@ public:
   }
 
   // ---- Memory callbacks ----
-  // Reaching any of these means fastmem did not serve the access; count it.
-  static void mem_cb_seen(void) {
-    mem_cb_seen_at(0, 0);
-  }
+  // Reaching any of these means fastmem did not serve the access; mem_cb_seen_at counts it.
   /* LUNARIA_TRACE_FASTMEM lists the first accesses that missed, with the
    * guest PC.  dynarmic demotes an *instruction* the first time its host
    * access faults and never promotes it again, so a single unmapped page
@@ -76762,31 +77063,216 @@ public:
       g_svc_prof_n[svc_no].fetch_add(1, std::memory_order_relaxed);
     }
   }
-  void CallSVCInner(uint32_t svc_no) {
-    /* LUNARIA_A64_WATCHW=<hex addr>[,<hex addr>]: report each change of the 32-bit word there, seen at the next
-     * call into the host (which call, which thread, from where): which check sets a flag, by what it does next. */
-    {
-      static const std::vector<uint64_t> addrs = [] {
-        std::vector<uint64_t> v;
-        if (const char *e = LUNARIA_ENV("LUNARIA_A64_WATCHW"))
-          for (const char *q = e; *q;) { v.push_back(strtoull(q, (char **)&q, 16)); if (*q == ',') ++q; else break; }
-        return v;
-      }();
-      if (!addrs.empty() && ctx) {
-        static uint32_t last[8]; static bool seen[8];
-        for (size_t k = 0; k < addrs.size() && k < 8; ++k) {
-          const uint8_t *m = ctx->mem.try_ptr((GuestVA)addrs[k], 4);
-          if (!m) continue;
-          uint32_t v; memcpy(&v, m, 4);
-          if (!seen[k] || v != last[k]) {
-            fprintf(stderr, "[watchw] 0x%llx = 0x%08x (was 0x%08x) before svc=%u(%s) tid=%u lr=0x%llx\n",
-                    (unsigned long long)addrs[k], v, last[k], svc_no, svc_symbol_name(svc_no), g_current_tid,
-                    (unsigned long long)jit64->GetRegister(30));
-            last[k] = v; seen[k] = true;
+  /* LUNARIA_A64_WATCHW=<hex addr>[,<hex addr>]: report each change of the 32-bit word there, seen at the next
+   * call into the host (which call, which thread, from where): which check sets a flag, by what it does next. */
+  __attribute__((cold, noinline)) void trace_watched_words(uint32_t svc_no) {
+    static const std::vector<uint64_t> addrs = [] {
+      std::vector<uint64_t> v;
+      if (const char *e = LUNARIA_ENV("LUNARIA_A64_WATCHW"))
+        for (const char *q = e; *q;) { v.push_back(strtoull(q, (char **)&q, 16)); if (*q == ',') ++q; else break; }
+      return v;
+    }();
+    if (!addrs.empty() && ctx) {
+      static uint32_t last[8]; static bool seen[8];
+      for (size_t k = 0; k < addrs.size() && k < 8; ++k) {
+        const uint8_t *m = ctx->mem.try_ptr((GuestVA)addrs[k], 4);
+        if (!m) continue;
+        uint32_t v; memcpy(&v, m, 4);
+        if (!seen[k] || v != last[k]) {
+          fprintf(stderr, "[watchw] 0x%llx = 0x%08x (was 0x%08x) before svc=%u(%s) tid=%u lr=0x%llx\n",
+                  (unsigned long long)addrs[k], v, last[k], svc_no, svc_symbol_name(svc_no), g_current_tid,
+                  (unsigned long long)jit64->GetRegister(30));
+          last[k] = v; seen[k] = true;
+        }
+      }
+    }
+  }
+  /* LUNARIA_DUMP_EXEC=<dir>: write every range the guest makes executable with a raw
+   * mprotect (a packer's second stage, a JIT region) to <dir>/exec_<addr>.bin, and the
+   * same range again the first time code inside it makes a syscall
+   * (exec_<addr>_run.bin: by then a self-decrypting stage has unpacked itself). */
+  __attribute__((cold, noinline)) void dump_exec_ranges(uint64_t x0, uint64_t x1, uint64_t x2, uint64_t x30) {
+    const char *const dump_dir = LUNARIA_ENV("LUNARIA_DUMP_EXEC");
+    struct ExecRange { uint64_t lo, len; bool ran; };
+    static std::vector<ExecRange> exec_ranges;
+    auto dump = [&](const ExecRange &r, const char *tag) {
+      const void *src = ctx->mem.ptr((GuestVA)r.lo);
+      char name[PATH_MAX];
+      snprintf(name, sizeof name, "%s/exec_%llx%s.bin", dump_dir, (unsigned long long)r.lo, tag);
+      if (FILE *f = src ? fopen(name, "wb") : nullptr) {
+        fwrite(src, 1, (size_t)r.len, f);
+        fclose(f);
+        fprintf(stderr, "[dump-exec] 0x%llx+0x%llx -> %s\n", (unsigned long long)r.lo,
+                (unsigned long long)r.len, name);
+      }
+    };
+    if (jit64->GetRegister(8) == 226 && (x2 & 4) && x1 && x1 <= (64u << 20)) {
+      exec_ranges.push_back({ x0, x1, false });
+      dump(exec_ranges.back(), "");
+    }
+    for (auto &r : exec_ranges)
+      if (!r.ran && x30 >= r.lo && x30 < r.lo + r.len) {
+        r.ran = true;
+        dump(r, "_run");
+      }
+  }
+  /* LUNARIA_TRACE_SVC: one line per call into the host, and what some of them were given. */
+  __attribute__((cold, noinline)) void trace_svc(uint32_t svc_no, uint64_t x0, uint64_t x1, uint64_t x2, uint64_t x3, uint64_t x30) {
+    /* A raw `svc #0` carries the kernel syscall number in x8. */
+    fprintf(stderr, "[svc64] t%u %u(%s) x8=%llu x0=0x%llx x1=0x%llx x2=0x%llx x3=0x%llx lr=0x%llx\n", g_current_tid, svc_no, svc_symbol_name(svc_no),
+            (unsigned long long)(svc_no ? 0u : jit64->GetRegister(8)),
+            (unsigned long long)x0, (unsigned long long)x1,
+            (unsigned long long)x2, (unsigned long long)x3, (unsigned long long)x30);
+    if (svc_no && !strcmp(svc_symbol_name(svc_no), "vsnprintf"))
+      fprintf(stderr, "[svc64]   vsnprintf fmt=\"%.100s\"\n", ctx->mem.cstr((GuestVA)x2));
+    if (svc_no && !strcmp(svc_symbol_name(svc_no), "dlsym"))
+      fprintf(stderr, "[svc64]   dlsym(0x%llx, \"%.100s\")\n", (unsigned long long)x0,
+              ctx->mem.cstr((GuestVA)x1));
+    if (svc_no && !strcmp(svc_symbol_name(svc_no), "getenv"))
+      fprintf(stderr, "[svc64]   getenv(\"%.100s\")\n", ctx->mem.cstr((GuestVA)x0));
+    if (svc_no && !strcmp(svc_symbol_name(svc_no), "getenv") && !g_a64_step_f && !g_a64_step_on &&
+        !strcmp(ctx->mem.cstr((GuestVA)x0), "__tmp__sec3__") && g_current_tid == 0 &&
+        !LUNARIA_ENV("LUNARIA_A64_BRANCH_TRACE_AFTER"))
+      if (const char *bp = LUNARIA_ENV("LUNARIA_A64_BRANCH_TRACE")) {
+        static bool once;
+        if (!once && (g_a64_step_f = fopen(bp, "wb"))) { once = true; g_a64_step_on = true; jit64->HaltExecution(); }
+      }
+    /* LUNARIA_A64_BRANCH_TRACE_AFTER=<svc name>:<tid>: start the branch trace at that call of that thread
+     * instead (a watchdog thread's check, for instance). */
+    if (svc_no && !g_a64_step_f && !g_a64_step_on)
+      if (const char *bp = LUNARIA_ENV("LUNARIA_A64_BRANCH_TRACE"))
+        if (const char *after = LUNARIA_ENV("LUNARIA_A64_BRANCH_TRACE_AFTER")) {
+          char name[64] = ""; unsigned tid = 0, nth = 1;
+          static unsigned seen;
+          /* A tid of 65535 means whichever thread makes the call. */
+          if (sscanf(after, "%63[^:]:%u:%u", name, &tid, &nth) >= 2 && (tid == 65535u || tid == g_current_tid) &&
+              !strcmp(svc_symbol_name(svc_no), name) && ++seen >= nth) {
+            static bool once;
+            if (!once && (g_a64_step_f = fopen(bp, "wb"))) { once = true; g_a64_step_tid = g_current_tid ? g_current_tid : tid; g_a64_step_on = true; jit64->HaltExecution(); }
+          }
+        }
+    /* A protector decrypts each string it needs into a heap buffer and frees it again:
+     * the buffer at free() is the cleartext it just used. */
+    if (svc_no && x0 && !strcmp(svc_symbol_name(svc_no), "free")) {
+      const char *s = ctx->mem.cstr((GuestVA)x0);
+      size_t n = 0;
+      while (n < 160 && s[n] >= 0x20 && s[n] < 0x7f) ++n;
+      if (n >= 3) fprintf(stderr, "[svc64]   free(\"%.*s\")\n", (int)n, s);
+    }
+    if (svc_no && !strcmp(svc_symbol_name(svc_no), "__system_property_get"))
+      fprintf(stderr, "[svc64]   property_get(\"%.100s\")\n", ctx->mem.cstr((GuestVA)x0));
+    if (svc_no && (!strcmp(svc_symbol_name(svc_no), "fopen") || !strcmp(svc_symbol_name(svc_no), "opendir") ||
+                   !strcmp(svc_symbol_name(svc_no), "realpath") || !strcmp(svc_symbol_name(svc_no), "statfs") ||
+                   !strcmp(svc_symbol_name(svc_no), "getpwnam") || !strcmp(svc_symbol_name(svc_no), "getgrnam")))
+      fprintf(stderr, "[svc64]   %s(\"%.200s\")\n", svc_symbol_name(svc_no), ctx->mem.cstr((GuestVA)x0));
+    if (svc_no && !strcmp(svc_symbol_name(svc_no), "setenv"))
+      fprintf(stderr, "[svc64]   setenv(\"%.100s\", \"%.200s\", %d)\n",
+              ctx->mem.cstr((GuestVA)x0), ctx->mem.cstr((GuestVA)x1), (int)x2);
+    if (svc_no && !strcmp(svc_symbol_name(svc_no), "setenv") && strstr(ctx->mem.cstr((GuestVA)x0), "ERRORDATA"))
+      g_a64_step_on = false;
+    /* LUNARIA_DUMP_AT_ERRORDATA=<dir>: the memory around the moment a protector
+     * writes its error record, for `strings`: whatever it decrypted to decide is
+     * usually still lying in its heap and on its stack. */
+    /* LUNARIA_DUMP_AT_SETENV=<name>: the same dump at an earlier setenv of that name (the reporter
+     * starts by setting "Log", before it reads the record: the code that decided is still there). */
+    /* LUNARIA_DUMP_AT_SVC=<svc name>:<tid>:<nth>: or at that call of that thread (a join before the
+     * protector erases the code it is about to leave). */
+    bool dump_at_svc = false;
+    if (svc_no)
+      if (const char *spec = LUNARIA_ENV("LUNARIA_DUMP_AT_SVC")) {
+        char name[64] = ""; unsigned tid = 0, nth = 1;
+        static unsigned seen;
+        if (sscanf(spec, "%63[^:]:%u:%u", name, &tid, &nth) >= 2 && tid == g_current_tid &&
+            !strcmp(svc_symbol_name(svc_no), name) && ++seen == nth) dump_at_svc = true;
+      }
+    if (svc_no && (dump_at_svc || (!strcmp(svc_symbol_name(svc_no), "setenv") &&
+        (strstr(ctx->mem.cstr((GuestVA)x0), "ERRORDATA") ||
+         (LUNARIA_ENV("LUNARIA_DUMP_AT_SETENV") && !strcmp(ctx->mem.cstr((GuestVA)x0), LUNARIA_ENV("LUNARIA_DUMP_AT_SETENV"))))))) {
+      static bool dumped;
+      if (const char *dir = (!dumped || !(LUNARIA_ENV("LUNARIA_DUMP_AT_SETENV") || LUNARIA_ENV("LUNARIA_DUMP_AT_SVC"))) ? LUNARIA_ENV("LUNARIA_DUMP_AT_ERRORDATA") : nullptr) {
+        dumped = true;
+        struct R { GuestVA lo; uint64_t len; const char *tag; };
+        const GuestVA sp = jit64->GetSP();
+        const R rs[] = {
+          { (sp & ~0xfffull) - 0x40000, 0x80000, "stack" },
+          { a64_guest_va(HEAP_BASE), 0x1000000, "heap" },
+          { a64_guest_va(MMAP_BASE), g_mmap_next > MMAP_BASE ? (uint64_t)std::min<uint64_t>(g_mmap_next - MMAP_BASE, 0x4000000) : 0, "mmap" },
+          { a64_guest_va(g_mmap2_base), (g_mmap2_next ? g_mmap2_next : g_mmap2_base) > g_mmap2_base ? (uint64_t)std::min<uint64_t>((g_mmap2_next ? g_mmap2_next : g_mmap2_base) - g_mmap2_base, 0x4000000) : 0, "mmap2" },
+        };
+        /* Every guest-created mapping too: a protector keeps its records in its own pages. */
+        {
+          std::shared_lock<std::shared_mutex> lk(g_a64_maps_mu);
+          for (const A64Mapping &m : g_a64_maps) {
+            if (m.file_backed || m.hi - m.lo > 0x4000000ull) continue;
+            char name[PATH_MAX];
+            snprintf(name, sizeof name, "%s/errordata_map_%llx.bin", dir, (unsigned long long)m.lo);
+            if (FILE *f = fopen(name, "wb")) {
+              fwrite(ctx->mem.ptr((GuestVA)m.lo), 1, (size_t)(m.hi - m.lo), f);
+              fclose(f);
+            }
+          }
+        }
+        /* Loaded images too: a protector decrypts its own text in place. */
+        for (const auto &lr : g_loaded_regions) {
+          if (lr.hi <= lr.lo || lr.hi - lr.lo > 0x8000000u) continue;
+          const char *base = strrchr(lr.path.c_str(), '/');
+          char name[PATH_MAX];
+          snprintf(name, sizeof name, "%s/image_%s_%llx.bin", dir, base ? base + 1 : lr.path.c_str(),
+                   (unsigned long long)lr.lo);
+          if (FILE *f = fopen(name, "wb")) {
+            fwrite(ctx->mem.ptr((GuestVA)a64_guest_va(lr.lo) == 0 ? (GuestVA)lr.lo : (GuestVA)lr.lo), 1,
+                   (size_t)(lr.hi - lr.lo), f);
+            fclose(f);
+          }
+        }
+        /* The code that is running: a window around the caller of setenv(), page by page. */
+        {
+          const uint64_t at = jit64->GetRegister(30) & ~0xfffull;
+          const uint64_t lo = at > 0x200000 ? at - 0x200000 : 0;
+          char name[PATH_MAX];
+          snprintf(name, sizeof name, "%s/code_%llx.bin", dir, (unsigned long long)lo);
+          if (FILE *f = fopen(name, "wb")) {
+            static const uint8_t zero[4096] = {0};
+            for (uint64_t a = lo; a < lo + 0x400000; a += 4096) {
+              GuestVA bad = (GuestVA)a;
+              if (a64_access_fault_for_prot((GuestVA)a, 4096u, 1u, &bad)) fwrite(zero, 1, 4096, f);
+              else fwrite(ctx->mem.ptr((GuestVA)a), 1, 4096, f);
+            }
+            fclose(f);
+            fprintf(stderr, "[dump-errordata] code window 0x%llx+0x400000 -> %s\n", (unsigned long long)lo, name);
+          }
+        }
+        for (const R &r : rs) {
+          const void *src = r.len ? ctx->mem.ptr(r.lo) : nullptr;
+          char name[PATH_MAX];
+          snprintf(name, sizeof name, "%s/errordata_%s.bin", dir, r.tag);
+          if (FILE *f = src ? fopen(name, "wb") : nullptr) {
+            fwrite(src, 1, (size_t)r.len, f);
+            fclose(f);
+            fprintf(stderr, "[dump-errordata] 0x%llx+0x%llx -> %s\n", (unsigned long long)r.lo, (unsigned long long)r.len, name);
           }
         }
       }
     }
+    if (svc_no && !strcmp(svc_symbol_name(svc_no), "setenv") && strstr(ctx->mem.cstr((GuestVA)x0), "ERRORDATA"))
+      a64_dump_guest_backtrace("setenv ERRORDATA", g_current_tid, jit64->GetRegister(29));
+    /* Raw path-taking syscalls: openat, faccessat, readlinkat, newfstatat. */
+    if (!svc_no) {
+      const uint64_t nr = jit64->GetRegister(8);
+      if (nr == 56 || nr == 48 || nr == 78 || nr == 79)
+        fprintf(stderr, "[svc64]   path=\"%.200s\"\n", ctx->mem.cstr((GuestVA)x1));
+      /* nanosleep / clock_nanosleep: a watchdog that sleeps and then acts
+       * is told apart from one that polls only by how long it waits. */
+      if (nr == 101 || nr == 115) {
+        const GuestVA ts = (GuestVA)(nr == 101 ? x0 : x2);
+        fprintf(stderr, "[svc64]   sleep %lld.%09lld s\n",
+                (long long)ctx->mem.read64(ts), (long long)ctx->mem.read64(ts + 8));
+      }
+    }
+  }
+  void CallSVCInner(uint32_t svc_no) {
+    static const bool watch_words = LUNARIA_ENV("LUNARIA_A64_WATCHW") != nullptr;
+    if (watch_words && ctx) trace_watched_words(svc_no);
     if (g_bp_have && g_bp_skip.load(std::memory_order_relaxed)) {
       const uint64_t va = g_bp_skip.exchange(0);
       if (va) a64_code_changed(*ctx, (GuestVA)va, 4);
@@ -78252,191 +78738,10 @@ a64_hooks_done:
     }
     const A64SoftFpAbi *softfp = svc_attr.softfp;
 
-    /* LUNARIA_DUMP_EXEC=<dir>: write every range the guest makes executable with a raw
-     * mprotect (a packer's second stage, a JIT region) to <dir>/exec_<addr>.bin, and the
-     * same range again the first time code inside it makes a syscall
-     * (exec_<addr>_run.bin: by then a self-decrypting stage has unpacked itself). */
-    if (!svc_no) {
-      static const char *dump_dir = LUNARIA_ENV("LUNARIA_DUMP_EXEC");
-      struct ExecRange { uint64_t lo, len; bool ran; };
-      static std::vector<ExecRange> exec_ranges;
-      auto dump = [&](const ExecRange &r, const char *tag) {
-        const void *src = ctx->mem.ptr((GuestVA)r.lo);
-        char name[PATH_MAX];
-        snprintf(name, sizeof name, "%s/exec_%llx%s.bin", dump_dir, (unsigned long long)r.lo, tag);
-        if (FILE *f = src ? fopen(name, "wb") : nullptr) {
-          fwrite(src, 1, (size_t)r.len, f);
-          fclose(f);
-          fprintf(stderr, "[dump-exec] 0x%llx+0x%llx -> %s\n", (unsigned long long)r.lo,
-                  (unsigned long long)r.len, name);
-        }
-      };
-      if (dump_dir) {
-        if (jit64->GetRegister(8) == 226 && (x2 & 4) && x1 && x1 <= (64u << 20)) {
-          exec_ranges.push_back({ x0, x1, false });
-          dump(exec_ranges.back(), "");
-        }
-        for (auto &r : exec_ranges)
-          if (!r.ran && x30 >= r.lo && x30 < r.lo + r.len) {
-            r.ran = true;
-            dump(r, "_run");
-          }
-      }
-    }
-    static const bool trace_svc64 = LUNARIA_ENV("LUNARIA_TRACE_SVC") != nullptr;
-    if (trace_svc64) {
-      /* A raw `svc #0` carries the kernel syscall number in x8. */
-      fprintf(stderr, "[svc64] t%u %u(%s) x8=%llu x0=0x%llx x1=0x%llx x2=0x%llx x3=0x%llx lr=0x%llx\n", g_current_tid, svc_no, svc_symbol_name(svc_no),
-              (unsigned long long)(svc_no ? 0u : jit64->GetRegister(8)),
-              (unsigned long long)x0, (unsigned long long)x1,
-              (unsigned long long)x2, (unsigned long long)x3, (unsigned long long)x30);
-      if (svc_no && !strcmp(svc_symbol_name(svc_no), "vsnprintf"))
-        fprintf(stderr, "[svc64]   vsnprintf fmt=\"%.100s\"\n", ctx->mem.cstr((GuestVA)x2));
-      if (svc_no && !strcmp(svc_symbol_name(svc_no), "dlsym"))
-        fprintf(stderr, "[svc64]   dlsym(0x%llx, \"%.100s\")\n", (unsigned long long)x0,
-                ctx->mem.cstr((GuestVA)x1));
-      if (svc_no && !strcmp(svc_symbol_name(svc_no), "getenv"))
-        fprintf(stderr, "[svc64]   getenv(\"%.100s\")\n", ctx->mem.cstr((GuestVA)x0));
-      if (svc_no && !strcmp(svc_symbol_name(svc_no), "getenv") && !g_a64_step_f && !g_a64_step_on &&
-          !strcmp(ctx->mem.cstr((GuestVA)x0), "__tmp__sec3__") && g_current_tid == 0 &&
-          !LUNARIA_ENV("LUNARIA_A64_BRANCH_TRACE_AFTER"))
-        if (const char *bp = LUNARIA_ENV("LUNARIA_A64_BRANCH_TRACE")) {
-          static bool once;
-          if (!once && (g_a64_step_f = fopen(bp, "wb"))) { once = true; g_a64_step_on = true; jit64->HaltExecution(); }
-        }
-      /* LUNARIA_A64_BRANCH_TRACE_AFTER=<svc name>:<tid>: start the branch trace at that call of that thread
-       * instead (a watchdog thread's check, for instance). */
-      if (svc_no && !g_a64_step_f && !g_a64_step_on)
-        if (const char *bp = LUNARIA_ENV("LUNARIA_A64_BRANCH_TRACE"))
-          if (const char *after = LUNARIA_ENV("LUNARIA_A64_BRANCH_TRACE_AFTER")) {
-            char name[64] = ""; unsigned tid = 0, nth = 1;
-            static unsigned seen;
-            /* A tid of 65535 means whichever thread makes the call. */
-            if (sscanf(after, "%63[^:]:%u:%u", name, &tid, &nth) >= 2 && (tid == 65535u || tid == g_current_tid) &&
-                !strcmp(svc_symbol_name(svc_no), name) && ++seen >= nth) {
-              static bool once;
-              if (!once && (g_a64_step_f = fopen(bp, "wb"))) { once = true; g_a64_step_tid = g_current_tid ? g_current_tid : tid; g_a64_step_on = true; jit64->HaltExecution(); }
-            }
-          }
-      /* A protector decrypts each string it needs into a heap buffer and frees it again:
-       * the buffer at free() is the cleartext it just used. */
-      if (svc_no && x0 && !strcmp(svc_symbol_name(svc_no), "free")) {
-        const char *s = ctx->mem.cstr((GuestVA)x0);
-        size_t n = 0;
-        while (n < 160 && s[n] >= 0x20 && s[n] < 0x7f) ++n;
-        if (n >= 3) fprintf(stderr, "[svc64]   free(\"%.*s\")\n", (int)n, s);
-      }
-      if (svc_no && !strcmp(svc_symbol_name(svc_no), "__system_property_get"))
-        fprintf(stderr, "[svc64]   property_get(\"%.100s\")\n", ctx->mem.cstr((GuestVA)x0));
-      if (svc_no && (!strcmp(svc_symbol_name(svc_no), "fopen") || !strcmp(svc_symbol_name(svc_no), "opendir") ||
-                     !strcmp(svc_symbol_name(svc_no), "realpath") || !strcmp(svc_symbol_name(svc_no), "statfs") ||
-                     !strcmp(svc_symbol_name(svc_no), "getpwnam") || !strcmp(svc_symbol_name(svc_no), "getgrnam")))
-        fprintf(stderr, "[svc64]   %s(\"%.200s\")\n", svc_symbol_name(svc_no), ctx->mem.cstr((GuestVA)x0));
-      if (svc_no && !strcmp(svc_symbol_name(svc_no), "setenv"))
-        fprintf(stderr, "[svc64]   setenv(\"%.100s\", \"%.200s\", %d)\n",
-                ctx->mem.cstr((GuestVA)x0), ctx->mem.cstr((GuestVA)x1), (int)x2);
-      if (svc_no && !strcmp(svc_symbol_name(svc_no), "setenv") && strstr(ctx->mem.cstr((GuestVA)x0), "ERRORDATA"))
-        g_a64_step_on = false;
-      /* LUNARIA_DUMP_AT_ERRORDATA=<dir>: the memory around the moment a protector
-       * writes its error record, for `strings`: whatever it decrypted to decide is
-       * usually still lying in its heap and on its stack. */
-      /* LUNARIA_DUMP_AT_SETENV=<name>: the same dump at an earlier setenv of that name (the reporter
-       * starts by setting "Log", before it reads the record: the code that decided is still there). */
-      /* LUNARIA_DUMP_AT_SVC=<svc name>:<tid>:<nth>: or at that call of that thread (a join before the
-       * protector erases the code it is about to leave). */
-      bool dump_at_svc = false;
-      if (svc_no)
-        if (const char *spec = LUNARIA_ENV("LUNARIA_DUMP_AT_SVC")) {
-          char name[64] = ""; unsigned tid = 0, nth = 1;
-          static unsigned seen;
-          if (sscanf(spec, "%63[^:]:%u:%u", name, &tid, &nth) >= 2 && tid == g_current_tid &&
-              !strcmp(svc_symbol_name(svc_no), name) && ++seen == nth) dump_at_svc = true;
-        }
-      if (svc_no && (dump_at_svc || (!strcmp(svc_symbol_name(svc_no), "setenv") &&
-          (strstr(ctx->mem.cstr((GuestVA)x0), "ERRORDATA") ||
-           (LUNARIA_ENV("LUNARIA_DUMP_AT_SETENV") && !strcmp(ctx->mem.cstr((GuestVA)x0), LUNARIA_ENV("LUNARIA_DUMP_AT_SETENV"))))))) {
-        static bool dumped;
-        if (const char *dir = (!dumped || !(LUNARIA_ENV("LUNARIA_DUMP_AT_SETENV") || LUNARIA_ENV("LUNARIA_DUMP_AT_SVC"))) ? LUNARIA_ENV("LUNARIA_DUMP_AT_ERRORDATA") : nullptr) {
-          dumped = true;
-          struct R { GuestVA lo; uint64_t len; const char *tag; };
-          const GuestVA sp = jit64->GetSP();
-          const R rs[] = {
-            { (sp & ~0xfffull) - 0x40000, 0x80000, "stack" },
-            { a64_guest_va(HEAP_BASE), 0x1000000, "heap" },
-            { a64_guest_va(MMAP_BASE), g_mmap_next > MMAP_BASE ? (uint64_t)std::min<uint64_t>(g_mmap_next - MMAP_BASE, 0x4000000) : 0, "mmap" },
-            { a64_guest_va(g_mmap2_base), (g_mmap2_next ? g_mmap2_next : g_mmap2_base) > g_mmap2_base ? (uint64_t)std::min<uint64_t>((g_mmap2_next ? g_mmap2_next : g_mmap2_base) - g_mmap2_base, 0x4000000) : 0, "mmap2" },
-          };
-          /* Every guest-created mapping too: a protector keeps its records in its own pages. */
-          {
-            std::shared_lock<std::shared_mutex> lk(g_a64_maps_mu);
-            for (const A64Mapping &m : g_a64_maps) {
-              if (m.file_backed || m.hi - m.lo > 0x4000000ull) continue;
-              char name[PATH_MAX];
-              snprintf(name, sizeof name, "%s/errordata_map_%llx.bin", dir, (unsigned long long)m.lo);
-              if (FILE *f = fopen(name, "wb")) {
-                fwrite(ctx->mem.ptr((GuestVA)m.lo), 1, (size_t)(m.hi - m.lo), f);
-                fclose(f);
-              }
-            }
-          }
-          /* Loaded images too: a protector decrypts its own text in place. */
-          for (const auto &lr : g_loaded_regions) {
-            if (lr.hi <= lr.lo || lr.hi - lr.lo > 0x8000000u) continue;
-            const char *base = strrchr(lr.path.c_str(), '/');
-            char name[PATH_MAX];
-            snprintf(name, sizeof name, "%s/image_%s_%llx.bin", dir, base ? base + 1 : lr.path.c_str(),
-                     (unsigned long long)lr.lo);
-            if (FILE *f = fopen(name, "wb")) {
-              fwrite(ctx->mem.ptr((GuestVA)a64_guest_va(lr.lo) == 0 ? (GuestVA)lr.lo : (GuestVA)lr.lo), 1,
-                     (size_t)(lr.hi - lr.lo), f);
-              fclose(f);
-            }
-          }
-          /* The code that is running: a window around the caller of setenv(), page by page. */
-          {
-            const uint64_t at = jit64->GetRegister(30) & ~0xfffull;
-            const uint64_t lo = at > 0x200000 ? at - 0x200000 : 0;
-            char name[PATH_MAX];
-            snprintf(name, sizeof name, "%s/code_%llx.bin", dir, (unsigned long long)lo);
-            if (FILE *f = fopen(name, "wb")) {
-              static const uint8_t zero[4096] = {0};
-              for (uint64_t a = lo; a < lo + 0x400000; a += 4096) {
-                GuestVA bad = (GuestVA)a;
-                if (a64_access_fault_for_prot((GuestVA)a, 4096u, 1u, &bad)) fwrite(zero, 1, 4096, f);
-                else fwrite(ctx->mem.ptr((GuestVA)a), 1, 4096, f);
-              }
-              fclose(f);
-              fprintf(stderr, "[dump-errordata] code window 0x%llx+0x400000 -> %s\n", (unsigned long long)lo, name);
-            }
-          }
-          for (const R &r : rs) {
-            const void *src = r.len ? ctx->mem.ptr(r.lo) : nullptr;
-            char name[PATH_MAX];
-            snprintf(name, sizeof name, "%s/errordata_%s.bin", dir, r.tag);
-            if (FILE *f = src ? fopen(name, "wb") : nullptr) {
-              fwrite(src, 1, (size_t)r.len, f);
-              fclose(f);
-              fprintf(stderr, "[dump-errordata] 0x%llx+0x%llx -> %s\n", (unsigned long long)r.lo, (unsigned long long)r.len, name);
-            }
-          }
-        }
-      }
-      if (svc_no && !strcmp(svc_symbol_name(svc_no), "setenv") && strstr(ctx->mem.cstr((GuestVA)x0), "ERRORDATA"))
-        a64_dump_guest_backtrace("setenv ERRORDATA", g_current_tid, jit64->GetRegister(29));
-      /* Raw path-taking syscalls: openat, faccessat, readlinkat, newfstatat. */
-      if (!svc_no) {
-        const uint64_t nr = jit64->GetRegister(8);
-        if (nr == 56 || nr == 48 || nr == 78 || nr == 79)
-          fprintf(stderr, "[svc64]   path=\"%.200s\"\n", ctx->mem.cstr((GuestVA)x1));
-        /* nanosleep / clock_nanosleep: a watchdog that sleeps and then acts
-         * is told apart from one that polls only by how long it waits. */
-        if (nr == 101 || nr == 115) {
-          const GuestVA ts = (GuestVA)(nr == 101 ? x0 : x2);
-          fprintf(stderr, "[svc64]   sleep %lld.%09lld s\n",
-                  (long long)ctx->mem.read64(ts), (long long)ctx->mem.read64(ts + 8));
-        }
-      }
-    }
+    static const bool dump_exec = LUNARIA_ENV("LUNARIA_DUMP_EXEC") != nullptr;
+    if (dump_exec && !svc_no) dump_exec_ranges(x0, x1, x2, x30);
+    static const bool trace_calls = LUNARIA_ENV("LUNARIA_TRACE_SVC") != nullptr;
+    if (trace_calls) trace_svc(svc_no, x0, x1, x2, x3, x30);
     const uint64_t svc_nr_x8 = svc_no ? 0u : jit64->GetRegister(8);
     if (g_a64_step_on && g_a64_step_f) {
       const uint64_t rec[2] = { ~0ull, ((uint64_t)svc_no << 32) | (uint32_t)svc_nr_x8 };
@@ -83639,6 +83944,31 @@ static void build_jni_tables64(ArmExecCtx &ctx) {
   /* getpagesize(): a constant on Android arm64, as the handler answers. */
   ctx.mem.write32(pthread_once_stub() + 0x700u, 0xD2820000u);   /* mov x0,#4096 */
   ctx.mem.write32(pthread_once_stub() + 0x704u, 0xD65F03C0u);   /* ret */
+  /* TLS descriptor resolvers.  Called with x0 = the descriptor {resolver,
+   * argument}; x0 returns the variable's offset from TPIDR_EL0 and nothing else
+   * may change, not even the registers a normal call would clobber.
+   *   static:     the argument is the offset
+   *   undefined:  a weak variable nobody defines, whose address is the addend
+   *   dynamic:    the argument is {module id, offset in the module}; the
+   *               thread's block is looked up in its vector, and only the first
+   *               use in each thread leaves the JIT to allocate it. */
+  {
+    static_assert(TLS64_DTV_OFF == 0xBD8u, "the ldr below encodes TLS64_DTV_OFF");
+    const uint32_t resolvers[] = {
+      0xF9400400u, 0xD65F03C0u,                /* ldr x0,[x0,#8]; ret */
+      0xF81F0FE1u, 0xD53BD041u, 0xF9400400u,   /* str x1,[sp,#-16]!; mrs x1,tpidr_el0; ldr x0,[x0,#8] */
+      0xCB010000u, 0xF84107E1u, 0xD65F03C0u,   /* sub x0,x0,x1; ldr x1,[sp],#16; ret */
+      0xA9BE0BE1u, 0xF9000BE3u, 0xF9400400u,   /* stp x1,x2,[sp,#-32]!; str x3,[sp,#16]; ldr x0,[x0,#8] */
+      0xD53BD041u, 0xF945EC22u, 0xB4000122u,   /* mrs x1,tpidr_el0; ldr x2,[x1,#0xBD8]; cbz x2,first */
+      0xD360FC03u, 0xF8637842u, 0xB40000C2u,   /* lsr x3,x0,#32; ldr x2,[x2,x3,lsl #3]; cbz x2,first */
+      0x8B204040u, 0xCB010000u,                /* add x0,x2,w0,uxtw; sub x0,x0,x1 */
+      0xF9400BE3u, 0xA8C20BE1u, 0xD65F03C0u,   /* done: ldr x3,[sp,#16]; ldp x1,x2,[sp],#32; ret */
+      0xD4000001u | (SVC_TLSDESC_DYNAMIC << 5), 0x17FFFFFCu,   /* first: svc; b done */
+    };
+    static_assert(sizeof resolvers <= 0x780u - 0x710u, "TLS resolvers run into the codec stub");
+    for (size_t i = 0; i < sizeof resolvers / sizeof resolvers[0]; ++i)
+      ctx.mem.write32(tlsdesc_static_stub() + (uint32_t)(i * 4), resolvers[i]);
+  }
   /* Preserve x19/lr, keep timer in x19, wait for fn/value, call fn(value). */
   const uint32_t timer_stub[]= {0xa9bf7bf3u,0xaa0003f3u,0xaa1303e0u,
                                 0xd4000001u | (SVC_POSIX_TIMER_WAIT<<5),0xb40000a0u,0xaa0003f0u,
@@ -83659,6 +83989,12 @@ static void build_jni_tables64(ArmExecCtx &ctx) {
                                 };
   ctx.mem.map(image_reader_callback_stub(),sizeof reader_stub);
   for(size_t i=0; i<sizeof reader_stub/4; ++i)ctx.mem.write32(image_reader_callback_stub()+(uint32_t)(i*4),reader_stub[i]);
+  /* The same loop for AMediaCodec, whose error callback takes five arguments. */
+  const uint32_t codec_stub[]= {0xa9bf7bf3u,0xaa0003f3u,0xaa1303e0u,0xd4000001u|(SVC_MC_ASYNC_WAIT<<5),0xb40000e0u,
+                                0xaa0003f0u,0xf9401024u,0xa9410c22u,0xa9400420u,0xd63f0200u,
+                                0x17fffff8u,0xa8c17bf3u,0xd65f03c0u};
+  ctx.mem.map(media_codec_callback_stub(),sizeof codec_stub);
+  for(size_t i=0; i<sizeof codec_stub/4; ++i)ctx.mem.write32(media_codec_callback_stub()+(uint32_t)(i*4),codec_stub[i]);
 }
 
 /* Android packed relocations ("APS2", DT_ANDROID_RELA / SHT_ANDROID_RELA).
@@ -83770,7 +84106,12 @@ static bool load_elf64(ArmExecCtx &ctx, const char *path,
                        uint64_t &jni_onload_va, uint64_t &base_addr,
                        bool ctors_via_cb, bool program_image) {
   ElfFile buf;
-  if (!buf.open(path, sizeof(Elf64_Ehdr))) return false;
+  if (!buf.open(path, sizeof(Elf64_Ehdr))) {
+    fprintf(stderr, "[arm64] %s: cannot read the library (%lld bytes)\n", path,
+            (long long)buf.st.st_size);
+    guest_dl_error("cannot read the library", path);
+    return false;
+  }
   const struct stat &st = buf.st;
 
   const auto *ehdr = reinterpret_cast<const Elf64_Ehdr *>(buf.data());
@@ -83781,34 +84122,57 @@ static bool load_elf64(ArmExecCtx &ctx, const char *path,
     fprintf(stderr, "arm64: not AArch64 ELF: %s\n", path);
     return false;
   }
-  if (ehdr->e_phentsize != sizeof(Elf64_Phdr) || ehdr->e_phoff > buf.size() ||
-      ehdr->e_phnum > (buf.size() - ehdr->e_phoff) / sizeof(Elf64_Phdr))
+  /* e_phentsize is not looked at: Android's linker ignores it, and packers that
+   * scramble the fields it ignores produce libraries that load on a device. */
+  if (!ehdr->e_phnum || ehdr->e_phnum > 65536u / sizeof(Elf64_Phdr) || ehdr->e_phoff > buf.size() ||
+      ehdr->e_phnum > (buf.size() - ehdr->e_phoff) / sizeof(Elf64_Phdr)) {
+    fprintf(stderr, "[arm64] %s: invalid program headers (e_phoff=0x%llx e_phnum=%u, file 0x%llx bytes)\n",
+            path, (unsigned long long)ehdr->e_phoff, ehdr->e_phnum, (unsigned long long)buf.size());
+    guest_dl_error("invalid program headers", path);
     return false;
+  }
 
   const Elf64_Phdr *phdrs = (const Elf64_Phdr *)(buf.data() + ehdr->e_phoff);
+  /* Like Android's linker, map the file's lowest page at the base when its
+   * addresses would not fit counted from 0 (linked with an image base). */
+  uint64_t low_vaddr = UINT64_MAX, high_vaddr = 0;
+  for (int i = 0; i < ehdr->e_phnum; ++i)
+    if (phdrs[i].p_type == PT_LOAD && phdrs[i].p_memsz &&
+        phdrs[i].p_memsz <= UINT64_MAX - phdrs[i].p_vaddr) {
+      low_vaddr = std::min<uint64_t>(low_vaddr, phdrs[i].p_vaddr & ~UINT64_C(0xffff));
+      high_vaddr = std::max<uint64_t>(high_vaddr, phdrs[i].p_vaddr + phdrs[i].p_memsz);
+    }
+  if (high_vaddr <= A64_IMAGE_END) low_vaddr = 0;
   uint32_t span = 0;
   bool has_interp = false;
   for (int i = 0; i < ehdr->e_phnum; ++i) {
     const Elf64_Phdr *ph = &phdrs[i];
     if (ph->p_type == PT_INTERP) has_interp = true;
     if (ph->p_type != PT_LOAD || !ph->p_memsz) continue;
-    if (ph->p_vaddr > A64_IMAGE_END || ph->p_memsz > A64_IMAGE_END - ph->p_vaddr)
+    const uint64_t start = ph->p_vaddr - low_vaddr;
+    if (start > A64_IMAGE_END || ph->p_memsz > A64_IMAGE_END - start) {
+      fprintf(stderr, "[arm64] %s: segment %d is outside the image range (p_vaddr=0x%llx p_memsz=0x%llx)\n",
+              path, i, (unsigned long long)ph->p_vaddr, (unsigned long long)ph->p_memsz);
+      guest_dl_error("segment outside the image range", path);
       return false;
-    const uint32_t end = (uint32_t)(ph->p_vaddr + ph->p_memsz);
+    }
+    const uint32_t end = (uint32_t)(start + ph->p_memsz);
     if (end > span) span = end;
   }
   /* Select and reserve the entire range together, after reading the ELF.
    * Concurrent loads and constructor re-entry must each get disjoint ranges. */
-  const BackingOffset backing_base = ln64_reserve_image(base_addr, span,
-                                                        A64_IMAGE_BASE, A64_IMAGE_END);
-  if (!backing_base) {
+  const BackingOffset image_base = ln64_reserve_image(base_addr, span,
+                                                      A64_IMAGE_BASE, A64_IMAGE_END);
+  if (!image_base) {
     fprintf(stderr, "[arm64] %s: cannot reserve ELF span 0x%x at 0x%llx\n",
             path, span, (unsigned long long)base_addr);
     return false;
   }
-  base_addr = backing_base;
+  base_addr = image_base;
   fprintf(stderr, "[linker] loading ELF64 %s at 0x%llx\n", path, (unsigned long long)base_addr);
-  const GuestVA guest_base = a64_guest_va(backing_base);
+  /* What an address in the file is added to: for a backing offset, modulo 2^32. */
+  const BackingOffset backing_base = image_base - (uint32_t)low_vaddr;
+  const GuestVA guest_base = a64_guest_va(image_base) - low_vaddr;
 
   if (const char *dir = LUNARIA_ENV("LUNARIA_DUMP_ELF")) {
     const char *name = strrchr(path, '/');
@@ -83946,6 +84310,7 @@ static bool load_elf64(ArmExecCtx &ctx, const char *path,
                               ? ln64_add(path, backing_base, dynamic_off, g_a64_loading_main,
                                          g_a64_loading_main)
                               : nullptr;
+  if (lnmod && low_vaddr) ln64_module_set_low(lnmod, image_base, low_vaddr);
   if (!pure_libc_image && lnmod &&
       !strcmp(ln64_module_soname(lnmod), "libc.so")) {
     g_guest_bionic_loaded = true;
@@ -84168,44 +84533,63 @@ static bool load_elf64(ArmExecCtx &ctx, const char *path,
     return false;
   };
 
-  /* The static ELF image is laid out before guest constructors run. Refer to
-   * the module's offset rather than treating a TLS symbol as an image VA. */
-  constexpr uint32_t tls_tprel = 1030; /* R_AARCH64_TLS_TPREL */
+  /* A module's thread-local segment goes into the TLS page when it fits and the
+   * page is still being laid out; that is also the only place a TPREL reference
+   * can reach. Everything else is allocated per thread on first use. */
+  constexpr uint32_t tls_dtpmod = 1028, tls_dtprel = 1029, tls_tprel = 1030, tls_desc = 1031;
   const Elf64_Phdr *tls_segment = nullptr;
-  uint32_t tls_offset = 0;
-  if (!g_a64_main_loaded) {
-    for (int i = 0; i < ehdr->e_phnum; ++i) {
-      const Elf64_Phdr *ph = &phdrs[i];
-      if (ph->p_type != PT_TLS || !ph->p_memsz) continue;
-      const uint64_t align = ph->p_align ? ph->p_align : 1u;
-      std::lock_guard<std::recursive_mutex> lk(g_a64_tls_mx);
-      const uint64_t end = ctx.a64_static_tls_end;
-      const uint64_t offset = end + ((ph->p_vaddr - end) & (align - 1u));
-      if (tls_segment || (align & (align - 1u)) || align > 0x1000u ||
-          offset > TLS64_SELF_OFF || ph->p_memsz > TLS64_SELF_OFF - offset ||
-          ph->p_filesz > ph->p_memsz || ph->p_offset > buf.size() ||
-          ph->p_filesz > buf.size() - ph->p_offset) {
-        fprintf(stderr, "[arm64] invalid or oversized static TLS segment in %s\n", path);
-        guest_dl_error("invalid or oversized static TLS segment", path);
+  uint32_t tls_offset = 0, tls_module = 0, tls_align = 1;
+  bool tls_needs_static = false;
+  for (const auto &rs : rela_secs)
+    for (size_t k = 0; k < rs.n && !tls_needs_static; ++k)
+      tls_needs_static = ELF64_R_TYPE(rs.relas[k].r_info) == tls_tprel;
+  for (int i = 0; i < ehdr->e_phnum; ++i) {
+    const Elf64_Phdr *ph = &phdrs[i];
+    if (ph->p_type != PT_TLS || !ph->p_memsz) continue;
+    const uint64_t align = ph->p_align ? ph->p_align : 1u;
+    std::lock_guard<std::recursive_mutex> lk(g_a64_tls_mx);
+    if (tls_segment || (align & (align - 1u)) || align > 0x10000u ||
+        ph->p_memsz > UINT32_MAX / 4u || ph->p_filesz > ph->p_memsz ||
+        ph->p_offset > buf.size() || ph->p_filesz > buf.size() - ph->p_offset) {
+      fprintf(stderr, "[arm64] invalid TLS segment in %s (size 0x%llx, alignment 0x%llx)\n", path,
+              (unsigned long long)ph->p_memsz, (unsigned long long)align);
+      guest_dl_error("invalid TLS segment", path);
+      return reject_relocation();
+    }
+    if (ctx.a64_tls_module_count == A64_TLS_MODULE_MAX) {
+      fprintf(stderr, "[arm64] too many TLS modules: %s\n", path);
+      guest_dl_error("too many TLS modules", path);
+      return reject_relocation();
+    }
+    for (const auto &thread : ctx.tpidr_by_tid)
+      if (!a64_has_private_tls(thread.second)) {
+        fprintf(stderr, "[arm64] ELF TLS requires a compatible thread layout: %s\n", path);
+        guest_dl_error("ELF TLS requires a compatible thread layout", path);
         return reject_relocation();
       }
-      for (const auto &thread : ctx.tpidr_by_tid)
-        if (!a64_has_private_tls(thread.second)) {
-          guest_dl_error("static ELF TLS requires a compatible thread layout", path);
-          return reject_relocation();
-        }
-      tls_segment = ph;
+    const uint64_t end = ctx.a64_static_tls_end;
+    const uint64_t offset = end + ((ph->p_vaddr - end) & (align - 1u));
+    if (!g_a64_main_loaded && align <= 0x1000u && offset <= TLS64_DTV_OFF &&
+        ph->p_memsz <= TLS64_DTV_OFF - offset)
       tls_offset = (uint32_t)offset;
-    }
+    else if (tls_needs_static)
+      fprintf(stderr, "[arm64] %s: TLS segment of 0x%llx bytes does not fit the static area\n",
+              path, (unsigned long long)ph->p_memsz);
+    tls_segment = ph;
+    tls_align = (uint32_t)align;
+    tls_module = ctx.a64_tls_module_count + 1u;
   }
 
-  auto tls_relocation_value = [&](uint32_t index, int64_t addend, uint64_t &value) {
+  /* The module and in-module offset a TLS relocation names. A weak reference
+   * nobody defines succeeds with module 0 and the addend as its value. */
+  auto tls_symbol = [&](uint32_t index, int64_t addend, struct A64TlsModule &module,
+                        uint32_t &id, uint64_t &value) {
     uint32_t owner = backing_base;
     uint64_t symbol_offset = 0;
+    id = 0;
     if (index) {
       if (index >= dynsym_n) return false;
       const Elf64_Sym &symbol = dynsym[index];
-      if (ELF64_ST_TYPE(symbol.st_info) != STT_TLS) return false;
       struct ln64_sym resolved {};
       const bool local = symbol.st_shndx != SHN_UNDEF &&
           (ELF64_ST_BIND(symbol.st_info) == STB_LOCAL ||
@@ -84215,24 +84599,41 @@ static bool load_elf64(ArmExecCtx &ctx, const char *path,
         owner = ln64_module_bias(resolved.owner);
         symbol_offset = resolved.value - owner;
       } else if (symbol.st_shndx != SHN_UNDEF) {
+        if (ELF64_ST_TYPE(symbol.st_info) != STT_TLS) return false;
         symbol_offset = symbol.st_value;
       } else {
         value = (uint64_t)addend;
         return ELF64_ST_BIND(symbol.st_info) == STB_WEAK;
       }
     }
-    uint32_t offset = tls_offset;
-    if (owner != backing_base) {
-      const auto it = ctx.a64_static_tls_offsets.find(owner);
-      if (it == ctx.a64_static_tls_offsets.end()) return false;
-      offset = it->second;
+    value = symbol_offset + (uint64_t)addend;
+    if (owner == backing_base) {
+      id = tls_module;
+      module.static_offset = tls_offset;
+      return id != 0;
     }
-    value = offset + symbol_offset + (uint64_t)addend;
-    return offset != 0;
+    std::lock_guard<std::recursive_mutex> lk(g_a64_tls_mx);
+    for (uint32_t i = 0; i < ctx.a64_tls_module_count; ++i)
+      if (ctx.a64_tls_modules[i].bias == owner) {
+        module = ctx.a64_tls_modules[i];
+        id = i + 1u;
+        return true;
+      }
+    return false;
+  };
+  auto tls_relocatable = [&](const Elf64_Rela &rela) {
+    struct A64TlsModule module = {};
+    uint32_t id;
+    uint64_t value;
+    if (!tls_symbol((uint32_t)ELF64_R_SYM(rela.r_info), rela.r_addend, module, id, value))
+      return false;
+    return !id || ELF64_R_TYPE(rela.r_info) != tls_tprel || module.static_offset != 0;
   };
 
   /* Validate every strong relocation before publishing exports or running
    * constructors. Missing optional weak imports retain ELF's zero value. */
+  size_t missing_symbols = 0;
+  std::set<size_t> missing_seen;
   for (const auto &rs : rela_secs) {
     if (!dynsym || !dynstr) continue;
     const Elf64_Sym *symbols = dynsym;
@@ -84240,11 +84641,12 @@ static bool load_elf64(ArmExecCtx &ctx, const char *path,
     const char *names = dynstr;
     for (size_t k = 0; k < rs.n; ++k) {
       const size_t index = ELF64_R_SYM(rs.relas[k].r_info);
-      if (ELF64_R_TYPE(rs.relas[k].r_info) == tls_tprel) {
-        uint64_t value;
-        if (tls_relocation_value((uint32_t)index, rs.relas[k].r_addend, value)) continue;
-        fprintf(stderr, "[arm64] cannot resolve static TLS relocation in %s\n", path);
-        guest_dl_error("cannot resolve static TLS relocation", path);
+      const uint32_t type = (uint32_t)ELF64_R_TYPE(rs.relas[k].r_info);
+      if (type >= tls_dtpmod && type <= tls_desc) {
+        if (tls_relocatable(rs.relas[k])) continue;
+        fprintf(stderr, "[arm64] cannot resolve TLS relocation %u (%s) in %s\n", type,
+                index && index < count ? names + symbols[index].st_name : "local", path);
+        guest_dl_error("cannot resolve TLS relocation", path);
         return reject_relocation();
       }
       if (!index || index >= count) continue;
@@ -84256,20 +84658,35 @@ static bool load_elf64(ArmExecCtx &ctx, const char *path,
       if (g_guest_provider.count(name) || lookup_symbol_direct_va(name) ||
           lookup_symbol_svc(name) != UINT32_MAX ||
           (lnmod && ln64_lookup(lnmod, name, (uint32_t)index, &found))) continue;
-      fprintf(stderr, "[arm64] cannot locate symbol %s referenced by %s\n", name, path);
-      guest_dl_error("cannot locate symbol", name);
-      return reject_relocation();
+      /* Name every one of them: reporting only the first makes each fix
+       * reveal just the next. */
+      if (!missing_symbols++) guest_dl_error("cannot locate symbol", name);
+      if (missing_seen.insert(index).second)
+        fprintf(stderr, "[arm64] cannot locate symbol %s referenced by %s\n", name, path);
     }
   }
+  if (missing_symbols) return reject_relocation();
 
   if (tls_segment) {
     std::lock_guard<std::recursive_mutex> lk(g_a64_tls_mx);
-    uint8_t *image = ctx.a64_static_tls + tls_offset - TLS64_ELF_START;
+    const uint32_t size = (uint32_t)tls_segment->p_memsz;
+    uint8_t *image = (uint8_t *)calloc(1, size);
+    if (!image) {
+      guest_dl_error("out of memory", path);
+      return reject_relocation();
+    }
     memcpy(image, buf.data() + tls_segment->p_offset, tls_segment->p_filesz);
-    for (const auto &thread : ctx.tpidr_by_tid)
-      memcpy(ctx.mem.ptr(thread.second + tls_offset), image, tls_segment->p_memsz);
-    ctx.a64_static_tls_offsets[backing_base] = tls_offset;
-    ctx.a64_static_tls_end = tls_offset + (uint32_t)tls_segment->p_memsz;
+    ctx.a64_tls_modules[tls_module - 1u] = {
+      backing_base, tls_offset, size, tls_align,
+      (uint32_t)(tls_segment->p_vaddr & (tls_align - 1u)), image
+    };
+    ctx.a64_tls_module_count = tls_module;
+    if (tls_offset) {
+      memcpy(ctx.a64_static_tls + tls_offset - TLS64_ELF_START, image, size);
+      for (const auto &thread : ctx.tpidr_by_tid)
+        memcpy(ctx.mem.ptr(thread.second + tls_offset), image, size);
+      ctx.a64_static_tls_end = tls_offset + size;
+    }
   }
 
   jni_onload_va = 0;
@@ -84423,10 +84840,23 @@ static bool load_elf64(ArmExecCtx &ctx, const char *path,
           std::memcpy(ctx.mem.ptr(ro), &val, 8);
           continue;
         }
-        if (rt == tls_tprel) {
+        if (rt >= tls_dtpmod && rt <= tls_desc) {
+          struct A64TlsModule module = {};
+          uint32_t id = 0;
           uint64_t value = 0;
-          tls_relocation_value(si, rela.r_addend, value); /* validated above */
-          std::memcpy(ctx.mem.ptr(ro), &value, sizeof value);
+          tls_symbol(si, rela.r_addend, module, id, value); /* validated above */
+          uint64_t word[2] = {value, 0};
+          size_t bytes = 8;
+          if (rt == tls_dtpmod) word[0] = id;
+          else if (rt == tls_tprel && id) word[0] = module.static_offset + value;
+          else if (rt == tls_desc) {
+            word[0] = a64_guest_va(!id ? tlsdesc_undefined_stub()
+                                   : module.static_offset ? tlsdesc_static_stub() : tlsdesc_dynamic_stub());
+            word[1] = !id ? value : module.static_offset ? module.static_offset + value
+                      : (uint64_t)id << 32 | (uint32_t)value;
+            bytes = 16;
+          }
+          std::memcpy(ctx.mem.ptr(ro), word, bytes);
           continue;
         }
         if (si == 0) {
@@ -85495,6 +85925,9 @@ static bool dvm_load_guest_library(const char *name) {
       soname = "lib" + soname + ".so";
     path = g_main_lib_dir + "/" + soname;
     if (luna_file_access(path.c_str(), R_OK) != 0) {
+      /* A public platform library: already in every process, and it has no
+       * JNI_OnLoad (Fortnite loads GLESv3 this way). */
+      if (guest_platform_library_name(soname.c_str())) return true;
       fprintf(stderr, "[dvm] System.loadLibrary(%s): %s not found\n",
               name, path.c_str());
       return false;
@@ -86172,6 +86605,25 @@ extern "C" int arm_exec_local_connect(const char *path)
   int fd = luna_socket_open(AF_UNIX,SOCK_STREAM,0);
   if (fd < 0) return -1;
   if (!luna_socket_connect(fd,(const sockaddr *)&un,size)) return fd;
+  int error = errno;
+  luna_fd_close(fd);
+  errno = error;
+  return -1;
+}
+#else
+extern "C" int arm_exec_local_listen(const char *name)
+{
+  sockaddr_storage ss{};
+  auto &un = reinterpret_cast<sockaddr_un &>(ss);
+  if (!*name || strlen(name) >= sizeof un.sun_path - 1) { errno = EINVAL; return -1; }
+  un.sun_family = AF_UNIX;
+  memcpy(un.sun_path + 1, name, strlen(name));
+  socklen_t size = (socklen_t)(offsetof(sockaddr_un, sun_path) + 1 + strlen(name));
+  guest_net::map_unix_socket_path(ss, size);
+  guest_net::clear_stale_unix_socket(ss, size);
+  int fd = luna_socket_open(AF_UNIX, SOCK_STREAM, 0);
+  if (fd < 0) return -1;
+  if (!luna_socket_bind(fd, (const sockaddr *)&un, size) && !luna_socket_listen(fd, 50)) return fd;
   int error = errno;
   luna_fd_close(fd);
   errno = error;
