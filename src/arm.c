@@ -75,6 +75,9 @@ static void arm_vm_init(void *p)
   { static pthread_mutex_t tmp_g_m = PTHREAD_MUTEX_INITIALIZER; memcpy(&s->g_m, &tmp_g_m, sizeof tmp_g_m); }
 }
 /* The lookup arm_exec.cpp (C++) uses; see luna_vm.h. */
+#ifdef _WIN32
+struct luna_vm luna_vm = {.activity_lock = PTHREAD_MUTEX_INITIALIZER};
+#endif
 void *luna_vm_module_ext(int id, size_t size, void (*init)(void *))
 {
   return luna_vm_module(id, size, init);
