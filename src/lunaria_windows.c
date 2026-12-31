@@ -4976,6 +4976,26 @@ static int luna_zone(const char *zone, DYNAMIC_TIME_ZONE_INFORMATION *tz)
     MultiByteToWideChar(CP_UTF8, 0, zone, -1, tz->StandardName, 32);
     return 0;
   }
+  static SRWLOCK cache_lock = SRWLOCK_INIT;
+  static struct {
+    char zone[128];
+    DYNAMIC_TIME_ZONE_INFORMATION tz;
+    int ok;
+  } cache[8];
+  static unsigned next_slot;
+  size_t zlen = strlen(zone);
+  if (zlen < sizeof cache[0].zone) {
+    AcquireSRWLockShared(&cache_lock);
+    for (size_t i = 0; i < sizeof cache / sizeof cache[0]; i++) {
+      if (cache[i].ok && !strcmp(cache[i].zone, zone)) {
+        int res = cache[i].ok > 0 ? 0 : -1;
+        if (!res) *tz = cache[i].tz;
+        ReleaseSRWLockShared(&cache_lock);
+        return res;
+      }
+    }
+    ReleaseSRWLockShared(&cache_lock);
+  }
   const wchar_t *key = NULL;
   for (size_t i = 0; i < sizeof luna_windows_zones / sizeof luna_windows_zones[0]; i++)
     if (!strcmp(zone, luna_windows_zones[i].iana)) {
@@ -4988,20 +5008,60 @@ static int luna_zone(const char *zone, DYNAMIC_TIME_ZONE_INFORMATION *tz)
       return -1;
     key = native;
   }
+  int found = -1;
   for (DWORD i = 0; EnumDynamicTimeZoneInformation(i, tz) == ERROR_SUCCESS; i++)
-    if (!wcscmp(tz->TimeZoneKeyName, key))
-      return 0;
-  if (!wcscmp(key, L"UTC")) {
+    if (!wcscmp(tz->TimeZoneKeyName, key)) {
+      found = 0;
+      break;
+    }
+  if (found < 0 && !wcscmp(key, L"UTC")) {
     memset(tz, 0, sizeof *tz);
     wcscpy(tz->StandardName, L"UTC");
-    return 0;
+    found = 0;
   }
-  return -1;
+  if (zlen < sizeof cache[0].zone) {
+    AcquireSRWLockExclusive(&cache_lock);
+    size_t slot = next_slot++ % (sizeof cache / sizeof cache[0]);
+    memcpy(cache[slot].zone, zone, zlen + 1);
+    cache[slot].ok = found == 0 ? 1 : -1;
+    if (found == 0) cache[slot].tz = *tz;
+    ReleaseSRWLockExclusive(&cache_lock);
+  }
+  return found;
 }
 static BOOL luna_zone_year(WORD year, DYNAMIC_TIME_ZONE_INFORMATION *zone, TIME_ZONE_INFORMATION *out)
 {
-  if (zone->TimeZoneKeyName[0])
-    return GetTimeZoneInformationForYear(year, zone, out);
+  if (zone->TimeZoneKeyName[0]) {
+    static SRWLOCK ycache_lock = SRWLOCK_INIT;
+    static struct {
+      WORD year;
+      WCHAR key[128];
+      TIME_ZONE_INFORMATION tzi;
+      BOOL valid;
+    } ycache[16];
+    static unsigned ynext;
+    AcquireSRWLockShared(&ycache_lock);
+    for (size_t i = 0; i < sizeof ycache / sizeof ycache[0]; i++) {
+      if (ycache[i].valid && ycache[i].year == year && !wcscmp(ycache[i].key, zone->TimeZoneKeyName)) {
+        *out = ycache[i].tzi;
+        ReleaseSRWLockShared(&ycache_lock);
+        return TRUE;
+      }
+    }
+    ReleaseSRWLockShared(&ycache_lock);
+    BOOL ok = GetTimeZoneInformationForYear(year, zone, out);
+    if (ok) {
+      AcquireSRWLockExclusive(&ycache_lock);
+      size_t slot = ynext++ % (sizeof ycache / sizeof ycache[0]);
+      ycache[slot].year = year;
+      wcsncpy(ycache[slot].key, zone->TimeZoneKeyName, 127);
+      ycache[slot].key[127] = 0;
+      ycache[slot].tzi = *out;
+      ycache[slot].valid = TRUE;
+      ReleaseSRWLockExclusive(&ycache_lock);
+    }
+    return ok;
+  }
   out->Bias = zone->Bias;
   out->StandardBias = zone->StandardBias;
   out->DaylightBias = zone->DaylightBias;
