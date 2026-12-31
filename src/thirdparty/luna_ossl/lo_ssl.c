@@ -453,7 +453,7 @@ static int io_would_block(void)
 {
 #ifdef _WIN32
   int e = WSAGetLastError();
-  return e == WSAEWOULDBLOCK || e == WSAEINTR;
+  return e == WSAEWOULDBLOCK || e == WSAEINTR || e == WSAETIMEDOUT;
 #else
   return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR;
 #endif
