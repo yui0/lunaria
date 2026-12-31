@@ -12920,6 +12920,10 @@ static uint32_t futex_publish_wake(GuestVA uaddr, uint32_t max_wake)
   if (active == g_futex_wait_addrs.end() || active->second == 0u) {
     g_fx_wake_nowaiter.fetch_add(1, std::memory_order_relaxed);
     futex_event('W', uaddr, max_wake, 'n');
+    if (ftrace_addr(uaddr))
+      fprintf(stderr, "[ftrace] WAKE nowaiter uaddr=0x%llx max=%u tid=%u "
+                      "(the waker will assume it was delivered)\n",
+              (unsigned long long)uaddr, max_wake, g_current_tid);
     return 0;
   }
   /* A main-thread waiter remains registered until schedule_threads()
