@@ -439,9 +439,24 @@ void *luna_os_map_file_flags(void *want, size_t len, int prot, int policy,
 
   HANDLE m = CreateFileMappingA(h, NULL, page, 0, 0, NULL);
   if (!m) return NULL;
+  /* MapViewOfFile3/MapViewOfFileEx reject views extending past EOF, whereas
+   * POSIX mmap rounds the length up to a page boundary. Pass 0 (map to EOF)
+   * or clamp view_len when the requested rounded length exceeds the file. */
+  size_t view_len = len;
+  LARGE_INTEGER file_size;
+  if (GetFileSizeEx(h, &file_size) && file_size.QuadPart >= 0) {
+    uint64_t fsz = (uint64_t)file_size.QuadPart;
+    if (off >= fsz) {
+      CloseHandle(m);
+      errno = EINVAL;
+      return NULL;
+    }
+    uint64_t avail = fsz - off;
+    if (view_len >= avail) view_len = 0;
+  }
   void *p = NULL;
   if (fixed || sizeof(void *) < 8) {
-    p = MapViewOfFileEx(m, access, (DWORD)(off >> 32), (DWORD)off, len,
+    p = MapViewOfFileEx(m, access, (DWORD)(off >> 32), (DWORD)off, view_len,
                         fixed ? want : NULL);
   } else {
     /* Low VAs are aliases of the guest image backing store. An identity
@@ -459,7 +474,7 @@ void *luna_os_map_file_flags(void *want, size_t len, int prot, int policy,
       requirement.LowestStartingAddress = (void *)(uintptr_t)0x100000000ull;
       parameter.Type = MemExtendedParameterAddressRequirements;
       parameter.Pointer = &requirement;
-      p = map3(m, GetCurrentProcess(), NULL, off, len, 0, page, &parameter, 1);
+      p = map3(m, GetCurrentProcess(), NULL, off, view_len, 0, page, &parameter, 1);
     } else {
       /* Older Windows: probe a high free range. A race with another host
        * allocation makes MapViewOfFileEx fail; retry without overwriting. */
@@ -468,7 +483,7 @@ void *luna_os_map_file_flags(void *want, size_t len, int prot, int policy,
                                        PAGE_NOACCESS);
         if (!candidate) break;
         VirtualFree(candidate, 0, MEM_RELEASE);
-        p = MapViewOfFileEx(m, access, (DWORD)(off >> 32), (DWORD)off, len,
+        p = MapViewOfFileEx(m, access, (DWORD)(off >> 32), (DWORD)off, view_len,
                             candidate);
       }
     }
