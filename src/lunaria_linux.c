@@ -495,6 +495,18 @@ int luna_os_event_drain(int fd, uint64_t *out)
   return 0;
 }
 
+int luna_os_random_device_open(int strong, int cloexec)
+{
+  return open(strong ? "/dev/random" : "/dev/urandom",
+              O_RDONLY | (cloexec ? O_CLOEXEC : 0));
+}
+
+int luna_os_random_device_fd(int fd)
+{
+  (void)fd;   /* the host's own device node answers every operation */
+  return 0;
+}
+
 int luna_os_poll_create(int cloexec)
 {
   return epoll_create1(cloexec ? EPOLL_CLOEXEC : 0);

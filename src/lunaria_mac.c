@@ -807,6 +807,18 @@ static int luna_event_slot(int fd)
   return -1;
 }
 
+int luna_os_random_device_open(int strong, int cloexec)
+{
+  return open(strong ? "/dev/random" : "/dev/urandom",
+              O_RDONLY | (cloexec ? O_CLOEXEC : 0));
+}
+
+int luna_os_random_device_fd(int fd)
+{
+  (void)fd;   /* the host's own device node answers every operation */
+  return 0;
+}
+
 int luna_os_event_open(unsigned initval, int nonblock)
 {
   int fds[2], slot = -1;

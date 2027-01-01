@@ -308,6 +308,22 @@ int luna_os_random(void *buffer, size_t length)
   return 0;
 }
 
+/* A read from the synthetic /dev/urandom descriptor. The device never blocks
+ * and never runs out: every call draws fresh bytes instead of draining a
+ * finite backing object (std::random_device treats a short read as failure). */
+static ptrdiff_t win_entropy_read(void *buffer, size_t length)
+{
+  if (!length) return 0;
+  if (!buffer) {
+    errno = EFAULT;
+    return -1;
+  }
+  /* Android's 4 KiB page caps one read at MAX_RW_COUNT, as the kernel does. */
+  if (length > 0x7ffff000u) length = 0x7ffff000u;
+  if (luna_os_random(buffer, length) != 0) return -1;
+  return (ptrdiff_t)length;
+}
+
 void *luna_os_library_open(const char *path)
 {
   wchar_t *wide = luna_file_wide(path);
@@ -2146,6 +2162,17 @@ int luna_file_fd_info(int fd, luna_file_info *info)
     errno = EBADF;
     return -1;
   }
+  if (luna_os_random_device_fd(fd)) {
+    /* A character device, not the CRT "NUL" handle the descriptor is built on:
+     * /dev/urandom is crw-rw-rw- 1:9 and seeking/telling is meaningless. */
+    luna_file_info result = { 0 };
+    result.mode = 0020000u | 0666u;
+    result.rdevice = (1ull << 8) | 9ull;
+    result.links = 1;
+    result.block_size = (uint32_t)luna_os_page_size();
+    *info = result;
+    return 0;
+  }
   if (lookup(fd) != INVALID_SOCKET) {
     luna_file_info result = { 0 };
     result.mode = 0140000u | 0600u;
@@ -2833,6 +2860,13 @@ static ptrdiff_t file_positional_io(int fd, void *buffer, size_t length, int64_t
 }
 ptrdiff_t luna_file_pread(int fd, void *buffer, size_t length, int64_t offset)
 {
+  if (luna_os_random_device_fd(fd)) {
+    if (offset < 0) {
+      errno = EINVAL;
+      return -1;
+    }
+    return win_entropy_read(buffer, length);
+  }
   return file_positional_io(fd, buffer, length, offset, 0);
 }
 ptrdiff_t luna_file_pwrite(int fd, const void *buffer, size_t length, int64_t offset)
@@ -3490,7 +3524,7 @@ int luna_file_memstream_finish(luna_file_memstream *writer,
   return 0;
 }
 /* Winsock descriptors and I/O. */
-enum win_fd_kind { WIN_FD_SOCKET, WIN_FD_EVENT, WIN_FD_EPOLL };
+enum win_fd_kind { WIN_FD_SOCKET, WIN_FD_EVENT, WIN_FD_EPOLL, WIN_FD_ENTROPY };
 struct win_epoll;
 struct socket_state {
   unsigned references;
@@ -3858,6 +3892,31 @@ int luna_os_event_drain(int fd, uint64_t *out)
   return win_event_transfer(fd, out, false);
 }
 
+/* /dev/urandom as a synthetic descriptor: a CRT slot over the "NUL" device
+ * carries the number, and every read draws from the host CSPRNG. Nothing on
+ * disk backs it, so no temporary file and no path in the host namespace enter
+ * the descriptor table. */
+int luna_os_random_device_open(int strong, int cloexec)
+{
+  (void)strong;   /* Android's /dev/random and /dev/urandom share the pool. */
+  int fd = wrap_descriptor(INVALID_SOCKET, WIN_FD_ENTROPY, 0, 0, NULL);
+  if (fd < 0) return -1;
+  if (!cloexec && luna_fd_cloexec(fd, 0)) {
+    int error = errno;
+    luna_fd_close(fd);
+    errno = error;
+    return -1;
+  }
+  return fd;
+}
+
+int luna_os_random_device_fd(int fd)
+{
+  enum win_fd_kind kind;
+  lookup_kind(fd, &kind);
+  return kind == WIN_FD_ENTROPY;
+}
+
 static ptrdiff_t win_event_fd_io(int fd, void *buffer, size_t length, bool writing)
 {
   uint64_t count = 0;
@@ -4025,7 +4084,8 @@ static int win_epoll_scan_locked(struct win_epoll *poller, luna_os_poll_event *e
     if (entry->disabled) continue;
     struct socket_state *watched = entry->description;
     uint32_t ready = watched->kind == WIN_FD_EVENT ? win_event_ready(watched) :
-                      win_epoll_socket_ready(poller->native[i].revents);
+                     watched->kind == WIN_FD_ENTROPY ? (WIN_EPOLL_READ | WIN_EPOLL_WRITE) :
+                     win_epoll_socket_ready(poller->native[i].revents);
     ready &= entry->interest.events | WIN_EPOLL_ERR | WIN_EPOLL_HUP;
     if (entry->interest.events & WIN_EPOLL_EDGE) {
       uint32_t changed = ready & ~entry->observed;
@@ -4369,7 +4429,8 @@ int luna_fd_get_status(int fd)
   AcquireSRWLockShared(&socket_lock);
   for (struct socket_fd *p = sockets; p; p = p->next) {
     if (p->fd != fd) continue;
-    int flags = _O_RDWR | (p->state->nonblock ? LUNA_FILE_NONBLOCK : 0) |
+    int flags = (p->state->kind == WIN_FD_ENTROPY ? _O_RDONLY : _O_RDWR) |
+                (p->state->nonblock ? LUNA_FILE_NONBLOCK : 0) |
                 (p->state->append ? _O_APPEND : 0);
     ReleaseSRWLockShared(&socket_lock);
     return flags;
@@ -5236,6 +5297,7 @@ ptrdiff_t luna_fd_read(int fd, void *buffer, size_t length)
   enum win_fd_kind kind;
   SOCKET socket = lookup_kind(fd, &kind);
   unsigned int n = length > INT_MAX ? INT_MAX : (unsigned int)length;
+  if (kind == WIN_FD_ENTROPY) return win_entropy_read(buffer, length);
   if (kind == WIN_FD_EVENT) return win_event_fd_io(fd, buffer, length, false);
   if (kind == WIN_FD_EPOLL) {
     errno = EINVAL;
@@ -5258,6 +5320,10 @@ ptrdiff_t luna_fd_write(int fd, const void *buffer, size_t length)
   enum win_fd_kind kind;
   SOCKET socket = lookup_kind(fd, &kind);
   unsigned int n = length > INT_MAX ? INT_MAX : (unsigned int)length;
+  if (kind == WIN_FD_ENTROPY) {
+    errno = EBADF;   /* opened read-only, like the character device */
+    return -1;
+  }
   if (kind == WIN_FD_EVENT) return win_event_fd_io(fd, (void *)buffer, length, true);
   if (kind == WIN_FD_EPOLL) {
     errno = EINVAL;
@@ -5453,7 +5519,10 @@ rescan:
     const struct socket_fd *record = socket_find_locked((int)fds[i].fd);
     const SOCKET socket = record ? record->socket : INVALID_SOCKET;
     if (record && record->state->kind != WIN_FD_SOCKET) {
-      if (record->state->kind == WIN_FD_EVENT) {
+      if (record->state->kind == WIN_FD_ENTROPY) {
+        fds[i].revents = fds[i].events & (POLLIN | POLLOUT);
+        has_pipes = 1; /* always ready; no host handle to ask */
+      } else if (record->state->kind == WIN_FD_EVENT) {
         const uint32_t bits = win_event_ready(record->state);
         if (bits & WIN_EPOLL_READ) fds[i].revents |= fds[i].events & POLLIN;
         if (bits & WIN_EPOLL_WRITE) fds[i].revents |= fds[i].events & POLLOUT;

@@ -4167,7 +4167,7 @@ static bool a64_read_unmapped(bool is_arm64, int fd, GuestVA dst, size_t len, ss
     n = luna_fd_read(fd, &probe, 1);
   }
   if (n > 0) {
-    lseek(fd, -1, SEEK_CUR);
+    if (!luna_os_random_device_fd(fd)) lseek(fd, -1, SEEK_CUR);
     errno = EFAULT;
     n = -1;
   }
@@ -28142,6 +28142,23 @@ static int guest_open_path(const char *path, int flags, mode_t mode) {
       if (sl) path = sl;
     }
   }
+  /* /dev/urandom and /dev/random: Android's entropy character devices.  They
+   * are answered by a synthetic read-only descriptor backed by the host RNG,
+   * never by a file (TapTap's SDK builds a std::random_device in an ELF
+   * constructor, and an uncaught open failure terminates the process). */
+  if (luna_streq(path, "/dev/urandom") || luna_streq(path, "/dev/random")) {
+    if ((flags & 3) != 0) {   /* O_WRONLY / O_RDWR: the node is read-only here */
+      errno = EACCES;
+      return -1;
+    }
+    /* Guest O_CLOEXEC is 0x80000 on both Android ABIs. */
+    const int fd = luna_os_random_device_open(luna_streq(path, "/dev/random"),
+                                              (flags & 0x080000) != 0);
+    if (LUNARIA_ENV("LUNARIA_TRACE_OPEN"))
+      fprintf(stderr, "[guest_open] %s flags=%#x -> fd=%d errno=%d\n",
+              path, flags, fd, fd < 0 ? errno : 0);
+    return fd;
+  }
   /* Same in-memory /proc/<tid>/{status,stat,comm} fopen uses.  open(2)
    * must not fall through to the host /proc block for a live guest tid
    * and invent ENOENT — NMSS opens these with open, not fopen. */
@@ -38343,9 +38360,12 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
         ret32(~0u);
         break;
       }
-      off_t rc = lseek((int)(int64_t)g_svc_args64[0],
-                       (off_t)(int64_t)g_svc_args64[1],
-                       (int)g_svc_args64[2]);
+      const int fd = (int)(int64_t)g_svc_args64[0];
+      /* /dev/urandom is a noop_llseek character device: every seek succeeds
+       * and reports position 0. */
+      off_t rc = luna_os_random_device_fd(fd)
+                 ? (off_t)0
+                 : lseek(fd, (off_t)(int64_t)g_svc_args64[1], (int)g_svc_args64[2]);
       ret64(rc < 0 ? (uint64_t)guest_syscall_errno(errno) : (uint64_t)rc);
       break;
     }
@@ -50552,7 +50572,8 @@ aaudio_write_retry:
     // LP32 off_t is 32-bit; AAPCS64 passes the 64-bit off_t in x1 and whence in x2.
     off_t off = ctx.is_arm64 ? (off_t)(int64_t)g_svc_args64[1]
                 : (off_t)(int32_t)r1;
-    off_t res = lseek((int)r0, off, (int)r2);
+    off_t res = luna_os_random_device_fd((int)r0) ? (off_t)0
+                : lseek((int)r0, off, (int)r2);
     if (LUNARIA_ENV("LUNARIA_TRACE_LSEEK")) {
       char lp[64] = {0};
       if (luna_os_fd_path((int)r0, lp, sizeof lp) != 0) lp[0] = '\0';
@@ -50578,7 +50599,8 @@ aaudio_write_retry:
                   : (int64_t)((uint64_t)r2 | ((uint64_t)r3 << 32));
     uint32_t whence = ctx.is_arm64 ? (uint32_t)g_svc_args64[2]
                       : (regs[13] ? ctx.mem.read32(regs[13]) : 0u);
-    off_t res = lseek((int)r0, (off_t)off, (int)whence);
+    off_t res = luna_os_random_device_fd((int)r0) ? (off_t)0
+                : lseek((int)r0, (off_t)off, (int)whence);
     if (LUNARIA_ENV("LUNARIA_TRACE_LSEEK")) {
       char lp[64] = {0};
       if (luna_os_fd_path((int)r0, lp, sizeof lp) != 0) lp[0] = '\0';

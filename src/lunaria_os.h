@@ -1805,6 +1805,14 @@ void luna_os_command_pipe_close(intptr_t pipe);
 /* Fill with bytes from the host's cryptographic random source. */
 int luna_os_random(void *buffer, size_t length);
 
+/* Open /dev/urandom (strong == 0) or /dev/random (strong != 0) for the guest.
+ * Hosts without a device tree back this with a synthetic descriptor; the
+ * guest-visible behavior (read, pread, lseek, fstat, close, poll) is defined
+ * by the implementation. luna_os_random_device_fd() reports descriptors that
+ * need emulation in callers that issue host I/O directly. */
+int luna_os_random_device_open(int strong, int cloexec);
+int luna_os_random_device_fd(int fd);
+
 /* The host's network interfaces, for java.net.NetworkInterface.  Fills `out`
  * with at most `capacity` entries and returns how many; an interface is listed
  * once with all of its addresses; `index` is the host's interface index.  The
