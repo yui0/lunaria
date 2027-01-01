@@ -445,8 +445,6 @@ enum SvcId : uint32_t {
   SVC_PTHREAD_ATTR_GETSTACKSZ,
   SVC_VSNPRINTF_CHK,
   SVC_VSPRINTF_CHK,
-  SVC_SNPRINTF_CHK,
-  SVC_SPRINTF_CHK,
   SVC_ABS,
   SVC_SSCANF,
   SVC_VSSCANF,
@@ -2185,6 +2183,19 @@ enum SvcId : uint32_t {
    * later number, and the A32 fast-stub code encodes a few of them literally.
    * libdu.so (shuzilm DeviceID) imports it directly. */
   SVC_CREAT,
+  /* The __*printf_chk family is appended at the tail for the same reason:
+   * never insert mid-enum and shift the numeric ids the A32 fast stubs encode
+   * literally.  SVC_SNPRINTF_CHK/SVC_SPRINTF_CHK were briefly inserted after
+   * SVC_VSPRINTF_CHK; they now live here so every upstream id keeps its number.
+   * SVC_VSNPRINTF_CHK/SVC_VSPRINTF_CHK stay at their original positions above. */
+  SVC_SNPRINTF_CHK,
+  SVC_SPRINTF_CHK,
+  SVC_PRINTF_CHK,
+  SVC_VPRINTF_CHK,
+  SVC_FPRINTF_CHK,
+  SVC_VFPRINTF_CHK,
+  SVC_ASPRINTF_CHK,
+  SVC_VASPRINTF_CHK,
   SVC_TRAMP_TOTAL,
 };
 

@@ -917,6 +917,7 @@ static const std::pair<const char *, uint32_t> kSymbolSvcMap[] = {
   {"open",                  SVC_LIBC_OPEN},
   {"open64",                SVC_LIBC_OPEN},
   {"creat",                 SVC_CREAT},
+  {"creat64",               SVC_CREAT},
   {"openat",                SVC_OPENAT},
   {"close",                 SVC_LIBC_CLOSE},
   {"read",                  SVC_LIBC_READ},
@@ -1732,6 +1733,12 @@ static const std::pair<const char *, uint32_t> kSymbolSvcMap[] = {
   {"__vsprintf_chk",          SVC_VSPRINTF_CHK},
   {"__snprintf_chk",          SVC_SNPRINTF_CHK},
   {"__sprintf_chk",           SVC_SPRINTF_CHK},
+  {"__printf_chk",            SVC_PRINTF_CHK},
+  {"__vprintf_chk",           SVC_VPRINTF_CHK},
+  {"__fprintf_chk",           SVC_FPRINTF_CHK},
+  {"__vfprintf_chk",          SVC_VFPRINTF_CHK},
+  {"__asprintf_chk",          SVC_ASPRINTF_CHK},
+  {"__vasprintf_chk",         SVC_VASPRINTF_CHK},
   {"__open_2",                SVC_LIBC_OPEN},
   {"__mmap2",                 SVC_LIBC_MMAP2},
   {"__FD_SET_chk",            SVC_FD_SET_CHK},
@@ -29743,6 +29750,15 @@ static void arm_append_format(std::string &out, const char *fmt, ...)
 }
 
 static std::string arm_vformat(ArmExecCtx &ctx, const char *fmt, ArmVarArgs &ap) {
+  /* errno note: this formatter only returns the rendered string, so it never
+   * reports conversion errors.  In particular %ls/%S below are a lossy byte
+   * copy (non-ASCII becomes '?') and no mbrtowc()/wcrtomb() is invoked, hence a
+   * malformed multibyte sequence does not set EILSEQ on the guest errno.  This
+   * matches the plain SVC_PRINTF/SVC_SNPRINTF/SVC_SPRINTF handlers and
+   * liblunaria_guest.so's own formatter; the dedicated mbrtowc/wcrtomb/
+   * mbstowcs SVCs do propagate EILSEQ (see SVC_MBRTOWC).  Plumbing a
+   * conversion-error out-param through arm_vformat/arm_format_to is a larger
+   * change and is intentionally not done for the *_chk family. */
   std::string out;
   if (!fmt) return out;
   for (const char *p = fmt; *p; ++p) {
@@ -36590,6 +36606,35 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
     return ctx.is_arm64 ? g_svc_args64[i] : (GuestVA)regs[i];
   };
 
+  /* FORTIFY fatal path for a violation that is only known after the operation
+   * runs (the sprintf family: the would-be length exists only once the format
+   * is rendered).  Prints the same diagnostic as the pre-switch block below and
+   * runs the SVC_ABORT termination through a nested dispatch, exactly like the
+   * SVC_LUNA_GL_CALL path.  The guest thread is halted, so callers must `return;`
+   * immediately afterwards and must not write r0/ret32. */
+  auto fortify_abort_now = [&](const char *fname, uint64_t want, uint64_t have) {
+    fprintf(stderr, "[FORTIFY] %s: prevented %llu-byte operation "
+                    "on a %llu-byte destination (tid=%u lr=0x%08x) — "
+                    "aborting, as Android does\n", fname,
+            (unsigned long long)want, (unsigned long long)have,
+            g_current_tid, lr);
+    dispatch_svc_general(ctx, SVC_ABORT, regs);
+  };
+  /* Bounded sprintf_chk sink: copy at most slen-1 bytes and NUL-terminate via
+   * arm_format_to, then fatal when the full result length (excluding NUL) does
+   * not fit.  slen==0 always trips (the result length is >= 0).  Returns false
+   * after the abort path has run; the caller must return at once.  Mirrors
+   * liblunaria_guest.so __vsprintf_chk() in src/lib/guest.c. */
+  auto sprintf_chk_emit = [&](GuestVA buf, uint64_t slen,
+                               const std::string &rendered) -> bool {
+    arm_format_to(ctx, buf, (uint32_t)slen, rendered);
+    if (rendered.size() >= slen) {
+      fortify_abort_now("sprintf", rendered.size() + 1u, slen);
+      return false;
+    }
+    return true;
+  };
+
   /* FORTIFY. Android compiles application code with _FORTIFY_SOURCE, and the
    * calls it emits are not aliases of the plain functions: __memcpy_chk and
    * its relatives take one extra argument, the destination's size, which the
@@ -36754,6 +36799,21 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
         want = n < 0 ? 0u : (uint64_t)n;
       }
       have = argp(3);
+      break;
+    case SVC_SNPRINTF_CHK:
+    case SVC_VSNPRINTF_CHK:
+      /* __snprintf_chk / __vsnprintf_chk(buf, maxlen, flag, slen, fmt, ...):
+       * glibc __*snprintf_chk and bionic abort when the compiler-measured
+       * destination size slen is smaller than the caller-supplied bound
+       * maxlen, because the write could no longer be bounded by the object.
+       * The flag only enables PRINTF_FORTIFY %n hardening; this formatter has
+       * no such restriction and liblunaria_guest.so ignores flags too, so it
+       * is accepted but unused.  slen == (size_t)-1 is the "unknown object
+       * size" sentinel and naturally never trips want > have. */
+      fname = "snprintf";
+      plain = svc_no;
+      want = argp(1);   /* maxlen */
+      have = argp(3);   /* slen   */
       break;
     case SVC_POLL_CHK:
       /* __poll_chk(fds, count, timeout, fds_size): the array has to
@@ -59486,6 +59546,37 @@ fputws_done:
     ret32(p ? (uint32_t)s.size() : ~0u);
     break;
   }
+  case SVC_ASPRINTF_CHK:
+  case SVC_VASPRINTF_CHK: {
+    // __asprintf_chk(char **strp, int flag, const char *fmt, ...) and
+    // __vasprintf_chk(char **strp, int flag, const char *fmt, va_list ap).
+    // There is NO slen argument here: asprintf allocates the result itself,
+    // so unlike __sprintf_chk there is no caller buffer to bound.  In glibc
+    // flag>0 only turns on PRINTF_FORTIFY (%n restricted to read-only format
+    // strings); this formatter does not implement that restriction and
+    // liblunaria_guest.so ignores flags too, so flag is accepted but unused.
+    // AAPCS64: x0 strp, w1 flag, x2 fmt, then x3 is the first vararg / ap.
+    // LP32: r0..r2 are named; the vararg list / ap starts at r3 then stack.
+    const bool is_va = (svc_no == SVC_VASPRINTF_CHK);
+    ArmVarArgs ap{ctx, regs, is_va ? 0u : 3u,
+                  is_va ? (GuestVA)argp(3) : (GuestVA)regs[13],
+                  is_va, ctx.is_arm64};
+    std::string s = arm_vformat(ctx, ctx.mem.cstr(r2), ap);
+    if (s.size() > INT32_MAX) {
+      store_ptr(argp(0), 0);
+      arm_set_errno(ctx, ENOMEM);
+      ret32(~0u);
+      break;
+    }
+    uint32_t p = arm_malloc(ctx, (uint32_t)s.size() + 1);
+    if (p) {
+      memcpy(ctx.mem.ptr(p), s.c_str(), s.size() + 1);
+    }
+    else arm_set_errno(ctx, ENOMEM);
+    store_ptr(argp(0), p && ctx.is_arm64 ? a64_guest_va(p) : (GuestVA)p);
+    ret32(p ? (uint32_t)s.size() : ~0u);
+    break;
+  }
   case SVC_PRINTF: {
     ArmVarArgs ap{ctx, regs, 1, regs[13], false, ctx.is_arm64};
     std::string s = arm_vformat(ctx, ctx.mem.cstr(r0), ap);
@@ -59522,6 +59613,60 @@ fputws_done:
     FILE *f = resolve_file(ctx, argp(0));
     ArmVarArgs ap{ctx, regs, 0, r2, true, ctx.is_arm64};
     std::string s = arm_vformat(ctx, ctx.mem.cstr(r1), ap);
+    size_t written;
+    {
+      ArmLockDropped unlocked;
+      written = fwrite(s.data(), 1, s.size(), f ? f : stderr);
+    }
+    ret32(written == s.size() ? (uint32_t)written : (uint32_t)EOF);
+    break;
+  }
+  case SVC_PRINTF_CHK: {
+    // __printf_chk(flag, fmt, ...).  flag only enables PRINTF_FORTIFY %n
+    // hardening in glibc; the custom formatter has no destination object and
+    // liblunaria_guest.so ignores flags too, so it is accepted but unused.
+    // AAPCS64: w0=flag, x1=fmt, varargs from x2; LP32: r0/r1, varargs r2..
+    ArmVarArgs ap{ctx, regs, 2, regs[13], false, ctx.is_arm64};
+    std::string s = arm_vformat(ctx, ctx.mem.cstr(r1), ap);
+    {
+      ArmLockDropped unlocked;
+      fwrite(s.data(), 1, s.size(), stdout);
+    }
+    ret32((uint32_t)s.size());
+    break;
+  }
+  case SVC_VPRINTF_CHK: {
+    // __vprintf_chk(flag, fmt, ap): ap is x2 / r2 on both ABIs.
+    const GuestVA ap_va = argp(2);
+    ArmVarArgs ap{ctx, regs, 0, ap_va, true, ctx.is_arm64};
+    std::string s = arm_vformat(ctx, ctx.mem.cstr(r1), ap);
+    {
+      ArmLockDropped unlocked;
+      fwrite(s.data(), 1, s.size(), stdout);
+    }
+    ret32((uint32_t)s.size());
+    break;
+  }
+  case SVC_FPRINTF_CHK: {
+    // __fprintf_chk(stream, flag, fmt, ...): x0/r0 stream, w1/r1 flag,
+    // x2/r2 fmt, varargs from x3/r3 then the stack.
+    FILE *f = resolve_file(ctx, argp(0));
+    ArmVarArgs ap{ctx, regs, 3, regs[13], false, ctx.is_arm64};
+    std::string s = arm_vformat(ctx, ctx.mem.cstr(r2), ap);
+    size_t written;
+    {
+      ArmLockDropped unlocked;
+      written = fwrite(s.data(), 1, s.size(), f ? f : stderr);
+    }
+    ret32(written == s.size() ? (uint32_t)written : (uint32_t)EOF);
+    break;
+  }
+  case SVC_VFPRINTF_CHK: {
+    // __vfprintf_chk(stream, flag, fmt, ap): ap is x3 / r3 on both ABIs.
+    FILE *f = resolve_file(ctx, argp(0));
+    const GuestVA ap_va = argp(3);
+    ArmVarArgs ap{ctx, regs, 0, ap_va, true, ctx.is_arm64};
+    std::string s = arm_vformat(ctx, ctx.mem.cstr(r2), ap);
     size_t written;
     {
       ArmLockDropped unlocked;
@@ -67689,15 +67834,20 @@ mbsrtowcs_done:
     break;
   }
   case SVC_VSPRINTF_CHK: {
+    // __vsprintf_chk(buf, flag, slen, fmt, ap): slen is the only capacity.
     // LP32 spills ap; AAPCS64 passes it in x4.
+    const uint64_t slen = argp(2);
     GuestVA ap_va = ctx.is_arm64 ? regs[4] : (GuestVA)ctx.mem.read32(regs[13]);
     ArmVarArgs ap{ctx, regs, 0, ap_va, true, ctx.is_arm64};
-    ret32(arm_format_to(ctx, r0, UINT32_MAX, arm_vformat(ctx, ctx.mem.cstr(r3), ap)));
+    const std::string rendered = arm_vformat(ctx, ctx.mem.cstr(r3), ap);
+    if (!sprintf_chk_emit(r0, slen, rendered)) return;
+    ret32((uint32_t)rendered.size());
     break;
   }
   case SVC_SNPRINTF_CHK: {
     // __snprintf_chk(buf, n, flag, slen, fmt, ...): fmt is x4 on A64 (stack
-    // slot on LP32); the variadic arguments follow it.
+    // slot on LP32); the variadic arguments follow it.  The slen < n check
+    // runs in the FORTIFY pre-block above; here n is the bounded capacity.
     GuestVA fmt_va = ctx.is_arm64 ? (GuestVA)regs[4] : (GuestVA)ctx.mem.read32(regs[13]);
     ArmVarArgs ap{ctx, regs, ctx.is_arm64 ? 5u : 4u,
                   ctx.is_arm64 ? (GuestVA)regs[13] : (GuestVA)(regs[13] + 4u),
@@ -67706,9 +67856,13 @@ mbsrtowcs_done:
     break;
   }
   case SVC_SPRINTF_CHK: {
-    // __sprintf_chk(buf, flag, slen, fmt, ...)
+    // __sprintf_chk(buf, flag, slen, fmt, ...).  On LP32 the variadic args
+    // begin on the stack after r3; on AAPCS64 in x4..x7 then the stack.
+    const uint64_t slen = argp(2);
     ArmVarArgs ap{ctx, regs, 4, regs[13], false, ctx.is_arm64};
-    ret32(arm_format_to(ctx, r0, UINT32_MAX, arm_vformat(ctx, ctx.mem.cstr(r3), ap)));
+    const std::string rendered = arm_vformat(ctx, ctx.mem.cstr(r3), ap);
+    if (!sprintf_chk_emit(r0, slen, rendered)) return;
+    ret32((uint32_t)rendered.size());
     break;
   }
   case SVC_SSCANF: {
