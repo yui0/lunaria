@@ -5380,9 +5380,11 @@ rescan:
     }
     ReleaseSRWLockShared(&socket_lock);
     if (socket != INVALID_SOCKET) {
+      /* WSAPoll rejects POLLPRI with WSAEINVAL and reports out-of-band data
+       * as POLLRDBAND instead. Keep entries with no interest bits (events
+       * 0) so WSAPoll can still report POLLERR / POLLHUP for them. */
       short ev = (short)(fds[i].events & (POLLIN | POLLOUT));
       if (fds[i].events & POLLPRI) ev |= POLLRDBAND;
-      if (!ev) continue;
       indices[used] = i;
       native[used].fd = socket;
       native[used].events = ev;
@@ -5408,8 +5410,17 @@ rescan:
   if (!used && !ready && !has_pipes && timeout_ms) Sleep(timeout_ms < 0 ? INFINITE : (DWORD)timeout_ms);
   if (result != SOCKET_ERROR) {
     for (ULONG i = 0; i < used; ++i) {
-      fds[indices[i]].revents = native[i].revents;
-      if (native[i].revents) ++ready;
+      size_t index = indices[i];
+      short revents = native[i].revents;
+      /* WSAPoll has no POLLPRI; it reports out-of-band data as POLLRDBAND.
+       * Restore POLLPRI when that is what the caller asked for, otherwise
+       * the Android event translation masks the readiness away. */
+      if ((fds[index].events & POLLPRI) && (revents & POLLRDBAND)) {
+        revents &= (short)~POLLRDBAND;
+        revents |= POLLPRI;
+      }
+      fds[index].revents = revents;
+      if (revents) ++ready;
     }
   }
   if (!error && !ready && has_pipes && timeout_ms) {
