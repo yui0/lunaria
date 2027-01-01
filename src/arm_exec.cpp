@@ -1729,6 +1729,8 @@ static const std::pair<const char *, uint32_t> kSymbolSvcMap[] = {
   {"__strlcpy_chk",           SVC_STRLCPY_CHK},
   {"__vsnprintf_chk",         SVC_VSNPRINTF_CHK},
   {"__vsprintf_chk",          SVC_VSPRINTF_CHK},
+  {"__snprintf_chk",          SVC_SNPRINTF_CHK},
+  {"__sprintf_chk",           SVC_SPRINTF_CHK},
   {"__open_2",                SVC_LIBC_OPEN},
   {"__mmap2",                 SVC_LIBC_MMAP2},
   {"__FD_SET_chk",            SVC_FD_SET_CHK},
@@ -67669,6 +67671,22 @@ mbsrtowcs_done:
     // LP32 spills ap; AAPCS64 passes it in x4.
     GuestVA ap_va = ctx.is_arm64 ? regs[4] : (GuestVA)ctx.mem.read32(regs[13]);
     ArmVarArgs ap{ctx, regs, 0, ap_va, true, ctx.is_arm64};
+    ret32(arm_format_to(ctx, r0, UINT32_MAX, arm_vformat(ctx, ctx.mem.cstr(r3), ap)));
+    break;
+  }
+  case SVC_SNPRINTF_CHK: {
+    // __snprintf_chk(buf, n, flag, slen, fmt, ...): fmt is x4 on A64 (stack
+    // slot on LP32); the variadic arguments follow it.
+    GuestVA fmt_va = ctx.is_arm64 ? (GuestVA)regs[4] : (GuestVA)ctx.mem.read32(regs[13]);
+    ArmVarArgs ap{ctx, regs, ctx.is_arm64 ? 5u : 4u,
+                  ctx.is_arm64 ? (GuestVA)regs[13] : (GuestVA)(regs[13] + 4u),
+                  false, ctx.is_arm64};
+    ret32(arm_format_to(ctx, r0, r1, arm_vformat(ctx, ctx.mem.cstr(fmt_va), ap)));
+    break;
+  }
+  case SVC_SPRINTF_CHK: {
+    // __sprintf_chk(buf, flag, slen, fmt, ...)
+    ArmVarArgs ap{ctx, regs, 4, regs[13], false, ctx.is_arm64};
     ret32(arm_format_to(ctx, r0, UINT32_MAX, arm_vformat(ctx, ctx.mem.cstr(r3), ap)));
     break;
   }
