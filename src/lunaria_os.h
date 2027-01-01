@@ -1781,6 +1781,11 @@ const char *luna_os_library_error(void);
 int luna_os_setenv(const char *name, const char *value, int overwrite);
 /* Remove a host launch variable without changing guest environ. */
 int luna_os_unsetenv(const char *name);
+/* Read a launch/manifest metadata value. Checks the process environment first;
+ * if unset, falls back to <LUNARIA_META_DIR>/<name> for values that exceeded
+ * the host environment limit (e.g. Windows _putenv_s 32 KiB). Returned
+ * pointers remain valid for the lifetime of the process. */
+const char *luna_meta_get(const char *name);
 /* Nonblocking external command input: POSIX FIFO or Windows named pipe.
  * Windows paths use \\.\pipe\NAME. Open returns -1 on failure. */
 intptr_t luna_os_command_pipe_open(const char *path);
