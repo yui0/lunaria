@@ -672,12 +672,33 @@ int luna_os_memory_advise(void *addr, size_t len, int advice)
       return -1;
     }
     uintptr_t end = (uintptr_t)info.BaseAddress + info.RegionSize - 1;
-    if (advice == 4 && info.Type == MEM_PRIVATE &&
-        (info.Protect & (PAGE_READWRITE | PAGE_WRITECOPY |
-                         PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) &&
-        !(info.Protect & PAGE_GUARD)) {
+    if (advice == 4 && info.Type == MEM_PRIVATE) {
+      /* Linux MADV_DONTNEED discards private pages regardless of their
+       * protection. Windows has no non-destructive equivalent for committed
+       * private pages, so zero them in place; this preserves visible
+       * contents but does not reclaim the physical pages. MEM_MAPPED views
+       * are left intact. */
       uintptr_t stop = end < last ? end : last;
-      memset((void *)cursor, 0, (size_t)(stop - cursor + 1));
+      size_t span = (size_t)(stop - cursor + 1);
+      DWORD protect = info.Protect;
+      bool writable = !(protect & PAGE_GUARD) &&
+                      (protect & (PAGE_READWRITE | PAGE_WRITECOPY |
+                                  PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY));
+      if (writable) {
+        memset((void *)cursor, 0, span);
+      } else {
+        DWORD old;
+        if (!VirtualProtect((void *)cursor, span, PAGE_READWRITE, &old)) {
+          errno = GetLastError() == ERROR_INVALID_ADDRESS ? ENOMEM : EACCES;
+          return -1;
+        }
+        memset((void *)cursor, 0, span);
+        DWORD ignored;
+        if (!VirtualProtect((void *)cursor, span, old, &ignored)) {
+          errno = EACCES;
+          return -1;
+        }
+      }
     }
     if (end >= last) break;
     cursor = end + 1;
