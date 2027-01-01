@@ -133,21 +133,34 @@ static int fill_default_store(X509_STORE *store)
 #ifdef _WIN32
   else {
     if (!g_bundle.certs || strcmp(g_bundle.path, "wincrypt://ROOT")) {
-      sk_X509_pop_free(g_bundle.certs, X509_free);
-      g_bundle.certs = luna_sk_new();
-      snprintf(g_bundle.path, sizeof g_bundle.path, "%s", "wincrypt://ROOT");
-      g_bundle.stamp = 1;
-      HCERTSTORE hs = CertOpenSystemStoreA(0, "ROOT");
-      if (hs && g_bundle.certs) {
+      static const DWORD locations[] = {
+        CERT_SYSTEM_STORE_CURRENT_USER, CERT_SYSTEM_STORE_LOCAL_MACHINE
+      };
+      STACK_OF(X509) *certs = NULL;
+      int opened = 0;
+      for (size_t j = 0; j < sizeof locations / sizeof locations[0]; ++j) {
+        HCERTSTORE hs = CertOpenStore(CERT_STORE_PROV_SYSTEM_A, 0, 0,
+                                      locations[j] | CERT_STORE_READONLY_FLAG, "ROOT");
+        if (!hs) continue;
+        ++opened;
+        if (!certs) certs = luna_sk_new();
         PCCERT_CONTEXT ctx = NULL;
-        while ((ctx = CertEnumCertificatesInStore(hs, ctx)) != NULL) {
+        while (certs && (ctx = CertEnumCertificatesInStore(hs, ctx)) != NULL) {
           const unsigned char *der = ctx->pbCertEncoded;
           X509 *cert = d2i_X509(NULL, &der, (long)ctx->cbCertEncoded);
           if (cert) {
-            if (!luna_sk_push(g_bundle.certs, cert)) X509_free(cert);
+            if (!luna_sk_push(certs, cert)) X509_free(cert);
           }
         }
         CertCloseStore(hs, 0);
+      }
+      if (opened) {
+        sk_X509_pop_free(g_bundle.certs, X509_free);
+        g_bundle.certs = certs;
+        snprintf(g_bundle.path, sizeof g_bundle.path, "%s", "wincrypt://ROOT");
+        g_bundle.stamp = 1;
+      } else if (certs) {
+        sk_X509_pop_free(certs, X509_free);
       }
       ERR_clear_error();
     }

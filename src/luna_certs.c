@@ -15,17 +15,26 @@
 #ifdef _WIN32
 static FILE *open_windows_root_bundle(void)
 {
-  static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+  static SRWLOCK lock = SRWLOCK_INIT;
   static char cached_path[PATH_MAX];
-  BOOL pending = FALSE;
-  if (InitOnceBeginInitialize(&once, 0, &pending, NULL) && pending) {
+  /* Only successful builds are cached; transient failures can retry. */
+  AcquireSRWLockExclusive(&lock);
+  if (!cached_path[0]) {
     char temp_path[PATH_MAX];
     if (!luna_temp_path(temp_path, sizeof temp_path, "win-cacerts.pem")) {
-      HCERTSTORE store = CertOpenSystemStoreA(0, "ROOT");
-      if (store) {
-        FILE *out = luna_file_fopen(temp_path, "wb");
-        if (out) {
-          int count = 0;
+      FILE *out = luna_file_fopen(temp_path, "wb");
+      if (out) {
+        /* Open both user and machine ROOT stores so restricted accounts and
+         * service contexts see the same roots as an interactive desktop. */
+        static const DWORD locations[] = {
+          CERT_SYSTEM_STORE_CURRENT_USER, CERT_SYSTEM_STORE_LOCAL_MACHINE
+        };
+        int count = 0;
+        for (size_t i = 0; i < sizeof locations / sizeof locations[0]; ++i) {
+          HCERTSTORE store = CertOpenStore(CERT_STORE_PROV_SYSTEM_A, 0, 0,
+                                           locations[i] | CERT_STORE_READONLY_FLAG,
+                                           "ROOT");
+          if (!store) continue;
           PCCERT_CONTEXT ctx = NULL;
           while ((ctx = CertEnumCertificatesInStore(store, ctx)) != NULL) {
             const unsigned char *der = ctx->pbCertEncoded;
@@ -35,18 +44,19 @@ static FILE *open_windows_root_bundle(void)
               X509_free(cert);
             }
           }
-          ERR_clear_error();
-          if (fclose(out) == 0 && count > 0)
-            snprintf(cached_path, sizeof cached_path, "%s", temp_path);
-          else
-            luna_file_unlink(temp_path);
+          CertCloseStore(store, 0);
         }
-        CertCloseStore(store, 0);
+        ERR_clear_error();
+        if (fclose(out) == 0 && count > 0)
+          snprintf(cached_path, sizeof cached_path, "%s", temp_path);
+        else
+          luna_file_unlink(temp_path);
       }
     }
-    InitOnceComplete(&once, 0, NULL);
   }
-  return cached_path[0] ? luna_file_fopen(cached_path, "rb") : NULL;
+  FILE *result = cached_path[0] ? luna_file_fopen(cached_path, "rb") : NULL;
+  ReleaseSRWLockExclusive(&lock);
+  return result;
 }
 #endif
 
