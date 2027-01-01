@@ -50367,6 +50367,16 @@ aaudio_write_retry:
       break;
     }
     if (req == GUEST_FIONREAD || req == (unsigned long)FIONREAD) {
+      /* The synthetic random character device implements no FIONREAD; the
+       * backing handle is a NUL fd, so luna_socket_available() would only
+       * answer ENOTSOCK.  Linux returns ENOTTY for an unsupported ioctl. */
+      if (luna_os_random_device_fd(fd)) {
+        errno = ENOTTY;
+        if (uint32_t eva = errno_va(ctx, g_current_tid))
+          ctx.mem.write32(eva, guest_errno_word(errno));
+        ret32(~0u);
+        break;
+      }
       int n = 0;
       if (luna_socket_available(fd, &n) != 0) {
         if (uint32_t eva = errno_va(ctx, g_current_tid))
@@ -59796,7 +59806,9 @@ fputws_done:
       ArmLockDropped unlocked;
       n = luna_file_pwrite((int)r0, buf, cnt, off);
     }
-    RET_SSIZE(n);
+    /* RET_SSIZE alone drops errno: a failed pwrite (e.g. EBADF on a
+     * read-only entropy descriptor) must reach the guest. */
+    RET_SSIZE_ERRNO(n);
     break;
   }
   case SVC_PREAD:
@@ -59854,7 +59866,8 @@ fputws_done:
       ArmLockDropped unlocked;
       n = luna_file_pwrite((int)r0, buf, cnt, (off_t)off);
     }
-    RET_SSIZE(n);
+    /* Same errno propagation as SVC_PWRITE above. */
+    RET_SSIZE_ERRNO(n);
     break;
   }
   case SVC_FGETS: {

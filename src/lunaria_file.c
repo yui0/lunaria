@@ -1142,12 +1142,26 @@ int luna_symlink_fd_chmod(int fd,unsigned mode)
   sym_leave();
   return r;
 }
+/* The guest's /dev/urandom and /dev/random are served by the file backend as
+ * synthetic character devices on Windows (the host has no /dev tree).  The
+ * symlink resolver walks the host namespace and fails with ENOENT before the
+ * backend's path hook runs, so answer these exact guest names directly.  On
+ * POSIX the backend stats/accesses the real device node; bypassing the
+ * resolver is equivalent for a non-symlink character device. */
+static int sym_is_synthetic_random(const char *path)
+{
+  return path && (strcmp(path, "/dev/urandom") == 0 ||
+                  strcmp(path, "/dev/random") == 0);
+}
+
 int luna_symlink_infoat(int fd,const char *path,luna_file_info *info,int flags)
 {
   if (flags&~(LUNA_AT_NOFOLLOW|LUNA_AT_NO_AUTOMOUNT|LUNA_AT_EMPTY_PATH)) {
     errno=EINVAL;
     return -1;
   }
+  if (sym_is_synthetic_random(path))
+    return luna_file_infoat(fd,path,info,flags);
   if (path && !*path && (flags&LUNA_AT_EMPTY_PATH) && fd!=LUNA_AT_FDCWD) return luna_symlink_fd_info(fd,info);
   sym_enter();
   char actual[SYM_PATH];
@@ -1189,6 +1203,8 @@ int luna_symlink_accessat(int fd,const char *path,int mode,int flags)
     errno=EINVAL;
     return -1;
   }
+  if (sym_is_synthetic_random(path))
+    return luna_file_accessat(fd,path,mode,flags);
   sym_enter();
   char actual[SYM_PATH];
   int r=-1;
