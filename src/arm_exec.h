@@ -453,6 +453,10 @@ unsigned char *arm_exec_zip_read(const char *archive, const char *name,
 struct luna_view;
 bool arm_exec_zip_view(const char *archive, const char *name, bool installed,
                        struct luna_view *view);
+/* A file mapped into an arm64 guest's own address space (false on arm32). luna_view_release() leaves
+ * it there, as the process owns it; arm_exec_guest_file_unmap() takes it out again. */
+bool arm_exec_guest_file_view(const char *path, struct luna_view *view);
+void arm_exec_guest_file_unmap(const void *data, size_t size);
 
 /* Central-directory metadata, without inflating the member. Returns 1 if found. */
 struct arm_zip_metadata {

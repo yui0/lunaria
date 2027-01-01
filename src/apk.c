@@ -3176,7 +3176,23 @@ done:
   free(names);
   return result;
 }
-static int profile_storage(const char *root, const char *package, const char *profile)
+/* AOSP system/timezone output_data/iana/tzdata, IANA 2025a.
+ * Native runtimes read the packed TZif index directly from the system image. */
+static int android_tzdata(const char *exedir, const char *device_root)
+{
+  char src[APK_PATH], dir[APK_PATH], dst[APK_PATH];
+  const int sdk = lunaria_sdk_int();
+  const char *relative = sdk >= 30 ? "apex/com.android.tzdata/etc/tz" :
+                         sdk == 29 ? "apex/com.android.runtime/etc/tz" :
+                                     "system/usr/share/zoneinfo";
+  if (path_join(src, sizeof src, exedir, "system/tzdata")) return -1;
+  if (!exists(src)) return 0;
+  if (path_join(dir, sizeof dir, device_root, relative) || mkdirs(dir) ||
+      path_join(dst, sizeof dst, dir, "tzdata")) return -1;
+  return copy_system_image(src, dst);
+}
+
+static int profile_storage(const char *exedir, const char *root, const char *package, const char *profile)
 {
   if (!profile_valid(profile) || !package_valid(package))
     return apk_error("invalid profile or package name");
@@ -3244,7 +3260,7 @@ static int profile_storage(const char *root, const char *package, const char *pr
   }
   /* Like the app directories above, the device filesystem belongs to the
    * selected profile. exec retains the previous launch's environment. */
-  if (path_join(path, sizeof path, private_dir, "device-root") || env_set("LUNARIA_GUEST_ROOT", path, true) || mkdirs(path) || luna_android_fs_prepare(path) || android_system_bin(path) || android_system_fonts(path) || android_system_libs(path) || android_system_packages(root, path))
+  if (path_join(path, sizeof path, private_dir, "device-root") || env_set("LUNARIA_GUEST_ROOT", path, true) || mkdirs(path) || luna_android_fs_prepare(path) || android_system_bin(path) || android_system_fonts(path) || android_system_libs(path) || android_tzdata(exedir, path) || android_system_packages(root, path))
     return -1;
   return env_set("LUNARIA_PROFILE", profile, true);
 }
@@ -5205,7 +5221,7 @@ static int apk_prepare_inner(int *argc, const char ***argv)
     } else if (env_set("LUNARIA_GMS_PROFILE", profile, true)) goto done;
   } else if (!prepare && !install && !system_install && luna_google_services_enabled() &&
              google_environment_claim(root)) goto done;
-  if (profile_storage(root, m->package, profile))
+  if (profile_storage(exedir, root, m->package, profile))
     goto done;
   if (prepare) {
     char private_dir[APK_PATH];

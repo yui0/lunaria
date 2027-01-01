@@ -393,25 +393,6 @@ static bool t_sleep(struct dvm *vm, dvm_ref self, const union dvm_value *args,
   RETV();
 }
 
-/* Follows a wrapper chain (DataOutputStream, BufferedInputStream, the
- * FilterInputStream subclasses app code declares) down to the stream that owns
- * the bytes.  A wrapper keeps its delegate in `out`/`in`, the same field names
- * the JDK classes use, so a dex-declared subclass is already carrying it. */
-static dvm_ref stream_unwrap(struct dvm *vm, dvm_ref self, const char *field)
-{
-  for (int hop = 0; self && hop < 8; ++hop) {
-    union dvm_value probe = { 0 };
-    if ((dvm_get_field)(vm, self, "buf", "[B", &probe)) return self;
-    union dvm_value v = { 0 };
-    if (!(dvm_get_field)(vm, self, field, "Ljava/io/InputStream;", &v) &&
-        !(dvm_get_field)(vm, self, field, "Ljava/io/OutputStream;", &v))
-      return self;
-    if (!v.l || v.l == self) return self;
-    self = v.l;
-  }
-  return self;
-}
-
 /* The fields every byte stream and buffer keeps, resolved once per class.  A
  * ByteBuffer read goes through these on every byte, and a lookup by name (hash,
  * then string compares to validate it) cost more than the read. */
@@ -437,8 +418,29 @@ static union dvm_value *sf_slot(struct dvm *vm, struct dvm_object *o, int f)
     e->cls = o->cls;
     for (int i = 0; i < SF_N; ++i)
       e->slot[i] = dvm__field_slot(vm, o->cls, sf_def[i].name, sf_def[i].type);
+    /* Content is `buf` up to `count`; a `buf` alone is a codec's input block
+     * (InflaterInputStream), not what the stream reads as. */
+    if (e->slot[SF_COUNT] < 0) e->slot[SF_BUF] = -1;
   }
   return e->slot[f] >= 0 ? &o->slots[e->slot[f]] : NULL;
+}
+
+/* Follows a wrapper chain (DataOutputStream, BufferedInputStream, the
+ * FilterInputStream subclasses app code declares) down to the stream that owns
+ * the bytes.  A wrapper keeps its delegate in `out`/`in`, the same field names
+ * the JDK classes use, so a dex-declared subclass is already carrying it. */
+static dvm_ref stream_unwrap(struct dvm *vm, dvm_ref self, const char *field)
+{
+  for (int hop = 0; self && hop < 8; ++hop) {
+    if (sf_slot(vm, dvm__obj(vm, self), SF_BUF)) return self;
+    union dvm_value v = { 0 };
+    if (!(dvm_get_field)(vm, self, field, "Ljava/io/InputStream;", &v) &&
+        !(dvm_get_field)(vm, self, field, "Ljava/io/OutputStream;", &v))
+      return self;
+    if (!v.l || v.l == self) return self;
+    self = v.l;
+  }
+  return self;
 }
 
 static int sf_index(const char *name)
@@ -27589,6 +27591,13 @@ static bool zip_file_init(struct dvm *vm, dvm_ref self,
     (void)(dvm_get_field)(vm, path, "path", "Ljava/lang/String;", &value);
     path = value.l;
   }
+  /* (File, int mode[, Charset]): OPEN_READ = 1, optionally with OPEN_DELETE = 4. */
+  const char *sig = builtin_sig();
+  const int32_t mode = sig && !strncmp(sig, "(Ljava/io/File;I", 16) ? ARG(1).i : 1;
+  if (!(mode & 1) || (mode & ~5)) {
+    dvm__throw(vm, "java/lang/IllegalArgumentException", "Illegal mode: 0x%x", (unsigned)mode);
+    return false;
+  }
   if (!path) {
     dvm__throw(vm, "java/lang/NullPointerException", "zip file");
     return false;
@@ -27605,6 +27614,24 @@ static bool zip_file_init(struct dvm *vm, dvm_ref self,
   }
   union dvm_value value = { .l = path };
   (void)(dvm_set_field)(vm, self, "path", "Ljava/lang/String;", value);
+  (void)(dvm_set_field)(vm, self, "deleteOnClose", "Z", (union dvm_value){ .i = (mode & 4) != 0 });
+  RETV();
+}
+
+/* A ZipFile here names its archive and opens it per call, so it holds no descriptor to release;
+ * an archive opened with OPEN_DELETE goes away now. */
+static bool zip_file_close(struct dvm *vm, dvm_ref self, const union dvm_value *args, int nargs,
+                           union dvm_value *out)
+{
+  (void)args; (void)nargs;
+  union dvm_value doomed = { 0 }, path = { 0 };
+  (void)(dvm_get_field)(vm, self, "deleteOnClose", "Z", &doomed);
+  if (doomed.i && (dvm_get_field)(vm, self, "path", "Ljava/lang/String;", &path) && path.l) {
+    char host[DVM_PATH_MAX];
+    const char *mapped = arm_exec_map_guest_path(dvm_string_utf8(vm, path.l), host, sizeof host);
+    if (mapped) (void)luna_host_unlink(mapped);
+    (void)(dvm_set_field)(vm, self, "deleteOnClose", "Z", (union dvm_value){ .i = 0 });
+  }
   RETV();
 }
 
@@ -27818,20 +27845,23 @@ static bool zip_entry_is_directory(struct dvm *vm, dvm_ref self,
 }
 
 static const struct rt_field rt_zip_file_fields[] = {
-  { "path", "Ljava/lang/String;" }, F_END
+  { "path", "Ljava/lang/String;" }, { "deleteOnClose", "Z" }, F_END
 };
 
 static const struct rt_method rt_zip_file[] = {
   M("<init>", "(Ljava/lang/String;)V", zip_file_init),
   M("<init>", "(Ljava/io/File;)V", zip_file_init),
+  M("<init>", "(Ljava/io/File;I)V", zip_file_init),
+  M("<init>", "(Ljava/io/File;ILjava/nio/charset/Charset;)V", zip_file_init),
+  M("<init>", "(Ljava/lang/String;Ljava/nio/charset/Charset;)V", zip_file_init),
+  M("<init>", "(Ljava/io/File;Ljava/nio/charset/Charset;)V", zip_file_init),
   M("getEntry", "(Ljava/lang/String;)Ljava/util/zip/ZipEntry;",
   zip_file_get_entry),
   M("getInputStream", "(Ljava/util/zip/ZipEntry;)Ljava/io/InputStream;",
   zip_file_get_input_stream),
   M("entries", "()Ljava/util/Enumeration;", zip_file_entries),
   M("size", "()I", zip_file_size),
-  /* A ZipFile here names its archive and opens it per call, so it holds no descriptor to release. */
-  M("close", "()V", empty_void),
+  M("close", "()V", zip_file_close),
   M_END,
 };
 
@@ -28983,6 +29013,198 @@ static bool input_read_array(struct dvm *vm, dvm_ref self,
   };
   return am_vcall(vm, self, "read", "([BII)I", read_args, 3, out);
 }
+
+static dvm_ref ui_obj(struct dvm *vm, dvm_ref o, const char *name,
+                      const char *type)
+{
+  union dvm_value v = { 0 };
+  (void)(dvm_get_field)(vm, o, name, type, &v);
+  return v.l;
+}
+
+/* java.util.zip.InflaterInputStream: one buffer of compressed bytes from `in`
+ * at a time goes through the Inflater, so a stream of any length, or one that
+ * is still arriving, decodes as it is read.  fill() is called virtually, which
+ * is where a subclass supplies its own input. */
+static const char inflater_sig[] = "Ljava/util/zip/Inflater;";
+
+static bool infin_init(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                       int nargs, union dvm_value *out)
+{
+  union dvm_value inf = { .l = nargs > 1 ? ARG(1).l : 0 }, v = { .l = ARG(0).l };
+  const int32_t size = nargs > 2 ? ARG(2).i : 512;
+  if (!v.l || (nargs > 1 && !inf.l)) {
+    dvm__throw(vm, "java/lang/NullPointerException", "stream or inflater is null");
+    return false;
+  }
+  if (size <= 0) {
+    dvm__throw(vm, "java/lang/IllegalArgumentException", "buffer size <= 0");
+    return false;
+  }
+  (void)(dvm_set_field)(vm, self, "in", "Ljava/io/InputStream;", v);
+  if (!inf.l) {
+    struct dvm_class *c = dvm__class_by_desc(vm, inflater_sig);
+    inf.l = c ? dvm_new_object(vm, c) : 0;
+    if (!inf.l) return false;
+    (void)(dvm_set_field)(vm, self, "inf", inflater_sig, inf);
+    if (!am_vcall(vm, inf.l, "<init>", "()V", NULL, 0, out)) return false;
+    rt_set_int(vm, self, "usesDefaultInflater", 1);
+  }
+  (void)(dvm_set_field)(vm, self, "inf", inflater_sig, inf);
+  v.l = dvm_new_array(vm, 'B', "B", (uint32_t)size);
+  if (!v.l) return false;
+  (void)(dvm_set_field)(vm, self, "buf", "[B", v);
+  RETV();
+}
+
+static bool infin_open(struct dvm *vm, dvm_ref self)
+{
+  if (!rt_get_int(vm, self, "closed")) return true;
+  dvm__throw(vm, "java/io/IOException", "Stream closed");
+  return false;
+}
+
+static bool infin_fill(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                       int nargs, union dvm_value *out)
+{
+  (void)args;
+  (void)nargs;
+  if (!infin_open(vm, self)) return false;
+  const dvm_ref in = ui_obj(vm, self, "in", "Ljava/io/InputStream;");
+  const dvm_ref inf = ui_obj(vm, self, "inf", inflater_sig);
+  union dvm_value a[3] = { { .l = ui_obj(vm, self, "buf", "[B") }, { .i = 0 }, { 0 } }, got = { 0 };
+  a[2].i = a[0].l ? (int32_t)dvm_array_length(vm, a[0].l) : 0;
+  if (!am_vcall(vm, in, "read", "([BII)I", a, 3, &got)) return false;
+  rt_set_int(vm, self, "len", got.i);
+  if (got.i < 0) {
+    dvm__throw(vm, "java/io/EOFException", "Unexpected end of ZLIB input stream");
+    return false;
+  }
+  a[2] = got;
+  return am_vcall(vm, inf, "setInput", "([BII)V", a, 3, out);
+}
+
+static bool infin_read(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                       int nargs, union dvm_value *out)
+{
+  if (!infin_open(vm, self)) return false;
+  if (!ARG(0).l) {
+    dvm__throw(vm, "java/lang/NullPointerException", "buffer");
+    return false;
+  }
+  const int64_t size = dvm_array_length(vm, ARG(0).l), off = ARG(1).i, want = ARG(2).i;
+  if (off < 0 || want < 0 || off + want > size) {
+    dvm__throw(vm, "java/lang/IndexOutOfBoundsException", "read");
+    return false;
+  }
+  if (!want) RETI(0);
+  const dvm_ref inf = ui_obj(vm, self, "inf", inflater_sig);
+  for (;;) {
+    union dvm_value v = { 0 }, ignored = { 0 };
+    if (!am_vcall(vm, inf, "inflate", "([BII)I", args, nargs, &v)) {
+      const dvm_ref thrown = dvm_exception(vm);
+      struct dvm_class *c = thrown ? dvm_object_class(vm, thrown) : NULL;
+      if (c && dvm_streq(c->desc, "Ljava/util/zip/DataFormatException;")) {
+        dvm_clear_exception(vm);
+        dvm__throw(vm, "java/util/zip/ZipException", "Invalid ZLIB data format");
+      }
+      return false;
+    }
+    if (v.i) RETI(v.i);
+    if (!am_vcall(vm, inf, "finished", "()Z", NULL, 0, &v)) return false;
+    if (!v.i && !am_vcall(vm, inf, "needsDictionary", "()Z", NULL, 0, &v)) return false;
+    if (v.i) {
+      rt_set_int(vm, self, "reachEOF", 1);
+      RETI(-1);
+    }
+    if (!am_vcall(vm, inf, "needsInput", "()Z", NULL, 0, &v)) return false;
+    if (v.i && !am_vcall(vm, self, "fill", "()V", NULL, 0, &ignored)) return false;
+  }
+}
+
+static bool infin_read_byte(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                            int nargs, union dvm_value *out)
+{
+  (void)args;
+  (void)nargs;
+  union dvm_value a[3] = { { .l = ui_obj(vm, self, "singleByteBuf", "[B") }, { .i = 0 }, { .i = 1 } };
+  if (!a[0].l) {
+    if (!(a[0].l = dvm_new_array(vm, 'B', "B", 1))) return false;
+    (void)(dvm_set_field)(vm, self, "singleByteBuf", "[B", a[0]);
+  }
+  if (!am_vcall(vm, self, "read", "([BII)I", a, 3, out)) return false;
+  if (out->i >= 0) out->i = *(const uint8_t *)dvm_array_data(vm, a[0].l);
+  return true;
+}
+
+static bool infin_available(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                            int nargs, union dvm_value *out)
+{
+  (void)args;
+  (void)nargs;
+  if (!infin_open(vm, self)) return false;
+  RETI(!rt_get_int(vm, self, "reachEOF"));
+}
+
+static bool infin_skip(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                       int nargs, union dvm_value *out)
+{
+  (void)nargs;
+  int64_t left = ARG(0).j, done = 0;
+  if (left < 0) {
+    dvm__throw(vm, "java/lang/IllegalArgumentException", "negative skip length");
+    return false;
+  }
+  if (!infin_open(vm, self)) return false;
+  union dvm_value a[3] = { { .l = left ? dvm_new_array(vm, 'B', "B", 512) : 0 }, { .i = 0 }, { 0 } }, got = { 0 };
+  if (left && !a[0].l) return false;
+  if (left) dvm_pin(vm, a[0].l);
+  bool good = true;
+  while (done < left) {
+    a[2].i = left - done < 512 ? (int32_t)(left - done) : 512;
+    good = am_vcall(vm, self, "read", "([BII)I", a, 3, &got);
+    if (!good || got.i < 0) break;
+    done += got.i;
+  }
+  if (left) dvm_unpin(vm, a[0].l);
+  if (!good) return false;
+  RETJ(done);
+}
+
+static bool infin_close(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                        int nargs, union dvm_value *out)
+{
+  (void)args;
+  (void)nargs;
+  if (rt_get_int(vm, self, "closed")) RETV();
+  if (rt_get_int(vm, self, "usesDefaultInflater") &&
+      !am_vcall(vm, ui_obj(vm, self, "inf", inflater_sig), "end", "()V", NULL, 0, out))
+    return false;
+  rt_set_int(vm, self, "closed", 1);
+  return am_vcall(vm, ui_obj(vm, self, "in", "Ljava/io/InputStream;"), "close", "()V", NULL, 0, out);
+}
+
+static const struct rt_field rt_inflater_in_fields[] = {
+  { "inf", "Ljava/util/zip/Inflater;" }, { "buf", "[B" }, { "len", "I" },
+  { "closed", "Z" }, { "reachEOF", "Z" }, { "usesDefaultInflater", "Z" },
+  { "singleByteBuf", "[B" }, F_END
+};
+
+static const struct rt_method rt_inflater_in[] = {
+  M("<init>", "(Ljava/io/InputStream;)V", infin_init),
+  M("<init>", "(Ljava/io/InputStream;Ljava/util/zip/Inflater;)V", infin_init),
+  M("<init>", "(Ljava/io/InputStream;Ljava/util/zip/Inflater;I)V", infin_init),
+  M("fill", "()V", infin_fill),
+  M("read", "()I", infin_read_byte),
+  M("read", "([B)I", input_read_array),
+  M("read", "([BII)I", infin_read),
+  M("skip", "(J)J", infin_skip),
+  M("available", "()I", infin_available),
+  M("close", "()V", infin_close),
+  M("mark", "(I)V", nop_void),
+  M("markSupported", "()Z", ret_false),
+  M_END,
+};
 
 static const struct rt_method rt_in_stream[] = {
   M("<init>", "()V", st_init),
@@ -62356,6 +62578,19 @@ static bool window_set_soft_input_mode(struct dvm *vm, dvm_ref self,
   RETV();
 }
 
+static bool window_set_format(struct dvm *vm, dvm_ref self,
+                              const union dvm_value *args, int nargs,
+                              union dvm_value *out)
+{
+  (void)nargs;
+  const dvm_ref lp = window_attributes(vm, self);
+  if (lp && rt_get_int(vm, lp, "format") != ARG(0).i) {
+    rt_set_int(vm, lp, "format", ARG(0).i);
+    ui_invalidate();
+  }
+  RETV();
+}
+
 static bool window_flags(struct dvm *vm, dvm_ref self,
                          const union dvm_value *args, int nargs,
                          union dvm_value *out)
@@ -62750,6 +62985,7 @@ static const struct rt_method rt_window[] = {
   window_get_background),
   M("setBackgroundDrawableResource", "(I)V", window_set_background_resource),
   M("setSoftInputMode", "(I)V", window_set_soft_input_mode),
+  M("setFormat", "(I)V", window_set_format),
   M("takeSurface", "(Landroid/view/SurfaceHolder$Callback2;)V",
   window_take_surface),
   M_END,
@@ -68247,6 +68483,7 @@ static bool view_get_tree_observer(struct dvm *vm, dvm_ref self,
     v.l = c ? dvm_new_object(vm, c) : 0;
     (void)(dvm_set_field)(vm, self, "treeObserver",
                         "Landroid/view/ViewTreeObserver;", v);
+    (void)(dvm_set_field)(vm, v.l, "view", "Landroid/view/View;", (union dvm_value){ .l = self });
   }
   RETL(v.l);
 }
@@ -68473,6 +68710,46 @@ static bool view_gesture_exclusion_rects(struct dvm *vm, dvm_ref self,
   if (!stored.l) stored.l = coll_new_list(vm, "Ljava/util/ArrayList;");
   RETL(stored.l);
 }
+static bool view_set_key_listener(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                                  int nargs, union dvm_value *out)
+{
+  (void)nargs;
+  (void)(dvm_set_field)(vm, self, "onKeyListener", "Landroid/view/View$OnKeyListener;", ARG(0));
+  RETV();
+}
+
+/* A key goes down the tree to the focused view, each parent on the way free to
+ * intercept it by overriding dispatchKeyEvent; there the listener comes before
+ * onKeyDown/onKeyUp. */
+static bool view_dispatch_key(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                              int nargs, union dvm_value *out)
+{
+  const dvm_ref event = ARG(0).l;
+  if (!event) {
+    dvm__throw(vm, "java/lang/NullPointerException", "event");
+    return false;
+  }
+  dvm_ref child = g_focus_view;
+  for (int guard = 0; child && child != self && guard < 256; ++guard) {
+    const dvm_ref parent = ui_obj(vm, child, "parent", "Landroid/view/ViewParent;");
+    if (parent == self)
+      return am_vcall(vm, child, "dispatchKeyEvent", "(Landroid/view/KeyEvent;)Z", args, nargs, out);
+    child = parent;
+  }
+  if (child != self) RETI(0);
+  const int32_t code = rt_get_int(vm, event, "keyCode"), action = rt_get_int(vm, event, "action");
+  const dvm_ref listener = ui_obj(vm, self, "onKeyListener", "Landroid/view/View$OnKeyListener;");
+  if (listener && !rt_get_int(vm, self, "disabled")) {
+    union dvm_value a[3] = { { .l = self }, { .i = code }, { .l = event } };
+    if (!am_vcall(vm, listener, "onKey", "(Landroid/view/View;ILandroid/view/KeyEvent;)Z", a, 3, out))
+      return false;
+    if (out->i) return true;
+  }
+  if (action != 0 && action != 1) RETI(0);
+  union dvm_value a[2] = { { .i = code }, { .l = event } };
+  return am_vcall(vm, self, action ? "onKeyUp" : "onKeyDown", "(ILandroid/view/KeyEvent;)Z", a, 2, out);
+}
+
 static const struct rt_field rt_view_fields[] = {
   {"loaders","Ljava/util/List;"},
   {"receiveContentListener","Ljava/lang/Object;"}, {"receiveContentMimeTypes","[Ljava/lang/String;"},
@@ -68527,6 +68804,7 @@ static const struct rt_field rt_view_fields[] = {
   { "outlineProvider", "Landroid/view/ViewOutlineProvider;" },
   { "stateListAnimator", "Landroid/animation/StateListAnimator;" },
   { "clickListener", "Landroid/view/View$OnClickListener;" },
+  { "onKeyListener", "Landroid/view/View$OnKeyListener;" },
   { "clipToOutline", "Z" },
   { "transitionGroup", "Z" }, { "touchscreenBlocksFocus", "Z" }, { "keyboardCluster", "Z" },
   { "bgTintList", "Landroid/content/res/ColorStateList;" }, { "bgTintMode", "Landroid/graphics/PorterDuff$Mode;" },
@@ -70811,7 +71089,10 @@ static const struct rt_method rt_view[] = {
   M("jumpDrawablesToCurrentState", "()V", nop_void),
   M("setLayerType", "(ILandroid/graphics/Paint;)V", nop_void),
   M("setLongClickable", "(Z)V", nop_void),
-  M("setOnKeyListener", "(Landroid/view/View$OnKeyListener;)V", nop_void),
+  M("setOnKeyListener", "(Landroid/view/View$OnKeyListener;)V", view_set_key_listener),
+  M("dispatchKeyEvent", "(Landroid/view/KeyEvent;)Z", view_dispatch_key),
+  M("onKeyDown", "(ILandroid/view/KeyEvent;)Z", ret_false),
+  M("onKeyUp", "(ILandroid/view/KeyEvent;)Z", ret_false),
   M("awakenScrollBars", "()Z", ret_false),
   M("setEnabled", "(Z)V", view_set_enabled),
   M("isEnabled", "()Z", view_is_enabled),
@@ -71190,6 +71471,7 @@ static const struct rt_method rt_linear_layout_params[] = {
 };
 
 static const struct rt_field rt_view_tree_observer_fields[] = {
+  { "view", "Landroid/view/View;" },
   { "globalLayoutListener",
     "Landroid/view/ViewTreeObserver$OnGlobalLayoutListener;"
   },
@@ -74253,6 +74535,19 @@ static bool progress_bar_value(struct dvm *vm,dvm_ref self,const union dvm_value
   RETV();
 }
 
+/* An indeterminate-only style (the spinner) cannot be switched back. */
+static bool progress_bar_set_indeterminate(struct dvm *vm,dvm_ref self,const union dvm_value *args,
+                                           int nargs,union dvm_value *out)
+{
+  (void)nargs;
+  const int on=ARG(0).i!=0;
+  if(rt_get_int(vm,self,"indeterminate")!=on && (on || !rt_get_int(vm,self,"onlyIndeterminate"))) {
+    rt_set_int(vm,self,"indeterminate",on);
+    ui_invalidate();
+  }
+  RETV();
+}
+
 /* Drawables belong to initialization/property setters, never to getters. */
 static bool progress_bar_get_indeterminate_drawable(
   struct dvm *vm, dvm_ref self, const union dvm_value *args, int nargs,
@@ -74394,6 +74689,7 @@ static const struct rt_method rt_progress_bar[] = {
   M("incrementProgressBy","(I)V",progress_bar_value),
   M("incrementSecondaryProgressBy","(I)V",progress_bar_value),
   M("isIndeterminate","()Z",progress_bar_value),
+  M("setIndeterminate","(Z)V",progress_bar_set_indeterminate),
   M("onSizeChanged","(IIII)V",progress_bar_size_changed),
   M("onDraw","(Landroid/graphics/Canvas;)V",progress_bar_on_draw),
   M("onMeasure","(II)V",progress_bar_on_measure),
@@ -75655,7 +75951,14 @@ static void ime_run_layout_pass(struct dvm *vm)
     dvm__throw(vm,"java/lang/OutOfMemoryError","Layout dispatch");
     return;
   }
-  if(count) memcpy(observers,vm->layout_observers,count*sizeof *observers);
+  /* The observer of a view outside any window waits: the traversal that
+   * attaches the view is the first one to report to it. */
+  size_t attached=0;
+  for(size_t i=0; i<count; ++i) {
+    const dvm_ref observer=vm->layout_observers[i],view=ui_obj(vm,observer,"view","Landroid/view/View;");
+    if(!view || rt_get_int(vm,view,"attachedToWindow")) observers[attached++]=observer;
+  }
+  count=attached;
   for(size_t i=0; i<count; ++i) dvm_pin(vm,observers[i]);
   for(size_t i=0; i<count; ++i) {
     if(!vto_dispatch_global_layout(vm,observers[i],NULL,0,NULL))
@@ -78898,6 +79201,24 @@ static void alert_add(struct dvm *vm, dvm_ref parent, dvm_ref child)
   union dvm_value a = { .l = child }, ignored = { 0 };
   (void)vg_add_view(vm, parent, &a, 1, &ignored);
 }
+static const char *const alert_labels[] = { "positiveText", "negativeText", "neutralText" };
+static const char *const alert_listeners[] = { "positiveListener", "negativeListener", "neutralListener" };
+
+static bool alert_set_button(struct dvm *vm, dvm_ref self,
+                             const union dvm_value *args, int nargs, union dvm_value *out)
+{
+  int which = nargs == 3 ? ARG(0).i : -1;
+  if (which < -3 || which > -1) {
+    dvm__throw(vm, "java/lang/IllegalArgumentException", "Button does not exist");
+    return false;
+  }
+  int slot = -1 - which;
+  (void)(dvm_set_field)(vm, self, alert_labels[slot], "Ljava/lang/CharSequence;", ARG(nargs-2));
+  (void)(dvm_set_field)(vm, self, alert_listeners[slot],
+                        "Landroid/content/DialogInterface$OnClickListener;", ARG(nargs-1));
+  RETV();
+}
+
 static bool dialog_build_alert_content(struct dvm *vm, dvm_ref dialog)
 {
   if (!ui_is_a(vm, dialog, "android/app/AlertDialog")) return true;
@@ -78952,12 +79273,11 @@ static bool dialog_build_alert_content(struct dvm *vm, dvm_ref dialog)
   if (!row) return false;
   v.i = 0;
   (void)(dvm_set_field)(vm, row, "orientation", "I", v);
-  static const char *const labels[] = { "positiveText", "negativeText", "neutralText" };
   /* Negative, neutral, positive: the affirmative button is on the right. */
   static const int order[] = { 1, 2, 0 };
   for (unsigned j = 0; j < 3; ++j) {
     int i = order[j];
-    dvm_ref label = ui_obj(vm, dialog, labels[i], "Ljava/lang/CharSequence;");
+    dvm_ref label = ui_obj(vm, dialog, alert_labels[i], "Ljava/lang/CharSequence;");
     if (!label) continue;
     union dvm_value a = { .i = -1 - i }, button = { 0 };
     if (!dialog_make_button(vm, dialog, &a, 1, &button) || !button.l) return false;
@@ -78978,8 +79298,8 @@ static bool dialog_button_click(struct dvm *vm, dvm_ref button)
   dvm_ref dialog = ui_obj(vm, button, "alertDialog", "Landroid/app/AlertDialog;");
   if (!dialog) return false;
   int which = ui_int(vm, button, "alertWhich");
-  const char *field = which == -2 ? "negativeListener"
-                      : which == -3 ? "neutralListener" : "positiveListener";
+  if (which < -3 || which > -1) return false;
+  const char *field = alert_listeners[-1 - which];
   dvm_ref listener = ui_obj(vm, dialog, field,
                             "Landroid/content/DialogInterface$OnClickListener;");
   if (listener) {
@@ -79171,6 +79491,11 @@ static const struct rt_method rt_alert_dialog[]={
   M("<init>","(Landroid/content/Context;)V",dialog_init),
   M("<init>","(Landroid/content/Context;I)V",dialog_init),
   M("<init>","(Landroid/content/Context;ZLandroid/content/DialogInterface$OnCancelListener;)V",dialog_init),
+  M("setTitle","(Ljava/lang/CharSequence;)V",adb_set_title),
+  M("setTitle","(I)V",adb_set_title_resource),
+  M("setMessage","(Ljava/lang/CharSequence;)V",adb_set_message),
+  M("setButton","(ILjava/lang/CharSequence;Landroid/content/DialogInterface$OnClickListener;)V",alert_set_button),
+  M("setButton","(Ljava/lang/CharSequence;Landroid/content/DialogInterface$OnClickListener;)V",alert_set_button),
   M("setView","(Landroid/view/View;)V",alert_set_view),
   M("setView","(Landroid/view/View;IIII)V",alert_set_view),
   M("setView","(I)V",alert_set_view),M_END
@@ -104233,10 +104558,13 @@ static const struct rt_class rt_classes[] = {
   { "Ljava/io/FilterInputStream;", "Ljava/io/InputStream;",
     rt_filter_in_stream, rt_in_stream_fields, NULL
   },
-  { "Ljava/util/zip/ZipInputStream;", "Ljava/io/FilterInputStream;",
+  { "Ljava/util/zip/InflaterInputStream;", "Ljava/io/FilterInputStream;",
+    rt_inflater_in, rt_inflater_in_fields, NULL
+  },
+  { "Ljava/util/zip/ZipInputStream;", "Ljava/util/zip/InflaterInputStream;",
     rt_zip_in, rt_zip_in_fields, NULL
   },
-  { "Ljava/util/zip/GZIPInputStream;", "Ljava/io/FilterInputStream;",
+  { "Ljava/util/zip/GZIPInputStream;", "Ljava/util/zip/InflaterInputStream;",
     rt_gzip_in, rt_zip_in_fields, NULL
   },
   { "Ljavax/crypto/CipherInputStream;", "Ljava/io/FilterInputStream;",
@@ -104278,6 +104606,7 @@ static const struct rt_class rt_classes[] = {
   { "Ljava/util/zip/Deflater;", "Ljava/lang/Object;", rt_deflater, NULL,
     NULL
   },
+  { "Ljava/util/zip/ZipException;", "Ljava/io/IOException;", NULL, NULL, NULL },
   { "Ljava/util/zip/DataFormatException;", "Ljava/lang/Exception;", NULL,
     NULL, NULL
   },

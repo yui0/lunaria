@@ -2107,16 +2107,6 @@ android_app_Activity_kill(JNIEnv *env, jobject object, va_list args)
   (void)args;
 }
 
-/* Looper.getMainLooper() — static call; returns a stub so new Handler(looper)
- * gets a non-null argument and does not abort. */
-jobject
-android_os_Looper_getMainLooper(JNIEnv *env, jobject object, va_list args)
-{
-  (void)args;
-  static jobject sv;
-  return jvm_cached_object(env, &sv, "android/os/Looper");
-}
-
 /* Context.getResources() → Resources → Configuration.
  *
  * Both UE (FAndroidMisc locale/orientation queries) and the Netmarble SDK walk

@@ -572,7 +572,7 @@ inline void a64_map_coalesce(GuestVA lo, GuestVA hi);
 inline void a64_map_insert(GuestVA lo, GuestVA hi, uint32_t prot, bool owned,
                            bool file_backed = false, bool shared = false,
                            unsigned backing_handle = 0, uint64_t backing_offset = 0,
-                           uint64_t host_bias = 0) {
+                           uint64_t host_bias = 0, uint32_t name_id = 0) {
   a64_vma_trace("insert", lo, hi, prot);
   std::unique_lock<std::shared_mutex> lk(g_a64_maps_mu);
   auto it = std::lower_bound(g_a64_maps.begin(), g_a64_maps.end(), lo,
@@ -580,7 +580,7 @@ inline void a64_map_insert(GuestVA lo, GuestVA hi, uint32_t prot, bool owned,
     return m.lo < v;
   });
   g_a64_maps.insert(it, A64Mapping{lo, hi, prot, owned, file_backed, shared,
-                                  backing_handle, backing_offset, 0, host_bias});
+                                  backing_handle, backing_offset, name_id, host_bias});
   a64_map_coalesce(lo, hi);
   a64_maps_bump();
 }
@@ -650,7 +650,7 @@ inline void a64_map_declare_backing(BackingOffset base, uint64_t len,
 inline void a64_loaded_regions_unmap(GuestVA lo, GuestVA hi);
 
 inline A64Mapping a64_mapping_slice(A64Mapping mapping, GuestVA lo, GuestVA hi) {
-  if (mapping.backing_handle) mapping.backing_offset += lo - mapping.lo;
+  if (mapping.backing_handle || mapping.file_backed) mapping.backing_offset += lo - mapping.lo;
   mapping.lo = lo;
   mapping.hi = hi;
   return mapping;
@@ -1036,6 +1036,25 @@ inline GuestVA a64_va_map(GuestVA hint, uint64_t len, uint32_t prot,
   return image_fixed ? hint : (GuestVA)p;
 }
 
+/* The files behind file mappings, by host path and inode.  As the kernel's vm_file does, a mapping
+ * keeps the name its file had when it was mapped, also after the file is unlinked.  Entry 0 is "no
+ * file"; the table only grows. */
+struct A64MapFile { std::string path; uint64_t inode; };
+inline std::vector<A64MapFile> g_a64_map_files{A64MapFile{}};
+inline uint32_t a64_map_file_id(int fd) {
+  char path[4096];
+  luna_file_info info;
+  if (luna_file_fd_info(fd, &info) != 0 ||
+      luna_os_fd_path(fd, path, sizeof path) != 0) return 0;
+  const size_t n = strlen(path);
+  if (n > 10 && !strcmp(path + n - 10, " (deleted)")) path[n - 10] = '\0';   /* maps adds it itself */
+  std::unique_lock<std::shared_mutex> lk(g_a64_maps_mu);
+  for (size_t i = g_a64_map_files.size(); --i;)
+    if (g_a64_map_files[i].inode == info.inode && g_a64_map_files[i].path == path) return (uint32_t)i;
+  g_a64_map_files.push_back({path, (uint64_t)info.inode});
+  return (uint32_t)g_a64_map_files.size() - 1u;
+}
+
 /* File-backed mmap: guest VA == host VA, so this is a real host mmap of the
  * file, not an anonymous reservation that is then filled with pread.
  *
@@ -1111,7 +1130,7 @@ inline GuestVA a64_va_mmap_file(GuestVA hint, uint64_t len, uint32_t prot,
     a64_map_remove((GuestVA)p, (GuestVA)p + len, /*release=*/false);
   a64_map_insert((GuestVA)p, (GuestVA)p + len, prot, /*owned=*/true,
                  /*file_backed=*/true, shared,
-                 backing < 0 ? 0u : (unsigned)backing + 1u, (uint64_t)off);
+                 backing < 0 ? 0u : (unsigned)backing + 1u, (uint64_t)off, 0, a64_map_file_id(fd));
   return (GuestVA)p;
 }
 

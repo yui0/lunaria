@@ -2186,7 +2186,8 @@ struct luna_guest_mapping {
   bool owned, file_backed, shared;
   unsigned backing_handle; /* retained host descriptor plus one, or zero */
   uint64_t backing_offset;
-  uint32_t name_id;        /* PR_SET_VMA_ANON_NAME: index into the guest's name table, 0 = unnamed */
+  uint32_t name_id;        /* 0 = unnamed.  Anonymous: index into the guest's PR_SET_VMA_ANON_NAME table.
+                            * file_backed: index into the table of mapped files */
 #ifdef __cplusplus
   uint64_t host_bias = 0;
 #else

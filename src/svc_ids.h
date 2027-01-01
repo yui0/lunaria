@@ -678,7 +678,7 @@ enum SvcId : uint32_t {
    * fread/fgets on it fails although the caller has just said to try again. */
   SVC_CLEARERR,
   SVC_SIGACTION, /* sigaction(signum,new,old) */
-  SVC_PTHREAD_KILL, /* pthread_kill/tkill/kill(tid,sig) */
+  SVC_PTHREAD_KILL,
   SVC_BSD_SIGNAL, /* bsd_signal(signum,handler) */
   SVC_EGL_SYSTIME_FREQ, /* eglGetSystemTimeFrequencyNV() → u64 ticks/s */
   SVC_EGL_SYSTIME, /* eglGetSystemTimeNV() → u64 ticks */
@@ -2178,6 +2178,8 @@ enum SvcId : uint32_t {
   SVC_AAUDIO_STATE_TEXT,
   SVC_ASENSOR_Q_REGISTER,
   SVC_MEMFD_CREATE,
+  SVC_READDIR_R,
+  SVC_TKILL,
   SVC_TRAMP_TOTAL,
 };
 

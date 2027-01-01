@@ -7222,14 +7222,20 @@ static uint8_t *dex_read_file(const char *path, size_t *size)
 
 bool dvm_add_dex(struct dvm *vm, const char *path)
 {
-  /* An app may rewrite a file it loads, so keep a copy. */
-  size_t size = 0;
-  uint8_t *data = vm && path ? dex_read_file(path, &size) : NULL;
-  if (!data) return false;
-  const struct dvm_dex *dd = dex_publish(vm, (struct luna_view) {
-    .data = data, .size = size, .base = data
-  }, path);
-  if (!dd) return false;
+  if (!vm || !path) return false;
+  struct luna_view view;
+  const bool mapped = arm_exec_guest_file_view(path, &view);
+  if (!mapped) {
+    view.data = view.base = dex_read_file(path, &view.size);
+    if (!view.data) return false;
+  }
+  const uint8_t *data = view.data;
+  const size_t size = view.size;
+  const struct dvm_dex *dd = dex_publish(vm, view, path);
+  if (!dd) {
+    if (mapped) arm_exec_guest_file_unmap(data, size);
+    return false;
+  }
   luna_boot_dex_loaded(path, dd->file.class_defs_size, dd->file.method_ids_size, size);
   (void)arm_exec_boot_present();
   return true;

@@ -2097,12 +2097,6 @@ jvm_va_from_jvalues(struct jvm_va_wrap *v,JNIEnv *env,jmethodID method,const jva
            : ({ struct jvm_va_wrap v_; memset(&v_, 0, sizeof v_); \
                 ((T (*)(JNIEnv *, C, va_list))(f))((p0), (p1), v_.ap); }))
 
-#define JVM_CALL_NV_A(f, T, p0, p1, p2, mid, args) \
-   ((args) ? ({ struct jvm_va_wrap v_; \
-                jvm_va_from_jvalues(&v_, (p0), (mid), (args)); \
-                ((T (*)(JNIEnv *, jobject, jclass, va_list))(f))((p0), (p1), (p2), v_.ap); }) \
-           : ({ struct jvm_va_wrap v_; memset(&v_, 0, sizeof v_); \
-                ((T (*)(JNIEnv *, jobject, jclass, va_list))(f))((p0), (p1), (p2), v_.ap); }))
 #else
 #define JVM_CALL_A(f, T, C, p0, p1, mid, args) \
    ((args) ? ({ struct jvm_va_wrap v_; \
@@ -2110,11 +2104,6 @@ jvm_va_from_jvalues(struct jvm_va_wrap *v,JNIEnv *env,jmethodID method,const jva
                 ((T (*)(JNIEnv *, C, va_list))(f))((p0), (p1), v_.ap); }) \
            : ((T (*)(JNIEnv *, C, void *))(f))((p0), (p1), NULL))
 
-#define JVM_CALL_NV_A(f, T, p0, p1, p2, mid, args) \
-   ((args) ? ({ struct jvm_va_wrap v_; \
-                jvm_va_from_jvalues(&v_, (p0), (mid), (args)); \
-                ((T (*)(JNIEnv *, jobject, jclass, va_list))(f))((p0), (p1), (p2), v_.ap); }) \
-           : ((T (*)(JNIEnv *, jobject, jclass, void *))(f))((p0), (p1), (p2), NULL))
 #endif
 
 static void
@@ -2212,7 +2201,7 @@ JNIEnv_CallNonvirtualVoidMethodV(JNIEnv* p0, jobject p1, jclass p2, jmethodID p3
 {
   assert(p0 && p1 && p2 && p3);
   union {
-    void (*fun)(JNIEnv*, jobject, jclass, va_list);
+    void (*fun)(JNIEnv*, jobject, va_list);
     void *ptr;
   } f;
   f.ptr = jvm_wrap_method(jnienv_get_jvm(p0), p3);
@@ -2226,7 +2215,7 @@ JNIEnv_CallNonvirtualVoidMethodV(JNIEnv* p0, jobject p1, jclass p2, jmethodID p3
       return;
   }
   if (f.ptr)
-    f.fun(p0, p1, p2, p4);
+    f.fun(p0, p1, p4);
 }
 
 static void
@@ -2249,7 +2238,7 @@ JNIEnv_CallNonvirtualVoidMethodA(JNIEnv* p0, jobject p1, jclass p2, jmethodID p3
       return;
   }
   if (fp)
-    (void)JVM_CALL_NV_A(fp, jobject, p0, p1, p2, p3, p4);
+    (void)JVM_CALL_A(fp, void, jobject, p0, p1, p3, p4);
 }
 
 // N == Call method type convention (Long, Float, StaticLong, StaticFloat, etc...)
@@ -2300,7 +2289,7 @@ JNIEnv_CallNonvirtualVoidMethodA(JNIEnv* p0, jobject p1, jclass p2, jmethodID p3
    static T \
    JNIEnv_CallNonvirtual##N##MethodV(JNIEnv *p0, jobject p1, jclass p2, jmethodID method, va_list p4) { \
       assert(p0 && p1 && p2 && method); \
-      union { T (*fun)(JNIEnv*, jobject, jclass, va_list); void *ptr; } f; \
+      union { T (*fun)(JNIEnv*, jobject, va_list); void *ptr; } f; \
       f.ptr = jvm_wrap_method(jnienv_get_jvm(p0), method); \
       if (!f.ptr || dvm_jni_mode() == DVM_JNI_PREFER) { \
          jvalue rv; \
@@ -2311,7 +2300,7 @@ JNIEnv_CallNonvirtualVoidMethodA(JNIEnv* p0, jobject p1, jclass p2, jmethodID p3
          if (done) \
             return (T)rv.VF; \
       } \
-      return (f.ptr ? f.fun(p0, p1, p2, p4) : D); \
+      return (f.ptr ? f.fun(p0, p1, p4) : D); \
    } \
    static T \
    JNIEnv_CallNonvirtual##N##MethodA(JNIEnv *p0, jobject p1, jclass p2, jmethodID method, jvalue *p4) { \
@@ -2322,7 +2311,7 @@ JNIEnv_CallNonvirtualVoidMethodA(JNIEnv* p0, jobject p1, jclass p2, jmethodID p3
          if (jvm_dvm_try_nonvirtual(p0, p1, method, false, NULL, p4, &rv)) \
             return (T)rv.VF; \
       } \
-      return (fp ? JVM_CALL_NV_A(fp, T, p0, p1, p2, method, p4) : D); \
+      return (fp ? JVM_CALL_A(fp, T, jobject, p0, p1, method, p4) : D); \
    } \
    static T \
    JNIEnv_CallNonvirtual##N##Method(JNIEnv* p0, jobject p1, jclass p2, jmethodID method, ...) { \
