@@ -82,6 +82,7 @@ static SRWLOCK socket_lock = SRWLOCK_INIT;
 static void file_description_forget(int fd, HANDLE handle);
 static int file_status_register(int fd, int flags);
 static int file_status_nonblock(int fd, HANDLE handle, int enabled, int set);
+static void record_lock_drop_handle(HANDLE handle);
 
 #include <errno.h>
 #include <fcntl.h>
@@ -3115,12 +3116,181 @@ int luna_file_fclose(FILE *stream)
   }
   int fd = _fileno(stream);
   intptr_t handle = file_descriptor_handle(fd);
+  record_lock_drop_handle((HANDLE)handle);
   AcquireSRWLockExclusive(&socket_lock);
   int result = fclose(stream);
   file_description_forget(fd, (HANDLE)handle);
   ReleaseSRWLockExclusive(&socket_lock);
   return result;
 }
+/* fcntl(2) record locks. LockFileEx cannot back these: it is mandatory,
+ * handle-owned, conflicts with a second lock from this same process, has no
+ * owner/range query, and is not dropped when another descriptor for the file
+ * closes. The emulator hosts one guest process, so every record lock has the
+ * same owner and POSIX defines no conflict between them; the ranges are still
+ * tracked so locking, unlocking, splitting/merging and release on close have
+ * the same effect as on a device. */
+#define RECORD_LOCK_EOF UINT64_MAX
+struct record_lock_range {
+  int type;                /* LUNA_RECORD_READ or LUNA_RECORD_WRITE */
+  uint64_t first, end;     /* half-open [first, end); end==RECORD_LOCK_EOF is EOF */
+};
+struct record_lock_file {
+  DWORD volume;
+  uint64_t index;
+  struct record_lock_range *ranges;
+  size_t count, capacity;
+  struct record_lock_file *next;
+};
+static SRWLOCK record_lock_mutex = SRWLOCK_INIT;
+static struct record_lock_file *record_lock_files;
+
+static int record_lock_identity(HANDLE handle, DWORD *volume, uint64_t *index)
+{
+  BY_HANDLE_FILE_INFORMATION info;
+  if (!GetFileInformationByHandle(handle, &info)) return luna_file_error(GetLastError());
+  *volume = info.dwVolumeSerialNumber;
+  *index = ((uint64_t)info.nFileIndexHigh << 32) | info.nFileIndexLow;
+  return 0;
+}
+
+static struct record_lock_file *record_lock_lookup(DWORD volume, uint64_t index,
+                                                   int create)
+{
+  struct record_lock_file **link = &record_lock_files;
+  while (*link && ((*link)->volume != volume || (*link)->index != index))
+    link = &(*link)->next;
+  if (*link) return *link;
+  if (!create) return NULL;
+  struct record_lock_file *file = calloc(1, sizeof *file);
+  if (!file) return NULL;
+  file->volume = volume;
+  file->index = index;
+  *link = file;
+  return file;
+}
+
+/* Replace [first, end) with type (LUNA_RECORD_UNLOCK removes it), splitting
+ * any range the edit cuts and merging adjacent ranges of the same type. */
+static int record_lock_replace(struct record_lock_file *file, int type,
+                               uint64_t first, uint64_t end)
+{
+  if (type == LUNA_RECORD_UNLOCK && (file->count == 0 || first >= end)) return 0;
+  size_t capacity = file->count + 2;
+  struct record_lock_range *ranges = malloc(capacity * sizeof *ranges);
+  if (!ranges) {
+    errno = ENOMEM;
+    return -1;
+  }
+  size_t count = 0;
+  for (size_t i = 0; i < file->count; ++i) {
+    struct record_lock_range r = file->ranges[i];
+    if (r.end <= first || r.first >= end) {
+      ranges[count++] = r;
+      continue;
+    }
+    if (r.first < first) ranges[count++] = (struct record_lock_range){ r.type, r.first, first };
+    if (r.end > end) ranges[count++] = (struct record_lock_range){ r.type, end, r.end };
+  }
+  if (type != LUNA_RECORD_UNLOCK) {
+    size_t at = 0;
+    while (at < count && ranges[at].first < first) ++at;
+    memmove(ranges + at + 1, ranges + at, (count - at) * sizeof *ranges);
+    ranges[at] = (struct record_lock_range){ type, first, end };
+    ++count;
+    /* Merge with neighbours of the same type, which can only sit directly
+       beside the inserted range now that its span has been subtracted. */
+    size_t i = 0;
+    while (i + 1 < count) {
+      if (ranges[i].type == ranges[i + 1].type &&
+          ranges[i].end >= ranges[i + 1].first) {
+        if (ranges[i + 1].end > ranges[i].end) ranges[i].end = ranges[i + 1].end;
+        memmove(ranges + i + 1, ranges + i + 2,
+                (count - i - 2) * sizeof *ranges);
+        --count;
+      } else {
+        ++i;
+      }
+    }
+  }
+  free(file->ranges);
+  file->ranges = ranges;
+  file->count = count;
+  file->capacity = capacity;
+  return 0;
+}
+
+static int record_lock_bounds(int fd, HANDLE handle,
+                              const luna_file_record_lock *lock,
+                              uint64_t *first, uint64_t *end)
+{
+  int64_t base = 0;
+  if (lock->whence == SEEK_CUR) {
+    base = _lseeki64(fd, 0, SEEK_CUR);
+    if (base < 0) return -1;
+  } else if (lock->whence == SEEK_END) {
+    LARGE_INTEGER size;
+    if (!GetFileSizeEx(handle, &size)) return luna_file_error(GetLastError());
+    if (size.QuadPart < 0 || size.QuadPart > INT64_MAX) {
+      errno = EOVERFLOW;
+      return -1;
+    }
+    base = (int64_t)size.QuadPart;
+  } else if (lock->whence != SEEK_SET) {
+    errno = EINVAL;
+    return -1;
+  }
+  /* Reject offsets that would wrap before forming the absolute range. */
+  if ((lock->start > 0 && base > INT64_MAX - lock->start) ||
+      (lock->start < 0 && lock->start < -base)) {
+    errno = EINVAL;
+    return -1;
+  }
+  int64_t start = base + lock->start;
+  int64_t finish;
+  int through_eof = 0;
+  if (lock->length == 0) {
+    finish = start;
+    through_eof = 1;
+  } else if (lock->length > 0) {
+    if (lock->length > INT64_MAX - start) {
+      finish = start;
+      through_eof = 1;
+    } else {
+      finish = start + lock->length;
+    }
+  } else {
+    if (lock->length < -start) {
+      errno = EINVAL;
+      return -1;
+    }
+    finish = start;
+    start += lock->length;
+  }
+  *first = (uint64_t)start;
+  *end = through_eof ? RECORD_LOCK_EOF : (uint64_t)finish;
+  return 0;
+}
+
+static void record_lock_drop_handle(HANDLE handle)
+{
+  if (handle == INVALID_HANDLE_VALUE || GetFileType(handle) != FILE_TYPE_DISK) return;
+  DWORD volume;
+  uint64_t index;
+  if (record_lock_identity(handle, &volume, &index)) return;
+  AcquireSRWLockExclusive(&record_lock_mutex);
+  struct record_lock_file **link = &record_lock_files;
+  while (*link && ((*link)->volume != volume || (*link)->index != index))
+    link = &(*link)->next;
+  if (*link) {
+    struct record_lock_file *file = *link;
+    *link = file->next;
+    free(file->ranges);
+    free(file);
+  }
+  ReleaseSRWLockExclusive(&record_lock_mutex);
+}
+
 int luna_file_record_control(int fd, int command, luna_file_record_lock *lock)
 {
   if (!lock) {
@@ -3129,20 +3299,62 @@ int luna_file_record_control(int fd, int command, luna_file_record_lock *lock)
   }
   if (command < LUNA_RECORD_QUERY || command > LUNA_RECORD_WAIT ||
       lock->type < LUNA_RECORD_READ || lock->type > LUNA_RECORD_UNLOCK ||
-      (lock->whence != SEEK_SET && lock->whence != SEEK_CUR && lock->whence != SEEK_END)) {
+      (lock->whence != SEEK_SET && lock->whence != SEEK_CUR && lock->whence != SEEK_END) ||
+      (command == LUNA_RECORD_QUERY && lock->type == LUNA_RECORD_UNLOCK)) {
     errno = EINVAL;
     return -1;
   }
-  if (file_descriptor_handle(fd) == -1) {
+  intptr_t native = file_descriptor_handle(fd);
+  if (native == -1) {
     errno = EBADF;
     return -1;
   }
-  /* LockFileEx is a mandatory, handle-owned lock. It cannot implement
-   * F_GETLK's owner/range query or POSIX process locks (merging/splitting and
-   * release when any fd for that file closes). Do not report a fictitious
-   * unlocked range or silently substitute Java's handle-owned byte locks. */
-  errno = ENOTSUP;
-  return -1;
+  HANDLE handle = (HANDLE)native;
+  if (lookup(fd) != INVALID_SOCKET || GetFileType(handle) != FILE_TYPE_DISK) {
+    errno = EINVAL;
+    return -1;
+  }
+  if (lock->type != LUNA_RECORD_UNLOCK) {
+    /* The descriptor must carry the access its lock implies. */
+    typedef NTSTATUS (NTAPI *query_file_fn)(HANDLE, PIO_STATUS_BLOCK, PVOID, ULONG,
+                                            FILE_INFORMATION_CLASS);
+    query_file_fn query = (query_file_fn)(void *)GetProcAddress(
+                            GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationFile");
+    FILE_ACCESS_INFORMATION access;
+    IO_STATUS_BLOCK status;
+    if (query && query(handle, &status, &access, sizeof access, FileAccessInformation) >= 0) {
+      DWORD need = lock->type == LUNA_RECORD_WRITE ? FILE_WRITE_DATA : FILE_READ_DATA;
+      if (!(access.AccessFlags & need)) {
+        errno = EBADF;
+        return -1;
+      }
+    }
+  }
+  uint64_t first, end;
+  if (record_lock_bounds(fd, handle, lock, &first, &end)) return -1;
+  if (command == LUNA_RECORD_QUERY) {
+    /* Every lock belongs to this process, including any held through an
+       alias of this descriptor, so no other owner can block this request. */
+    lock->type = LUNA_RECORD_UNLOCK;
+    return 0;
+  }
+  DWORD volume;
+  uint64_t index;
+  if (record_lock_identity(handle, &volume, &index)) return -1;
+  AcquireSRWLockExclusive(&record_lock_mutex);
+  int result = 0;
+  struct record_lock_file *file = record_lock_lookup(volume, index,
+                             lock->type != LUNA_RECORD_UNLOCK);
+  if (!file) {
+    if (lock->type != LUNA_RECORD_UNLOCK) {
+      errno = ENOMEM;
+      result = -1;
+    }
+  } else {
+    result = record_lock_replace(file, lock->type, first, end);
+  }
+  ReleaseSRWLockExclusive(&record_lock_mutex);
+  return result;
 }
 FILE *luna_file_memstream_begin(luna_file_memstream *writer)
 {
@@ -4788,6 +5000,10 @@ static int fd_duplicate(int fd, int target, int minimum, int close_on_exec)
       error = errno;
       goto done;
     }
+    /* Closing the previous occupant of target drops the record locks this
+       process held on that file; an alias to fd itself is not closed. */
+    if (target != fd && replaced_handle != -1)
+      record_lock_drop_handle((HANDLE)replaced_handle);
     result = target;
     struct socket_fd **at = &sockets;
     while (*at && (*at)->fd != target) at = &(*at)->next;
@@ -4984,6 +5200,7 @@ int luna_fd_close(int fd)
     }
     file_description_forget(fd, (HANDLE)handle);
     pipe_forget((HANDLE)handle);
+    record_lock_drop_handle((HANDLE)handle);
     int result = _close(fd);
     ReleaseSRWLockExclusive(&socket_lock);
     return result;
