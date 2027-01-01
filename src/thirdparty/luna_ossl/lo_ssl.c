@@ -16,6 +16,8 @@
 #include <sys/stat.h>
 #ifdef _WIN32
 #include <winsock2.h>
+#include <windows.h>
+#include <wincrypt.h>
 #else
 #include <sys/socket.h>
 #include <unistd.h>
@@ -128,6 +130,44 @@ static int fill_default_store(X509_STORE *store)
     for (int i = 0; g_bundle.certs && i < g_bundle.certs->n; ++i)
       if (X509_STORE_add_cert(store, g_bundle.certs->d[i])) ++added;
   }
+#ifdef _WIN32
+  else {
+    if (!g_bundle.certs || strcmp(g_bundle.path, "wincrypt://ROOT")) {
+      static const DWORD locations[] = {
+        CERT_SYSTEM_STORE_CURRENT_USER, CERT_SYSTEM_STORE_LOCAL_MACHINE
+      };
+      STACK_OF(X509) *certs = NULL;
+      int opened = 0;
+      for (size_t j = 0; j < sizeof locations / sizeof locations[0]; ++j) {
+        HCERTSTORE hs = CertOpenStore(CERT_STORE_PROV_SYSTEM_A, 0, 0,
+                                      locations[j] | CERT_STORE_READONLY_FLAG, "ROOT");
+        if (!hs) continue;
+        ++opened;
+        if (!certs) certs = luna_sk_new();
+        PCCERT_CONTEXT ctx = NULL;
+        while (certs && (ctx = CertEnumCertificatesInStore(hs, ctx)) != NULL) {
+          const unsigned char *der = ctx->pbCertEncoded;
+          X509 *cert = d2i_X509(NULL, &der, (long)ctx->cbCertEncoded);
+          if (cert) {
+            if (!luna_sk_push(certs, cert)) X509_free(cert);
+          }
+        }
+        CertCloseStore(hs, 0);
+      }
+      if (opened) {
+        sk_X509_pop_free(g_bundle.certs, X509_free);
+        g_bundle.certs = certs;
+        snprintf(g_bundle.path, sizeof g_bundle.path, "%s", "wincrypt://ROOT");
+        g_bundle.stamp = 1;
+      } else if (certs) {
+        sk_X509_pop_free(certs, X509_free);
+      }
+      ERR_clear_error();
+    }
+    for (int i = 0; g_bundle.certs && i < g_bundle.certs->n; ++i)
+      if (X509_STORE_add_cert(store, g_bundle.certs->d[i])) ++added;
+  }
+#endif
   pthread_mutex_unlock(&g_lock);
   if (dir && *dir) {                                              /* a directory of PEM files (hashed names too) */
     DIR *d = opendir(dir);
@@ -426,7 +466,7 @@ static int io_would_block(void)
 {
 #ifdef _WIN32
   int e = WSAGetLastError();
-  return e == WSAEWOULDBLOCK || e == WSAEINTR;
+  return e == WSAEWOULDBLOCK || e == WSAEINTR || e == WSAETIMEDOUT;
 #else
   return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR;
 #endif

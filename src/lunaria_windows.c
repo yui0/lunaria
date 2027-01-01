@@ -672,14 +672,40 @@ int luna_os_memory_advise(void *addr, size_t len, int advice)
       return -1;
     }
     uintptr_t end = (uintptr_t)info.BaseAddress + info.RegionSize - 1;
+    if (advice == 4 && info.Type == MEM_PRIVATE) {
+      /* Linux MADV_DONTNEED discards private pages regardless of their
+       * protection. Windows has no non-destructive equivalent for committed
+       * private pages, so zero them in place; this preserves visible
+       * contents but does not reclaim the physical pages. MEM_MAPPED views
+       * are left intact. */
+      uintptr_t stop = end < last ? end : last;
+      size_t span = (size_t)(stop - cursor + 1);
+      DWORD protect = info.Protect;
+      bool writable = !(protect & PAGE_GUARD) &&
+                      (protect & (PAGE_READWRITE | PAGE_WRITECOPY |
+                                  PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY));
+      if (writable) {
+        memset((void *)cursor, 0, span);
+      } else {
+        DWORD old;
+        if (!VirtualProtect((void *)cursor, span, PAGE_READWRITE, &old)) {
+          errno = GetLastError() == ERROR_INVALID_ADDRESS ? ENOMEM : EACCES;
+          return -1;
+        }
+        memset((void *)cursor, 0, span);
+        DWORD ignored;
+        if (!VirtualProtect((void *)cursor, span, old, &ignored)) {
+          errno = EACCES;
+          return -1;
+        }
+      }
+    }
     if (end >= last) break;
     cursor = end + 1;
   }
   /* Access-pattern advice is a hint; Windows keeps its own paging policy. */
-  if (advice <= 2) return 0;
+  if (advice <= 2 || advice == 4) return 0;
   if (advice != 3) {
-    /* DiscardVirtualMemory does not promise zero-filled anonymous pages,
-     * so it cannot implement Linux MADV_DONTNEED. Preserve the mapping. */
     errno = ENOTSUP;
     return -1;
   }
@@ -5375,9 +5401,14 @@ rescan:
     }
     ReleaseSRWLockShared(&socket_lock);
     if (socket != INVALID_SOCKET) {
+      /* WSAPoll rejects POLLPRI with WSAEINVAL and reports out-of-band data
+       * as POLLRDBAND instead. Keep entries with no interest bits (events
+       * 0) so WSAPoll can still report POLLERR / POLLHUP for them. */
+      short ev = (short)(fds[i].events & (POLLIN | POLLOUT));
+      if (fds[i].events & POLLPRI) ev |= POLLRDBAND;
       indices[used] = i;
       native[used].fd = socket;
-      native[used].events = fds[i].events;
+      native[used].events = ev;
       ++used;
       continue;
     }
@@ -5400,8 +5431,17 @@ rescan:
   if (!used && !ready && !has_pipes && timeout_ms) Sleep(timeout_ms < 0 ? INFINITE : (DWORD)timeout_ms);
   if (result != SOCKET_ERROR) {
     for (ULONG i = 0; i < used; ++i) {
-      fds[indices[i]].revents = native[i].revents;
-      if (native[i].revents) ++ready;
+      size_t index = indices[i];
+      short revents = native[i].revents;
+      /* WSAPoll has no POLLPRI; it reports out-of-band data as POLLRDBAND.
+       * Restore POLLPRI when that is what the caller asked for, otherwise
+       * the Android event translation masks the readiness away. */
+      if ((fds[index].events & POLLPRI) && (revents & POLLRDBAND)) {
+        revents &= (short)~POLLRDBAND;
+        revents |= POLLPRI;
+      }
+      fds[index].revents = revents;
+      if (revents) ++ready;
     }
   }
   if (!error && !ready && has_pipes && timeout_ms) {
