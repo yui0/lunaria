@@ -20,7 +20,9 @@
 #include <fcntl.h>
 #include <locale.h>
 #include <netinet/in.h>
+#include <pthread.h>
 #include <sched.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -38,6 +40,78 @@ int luna_os_setenv(const char *name, const char *value, int overwrite)
     return -1;
   }
   return setenv(name, value, overwrite);
+}
+
+const char *luna_meta_get(const char *name)
+{
+  static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+  static struct luna_meta_entry {
+    char *name;
+    char *value;
+    struct luna_meta_entry *next;
+  } *cache;
+  if (!name || !*name) return NULL;
+  const char *env = getenv(name);
+  if (env) return env;
+  const char *dir = getenv("LUNARIA_META_DIR");
+  if (!dir || !*dir) return NULL;
+  pthread_mutex_lock(&lock);
+  for (struct luna_meta_entry *e = cache; e; e = e->next) {
+    if (!strcmp(e->name, name)) {
+      const char *val = e->value;
+      pthread_mutex_unlock(&lock);
+      return val;
+    }
+  }
+  pthread_mutex_unlock(&lock);
+
+  /* Perform file I/O outside the lock to keep lock hold times short. */
+  char *val = NULL;
+  size_t plen = strlen(dir) + 1 + strlen(name) + 1;
+  char *path = malloc(plen);
+  if (path) {
+    snprintf(path, plen, "%s/%s", dir, name);
+    FILE *fp = fopen(path, "rb");
+    free(path);
+    if (fp) {
+      if (!fseek(fp, 0, SEEK_END)) {
+        long sz = ftell(fp);
+        if (sz >= 0 && sz <= 64 * 1024 * 1024 && !fseek(fp, 0, SEEK_SET)) {
+          val = malloc((size_t)sz + 1);
+          if (val && fread(val, 1, (size_t)sz, fp) == (size_t)sz) {
+            val[sz] = '\0';
+          } else {
+            free(val);
+            val = NULL;
+          }
+        }
+      }
+      fclose(fp);
+    }
+  }
+
+  pthread_mutex_lock(&lock);
+  for (struct luna_meta_entry *e = cache; e; e = e->next) {
+    if (!strcmp(e->name, name)) {
+      const char *cached = e->value;
+      pthread_mutex_unlock(&lock);
+      free(val);
+      return cached;
+    }
+  }
+  struct luna_meta_entry *e = malloc(sizeof *e);
+  if (e) {
+    e->name = strdup(name);
+    e->value = val;
+    if (e->name) {
+      e->next = cache;
+      cache = e;
+    } else {
+      free(e);
+    }
+  }
+  pthread_mutex_unlock(&lock);
+  return val;
 }
 
 static unsigned netif_prefix(const struct sockaddr *mask, size_t len)

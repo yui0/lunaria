@@ -60341,7 +60341,7 @@ static bool pm_resolveProvider(struct dvm *vm,dvm_ref self,
   if (!authority) RETL(0);
   const uint32_t flags=(uint32_t)ARG(1).i;
   const char *package=getenv("ANDROID_PACKAGE_NAME");
-  dvm_ref result=pm_find_provider(vm,getenv("ANDROID_CONTENT_PROVIDERS"),package,authority,flags);
+  dvm_ref result=pm_find_provider(vm,luna_meta_get("ANDROID_CONTENT_PROVIDERS"),package,authority,flags);
   if (result) RETL(result);
 
   const size_t count=lunaria_android_package_count();
@@ -60371,7 +60371,7 @@ static bool pm_queryContentProviders(struct dvm *vm,dvm_ref self,
   /* A null process requests all known providers; uid then has no effect. */
   if (process && ARG(1).i!=(int32_t)arm_exec_guest_uid()) RETL(0);
   struct luna_providers providers;
-  if (luna_providers_open(&providers,getenv("ANDROID_CONTENT_PROVIDERS"),getenv("ANDROID_PACKAGE_NAME"))<0) RETL(0);
+  if (luna_providers_open(&providers,luna_meta_get("ANDROID_CONTENT_PROVIDERS"),getenv("ANDROID_PACKAGE_NAME"))<0) RETL(0);
   dvm_ref result=0;
   union dvm_value ignored= {0};
   bool good=true;
@@ -60448,7 +60448,7 @@ static bool pm_getServiceInfo(struct dvm *vm, dvm_ref self,
   (void)(dvm_get_field)(vm, ARG(0).l, "pkg", "Ljava/lang/String;", &pkg);
   (void)(dvm_get_field)(vm, ARG(0).l, "cls", "Ljava/lang/String;", &cls);
   const char *package = dvm_string_utf8(vm, pkg.l), *name = dvm_string_utf8(vm, cls.l);
-  const char *current = getenv("ANDROID_PACKAGE_NAME"), *table = getenv("ANDROID_SERVICES");
+  const char *current = getenv("ANDROID_PACKAGE_NAME"), *table = luna_meta_get("ANDROID_SERVICES");
   struct lunaria_android_package record;
   if (!package || !name || !current || strcmp(package, current) ||
       !lunaria_android_package_find(package, &record)) goto missing;
@@ -60505,7 +60505,7 @@ static bool pm_getReceiverInfo(struct dvm *vm, dvm_ref self,
   (void)(dvm_get_field)(vm, ARG(0).l, "pkg", "Ljava/lang/String;", &pkg);
   (void)(dvm_get_field)(vm, ARG(0).l, "cls", "Ljava/lang/String;", &cls);
   const char *package = dvm_string_utf8(vm, pkg.l), *name = dvm_string_utf8(vm, cls.l);
-  const char *current = getenv("ANDROID_PACKAGE_NAME"), *table = getenv("ANDROID_RECEIVERS");
+  const char *current = getenv("ANDROID_PACKAGE_NAME"), *table = luna_meta_get("ANDROID_RECEIVERS");
   struct lunaria_android_package record;
   if (!package || !name || !current || strcmp(package, current) ||
       !lunaria_android_package_find(package, &record)) goto missing;
@@ -61203,7 +61203,7 @@ void dvm_package_info_add_permissions(struct dvm *vm, dvm_ref pi,
   if (!(flags & 0x00001000u /* PackageManager.GET_PERMISSIONS */)) return;
   const char *self = getenv("ANDROID_PACKAGE_NAME");
   const char *encoded_permissions = self && !strcmp(self, package)
-                                    ? getenv("ANDROID_REQUESTED_PERMISSIONS") : NULL;
+                                    ? luna_meta_get("ANDROID_REQUESTED_PERMISSIONS") : NULL;
   if (encoded_permissions && *encoded_permissions) {
     char *copy = strdup(encoded_permissions);
     uint32_t count = 1;
@@ -61549,7 +61549,7 @@ static bool pm_queryIntentServices(struct dvm *vm, dvm_ref self,
 {
   (void)self;
   dvm_ref list = coll_new_list(vm, "Ljava/util/ArrayList;");
-  const char *table = getenv("ANDROID_SERVICES");
+  const char *table = luna_meta_get("ANDROID_SERVICES");
   if (!list || nargs < 1 || !ARG(0).l || !table) RETL(list);
   char *rows = strdup(table), *scan = rows, *row;
   if (!rows) {
@@ -75121,7 +75121,7 @@ static bool ui_capture_draws_children(struct dvm *vm,dvm_ref view)
 static bool legacy_http_enabled(void)
 {
   if(lunaria_app_target_sdk()<28)return true;
-  const char *libraries=getenv("ANDROID_USES_LIBRARIES");
+  const char *libraries=luna_meta_get("ANDROID_USES_LIBRARIES");
   for(const char *p=libraries; p && *p;) {
     const char *end=strchr(p,'\n');
     size_t length=end ? (size_t)(end-p) : strlen(p);
@@ -95809,7 +95809,7 @@ static bool manifest_broadcast(struct dvm *vm,dvm_ref context,dvm_ref intent,boo
   if(!component)return true;
   const char *package=dvm_string_utf8(vm,pending_field(vm,component,"pkg","Ljava/lang/String;"));
   const char *name=dvm_string_utf8(vm,pending_field(vm,component,"cls","Ljava/lang/String;"));
-  const char *current=getenv("ANDROID_PACKAGE_NAME"),*table=getenv("ANDROID_RECEIVERS");
+  const char *current=getenv("ANDROID_PACKAGE_NAME"),*table=luna_meta_get("ANDROID_RECEIVERS");
   if(!package || !name || !current || strcmp(package,current) || !table)return true;
   char full[768];
   int length=snprintf(full,sizeof full,"%s%s",name[0]=='.' ? package : "",name);
@@ -95841,7 +95841,7 @@ static bool manifest_broadcast(struct dvm *vm,dvm_ref context,dvm_ref intent,boo
  * resolution. Only the component's declared process queues its callback. */
 static bool route_manifest_broadcast(struct dvm *vm,dvm_ref intent,uint32_t uid,bool enqueue,bool *found)
 {
-  const char *current=getenv("ANDROID_PACKAGE_NAME"),*table=getenv("ANDROID_RECEIVERS");
+  const char *current=getenv("ANDROID_PACKAGE_NAME"),*table=luna_meta_get("ANDROID_RECEIVERS");
   const char *process=getenv("ANDROID_PROCESS_NAME");
   if(!process || !*process)process=current;
   if(!current || !table || !process)return true;
@@ -95860,7 +95860,7 @@ static bool route_manifest_broadcast(struct dvm *vm,dvm_ref intent,uint32_t uid,
     if(!same_uid && !atoi(parts[3]))continue;
     if(*parts[5] && (!same_uid || !manifest_has_permission(parts[5])))continue;
     int priority=0;
-    if(!manifest_filter_matches(vm,intent,parts[0],0,&priority,getenv("ANDROID_RECEIVER_FILTERS"))) {
+    if(!manifest_filter_matches(vm,intent,parts[0],0,&priority,luna_meta_get("ANDROID_RECEIVER_FILTERS"))) {
       if(dvm_exception(vm)) {
         ok=false;
         break;
@@ -96111,7 +96111,7 @@ void dvm_deliver_boot_completed(struct dvm *vm)
      * Play services' trigger receiver starts the device registration from it. */
     "android.server.checkin.CHECKIN"
   };
-  const char *current=getenv("ANDROID_PACKAGE_NAME"),*table=getenv("ANDROID_RECEIVERS");
+  const char *current=getenv("ANDROID_PACKAGE_NAME"),*table=luna_meta_get("ANDROID_RECEIVERS");
   if(!vm || !current || !table || !g_process_application)return;
   const char *process=getenv("ANDROID_PROCESS_NAME");
   if(!process || !*process)process=current;

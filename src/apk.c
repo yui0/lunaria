@@ -4271,12 +4271,85 @@ static int apk_prepare_inner(int *argc, const char ***argv)
     {"ANDROID_QUERY_ACTIONS", text_get(&m->query_actions)}, {"ANDROID_QUERY_PACKAGES", text_get(&m->query_packages)},
     {"ANDROID_USES_LIBRARIES", text_get(&m->libraries)},
   };
+  char meta_dir[APK_PATH];
+  int meta_dir_n = snprintf(meta_dir, sizeof meta_dir, "%s%s.lunaria-meta",
+                            inst, *inst && inst[strlen(inst) - 1] != '/' ? "/" : "");
+  bool have_meta_dir = meta_dir_n > 0 && (size_t)meta_dir_n < sizeof meta_dir;
+#ifdef _WIN32
+  size_t env_budget = 0;
+#endif
+  luna_os_unsetenv("LUNARIA_META_DIR");
   for (size_t i = 0; i < sizeof metadata / sizeof metadata[0]; i++) {
-    if (*metadata[i].value) {
-      if (env_set(metadata[i].key, metadata[i].value, true))
+    const char *key = metadata[i].key;
+    const char *value = metadata[i].value;
+    char meta_path[APK_PATH];
+    int meta_path_n = have_meta_dir
+                      ? snprintf(meta_path, sizeof meta_path, "%s/%s", meta_dir, key)
+                      : -1;
+    bool have_meta_path = meta_path_n > 0 && (size_t)meta_path_n < sizeof meta_path;
+    if (*value) {
+      size_t klen = strlen(key), vlen = strlen(value);
+      size_t entry_len = klen + 1 + vlen;
+      /* Windows _putenv_s rejects name=value strings >= 32,767 chars (and may
+       * invoke the invalid-parameter handler). On POSIX, keep pure env vars
+       * unless setenv itself fails. Spill large manifest tables (or entries
+       * that would push total manifest env vars past 24 KiB) to
+       * <inst>/.lunaria-meta/<key> and expose the directory via LUNARIA_META_DIR. */
+      bool spill = false;
+#ifdef _WIN32
+      spill = (entry_len >= 16384 || entry_len > 24576 - env_budget);
+#endif
+      if (!spill && !env_set(key, value, true)) {
+#ifdef _WIN32
+        env_budget += entry_len;
+#endif
+        if (have_meta_path)
+          (void)luna_file_unlinkat(LUNA_AT_FDCWD, meta_path, 0);
+        continue;
+      }
+      if (vlen > 64u * 1024u * 1024u) {
+        apk_error("metadata %s (%zu bytes) exceeds 64 MiB limit", key, vlen);
         goto done;
-    } else
-      luna_os_unsetenv(metadata[i].key);
+      }
+      if (!have_meta_path || mkdirs(meta_dir)) {
+        apk_error("cannot prepare metadata spill path for %s (%zu bytes)", key, vlen);
+        goto done;
+      }
+      errno = 0;
+      FILE *mf = open_file(meta_path, "wb");
+      int merror = !mf;
+      int saved_errno = merror ? errno : 0;
+      if (mf) {
+        if (fwrite(value, 1, vlen, mf) != vlen) {
+          merror = 1;
+          saved_errno = errno;
+        }
+        if (fclose(mf) && !merror) {
+          merror = 1;
+          saved_errno = errno;
+        }
+      }
+      if (merror) {
+        (void)luna_file_unlinkat(LUNA_AT_FDCWD, meta_path, 0);
+        apk_error("cannot store metadata %s (%zu bytes): %s", key, vlen,
+                  saved_errno ? strerror(saved_errno) : "write failed");
+        goto done;
+      }
+      if (env_set("LUNARIA_META_DIR", meta_dir, true)) {
+        apk_error("cannot set LUNARIA_META_DIR for %s: %s", key, strerror(errno));
+        goto done;
+      }
+      if (luna_os_unsetenv(key)) {
+        apk_error("cannot clear environment variable %s after spilling metadata: %s",
+                  key, strerror(errno));
+        goto done;
+      }
+      fprintf(stderr, "[apk] metadata %s (%zu bytes) spilled to %s\n", key, vlen, meta_path);
+    } else {
+      luna_os_unsetenv(key);
+      if (have_meta_path)
+        (void)luna_file_unlinkat(LUNA_AT_FDCWD, meta_path, 0);
+    }
   }
   /* A component host has no launcher Activity. Its process was chosen by AMS. */
   if (service_host ? env_set("ANDROID_SERVICE_HOST", "1", true) : (luna_os_unsetenv("ANDROID_SERVICE_HOST"), 0))

@@ -2866,7 +2866,7 @@ static bool context_get_package_name(struct dvm *vm, dvm_ref self,
  * ANDROID_REQUESTED_PERMISSIONS, so answer from it. */
 static bool manifest_has_permission(const char *want)
 {
-  const char *list = getenv("ANDROID_REQUESTED_PERMISSIONS");
+  const char *list = luna_meta_get("ANDROID_REQUESTED_PERMISSIONS");
   if (!want || !*want || !list) return false;
   const size_t n = strlen(want);
   for (const char *p = list; *p;) {
@@ -10818,7 +10818,7 @@ void dvm__activity_visible(struct dvm *vm, dvm_ref activity)
  * 3 singleInstance), from the manifest rows. */
 static int act_launch_mode(const char *dotted_class)
 {
-  const char *table = getenv("ANDROID_ACTIVITIES");
+  const char *table = luna_meta_get("ANDROID_ACTIVITIES");
   const size_t class_len = strlen(dotted_class);
   for (const char *row = table; row && *row; ) {
     const char *eol = strchr(row, '\n');

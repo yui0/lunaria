@@ -1253,7 +1253,7 @@ static bool pm_query_activities(struct dvm *vm, dvm_ref intent, int flags,
   const char *name=cc.l ? dvm_string_utf8(vm,cc.l) : NULL;
   if (self && *self && (!wanted || !strcmp(wanted,self)) &&
       !pm_activity_candidates(vm,intent,flags,list,self,name,
-        getenv("ANDROID_ACTIVITIES"),getenv("ANDROID_ACTIVITY_FILTERS"),true)) return false;
+        luna_meta_get("ANDROID_ACTIVITIES"),luna_meta_get("ANDROID_ACTIVITY_FILTERS"),true)) return false;
   size_t count=lunaria_android_package_count();
   for (size_t i=0;i<count;++i) {
     struct lunaria_android_package record;

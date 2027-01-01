@@ -1393,7 +1393,7 @@ static int activity_route(const char *package,const unsigned char *message,size_
   const char *self=getenv("ANDROID_PACKAGE_NAME");
   char *copy=NULL;
   if(self && !strcmp(self,package)) {
-    const char *table=getenv("ANDROID_ACTIVITIES");
+    const char *table=luna_meta_get("ANDROID_ACTIVITIES");
     copy=strdup(table ? table : "");
   } else {
     char host[4096];
@@ -1640,8 +1640,8 @@ static int binder_transport_send_fds(void *user,const char *peer,const void *byt
   const bool provider=size>=4 && !memcmp(bytes,"LBQ1",4);
   if(own && (bind || provider)) {
     char process[512];
-    int rc=bind ? binder_service_process(peer,getenv("ANDROID_SERVICES"),bytes,size,process,sizeof process) :
-           binder_provider_process(peer,getenv("ANDROID_CONTENT_PROVIDERS"),bytes,size,process,sizeof process);
+    int rc=bind ? binder_service_process(peer,luna_meta_get("ANDROID_SERVICES"),bytes,size,process,sizeof process) :
+           binder_provider_process(peer,luna_meta_get("ANDROID_CONTENT_PROVIDERS"),bytes,size,process,sizeof process);
     if(rc)return rc;
     const char *current=getenv("ANDROID_PROCESS_NAME");
     if(current && !strcmp(current,process))
@@ -1975,7 +1975,7 @@ dex_call_lifecycle(struct jvm *jvm, jobject self, const char *cls,
 static int
 start_manifest_providers(struct jvm *jvm, jobject context)
 {
-  const char *encoded = getenv("ANDROID_CONTENT_PROVIDERS");
+  const char *encoded = luna_meta_get("ANDROID_CONTENT_PROVIDERS");
   if (!encoded || !*encoded) {
     dvm_content_providers_startup(dvm_jni_vm(),false);
     return 0;

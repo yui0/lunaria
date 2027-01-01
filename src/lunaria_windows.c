@@ -143,6 +143,101 @@ int luna_os_setenv(const char *name, const char *value, int overwrite)
   }
   return 0;
 }
+
+struct luna_meta_entry {
+  char *name;
+  char *value;
+  struct luna_meta_entry *next;
+};
+
+static SRWLOCK g_meta_lock = SRWLOCK_INIT;
+static struct luna_meta_entry *g_meta_cache;
+
+static char *meta_read_file_utf8(const char *path)
+{
+  wchar_t *wpath = luna_file_wide(path);
+  if (!wpath) return NULL;
+  HANDLE h = CreateFileW(wpath, GENERIC_READ,
+                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                         NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+  free(wpath);
+  if (h == INVALID_HANDLE_VALUE) return NULL;
+  LARGE_INTEGER size;
+  if (!GetFileSizeEx(h, &size) || size.QuadPart < 0 || size.QuadPart > 64 * 1024 * 1024) {
+    CloseHandle(h);
+    return NULL;
+  }
+  size_t total = (size_t)size.QuadPart;
+  char *buf = malloc(total + 1);
+  if (!buf) {
+    CloseHandle(h);
+    return NULL;
+  }
+  size_t pos = 0;
+  while (pos < total) {
+    DWORD chunk = (total - pos) > (1u << 24) ? (1u << 24) : (DWORD)(total - pos);
+    DWORD got = 0;
+    if (!ReadFile(h, buf + pos, chunk, &got, NULL) || got == 0) {
+      free(buf);
+      CloseHandle(h);
+      return NULL;
+    }
+    pos += got;
+  }
+  CloseHandle(h);
+  buf[total] = '\0';
+  return buf;
+}
+
+const char *luna_meta_get(const char *name)
+{
+  if (!name || !*name) return NULL;
+  const char *env = getenv(name);
+  if (env) return env;
+  const char *dir = getenv("LUNARIA_META_DIR");
+  if (!dir || !*dir) return NULL;
+  AcquireSRWLockExclusive(&g_meta_lock);
+  for (struct luna_meta_entry *e = g_meta_cache; e; e = e->next) {
+    if (!strcmp(e->name, name)) {
+      const char *val = e->value;
+      ReleaseSRWLockExclusive(&g_meta_lock);
+      return val;
+    }
+  }
+  ReleaseSRWLockExclusive(&g_meta_lock);
+
+  char *val = NULL;
+  size_t plen = strlen(dir) + 1 + strlen(name) + 1;
+  char *path = malloc(plen);
+  if (path) {
+    snprintf(path, plen, "%s/%s", dir, name);
+    val = meta_read_file_utf8(path);
+    free(path);
+  }
+
+  AcquireSRWLockExclusive(&g_meta_lock);
+  for (struct luna_meta_entry *e = g_meta_cache; e; e = e->next) {
+    if (!strcmp(e->name, name)) {
+      const char *cached = e->value;
+      ReleaseSRWLockExclusive(&g_meta_lock);
+      free(val);
+      return cached;
+    }
+  }
+  struct luna_meta_entry *e = malloc(sizeof *e);
+  if (e) {
+    e->name = strdup(name);
+    e->value = val;
+    if (e->name) {
+      e->next = g_meta_cache;
+      g_meta_cache = e;
+    } else {
+      free(e);
+    }
+  }
+  ReleaseSRWLockExclusive(&g_meta_lock);
+  return val;
+}
 int luna_os_net_list(struct luna_os_netif *out, int capacity)
 {
   if (!out || capacity <= 0) return 0;
