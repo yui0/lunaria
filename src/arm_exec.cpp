@@ -7376,11 +7376,11 @@ static const char *synthetic_proc_path_raw(const char *path) {
     if (luna_streq(path, "/proc/sys/kernel/random/uuid")) {
       static char uuid_f[SYNTH_TMP_PATH] = "";
       uint8_t b[16];
-      bool have = false;
-      if (FILE *ur = luna_file_fopen("/dev/urandom", "rb")) {
-        have = (fread(b, 1, 16, ur) == 16);
-        fclose(ur);
-      }
+      /* Use the host CSPRNG directly: on Windows /dev/urandom is only a
+       * synthetic descriptor and fopen() of the guest path is not the
+       * intended host access, while the POSIX backend reads the kernel
+       * source through the same helper. */
+      bool have = (luna_os_random(b, sizeof b) == 0);
       if (!have) for (int i = 0; i < 16; ++i) b[i] = (uint8_t)(rand() & 0xff);
       b[6] = (uint8_t)((b[6] & 0x0f) | 0x40);   /* version 4 */
       b[8] = (uint8_t)((b[8] & 0x3f) | 0x80);   /* variant 1 */
@@ -28142,18 +28142,36 @@ static int guest_open_path(const char *path, int flags, mode_t mode) {
       if (sl) path = sl;
     }
   }
-  /* /dev/urandom and /dev/random: Android's entropy character devices.  They
-   * are answered by a synthetic read-only descriptor backed by the host RNG,
-   * never by a file (TapTap's SDK builds a std::random_device in an ELF
-   * constructor, and an uncaught open failure terminates the process). */
+  /* /dev/urandom and /dev/random: Android's entropy character devices.  On
+   * Windows there is no /dev tree, so the backend serves them from the host
+   * CSPRNG through a synthetic descriptor; on POSIX the host's real node is
+   * opened.  Writable opens are accepted (the kernel accepts entropy input).
+   * TapTap's SDK builds a std::random_device in an ELF constructor, and an
+   * uncaught open failure terminates the process. */
   if (luna_streq(path, "/dev/urandom") || luna_streq(path, "/dev/random")) {
-    if ((flags & 3) != 0) {   /* O_WRONLY / O_RDWR: the node is read-only here */
-      errno = EACCES;
+    /* Guest Linux ABI flag bits; the common ones match on arm32 and arm64. */
+    constexpr int G_O_CREAT    = 0x000040;
+    constexpr int G_O_EXCL     = 0x000080;
+    constexpr int G_O_NONBLOCK = 0x000800;
+    constexpr int G_O_CLOEXEC  = 0x080000;
+    constexpr int G_O_PATH     = 0x200000;
+    /* O_DIRECTORY is 0x4000 on the ARM32 legacy ABI and 0x10000 on
+     * asm-generic/arm64; each value is O_DIRECT on the other ABI, but
+     * O_DIRECT on a character device is rejected by the kernel anyway, so
+     * treating either bit as a directory request is safe for this node. */
+    constexpr int G_O_DIRECTORY_MASK = 0x004000 | 0x010000;
+    if (flags & G_O_DIRECTORY_MASK) {
+      errno = ENOTDIR;
       return -1;
     }
-    /* Guest O_CLOEXEC is 0x80000 on both Android ABIs. */
-    const int fd = luna_os_random_device_open(luna_streq(path, "/dev/random"),
-                                              (flags & 0x080000) != 0);
+    if ((flags & (G_O_CREAT | G_O_EXCL)) == (G_O_CREAT | G_O_EXCL)) {
+      errno = EEXIST;   /* the node already exists */
+      return -1;
+    }
+    const int strong = luna_streq(path, "/dev/random") ? 1 : 0;
+    const int fd = luna_os_random_device_open(
+        strong, (flags & G_O_CLOEXEC) != 0, (flags & G_O_NONBLOCK) != 0,
+        flags & 3 /*O_ACCMODE*/, (flags & G_O_PATH) != 0);
     if (LUNARIA_ENV("LUNARIA_TRACE_OPEN"))
       fprintf(stderr, "[guest_open] %s flags=%#x -> fd=%d errno=%d\n",
               path, flags, fd, fd < 0 ? errno : 0);
@@ -39425,6 +39443,12 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
         break;
       }
       if (req == GUEST_FIONREAD || req == (unsigned long)FIONREAD) {
+        if (luna_os_random_device_fd(fd)) {
+          /* The random character device implements no FIONREAD on Linux;
+           * luna_socket_available() would only see the backing NUL handle. */
+          ret64((uint64_t)-(int64_t)ENOTTY);
+          break;
+        }
         int avail = 0;
         if (luna_socket_available(fd, &avail) != 0) {
           ret64((uint64_t)-(int64_t)guest_net::host_errno_to_guest_linux(errno));
@@ -50499,8 +50523,13 @@ aaudio_write_retry:
       char lp[64] = {0};
       if (rc < 2000) {
         if (luna_os_fd_path(fd, lp, sizeof lp) != 0) lp[0] = '\0';
+        /* Synthetic random descriptors have no host file offset; avoid
+         * lseek() on the backing NUL handle in the trace-only path. */
+        const long trace_off = luna_os_random_device_fd(fd)
+                                   ? 0L
+                                   : (long)lseek(fd, 0, SEEK_CUR);
         fprintf(stderr, "[read] fd=%d req=%zu nr=%zd off=%ld path=%s lr=0x%08x\n",
-                fd, len, nr, (long)lseek(fd, 0, SEEK_CUR), lp, lr);
+                fd, len, nr, trace_off, lp, lr);
       }
       ++rc;
     }
