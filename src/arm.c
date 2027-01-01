@@ -74,6 +74,10 @@ static void arm_vm_init(void *p)
   (void)s;
   { static pthread_mutex_t tmp_g_m = PTHREAD_MUTEX_INITIALIZER; memcpy(&s->g_m, &tmp_g_m, sizeof tmp_g_m); }
 }
+#ifdef _WIN32
+/* PE does not merge weak data symbols; single strong definition, see luna_vm.h. */
+struct luna_vm luna_vm = {.activity_lock = PTHREAD_MUTEX_INITIALIZER};
+#endif
 /* The lookup arm_exec.cpp (C++) uses; see luna_vm.h. */
 void *luna_vm_module_ext(int id, size_t size, void (*init)(void *))
 {

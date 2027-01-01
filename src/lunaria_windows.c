@@ -539,11 +539,32 @@ void *luna_os_map_file_flags(void *want, size_t len, int prot, int policy,
   DWORD access = (prot & LUNA_PROT_EXEC) ? FILE_MAP_EXECUTE : 0;
   access |= writable ? (shared ? FILE_MAP_WRITE : FILE_MAP_COPY) : FILE_MAP_READ;
 
+  /* Query the size before creating the section so view_len decisions cannot
+   * race a concurrent truncate/grow between the two calls. */
+  LARGE_INTEGER file_size;
+  bool have_size = GetFileSizeEx(h, &file_size) && file_size.QuadPart >= 0;
+  if (have_size && off >= (uint64_t)file_size.QuadPart) {
+    /* Linux lets mmap start at or past EOF and raises SIGBUS on access; no
+     * Windows view can start there, so reject explicitly. */
+    errno = EINVAL;
+    return NULL;
+  }
   HANDLE m = CreateFileMappingA(h, NULL, page, 0, 0, NULL);
-  if (!m) return NULL;
+  if (!m) {
+    DWORD e = GetLastError();
+    errno = (e == ERROR_NOT_ENOUGH_MEMORY || e == ERROR_COMMITMENT_LIMIT) ? ENOMEM
+          : (e == ERROR_ACCESS_DENIED ? EACCES : EINVAL);
+    return NULL;
+  }
+  /* MapViewOfFile3/MapViewOfFileEx reject views extending past EOF, whereas
+   * POSIX mmap rounds the length up to a page boundary. Pass 0 (map to EOF)
+   * or clamp view_len when the requested rounded length exceeds the file. */
+  size_t view_len = len;
+  if (have_size && (uint64_t)len >= (uint64_t)file_size.QuadPart - off)
+    view_len = 0;
   void *p = NULL;
   if (fixed || sizeof(void *) < 8) {
-    p = MapViewOfFileEx(m, access, (DWORD)(off >> 32), (DWORD)off, len,
+    p = MapViewOfFileEx(m, access, (DWORD)(off >> 32), (DWORD)off, view_len,
                         fixed ? want : NULL);
   } else {
     /* Low VAs are aliases of the guest image backing store. An identity
@@ -561,7 +582,12 @@ void *luna_os_map_file_flags(void *want, size_t len, int prot, int policy,
       requirement.LowestStartingAddress = (void *)(uintptr_t)0x100000000ull;
       parameter.Type = MemExtendedParameterAddressRequirements;
       parameter.Pointer = &requirement;
-      p = map3(m, GetCurrentProcess(), NULL, off, len, 0, page, &parameter, 1);
+      /* ViewSize 0 maps from Offset to the end of the section, not the
+       * whole section: MapViewOfFile3 forwards it to NtMapViewOfSection,
+       * where a zero view size is "remainder of section from Offset".
+       * The public MapViewOfFile3 docs word 0 as "entire section", so the
+       * clamped path with off > 0 needs explicit verification on Windows. */
+      p = map3(m, GetCurrentProcess(), NULL, off, view_len, 0, page, &parameter, 1);
     } else {
       /* Older Windows: probe a high free range. A race with another host
        * allocation makes MapViewOfFileEx fail; retry without overwriting. */
@@ -570,16 +596,22 @@ void *luna_os_map_file_flags(void *want, size_t len, int prot, int policy,
                                        PAGE_NOACCESS);
         if (!candidate) break;
         VirtualFree(candidate, 0, MEM_RELEASE);
-        p = MapViewOfFileEx(m, access, (DWORD)(off >> 32), (DWORD)off, len,
+        p = MapViewOfFileEx(m, access, (DWORD)(off >> 32), (DWORD)off, view_len,
                             candidate);
       }
     }
   }
   /* The view keeps the section alive; the handle is not needed past this. */
+  DWORD map_error = p ? 0 : GetLastError();
   CloseHandle(m);
-  if (!p) return NULL;
+  if (!p) {
+    errno = (map_error == ERROR_NOT_ENOUGH_MEMORY || map_error == ERROR_COMMITMENT_LIMIT) ? ENOMEM
+          : (map_error == ERROR_ACCESS_DENIED ? EACCES : EINVAL);
+    return NULL;
+  }
   if (fixed && p != want) {
     UnmapViewOfFile(p);
+    errno = EINVAL;
     return NULL;
   }
   struct file_view *record = calloc(1, sizeof *record);
@@ -911,16 +943,43 @@ int luna_os_shm_create(const char *name, size_t size)
 int luna_os_fd_path(int fd, char *buf, size_t bufsz)
 {
   HANDLE h;
-  DWORD n;
   if (fd < 0 || !buf || bufsz < 2) return -1;
   h = (HANDLE)file_descriptor_handle(fd);
   if (h == INVALID_HANDLE_VALUE) return -1;
-  n = GetFinalPathNameByHandleA(h, buf, (DWORD)bufsz - 1, FILE_NAME_OPENED);
-  if (n == 0 || n >= bufsz) return -1;
-  buf[n] = '\0';
+  /* Host paths are UTF-8 with '/' separators everywhere else in the
+   * emulator (see luna_file_realpath); match that here rather than the
+   * ANSI backslash form GetFinalPathNameByHandleA yields. */
+  DWORD length = GetFinalPathNameByHandleW(h, NULL, 0, FILE_NAME_OPENED);
+  if (!length) return -1;
+  wchar_t *wide = (wchar_t *)malloc(((size_t)length + 1) * sizeof *wide);
+  if (!wide) {
+    errno = ENOMEM;
+    return -1;
+  }
+  DWORD count = GetFinalPathNameByHandleW(h, wide, length + 1, FILE_NAME_OPENED);
+  if (!count || count > length) {
+    free(wide);
+    return -1;
+  }
   /* Strip the \\?\ prefix Windows prepends: callers compare these against
    * paths the guest handed in, which never carry it. */
-  if (!strncmp(buf, "\\\\?\\", 4)) memmove(buf, buf + 4, strlen(buf + 4) + 1);
+  const wchar_t *text = wide;
+  if (!wcsncmp(text, L"\\\\?\\UNC\\", 8)) {
+    /* \\?\UNC\server\share -> \\server\share */
+    wide[6] = L'\\';
+    text = wide + 6;
+  } else if (!wcsncmp(text, L"\\\\?\\", 4)) {
+    text += 4;
+  }
+  int needed = WideCharToMultiByte(CP_UTF8, 0, text, -1, NULL, 0, NULL, NULL);
+  if (needed <= 0 || (size_t)needed > bufsz) {
+    free(wide);
+    errno = needed > 0 ? ENAMETOOLONG : EILSEQ;
+    return -1;
+  }
+  WideCharToMultiByte(CP_UTF8, 0, text, -1, buf, needed, NULL, NULL);
+  free(wide);
+  for (char *p = buf; *p; ++p) if (*p == '\\') *p = '/';
   return 0;
 }
 
@@ -1333,7 +1392,11 @@ size_t luna_os_process_resident_bytes(void)
 
 static int luna_win_statfs(const char *path, luna_os_fs_info *out, int verify)
 {
-  char absolute[32768], volume[32768];
+  /* GetVolumePathNameA converts the character count to UTF-16 bytes in a
+   * USHORT: 32768 * sizeof(WCHAR) wraps to 0. Keep both A-path buffers one
+   * below that boundary. */
+  enum { WIN_PATH_CHARS = 32767 };
+  char absolute[WIN_PATH_CHARS + 1], volume[WIN_PATH_CHARS + 1];
   ULARGE_INTEGER avail, total, freeb;
   DWORD sectors, bytes, free_clusters, clusters, serial, names, flags;
   if (!path || !out) {
@@ -1341,13 +1404,13 @@ static int luna_win_statfs(const char *path, luna_os_fs_info *out, int verify)
     return -1;
   }
   if (verify && GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES) goto fail;
-  DWORD n = GetFullPathNameA(path, sizeof absolute, absolute, NULL);
+  DWORD n = GetFullPathNameA(path, WIN_PATH_CHARS, absolute, NULL);
   if (!n) goto fail;
   if (n >= sizeof absolute) {
     errno = ENAMETOOLONG;
     return -1;
   }
-  if (!GetVolumePathNameA(absolute, volume, sizeof volume) ||
+  if (!GetVolumePathNameA(absolute, volume, WIN_PATH_CHARS) ||
       !GetDiskFreeSpaceExA(volume, &avail, &total, &freeb) ||
       !GetDiskFreeSpaceA(volume, &sectors, &bytes, &free_clusters, &clusters) ||
       !GetVolumeInformationA(volume, NULL, 0, &serial, &names, &flags, NULL, 0))

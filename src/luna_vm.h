@@ -54,15 +54,21 @@ struct luna_vm {
   _Atomic(void *) module[LUNA_VM_MODULES];
 };
 
-/* Defined weakly in every file that includes this header, so the linker keeps one per image and no file needs to
- * be added to a build that links the module on its own (a test, libjvm.so).  The link-once section makes an ELF
- * linker drop the other files' storage too, not only their symbol: the structure is 15 MB. */
+/* On ELF (and Mach-O) the definition is weak in every file that includes this header, so the linker keeps one per
+ * image and no file needs to be added to a build that links the module on its own (a test, libjvm.so).  The
+ * link-once section makes an ELF linker drop the other files' storage too, not only their symbol: the structure
+ * is 15 MB.  Windows PE does not merge weak data symbols, so there luna_vm is declared extern here and strongly
+ * defined once in src/arm.c; Windows targets including this header must link arm.o. */
+#ifdef _WIN32
+extern struct luna_vm luna_vm;
+#else
 #ifdef __ELF__
 __attribute__((weak, section(".gnu.linkonce.b.luna_vm")))
 #else
 __attribute__((weak))
 #endif
 struct luna_vm luna_vm = {.activity_lock = PTHREAD_MUTEX_INITIALIZER};
+#endif
 
 static inline void *luna_vm_module_create(int id, size_t size, void (*init)(void *))
 {

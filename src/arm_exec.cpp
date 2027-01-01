@@ -193,6 +193,7 @@ template <class T> static T &vm_var(int id, void (*init)(void *))
 #ifndef _WIN32
 #include <net/if.h>
 #else
+#include <windows.h>
 #include <iphlpapi.h>
 #include <netioapi.h>
 #endif
@@ -26707,6 +26708,42 @@ extern "C" void arm_exec_note_destructive(const char *what, const char *host_pat
   }
 }
 
+/* Device/inode identity of a host path, compared against the staged package
+ * files.  Returns false when the path cannot be identified. */
+#ifdef _WIN32
+static bool pkg_file_id(const char *path, uint64_t *dev, uint64_t *ino)
+{
+  if (!path || !*path) return false;
+  int wlen = MultiByteToWideChar(CP_UTF8, 0, path, -1, nullptr, 0);
+  if (wlen <= 0) return false;
+  std::wstring wide((size_t)wlen, L'\0');
+  if (!MultiByteToWideChar(CP_UTF8, 0, path, -1, wide.data(), wlen)) return false;
+  HANDLE h = CreateFileW(wide.c_str(), FILE_READ_ATTRIBUTES,
+                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                         nullptr, OPEN_EXISTING,
+                         FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+  if (h == INVALID_HANDLE_VALUE) return false;
+  BY_HANDLE_FILE_INFORMATION info;
+  BOOL ok = GetFileInformationByHandle(h, &info);
+  CloseHandle(h);
+  if (!ok) return false;
+  *dev = (uint64_t)info.dwVolumeSerialNumber;
+  *ino = ((uint64_t)info.nFileIndexHigh << 32) | (uint64_t)info.nFileIndexLow;
+  /* Some SMB/redirected filesystems report a zero file index; treating zero
+   * as valid would match unrelated files on the same volume. */
+  return *ino != 0;
+}
+#else
+static bool pkg_file_id(const char *path, uint64_t *dev, uint64_t *ino)
+{
+  struct stat st;
+  if (!path || !*path || stat(path, &st)) return false;
+  *dev = (uint64_t)st.st_dev;
+  *ino = (uint64_t)st.st_ino;
+  return true;
+}
+#endif
+
 /* The device name of a file the package installer put on disk: base.apk, each
  * split and the app's own libraries.  The guest opens them under /data/app/...
  * (map_guest_path), so what it reads back from /proc/self/fd/<n> or
@@ -26720,13 +26757,14 @@ static const char *unmap_guest_package_file(const char *path,char *buf,size_t ca
    * they are looked up once: this runs for every component of every path a
    * /proc/self/task listing touches, and stat()ing each package file there
    * was most of the cost of the listing. */
-  struct PackageFile { dev_t dev; ino_t ino; std::string guest; };
+  struct PackageFile { uint64_t dev; uint64_t ino; std::string guest; };
   static std::once_flag once;
   static std::vector<PackageFile> files;
   std::call_once(once,[] {
     auto add=[](const char *host,std::string guest) {
-      struct stat o;
-      if (host && *host && !stat(host,&o)) files.push_back({o.st_dev,o.st_ino,std::move(guest)});
+      uint64_t dev = 0, ino = 0;
+      if (pkg_file_id(host,&dev,&ino))
+        files.push_back({dev,ino,std::move(guest)});
     };
     add(LUNARIA_ENV("ANDROID_APK_FILE"),std::string(lunaria_android_apk_dir())+"/base.apk");
     /* ANDROID_SPLIT_APKS is "<name>|<host path>;..." (see map_guest_path). */
@@ -26742,11 +26780,11 @@ static const char *unmap_guest_package_file(const char *path,char *buf,size_t ca
       e=(*sep==';') ? sep+1 : sep;
     }
   });
-  struct stat st;
-  if (stat(path,&st)) return nullptr;
+  uint64_t dev = 0, ino = 0;
+  if (!pkg_file_id(path,&dev,&ino)) return nullptr;
   int n=-1;
   for (const PackageFile &f : files)
-    if (f.dev==st.st_dev && f.ino==st.st_ino) {
+    if (f.dev==dev && f.ino==ino) {
       n=snprintf(buf,capacity,"%s",f.guest.c_str());
       break;
     }
@@ -26801,6 +26839,18 @@ static const char *unmap_guest_file(const char *path,char *buf,size_t capacity)
     return buf;
   }
   return path;
+}
+
+/* True for a host filesystem path.  On Windows a path is absolute by drive
+ * letter ("C:/...", "C:\...") or a UNC prefix ("//server/share"), not only
+ * when it starts with '/'. */
+static bool host_path_absolute(const char *path)
+{
+  if (!path || !*path) return false;
+#ifdef _WIN32
+  if (path[1] == ':') return true;
+#endif
+  return path[0] == '/';
 }
 
 /* readlink(2) on a /proc link, answered by the emulator for the modeled Android
@@ -26880,7 +26930,7 @@ static ptrdiff_t synth_proc_readlink(const char *path, char *out, size_t cap)
       errno = ENOENT;
       return -1;              /* no such descriptor */
     }
-    if (host[0] != '/') {
+    if (!host_path_absolute(host)) {
       /* "socket:[ino]", "pipe:[ino]", "anon_inode:[eventfd]": the same
        * text on every Linux kernel, nothing about this machine. */
       snprintf(text, sizeof text, "%s", host);
