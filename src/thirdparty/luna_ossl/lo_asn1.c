@@ -124,10 +124,12 @@ long ASN1_INTEGER_get(const ASN1_INTEGER *a)
 {
   if (!a || !a->data) return 0;
   if (a->length > 8) return -1;
+  const int neg = (a->type & LO_NEG) != 0;
   uint64_t v = 0;
   for (int i = 0; i < a->length; ++i) v = v << 8 | a->data[i];
-  if (v > (uint64_t)LONG_MAX) return -1;
-  return (a->type & LO_NEG) ? -(long)v : (long)v;
+  if (v > (neg ? (uint64_t)LONG_MAX + 1 : (uint64_t)LONG_MAX)) return -1;
+  if (!neg) return (long)v;
+  return v ? -(long)(v - 1) - 1 : 0;
 }
 int ASN1_INTEGER_set(ASN1_INTEGER *a, long v)
 {

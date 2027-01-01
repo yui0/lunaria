@@ -193,6 +193,7 @@ template <class T> static T &vm_var(int id, void (*init)(void *))
 #ifndef _WIN32
 #include <net/if.h>
 #else
+#include <windows.h>
 #include <iphlpapi.h>
 #include <netioapi.h>
 #endif
@@ -26564,12 +26565,8 @@ extern "C" void arm_exec_note_destructive(const char *what, const char *host_pat
   }
 }
 
-/* The device name of a file the package installer put on disk: base.apk, each
- * split and the app's own libraries.  The guest opens them under /data/app/...
- * (map_guest_path), so what it reads back from /proc/self/fd/<n> or
- * /proc/self/maps has to be that same name and not the host copy's.  An APK is
- * hard-linked into the staged view, so it is matched by device and inode, not
- * by spelling.  Returns nullptr when the file is none of these. */
+/* Device/inode identity of a host path, compared against the staged package
+ * files.  Returns false when the path cannot be identified. */
 #ifdef _WIN32
 static bool pkg_file_id(const char *path, uint64_t *dev, uint64_t *ino)
 {
@@ -26589,6 +26586,8 @@ static bool pkg_file_id(const char *path, uint64_t *dev, uint64_t *ino)
   if (!ok) return false;
   *dev = (uint64_t)info.dwVolumeSerialNumber;
   *ino = ((uint64_t)info.nFileIndexHigh << 32) | (uint64_t)info.nFileIndexLow;
+  /* Some SMB/redirected filesystems report a zero file index; treating zero
+   * as valid would match unrelated files on the same volume. */
   return *ino != 0;
 }
 #else
@@ -26598,10 +26597,16 @@ static bool pkg_file_id(const char *path, uint64_t *dev, uint64_t *ino)
   if (!path || !*path || stat(path, &st)) return false;
   *dev = (uint64_t)st.st_dev;
   *ino = (uint64_t)st.st_ino;
-  return *ino != 0;
+  return true;
 }
 #endif
 
+/* The device name of a file the package installer put on disk: base.apk, each
+ * split and the app's own libraries.  The guest opens them under /data/app/...
+ * (map_guest_path), so what it reads back from /proc/self/fd/<n> or
+ * /proc/self/maps has to be that same name and not the host copy's.  An APK is
+ * hard-linked into the staged view, so it is matched by device and inode, not
+ * by spelling.  Returns nullptr when the file is none of these. */
 static const char *unmap_guest_package_file(const char *path,char *buf,size_t capacity)
 {
   /* The staged package files and the device names they stand for, by
@@ -26693,6 +26698,18 @@ static const char *unmap_guest_file(const char *path,char *buf,size_t capacity)
   return path;
 }
 
+/* True for a host filesystem path.  On Windows a path is absolute by drive
+ * letter ("C:/...", "C:\...") or a UNC prefix ("//server/share"), not only
+ * when it starts with '/'. */
+static bool host_path_absolute(const char *path)
+{
+  if (!path || !*path) return false;
+#ifdef _WIN32
+  if (path[1] == ':') return true;
+#endif
+  return path[0] == '/';
+}
+
 /* readlink(2) on a /proc link, answered by the emulator for the modeled Android
  * process.  See the POLICY block above synthetic_proc_path(): the host's own
  * answer ("/proc/self/exe" -> the x86 lunaria binary, "/proc/self/fd/N" -> a
@@ -26770,7 +26787,7 @@ static ptrdiff_t synth_proc_readlink(const char *path, char *out, size_t cap)
       errno = ENOENT;
       return -1;              /* no such descriptor */
     }
-    if (host[0] != '/') {
+    if (!host_path_absolute(host)) {
       /* "socket:[ino]", "pipe:[ino]", "anon_inode:[eventfd]": the same
        * text on every Linux kernel, nothing about this machine. */
       snprintf(text, sizeof text, "%s", host);
