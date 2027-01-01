@@ -16,6 +16,13 @@
 #include <math.h>
 #include "../luna-ui/nanosvg.h"
 
+/* ---- What the APK installer borrows (apk_signers.c, dvm_graphics.h) ---- */
+/* False when an update is not signed by the installed APK's signer, rotated
+ * keys included. Two APKs without readable certificates count as the same. */
+bool dvm_apk_same_signer(const char *installed, const char *update, unsigned sdk);
+/* RGBA of a WebP image (caller frees), or false when it is none. */
+bool dvm_image_webp_decode(const unsigned char *data, size_t size, int *w, int *h, unsigned char **rgba);
+
 /* ---- java.nio.charset ---- */
 
 /*

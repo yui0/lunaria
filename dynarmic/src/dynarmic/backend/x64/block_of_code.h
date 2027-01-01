@@ -82,6 +82,10 @@ public:
     /// Code emitter: Load required flags for conditional cond from rax into host rflags
     void LoadRequiredFlagsForCondFromRax(IR::Cond cond);
 
+    /// Rounds the elements of value (fsize 32 or 64) to integers, halves away from zero.
+    /// Needs SSE4.1; overwrites xmm0.
+    void RoundHalfAway(size_t fsize, const Xbyak::Xmm& value, const Xbyak::Xmm& tmp);
+
     /// Code emitter: Calls the function
     template<typename FunctionPointer>
     void CallFunction(FunctionPointer fn) {

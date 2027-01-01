@@ -151,6 +151,13 @@ void A64GetSetElimination(IR::Block& block, bool precise_memory_abort, bool exit
             get_inst->ReplaceUsesWith(IR::Value(&*conv));
             return;
         }
+        // Likewise the D view of a vector, and the vector a D write leaves.
+        if ((info.tracking_type == TrackingType::Q && tracking_type == TrackingType::D)
+            || (info.tracking_type == TrackingType::D && info.written && tracking_type == TrackingType::Q)) {
+            const auto conv = block.PrependNewInst(get_inst, IR::Opcode::VectorZeroUpper, {info.register_value});
+            get_inst->ReplaceUsesWith(IR::Value(&*conv));
+            return;
+        }
 
         do_nothing();
     };

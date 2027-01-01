@@ -11,27 +11,9 @@ sha256() {
     if command -v sha256sum >/dev/null; then sha256sum "$@"; else shasum -a 256 "$@"; fi
 }
 
-# Plain curl --retry misses receive errors (56). Restart the download
-# with a fresh connection, even on older macOS versions of curl.
-fetch() {
-    delay=1
-    while :; do
-        curl --location --silent --show-error --fail --connect-timeout 20 "$@" && return 0
-        status=$?
-        case "$status" in
-            6|7|18|28|35|52|55|56|92) [ "$delay" -le 4 ] || break ;;
-            *) break ;;
-        esac
-        echo "fetch-macos-deps: curl ($status), retrying in ${delay}s: $1" >&2
-        sleep "$delay"
-        delay=$((delay * 2))
-    done
-    echo "fetch-macos-deps: curl ($status) failed: $1" >&2
-    return 1
-}
-
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 deps=${MAC_DEPS:-"$root/.deps"}
+fetch() { sh "$root/scripts/download.sh" "$1" "$2"; }
 sign_library() {
     if [ "${MACOS_CROSS:-}" = 1 ]; then rcodesign sign "$1"
     else codesign --force --sign - --timestamp=none "$1"; fi
@@ -52,7 +34,7 @@ elif [ ! -x "$deps/cmake/CMake.app/Contents/bin/cmake" ]; then
     trap 'rm -f "$archive"' EXIT HUP INT TERM
     fetch \
         https://github.com/Kitware/CMake/releases/download/v3.31.8/cmake-3.31.8-macos-universal.tar.gz \
-        --output "$archive"
+        "$archive"
     mkdir -p "$deps/cmake"
     tar -xzf "$archive" -C "$deps/cmake" --strip-components=1
     rm -f "$archive"
@@ -68,7 +50,7 @@ if [ ! -f "$deps/boost/boost/version.hpp" ]; then
     trap 'rm -f "$archive"' EXIT HUP INT TERM
     fetch \
         https://archives.boost.io/release/1.85.0/source/boost_1_85_0.tar.bz2 \
-        --output "$archive"
+        "$archive"
     mkdir -p "$deps/boost"
     tar -xjf "$archive" -C "$deps/boost" --strip-components=1
     rm -f "$archive"
@@ -80,7 +62,7 @@ if [ ! -f "$glfw/include/GLFW/glfw3.h" ]; then
     trap 'rm -f "$archive"' EXIT HUP INT TERM
     fetch \
         https://github.com/glfw/glfw/archive/refs/tags/3.4.tar.gz \
-        --output "$archive"
+        "$archive"
     mkdir -p "$glfw"
     tar -xzf "$archive" -C "$glfw" --strip-components=1
     rm -f "$archive"
@@ -92,11 +74,11 @@ fetch_header() {
     out=$2
     fallback=${3:-}
     if [ -s "$out" ]; then return 0; fi
-    if ! fetch "$url" --output "$out.part"; then
+    if ! fetch "$url" "$out.tmp"; then
         [ -n "$fallback" ] || return 1
-        fetch "$fallback" --output "$out.part" || return 1
+        fetch "$fallback" "$out.tmp" || return 1
     fi
-    mv -f "$out.part" "$out"
+    mv -f "$out.tmp" "$out"
 }
 
 egl=https://raw.githubusercontent.com/KhronosGroup/EGL-Registry/main/api
@@ -129,7 +111,7 @@ if [ ! -f "$deps/vulkan/include/vulkan/vulkan.h" ]; then
     trap 'rm -f "$archive"' EXIT HUP INT TERM
     fetch \
         https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/v1.4.330.tar.gz \
-        --output "$archive"
+        "$archive"
     mkdir -p "$deps/vulkan"
     tar -xzf "$archive" -C "$deps/vulkan" --strip-components=1 \
         Vulkan-Headers-1.4.330/include
@@ -145,7 +127,7 @@ if [ -z "$angle" ] && [ "${MAC_TARGET_ARCH:-$(uname -m)}" = arm64 ]; then
         trap 'rm -f "$archive"' EXIT HUP INT TERM
         fetch \
             "https://github.com/startergo/homebrew-angle/releases/download/v${angle_version}/angle-${angle_version}.arm64_sequoia.bottle.tar.gz" \
-            --output "$archive"
+            "$archive"
         expected=29fe2175b157a65f12879f9a12b5c8f94d0a76fafdf41ff009a2fdb4e9df525c
         actual=$(sha256 "$archive" | cut -d ' ' -f 1)
         [ "$actual" = "$expected" ] || { echo "ANGLE archive checksum mismatch" >&2; exit 1; }
@@ -167,7 +149,7 @@ if [ -z "$angle" ] && [ "${MAC_TARGET_ARCH:-$(uname -m)}" = x86_64 ]; then
         trap 'rm -f "$archive"' EXIT HUP INT TERM
         fetch \
             "https://github.com/electron/electron/releases/download/v${electron_version}/electron-v${electron_version}-darwin-x64.zip" \
-            --output "$archive"
+            "$archive"
         expected=48a426bb5df999dd46c0700261a1a7f572b17581c4c0d1c28afade5ae600cdc9
         actual=$(sha256 "$archive" | cut -d ' ' -f 1)
         [ "$actual" = "$expected" ] || { echo "Electron archive checksum mismatch" >&2; exit 1; }
@@ -253,7 +235,7 @@ if [ ! -s "$harfbuzz_library" ] || [ ! -s "$deps/lib/harfbuzz-LICENSE.txt" ] || 
         trap 'rm -f "$archive"' EXIT HUP INT TERM
         fetch \
             "https://github.com/harfbuzz/harfbuzz/archive/refs/tags/$harfbuzz_version.tar.gz" \
-            --output "$archive"
+            "$archive"
         mkdir -p "$harfbuzz_source"
         tar -xzf "$archive" -C "$harfbuzz_source" --strip-components=1
         rm -f "$archive"

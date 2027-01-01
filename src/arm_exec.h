@@ -1124,6 +1124,12 @@ typedef struct HostCallArgs {
   uint64_t v[8];     /* low 64 bits of v0..v7; filled for HOSTCALL_FLOATS */
   uint64_t sp;       /* guest SP at the call                              */
   uint64_t ret;      /* x0 on return                                      */
+  /* HOSTCALL_PARKS: a handler that has to wait sets park_ns instead of ret.
+   * The guest thread then sleeps that long without holding an engine and the
+   * call is made again with the same arguments. */
+  uint64_t park_ns;
+  uint64_t since_ns; /* when the wait began; kept from call to call       */
+  bool can_park;     /* false: this caller has to be kept waiting         */
 } HostCallArgs;
 
 typedef void (*HostCallFn)(struct HostCallArgs *a, uintptr_t data);
@@ -1135,6 +1141,8 @@ enum {
   HOSTCALL_LOCKFREE = 1u << 0,
   /* The function takes float arguments: read v0..v7 before the call. */
   HOSTCALL_FLOATS   = 1u << 1,
+  /* The function may ask to be called again later (HostCallArgs.park_ns). */
+  HOSTCALL_PARKS    = 1u << 2,
 };
 
 /* A new trampoline for `fn(args, data)`, as a guest VA, or 0 when guest
@@ -1153,6 +1161,8 @@ void arm64_exec_declare_host_range(uint64_t lo, uint64_t len);
  * the Vulkan bridge is off (LUNARIA_VULKAN) or the host lacks the name. */
 uint64_t luna_vk_symbol(const char *name);
 bool luna_vk_available(void);
+/* The guest renders with Vulkan: run its threads on every engine. */
+void arm_exec_vulkan_started(void);
 
 #ifdef __cplusplus
 }

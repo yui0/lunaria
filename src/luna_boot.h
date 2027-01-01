@@ -79,6 +79,32 @@ int luna_launcher_pick(char *path, size_t capacity,
                        luna_launcher_setting *settings, size_t count);
 int luna_launcher_pick_named(char *path, size_t capacity, const char *title,
                              const char *note);
+/* The same screen with the installed applications on top of it. Everything but
+ * opening and starting one is done by the caller, who then shows it again. */
+typedef struct luna_launcher_app {
+  char package[256], label[256];
+  char icon[4096];             /* a PNG, or "" */
+  char data[4096];             /* where its data really is, or "" */
+  char file[4096];             /* a recently opened file, not an installed application; or "" */
+} luna_launcher_app;
+enum luna_launcher_action {
+  LUNA_LAUNCHER_OPEN, LUNA_LAUNCHER_INSTALL,             /* a file */
+  LUNA_LAUNCHER_START, LUNA_LAUNCHER_START_PROFILE,      /* a package name, or a recent file */
+  LUNA_LAUNCHER_FORGET,                                  /* a recent file */
+  LUNA_LAUNCHER_SHORTCUT, LUNA_LAUNCHER_UNINSTALL, LUNA_LAUNCHER_UNINSTALL_DATA,
+  LUNA_LAUNCHER_RELOAD                                   /* another data folder (the first setting) */
+};
+struct luna_launcher_home {
+  const luna_launcher_app *apps;
+  size_t count;
+  const char *notice;          /* how the previous action went, or "" */
+  int failed;
+  enum luna_launcher_action action;
+};
+int luna_launcher_home(char *path, size_t capacity,
+                       luna_launcher_setting *settings, size_t count, struct luna_launcher_home *home);
+/* The progress card, for work between two of those screens. */
+void luna_launcher_working(const char *stage, const char *file);
 void luna_launcher_end(int keep_window);
 void *luna_launcher_take_window(void);
 
@@ -105,6 +131,16 @@ int luna_apk_profile_list(char (*names)[65], int max);
 int luna_apk_profile_new_name(char *out, size_t cap);
 int luna_apk_restart(const char *profile);
 int luna_apk_restart_device(const char *name);
+/* Installed applications: <root>/system/packages/<package>/. The result of a
+ * commit is a PackageInstaller status; `message` says why. */
+enum {
+  LUNA_INSTALL_SUCCESS = 0, LUNA_INSTALL_INVALID = 4, LUNA_INSTALL_CONFLICT = 5, LUNA_INSTALL_STORAGE = 6
+};
+int luna_apk_install_commit(const char *root, const char *staging, char *package, size_t package_cap,
+                            const char *installer, int inherit, char *message, size_t cap);
+int luna_apk_installed_base(const char *root, const char *package, char *out, size_t cap);
+int luna_apk_installed_each(const char *root, void (*visit)(const char *package, const char *base, void *), void *context);
+int luna_apk_open_installed(const char *package);
 /* Starts over with no APK, showing the launcher screen. */
 int luna_apk_restart_launcher(void);
 /* Optional Google packages and their account settings share the current

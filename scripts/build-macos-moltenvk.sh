@@ -39,8 +39,8 @@ fetch_source() {
     name=$1 repository=$2 revision=$3 digest=$4
     archive="$cache/$name.tar.gz"
     if [ ! -f "$archive" ] || [ "$(sha256 "$archive" | awk '{print $1}')" != "$digest" ]; then
-        curl --fail --location --silent --show-error \
-            "https://github.com/$repository/archive/$revision.tar.gz" --output "$archive.tmp"
+        sh "$root/scripts/download.sh" \
+            "https://github.com/$repository/archive/$revision.tar.gz" "$archive.tmp"
         actual=$(sha256 "$archive.tmp" | awk '{print $1}')
         [ "$actual" = "$digest" ] || { rm -f "$archive.tmp"; echo "$name source checksum mismatch" >&2; exit 1; }
         mv "$archive.tmp" "$archive"

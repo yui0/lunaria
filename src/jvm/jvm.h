@@ -264,6 +264,10 @@ const char *lunaria_android_package_uid_name(int uid, char *buffer, size_t capac
  * Binder), with its APK at `host_apk` shown at its sourceDir.  A name already
  * present is kept unchanged. */
 int lunaria_android_package_install(const char *name, uint32_t uid, const char *host_apk);
+/* The same after an update: what was known of the package is replaced. */
+int lunaria_android_package_update(const char *name, uint32_t uid, const char *host_apk);
+/* The uid an installed application has, in its own process and for others. */
+uint32_t lunaria_android_installed_uid(const char *name);
 /* Immutable manifest metadata read by the package registry when installing an APK. */
 int luna_apk_package_version(const char *apk, const char *package, int *code,
                              char *name, size_t cap, int *min_sdk, int *target_sdk);
@@ -284,10 +288,27 @@ struct jvm_string {
   bool heap; // if on heap, then `data` should be freed
 };
 
+/* Managed and JNI array handles have separate lifetimes. A primitive
+ * payload crossing the bridge outlives either handle independently. */
+struct jvm_array_storage {
+  void *data;
+  unsigned refs;
+};
+
+static inline void jvm_array_storage_release(void *ptr)
+{
+  struct jvm_array_storage *storage = (struct jvm_array_storage *)ptr;
+  if (__atomic_sub_fetch(&storage->refs, 1u, __ATOMIC_ACQ_REL) == 0) {
+    free(storage->data);
+    free(storage);
+  }
+}
+
 struct jvm_array {
   void *data;
   size_t element_sz, size; // `size` == in elements, `size * element_sz` for bytes
   bool reference_elements;
+  struct jvm_array_storage *storage;
 };
 
 struct jvm_class {

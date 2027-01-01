@@ -25,6 +25,7 @@
 #include <string.h>
 #include <strings.h>
 #include <ctype.h>
+#include <math.h>
 #include <stdarg.h>
 #include <fcntl.h>
 #include <errno.h>
@@ -47,6 +48,7 @@ extern char **environ;
 static int android_system_fonts(const char *root);
 static int android_system_bin(const char *root);
 static int copy_system_image(const char *src, const char *dst);
+int stbi_write_png(const char *path, int w, int h, int comp, const void *data, int stride);   /* stb_image_write, in luna_overlay.c */
 /* The reason a launch failed, for the window: started from an icon, stderr is
  * read by nobody. */
 static _Thread_local char last_error[APK_PATH * 2 + 256];
@@ -968,6 +970,10 @@ struct manifest {
   struct text receivers, receiver_filters, services, activities, activity_filters;
   struct text providers, permissions, query_actions, query_packages;
   struct text libraries, service_metadata;
+  /* What a launcher shows: the launcher activity's own, else the application's.
+   * A resource id is kept as one, because its value may be in a split. */
+  char label[256];
+  uint32_t label_id, icon_id;
 };
 static void manifest_clear(struct manifest *m)
 {
@@ -1129,6 +1135,14 @@ static int attr_number(char *out, size_t cap, const struct attr *a, size_t n, co
     return copy_text(out, cap, v->text);
   return snprintf(out, cap, "%" PRIu32, v->value) < 0 ? -1 : 0;
 }
+/* android:label or android:icon: a literal, or the id to look up later. */
+static void attr_display(const struct attr *a, size_t n, const char *key, char *text, size_t cap, uint32_t *id)
+{
+  const struct attr *v = attribute(a, n, key);
+  if (!v) return;
+  *id = v->type == 1 ? v->value : 0;
+  if (text) snprintf(text, cap, "%s", v->type == 3 ? v->text : "");
+}
 static bool package_valid(const char *s)
 {
   if (!*s || strlen(s) > 255 || s[0] == '.' || s[strlen(s) -1] == '.')
@@ -1149,12 +1163,40 @@ static int attr_boolean(const struct attr *v)
 struct registered_value {
   uint8_t type;
   uint32_t data;
+  int score;
 };
+/* How well a ResTable_config fits, or -1. Without a language this is the
+ * default resource with the best supported SDK qualifier. With one, the
+ * language counts first, then the density: the largest bitmap wins, and a
+ * density-independent XML drawable is the last choice. */
+static int resource_config_score(const unsigned char *config, unsigned size, unsigned sdk, const char *language)
+{
+  unsigned version = le16(config + 24);
+  if (le16(config + 26) || version > sdk) return -1;
+  for (unsigned k = 4; k < size; ++k) {
+    if (k >= 24 && k < 28) continue;
+    if (language && ((k >= 8 && k < 12) || k == 14 || k == 15)) continue;
+    if (config[k]) return -1;
+  }
+  if (!language) return (int)version;
+  int score = 0;
+  if (config[8]) {
+    if (config[8] != language[0] || config[9] != language[1]) return -1;
+    score = 1;
+    if (config[10]) {
+      if (config[10] != language[2] || config[11] != language[3]) return -1;
+      score = 2;
+    }
+  } else if (config[10]) return -1;
+  unsigned density = le16(config + 14);
+  density = density == 0xfffe ? 0 : !density || density == 0xffff ? 1 : density < 1000 ? density : 1000;
+  return (score * 2000 + (int)density) * 100 + (int)version;
+}
 /* Registered service identities are nonlocalized configuration. Use the
  * default resource, with the best supported SDK qualifier. Resource aliases,
  * sparse/16-bit offsets and compact entries use the Android table formats. */
 static bool registered_resource(const unsigned char *table, size_t size, uint32_t id,
-                                unsigned sdk, struct registered_value *out)
+                                unsigned sdk, const char *language, struct registered_value *out)
 {
   int best = -1;
   for (size_t at = le16(table + 2); at + 8 <= size;) {
@@ -1170,13 +1212,9 @@ static bool registered_resource(const unsigned char *table, size_t size, uint32_
         if (le16(type) == 0x201 && h >= 48 && type[8] + type_offset == ((id >> 16) & 255)) {
           uint32_t count = le32(type + 12), start = le32(type + 16), config = le32(type + 20);
           if (config < 28 || config > h - 20 || start < h || start > n) return false;
-          bool match = true;
-          for (unsigned k = 4; k < config; ++k)
-            if ((k < 24 || k >= 28) && type[20 + k]) match = false;
-          unsigned version = le16(type + 44);
-          if (le16(type + 46) || version > sdk) match = false;
+          const int score = resource_config_score(type + 20, config, sdk, language);
           uint32_t index = id & 65535, offset = UINT32_MAX;
-          if (match && (int)version >= best) {
+          if (score >= 0 && score >= best) {
             if (type[9] & 1) {
               if (count > (start - h) / 4) return false;
               for (uint32_t k = 0; k < count; ++k)
@@ -1205,7 +1243,7 @@ static bool registered_resource(const unsigned char *table, size_t size, uint32_
                   out->type = entry[entry_size + 3];
                   out->data = le32(entry + entry_size + 4);
                 }
-                best = (int)version;
+                best = out->score = score;
               }
             }
           }
@@ -1226,6 +1264,7 @@ struct manifest_resources {
   size_t size;
   struct axml pool;
   unsigned sdk;
+  const char *language;        /* "jaJP": also localized and density variants; else NULL */
   bool attempted;
   uint32_t last_id;
   const char *last_string;
@@ -1262,7 +1301,7 @@ static bool manifest_resource_value(struct manifest_resources *r, uint32_t id, s
 {
   if (!manifest_resources_load(r)) return false;
   for (unsigned depth = 0; depth < 32; ++depth) {
-    if (!registered_resource(r->table, r->size, id, r->sdk, out)) return false;
+    if (!registered_resource(r->table, r->size, id, r->sdk, r->language, out)) return false;
     if (out->type != 1) return true;
     if (out->data == id) return false;
     id = out->data;
@@ -1359,6 +1398,8 @@ static int parse_manifest_events(const unsigned char *data, size_t size, struct 
   char app_permission[512] = "", app_process[512] = "";
   char provider_process[512] = "", activity_process[512] = "";
   int provider_enabled=1,provider_order=0,provider_grant=0,provider_multi=0;
+  char activity_label[sizeof m->label] = "";
+  uint32_t activity_label_id = 0, activity_icon = 0;
   for (size_t at = 0; at < size;) {
     if (size - at < 8)
       goto done;
@@ -1429,6 +1470,8 @@ static int parse_manifest_events(const unsigned char *data, size_t size, struct 
             attr_number(m->version_code, sizeof m->version_code, a,count,"versionCode")) goto done;
       } else if (luna_streq(tag, "application")) {
         application_depth=depth;
+        attr_display(a, count, "label", m->label, sizeof m->label, &m->label_id);
+        attr_display(a, count, "icon", NULL, 0, &m->icon_id);
         if (class_name(m->application, sizeof m->application, m->package, attr_text(a, count, "name")) || attr_number(app_theme, sizeof app_theme, a, count, "theme"))
           goto done;
         const struct attr *v = attribute(a, count, "enabled");
@@ -1509,6 +1552,10 @@ static int parse_manifest_events(const unsigned char *data, size_t size, struct 
         av = attribute(a, count, "permission");
         if (copy_text(activity_permission, sizeof activity_permission,
                       av ? av->text : luna_streq(tag, "activity-alias") ? "" : app_permission)) goto done;
+        *activity_label = 0;
+        activity_label_id = activity_icon = 0;
+        attr_display(a, count, "label", activity_label, sizeof activity_label, &activity_label_id);
+        attr_display(a, count, "icon", NULL, 0, &activity_icon);
         activity_filter = false;
         activity_depth = depth;
         activity_launch = false;
@@ -1640,6 +1687,11 @@ static int parse_manifest_events(const unsigned char *data, size_t size, struct 
                          parent_activity))
           goto done;
         if (activity_launch && activity_enabled && !*m->activity) {
+          if (*activity_label || activity_label_id) {
+            snprintf(m->label, sizeof m->label, "%s", activity_label);
+            m->label_id = activity_label_id;
+          }
+          if (activity_icon) m->icon_id = activity_icon;
           if (copy_text(m->config_changes, sizeof m->config_changes, changes) ||
               copy_text(m->activity_process,sizeof m->activity_process,activity_process)) goto done;
           if (class_name(m->activity, sizeof m->activity, m->package, *target ? target : activity) || copy_text(m->orientation, sizeof m->orientation, orient) || copy_text(m->theme, sizeof m->theme, *theme ? theme : app_theme))
@@ -1998,7 +2050,7 @@ struct apk_vm_state {
   struct registered_cache *registered_caches;
   pthread_mutex_t component_manifest_lock;
   struct component_manifest_cache *component_manifests;
-  int google_sign_in_lock;
+  int google_sign_in_lock, package_lock;
   atomic_bool google_window_open;
 };
 static void apk_vm_init(void *p)
@@ -2008,6 +2060,7 @@ static void apk_vm_init(void *p)
   { static pthread_mutex_t tmp_registered_lock = PTHREAD_MUTEX_INITIALIZER; memcpy(&s->registered_lock, &tmp_registered_lock, sizeof tmp_registered_lock); }
   { static pthread_mutex_t tmp_component_manifest_lock = PTHREAD_MUTEX_INITIALIZER; memcpy(&s->component_manifest_lock, &tmp_component_manifest_lock, sizeof tmp_component_manifest_lock); }
   { static int tmp_google_sign_in_lock = -1; memcpy(&s->google_sign_in_lock, &tmp_google_sign_in_lock, sizeof tmp_google_sign_in_lock); }
+  s->package_lock = -1;
 }
 static inline struct apk_vm_state *apk_vmst(void)
 {
@@ -2019,6 +2072,7 @@ static inline struct apk_vm_state *apk_vmst(void)
 #define component_manifests (apk_vmst()->component_manifests)
 #define google_sign_in_lock (apk_vmst()->google_sign_in_lock)
 #define google_window_open (apk_vmst()->google_window_open)
+#define package_lock (apk_vmst()->package_lock)
 static void registered_entries_free(struct registered_entry *e)
 {
   while (e) {
@@ -3600,10 +3654,16 @@ static void apk_help(void)
   puts("Usage: lunaria [--config FILE] [--data-root DIR] [--device NAME] [--profile NAME] [--fullscreen] APP.apk|APP.apkm|APP.aab|APP.xapk|APP.apks\n"
        "       lunaria --list-devices\n"
        "       lunaria [--list-profiles | --choose-profile | --prepare-profile | --install-only] APP.apk\n"
+       "       lunaria --install APP.apk|APP.xapk|APP.apks|APP.apkm\n"
+       "       lunaria [--profile NAME | --choose-profile] PACKAGE\n"
+       "       lunaria [--list-installed | --create-shortcut PACKAGE | --uninstall [--delete-data] PACKAGE]\n"
        "       lunaria --install-system APP.apk\n"
        "       lunaria --google-services [--data-root DIR]\n"
        "       lunaria MODULE.so\n\n"
-       "APK archives are installed once in cache/packages; application data persists in data/.\n"
+       "--install keeps the application in system/packages; PACKAGE (e.g. com.example.game) then\n"
+       "starts it without the file, as does its icon when lunaria is started without arguments.\n"
+       "Opening a file only unpacks it in cache/packages (--install-only stops there). Application\n"
+       "data persists in data/ either way, and --uninstall keeps it unless --delete-data is given.\n"
        "Environment settings override lunaria.conf; command-line options override both.");
 }
 /* ---- lunaria.conf: where it lives, and its common (outside any [package]) part */
@@ -3647,18 +3707,26 @@ static char *conf_line_key(char *line, char **value)
   return trim(p);
 }
 
-/* The value of `key` in the common part of the file, or "" */
-static void conf_get(const char *path, const char *key, char *out, size_t cap)
+/* The value of `key` in the common part of the file or, given a package, in
+ * that package's own; or "" */
+static void conf_get(const char *path, const char *package, const char *key, char *out, size_t cap)
 {
   out[0] = 0;
   FILE *f = open_file(path, "rb");
   if (!f)
     return;
   char line[APK_META];
+  bool match = !package;
   while (fgets(line, sizeof line, f)) {
     char *p = trim(line), *value = NULL;
-    if (*p == '[')
-      break;
+    if (*p == '[') {
+      if (!package) break;
+      size_t n = strlen(p);
+      if (p[n - 1] == ']') p[n - 1] = 0;
+      match = !strcmp(trim(p + 1), package);
+      continue;
+    }
+    if (!match) continue;
     char *k = conf_line_key(line, &value);
     if (k && !strcmp(k, key)) {
       size_t n = strlen(value);
@@ -3788,6 +3856,915 @@ static int pif_publish(const char *root)
   return 0;
 }
 
+/* ---- installed applications --------------------------------------------- *
+ * <data root>/system/packages/<package>/ is what /data/app/<package>/ is on a
+ * device: the base APK, its splits and expansion files, kept until the package
+ * is uninstalled.  The Play Store's sessions and --install both commit here.
+ * Names starting with a dot are ours:
+ *   .install-source  the installer's package, then the base's file name
+ *   .launcher        what the launch screen shows (see installed_display)
+ *   .icon.png        the icon, drawn once
+ *   .last-profile    the profile it was last started with */
+
+static int installed_dir(const char *root, const char *package, char *out, size_t cap)
+{
+  char rel[512];
+  if (!root || !*root || !package || !package_valid(package)) return -1;
+  snprintf(rel, sizeof rel, "system/packages/%s", package);
+  return path_join(out, cap, root, rel);
+}
+
+/* Session file names are opaque: a split can lack an .apk suffix, while a .dm
+ * (dex metadata) or an .obb may itself be a ZIP without being an APK. */
+static bool installed_apk_file(const char *dir, const char *name, char *path, size_t cap)
+{
+  return name[0] != '.' && !suffix(name, ".dm") && !suffix(name, ".obb") &&
+         !path_join(path, cap, dir, name) && zip_signature(path);
+}
+
+/* The APKs installed next to `base`, when it is an installed package's. */
+static int installed_apks(const char *root, const char *package, const char *base,
+                          char ***files, size_t *count, uint64_t *hash)
+{
+  char dir[APK_PATH], logical[APK_PATH];
+  if (installed_dir(root, package, logical, sizeof logical) ||
+      !luna_file_realpath(logical, dir, sizeof dir)) return 0;
+  const size_t n = strlen(dir);
+  if (strncmp(base, dir, n) || base[n] != '/' || strchr(base + n + 1, '/')) return 0;
+  luna_directory *d = luna_directory_open(dir);
+  if (!d) return -1;
+  size_t capacity = 0;
+  int result = -1;
+  for (luna_directory_entry *e; (e = luna_directory_read(d));) {
+    char path[APK_PATH];
+    if (installed_apk_file(dir, e->d_name, path, sizeof path) &&
+        append_name(files, count, &capacity, path)) goto done;
+  }
+  if (!*count) goto done;
+  qsort(*files, *count, sizeof **files, compare_names);
+  for (size_t i = 0; i < *count; ++i) {
+    luna_file_info info;
+    const char *path = (*files)[i];
+    if (luna_file_infoat(LUNA_AT_FDCWD, path, &info, 0)) goto done;
+    *hash = hash_bytes(*hash, path, strlen(path));
+    *hash = hash_bytes(*hash, &info.size, sizeof info.size);
+    *hash = hash_bytes(*hash, &info.modified, sizeof info.modified);
+  }
+  result = 0;
+done:
+  luna_directory_close(d);
+  return result;
+}
+
+/* Identifies one archive's extracted view in the package cache. */
+static int archive_cache_hash(const char *input, uint64_t *hash)
+{
+  luna_file_info info;
+  if (luna_file_infoat(LUNA_AT_FDCWD, input, &info, 0)) return -1;
+  *hash = hash_bytes(UINT64_C(14695981039346656037), input, strlen(input));
+  *hash = hash_bytes(*hash, &info.size, sizeof info.size);
+  *hash = hash_bytes(*hash, &info.modified, sizeof info.modified);
+  return 0;
+}
+static int package_cache_dir(const char *root, uint64_t hash, char *out, size_t cap)
+{
+  char cache_root[APK_PATH], key[64];
+  const char *configured = getenv("LUNARIA_CACHE_DIR");
+  if (configured && *configured ? absolute_path(configured, cache_root, sizeof cache_root) :
+      path_join(cache_root, sizeof cache_root, root, "cache/packages")) return -1;
+  snprintf(key, sizeof key, "native-v1-%016" PRIx64, hash);
+  return path_join(out, cap, cache_root, key);
+}
+
+/* Deletes a tree; a link inside it is removed, never followed. */
+static int remove_tree(const char *path)
+{
+  luna_file_info info;
+  if (luna_file_infoat(LUNA_AT_FDCWD, path, &info, LUNA_AT_NOFOLLOW)) return errno == ENOENT ? 0 : -1;
+  if ((info.mode & 0170000) != 0040000) return luna_file_unlinkat(LUNA_AT_FDCWD, path, 0);
+  luna_directory *d = luna_directory_open(path);
+  if (!d) return -1;
+  char **names = NULL;
+  size_t count = 0, capacity = 0;
+  int result = 0;
+  for (luna_directory_entry *e; !result && (e = luna_directory_read(d));)
+    if (strcmp(e->d_name, ".") && strcmp(e->d_name, "..")) result = append_name(&names, &count, &capacity, e->d_name);
+  luna_directory_close(d);
+  for (size_t i = 0; i < count; ++i) {
+    char child[APK_PATH];
+    if (path_join(child, sizeof child, path, names[i]) || remove_tree(child)) result = -1;
+    free(names[i]);
+  }
+  free(names);
+  return luna_file_unlinkat(LUNA_AT_FDCWD, path, LUNA_AT_REMOVEDIR) ? -1 : result;
+}
+
+static int text_file_write(const char *dir, const char *name, const char *text)
+{
+  char path[APK_PATH], temp[APK_PATH];
+  if (path_join(path, sizeof path, dir, name) ||
+      snprintf(temp, sizeof temp, "%s.new", path) >= (int)sizeof temp) return -1;
+  FILE *f = open_file(temp, "wb");
+  if (!f) return -1;
+  int failed = fputs(text, f) < 0;
+  if (fclose(f)) failed = 1;
+  if (failed || luna_file_rename(temp, path)) {
+    luna_file_unlink(temp);
+    return -1;
+  }
+  return 0;
+}
+/* Line `index` of a small file, or -1. */
+static int text_file_line(const char *dir, const char *name, unsigned index, char *out, size_t cap)
+{
+  char path[APK_PATH];
+  if (path_join(path, sizeof path, dir, name)) return -1;
+  FILE *f = open_file(path, "rb");
+  if (!f) return -1;
+  /* An earlier line may be longer than what this one is read into. */
+  for (int c = 0; index && c != EOF;) if ((c = getc(f)) == '\n') --index;
+  const bool found = !index && fgets(out, (int)cap, f);
+  fclose(f);
+  if (!found) return -1;
+  out[strcspn(out, "\r\n")] = 0;
+  return 0;
+}
+
+/* The APKs in a directory, by what their manifests say they are. */
+struct package_apk { char *path, *split; };
+struct package_set {
+  struct package_apk *apks;
+  size_t count, base;             /* base == count: none */
+  char package[256];
+  uint64_t version;
+};
+static void package_set_free(struct package_set *set)
+{
+  for (size_t i = 0; i < set->count; ++i) {
+    free(set->apks[i].path);
+    free(set->apks[i].split);
+  }
+  free(set->apks);
+  memset(set, 0, sizeof *set);
+}
+static int package_set_read(const char *dir, struct package_set *set)
+{
+  memset(set, 0, sizeof *set);
+  struct manifest *m = calloc(1, sizeof *m);
+  luna_directory *d = luna_directory_open(dir);
+  int result = -1;
+  size_t base = SIZE_MAX;
+  if (!m || !d) goto done;
+  for (luna_directory_entry *e; (e = luna_directory_read(d));) {
+    char path[APK_PATH];
+    if (!installed_apk_file(dir, e->d_name, path, sizeof path)) continue;
+    if (manifest_path(path, m)) goto done;
+    const uint64_t version = strtoull(m->version_code, NULL, 10);
+    if (set->count && strcmp(set->package, m->package)) {
+      apk_error("INSTALL_FAILED_INVALID_APK: %s belongs to %s, not to %s", e->d_name, m->package, set->package);
+      goto done;
+    }
+    if (set->count && set->version != version) {
+      apk_error("INSTALL_FAILED_INVALID_APK: %s has another versionCode", e->d_name);
+      goto done;
+    }
+    for (size_t i = 0; i < set->count; ++i)
+      if (!strcmp(set->apks[i].split, m->split)) {
+        apk_error(*m->split ? "INSTALL_FAILED_INVALID_APK: split %s is there twice" :
+                  "INSTALL_FAILED_INVALID_APK: more than one base APK%s", m->split);
+        goto done;
+      }
+    struct package_apk *grown = realloc(set->apks, (set->count + 1) * sizeof *grown);
+    if (!grown) goto done;
+    set->apks = grown;
+    struct package_apk *apk = &grown[set->count];
+    apk->path = strdup(path);
+    apk->split = strdup(m->split);
+    if (!*m->split) base = set->count;
+    ++set->count;
+    if (!apk->path || !apk->split) goto done;
+    strcpy(set->package, m->package);
+    set->version = version;
+  }
+  set->base = base == SIZE_MAX ? set->count : base;
+  result = 0;
+done:
+  if (d) luna_directory_close(d);
+  manifest_free(m);
+  if (result) package_set_free(set);
+  return result;
+}
+
+int luna_apk_installed_base(const char *root, const char *package, char *out, size_t cap)
+{
+  char dir[APK_PATH], name[256];
+  if (installed_dir(root, package, dir, sizeof dir) || !directory(dir)) return -1;
+  if (!text_file_line(dir, ".install-source", 1, name, sizeof name) &&
+      !strpbrk(name, "/\\") && installed_apk_file(dir, name, out, cap)) return 0;
+  /* Not committed by us: the manifests still tell which one is the base. */
+  struct package_set set;
+  if (package_set_read(dir, &set)) return -1;
+  int result = set.base < set.count && !strcmp(set.package, package) ?
+               copy_text(out, cap, set.apks[set.base].path) : -1;
+  package_set_free(&set);
+  return result;
+}
+
+/* Every installed application's package name, sorted. Google's own packages
+ * belong to the system image instead (--install-system). */
+static int installed_names(const char *root, char ***names, size_t *count)
+{
+  char dir[APK_PATH], path[APK_PATH];
+  size_t capacity = 0;
+  *names = NULL;
+  *count = 0;
+  if (path_join(dir, sizeof dir, root, "system/packages")) return -1;
+  luna_directory *d = luna_directory_open(dir);
+  if (!d) return errno == ENOENT ? 0 : -1;
+  int result = 0;
+  for (luna_directory_entry *e; !result && (e = luna_directory_read(d));)
+    if (package_valid(e->d_name) && !google_package_path(e->d_name) &&
+        !path_join(path, sizeof path, dir, e->d_name) && directory(path))
+      result = append_name(names, count, &capacity, e->d_name);
+  luna_directory_close(d);
+  if (*count) qsort(*names, *count, sizeof **names, compare_names);
+  return result;
+}
+int luna_apk_installed_each(const char *root, void (*visit)(const char *, const char *, void *), void *context)
+{
+  char **names;
+  size_t count;
+  char base[APK_PATH];
+  if (!root || !*root) return 0;
+  const int result = installed_names(root, &names, &count);
+  for (size_t i = 0; i < count; ++i) {
+    if (!luna_apk_installed_base(root, names[i], base, sizeof base)) visit(names[i], base, context);
+    free(names[i]);
+  }
+  free(names);
+  return result;
+}
+
+/* A started application holds one lock per package and profile for as long as
+ * it lives, so that it is neither uninstalled nor opened twice meanwhile. */
+static int running_lock(const char *root, const char *package, const char *profile)
+{
+  char dir[APK_PATH], path[APK_PATH], name[384];
+  snprintf(name, sizeof name, "%s@%s", package, profile);
+  if (path_join(dir, sizeof dir, root, "system/running") || mkdirs(dir) ||
+      path_join(path, sizeof path, dir, name)) return -1;
+  int fd = luna_file_open(path, O_RDWR | O_CREAT | LUNA_FILE_CLOEXEC, 0600);
+  if (fd < 0) return -1;
+  if (luna_file_lock(fd, 0, 1, 0, 1, 0)) {
+    luna_fd_close(fd);
+    errno = EBUSY;
+    return -1;
+  }
+  return fd;
+}
+static bool package_running(const char *root, const char *package)
+{
+  char dir[APK_PATH];
+  const size_t n = strlen(package);
+  bool running = false;
+  if (path_join(dir, sizeof dir, root, "system/running")) return false;
+  luna_directory *d = luna_directory_open(dir);
+  if (!d) return false;
+  for (luna_directory_entry *e; !running && (e = luna_directory_read(d));) {
+    if (strncmp(e->d_name, package, n) || e->d_name[n] != '@') continue;
+    int fd = running_lock(root, package, e->d_name + n + 1);
+    if (fd >= 0) luna_fd_close(fd);
+    else running = errno == EBUSY;
+  }
+  luna_directory_close(d);
+  return running;
+}
+
+/* The extracted view of an installed version is of no use to the next one. */
+static void installed_cache_remove(const char *root, const char *package)
+{
+  char base[APK_PATH], real[APK_PATH], cache[APK_PATH], **files = NULL;
+  size_t count = 0;
+  uint64_t hash;
+  if (!luna_apk_installed_base(root, package, base, sizeof base) &&
+      luna_file_realpath(base, real, sizeof real) && !archive_cache_hash(real, &hash) &&
+      !installed_apks(root, package, real, &files, &count, &hash) && count &&
+      !package_cache_dir(root, hash, cache, sizeof cache)) (void)remove_tree(cache);
+  for (size_t i = 0; i < count; ++i) free(files[i]);
+  free(files);
+}
+
+static int install_link(const char *source, const char *target)
+{
+  return luna_file_link(source, target) ? copy_file(source, target) : 0;
+}
+/* An update without expansion files keeps the ones already there, kind by kind. */
+static int install_keep_obb(const char *installed, const char *staging, const char *package)
+{
+  static const char *const kinds[] = {"main.", "patch."};
+  for (unsigned i = 0; i < 2; ++i) {
+    char have[APK_PATH] = "", old[APK_PATH] = "", target[APK_PATH];
+    if (obb_find(staging, package, kinds[i], have, sizeof have) ||
+        (!*have && obb_find(installed, package, kinds[i], old, sizeof old))) return -1;
+    if (*old && (path_join(target, sizeof target, staging, strrchr(old, '/') + 1) || install_link(old, target))) return -1;
+  }
+  return 0;
+}
+
+/* Turns `staging` into the installed package, or leaves what was installed
+ * untouched. `staging` must be on the data root's volume; it is consumed on
+ * success. A full install replaces every APK; `inherit` adds to or replaces
+ * single splits. `package` may be empty and is then filled in. */
+int luna_apk_install_commit(const char *root, const char *staging, char *package, size_t package_cap,
+                            const char *installer, int inherit, char *message, size_t cap)
+{
+  char target[APK_PATH], packages[APK_PATH], old[APK_PATH], base[APK_PATH] = "", text[1024], profile[128];
+  struct package_set set = {0}, before = {0};
+  int status = LUNA_INSTALL_INVALID;
+  last_error[0] = 0;
+  if (package_set_read(staging, &set)) goto done;
+  if (!set.count || (!inherit && set.base == set.count)) {
+    apk_error("INSTALL_FAILED_INVALID_APK: no %sAPK was staged", set.count ? "base " : "");
+    goto done;
+  }
+  if (*package && strcmp(package, set.package)) {
+    apk_error("INSTALL_FAILED_INVALID_APK: the APK is %s, not %s", set.package, package);
+    goto done;
+  }
+  if (copy_text(package, package_cap, set.package)) goto done;
+  if (google_package_path(package)) {
+    apk_error("INSTALL_FAILED_INVALID_APK: %s is a system package; use --install-system", package);
+    goto done;
+  }
+  if (installed_dir(root, package, target, sizeof target) ||
+      path_join(packages, sizeof packages, root, "system/packages") ||
+      snprintf(old, sizeof old, "%s/.old-%s", packages, package) >= (int)sizeof old) goto done;
+  status = LUNA_INSTALL_STORAGE;
+  if (mkdirs(packages)) goto done;
+  /* Interrupted between the two renames below: the previous version is complete. */
+  if (!exists(target) && directory(old) && luna_file_rename(old, target)) goto done;
+  if (remove_tree(old)) goto done;
+
+  const bool update = !luna_apk_installed_base(root, package, base, sizeof base);
+  status = LUNA_INSTALL_INVALID;
+  if (inherit && !update) {
+    apk_error("INSTALL_FAILED_INVALID_APK: %s is not installed, and the session has no base APK", package);
+    goto done;
+  }
+  if (update) {
+    if (package_set_read(target, &before)) goto done;
+    const unsigned sdk = (unsigned)lunaria_sdk_int();
+    if (!dvm_apk_same_signer(base, set.apks[set.base < set.count ? set.base : 0].path, sdk)) {
+      status = LUNA_INSTALL_CONFLICT;
+      apk_error("INSTALL_FAILED_UPDATE_INCOMPATIBLE: %s is installed with another signature; uninstall it first", package);
+      goto done;
+    }
+    if (set.version < before.version) {
+      status = LUNA_INSTALL_CONFLICT;
+      apk_error("INSTALL_FAILED_VERSION_DOWNGRADE: version %" PRIu64 " of %s is installed, this is %" PRIu64,
+                before.version, package, set.version);
+      goto done;
+    }
+    status = LUNA_INSTALL_STORAGE;
+    for (size_t i = 0; inherit && i < before.count; ++i) {
+      bool replaced = false;
+      for (size_t k = 0; k < set.count; ++k) replaced |= !strcmp(before.apks[i].split, set.apks[k].split);
+      char kept[APK_PATH], name[APK_PATH];
+      const char *leaf = strrchr(before.apks[i].path, '/') + 1;
+      if (replaced) continue;
+      if (path_join(kept, sizeof kept, staging, leaf)) goto done;
+      if (exists(kept) && (snprintf(name, sizeof name, "kept-%zu-%s", i, leaf) >= (int)sizeof name ||
+                           path_join(kept, sizeof kept, staging, name))) goto done;
+      if (install_link(before.apks[i].path, kept)) goto done;
+    }
+    if (inherit) {
+      package_set_free(&set);
+      status = LUNA_INSTALL_INVALID;
+      if (package_set_read(staging, &set)) goto done;
+      status = LUNA_INSTALL_STORAGE;
+    }
+    if (install_keep_obb(target, staging, package) ||
+        (!text_file_line(target, ".last-profile", 0, profile, sizeof profile) &&
+         text_file_write(staging, ".last-profile", profile))) goto done;
+    installed_cache_remove(root, package);
+  }
+  status = LUNA_INSTALL_STORAGE;
+  if (set.base == set.count) goto done;
+  const char *name = strrchr(set.apks[set.base].path, '/') + 1;
+  if (snprintf(text, sizeof text, "%s\n%s\n", installer && *installer ? installer : "lunaria", name) >= (int)sizeof text ||
+      text_file_write(staging, ".install-source", text) ||
+      (directory(target) && luna_file_rename(target, old))) goto done;
+  if (luna_file_rename(staging, target)) {
+    const int error = errno;
+    if (directory(old)) (void)luna_file_rename(old, target);
+    errno = error;
+    goto done;
+  }
+  (void)remove_tree(old);
+  status = LUNA_INSTALL_SUCCESS;
+done:
+  if (status == LUNA_INSTALL_STORAGE && !*last_error)
+    apk_error("INSTALL_FAILED_MEDIA_UNAVAILABLE: cannot store %s: %s", package, strerror(errno));
+  if (status && !*last_error) apk_error("INSTALL_FAILED_INVALID_APK: the session cannot be read");
+  snprintf(message, cap, "%s", status ? last_error : "INSTALL_SUCCEEDED");
+  package_set_free(&set);
+  package_set_free(&before);
+  return status;
+}
+
+/* Installs a package file: an APK, or a container of splits and OBBs. */
+static int package_install_file(const char *root, const char *argument, char *package, size_t package_cap)
+{
+  char input[APK_PATH], decrypted[APK_PATH] = "", packages[APK_PATH], staging[APK_PATH], target[APK_PATH], message[APK_PATH];
+  struct zip archive = {0};
+  int result = -1;
+  package[0] = 0;
+  if (!luna_file_realpath(argument, input, sizeof input)) return apk_error("cannot open %s: %s", argument, strerror(errno));
+  if (path_join(packages, sizeof packages, root, "system/packages") || mkdirs(packages) ||
+      path_join(staging, sizeof staging, packages, ".staging-XXXXXX") || !luna_file_mkdtemp(staging))
+    return apk_error("cannot write to %s/system/packages: %s", root, strerror(errno));
+  fprintf(stderr, "[apk] Installing %s\n", input);
+  const char *source = input;
+  if (suffix(input, ".apkm") && !zip_signature(input)) {
+    if (apkm_decrypt(input, decrypted, sizeof decrypted)) goto done;
+    source = decrypted;
+  }
+  if (zip_open(&archive, source)) goto done;
+  if (archive.bundle_manifest) {
+    apk_error("an App Bundle (.aab) cannot be installed; open it directly instead");
+    goto done;
+  }
+  if (archive.manifest) {
+    zip_close(&archive);
+    if (path_join(target, sizeof target, staging, "base.apk")) goto done;
+    if (install_link(source, target)) {
+      if (!luna_launcher_cancelled()) apk_error("cannot copy %s: %s", source, strerror(errno));
+      goto done;
+    }
+  } else {
+    struct extraction_progress progress = {0};
+    for (int copy = 0; copy < 2; ++copy)
+      for (size_t i = 0; i < archive.count; ++i) {
+        const struct zip_entry *e = archive.entries + i;
+        size_t length;
+        const char *leaf = zip_safe_leaf(e->name, &length);
+        if (!leaf || e->symlink) {
+          apk_error("invalid archive path: %s", e->name);
+          goto done;
+        }
+        if (leaf[0] == '.' || (!suffix(leaf, ".apk") && !suffix(leaf, ".obb"))) continue;
+        if (!copy) {
+          progress.total += e->size;
+          ++progress.count;
+          continue;
+        }
+        progress.name = leaf;
+        if (path_join(target, sizeof target, staging, leaf)) goto done;
+        if (exists(target)) {
+          apk_error("the archive holds %s twice", leaf);
+          goto done;
+        }
+        if (zip_write_path(&archive, e, target, &progress)) goto done;
+        ++progress.files;
+        extraction_report(&progress, true);
+      }
+  }
+  result = luna_apk_install_commit(root, staging, package, package_cap, "lunaria", 0, message, sizeof message) ? -1 : 0;
+  if (!result) fprintf(stderr, "[apk] installed %s in %s\n", package, root);
+done:
+  zip_close(&archive);
+  if (*decrypted) luna_file_unlink(decrypted);
+  if (result) (void)remove_tree(staging);
+  return result;
+}
+
+/* ---- what the launch screen shows of an installed application ---- */
+
+/* The device's language and country, as arm_exec_device_locale() derives them;
+ * that one cannot be asked before the package's configuration is loaded. */
+static void display_language(char out[5])
+{
+  static const char *const keys[] = {"LUNARIA_LOCALE", "LC_ALL", "LC_MESSAGES", "LANG"};
+  memcpy(out, "jaJP", 5);
+  for (size_t i = 0; i < sizeof keys / sizeof keys[0]; ++i) {
+    const char *s = getenv(keys[i]);
+    if (!s || !isalpha((unsigned char)s[0]) || !isalpha((unsigned char)s[1]) || luna_streq(s, "C") ||
+        !strncmp(s, "POSIX", 5)) continue;
+    const bool region = (s[2] == '_' || s[2] == '-') && isalpha((unsigned char)s[3]) && isalpha((unsigned char)s[4]);
+    out[0] = (char)tolower((unsigned char)s[0]);
+    out[1] = (char)tolower((unsigned char)s[1]);
+    out[2] = (char)toupper((unsigned char)s[region ? 3 : 0]);
+    out[3] = (char)toupper((unsigned char)s[region ? 4 : 1]);
+    return;
+  }
+}
+
+/* A package's resources are spread over its base and configuration splits. */
+struct package_resources {
+  struct zip *zips;
+  struct manifest_resources *tables;
+  size_t count;
+};
+static const char *package_resource(struct package_resources *r, uint32_t id, struct registered_value *best, size_t *owner)
+{
+  const char *text = NULL;
+  bool found = false;
+  for (size_t i = 0; i < r->count; ++i) {
+    struct registered_value v = {0};
+    if (!manifest_resource_value(&r->tables[i], id, &v) || (found && v.score <= best->score)) continue;
+    if (v.type == 3 && (v.data >= r->tables[i].pool.count || !(text = axml_string(&r->tables[i].pool, v.data)))) continue;
+    if (v.type != 3) text = NULL;
+    *best = v;
+    *owner = i;
+    found = true;
+  }
+  return found ? (text ? text : "") : NULL;
+}
+
+enum { ICON_SIZE = 256 };   /* a size both .ico and .icns know */
+/* Paints an image scaled to `size` and centred; `size` beyond ICON_SIZE crops. */
+static void icon_paint(unsigned char *icon, const unsigned char *image, int w, int h, int size)
+{
+  const int offset = (size - ICON_SIZE) / 2;
+  for (int y = 0; y < ICON_SIZE; ++y)
+    for (int x = 0; x < ICON_SIZE; ++x) {
+      /* Average what the pixel covers, at least a 2x2 bilinear sample. */
+      const double sx = (double)w / size, sy = (double)h / size;
+      const double rx = sx > 1 ? sx / 2 : .5, ry = sy > 1 ? sy / 2 : .5;
+      const double cx = (x + offset + .5) * sx, cy = (y + offset + .5) * sy;
+      double sum[4] = {0}, weight = 0;
+      for (int py = (int)(cy - ry); py < cy + ry; ++py)
+        for (int px = (int)(cx - rx); px < cx + rx; ++px) {
+          const double left = px > cx - rx ? px : cx - rx, right = px + 1 < cx + rx ? px + 1 : cx + rx;
+          const double top = py > cy - ry ? py : cy - ry, bottom = py + 1 < cy + ry ? py + 1 : cy + ry;
+          if (right <= left || bottom <= top) continue;
+          const int ix = px < 0 ? 0 : px >= w ? w - 1 : px, iy = py < 0 ? 0 : py >= h ? h - 1 : py;
+          const unsigned char *p = image + ((size_t)iy * w + ix) * 4;
+          const double area = (right - left) * (bottom - top);
+          for (int c = 0; c < 3; ++c) sum[c] += area * p[c] * p[3];
+          sum[3] += area * p[3];
+          weight += area;
+        }
+      if (sum[3] <= 0 || weight <= 0) continue;
+      unsigned char *d = icon + ((size_t)y * ICON_SIZE + x) * 4;
+      const double a = sum[3] / weight / 255, under = d[3] / 255.0 * (1 - a), total = a + under;
+      for (int c = 0; c < 3; ++c) d[c] = (unsigned char)((sum[c] / sum[3] * a + d[c] * under) / total + .5);
+      d[3] = (unsigned char)(total * 255 + .5);
+    }
+}
+/* <adaptive-icon>'s two drawables, as resource ids (0: none or inline). */
+static bool adaptive_icon_layers(const unsigned char *xml, size_t size, uint32_t layers[2])
+{
+  struct axml pool = {0};
+  bool adaptive = false;
+  layers[0] = layers[1] = 0;
+  if (size < 8 || le16(xml) != 3 || le32(xml + 4) > size) return false;
+  size = le32(xml + 4);
+  for (size_t at = le16(xml + 2); at + 8 <= size;) {
+    const unsigned char *p = xml + at;
+    size_t n = le32(p + 4), h = le16(p + 2);
+    if (n < h || h < 8 || n > size - at || (le16(p) == 1 && axml_pool(&pool, p, n))) break;
+    if (le16(p) == 0x102 && n >= 36) {
+      const char *tag = axml_string(&pool, le32(p + 20));
+      size_t start = 16 + le16(p + 24), stride = le16(p + 26), count = le16(p + 28);
+      if (!tag || start > n || stride < 20 || count > (n - start) / stride) break;
+      if (luna_streq(tag, "adaptive-icon")) adaptive = true;
+      const int layer = luna_streq(tag, "background") ? 0 : luna_streq(tag, "foreground") ? 1 : -1;
+      for (size_t i = 0; adaptive && layer >= 0 && i < count; ++i) {
+        const unsigned char *a = p + start + i * stride;
+        const char *key = axml_string(&pool, le32(a + 4));
+        if (key && luna_streq(key, "drawable") && a[15] == 1) layers[layer] = le32(a + 16);
+      }
+    }
+    at += n;
+  }
+  axml_free(&pool);
+  return adaptive;
+}
+/* Paints one drawable: a bitmap, a colour, or an adaptive icon of those. */
+static bool icon_draw(struct package_resources *r, uint32_t id, unsigned char *icon, int size, bool nested)
+{
+  struct registered_value v;
+  size_t owner = 0;
+  const char *path = package_resource(r, id, &v, &owner);
+  if (!path) return false;
+  if (v.type >= 28 && v.type <= 31) {
+    const unsigned char colour[4] = {(unsigned char)(v.data >> 16), (unsigned char)(v.data >> 8), (unsigned char)v.data, (unsigned char)(v.data >> 24)};
+    icon_paint(icon, colour, 1, 1, size);
+    return true;
+  }
+  size_t n = 0;
+  unsigned char *data = *path ? zip_entry_memory(&r->zips[owner], zip_find(&r->zips[owner], path), &n, 16u << 20) : NULL;
+  if (!data) return false;
+  bool drawn = false;
+  uint32_t layers[2];
+  int w = 0, h = 0;
+  if (suffix(path, ".xml")) {
+    /* The visible part is the middle 72 of 108 units. */
+    drawn = !nested && adaptive_icon_layers(data, n, layers) && layers[1] &&
+            (!layers[0] || icon_draw(r, layers[0], icon, ICON_SIZE * 3 / 2, true)) &&
+            icon_draw(r, layers[1], icon, ICON_SIZE * 3 / 2, true);
+  } else {
+    unsigned char *pixels = NULL;
+    const bool webp = dvm_image_webp_decode(data, n, &w, &h, &pixels);
+    if (!webp) pixels = luna_overlay_image_decode(data, n, &w, &h);
+    if (pixels && w > 0 && h > 0) {
+      icon_paint(icon, pixels, w, h, size);
+      drawn = true;
+    }
+    if (webp) free(pixels);
+    else if (pixels) luna_overlay_image_free(pixels);
+  }
+  free(data);
+  return drawn;
+}
+/* Rounded corners, as a launcher masks an adaptive icon's square. */
+static void icon_round(unsigned char *icon)
+{
+  const double radius = ICON_SIZE * .22;
+  for (int y = 0; y < ICON_SIZE; ++y)
+    for (int x = 0; x < ICON_SIZE; ++x) {
+      const double px = x + .5 < ICON_SIZE / 2. ? x + .5 : ICON_SIZE - x - .5;
+      const double py = y + .5 < ICON_SIZE / 2. ? y + .5 : ICON_SIZE - y - .5;
+      if (px >= radius || py >= radius) continue;
+      const double out = sqrt((radius - px) * (radius - px) + (radius - py) * (radius - py)) - radius + .5;
+      unsigned char *a = icon + ((size_t)y * ICON_SIZE + x) * 4 + 3;
+      if (out > 0) *a = out >= 1 ? 0 : (unsigned char)(*a * (1 - out));
+    }
+}
+
+/* Writes what the launcher shows of a package into `dir`: ".icon.png", and
+ * ".launcher" with the language, the label and the activity. */
+static int package_display_write(const char *dir, const char *base, const char *const *apks, size_t count, const char *language)
+{
+  char target[APK_PATH], temp[APK_PATH], text[1024], shown[256];
+  struct manifest *m = calloc(1, sizeof *m);
+  struct package_resources r = {.zips = calloc(count, sizeof *r.zips), .tables = calloc(count, sizeof *r.tables)};
+  unsigned char *icon = calloc(ICON_SIZE * ICON_SIZE, 4);
+  int result = !m || !r.zips || !r.tables || !icon || path_join(target, sizeof target, dir, ".icon.png") || manifest_path(base, m) ? -1 : 0;
+  for (size_t i = 0; !result && i < count; ++i) {
+    if (zip_open(&r.zips[i], apks[i])) {
+      result = -1;
+      break;
+    }
+    r.tables[i] = (struct manifest_resources){.zip = &r.zips[i], .sdk = (unsigned)lunaria_sdk_int(), .language = language};
+    r.count = i + 1;
+  }
+  if (!result) {
+    struct registered_value v;
+    size_t owner;
+    const char *label = m->label_id ? package_resource(&r, m->label_id, &v, &owner) : m->label;
+    snprintf(shown, sizeof shown, "%s", label && *label ? label : m->package);
+    for (char *p = shown; *p; ++p) if ((unsigned char)*p < 32) *p = ' ';
+    if (m->icon_id && icon_draw(&r, m->icon_id, icon, ICON_SIZE, false) &&
+        snprintf(temp, sizeof temp, "%s.new", target) < (int)sizeof temp) {
+      struct registered_value kind;
+      const char *path = package_resource(&r, m->icon_id, &kind, &owner);
+      if (path && suffix(path, ".xml")) icon_round(icon);
+      if (!stbi_write_png(temp, ICON_SIZE, ICON_SIZE, 4, icon, ICON_SIZE * 4) || luna_file_rename(temp, target))
+        luna_file_unlink(temp);
+    }
+    snprintf(text, sizeof text, "%s\n%s\n%s\n", language, shown, m->activity);
+    result = text_file_write(dir, ".launcher", text);
+  }
+  for (size_t i = 0; i < r.count; ++i) {
+    manifest_resources_free(&r.tables[i]);
+    zip_close(&r.zips[i]);
+  }
+  free(r.zips);
+  free(r.tables);
+  free(icon);
+  manifest_free(m);
+  return result;
+}
+/* Worked out once per installed version and language. */
+static int installed_display(const char *root, const char *package, luna_launcher_app *app)
+{
+  char dir[APK_PATH], language[5], cached[16], activity[512] = "";
+  memset(app, 0, sizeof *app);
+  if (installed_dir(root, package, dir, sizeof dir) || copy_text(app->package, sizeof app->package, package) ||
+      path_join(app->icon, sizeof app->icon, dir, ".icon.png")) return -1;
+  display_language(language);
+  if (text_file_line(dir, ".launcher", 0, cached, sizeof cached) || strcmp(cached, language)) {
+    struct package_set set;
+    if (package_set_read(dir, &set)) return -1;
+    const char **paths = calloc(set.count + 1, sizeof *paths);
+    for (size_t i = 0; paths && i < set.count; ++i) paths[i] = set.apks[i].path;
+    const int failed = !paths || set.base == set.count || package_display_write(dir, paths[set.base], paths, set.count, language);
+    free(paths);
+    package_set_free(&set);
+    if (failed) return -1;
+  }
+  if (text_file_line(dir, ".launcher", 1, app->label, sizeof app->label)) return -1;
+  (void)text_file_line(dir, ".launcher", 2, activity, sizeof activity);
+  if (!exists(app->icon)) app->icon[0] = 0;
+  return *activity ? 0 : 1;     /* 1: nothing a launcher could start */
+}
+static int installed_list(const char *root, luna_launcher_app **apps, size_t *count)
+{
+  char **names;
+  size_t n, kept = 0;
+  *apps = NULL;
+  *count = 0;
+  if (installed_names(root, &names, &n)) return -1;
+  luna_launcher_app *list = n ? calloc(n, sizeof *list) : NULL;
+  for (size_t i = 0; i < n; ++i) {
+    char rel[512], data[APK_PATH];
+    snprintf(rel, sizeof rel, "data/%s", names[i]);
+    if (list && !installed_display(root, names[i], &list[kept])) {
+      if (path_join(data, sizeof data, root, rel) || !luna_file_realpath(data, list[kept].data, sizeof list[kept].data)) list[kept].data[0] = 0;
+      ++kept;
+    }
+    free(names[i]);
+  }
+  free(names);
+  *apps = list;
+  *count = kept;
+  return n && !list ? -1 : 0;
+}
+
+/* ---- recently opened files ----
+ * <root>/system/recent/<hash of the path>/: ".launcher" and ".icon.png" as for
+ * an installed application, and ".recent" with these lines. */
+enum { RECENT_FILE, RECENT_PROFILE, RECENT_PACKAGE, RECENT_CONTENT, RECENT_TIME };
+enum { RECENT_SHOWN = 5, RECENT_KEPT = 12 };      /* a file on a drive that is not there now is kept, not shown */
+struct recent_file {
+  char dir[APK_PATH];
+  unsigned long long time;
+};
+static int recent_dir(const char *root, const char *file, char *out, size_t cap)
+{
+  char rel[64];
+  uint64_t hash = UINT64_C(14695981039346656037);
+  for (const unsigned char *p = (const unsigned char *)file; *p; ++p) hash = (hash ^ *p) * UINT64_C(1099511628211);
+  snprintf(rel, sizeof rel, "system/recent/%016llx", (unsigned long long)hash);
+  return path_join(out, cap, root, rel);
+}
+static int recent_newer(const void *a, const void *b)
+{
+  const unsigned long long x = ((const struct recent_file *)a)->time, y = ((const struct recent_file *)b)->time;
+  return (x < y) - (x > y);
+}
+/* Newest first. */
+static size_t recent_read(const char *root, struct recent_file **files)
+{
+  char path[APK_PATH], line[32];
+  size_t count = 0;
+  *files = NULL;
+  luna_directory *d = path_join(path, sizeof path, root, "system/recent") ? NULL : luna_directory_open(path);
+  if (!d) return 0;
+  for (luna_directory_entry *e; (e = luna_directory_read(d));) {
+    struct recent_file f;
+    if (*e->d_name == '.' || path_join(f.dir, sizeof f.dir, path, e->d_name) ||
+        text_file_line(f.dir, ".recent", RECENT_TIME, line, sizeof line)) continue;
+    f.time = strtoull(line, NULL, 10);
+    struct recent_file *grown = realloc(*files, (count + 1) * sizeof *grown);
+    if (!grown) break;
+    *files = grown;
+    grown[count++] = f;
+  }
+  luna_directory_close(d);
+  if (count) qsort(*files, count, sizeof **files, recent_newer);
+  return count;
+}
+static void recent_add(const char *root, const char *file, const char *package, const char *profile, uint64_t hash,
+                       const char *base, const char *const *apks, size_t count)
+{
+  char dir[APK_PATH], content[24], old[24], language[5], cached[16], text[APK_PATH + 512];
+  if (strpbrk(file, "\r\n") || recent_dir(root, file, dir, sizeof dir) || mkdirs(dir)) return;
+  snprintf(content, sizeof content, "%016llx", (unsigned long long)hash);
+  display_language(language);
+  if (text_file_line(dir, ".recent", RECENT_CONTENT, old, sizeof old) || strcmp(old, content) ||
+      text_file_line(dir, ".launcher", 0, cached, sizeof cached) || strcmp(cached, language)) {
+    char icon[APK_PATH];
+    if (!path_join(icon, sizeof icon, dir, ".icon.png")) luna_file_unlink(icon);
+    if (package_display_write(dir, base, apks, count, language)) {
+      const char *leaf = strrchr(file, '/');
+      snprintf(text, sizeof text, "%s\n%.255s\n\n", language, leaf ? leaf + 1 : file);
+      (void)text_file_write(dir, ".launcher", text);
+    }
+  }
+  snprintf(text, sizeof text, "%s\n%s\n%s\n%s\n%llu\n", file, profile, package, content, (unsigned long long)time(NULL));
+  (void)text_file_write(dir, ".recent", text);
+  struct recent_file *files;
+  const size_t n = recent_read(root, &files);
+  for (size_t i = RECENT_KEPT; i < n; ++i) (void)remove_tree(files[i].dir);
+  free(files);
+}
+/* Appends them to the installed applications, which show a package better than its file does. */
+static void recent_list(const char *root, luna_launcher_app **apps, size_t *count)
+{
+  struct recent_file *files;
+  const size_t n = recent_read(root, &files), installed = *count;
+  for (size_t i = 0; i < n && *count < installed + RECENT_SHOWN; ++i) {
+    luna_launcher_app *grown = realloc(*apps, (*count + 1) * sizeof *grown);
+    if (!grown) break;
+    *apps = grown;
+    luna_launcher_app *app = &grown[*count];
+    memset(app, 0, sizeof *app);
+    if (text_file_line(files[i].dir, ".recent", RECENT_FILE, app->file, sizeof app->file) || !exists(app->file) ||
+        text_file_line(files[i].dir, ".recent", RECENT_PACKAGE, app->package, sizeof app->package) ||
+        text_file_line(files[i].dir, ".launcher", 1, app->label, sizeof app->label) ||
+        path_join(app->icon, sizeof app->icon, files[i].dir, ".icon.png")) continue;
+    bool known = false;
+    for (size_t k = 0; k < installed && !known; ++k) known = !strcmp(grown[k].package, app->package);
+    if (known) continue;
+    if (!exists(app->icon)) app->icon[0] = 0;
+    ++*count;
+  }
+  free(files);
+}
+
+/* ---- shortcuts ---- */
+
+static void put32be(unsigned char *p, uint32_t v)
+{
+  for (unsigned i = 0; i < 4; ++i) p[i] = (unsigned char)(v >> (24 - 8 * i));
+}
+/* Both icon containers take a 256x256 PNG as it is behind a small header. */
+static int icon_container_write(const char *png, const char *target, bool icns)
+{
+  size_t n = 0;
+  FILE *in = open_file(png, "rb");
+  unsigned char *data = malloc(1u << 20);
+  if (in && data) n = fread(data, 1, 1u << 20, in);
+  if (in) fclose(in);
+  unsigned char header[22] = {0};
+  size_t h = 0;
+  if (icns) {
+    memcpy(header, "icns", 4);
+    put32be(header + 4, (uint32_t)n + 16);
+    memcpy(header + 8, "ic08", 4);
+    put32be(header + 12, (uint32_t)n + 8);
+    h = 16;
+  } else {
+    header[2] = header[4] = 1;      /* one icon; 0x0 means 256x256 */
+    header[10] = 1;
+    header[12] = 32;
+    put32(header + 14, (uint32_t)n);
+    put32(header + 18, sizeof header);
+    h = sizeof header;
+  }
+  FILE *out = n && n < 1u << 20 ? open_file(target, "wb") : NULL;
+  int result = out && fwrite(header, 1, h, out) == h && fwrite(data, 1, n, out) == n ? 0 : -1;
+  if (out && fclose(out)) result = -1;
+  free(data);
+  return result;
+}
+static int package_shortcut(const char *root, const char *conf, const char *package)
+{
+  luna_launcher_app app;
+  char exe[APK_PATH], dir[APK_PATH], icon[APK_PATH] = "", profile[65] = "default";
+  const int shown = installed_display(root, package, &app);
+  if (shown) return apk_error(shown < 0 ? "%s is not installed" : "%s has no launcher Activity", package);
+  if (luna_os_executable_path(exe, sizeof exe) || installed_dir(root, package, dir, sizeof dir)) return -1;
+  if (*app.icon) {
+#if defined(_WIN32)
+    if (path_join(icon, sizeof icon, dir, ".icon.ico") || icon_container_write(app.icon, icon, false)) icon[0] = 0;
+#elif defined(__APPLE__)
+    if (path_join(icon, sizeof icon, dir, ".icon.icns") || icon_container_write(app.icon, icon, true)) icon[0] = 0;
+#else
+    if (copy_text(icon, sizeof icon, app.icon)) return -1;
+#endif
+  }
+  if (text_file_line(dir, ".last-profile", 0, profile, sizeof profile) || !profile_valid(profile)) strcpy(profile, "default");
+  const char *const args[] = {"--config", conf, "--data-root", root, "--profile", profile, package, NULL};
+  const struct luna_shortcut shortcut = {.package = package, .name = app.label, .executable = exe, .icon = icon, .args = args};
+  if (luna_os_shortcut_create(&shortcut)) return apk_error("cannot create the shortcut: %s", strerror(errno));
+  return 0;
+}
+
+/* `root` holds the package and its data. Where no common data root is set, the
+ * package's own section of lunaria.conf may put the data elsewhere. */
+static int package_uninstall(const char *root, bool root_set, const char *conf, const char *package, bool delete_data)
+{
+  char dir[APK_PATH], old[APK_PATH], rel[512], data_root[APK_PATH], path[APK_PATH], real[APK_PATH];
+  if (installed_dir(root, package, dir, sizeof dir) || google_package_path(package) || !directory(dir))
+    return apk_error("%s is not installed", package);
+  if (package_running(root, package)) return apk_error("%s is running; close it first", package);
+  installed_cache_remove(root, package);
+  (void)luna_os_shortcut_remove(package);
+  snprintf(rel, sizeof rel, "system/packages/.old-%s", package);
+  if (path_join(old, sizeof old, root, rel) || remove_tree(old) || luna_file_rename(dir, old) || remove_tree(old))
+    return apk_error("cannot remove %s: %s", dir, strerror(errno));
+  fprintf(stderr, "[apk] uninstalled %s\n", package);
+  if (!delete_data) return 0;
+  conf_get(conf, package, "LUNARIA_DATA_ROOT", path, sizeof path);
+  if (root_set || !*path ? copy_text(data_root, sizeof data_root, root) :
+      absolute_path(path, data_root, sizeof data_root)) return -1;
+  snprintf(rel, sizeof rel, "data/%s", package);
+  if (path_join(path, sizeof path, data_root, rel)) return -1;
+  /* The directory may be a link to another volume: empty the real one as well. */
+  if (luna_file_realpath(path, real, sizeof real) && remove_tree(real))
+    return apk_error("cannot delete %s: %s", real, strerror(errno));
+  if (remove_tree(path)) return apk_error("cannot delete %s: %s", path, strerror(errno));
+  snprintf(rel, sizeof rel, "profiles/%s", package);
+  if (path_join(path, sizeof path, data_root, rel) || remove_tree(path))
+    return apk_error("cannot delete %s: %s", path, strerror(errno));
+  fprintf(stderr, "[apk] deleted the data of %s\n", package);
+  return 0;
+}
+
 /* No application on the command line: ask which to open and how this
  * installation is set up, save what was changed, and carry on as if the path
  * had been given.  The data folder leads because it is the one choice that
@@ -3806,9 +4783,11 @@ static int launcher_ask(int *argc, const char ***argv)
     {"LUNARIA_WIDTH", "Width (px)", "", 0, 1},
     {"LUNARIA_HEIGHT", "Height (px)", "", 0, 1},
   };
+  enum { FIELDS = sizeof fields / sizeof fields[0] };
   static luna_launcher_setting settings[sizeof fields / sizeof fields[0]];
   static char chosen[APK_PATH], conf[APK_PATH], before[sizeof fields / sizeof fields[0]][1024];
-  static const char *synthesized[3];
+  static char profile[65];
+  static const char *synthesized[5];
   if (conf_default_path(conf, sizeof conf))
     return -1;
   for (size_t i = 0; i < sizeof fields / sizeof fields[0]; i++) {
@@ -3822,11 +4801,54 @@ static int launcher_ask(int *argc, const char ***argv)
     if (env && *env && strlen(env) < sizeof settings[i].value)
       strcpy(settings[i].value, env);
     else
-      conf_get(conf, fields[i].key, settings[i].value, sizeof settings[i].value);
+      conf_get(conf, NULL, fields[i].key, settings[i].value, sizeof settings[i].value);
     strcpy(before[i], settings[i].value);
   }
-  if (luna_launcher_pick(chosen, sizeof chosen, settings, sizeof fields / sizeof fields[0]) != 0)
-    return 1;
+  /* Installing, uninstalling and shortcuts come back to this screen. */
+  char notice[APK_PATH + 512] = "";
+  struct luna_launcher_home home = {.notice = notice};
+  for (;;) {
+    char root[APK_PATH], cwd[APK_PATH], package[256];
+    luna_launcher_app *apps = NULL;
+    const char *set_root = settings[0].value;
+    if (!apk_getcwd(cwd, sizeof cwd) || absolute_path(*set_root ? set_root : cwd, root, sizeof root)) return -1;
+    (void)installed_list(root, &apps, &home.count);
+    recent_list(root, &apps, &home.count);
+    home.apps = apps;
+    const int picked = luna_launcher_home(chosen, sizeof chosen, settings, FIELDS, &home);
+    free(apps);
+    if (picked) return 1;
+    notice[0] = last_error[0] = 0;
+    home.failed = 0;
+    /* The folders may just have been edited. */
+    set_root = settings[0].value;
+    if (absolute_path(*set_root ? set_root : cwd, root, sizeof root)) return -1;
+    if (*settings[1].value ? env_set("LUNARIA_CACHE_DIR", settings[1].value, true) : luna_os_unsetenv("LUNARIA_CACHE_DIR")) return -1;
+    if (home.action == LUNA_LAUNCHER_OPEN || home.action == LUNA_LAUNCHER_START || home.action == LUNA_LAUNCHER_START_PROFILE) {
+      /* A recent file starts as it last did; its record knows the profile. */
+      char dir[APK_PATH];
+      if (home.action != LUNA_LAUNCHER_START || recent_dir(root, chosen, dir, sizeof dir) ||
+          text_file_line(dir, ".recent", RECENT_PROFILE, profile, sizeof profile) || !profile_valid(profile)) profile[0] = 0;
+      break;
+    }
+    if (home.action == LUNA_LAUNCHER_FORGET) {
+      char dir[APK_PATH];
+      if (!recent_dir(root, chosen, dir, sizeof dir)) (void)remove_tree(dir);
+    } else if (home.action == LUNA_LAUNCHER_INSTALL) {
+      luna_launcher_working("Installing", chosen);
+      home.failed = package_install_file(root, chosen, package, sizeof package);
+      if (!home.failed) snprintf(notice, sizeof notice, "Installed %s.", package);
+      if (luna_launcher_cancelled()) return 1;
+    } else if (home.action == LUNA_LAUNCHER_SHORTCUT) {
+      home.failed = package_shortcut(root, conf, chosen);
+      if (!home.failed) snprintf(notice, sizeof notice, "Created a shortcut to %s.", chosen);
+    } else if (home.action == LUNA_LAUNCHER_UNINSTALL || home.action == LUNA_LAUNCHER_UNINSTALL_DATA) {
+      luna_launcher_working("Uninstalling", chosen);
+      home.failed = package_uninstall(root, *set_root != 0, conf, chosen, home.action == LUNA_LAUNCHER_UNINSTALL_DATA);
+      if (!home.failed) snprintf(notice, sizeof notice, "Uninstalled %s.", chosen);
+    }
+    if (home.failed) snprintf(notice, sizeof notice, "%s", *last_error ? last_error : "That did not work. Start lunaria from a terminal to see the log.");
+  }
   struct conf_change changes[sizeof fields / sizeof fields[0]];
   size_t count = 0;
   for (size_t i = 0; i < sizeof fields / sizeof fields[0]; ++i)
@@ -3842,9 +4864,15 @@ static int launcher_ask(int *argc, const char ***argv)
   if (env_set("LUNARIA_CONF", conf, true))
     return -1;
   synthesized[0] = *argc > 0 ? (*argv)[0] : "lunaria";
-  synthesized[1] = chosen;
-  synthesized[2] = NULL;
-  *argc = 2;
+  int n = 1;
+  if (home.action == LUNA_LAUNCHER_START_PROFILE) synthesized[n++] = "--choose-profile";
+  if (*profile) {
+    synthesized[n++] = "--profile";
+    synthesized[n++] = profile;
+  }
+  synthesized[n++] = chosen;
+  synthesized[n] = NULL;
+  *argc = n;
   *argv = synthesized;
   return 0;
 }
@@ -3853,43 +4881,6 @@ static int launcher_ask(int *argc, const char ***argv)
 static void restart_remember(int argc, const char **argv);
 static int restart_environment_remember(void);
 static int restart_environment_option(const char *key, const char *value);
-/* PackageInstaller session names are opaque. A split can lack an .apk
- * suffix, and a .dm dex metadata file is itself a ZIP. Only enumerate
- * siblings of a base in the device's installed package directory. */
-static int installed_apks(const char *root, const char *package, const char *base,
-                          char ***files, size_t *count, uint64_t *hash)
-{
-  char dir[APK_PATH];
-  int n = snprintf(dir, sizeof dir, "%s/system/packages/%s", root, package);
-  if (n < 0 || (size_t)n >= sizeof dir || strncmp(base, dir, n) || base[n] != '/' ||
-      strchr(base + n + 1, '/')) return 0;
-  luna_directory *d = luna_directory_open(dir);
-  if (!d) return -1;
-  size_t capacity = 0;
-  int result = -1;
-  for (luna_directory_entry *e; (e = luna_directory_read(d));) {
-    char path[APK_PATH];
-    if (e->d_name[0] == '.' || suffix(e->d_name, ".dm")) continue;
-    if (path_join(path, sizeof path, dir, e->d_name)) goto done;
-    if (!zip_signature(path)) continue;
-    if (append_name(files, count, &capacity, path)) goto done;
-  }
-  if (!*count) goto done;
-  qsort(*files, *count, sizeof **files, compare_names);
-  for (size_t i = 0; i < *count; ++i) {
-    luna_file_info info;
-    const char *path = (*files)[i];
-    if (luna_file_infoat(LUNA_AT_FDCWD, path, &info, 0)) goto done;
-    *hash = hash_bytes(*hash, path, strlen(path));
-    *hash = hash_bytes(*hash, &info.size, sizeof info.size);
-    *hash = hash_bytes(*hash, &info.modified, sizeof info.modified);
-  }
-  result = 0;
-done:
-  luna_directory_close(d);
-  return result;
-}
-
 static int apk_prepare_inner(int *argc, const char ***argv)
 {
   if (*argc >= 2 && (!strcmp((*argv)[1], "--apk-process-arm64") || !strcmp((*argv)[1], "--apk-process-arm32") ||
@@ -3910,6 +4901,8 @@ static int apk_prepare_inner(int *argc, const char ***argv)
   restart_remember(*argc, *argv);
   bool list = false, prepare = false, install = false, choose = false, profile_requested = false;
   bool system_install = false, google_setup = false;
+  enum { STORE_NONE, STORE_INSTALL, STORE_UNINSTALL, STORE_LIST, STORE_SHORTCUT } store = STORE_NONE;
+  bool delete_data = false, started_installed = false;
   /* --service-host: prepare this package exactly as for a launch, then run it as a
    * headless component host (control socket on fd 3) instead of its launcher. */
   bool service_host = false;
@@ -3950,6 +4943,16 @@ static int apk_prepare_inner(int *argc, const char ***argv)
     }
     if (luna_streq(arg, "--install-only")) {
       install = true;
+      continue;
+    }
+    if (luna_streq(arg, "--install") || luna_streq(arg, "--uninstall") ||
+        luna_streq(arg, "--list-installed") || luna_streq(arg, "--create-shortcut")) {
+      store = luna_streq(arg, "--install") ? STORE_INSTALL : luna_streq(arg, "--uninstall") ? STORE_UNINSTALL :
+              luna_streq(arg, "--list-installed") ? STORE_LIST : STORE_SHORTCUT;
+      continue;
+    }
+    if (luna_streq(arg, "--delete-data")) {
+      delete_data = true;
       continue;
     }
     if (luna_streq(arg, "--install-system") || luna_streq(arg, "--google-services")) {
@@ -4001,8 +5004,45 @@ static int apk_prepare_inner(int *argc, const char ***argv)
       profile_requested = true;
     }
   }
-  char selected[APK_PATH];
+  char selected[APK_PATH], installed_base[APK_PATH];
   const char *argument;
+  if (store == STORE_LIST ? at != *argc : store && *argc - at != 1)
+    return apk_error(store == STORE_LIST ? "--list-installed takes no argument" :
+                     store == STORE_INSTALL ? "specify one package file" : "specify one installed package name");
+  if (delete_data && store != STORE_UNINSTALL) return apk_error("--delete-data belongs to --uninstall");
+  /* A name instead of a file: an installed application, which needs the data
+   * folder to be found. */
+  const char *name = store || at >= *argc ? "" : (*argv)[at];
+  if (store || (strchr(name, '.') && package_valid(name) && !suffix(name, ".so") && !suffix(name, ".apk") &&
+                !suffix(name, ".ipa") && !exists(name))) {
+    char where[APK_PATH], store_root[APK_PATH], settings_file[APK_PATH], package[256];
+    if (!apk_getcwd(where, sizeof where) || conf_default_path(settings_file, sizeof settings_file) ||
+        env_set("LUNARIA_CONF", settings_file, true) || config_load(settings_file, NULL)) return -1;
+    const char *common = getenv("LUNARIA_DATA_ROOT");
+    const bool root_set = common && *common;
+    if (absolute_path(root_set ? common : where, store_root, sizeof store_root) || mkdirs(store_root)) return -1;
+    if (store == STORE_INSTALL) {
+      if (package_install_file(store_root, (*argv)[at], package, sizeof package)) return -1;
+      printf("package=%s\n", package);
+      return 1;
+    }
+    if (store == STORE_UNINSTALL) return package_uninstall(store_root, root_set, settings_file, (*argv)[at], delete_data) ? -1 : 1;
+    if (store == STORE_SHORTCUT) return package_shortcut(store_root, settings_file, (*argv)[at]) ? -1 : 1;
+    if (store == STORE_LIST) {
+      luna_launcher_app *apps;
+      size_t count;
+      if (installed_list(store_root, &apps, &count)) return -1;
+      for (size_t i = 0; i < count; ++i) printf("%s\t%s\n", apps[i].package, apps[i].label);
+      free(apps);
+      return 1;
+    }
+    if (luna_apk_installed_base(store_root, name, installed_base, sizeof installed_base)) {
+      launch_in_window = true;
+      return apk_error("%s is not installed in %s; install it with lunaria --install FILE", name, store_root);
+    }
+    argument = installed_base;
+    started_installed = true;
+  } else
   if (at == *argc && google_setup) {
     char note[APK_PATH + 128];
     snprintf(note, sizeof note, "Shared data folder: %s",
@@ -4014,13 +5054,13 @@ static int apk_prepare_inner(int *argc, const char ***argv)
     argument = (*argv)[at];
   }
   bool container = suffix(argument, ".xapk") || suffix(argument, ".apks") || suffix(argument, ".apkm");
-  if (!container && !suffix(argument, ".apk") && !suffix(argument, ".aab")) {
+  if (!container && !suffix(argument, ".apk") && !suffix(argument, ".aab") && !zip_signature(argument)) {
     if (at != 1)
       return apk_error("APK options require an APK archive");
     return 0;
   }
   launch_in_window = ((!list && !prepare && !install) || choose || google_setup) && !service_host;
-  char input[APK_PATH], decrypted[APK_PATH] = "", cwd[APK_PATH], exedir[APK_PATH], conf[APK_PATH], root[APK_PATH], cache_root[APK_PATH], cache[APK_PATH], pkgdir[APK_PATH], inst[APK_PATH], base[APK_PATH], ready[APK_PATH];
+  char input[APK_PATH], decrypted[APK_PATH] = "", cwd[APK_PATH], exedir[APK_PATH], conf[APK_PATH], root[APK_PATH], cache[APK_PATH], pkgdir[APK_PATH], inst[APK_PATH], base[APK_PATH], ready[APK_PATH];
   if (!luna_file_realpath(argument, input, sizeof input)) return apk_error("cannot open %s: %s", argument, strerror(errno));
   if (!apk_getcwd(cwd, sizeof cwd) || luna_os_executable_path(exedir, sizeof exedir))
     return apk_error("cannot resolve the executable path");
@@ -4062,22 +5102,12 @@ static int apk_prepare_inner(int *argc, const char ***argv)
   }
   if (absolute_path(env_value("LUNARIA_DATA_ROOT", cwd), root, sizeof root) || mkdirs(root))
     goto done;
-  const char *configured_cache = getenv("LUNARIA_CACHE_DIR");
-  if (configured_cache && *configured_cache) {
-    if (absolute_path(configured_cache, cache_root, sizeof cache_root))
-      goto done;
-  } else if (path_join(cache_root, sizeof cache_root, root, "cache/packages"))
-    goto done;
-  luna_file_info info;
-  if (luna_file_infoat(LUNA_AT_FDCWD, input, &info, 0))
-    goto done;
-  uint64_t hash = hash_bytes(UINT64_C(14695981039346656037), input, strlen(input));
-  hash = hash_bytes(hash, &info.size, sizeof info.size);
-  hash = hash_bytes(hash, &info.modified, sizeof info.modified);
+  /* The folder the launcher shows; a package's own settings may move it below. */
+  char home_root[APK_PATH];
+  uint64_t hash;
+  if (copy_text(home_root, sizeof home_root, root) || archive_cache_hash(input, &hash)) goto done;
   if (!container && installed_apks(root, m->package, base, &apks, &apk_count, &hash)) goto done;
-  char key[64];
-  snprintf(key, sizeof key, "native-v1-%016" PRIx64, hash);
-  if (path_join(cache, sizeof cache, cache_root, key) || mkdirs(cache) || path_join(pkgdir, sizeof pkgdir, cache, "pkg") || path_join(inst, sizeof inst, cache, "inst") || path_join(ready, sizeof ready, cache, ".ready"))
+  if (package_cache_dir(root, hash, cache, sizeof cache) || mkdirs(cache) || path_join(pkgdir, sizeof pkgdir, cache, "pkg") || path_join(inst, sizeof inst, cache, "inst") || path_join(ready, sizeof ready, cache, ".ready"))
     goto done;
   bool hit = exists(ready) && !env_true("LUNARIA_NO_CACHE");
   fprintf(stderr, "[apk] Preparing %s%s\n", input, hit ? " (cached)" : "");
@@ -4151,9 +5181,14 @@ static int apk_prepare_inner(int *argc, const char ***argv)
     apk_error("select a Google Play services, Play Store, or Google Services Framework APK/XAPK");
     goto done;
   }
-  char chosen[65];
+  /* An installed application starts at once, as it was last used. */
+  char chosen[65], package_home[APK_PATH];
+  const bool installed = !container && apk_count && !installed_dir(root, m->package, package_home, sizeof package_home) && directory(package_home);
+  if (started_installed && !profile_requested && !getenv("LUNARIA_PROFILE") &&
+      !text_file_line(package_home, ".last-profile", 0, chosen, sizeof chosen) && profile_valid(chosen) &&
+      env_set("LUNARIA_PROFILE", chosen, true)) goto done;
   if (choose || (!profile_requested && !list && !prepare && !install &&
-                 (launch_ui_ready || env_true("LUNARIA_PROFILE_PROMPT")))) {
+                 ((launch_ui_ready && !started_installed) || env_true("LUNARIA_PROFILE_PROMPT")))) {
     if (profiles_choose(root, m->package, chosen, sizeof chosen) ||
         env_set("LUNARIA_PROFILE", chosen, true)) goto done;
   }
@@ -4242,6 +5277,11 @@ static int apk_prepare_inner(int *argc, const char ***argv)
     snprintf(uid, sizeof uid, "%d", lunaria_android_system_package_uid(m->package));
     if (env_set("ANDROID_SYSTEM_SOURCE_DIR", strchr(system_path, '/'), true) ||
         env_default("LUNARIA_GUEST_UID", uid)) goto done;
+  }
+  if (installed) {
+    char uid[16];
+    snprintf(uid, sizeof uid, "%u", lunaria_android_installed_uid(m->package));
+    if (env_default("LUNARIA_GUEST_UID", uid)) goto done;
   }
   /* `am start -n`: the component named here is launched instead of the manifest's launcher. */
   const char *forced_activity = getenv("LUNARIA_LAUNCH_ACTIVITY");
@@ -4342,6 +5382,16 @@ static int apk_prepare_inner(int *argc, const char ***argv)
   if (!service_host && !*m->activity && env_true("LUNARIA_DEX_START")) {
     apk_error("manifest has no launcher Activity");
     goto done;
+  }
+  if (!service_host) {
+    if (installed) (void)text_file_write(package_home, ".last-profile", profile);
+    else if (!google_package_path(m->package)) {
+      const char *only[] = {base};
+      recent_add(home_root, input, m->package, profile, hash, base, apk_count ? (const char *const *)apks : only, apk_count ? apk_count : 1);
+    }
+    /* Held until this process ends. Somebody else holding it is no error: a
+     * package file could always be started twice. */
+    if (package_lock < 0) package_lock = running_lock(root, m->package, profile);
   }
   newargs[0] = (*argv)[0];
   newargs[1] = main_module;
@@ -4584,7 +5634,7 @@ struct google_window_job {
   char executable[APK_PATH], root[APK_PATH], conf[APK_PATH], archive[APK_PATH];
   char profile[65];
   char **environment;
-  int setup;
+  enum { WINDOW_ACCOUNT, WINDOW_SETUP, WINDOW_APPLICATION } kind;
 };
 static void google_environment_free(char **env)
 {
@@ -4592,7 +5642,7 @@ static void google_environment_free(char **env)
   for (size_t i = 0; env[i]; ++i) free(env[i]);
   free(env);
 }
-static char **google_environment(int setup, const char *profile)
+static char **google_environment(int kind, const char *profile)
 {
 #ifdef _WIN32
   char **source = _environ;
@@ -4615,7 +5665,7 @@ static char **google_environment(int setup, const char *profile)
       return NULL;
     }
   }
-  if (!setup) {
+  if (kind == WINDOW_ACCOUNT) {
     env[n] = strdup("LUNARIA_LAUNCH_ACTIVITY=com.android.settings.accounts.AddAccountSettings");
     if (!env[n]) {
       google_environment_free(env);
@@ -4641,7 +5691,7 @@ static void *google_window_run(void *opaque)
   char *account_args[] = {job->executable, "--data-root", job->root, "--config", job->conf,
                           "--profile", job->profile, job->archive, NULL
                          };
-  char **args = job->setup ? setup_args : account_args;
+  char **args = job->kind == WINDOW_SETUP ? setup_args : account_args;
   int result = 0;
 #ifdef _WIN32
   if (_spawnve(_P_WAIT, job->executable, (const char *const *)args,
@@ -4656,10 +5706,13 @@ static void *google_window_run(void *opaque)
     have_attributes = !result;
   }
 #if defined(__APPLE__) && defined(POSIX_SPAWN_CLOEXEC_DEFAULT)
-  if (!result) result = posix_spawnattr_setflags(&attributes, POSIX_SPAWN_CLOEXEC_DEFAULT);
+  if (!result) result = posix_spawnattr_setflags(&attributes, POSIX_SPAWN_CLOEXEC_DEFAULT |
+                                                  (job->kind == WINDOW_APPLICATION ? POSIX_SPAWN_SETPGROUP : 0));
 #elif defined(__GLIBC__)
 #if __GLIBC_PREREQ(2,34)
   if (!result) result = posix_spawn_file_actions_addclosefrom_np(&actions, 3);
+  /* An application of its own outlives the one that opened it. */
+  if (!result && job->kind == WINDOW_APPLICATION) result = posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETPGROUP);
 #else
   if (!result) result = ENOTSUP;
 #endif
@@ -4675,11 +5728,54 @@ static void *google_window_run(void *opaque)
     while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
   }
 #endif
-  if (result) fprintf(stderr, "[google-services] cannot open window: %s\n", strerror(result));
+  if (result) fprintf(stderr, "[apk] cannot open window: %s\n", strerror(result));
+  const bool application = job->kind == WINDOW_APPLICATION;
   google_environment_free(job->environment);
   free(job);
-  atomic_store(&google_window_open, false);
+  if (!application) atomic_store(&google_window_open, false);
   return NULL;
+}
+static int google_window_start(struct google_window_job *job)
+{
+  pthread_attr_t attributes;
+  int rc = pthread_attr_init(&attributes);
+  bool initialized = !rc;
+  if (!rc) rc = pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
+  pthread_t thread;
+  if (!rc) rc = pthread_create(&thread, &attributes, google_window_run, job);
+  if (initialized) pthread_attr_destroy(&attributes);
+  return rc;
+}
+/* Starts an installed application in a process and window of its own, as the
+ * Play Store's "Open" does. 1: started, 0: not an installed application (or
+ * this one itself), -1: it could not be started. */
+int luna_apk_open_installed(const char *package)
+{
+  const char *root = getenv("LUNARIA_DATA_ROOT"), *self = getenv("ANDROID_PACKAGE_NAME");
+  char base[APK_PATH], dir[APK_PATH];
+  if (!package || (self && !strcmp(self, package)) || google_package_path(package) ||
+      luna_apk_installed_base(root, package, base, sizeof base) || installed_dir(root, package, dir, sizeof dir)) return 0;
+  struct google_window_job *job = calloc(1, sizeof *job);
+  if (!job) return -1;
+  if (text_file_line(dir, ".last-profile", 0, job->profile, sizeof job->profile) || !profile_valid(job->profile))
+    strcpy(job->profile, "default");
+  int held = running_lock(root, package, job->profile);
+  if (held < 0 && errno == EBUSY) {
+    fprintf(stderr, "[apk] %s is already open\n", package);
+    free(job);
+    return 1;
+  }
+  if (held >= 0) luna_fd_close(held);
+  job->kind = WINDOW_APPLICATION;
+  int rc = -1;
+  if (!copy_text(job->root, sizeof job->root, root) && !copy_text(job->archive, sizeof job->archive, package) &&
+      !luna_os_executable_path(job->executable, sizeof job->executable) && !conf_default_path(job->conf, sizeof job->conf) &&
+      (job->environment = google_environment(WINDOW_APPLICATION, NULL))) rc = google_window_start(job);
+  if (!rc) return 1;
+  google_environment_free(job->environment);
+  free(job);
+  if (rc > 0) errno = rc;
+  return -1;
 }
 int luna_apk_google_package_installed(const char *package)
 {
@@ -4711,7 +5807,7 @@ int luna_apk_google_services_open(int setup, const char *profile)
       luna_os_executable_path(job->executable, sizeof job->executable) ||
       conf_default_path(job->conf, sizeof job->conf) ||
       (!setup && luna_apk_system_archive("com.google.android.gms", job->archive, sizeof job->archive)) ||
-      !(job->environment = google_environment(setup, profile))) {
+      !(job->environment = google_environment(setup ? WINDOW_SETUP : WINDOW_ACCOUNT, profile))) {
     if (job) {
       google_environment_free(job->environment);
       free(job);
@@ -4719,14 +5815,8 @@ int luna_apk_google_services_open(int setup, const char *profile)
     atomic_store(&google_window_open, false);
     return -1;
   }
-  job->setup = setup;
-  pthread_attr_t attributes;
-  int rc = pthread_attr_init(&attributes);
-  bool initialized = !rc;
-  if (!rc) rc = pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
-  pthread_t thread;
-  if (!rc) rc = pthread_create(&thread, &attributes, google_window_run, job);
-  if (initialized) pthread_attr_destroy(&attributes);
+  job->kind = setup ? WINDOW_SETUP : WINDOW_ACCOUNT;
+  const int rc = google_window_start(job);
   if (rc) {
     google_environment_free(job->environment);
     free(job);

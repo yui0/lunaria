@@ -26,6 +26,7 @@
  */
 
 #define LUNARIA_SYMLINK_NATIVE
+#define COBJMACROS             /* IShellLinkW_SetPath(link, ...) in C */
 #include "lunaria_os.h"
 #include <locale.h>
 #include <direct.h>
@@ -96,6 +97,11 @@ static int file_status_nonblock(int fd, HANDLE handle, int enabled, int set);
 #include <tlhelp32.h>
 #define PSAPI_VERSION 2
 #include <psapi.h>
+#include <objbase.h>
+#include <shobjidl.h>
+#include <shlguid.h>
+#include <shlobj.h>
+#include <knownfolders.h>
 
 /* Invalid guest descriptors are recoverable EBADF errors. UCRT's default
  * invalid-parameter handler aborts instead; change only this thread for the
@@ -820,6 +826,163 @@ int luna_os_executable_path(char *buf, size_t bufsz)
   free(wide);
   for (char *p = buf; *p; ++p) if (*p == '\\') *p = '/';
   return 0;
+}
+
+/* Shortcuts: <name>.lnk on the desktop and in the Start menu's Lunaria folder.
+ * A link belongs to the package its last argument names. */
+static IShellLinkW *shortcut_link(IPersistFile **file)
+{
+  IShellLinkW *link = NULL;
+  *file = NULL;
+  if (FAILED(CoCreateInstance(&CLSID_ShellLink, NULL, CLSCTX_INPROC_SERVER, &IID_IShellLinkW, (void **)&link))) return NULL;
+  if (SUCCEEDED(IShellLinkW_QueryInterface(link, &IID_IPersistFile, (void **)file))) return link;
+  IShellLinkW_Release(link);
+  return NULL;
+}
+static int shortcut_is_for(const wchar_t *path, const wchar_t *package)
+{
+  IPersistFile *file;
+  IShellLinkW *link = shortcut_link(&file);
+  int same = 0;
+  if (!link) return 0;
+  wchar_t *args = (wchar_t *)calloc(32768, sizeof *args);
+  if (args && SUCCEEDED(IPersistFile_Load(file, path, STGM_READ)) && SUCCEEDED(IShellLinkW_GetArguments(link, args, 32767))) {
+    const size_t n = wcslen(args), k = wcslen(package);
+    same = n > k + 2 && args[n - 1] == L'"' && args[n - k - 2] == L'"' && !wcsncmp(args + n - k - 1, package, k);
+  }
+  free(args);
+  IPersistFile_Release(file);
+  IShellLinkW_Release(link);
+  return same;
+}
+static wchar_t *shortcut_folder(int menu)
+{
+  PWSTR base = NULL;
+  wchar_t *out = NULL;
+  if (SUCCEEDED(SHGetKnownFolderPath(menu ? &FOLDERID_Programs : &FOLDERID_Desktop, KF_FLAG_CREATE, NULL, &base))) {
+    const size_t n = wcslen(base) + 16;
+    out = (wchar_t *)malloc(n * sizeof *out);
+    if (out) swprintf(out, n, L"%ls%ls", base, menu ? L"\\Lunaria" : L"");
+    CoTaskMemFree(base);
+  }
+  return out;
+}
+static wchar_t *shortcut_wide(const char *text)
+{
+  const int n = MultiByteToWideChar(CP_UTF8, 0, text, -1, NULL, 0);
+  wchar_t *out = n > 0 ? (wchar_t *)malloc((size_t)n * sizeof *out) : NULL;
+  if (out) MultiByteToWideChar(CP_UTF8, 0, text, -1, out, n);
+  return out;
+}
+/* One argument as CommandLineToArgvW reads it back; always quoted. */
+static wchar_t *shortcut_argument(wchar_t *out, const wchar_t *text)
+{
+  size_t slashes = 0;
+  *out++ = L'"';
+  for (; *text; ++text) {
+    if (*text == L'"') for (size_t i = 0; i <= slashes; ++i) *out++ = L'\\';
+    slashes = *text == L'\\' ? slashes + 1 : 0;
+    *out++ = *text;
+  }
+  while (slashes--) *out++ = L'\\';
+  *out++ = L'"';
+  return out;
+}
+int luna_os_shortcut_remove(const char *package)
+{
+  const HRESULT com = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+  wchar_t *name = shortcut_wide(package);
+  for (int menu = 0; name && menu < 2; ++menu) {
+    wchar_t *folder = shortcut_folder(menu);
+    if (!folder) continue;
+    const size_t n = wcslen(folder) + MAX_PATH + 8;
+    wchar_t *path = (wchar_t *)malloc(n * sizeof *path);
+    WIN32_FIND_DATAW entry;
+    HANDLE find = INVALID_HANDLE_VALUE;
+    if (path) {
+      swprintf(path, n, L"%ls\\*.lnk", folder);
+      find = FindFirstFileW(path, &entry);
+    }
+    if (find != INVALID_HANDLE_VALUE) {
+      do {
+        swprintf(path, n, L"%ls\\%ls", folder, entry.cFileName);
+        if (shortcut_is_for(path, name)) DeleteFileW(path);
+      } while (FindNextFileW(find, &entry));
+      FindClose(find);
+    }
+    if (menu) RemoveDirectoryW(folder);      /* only when it is empty */
+    free(path);
+    free(folder);
+  }
+  free(name);
+  if (SUCCEEDED(com)) CoUninitialize();
+  return 0;
+}
+int luna_os_shortcut_create(const struct luna_shortcut *shortcut)
+{
+  (void)luna_os_shortcut_remove(shortcut->package);
+  const HRESULT com = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+  wchar_t *package = shortcut_wide(shortcut->package), *name = shortcut_wide(shortcut->name);
+  wchar_t *executable = shortcut_wide(shortcut->executable), *icon = shortcut->icon && *shortcut->icon ? shortcut_wide(shortcut->icon) : NULL;
+  size_t length = 1;
+  int result = -1;
+  for (const char *const *arg = shortcut->args; *arg; ++arg) length += 2 * strlen(*arg) + 3;
+  wchar_t *args = (wchar_t *)malloc(length * sizeof *args), *directory = NULL;
+  IPersistFile *file = NULL;
+  IShellLinkW *link = NULL;
+  if (!package || !name || !executable || !args) goto done;
+  wchar_t *end = args;
+  for (const char *const *arg = shortcut->args; *arg; ++arg) {
+    wchar_t *text = shortcut_wide(*arg);
+    if (!text) goto done;
+    if (end != args) *end++ = L' ';
+    end = shortcut_argument(end, text);
+    free(text);
+  }
+  *end = L'\0';
+  /* The shell wants its own separators, and a name without reserved characters. */
+  for (wchar_t *p = executable; *p; ++p) if (*p == L'/') *p = L'\\';
+  for (wchar_t *p = icon; p && *p; ++p) if (*p == L'/') *p = L'\\';
+  for (wchar_t *p = name; *p; ++p) if (*p < 32 || wcschr(L"<>:\"/\\|?*", *p)) *p = L'-';
+  if (wcslen(name) > 100) name[100] = L'\0';
+  for (size_t n = wcslen(name); n && (name[n - 1] == L'.' || name[n - 1] == L' ');) name[--n] = L'\0';
+  directory = _wcsdup(executable);
+  wchar_t *slash = directory ? wcsrchr(directory, L'\\') : NULL;
+  if (slash) *slash = L'\0';
+  link = shortcut_link(&file);
+  if (!link || FAILED(IShellLinkW_SetPath(link, executable)) || FAILED(IShellLinkW_SetArguments(link, args)) ||
+      (slash && FAILED(IShellLinkW_SetWorkingDirectory(link, directory))) ||
+      (icon && FAILED(IShellLinkW_SetIconLocation(link, icon, 0)))) goto done;
+  for (int menu = 0; menu < 2; ++menu) {
+    wchar_t *folder = shortcut_folder(menu);
+    if (!folder) goto done;
+    if (menu) CreateDirectoryW(folder, NULL);
+    const size_t n = wcslen(folder) + wcslen(name) + wcslen(package) + 16;
+    wchar_t *path = (wchar_t *)malloc(n * sizeof *path);
+    HRESULT saved = E_OUTOFMEMORY;
+    if (path) {
+      swprintf(path, n, L"%ls\\%ls.lnk", folder, *name ? name : package);
+      /* Ours were just removed: this is another application of that name. */
+      if (GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES) swprintf(path, n, L"%ls\\%ls (%ls).lnk", folder, name, package);
+      saved = IPersistFile_Save(file, path, TRUE);
+    }
+    free(path);
+    free(folder);
+    if (FAILED(saved)) goto done;
+  }
+  result = 0;
+done:
+  if (file) IPersistFile_Release(file);
+  if (link) IShellLinkW_Release(link);
+  free(package);
+  free(name);
+  free(executable);
+  free(icon);
+  free(args);
+  free(directory);
+  if (SUCCEEDED(com)) CoUninitialize();
+  if (result) errno = EIO;
+  return result;
 }
 
 int luna_os_resource_dir(char *buf, size_t bufsz)

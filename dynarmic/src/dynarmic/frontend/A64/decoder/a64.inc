@@ -253,7 +253,7 @@ INST(LDSMINB,                "LDSMINB, LDSMINAB, LDSMINALB, LDSMINLB",    "00111
 INST(LDUMAXB,                "LDUMAXB, LDUMAXAB, LDUMAXALB, LDUMAXLB",    "00111000AR1sssss011000nnnnnttttt")
 INST(LDUMINB,                "LDUMINB, LDUMINAB, LDUMINALB, LDUMINLB",    "00111000AR1sssss011100nnnnnttttt")
 INST(SWPB,                   "SWPB, SWPAB, SWPALB, SWPLB",                "00111000AR1sssss100000nnnnnttttt")
-//INST(LDAPRB,                 "LDAPRB",                                    "0011100010111111110000nnnnnttttt")
+INST(LDAPRB,                 "LDAPRB",                                    "0011100010111111110000nnnnnttttt")
 INST(LDADDH,                 "LDADDH, LDADDAH, LDADDALH, LDADDLH",        "01111000AR1sssss000000nnnnnttttt")
 INST(LDCLRH,                 "LDCLRH, LDCLRAH, LDCLRALH, LDCLRLH",        "01111000AR1sssss000100nnnnnttttt")
 INST(LDEORH,                 "LDEORH, LDEORAH, LDEORALH, LDEORLH",        "01111000AR1sssss001000nnnnnttttt")
@@ -263,7 +263,7 @@ INST(LDSMINH,                "LDSMINH, LDSMINAH, LDSMINALH, LDSMINLH",    "01111
 INST(LDUMAXH,                "LDUMAXH, LDUMAXAH, LDUMAXALH, LDUMAXLH",    "01111000AR1sssss011000nnnnnttttt")
 INST(LDUMINH,                "LDUMINH, LDUMINAH, LDUMINALH, LDUMINLH",    "01111000AR1sssss011100nnnnnttttt")
 INST(SWPH,                   "SWPH, SWPAH, SWPALH, SWPLH",                "01111000AR1sssss100000nnnnnttttt")
-//INST(LDAPRH,                 "LDAPRH",                                    "0111100010111111110000nnnnnttttt")
+INST(LDAPRH,                 "LDAPRH",                                    "0111100010111111110000nnnnnttttt")
 INST(LDADD,                  "LDADD, LDADDA, LDADDAL, LDADDL",            "1z111000AR1sssss000000nnnnnttttt")
 INST(LDCLR,                  "LDCLR, LDCLRA, LDCLRAL, LDCLRL",            "1z111000AR1sssss000100nnnnnttttt")
 INST(LDEOR,                  "LDEOR, LDEORA, LDEORAL, LDEORL",            "1z111000AR1sssss001000nnnnnttttt")
@@ -273,7 +273,7 @@ INST(LDSMIN,                 "LDSMIN, LDSMINA, LDSMINAL, LDSMINL",        "1z111
 INST(LDUMAX,                 "LDUMAX, LDUMAXA, LDUMAXAL, LDUMAXL",        "1z111000AR1sssss011000nnnnnttttt")
 INST(LDUMIN,                 "LDUMIN, LDUMINA, LDUMINAL, LDUMINL",        "1z111000AR1sssss011100nnnnnttttt")
 INST(SWP,                    "SWP, SWPA, SWPAL, SWPL",                    "1z111000AR1sssss100000nnnnnttttt")
-//INST(LDAPR,                  "LDAPR",                                     "1-11100010111111110000nnnnnttttt")
+INST(LDAPR,                  "LDAPR",                                     "1z11100010111111110000nnnnnttttt")
 //INST(LD64B,                  "LD64B",                                     "1111100000111111110100nnnnnttttt") // v8.7
 //INST(ST64B,                  "ST64B",                                     "1111100000111111100100nnnnnttttt") // v8.7
 //INST(ST64BV,                 "ST64BV",                                    "11111000001sssss101100nnnnnttttt") // v8.7

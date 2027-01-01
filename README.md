@@ -66,6 +66,8 @@ To compile it yourself, see [Build from source](#build-from-source).
 ```bash
 lunaria                 # open the launcher, then drop in a package
 lunaria game.xapk       # or run a package directly
+lunaria --install game.xapk   # install it; the file is no longer needed
+lunaria com.example.game      # start an installed app by its package name
 ```
 
 <p align="center">
@@ -82,6 +84,10 @@ lunaria game.xapk       # or run a package directly
 | Take a screenshot | **F12**, saved in `~/Pictures` |
 | Show FPS, CPU, GPU and memory | Right-click → **Display → Performance HUD** |
 | Find and download an app | Type its name under *Find an app on APKPure* in the launcher. Check the package ID before opening it. |
+| Start an app without its file | Install it with `--install`, in the launcher (choose a file → **Install**) or from Google Play. Its icon then appears in the launcher. |
+| Open a file you used before | Click it under *Recent files* in the launcher. It starts with the profile you last used. |
+| Uninstall, switch profile or make a shortcut | Right-click the icon in the launcher, or press **⋯**. Shortcuts go to the application menu (Linux), the desktop and Start menu (Windows) or `~/Applications/Lunaria Apps` (macOS). |
+| Manage apps from a terminal | `lunaria --list-installed`, `--create-shortcut PACKAGE`, `--uninstall PACKAGE` (keeps the app's data; add `--delete-data` to remove it) |
 | Use a second account | `lunaria --profile account2 game.xapk`, or `--choose-profile` to pick at launch |
 | Present a different device | `lunaria --device pixel7 game.xapk`; `--list-devices` shows them all |
 | Choose where app data is stored | `lunaria --data-root /mnt/games game.xapk` |

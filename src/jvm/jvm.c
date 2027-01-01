@@ -178,7 +178,8 @@ static void
 release_array(struct jvm_object *o)
 {
   assert(o);
-  free(o->array.data);
+  if (o->array.storage) jvm_array_storage_release(o->array.storage);
+  else free(o->array.data);
 }
 
 static void
@@ -1787,89 +1788,6 @@ JNIEnv_IsInstanceOf(JNIEnv* p0, jobject p1, jclass p2)
    * positive there routed every touch down the key-event path so getX/getY
    * were never read and taps did nothing. */
   return jvm_name_assignable(oc, tc);
-}
-
-/* ---- java.lang.StringBuilder (built into libjvm.so so dlsym always finds it) ----
- * Pool of buffers keyed by jobject handle.  append() handles jstring (most
- * common) and integer primitives.  jobject handles are small indices
- * [1, 65536] cast to void*, so they are safely distinguished from integers. */
-#define SB_POOL 16
-#define SB_CAP  4096
-
-static struct {
-  jobject handle;
-  char    buf[SB_CAP];
-  size_t  len;
-} sb_pool[SB_POOL];
-
-static int sb_find(jobject obj)
-{
-  for (int i = 0; i < SB_POOL; i++)
-    if (sb_pool[i].handle == obj) return i;
-  return -1;
-}
-
-static int sb_get_or_alloc(jobject obj)
-{
-  int i = sb_find(obj);
-  if (i >= 0) return i;
-  for (i = 0; i < SB_POOL; i++) {
-    if (!sb_pool[i].handle) {
-      sb_pool[i].handle = obj;
-      sb_pool[i].len = 0;
-      sb_pool[i].buf[0] = '\0';
-      return i;
-    }
-  }
-  return -1;
-}
-
-static void sb_append_cstr(int i, const char *s)
-{
-  if (i < 0 || !s) return;
-  size_t add = strlen(s);
-  size_t rem = SB_CAP - 1 - sb_pool[i].len;
-  if (add > rem) add = rem;
-  memcpy(sb_pool[i].buf + sb_pool[i].len, s, add);
-  sb_pool[i].len += add;
-  sb_pool[i].buf[sb_pool[i].len] = '\0';
-}
-
-void java_lang_StringBuilder__init_(JNIEnv *env, jobject obj, va_list args)
-{
-  (void)env;
-  (void)args;
-  sb_get_or_alloc(obj);
-}
-
-jobject java_lang_StringBuilder_append(JNIEnv *env, jobject obj, va_list args)
-{
-  int i = sb_get_or_alloc(obj);
-  if (i >= 0 && JVM_VA_HAS_ARGS(args)) {
-    uintptr_t raw = va_arg(args, uintptr_t);
-    if (raw > 0 && raw <= 65536) {
-      const char *s = (*env)->GetStringUTFChars(env, (jstring)(void*)raw, NULL);
-      sb_append_cstr(i, s ? s : "(null)");
-    } else {
-      char tmp[32];
-      snprintf(tmp, sizeof(tmp), "%ld", (long)raw);
-      sb_append_cstr(i, tmp);
-    }
-  }
-  return obj;
-}
-
-jstring java_lang_StringBuilder_toString(JNIEnv *env, jobject obj, va_list args)
-{
-  (void)args;
-  int i = sb_find(obj);
-  const char *s = (i >= 0) ? sb_pool[i].buf : "";
-  jstring result = (*env)->NewStringUTF(env, s);
-  if (i >= 0) {
-    sb_pool[i].handle = NULL;
-    sb_pool[i].len = 0;
-  }
-  return result;
 }
 
 static void

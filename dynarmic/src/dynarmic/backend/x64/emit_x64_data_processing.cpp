@@ -1565,6 +1565,33 @@ bool IsZeroExtendedBelow(const IR::Value& value, size_t bits) {
     }
 }
 
+/* Whether a value that lives in an XMM register has only zeros above its low
+ * `bits` (32 or 64).  A scalar FP result has not: the other elements are those
+ * of its first operand.  Every move between a GPR, a spill slot and an XMM
+ * register clears what it does not copy, so this only depends on the IR. */
+bool IsXmmZeroAbove(const IR::Value& value, size_t bits) {
+    if (value.IsImmediate()) {
+        return false;
+    }
+    const IR::Inst* inst = value.GetInst();
+    switch (inst->GetOpcode()) {
+    case IR::Opcode::ZeroExtendWordToLong:
+    case IR::Opcode::A64GetS:
+        return true;
+    case IR::Opcode::VectorZeroUpper:
+    case IR::Opcode::ZeroExtendLongToQuad:
+        return bits >= 64 || IsXmmZeroAbove(inst->GetArg(0), bits);
+    case IR::Opcode::A64GetD:
+        return bits >= 64;
+    case IR::Opcode::VectorGetElement32:
+    case IR::Opcode::VectorGetElement64:
+        // Element 0 is the vector register itself.
+        return inst->GetArg(1).GetU8() == 0 && IsXmmZeroAbove(inst->GetArg(0), bits);
+    default:
+        return false;
+    }
+}
+
 static void EmitZeroExtendNarrow(EmitContext& ctx, IR::Inst* inst, size_t bits, BlockOfCode& code) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     // A narrow spill only stores a dword. Aliasing it as U64 would
@@ -1608,6 +1635,17 @@ void EmitX64::EmitZeroExtendWordToLong(EmitContext& ctx, IR::Inst* inst) {
         ctx.reg_alloc.DefineValue(inst, args[0]);
         return;
     }
+    if (args[0].IsInXmm() && code.HasHostFeature(HostFeature::SSE41)) {
+        // A scalar FP result on its way into a vector register: leave it there.
+        if (IsXmmZeroAbove(inst->GetArg(0), 32)) {
+            ctx.reg_alloc.DefineValue(inst, args[0]);
+            return;
+        }
+        const Xbyak::Xmm result = ctx.reg_alloc.UseScratchXmm(args[0]);
+        code.insertps(result, result, 0b1110);  // clears the other elements
+        ctx.reg_alloc.DefineValue(inst, result);
+        return;
+    }
     const Xbyak::Reg64 result = ctx.reg_alloc.UseScratchGpr(args[0]);
     code.mov(result.cvt32(), result.cvt32());  // x64 zeros upper 32 bits on a 32-bit move
     ctx.reg_alloc.DefineValue(inst, result);
@@ -1620,6 +1658,8 @@ void EmitX64::EmitZeroExtendLongToQuad(EmitContext& ctx, IR::Inst* inst) {
         const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm();
         code.movq(result, source);
         ctx.reg_alloc.DefineValue(inst, result);
+    } else if (args[0].IsInXmm() && IsXmmZeroAbove(inst->GetArg(0), 64)) {
+        ctx.reg_alloc.DefineValue(inst, args[0]);
     } else {
         const Xbyak::Xmm result = ctx.reg_alloc.UseScratchXmm(args[0]);
         code.movq(result, result);

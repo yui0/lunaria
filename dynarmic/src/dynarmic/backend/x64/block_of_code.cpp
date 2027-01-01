@@ -530,6 +530,42 @@ void BlockOfCode::LoadRequiredFlagsForCondFromRax(IR::Cond cond) {
     }
 }
 
+void BlockOfCode::RoundHalfAway(size_t fsize, const Xbyak::Xmm& value, const Xbyak::Xmm& tmp) {
+    const auto splat = [&](u64 element) {
+        const u64 both = fsize == 32 ? element << 32 | element : element;
+        return Const(xword, both, both);
+    };
+    const u64 sign = fsize == 32 ? 0x80000000u : 0x8000000000000000u;
+    const u64 half = fsize == 32 ? 0x3f000000u : 0x3fe0000000000000u;
+    const u64 one = fsize == 32 ? 0x3f800000u : 0x3ff0000000000000u;
+
+    /* value = trunc + (|value - trunc| >= 0.5 ? copysign(1, value) : 0).  The
+     * subtraction and the addition are exact; the comparison is false for the
+     * NaN that a NaN or an infinity leaves there, and trunc stays. */
+    movaps(tmp, value);
+    if (fsize == 32) {
+        roundps(value, value, 0b11);
+        movaps(xmm0, tmp);
+        subps(xmm0, value);
+    } else {
+        roundpd(value, value, 0b11);
+        movaps(xmm0, tmp);
+        subpd(xmm0, value);
+    }
+    andps(tmp, splat(sign));
+    orps(tmp, splat(one));
+    andps(xmm0, splat(sign - 1));
+    if (fsize == 32) {
+        cmpnltps(xmm0, splat(half));
+        andps(tmp, xmm0);
+        addps(value, tmp);
+    } else {
+        cmpnltpd(xmm0, splat(half));
+        andps(tmp, xmm0);
+        addpd(value, tmp);
+    }
+}
+
 Xbyak::Address BlockOfCode::Const(const Xbyak::AddressFrame& frame, u64 lower, u64 upper) {
     return constant_pool.GetConstant(frame, lower, upper);
 }

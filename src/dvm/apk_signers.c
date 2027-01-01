@@ -15,6 +15,7 @@
 #include <openssl/x509.h>
 #include <zlib.h>
 #include "dvm/dvm.h"
+#include "dvm/dvm_lib.h"
 #include "lunaria_os.h"
 #include <limits.h>
 #include <strings.h>
@@ -390,4 +391,33 @@ done:
   free(dir);
   luna_fd_close(fd);
   return result;
+}
+
+static STACK_OF(X509) *apk_signers(const char *path, unsigned sdk, STACK_OF(X509) **past)
+{
+  STACK_OF(X509) *certs = NULL;
+  *past = NULL;
+  if (dvm_apk_signers_read(path, sdk, &certs, past) == 1) return certs;
+  return dvm_apk_v1_signers_read(path);
+}
+static bool signer_listed(X509 *cert, STACK_OF(X509) *list)
+{
+  for (int i = 0; list && i < sk_X509_num(list); ++i)
+    if (!X509_cmp(cert, sk_X509_value(list, i))) return true;
+  return false;
+}
+bool dvm_apk_same_signer(const char *installed, const char *update, unsigned sdk)
+{
+  STACK_OF(X509) *old_past, *new_past;
+  STACK_OF(X509) *old = apk_signers(installed, sdk, &old_past), *new = apk_signers(update, sdk, &new_past);
+  const int old_count = old ? sk_X509_num(old) : 0, new_count = new ? sk_X509_num(new) : 0;
+  bool same = old_count == new_count;
+  for (int i = 0; same && i < old_count; ++i) same = signer_listed(sk_X509_value(old, i), new);
+  /* v3 key rotation: the update's history names the installed signer. */
+  if (!same && old_count == 1 && new_count) same = signer_listed(sk_X509_value(old, 0), new_past);
+  sk_X509_pop_free(old, X509_free);
+  sk_X509_pop_free(new, X509_free);
+  sk_X509_pop_free(old_past, X509_free);
+  sk_X509_pop_free(new_past, X509_free);
+  return same;
 }

@@ -52,7 +52,7 @@ struct Config {
 struct Stream : Config {
   State state=open;
   uint32_t burst=0,buffer_size=0,worker_tid=0,callback_args=0;
-  uint64_t next_due_ns=0,presentation_end_ns=0,frames_written=0,frames_read=0;
+  uint64_t presentation_end_ns=0,frames_written=0,frames_read=0;
   bool callback_pending=false,underflow=false,drain_on_stop=false;
   int32_t xruns=0;
   uint32_t head=0,queued=0,phase=0;

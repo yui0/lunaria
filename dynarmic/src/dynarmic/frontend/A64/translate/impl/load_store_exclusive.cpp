@@ -365,4 +365,17 @@ LSE_OP(LDUMIN, Umin)
 LSE_OP(SWP, Swap)
 #undef LSE_OP
 
+// RCpc loads are weaker than LDAR, which both hosts satisfy at no extra cost.
+bool TranslatorVisitor::LDAPRB(Reg Rn, Reg Rt) {
+    return OrderedSharedDecodeAndOperation(*this, 0, true, true, Rn, Rt);
+}
+
+bool TranslatorVisitor::LDAPRH(Reg Rn, Reg Rt) {
+    return OrderedSharedDecodeAndOperation(*this, 1, true, true, Rn, Rt);
+}
+
+bool TranslatorVisitor::LDAPR(bool sz, Reg Rn, Reg Rt) {
+    return OrderedSharedDecodeAndOperation(*this, sz ? 3 : 2, true, true, Rn, Rt);
+}
+
 }  // namespace Dynarmic::A64

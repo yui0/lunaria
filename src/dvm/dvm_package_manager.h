@@ -56,14 +56,14 @@ static const struct rt_method rt_pm_app_flags[] = {
  * Included once, after the pending-intent code and dvm_framework_gaps.h. */
 
 #define INSTALL_SESSIONS 16
-#define INSTALL_STATUS_SUCCESS 0
-#define INSTALL_STATUS_FAILURE_INVALID 4
+#define INSTALL_MODE_INHERIT_EXISTING 2   /* SessionParams: MODE_FULL_INSTALL is 1 */
 
 struct install_session {
   int32_t id;                    /* 0: slot free */
   char package[256];
   char installer[256];
   char dir[PATH_MAX];
+  int32_t mode;
   bool committed;
 };
 static struct install_session g_install_sessions[INSTALL_SESSIONS];
@@ -112,20 +112,6 @@ static void install_each_file(const char *dir, void (*visit)(const char *name, v
   while ((e = luna_directory_read(d)))
     if (e->d_name[0] != '.') visit(e->d_name, arg);
   luna_directory_close(d);
-}
-
-struct install_dirs { const char *from, *to; bool failed; char base[256]; };
-
-static void install_move_one(const char *name, void *arg)
-{
-  struct install_dirs *m = arg;
-  char from[PATH_MAX], to[PATH_MAX];
-  snprintf(from, sizeof from, "%s/%s", m->from, name);
-  snprintf(to, sizeof to, "%s/%s", m->to, name);
-  const size_t n = strlen(name);
-  if (n > 4 && !strcmp(name + n - 4, ".apk") && (!m->base[0] || !strcmp(name, "base.apk")))
-    snprintf(m->base, sizeof m->base, "%s", name);
-  if (luna_file_rename(from, to)) m->failed = true;
 }
 
 static void install_remove_one(const char *name, void *arg)
@@ -216,6 +202,7 @@ static bool installer_create_session(struct dvm *vm, dvm_ref self, const union d
   union dvm_value pkg = { 0 };
   if (ARG(0).l) (void)(dvm_get_field)(vm, ARG(0).l, "appPackageName", "Ljava/lang/String;", &pkg);
   const char *name = pkg.l ? dvm_string_utf8(vm, pkg.l) : NULL;
+  const int32_t mode = ARG(0).l ? rt_get_int(vm, ARG(0).l, "mode") : 0;
   if (!s) {
     dvm__throw(vm, "java/lang/IllegalStateException", "Too many active sessions");
     return false;
@@ -224,6 +211,7 @@ static bool installer_create_session(struct dvm *vm, dvm_ref self, const union d
   const char *caller = getenv("ANDROID_PACKAGE_NAME");
   if (caller) snprintf(s->installer, sizeof s->installer, "%s", caller);
   s->id = g_install_next_id++;
+  s->mode = mode;
   snprintf(s->package, sizeof s->package, "%s", name ? name : "");
   char id[16];
   snprintf(id, sizeof id, "%d", s->id);
@@ -470,34 +458,15 @@ static bool session_commit(struct dvm *vm, dvm_ref self, const union dvm_value *
     return false;
   }
   s->committed = true;
-  struct install_dirs move = { .from = s->dir };
-  char target[PATH_MAX];
-  int status = INSTALL_STATUS_FAILURE_INVALID;
-  const char *message = "INSTALL_FAILED_INVALID_APK: no APK was staged";
-  if (s->package[0] && s->package[0] != '.' && !strpbrk(s->package, "/\\") &&
-      install_root_path(target, sizeof target, "packages", s->package) &&
-      install_mkdirs(target)) {
-    move.to = target;
-    install_each_file(s->dir, install_move_one, &move);
-    if (!move.failed && move.base[0]) {
-      char apk[PATH_MAX];
-      const int length = snprintf(apk, sizeof apk, "%s/%s", target, move.base);
-      if (length >= 0 && (size_t)length < sizeof apk) {
-        char source[PATH_MAX];
-        message = "INSTALL_FAILED_INVALID_APK: cannot register package";
-        if ((size_t)snprintf(source, sizeof source, "%s/.install-source", target) < sizeof source &&
-            lunaria_android_package_install(s->package, 10000 + dvm_fnv1a(s->package) % 9000, apk) >= 0) {
-          FILE *f = luna_file_fopen(source, "wb");
-          if (f) {
-            bool written = fprintf(f, "%s\n%s\n", s->installer, move.base) > 0;
-            if (!fclose(f) && written) {
-              status = INSTALL_STATUS_SUCCESS;
-              message = "INSTALL_SUCCEEDED";
-            } else (void)luna_file_unlink(source);
-          }
-        }
-      } else message = "INSTALL_FAILED_INVALID_APK: APK path is too long";
-    }
+  /* The base is found by its manifest: the Play Store's file names are opaque. */
+  const char *root = getenv("LUNARIA_DATA_ROOT");
+  char message[1024], apk[PATH_MAX];
+  int status = luna_apk_install_commit(root, s->dir, s->package, sizeof s->package, s->installer,
+                                       s->mode == INSTALL_MODE_INHERIT_EXISTING, message, sizeof message);
+  if (!status && (luna_apk_installed_base(root, s->package, apk, sizeof apk) ||
+                  lunaria_android_package_update(s->package, lunaria_android_installed_uid(s->package), apk) < 0)) {
+    status = LUNA_INSTALL_INVALID;
+    snprintf(message, sizeof message, "INSTALL_FAILED_INVALID_APK: cannot register package");
   }
   fprintf(stderr, "[installer] session %d: %s -> %s\n", s->id, s->package, message);
   const struct install_session done = *s;

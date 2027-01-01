@@ -448,6 +448,12 @@ static bool bitmap_decode_webp(const uint8_t *data, size_t length, bool bounds_o
   return true;
 }
 
+bool dvm_image_webp_decode(const unsigned char *data, size_t size, int *w, int *h, unsigned char **rgba)
+{
+  int components;
+  return bitmap_decode_webp(data, size, false, w, h, &components, rgba);
+}
+
 /* BitmapFactory.Options fields this decoder honours. */
 static const struct rt_field rt_bitmap_options_fields[] = {
   { "inJustDecodeBounds", "Z" }, { "inSampleSize", "I" },
@@ -6016,7 +6022,7 @@ static bool view_draw(struct dvm *vm,dvm_ref self,const union dvm_value *args,
     dvm_ref surface=texture ? ui_obj(vm,self,"textureSurface","Landroid/view/Surface;") :
         ui_obj(vm,holder,"surface","Landroid/view/Surface;");
     dvm_ref bitmap=ui_obj(vm,surface,"bufferBitmap","Landroid/graphics/Bitmap;");
-    if (bitmap) {
+    if (bitmap || !texture) {
       dvm_ref rect=ui_obj(vm,surface,"bufferRect","Landroid/graphics/Rect;");
       if (!rect) {
         rect=dvm_new_object(vm,dvm_find_class(vm,"android/graphics/Rect"));
@@ -6041,7 +6047,7 @@ static bool view_draw(struct dvm *vm,dvm_ref self,const union dvm_value *args,
       dvm_ref transform=texture ? ui_obj(vm,self,"textureTransform","Landroid/graphics/Matrix;") : 0;
       union dvm_value transform_arg={.l=transform};
       if (transform && !am_vcall(vm,canvas,"concat","(Landroid/graphics/Matrix;)V",&transform_arg,1,&ignored)) return false;
-      if (!am_vcall(vm,canvas,"drawBitmap","(Landroid/graphics/Bitmap;Landroid/graphics/Rect;Landroid/graphics/Rect;Landroid/graphics/Paint;)V",draw,4,out) ||
+      if ((bitmap && !am_vcall(vm,canvas,"drawBitmap","(Landroid/graphics/Bitmap;Landroid/graphics/Rect;Landroid/graphics/Rect;Landroid/graphics/Paint;)V",draw,4,out)) ||
           !am_vcall(vm,canvas,"restoreToCount","(I)V",&saved,1,&ignored)) return false;
     }
     if (texture) RETV();

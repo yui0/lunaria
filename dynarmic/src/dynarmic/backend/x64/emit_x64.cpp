@@ -383,6 +383,11 @@ static bool OnlyMovesData(IR::Opcode op) {
     case IR::Opcode::A64SetD:
     case IR::Opcode::A64SetQ:
     case IR::Opcode::A64SetSP:
+    case IR::Opcode::VectorGetElement32:
+    case IR::Opcode::VectorGetElement64:
+    case IR::Opcode::VectorZeroUpper:
+    case IR::Opcode::ZeroExtendWordToLong:
+    case IR::Opcode::ZeroExtendLongToQuad:
         return true;
     default:
         return false;

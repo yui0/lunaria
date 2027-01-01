@@ -529,15 +529,40 @@ static bool host_array_kind(const char *cls, char *kind, size_t *width)
   return true;
 }
 
-/* A JNI array argument has to arrive in bytecode as a real array.  Wrapping it
- * as an opaque handle instead made `array-length` on it throw — Epic's
- * ElectraDecoderVideoH264.QueueInputBuffer(int, long, byte[]) reads
- * `data.length`, so every sample it was handed looked like null.
- *
- * Primitive arrays are copied; jvm_array owns its storage and a dvm array owns
- * its own, so the two cannot share one buffer.  Anything a callee writes is
- * copied back by array_sync_back() once the call returns, which is the same
- * bargain GetArrayElements(..., isCopy=true) makes. */
+/* Called under the DVM lock with a live local or global reference. Only
+ * replace the fresh allocation on the receiving side. In particular, never
+ * move an existing payload that a native caller could have pinned. */
+static bool share_primitive_array(JNIEnv *env, jobject handle,
+                                  struct dvm_object *object, bool importing)
+{
+  struct jvm *jvm = jnienv_get_jvm(env);
+  uintptr_t index = (uintptr_t)handle - 1;
+  if (index >= sizeof jvm->objects / sizeof *jvm->objects || !object ||
+      object->kind != DVM_OBJ_ARRAY || object->elem_kind == 'L' ||
+      (object->data_destroy && object->data_destroy != jvm_array_storage_release))
+    return false;
+  struct jvm_object *host = &jvm->objects[index];
+  struct jvm_array *array = &host->array;
+  if (host->type != JVM_OBJECT_ARRAY || array->reference_elements ||
+      array->size != object->length || array->element_sz != (size_t)dvm__elem_width(object->elem_kind))
+    return false;
+  struct jvm_array_storage *storage = importing ? array->storage : object->data_owner;
+  if (!storage) {
+    storage = malloc(sizeof *storage);
+    if (!storage) return false;
+    storage->data = importing ? array->data : object->data;
+    storage->refs = 2;
+  } else {
+    __atomic_add_fetch(&storage->refs, 1u, __ATOMIC_RELAXED);
+  }
+  free(importing ? object->data : array->data);
+  array->data = object->data = storage->data;
+  array->storage = object->data_owner = storage;
+  object->data_destroy = jvm_array_storage_release;
+  return true;
+}
+
+/* Foreign storage (e.g. mapped buffers) retains its own release protocol. */
 #define ARRAY_REGION(env, dir, kind, o, n, p)                                 \
    do {                                                                       \
       switch (kind) {                                                         \
@@ -604,7 +629,8 @@ static dvm_ref host_array_to_dvm(struct dvm *vm, JNIEnv *env, jobject o)
   char elem[2] = { kind, 0 };
   dvm_ref r = dvm_new_array(vm, kind, elem, (uint32_t)n);
   void *dst = r ? dvm_array_data(vm, r) : NULL;
-  if (dst && n > 0) ARRAY_REGION(env, Get, kind, o, n, dst);
+  if (dst && n > 0 && !share_primitive_array(env, o, dvm__obj(vm, r), true))
+    ARRAY_REGION(env, Get, kind, o, n, dst);
   return bind_payload(vm, env, r, o);
 }
 
@@ -613,6 +639,8 @@ static dvm_ref host_array_to_dvm(struct dvm *vm, JNIEnv *env, jobject o)
 static void array_sync_back(struct dvm *vm, JNIEnv *env, jobject o, dvm_ref r)
 {
   if (!o || !r) return;
+  struct dvm_object *array = dvm__obj(vm, r);
+  if (array && array->data_destroy == jvm_array_storage_release) return;
   char kind;
   size_t width;
   if (!host_array_kind(class_name_of(env, o), &kind, &width) || kind == 'L')
@@ -821,6 +849,7 @@ static dvm_ref from_jobject(struct dvm *vm, JNIEnv *env, jobject o)
     /* Native code may have modified a primitive array since the previous
      * crossing. Refresh its existing payload rather than replacing it. */
     if (object && object->kind == DVM_OBJ_ARRAY && object->elem_kind != 'L' &&
+        object->data_destroy != jvm_array_storage_release &&
         object->length && object->data)
       ARRAY_REGION(env, Get, object->elem_kind, o, (jsize)object->length, object->data);
     return known;
@@ -1017,7 +1046,8 @@ static jobject dvm_array_to_host(struct dvm *vm, JNIEnv *env, dvm_ref r)
   }
   }
   if (!h) return NULL;
-  if (n > 0 && o->data) ARRAY_REGION(env, Set, kind, h, n, o->data);
+  if (n > 0 && o->data && !share_primitive_array(env, h, o, false))
+    ARRAY_REGION(env, Set, kind, h, n, o->data);
   o->host_handle = (uint32_t)(uintptr_t)h;
   /* A JNI local can be deleted while Java still holds this array. Remember
    * its slot generation so a later export cannot write into a different
@@ -1070,6 +1100,7 @@ static jobject to_jobject(struct dvm *vm, JNIEnv *env, dvm_ref r)
       if ((!slot_is_class || is_class_obj) && slot_matches_array && wrapper_current(env, host, r)) {
         struct dvm_object *object = dvm__obj(vm, r);
         if (object && object->kind == DVM_OBJ_ARRAY && object->elem_kind != 'L' &&
+            object->data_destroy != jvm_array_storage_release &&
             object->length && object->data)
           ARRAY_REGION(env, Set, object->elem_kind, (jobject)(uintptr_t)host,
                        (jsize)object->length, object->data);
@@ -1992,8 +2023,11 @@ static bool hook_call_native(void *user, struct dvm *vm, const char *class_name,
     /* Java retains the array independently of the argument's JNI local.
      * Native code may delete that local before returning. Keep its backing
      * object alive until native writes have reached the interpreter. */
-    if (one[0]=='[' && one[1]!='L' && one[1]!='[' && jargs[i].l)
-      array_roots[i] = (*env)->NewGlobalRef(env, jargs[i].l);
+    if (one[0]=='[' && one[1]!='L' && one[1]!='[' && jargs[i].l) {
+      struct dvm_object *array = dvm__obj(vm, args[i].l);
+      if (array && array->data_destroy != jvm_array_storage_release)
+        array_roots[i] = (*env)->NewGlobalRef(env, jargs[i].l);
+    }
   }
 
   jvalue ret;

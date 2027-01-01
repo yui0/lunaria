@@ -778,8 +778,12 @@ void A64EmitX64::EmitA64SetD(A64EmitContext& ctx, IR::Inst* inst) {
     const A64::Vec vec = inst->GetArg(0).GetA64VecRef();
     const auto addr = xword[r15 + JIT_STATE_OFFSET(A64JitState, vec) + sizeof(u64) * 2 * static_cast<size_t>(vec)];
 
+    if (args[1].IsInXmm() && IsXmmZeroAbove(inst->GetArg(1), 64)) {
+        code.movaps(addr, ctx.reg_alloc.UseXmm(args[1]));
+        return;
+    }
     const Xbyak::Xmm to_store = ctx.reg_alloc.UseScratchXmm(args[1]);
-    code.movq(to_store, to_store);  // TODO: Remove when able
+    code.movq(to_store, to_store);
     code.movaps(addr, to_store);
 }
 

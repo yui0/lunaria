@@ -1191,7 +1191,11 @@ bool TranslatorVisitor::FDIV_2(bool Q, bool sz, Vec Vm, Vec Vn, Vec Vd) {
     const size_t datasize = Q ? 128 : 64;
 
     const IR::U128 operand1 = V(datasize, Vn);
-    const IR::U128 operand2 = V(datasize, Vm);
+    IR::U128 operand2 = V(datasize, Vm);
+    if (datasize == 64) {
+        // The unused elements would compute 0 / 0, which the backend then has to repair as a NaN.
+        operand2 = ir.VectorInterleaveLower(64, operand2, operand2);
+    }
     IR::U128 result = ir.FPVectorDiv(esize, operand1, operand2);
     if (datasize == 64) {
         result = ir.VectorZeroUpper(result);

@@ -2013,7 +2013,7 @@ void EmitFPVectorToFixed(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
     [[maybe_unused]] const bool fpcr_controlled = inst->GetArg(3).GetU1();
 
     if constexpr (fsize != 16) {
-        if (code.HasHostFeature(HostFeature::SSE41) && rounding != FP::RoundingMode::ToNearest_TieAwayFromZero) {
+        if (code.HasHostFeature(HostFeature::SSE41)) {
             auto args = ctx.reg_alloc.GetArgumentInfo(inst);
 
             const Xbyak::Xmm src = ctx.reg_alloc.UseScratchXmm(args[0]);
@@ -2065,7 +2065,13 @@ void EmitFPVectorToFixed(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
                     FCODE(mulp)(src, GetVectorOf<fsize>(code, scale_factor));
                 }
 
-                FCODE(roundp)(src, src, static_cast<u8>(round_imm));
+                if (rounding == FP::RoundingMode::ToNearest_TieAwayFromZero) {
+                    const Xbyak::Xmm tmp = ctx.reg_alloc.ScratchXmm();
+                    code.RoundHalfAway(fsize, src, tmp);
+                    ctx.reg_alloc.Release(tmp);
+                } else {
+                    FCODE(roundp)(src, src, static_cast<u8>(round_imm));
+                }
                 ZeroIfNaN<fsize>(code, src);
 
                 constexpr u64 float_upper_limit_signed = fsize == 32 ? 0x4f000000 : 0x43e0000000000000;

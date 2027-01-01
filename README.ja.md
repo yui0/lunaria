@@ -66,6 +66,8 @@ curl -fsSL $URL | bash -s -- --uninstall      # lunaria.confとアプリデー�
 ```bash
 lunaria                 # ランチャーを開き、パッケージをドロップ
 lunaria game.xapk       # パッケージを直接起動
+lunaria --install game.xapk   # インストール。以後このファイルは不要
+lunaria com.example.game      # インストール済みアプリをパッケージ名で起動
 ```
 
 <p align="center">
@@ -82,6 +84,10 @@ lunaria game.xapk       # パッケージを直接起動
 | スクリーンショットを撮る | **F12**。`~/Pictures`に保存されます |
 | FPS、CPU、GPU、メモリを表示する | 右クリック → **Display → Performance HUD** |
 | アプリを探してダウンロードする | ランチャーの*Find an app on APKPure*に名前を入力。開く前にパッケージIDを確認してください。 |
+| ファイルなしでアプリを起動する | `--install`、ランチャー（ファイルを選んで**Install**）、Google Playのどれかでインストール。ランチャーにアイコンが出ます。 |
+| 前に使ったファイルを開く | ランチャーの*Recent files*でクリック。前回のプロファイルで起動します。 |
+| アンインストール、プロファイル選択、ショートカット作成 | ランチャーのアイコンを右クリックするか**⋯**を押す。ショートカットの作成先は、Linuxではアプリケーションメニュー、Windowsではデスクトップとスタートメニュー、macOSでは`~/Applications/Lunaria Apps`です。 |
+| ターミナルからアプリを管理する | `lunaria --list-installed`、`--create-shortcut PACKAGE`、`--uninstall PACKAGE`（データは残ります。消すには`--delete-data`を追加） |
 | 別のアカウントを使う | `lunaria --profile account2 game.xapk`。起動時に選ぶなら`--choose-profile` |
 | 別の端末として動かす | `lunaria --device pixel7 game.xapk`。一覧は`--list-devices` |
 | アプリデータの保存先を変える | `lunaria --data-root /mnt/games game.xapk` |

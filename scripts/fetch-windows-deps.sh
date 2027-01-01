@@ -7,6 +7,7 @@ set -eu
 
 fail() { echo "windows-deps: $*" >&2; exit 1; }
 [ $# -eq 1 ] || fail "usage: fetch-windows-deps.sh <deps-dir>"
+download_sh="$(cd "$(dirname "$0")" && pwd)/download.sh"
 mkdir -p "$1"
 root=$(cd "$1" && pwd)
 cache="$root/packages"
@@ -17,8 +18,7 @@ TAB=$(printf '\t')
 
 download() {  # download <url> <target>
     [ -f "$2" ] && return 0
-    curl -fL --connect-timeout 20 --retry 3 -o "$2.part" "$1" || fail "download failed: $1"
-    mv "$2.part" "$2"
+    sh "$download_sh" "$1" "$2" || fail "download failed: $1"
 }
 
 sha256() {
@@ -97,8 +97,8 @@ mkdir -p "$root/include"
 # Prefer the release archive so a cgit outage doesn't block Windows builds.
 elf_sha=ebfb1791bae850a20dbd4ede3908365d63a38c3677f89397d36ea5a706ec6f4a
 if [ ! -f "$root/include/elf.h" ] || [ "$(sha256 "$root/include/elf.h")" != "$elf_sha" ]; then
-    if ! curl -fL --connect-timeout 20 --max-time 90 -o "$tmp/musl.tar.gz" \
-            "https://musl.libc.org/releases/musl-1.2.5.tar.gz" ||
+    if ! DOWNLOAD_TRIES=3 sh "$download_sh" \
+            "https://musl.libc.org/releases/musl-1.2.5.tar.gz" "$tmp/musl.tar.gz" ||
        ! tar xOf "$tmp/musl.tar.gz" musl-1.2.5/include/elf.h >"$tmp/elf.h" ||
        [ "$(sha256 "$tmp/elf.h")" != "$elf_sha" ]; then
         echo "windows-deps: musl archive unavailable or invalid, trying cgit" >&2

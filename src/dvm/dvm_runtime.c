@@ -33458,7 +33458,7 @@ static bool conn_init(struct dvm *vm, dvm_ref self,
     dvm__throw(vm, "java/lang/OutOfMemoryError", "URLConnection URL");
     return false;
   }
-  rc->follow = true;
+  rc->follow = !vm->http_redirects_disabled;
   rc->do_input = true;
   rc->use_caches = true;
   rc->chunk_len = rc->fixed_len = -1;
@@ -33477,7 +33477,7 @@ static bool conn_init(struct dvm *vm, dvm_ref self,
   (void)(dvm_set_field)(vm, self, "fixedContentLength", "I", none);
   (void)(dvm_set_field)(vm, self, "fixedContentLengthLong", "J", none_long);
   (void)(dvm_set_field)(vm, self, "responseCode", "I", none);
-  (void)(dvm_set_field)(vm, self, "instanceFollowRedirects", "Z", yes);
+  (void)(dvm_set_field)(vm, self, "instanceFollowRedirects", "Z", ((union dvm_value){ .i = rc->follow }));
   return https_initialize(vm,self);
 }
 
@@ -34781,17 +34781,30 @@ static bool conn_getURL(struct dvm *vm, dvm_ref self,
   RETL(v.l);
 }
 
-/* HttpURLConnection.getFollowRedirects() is a static default, and the JDK's
- * default is on. */
-static bool conn_static_getFollowRedirects(struct dvm *vm, dvm_ref self,
-    const union dvm_value *args,
-    int nargs, union dvm_value *out)
+static bool conn_getFollowRedirects(struct dvm *vm, dvm_ref self,
+    const union dvm_value *args, int nargs, union dvm_value *out)
 {
-  (void)vm;
+  (void)args;
+  (void)nargs;
+  return (dvm_get_field)(vm, self, "instanceFollowRedirects", "Z", out);
+}
+
+static bool conn_static_getFollowRedirects(struct dvm *vm, dvm_ref self,
+    const union dvm_value *args, int nargs, union dvm_value *out)
+{
   (void)self;
   (void)args;
   (void)nargs;
-  RETI(1);
+  RETI(!vm->http_redirects_disabled);
+}
+
+static bool conn_static_setFollowRedirects(struct dvm *vm, dvm_ref self,
+    const union dvm_value *args, int nargs, union dvm_value *out)
+{
+  (void)self;
+  (void)nargs;
+  vm->http_redirects_disabled = !ARG(0).i;
+  RETV();
 }
 
 static const struct rt_field rt_url_fields[] = {
@@ -34864,7 +34877,7 @@ static const struct rt_method rt_url_connection[] = {
   M("getConnectTimeout", "()I", conn_getConnectTimeout),
   M("getReadTimeout", "()I", conn_getReadTimeout),
   M("setInstanceFollowRedirects", "(Z)V", conn_setFollowRedirects),
-  M("getInstanceFollowRedirects", "()Z", ret_true),
+  M("getInstanceFollowRedirects", "()Z", conn_getFollowRedirects),
   M("setUseCaches", "(Z)V", conn_setUseCaches),
   M("getUseCaches", "()Z", conn_getUseCaches),
   /* There is no response cache here, so the process-wide default is the
@@ -34900,7 +34913,7 @@ static const struct rt_method rt_url_connection[] = {
   M("getURL", "()Ljava/net/URL;", conn_getURL),
   M("disconnect", "()V", conn_disconnect),
   SM("getFollowRedirects", "()Z", conn_static_getFollowRedirects),
-  SM("setFollowRedirects", "(Z)V", nop_void),
+  SM("setFollowRedirects", "(Z)V", conn_static_setFollowRedirects),
   M_END,
 };
 
@@ -39200,6 +39213,70 @@ static bool b64_decode_fn(struct dvm *vm, dvm_ref self,
   free(b.p);
   RETL(r);
 }
+
+/* java.util.Base64's basic decoder rejects whitespace and URL-safe digits.
+ * A final two- or three-digit group may omit padding entirely. */
+static bool java_b64_decoder(struct dvm *vm, dvm_ref self,
+    const union dvm_value *args, int nargs, union dvm_value *out)
+{
+  (void)self;
+  (void)args;
+  (void)nargs;
+  RETL(dvm_new_object(vm, dvm_find_class(vm, "java/util/Base64$Decoder")));
+}
+
+static bool java_b64_decode(struct dvm *vm, dvm_ref self,
+    const union dvm_value *args, int nargs, union dvm_value *out)
+{
+  (void)self;
+  (void)nargs;
+  dvm_ref input = ARG(0).l;
+  if (!input) {
+    dvm__throw(vm, "java/lang/NullPointerException", "src");
+    return false;
+  }
+  const char *src = dvm_string_utf8(vm, input);
+  uint32_t n = 0;
+  if (src) n = dvm_string_utf8_length(vm, input);
+  else src = (const char *)arg_bytes(vm, input, &n);
+  uint32_t digits = n;
+  if (digits && src[digits - 1] == '=') {
+    if (n % 4) goto invalid;
+    --digits;
+    if (src[digits - 1] == '=') --digits;
+  }
+  if (digits % 4 == 1) goto invalid;
+  uint32_t len = digits / 4 * 3 + (digits % 4) * 3 / 4;
+  dvm_ref result = dvm_new_array(vm, 'B', "B", len);
+  if (!result) return false;
+  uint8_t *dst = dvm_array_data(vm, result);
+  uint32_t acc = 0, bits = 0;
+  for (uint32_t i = 0; i < digits; ++i) {
+    int value = b64_val(src[i]);
+    if (value < 0 || src[i] == '-' || src[i] == '_') goto invalid;
+    acc = (acc << 6) | (uint32_t)value;
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      *dst++ = (uint8_t)(acc >> bits);
+    }
+  }
+  RETL(result);
+invalid:
+  dvm__throw(vm, "java/lang/IllegalArgumentException", "Invalid Base64 input");
+  return false;
+}
+
+static const struct rt_method rt_java_base64[] = {
+  SM("getDecoder", "()Ljava/util/Base64$Decoder;", java_b64_decoder),
+  M_END,
+};
+
+static const struct rt_method rt_java_base64_decoder[] = {
+  M("decode", "(Ljava/lang/String;)[B", java_b64_decode),
+  M("decode", "([B)[B", java_b64_decode),
+  M_END,
+};
 
 static const struct rt_method rt_base64[] = {
   SM("encode", "([BI)[B", b64_encode_fn),
@@ -76529,18 +76606,27 @@ static void activity_display_changed(struct dvm *vm, int old_w, int old_h,
   dvm_unpin(vm,config);
 }
 
-/* Whether a View other than the surface's own chain takes touches: a click or
- * touch listener, or an application onTouchEvent. Hidden (INVISIBLE) controls
- * count — a tap is what shows them — but GONE ones do not. */
+/* SurfaceView owns a separate drawing surface, but its ancestors still
+ * participate in Android touch dispatch, including custom ViewGroups. */
+static bool ui_handles_touch(struct dvm *vm, dvm_ref view)
+{
+  static const char *const methods[] = {
+    "dispatchTouchEvent", "onInterceptTouchEvent", "onTouchEvent"
+  };
+  struct dvm_class *c = dvm_object_class(vm, view);
+  for (unsigned i = 0; c && i < sizeof methods / sizeof *methods; ++i) {
+    struct dvm_method *m = dvm_find_method(vm, c, methods[i], "(Landroid/view/MotionEvent;)Z");
+    if (m && (m->has_code || (m->access & DEX_ACC_NATIVE))) return true;
+  }
+  return ui_obj(vm, view, "touchListener", "Landroid/view/View$OnTouchListener;") ||
+         ui_is_clickable(vm, view);
+}
+
 static bool ui_view_wants_touch(struct dvm *vm, dvm_ref v, unsigned *budget, unsigned depth)
 {
   if (!v || !*budget || depth > 24 || ui_gone(vm, v)) return false;
   --*budget;
-  struct dvm_class *c = dvm_object_class(vm, v);
-  struct dvm_method *m = c ? dvm_find_method(vm, c, "onTouchEvent", "(Landroid/view/MotionEvent;)Z") : NULL;
-  if (ui_obj(vm, v, "touchListener", "Landroid/view/View$OnTouchListener;") ||
-      (m && m->has_code) || ui_is_clickable(vm, v))
-    return true;
+  if (ui_handles_touch(vm, v)) return true;
   dvm_ref kids[64];
   uint32_t n = ui_children(vm, v, kids, 64);
   for (uint32_t i = 0; i < n; ++i)
@@ -76624,12 +76710,9 @@ static void ui_focus_tick(struct dvm *vm)
     for (struct surface_view_state *s = surface_views; s; s = s->next) {
       if (s->vm != vm) continue;
       dvm_ref parent = s->view;
-      /* A surface owns input natively unless the Android tree around it
-       * has Views that take touches themselves: a video surface beside
-       * player controls must leave touch to those Views, while a game's
-       * surface beside empty containers keeps its native input path. */
       bool interactive = false;
       for (int depth = 0; parent && depth < 256; ++depth) {
+        if (!interactive) interactive = ui_handles_touch(vm, parent);
         if (parent == root) {
           native_focus = !interactive;
           break;
@@ -105057,6 +105140,8 @@ static const struct rt_class rt_classes[] = {
   { "Landroid/webkit/WebResourceError;", "Ljava/lang/Object;",
     rt_web_resource_error, rt_web_resource_error_fields, NULL
   },
+  { "Ljava/util/Base64;", "Ljava/lang/Object;", rt_java_base64, NULL, NULL },
+  { "Ljava/util/Base64$Decoder;", "Ljava/lang/Object;", rt_java_base64_decoder, NULL, NULL },
   { "Landroid/util/Base64;", "Ljava/lang/Object;", rt_base64, NULL, NULL },
   { "Landroid/util/Base64OutputStream;", "Ljava/io/FilterOutputStream;",
     rt_base64_out, rt_base64_out_fields, NULL
@@ -106306,6 +106391,9 @@ static const struct rt_class rt_classes[] = {
   },
   { "Landroid/content/ContentProvider;", "Ljava/lang/Object;",
     rt_content_provider, rt_content_provider_fields, NULL
+  },
+  { "Landroid/provider/DocumentsProvider;", "Landroid/content/ContentProvider;",
+    rt_documents_provider, NULL, NULL
   },
   { "Landroid/hardware/SensorManager;", "Ljava/lang/Object;",
     rt_sensor_manager, NULL, NULL

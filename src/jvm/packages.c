@@ -55,8 +55,10 @@
 #endif
 
 #include "jvm.h"
+#include "luna_boot.h"
 #include "lunaria_os.h"
 #include "arm_exec.h"
+#include "luna_boot.h"
 
 /* ApplicationInfo.flags, as the framework defines them.  The ledger stores the
  * value the guest is handed, so the names are Android's and not ours. */
@@ -660,6 +662,66 @@ int lunaria_android_system_package_uid(const char *package)
   return lookup.uid;
 }
 
+uint32_t lunaria_android_installed_uid(const char *name)
+{
+  uint32_t hash = 2166136261u;
+  for (; *name; ++name) hash = (hash ^ (unsigned char)*name) * 16777619u;
+  return 10000 + hash % 9000;
+}
+
+/* `host_apk` at the package's sourceDir, with what its manifest says. */
+static int ledger_install(const char *name, uint32_t uid, const char *host_apk)
+{
+  char line[1024], guest[512], host[PATH_MAX], dir[PATH_MAX], *slash;
+  if (!name || !*name || strlen(name) > 200 || row_find(name)) return 0;
+  char version[256];
+  int version_code = 0, min_sdk = 0, target_sdk = 0;
+  bool have_manifest = host_apk && host_apk[0] == '/';
+  if (have_manifest && luna_apk_package_version(host_apk,name,&version_code,version,sizeof version,&min_sdk,&target_sdk) < 1)
+    return -1;
+  snprintf(guest, sizeof guest, "/data/app/%s/base.apk", name);
+  snprintf(line, sizeof line, "%s %u - %s", name, uid, guest);
+  size_t before = g_nrows;
+  ledger_add_line(line, strlen(line), NULL);
+  if (g_nrows == before) return -1;
+  if (have_manifest) {
+    struct ledger_row *row = &g_rows[g_nrows-1];
+    char *copy = strdup(version);
+    if (!copy) {
+      ledger_remove(name);
+      return -1;
+    }
+    row->installed_version = copy;
+    row->record.version_name = *copy ? copy : NULL;
+    row->record.version_code = version_code;
+    row->record.min_sdk = min_sdk;
+    row->record.target_sdk = target_sdk;
+  }
+  if (!host_apk || host_apk[0] != '/') return 1;
+  /* ledger_add_line materialised an empty archive there: put the real one in
+   * its place. */
+  if ((size_t)snprintf(host, sizeof host, "%s%s", guest_root(), guest) >= sizeof host) return 1;
+  snprintf(dir, sizeof dir, "%s", host);
+  slash = strrchr(dir, '/');
+  if (!slash || slash == dir) return 1;
+  *slash = '\0';
+  /* The device's own filesystem is laid out by the system, not by the app that
+   * happens to be running, so this does not go through the guest's credentials. */
+  mkdir_p(dir);
+  (void)unlink(host);
+  if (luna_file_symlink(host_apk, host) != 0)
+    fprintf(stderr, "[pm] cannot show %s at %s: %s\n", host_apk, host, strerror(errno));
+  else
+    fprintf(stderr, "[pm] installed %s (uid %u): %s -> %s\n", name, uid, host, host_apk);
+  return 1;
+}
+
+static void ledger_add_installed(const char *name, const char *base, void *context)
+{
+  (void)context;
+  (void)ledger_install(name, lunaria_android_installed_uid(name), base);
+}
+
 static void ledger_build(void)
 {
   struct lunaria_android_package self;
@@ -682,6 +744,7 @@ static void ledger_build(void)
   }
 
   ledger_add_configured(NULL);
+  (void)luna_apk_installed_each(getenv("LUNARIA_DATA_ROOT"), ledger_add_installed, NULL);
 
   if (getenv("LUNARIA_TRACE_PM")) {
     for (size_t i = 0; i < g_nrows; ++i)
@@ -736,49 +799,15 @@ int lunaria_android_package_find(const char *name,
  * ledger already has is left as it is. */
 int lunaria_android_package_install(const char *name, uint32_t uid, const char *host_apk)
 {
-  char line[1024], guest[512], host[PATH_MAX], dir[PATH_MAX], *slash;
   ledger_ready();
-  if (!name || !*name || strlen(name) > 200 || row_find(name)) return 0;
-  char version[256];
-  int version_code = 0, min_sdk = 0, target_sdk = 0;
-  bool have_manifest = host_apk && host_apk[0] == '/';
-  if (have_manifest && luna_apk_package_version(host_apk,name,&version_code,version,sizeof version,&min_sdk,&target_sdk) < 1)
-    return -1;
-  snprintf(guest, sizeof guest, "/data/app/%s/base.apk", name);
-  snprintf(line, sizeof line, "%s %u - %s", name, uid, guest);
-  size_t before = g_nrows;
-  ledger_add_line(line, strlen(line), NULL);
-  if (g_nrows == before) return -1;
-  if (have_manifest) {
-    struct ledger_row *row = &g_rows[g_nrows-1];
-    char *copy = strdup(version);
-    if (!copy) {
-      ledger_remove(name);
-      return -1;
-    }
-    row->installed_version = copy;
-    row->record.version_name = *copy ? copy : NULL;
-    row->record.version_code = version_code;
-    row->record.min_sdk = min_sdk;
-    row->record.target_sdk = target_sdk;
-  }
-  if (!host_apk || host_apk[0] != '/') return 1;
-  /* ledger_add_line materialised an empty archive there: put the real one in
-   * its place. */
-  if ((size_t)snprintf(host, sizeof host, "%s%s", guest_root(), guest) >= sizeof host) return 1;
-  snprintf(dir, sizeof dir, "%s", host);
-  slash = strrchr(dir, '/');
-  if (!slash || slash == dir) return 1;
-  *slash = '\0';
-  /* The device's own filesystem is laid out by the system, not by the app that
-   * happens to be running, so this does not go through the guest's credentials. */
-  mkdir_p(dir);
-  (void)unlink(host);
-  if (luna_file_symlink(host_apk, host) != 0)
-    fprintf(stderr, "[pm] cannot show %s at %s: %s\n", host_apk, host, strerror(errno));
-  else
-    fprintf(stderr, "[pm] installed %s (uid %u): %s -> %s\n", name, uid, host, host_apk);
-  return 1;
+  return ledger_install(name, uid, host_apk);
+}
+
+int lunaria_android_package_update(const char *name, uint32_t uid, const char *host_apk)
+{
+  ledger_ready();
+  if (name && *name) ledger_remove(name);
+  return ledger_install(name, uid, host_apk);
 }
 
 static int holds_permission(const char *want)

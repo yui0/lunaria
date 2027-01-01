@@ -40,6 +40,8 @@ static const struct rt_method rt_x_audio_manager[] = {
 
 /* This device has no vibration motor, so no haptic primitive is supported. */
 static const struct rt_method rt_x_vibrator[] = {
+  M("hasVibrator", "()Z", ret_false),
+  M("hasAmplitudeControl", "()Z", ret_false),
   M("areAllPrimitivesSupported", "([I)Z", ret_false),
   M("areAllEffectsSupported", "([I)[I", ret_null),
   M_END,

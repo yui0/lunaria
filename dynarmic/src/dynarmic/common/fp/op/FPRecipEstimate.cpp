@@ -22,6 +22,17 @@ namespace Dynarmic::FP {
 
 template<typename FPT>
 FPT FPRecipEstimate(FPT op, FPCR fpcr, FPSR& fpsr) {
+    // A normal number whose estimate is normal too: no special case, no flag.
+    constexpr int bias = FPInfo<FPT>::exponent_bias;
+    constexpr size_t mantissa_width = FPInfo<FPT>::explicit_mantissa_width;
+    const int biased_exponent = static_cast<int>((op & FPInfo<FPT>::exponent_mask) >> mantissa_width);
+    if (biased_exponent >= 1 && biased_exponent <= 2 * bias - 2) {
+        const u64 top = 0x100 | ((op & FPInfo<FPT>::mantissa_mask) >> (mantissa_width - 8));
+        const FPT fraction = static_cast<FPT>(static_cast<u64>(Common::RecipEstimate(top)) << (mantissa_width - 8));
+        const FPT exponent = static_cast<FPT>(static_cast<FPT>(2 * bias - 1 - biased_exponent) << mantissa_width);
+        return static_cast<FPT>((op & FPInfo<FPT>::sign_mask) | exponent | (fraction & FPInfo<FPT>::mantissa_mask));
+    }
+
     FPType type;
     bool sign;
     FPUnpacked value;

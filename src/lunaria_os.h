@@ -1750,6 +1750,16 @@ int luna_os_fd_path(int fd, char *buf, size_t bufsz);
  * a launcher or Finder is free to choose. */
 int luna_os_executable_path(char *buf, size_t bufsz);
 
+/* A way to start one installed application from the desktop: a .desktop entry,
+ * a .lnk on the desktop and in the Start menu, or a small .app. Creating one
+ * again replaces it. `icon` is a PNG, .ico or .icns file, or "". */
+struct luna_shortcut {
+  const char *package, *name, *executable, *icon;
+  const char *const *args;     /* without the executable, NULL-terminated */
+};
+int luna_os_shortcut_create(const struct luna_shortcut *shortcut);
+int luna_os_shortcut_remove(const char *package);
+
 /* Directory holding the distribution's bundled files (runtime/, skins, drivers).
  * Beside the executable, except in a macOS .app, where the executable is in
  * Contents/MacOS and the files are in Contents/Resources. */

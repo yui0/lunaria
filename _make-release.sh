@@ -16,6 +16,8 @@
 #   ./_make-release.sh --no-upload         # ビルドのみ (GitHub Release を作らない)
 #   ./_make-release.sh --no-framework      # runtime/framework-res (Android SDK Platform 31 のリソース) を導入しない
 #                                          # 既定では scripts/install-framework.sh で導入し、成果物に同梱する
+#   ./_make-release.sh --fresh             # 前回の続きを使わず、すべて最初からビルドする
+#                                          # (既定では、ソースが同じ完成済みの成果物は再利用する)
 #   ./_make-release.sh --sync-os           # リリース後に yui0/qBerryOS へアセットを同期
 #
 # ビルド成果物 (Makefile の `make dist` が作る。名前は lunaria-YYYY-MM-DD-<os>-<arch>.*):
@@ -70,6 +72,7 @@ SYNC_OS=false
 UPLOAD=true
 LINUX_CROSS=true
 INSTALL_FRAMEWORK=true
+FRESH=false
 while [[ $# -gt 0 ]]; do
   case "${1:-}" in
     --windows)       BUILD_WINDOWS=true ;;
@@ -81,14 +84,14 @@ while [[ $# -gt 0 ]]; do
     --no-upload)     UPLOAD=false ;;
     --native-only)   LINUX_CROSS=false ;;
     --no-framework)  INSTALL_FRAMEWORK=false ;;
-    -h|--help)       sed -n '2,32p' "$0"; exit 0 ;;
+    --fresh)         FRESH=true ;;
+    -h|--help)       sed -n '2,34p' "$0"; exit 0 ;;
     -*)              echo "不明なオプション: $1" >&2; exit 1 ;;
     *)               break ;;
   esac
   shift
 done
-TAG="${1:-$(date +%Y.%-m.%-d)}"
-DIST_DATE="$(date +%Y-%m-%d)"   # Makefile の DIST_DATE と同じ書式 (成果物名の予測用)
+TAG="${1:-}"   # 省略時は、再開するビルドのタグか今日の日付 (後段の「再開」で決める)
 HOST_OS="$(uname -s)"
 JOBS="${JOBS:-$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)}"
 export DYNARMIC_JOBS="${DYNARMIC_JOBS:-$JOBS}"
@@ -100,7 +103,6 @@ success() { echo -e "${GREEN}[OK]${NC} $*"; }
 warn()    { echo -e "${YELLOW}[WARN]${NC} $*"; }
 die()     { echo -e "${RED}[ERROR]${NC} $*" >&2; exit 1; }
 
-info "TAG: $TAG"
 info "ホスト: $HOST_OS / $(uname -m)"
 info "Windows ビルド: $BUILD_WINDOWS"
 info "macOS ビルド:   $BUILD_MACOS"
@@ -358,8 +360,8 @@ if [[ "$HOST_OS" == "Linux" ]] && command -v apt-get &>/dev/null; then
       if [[ ! -x "$_gcc" ]] || ! "$_gcc" --version &>/dev/null; then
         info "UCRT 用 llvm-mingw ($_llvm_host ホスト) をインストール中..."
         _archive="llvm-mingw-${_ver}-ucrt-ubuntu-22.04-${_llvm_host}.tar.xz"
-        curl -fsSL -o "/tmp/$_archive" \
-          "https://github.com/mstorsjo/llvm-mingw/releases/download/${_ver}/$_archive"
+        sh scripts/download.sh \
+          "https://github.com/mstorsjo/llvm-mingw/releases/download/${_ver}/$_archive" "/tmp/$_archive"
         sudo rm -rf "$_prefix"
         sudo tar -xJf "/tmp/$_archive" -C /opt
         rm -f "/tmp/$_archive"
@@ -535,7 +537,7 @@ fi
 for path in src/thirdparty/luna_ossl/{lo_core.c,lo_cipher.c,luna_ossl.h} \
             src/thirdparty/luna_ossl/openssl/{sha,des}.h \
             src/thirdparty/mbedtls/library/{sha1,des}.c \
-            LICENSE LICENSE.musl LICENSE.unicode scripts/make-dist.sh; do
+            LICENSE LICENSE.musl LICENSE.unicode scripts/make-dist.sh scripts/download.sh; do
   [[ -s "$SCRIPT_DIR/$path" ]] \
     || die "必須ファイルがありません: $SCRIPT_DIR/$path。src/thirdparty/luna_ossl と mbedtls を git に追加して push し、ビルド先を更新してください (LICENSE* は配布物に同梱するため必須)。"
 done
@@ -552,29 +554,108 @@ if [[ "$INSTALL_FRAMEWORK" == "true" && ! -s runtime/framework-res/resources.ars
   if [[ ! -s "$FRAMEWORK_ZIP" ]]; then
     check_cmd curl
     info "Android SDK Platform 31 を取得中..."
-    mkdir -p "$(dirname "$FRAMEWORK_ZIP")"
-    curl -fsSL -o "$FRAMEWORK_ZIP.part" https://dl.google.com/android/repository/platform-31_r01.zip \
-      && mv "$FRAMEWORK_ZIP.part" "$FRAMEWORK_ZIP" || die "platform-31_r01.zip を取得できません"
+    sh scripts/download.sh https://dl.google.com/android/repository/platform-31_r01.zip "$FRAMEWORK_ZIP" \
+      || die "platform-31_r01.zip を取得できません"
   fi
   info "framework リソースを導入中..."
   sh scripts/install-framework.sh "$FRAMEWORK_ZIP" || die "install-framework.sh が失敗しました"
 fi
 
+# ── 再開 ────────────────────────────────────────────
+# 成果物が完成するたびに、ソースとビルド条件のハッシュを .resume/<成果物名>.done に残す。
+# 再実行時、ハッシュが同じ成果物は作り直さない。日付をまたいでも、使える成果物が
+# 残っていれば前回の日付とタグを引き継ぐ (公開まで終わった前日以前の分は引き継がない)。
+# コンパイラなど、ハッシュに入らないものを変えたときは --fresh を使う。
+ARTIFACTS_DIR="$SCRIPT_DIR/_release_artifacts"
+STATE_DIR="$ARTIFACTS_DIR/.resume"
+RELEASE_FILES=()
+SYSLIB_STATE=""
+
+# src_hash <linux|windows|macos> — その成果物に影響するファイルの内容のハッシュ
+src_hash() {
+  local spec=(. ':(exclude)test' ':(exclude)docs' ':(exclude)shots' ':(exclude).github' ':(exclude).gitignore' ':(exclude)install.sh'
+              ':(exclude)_make-release.sh' ':(exclude)_sync-release.sh' ':(exclude)scripts/download.sh')
+  local extra=(src scripts)
+  [[ "$1" == macos ]] || spec+=(':(exclude)scripts/*macos*' ':(exclude)scripts/osxcross.cmake' ':(exclude)scripts/mig-shim' ':(exclude)scripts/patches')
+  [[ "$1" == windows ]] || spec+=(':(exclude)scripts/*-win*' ':(exclude)scripts/windows-*')
+  (
+    set -e   # 途中の失敗を見逃すと、変更のあるソースを「同じ」と誤判定する
+    git ls-files -s -- "${spec[@]}"
+    git diff --no-ext-diff --no-textconv --no-color --binary --ignore-submodules=untracked -- "${spec[@]}"
+    git ls-files -z -o --exclude-standard -- "${extra[@]}" "${spec[@]:1}" | xargs -0 -r sha256sum
+  ) | sha256sum | cut -d' ' -f1
+}
+
+# need_build <成果物> <種類> [ビルド条件...] — 前回の成果物が使えるなら 1 を返す
+need_build() {
+  local file="$1" kind="$2" conditions
+  shift 2
+  conditions=$({ printf '%s\n' "$INSTALL_FRAMEWORK" "$@"
+                 env | grep -E '^(WIN_|MAC_|ANGLE_|DIST_|LLVM_MINGW=|SDKROOT=|OPENH264_SO=|CC=|CXX=|CFLAGS=|CXXFLAGS=|LDFLAGS=)' | sort || true
+               } | sha256sum | cut -d' ' -f1)
+  local hash
+  hash=$(src_hash "$kind") || die "ソースのハッシュを計算できません"
+  BUILD_KEY="$kind $hash $conditions"
+  if [[ -s "$ARTIFACTS_DIR/$file" && "$(cat "$STATE_DIR/$file.done" 2>/dev/null)" == "$BUILD_KEY" ]]; then
+    success "$file は前回完成済みのため再利用します"
+    RELEASE_FILES+=("$ARTIFACTS_DIR/$file")
+    return 1
+  fi
+  rm -f "$STATE_DIR/$file.done" "$ARTIFACTS_DIR/$file"
+}
+
+TODAY="$(date +%Y-%m-%d)"
+DIST_DATE="" SESSION_TAG="" SESSION_AUTO=""
+if [[ "$FRESH" != true && -s "$STATE_DIR/session" ]]; then
+  read -r DIST_DATE SESSION_TAG SESSION_AUTO <"$STATE_DIR/session" || true
+  if [[ "$DIST_DATE" != "$TODAY" ]]; then
+    usable=false
+    if [[ ! -e "$STATE_DIR/released" ]]; then
+      for f in "$STATE_DIR"/*.done; do
+        [[ -f "$f" ]] || continue
+        read -r kind hash _ <"$f" || true
+        [[ "$hash" == "$(src_hash "$kind")" ]] && { usable=true; break; }
+      done
+    fi
+    [[ "$usable" == true ]] || DIST_DATE=""
+  fi
+fi
+if [[ -z "$DIST_DATE" ]]; then
+  rm -rf "$ARTIFACTS_DIR"
+  DIST_DATE="$TODAY" SESSION_TAG="" SESSION_AUTO=""
+else
+  info "前回 ($DIST_DATE) のビルドを再開します (最初からやり直すには --fresh)"
+fi
+export DIST_DATE   # Makefile の DIST_DATE も同じ日付にする (途中で日付が変わっても名前がずれない)
+mkdir -p "$STATE_DIR"
+TAG="${TAG:-${SESSION_TAG:-$(date +%Y.%-m.%-d)}}"
+info "TAG: $TAG"
+
 # ── タグ (make dist は git describe でバージョンを決めるので先に作る) ──
+[[ "$TAG" == "$SESSION_TAG" ]] || SESSION_AUTO=""
 if ! git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
   git tag "$TAG"
+  SESSION_AUTO=auto
   info "ローカルタグ $TAG を作成しました"
+elif [[ "$(git rev-parse "$TAG^{commit}")" != "$(git rev-parse HEAD)" ]]; then
+  if [[ "$SESSION_AUTO" == auto && ! -e "$STATE_DIR/released" ]]; then
+    # 失敗後に修正を取り込んだ場合。未公開の自作タグなので、修正後のコミットへ移す。
+    git tag -f "$TAG" >/dev/null
+    info "未公開のローカルタグ $TAG を現在のコミットへ移しました"
+  else
+    warn "タグ $TAG は現在のコミットと違うコミットを指しています"
+  fi
 fi
-
-ARTIFACTS_DIR="$SCRIPT_DIR/_release_artifacts"
-rm -rf "$ARTIFACTS_DIR"
-mkdir -p "$ARTIFACTS_DIR"
+echo "$DIST_DATE $TAG $SESSION_AUTO" >"$STATE_DIR/session"
 
 # 古い成果物を消してから作り、完成品を ARTIFACTS_DIR へ移す
 make dist-clean >/dev/null 2>&1 || rm -f lunaria-*.tar.gz lunaria-*.zip lunaria-*.dmg
 collect() {  # collect <ファイル名>
   [[ -f "$1" ]] || die "成果物が見つかりません: $1"
   mv "$1" "$ARTIFACTS_DIR/"
+  RELEASE_FILES+=("$ARTIFACTS_DIR/$1")
+  # syslib 無しで作った成果物は不完全なので、次回は作り直す
+  [[ "$SYSLIB_STATE" == failed ]] || echo "$BUILD_KEY" >"$STATE_DIR/$1.done"
   success "$1 完成"
 }
 
@@ -596,6 +677,7 @@ build_package() {
     tail -n 20 "$log" >&2
   fi
   warn "全ログ: $log"
+  warn "同じコマンドを再実行すると、完成済みの成果物を飛ばして $name から再開します"
   return "$status"
 }
 
@@ -603,11 +685,13 @@ build_package() {
 # NDK の取得 (数百 MB) は回線次第で途切れるので、make 側の再試行に加えて数回やり直す。
 build_syslib() {
   local try
+  [[ -z "$SYSLIB_STATE" ]] || return 0
   for try in 1 2 3; do
-    make syslib guestlib && return 0
+    make syslib guestlib && { SYSLIB_STATE=ok; return 0; }
     warn "syslib/guestlib のビルドに失敗 ($try/3)。取得済みの分から再開します。"
   done
   warn "syslib/guestlib をビルドできませんでした。無しで同梱します。"
+  SYSLIB_STATE=failed
 }
 
 # 旧ビルドの runtime/ に残ったデコーダーを、対応するアーキ用に保存する。
@@ -653,20 +737,24 @@ case "$HOST_OS" in
     export OPENH264_CACHE_DIR="${OPENH264_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/lunaria/openh264}"
     cache_linux_openh264
     NAME="lunaria-$DIST_DATE-linux-$HOST_ARCH"
-    info "ビルド中: $NAME.tar.gz (ネイティブ) ..."
-    build_syslib
-    reset_tree
-    build_package "$NAME" make -j"$JOBS" dist DIST_NAME="$NAME" OPENH264_ARCH="$NATIVE_OPENH264" LB_ICU=0
-    collect "$NAME.tar.gz"
+    if need_build "$NAME.tar.gz" linux native; then
+      info "ビルド中: $NAME.tar.gz (ネイティブ) ..."
+      build_syslib
+      reset_tree
+      build_package "$NAME" make -j"$JOBS" dist DIST_NAME="$NAME" OPENH264_ARCH="$NATIVE_OPENH264" LB_ICU=0
+      collect "$NAME.tar.gz"
+    fi
     ;;
   Darwin)
     if [[ "$BUILD_MACOS" == "true" ]]; then
       NAME="lunaria-$DIST_DATE-macos-$HOST_ARCH"
-      info "ビルド中: $NAME.tar.gz ..."
-      make macos-deps
-      build_syslib
-      build_package "$NAME" make -j"$JOBS" dist DIST_NAME="$NAME" LB_ICU=0
-      collect "$NAME.tar.gz"
+      if need_build "$NAME.tar.gz" macos native "$(git describe --tags --always --dirty)"; then
+        info "ビルド中: $NAME.tar.gz ..."
+        make macos-deps
+        build_syslib
+        build_package "$NAME" make -j"$JOBS" dist DIST_NAME="$NAME" LB_ICU=0
+        collect "$NAME.tar.gz"
+      fi
     else
       warn "macOS ホストですが --macos が無いため macOS ビルドをスキップします。"
     fi
@@ -682,7 +770,6 @@ esac
 # ─────────────────────────────────────────────────────────
 if [[ "$HOST_OS" == "Linux" && "$LINUX_CROSS" == "true" ]]; then
   NAME="lunaria-$DIST_DATE-linux-$CROSS_ARCH"
-  info "ビルド中: $NAME.tar.gz (クロス: $CROSS_TRIPLE) ..."
   _GCC_CROSS_LIB="$(ls -d /usr/lib/gcc-cross/$CROSS_TRIPLE/* 2>/dev/null | sort -V | tail -1 || true)"
   _CROSS_LPATH="/usr/lib/$CROSS_TRIPLE:/lib/$CROSS_TRIPLE:/usr/$CROSS_TRIPLE/lib"
   [[ -n "$_GCC_CROSS_LIB" ]] && _CROSS_LPATH="$_CROSS_LPATH:$_GCC_CROSS_LIB"
@@ -690,7 +777,6 @@ if [[ "$HOST_OS" == "Linux" && "$LINUX_CROSS" == "true" ]]; then
     _CROSS_LPATH="$CROSS_SYSROOT/usr/lib/$CROSS_TRIPLE:$CROSS_SYSROOT/lib/$CROSS_TRIPLE:$_CROSS_LPATH"
     info "クロスリンクに sysroot を使用: $CROSS_SYSROOT"
   fi
-  reset_tree
   [[ -z "$CROSS_LIB_FLAGS" ]] && CROSS_LIB_FLAGS="$(cross_link_flags)"
   _IOS_INCLUDE="$CROSS_SYSROOT/usr/include"
   _IOS_LIBDIR="$CROSS_SYSROOT/usr/lib/$CROSS_TRIPLE"
@@ -709,12 +795,17 @@ if [[ "$HOST_OS" == "Linux" && "$LINUX_CROSS" == "true" ]]; then
     "LDFLAGS=$CROSS_LIB_FLAGS"
     "DYNARMIC_CMAKE_FLAGS=-DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=$CROSS_ARCH -DCMAKE_C_COMPILER=$CROSS_TRIPLE-gcc -DCMAKE_CXX_COMPILER=$CROSS_TRIPLE-g++ -DBoost_INCLUDE_DIR=/usr/include -DBoost_NO_BOOST_CMAKE=ON"
   )
-  OBJDUMP="$CROSS_TRIPLE-objdump" \
-  LIBRARY_PATH="${CROSS_SYSROOT:+$CROSS_SYSROOT/usr/lib/$CROSS_TRIPLE:$CROSS_SYSROOT/lib/$CROSS_TRIPLE:}${LIBRARY_PATH:-}" \
-  DIST_LIB_DIRS="$_CROSS_LPATH" \
-  build_package "$NAME" env -u OPENH264_SO make -j"$JOBS" "${_MAKE_CROSS_ARGS[@]}"
-  collect "$NAME.tar.gz"
-  reset_tree
+  if need_build "$NAME.tar.gz" linux "${_MAKE_CROSS_ARGS[@]}"; then
+    info "ビルド中: $NAME.tar.gz (クロス: $CROSS_TRIPLE) ..."
+    build_syslib
+    reset_tree
+    OBJDUMP="$CROSS_TRIPLE-objdump" \
+    LIBRARY_PATH="${CROSS_SYSROOT:+$CROSS_SYSROOT/usr/lib/$CROSS_TRIPLE:$CROSS_SYSROOT/lib/$CROSS_TRIPLE:}${LIBRARY_PATH:-}" \
+    DIST_LIB_DIRS="$_CROSS_LPATH" \
+    build_package "$NAME" env -u OPENH264_SO make -j"$JOBS" "${_MAKE_CROSS_ARGS[@]}"
+    collect "$NAME.tar.gz"
+    reset_tree
+  fi
 fi
 
 # ─────────────────────────────────────────────────────────
@@ -725,11 +816,13 @@ if [[ "$BUILD_WINDOWS" == "true" ]]; then
     warn "Windows クロスビルドは Linux ホストのみ対応です。スキップします。"
   else
     NAME="lunaria-$DIST_DATE-windows-x86_64"
-    info "ビルド中: $NAME.zip (mingw クロス) ..."
-    # Guest AArch64 syslib はホスト非依存。先に作って dist-cross-win で再利用する。
-    build_syslib
-    build_package "$NAME" make dist-cross-win
-    collect "$NAME.zip"
+    if need_build "$NAME.zip" windows; then
+      info "ビルド中: $NAME.zip (mingw クロス) ..."
+      # Guest AArch64 syslib はホスト非依存。先に作って dist-cross-win で再利用する。
+      build_syslib
+      build_package "$NAME" make dist-cross-win
+      collect "$NAME.zip"
+    fi
   fi
 fi
 
@@ -739,13 +832,16 @@ fi
 if [[ ( "$BUILD_MACOS" == true || "$BUILD_MACOS_INTEL" == true ) && "$HOST_OS" == Linux ]]; then
   if [[ -n "$PKG" ]]; then
     cp "$PKG" "$ARTIFACTS_DIR/"
+    RELEASE_FILES+=("$ARTIFACTS_DIR/$(basename "$PKG")")
   else
     mac_archs=()
     [[ "$BUILD_MACOS" == true ]] && mac_archs+=(arm64)
     [[ "$BUILD_MACOS_INTEL" == true ]] && mac_archs+=(x86_64)
     for mac_arch in "${mac_archs[@]}"; do
       NAME="lunaria-$DIST_DATE-macos-$mac_arch"
+      need_build "$NAME.tar.gz" macos "$mac_arch" "$(git describe --tags --always --dirty)" || continue
       info "ビルド中: $NAME.tar.gz (クロス) ..."
+      build_syslib
       reset_tree
       # 依存 (MAC_DEPS) / ANGLE_LIB_DIR はアーキ別。arm64 用の指定を Intel に流用しない。
       if [[ "$mac_arch" == x86_64 ]]; then
@@ -762,10 +858,6 @@ if [[ ( "$BUILD_MACOS" == true || "$BUILD_MACOS_INTEL" == true ) && "$HOST_OS" =
 fi
 
 # ─────────────────────────────────────────────────────────
-RELEASE_FILES=()
-for f in "$ARTIFACTS_DIR"/*.tar.gz "$ARTIFACTS_DIR"/*.zip "$ARTIFACTS_DIR"/*.dmg; do
-  [[ -f "$f" ]] && RELEASE_FILES+=("$f")
-done
 [[ ${#RELEASE_FILES[@]} -eq 0 ]] && die "リリース対象のファイルがありません"
 
 if [[ "$UPLOAD" != "true" ]]; then
@@ -880,6 +972,7 @@ if [[ "$SYNC_OS" == "true" ]]; then
   upload_release "$SYNC_REPO" "$SYNC_TOKEN" "${SYNC_TAG_PREFIX:-lunaria-}$TAG" "Lunaria $TAG"
 fi
 
+touch "$STATE_DIR/released"
 echo ""
 success "=== リリース $TAG 完了 ==="
 ls -lh "${RELEASE_FILES[@]}"

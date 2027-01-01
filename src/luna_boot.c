@@ -579,14 +579,138 @@ static void cursor(GLFWwindow *w, double x, double y)
   (void)w;
   luna_mouse_move(x, y);
 }
+static int pick_select_for = -1;
+/* The sheet over the launcher screen: what can be done with an installed
+ * application, or with the file just chosen. */
+enum { SHEET_NONE, SHEET_APP, SHEET_RECENT, SHEET_UNINSTALL, SHEET_FILE, SHEET_BUTTONS = 3 };
+static int pick_sheet;
+static struct luna_launcher_home *pick_home;
+static size_t pick_app;                /* the application the sheet is about */
+static int pick_action = -1;           /* enum luna_launcher_action, once decided */
+static int pick_of_tile;               /* about pick_app, not about the chosen file */
+static void pick_sheet_close(int panel)
+{
+  pick_sheet = SHEET_NONE;
+  luna_add_class(panel, "hidden");
+  luna_update_element_style(panel);
+  luna_pop_focus_trap(panel);
+}
+static void pick_sheet_show(int kind, const char *title, const char *text)
+{
+  static const char *const labels[][SHEET_BUTTONS] = {
+    [SHEET_APP] = {"Start with another profile…", "Create a shortcut", "Uninstall…"},
+    [SHEET_RECENT] = {"Start with another profile…", "Install", "Remove from this list"},
+    [SHEET_UNINSTALL] = {"Uninstall, keep its data", "Uninstall and delete its data", NULL},
+    [SHEET_FILE] = {"Install", "Open without installing", NULL},
+  };
+  const int panel = luna_get_element_by_id("sheet");
+  if (pick_sheet) pick_sheet_close(panel);
+  pick_sheet = kind;
+  luna_set_text(luna_get_element_by_id("sheet-title"), title);
+  luna_set_text(luna_get_element_by_id("sheet-text"), text);
+  for (int i = 0; i < SHEET_BUTTONS; ++i) {
+    char id[32];
+    snprintf(id, sizeof id, "sheet%d", i);
+    const int node = luna_get_element_by_id(id);
+    if (labels[kind][i]) {
+      luna_set_text(node, labels[kind][i]);
+      luna_remove_class(node, "hidden");
+    } else luna_add_class(node, "hidden");
+    luna_update_element_style(node);
+  }
+  luna_remove_class(panel, "hidden");
+  luna_update_element_style(panel);
+  luna_push_focus_trap(panel, pick_sheet_close, 2);
+  luna_focus_element(luna_get_element_by_id("sheet0"));
+}
+static void pick_app_menu(size_t i)
+{
+  pick_app = i;
+  const luna_launcher_app *app = &pick_home->apps[i];
+  if (*app->file) pick_sheet_show(SHEET_RECENT, app->label, app->file);
+  else pick_sheet_show(SHEET_APP, app->label, app->package);
+}
+static void pick_sheet_choose(LunaElement *element)
+{
+  int button = 0;
+  char id[32];
+  for (; button < SHEET_BUTTONS; ++button) {
+    snprintf(id, sizeof id, "sheet%d", button);
+    if (luna_element_at(luna_get_element_by_id(id)) == element) break;
+  }
+  const int kind = pick_sheet;
+  if (!kind) return;
+  pick_sheet_close(luna_get_element_by_id("sheet"));
+  if (button == SHEET_BUTTONS) return;           /* Cancel */
+  if (kind == SHEET_APP && button == 2) {
+    const luna_launcher_app *app = &pick_home->apps[pick_app];
+    char title[300], text[4300];
+    snprintf(title, sizeof title, "Uninstall %s?", app->label);
+    if (*app->data) snprintf(text, sizeof text, "Its data is in %s", app->data);
+    else snprintf(text, sizeof text, "It has no data yet.");
+    pick_sheet_show(SHEET_UNINSTALL, title, text);
+    return;
+  }
+  static const int actions[][SHEET_BUTTONS] = {
+    [SHEET_APP] = {LUNA_LAUNCHER_START_PROFILE, LUNA_LAUNCHER_SHORTCUT, -1},
+    [SHEET_RECENT] = {LUNA_LAUNCHER_START_PROFILE, LUNA_LAUNCHER_INSTALL, LUNA_LAUNCHER_FORGET},
+    [SHEET_UNINSTALL] = {LUNA_LAUNCHER_UNINSTALL, LUNA_LAUNCHER_UNINSTALL_DATA, -1},
+    [SHEET_FILE] = {LUNA_LAUNCHER_INSTALL, LUNA_LAUNCHER_OPEN, -1},
+  };
+  pick_action = actions[kind][button];
+  pick_of_tile = kind != SHEET_FILE;
+}
+/* A tile or its "⋯" button, found by position: a right click has no handler. */
+static int pick_app_of(LunaElement *element, const char *prefix)
+{
+  for (size_t i = 0; pick_home && i < pick_home->count; ++i) {
+    char id[32];
+    snprintf(id, sizeof id, "%s%zu", prefix, i);
+    if (luna_element_at(luna_get_element_by_id(id)) == element) return (int)i;
+  }
+  return -1;
+}
+static void pick_app_start(LunaElement *element)
+{
+  const int i = pick_app_of(element, "app");
+  if (i < 0 || pick_sheet) return;
+  pick_app = (size_t)i;
+  pick_action = LUNA_LAUNCHER_START;
+  pick_of_tile = 1;
+}
+static void pick_app_more(LunaElement *element)
+{
+  const int i = pick_app_of(element, "more");
+  if (i >= 0 && !pick_sheet) pick_app_menu((size_t)i);
+}
+static bool pick_inside(const char *id, double x, double y)
+{
+  float left = 0, top = 0, width = 0, height = 0;
+  const int node = luna_get_element_by_id(id);
+  if (node < 0) return false;
+  luna_element_bounds(node, &left, &top, &width, &height);
+  return x >= left && y >= top && x < left + width && y < top + height;
+}
+static bool pick_context_menu(double x, double y)
+{
+  if (!choosing || !pick_home || pick_sheet || luna_file_dialog_is_open() || !pick_inside("launcher-main", x, y)) return false;
+  for (size_t i = 0; i < pick_home->count; ++i) {
+    char id[32];
+    snprintf(id, sizeof id, "app%zu", i);
+    if (!pick_inside(id, x, y)) continue;
+    pick_app_menu(i);
+    return true;
+  }
+  return false;
+}
+static void pick_store_search(LunaElement *element);
 static void mouse(GLFWwindow *w, int button, int action, int mods)
 {
   double x,y;
   glfwGetCursorPos(w,&x,&y);
+  if (button == GLFW_MOUSE_BUTTON_RIGHT && action == GLFW_PRESS && pick_context_menu(x, y)) return;
   luna_mouse_button(button, action, mods, x,y);
 }
-static int pick_select_for = -1;
-static void pick_store_search(LunaElement *element);
 static void key(GLFWwindow *w, int k, int scan, int action, int mods)
 {
   (void)w;
@@ -597,7 +721,7 @@ static void key(GLFWwindow *w, int k, int scan, int action, int mods)
     pick_store_search(NULL);
     return;
   }
-  if (k == GLFW_KEY_ESCAPE && action == GLFW_PRESS && pick_select_for < 0) cancelled = 1;
+  if (k == GLFW_KEY_ESCAPE && action == GLFW_PRESS && pick_select_for < 0 && !pick_sheet) cancelled = 1;
   luna_key(k, scan, action, mods);
 }
 static void character(GLFWwindow *w, unsigned int c)
@@ -696,7 +820,7 @@ static void qfkey_host_key(int hid, int down)
     pick_store_search(NULL);
     return;
   }
-  if (key == GLFW_KEY_ESCAPE && action == GLFW_PRESS && pick_select_for < 0)
+  if (key == GLFW_KEY_ESCAPE && action == GLFW_PRESS && pick_select_for < 0 && !pick_sheet)
     cancelled = 1;
   luna_key(key, 0, action, shift ? GLFW_MOD_SHIFT : 0);
   if (ch && down) luna_char(ch);
@@ -1170,7 +1294,7 @@ static void pick_store_tick(void)
     return;
   }
   pick_store.count=pick_store.result;
-  pick_store_status("Select an application to download and open.",0);
+  pick_store_status("Select an application to download.",0);
   for (int i=0; i<pick_store.count; ++i) {
     char id[32];
     snprintf(id,sizeof id,"store-result%d",i);
@@ -1520,12 +1644,50 @@ static const char pick_css_extra[] =
   "#launcher-card .bar{position:absolute;left:0;right:0;bottom:0;height:68px;"
   "border-top:1px solid #d6e6f2;border-radius:0 0 16px 16px;background:rgba(255,255,255,0.97);}"
   "#launcher-card .bar .note{position:absolute;left:32px;top:25px;font-size:12px;color:#6f8ca2;}"
+  "#launcher-card .apps{display:flex;flex-wrap:wrap;gap:10px;margin:0 0 6px 0;}"
+  "#launcher-card .tile{position:relative;width:118px;height:132px;}"
+  "#launcher-card .app{box-sizing:border-box;position:absolute;left:0;right:0;top:0;bottom:0;padding:12px 6px 0 6px;"
+  "border:1px solid transparent;border-radius:12px;text-align:center;cursor:pointer;}"
+  "#launcher-card .app:hover,#launcher-card .app:focus{background:#e3f1fb;border-color:#9cc7e4;}"
+  "#launcher-card .app img{display:block;width:72px;height:72px;margin:0 auto;border-radius:14px;}"
+  "#launcher-card .app .letter{width:72px;height:72px;line-height:72px;margin:0 auto;border-radius:16px;"
+  "background:#0b8fe0;color:#ffffff;font-size:32px;font-weight:700;text-align:center;}"
+  "#launcher-card .app .name{margin:6px 0 0 0;font-size:12px;height:34px;line-height:17px;overflow:hidden;color:#12324d;text-align:center;}"
+  "#launcher-card button.more{position:absolute;right:2px;top:2px;width:26px;height:24px;margin:0;padding:0;"
+  "border:0;background:transparent;color:#5c7a92;font-size:15px;}"
+  "#launcher-card button.more:hover,#launcher-card button.more:focus{background:#ffffff;}"
+  "#launcher-card .notice{margin:0 0 10px 0;padding:8px 12px;border-radius:8px;background:#e7f6ec;color:#1d6b3a;font-size:13px;overflow-wrap:anywhere;}"
+  "#launcher-card .notice.failed{background:#fdecea;color:#c0392b;}"
+  "#sheet{position:absolute;left:0;right:0;top:0;bottom:0;z-index:200;background:rgba(18,50,77,0.35);}"
+  "#sheet.hidden{display:none;}"
+  "#sheet .panel{position:absolute;left:50%;top:150px;width:420px;margin:0 0 0 -210px;box-sizing:border-box;padding:22px 24px;"
+  "background:#ffffff;border-radius:14px;box-shadow:0 14px 42px rgba(0,48,96,0.35);color:#12324d;}"
+  "#sheet .panel h1{font-size:18px;margin:0 0 4px 0;color:#12324d;overflow-wrap:anywhere;}"
+  "#sheet .panel p{font-size:13px;margin:0 0 12px 0;padding:0;text-align:left;color:#5c7a92;overflow-wrap:anywhere;}"
+  "#sheet button{box-sizing:border-box;display:block;width:100%;height:42px;margin:8px 0 0 0;padding:0 14px;text-align:center;"
+  "background:#e3f1fb;color:#12324d;border:1px solid #bcd6e8;border-radius:8px;}"
+  "#sheet button:hover,#sheet button:focus{border-color:#3f7fa8;}"
+  "#sheet button.hidden{display:none;}"
+  "#sheet button.plain{background:#ffffff;}"
   "#launcher-card #continue{position:absolute;right:32px;top:13px;width:150px;height:42px;margin:0;"
   "background:#0b8fe0;color:#ffffff;border:1px solid #0b8fe0;font-weight:700;}";
 
+static size_t html_text(char *out, size_t cap, const char *text)
+{
+  size_t at = 0;
+  for (; *text && at + 8 < cap; ++text) {
+    const char *entity = *text == '&' ? "&amp;" : *text == '<' ? "&lt;" : *text == '>' ? "&gt;" : *text == '"' ? "&quot;" : NULL;
+    if (entity) at += (size_t)snprintf(out + at, cap - at, "%s", entity);
+    else out[at++] = *text;
+  }
+  out[at] = 0;
+  return at;
+}
+
 static int launcher_form(char *path, size_t capacity,
                          luna_launcher_setting *settings, size_t count,
-                         const char *package, const char *title, const char *note)
+                         const char *package, const char *title, const char *note,
+                         struct luna_launcher_home *home)
 {
   if (!launcher_window_open(960, 680)) return -1;
   if (count > PICK_FIELDS) count = PICK_FIELDS;
@@ -1538,11 +1700,16 @@ static int launcher_form(char *path, size_t capacity,
   pick_folder[0] = 0;
   pick_folder_for = -1;
   pick_select_for = -1;
+  pick_home = home;
+  pick_sheet = SHEET_NONE;
+  pick_action = -1;
 
   /* luna-ui's file dialog is part of the document, hidden until Browse. */
   const char *dialog_html = luna_file_dialog_overlay_html();
   const char *dialog_css = luna_file_dialog_css();
   size_t html_size = 8192 + count * 768 + strlen(dialog_html);
+  for (size_t i = 0; home && i < home->count; ++i)
+    html_size += 640 + 6 * (strlen(home->apps[i].icon) + strlen(home->apps[i].label) + strlen(home->apps[i].package) + strlen(home->apps[i].file));
   for (size_t i = 0; i < count; ++i) {
     if (!settings[i].choices) continue;
     for (size_t k = 0; settings[i].choices[k]; ++k) {
@@ -1567,8 +1734,29 @@ static int launcher_form(char *path, size_t capacity,
                                "<div class=\"flake\"></div><div class=\"flake\"></div><div class=\"flake\"></div>"
                                "<div class=\"flake\"></div><div class=\"flake\"></div><div class=\"flake\"></div>"
                                "</div><div class=\"mark\">LUNARIA</div>"
-                               "<div class=\"card\" id=\"launcher-card\"><div class=\"main\"><h1 id=\"launcher-title\"></h1>"
+                               "<div class=\"card\" id=\"launcher-card\"><div class=\"main\" id=\"launcher-main\"><h1 id=\"launcher-title\"></h1>"
                                "<p class=\"sub\" id=\"launcher-sub\"></p>");
+  if (home && home->notice && *home->notice)
+    at += (size_t)snprintf(html + at, html_size - at, "<div class=\"notice%s\" id=\"notice\"></div>", home->failed ? " failed" : "");
+  if (home && home->count) {
+    at += (size_t)snprintf(html + at, html_size - at, "<div class=\"apps\">");
+    for (size_t i = 0; i < home->count; ++i) {
+      const luna_launcher_app *app = &home->apps[i];
+      if (*app->file && (!i || !*home->apps[i - 1].file))
+        at += (size_t)snprintf(html + at, html_size - at, "</div><div class=\"lbl\">Recent files</div><div class=\"apps\">");
+      at += (size_t)snprintf(html + at, html_size - at, "<div class=\"tile\"><div class=\"app\" id=\"app%zu\" role=\"button\" tabindex=\"0\" title=\"", i);
+      at += html_text(html + at, html_size - at, *app->file ? app->file : app->package);
+      at += (size_t)snprintf(html + at, html_size - at, "\">");
+      if (*app->icon) {
+        at += (size_t)snprintf(html + at, html_size - at, "<img src=\"");
+        at += html_text(html + at, html_size - at, app->icon);
+        at += (size_t)snprintf(html + at, html_size - at, "\">");
+      } else at += (size_t)snprintf(html + at, html_size - at, "<div class=\"letter\" id=\"letter%zu\"></div>", i);
+      at += (size_t)snprintf(html + at, html_size - at, "<div class=\"name\" id=\"name%zu\"></div></div>"
+                             "<button class=\"more\" id=\"more%zu\" aria-label=\"More\">⋯</button></div>", i, i);
+    }
+    at += (size_t)snprintf(html + at, html_size - at, "</div>");
+  }
   if (!package) {
     at += (size_t)snprintf(html + at, html_size - at,
                            "<button class=\"drop\" id=\"drop\">Drop a package file here or click to browse…</button>");
@@ -1628,7 +1816,10 @@ static int launcher_form(char *path, size_t capacity,
   snprintf(html + at, html_size - at,
            "<div id=\"error\"></div></div>"
            "<div class=\"bar\"><div id=\"launcher-note\" class=\"note\">%s %s</div>"
-           "<button id=\"continue\">Open</button></div></div>%s</body>",
+           "<button id=\"continue\">Open</button></div></div>"
+           "<div id=\"sheet\" class=\"hidden\" role=\"dialog\"><div class=\"panel\"><h1 id=\"sheet-title\"></h1><p id=\"sheet-text\"></p>"
+           "<button id=\"sheet0\"></button><button id=\"sheet1\"></button><button id=\"sheet2\"></button>"
+           "<button id=\"sheet3\" class=\"plain\">Cancel</button></div></div>%s</body>",
            package ? "Each profile keeps its own app data." : "Changes are saved to lunaria.conf.", pick_version, dialog_html);
   snprintf(css, sizeof boot_css_base + sizeof pick_css_extra + strlen(dialog_css) + 1,
            "%s%s%s", boot_css_base, pick_css_extra, dialog_css);
@@ -1642,7 +1833,29 @@ static int launcher_form(char *path, size_t capacity,
   luna_set_text(luna_get_element_by_id("launcher-title"), title ? title : package ? "Open a profile" : "Open an application");
   if (note) luna_set_text(luna_get_element_by_id("launcher-note"), note);
   if (title) luna_set_text(luna_get_element_by_id("continue"), "Install");
-  luna_set_text(luna_get_element_by_id("launcher-sub"), package ? package : "Choose an application file.");
+  luna_set_text(luna_get_element_by_id("launcher-sub"), package ? package :
+                home && home->count ? "Start an application, or choose a file." : "Choose an application file.");
+  if (home && home->notice && *home->notice) luna_set_text(luna_get_element_by_id("notice"), home->notice);
+  for (size_t i = 0; home && i < home->count; ++i) {
+    char id[32], letter[8] = "";
+    snprintf(id, sizeof id, "name%zu", i);
+    luna_set_text(luna_get_element_by_id(id), home->apps[i].label);
+    /* One UTF-8 character. */
+    size_t n = 1;
+    while (((unsigned char)home->apps[i].label[n] & 0xc0) == 0x80 && n < 4) ++n;
+    memcpy(letter, home->apps[i].label, n);
+    snprintf(id, sizeof id, "letter%zu", i);
+    if (!*home->apps[i].icon) luna_set_text(luna_get_element_by_id(id), letter);
+    snprintf(id, sizeof id, "app%zu", i);
+    luna_set_on_click(luna_get_element_by_id(id), pick_app_start);
+    snprintf(id, sizeof id, "more%zu", i);
+    luna_set_on_click(luna_get_element_by_id(id), pick_app_more);
+  }
+  for (int i = 0; i <= SHEET_BUTTONS; ++i) {
+    char id[32];
+    snprintf(id, sizeof id, "sheet%d", i);
+    luna_set_on_click(luna_get_element_by_id(id), pick_sheet_choose);
+  }
   if (!package) {
     luna_set_on_click(luna_get_element_by_id("drop"), pick_browse);
   }
@@ -1680,7 +1893,8 @@ static int launcher_form(char *path, size_t capacity,
   else fprintf(stderr, "[apk-ui] no application given: asking which to open\n");
 
   int result = -1;
-  char selected_path[4096] = "";
+  char selected_path[4096] = "", folder[1024] = "";
+  if (home) snprintf(folder, sizeof folder, "%s", settings[0].value);
   while (!cancelled) {
     frame(1);
     if (!package && !title) pick_store_tick();
@@ -1688,6 +1902,32 @@ static int launcher_form(char *path, size_t capacity,
       pick_set_field((size_t)pick_folder_for, pick_folder);
       pick_folder[0] = 0;
       pick_folder_for = -1;
+    }
+    if (home) {
+      /* Another data folder holds other applications. */
+      const int field = luna_get_element_by_id("set0");
+      const char *now = luna_get_value(field);
+      if (now && strcmp(now, folder) && luna_focused_element() != field) {
+        snprintf(folder, sizeof folder, "%s", now);
+        pick_action = -1;
+        if (!pick_read_fields()) {
+          home->action = LUNA_LAUNCHER_RELOAD;
+          result = 0;
+          break;
+        }
+      }
+    }
+    if (pick_action >= 0) {
+      const int action = pick_action;
+      pick_action = -1;
+      if (pick_read_fields()) continue;
+      home->action = (enum luna_launcher_action)action;
+      if (pick_of_tile) {
+        const luna_launcher_app *app = &home->apps[pick_app];
+        snprintf(path, capacity, "%s", *app->file ? app->file : app->package);
+      }
+      result = 0;
+      break;
     }
     if (dropped[0]) {
       snprintf(selected_path, sizeof selected_path, "%s", dropped);
@@ -1723,8 +1963,15 @@ static int launcher_form(char *path, size_t capacity,
                       "Choose an existing application file in a supported format.");
       } else if (!pick_read_fields()) {
         memcpy(path, cleaned, strlen(cleaned) + 1);
-        result = 0;
-        break;
+        const char *dot = strrchr(cleaned, '.');
+        const bool package_file = !strcasecmp(dot, ".apk") || !strcasecmp(dot, ".apkm") || !strcasecmp(dot, ".xapk") || !strcasecmp(dot, ".apks");
+        if (!home || !package_file) {
+          if (home) home->action = LUNA_LAUNCHER_OPEN;
+          result = 0;
+          break;
+        }
+        const char *leaf = strrchr(cleaned, '/');
+        pick_sheet_show(SHEET_FILE, leaf ? leaf + 1 : cleaned, "Installed, it starts from its icon here, without the file.");
       }
     }
     if (use_pbuffer) {
@@ -1744,21 +1991,37 @@ static int launcher_form(char *path, size_t capacity,
     snprintf(id, sizeof id, "select%d", pick_select_for);
     pick_select_close(luna_get_element_by_id(id));
   }
+  if (pick_sheet) pick_sheet_close(luna_get_element_by_id("sheet"));
+  pick_home = NULL;
   pick_settings = NULL;
   pick_count = 0;
   return result;
 }
 
+int luna_launcher_home(char *path, size_t capacity,
+                       luna_launcher_setting *settings, size_t count, struct luna_launcher_home *home)
+{
+  return launcher_form(path, capacity, settings, count, NULL, NULL, NULL, home);
+}
+
+void luna_launcher_working(const char *stage, const char *file)
+{
+  if (!ready) return;
+  progress_document();
+  luna_launcher_progress(stage, file, 0, 0);
+  frame(1);
+}
+
 int luna_launcher_pick(char *path, size_t capacity,
                        luna_launcher_setting *settings, size_t count)
 {
-  return launcher_form(path, capacity, settings, count, NULL, NULL, NULL);
+  return launcher_form(path, capacity, settings, count, NULL, NULL, NULL, NULL);
 }
 
 int luna_launcher_pick_named(char *path, size_t capacity, const char *title,
                              const char *note)
 {
-  return launcher_form(path, capacity, NULL, 0, NULL, title, note);
+  return launcher_form(path, capacity, NULL, 0, NULL, title, note, NULL);
 }
 
 int luna_launcher_choose(const char *package, const char *const *profiles, const char *const *labels,
@@ -1774,7 +2037,7 @@ int luna_launcher_choose(const char *package, const char *const *profiles, const
   };
   const char *selected = getenv("LUNARIA_PROFILE");
   snprintf(settings[0].value, sizeof settings[0].value, "%s", selected && *selected ? selected : profiles[0]);
-  int result = launcher_form(choice, capacity, settings, 2, package, NULL, NULL);
+  int result = launcher_form(choice, capacity, settings, 2, package, NULL, NULL, NULL);
   free(values);
   progress_document();
   frame(1);

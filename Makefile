@@ -279,7 +279,7 @@ CPPFLAGS += -D_WIN32_WINNT=0x0A00 -DWINVER=0x0A00
 # Unicode data is compiled in; Windows supplies timezone and code-page APIs.
 HOST_CHARSET_LIBS =
 WINDOWS_ENTRY_FLAGS = -municode
-HOST_NATIVE_LIBS = -lonecore -lws2_32 -ladvapi32 -lpsapi -lwinmm -lntdll -lgdi32 -liphlpapi -lregex -lbcrypt
+HOST_NATIVE_LIBS = -lonecore -lws2_32 -ladvapi32 -lpsapi -lwinmm -lntdll -lgdi32 -liphlpapi -lregex -lbcrypt -lole32 -lshell32 -luuid
 WINDOWS_CMAKE_GENERATOR ?= Ninja
 # FMT_CONSTEVAL=: bundled fmt 10.x fails Clang 20+ consteval checks (same as Darwin).
 DYNARMIC_CMAKE_FLAGS += -G "$(WINDOWS_CMAKE_GENERATOR)" \
@@ -433,8 +433,7 @@ define SYSLIB_FETCH_RS
 	    mkdir -p $(BUILD_DIR); \
 	    if [ ! -f "$(BUILD_TOOLS_CACHE)" ]; then \
 	        echo "syslib: fetching $(BUILD_TOOLS_URL)"; \
-	        curl -fsSL -o "$(BUILD_TOOLS_CACHE).tmp" "$(BUILD_TOOLS_URL)"; \
-	        mv "$(BUILD_TOOLS_CACHE).tmp" "$(BUILD_TOOLS_CACHE)"; \
+	        sh scripts/download.sh "$(BUILD_TOOLS_URL)" "$(BUILD_TOOLS_CACHE)"; \
 	    fi; \
 	    entry=`unzip -Z1 "$(BUILD_TOOLS_CACHE)" '*/renderscript/lib/intermediates/arm64-v8a/$(1)' | head -1`; \
 	    [ -n "$$entry" ] || { echo "syslib: no arm64 $(1) in the archive" >&2; exit 1; }; \
@@ -3032,6 +3031,11 @@ launcher-config-test: | $(BUILD_DIR)
 apk-launcher-test: $(LUNARIA_BIN)
 	python3 test/apk_launcher_test.py ./$(LUNARIA_BIN)
 
+# The package store alone: --install, start by name, update, uninstall.
+.PHONY: installed-app-test
+installed-app-test: $(LUNARIA_BIN)
+	python3 test/apk_launcher_test.py ./$(LUNARIA_BIN) --installed
+
 .PHONY: ipa-unpack-test
 ipa-unpack-test: $(LUNARIA_BIN)
 	python3 test/ipa_unpack_test.py ./$(LUNARIA_BIN)
@@ -3560,7 +3564,7 @@ kill-process-test: lunaria $(KILL_PROCESS_FIXTURES)
 	@python3 test/run_kill_process_test.py $(KILL_PROCESS_FIXTURES)
 
 $(BUILD_DIR)/apk_service_manifest_probe: test/apk_service_manifest_probe.c src/apk.c src/lunaria_file.h src/dvm/charset.c src/lunaria_file.c | $(BUILD_DIR)
-	$(CC) -std=c11 -D_GNU_SOURCE -O1 -ffunction-sections -fdata-sections $(CPPFLAGS) -Isrc test/apk_service_manifest_probe.c src/dvm/charset.c src/lunaria_file.c $(UNITY_TEST_GC) -lz -lpthread -o $@
+	$(CC) -std=c11 -D_GNU_SOURCE -O1 -ffunction-sections -fdata-sections $(CPPFLAGS) -Isrc test/apk_service_manifest_probe.c src/dvm/charset.c src/lunaria_file.c $(UNITY_TEST_GC) -lz -lpthread -lm -o $@
 .PHONY: apk-service-manifest-test
 apk-service-manifest-test: $(BUILD_DIR)/apk_service_manifest_probe
 	python3 test/apk_service_manifest_test.py $<
@@ -3686,6 +3690,22 @@ $(eval $(call GUEST_ABI_TEST,aaudio-contract,test/aaudio_contract_test.c,$(ABI32
 $(BUILD_DIR)/test_aaudio_stream: test/aaudio_stream_core_test.cpp src/aaudio_stream.h | $(BUILD_DIR)
 	$(CXX) -std=c++17 -O1 -g -fsanitize=address,undefined -Wall -Wextra -Isrc $< -o $@
 $(BUILD_DIR)/arm_exec.o: src/aaudio_stream.h
+.PHONY: sensor-queue-test rcpc-fp16-test
+$(eval $(call GUEST_ABI_TEST,sensor-queue,test/sensor_queue_test.c,$(ABI32_CC),-std=c11))
+sensor-queue-test: lunaria $(BUILD_DIR)/sensor-queue64.so $(BUILD_DIR)/sensor-queue32.so
+	@python3 test/run_guest_results.py $(BUILD_DIR)/sensor-queue64.so $(BUILD_DIR)/sensor-queue32.so
+
+$(BUILD_DIR)/rcpc-fp16.so: test/rcpc_fp16_test.c | $(BUILD_DIR)
+	$(ABI64_CC) -march=armv8.3-a+fp16 -std=c11 -o $@ $<
+rcpc-fp16-test: lunaria $(BUILD_DIR)/rcpc-fp16.so
+	@python3 test/run_guest_results.py $(BUILD_DIR)/rcpc-fp16.so
+
+.PHONY: fp-register-view-test
+$(BUILD_DIR)/fp-register-view.so: test/fp_register_view_test.c | $(BUILD_DIR)
+	$(ABI64_CC) -std=c11 -o $@ $<
+fp-register-view-test: lunaria $(BUILD_DIR)/fp-register-view.so
+	@python3 test/run_guest_results.py $(BUILD_DIR)/fp-register-view.so
+
 .PHONY: aaudio-contract-test aaudio-core-test
 aaudio-core-test: $(BUILD_DIR)/test_aaudio_stream
 	$(BUILD_DIR)/test_aaudio_stream
@@ -3705,7 +3725,7 @@ package-inventory-test:
 	$(BUILD_DIR)/package-inventory-test $(BUILD_DIR)/package-inventory-root
 
 .PHONY: activity-resolution-test
-test/test_dvm: test/activity_resolution_tests.h
+test/test_dvm: test/activity_resolution_tests.h test/package_session_fixture.h
 $(BUILD_DIR)/activity-launch.dex: test/make_activity_launch_dex.py test/make_dex.py | $(BUILD_DIR)
 	python3 test/make_activity_launch_dex.py $@
 activity-resolution-test: test/test_dvm $(BUILD_DIR)/activity-launch.dex
@@ -3863,7 +3883,7 @@ fetch-libunity: $(LIBUNITY_APK)
 	@printf 'Extracted ARM libraries to test/\n'
 
 $(LIBUNITY_APK):
-	curl -L "$(LIBUNITY_APK_URL)" -o $@
+	sh scripts/download.sh "$(LIBUNITY_APK_URL)" $@
 
 # Auto-extract libunity.so if APK is already present, or download+extract
 test/libunity.so: $(LIBUNITY_APK)
@@ -3881,7 +3901,7 @@ fetch-btw: $(BTW_APK)
 	@printf 'Extracted btw libunity.so to test/btw_libunity.so\n'
 
 $(BTW_APK):
-	curl -L "$(BTW_APK_URL)" -o $@
+	sh scripts/download.sh "$(BTW_APK_URL)" $@
 
 test/btw_libunity.so: $(BTW_APK)
 	unzip -p $< "base/lib/armeabi-v7a/libunity.so" > $@
@@ -3897,7 +3917,7 @@ fetch-blade-soul: $(BLADE_SOUL_APK)
 	@printf 'Blade & Soul Revolution APK ready: $(BLADE_SOUL_APK)\n'
 
 $(BLADE_SOUL_APK):
-	curl -L --fail --retry 3 "$(BLADE_SOUL_APK_URL)" -o $@
+	sh scripts/download.sh "$(BLADE_SOUL_APK_URL)" $@
 
 # ---------------------------------------------------------------------------
 # openh264 — the H.264 decoder behind android.media.MediaCodec
@@ -3927,7 +3947,7 @@ video-decoder-test: $(BUILD_DIR)/media_image_queue_test
 VIDEO_LIBS := $(VIDEO_FFMPEG)/libavcodec/libavcodec.a $(VIDEO_FFMPEG)/libavutil/libavutil.a
 $(VIDEO_LIBS) &:
 	@mkdir -p "$(VIDEO_FFMPEG)"
-	curl -fLsS --retry 3 --retry-all-errors https://ffmpeg.org/releases/ffmpeg-8.0.1.tar.xz -o "$(VIDEO_FFMPEG)/source.tar.xz"
+	sh scripts/download.sh https://ffmpeg.org/releases/ffmpeg-8.0.1.tar.xz "$(VIDEO_FFMPEG)/source.tar.xz"
 	cd "$(VIDEO_FFMPEG)" && echo '05ee0b03119b45c0bdb4df654b96802e909e0a752f72e4fe3794f487229e5a41  source.tar.xz' | sha256sum -c -
 	cd "$(VIDEO_FFMPEG)" && tar --no-same-owner --strip-components=1 -xf source.tar.xz
 	cd "$(VIDEO_FFMPEG)" && ./configure --disable-everything --disable-programs --disable-doc --disable-network \
@@ -3982,7 +4002,7 @@ $(OPENH264_DOWNLOAD_SO):
 	if [ -s "$@.bz2" ] && bunzip2 -c "$@.bz2" > "$$tmp/decoder"; then \
 	    echo "OpenH264: using $@.bz2"; \
 	else \
-	    curl -L --fail --retry 3 "$(OPENH264_URL)" -o "$$tmp/decoder.bz2"; \
+	    sh scripts/download.sh "$(OPENH264_URL)" "$$tmp/decoder.bz2"; \
 	    bunzip2 -c "$$tmp/decoder.bz2" > "$$tmp/decoder"; \
 	fi; \
 	mv "$$tmp/decoder" "$@"; \
@@ -4001,8 +4021,7 @@ fetch-framework: $(FRAMEWORK_RES)
 $(FRAMEWORK_RES):
 	mkdir -p "$(dir $(FRAMEWORK_ZIP))"
 	@if [ ! -s "$(FRAMEWORK_ZIP)" ]; then \
-	  curl -L --fail --retry 3 https://dl.google.com/android/repository/platform-31_r01.zip -o "$(FRAMEWORK_ZIP).part" \
-	  && mv "$(FRAMEWORK_ZIP).part" "$(FRAMEWORK_ZIP)"; fi
+	  sh scripts/download.sh https://dl.google.com/android/repository/platform-31_r01.zip "$(FRAMEWORK_ZIP)"; fi
 	sh scripts/install-framework.sh "$(FRAMEWORK_ZIP)"
 
 # Aggregate: download all sample APKs used for development / regression.

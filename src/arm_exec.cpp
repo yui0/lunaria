@@ -1861,6 +1861,8 @@ static const std::pair<const char *, uint32_t> kSymbolSvcMap[] = {
   {"ALooper_removeFd",            SVC_ALOOPER_REMOVEFD},
   // AAudio streams run data callbacks on their own guest threads.
   {"AAudio_createStreamBuilder", SVC_AAUDIO_CREATE_BUILDER},
+  {"AAudio_convertResultToText", SVC_AAUDIO_RESULT_TEXT},
+  {"AAudio_convertStreamStateToText", SVC_AAUDIO_STATE_TEXT},
   {"AAudioStreamBuilder_openStream", SVC_AAUDIO_OPEN_STREAM},
   {"AAudioStreamBuilder_delete", SVC_AAUDIO_DELETE_BUILDER},
   {"AAudioStreamBuilder_setDirection", SVC_AAUDIO_SET_DIRECTION},
@@ -2064,6 +2066,7 @@ static const std::pair<const char *, uint32_t> kSymbolSvcMap[] = {
   {"timerfd_settime",         SVC_TIMERFD_SETTIME},
   {"timerfd_gettime",         SVC_TIMERFD_GETTIME},
   {"eventfd",                 SVC_EVENTFD},
+  {"memfd_create",            SVC_MEMFD_CREATE},
   {"eventfd_read",            SVC_EVENTFD_READ},
   {"eventfd_write",           SVC_EVENTFD_WRITE},
   {"epoll_create",            SVC_NET_EPOLL_CREATE},
@@ -2207,6 +2210,8 @@ static const std::pair<const char *, uint32_t> kSymbolSvcMap[] = {
   {"ASensorManager_destroyEventQueue",SVC_ASENSOR_MGR_DESTROYQ},
   {"ASensorManager_getDefaultSensor", SVC_ASENSOR_MGR_DEFAULT},
   {"ASensorManager_getInstance",      SVC_ASENSOR_MGR_INSTANCE},
+  {"ASensorManager_getInstanceForPackage", SVC_ASENSOR_MGR_INSTANCE},
+  {"ASensorEventQueue_registerSensor", SVC_ASENSOR_Q_REGISTER},
   {"ASensorManager_getSensorList",    SVC_ASENSOR_MGR_LIST},
 
   {"_Z28ANativeActivity_feedWatchdogd",  SVC_RET0},
@@ -2712,7 +2717,7 @@ static const A64SoftFpAbi kA64SoftFpAbi[] = {
    * softfp writeback runs last and would overwrite the quad. */
   { SVC_WCSTOD,  0, 8, 8 }, { SVC_WCSTOF,  0, 4, 4 },
   { SVC_DIFFTIME, 0, 8, 8 }, { SVC_STRTOF,  0, 4, 4 },
-  { SVC_NANF,     0, 4, 4 },
+  { SVC_NANF,     0, 4, 4 }, { SVC_ASENSOR_GETRES, 0, 4, 4 },
   { SVC_NAN,      0, 8, 8 }, { SVC_EXPM1, 1, 8, 8 },
   { SVC_RINT,     1, 8, 8 }, { SVC_LOGB,    1, 8, 8 },
   { SVC_FREXP,    1, 8, 8 }, { SVC_MODF,    1, 8, 8 },
@@ -2930,17 +2935,18 @@ static uint32_t g_fast32_getspecific_va, g_fast32_self_va, g_fast32_memset_va,
  * Keep ours in the last cache line of the already-executable fast-stub window;
  * arm_malloc() is data/heap memory and MemoryReadCode must reject it. */
 static constexpr uint32_t A64_SIG_RESTORER = FAST_SYNC64_PAGE + 0x1ff0u;
-/* pthread_setspecific values live in the calling thread's own guest TLS page,
- * in the top kilobyte of it, so pthread_getspecific is a load off TPIDR_EL0 and
- * never leaves the JIT (it is the hottest call a UE title makes).  TPIDR_EL0 is
- * the register the architecture already keeps per thread, so the stub is correct
- * with any number of engines. */
-static constexpr uint32_t TLS64_KEYS_OFF   = 0xC00u;  /* .. 0x1000 in the page */
-static constexpr uint32_t TLS64_MAX_KEYS   = 128u;    /* 128 x 8 B = 0x400 */
+/* AArch64 bionic: TP[-1] points to bionic_tls, which starts with
+ * pthread_key_data_t { uintptr_t seq; void *data; } entries. Keep the
+ * TCB page aligned so existing static ELF TLS alignments still hold. */
+enum { TLS64_BLOCK_SIZE = 8192, TLS64_TP_OFFSET = 4096, TLS64_MAX_KEYS = 128 };
+static uint64_t tls64_key_value(uint64_t tp, uint32_t key)
+{
+  return tp - TLS64_TP_OFFSET + key * 16u + 8u;
+}
 /* "which guest thread am I", as the mutex word spells it: (tid + 1) & 0xff.
  * In the thread's own TLS page for the same reason as the pthread keys: one
  * process-wide word only has an answer while a single host thread runs all guest
- * code.  Sits just below the key array, in the same gap past what bionic itself
+ * code.  Sits in the gap past what bionic itself
  * uses. */
 static constexpr uint32_t TLS64_OWNER_OFF  = 0xBF8u;
 /* The calling thread's gettid() answer, kept beside the owner word in the
@@ -4958,7 +4964,7 @@ static uint64_t arm64_tls_for_tid(ArmExecCtx &ctx, uint32_t tid, bool fatal = tr
   uint32_t key = tid ? tid : 1u; /* main's TLS uses the reserved key 1 */
   auto it = ctx.tpidr_by_tid.find(key);
   if (it != ctx.tpidr_by_tid.end()) return it->second;
-  const size_t npages = (TLS_WINDOW_END - TLS_WINDOW_BASE) / 0x1000u;
+  const size_t npages = (TLS_WINDOW_END - TLS_WINDOW_BASE) / TLS64_BLOCK_SIZE;
   if (g_tls_page_used.size() != npages) g_tls_page_used.assign(npages, false);
   size_t page = npages;
   for (size_t i = 0; i < npages; ++i)
@@ -4988,9 +4994,11 @@ static uint64_t arm64_tls_for_tid(ArmExecCtx &ctx, uint32_t tid, bool fatal = tr
     for (bool u : g_tls_page_used) used += u;
     fprintf(stderr, "[tls] alloc tid=%u page=%zu used=%zu (tpidr map %zu)\n", key, page, used, ctx.tpidr_by_tid.size());
   }
-  uint32_t tls = TLS_WINDOW_BASE + (uint32_t)page * 0x1000u;
-  ctx.mem.map(tls, 0x1000u);
-  memset(ctx.mem.ptr(tls), 0, 0x1000u);
+  const uint32_t block = TLS_WINDOW_BASE + (uint32_t)page * TLS64_BLOCK_SIZE;
+  const uint32_t tls = block + TLS64_TP_OFFSET;
+  ctx.mem.map(block, TLS64_BLOCK_SIZE);
+  memset(ctx.mem.ptr(block), 0, TLS64_BLOCK_SIZE);
+  ctx.mem.write64(tls - 8u, a64_guest_va(block));
   memcpy(ctx.mem.ptr(tls + TLS64_ELF_START), ctx.a64_static_tls,
          ctx.a64_static_tls_end - TLS64_ELF_START);
   /* Same cookie as `__stack_chk_guard` — see stack_chk_guard_value(). */
@@ -5442,7 +5450,7 @@ static void arm64_tls_release(ArmExecCtx &ctx, uint32_t tid) {
   ctx.tpidr_by_tid.erase(it);
   if (tls < TLS_WINDOW_BASE || tls >= TLS_WINDOW_END) return;
   a64_dynamic_tls_release(ctx, tls);
-  size_t page = (tls - TLS_WINDOW_BASE) / 0x1000u;
+  size_t page = (tls - TLS_WINDOW_BASE) / TLS64_BLOCK_SIZE;
   if (page < g_tls_page_used.size()) g_tls_page_used[page] = false;
   if (LUNARIA_ENV("LUNARIA_TRACE_THREADS")) fprintf(stderr, "[tls] release tid=%u page=%zu\n", key, page);
 }
@@ -7763,6 +7771,8 @@ struct ArmThread {
    * success or making middleware retry an unimplemented syscall forever. */
   int                          sched_policy = GUEST_SCHED_OTHER;
   int                          sched_priority = 0;
+  uint64_t                     timer_slack_ns = 50000; /* PR_SET_TIMERSLACK */
+  uint64_t                     host_wait_since_ns = 0; /* see HostCallArgs.since_ns */
   /* CFS state (see cfs_enqueue): the nice value setpriority gave the thread,
    * its CPU time scaled by 1024 / weight(nice), and -- while an engine runs
    * it -- when its slice began and where that engine keeps the slice's
@@ -11458,6 +11468,14 @@ static inline bool gl_tid_marked(uint32_t tid) {
  * and a frame built from a hundred job hand-offs paid that again and again.
  * The tunables are the kernel defaults (6 ms, 0.75 ms, 1 ms) scaled by
  * 1 + log2(engines), as the kernel scales them by its CPU count (capped at 8). */
+/* Engines that run ordinary guest threads. The pump's own engine only runs
+ * threads that own a GL context; an app that renders with Vulkan has none, so
+ * that engine's share is run by one more worker (arm_exec_vulkan_started). */
+static std::atomic<unsigned> g_vulkan_worker{0};
+static unsigned a64_worker_count(void) {
+  const unsigned n = a64_engine_count();
+  return n > 1 ? n - 1 + g_vulkan_worker.load(std::memory_order_relaxed) : 1;
+}
 static const uint32_t kCfsNiceWeight[40] = {
   88761, 71755, 56483, 46273, 36291, 29154, 23254, 18705, 14949, 11916,
   9548, 7620, 6100, 4904, 3906, 3121, 2501, 1991, 1586, 1277,
@@ -11536,7 +11554,7 @@ static void cfs_enqueue(ArmThread &w) {
       total += cfs_weight(c);
     } else if (c.id < 256 && g_in_ready[c.id]) total += cfs_weight(c);
   }
-  const unsigned workers = a64_engine_count() > 1 ? a64_engine_count() - 1 : 1;
+  const unsigned workers = a64_worker_count();
   if (running_n < workers) return;    /* an idle worker will take it */
   const uint64_t now = host_mono_ns();
   ArmThread *victim = nullptr;
@@ -16172,9 +16190,8 @@ static void ensure_mono_domain_slot(ArmExecCtx &ctx) {
  * sentinels 1..10, which the EGL and ASensor handles already use. */
 static constexpr uint32_t ARM_ALOOPER_BASE = 0xC0FE1000u;
 static constexpr uint32_t ARM_ASENSOR_MGR = 7u;
-static constexpr uint32_t ARM_ASENSOR_ACC = 8u; /* TYPE_ACCELEROMETER */
-static constexpr uint32_t ARM_ASENSOR_GYRO= 9u; /* TYPE_GYROSCOPE */
-static constexpr uint32_t ARM_ASENSOR_Q   = 10u;
+/* ASensor* of entry i of luna_sensors */
+static constexpr uint32_t ARM_ASENSOR_BASE = 0xC0FED000u;
 static constexpr uint32_t ARM_ACHOREOGRAPHER = 0xC0FEBEEFu;
 static constexpr uint32_t ARM_AINPUTQUEUE     = 0xC0FEBE10u; /* opaque AInputQueue* */
 static constexpr uint32_t ARM_AINPUTEVENT     = 0xC0FEBE11u; /* opaque AInputEvent* */
@@ -16189,6 +16206,134 @@ struct AAudioWait {
   uint32_t transferred=0;
 };
 static std::map<uint32_t,AAudioWait> g_aaudio_waits;
+
+/* The sensors of a device at rest: an IMU and the two sensors Android derives
+ * from it.  The event queue is a timer descriptor: it is readable while an
+ * enabled sensor has a sample due, so a Looper waits for it as it does for the
+ * socket of a real queue, and nothing runs in between. */
+enum { LUNA_SENSOR_COUNT = 4, LUNA_SENSOR_MIN_DELAY_US = 20000, LUNA_SENSOR_EVENT_SIZE = 104 };
+struct luna_sensor {
+  int32_t type;      /* ASENSOR_TYPE_* */
+  float resolution;
+};
+static const struct luna_sensor luna_sensors[LUNA_SENSOR_COUNT] = {
+  { 1, 0.0023956299f }, { 4, 0.0010681152f }, { 9, 0.0023956299f }, { 10, 0.0023956299f },
+};
+struct luna_sensor_queue {
+  struct luna_sensor_queue *next;
+  uint32_t handle;
+  int fd;
+  uint64_t period_ns[LUNA_SENSOR_COUNT]; /* 0: not enabled */
+  uint64_t due_ns[LUNA_SENSOR_COUNT];    /* CLOCK_BOOTTIME, as the event timestamps */
+};
+static struct luna_sensor_queue *g_sensor_queues;
+static struct luna_sensor_queue *sensor_queue_find(uint32_t handle)
+{
+  struct luna_sensor_queue *q = g_sensor_queues;
+  while (q && q->handle != handle) q = q->next;
+  return q;
+}
+static int sensor_index(uint64_t sensor)
+{
+  return sensor - ARM_ASENSOR_BASE < LUNA_SENSOR_COUNT ? (int)(sensor - ARM_ASENSOR_BASE) : -1;
+}
+/* The enabled sensor whose next sample comes first, or -1. */
+static int sensor_queue_first(const struct luna_sensor_queue *q)
+{
+  int first = -1;
+  for (int i = 0; i < LUNA_SENSOR_COUNT; ++i)
+    if (q->period_ns[i] && (first < 0 || q->due_ns[i] < q->due_ns[first])) first = i;
+  return first;
+}
+static void sensor_queue_arm(const struct luna_sensor_queue *q)
+{
+  const int i = sensor_queue_first(q);
+  luna_os_timer_spec spec = { 0, 0, 0, 0 };
+  if (i >= 0) {
+    spec.value_sec = (int64_t)(q->due_ns[i] / 1000000000u);
+    spec.value_nsec = (int64_t)(q->due_ns[i] % 1000000000u);
+  }
+  luna_os_timer_set(q->fd, 1 /* TFD_TIMER_ABSTIME */, &spec, NULL);
+}
+static void sensor_queue_enable(struct luna_sensor_queue *q, int i, int64_t period_us)
+{
+  if (period_us < LUNA_SENSOR_MIN_DELAY_US) period_us = LUNA_SENSOR_MIN_DELAY_US;
+  q->period_ns[i] = (uint64_t)period_us * 1000u;
+  q->due_ns[i] = luna_os_boottime_ns() + q->period_ns[i];
+  sensor_queue_arm(q);
+}
+static int sensor_queue_read(struct luna_sensor_queue *q, uint8_t *out, uint64_t count)
+{
+  const uint64_t now = luna_os_boottime_ns();
+  int n = 0;
+  while ((uint64_t)n < count) {
+    const int i = sensor_queue_first(q);
+    if (i < 0 || q->due_ns[i] > now) break;
+    /* A reader this late has lost the samples a hardware FIFO cannot hold. */
+    if (now - q->due_ns[i] > 1000000000u) q->due_ns[i] = now;
+    const int32_t head[4] = { LUNA_SENSOR_EVENT_SIZE, i + 1, luna_sensors[i].type, 0 };
+    float data[3] = { 0, 0, 0 };
+    /* The reaction to gravity points up; the axes are those of the panel in its
+     * natural orientation, whatever way the display is turned. */
+    if (i == 0 || i == 2) {
+      const int rotation = lunaria_screen()->rotation;
+      data[rotation & 1 ? 0 : 1] = rotation & 2 ? -9.80665f : 9.80665f;
+    }
+    memset(out, 0, LUNA_SENSOR_EVENT_SIZE);
+    memcpy(out, head, sizeof head);
+    memcpy(out + 16, &q->due_ns[i], 8);
+    memcpy(out + 24, data, sizeof data);
+    out += LUNA_SENSOR_EVENT_SIZE;
+    q->due_ns[i] += q->period_ns[i];
+    ++n;
+  }
+  sensor_queue_arm(q);
+  return n;
+}
+
+static const char *aaudio_result_text(int32_t code)
+{
+  switch (code) {
+  case 0: return "AAUDIO_OK";
+  case -899: return "AAUDIO_ERROR_DISCONNECTED";
+  case -898: return "AAUDIO_ERROR_ILLEGAL_ARGUMENT";
+  case -896: return "AAUDIO_ERROR_INTERNAL";
+  case -895: return "AAUDIO_ERROR_INVALID_STATE";
+  case -892: return "AAUDIO_ERROR_INVALID_HANDLE";
+  case -890: return "AAUDIO_ERROR_UNIMPLEMENTED";
+  case -889: return "AAUDIO_ERROR_UNAVAILABLE";
+  case -888: return "AAUDIO_ERROR_NO_FREE_HANDLES";
+  case -887: return "AAUDIO_ERROR_NO_MEMORY";
+  case -886: return "AAUDIO_ERROR_NULL";
+  case -885: return "AAUDIO_ERROR_TIMEOUT";
+  case -884: return "AAUDIO_ERROR_WOULD_BLOCK";
+  case -883: return "AAUDIO_ERROR_INVALID_FORMAT";
+  case -882: return "AAUDIO_ERROR_OUT_OF_RANGE";
+  case -881: return "AAUDIO_ERROR_NO_SERVICE";
+  case -880: return "AAUDIO_ERROR_INVALID_RATE";
+  }
+  return "Unrecognized AAudio error.";
+}
+static const char *aaudio_state_text(int32_t state)
+{
+  static const char *const names[] = {
+    "UNINITIALIZED", "UNKNOWN", "OPEN", "STARTING", "STARTED", "PAUSING", "PAUSED",
+    "FLUSHING", "FLUSHED", "STOPPING", "STOPPED", "CLOSING", "CLOSED", "DISCONNECTED",
+  };
+  static char text[14][48];
+  if (state < 0 || state >= 14) return "Unrecognized AAudio state.";
+  if (!text[state][0]) snprintf(text[state], sizeof text[state], "AAUDIO_STREAM_STATE_%s", names[state]);
+  return text[state];
+}
+/* A string a C API returns for good: one guest copy per text. */
+static uint32_t guest_static_text(ArmExecCtx &ctx, const char *text)
+{
+  static std::map<std::string, uint32_t> copies;
+  uint32_t &va = copies[text];
+  const size_t size = strlen(text) + 1u;
+  if (!va && (va = arm_malloc(ctx, (uint32_t)size))) memcpy(ctx.mem.ptr(va), text, size);
+  return va;
+}
 
 // Typed arguments for guest calls.
 struct GuestArg {
@@ -16477,15 +16622,13 @@ static void guest_tls_destructors_run(ArmExecCtx &ctx, uint32_t tid)
       if (destructor == g_tls_dtor.end()) continue;
       const GuestVA fn = destructor->second;
       GuestVA value = 0;
-      if (ctx.is_arm64 && g_fast64_getspecific_va && key < TLS64_MAX_KEYS) {
+      if (ctx.is_arm64 && key < TLS64_MAX_KEYS) {
         /* The slot in the TLS page is the value: the in-guest
          * setspecific writes only there. */
-        const uint64_t slot = arm64_tls_for_tid(ctx, self) +
-                              TLS64_KEYS_OFF + key * 8u;
+        const uint64_t slot = tls64_key_value(arm64_tls_for_tid(ctx, self), key);
         value = (GuestVA)ctx.mem.read64(slot);
         if (!value) continue;
         ctx.mem.write64(slot, 0);          /* cleared before the call */
-        g_tls.erase({self, key});
       } else {
         auto it = g_tls.find({self, key});
         if (it == g_tls.end() || !it->second) continue;
@@ -27862,6 +28005,26 @@ static bool guest_fcntl_descriptor(int fd, int command, int argument, int *resul
   }
 }
 
+/* memfd_create(2). Without MFD_ALLOW_SEALING the seals start out sealed.
+ * There are no huge pages to offer, which the kernel reports as EINVAL. */
+static int guest_memfd_create(const char *name, unsigned flags)
+{
+  enum { G_MFD_CLOEXEC = 1, G_MFD_ALLOW_SEALING = 2, G_F_SEAL_SEAL = 1 };
+  if (!name) {
+    errno = EFAULT;
+    return -1;
+  }
+  if ((flags & ~(unsigned)(G_MFD_CLOEXEC | G_MFD_ALLOW_SEALING)) || strlen(name) > 249) {
+    errno = EINVAL;
+    return -1;
+  }
+  const int fd = luna_os_shm_create(name, 0);
+  if (fd < 0) return -1;
+  if (!(flags & G_MFD_ALLOW_SEALING)) luna_fd_control(fd, G_F_ADD_SEALS, G_F_SEAL_SEAL);
+  if (!(flags & G_MFD_CLOEXEC)) luna_fd_cloexec(fd, 0);
+  return fd;
+}
+
 /* What the guest command does with its third argument. */
 enum fcntl_arg_kind { FCNTL_ARG_NONE, FCNTL_ARG_INT, FCNTL_ARG_FLOCK };
 
@@ -35073,7 +35236,11 @@ static void thread_publish(const ArmThread &t)
   g_thread_by_tid[slot->id] = slot;
 }
 
-static void note_engine_needed(void);
+VM_VAR(492, java_program_needs_engine, {false}, std::atomic<bool>);
+static void note_engine_needed(void)
+{
+  java_program_needs_engine.store(true, std::memory_order_release);
+}
 static int guest_pthread_create(ArmExecCtx &ctx,GuestVA out,GuestVA attr,GuestVA function,
                                 GuestVA argument,uint32_t lr,bool detached,uint32_t *created)
 {
@@ -37879,6 +38046,9 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
       ret64(fd < 0 ? (uint64_t)guest_syscall_errno(errno) : (uint64_t)fd);
       break;
     }
+    case 279: /* AArch64 __NR_memfd_create */
+      raw_via_libc(SVC_MEMFD_CREATE);
+      break;
     case 270: /* AArch64 __NR_process_vm_readv */
       raw_via_libc(SVC_PROCESS_VM_READV);
       break;
@@ -44702,121 +44872,141 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
     break;
   }
 
-  // ---- ASensor (Unity Input.acceleration) ----
+  // ---- ASensor ----
   case SVC_ASENSOR_MGR_INSTANCE:
     ret32(ARM_ASENSOR_MGR);
     break;
   case SVC_ASENSOR_MGR_DEFAULT: {
-    // r1 = ASENSOR_TYPE_*
-    int typ = (int)r1;
-    if (typ == 1 /* ACCELEROMETER */ || typ == 9 /* GRAVITY */ ||
-        typ == 10 /* LINEAR_ACCELERATION */)
-      ret32(ARM_ASENSOR_ACC);
-    else if (typ == 4 /* GYROSCOPE */)
-      ret32(ARM_ASENSOR_GYRO);
-    else
-      ret32(0);
+    uint32_t found = 0;
+    for (int i = 0; i < LUNA_SENSOR_COUNT; ++i)
+      if (luna_sensors[i].type == (int32_t)r1) found = ARM_ASENSOR_BASE + (uint32_t)i;
+    ret32(found);
     break;
   }
-  case SVC_ASENSOR_MGR_LIST:
-    // ASensorManager_getSensorList(mgr, ASensorList*) — return count 0
-    ret32(0);
-    break;
-  case SVC_ASENSOR_MGR_CREATEQ:
-    ret32(ARM_ASENSOR_Q);
-    break;
-  case SVC_ASENSOR_MGR_DESTROYQ:
-    ret32(0);
-    break;
-  case SVC_ASENSOR_Q_ENABLE: {
-    static int once = 0;
-    if (once++ < 3)
-      fprintf(stderr, "[asensor] enableSensor queue=0x%" PRIx64 " sensor=0x%" PRIx64 "\n", r0, r1);
-    g_asensor_enabled = true;
-    ret32(0);
+  case SVC_ASENSOR_MGR_LIST: {
+    /* int ASensorManager_getSensorList(ASensorManager*, ASensorList*) */
+    static uint32_t list = 0;
+    const uint32_t word = ctx.is_arm64 ? 8u : 4u;
+    if (!list && (list = arm_malloc(ctx, LUNA_SENSOR_COUNT * word)))
+      for (uint32_t i = 0; i < LUNA_SENSOR_COUNT; ++i)
+        if (ctx.is_arm64) ctx.mem.write64(list + i * word, ARM_ASENSOR_BASE + i);
+        else ctx.mem.write32(list + i * word, ARM_ASENSOR_BASE + i);
+    if (list && argp(1)) {
+      if (ctx.is_arm64) ctx.mem.write64(argp(1), a64_guest_va(list));
+      else ctx.mem.write32(r1, list);
+    }
+    ret32(list ? LUNA_SENSOR_COUNT : 0);
     break;
   }
-  case SVC_ASENSOR_Q_DISABLE:
-    g_asensor_enabled = false;
-    ret32(0);
-    break;
-  case SVC_ASENSOR_Q_SETRATE:
-    ret32(0);
-    break;
-  case SVC_ASENSOR_Q_HASEVENTS:
-    ret32(g_asensor_enabled ? 1u : 0u);
-    break;
-  case SVC_ASENSOR_Q_GETEVENTS: {
-    // getEvents(queue, events, count) -> number written
-    if (!g_asensor_enabled || !r1 || r2 == 0) {
+  /* ASensorEventQueue *ASensorManager_createEventQueue(ASensorManager*, ALooper*,
+   * int ident, ALooper_callbackFunc callback, void *data) */
+  case SVC_ASENSOR_MGR_CREATEQ: {
+    struct luna_sensor_queue *q = (struct luna_sensor_queue *)calloc(1, sizeof *q);
+    if (!q) {
       ret32(0);
       break;
     }
-    // ASensorEvent @ events: version,sensor,type,reserved0,timestamp, data[16], …
-    GuestVA ev = argp(1);
-    ctx.mem.write32(ev + 0, 104u);           /* version = sizeof */
-    ctx.mem.write32(ev + 4, ARM_ASENSOR_ACC); /* sensor handle */
-    ctx.mem.write32(ev + 8, 1u);             /* TYPE_ACCELEROMETER */
-    ctx.mem.write32(ev + 12, 0u);
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    uint64_t nsec = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
-    ctx.mem.write32(ev + 16, (uint32_t)nsec);
-    ctx.mem.write32(ev + 20, (uint32_t)(nsec >> 32));
-    // Portrait phone upright: gravity along +Y (m/s²).  Unity converts to g.
-    auto wf = [&](uint32_t off, float v) {
-      uint32_t bits;
-      memcpy(&bits, &v, 4);
-      ctx.mem.write32(ev + off, bits);
-    };
-    wf(24, 0.0f);
-    wf(28, 9.81f);
-    wf(32, 0.0f);
-    for (int i = 3; i < 16; ++i) wf(24 + (uint32_t)i * 4u, 0.0f);
-    ctx.mem.write32(ev + 88, 0u); /* flags */
-    static int ge = 0;
-    if (ge++ < 3)
-      fprintf(stderr, "[asensor] getEvents -> 1 (accel y=9.81)\n");
-    ret32(1);
+    q->handle = arm_calloc(ctx, 16);
+    q->fd = luna_os_timer_open(7 /* CLOCK_BOOTTIME */, 0x80800 /* TFD_CLOEXEC | TFD_NONBLOCK */);
+    if (!q->handle || q->fd < 0) {
+      if (q->handle) arm_free(ctx, q->handle);
+      if (q->fd >= 0) luna_fd_close(q->fd);
+      free(q);
+      ret32(0);
+      break;
+    }
+    q->next = g_sensor_queues;
+    g_sensor_queues = q;
+    ALooperFd e;
+    e.fd = q->fd;
+    e.callback = argp_n(3);
+    e.data = argp_n(4);
+    e.ident = e.callback ? -2 /* ALOOPER_POLL_CALLBACK */ : (int)(int32_t)arg32(2);
+    e.looper = (uint32_t)r1;
+    g_alooper_fds.push_back(e);
+    fd_deadline_republish();
+    retptr(q->handle);
     break;
   }
-  case SVC_ASENSOR_GETTYPE:
-    if (r0 == ARM_ASENSOR_GYRO) ret32(4u);
-    else if (r0 == ARM_ASENSOR_ACC) ret32(1u);
-    else ret32(0);
+  case SVC_ASENSOR_MGR_DESTROYQ: {
+    struct luna_sensor_queue **link = &g_sensor_queues;
+    while (*link && (*link)->handle != a64_canon_va(argp(1))) link = &(*link)->next;
+    struct luna_sensor_queue *q = *link;
+    if (!q) {
+      ret32((uint32_t)-EINVAL);
+      break;
+    }
+    *link = q->next;
+    for (size_t i = g_alooper_fds.size(); i-- > 0;)
+      if (g_alooper_fds[i].fd == q->fd) g_alooper_fds.erase(g_alooper_fds.begin() + (ptrdiff_t)i);
+    fd_deadline_republish();
+    luna_fd_close(q->fd);
+    arm_free(ctx, q->handle);
+    free(q);
+    ret32(0);
     break;
+  }
+  case SVC_ASENSOR_Q_ENABLE:   /* (queue, sensor) at SENSOR_DELAY_NORMAL */
+  case SVC_ASENSOR_Q_REGISTER: /* (queue, sensor, samplingPeriodUs, maxBatchReportLatencyUs) */
+  case SVC_ASENSOR_Q_DISABLE:
+  case SVC_ASENSOR_Q_SETRATE: {
+    struct luna_sensor_queue *q = sensor_queue_find((uint32_t)a64_canon_va(argp(0)));
+    const int i = sensor_index(argp(1));
+    if (!q || i < 0 || (svc_no != SVC_ASENSOR_Q_ENABLE && svc_no != SVC_ASENSOR_Q_DISABLE && (int32_t)r2 < 0) ||
+        (svc_no == SVC_ASENSOR_Q_REGISTER && (int64_t)argp(3) < 0)) {
+      ret32((uint32_t)-EINVAL);
+      break;
+    }
+    if (svc_no == SVC_ASENSOR_Q_DISABLE) {
+      q->period_ns[i] = 0;
+      sensor_queue_arm(q);
+    } else if (svc_no != SVC_ASENSOR_Q_SETRATE || q->period_ns[i])
+      sensor_queue_enable(q, i, svc_no == SVC_ASENSOR_Q_ENABLE ? 200000 : (int64_t)(int32_t)r2);
+    ret32(0);
+    break;
+  }
+  case SVC_ASENSOR_Q_HASEVENTS: {
+    const struct luna_sensor_queue *q = sensor_queue_find((uint32_t)a64_canon_va(argp(0)));
+    const int i = q ? sensor_queue_first(q) : -1;
+    ret32(!q ? (uint32_t)-EINVAL : i >= 0 && q->due_ns[i] <= luna_os_boottime_ns() ? 1u : 0u);
+    break;
+  }
+  case SVC_ASENSOR_Q_GETEVENTS: {
+    struct luna_sensor_queue *q = sensor_queue_find((uint32_t)a64_canon_va(argp(0)));
+    const uint64_t count = ctx.is_arm64 ? g_svc_args64[2] : r2;
+    uint8_t *out = argp(1) && count <= INT32_MAX / LUNA_SENSOR_EVENT_SIZE
+                   ? (uint8_t *)ctx.mem.try_ptr(argp(1), (size_t)count * LUNA_SENSOR_EVENT_SIZE) : NULL;
+    ret64(q && out ? (uint64_t)(int64_t)sensor_queue_read(q, out, count) : (uint64_t)-EINVAL);
+    break;
+  }
+  case SVC_ASENSOR_GETTYPE: {
+    const int i = sensor_index(argp(0));
+    ret32(i < 0 ? (uint32_t)-1 /* ASENSOR_TYPE_INVALID */ : (uint32_t)luna_sensors[i].type);
+    break;
+  }
   case SVC_ASENSOR_GETNAME:
   case SVC_ASENSOR_GETVENDOR: {
-    /* A sensor names the part and the company that made it, not the device and
-     * certainly not the emulator. Both come from the active device profile,
-     * which carries the IMU its board actually has. */
-    static uint32_t acc_va = 0, gyr_va = 0, vend_va = 0;
+    /* The IMU names the part and its maker, from the device profile; the other
+     * two are computed by Android's own sensor service. */
     const struct lunaria_device *dev = lunaria_device();
-    auto put = [&](uint32_t &slot, const char *text) {
-      if (slot) return;
-      const size_t n = strlen(text) + 1u;
-      slot = arm_malloc(ctx, (uint32_t)n);
-      if (slot) memcpy(ctx.mem.ptr(slot), text, n);
+    const int i = sensor_index(argp(0));
+    const char *const names[LUNA_SENSOR_COUNT] = {
+      dev->accel_name, dev->gyro_name, "Gravity Sensor", "Linear Acceleration Sensor"
     };
-    put(acc_va,  dev->accel_name);
-    put(gyr_va,  dev->gyro_name);
-    put(vend_va, dev->sensor_vendor);
-    if (svc_no == SVC_ASENSOR_GETVENDOR) {
-      ret32(vend_va);
-      break;
-    }
-    ret32(r0 == ARM_ASENSOR_GYRO ? gyr_va : acc_va);
+    if (i < 0) ret32(0);
+    else retptr(guest_static_text(ctx, svc_no == SVC_ASENSOR_GETNAME ? names[i] : i < 2 ? dev->sensor_vendor : "AOSP"));
     break;
   }
   case SVC_ASENSOR_GETRES: {
-    float r = 0.01f;
+    const int i = sensor_index(argp(0));
+    const float resolution = i < 0 ? 0 : luna_sensors[i].resolution;
     uint32_t bits;
-    memcpy(&bits, &r, 4);
+    memcpy(&bits, &resolution, 4);
     ret32(bits);
     break;
   }
   case SVC_ASENSOR_GETMINDELAY:
-    ret32(20000u); /* 50 Hz, usec */
+    ret32(LUNA_SENSOR_MIN_DELAY_US);
     break;
   /* int ALooper_addFd(ALooper*, int fd, int ident, int events,
    * ALooper_callbackFunc callback, void* data). With a callback, Android
@@ -44897,6 +45087,12 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
   }
 
   // ---- AAudio: independent builders, negotiated streams and owned PCM ----
+  case SVC_AAUDIO_RESULT_TEXT:
+    retptr(guest_static_text(ctx, aaudio_result_text((int32_t)r0)));
+    break;
+  case SVC_AAUDIO_STATE_TEXT:
+    retptr(guest_static_text(ctx, aaudio_state_text((int32_t)r0)));
+    break;
   case SVC_AAUDIO_CREATE_BUILDER: {
     if(!argp_n(0)) {
       ret32((uint32_t)luna_aaudio::null_pointer);
@@ -45037,7 +45233,6 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
     }
     s.state=luna_aaudio::started;
     s.drain_on_stop=false;
-    s.next_due_ns=host_mono_ns();
     if(s.data_cb && !s.worker_tid) {
       uint64_t bytes=(uint64_t)(uint32_t)s.callback_frames*(uint32_t)s.channels*s.sample_bytes()+32;
       if(bytes>UINT32_MAX || (!s.callback_args && !(s.callback_args=arm_calloc(ctx,bytes)))) {
@@ -45089,10 +45284,12 @@ aaudio_callback_retry:
       s.enqueue(ctx.mem.ptr(s.callback_args+32u),(uint32_t)s.callback_frames);
       s.callback_pending=false;
     }
-    uint64_t now=host_mono_ns();
-    if(now<s.next_due_ns || s.available()<(uint32_t)s.callback_frames) {
-      uint64_t delay=now<s.next_due_ns ? s.next_due_ns-now : 1000000;
-      if(guest_svc_retry_after_ns(delay))goto aaudio_callback_retry;
+    /* The sink is the clock: a callback is due whenever the buffer has room
+     * for its frames, so a late one is made up for from what is queued. */
+    if(s.available()<(uint32_t)s.callback_frames) {
+      const uint64_t need=(uint32_t)s.callback_frames-s.available();
+      const uint64_t delay=need*1000000000u/(uint32_t)s.sample_rate;
+      if(guest_svc_retry_after_ns(delay<1000000u ? 1000000u : delay))goto aaudio_callback_retry;
       break;
     }
     const uint32_t base=s.callback_args,word=ctx.is_arm64 ? 8u : 4u;
@@ -45105,7 +45302,6 @@ aaudio_callback_retry:
     }
     memset(ctx.mem.ptr(base+32u),0,(size_t)(uint32_t)s.callback_frames*(uint32_t)s.channels*s.sample_bytes());
     s.callback_pending=true;
-    s.next_due_ns=now+(uint64_t)(uint32_t)s.callback_frames*1000000000u/(uint32_t)s.sample_rate;
     ret_pair(s.data_cb,ctx.is_arm64 ? a64_guest_va(base) : base);
     break;
   }
@@ -52225,6 +52421,8 @@ aaudio_write_retry:
     constexpr long kPrSetName      = 15;
     constexpr long kPrGetName      = 16;
     constexpr long kPrGetSeccomp   = 21;
+    constexpr long kPrSetTimerslack = 29;
+    constexpr long kPrGetTimerslack = 30;
     constexpr long kPrSetNoNewPrivs = 38;
     constexpr long kPrGetNoNewPrivs = 39;
     constexpr long kPrSetVma       = 0x53564d41;
@@ -52243,6 +52441,19 @@ aaudio_write_retry:
       const int result = guest_prctl_name(ctx, (int)op, argp(1));
       if (result < 0) arm_set_errno(ctx, -result);
       ret32(result < 0 ? ~0u : 0u);
+    } else if (op == kPrSetTimerslack || op == kPrGetTimerslack) {
+      /* How late this thread's sleeps may end. Ours end on time whatever the
+       * value is; zero restores the default. */
+      static uint64_t main_slack_ns = 50000; /* the main thread has no entry */
+      ArmThread *t = arm_thread_by_tid(g_current_tid);
+      uint64_t *slack = t ? &t->timer_slack_ns : &main_slack_ns;
+      const uint64_t value = argp(1);
+      if (op == kPrSetTimerslack) {
+        *slack = value ? value : 50000;
+        ret32(0);
+      } else {
+        ret32((uint32_t)*slack);
+      }
     } else if (op == kPrGetSeccomp) {
       ret32(2); /* SECCOMP_MODE_FILTER — consistent with /proc/self/status */
     } else if (op == kPrSetNoNewPrivs) {
@@ -58526,10 +58737,13 @@ fputws_done:
       for (uint32_t t = 0; t < THREAD_TID_MAX; ++t)
         if (const uint32_t page = g_tls32_by_tid[t].load(std::memory_order_acquire))
           ctx.mem.write32(page + TLS32_KEYS_OFF + key * 4u, 0);
-    if (ctx.is_arm64 && g_fast64_getspecific_va) {
+    if (ctx.is_arm64) {
       std::lock_guard<std::recursive_mutex> tls_lk(g_a64_tls_mx);
-      for (const auto &kv : ctx.tpidr_by_tid)
-        ctx.mem.write64(kv.second + TLS64_KEYS_OFF + key * 8u, 0);
+      for (const auto &kv : ctx.tpidr_by_tid) {
+        const uint64_t slot = tls64_key_value(kv.second, key);
+        ctx.mem.write64(slot - 8u, 0);
+        ctx.mem.write64(slot, 0);
+      }
     }
     ret32(0);
     break;
@@ -58546,17 +58760,16 @@ fputws_done:
     if (LUNARIA_ENV("LUNARIA_TRACE_TLS"))
       fprintf(stderr, "[tls] set key=%" PRIu64 " val=0x%llx tid=%u (cur=%u) lr=0x%08x\n",
               r0, (unsigned long long)val, tid, g_current_tid, lr);
-    g_tls[ {tid, key}] = val;
-    // Also keep tid=0 alias for anything stored before this normalisation.
-    if (tid == 1u) g_tls[ {0u, key}] = val;
-    if (!ctx.is_arm64 && g_fast32_getspecific_va)
-      if (const uint32_t page = arm32_tls_for_tid(ctx, g_current_tid))
-        ctx.mem.write32(page + TLS32_KEYS_OFF + key * 4u, (uint32_t)val);
-    /* Mirror into the guest-visible table the in-guest getspecific stub
-     * reads, so the hot lookup never has to leave the JIT. */
-    if (ctx.is_arm64 && g_fast64_getspecific_va)
-      ctx.mem.write64(arm64_tls_for_tid(ctx, tid) + TLS64_KEYS_OFF + key * 8u,
-                      (uint64_t)val);
+    if (ctx.is_arm64) {
+      const uint64_t slot = tls64_key_value(arm64_tls_for_tid(ctx, tid), key);
+      ctx.mem.write64(slot - 8u, 1);
+      ctx.mem.write64(slot, val);
+    } else {
+      g_tls[{tid, key}] = val;
+      if (g_fast32_getspecific_va)
+        if (const uint32_t page = arm32_tls_for_tid(ctx, g_current_tid))
+          ctx.mem.write32(page + TLS32_KEYS_OFF + key * 4u, (uint32_t)val);
+    }
     ret32(0);
     break;
   }
@@ -58567,20 +58780,16 @@ fputws_done:
       break;
     }
     uint32_t tid = g_current_tid ? g_current_tid : 1u;
-    if (ctx.is_arm64 && g_fast64_getspecific_va) {
-      ret64(ctx.mem.read64(arm64_tls_for_tid(ctx, tid) +
-                           TLS64_KEYS_OFF + key * 8u));
+    if (ctx.is_arm64) {
+      ret64(ctx.mem.read64(tls64_key_value(arm64_tls_for_tid(ctx, tid), key)));
       break;
     }
     auto it = g_tls.find({tid, key});
-    if (it == g_tls.end() && tid == 1u)
-      it = g_tls.find({0u, key});
     GuestVA val = it != g_tls.end() ? it->second : 0u;
     if (!val && LUNARIA_ENV("LUNARIA_TRACE_TLS"))
       fprintf(stderr, "[tls] get MISS key=%" PRIu64 " tid=%u (cur=%u) lr=0x%08x\n",
               r0, tid, g_current_tid, lr);
-    if (ctx.is_arm64) ret64(val);
-    else ret32((uint32_t)val);
+    ret32((uint32_t)val);
     break;
   }
 
@@ -67116,10 +67325,7 @@ mbsrtowcs_done:
       out = (GuestVA)r0;
     if (out && ctx.mem.ptr(out) && ctx.mem.ptr(out + nbytes - 1))
       std::memset(ctx.mem.ptr(out), 0, nbytes);
-    if (ctx.is_arm64)
-      retarg0(); /* unused; value is the memory at x8 */
-    else
-      ret32(r0);
+    ret32(ctx.is_arm64 ? 0u : r0); /* A64: the value is the memory at x8 */
     break;
   }
   case SVC_INOTIFY_INIT:
@@ -67179,6 +67385,12 @@ mbsrtowcs_done:
                                     argp_n(0), argp_n(1), argp_n(2), argp_n(3));
     if (result < 0) arm_set_errno(ctx, errno);
     ret64((uint64_t)(int64_t)result);
+    break;
+  }
+  case SVC_MEMFD_CREATE: {
+    const int fd = guest_memfd_create(argp(0) ? ctx.mem.cstr(argp(0)) : nullptr, (unsigned)r1);
+    if (fd < 0) arm_set_errno(ctx, errno);
+    ret32((uint32_t)fd);
     break;
   }
   /* eventfd(initval, flags) — host-backed through the OS descriptor layer. */
@@ -77396,9 +77608,30 @@ public:
       else
         memset(a.v, 0, sizeof a.v);
       a.sp = jit64->GetSP();
-      a.ret = 0;
+      a.ret = a.park_ns = a.since_ns = 0;
+      a.can_park = false;
+      if (!(host_call->flags & HOSTCALL_PARKS)) {
+        host_call->fn(&a, host_call->data);
+        jit64->SetRegister(0, a.ret);
+        return;
+      }
+      /* Blocking in the driver would take the engine away from every other
+       * guest thread. A callback has no thread of its own to park. */
+      ArmThread *t = ctx_innermost_is_cb() ? nullptr : arm_thread_by_tid(g_current_tid);
+      a.can_park = t != nullptr;
+      if (t) a.since_ns = t->host_wait_since_ns;
       host_call->fn(&a, host_call->data);
-      jit64->SetRegister(0, a.ret);
+      if (t) t->host_wait_since_ns = a.park_ns ? a.since_ns : 0;
+      if (!a.park_ns) {
+        jit64->SetRegister(0, a.ret);
+        return;
+      }
+      (void)guest_svc_retry_after_ns(a.park_ns);
+      g_svc_retry = false;
+      g_yield_requested = false;
+      jit64->SetPC(jit64->GetPC() - 4u);
+      (void)take_main_signal();
+      jit64->HaltExecution();
       return;
     }
 
@@ -78977,8 +79210,8 @@ a64_hooks_done:
               (unsigned long long)main_tls,
               (unsigned long long)g_tpidr_el0_val,
               (unsigned long long)x0,
-              (unsigned long long)ctx->mem.read64(main_tls + TLS64_KEYS_OFF + x0 * 8u),
-              (unsigned long long)ctx->mem.read64(g_tpidr_el0_val + TLS64_KEYS_OFF + x0 * 8u));
+              (unsigned long long)ctx->mem.read64(tls64_key_value(main_tls, x0)),
+              (unsigned long long)ctx->mem.read64(tls64_key_value(g_tpidr_el0_val, x0)));
     }
     if (g_svc_context_restored) {
       /* rt_sigreturn replaced the whole file; do not put the pre-SVC
@@ -80988,7 +81221,7 @@ static void sched64_run_thread(ArmExecCtx &ctx, ArmThread &t, uint64_t slice, ui
      * runnable later shortens it (cfs_enqueue).  The queue length is read
      * without the lock: it only sizes the first estimate. */
     const uint64_t others = __atomic_load_n(&g_ready_queue.count, __ATOMIC_RELAXED) +
-                            a64_engine_count() - 1u;
+                            a64_worker_count();
     __atomic_store_n(&cb64.slice_deadline_ns,
                      sl_t2 + cfs_turn_ns(t, cfs_weight(t) + others * 1024u), __ATOMIC_RELAXED);
     __atomic_store_n(&t.slice_start_ns, sl_t2, __ATOMIC_RELAXED);
@@ -81724,19 +81957,24 @@ static void worker_main(Worker *w) {
   a64_release_thread_engine();
 }
 
+static void start_worker(unsigned index) {
+  auto w = std::make_unique<Worker>();
+  Worker *raw = w.get();
+  raw->index = index;
+  std::lock_guard<std::mutex> lk(g_mx);
+  g_workers.push_back(std::move(w));
+  raw->th = std::thread(worker_main, raw);
+}
+
 static void ensure_workers(void) {
   if (g_process_stopping.load(std::memory_order_relaxed) ||
       g_stop.load(std::memory_order_relaxed)) return;
   const unsigned n = a64_engine_count();
   if (n <= 1 || !g_workers.empty()) return;
-  /* Engine 0 is the pump thread's own; the workers are the rest. */
-  for (unsigned i = 1; i < n; ++i) {
-    auto w = std::make_unique<Worker>();
-    Worker *raw = w.get();
-    raw->index = i;
-    g_workers.push_back(std::move(w));
-    raw->th = std::thread(worker_main, raw);
-  }
+  /* Engine 0 is the pump thread's own; the workers are the rest.  The list
+   * is read without a lock, so it must not move when a worker is added. */
+  g_workers.reserve(n);
+  for (unsigned i = 1; i < n; ++i) start_worker(i);
   /* Do not expose a nominally idle worker until its thread-local engine is
    * real.  This wait happens during context initialization in the normal
    * path; keeping it here also makes later/lazy callers correct. */
@@ -81819,6 +82057,17 @@ extern "C" void arm_exec_shutdown_engines(void) {
   sleep_timer_shutdown();
   a64par::shutdown_workers();
   luna_timer_destroy(&g_posix_timers);
+}
+/* A Vulkan device exists. See a64_worker_count(). */
+extern "C" void arm_exec_vulkan_started(void) {
+  const unsigned n = a64_engine_count();
+  if (n <= 1 || a64par::g_workers.empty() ||
+      a64par::g_stop.load(std::memory_order_relaxed)) return;
+  for (auto &word : g_gl_tids)
+    if (word.load(std::memory_order_relaxed)) return;
+  if (g_vulkan_worker.exchange(1, std::memory_order_relaxed)) return;
+  a64par::start_worker(n);
+  fprintf(stderr, "[sched64] Vulkan app without GL: the pump's engine share runs on worker %u\n", n);
 }
 extern "C" void arm_exec_begin_shutdown(void) {
   g_process_stopping.store(true, std::memory_order_relaxed);
@@ -82904,19 +83153,18 @@ static void build_fast_rwlock_stubs64(ArmExecCtx &ctx) {
     const uint32_t gs[] = {
       0x52010003u,                                   /* eor w3,w0,#0x80000000 */
       0x7102007Fu,                                   /* cmp w3,#128 */
-      0x54000102u,                                   /* b.hs slow */
+      0x54000122u,                                   /* b.hs slow */
       0x1000C7A2u,                                   /* adr x2,key_used */
       0xB8635842u,                                   /* ldr w2,[x2,w3,uxtw #2] */
-      0x340000A2u,                                   /* cbz w2,slow */
+      0x340000C2u,                                   /* cbz w2,slow */
       0xD53BD041u,                                   /* mrs  x1,tpidr_el0 */
-      0x91300021u,                                   /* add  x1,x1,#0xC00 */
-      0xF8637820u,                                   /* ldr  x0,[x1,x3,lsl #3] */
+      0xF85F8021u,                                   /* ldur x1,[x1,#-8] */
+      0x8B031021u,                                   /* add  x1,x1,x3,lsl #4 */
+      0xF9400420u,                                   /* ldr  x0,[x1,#8] */
       0xD65F03C0u,                                   /* ret             */
       0xD4000001u | (SVC_PTHREAD_GETSPECIFIC << 5),  /* slow: svc #N    */
       0xD65F03C0u,                                   /* ret             */
     };
-    static_assert(TLS64_KEYS_OFF == 0xC00u,
-                  "the add immediate above encodes TLS64_KEYS_OFF");
     for (size_t i = 0; i < sizeof gs / sizeof gs[0]; ++i)
       ctx.mem.write32(FAST_SYNC64_PAGE + 0x100u + (uint32_t)(i * 4), gs[i]);
     g_fast64_getspecific_va = FAST_SYNC64_PAGE + 0x100u;
@@ -82933,13 +83181,14 @@ static void build_fast_rwlock_stubs64(ArmExecCtx &ctx) {
     const uint32_t ss[] = {
       0x52010003u,                                   /* eor w3,w0,#0x80000000 */
       0x7102007Fu,                                   /* cmp w3,#128 */
-      0x54000122u,                                   /* b.hs slow */
+      0x54000142u,                                   /* b.hs slow */
       0x1000C5A2u,                                   /* adr x2,key_used */
       0xB8635842u,                                   /* ldr w2,[x2,w3,uxtw #2] */
-      0x340000C2u,                                   /* cbz w2,slow */
-      0xD53BD042u,                                   /* mrs  x2,tpidr_el0 */
-      0x91300042u,                                   /* add  x2,x2,#0xC00 */
-      0xF8237841u,                                   /* str  x1,[x2,x3,lsl #3] */
+      0x340000E2u,                                   /* cbz w2,slow */
+      0xD53BD044u,                                   /* mrs  x4,tpidr_el0 */
+      0xF85F8084u,                                   /* ldur x4,[x4,#-8] */
+      0x8B031084u,                                   /* add  x4,x4,x3,lsl #4 */
+      0xA9000482u,                                   /* stp  x2,x1,[x4] */
       0x52800000u,                                   /* mov  w0,#0      */
       0xD65F03C0u,                                   /* ret             */
       0xD4000001u | (SVC_PTHREAD_SETSPECIFIC << 5),  /* slow: svc #N    */
@@ -85245,11 +85494,6 @@ static bool load_elf64(ArmExecCtx &ctx, const char *path,
   return true;
 }
 
-VM_VAR(492, java_program_needs_engine, {false}, std::atomic<bool>);
-static void note_engine_needed(void)
-{
-  java_program_needs_engine.store(true, std::memory_order_release);
-}
 static void ensure_main_jit(ArmExecCtx &ctx)
 {
   if (!ctx.jit64 || !ctx.cb64) {
@@ -86586,7 +86830,7 @@ extern "C" int arm_exec_java_spawn(const char *const *argv, int argc, const char
   std::vector<std::string> words(argv, argv + argc);
   uint32_t tid = 0;
   if (guest_program_spawn(words, g_current_tid, &tid, cwd) < 0) return -1;
-  java_program_needs_engine.store(true,std::memory_order_release);
+  note_engine_needed();
   return (int)tid;
 }
 extern "C" int arm_exec_java_child(int tid, int terminate)

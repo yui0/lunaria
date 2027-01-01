@@ -234,11 +234,15 @@ void EmitX64::EmitVectorGetElement32(EmitContext& ctx, IR::Inst* inst) {
     ASSERT(args[1].IsImmediate());
     const u8 index = args[1].GetImmediateU8();
 
-    if (index == 0 && code.HasHostFeature(HostFeature::SSE41)) {
-        // Mostly wanted by further vector or FP work: stay out of the GPRs.
-        const Xbyak::Xmm result = ctx.reg_alloc.UseScratchXmm(args[0]);
-        code.insertps(result, result, 0b1110);  // clears the other elements
-        ctx.reg_alloc.DefineValue(inst, result);
+    if (index == 0) {
+        // Mostly wanted by further vector or FP work, which reads the low
+        // element only, so the vector serves as it is.
+        if (!args[0].IsInXmm()) {
+            const Xbyak::Xmm result = ctx.reg_alloc.UseScratchXmm(args[0]);
+            ctx.reg_alloc.DefineValue(inst, result);
+            return;
+        }
+        ctx.reg_alloc.DefineValue(inst, args[0]);
         return;
     }
 
@@ -262,9 +266,12 @@ void EmitX64::EmitVectorGetElement64(EmitContext& ctx, IR::Inst* inst) {
     const u8 index = args[1].GetImmediateU8();
 
     if (index == 0) {
-        const Xbyak::Xmm result = ctx.reg_alloc.UseScratchXmm(args[0]);
-        code.movq(result, result);
-        ctx.reg_alloc.DefineValue(inst, result);
+        if (!args[0].IsInXmm()) {
+            const Xbyak::Xmm result = ctx.reg_alloc.UseScratchXmm(args[0]);
+            ctx.reg_alloc.DefineValue(inst, result);
+            return;
+        }
+        ctx.reg_alloc.DefineValue(inst, args[0]);
         return;
     }
 
@@ -6044,6 +6051,10 @@ void EmitX64::EmitVectorZeroExtend64(EmitContext& ctx, IR::Inst* inst) {
 
 void EmitX64::EmitVectorZeroUpper(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    if (args[0].IsInXmm() && IsXmmZeroAbove(inst->GetArg(0), 64)) {
+        ctx.reg_alloc.DefineValue(inst, args[0]);
+        return;
+    }
     const Xbyak::Xmm a = ctx.reg_alloc.UseScratchXmm(args[0]);
 
     code.movq(a, a);  // TODO: !IsLastUse

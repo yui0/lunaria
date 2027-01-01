@@ -365,6 +365,70 @@ int luna_os_executable_path(char *buf, size_t bufsz)
   return 0;
 }
 
+/* ~/.local/share/applications/lunaria-<package>.desktop */
+static int shortcut_path(const char *package, char *out, size_t cap)
+{
+  const char *data = getenv("XDG_DATA_HOME"), *home = getenv("HOME");
+  int n;
+  if (data && *data == '/') n = snprintf(out, cap, "%s/applications/lunaria-%s.desktop", data, package);
+  else if (home && *home) n = snprintf(out, cap, "%s/.local/share/applications/lunaria-%s.desktop", home, package);
+  else {
+    errno = ENOENT;
+    return -1;
+  }
+  if (n < 0 || (size_t)n >= cap) {
+    errno = ENAMETOOLONG;
+    return -1;
+  }
+  return 0;
+}
+/* A Desktop Entry string; `quoted` adds the rules of a quoted Exec argument. */
+static void shortcut_text(FILE *f, const char *text, bool quoted)
+{
+  if (quoted) fputs(" \"", f);
+  for (; *text; ++text) {
+    if (quoted && strchr("\"`$\\", *text)) fputs("\\\\", f);
+    if (*text == '\\') fputs("\\\\", f);
+    else if (*text == '%' && quoted) fputs("%%", f);
+    else if ((unsigned char)*text >= ' ') fputc(*text, f);
+  }
+  if (quoted) fputc('"', f);
+}
+int luna_os_shortcut_create(const struct luna_shortcut *shortcut)
+{
+  char path[4096], temp[4200];
+  if (shortcut_path(shortcut->package, path, sizeof path)) return -1;
+  for (char *p = path + 1; (p = strchr(p, '/')); ++p) {
+    *p = '\0';
+    const int failed = mkdir(path, 0755) && errno != EEXIST;
+    *p = '/';
+    if (failed) return -1;
+  }
+  snprintf(temp, sizeof temp, "%s.new", path);
+  FILE *f = fopen(temp, "w");
+  if (!f) return -1;
+  fputs("[Desktop Entry]\nType=Application\nName=", f);
+  shortcut_text(f, shortcut->name, false);
+  fputs("\nExec=", f);
+  shortcut_text(f, shortcut->executable, true);
+  for (const char *const *arg = shortcut->args; *arg; ++arg) shortcut_text(f, *arg, true);
+  if (shortcut->icon && *shortcut->icon) {
+    fputs("\nIcon=", f);
+    shortcut_text(f, shortcut->icon, false);
+  }
+  fputs("\nTerminal=false\nCategories=Game;\n", f);
+  int failed = ferror(f);
+  if (fclose(f)) failed = 1;
+  if (!failed && !chmod(temp, 0755) && !rename(temp, path)) return 0;
+  unlink(temp);
+  return -1;
+}
+int luna_os_shortcut_remove(const char *package)
+{
+  char path[4096];
+  return shortcut_path(package, path, sizeof path) || (unlink(path) && errno != ENOENT) ? -1 : 0;
+}
+
 int luna_os_resource_dir(char *buf, size_t bufsz)
 {
   if (luna_os_executable_path(buf, bufsz)) return -1;

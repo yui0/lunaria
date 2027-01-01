@@ -313,6 +313,7 @@ struct dvm {
   bool raster_jobs_initialized;
   dvm_ref application_class_loader, bootstrap_class_loader;
   dvm_ref legacy_http_class_loader;
+  bool http_redirects_disabled; /* VM default under the GIL, initially follow. */
   uint64_t field_cache_generation;
   /* Android's default-network InetAddress cache, MRU last, under the GIL.
    * Both references are pinned; the result is InetAddress[] or an error String. */

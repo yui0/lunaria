@@ -99,6 +99,8 @@ inline SharedLabel GenSharedLabel() {
 /// Whether `value` is known to sit in its register zero-extended: nothing is
 /// set above the `bits` it carries and the register's upper half is zero.
 bool IsZeroExtendedBelow(const IR::Value& value, size_t bits);
+/// True if an XMM register holding value has only zeros above its low bits (32 or 64).
+bool IsXmmZeroAbove(const IR::Value& value, size_t bits);
 
 /* Widths and host register indices form a small, bounded key space. */
 constexpr size_t FastmemFallbackSizeIndex(size_t bitsize) {

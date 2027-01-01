@@ -1631,8 +1631,9 @@ static void EmitFPToFixed(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
 
         // cvttsd2si truncates during operation so rounding (and thus SSE4.1) not required
         const bool truncating = rounding_mode == FP::RoundingMode::TowardsZero;
+        const bool half_away = rounding_mode == FP::RoundingMode::ToNearest_TieAwayFromZero;
 
-        if (round_imm && (truncating || code.HasHostFeature(HostFeature::SSE41))) {
+        if (truncating || ((round_imm || half_away) && code.HasHostFeature(HostFeature::SSE41))) {
             const Xbyak::Xmm src = ctx.reg_alloc.UseScratchXmm(args[0]);
             const Xbyak::Reg64 result = ctx.reg_alloc.ScratchGpr().cvt64();
 
@@ -1642,7 +1643,11 @@ static void EmitFPToFixed(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
                     code.mulsd(src, code.Const(xword, scale_factor));
                 }
 
-                if (!truncating) {
+                if (half_away) {
+                    const Xbyak::Xmm tmp = ctx.reg_alloc.ScratchXmm();
+                    code.RoundHalfAway(fsize, src, tmp);
+                    ctx.reg_alloc.Release(tmp);
+                } else if (!truncating) {
                     code.roundsd(src, src, *round_imm);
                 }
             } else {
@@ -1651,7 +1656,11 @@ static void EmitFPToFixed(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
                     code.mulss(src, code.Const(xword, scale_factor));
                 }
 
-                if (!truncating) {
+                if (half_away) {
+                    const Xbyak::Xmm tmp = ctx.reg_alloc.ScratchXmm();
+                    code.RoundHalfAway(fsize, src, tmp);
+                    ctx.reg_alloc.Release(tmp);
+                } else if (!truncating) {
                     code.roundss(src, src, *round_imm);
                 }
 

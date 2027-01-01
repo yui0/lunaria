@@ -89,6 +89,8 @@
 # somewhere else does not find any of that -- it downloads the lot again.  It
 # also wants a path whose components are ASCII, because a guest that mishandles
 # one then fails for a reason that has nothing to do with the guest.
+# Installed applications (--install, Google Play) and the recent files of the
+# launcher are kept here too, in system/packages and system/recent.
 # --data-root DIR overrides this setting for one launch. Examples:
 #LUNARIA_DATA_ROOT=/mnt/games/lunaria
 #LUNARIA_DATA_ROOT=/Volumes/Games/lunaria

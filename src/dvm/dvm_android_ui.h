@@ -9286,6 +9286,11 @@ static const struct rt_field rt_content_provider_fields[] = {
   F_END,
 };
 
+static const struct rt_method rt_documents_provider[] = {
+  M("<init>", "()V", empty_void),
+  M_END,
+};
+
 static const struct rt_method rt_content_provider[] = {
   /* ContentProvider() is `{}` on Android — the provider is set up by
    * attachInfo(), not by its constructor. */
@@ -11158,6 +11163,23 @@ static void act_trace_intent(struct dvm *vm, dvm_ref intent, struct dvm_class *c
   }
 }
 
+/* MAIN with LAUNCHER (or INFO, what getLaunchIntentForPackage falls back to). */
+static bool intent_is_launcher(struct dvm *vm, dvm_ref intent)
+{
+  union dvm_value action={0}, categories={0};
+  (void)(dvm_get_field)(vm,intent,"action","Ljava/lang/String;",&action);
+  (void)(dvm_get_field)(vm,intent,"categories","Ljava/util/Set;",&categories);
+  const char *name=action.l ? dvm_string_utf8(vm,action.l) : NULL;
+  struct rt_list *list=categories.l ? list_of(vm,categories.l) : NULL;
+  if (!name || strcmp(name,"android.intent.action.MAIN") || !list) return false;
+  for (uint32_t i=0; i<(uint32_t)list->size; ++i) {
+    const char *category=list->items[i] ? dvm_string_utf8(vm,list->items[i]) : NULL;
+    if (category && (!strcmp(category,"android.intent.category.LAUNCHER") ||
+                     !strcmp(category,"android.intent.category.INFO"))) return true;
+  }
+  return false;
+}
+
 static bool act_start_common(struct dvm *vm, dvm_ref self, dvm_ref intent,
                              bool from_activity, bool for_result,
                              int32_t request_code)
@@ -11229,6 +11251,16 @@ static bool act_start_common(struct dvm *vm, dvm_ref self, dvm_ref intent,
         union dvm_value check_args[2]={permission,{.l=dvm_new_string(vm,current ? current : "")}}, granted={0};
         if (!pm_check_permission(vm,0,check_args,2,&granted) || granted.i!=0) {
           if (!dvm_exception(vm)) dvm__throw(vm,"java/lang/SecurityException","Activity permission denied");
+          return false;
+        }
+      }
+      /* A store's "Open" (or any launcher's tap) starts an application of its
+       * own: another process and window, next to this one. */
+      if (!for_result && intent_is_launcher(vm,intent)) {
+        const int opened=luna_apk_open_installed(owner);
+        if (opened>0) return true;
+        if (opened<0) {
+          dvm__throw(vm,"android/content/ActivityNotFoundException","Cannot start %s: %s",owner,strerror(errno));
           return false;
         }
       }
@@ -19294,6 +19326,44 @@ static bool widget_on_layout(struct dvm *vm, dvm_ref self,
   RETV();
 }
 
+/* A captured ViewGroup is a single bitmap. Transparent pixels in it
+ * cannot erase the window background, so preserve the separate surfaces'
+ * clear rectangles below that bitmap, in the same parent coordinates. */
+static void ui_emit_capture_holes(struct dvm *vm, struct ui_buf *b, struct ui_buf *css,
+                                  dvm_ref view, int x, int y, int l, int t, int r, int bottom,
+                                  unsigned depth)
+{
+  if (depth > 48 || ui_int(vm, view, "visibility") != 0) return;
+  const struct ui_node *node = ui_node(vm, view);
+  if (!node) return;
+  if (x > l) l = x;
+  if (y > t) t = y;
+  if (x + node->w < r) r = x + node->w;
+  if (y + node->h < bottom) bottom = y + node->h;
+  if (l >= r || t >= bottom) return;
+  if (ui_is_a(vm, view, "android/view/SurfaceView")) {
+    ui_printf(b, "<div id=\"hole%u\" class=\"lunaria-surface-hole\"></div>", (unsigned)view);
+    ui_printf(css, "#hole%u{position:absolute;left:%dpx;top:%dpx;width:%dpx;height:%dpx;pointer-events:none;}",
+              (unsigned)view, l, t, r-l, bottom-t);
+    return;
+  }
+  if (!ui_is_a(vm, view, "android/view/ViewGroup")) return;
+  dvm_ref children = ui_obj(vm, view, "children", "Ljava/util/List;");
+  struct rt_list *list = children ? list_of(vm, children) : NULL;
+  if (!list || !list->size) return;
+  x -= ui_int(vm, view, "scrollX");
+  y -= ui_int(vm, view, "scrollY");
+  for (uint32_t i = 0; i < list->size; ++i) {
+    dvm_ref child = list->items[i];
+    const struct ui_node *n = ui_node(vm, child);
+    if (!n) continue;
+    ui_emit_capture_holes(vm, b, css, child,
+                          x + n->x + (int)ui_float(vm, child, "translationX"),
+                          y + n->y + (int)ui_float(vm, child, "translationY"),
+                          l, t, r, bottom, depth+1);
+  }
+}
+
 static void ui_emit_view_inner(struct dvm *vm, struct ui_buf *b, struct ui_buf *css,
                                dvm_ref view, int parent_orientation, unsigned depth)
 {
@@ -19432,6 +19502,12 @@ static void ui_emit_view_inner(struct dvm *vm, struct ui_buf *b, struct ui_buf *
   ui_puts(b2,"pointer-events:auto;");
   ui_puts(b2, "}");
 
+  const bool captured_group = raster && ui_capture_draws_children(vm, view);
+  if (captured_group) {
+    int x = n->x - off_x + (int)ui_float(vm, view, "translationX");
+    int y = n->y - off_y + (int)ui_float(vm, view, "translationY");
+    ui_emit_capture_holes(vm, b, css, view, x, y, x, y, x+n->w, y+n->h, depth);
+  }
   /* SurfaceView draws into a separate surface behind its window. Its View
    * paint point clears the window buffer before drawing its own background
    * or children (SurfaceView.draw/dispatchDraw, PorterDuff.Mode.CLEAR).
@@ -19448,7 +19524,7 @@ static void ui_emit_view_inner(struct dvm *vm, struct ui_buf *b, struct ui_buf *
    * subtree. Its capture already contains the children; emitting them again
    * would put them over Canvas content the app painted after drawChild().
    * Groups with ordinary dispatch retain independent child elements. */
-  if (raster && (!ui_is_a(vm, view, "android/view/ViewGroup") || ui_capture_draws_children(vm,view))) {
+  if (raster && (!ui_is_a(vm, view, "android/view/ViewGroup") || captured_group)) {
     ui_puts(b,"</div>");
     return;
   }

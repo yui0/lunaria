@@ -60,6 +60,7 @@ size_t luna_os_stack_remaining(void)
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <dlfcn.h>
+#include <dirent.h>
 #include <execinfo.h>
 #include "lunaria_posix.h"
 
@@ -538,6 +539,157 @@ int luna_os_fd_path(int fd, char *buf, size_t bufsz)
   if (strlen(full) >= bufsz) return -1;
   strcpy(buf, full);
   return 0;
+}
+
+/* ~/Applications/Lunaria Apps/<name>.app: a script that starts Lunaria with the
+ * package's name, which Launchpad, Spotlight and the Dock can show. */
+#define SHORTCUT_BUNDLE "net.berry-lab.lunaria.app."
+static int shortcut_folder(char *out, size_t cap)
+{
+  const char *home = getenv("HOME");
+  if (!home || !*home) {
+    errno = ENOENT;
+    return -1;
+  }
+  const int n = snprintf(out, cap, "%s/Applications/Lunaria Apps", home);
+  if (n > 0 && (size_t)n < cap) return 0;
+  errno = ENAMETOOLONG;
+  return -1;
+}
+static void shortcut_xml(FILE *f, const char *text)
+{
+  for (; *text; ++text) {
+    if (*text == '&') fputs("&amp;", f);
+    else if (*text == '<') fputs("&lt;", f);
+    else if (*text == '>') fputs("&gt;", f);
+    else if ((unsigned char)*text >= ' ') fputc(*text, f);
+  }
+}
+static void shortcut_shell(FILE *f, const char *text)
+{
+  fputs(" '", f);
+  for (; *text; ++text) {
+    if (*text == '\'') fputs("'\\''", f);
+    else fputc(*text, f);
+  }
+  fputc('\'', f);
+}
+static int shortcut_is_for(const char *app, const char *package)
+{
+  char path[4096], data[8192], want[512];
+  snprintf(path, sizeof path, "%s/Contents/Info.plist", app);
+  FILE *f = fopen(path, "r");
+  if (!f) return 0;
+  data[fread(data, 1, sizeof data - 1, f)] = '\0';
+  fclose(f);
+  snprintf(want, sizeof want, "<string>" SHORTCUT_BUNDLE "%s</string>", package);
+  return strstr(data, want) != NULL;
+}
+static void shortcut_delete(const char *app)
+{
+  static const char *const parts[] = {"Contents/Info.plist", "Contents/MacOS/start", "Contents/Resources/icon.icns",
+                                      "Contents/MacOS", "Contents/Resources", "Contents", NULL};
+  char path[4200];
+  for (const char *const *part = parts; *part; ++part) {
+    snprintf(path, sizeof path, "%s/%s", app, *part);
+    (void)remove(path);
+  }
+  (void)remove(app);
+}
+int luna_os_shortcut_remove(const char *package)
+{
+  char folder[4096], app[4200];
+  if (shortcut_folder(folder, sizeof folder)) return -1;
+  DIR *d = opendir(folder);
+  if (!d) return errno == ENOENT ? 0 : -1;
+  for (struct dirent *e; (e = readdir(d));) {
+    const size_t n = strlen(e->d_name);
+    if (n < 5 || strcmp(e->d_name + n - 4, ".app") || snprintf(app, sizeof app, "%s/%s", folder, e->d_name) >= (int)sizeof app) continue;
+    if (shortcut_is_for(app, package)) shortcut_delete(app);
+  }
+  closedir(d);
+  return 0;
+}
+static int shortcut_copy(const char *from, const char *to)
+{
+  char block[65536];
+  FILE *in = fopen(from, "rb"), *out = in ? fopen(to, "wb") : NULL;
+  int failed = !out;
+  for (size_t n; !failed && (n = fread(block, 1, sizeof block, in));) failed = fwrite(block, 1, n, out) != n;
+  if (in) fclose(in);
+  if (out && fclose(out)) failed = 1;
+  return failed ? -1 : 0;
+}
+int luna_os_shortcut_create(const struct luna_shortcut *shortcut)
+{
+  char folder[4096], name[256], app[4600], temp[4600], path[4700];
+  const char *home = getenv("HOME");
+  struct stat st;
+  if (shortcut_folder(folder, sizeof folder)) return -1;
+  snprintf(path, sizeof path, "%s/Applications", home);
+  if ((mkdir(path, 0755) && errno != EEXIST) || (mkdir(folder, 0755) && errno != EEXIST)) return -1;
+  size_t n = 0;
+  for (const char *p = shortcut->name; *p && n < 120; ++p) name[n++] = *p == '/' || *p == ':' || (unsigned char)*p < ' ' ? '-' : *p;
+  while (n && ((unsigned char)shortcut->name[n] & 0xc0) == 0x80) --n;   /* whole characters only */
+  name[n] = '\0';
+  if (!n || name[0] == '.') snprintf(name, sizeof name, "%s", shortcut->package);
+  snprintf(app, sizeof app, "%s/%s.app", folder, name);
+  if (!stat(app, &st) && !shortcut_is_for(app, shortcut->package))
+    snprintf(app, sizeof app, "%s/%s (%s).app", folder, name, shortcut->package);
+  snprintf(temp, sizeof temp, "%s/.%s.new", folder, shortcut->package);
+  shortcut_delete(temp);
+  if (mkdir(temp, 0755)) return -1;
+  static const char *const folders[] = {"Contents", "Contents/MacOS", "Contents/Resources"};
+  for (size_t i = 0; i < sizeof folders / sizeof folders[0]; ++i) {
+    snprintf(path, sizeof path, "%s/%s", temp, folders[i]);
+    if (mkdir(path, 0755)) goto fail;
+  }
+  int icon = 0;
+  if (shortcut->icon && *shortcut->icon) {
+    snprintf(path, sizeof path, "%s/Contents/Resources/icon.icns", temp);
+    icon = !shortcut_copy(shortcut->icon, path);
+  }
+  snprintf(path, sizeof path, "%s/Contents/Info.plist", temp);
+  FILE *f = fopen(path, "w");
+  if (!f) goto fail;
+  fputs("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+        "<plist version=\"1.0\"><dict>\n<key>CFBundleIdentifier</key><string>" SHORTCUT_BUNDLE, f);
+  shortcut_xml(f, shortcut->package);
+  fputs("</string>\n<key>CFBundleName</key><string>", f);
+  shortcut_xml(f, shortcut->name);
+  fputs("</string>\n<key>CFBundleDisplayName</key><string>", f);
+  shortcut_xml(f, shortcut->name);
+  fputs("</string>\n<key>CFBundleExecutable</key><string>start</string>\n"
+        "<key>CFBundlePackageType</key><string>APPL</string>\n"
+        /* A script has no architecture of its own: without this an Apple
+         * silicon Mac may ask for Rosetta. */
+#if defined(__aarch64__)
+        "<key>LSArchitecturePriority</key><array><string>arm64</string></array>\n"
+#else
+        "<key>LSArchitecturePriority</key><array><string>x86_64</string></array>\n"
+#endif
+        , f);
+  if (icon) fputs("<key>CFBundleIconFile</key><string>icon</string>\n", f);
+  fputs("</dict></plist>\n", f);
+  int failed = ferror(f);
+  if (fclose(f) || failed) goto fail;
+  snprintf(path, sizeof path, "%s/Contents/MacOS/start", temp);
+  if (!(f = fopen(path, "w"))) goto fail;
+  fputs("#!/bin/sh\nexec", f);
+  shortcut_shell(f, shortcut->executable);
+  for (const char *const *arg = shortcut->args; *arg; ++arg) shortcut_shell(f, *arg);
+  fputc('\n', f);
+  failed = ferror(f);
+  if (fclose(f) || failed || chmod(path, 0755)) goto fail;
+  /* Also drops one made under an earlier name. */
+  (void)luna_os_shortcut_remove(shortcut->package);
+  if (!rename(temp, app)) return 0;
+fail:;
+  const int error = errno;
+  shortcut_delete(temp);
+  errno = error;
+  return -1;
 }
 
 int luna_os_resource_dir(char *buf, size_t bufsz)

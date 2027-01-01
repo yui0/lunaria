@@ -16,7 +16,7 @@ mkdir -p "$host_bin"
 export PATH="$host_bin:$PATH"
 
 download() {
-    curl --fail --location --retry 3 --output "$2" "$1"
+    sh scripts/download.sh "$1" "$2"
 }
 
 install_host_packages() {

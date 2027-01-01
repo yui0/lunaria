@@ -61,11 +61,11 @@ static inline const struct svc_event *svc_history_at(const struct svc_history *h
  * The x86-64 backend can translate ARM LSE atomics to locked instructions. */
 #define GUEST_A64_BASE_FEATURES "fp asimd evtstrm aes pmull sha1 sha2 crc32"
 #if defined(__x86_64__)
-#define GUEST_A64_HWCAP UINT64_C(0x1ff)
-#define GUEST_A64_CPU_FEATURES GUEST_A64_BASE_FEATURES " atomics"
+#define GUEST_A64_HWCAP UINT64_C(0x81ff)
+#define GUEST_A64_CPU_FEATURES GUEST_A64_BASE_FEATURES " atomics lrcpc"
 #else
-#define GUEST_A64_HWCAP UINT64_C(0xff)
-#define GUEST_A64_CPU_FEATURES GUEST_A64_BASE_FEATURES
+#define GUEST_A64_HWCAP UINT64_C(0x80ff)
+#define GUEST_A64_CPU_FEATURES GUEST_A64_BASE_FEATURES " lrcpc"
 #endif
 
 /* One bit per 4 KiB page in the 32-bit image window. Readers run inside
@@ -1076,7 +1076,13 @@ inline GuestVA a64_va_mmap_file(GuestVA hint, uint64_t len, uint32_t prot,
   if (!want && !fixed) want = (void *)a64_topdown_gap(len);
   /* Retain the backing before mmap can replace an existing range. The
    * mapping must remain reproducible after the guest closes its fd. */
-  const int backing = shared ? luna_fd_dup(fd, 0, 1) : -1;
+  /* Android limits an app to 32768 descriptors. Keep ours above that, so
+   * many mapped files do not push the guest's own numbers up (select()). */
+  int backing = -1;
+  if (shared) {
+    backing = luna_fd_dup(fd, 32768, 1);
+    if (backing < 0) backing = luna_fd_dup(fd, 0, 1);
+  }
   if (shared && backing < 0) return 0;
   /* Native MAP_FIXED performs replacement after validating the request.
    * Removing the old mapping first would also remove it on EACCES/error. */
@@ -1747,8 +1753,9 @@ inline void guest_va_layout_arm64(void) {
    * bytes — the next __stack_chk_fail aborted the process. */
   GL_STR_RING_BASE  = 0x0A020000u;              /* .. 0x0A030000 */
   TLS_WINDOW_BASE   = 0x0A030000u;              /* .. STACK_BASE  */
-  TLS_WINDOW_END    = 0x0A100000u;
-  STACK_BASE        = 0x0A100000u;
+  /* Two pages per A64 thread, including bionic's negative TLS slot. */
+  TLS_WINDOW_END    = 0x0A200000u;
+  STACK_BASE        = TLS_WINDOW_END;
   STACK_SIZE        = 0x03000000u; /* 48 MiB */
   /* CB_MAX_SLOTS concurrent stacks x 1 MiB = 16 MiB. */
   /* The callback windows are the stacks the guest's threads run on, the main thread's among them, and
@@ -1821,8 +1828,6 @@ inline uint32_t g_icall_probe_count = 0;
 inline const char *g_icall_probe_names[NUM_ICALL_PROBES] = {};
 inline uint8_t g_icall_probe_kind[NUM_ICALL_PROBES] = {};
 inline uint32_t g_mono_add_icall_real = 0;
-
-inline bool g_asensor_enabled = false;
 
 /* Which SVC a JNINativeInterface slot dispatches to.  Identity up to 221;
  * beyond that the historical numbering is four short, so name every slot. */
