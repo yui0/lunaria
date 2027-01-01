@@ -3968,8 +3968,21 @@ endif
 # we compile ourselves, they carry no H.264/HEVC patent licence.
 CATS_DECODER ?= runtime/liblunaria_cats.$(if $(filter Darwin,$(LUNA_OS_NAME)),dylib,$(if $(filter MINGW% MSYS% CYGWIN%,$(LUNA_OS_NAME)),dll,so))
 CATS_DECODER_HDR = $(addprefix src/thirdparty/cats_,$(addsuffix .h,thread avc h264 ts mkv simd128 hevc mpeg4v vpx aac mdct yuv))
-ifeq ($(LUNA_OS_NAME),Linux)
-# Loaded at runtime when the host has no HEVC decoder.
+CATS_DECODER_CFLAGS = -std=c11 -O3 -fPIC -shared -D_GNU_SOURCE -DLUNA_CATS_IMPLEMENTATION
+# The Windows module is loaded with LoadLibrary/GetProcAddress, so every entry
+# point has to be in its export table. cats_thread.h uses Win32 threads there,
+# so -pthread is not wanted, and the CRT/Windows version match the emulator's.
+# Elsewhere (Linux, macOS) it is an ordinary shared object.
+ifneq (,$(filter MINGW% MSYS% CYGWIN%,$(LUNA_OS_NAME)))
+CATS_DECODER_CFLAGS += $(WINDOWS_CRT_FLAGS) -D_WIN32_WINNT=0x0A00 -DWINVER=0x0A00 -Wl,--export-all-symbols
+else
+CATS_DECODER_CFLAGS += -pthread
+endif
+# The emulator looks for the module in runtime/ next to itself: on Linux when
+# the host has no HEVC decoder, on Windows it carries the video and AAC
+# decoders of the package. A plain build and the release packages (make dist,
+# make dist-cross-win) therefore build it along with the emulator.
+ifneq (,$(filter Linux MINGW% MSYS% CYGWIN%,$(LUNA_OS_NAME)))
 $(LUNARIA_BIN): | $(CATS_DECODER)
 endif
 .PHONY: cats-decoder cats-decoder-test
@@ -3977,7 +3990,7 @@ cats-decoder: $(CATS_DECODER)
 
 $(CATS_DECODER): src/luna_media_codec.h $(CATS_DECODER_HDR)
 	@mkdir -p $(@D)
-	$(CC) -std=c11 -O3 -fPIC -shared -pthread -D_GNU_SOURCE -DLUNA_CATS_IMPLEMENTATION -x c $< -x none -lm -o $@.tmp
+	$(CC) $(CATS_DECODER_CFLAGS) -x c $< -x none -lm -o $@.tmp
 	mv -f $@.tmp $@
 
 cats-decoder-test: $(BUILD_DIR)/media_image_queue_test $(CATS_DECODER)

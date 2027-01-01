@@ -81,6 +81,10 @@ if [ "$os" = macos ]; then
 fi
 if [ "$os" = windows ]; then
     cp -p runtime/*.dll "$stage/runtime/" 2>/dev/null || true
+    # Built together with the emulator (make cats-decoder): the Windows package
+    # ships the FFmpeg-free decoders instead of relying on the host.
+    [ -f "$stage/runtime/liblunaria_cats.dll" ] ||
+        err 'runtime/liblunaria_cats.dll is missing; it is built with the emulator (make cats-decoder)'
 else
     cp -p runtime/*.so "$stage/runtime/" 2>/dev/null || true
     cp -p runtime/*.dylib "$stage/runtime/" 2>/dev/null || true
