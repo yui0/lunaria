@@ -1210,9 +1210,10 @@ static inline int luna_message_flags_from_android(int flags, int *native)
   }
   const int allowed = 0x4147 | LUNA_ANDROID_MSG_CONFIRM | LUNA_ANDROID_MSG_MORE;
   if (flags & ~allowed) {
-    static int unknown_reported = 0;
-    if (unknown_reported++ < 16)
-      fprintf(stderr, "[net] unsupported Android MSG flags 0x%x on Windows\n", flags);
+    static unsigned unknown_reported;
+    if (__atomic_fetch_add(&unknown_reported, 1u, __ATOMIC_RELAXED) < 16u)
+      fprintf(stderr, "[net] unsupported Android MSG flags 0x%x on Windows\n",
+              (unsigned)(flags & ~allowed));
     errno = EOPNOTSUPP;
     return -1;
   }
