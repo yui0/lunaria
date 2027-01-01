@@ -3817,6 +3817,7 @@ static int win_event_transfer(int fd, uint64_t *count, bool writing)
     identity = event->identity;
     if (writing && amount <= WIN_EVENT_MAX_COUNT - event->event_count) {
       event->event_count += amount;
+      if (amount) ++event->read_epoch;
       if (event->event_count == WIN_EVENT_MAX_COUNT) ++event->write_epoch;
       WakeAllConditionVariable(&descriptor_changed);
       break;
