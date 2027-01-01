@@ -88,6 +88,34 @@ struct ln64_module *ln64_add_elf(const char *path, uint32_t load_bias,
                                  uint32_t dynamic_off, unsigned elf_class,
                                  bool is_global, bool is_main);
 
+/* Bounds discovered from an ELF64 section header table. */
+struct ln64_section_bounds {
+  bool has_dynsym;
+  uint32_t dynsym_count;
+  uint64_t dynsym_addr;
+  uint64_t dynsym_offset;
+  uint64_t dynsym_size;
+  bool has_versym;
+  uint32_t versym_count;
+  uint64_t versym_addr;
+  bool has_strtab;
+  uint64_t strtab_addr;
+  uint64_t strtab_size;
+};
+
+typedef bool (*ln64_elf_read_fn)(void *user, uint64_t offset,
+                                 void *buffer, size_t length);
+bool ln64_parse_elf64_sections(ln64_elf_read_fn read, void *user,
+                               uint64_t file_size,
+                               uint64_t dynsym_vaddr, uint64_t versym_vaddr,
+                               uint64_t strtab_vaddr,
+                               struct ln64_section_bounds *out);
+bool ln64_file_section_bounds(const char *path, uint64_t dynsym_vaddr,
+                              uint64_t versym_vaddr, uint64_t strtab_vaddr,
+                              struct ln64_section_bounds *out);
+void ln64_module_set_bounds(struct ln64_module *m, uint64_t sym_count,
+                            uint64_t strsz, uint64_t versym_count);
+
 /* Resolve the DT_NEEDED names of every registered image against the images
  * registered so far, building the dependency graph the local groups are
  * walked over.  Cheap and idempotent; call it after each load. */

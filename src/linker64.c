@@ -210,6 +210,7 @@ struct ln64_module {
   bool        symbolic;       /* DF_SYMBOLIC / DF_1_SYMBOLIC */
 
   const Elf64_Sym *symtab;
+  uint32_t         symtab_off;
   const char      *strtab;
   uint64_t         strsz;
   uint32_t         strtab_off;
@@ -223,6 +224,8 @@ struct ln64_module {
   /* DT_HASH */
   const uint32_t *bucket, *chain;
   uint32_t        nbucket, nchain;
+  /* Bounds validated from DT_HASH, GNU hash and/or .dynsym section size. */
+  uint32_t        sym_count;
 
   /* DT_GNU_HASH */
   const uint32_t *gnu_bucket, *gnu_chain;
@@ -231,6 +234,7 @@ struct ln64_module {
 
   /* versioning */
   const uint16_t *versym;
+  uint32_t        versym_count;
   const void     *verdef;
   const void     *verneed;
   uint32_t        verdefnum, verneednum;
@@ -255,6 +259,145 @@ static void *host(uint32_t off, size_t len)
 {
   if (!g_ptr || !off) return NULL;
   return g_ptr(off, len, g_ptr_user);
+}
+
+/* ------------------------------------------------- section header bounds */
+
+#define LN64_SHT_GNU_VERSYM 0x6fffffffU
+
+bool ln64_parse_elf64_sections(ln64_elf_read_fn read, void *user,
+                                uint64_t file_size,
+                                uint64_t dynsym_vaddr, uint64_t versym_vaddr,
+                                uint64_t strtab_vaddr,
+                                struct ln64_section_bounds *out)
+{
+  if (!read || !out) return false;
+  memset(out, 0, sizeof(*out));
+
+  Elf64_Ehdr eh;
+  if (!read(user, 0, &eh, sizeof(eh)) || eh.e_ident[EI_CLASS] != ELFCLASS64)
+    return false;
+  if (eh.e_shoff == 0 || eh.e_shentsize != sizeof(Elf64_Shdr))
+    return false;
+
+  Elf64_Shdr sh0;
+  if (!read(user, eh.e_shoff, &sh0, sizeof(sh0)))
+    return false;
+
+  uint64_t shnum = eh.e_shnum;
+  uint64_t shstrndx = eh.e_shstrndx;
+  if (shnum == 0) {
+    /* Extended numbering: section 0's sh_size carries the real count. */
+    shnum = sh0.sh_size;
+  }
+  if (shstrndx == SHN_XINDEX) {
+    /* Extended section-name string table index, independent of e_shnum.
+     * This parser only matches section types/addresses, so an invalid name
+     * table index must not discard otherwise valid .dynsym bounds. */
+    shstrndx = sh0.sh_link;
+  }
+  (void)shstrndx;
+  if (shnum == 0 || shnum > UINT32_MAX)
+    return false;
+  if (shnum > UINT64_MAX / sizeof(Elf64_Shdr))
+    return false;
+  const uint64_t table_bytes = shnum * sizeof(Elf64_Shdr);
+  if (eh.e_shoff > UINT64_MAX - table_bytes ||
+      eh.e_shoff + table_bytes > file_size)
+    return false;
+
+  Elf64_Shdr *shdrs = calloc((size_t)shnum, sizeof(*shdrs));
+  if (!shdrs) return false;
+  bool ok = read(user, eh.e_shoff, shdrs, (size_t)table_bytes);
+  if (!ok) {
+    free(shdrs);
+    return false;
+  }
+
+  for (uint64_t i = 0; i < shnum; ++i) {
+    const Elf64_Shdr *s = &shdrs[i];
+    const uint64_t file_end = s->sh_offset + s->sh_size;
+    const bool file_range = s->sh_offset <= UINT64_MAX - s->sh_size &&
+                            file_end <= file_size;
+
+    if (dynsym_vaddr != 0 && s->sh_type == SHT_DYNSYM &&
+        s->sh_entsize == sizeof(Elf64_Sym) &&
+        s->sh_addr == dynsym_vaddr && file_range &&
+        s->sh_size % sizeof(Elf64_Sym) == 0 &&
+        s->sh_size / sizeof(Elf64_Sym) <= UINT32_MAX) {
+      const uint32_t count = (uint32_t)(s->sh_size / sizeof(Elf64_Sym));
+      if (!out->has_dynsym || count > out->dynsym_count) {
+        out->has_dynsym = true;
+        out->dynsym_count = count;
+        out->dynsym_addr = s->sh_addr;
+        out->dynsym_offset = s->sh_offset;
+        out->dynsym_size = s->sh_size;
+      }
+    }
+
+    if (s->sh_type == LN64_SHT_GNU_VERSYM && s->sh_entsize == sizeof(uint16_t) &&
+        (versym_vaddr == 0 || s->sh_addr == versym_vaddr) && file_range &&
+        s->sh_size % sizeof(uint16_t) == 0 &&
+        s->sh_size / sizeof(uint16_t) <= UINT32_MAX) {
+      out->has_versym = true;
+      out->versym_count = (uint32_t)(s->sh_size / sizeof(uint16_t));
+      out->versym_addr = s->sh_addr;
+    }
+
+    if (s->sh_type == SHT_STRTAB &&
+        (strtab_vaddr == 0 || s->sh_addr == strtab_vaddr) && file_range &&
+        s->sh_size <= UINT64_MAX) {
+      if (!out->has_strtab || s->sh_size > out->strtab_size) {
+        out->has_strtab = true;
+        out->strtab_addr = s->sh_addr;
+        out->strtab_size = s->sh_size;
+      }
+    }
+  }
+
+  free(shdrs);
+  return true;
+}
+
+static bool ln64_file_read(void *user, uint64_t offset, void *buffer, size_t length)
+{
+  FILE *f = (FILE *)user;
+  if (fseeko(f, (off_t)offset, SEEK_SET) != 0) return false;
+  return fread(buffer, 1, length, f) == length;
+}
+
+bool ln64_file_section_bounds(const char *path, uint64_t dynsym_vaddr,
+                              uint64_t versym_vaddr, uint64_t strtab_vaddr,
+                              struct ln64_section_bounds *out)
+{
+  if (!path || !out) return false;
+  FILE *f = fopen(path, "rb");
+  if (!f) return false;
+  uint64_t file_size = UINT64_MAX;
+  if (fseeko(f, 0, SEEK_END) == 0) {
+    const off_t end = ftello(f);
+    if (end >= 0) file_size = (uint64_t)end;
+    fseeko(f, 0, SEEK_SET);
+  }
+  const bool ok = ln64_parse_elf64_sections(ln64_file_read, f, file_size,
+                                            dynsym_vaddr, versym_vaddr,
+                                            strtab_vaddr, out);
+  fclose(f);
+  return ok;
+}
+
+void ln64_module_set_bounds(struct ln64_module *m, uint64_t sym_count,
+                           uint64_t strsz, uint64_t versym_count)
+{
+  if (!m) return;
+  m->sym_count = sym_count > UINT32_MAX ? UINT32_MAX : (uint32_t)sym_count;
+  if (strsz && strsz <= UINT64_MAX) m->strsz = strsz;
+  if (m->versym) {
+    m->versym_count = versym_count > UINT32_MAX ? UINT32_MAX
+                                                : (uint32_t)versym_count;
+  } else {
+    m->versym_count = 0;
+  }
 }
 
 /* ---------------------------------------------------------------- hashing */
@@ -286,7 +429,7 @@ static const char *def_version(const struct ln64_module *m, uint32_t idx,
                                bool *hidden)
 {
   *hidden = false;
-  if (!m->versym) return NULL;
+  if (!m->versym || idx >= m->versym_count) return NULL;
   uint16_t v = m->versym[idx];
   *hidden = (v & LN64_VERSYM_HIDDEN) != 0;
   v &= (uint16_t)~LN64_VERSYM_HIDDEN;
@@ -311,7 +454,8 @@ static const char *def_version(const struct ln64_module *m, uint32_t idx,
 /* The version a *reference* at `idx` in `m` asks for, or NULL for none. */
 static const char *ref_version(const struct ln64_module *m, uint32_t idx)
 {
-  if (!m->versym || idx == LN64_NO_VERSION) return NULL;
+  if (!m->versym || idx == LN64_NO_VERSION || idx >= m->versym_count)
+    return NULL;
   uint16_t v = m->versym[idx] & (uint16_t)~LN64_VERSYM_HIDDEN;
   if (v <= LN64_VER_GLOBAL) return NULL;
 
@@ -359,8 +503,15 @@ static bool version_ok(const struct ln64_module *m, uint32_t idx,
 static const Elf64_Sym *symbol_at(const struct ln64_module *m, uint32_t index,
                                   Elf64_Sym *converted)
 {
-  if (!m->elf32) return &m->symtab[index];
-  const Elf32_Sym *s = &((const Elf32_Sym *)m->symtab)[index];
+  if (!m->symtab || index >= m->sym_count) return NULL;
+  const size_t entry_size = m->elf32 ? sizeof(Elf32_Sym) : sizeof(Elf64_Sym);
+  const uint64_t sym_off = (uint64_t)m->symtab_off +
+                           (uint64_t)index * entry_size;
+  if (sym_off > UINT32_MAX) return NULL;
+  const void *entry = host((uint32_t)sym_off, entry_size);
+  if (!entry) return NULL;
+  if (!m->elf32) return (const Elf64_Sym *)entry;
+  const Elf32_Sym *s = (const Elf32_Sym *)entry;
   *converted = (Elf64_Sym) {
     .st_name = s->st_name, .st_info = s->st_info,
                            .st_other = s->st_other, .st_shndx = s->st_shndx,
@@ -392,13 +543,16 @@ static const Elf64_Sym *find_gnu(const struct ln64_module *m, const char *name,
   if (!((bits >> b1) & (bits >> b2) & 1u)) return NULL;
 
   uint32_t n = m->gnu_bucket[h % m->gnu_nbucket];
-  if (n == 0) return NULL;
+  if (n == 0 || n < m->gnu_symoffset || n >= m->sym_count) return NULL;
   const uint32_t *chain = m->gnu_chain;
   for (;;) {
+    if (n >= m->sym_count) break;
     const uint32_t c = chain[n - m->gnu_symoffset];
     if ((c | 1u) == (h | 1u)) {
       const Elf64_Sym *s = symbol_at(m, n, converted);
-      if (!strcmp(m->strtab + s->st_name, name) && sym_usable(s) && version_ok(m, n, want))
+      if (s && (!m->strsz || s->st_name < m->strsz) &&
+          !strcmp(m->strtab + s->st_name, name) && sym_usable(s) &&
+          version_ok(m, n, want))
         return s;
     }
     if (c & 1u) break;   /* end of chain */
@@ -410,9 +564,12 @@ static const Elf64_Sym *find_gnu(const struct ln64_module *m, const char *name,
 static const Elf64_Sym *find_sysv(const struct ln64_module *m, const char *name,
                                   uint32_t h, const char *want, Elf64_Sym *converted)
 {
-  for (uint32_t n = m->bucket[h % m->nbucket]; n != 0 && n < m->nchain;
+  const uint32_t limit = m->nchain ?
+      (m->nchain < m->sym_count ? m->nchain : m->sym_count) : m->sym_count;
+  for (uint32_t n = m->bucket[h % m->nbucket]; n != 0 && n < limit;
        n = m->chain[n]) {
     const Elf64_Sym *s = symbol_at(m, n, converted);
+    if (!s || (m->strsz && s->st_name >= m->strsz)) continue;
     if (strcmp(m->strtab + s->st_name, name) != 0) continue;
     if (!sym_usable(s) || !version_ok(m, n, want)) continue;
     return s;
@@ -503,6 +660,7 @@ struct ln64_module *ln64_add_elf(const char *path, uint32_t load_bias,
   uint64_t soname_off = 0;
   uint32_t symtab_off = 0, strtab_off = 0, hash_off = 0, gnu_off = 0;
   uint32_t versym_off = 0, verdef_off = 0, verneed_off = 0;
+  uint64_t symtab_vaddr = 0, strtab_vaddr = 0, versym_vaddr = 0;
   uint64_t flags = 0;
   size_t   needed_cap = 0;
 
@@ -529,9 +687,11 @@ struct ln64_module *ln64_add_elf(const char *path, uint32_t load_bias,
       m->init_array_size = e->d_un.d_val;
       break;
     case DT_SYMTAB:
+      symtab_vaddr = e->d_un.d_ptr;
       symtab_off  = (uint32_t)(load_bias + e->d_un.d_ptr);
       break;
     case DT_STRTAB:
+      strtab_vaddr = e->d_un.d_ptr;
       strtab_off  = (uint32_t)(load_bias + e->d_un.d_ptr);
       break;
     case DT_STRSZ:
@@ -544,6 +704,7 @@ struct ln64_module *ln64_add_elf(const char *path, uint32_t load_bias,
       gnu_off     = (uint32_t)(load_bias + e->d_un.d_ptr);
       break;
     case DT_VERSYM:
+      versym_vaddr = e->d_un.d_ptr;
       versym_off  = (uint32_t)(load_bias + e->d_un.d_ptr);
       break;
     case DT_VERDEF:
@@ -583,6 +744,7 @@ struct ln64_module *ln64_add_elf(const char *path, uint32_t load_bias,
   }
 
   m->symbolic = (flags & DF_SYMBOLIC) != 0;
+  m->symtab_off = symtab_off;
   m->symtab = host(symtab_off, elf32 ? sizeof(Elf32_Sym) : sizeof(Elf64_Sym));
   m->strtab = host(strtab_off, 1);
   m->strtab_off = strtab_off;
@@ -622,7 +784,47 @@ struct ln64_module *ln64_add_elf(const char *path, uint32_t load_bias,
       m->gnu_nbucket = 0;
     }
   }
+
+  uint32_t gnu_count = 0;
+  if (m->gnu_bucket && m->gnu_chain) {
+    const uint32_t bloom_bytes =
+        m->gnu_bloom_size * (elf32 ? 4u : 8u);
+    const uint32_t chain_off = gnu_off + 16u + bloom_bytes +
+                               m->gnu_nbucket * 4u;
+    for (uint32_t bucket = 0; bucket < m->gnu_nbucket; ++bucket) {
+      uint32_t n = m->gnu_bucket[bucket];
+      if (!n || n < m->gnu_symoffset) continue;
+      for (;;) {
+        const uint64_t chain_addr =
+            (uint64_t)chain_off +
+            (uint64_t)(n - m->gnu_symoffset) * sizeof(uint32_t);
+        if (chain_addr > UINT32_MAX) break;
+        const uint32_t *chain_word = host((uint32_t)chain_addr,
+                                          sizeof(uint32_t));
+        if (!chain_word) break;
+        if (n == UINT32_MAX) break;
+        if (n + 1u > gnu_count) gnu_count = n + 1u;
+        if (*chain_word & 1u) break;
+        ++n;
+      }
+    }
+  }
+  m->sym_count = m->nchain > gnu_count ? m->nchain : gnu_count;
+
   if (versym_off) m->versym = host(versym_off, 2);
+  m->versym_count = m->versym ? m->sym_count : 0;
+  if (!elf32) {
+    struct ln64_section_bounds sections;
+    if (ln64_file_section_bounds(path, symtab_vaddr, versym_vaddr,
+                                 strtab_vaddr, &sections)) {
+      if (sections.has_dynsym && sections.dynsym_count >= m->sym_count)
+        m->sym_count = sections.dynsym_count;
+      if (sections.has_strtab && sections.strtab_size)
+        m->strsz = sections.strtab_size;
+      if (m->versym && sections.has_versym)
+        m->versym_count = sections.versym_count;
+    }
+  }
   if (verdef_off) m->verdef = host(verdef_off, sizeof(Elf64_Verdef));
   if (verneed_off) m->verneed = host(verneed_off, sizeof(Elf64_Verneed));
   /* A version table without the definitions it indexes says nothing. */
@@ -731,22 +933,26 @@ bool ln64_symbol_at_address(const struct ln64_module *m, uint32_t addr,
   if (!m || addr < m->low) return false;
   uint64_t relative = m->low_vaddr + (addr - m->low);
   const uint32_t buckets = m->gnu_bucket ? m->gnu_nbucket : 1;
+  uint32_t limit = m->sym_count;
+  if (m->nchain && m->nchain < limit) limit = m->nchain;
   for (uint32_t i = 0; i < buckets; ++i) {
     uint32_t n = m->gnu_bucket ? m->gnu_bucket[i] : 0;
     if (m->gnu_bucket && (!n || n < m->gnu_symoffset)) continue;
-    for (; m->gnu_bucket || n < m->nchain; ++n) {
-      if (m->nchain && n >= m->nchain) break;
+    for (; n < limit; ++n) {
       Elf64_Sym converted;
       const Elf64_Sym *sym = symbol_at(m, n, &converted);
+      if (!sym) break;
       uint64_t search = relative;
       if (m->elf32 && ELF64_ST_TYPE(sym->st_info) == STT_FUNC)
         search = (search & ~UINT64_C(1)) | (sym->st_value & 1u);
-      if (sym->st_name && sym->st_name < m->strsz && symbol_covers(sym, search)) {
+      if (sym->st_name && m->strsz && sym->st_name < m->strsz &&
+          symbol_covers(sym, search)) {
         *name = m->strtab_off + sym->st_name;
         *value = m->bias + (uint32_t)sym->st_value;
         return true;
       }
-      if (m->gnu_bucket && (m->gnu_chain[n - m->gnu_symoffset] & 1u)) break;
+      if (m->gnu_bucket &&
+          (m->gnu_chain[n - m->gnu_symoffset] & 1u)) break;
     }
   }
   return false;
@@ -860,11 +1066,14 @@ void ln64_diagnose(struct ln64_module *m, const char *name)
 {
   if (!m || !m->symtab || !m->strtab) return;
   uint32_t named = 0, defined = 0;
-  const uint32_t limit = m->nchain ? m->nchain : 4096;
+  uint32_t limit = m->sym_count;
+  if (m->nchain && m->nchain < limit) limit = m->nchain;
   for (uint32_t i = 0; i < limit; ++i) {
     Elf64_Sym tmp;
     const Elf64_Sym *s = symbol_at(m, i, &tmp);
-    if (s->st_name && m->strtab[s->st_name]) ++named;
+    if (!s) break;
+    if (s->st_name && (!m->strsz || s->st_name < m->strsz) &&
+        m->strtab[s->st_name]) ++named;
     if (s->st_shndx != SHN_UNDEF) ++defined;
   }
 
@@ -874,13 +1083,17 @@ void ln64_diagnose(struct ln64_module *m, const char *name)
     const uint32_t gh = gnu_hash(name);
     uint32_t i = m->gnu_bucket[gh % m->gnu_nbucket];
     fprintf(stderr, "[ln64]   %s: hash=0x%08x bucket->%u\n", name, gh, i);
-    for (int k = 0; i && k < 8; ++k, ++i) {
+    for (int k = 0; i && k < 8 && i < m->sym_count; ++k, ++i) {
+      if (i < m->gnu_symoffset) break;
       const uint32_t c = m->gnu_chain[i - m->gnu_symoffset];
       Elf64_Sym tmp;
       const Elf64_Sym *s = symbol_at(m, i, &tmp);
+      if (!s) break;
+      const char *sym_name = (!m->strsz || s->st_name < m->strsz)
+                                 ? m->strtab + s->st_name : "<bad-name>";
       fprintf(stderr, "[ln64]     idx=%u chain=0x%08x st_name=%u shndx=%u value=0x%llx name=\"%.40s\"\n",
               i, c, s->st_name, s->st_shndx, (unsigned long long)s->st_value,
-              m->strtab + s->st_name);
+              sym_name);
       if (c & 1u) break;
     }
   }

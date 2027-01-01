@@ -1257,6 +1257,19 @@ struct LoadedRegion {
   uint32_t relro_lo = 0, relro_hi = 0;
 };
 inline std::vector<LoadedRegion> g_loaded_regions;
+inline std::shared_mutex g_loaded_regions_mu;
+uint32_t a64_current_guest_pid(void);
+
+inline std::vector<LoadedRegion> a64_loaded_regions_snapshot(uint32_t process_pid)
+{
+  std::shared_lock<std::shared_mutex> lk(g_loaded_regions_mu);
+  std::vector<LoadedRegion> out;
+  out.reserve(g_loaded_regions.size());
+  for (const LoadedRegion &r : g_loaded_regions)
+    if (r.process_pid == process_pid) out.push_back(r);
+  return out;
+}
+
 // Process-wide ABI selector used by synthetic /proc files.
 
 // Program-header metadata exposed through dl_iterate_phdr.
@@ -1460,7 +1473,7 @@ inline uint32_t mmap_bump_exact(uint32_t raw_len, uint32_t *out_len = nullptr,
 }
 
 inline struct guest_rx_table g_rx_pages = {};
-inline void guest_rx_bounds_refresh(void) {
+inline void guest_rx_bounds_refresh_locked(void) {
   struct guest_rx_table next = {};
   for (const auto &r : g_loaded_regions) {
     if (!(r.flags & 1u) || (r.flags & 2u)) continue; /* need X, not W */
@@ -1469,15 +1482,22 @@ inline void guest_rx_bounds_refresh(void) {
   guest_rx_publish(&g_rx_pages, &next);
 }
 
+inline void guest_rx_bounds_refresh(void) {
+  std::unique_lock<std::shared_mutex> lk(g_loaded_regions_mu);
+  guest_rx_bounds_refresh_locked();
+}
+
 inline void a64_loaded_regions_unmap(GuestVA lo, GuestVA hi) {
   if (lo < A64_GUEST_BASE || lo >= A64_GUEST_BASE + A64_GUEST_SIZE || hi <= lo)
     return;
   const uint64_t cut_lo = lo - A64_GUEST_BASE;
   const uint64_t cut_hi = std::min<uint64_t>(hi - A64_GUEST_BASE, A64_GUEST_SIZE);
+  const uint32_t process_pid = a64_current_guest_pid();
   bool changed = false;
+  std::unique_lock<std::shared_mutex> lk(g_loaded_regions_mu);
   for (size_t i = 0; i < g_loaded_regions.size();) {
     LoadedRegion r = g_loaded_regions[i];
-    if (r.hi <= cut_lo || r.lo >= cut_hi) {
+    if (r.process_pid != process_pid || r.hi <= cut_lo || r.lo >= cut_hi) {
       ++i;
       continue;
     }
@@ -1501,7 +1521,7 @@ inline void a64_loaded_regions_unmap(GuestVA lo, GuestVA hi) {
       g_loaded_regions.erase(g_loaded_regions.begin() + (long)i);
     }
   }
-  if (changed) guest_rx_bounds_refresh();
+  if (changed) guest_rx_bounds_refresh_locked();
 }
 
 // True if [va, va+n) overlaps any loaded RX (PF_X and not PF_W) segment.
@@ -1514,6 +1534,7 @@ inline bool guest_range_hits_loaded(uint32_t va, uint32_t n) {
   if (!n) return false;
   uint64_t end = (uint64_t)va + n;
   if (end > 0x100000000ull) end = 0x100000000ull;
+  std::shared_lock<std::shared_mutex> lk(g_loaded_regions_mu);
   for (const auto &r : g_loaded_regions) {
     if (va < r.hi && end > r.lo) return true;
   }
