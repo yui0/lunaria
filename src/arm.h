@@ -964,6 +964,31 @@ inline GuestVA a64_va_map(GuestVA hint, uint64_t len, uint32_t prot,
   }
 #endif
 #ifdef _WIN32
+  /* The fixed image arena is one host reservation.  A guest MAP_FIXED
+   * replacement still has to replace the guest VMA and loaded-image metadata
+   * even though Windows cannot VirtualAlloc over a committed slice.  Commit
+   * reserved pages, zero the replaced range, and publish the new protection
+   * only after the host operation succeeds. */
+  if (fixed && image_fixed) {
+    const GuestVA lo = (GuestVA)want;
+    const GuestVA hi = lo + len;
+    if (luna_os_protect(want, (size_t)len,
+                        LUNA_PROT_READ | LUNA_PROT_WRITE) != 0) {
+      if (!luna_os_map_anon(want, (size_t)len, /*replace=*/true, shared))
+        return 0;
+    }
+    memset(want, 0, (size_t)len);
+    if (luna_os_protect(want, (size_t)len, prot) != 0) {
+      luna_os_protect(want, (size_t)len,
+                      LUNA_PROT_READ | LUNA_PROT_WRITE);
+      errno = EACCES;
+      return 0;
+    }
+    a64_map_remove(lo, hi, /*release=*/false);
+    a64_map_insert(lo, hi, prot, /*owned=*/true, /*file_backed=*/false,
+                   shared, 0, 0, 0);
+    return hint;
+  }
   /* VirtualAlloc cannot replace part of a committed allocation. Guest allocators
    * reserve an arena and then MAP_FIXED over a slice. Reuse the backing only
    * when the guest owns the entire slice and every mapping is anonymous. */
@@ -1362,13 +1387,15 @@ inline uint32_t mmap_bump(uint32_t raw_len) {
   // Recycled space first — otherwise the bump pointers walk off the end of both arenas and never come back.
   if (uint32_t reuse = mmap_free_take(len); reuse != ~0u) return reuse;
 
+  const std::vector<LoadedRegion> bump_regions =
+      a64_loaded_regions_snapshot(a64_current_guest_pid());
   auto bump_in = [&](uint32_t &next, uint64_t arena_end) -> uint32_t {
     for (int spins = 0; spins < 64; ++spins) {
       if ((uint64_t)next + len > arena_end) return ~0u;
       uint32_t addr = next;
       uint64_t end64 = (uint64_t)addr + len;
       bool hit = false;
-      for (const auto &r : g_loaded_regions) {
+      for (const auto &r : bump_regions) {
         if (addr < r.hi && end64 > r.lo) {
           uint32_t skip = (r.hi + MMAP_ALIGN - 1u) & ~(MMAP_ALIGN - 1u);
           if (skip <= next) return ~0u;
@@ -1534,8 +1561,10 @@ inline bool guest_range_hits_loaded(uint32_t va, uint32_t n) {
   if (!n) return false;
   uint64_t end = (uint64_t)va + n;
   if (end > 0x100000000ull) end = 0x100000000ull;
+  const uint32_t process_pid = a64_current_guest_pid();
   std::shared_lock<std::shared_mutex> lk(g_loaded_regions_mu);
   for (const auto &r : g_loaded_regions) {
+    if (r.process_pid != process_pid) continue;
     if (va < r.hi && end > r.lo) return true;
   }
   return false;
@@ -1809,7 +1838,9 @@ inline uint32_t guest_clamp_write_n(uint32_t dst, uint32_t n) {
     n = (uint32_t)(0x100000000ull - dst);
   if (!n) return 0;
   uint64_t end = (uint64_t)dst + n;
-  for (const auto &r : g_loaded_regions) {
+  const std::vector<LoadedRegion> clamp_regions =
+      a64_loaded_regions_snapshot(a64_current_guest_pid());
+  for (const auto &r : clamp_regions) {
     if (!(r.flags & 1u) || (r.flags & 2u)) continue; /* X and not W */
     if (dst >= r.lo && dst < r.hi)
       return 0; /* starts in RX */

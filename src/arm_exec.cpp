@@ -4334,8 +4334,9 @@ static size_t guest_a32_span(uint32_t va) {
    * Use the mapped image extent rather than truncating at the next page. */
   {
     std::shared_lock<std::shared_mutex> region_lk(g_loaded_regions_mu);
+    const uint32_t process_pid = a64_current_guest_pid();
     for (const auto &r : g_loaded_regions)
-      if (va >= r.lo && va < r.hi)
+      if (r.process_pid == process_pid && va >= r.lo && va < r.hi)
         return r.hi - va;
   }
   if (va < A64_IMAGE_END) return A64_IMAGE_END - va;
@@ -35001,7 +35002,12 @@ static int a64_guest_munmap(ArmExecCtx *ctx, GuestVA address, uint64_t length)
    * outside it are the ranges backed by independent host reservations. */
   if (lo < A64_GUEST_BASE + A64_GUEST_SIZE && hi > A64_GUEST_BASE) {
     if (lo >= A64_GUEST_BASE && hi <= A64_GUEST_BASE + A64_GUEST_SIZE) {
-      a64_loaded_regions_unmap((GuestVA)lo, (GuestVA)hi);
+      const bool removed_exec = a64_map_remove((GuestVA)lo, (GuestVA)hi,
+                                             /*release=*/false);
+      if (removed_exec) a64_code_changed(*ctx, (GuestVA)lo, (size_t)(hi - lo));
+      if (LUNARIA_ENV("LUNARIA_TRACE_MMAP"))
+        fprintf(stderr, "[munmap] image 0x%llx+%llu\n",
+                (unsigned long long)lo, (unsigned long long)(hi - lo));
       return 0;
     }
     return EINVAL;
@@ -52709,28 +52715,71 @@ aaudio_write_retry:
       }
       const GuestVA lo = a64_mapping_va(a);
       const GuestVA hi = lo + rounded_len;
+      GuestVA unmapped_fault = 0;
+      if (a64_access_fault_for_prot(lo, (size_t)rounded_len, 0u,
+                                     &unmapped_fault) != 0) {
+        arm_set_errno(ctx, ENOMEM);
+        ret32(~0u);
+        break;
+      }
       const std::vector<LoadedRegion> regions =
           a64_loaded_regions_snapshot(guest_pid());
+      const bool trace_madvise_split = LUNARIA_ENV("LUNARIA_TRACE_MMAP") != nullptr;
       auto page_preserve = [&](GuestVA page) {
         const GuestVA page_end = page + 4096ull;
-        const A64MappedSpan *map = a64_cached_span(page);
-        /* The live VMA permission wins after mprotect().  An executable or
-         * read-only mapping is re-faultable from the module image; a writable
-         * mapping (including GOT/data/BSS) is discarded. */
-        if (map) {
-          if (map->prot & 4u) return true;
-          if ((map->prot & 1u) && !(map->prot & 2u)) return true;
-          if (map->prot & 2u) return false;
-        }
+        bool in_module = false;
+        bool region_exec = false;
+        bool region_readonly = false;
         for (const LoadedRegion &r : regions) {
           const GuestVA region_lo = a64_guest_va(r.lo);
           const GuestVA region_hi = a64_guest_va(r.hi);
           if (page_end <= region_lo || page >= region_hi) continue;
-          /* Fallback for a page missing from the VMA cache: PF_X code or
-           * non-writable PT_LOAD data. */
-          if ((r.flags & 1u) || !(r.flags & 2u)) return true;
+          in_module = true;
+          if (r.flags & 1u) region_exec = true;
+          if (!(r.flags & 2u)) region_readonly = true;
         }
-        return false;
+
+        const A64MappedSpan *map = a64_cached_span(page);
+        bool preserve = false;
+        const char *reason = "anonymous";
+        /* Anonymous memory, including anonymous JIT pages, is not backed by
+         * the loaded module image and must be discarded/zeroed. */
+        if (in_module) {
+          /* Live VMA permissions win after mprotect().  Writable data/GOT/BSS
+           * is discarded; executable and read-only module pages remain. */
+          if (map) {
+            if (map->prot & 4u) {
+              preserve = true;
+              reason = "exec-vma";
+            } else if ((map->prot & 1u) && !(map->prot & 2u)) {
+              preserve = true;
+              reason = "readonly-vma";
+            } else {
+              /* The image loader may keep its backing VMA RW until the
+               * guest linker applies protections.  A non-writable PT_LOAD
+               * (R-X text or R-- rodata) is still file-backed image content;
+               * RW data/BSS remains discardable. */
+              preserve = region_exec || region_readonly;
+              reason = preserve ? "writable-vma-image-fallback"
+                                : "writable-vma";
+            }
+          } else {
+            /* Fallback for a page missing from the VMA cache: PF_X code or
+             * non-writable PT_LOAD data. */
+            preserve = region_exec || region_readonly;
+            reason = "ptload-fallback";
+          }
+        }
+        if (trace_madvise_split) {
+          fprintf(stderr,
+                  "[madvise-split] page=0x%llx pid=%u regions=%zu in_module=%d "
+                  "region_x=%d region_ro=%d vma=%p vma_prot=0x%x "
+                  "preserve=%d reason=%s\n",
+                  (unsigned long long)page, guest_pid(), regions.size(),
+                  (int)in_module, (int)region_exec, (int)region_readonly,
+                  (const void *)map, map ? map->prot : 0u, (int)preserve, reason);
+        }
+        return preserve;
       };
       bool failed = false;
       for (GuestVA page = lo; page < hi && !failed;) {
@@ -84556,8 +84605,9 @@ static void decode_relr(const uint64_t *relr, size_t n,
 static bool arm_elf_buffer_read(void *user, uint64_t offset, void *buffer,
                                 size_t length)
 {
-  const auto *file = static_cast<const std::vector<uint8_t> *>(user);
-  if (!file || offset > file->size() || length > file->size() - offset)
+  const auto *file = static_cast<const ElfFile *>(user);
+  if (!file || !file->data() || offset > file->size() ||
+      length > file->size() - offset)
     return false;
   std::memcpy(buffer, file->data() + offset, length);
   return true;
@@ -85871,8 +85921,9 @@ static bool load_elf64(ArmExecCtx &ctx, const char *path,
     return false;
   };
   auto hook_target_valid = [&](uint64_t target, uint32_t &prot,
-                               const char *&reason) {
+                               uint32_t &region_flags, const char *&reason) {
     prot = 0;
+    region_flags = 0;
     reason = "unmapped";
     if (!target || (target & 3u)) {
       reason = "null-or-misaligned";
@@ -85897,6 +85948,7 @@ static bool load_elf64(ArmExecCtx &ctx, const char *path,
       for (const LoadedRegion &r : got_regions) {
         if (r.path != path || target_off < r.lo || target_off >= r.hi)
           continue;
+        region_flags = r.flags;
         if (r.flags & 1u) {
           reason = "module-executable";
           return true;
@@ -85921,9 +85973,11 @@ static bool load_elf64(ArmExecCtx &ctx, const char *path,
 
     const bool slot_ok = slot_in_module(rel.addr);
     uint32_t target_prot = 0;
+    uint32_t target_region_flags = 0;
     const char *target_reason = "not-checked";
     const bool target_ok = actual != 0 &&
-        hook_target_valid(actual, target_prot, target_reason);
+        hook_target_valid(actual, target_prot, target_region_flags,
+                          target_reason);
     const bool accepted = !deny_all_hooks && actual != 0 &&
         (allow_all_hooks || (slot_ok && target_ok));
 
@@ -85932,10 +85986,11 @@ static bool load_elf64(ArmExecCtx &ctx, const char *path,
       if (corrupt_got <= 16)
         fprintf(stderr, "[arm64] GOT rewrite rejected during constructors: "
                         "%s slot=0x%08x expected=0x%llx actual=0x%llx "
-                        "slot_in_module=%d target_prot=0x%x target=%s (%s)\n",
+                        "slot_in_module=%d target_prot=0x%x "
+                        "target_region_flags=0x%x target=%s (%s)\n",
                 path, rel.addr, (unsigned long long)rel.value,
                 (unsigned long long)actual, slot_ok, target_prot,
-                target_reason, rel.symbol.c_str());
+                target_region_flags, target_reason, rel.symbol.c_str());
       continue;
     }
 
@@ -85945,9 +86000,10 @@ static bool load_elf64(ArmExecCtx &ctx, const char *path,
       fprintf(stderr, "[arm64] %s: GOT slot rewritten by constructor "
                       "(shell hook): slot=0x%08x expected=0x%llx "
                       "actual=0x%llx slot_in_module=%d target_prot=0x%x "
-                      "target=%s (%s)\n", path, rel.addr,
-              (unsigned long long)rel.value, (unsigned long long)actual,
-              slot_ok, target_prot, target_reason, rel.symbol.c_str());
+                      "target_region_flags=0x%x target=%s (%s)\n", path,
+              rel.addr, (unsigned long long)rel.value,
+              (unsigned long long)actual, slot_ok, target_prot,
+              target_region_flags, target_reason, rel.symbol.c_str());
   }
   if (corrupt_got) {
     fprintf(stderr, "[arm64] %s: rejecting image: %u linker-owned GOT "
