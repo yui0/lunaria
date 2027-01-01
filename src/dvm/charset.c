@@ -434,10 +434,22 @@ static char *utf32_decode(const struct jcs *cs, const uint8_t *in, size_t n,
                           size_t *out_len)
 {
   bool little = cs->kind == JCS_UTF32LE;
-  if (cs->kind == JCS_UTF32 && n >= 4) {
+  if (n >= 4) {
     uint32_t bom = read_unit32(in, false);
-    if (bom == 0x0000feffu || bom == 0xfffe0000u) {
-      little = bom == 0xfffe0000u;
+    bool be_bom = bom == 0x0000feffu;
+    bool le_bom = bom == 0xfffe0000u;
+    if (cs->kind == JCS_UTF32) {
+      /* The auto charset accepts either BOM and defaults to big-endian. */
+      if (be_bom || le_bom) {
+        little = le_bom;
+        in += 4;
+        n -= 4;
+      }
+    } else if ((cs->kind == JCS_UTF32BE && be_bom) ||
+               (cs->kind == JCS_UTF32LE && le_bom)) {
+      /* Explicit byte order consumes only its matching BOM, as the JDK
+       * UTF-32BE/LE decoders do.  An opposite-order BOM remains an invalid
+       * code unit and is replaced below. */
       in += 4;
       n -= 4;
     }
@@ -818,6 +830,10 @@ uint8_t *jcs_encode(const struct jcs *cs, const char *wtf8, size_t n,
       size_t len;
       uint32_t cp = wtf8_cp(p + i, n - i, &len);
       i += len;
+      /* The bulk String.getBytes/Charset.encode helper keeps the historical
+       * '?' replacement for malformed surrogates, matching the UTF-16 bulk
+       * path.  The stateful CharsetEncoder path uses U+FFFD instead; see
+       * ce_stream() in dvm_runtime.c. */
       if (cp >= 0xd800u && cp <= 0xdfffu) cp = '?';
       else if (cp > 0x10ffffu) cp = JCS_FFFD;
       if (little) {
@@ -847,6 +863,8 @@ uint8_t *jcs_encode(const struct jcs *cs, const char *wtf8, size_t n,
   size_t bom = cs->kind == JCS_UTF16;
   if (bom) u[0] = 0xfeff;
   size_t k = bom + jcs_wtf8_to_utf16(wtf8, n, u + bom);
+  /* Keep the bulk helper's historical '?' replacement for lone surrogates;
+   * jcs_encoder_encode() uses U+FFFD when driven by CharsetEncoder. */
   for (size_t i = 0; i < k; i++) {
     if (u[i] >= 0xd800 && u[i] <= 0xdbff) {
       if (i + 1 < k && u[i + 1] >= 0xdc00 && u[i + 1] <= 0xdfff) i++;
@@ -877,7 +895,7 @@ struct jcs_decoder {
   int qh, qn;
   int held;                  /* a byte read ahead and not consumed, or -3 */
   int held_unit;             /* UTF-16: a unit read ahead, or -1 */
-  bool bom_done;             /* JCS_UTF16: the byte-order mark was looked for */
+  bool bom_done;             /* JCS_UTF16/UTF32: the BOM was looked for */
   bool little;
   bool done;
 };
@@ -1074,10 +1092,17 @@ static int dec_fill(struct jcs_decoder *d, int (*next_byte)(void *), void *ctx)
           (uint32_t)b[3] << 24
         : (uint32_t)b[0] << 24 | (uint32_t)b[1] << 16 |
           (uint32_t)b[2] << 8 | (uint32_t)b[3];
-      if (d->cs.kind == JCS_UTF32 && !d->bom_done) {
+      if (!d->bom_done) {
         d->bom_done = true;
-        if (cp == 0x0000feffu) continue;
-        if (cp == 0xfffe0000u) { d->little = true; continue; }
+        if (d->cs.kind == JCS_UTF32) {
+          /* Auto mode starts big-endian, so a little-endian BOM is still
+           * decoded as 0xFFFE0000 before the byte order is switched. */
+          if (cp == 0x0000feffu) continue;
+          if (cp == 0xfffe0000u) { d->little = true; continue; }
+        } else if (cp == 0x0000feffu) {
+          /* Explicit UTF-32BE/LE consumes a BOM in its fixed byte order. */
+          continue;
+        }
       }
       if (cp > 0x10ffffu || (cp >= 0xd800u && cp <= 0xdfffu)) cp = JCS_FFFD;
       push_cp(d, cp);
