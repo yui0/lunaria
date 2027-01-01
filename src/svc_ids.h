@@ -2180,6 +2180,11 @@ enum SvcId : uint32_t {
   SVC_AAUDIO_STATE_TEXT,
   SVC_ASENSOR_Q_REGISTER,
   SVC_MEMFD_CREATE,
+  /* creat(path, mode) == open(path, O_WRONLY|O_CREAT|O_TRUNC, mode).  Appended
+   * here rather than beside SVC_LIBC_OPEN: inserting mid-enum shifts every
+   * later number, and the A32 fast-stub code encodes a few of them literally.
+   * libdu.so (shuzilm DeviceID) imports it directly. */
+  SVC_CREAT,
   SVC_TRAMP_TOTAL,
 };
 

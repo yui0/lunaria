@@ -916,6 +916,7 @@ static const std::pair<const char *, uint32_t> kSymbolSvcMap[] = {
 
   {"open",                  SVC_LIBC_OPEN},
   {"open64",                SVC_LIBC_OPEN},
+  {"creat",                 SVC_CREAT},
   {"openat",                SVC_OPENAT},
   {"close",                 SVC_LIBC_CLOSE},
   {"read",                  SVC_LIBC_READ},
@@ -48568,6 +48569,26 @@ aaudio_write_retry:
     }
     if (LUNARIA_ENV("LUNARIA_TRACE_OPEN"))
       fprintf(stderr, "[open] %s -> fd=%d\n", path ? path : "(null)", fd);
+    ret32((uint32_t)fd);
+    break;
+  }
+  case SVC_CREAT: {
+    /* creat(path, mode) is open(path, O_WRONLY|O_CREAT|O_TRUNC, mode) in the
+     * guest's flag numbering (Android: O_WRONLY=1, O_CREAT=0x40, O_TRUNC=0x200).
+     * libdu.so (shuzilm DeviceID) imports it directly. */
+    const char *path = ctx.is_arm64 ? ctx.mem.cstr(g_svc_args64[0])
+                       : ctx.mem.cstr(r0);
+    const mode_t mode = (mode_t)arg32(1);
+    int fd = guest_open_path(path, 0x241, mode);
+    if (fd < 0) {
+      int e = errno;
+      if (uint32_t eva = errno_va(ctx, g_current_tid))
+        ctx.mem.write32(eva, guest_errno_word(e));
+      errno = e;
+    }
+    if (LUNARIA_ENV("LUNARIA_TRACE_OPEN"))
+      fprintf(stderr, "[creat] %s mode=%#o -> fd=%d\n",
+              path ? path : "(null)", (unsigned)mode, fd);
     ret32((uint32_t)fd);
     break;
   }
