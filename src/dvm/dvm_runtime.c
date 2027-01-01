@@ -42086,10 +42086,16 @@ static bool ce_stream(struct dvm *vm,dvm_ref self,const union dvm_value *args,in
         produced+=step.produced;
         if(step.result!=JCS_UNDERFLOW) { result=step.result; break; }
       } else {
-        uint8_t replacement[2]={'?',0}; size_t n=1;
+        uint8_t replacement[4]={'?',0,0,0}; size_t n=1;
         if(s->cs.kind==JCS_UTF16 || s->cs.kind==JCS_UTF16BE || s->cs.kind==JCS_UTF16LE) {
           n=2; replacement[0]=s->cs.kind==JCS_UTF16LE ? 0xfd : 0xff;
           replacement[1]=s->cs.kind==JCS_UTF16LE ? 0xff : 0xfd;
+        } else if(s->cs.kind==JCS_UTF32 || s->cs.kind==JCS_UTF32BE || s->cs.kind==JCS_UTF32LE) {
+          n=4; bool le=s->cs.kind==JCS_UTF32LE;
+          replacement[le ? 0 : 3]=0xfd;
+          replacement[le ? 1 : 2]=0xff;
+          replacement[le ? 2 : 1]=0x00;
+          replacement[le ? 3 : 0]=0x00;
         }
         if((size_t)room-produced<n) { result=JCS_OVERFLOW; break; }
         memcpy(output+outpos+produced,replacement,n); produced+=n;

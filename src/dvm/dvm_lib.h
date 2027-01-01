@@ -54,6 +54,9 @@ enum jcs_kind {
   JCS_UTF16,      /* BOM-detecting on decode, BOM + big-endian on encode */
   JCS_UTF16BE,
   JCS_UTF16LE,
+  JCS_UTF32,      /* BOM-detecting on decode, BOM + big-endian on encode */
+  JCS_UTF32BE,
+  JCS_UTF32LE,
   JCS_NATIVE,
 };
 
