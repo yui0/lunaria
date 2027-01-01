@@ -35073,6 +35073,7 @@ static void thread_publish(const ArmThread &t)
   g_thread_by_tid[slot->id] = slot;
 }
 
+static void note_engine_needed(void);
 static int guest_pthread_create(ArmExecCtx &ctx,GuestVA out,GuestVA attr,GuestVA function,
                                 GuestVA argument,uint32_t lr,bool detached,uint32_t *created)
 {
@@ -35203,6 +35204,14 @@ static int guest_pthread_create(ArmExecCtx &ctx,GuestVA out,GuestVA attr,GuestVA
     }
     if(created)*created=t.id;
     thread_mark_ready(t.id);
+    /* A thread that has never run waits in the start queue for the pump's
+     * scheduling pass.  The pass lives behind the main JIT: an app whose
+     * guest code has only ever executed through JNI callbacks (a plain
+     * NativeActivity, no app_process spawn) has jit64 == NULL, the pump
+     * returns before scheduling anything, and every thread created here
+     * stays asleep forever.  Any thread creation is proof that an engine
+     * is needed, so raise the same flag app_process spawn does. */
+    note_engine_needed();
     if (r0) {
       if (t.is_arm64) {
         uint64_t tid64 = pthread_handle;
@@ -85237,6 +85246,10 @@ static bool load_elf64(ArmExecCtx &ctx, const char *path,
 }
 
 VM_VAR(492, java_program_needs_engine, {false}, std::atomic<bool>);
+static void note_engine_needed(void)
+{
+  java_program_needs_engine.store(true, std::memory_order_release);
+}
 static void ensure_main_jit(ArmExecCtx &ctx)
 {
   if (!ctx.jit64 || !ctx.cb64) {
