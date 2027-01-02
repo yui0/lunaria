@@ -495,6 +495,27 @@ int luna_os_event_drain(int fd, uint64_t *out)
   return 0;
 }
 
+int luna_os_random_device_open(int strong, int cloexec, int nonblock,
+                               int accmode, int opath)
+{
+  /* The host kernel owns the device semantics (including /dev/random
+   * blocking); map the guest access mode and flags instead of forcing
+   * O_RDONLY.  O_PATH is passed through when the host kernel supports it. */
+  (void)opath;
+  int access = accmode == 1 ? O_WRONLY : accmode == 2 ? O_RDWR : O_RDONLY;
+  int flags = access | (cloexec ? O_CLOEXEC : 0) | (nonblock ? O_NONBLOCK : 0);
+#ifdef O_PATH
+  if (opath) flags |= O_PATH;
+#endif
+  return open(strong ? "/dev/random" : "/dev/urandom", flags);
+}
+
+int luna_os_random_device_fd(int fd)
+{
+  (void)fd;   /* the host's own device node answers every operation */
+  return 0;
+}
+
 int luna_os_poll_create(int cloexec)
 {
   return epoll_create1(cloexec ? EPOLL_CLOEXEC : 0);

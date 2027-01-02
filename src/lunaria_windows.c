@@ -308,6 +308,22 @@ int luna_os_random(void *buffer, size_t length)
   return 0;
 }
 
+/* A read from the synthetic /dev/urandom descriptor. The device never blocks
+ * and never runs out: every call draws fresh bytes instead of draining a
+ * finite backing object (std::random_device treats a short read as failure). */
+static ptrdiff_t win_entropy_read(void *buffer, size_t length)
+{
+  if (!length) return 0;
+  if (!buffer) {
+    errno = EFAULT;
+    return -1;
+  }
+  /* Android's 4 KiB page caps one read at MAX_RW_COUNT, as the kernel does. */
+  if (length > 0x7ffff000u) length = 0x7ffff000u;
+  if (luna_os_random(buffer, length) != 0) return -1;
+  return (ptrdiff_t)length;
+}
+
 void *luna_os_library_open(const char *path)
 {
   wchar_t *wide = luna_file_wide(path);
@@ -1951,11 +1967,46 @@ int luna_file_unlinkat(int dirfd, const char *path, int flags)
   CloseHandle(handle);
   return ok ? 0 : luna_file_error(error);
 }
+/* The synthetic /dev/urandom and /dev/random nodes share one fixed identity so
+ * path-based stat() and fstat() on the open descriptor agree.  st_rdev uses the
+ * Linux major:minor encoding (1:9 urandom, 1:8 random); st_dev is a fixed
+ * synthetic devtmpfs-like id and st_ino is the minor number. */
+static int win_random_device_strong(const char *path)
+{
+  if (path && luna_streq(path, "/dev/random")) return 1;
+  if (path && luna_streq(path, "/dev/urandom")) return 0;
+  return -1;
+}
+
+static int win_random_device_fill(int strong, luna_file_info *info)
+{
+  const uint64_t minor = strong ? 8ull : 9ull;
+  luna_file_info result = { 0 };
+  result.mode = 0020000u | 0666u;   /* crw-rw-rw- */
+  result.device = (1ull << 8) | 0ull;
+  result.inode = minor;
+  result.rdevice = (1ull << 8) | minor;
+  result.links = 1;
+  result.block_size = (uint32_t)luna_os_page_size();
+  *info = result;
+  return 0;
+}
+
 int luna_file_accessat(int dirfd, const char *path, int mode, int flags)
 {
   if (mode & ~7 || flags & ~(LUNA_AT_NOFOLLOW | LUNA_AT_EACCESS)) {
     errno = EINVAL;
     return -1;
+  }
+  if (win_random_device_strong(path) >= 0) {
+    /* The node is crw-rw-rw-: F_OK/R_OK/W_OK succeed.  It has no execute
+     * bits, so X_OK is denied for the non-root guest app; this matches the
+     * 0666 mode returned by fstat/stat and the writable-open path. */
+    if (mode & 1 /*X_OK*/) {
+      errno = EACCES;
+      return -1;
+    }
+    return 0;
   }
   wchar_t *wide = luna_file_wide(path);
   if (!wide) return -1;
@@ -2136,6 +2187,11 @@ static int file_handle_info(HANDLE handle, luna_file_info *info, int nofollow)
   *info = result;
   return 0;
 }
+/* Lock-based accessors for an open entropy descriptor; defined next to
+ * lookup_kind() once the socket list is available. */
+static int win_entropy_strong(int fd);
+static int win_entropy_mode(int fd, int *accmode, int *opath);
+
 int luna_file_fd_info(int fd, luna_file_info *info)
 {
   if (!info) {
@@ -2145,6 +2201,12 @@ int luna_file_fd_info(int fd, luna_file_info *info)
   if (fd < 0) {
     errno = EBADF;
     return -1;
+  }
+  const int strong = win_entropy_strong(fd);
+  if (strong >= 0) {
+    /* A character device, not the CRT "NUL" handle the descriptor is built on:
+     * /dev/urandom is crw-rw-rw- 1:9 and seeking/telling is meaningless. */
+    return win_random_device_fill(strong, info);
   }
   if (lookup(fd) != INVALID_SOCKET) {
     luna_file_info result = { 0 };
@@ -2171,6 +2233,10 @@ int luna_file_infoat(int dirfd, const char *path, luna_file_info *info, int flag
     errno = EFAULT;
     return -1;
   }
+  /* Path-based stat/lstat/fstatat of the synthetic random nodes must answer
+   * exactly like fstat() on the open descriptor (no host \dev\urandom exists). */
+  const int random_strong = win_random_device_strong(path);
+  if (random_strong >= 0) return win_random_device_fill(random_strong, info);
   if (!*path && (flags & LUNA_AT_EMPTY_PATH) && dirfd != LUNA_AT_FDCWD)
     return luna_file_fd_info(dirfd, info);
   const char *query = !*path && (flags & LUNA_AT_EMPTY_PATH) ? "." : path;
@@ -2833,10 +2899,30 @@ static ptrdiff_t file_positional_io(int fd, void *buffer, size_t length, int64_t
 }
 ptrdiff_t luna_file_pread(int fd, void *buffer, size_t length, int64_t offset)
 {
+  if (luna_os_random_device_fd(fd)) {
+    int accmode = 0, opath = 0;
+    if (win_entropy_mode(fd, &accmode, &opath) != 0) { errno = EBADF; return -1; }
+    if (opath || accmode == 1 /*O_WRONLY*/) { errno = EBADF; return -1; }
+    if (offset < 0) {
+      errno = EINVAL;
+      return -1;
+    }
+    return win_entropy_read(buffer, length);
+  }
   return file_positional_io(fd, buffer, length, offset, 0);
 }
 ptrdiff_t luna_file_pwrite(int fd, const void *buffer, size_t length, int64_t offset)
 {
+  if (luna_os_random_device_fd(fd)) {
+    int accmode = 0, opath = 0;
+    if (win_entropy_mode(fd, &accmode, &opath) != 0) { errno = EBADF; return -1; }
+    /* A read-only/O_PATH descriptor cannot pwrite; a writable open accepts
+     * the bytes as entropy injection (the NUL backing handle would discard
+     * them anyway, but file_positional_io() rejects the non-disk handle with
+     * ESPIPE before reaching WriteFile). */
+    if (opath || accmode == 0 /*O_RDONLY*/) { errno = EBADF; return -1; }
+    return (ptrdiff_t)length;
+  }
   return file_positional_io(fd, (void *)buffer, length, offset, 1);
 }
 
@@ -3490,13 +3576,16 @@ int luna_file_memstream_finish(luna_file_memstream *writer,
   return 0;
 }
 /* Winsock descriptors and I/O. */
-enum win_fd_kind { WIN_FD_SOCKET, WIN_FD_EVENT, WIN_FD_EPOLL };
+enum win_fd_kind { WIN_FD_SOCKET, WIN_FD_EVENT, WIN_FD_EPOLL, WIN_FD_ENTROPY };
 struct win_epoll;
 struct socket_state {
   unsigned references;
   char *bound_unix_path, *peer_unix_path;
   int pending_right_plus_one;
   int nonblock, append;
+  /* WIN_FD_ENTROPY only: /dev/random (1) vs /dev/urandom (0), the guest
+   * O_ACCMODE (0 RDONLY, 1 WRONLY, 2 RDWR) and the guest O_PATH flag. */
+  int strong, accmode, opath;
   void (*on_close)(void *);
   void *close_data;
   enum win_fd_kind kind;
@@ -3626,6 +3715,31 @@ static SOCKET lookup_kind(int fd, enum win_fd_kind *kind)
   return result;
 }
 static SOCKET lookup(int fd) { return lookup_kind(fd, NULL); }
+
+/* -1 when fd is not an entropy descriptor; otherwise the node identity. */
+static int win_entropy_strong(int fd)
+{
+  AcquireSRWLockShared(&socket_lock);
+  struct socket_fd *entry = socket_find_locked(fd);
+  int strong = (entry && entry->state->kind == WIN_FD_ENTROPY)
+                   ? entry->state->strong : -1;
+  ReleaseSRWLockShared(&socket_lock);
+  return strong;
+}
+
+/* Fills the guest open mode for an entropy descriptor; -1 otherwise. */
+static int win_entropy_mode(int fd, int *accmode, int *opath)
+{
+  AcquireSRWLockShared(&socket_lock);
+  struct socket_fd *entry = socket_find_locked(fd);
+  int ok = entry && entry->state->kind == WIN_FD_ENTROPY;
+  if (ok) {
+    if (accmode) *accmode = entry->state->accmode;
+    if (opath) *opath = entry->state->opath;
+  }
+  ReleaseSRWLockShared(&socket_lock);
+  return ok ? 0 : -1;
+}
 intptr_t luna_socket_native(int fd)
 {
   SOCKET socket = lookup(fd);
@@ -3858,6 +3972,42 @@ int luna_os_event_drain(int fd, uint64_t *out)
   return win_event_transfer(fd, out, false);
 }
 
+/* /dev/urandom as a synthetic descriptor: a CRT slot over the "NUL" device
+ * carries the number, and every read draws from the host CSPRNG. Nothing on
+ * disk backs it, so no temporary file and no path in the host namespace enter
+ * the descriptor table. */
+int luna_os_random_device_open(int strong, int cloexec, int nonblock,
+                               int accmode, int opath)
+{
+  (void)nonblock;   /* the host CSPRNG never blocks */
+  int fd = wrap_descriptor(INVALID_SOCKET, WIN_FD_ENTROPY, 0, 0, NULL);
+  if (fd < 0) return -1;
+  AcquireSRWLockExclusive(&socket_lock);
+  struct socket_fd *entry = socket_find_locked(fd);
+  if (entry) {
+    /* Android's /dev/random and /dev/urandom share one CSPRNG pool, but the
+     * guest-visible st_rdev (1:8 vs 1:9) and the strong flag stay distinct. */
+    entry->state->strong = strong ? 1 : 0;
+    entry->state->accmode = accmode;
+    entry->state->opath = opath ? 1 : 0;
+  }
+  ReleaseSRWLockExclusive(&socket_lock);
+  if (!cloexec && luna_fd_cloexec(fd, 0)) {
+    int error = errno;
+    luna_fd_close(fd);
+    errno = error;
+    return -1;
+  }
+  return fd;
+}
+
+int luna_os_random_device_fd(int fd)
+{
+  enum win_fd_kind kind;
+  lookup_kind(fd, &kind);
+  return kind == WIN_FD_ENTROPY;
+}
+
 static ptrdiff_t win_event_fd_io(int fd, void *buffer, size_t length, bool writing)
 {
   uint64_t count = 0;
@@ -4024,8 +4174,14 @@ static int win_epoll_scan_locked(struct win_epoll *poller, luna_os_poll_event *e
     struct win_epoll_entry *entry = &poller->entries[i];
     if (entry->disabled) continue;
     struct socket_state *watched = entry->description;
+    /* The entropy device is permanently readable/writable and never changes
+     * readiness, matching the kernel random device's poll() callback.  Under
+     * edge triggering the kernel likewise emits no repeat wakeup without a
+     * state change, so reads deliberately do not bump read_epoch; callers that
+     * want level semantics (or a re-arm via EPOLL_CTL_MOD) must use LT. */
     uint32_t ready = watched->kind == WIN_FD_EVENT ? win_event_ready(watched) :
-                      win_epoll_socket_ready(poller->native[i].revents);
+                     watched->kind == WIN_FD_ENTROPY ? (WIN_EPOLL_READ | WIN_EPOLL_WRITE) :
+                     win_epoll_socket_ready(poller->native[i].revents);
     ready &= entry->interest.events | WIN_EPOLL_ERR | WIN_EPOLL_HUP;
     if (entry->interest.events & WIN_EPOLL_EDGE) {
       uint32_t changed = ready & ~entry->observed;
@@ -4369,7 +4525,8 @@ int luna_fd_get_status(int fd)
   AcquireSRWLockShared(&socket_lock);
   for (struct socket_fd *p = sockets; p; p = p->next) {
     if (p->fd != fd) continue;
-    int flags = _O_RDWR | (p->state->nonblock ? LUNA_FILE_NONBLOCK : 0) |
+    int flags = (p->state->kind == WIN_FD_ENTROPY ? _O_RDONLY : _O_RDWR) |
+                (p->state->nonblock ? LUNA_FILE_NONBLOCK : 0) |
                 (p->state->append ? _O_APPEND : 0);
     ReleaseSRWLockShared(&socket_lock);
     return flags;
@@ -5236,6 +5393,13 @@ ptrdiff_t luna_fd_read(int fd, void *buffer, size_t length)
   enum win_fd_kind kind;
   SOCKET socket = lookup_kind(fd, &kind);
   unsigned int n = length > INT_MAX ? INT_MAX : (unsigned int)length;
+  if (kind == WIN_FD_ENTROPY) {
+    int accmode = 0, opath = 0;
+    if (win_entropy_mode(fd, &accmode, &opath) != 0) { errno = EBADF; return -1; }
+    /* O_PATH descriptors and O_WRONLY opens cannot read, as on Linux. */
+    if (opath || accmode == 1 /*O_WRONLY*/) { errno = EBADF; return -1; }
+    return win_entropy_read(buffer, length);
+  }
   if (kind == WIN_FD_EVENT) return win_event_fd_io(fd, buffer, length, false);
   if (kind == WIN_FD_EPOLL) {
     errno = EINVAL;
@@ -5258,6 +5422,15 @@ ptrdiff_t luna_fd_write(int fd, const void *buffer, size_t length)
   enum win_fd_kind kind;
   SOCKET socket = lookup_kind(fd, &kind);
   unsigned int n = length > INT_MAX ? INT_MAX : (unsigned int)length;
+  if (kind == WIN_FD_ENTROPY) {
+    int accmode = 0, opath = 0;
+    if (win_entropy_mode(fd, &accmode, &opath) != 0) { errno = EBADF; return -1; }
+    /* O_RDONLY (and O_PATH) descriptors cannot write.  A writable open accepts
+     * the bytes as entropy injection, exactly like the kernel random device;
+     * the payload itself is discarded. */
+    if (opath || accmode == 0 /*O_RDONLY*/) { errno = EBADF; return -1; }
+    return (ptrdiff_t)length;
+  }
   if (kind == WIN_FD_EVENT) return win_event_fd_io(fd, (void *)buffer, length, true);
   if (kind == WIN_FD_EPOLL) {
     errno = EINVAL;
@@ -5453,7 +5626,13 @@ rescan:
     const struct socket_fd *record = socket_find_locked((int)fds[i].fd);
     const SOCKET socket = record ? record->socket : INVALID_SOCKET;
     if (record && record->state->kind != WIN_FD_SOCKET) {
-      if (record->state->kind == WIN_FD_EVENT) {
+      if (record->state->kind == WIN_FD_ENTROPY) {
+        fds[i].revents = fds[i].events & (POLLIN | POLLOUT);
+        /* Only mark the synthetic-wait path when something is actually
+         * reported; an events==0 entry must let the loop sleep for timeout
+         * instead of rescanning every 2 ms. */
+        if (fds[i].revents) has_pipes = 1;
+      } else if (record->state->kind == WIN_FD_EVENT) {
         const uint32_t bits = win_event_ready(record->state);
         if (bits & WIN_EPOLL_READ) fds[i].revents |= fds[i].events & POLLIN;
         if (bits & WIN_EPOLL_WRITE) fds[i].revents |= fds[i].events & POLLOUT;

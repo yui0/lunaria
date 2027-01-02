@@ -1805,6 +1805,31 @@ void luna_os_command_pipe_close(intptr_t pipe);
 /* Fill with bytes from the host's cryptographic random source. */
 int luna_os_random(void *buffer, size_t length);
 
+/* Open /dev/urandom (strong == 0) or /dev/random (strong != 0) for the guest.
+ *
+ * Windows has no /dev device tree: the descriptor is a synthetic CRT slot
+ * backed by the host CSPRNG (RtlGenRandom).  Reads draw fresh bytes, writes
+ * to a writable open are accepted as entropy-injection no-ops, fstat reports
+ * a character device (st_rdev 1:9 for urandom, 1:8 for random) and poll/epoll
+ * report it always ready.
+ *
+ * POSIX hosts open the real /dev node, so the kernel answers read/pread/lseek/
+ * fstat/poll/epoll and the blocking semantics are the host kernel's: Linux
+ * /dev/random can block during early boot or on pre-5.6 kernels, while
+ * /dev/urandom never blocks.  nonblock (guest O_NONBLOCK) and accmode (guest
+ * O_ACCMODE: 0 RDONLY, 1 WRONLY, 2 RDWR) are mapped onto the host open flags;
+ * opath (guest O_PATH) is passed through where the host supports it.  If the
+ * host lacks the node entirely, open fails with ENOENT; there is no userspace
+ * fallback because emulating the kernel device (poll/epoll/ioctl/lseek)
+ * would duplicate the Windows layer.
+ *
+ * luna_os_random_device_fd() reports synthetic descriptors that need
+ * emulation in callers that issue host I/O directly; it is always 0 on POSIX,
+ * where the real device node answers every operation. */
+int luna_os_random_device_open(int strong, int cloexec, int nonblock,
+                               int accmode, int opath);
+int luna_os_random_device_fd(int fd);
+
 /* The host's network interfaces, for java.net.NetworkInterface.  Fills `out`
  * with at most `capacity` entries and returns how many; an interface is listed
  * once with all of its addresses; `index` is the host's interface index.  The

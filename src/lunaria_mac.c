@@ -807,6 +807,24 @@ static int luna_event_slot(int fd)
   return -1;
 }
 
+int luna_os_random_device_open(int strong, int cloexec, int nonblock,
+                               int accmode, int opath)
+{
+  /* macOS /dev/random and /dev/urandom are both non-blocking CSPRNG devices;
+   * map the guest access mode and flags.  Darwin has no O_PATH, so opath is
+   * ignored here (the guest O_PATH case is a Linux-ABI probe). */
+  (void)opath;
+  int access = accmode == 1 ? O_WRONLY : accmode == 2 ? O_RDWR : O_RDONLY;
+  int flags = access | (cloexec ? O_CLOEXEC : 0) | (nonblock ? O_NONBLOCK : 0);
+  return open(strong ? "/dev/random" : "/dev/urandom", flags);
+}
+
+int luna_os_random_device_fd(int fd)
+{
+  (void)fd;   /* the host's own device node answers every operation */
+  return 0;
+}
+
 int luna_os_event_open(unsigned initval, int nonblock)
 {
   int fds[2], slot = -1;

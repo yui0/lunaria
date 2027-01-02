@@ -4169,7 +4169,7 @@ static bool a64_read_unmapped(bool is_arm64, int fd, GuestVA dst, size_t len, ss
     n = luna_fd_read(fd, &probe, 1);
   }
   if (n > 0) {
-    lseek(fd, -1, SEEK_CUR);
+    if (!luna_os_random_device_fd(fd)) lseek(fd, -1, SEEK_CUR);
     errno = EFAULT;
     n = -1;
   }
@@ -7378,11 +7378,11 @@ static const char *synthetic_proc_path_raw(const char *path) {
     if (luna_streq(path, "/proc/sys/kernel/random/uuid")) {
       static char uuid_f[SYNTH_TMP_PATH] = "";
       uint8_t b[16];
-      bool have = false;
-      if (FILE *ur = luna_file_fopen("/dev/urandom", "rb")) {
-        have = (fread(b, 1, 16, ur) == 16);
-        fclose(ur);
-      }
+      /* Use the host CSPRNG directly: on Windows /dev/urandom is only a
+       * synthetic descriptor and fopen() of the guest path is not the
+       * intended host access, while the POSIX backend reads the kernel
+       * source through the same helper. */
+      bool have = (luna_os_random(b, sizeof b) == 0);
       if (!have) for (int i = 0; i < 16; ++i) b[i] = (uint8_t)(rand() & 0xff);
       b[6] = (uint8_t)((b[6] & 0x0f) | 0x40);   /* version 4 */
       b[8] = (uint8_t)((b[8] & 0x3f) | 0x80);   /* variant 1 */
@@ -28246,6 +28246,41 @@ static int guest_open_path(const char *path, int flags, mode_t mode) {
       if (sl) path = sl;
     }
   }
+  /* /dev/urandom and /dev/random: Android's entropy character devices.  On
+   * Windows there is no /dev tree, so the backend serves them from the host
+   * CSPRNG through a synthetic descriptor; on POSIX the host's real node is
+   * opened.  Writable opens are accepted (the kernel accepts entropy input).
+   * TapTap's SDK builds a std::random_device in an ELF constructor, and an
+   * uncaught open failure terminates the process. */
+  if (luna_streq(path, "/dev/urandom") || luna_streq(path, "/dev/random")) {
+    /* Guest Linux ABI flag bits; the common ones match on arm32 and arm64. */
+    constexpr int G_O_CREAT    = 0x000040;
+    constexpr int G_O_EXCL     = 0x000080;
+    constexpr int G_O_NONBLOCK = 0x000800;
+    constexpr int G_O_CLOEXEC  = 0x080000;
+    constexpr int G_O_PATH     = 0x200000;
+    /* O_DIRECTORY is 0x4000 on the ARM32 legacy ABI and 0x10000 on
+     * asm-generic/arm64; each value is O_DIRECT on the other ABI, but
+     * O_DIRECT on a character device is rejected by the kernel anyway, so
+     * treating either bit as a directory request is safe for this node. */
+    constexpr int G_O_DIRECTORY_MASK = 0x004000 | 0x010000;
+    if (flags & G_O_DIRECTORY_MASK) {
+      errno = ENOTDIR;
+      return -1;
+    }
+    if ((flags & (G_O_CREAT | G_O_EXCL)) == (G_O_CREAT | G_O_EXCL)) {
+      errno = EEXIST;   /* the node already exists */
+      return -1;
+    }
+    const int strong = luna_streq(path, "/dev/random") ? 1 : 0;
+    const int fd = luna_os_random_device_open(
+        strong, (flags & G_O_CLOEXEC) != 0, (flags & G_O_NONBLOCK) != 0,
+        flags & 3 /*O_ACCMODE*/, (flags & G_O_PATH) != 0);
+    if (LUNARIA_ENV("LUNARIA_TRACE_OPEN"))
+      fprintf(stderr, "[guest_open] %s flags=%#x -> fd=%d errno=%d\n",
+              path, flags, fd, fd < 0 ? errno : 0);
+    return fd;
+  }
   /* Same in-memory /proc/<tid>/{status,stat,comm} fopen uses.  open(2)
    * must not fall through to the host /proc block for a live guest tid
    * and invent ENOENT — NMSS opens these with open, not fopen. */
@@ -38565,9 +38600,12 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
         ret32(~0u);
         break;
       }
-      off_t rc = lseek((int)(int64_t)g_svc_args64[0],
-                       (off_t)(int64_t)g_svc_args64[1],
-                       (int)g_svc_args64[2]);
+      const int fd = (int)(int64_t)g_svc_args64[0];
+      /* /dev/urandom is a noop_llseek character device: every seek succeeds
+       * and reports position 0. */
+      off_t rc = luna_os_random_device_fd(fd)
+                 ? (off_t)0
+                 : lseek(fd, (off_t)(int64_t)g_svc_args64[1], (int)g_svc_args64[2]);
       ret64(rc < 0 ? (uint64_t)guest_syscall_errno(errno) : (uint64_t)rc);
       break;
     }
@@ -39618,6 +39656,12 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
         break;
       }
       if (req == GUEST_FIONREAD || req == (unsigned long)FIONREAD) {
+        if (luna_os_random_device_fd(fd)) {
+          /* The random character device implements no FIONREAD on Linux;
+           * luna_socket_available() would only see the backing NUL handle. */
+          ret64((uint64_t)-(int64_t)ENOTTY);
+          break;
+        }
         int avail = 0;
         if (luna_socket_available(fd, &avail) != 0) {
           ret64((uint64_t)-(int64_t)guest_net::host_errno_to_guest_linux(errno));
@@ -50572,6 +50616,16 @@ aaudio_write_retry:
       break;
     }
     if (req == GUEST_FIONREAD || req == (unsigned long)FIONREAD) {
+      /* The synthetic random character device implements no FIONREAD; the
+       * backing handle is a NUL fd, so luna_socket_available() would only
+       * answer ENOTSOCK.  Linux returns ENOTTY for an unsupported ioctl. */
+      if (luna_os_random_device_fd(fd)) {
+        errno = ENOTTY;
+        if (uint32_t eva = errno_va(ctx, g_current_tid))
+          ctx.mem.write32(eva, guest_errno_word(errno));
+        ret32(~0u);
+        break;
+      }
       int n = 0;
       if (luna_socket_available(fd, &n) != 0) {
         if (uint32_t eva = errno_va(ctx, g_current_tid))
@@ -50728,8 +50782,13 @@ aaudio_write_retry:
       char lp[64] = {0};
       if (rc < 2000) {
         if (luna_os_fd_path(fd, lp, sizeof lp) != 0) lp[0] = '\0';
+        /* Synthetic random descriptors have no host file offset; avoid
+         * lseek() on the backing NUL handle in the trace-only path. */
+        const long trace_off = luna_os_random_device_fd(fd)
+                                   ? 0L
+                                   : (long)lseek(fd, 0, SEEK_CUR);
         fprintf(stderr, "[read] fd=%d req=%zu nr=%zd off=%ld path=%s lr=0x%08x\n",
-                fd, len, nr, (long)lseek(fd, 0, SEEK_CUR), lp, lr);
+                fd, len, nr, trace_off, lp, lr);
       }
       ++rc;
     }
@@ -50801,7 +50860,8 @@ aaudio_write_retry:
     // LP32 off_t is 32-bit; AAPCS64 passes the 64-bit off_t in x1 and whence in x2.
     off_t off = ctx.is_arm64 ? (off_t)(int64_t)g_svc_args64[1]
                 : (off_t)(int32_t)r1;
-    off_t res = lseek((int)r0, off, (int)r2);
+    off_t res = luna_os_random_device_fd((int)r0) ? (off_t)0
+                : lseek((int)r0, off, (int)r2);
     if (LUNARIA_ENV("LUNARIA_TRACE_LSEEK")) {
       char lp[64] = {0};
       if (luna_os_fd_path((int)r0, lp, sizeof lp) != 0) lp[0] = '\0';
@@ -50827,7 +50887,8 @@ aaudio_write_retry:
                   : (int64_t)((uint64_t)r2 | ((uint64_t)r3 << 32));
     uint32_t whence = ctx.is_arm64 ? (uint32_t)g_svc_args64[2]
                       : (regs[13] ? ctx.mem.read32(regs[13]) : 0u);
-    off_t res = lseek((int)r0, (off_t)off, (int)whence);
+    off_t res = luna_os_random_device_fd((int)r0) ? (off_t)0
+                : lseek((int)r0, (off_t)off, (int)whence);
     if (LUNARIA_ENV("LUNARIA_TRACE_LSEEK")) {
       char lp[64] = {0};
       if (luna_os_fd_path((int)r0, lp, sizeof lp) != 0) lp[0] = '\0';
@@ -60034,7 +60095,9 @@ fputws_done:
       ArmLockDropped unlocked;
       n = luna_file_pwrite((int)r0, buf, cnt, off);
     }
-    RET_SSIZE(n);
+    /* RET_SSIZE alone drops errno: a failed pwrite (e.g. EBADF on a
+     * read-only entropy descriptor) must reach the guest. */
+    RET_SSIZE_ERRNO(n);
     break;
   }
   case SVC_PREAD:
@@ -60092,7 +60155,8 @@ fputws_done:
       ArmLockDropped unlocked;
       n = luna_file_pwrite((int)r0, buf, cnt, (off_t)off);
     }
-    RET_SSIZE(n);
+    /* Same errno propagation as SVC_PWRITE above. */
+    RET_SSIZE_ERRNO(n);
     break;
   }
   case SVC_FGETS: {
