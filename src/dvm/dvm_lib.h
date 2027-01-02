@@ -36,14 +36,18 @@ bool dvm_image_webp_decode(const unsigned char *data, size_t size, int *w, int *
  *
  *  - decoding never fails: malformed input becomes U+FFFD, one per maximal
  *    ill-formed subsequence (Unicode 3.9, the ICU/Android behaviour);
- *  - encoding never fails: a character the charset cannot represent becomes
- *    the charset's replacement, '?' for every charset this handles;
- *  - "UTF-16" reads a byte-order mark (big-endian without one) and writes a
- *    big-endian one.
+ *  - bulk encoding never fails: unrepresentable characters and lone
+ *    surrogates use '?' in the historical String.getBytes() path, while
+ *    malformed input sequences normalized by wtf8_cp() become U+FFFD.
+ *    The stateful jcs_encoder_encode() path follows CodingErrorAction and
+ *    uses U+FFFD as the UTF-16/UTF-32 replacement;
+ *  - "UTF-16" and "UTF-32" read a byte-order mark (big-endian without one)
+ *    and write a big-endian one.  Explicit UTF-16BE/LE and UTF-32BE/LE use
+ *    their fixed byte order; UTF-32BE/LE also consume a matching BOM.
  *
- * UTF-8, ISO-8859-1, US-ASCII and the UTF-16 family are done here; every
- * other charset (GBK, Shift_JIS, EUC-KR, Big5, windows-125x …) goes through
- * the platform code-page API on Windows and iconv on Linux/macOS.
+ * UTF-8, ISO-8859-1, US-ASCII and the UTF-16/UTF-32 families are done here;
+ * every other charset (GBK, Shift_JIS, EUC-KR, Big5, windows-125x …) goes
+ * through the platform code-page API on Windows and iconv on Linux/macOS.
  */
 
 
@@ -54,6 +58,9 @@ enum jcs_kind {
   JCS_UTF16,      /* BOM-detecting on decode, BOM + big-endian on encode */
   JCS_UTF16BE,
   JCS_UTF16LE,
+  JCS_UTF32,      /* BOM-detecting on decode, BOM + big-endian on encode */
+  JCS_UTF32BE,
+  JCS_UTF32LE,
   JCS_NATIVE,
 };
 

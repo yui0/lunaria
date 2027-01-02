@@ -111,7 +111,13 @@ static bool ps_encode_segment(struct dvm *vm,dvm_ref self,struct ps_state *s,con
       break;
     }
     if(step.result==JCS_OVERFLOW) continue;
-    uint16_t replacement=(s->charset.kind==JCS_UTF16 || s->charset.kind==JCS_UTF16BE || s->charset.kind==JCS_UTF16LE) ? 0xfffd : '?';
+    const bool utf16 = s->charset.kind == JCS_UTF16 ||
+                        s->charset.kind == JCS_UTF16BE ||
+                        s->charset.kind == JCS_UTF16LE;
+    const bool utf32 = s->charset.kind == JCS_UTF32 ||
+                       s->charset.kind == JCS_UTF32BE ||
+                       s->charset.kind == JCS_UTF32LE;
+    uint16_t replacement=(utf16 || utf32) ? 0xfffd : '?';
     size_t length=step.error_length;
     step=jcs_encoder_encode(s->encoder,&replacement,1,dvm_array_data(vm,s->bytes),4096,true);
     if(step.result!=JCS_UNDERFLOW) { dvm__throw(vm,"java/nio/charset/CoderMalfunctionError","replacement output"); return false; }

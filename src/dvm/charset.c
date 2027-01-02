@@ -64,6 +64,13 @@ static const struct {
   { JCS_UTF16LE, "UTF-16LE",
     { "utf_16le", "x-utf-16le", "unicodelittleunmarked", NULL }
   },
+  { JCS_UTF32, "UTF-32", { "utf32", "utf_32", "unicode-1-1-utf-32", NULL } },
+  { JCS_UTF32BE, "UTF-32BE",
+    { "utf_32be", "x-utf-32be", "utf32be", NULL }
+  },
+  { JCS_UTF32LE, "UTF-32LE",
+    { "utf_32le", "x-utf-32le", "utf32le", NULL }
+  },
 };
 
 void jcs_default(struct jcs *out)
@@ -389,6 +396,67 @@ static char *utf16_decode(const struct jcs *cs, const uint8_t *in, size_t n,
   return utf16_string(in, n, little, true, out_len);
 }
 
+/* --- UTF-32 --------------------------------------------------------------- */
+
+static uint32_t read_unit32(const uint8_t *p, bool little)
+{
+  return little
+         ? (uint32_t)p[0] | (uint32_t)p[1] << 8 |
+           (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24
+         : (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 |
+           (uint32_t)p[2] << 8 | (uint32_t)p[3];
+}
+
+static char *utf32_string(const uint8_t *in, size_t bytes, bool little,
+                          bool replace, size_t *out_len)
+{
+  const size_t units = bytes / 4;
+  const size_t tail = (bytes & 3) ? 3 : 0;
+  if (units > (SIZE_MAX - tail - 1) / 4) return NULL;
+  char *out = malloc(units * 4 + tail + 1);
+  if (!out) return NULL;
+  size_t w = 0;
+  for (size_t i = 0; i < units; ++i) {
+    uint32_t cp = read_unit32(in + 4 * i, little);
+    if (cp > 0x10ffffu || (cp >= 0xd800u && cp <= 0xdfffu)) {
+      if (replace) cp = JCS_FFFD;
+      else if (cp > 0x10ffffu) cp = JCS_FFFD;
+    }
+    w += put_cp(out + w, cp);
+  }
+  if (tail) w += put_cp(out + w, JCS_FFFD);
+  out[w] = 0;
+  if (out_len) *out_len = w;
+  return out;
+}
+
+static char *utf32_decode(const struct jcs *cs, const uint8_t *in, size_t n,
+                          size_t *out_len)
+{
+  bool little = cs->kind == JCS_UTF32LE;
+  if (n >= 4) {
+    uint32_t bom = read_unit32(in, false);
+    bool be_bom = bom == 0x0000feffu;
+    bool le_bom = bom == 0xfffe0000u;
+    if (cs->kind == JCS_UTF32) {
+      /* The auto charset accepts either BOM and defaults to big-endian. */
+      if (be_bom || le_bom) {
+        little = le_bom;
+        in += 4;
+        n -= 4;
+      }
+    } else if ((cs->kind == JCS_UTF32BE && be_bom) ||
+               (cs->kind == JCS_UTF32LE && le_bom)) {
+      /* Explicit byte order consumes only its matching BOM, as the JDK
+       * UTF-32BE/LE decoders do.  An opposite-order BOM remains an invalid
+       * code unit and is replaced below. */
+      in += 4;
+      n -= 4;
+    }
+  }
+  return utf32_string(in, n, little, true, out_len);
+}
+
 /* Platform converters only handle charsets outside the built-in UTF family. */
 struct native_converter {
 #ifdef _WIN32
@@ -684,6 +752,10 @@ char *jcs_decode(const struct jcs *cs, const uint8_t *in, size_t n,
   case JCS_UTF16BE:
   case JCS_UTF16LE:
     return utf16_decode(cs, in, n, out_len);
+  case JCS_UTF32:
+  case JCS_UTF32BE:
+  case JCS_UTF32LE:
+    return utf32_decode(cs, in, n, out_len);
   case JCS_NATIVE: {
     char *r = native_decode(cs, in, n, out_len);
     /* A converter that cannot be opened now could when looked up; the
@@ -744,6 +816,41 @@ uint8_t *jcs_encode(const struct jcs *cs, const char *wtf8, size_t n,
     *out_len = w;
     return out;
   }
+  if (cs->kind == JCS_UTF32 || cs->kind == JCS_UTF32BE || cs->kind == JCS_UTF32LE) {
+    const bool bom = cs->kind == JCS_UTF32;
+    const bool little = cs->kind == JCS_UTF32LE;
+    if (n > (SIZE_MAX - 4) / 4) return NULL;
+    uint8_t *out = malloc(n * 4 + (bom ? 4 : 0) + 1);
+    if (!out) return NULL;
+    size_t w = 0;
+    if (bom) {
+      out[w++] = 0x00; out[w++] = 0x00; out[w++] = 0xfe; out[w++] = 0xff;
+    }
+    for (size_t i = 0; i < n;) {
+      size_t len;
+      uint32_t cp = wtf8_cp(p + i, n - i, &len);
+      i += len;
+      /* The bulk String.getBytes/Charset.encode helper keeps the historical
+       * '?' replacement for malformed surrogates, matching the UTF-16 bulk
+       * path.  The stateful CharsetEncoder path uses U+FFFD instead; see
+       * ce_stream() in dvm_runtime.c. */
+      if (cp >= 0xd800u && cp <= 0xdfffu) cp = '?';
+      else if (cp > 0x10ffffu) cp = JCS_FFFD;
+      if (little) {
+        out[w++] = (uint8_t)cp;
+        out[w++] = (uint8_t)(cp >> 8);
+        out[w++] = (uint8_t)(cp >> 16);
+        out[w++] = (uint8_t)(cp >> 24);
+      } else {
+        out[w++] = (uint8_t)(cp >> 24);
+        out[w++] = (uint8_t)(cp >> 16);
+        out[w++] = (uint8_t)(cp >> 8);
+        out[w++] = (uint8_t)cp;
+      }
+    }
+    *out_len = w;
+    return out;
+  }
   if (n >= SIZE_MAX / sizeof(uint16_t)) return NULL;
 #ifndef _WIN32
   if (cs->kind == JCS_NATIVE && n >= 64) {
@@ -756,6 +863,8 @@ uint8_t *jcs_encode(const struct jcs *cs, const char *wtf8, size_t n,
   size_t bom = cs->kind == JCS_UTF16;
   if (bom) u[0] = 0xfeff;
   size_t k = bom + jcs_wtf8_to_utf16(wtf8, n, u + bom);
+  /* Keep the bulk helper's historical '?' replacement for lone surrogates;
+   * jcs_encoder_encode() uses U+FFFD when driven by CharsetEncoder. */
   for (size_t i = 0; i < k; i++) {
     if (u[i] >= 0xd800 && u[i] <= 0xdbff) {
       if (i + 1 < k && u[i + 1] >= 0xdc00 && u[i + 1] <= 0xdfff) i++;
@@ -786,7 +895,7 @@ struct jcs_decoder {
   int qh, qn;
   int held;                  /* a byte read ahead and not consumed, or -3 */
   int held_unit;             /* UTF-16: a unit read ahead, or -1 */
-  bool bom_done;             /* JCS_UTF16: the byte-order mark was looked for */
+  bool bom_done;             /* JCS_UTF16/UTF32: the BOM was looked for */
   bool little;
   bool done;
 };
@@ -798,7 +907,7 @@ struct jcs_decoder *jcs_decoder_new(const struct jcs *cs)
   d->cs = *cs;
   d->held = -3;
   d->held_unit = -1;
-  d->little = cs->kind == JCS_UTF16LE;
+  d->little = cs->kind == JCS_UTF16LE || cs->kind == JCS_UTF32LE;
   if (cs->kind == JCS_NATIVE) {
     d->conv = native_open(cs->name, true);
     if (!d->conv) jcs_default(&d->cs);
@@ -957,6 +1066,49 @@ static int dec_fill(struct jcs_decoder *d, int (*next_byte)(void *), void *ctx)
       if (d->qn) return 0;
     }
   }
+  case JCS_UTF32:
+  case JCS_UTF32BE:
+  case JCS_UTF32LE: {
+    for (;;) {
+      int b[4];
+      int got = 0;
+      for (; got < 4; ++got) {
+        int c = dec_byte(d, next_byte, ctx);
+        if (c == -2) return -2;
+        if (c < 0) break;
+        b[got] = c;
+      }
+      if (got == 0) {
+        d->done = true;
+        return d->qn ? 0 : -1;
+      }
+      if (got < 4) {
+        dq_push(d, JCS_FFFD);
+        d->done = true;
+        return 0;
+      }
+      uint32_t cp = d->little
+        ? (uint32_t)b[0] | (uint32_t)b[1] << 8 | (uint32_t)b[2] << 16 |
+          (uint32_t)b[3] << 24
+        : (uint32_t)b[0] << 24 | (uint32_t)b[1] << 16 |
+          (uint32_t)b[2] << 8 | (uint32_t)b[3];
+      if (!d->bom_done) {
+        d->bom_done = true;
+        if (d->cs.kind == JCS_UTF32) {
+          /* Auto mode starts big-endian, so a little-endian BOM is still
+           * decoded as 0xFFFE0000 before the byte order is switched. */
+          if (cp == 0x0000feffu) continue;
+          if (cp == 0xfffe0000u) { d->little = true; continue; }
+        } else if (cp == 0x0000feffu) {
+          /* Explicit UTF-32BE/LE consumes a BOM in its fixed byte order. */
+          continue;
+        }
+      }
+      if (cp > 0x10ffffu || (cp >= 0xd800u && cp <= 0xdfffu)) cp = JCS_FFFD;
+      push_cp(d, cp);
+      return 0;
+    }
+  }
   }
   return -1;
 }
@@ -1009,6 +1161,12 @@ struct jcs_coder_progress jcs_encoder_encode(struct jcs_encoder *e,
     output[r.produced++]=0xfe; output[r.produced++]=0xff;
     e->bom_written=true;
   }
+  if(e->cs.kind==JCS_UTF32 && count && !e->bom_written) {
+    if(capacity<4) { r.result=JCS_OVERFLOW; return r; }
+    output[r.produced++]=0x00; output[r.produced++]=0x00;
+    output[r.produced++]=0xfe; output[r.produced++]=0xff;
+    e->bom_written=true;
+  }
   while(r.consumed<count) {
     uint32_t cp=input[r.consumed];
     size_t width=1;
@@ -1041,6 +1199,18 @@ struct jcs_coder_progress jcs_encoder_encode(struct jcs_encoder *e,
         bytes[n++]=(uint8_t)(unit>>(le ? 8 : 0));
       }
       break;
+    case JCS_UTF32: case JCS_UTF32BE: case JCS_UTF32LE: {
+      bool le=e->cs.kind==JCS_UTF32LE;
+      uint32_t v=cp>0x10ffffu ? 0xfffdu : cp;
+      if(le) {
+        bytes[n++]=(uint8_t)v; bytes[n++]=(uint8_t)(v>>8);
+        bytes[n++]=(uint8_t)(v>>16); bytes[n++]=(uint8_t)(v>>24);
+      } else {
+        bytes[n++]=(uint8_t)(v>>24); bytes[n++]=(uint8_t)(v>>16);
+        bytes[n++]=(uint8_t)(v>>8); bytes[n++]=(uint8_t)v;
+      }
+      break;
+    }
     case JCS_NATIVE: {
 #ifdef _WIN32
       WCHAR units[2];

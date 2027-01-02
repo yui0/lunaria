@@ -1929,6 +1929,11 @@ static bool s_getBytes(struct dvm *vm, dvm_ref self, const union dvm_value *args
     dvm__throw(vm, "java/lang/OutOfMemoryError", "getBytes");
     return false;
   }
+  if (n > UINT32_MAX) {
+    free(bytes);
+    dvm__throw(vm, "java/lang/OutOfMemoryError", "getBytes length");
+    return false;
+  }
   dvm_ref a = dvm_new_array(vm, 'B', "B", (uint32_t)n);
   void *d = dvm_array_data(vm, a);
   if (d && n) memcpy(d, bytes, n);
@@ -41976,6 +41981,11 @@ static bool cs_encode(struct dvm *vm,dvm_ref self,const union dvm_value *args,in
   const char *utf8=text.l ? sdata(vm,text.l,&length) : NULL;
   uint8_t *bytes=jcs_encode(&cs,utf8 ? utf8 : "",utf8 ? length : 0,&encoded);
   if(!bytes)return sb_fail(vm,"java/lang/OutOfMemoryError");
+  if(encoded>UINT32_MAX) {
+    free(bytes);
+    dvm__throw(vm,"java/lang/OutOfMemoryError","Charset.encode length");
+    return false;
+  }
   dvm_ref array=dvm_new_array(vm,'B',"B",(uint32_t)encoded);
   if(!array) {
     free(bytes);
@@ -42308,10 +42318,16 @@ static bool ce_stream(struct dvm *vm,dvm_ref self,const union dvm_value *args,in
         produced+=step.produced;
         if(step.result!=JCS_UNDERFLOW) { result=step.result; break; }
       } else {
-        uint8_t replacement[2]={'?',0}; size_t n=1;
+        uint8_t replacement[4]={'?',0,0,0}; size_t n=1;
         if(s->cs.kind==JCS_UTF16 || s->cs.kind==JCS_UTF16BE || s->cs.kind==JCS_UTF16LE) {
           n=2; replacement[0]=s->cs.kind==JCS_UTF16LE ? 0xfd : 0xff;
           replacement[1]=s->cs.kind==JCS_UTF16LE ? 0xff : 0xfd;
+        } else if(s->cs.kind==JCS_UTF32 || s->cs.kind==JCS_UTF32BE || s->cs.kind==JCS_UTF32LE) {
+          n=4; bool le=s->cs.kind==JCS_UTF32LE;
+          replacement[le ? 0 : 3]=0xfd;
+          replacement[le ? 1 : 2]=0xff;
+          replacement[le ? 2 : 1]=0x00;
+          replacement[le ? 3 : 0]=0x00;
         }
         if((size_t)room-produced<n) { result=JCS_OVERFLOW; break; }
         memcpy(output+outpos+produced,replacement,n); produced+=n;
@@ -55521,6 +55537,21 @@ static bool url_form_charset(struct dvm *vm,dvm_ref encoding,struct jcs *charset
   }
   return true;
 }
+/* The form encoder copies unreserved ASCII bytes and encodes unsafe runs
+ * separately.  That byte-run model assumes an ASCII-compatible charset;
+ * UTF-16/32 place NUL bytes and multibyte units around those ASCII values,
+ * and the decoder likewise only groups consecutive percent escapes.  Reject
+ * them here rather than silently producing a byte stream that cannot be
+ * decoded by the matching form decoder. */
+static bool url_form_ascii_compatible(const struct jcs *charset)
+{
+  return charset->kind != JCS_UTF16 &&
+         charset->kind != JCS_UTF16BE &&
+         charset->kind != JCS_UTF16LE &&
+         charset->kind != JCS_UTF32 &&
+         charset->kind != JCS_UTF32BE &&
+         charset->kind != JCS_UTF32LE;
+}
 static bool url_form_safe(unsigned char c)
 {
   return (c>='A' && c<='Z') || (c>='a' && c<='z') || (c>='0' && c<='9') || c=='-' || c=='_' || c=='.' || c=='*';
@@ -55535,6 +55566,12 @@ static bool url_encode(struct dvm *vm,dvm_ref self,const union dvm_value *args,i
   struct jcs charset;
   if(nargs>1) {
     if(!url_form_charset(vm,ARG(1).l,&charset))return false;
+    if(!url_form_ascii_compatible(&charset)) {
+      dvm__throw(vm,"java/io/UnsupportedEncodingException",
+                 "%s is not supported for application/x-www-form-urlencoded",
+                 charset.name);
+      return false;
+    }
   }
   else jcs_default(&charset);
   size_t length=0;
