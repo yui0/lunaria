@@ -1586,6 +1586,8 @@ static const struct {
   {"system/app",0755,0,0},{"system/priv-app",0755,0,0},{"system/framework",0755,0,0},
   {"system/etc",0755,0,0},{"product",0755,0,0},{"product/app",0755,0,0},
   {"product/priv-app",0755,0,0},{"system_ext",0755,0,0},
+  /* Mounted by init on every device (mountinfo lists both), /vendor in the shell group. */
+  {"vendor",0755,0,2000},{"storage",0755,2000,9997},{"storage/emulated",0755,0,9997},
 };
 /* Files the platform image carries (see android_system_bin() in apk.c): same owner as bin. */
 static const struct {
@@ -1603,6 +1605,10 @@ static const struct {
 static void luna_android_platform_device(const char *path,luna_file_info *info)
 {
   luna_android_mount_device(path,info);
+  /* The partition image builder stamps every file with one fixed time (2009-01-01 UTC);
+   * the host's times say when this tree was unpacked here. */
+  if (info->device==21 || info->device==22)
+    info->accessed=info->modified=info->changed=(luna_file_time){1230768000,0};
 }
 /* The device a path's filesystem has on the modeled device, from the same mount table the
  * process's mountinfo prints: / (with /system, /product) 0:21, /vendor 0:22, /data 0:23,

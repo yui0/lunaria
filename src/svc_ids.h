@@ -678,7 +678,7 @@ enum SvcId : uint32_t {
    * fread/fgets on it fails although the caller has just said to try again. */
   SVC_CLEARERR,
   SVC_SIGACTION, /* sigaction(signum,new,old) */
-  SVC_PTHREAD_KILL, /* pthread_kill/tkill/kill(tid,sig) */
+  SVC_PTHREAD_KILL,
   SVC_BSD_SIGNAL, /* bsd_signal(signum,handler) */
   SVC_EGL_SYSTIME_FREQ, /* eglGetSystemTimeFrequencyNV() → u64 ticks/s */
   SVC_EGL_SYSTIME, /* eglGetSystemTimeNV() → u64 ticks */
@@ -2178,10 +2178,19 @@ enum SvcId : uint32_t {
   SVC_AAUDIO_STATE_TEXT,
   SVC_ASENSOR_Q_REGISTER,
   SVC_MEMFD_CREATE,
+  /* readdir_r/readdir64_r and tkill were appended at this tail by upstream
+   * a3248b1.  Keep their released numeric ids (SVC_READDIR_R=1890,
+   * SVC_TKILL=1891) stable by placing this branch's ids after them. */
+  SVC_READDIR_R,
+  SVC_TKILL,
   /* creat(path, mode) == open(path, O_WRONLY|O_CREAT|O_TRUNC, mode).  Appended
    * here rather than beside SVC_LIBC_OPEN: inserting mid-enum shifts every
    * later number, and the A32 fast-stub code encodes a few of them literally.
-   * libdu.so (shuzilm DeviceID) imports it directly. */
+   * libdu.so (shuzilm DeviceID) imports it directly.
+   * Merge note (upstream/master a3248b1): the two upstream ids above occupy
+   * 1890/1891, so this branch's nine ids are numbered 1892..1900 and
+   * SVC_TRAMP_TOTAL is 1901.  Every reference is symbolic, so the shift is
+   * internally ABI-consistent for this build. */
   SVC_CREAT,
   /* The __*printf_chk family is appended at the tail for the same reason:
    * never insert mid-enum and shift the numeric ids the A32 fast stubs encode

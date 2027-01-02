@@ -4606,14 +4606,6 @@ static const struct rt_field rt_auto_complete_text_view_fields[] = {
   { "itemClickListener", "Landroid/widget/AdapterView$OnItemClickListener;" }, F_END
 };
 
-static dvm_ref ui_obj(struct dvm *vm, dvm_ref o, const char *name,
-                      const char *type)
-{
-  union dvm_value v = { 0 };
-  (void)(dvm_get_field)(vm, o, name, type, &v);
-  return v.l;
-}
-
 /* Define the literal-name wrapper before its first caller, including
  * ui_text_of(), so these reads use the same call-site caches as UI emission. */
 #if defined(__GNUC__) && !defined(DVM_NO_CALLSITE_CACHE)
@@ -12438,7 +12430,6 @@ static bool act_back_pressed(struct dvm *vm,dvm_ref self,const union dvm_value *
 static bool window_dispatch_key_callback(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
   enum { FLAG_TRACKING = 0x200, FLAG_START_TRACKING = 0x40000000 };
-  (void)nargs;
   dvm_ref event=ARG(0).l;
   if(!event) {
     dvm__throw(vm,"java/lang/NullPointerException","event");
@@ -12456,6 +12447,12 @@ static bool window_dispatch_key_callback(struct dvm *vm,dvm_ref self,const union
     rt_set_int(vm,window,"trackedKey",0);
     flags.i|=FLAG_TRACKING;
     (void)(dvm_set_field)(vm,event,"flags","I",flags);
+  }
+  /* The view tree comes first; the activity or dialog gets what no view used. */
+  dvm_ref decor=window ? ui_obj(vm,window,"decorView","Landroid/view/View;") : 0;
+  if(decor && g_focus_view) {
+    if(!am_vcall(vm,decor,"dispatchKeyEvent","(Landroid/view/KeyEvent;)Z",args,nargs,out)) return false;
+    if(out->i) return true;
   }
   union dvm_value key[2]= {{.i=code.i},{.l=event}};
   if(!am_vcall(vm,self,action.i ? "onKeyUp" : "onKeyDown","(ILandroid/view/KeyEvent;)Z",key,2,out)) return false;

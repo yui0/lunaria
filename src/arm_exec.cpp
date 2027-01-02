@@ -988,6 +988,8 @@ static const std::pair<const char *, uint32_t> kSymbolSvcMap[] = {
   {"strtoq", SVC_STRTOLL},
   {"strtouq", SVC_STRTOULL},
   {"mkstemp64", SVC_MKSTEMP},
+  {"readdir_r", SVC_READDIR_R},
+  {"readdir64_r", SVC_READDIR_R},
   {"readdir64", SVC_READDIR},
   {"scandir64", SVC_SCANDIR},
   {"openat64", SVC_OPENAT},
@@ -2268,7 +2270,7 @@ static const std::pair<const char *, uint32_t> kSymbolSvcMap[] = {
   {"htonl",        SVC_NET_BSWAP32},
   {"ntohl",        SVC_NET_BSWAP32},
   {"ptrace",       SVC_PTRACE},
-  {"tkill",        SVC_PTHREAD_KILL},
+  {"tkill",        SVC_TKILL},
   {"freeaddrinfo", SVC_NET_FREEADDRINFO},
   {"gai_strerror", SVC_NET_GAI_STRERROR},
   {"gethostbyaddr",SVC_NET_GETHOSTBYADDR},
@@ -7420,7 +7422,7 @@ static const char *synthetic_proc_path_raw(const char *path) {
         int fd = luna_temp_mkstemp(buf, sizeof buf);
         if (fd >= 0) {
           static const char v[] =
-            "Linux version 4.19.0-lunaria (lunaria@host) "
+            "Linux version 4.14.186 (android-build@localhost) "   /* the release uname() gives */
             "(Android clang) #1 SMP PREEMPT\n";
           if (luna_fd_write(fd, v, sizeof v - 1) < 0) { /* best effort */ }
           luna_fd_close(fd);
@@ -9066,6 +9068,21 @@ static const char *synth_guest_maps(void) {
       const GuestVA brk_hi = a64_guest_va(STACK_BASE + STACK_SIZE);
       const GuestVA host_lo = a64_guest_va(SENTINEL_ADDR & ~0xfffu);
       const GuestVA host_hi = a64_guest_va(MMAP_BASE);
+      /* A file the process mapped, by its name on a device.  One outside the guest's own file system
+       * (a temporary file of the host, a memfd) gets no name, device or inode: none of that may show. */
+      char file_name[PATH_MAX + 16] = "";
+      unsigned maj = 0, min = 0;
+      unsigned long long ino = 0;
+      if (m.file_backed && m.name_id) {
+        const A64MapFile &f = g_a64_map_files[m.name_id];
+        char dev[PATH_MAX];
+        const char *nm = unmap_guest_file(f.path.c_str(), dev, sizeof dev);
+        if (nm && nm != f.path.c_str()) {
+          bool deleted = false;
+          maps_file_identity(f.path.c_str(), nm, f.inode, &deleted, &maj, &min, &ino);
+          snprintf(file_name, sizeof file_name, "%s%s", nm, deleted ? " (deleted)" : "");
+        }
+      }
       GuestVA at = m.lo;
       while (at < m.hi) {
         if (at >= brk_used && at < brk_hi) { at = std::min<GuestVA>(brk_hi, m.hi); continue; }
@@ -9088,7 +9105,9 @@ static const char *synth_guest_maps(void) {
           next = std::min(next, rlo);
         }
         if (named) continue;
-        if (m.name_id && m.name_id < g_a64_vma_names.size()) {
+        if (m.file_backed) {
+          emit_a64(at, next, perm, *file_name ? m.backing_offset + (at - m.lo) : 0, maj, min, ino, file_name);
+        } else if (m.name_id && m.name_id < g_a64_vma_names.size()) {
           char label[128];
           snprintf(label, sizeof label, "[anon:%s]", g_a64_vma_names[m.name_id].c_str());
           anon_a64(at, next, perm, label);
@@ -12269,6 +12288,8 @@ static bool a32_enter_signal(ArmExecCtx &ctx,ArmThread &t,int sig,int code,Guest
   frame.old_mask = resume_mask;
   arm_signal_save_wait(ctx, t, frame.wait);
   frame.restart_wait = (sa.flags & GUEST_SA_RESTART) != 0;
+  frame.callback_wait_slot = -1;
+  if (!t.id) cb_signal_suspend_wait(ctx, frame);
   arm_signal_suspend_futex(t);
   arm_signal_suspend_sem(t);
   arm_signal_clear_wait(t);
@@ -12338,6 +12359,7 @@ static bool a32_rt_sigreturn(ArmExecCtx &ctx, uint32_t tid)
   arm_signal_restore_wait(*t, frame.wait);
   arm_signal_resume_futex(ctx, *t, frame);
   arm_signal_resume_sem(ctx, *t, frame);
+  if (!tid) cb_signal_resume_wait(ctx, frame);
   signal_mask_store(tid, ctx.mem.read64(frame.uc + A32_UC_MASK));
   --t->signal_depth;
   g_svc_context_restored = true;
@@ -14002,6 +14024,20 @@ static void guest_raise_signal(ArmExecCtx &ctx, uint32_t tid, int sig) {
                            : a32_deliver_pending_signal(ctx, *target)))
     thread_mark_ready(target->id);
 }
+/* Linux tkill takes the numeric ID returned by gettid, not pthread_t. */
+static int guest_tkill(ArmExecCtx &ctx, int32_t tid, int sig)
+{
+  if (tid <= 0 || sig < 0 || sig > 64) return EINVAL;
+  if ((uint32_t)tid < GUEST_TID_BASE) return ESRCH;
+  const uint32_t slot = sched_of_linux_tid(tid);
+  if (slot && !arm_thread_by_tid(slot) &&
+      !(slot < 4096 && g_dvm_native_stacks[slot].attached)) return ESRCH;
+  if (LUNARIA_ENV("LUNARIA_TRACE_SIG"))
+    fprintf(stderr, "[tkill] sender=%u target=%u sig=%d\n", g_current_tid, slot, sig);
+  if (sig) guest_raise_signal(ctx, slot, sig);
+  return 0;
+}
+
 // true when guest thread is blocked — CallSVC yields the slice
 /* Set by an SVC to end the slice of the thread that fired it, and consumed by
  * that thread's own JIT.  Per host thread: with a parallel engine pool the
@@ -28780,6 +28816,27 @@ extern "C" bool arm_exec_zip_view(const char *archive, const char *name, bool in
   return view->data != nullptr;
 }
 
+/* A whole file mapped into the guest's address space, PROT_READ and MAP_PRIVATE, as ART maps a dex
+ * file: the process finds it in /proc/self/maps and what it writes there is what the VM reads. */
+extern "C" bool arm_exec_guest_file_view(const char *path, struct luna_view *view) {
+  memset(view, 0, sizeof *view);
+  if (!g_ctx || !g_ctx->is_arm64) return false;
+  const int fd = luna_file_open(path, O_RDONLY | LUNA_FILE_CLOEXEC, 0);
+  if (fd < 0) return false;
+  luna_file_info info;
+  GuestVA at = 0;
+  if (luna_file_fd_info(fd, &info) == 0 && info.size > 0)
+    at = a64_va_mmap_file(0, (uint64_t)info.size, LUNA_PROT_READ, LUNA_MAP_PRIVATE, fd, 0);
+  luna_fd_close(fd);
+  if (!at) return false;
+  view->data = (const uint8_t *)at;
+  view->size = (size_t)info.size;
+  return true;
+}
+extern "C" void arm_exec_guest_file_unmap(const void *data, size_t size) {
+  a64_map_remove((GuestVA)data, (GuestVA)data + ((size + 4095) & ~(size_t)4095), true);
+}
+
 /* Package archives reuse AssetManager's index. One-off ZIP reads stream
  * directly into the caller's malloc-owned buffer. */
 extern "C" unsigned char *arm_exec_zip_read(const char *archive,
@@ -37820,6 +37877,18 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
       raw_via_libc(SVC_FCHOWN);
       break;
     }
+    if (nr == (ctx.is_arm64 ? 52u : 94u)) {
+      raw_via_libc(SVC_FCHMOD);
+      break;
+    }
+    if (nr == (ctx.is_arm64 ? 82u : 118u) || nr == (ctx.is_arm64 ? 83u : 148u)) {
+      raw_via_libc(nr == 82u || nr == 118u ? SVC_FSYNC : SVC_FDATASYNC);
+      break;
+    }
+    if (ctx.is_arm64 && (nr == 45u || nr == 46u)) {
+      raw_via_libc(nr == 45u ? SVC_TRUNCATE : SVC_FTRUNCATE);
+      break;
+    }
     if (nr == (ctx.is_arm64 ? 90u : 184u)) {
       raw_via_libc(SVC_CAPGET);
       break;
@@ -37929,6 +37998,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
       case 175:
         mapped_nr = 135;
         break; /* rt_sigprocmask */
+      case 238: mapped_nr = 130; break; /* tkill */
       case 268:
         mapped_nr = 131;
         break; /* tgkill */
@@ -38643,27 +38713,18 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
       ret64((uint64_t)(int64_t)rc);
       break;
     }
-    case 131: { /* AArch64 __NR_tgkill(tgid, tid, sig) */
+    case 130: /* tkill */
+    case 131: { /* tgkill */
       if (!canon) {
         ret32((uint32_t)-(int32_t)ENOSYS);
         break;
       }
-      const uint32_t tgid = (uint32_t)g_svc_args64[0];
-      const uint32_t linux_tid = (uint32_t)g_svc_args64[1];
-      const int sig = (int)g_svc_args64[2];
-      if (tgid != guest_pid() || linux_tid < GUEST_TID_BASE || sig < 0 || sig > 64) {
-        ret64((uint64_t)-(int64_t)((sig < 0 || sig > 64) ? EINVAL : ESRCH));
-        break;
-      }
-      const uint32_t sched_tid = linux_tid - GUEST_TID_BASE;
-      const bool exists = sched_tid == 0 || arm_thread_by_tid(sched_tid) != nullptr ||
-                          (sched_tid < 4096 && g_dvm_native_stacks[sched_tid].attached);
-      if (!exists) {
-        ret64((uint64_t)-(int64_t)ESRCH);
-        break;
-      }
-      if (sig) guest_raise_signal(ctx, sched_tid, sig);
-      ret64(0);
+      const int group = nr == 131;
+      const int32_t tgid = (int32_t)g_svc_args64[0];
+      const int error = group && tgid <= 0 ? EINVAL :
+                        group && (uint32_t)tgid != guest_pid() ? ESRCH :
+                        guest_tkill(ctx, (int32_t)g_svc_args64[group], (int)g_svc_args64[group + 1]);
+      ret64((uint64_t)-(int64_t)error);
       break;
     }
     case 134: { /* AArch64 134 / ARM32 174: rt_sigaction */
@@ -58095,8 +58156,13 @@ fputws_done:
     ret32(0);
     break;
   }
+  case SVC_TKILL: {
+    const int error = guest_tkill(ctx, (int32_t)r0, (int)r1);
+    if (error) arm_set_errno(ctx, error);
+    ret32(error ? UINT32_MAX : 0);
+    break;
+  }
   case SVC_PTHREAD_KILL: {
-    // pthread_kill(thread_id=r0, sig=r1) / kill(pid=r0, sig=r1).
     uint32_t target_tid = guest_pthread_tid(argp(0));
     if (target_tid == UINT32_MAX) { ret32(ESRCH); break; }
     int      sig        = (int)r1;
@@ -58185,11 +58251,11 @@ fputws_done:
      * action/mask here use the kernel structure, not libc's sigaction. */
     if ((ctx.is_arm64 && (nr==19u || nr==20u || nr==21u || nr==22u ||
                           (nr>=26u && nr<=28u) || nr==47u || nr==49u || nr==50u || nr==55u || nr==129u || nr==63u || nr==64u || nr==57u || nr==90u ||
-                          nr==67u || nr==131u || nr==134u || nr==135u || nr==232u || nr==233u || nr==34u || nr==38u ||
+                          nr==67u || nr==130u || nr==131u || nr==134u || nr==135u || nr==232u || nr==233u || nr==34u || nr==38u ||
                           nr==93u || nr==117u || nr==167u || nr==199u || nr==260u || nr==278u /* getrandom */)) ||
         (!ctx.is_arm64 && (nr==352u || nr==95u || nr==133u || nr==207u || nr==3u || nr==4u || nr==6u || nr==12u || nr==180u || nr==184u ||
                            nr==90u || nr==91u || nr==125u || nr==192u || nr==219u || nr==220u || nr==323u || nr==329u ||
-                           nr==37u || nr==174u || nr==175u || nr==268u || nr==288u ||
+                           nr==37u || nr==174u || nr==175u || nr==238u || nr==268u || nr==288u ||
                            (nr>=316u && nr<=318u) || nr==360u))) {
       const auto saved_args=g_svc_args64;
       auto kernel_regs=regs;
@@ -60160,18 +60226,28 @@ fputws_done:
     ret32(idx);
     break;
   }
-  case SVC_READDIR: {
+  case SVC_READDIR:
+  case SVC_READDIR_R: {
+    const bool reentrant = svc_no == SVC_READDIR_R;
+    const GuestVA result = ctx.is_arm64 ? g_svc_args64[2] : r2;
+    if (reentrant) {
+      if (ctx.is_arm64) ctx.mem.write64(result, 0);
+      else ctx.mem.write32(result, 0);
+    }
     auto it = g_dir_tab.find(r0);
     if (it == g_dir_tab.end()) {
-      ret32(0);
+      ret32(reentrant ? EBADF : 0);
       break;
     }
-    uint32_t va = it->second.dirent_va;
+    const GuestVA va = reentrant ? (ctx.is_arm64 ? g_svc_args64[1] : r1)
+                                  : it->second.dirent_va;
     // bionic LP32 dirent: ino u64@0, off s64@8, reclen u16@16, type u8@18, name@19
     if (it->second.d) {
+      errno = 0;
       luna_directory_entry *e = luna_directory_read(it->second.d);
       if (!e) {
-        ret32(0);
+        if (!reentrant && errno) arm_set_errno(ctx, errno);
+        ret32(reentrant ? errno : 0);
         break;
       }
       /* Write exactly what the reader looks at: ino, off, reclen, type and the
@@ -60190,30 +60266,33 @@ fputws_done:
       dp[19 + nlen] = 0;
       if (LUNARIA_ENV("LUNARIA_TRACE_DIR"))
         fprintf(stderr, "[readdir] host \"%s\" va=0x%08x\n", e->d_name, va);
-      retptr(va);
-      break;
+    } else {
+      // synthetic APK directory
+      if (it->second.apk_idx >= it->second.apk.size()) {
+        ret32(0);
+        break;
+      }
+      auto &ent = it->second.apk[it->second.apk_idx++];
+      memset(ctx.mem.ptr(va), 0, 19 + 256);
+      // d_ino is 64-bit in bionic's dirent on both ABIs.
+      {
+        uint64_t ino = it->second.apk_idx;
+        std::memcpy(ctx.mem.ptr(va), &ino, 8);
+        uint16_t reclen = (uint16_t)(19u + ent.first.size() + 1u);
+        std::memcpy(ctx.mem.ptr(va + 16), &reclen, 2);
+      }
+      *ctx.mem.ptr(va + 18) = ent.second ? (uint8_t)LUNA_DT_DIR : (uint8_t)LUNA_DT_REG;
+      strncpy((char*)ctx.mem.ptr(va + 19), ent.first.c_str(), 255);
+      if (LUNARIA_ENV("LUNARIA_TRACE_DIR"))
+        fprintf(stderr, "[readdir] apk #%zu \"%s\" type=%s va=0x%08x tid=%u\n",
+                it->second.apk_idx, ent.first.c_str(),
+                ent.second ? "dir" : "reg", va, g_current_tid);
     }
-    // synthetic APK directory
-    if (it->second.apk_idx >= it->second.apk.size()) {
+    if (reentrant) {
+      if (ctx.is_arm64) ctx.mem.write64(result, va);
+      else ctx.mem.write32(result, va);
       ret32(0);
-      break;
-    }
-    auto &ent = it->second.apk[it->second.apk_idx++];
-    memset(ctx.mem.ptr(va), 0, 19 + 256);
-    // d_ino is 64-bit in bionic's dirent on both ABIs.
-    {
-      uint64_t ino = it->second.apk_idx;
-      std::memcpy(ctx.mem.ptr(va), &ino, 8);
-      uint16_t reclen = (uint16_t)(19u + ent.first.size() + 1u);
-      std::memcpy(ctx.mem.ptr(va + 16), &reclen, 2);
-    }
-    *ctx.mem.ptr(va + 18) = ent.second ? (uint8_t)LUNA_DT_DIR : (uint8_t)LUNA_DT_REG;
-    strncpy((char*)ctx.mem.ptr(va + 19), ent.first.c_str(), 255);
-    if (LUNARIA_ENV("LUNARIA_TRACE_DIR"))
-      fprintf(stderr, "[readdir] apk #%zu \"%s\" type=%s va=0x%08x tid=%u\n",
-              it->second.apk_idx, ent.first.c_str(),
-              ent.second ? "dir" : "reg", va, g_current_tid);
-    retptr(va);
+    } else retptr(va);
     break;
   }
   case SVC_CLOSEDIR: {
@@ -68191,6 +68270,28 @@ static void count64_install(void)
   Dynarmic::A64::g_entry_match = count64_match;
 }
 
+/* A thread keeps its signal state across JNI calls and managed Looper waits.
+ * Capture the live register file of the engine entering the signal frame. */
+static bool a32_take_main_signal(ArmExecCtx *ctx, Dynarmic::A32::Jit *jit, bool retry)
+{
+  g_main_signal32.regs = jit->Regs();
+  g_main_signal32.ext = jit->ExtRegs();
+  g_main_signal32.cpsr = jit->Cpsr();
+  g_main_signal32.fpscr = jit->Fpscr();
+  g_main_signal32.pending_signals |= g_main_pending_signals.exchange(0);
+  if (g_main_waiting_signal) {
+    g_main_signal32.waiting_signal = true;
+    g_main_signal32.sigsuspend_old_mask = g_main_sigsuspend_old_mask;
+    g_main_waiting_signal = false;
+  }
+  if (retry)
+    g_main_signal32.regs[15] -= (jit->Cpsr() & 0x20u) ? 2u : 4u;
+  if (!a32_deliver_pending_signal(*ctx, g_main_signal32)) return false;
+  jit->Regs() = g_main_signal32.regs;
+  jit->SetCpsr(g_main_signal32.cpsr);
+  return true;
+}
+
 class ArmCallbacks : public Dynarmic::A32::UserCallbacks {
 public:
   ArmExecCtx          *ctx;
@@ -68669,31 +68770,12 @@ public:
     else for (size_t i = 0; i < 16; ++i) regs[i] = (uint32_t)arr[i];
     /* A restarted SVC needs the original arguments, not a scalar result. */
     if (g_svc_retry) regs = entry_regs;
-    /* The main thread's register snapshot is only read when a signal is
-     * delivered to it, so take it when one is (or may be) pending rather
-     * than copying the register and VFP files on every exit. */
-    if (g_current_tid == 0 && jit == ctx->jit.get() &&
+    if (g_current_tid == 0 &&
         (g_svc_retry || g_main_waiting_signal ||
          g_main_pending_signals.load(std::memory_order_relaxed) ||
-         g_main_signal32.pending_signals)) {
-      g_main_signal32.regs = regs;
-      g_main_signal32.ext = jit->ExtRegs();
-      g_main_signal32.cpsr = jit->Cpsr();
-      g_main_signal32.fpscr = jit->Fpscr();
-      g_main_signal32.pending_signals |= g_main_pending_signals.exchange(0);
-      if (g_main_waiting_signal) {
-        g_main_signal32.waiting_signal = true;
-        g_main_signal32.sigsuspend_old_mask = g_main_sigsuspend_old_mask;
-        g_main_waiting_signal = false;
-      }
-      if (g_svc_retry)
-        g_main_signal32.regs[15] -= (jit->Cpsr() & 0x20u) ? 2u : 4u;
-      if (a32_deliver_pending_signal(*ctx, g_main_signal32)) {
-        regs = g_main_signal32.regs;
-        jit->SetCpsr(g_main_signal32.cpsr);
-        g_svc_retry = false;
-      }
-    }
+         g_main_signal32.pending_signals) &&
+        a32_take_main_signal(ctx, jit, g_svc_retry))
+      g_svc_retry = false;
     /* The handler parked instead of answering, and the answer is this
      * instruction: rewind onto the svc so it runs again when the thread next
      * gets a slice. That is how a blocking primitive is supposed to work (the
@@ -70070,8 +70152,12 @@ static void call_guest_abi32(ArmExecCtx &ctx, uint32_t fn_va, const GuestArg *ar
   regs[14] = SENTINEL_ADDR;
   regs[15] = fn_va & ~1u;
   jit.SetCpsr(is_thumb ? 0x00000030u : 0x00000010u);
+  /* Between native calls the interrupted context returns straight to the
+   * managed pump. A masked or ignored signal has no guest code to run. */
+  if (fn_va == SENTINEL_ADDR)
+    a32_take_main_signal(&ctx, &jit, false);
   // Resume across cycle-budget exhaustion and CacheInvalidation (mono backpatch / cacheflush mid-callback).
-  for (;;) {
+  while (!pc_in_sentinel(jit.Regs()[15])) {
     if (g_process_stopping.load(std::memory_order_relaxed)) break;
     bool lock_abandon = false;
     const bool waiting = g_cb_lock_wait.kind != CbLockWait::Idle;
@@ -70081,6 +70167,14 @@ static void call_guest_abi32(ArmExecCtx &ctx, uint32_t fn_va, const GuestArg *ar
         lock_abandon = true;
         break;
       }
+      /* A signal may arrive after the blocking SVC, while its caller
+       * is parked. Preserve the wait in the signal frame until sigreturn. */
+      if (!prev_tid && !g_cb_lock_wait.from_slice &&
+          (g_cb_lock_wait.kind == CbLockWait::Mu || g_cb_lock_wait.kind == CbLockWait::Cond ||
+           g_cb_lock_wait.kind == CbLockWait::Sem || g_cb_lock_wait.kind == CbLockWait::Futex) &&
+          ((g_main_pending_signals.load(std::memory_order_acquire) |
+            g_main_signal32.pending_signals) & ~signal_mask_load(0)) &&
+          a32_take_main_signal(&ctx, &jit, false)) break;
       if (cb_lock_wait_try_grant(ctx)) break;
       /* Waiting is part of the native call. Only the requested wait's
        * own deadline or process shutdown may end it. Elapsed callback
@@ -73865,6 +73959,12 @@ extern "C" void arm_exec_run_pending_threads(void) {
   if (!g_ctx) return;
   /* Audio device events continue even when all pthreads are parked. */
   ArmLockGuard locked;
+  /* The main Looper can be idle while a native thread waits for its
+   * signal handler. There may be no further JNI entry until it answers. */
+  if (!g_ctx->is_arm64 && !g_cb_depth && !g_svc_caller_sp && cb_uses_main_stack() &&
+      ((g_main_pending_signals.load(std::memory_order_acquire) |
+        g_main_signal32.pending_signals) & ~signal_mask_load(0)))
+    call_guest_abi32(*g_ctx, SENTINEL_ADDR, NULL, 0, 'V', NULL);
   drive_opensles_callbacks(*g_ctx);
 }
 
@@ -82589,7 +82689,6 @@ static void cb_lock_wait_reset(void)
  * then restart or return EINTR using the same Linux rules as thread slices. */
 static void cb_signal_suspend_wait(ArmExecCtx &ctx, ArmSignalFrameState &frame)
 {
-  (void)ctx;
   /* The handler is what sigsuspend was waiting for: the wait is over, and
    * the call returns -1/EINTR (already in x0) once the handler does. */
   if (g_cb_depth && !g_cb_lock_wait.from_slice &&
@@ -82603,7 +82702,8 @@ static void cb_signal_suspend_wait(ArmExecCtx &ctx, ArmSignalFrameState &frame)
        g_cb_lock_wait.kind != CbLockWait::Mu &&
        g_cb_lock_wait.kind != CbLockWait::Cond)) return;
   frame.callback_wait_slot = g_cb_depth - 1;
-  g_cb_signal_wait[g_main_signal_depth] = *cb_wait_slot();
+  const unsigned depth = ctx.is_arm64 ? g_main_signal_depth : g_main_signal32.signal_depth;
+  g_cb_signal_wait[depth] = *cb_wait_slot();
   if (g_cb_lock_wait.kind == CbLockWait::Futex)
     futex_wait_addr_remove(g_cb_lock_wait.mva);
   *cb_wait_slot() = {};
@@ -82611,9 +82711,10 @@ static void cb_signal_suspend_wait(ArmExecCtx &ctx, ArmSignalFrameState &frame)
 
 static void cb_signal_resume_wait(ArmExecCtx &ctx, const ArmSignalFrameState &frame)
 {
-  if (frame.callback_wait_slot < 0 || !g_main_signal_depth) return;
-  CbWaitSlot saved = g_cb_signal_wait[g_main_signal_depth - 1u];
-  g_cb_signal_wait[g_main_signal_depth - 1u] = {};
+  const unsigned depth = ctx.is_arm64 ? g_main_signal_depth : g_main_signal32.signal_depth;
+  if (frame.callback_wait_slot < 0 || !depth) return;
+  CbWaitSlot saved = g_cb_signal_wait[depth - 1u];
+  g_cb_signal_wait[depth - 1u] = {};
   CbLockWait &wait = saved.lock;
   int error = 0;
   if (wait.kind == CbLockWait::Futex) {
@@ -82635,7 +82736,8 @@ static void cb_signal_resume_wait(ArmExecCtx &ctx, const ArmSignalFrameState &fr
         ctx.mem.write32(eva, guest_errno_word(error));
     }
     saved = {};
-    g_svc_jit64->SetRegister(0, result);
+    if (ctx.is_arm64) g_svc_jit64->SetRegister(0, result);
+    else g_svc_jit32->Regs()[0] = (uint32_t)result;
   } else {
     /* rt_sigreturn must halt before advancing past the interrupted wait. */
     g_yield_requested = true;
