@@ -7794,9 +7794,11 @@ struct ArmThread {
   bool                         futex_timed = false;
   uint64_t                     futex_until_ns = 0;
   bool                         futex_raw_result = false;
-  /* When this worker entered the futex park above (host mono ms).  Cleared by
-   * futex_wake_parked.  Only the park dump reads it, so a clear path that was
-   * missed merely shows a stale park age there. */
+  /* When this worker entered the futex park above (host mono ms).  Every path
+   * that leaves waiting_futex clears it (wake, timeout, signal EINTR/EAGAIN,
+   * scheduler unpark and the entry-race EAGAIN).  The park dump only reads it
+   * while waiting_futex is set, and each new park overwrites it, so a missed
+   * clear cannot surface as a stale park age. */
   uint64_t                     futex_since_ms = 0;
   /* The futex park belongs to a pthread_cond_wait, so the wake must not
    * write a syscall result into x0 — the thread re-executes the svc and
@@ -11848,6 +11850,7 @@ static void arm_signal_clear_wait(ArmThread &t) {
   t.futex_timed = false;
   t.futex_until_ns = 0;
   t.futex_raw_result = false;
+  t.futex_since_ms = 0;
   t.futex_is_cond = false;
   t.waiting_cond = 0;
   t.waiting_join = 0;
@@ -12870,6 +12873,7 @@ static void arm_signal_resume_futex(ArmExecCtx &ctx, ArmThread &t,
   t.futex_timed = false;
   t.futex_until_ns = 0;
   t.futex_raw_result = false;
+  t.futex_since_ms = 0;
   t.futex_is_cond = false;
   if (cond) {
     /* The condition SVC resumes its mutex acquisition itself. */
@@ -12890,22 +12894,36 @@ static void arm_signal_resume_futex(ArmExecCtx &ctx, ArmThread &t,
   t.regs[0] = (uint32_t)result;
 }
 
-/* FUTEX_WAKE accounting for the park dump: how many wakes arrived, how many
- * found no registered waiter (dropped, Linux-shaped), how many were dropped
- * because a pending token already claimed the only eligible waiter, and how
- * many actually woke somebody. */
+/* FUTEX_WAKE accounting for the park dump.  The counters and the event ring
+ * below are opt-in via LUNARIA_FUTEX_PARKDUMP: WAIT/WAKE are the hottest syscall
+ * paths, so the relaxed atomics and ring writes must not be paid when nobody
+ * is dumping.
+ *  calls     : FUTEX_WAKE entries
+ *  nowaiter  : WAKE with no registered address (Linux-shaped drop)
+ *  eligible0 : WAKE whose only eligible waiter is already covered by a token
+ *  delivered : wake tokens granted (includes the pump/callback token bridges
+ *              that futex_wake_parked cannot claim directly)
+ *  woke      : threads actually made runnable by futex_wake_parked
+ */
+static bool futex_diag_enabled(void)
+{
+  static const bool enabled = LUNARIA_ENV("LUNARIA_FUTEX_PARKDUMP") != nullptr;
+  return enabled;
+}
 static std::atomic<uint64_t> g_fx_wake_calls{0}, g_fx_wake_nowaiter{0},
-    g_fx_wake_eligible0{0}, g_fx_wake_delivered{0}, g_fx_park_entered{0};
+    g_fx_wake_eligible0{0}, g_fx_wake_delivered{0}, g_fx_wake_woke{0};
 
 /* Ring of recent futex events for the park dump: with the counters alone a
  * lost wake cannot say whether the WAKE never arrived or arrived and was
- * dropped; the last 256 WAIT/WAKE records can. */
+ * dropped; the last 256 WAIT/WAKE/GRANT records can. */
 struct FutexEvent { GuestVA uaddr; uint32_t tid, arg; uint8_t op, result; };
 VM_VAR(506, g_futex_events, {}, std::array<FutexEvent, 256>);
 VM_VAR(507, g_futex_events_pos, {0}, std::atomic<uint32_t>);
 static void futex_event(uint8_t op, GuestVA uaddr, uint32_t arg, uint8_t result)
 {
-  if (!g_current_tid) return;
+  if (!futex_diag_enabled()) return;
+  /* tid 0 is the pump/main thread, which parks in its own schedule loop; it is
+   * recorded like every other waiter. */
   auto &buf = g_futex_events;
   const uint32_t i = g_futex_events_pos.fetch_add(1, std::memory_order_relaxed);
   auto &e = buf[i & (buf.size() - 1u)];
@@ -12915,10 +12933,11 @@ static void futex_event(uint8_t op, GuestVA uaddr, uint32_t arg, uint8_t result)
 static uint32_t futex_publish_wake(GuestVA uaddr, uint32_t max_wake)
 {
   if (!uaddr || !max_wake) return 0;
-  g_fx_wake_calls.fetch_add(1, std::memory_order_relaxed);
+  const bool diag = futex_diag_enabled();
+  if (diag) g_fx_wake_calls.fetch_add(1, std::memory_order_relaxed);
   const auto active = g_futex_wait_addrs.find(uaddr);
   if (active == g_futex_wait_addrs.end() || active->second == 0u) {
-    g_fx_wake_nowaiter.fetch_add(1, std::memory_order_relaxed);
+    if (diag) g_fx_wake_nowaiter.fetch_add(1, std::memory_order_relaxed);
     futex_event('W', uaddr, max_wake, 'n');
     if (ftrace_addr(uaddr))
       fprintf(stderr, "[ftrace] WAKE nowaiter uaddr=0x%llx max=%u tid=%u "
@@ -12934,7 +12953,7 @@ static uint32_t futex_publish_wake(GuestVA uaddr, uint32_t max_wake)
                             ? active->second - pending : 0u;
   const uint32_t wake_count = std::min(max_wake, eligible);
   if (!wake_count) {
-    g_fx_wake_eligible0.fetch_add(1, std::memory_order_relaxed);
+    if (diag) g_fx_wake_eligible0.fetch_add(1, std::memory_order_relaxed);
     futex_event('W', uaddr, max_wake, 'e');
     if (ftrace_addr(uaddr))
       fprintf(stderr, "[ftrace] WAKE dropped (eligible=0) uaddr=0x%llx "
@@ -12944,10 +12963,13 @@ static uint32_t futex_publish_wake(GuestVA uaddr, uint32_t max_wake)
     return 0;
   }
   g_futex_wake_tokens[uaddr] += wake_count;
-  (void)futex_wake_parked(uaddr, wake_count);
+  const uint32_t woke = futex_wake_parked(uaddr, wake_count);
   /* Callback waiters have no schedulable ArmThread to publish as ready. */
   sched_pass_notify();
-  g_fx_wake_delivered.fetch_add((uint64_t)wake_count, std::memory_order_relaxed);
+  if (diag) {
+    g_fx_wake_delivered.fetch_add((uint64_t)wake_count, std::memory_order_relaxed);
+    g_fx_wake_woke.fetch_add((uint64_t)woke, std::memory_order_relaxed);
+  }
   futex_event('W', uaddr, max_wake, (uint8_t)wake_count);
   return wake_count;
 }
@@ -32289,7 +32311,20 @@ static bool fd_wait_needs_poll(uint32_t tid)
  * answers "who is parked where, and did any wake ever arrive" in one look. */
 static void dump_guest_park_state(ArmExecCtx &ctx, const char *why)
 {
+  /* The park snapshot is a cold path (a stuck fd after 15 s), but it walks
+   * threads/maps and writes lines while holding the global execution lock.
+   * The per-fd caller throttles itself; many stuck fds can still fire
+   * together, so enforce a process-wide minimum interval and a hard total
+   * cap.  The hot-path counters/event ring are opt-in via
+   * LUNARIA_FUTEX_PARKDUMP; when off, only the thread/fd snapshot is printed. */
+  static int64_t s_last_dump_ms = 0;
+  static unsigned s_dump_count = 0;
   const int64_t now = guest_net::now_ms();
+  if (s_dump_count >= 8u ||
+      (s_last_dump_ms != 0 && now - s_last_dump_ms < 15000))
+    return;
+  s_last_dump_ms = now;
+  ++s_dump_count;
   fprintf(stderr, "[parkdump] === %s at %lld ms\n", why, (long long)now);
   for (const ArmThread &t : g_threads) {
     if (t.finished) continue;
@@ -32315,27 +32350,39 @@ static void dump_guest_park_state(ArmExecCtx &ctx, const char *why)
             (unsigned long long)w.polls,
             (long long)w.deadline_ms, w.fds.c_str());
   }
-  fprintf(stderr,
-          "[parkdump] futex stats: wake_calls=%llu nowaiter=%llu eligible0=%llu "
-          "delivered=%llu tokens=%zu wait_addrs=%zu\n",
-          (unsigned long long)g_fx_wake_calls.load(std::memory_order_relaxed),
-          (unsigned long long)g_fx_wake_nowaiter.load(std::memory_order_relaxed),
-          (unsigned long long)g_fx_wake_eligible0.load(std::memory_order_relaxed),
-          (unsigned long long)g_fx_wake_delivered.load(std::memory_order_relaxed),
-          g_futex_wake_tokens.size(), g_futex_wait_addrs.size());
-  /* Last 64 futex events, oldest first: P = park armed, E = entry-race EAGAIN,
-   * W = FUTEX_WAKE (result: n = no registered waiter, e = no eligible waiter,
-   * otherwise the wake count).  A sleeping tokio worker whose word shows a
-   * notification with no matching W line names the loss precisely. */
-  {
+  if (futex_diag_enabled()) {
+    fprintf(stderr,
+            "[parkdump] futex stats: wake_calls=%llu nowaiter=%llu eligible0=%llu "
+            "delivered=%llu woke=%llu tokens=%zu wait_addrs=%zu\n",
+            (unsigned long long)g_fx_wake_calls.load(std::memory_order_relaxed),
+            (unsigned long long)g_fx_wake_nowaiter.load(std::memory_order_relaxed),
+            (unsigned long long)g_fx_wake_eligible0.load(std::memory_order_relaxed),
+            (unsigned long long)g_fx_wake_delivered.load(std::memory_order_relaxed),
+            (unsigned long long)g_fx_wake_woke.load(std::memory_order_relaxed),
+            g_futex_wake_tokens.size(), g_futex_wait_addrs.size());
+    /* Last 64 futex events, oldest first:
+     *   P = park armed, E = entry-race EAGAIN,
+     *   W = FUTEX_WAKE (result: n = no registered waiter, e = no eligible waiter,
+     *       otherwise the wake count),
+     *   G = callback grant (result: 0 = token wake, 1 = word-changed EAGAIN,
+     *       2 = timeout).
+     * A sleeping tokio worker whose word shows a notification with no matching W
+     * line names the loss precisely. */
     const uint32_t pos = g_futex_events_pos.load(std::memory_order_relaxed);
     const size_t n = g_futex_events.size();
     const uint32_t from = pos > 64u ? pos - 64u : 0u;
     for (uint32_t i = from; i < pos; ++i) {
       const FutexEvent &e = g_futex_events[i & (n - 1u)];
-      fprintf(stderr, "[parkdump] futexev #%u tid=%u op=%c uaddr=0x%llx "
-                      "arg=%u result=%u\n",
-              i, e.tid, (char)e.op, (unsigned long long)e.uaddr, e.arg, e.result);
+      if (e.result == 'n' || e.result == 'e')
+        fprintf(stderr, "[parkdump] futexev #%u tid=%u op=%c uaddr=0x%llx "
+                        "arg=%u result=%c\n",
+                i, e.tid, (char)e.op, (unsigned long long)e.uaddr, e.arg,
+                (char)e.result);
+      else
+        fprintf(stderr, "[parkdump] futexev #%u tid=%u op=%c uaddr=0x%llx "
+                        "arg=%u result=%u\n",
+                i, e.tid, (char)e.op, (unsigned long long)e.uaddr, e.arg,
+                e.result);
     }
   }
 }
@@ -33546,6 +33593,7 @@ static void sleep_heap_wake_due(void)
         tp->futex_timed = false;
         tp->futex_until_ns = 0;
         tp->futex_raw_result = false;
+        tp->futex_since_ms = 0;
         tp->futex_is_cond = false;
       }
       tp->waiting_cond = 0;
@@ -33596,6 +33644,7 @@ static void sleep_heap_wake_due(void)
       tp->futex_timed = false;
       tp->futex_until_ns = 0;
       tp->futex_raw_result = false;
+      tp->futex_since_ms = 0;
       if (tp->futex_is_cond) {
         /* pthread_cond_timedwait: ETIMEDOUT is delivered by the
          * wait's second half, with the mutex retaken first. */
@@ -40341,6 +40390,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
       if (ctx.mem.read32(fu_uaddr) != (uint32_t)r2) {
         futex_spin_note(fu_uaddr, (uint32_t)r2,
                         ctx.mem.read32(fu_uaddr), lr, "EAGAIN");
+        futex_event('E', fu_uaddr, (uint32_t)r2, 0);
         ret64((uint64_t)guest_syscall_errno(EAGAIN));
         break;
       }
@@ -40430,6 +40480,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
         g_cb_lock_wait.futex_raw_result = true;
         g_cb_lock_wait.deadline_ns = futex_deadline;
         g_cb_lock_wait.timed = timeout_va != 0;
+        futex_event('P', fu_uaddr, (uint32_t)r2, 0);
         g_yield_requested = true;
         ret32(0);
         break;
@@ -40456,11 +40507,16 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
            * forever: tokio workers were found asleep on a word whose
            * NOTIFIED bit was already set, the wake having been answered
            * "no waiter" because registration had not happened yet. */
-          if (ctx.mem.read32(fu_uaddr) != (uint32_t)r2) {
+          /* Acquire load: the waker's guest store that moved the word is
+           * lock-free and does not take the execution lock, so a plain read32
+           * would not pair with its release ordering. */
+          if (guest_word_load(ctx.mem, fu_uaddr) != (uint32_t)r2) {
             futex_waiter_remove(g_current_tid, fu_uaddr);
             futex_wait_addr_remove(fu_uaddr);
             t->waiting_futex = 0;
             t->futex_raw_result = false;
+            t->futex_timed = false;
+            t->futex_until_ns = 0;
             t->futex_since_ms = 0;
             futex_event('E', fu_uaddr, (uint32_t)r2, 0);
             static std::atomic<uint32_t> join_eagain{0};
@@ -40471,6 +40527,7 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
                       ctx.mem.read32(fu_uaddr), (unsigned long long)r2);
             futex_spin_note(fu_uaddr, (uint32_t)r2,
                             ctx.mem.read32(fu_uaddr), lr, "EAGAIN-after-join");
+            g_yield_requested = true;
             ret64((uint64_t)guest_syscall_errno(EAGAIN));
             break;
           }
@@ -58426,6 +58483,7 @@ fputws_done:
       if (ctx.mem.read32(fu_uaddr) != (uint32_t)r3) {
         futex_spin_note(fu_uaddr, (uint32_t)r3,
                         ctx.mem.read32(fu_uaddr), lr, "EAGAIN");
+        futex_event('E', fu_uaddr, (uint32_t)r3, 0);
         if (uint32_t eva = errno_va(ctx, g_current_tid))
           ctx.mem.write32(eva, guest_errno_word(EAGAIN));
         ret32(~0u);
@@ -58504,6 +58562,7 @@ fputws_done:
         g_cb_lock_wait.futex_raw_result = false;
         g_cb_lock_wait.deadline_ns = futex_deadline;
         g_cb_lock_wait.timed = timeout_va != 0;
+        futex_event('P', fu_uaddr, (uint32_t)r3, 0);
         g_yield_requested = true;
         ret32(0);
         break;
@@ -58528,10 +58587,15 @@ fputws_done:
            * reach this libc path and were found asleep on words whose
            * NOTIFIED bit was already set — the wake had been dropped as
            * "no waiter" because registration had not happened yet. */
-          if (ctx.mem.read32(fu_uaddr) != (uint32_t)r3) {
+          /* Acquire load: the waker's guest store that moved the word is
+           * lock-free and does not take the execution lock, so a plain read32
+           * would not pair with its release ordering. */
+          if (guest_word_load(ctx.mem, fu_uaddr) != (uint32_t)r3) {
             futex_waiter_remove(g_current_tid, fu_uaddr);
             futex_wait_addr_remove(fu_uaddr);
             t->waiting_futex = 0;
+            t->futex_timed = false;
+            t->futex_until_ns = 0;
             t->futex_since_ms = 0;
             futex_event('E', fu_uaddr, (uint32_t)r3, 0);
             static std::atomic<uint32_t> join_eagain{0};
@@ -69377,6 +69441,7 @@ static void schedule_pass(uint64_t slice) {
       t.futex_timed = false;
       t.futex_until_ns = 0;
       t.futex_raw_result = false;
+      t.futex_since_ms = 0;
       if (timed_out && !woken && !changed) {
         if (raw_result) {
           t.regs[0] = (uint32_t)-(int32_t)ETIMEDOUT;
@@ -82645,15 +82710,32 @@ static bool cb_lock_wait_try_grant(ArmExecCtx &ctx) {
                          host_mono_ns() >= g_cb_lock_wait.deadline_ns;
     if (!token && !word_changed && !expired) return false;
     futex_wait_addr_remove(mva);
-    if (token || word_changed)
+    /* Precedence matches the worker SVC paths: a consumed WAKE token is
+     * success; a moved word without a token is the entry-race EAGAIN Linux
+     * answers at hash-bucket join (the guest re-checks its predicate and
+     * retries); only the bare deadline yields ETIMEDOUT.  G event result:
+     * 0 = token wake, 1 = word-changed EAGAIN, 2 = timeout. */
+    uint8_t grant_event = 2u;
+    if (token) {
       g_cb_resume_result = 0u;
-    else if (g_cb_lock_wait.futex_raw_result)
+      grant_event = 0u;
+    } else if (word_changed) {
+      grant_event = 1u;
+      if (g_cb_lock_wait.futex_raw_result)
+        g_cb_resume_result = (uint64_t)guest_syscall_errno(EAGAIN);
+      else {
+        g_cb_resume_result = UINT64_MAX;   /* syscall(): -1 + errno */
+        if (uint32_t eva = errno_va(ctx, g_current_tid))
+          ctx.mem.write32(eva, guest_errno_word(EAGAIN));
+      }
+    } else if (g_cb_lock_wait.futex_raw_result) {
       g_cb_resume_result = (uint64_t)guest_syscall_errno(ETIMEDOUT);
-    else {
+    } else {
       g_cb_resume_result = UINT64_MAX;   /* syscall(): -1 + errno */
       if (uint32_t eva = errno_va(ctx, g_current_tid))
         ctx.mem.write32(eva, guest_errno_word(ETIMEDOUT));
     }
+    futex_event('G', mva, g_cb_lock_wait.futex_expected, grant_event);
     g_cb_resume_result_pending = true;
     cb_lock_wait_reset();
     return true;
