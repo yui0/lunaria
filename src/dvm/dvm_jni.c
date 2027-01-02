@@ -546,7 +546,9 @@ static bool share_primitive_array(JNIEnv *env, jobject handle,
   if (host->type != JVM_OBJECT_ARRAY || array->reference_elements ||
       array->size != object->length || array->element_sz != (size_t)dvm__elem_width(object->elem_kind))
     return false;
-  struct jvm_array_storage *storage = importing ? array->storage : object->data_owner;
+  struct dvm_object_extra *extra = dvm__need_extra(object);
+  if (!extra) return false;
+  struct jvm_array_storage *storage = importing ? array->storage : extra->data_owner;
   if (!storage) {
     storage = malloc(sizeof *storage);
     if (!storage) return false;
@@ -557,7 +559,7 @@ static bool share_primitive_array(JNIEnv *env, jobject handle,
   }
   free(importing ? object->data : array->data);
   array->data = object->data = storage->data;
-  array->storage = object->data_owner = storage;
+  array->storage = extra->data_owner = storage;
   object->data_destroy = jvm_array_storage_release;
   return true;
 }
@@ -730,7 +732,7 @@ static uint32_t dvm_direct_buffer_to_host(struct dvm *vm, JNIEnv *env, dvm_ref r
     (void)(dvm_get_field)(vm, r, "off", "I", &offset);
     (void)(dvm_get_field)(vm, r, "cap", "I", &capacity);
     if (offset.i < 0 || capacity.i < 0) return 0;
-    const dvm_ref backing = (dvm_ref)(uintptr_t)array->data_owner;
+    const dvm_ref backing = (dvm_ref)(uintptr_t)dvm__extra(array)->data_owner;
     handle = arm_exec_direct_buffer_view(dvm_external_handle(vm, backing),
                                          (uint32_t)offset.i, (uint32_t)capacity.i);
     if (handle) {
@@ -761,11 +763,11 @@ static uint32_t dvm_direct_buffer_to_host(struct dvm *vm, JNIEnv *env, dvm_ref r
    * through `long` pointers) never crosses the bridge again, so copying around
    * calls would leave each side looking at stale bytes. */
   array = dst && cap >= len ? dvm_buffer_array(vm, r) : NULL;
-  if (array && array->data == src && !array->data_destroy &&
+  if (array && array->data == src && !array->data_destroy && dvm__need_extra(array) &&
       (*env)->NewGlobalRef(env, (jobject)(uintptr_t)handle)) {
     free(array->data);
     array->data = dst;
-    array->data_owner = (void *)(uintptr_t)handle;
+    array->extra->data_owner = (void *)(uintptr_t)handle;
     array->data_destroy = direct_region_release;
   }
   return handle;
@@ -802,11 +804,11 @@ static dvm_ref native_buffer_import(struct dvm *vm,JNIEnv *env,jobject host,
   dvm_ref buffer=cls ? dvm_new_object(vm,cls) : 0;
   dvm_ref bytes=buffer ? dvm_new_array(vm,'B',"B",0) : 0;
   struct dvm_object *array=bytes ? dvm__obj(vm,bytes) : NULL;
-  if(!array)return 0;
+  if(!array || !dvm__need_extra(array))return 0;
   free(array->data);
   array->data=address;
   array->length=(uint32_t)capacity;
-  array->data_owner = (void *)(uintptr_t)buffer;
+  array->extra->data_owner = (void *)(uintptr_t)buffer;
   array->data_destroy=native_buffer_data_release;
   (void)(dvm_set_field)(vm,buffer,"buf","[B",(union dvm_value) {
     .l=bytes
@@ -2281,7 +2283,7 @@ struct heap_mark {
   uint64_t *seen;
   dvm_ref *work;
   uint32_t count, cursor;
-  uint64_t *frames;
+  uint32_t *frames;
   size_t frame_cap;
   struct dvm_class *reference;
   int referent_slot;
@@ -2293,10 +2295,10 @@ static bool heap_seen(const struct heap_mark *mark, dvm_ref ref)
   return (mark->seen[ref / 64] >> (ref % 64)) & 1;
 }
 
-static bool heap_frame_live(const struct heap_mark *mark,uint64_t serial)
+static bool heap_frame_live(const struct heap_mark *mark,uint32_t tag)
 {
-  size_t at=(size_t)serial & (mark->frame_cap-1);
-  while (mark->frames[at] && mark->frames[at]!=serial) at=(at+1)&(mark->frame_cap-1);
+  size_t at=tag & (mark->frame_cap-1);
+  while (mark->frames[at] && mark->frames[at]!=tag) at=(at+1)&(mark->frame_cap-1);
   return mark->frames[at]!=0;
 }
 static void heap_visit(dvm_ref ref,void *context)
@@ -2379,7 +2381,7 @@ static void heap_mark_roots(struct heap_mark *mark,JNIEnv *env)
     const struct dvm_object *object=dvm__heap_slot(vm,ref);
     if (!object->live) continue;
     const unsigned owned=object->host_binding_owned ? 1u : 0u;
-    if (object->pins>owned || object->unrooted || object->monitor_depth ||
+    if (object->pins>owned || object->unrooted || dvm__extra(object)->monitor_depth ||
         dvm_runtime_payload_has_external_roots(object) ||
         (object->host_handle && wrapper_current(env,object->host_handle,ref) &&
          jvm_bridge_ref_count(jvm,(jobject)(uintptr_t)object->host_handle)>(int)owned) ||
@@ -2445,9 +2447,10 @@ static void collect_garbage(struct dvm *vm,JNIEnv *env)
     return;
   }
   for (const struct dvm_call_frame *f=vm->live_frames; f; f=f->live_next) {
-    size_t at=(size_t)f->serial & (mark.frame_cap-1);
+    const uint32_t tag=dvm__frame_tag(f->serial);
+    size_t at=tag & (mark.frame_cap-1);
     while (mark.frames[at]) at=(at+1)&(mark.frame_cap-1);
-    mark.frames[at]=f->serial;
+    mark.frames[at]=tag;
   }
   jvm_binding_collection_begin();
   heap_mark_roots(&mark,env);
@@ -2496,6 +2499,7 @@ static void collect_garbage(struct dvm *vm,JNIEnv *env)
     if (!heap_seen(&mark,ref)) {
       object->live=DVM_CONDEMNED;
       ++condemned;
+      continue;
     }
     live_bytes+=dvm__object_bytes(object);
   }
@@ -2507,7 +2511,7 @@ static void collect_garbage(struct dvm *vm,JNIEnv *env)
   vm->heap_limit=!often && live_bytes/2>vm->heap_step ? live_bytes/2 : vm->heap_step;
   if (trace)
     fprintf(stderr,"[gc] %.1f ms, after %llu MB: %u reachable, %u condemned, %u freed, %u bindings released, "
-                   "%u references cleared, %llu MB held\n",(double)(luna_os_monotonic_ns()-began)/1e6,
+                   "%u references cleared, %llu MB reachable\n",(double)(luna_os_monotonic_ns()-began)/1e6,
             (unsigned long long)(allocated>>20),mark.count,condemned,freed,released,cleared,
             (unsigned long long)(live_bytes>>20));
 }

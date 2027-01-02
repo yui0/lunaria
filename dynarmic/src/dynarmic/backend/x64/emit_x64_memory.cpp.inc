@@ -117,7 +117,7 @@ void AxxEmitX64::EmitMemoryRead(AxxEmitContext& ctx, IR::Inst* inst) {
 
     if (fastmem) {
         // Use fastmem
-        const s16 disp = ctx.FoldedDisplacement(inst->GetArg(1));
+        const s16 disp = FoldedDisplacement(inst->GetArg(1));
         const auto src_ptr = EmitFastmemVAddr(code, ctx, abort, vaddr) + disp;
 
         const auto location = EmitReadMemoryMov<bitsize>(code, value_idx, src_ptr, ordered);
@@ -185,7 +185,7 @@ void AxxEmitX64::EmitMemoryWrite(AxxEmitContext& ctx, IR::Inst* inst) {
                             ? ctx.reg_alloc.UseXmm(args[2]).getIdx()
                             : (ordered ? ctx.reg_alloc.UseScratchGpr(args[2]).getIdx() : ctx.reg_alloc.UseGpr(args[2]).getIdx());
 
-    s16 disp = ctx.FoldedDisplacement(inst->GetArg(1));
+    s16 disp = FoldedDisplacement(inst->GetArg(1));
     if (disp != 0 && bitsize != 128 && vaddr.getIdx() == value_idx) {
         // The base is stored too: the fallback cannot turn its register into the address.
         vaddr = ctx.reg_alloc.ScratchGpr();

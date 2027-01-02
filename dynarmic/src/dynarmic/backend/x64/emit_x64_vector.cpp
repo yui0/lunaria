@@ -2006,6 +2006,56 @@ void EmitX64::EmitVectorLogicalVShift32(EmitContext& ctx, IR::Inst* inst) {
         return;
     }
 
+    if (code.HasHostFeature(HostFeature::SSE41)) {
+        // a * 2^(b mod 32) as 64 bits has a << b in its lower half and, as a
+        // shift by -n is one by 32 - n modulo 32, a >> -b in the upper one.
+        auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+        const Xbyak::Xmm a = ctx.reg_alloc.UseScratchXmm(args[0]);
+        const Xbyak::Xmm b = ctx.reg_alloc.UseScratchXmm(args[1]);
+        const Xbyak::Xmm odd = ctx.reg_alloc.ScratchXmm();
+        const Xbyak::Xmm tmp = ctx.reg_alloc.ScratchXmm();
+        const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm();
+
+        // The power as a float, negative so that 2^31 converts without an
+        // invalid operation exception.
+        code.movdqa(tmp, b);
+        code.pslld(tmp, 27);
+        code.psrld(tmp, 4);
+        code.paddd(tmp, code.BConst<32>(xword, 0xBF800000));
+        code.cvttps2dq(tmp, tmp);
+        code.pxor(result, result);
+        code.psubd(result, tmp);
+
+        code.movdqa(odd, a);
+        code.psrlq(odd, 32);
+        code.movdqa(tmp, result);
+        code.psrlq(tmp, 32);
+        code.pmuludq(odd, tmp);
+        code.pmuludq(a, result);
+        code.movdqa(result, a);
+        code.psrlq(result, 32);
+        code.pblendw(result, odd, 0b11001100);
+        code.psllq(odd, 32);
+        code.pblendw(a, odd, 0b11001100);
+
+        // The upper half for a negative shift, nothing beyond -32..31.
+        code.pslld(b, 24);
+        code.psrad(b, 24);
+        code.movdqa(tmp, b);
+        code.psrad(tmp, 31);
+        code.pand(result, tmp);
+        code.pandn(tmp, a);
+        code.por(result, tmp);
+        code.paddd(b, code.BConst<32>(xword, 32));
+        code.pand(b, code.BConst<32>(xword, 0xFFFFFFC0));
+        code.pxor(tmp, tmp);
+        code.pcmpeqd(b, tmp);
+        code.pand(result, b);
+
+        ctx.reg_alloc.DefineValue(inst, result);
+        return;
+    }
+
     EmitTwoArgumentFallback(code, ctx, inst, [](VectorArray<u32>& result, const VectorArray<u32>& a, const VectorArray<u32>& b) {
         std::transform(a.begin(), a.end(), b.begin(), result.begin(), VShift<u32>);
     });

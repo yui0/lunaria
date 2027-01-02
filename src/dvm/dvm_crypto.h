@@ -620,7 +620,7 @@ static bool cout_write(struct dvm *vm, dvm_ref self, const union dvm_value *args
   dvm_ref one = 0;
   union dvm_value up[3];
   const char *sig = nargs == 3 ? "([BII)[B" : "([B)[B";
-  if (nargs == 1 && !strcmp(builtin_sig(), "(I)V")) {
+  if (nargs == 1 && !strcmp(builtin_sig(vm), "(I)V")) {
     one = dvm_new_array(vm, 'B', "B", 1);
     if (!one) return false;
     ((uint8_t *)dvm_array_data(vm, one))[0] = (uint8_t)args[0].i;
@@ -1130,7 +1130,7 @@ static bool pbe_value(struct dvm *vm,dvm_ref self,const union dvm_value *args,in
 {
   (void)args;
   (void)nargs;
-  const char *name=builtin_name();
+  const char *name=builtin_name(vm);
   union dvm_value value= {0};
   if(dvm_streq(name,"getIterationCount"))RETI(rt_get_int(vm,self,"iterations"));
   if(dvm_streq(name,"getKeyLength"))RETI(rt_get_int(vm,self,"keyLength"));
@@ -1597,7 +1597,7 @@ static bool cipher_init(struct dvm *vm, dvm_ref self,
     dvm__throw(vm, "java/security/InvalidKeyException", "no key");
     return false;
   }
-  const struct dvm_method *method = dvm__builtin_method();
+  const struct dvm_method *method = dvm__builtin_method(vm);
   const bool with_params = method && strstr(method->sig, "Ljava/security/spec/AlgorithmParameterSpec;");
   dvm_ref params = with_params && nargs >= 3 ? args[2].l : 0;
   dvm_ref random = with_params ? (nargs>=4 ? args[3].l : 0) : (nargs>=3 ? args[2].l : 0);
@@ -2333,7 +2333,7 @@ static bool mac_getInstance(struct dvm *vm, dvm_ref self,
     if (!ARG(1).l) {
       dvm__throw(vm,"java/lang/IllegalArgumentException","Missing provider"); return false;
     }
-    if (strstr(builtin_sig(),"Ljava/security/Provider;")) provider=ARG(1).l;
+    if (strstr(builtin_sig(vm),"Ljava/security/Provider;")) provider=ARG(1).l;
     else {
       const char *name=dvm_string_utf8(vm,ARG(1).l);
       if (!name || !*name) {
@@ -3012,7 +3012,7 @@ static bool ec_value(struct dvm *vm,dvm_ref self,const union dvm_value *args,int
 {
   (void)args;
   (void)nargs;
-  const char *method=builtin_name(),*field=NULL,*type="Ljava/math/BigInteger;";
+  const char *method=builtin_name(vm),*field=NULL,*type="Ljava/math/BigInteger;";
   if(dvm_streq(method,"getAffineX"))field="x";
   else if(dvm_streq(method,"getAffineY"))field="y";
   else if(dvm_streq(method,"getP"))field="p";

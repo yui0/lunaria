@@ -1527,6 +1527,15 @@ static const std::pair<const char *, uint32_t> kSymbolSvcMap[] = {
   {"android_get_device_api_level",              SVC_ANDROID_DEVICE_API_LEVEL},
   {"getopt",                                    SVC_GETOPT},
   {"__loader_shared_globals",                   SVC_LOADER_SHARED_GLOBALS},
+  /* A device's libdl.so only forwards to these; the arguments are those of the
+   * public functions, with the caller's address added at the end for some. */
+  {"__loader_dlsym",                            SVC_DLSYM},
+  {"__loader_dlvsym",                           SVC_DLSYM},
+  {"__loader_dlclose",                          SVC_DLCLOSE},
+  {"__loader_dlerror",                          SVC_DLERROR},
+  {"__loader_dladdr",                           SVC_DLADDR},
+  {"__loader_dl_iterate_phdr",                  SVC_DL_ITERATE_PHDR},
+  {"__loader_android_get_application_target_sdk_version", SVC_ANDROID_TARGET_SDK},
   {"__loader_add_thread_local_dtor",            SVC_LOADER_THREAD_LOCAL_DTOR},
   {"__loader_remove_thread_local_dtor",         SVC_LOADER_THREAD_LOCAL_DTOR},
   {"__loader_android_get_exported_namespace",   SVC_LOADER_EXPORTED_NAMESPACE},
@@ -43487,14 +43496,18 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
       struct ln64_sym found;
       bool found_guest = false;
       if (handle == next_handle) {
-        ln64_module *caller = NULL;
-        const std::vector<LoadedRegion> regions =
-            a64_loaded_regions_snapshot(guest_pid());
-        for (const auto &region : regions)
-          if (lr >= region.lo && lr < region.hi) {
-            caller = ln64_module_by_path(region.path.c_str());
-            break;
-          }
+        const auto module_at = [](GuestVA address) -> ln64_module * {
+          const uint32_t process_pid = guest_pid();
+          std::shared_lock<std::shared_mutex> region_lk(g_loaded_regions_mu);
+          for (const auto &region : g_loaded_regions)
+            if (region.process_pid == process_pid && address >= region.lo && address < region.hi)
+              return ln64_module_by_path(region.path.c_str());
+          return NULL;
+        };
+        ln64_module *caller = module_at(lr);
+        /* Through a device's libdl.so the third argument is, or for dlvsym()
+         * lies in, the library that asked. */
+        if (caller && luna_streq(ln64_module_soname(caller), "libdl.so")) caller = module_at(argp(2));
         found_guest = ln64_lookup_next(caller, dsym, &found);
         /* What follows the caller in its search order includes the platform
          * libraries it links against: dlsym(RTLD_NEXT, "pthread_create") from

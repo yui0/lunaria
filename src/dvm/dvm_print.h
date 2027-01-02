@@ -45,7 +45,7 @@ static bool ps_target_flush(struct dvm *vm,dvm_ref self)
 }
 static bool ps_init(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
-  const char *sig=builtin_sig();
+  const char *sig=builtin_sig(vm);
   bool file=strncmp(sig,"(Ljava/io/OutputStream;",22)!=0;
   int encoding=file ? (nargs>1 ? 1 : -1) : (nargs>2 ? 2 : -1);
   if(!file && !ARG(0).l) { dvm__throw(vm,"java/lang/NullPointerException","Null output stream"); return false; }
@@ -76,7 +76,7 @@ static bool ps_init(struct dvm *vm,dvm_ref self,const union dvm_value *args,int 
 }
 static bool ps_write(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
-  if(!strcmp(builtin_sig(),"([B)V")) {
+  if(!strcmp(builtin_sig(vm),"([B)V")) {
     if(!ARG(0).l) { dvm__throw(vm,"java/lang/NullPointerException","buffer"); return false; }
     union dvm_value range[3]={ARG(0),{.i=0},{.i=(int32_t)dvm_array_length(vm,ARG(0).l)}};
     return am_vcall(vm,self,"write","([BII)V",range,3,out);
@@ -176,7 +176,7 @@ static bool ps_value(struct dvm *vm,const union dvm_value *args,const char *sig,
 }
 static bool ps_text(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
-  const char *sig=builtin_sig();
+  const char *sig=builtin_sig(vm);
   bool newline=builtin_is("println");
   union dvm_value text={0},ignored={0};
   /* Object conversion is outside the println monitor in Android. */
@@ -230,7 +230,7 @@ static bool ps_text(struct dvm *vm,dvm_ref self,const union dvm_value *args,int 
 static bool ps_control(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
   (void)args; (void)nargs;
-  const char *name=builtin_name();
+  const char *name=builtin_name(vm);
   if(dvm_streq(name,"setError") || dvm_streq(name,"clearError")) {
     rt_set_int(vm,self,"trouble",dvm_streq(name,"setError")); RETV();
   }
@@ -268,7 +268,7 @@ static bool ps_control(struct dvm *vm,dvm_ref self,const union dvm_value *args,i
 static bool ps_append(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
   union dvm_value value=ARG(0),ignored={0};
-  if(builtin_sig()[1]=='C') {
+  if(builtin_sig(vm)[1]=='C') {
     if(!am_vcall(vm,self,"print","(C)V",args,1,&ignored)) return false;
   } else {
     if(!value.l) value.l=dvm_new_string(vm,"null");
@@ -306,7 +306,7 @@ static bool console_write(struct dvm *vm,dvm_ref self,const union dvm_value *arg
   uint8_t one=(uint8_t)ARG(0).i;
   const uint8_t *bytes=&one;
   size_t length=1;
-  if(builtin_sig()[1]=='[') {
+  if(builtin_sig(vm)[1]=='[') {
     if(!ARG(0).l) { dvm__throw(vm,"java/lang/NullPointerException","buffer"); return false; }
     uint32_t size=dvm_array_length(vm,ARG(0).l);
     int32_t offset=nargs==3 ? ARG(1).i : 0,n=nargs==3 ? ARG(2).i : (int32_t)size;
@@ -376,7 +376,7 @@ static bool pw_init(struct dvm *vm, dvm_ref self,
     dvm__throw(vm, "java/lang/NullPointerException", "out");
     return false;
   }
-  const char *sig = builtin_sig();
+  const char *sig = builtin_sig(vm);
   union dvm_value t = ARG(0);
   if (sig && !strncmp(sig, "(Ljava/lang/String;", 19)) {   /* file name */
     struct dvm_class *fc = dvm__class_by_desc(vm, "Ljava/io/FileOutputStream;");
@@ -500,8 +500,8 @@ static bool pw_print(struct dvm *vm, dvm_ref self,
                      const union dvm_value *args, int nargs,
                      union dvm_value *out)
 {
-  const char *n = builtin_name();
-  const char *sig = builtin_sig();
+  const char *n = builtin_name(vm);
+  const char *sig = builtin_sig(vm);
   char *text = pw_text_of(vm, args, nargs, sig);
   if (!text) return false;                      /* toString() threw */
   const bool ln = dvm_streq(n,"println");
@@ -520,7 +520,7 @@ static bool pw_write(struct dvm *vm, dvm_ref self,
                      union dvm_value *out)
 {
   (void)out;
-  const char *sig = builtin_sig();
+  const char *sig = builtin_sig(vm);
   if (sig && sig[1] == 'I') {
     char u[8];
     size_t k = utf8_encode(u, (uint32_t)(ARG(0).i & 0xffff));

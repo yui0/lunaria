@@ -77,10 +77,10 @@ static void dom_string(struct dvm *vm,dvm_ref self,const char *field,const unsig
 }
 static bool dom_source(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
-  const char *name=builtin_name(),*field=NULL,*type=NULL;
+  const char *name=builtin_name(vm),*field=NULL,*type=NULL;
   if(dvm_streq(name,"<init>")) {
     if(!nargs)RETV();
-    const char *sig=builtin_sig();
+    const char *sig=builtin_sig(vm);
     field=strstr(sig,"Reader;") ? "characterStream" : strstr(sig,"InputStream;") ? "byteStream" : "systemId";
   } else if(strstr(name,"CharacterStream"))field="characterStream";
   else if(strstr(name,"ByteStream"))field="byteStream";
@@ -103,7 +103,7 @@ static bool dom_factory_new(struct dvm *vm,dvm_ref self,const union dvm_value *a
 }
 static bool dom_factory_option(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
-  const char *field=strstr(builtin_name(),"NamespaceAware") ? "namespaceAware" : "validating";
+  const char *field=strstr(builtin_name(vm),"NamespaceAware") ? "namespaceAware" : "validating";
   if(nargs) {
     (void)(dvm_set_field)(vm,self,field,"Z",ARG(0));
     RETV();
@@ -313,7 +313,7 @@ static bool dom_node_get(struct dvm *vm,dvm_ref self,const union dvm_value *args
 {
   (void)args;
   (void)nargs;
-  const char *name=builtin_name();
+  const char *name=builtin_name(vm);
   if(dvm_streq(name,"getNodeType"))RETI(dom_int(vm,self,"nodeType","I"));
   const char *field=dvm_streq(name,"getNodeName") || dvm_streq(name,"getTagName") || dvm_streq(name,"getName") ? "nodeName" :
                     dvm_streq(name,"getNamespaceURI") ? "namespaceURI" : dvm_streq(name,"getLocalName") ? "localName" : dvm_streq(name,"getPrefix") ? "prefix" : "nodeValue";
@@ -323,7 +323,7 @@ static bool dom_node_relation(struct dvm *vm,dvm_ref self,const union dvm_value 
 {
   (void)args;
   (void)nargs;
-  const char *name=builtin_name();
+  const char *name=builtin_name(vm);
   if(dvm_streq(name,"getParentNode"))RETL(dom_ref(vm,self,"parent","Lorg/w3c/dom/Node;"));
   if(dvm_streq(name,"getOwnerDocument"))RETL(dom_ref(vm,self,"ownerDocument","Lorg/w3c/dom/Document;"));
   struct rt_list *children=list_of(vm,dom_ref(vm,self,"children","Ljava/util/List;"));

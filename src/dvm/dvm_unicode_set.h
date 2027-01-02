@@ -565,7 +565,7 @@ static bool x_uset_init(struct dvm *vm, dvm_ref self, const union dvm_value *arg
   (void)out;
   struct uset *s = uset_of(vm, self);
   if (!s) return false;
-  const char *sig = builtin_sig();
+  const char *sig = builtin_sig(vm);
   if (!strcmp(sig, "(Ljava/lang/String;)V") || !strcmp(sig, "(Ljava/lang/String;Z)V")) {
     const char *p = ARG(0).l ? dvm_string_utf8(vm, ARG(0).l) : NULL;
     if (!p) {
@@ -602,7 +602,7 @@ static bool x_uset_contains(struct dvm *vm, dvm_ref self, const union dvm_value 
 {
   struct uset *s = uset_of(vm, self);
   if (!s) return false;
-  const char *sig = builtin_sig();
+  const char *sig = builtin_sig(vm);
   if (!strcmp(sig, "(I)Z")) RETI(ARG(0).i >= 0 && uset_contains(s, ARG(0).i));
   if (!strcmp(sig, "(II)Z")) {
     /* every code point of [a, b] inside one range */
@@ -625,8 +625,8 @@ static bool x_uset_contains_set(struct dvm *vm, dvm_ref self, const union dvm_va
   (void)nargs;
   struct uset *s = uset_of(vm, self);
   if (!s) return false;
-  const char *name = builtin_name();
-  const bool is_set = strstr(builtin_sig(), "UnicodeSet") != NULL;
+  const char *name = builtin_name(vm);
+  const bool is_set = strstr(builtin_sig(vm), "UnicodeSet") != NULL;
   struct uset tmp = { 0 }, *o = NULL;
   size_t cn = 0;
   int32_t *cps = NULL;
@@ -663,7 +663,7 @@ static bool x_uset_mutate(struct dvm *vm, dvm_ref self, const union dvm_value *a
   (void)nargs;
   struct uset *s = uset_of(vm, self);
   if (!s || !uset_thaw_check(vm, s)) return false;
-  const char *name = builtin_name(), *sig = builtin_sig();
+  const char *name = builtin_name(vm), *sig = builtin_sig(vm);
   bool ok = true;
   const bool two = !strcmp(sig, "(II)Landroid/icu/text/UnicodeSet;");
   const bool one = !strcmp(sig, "(I)Landroid/icu/text/UnicodeSet;");
@@ -791,7 +791,7 @@ static bool x_uset_query(struct dvm *vm, dvm_ref self, const union dvm_value *ar
   (void)nargs;
   struct uset *s = uset_of(vm, self);
   if (!s) return false;
-  const char *name = builtin_name();
+  const char *name = builtin_name(vm);
   if (dvm_streq(name,"isEmpty")) RETI(s->n == 0);
   if (dvm_streq(name,"size")) RETI(uset_size(s));
   if (dvm_streq(name,"getRangeCount")) RETI(s->n / 2);

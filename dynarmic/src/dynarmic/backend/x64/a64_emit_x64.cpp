@@ -484,7 +484,7 @@ bool A64EmitX64::IsFusedWithExit(EmitContext& ctx, IR::Inst* inst) {
     return true;
 }
 
-/// Finds the additions of ctx.folded_addresses.  Only where the guest address is
+/// Marks the additions and shifts that their uses take over.  Only where the guest address is
 /// the operand itself, not something computed from it.
 void A64EmitX64::FoldAddresses(A64EmitContext& ctx) {
     // base + (index << 1..3), an array element: LEA does it all, and unlike SHL
@@ -495,16 +495,15 @@ void A64EmitX64::FoldAddresses(A64EmitContext& ctx) {
             || !add.GetArg(2).IsImmediate() || add.GetArg(2).GetU1()) {
             continue;
         }
-        const IR::Inst* const shift = add.GetArg(1).GetInst();
+        IR::Inst* const shift = add.GetArg(1).GetInst();
         if (shift->GetOpcode() == IR::Opcode::LogicalShiftLeft64 && shift->UseCount() == 1
             && !shift->GetArg(0).IsImmediate() && shift->GetArg(1).IsImmediate()
             && shift->GetArg(1).GetU8() >= 1 && shift->GetArg(1).GetU8() <= 3) {
-            ctx.folded_shifts.push_back(shift);
+            shift->SetFolded();
         }
     }
 
     if (!conf.fastmem_pointer || conf.fastmem_address_space_bits != 64) return;
-    std::vector<std::pair<const IR::Inst*, size_t>> uses;
     for (const IR::Inst& access : ctx.block) {
         switch (access.GetOpcode()) {
         case IR::Opcode::A64ReadMemory8:
@@ -523,7 +522,7 @@ void A64EmitX64::FoldAddresses(A64EmitContext& ctx) {
         }
         const IR::Value address = access.GetArg(1);
         if (address.IsImmediate()) continue;
-        const IR::Inst* const add = address.GetInst();
+        IR::Inst* const add = address.GetInst();
         if (add->GetOpcode() != IR::Opcode::Add64 || add->HasAssociatedPseudoOperation()
             || add->GetArg(0).IsImmediate() || !add->GetArg(1).IsImmediate()
             || !add->GetArg(2).IsImmediate() || add->GetArg(2).GetU1()
@@ -531,20 +530,18 @@ void A64EmitX64::FoldAddresses(A64EmitContext& ctx) {
             || !ShouldFastmem(ctx, const_cast<IR::Inst*>(&access))) {
             continue;
         }
-        auto use = std::find_if(uses.begin(), uses.end(), [add](const auto& u) { return u.first == add; });
-        if (use == uses.end()) use = uses.insert(uses.end(), {add, 0});
-        if (++use->second == add->UseCount()) ctx.folded_addresses.push_back(add);
+        if (add->AddAddressUse()) add->SetFolded();
     }
 }
 
 void A64EmitX64::EmitLogicalShiftLeft64(EmitContext& ctx, IR::Inst* inst) {
-    if (!ctx.IsFoldedShift(inst)) return EmitX64::EmitLogicalShiftLeft64(ctx, inst);
+    if (!IsFoldedShift(inst)) return EmitX64::EmitLogicalShiftLeft64(ctx, inst);
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     ctx.reg_alloc.DefineValue(inst, args[0]);
 }
 
 void A64EmitX64::EmitAdd64(EmitContext& ctx, IR::Inst* inst) {
-    if (!inst->GetArg(1).IsImmediate() && ctx.IsFoldedShift(inst->GetArg(1).GetInst())) {
+    if (!inst->GetArg(1).IsImmediate() && IsFoldedShift(inst->GetArg(1).GetInst())) {
         const int scale = 1 << inst->GetArg(1).GetInst()->GetArg(1).GetU8();
         auto args = ctx.reg_alloc.GetArgumentInfo(inst);
         const Xbyak::Reg64 base = ctx.reg_alloc.UseGpr(args[0]);
@@ -554,7 +551,7 @@ void A64EmitX64::EmitAdd64(EmitContext& ctx, IR::Inst* inst) {
         ctx.reg_alloc.DefineValue(inst, result);
         return;
     }
-    if (!ctx.IsFoldedAddress(inst)) return EmitX64::EmitAdd64(ctx, inst);
+    if (!IsFoldedAddress(inst)) return EmitX64::EmitAdd64(ctx, inst);
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     ctx.reg_alloc.DefineValue(inst, args[0]);
 }

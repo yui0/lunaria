@@ -165,7 +165,7 @@ static bool jt_toEpochMilli(struct dvm *,dvm_ref,const union dvm_value *,int,uni
 static bool date_init(struct dvm *vm, dvm_ref self, const union dvm_value *args,
                       int nargs, union dvm_value *out)
 {
-  if(nargs && strstr(builtin_sig(),"Ljava/lang/String;")) {
+  if(nargs && strstr(builtin_sig(vm),"Ljava/lang/String;")) {
     union dvm_value parsed= {0};
     if(!date_parse(vm,0,args,1,&parsed))return false;
     time_set_millis(vm,self,parsed.j);
@@ -669,7 +669,7 @@ static bool cal_initialize(struct dvm *vm,dvm_ref self,dvm_ref tz,dvm_ref locale
 }
 static bool cal_init(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
-  const struct dvm_method *method=dvm__builtin_method();
+  const struct dvm_method *method=dvm__builtin_method(vm);
   dvm_ref tz=0,locale=0;
   union dvm_value def= {0};
   if(!loc_getDefault(vm,0,NULL,0,&def)) return false;
@@ -727,7 +727,7 @@ static dvm_ref cal_for_locale(struct dvm *vm,dvm_ref tz,dvm_ref locale,bool icu)
 static bool cal_getInstance(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
   (void)self;
-  const struct dvm_method *method=dvm__builtin_method();
+  const struct dvm_method *method=dvm__builtin_method(vm);
   bool icu=method && method->cls && !strncmp(method->cls->name,"android/icu/",12);
   dvm_ref tz=0,locale=0;
   union dvm_value def= {0};
@@ -824,7 +824,7 @@ static bool cal_roll(struct dvm *vm,dvm_ref self,const union dvm_value *args,int
 {
   (void)nargs;
   CAL_STATE();
-  const struct dvm_method *m=dvm__builtin_method();
+  const struct dvm_method *m=dvm__builtin_method(vm);
   int32_t amount=m && !strcmp(m->sig,"(IZ)V") ? ARG(1).i ? 1 : -1 : ARG(1).i;
   if(!cal_error(vm,lc_roll(c,&zone,ARG(0).i,amount))) return false;
   RETV();
@@ -845,7 +845,7 @@ static bool cal_isSet(struct dvm *vm,dvm_ref self,const union dvm_value *args,in
 static bool cal_attribute(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
   CAL_STATE();
-  const struct dvm_method *m=dvm__builtin_method();
+  const struct dvm_method *m=dvm__builtin_method(vm);
   bool set=m->name[0]=='s';
   int32_t value=nargs ? args[0].i : 0;
   if(strstr(m->name,"Lenient")) {
@@ -877,7 +877,7 @@ static bool cal_limit(struct dvm *vm,dvm_ref self,const union dvm_value *args,in
 {
   (void)nargs;
   CAL_STATE();
-  const struct dvm_method *m=dvm__builtin_method();
+  const struct dvm_method *m=dvm__builtin_method(vm);
   const char *names[]= {"getMinimum","getMaximum","getGreatestMinimum","getLeastMaximum","getActualMinimum","getActualMaximum"};
   int kind=0;
   while(kind<6 && strcmp(m->name,names[kind])) ++kind;
@@ -1297,7 +1297,7 @@ static bool dfs_array(struct dvm *vm, dvm_ref self,
                       const union dvm_value *args, int nargs, union dvm_value *out)
 {
   (void)nargs;
-  const struct dvm_method *m = dvm__builtin_method();
+  const struct dvm_method *m = dvm__builtin_method(vm);
   for (unsigned k = 0; m && k < sizeof dfs_arrays/sizeof dfs_arrays[0]; ++k) {
     bool set = !strcmp(m->name, dfs_arrays[k].set);
     if (!set && strcmp(m->name, dfs_arrays[k].get)) continue;
@@ -2080,7 +2080,7 @@ static bool android_date_format_text(struct dvm *vm,dvm_ref self,const union dvm
   (void)self;
   (void)nargs;
   const char *pattern=ARG(0).l ? rt_charseq_utf8(vm,ARG(0).l) : NULL;
-  const char *sig=builtin_sig();
+  const char *sig=builtin_sig(vm);
   const bool millis=strstr(sig,";J)")!=NULL;
   if (!pattern || (!millis && !ARG(1).l)) {
     dvm__throw(vm,"java/lang/NullPointerException",pattern ? "inDate" : "inFormat");
@@ -2130,7 +2130,7 @@ static bool android_date_instance(struct dvm *vm,dvm_ref self,const union dvm_va
   (void)nargs;
   union dvm_value locale= {0};
   if (!android_context_locale(vm,ARG(0).l,&locale)) return false;
-  const char *name=builtin_name();
+  const char *name=builtin_name(vm);
   union dvm_value factory[]= {{.i=strstr(name,"Medium") ? 2 : strstr(name,"Long") ? 1 : 3},locale};
   return date_instance(vm,0,factory,2,out);
 }
@@ -2932,7 +2932,7 @@ static bool month_length(struct dvm *vm, dvm_ref self,
 {
   static const int days[] = {31,28,31,30,31,30,31,31,30,31,30,31};
   int month = month_number(vm, self);
-  const char *method = builtin_name();
+  const char *method = builtin_name(vm);
   bool leap = dvm_streq(method,"maxLength") || (nargs && ARG(0).i);
   if (dvm_streq(method,"minLength")) leap = false;
   if (dvm_streq(method,"firstDayOfYear")) {
@@ -3573,7 +3573,7 @@ static bool duration_of(struct dvm *vm, dvm_ref self, const union dvm_value *arg
                         int nargs, union dvm_value *out)
 {
   (void)self;
-  const char *name = builtin_name();
+  const char *name = builtin_name(vm);
   int64_t v = ARG(0).j, seconds = 0, nanos = 0;
   int64_t unit = dvm_streq(name,"ofDays") ? 86400 : dvm_streq(name,"ofHours") ? 3600
                : dvm_streq(name,"ofMinutes") ? 60 : 1;
@@ -3622,7 +3622,7 @@ static bool duration_to(struct dvm *vm, dvm_ref self, const union dvm_value *arg
                         int nargs, union dvm_value *out)
 {
   (void)args; (void)nargs;
-  const char *name = builtin_name();
+  const char *name = builtin_name(vm);
   int64_t s = jt_seconds(vm, self), n = jt_nano(vm, self), r;
   if (dvm_streq(name,"toDays")) RETJ(s / 86400);
   if (dvm_streq(name,"toHours")) RETJ(s / 3600);
@@ -3681,7 +3681,7 @@ static bool duration_sign(struct dvm *vm, dvm_ref self, const union dvm_value *a
   (void)args; (void)nargs;
   int64_t s = jt_seconds(vm, self);
   int32_t n = jt_nano(vm, self);
-  const char *name = builtin_name();
+  const char *name = builtin_name(vm);
   if (dvm_streq(name,"isZero")) RETI(s == 0 && n == 0);
   RETI(s < 0);
 }
@@ -4503,7 +4503,7 @@ static bool android_time_copy(struct dvm *vm,dvm_ref self,const union dvm_value 
 }
 static bool android_time_init(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
-  const char *sig=builtin_sig();
+  const char *sig=builtin_sig(vm);
   union dvm_value zone= {0};
   if(strstr(sig,"Landroid/text/format/Time;"))return android_time_copy(vm,self,args,nargs,out);
   if(nargs)zone=ARG(0);

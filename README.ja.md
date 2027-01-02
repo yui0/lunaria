@@ -8,30 +8,157 @@
 [![Guests](https://img.shields.io/badge/guest-ARM32%20%7C%20ARM64-20232a.svg)](#仕組み)
 [![Sponsor](https://img.shields.io/badge/sponsor-%E2%99%A5-ea4aaa.svg)](https://github.com/sponsors/yui0)
 
-[インストール](#インストール) · [使い方](#使い方) · [ギャラリー](#ギャラリー) · [互換性](COMPATIBILITY.md) · [English](README.md)
+[ギャラリー](#ギャラリー) · [インストール](#インストール) · [使い方](#使い方) · [互換性](COMPATIBILITY.md) · [English](README.md)
 
 <p align="center">
-  <img src="shots/genshin-mondstadt-night.png" width="100%" alt="原神：夜のモンド城を滑空する蛍。風車とタッチHUD">
+  <img src="shots/cross-worlds-lighthouse.png" width="100%" alt="二ノ国：Cross Worlds：夕暮れの灯台のそばを走る主人公とHUD">
 </p>
 
 <p align="center">
-  <img src="shots/sonic-4-splash-hill.png" width="24%" alt="iOS版ソニック4：スプラッシュヒルを進むソニック">
-  <img src="shots/cross-worlds-lighthouse.png" width="24%" alt="二ノ国：Cross Worlds：夕暮れの灯台のそばを走る主人公">
-  <img src="shots/madoka-exedra-bow.png" width="24%" alt="Magia Exedra：光る弓を引くまどか">
-  <img src="shots/blue-archive-battle-complete.png" width="24%" alt="ブルーアーカイブ：Battle Complete画面に並ぶ3人の生徒">
+  <img src="shots/madoka-exedra-bow.png" width="49%" alt="まどか☆マギカ Magia Exedra：光る弓を引くまどか">
+  <img src="shots/genshin-glide-coast.png" width="49%" alt="原神：緑の海岸へ滑空する蛍">
 </p>
 
-<p align="center"><sub>原神（上） · ソニック4（iOS） · 二ノ国：Cross Worlds · Magia Exedra · ブルーアーカイブ</sub></p>
+<p align="center"><sub>二ノ国：Cross Worlds · まどか☆マギカ Magia Exedra · 原神（Linuxで実行）</sub></p>
 
-Lunariaは、AndroidやiOSを起動せずに、アプリのパッケージをウィンドウで直接動かします。ARMコードはJITで実行し、描画はPCのGPU、Javaコードは内蔵のDalvikインタプリタが処理します。
+Lunariaは、AndroidとiOSのパッケージをPCのウィンドウで動かします。OSイメージも実機も、アプリの改変もいりません。
 
 - **元のファイルをそのまま開く：** `.apk`、`.apkm`、`.xapk`、`.apks`、`.aab`、`.ipa`
-- **キーボードとマウスで遊ぶ：** プレイ中に切り替えられるキー配置、マクロ、操作の記録と再生
-- **アカウントを分ける：** インストールは1つ、データはプロファイルごと
-- **遊びながら調整する：** 右クリックで解像度、音声、グラフィックスAPI、性能HUDを設定
+- **一度入れればすぐ起動：** ランチャーやデスクトップのショートカットから
+- **キーボードとマウス：** キー配置、マクロ、操作の記録と再生
+- **複数アカウント：** プロファイルごとにデータを分離
+- **右クリックで調整：** 解像度、音声、グラフィックスAPI、性能HUD
 
 > [!IMPORTANT]
-> **実験的なソフトウェアです。** 遊べるタイトルもあれば、メニューやダウンロードで止まるものもあります。詳しくは[互換性一覧](COMPATIBILITY.md)（英語）へ。画像はすべてLunariaの実際の画面です。
+> **実験的なソフトウェアです。** 遊べるゲームもあれば、メニューやダウンロードで止まるものもあります。詳しくは[互換性一覧](COMPATIBILITY.md)（英語）へ。
+
+## ギャラリー
+
+すべてLunariaの実際の画面です。ゲーム名の下は、確認できた到達点です。
+
+### 二ノ国：Cross Worlds
+
+ログイン、ボイス付きムービー、フィールドのプレイ。
+
+<p align="center">
+  <img src="shots/cross-worlds-heroes.png" width="49%" alt="青空の下に集まった5人の主人公">
+  <img src="shots/cross-worlds-battlefield.png" width="49%" alt="水晶の床に立つレベル32の主人公とHUD">
+</p>
+
+<p align="center">
+  <img src="shots/cross-worlds-gatling.png" width="49%" alt="炎の中で巨大なガトリングを構える赤髪のヒロイン">
+  <img src="shots/cross-worlds-portal.png" width="49%" alt="黄金の広間に開く青いポータル">
+</p>
+
+<p align="center">
+  <img src="shots/cross-worlds-evermore.png" width="49%" alt="クロエとエスタバニアに到着した場面">
+  <img src="shots/cross-worlds-chloe.png" width="49%" alt="紅葉の中で話すクロエ">
+</p>
+
+### まどか☆マギカ Magia Exedra
+
+オープニング、3Dフィールド、リザルト画面までのバトル。
+
+<p align="center">
+  <img src="shots/madoka-exedra-opening.png" width="49%" alt="黄金の空の下で手を取り合うまどかとほむら">
+  <img src="shots/madoka-exedra-homura-shield.png" width="49%" alt="盾を構えるほむらのスキルカットイン">
+</p>
+
+<p align="center">
+  <img src="shots/madoka-exedra-homura.png" width="49%" alt="紫の光に照らされたほむら">
+  <img src="shots/madoka-exedra-result.png" width="49%" alt="リザルト画面のまどか">
+</p>
+
+### 原神
+
+モンドを探索。滑空、水泳、ストーリーも動きます。フィールドは検証用PCで約18〜22 fps。
+
+<p align="center">
+  <img src="shots/genshin-mondstadt-night.png" width="49%" alt="夜のモンド城の風車のそばを滑空する蛍">
+  <img src="shots/genshin-wings.png" width="49%" alt="青空に風の翼を広げた蛍">
+</p>
+
+<p align="center">
+  <img src="shots/genshin-prologue.png" width="49%" alt="赤く光る結晶のそばの蛍とパイモン">
+  <img src="shots/genshin-lisa-obtained.png" width="49%" alt="新キャラクター獲得画面のリサ">
+</p>
+
+<p align="center">
+  <img src="shots/genshin-lakeshore.png" width="49%" alt="秋の木々に囲まれた湖畔に立つ蛍">
+  <img src="shots/genshin-jean.png" width="49%" alt="図書館のジンとリサ">
+</p>
+
+### そのほかのゲーム
+
+<table>
+  <tr>
+    <td align="center" width="33%"><img src="shots/no-mans-sky-mining-beam.png" alt="赤い宇宙服の探検家が異星の平原で採掘ビームを撃つ"><br><sub><b>No Man's Sky</b><br>プレイ可能（非公式移植版）</sub></td>
+    <td align="center" width="33%"><img src="shots/blue-archive-battle-complete.png" alt="Battle Complete画面に並ぶ3人の生徒"><br><sub><b>ブルーアーカイブ</b><br>ストーリー、バトル1回クリア</sub></td>
+    <td align="center" width="33%"><img src="shots/dungeon-slasher-combat.png" alt="レンガの地下で敵を斬る主人公"><br><sub><b>Dungeon Slasher</b><br>ロビー、戦闘</sub></td>
+  </tr>
+  <tr>
+    <td align="center" width="33%"><img src="shots/ender-lilies-awakening.png" alt="石の祭壇で光に包まれて目覚めるリリィ"><br><sub><b>エンダーリリーズ</b><br>冒頭のエリア</sub></td>
+    <td align="center" width="33%"><img src="shots/scourgebringer-gate.png" alt="遺跡の部屋にそびえる青い結晶"><br><sub><b>スカージブリンガー</b><br>プロローグ、最初の部屋</sub></td>
+    <td align="center" width="33%"><img src="shots/vohenn-moonlit-voyage.png" alt="月夜の船に立つ白髪の主人公のドット絵"><br><sub><b>Vohenn</b><br>イントロ、チュートリアル</sub></td>
+  </tr>
+  <tr>
+    <td align="center" width="33%"><img src="shots/where-winds-meet-character-creation.png" alt="三日月を背にした黒と赤と金の衣装のヒロイン"><br><sub><b>燕雲十六声</b><br>キャラクター作成</sub></td>
+    <td align="center" width="33%"><img src="shots/alchemia-story-title.png" alt="キャラクターが勢ぞろいしたタイトル画面"><br><sub><b>アルケミアストーリー</b><br>ストーリー、キャラクター作成</sub></td>
+    <td align="center" width="33%"><img src="shots/another-eden-dialogue.png" alt="部屋で話すアルド"><br><sub><b>アナザーエデン</b><br>ストーリー</sub></td>
+  </tr>
+  <tr>
+    <td align="center" width="33%"><img src="shots/royal-revolt-2-tutorial.png" alt="最初のステージに立つ王冠の主人公"><br><sub><b>Royal Revolt 2</b><br>チュートリアル</sub></td>
+    <td align="center" width="33%"><img src="shots/layton-brothers-dialogue.png" alt="廊下で話す2人の刑事"><br><sub><b>レイトン ブラザーズ</b><br>ストーリー</sub></td>
+    <td align="center" width="33%"><img src="shots/black-clover-gameplay.png" alt="赤い森で敵と戦うアスタ"><br><sub><b>Black Clover: Asta Fight</b><br>ゲームプレイ</sub></td>
+  </tr>
+</table>
+
+<details>
+<summary>もっと見る</summary>
+
+<table>
+  <tr>
+    <td align="center" width="25%"><img src="shots/dokkan-battle-title.png" alt="ドラゴンボールZ ドッカンバトルのタイトル画面"><br><sub><b>ドッカンバトル</b><br>タイトル</sub></td>
+    <td align="center" width="25%"><img src="shots/shironeko-life-or-love.png" alt="イベント「Life or Love」のイラスト"><br><sub><b>白猫プロジェクト</b><br>最初のステージ</sub></td>
+    <td align="center" width="25%"><img src="shots/gakumas-setup.png" alt="初回セットアップ中のタイトル画面"><br><sub><b>学園アイドルマスター</b><br>初回ダウンロード</sub></td>
+    <td align="center" width="25%"><img src="shots/tsum-tsum-title.png" alt="タイトル画面"><br><sub><b>ツムツム</b><br>タイトル</sub></td>
+  </tr>
+</table>
+
+<table>
+  <tr>
+    <td align="center" width="33%"><img src="shots/maple-story-m-sia-download.png" alt="ダウンロード中に表示されるシア"><br><sub><b>メイプルストーリーM</b><br>ダウンロード中</sub></td>
+    <td align="center" width="33%"><img src="shots/disney-magic-kingdoms-loading.png" alt="読み込み画面のミニーとミッキー"><br><sub><b>ディズニー マジックキングダムズ</b><br>読み込み</sub></td>
+    <td align="center" width="33%"><img src="shots/kingdoms-lords-village.png" alt="主人公を迎えるリサ"><br><sub><b>Kingdoms &amp; Lords</b><br>村</sub></td>
+  </tr>
+  <tr>
+    <td align="center" width="33%"><img src="shots/kikyu-title.png" alt="三日月の下のドット絵のヒロイン"><br><sub><b><a href="https://github.com/yui0/Kikyu">気球！エアロノート</a></b><br>タイトル</sub></td>
+    <td align="center" width="33%"><img src="shots/between-two-worlds.png" alt="メインメニュー"><br><sub><b>Between Two Worlds</b><br>ARMv7版はプレイ可能</sub></td>
+    <td align="center" width="33%"><img src="shots/trickcal-server-loading.jpg" alt="サーバー構成の読み込み画面"><br><sub><b>Trickcal Chibi+Go</b><br>読み込み</sub></td>
+  </tr>
+</table>
+
+</details>
+
+### iOS
+
+**ソニック4 エピソードI**、**Ms. PAC-MAN**、**Temple Run 2**をIPAから起動。Linux版のみ対応。
+
+<p align="center">
+  <img src="shots/sonic-4-splash-hill.png" width="58%" alt="スプラッシュヒルを進むソニック">
+  <img src="shots/ms-pac-man-stage-1.png" width="18%" alt="Ms. PAC-MANのステージ1">
+  <img src="shots/temple-run-2-run.png" width="18%" alt="Temple Run 2：雲の上の石橋へ走る主人公">
+</p>
+
+### アプリ
+
+**TVer**は番組本編を、**LINE**はニュースや公式アカウントのメッセージを表示できます。
+
+<p align="center">
+  <img src="shots/tver-episode-54-doorway.png" width="23%" alt="TVer：薬屋のひとりごと第54話を再生中">
+  <img src="shots/tver-series-episode-1.png" width="23%" alt="TVer：第1話を再生中のシリーズページ">
+  <img src="shots/line-news-feed.png" width="23%" alt="LINEのレシピ記事一覧">
+</p>
 
 ## インストール
 
@@ -71,7 +198,7 @@ lunaria com.example.game      # インストール済みアプリをパッケー
 ```
 
 <p align="center">
-  <img src="shots/launcher.png" width="48%" alt="Lunariaのランチャー。パッケージのドロップ先と、データフォルダや端末の設定">
+  <img src="shots/launcher.png" width="48%" alt="Lunariaのランチャー。インストール済みゲームのアイコン、ドロップ先、APKPure検索">
   <img src="shots/host-menu.png" width="48%" alt="ゲーム中の右クリックメニュー。キーボード操作のサブメニューを表示">
 </p>
 
@@ -86,12 +213,20 @@ lunaria com.example.game      # インストール済みアプリをパッケー
 | アプリを探してダウンロードする | ランチャーの*Find an app on APKPure*に名前を入力。開く前にパッケージIDを確認してください。 |
 | ファイルなしでアプリを起動する | `--install`、ランチャー（ファイルを選んで**Install**）、Google Playのどれかでインストール。ランチャーにアイコンが出ます。 |
 | 前に使ったファイルを開く | ランチャーの*Recent files*でクリック。前回のプロファイルで起動します。 |
+| 別のアカウントを使う | `lunaria --profile account2 game.xapk`。起動時に選ぶなら`--choose-profile` |
+
+<details>
+<summary>そのほかの操作</summary>
+
+| やりたいこと | 方法 |
+|---|---|
 | アンインストール、プロファイル選択、ショートカット作成 | ランチャーのアイコンを右クリックするか**⋯**を押す。ショートカットの作成先は、Linuxではアプリケーションメニュー、Windowsではデスクトップとスタートメニュー、macOSでは`~/Applications/Lunaria Apps`です。 |
 | ターミナルからアプリを管理する | `lunaria --list-installed`、`--create-shortcut PACKAGE`、`--uninstall PACKAGE`（データは残ります。消すには`--delete-data`を追加） |
-| 別のアカウントを使う | `lunaria --profile account2 game.xapk`。起動時に選ぶなら`--choose-profile` |
 | 別の端末として動かす | `lunaria --device pixel7 game.xapk`。一覧は`--list-devices` |
 | アプリデータの保存先を変える | `lunaria --data-root /mnt/games game.xapk` |
 | ABIを選ぶ | `LUNARIA_ARCH=arm64-v8a lunaria game.apk` |
+
+</details>
 
 アプリデータと`lunaria.conf`は、Lunariaを起動したディレクトリに置かれます。設定を固定するには、[`lunaria.conf.sample`](lunaria.conf.sample)を`lunaria.conf`にコピーして編集します。優先順位は、コマンドラインオプション、環境変数、設定ファイルの順です。
 
@@ -137,152 +272,6 @@ macro X 0.1,0.1 loop            # 押している間くり返す
 ほとんどのアプリは設定不要です。Google Playサービスが必要なアプリでは、右クリック → **Google services**から自分で用意した正規パッケージを入れてログインし、アプリを再起動します。ログイン環境はほかのアプリでも使えます。
 
 LunariaにGoogleのソフトウェアは含まれません。Google Playの課金は使えません。
-
-## ギャラリー
-
-### 原神
-
-モンドのオープンワールドを探索。滑空、水泳、ストーリーも動きます。
-
-<p align="center">
-  <img src="shots/genshin-wings.png" width="48%" alt="原神：青空に風の翼を広げた蛍">
-  <img src="shots/genshin-glide-coast.png" width="48%" alt="原神：緑の海岸へ滑空する蛍">
-</p>
-
-<p align="center">
-  <img src="shots/genshin-prologue.png" width="48%" alt="原神：赤く光る結晶のそばに立つ蛍とパイモン">
-  <img src="shots/genshin-lisa-obtained.png" width="48%" alt="原神：新キャラクター獲得画面のリサ">
-</p>
-
-<p align="center">
-  <img src="shots/genshin-lakeshore.png" width="48%" alt="原神：秋の木々に囲まれた湖畔に立つ旅人">
-  <img src="shots/genshin-swim.png" width="48%" alt="原神：夕暮れのモンド城外を泳ぐ旅人">
-</p>
-
-### 二ノ国：Cross Worlds
-
-キャラクター作成から、ボイス付きムービー、フィールドのプレイまで。
-
-<p align="center">
-  <img src="shots/cross-worlds-portal.png" width="48%" alt="二ノ国：黄金の広間に開く青いポータル">
-  <img src="shots/cross-worlds-gatling.png" width="48%" alt="二ノ国：炎の中でガトリングを構える赤髪のヒロイン">
-</p>
-
-<p align="center">
-  <img src="shots/cross-worlds-battlefield.png" width="48%" alt="二ノ国：水晶の床の上でモンスターと向き合うレベル32の主人公">
-  <img src="shots/cross-worlds-characters.png" width="48%" alt="二ノ国：食卓を囲む5人のキャラクター選択画面">
-</p>
-
-### まどか☆マギカ Magia Exedra
-
-オープニング、3Dフィールド、リザルト画面までのバトル。
-
-<p align="center">
-  <img src="shots/madoka-exedra-intro.png" width="48%" alt="Magia Exedra：オープニングで手を取り合うまどかとほむら">
-  <img src="shots/madoka-exedra-battle.png" width="48%" alt="Magia Exedra：盾を構えるほむらのスキルカットイン">
-</p>
-
-<p align="center">
-  <img src="shots/madoka-exedra-field.png" width="48%" alt="Magia Exedra：市松模様の床に立つまどか">
-  <img src="shots/madoka-exedra-result.png" width="48%" alt="Magia Exedra：リザルト画面のまどか">
-</p>
-
-### ブルーアーカイブ
-
-ストーリーと、バトルのクリアまで。
-
-<p align="center">
-  <img src="shots/blue-archive-yuuka.png" width="48%" alt="ブルーアーカイブ：数式の並ぶ青い背景の前に立つユウカ">
-  <img src="shots/blue-archive-arona-dialogue.png" width="48%" alt="ブルーアーカイブ：水辺の教室で話すアロナ">
-</p>
-
-### Dungeon Slasher
-
-ロビー、ストーリー、戦闘。
-
-<p align="center">
-  <img src="shots/dungeon-slasher-heroine.png" width="48%" alt="Dungeon Slasher：白髪の女剣士のタイトルアート">
-  <img src="shots/dungeon-slasher-combat.png" width="48%" alt="Dungeon Slasher：レンガの地下で敵を斬る主人公">
-</p>
-
-### iOS
-
-**ソニック4 エピソードI**、**Ms. PAC-MAN**、**Temple Run 2**をIPAから起動。iOS対応はLinux版のみです。
-
-<p align="center">
-  <img src="shots/sonic-4-title.png" width="48%" alt="ソニック4 エピソードIのタイトル画面">
-  <img src="shots/sonic-4-act-1.png" width="48%" alt="スプラッシュヒル ACT 1の開始画面">
-</p>
-
-<p align="center">
-  <img src="shots/ms-pac-man-title.png" width="23%" alt="Ms. PAC-MANのタイトル画面">
-  <img src="shots/ms-pac-man-stage-1.png" width="23%" alt="Ms. PAC-MANのステージ1">
-  <img src="shots/temple-run-2-menu.png" width="23%" alt="Temple Run 2のタイトル画面">
-  <img src="shots/temple-run-2-run.png" width="23%" alt="Temple Run 2：雲の上の石橋へ走る主人公">
-</p>
-
-### アプリ
-
-**TVer**は番組本編を再生できます。**LINE**はニュースや公式アカウントのメッセージを表示できます。
-
-<p align="center">
-  <img src="shots/tver-welcome.png" width="23%" alt="TVerのウェルカム画面">
-  <img src="shots/tver-episode-54-doorway.png" width="23%" alt="TVer：薬屋のひとりごと第54話を再生中">
-  <img src="shots/tver-series-portrait-playing-ep1.png" width="23%" alt="TVer：第1話を再生中のシリーズページ">
-  <img src="shots/line-news-feed.png" width="23%" alt="LINEのレシピ記事一覧">
-</p>
-
-### そのほかのタイトル
-
-<p align="center">
-  <img src="shots/where-winds-meet-character-creation.png" width="48%" alt="燕雲十六声のキャラクター作成画面">
-  <img src="shots/alchemia-story-title.png" width="48%" alt="アルケミアストーリーのタイトル画面">
-</p>
-
-<p align="center">
-  <img src="shots/royal-revolt-2-tutorial.png" width="48%" alt="Royal Revolt 2のチュートリアル">
-  <img src="shots/layton-brothers-dialogue.png" width="48%" alt="レイトン ブラザーズ：廊下で話す2人の刑事">
-</p>
-
-<p align="center">
-  <img src="shots/another-eden-dialogue.png" width="48%" alt="アナザーエデン：部屋で話すアルド">
-  <img src="shots/black-clover-gameplay.png" width="48%" alt="Black Clover：赤い森で敵と戦うアスタ">
-</p>
-
-<p align="center"><sub>燕雲十六声 · アルケミアストーリー · Royal Revolt 2 · レイトン ブラザーズ ミステリールーム · アナザーエデン · Black Clover: Asta Fight</sub></p>
-
-<p align="center">
-  <img src="shots/dokkan-battle-title.png" width="23%" alt="ドラゴンボールZ ドッカンバトルのタイトル画面">
-  <img src="shots/shironeko-life-or-love.png" width="23%" alt="白猫プロジェクトのイベント「Life or Love」のイラスト">
-  <img src="shots/gakumas-setup.png" width="23%" alt="学園アイドルマスターの初回セットアップ画面">
-  <img src="shots/tsum-tsum-title.png" width="23%" alt="ツムツムのタイトル画面">
-</p>
-
-<p align="center"><sub>ドラゴンボールZ ドッカンバトル · 白猫プロジェクト · 学園アイドルマスター · ツムツム</sub></p>
-
-<details>
-<summary>もっと見る</summary>
-
-<p align="center">
-  <img src="shots/maple-story-m-sia-download.png" width="48%" alt="メイプルストーリーM：データダウンロード中に表示されるシア">
-  <img src="shots/disney-magic-kingdoms-loading.png" width="48%" alt="ディズニー マジックキングダムズの読み込み画面">
-</p>
-
-<p align="center">
-  <img src="shots/kingdoms-lords-village.png" width="48%" alt="Kingdoms &amp; Lords：村で主人公を迎えるリサ">
-  <img src="shots/trickcal-server-loading.jpg" width="48%" alt="Trickcal Chibi+Goのサーバー構成読み込み画面">
-</p>
-
-<p align="center">
-  <img src="shots/kikyu-title.png" width="48%" alt="気球！エアロノートのタイトル画面">
-  <img src="shots/between-two-worlds.png" width="48%" alt="Between Two Worldsのメインメニュー">
-</p>
-
-<p align="center"><sub>メイプルストーリーM · ディズニー マジックキングダムズ · Kingdoms &amp; Lords · Trickcal Chibi+Go · <a href="https://github.com/yui0/Kikyu">気球！エアロノート</a> · Between Two Worlds</sub></p>
-
-</details>
-
-タイトル画面が載っていても、遊べるとは限りません。どこまで動くかは[COMPATIBILITY.md](COMPATIBILITY.md)（英語）にまとめています。
 
 ## 開発状況
 

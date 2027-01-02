@@ -277,7 +277,7 @@ static bool nio_exception_field(struct dvm *vm,dvm_ref self,const union dvm_valu
 {
   (void)args;
   (void)nargs;
-  const char *name=builtin_name();
+  const char *name=builtin_name(vm);
   if(dvm_streq(name,"getIndex")) RETI(rt_get_int(vm,self,"index"));
   const char *field=dvm_streq(name,"getInput") ? "input" : dvm_streq(name,"getFile") ? "file" : dvm_streq(name,"getOtherFile") ? "other" : "reason";
   return (dvm_get_field)(vm,self,field,"Ljava/lang/String;",out);
@@ -422,7 +422,7 @@ static bool nio_attrs_value(struct dvm *vm,dvm_ref self,const union dvm_value *a
 {
   (void)args;
   (void)nargs;
-  const char *name=builtin_name();
+  const char *name=builtin_name(vm);
   struct dvm_object *obj=dvm__obj(vm,self);
   const luna_file_info *info=obj ? obj->data : NULL;
   if(!info) {
@@ -470,7 +470,7 @@ static bool nio_key_value(struct dvm *vm,dvm_ref self,const union dvm_value *arg
   (dvm_get_field)(vm,self,"device","J",&dev);
   (dvm_get_field)(vm,self,"inode","J",&ino);
   uint64_t a=(uint64_t)dev.j,b=(uint64_t)ino.j;
-  const char *name=builtin_name();
+  const char *name=builtin_name(vm);
   if(dvm_streq(name,"hashCode")) RETI((int32_t)((uint32_t)(a^(a>>32))+(uint32_t)(b^(b>>32))));
   if(dvm_streq(name,"toString")) {
     char text[96];
@@ -519,7 +519,7 @@ static bool nio_files_test(struct dvm *vm,dvm_ref self,const union dvm_value *ar
   luna_file_info info;
   if(!nio_link_flags(vm,ARG(1).l,&flags) || !nio_stat(vm,ARG(0).l,flags,&info,&error)) return false;
   if(error) RETI(0);
-  const char *name=builtin_name();
+  const char *name=builtin_name(vm);
   RETI(dvm_streq(name,"exists") || (info.mode&0170000)==(dvm_streq(name,"isDirectory") ? 0040000 : 0100000));
 }
 /* The default file system and its provider.  Both are stateless: a path is the
@@ -701,7 +701,7 @@ static bool nio_path_edge(struct dvm *vm,dvm_ref self,const union dvm_value *arg
   const size_t na=strlen(a),nb=strlen(b);
   if(!nb || nb>na) RETI(na==nb);
   if(na==nb) RETI(!strcmp(a,b));
-  if(dvm_streq(builtin_name(),"startsWith")) RETI(!memcmp(a,b,nb) && (a[nb]=='/' || (nb==1 && *b=='/')));
+  if(dvm_streq(builtin_name(vm),"startsWith")) RETI(!memcmp(a,b,nb) && (a[nb]=='/' || (nb==1 && *b=='/')));
   RETI(*b!='/' && !strcmp(a+na-nb,b) && a[na-nb-1]=='/');
 }
 static const struct rt_field rt_nio_path_fields[]= {{"path","Ljava/lang/String;"},F_END};

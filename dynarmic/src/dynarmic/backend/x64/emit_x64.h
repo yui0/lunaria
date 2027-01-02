@@ -27,6 +27,7 @@
 #include "dynarmic/backend/x64/reg_alloc.h"
 #include "dynarmic/common/fp/fpcr.h"
 #include "dynarmic/ir/location_descriptor.h"
+#include "dynarmic/ir/microinstruction.h"
 #include "dynarmic/ir/terminal.h"
 
 namespace Dynarmic::IR {
@@ -77,18 +78,22 @@ struct EmitContext {
     bool IsNZCVForExit(const IR::Inst* nzcv) const;
     /// MXCSR holds the standard (ASIMD) value instead of the guest's.
     bool standard_fpcr_live = false;
-    /// Additions of a constant that only memory accesses use, as their address:
-    /// each access adds the constant itself, and the value defined for the
-    /// addition is its base.
-    std::vector<const IR::Inst*> folded_addresses;
-    bool IsFoldedAddress(const IR::Inst* inst) const;
-    /// Shifts that the addition using them does as part of its LEA: the value
-    /// defined for the shift is its operand.
-    std::vector<const IR::Inst*> folded_shifts;
-    bool IsFoldedShift(const IR::Inst* inst) const;
-    s32 FoldedDisplacement(const IR::Value& address) const;
     std::vector<std::function<void()>> deferred_emits;
 };
+
+/// An addition of a constant that only memory accesses use, as their address:
+/// each access adds the constant itself.
+inline bool IsFoldedAddress(const IR::Inst* inst) {
+    return inst->IsFolded() && inst->GetOpcode() == IR::Opcode::Add64;
+}
+/// A shift that the addition using it does as part of its LEA.
+inline bool IsFoldedShift(const IR::Inst* inst) {
+    return inst->IsFolded() && inst->GetOpcode() == IR::Opcode::LogicalShiftLeft64;
+}
+inline s32 FoldedDisplacement(const IR::Value& address) {
+    if (address.IsImmediate() || !IsFoldedAddress(address.GetInst())) return 0;
+    return static_cast<s32>(address.GetInst()->GetArg(1).GetU64());
+}
 
 using SharedLabel = std::shared_ptr<Xbyak::Label>;
 

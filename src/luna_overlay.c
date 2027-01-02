@@ -2933,6 +2933,7 @@ unsigned char *luna_overlay_image_decode(const void *data, size_t len,
 {
   int ch = 0;
   if (!data || !len || len > (size_t)INT_MAX) return NULL;
+  stbi_set_flip_vertically_on_load_thread(0);   /* luna-ui turns it on for its textures */
   return stbi_load_from_memory((const stbi_uc *)data, (int)len, w, h, &ch, 4);
 }
 

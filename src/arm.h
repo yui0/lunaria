@@ -1406,15 +1406,16 @@ inline uint32_t mmap_bump(uint32_t raw_len) {
   // Recycled space first — otherwise the bump pointers walk off the end of both arenas and never come back.
   if (uint32_t reuse = mmap_free_take(len); reuse != ~0u) return reuse;
 
-  const std::vector<LoadedRegion> bump_regions =
-      a64_loaded_regions_snapshot(a64_current_guest_pid());
+  const uint32_t process_pid = a64_current_guest_pid();
   auto bump_in = [&](uint32_t &next, uint64_t arena_end) -> uint32_t {
+    std::shared_lock<std::shared_mutex> region_lk(g_loaded_regions_mu);
     for (int spins = 0; spins < 64; ++spins) {
       if ((uint64_t)next + len > arena_end) return ~0u;
       uint32_t addr = next;
       uint64_t end64 = (uint64_t)addr + len;
       bool hit = false;
-      for (const auto &r : bump_regions) {
+      for (const auto &r : g_loaded_regions) {
+        if (r.process_pid != process_pid) continue;
         if (addr < r.hi && end64 > r.lo) {
           uint32_t skip = (r.hi + MMAP_ALIGN - 1u) & ~(MMAP_ALIGN - 1u);
           if (skip <= next) return ~0u;
@@ -1857,15 +1858,18 @@ inline uint32_t guest_clamp_write_n(uint32_t dst, uint32_t n) {
     n = (uint32_t)(0x100000000ull - dst);
   if (!n) return 0;
   uint64_t end = (uint64_t)dst + n;
-  const std::vector<LoadedRegion> clamp_regions =
-      a64_loaded_regions_snapshot(a64_current_guest_pid());
-  for (const auto &r : clamp_regions) {
-    if (!(r.flags & 1u) || (r.flags & 2u)) continue; /* X and not W */
-    if (dst >= r.lo && dst < r.hi)
-      return 0; /* starts in RX */
-    if (dst < r.lo && end > r.lo) {
-      n = r.lo - dst;
-      end = (uint64_t)dst + n;
+  {
+    const uint32_t process_pid = a64_current_guest_pid();
+    std::shared_lock<std::shared_mutex> region_lk(g_loaded_regions_mu);
+    for (const auto &r : g_loaded_regions) {
+      if (!(r.flags & 1u) || (r.flags & 2u)) continue; /* X and not W */
+      if (r.process_pid != process_pid) continue;
+      if (dst >= r.lo && dst < r.hi)
+        return 0; /* starts in RX */
+      if (dst < r.lo && end > r.lo) {
+        n = r.lo - dst;
+        end = (uint64_t)dst + n;
+      }
     }
   }
   // Tramp/JNI only — main/thread stacks are at STACK_BASE+.

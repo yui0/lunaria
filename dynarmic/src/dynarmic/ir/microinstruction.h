@@ -152,6 +152,14 @@ public:
     void SetName(unsigned value) { name = value; }
     unsigned GetName() const { return name; }
 
+    /// Set by the x64 emitter: the instructions using this one (memory accesses
+    /// an addition, an addition a shift) do its work, and the value defined for
+    /// it is its first operand.
+    void SetFolded() { folded = true; }
+    bool IsFolded() const { return folded; }
+    /// Counts a use as the address of a memory access; true once all uses are.
+    bool AddAddressUse() { return ++address_uses == use_count; }
+
 private:
     void Use(const Value& value);
     void UndoUse(const Value& value);
@@ -159,6 +167,8 @@ private:
     Opcode op;
     unsigned use_count = 0;
     unsigned name = 0;
+    unsigned address_uses : 31 = 0;
+    unsigned folded : 1 = 0;
     std::array<Value, max_arg_count> args;
 
     // Linked list of pseudooperations associated with this instruction.

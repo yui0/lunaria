@@ -24,7 +24,7 @@ static bool vpn_protect(struct dvm *vm, dvm_ref self, const union dvm_value *arg
 {
   (void)self;
   (void)nargs;
-  const struct dvm_method *method = dvm__builtin_method();
+  const struct dvm_method *method = dvm__builtin_method(vm);
   int fd;
   if (method->sig[1] == 'I') {
     fd = ARG(0).i;
@@ -85,7 +85,7 @@ static bool vpn_builder_options(struct dvm *vm, dvm_ref self, const union dvm_va
 {
   struct luna_vpn_config *config = vpn_builder(vm, self);
   if (!config) return false;
-  const char *method = builtin_name();
+  const char *method = builtin_name(vm);
   if (dvm_streq(method,"setMtu")) {
     int mtu = ARG(0).i;
     if (mtu < 68 || mtu > LUNA_VPN_MAX_PACKET) {
@@ -119,7 +119,7 @@ static bool vpn_builder_address(struct dvm *vm, dvm_ref self, const union dvm_va
 {
   struct luna_vpn_config *config = vpn_builder(vm, self);
   if (!config) return false;
-  const char *method = builtin_name();
+  const char *method = builtin_name(vm);
   bool dns = dvm_streq(method,"addDnsServer"), route = dvm_streq(method,"addRoute");
   struct luna_vpn_prefix prefix = {0};
   if (object_is_a(vm, ARG(0).l, "Ljava/net/InetAddress;")) {

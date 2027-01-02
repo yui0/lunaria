@@ -30,7 +30,7 @@ static bool x_pm_app_flags(struct dvm *vm, dvm_ref self, const union dvm_value *
   }
   dvm_ref f = dvm_new_object(vm, dvm_find_class(vm, "android/content/pm/PackageManager$ApplicationInfoFlags"));
   if (!f) return false;
-  const char *sig = dvm__builtin_method()->sig;
+  const char *sig = dvm__builtin_method(vm)->sig;
   union dvm_value v = { .j = sig && sig[1] == 'I' ? (int64_t)ARG(0).i : ARG(0).j };
   (void)(dvm_set_field)(vm, f, "value", "J", v);
   RETL(f);

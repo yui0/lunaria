@@ -1360,6 +1360,20 @@ test/libdivtest32.so: test/div_test.c
 	clang -target armv7-linux-gnueabi -fPIC -shared -nostdlib -O1 -fno-builtin -fuse-ld=lld \
 	    -Wl,--unresolved-symbols=ignore-all -o $@ $<
 
+$(BUILD_DIR)/vector_shift64.so: test/vector_shift_test.c | $(BUILD_DIR)
+	$(ABI64_CC) -O2 -o $@ $<
+.PHONY: vector-shift-test
+vector-shift-test: lunaria $(BUILD_DIR)/vector_shift64.so
+	@LD_LIBRARY_PATH="$(CURDIR):$(CURDIR)/runtime" ./lunaria $(BUILD_DIR)/vector_shift64.so 2>&1 | grep vshift | tee $(BUILD_DIR)/vector_shift.out; \
+	grep -q 'RESULT PASS' $(BUILD_DIR)/vector_shift.out
+
+$(BUILD_DIR)/printf_chk64.so: test/printf_chk_test.c | $(BUILD_DIR)
+	$(ABI64_CC) -O2 -o $@ $<
+.PHONY: printf-chk-test
+printf-chk-test: lunaria $(BUILD_DIR)/printf_chk64.so
+	@LD_LIBRARY_PATH="$(CURDIR):$(CURDIR)/runtime" ./lunaria $(BUILD_DIR)/printf_chk64.so 2>&1 | grep printfchk | tee $(BUILD_DIR)/printf_chk.out; \
+	grep -q 'RESULT PASS' $(BUILD_DIR)/printf_chk.out
+
 .PHONY: div-test
 div-test: lunaria test/libdivtest.so test/libdivtest32.so
 	@rc=0; for so in test/libdivtest.so test/libdivtest32.so; do \

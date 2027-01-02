@@ -100,7 +100,7 @@ static bool icu_numbering_instance(struct dvm *vm, dvm_ref self,
   }
   for (size_t i = 0; i < sizeof icu_numbering_systems / sizeof *icu_numbering_systems; ++i) {
     if (strcmp(name, icu_numbering_systems[i].name)) continue;
-    dvm_ref instance = dvm_new_object(vm, dvm__builtin_method()->cls);
+    dvm_ref instance = dvm_new_object(vm, dvm__builtin_method(vm)->cls);
     if (!instance) return false;
     const dvm_ref value = dvm_new_string(vm, icu_numbering_systems[i].name);
     if (!value || !(dvm_set_field)(vm, instance, "name", "Ljava/lang/String;", (union dvm_value){.l=value}))
@@ -496,7 +496,7 @@ static bool nf_with(struct dvm *vm,dvm_ref self,const union dvm_value *args,int 
 static bool nf_configure(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
   (void)nargs;
-  const char *name=builtin_name();
+  const char *name=builtin_name(vm);
   struct dvm_object *o=dvm__obj(vm,self);
   dvm_ref copy=nf_clone(vm,self,o && o->cls ? o->cls->name : "android/icu/number/UnlocalizedNumberFormatter");
   if(!copy) return false;
@@ -527,7 +527,7 @@ static bool nf_locale(struct dvm *vm,dvm_ref self,const union dvm_value *args,in
 static bool nf_precision(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
   (void)self; (void)nargs;
-  const char *name=builtin_name();
+  const char *name=builtin_name(vm);
   int32_t min=0,max=-1;
   if(dvm_streq(name,"integer")) max=0;
   else if(dvm_streq(name,"fixedFraction")) min=max=args[0].i;
@@ -550,7 +550,7 @@ static bool nf_precision(struct dvm *vm,dvm_ref self,const union dvm_value *args
 static bool nf_notation(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
   (void)self; (void)args; (void)nargs;
-  const char *name=builtin_name();
+  const char *name=builtin_name(vm);
   dvm_ref n=dvm_new_object(vm,dvm_find_class(vm,"android/icu/number/Notation"));
   if(!n) return false;
   rt_set_int(vm,n,"kind",dvm_streq(name,"compactShort") ? NF_COMPACT_SHORT : dvm_streq(name,"compactLong") ? NF_COMPACT_LONG : NF_SIMPLE);
@@ -618,7 +618,7 @@ static const struct nf_unit_text nf_units_ja[]= {
 static bool nf_format(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
   (void)nargs;
-  const bool is_long=!strcmp(dvm__builtin_method()->sig,"(J)Landroid/icu/number/FormattedNumber;");
+  const bool is_long=!strcmp(dvm__builtin_method(vm)->sig,"(J)Landroid/icu/number/FormattedNumber;");
   double v=is_long ? (double)args[0].j : args[0].d;
   const int notation=rt_get_int(vm,self,"notation");
   const int width=rt_get_int(vm,self,"width"),mode=rt_get_int(vm,self,"rounding");

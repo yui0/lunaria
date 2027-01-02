@@ -200,7 +200,7 @@ static bool abq_init(struct dvm *vm,dvm_ref self,const union dvm_value *args,int
 }
 static bool abq_transfer(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
-  const char *name=builtin_name();
+  const char *name=builtin_name(vm);
   bool insert=dvm_streq(name,"add") || dvm_streq(name,"offer") || dvm_streq(name,"put");
   bool timed=insert ? nargs==3 : nargs==2;
   bool blocking=timed || dvm_streq(name,"put") || dvm_streq(name,"take");
@@ -240,7 +240,7 @@ static bool abq_query(struct dvm *vm,dvm_ref self,const union dvm_value *args,in
   (void)args; (void)nargs;
   struct abq_state *q=abq_of(vm,self);
   if(!q || !abq_lock(vm,q,false,NULL)) return false;
-  const char *name=builtin_name();
+  const char *name=builtin_name(vm);
   bool good=true;
   if(dvm_streq(name,"size")) out->i=(int32_t)q->count;
   else if(dvm_streq(name,"isEmpty")) out->i=!q->count;
@@ -353,7 +353,7 @@ static bool abq_iter_op(struct dvm *vm,dvm_ref self,const union dvm_value *args,
   (void)(dvm_get_field)(vm,self,"nextItem","Ljava/lang/Object;",&next);
   (void)(dvm_get_field)(vm,self,"nextId","J",&id);
   (void)(dvm_get_field)(vm,self,"lastId","J",&last);
-  const char *name=builtin_name();
+  const char *name=builtin_name(vm);
   if(dvm_streq(name,"hasNext")) RETI(next.l!=0);
   bool advance=dvm_streq(name,"next");
   if(advance && !next.l) { dvm__throw(vm,"java/util/NoSuchElementException","iterator exhausted"); return false; }
@@ -596,7 +596,7 @@ static bool pq_head(struct dvm *vm,dvm_ref self,const union dvm_value *args,int 
   (void)args;
   (void)nargs;
   struct rt_list *q=list_of(vm,self);
-  const char *name=builtin_name();
+  const char *name=builtin_name(vm);
   if(!q->size) {
     if(dvm_streq(name,"remove") || dvm_streq(name,"element")) {
       dvm__throw(vm,"java/util/NoSuchElementException",NULL);
@@ -666,7 +666,7 @@ static bool pq_comparator(struct dvm *vm,dvm_ref self,const union dvm_value *arg
 }
 static bool pq_init(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
-  const char *sig=dvm__builtin_method()->sig;
+  const char *sig=dvm__builtin_method(vm)->sig;
   uint32_t capacity=11;
   dvm_ref collection=0,comparator=0;
   if(sig[1]=='I') {

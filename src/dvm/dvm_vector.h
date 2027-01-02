@@ -49,7 +49,7 @@ static bool vector_reserve(struct dvm *vm,dvm_ref self,uint32_t needed)
 }
 static bool vector_init(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
-  const char *sig=builtin_sig();
+  const char *sig=builtin_sig(vm);
   bool collection=nargs && strstr(sig,"Ljava/util/Collection;");
   dvm_ref snapshot=0;
   uint32_t size=0;
@@ -141,7 +141,7 @@ static bool vector_read(struct dvm *vm,dvm_ref self,const union dvm_value *args,
 {
   (void)nargs;
   struct rt_list *v=list_of(vm,self);
-  const char *name=builtin_name();
+  const char *name=builtin_name(vm);
   if(dvm_streq(name,"capacity"))RETI(v?(int32_t)v->cap:0);
   if(dvm_streq(name,"size"))RETI(v?(int32_t)v->size:0);
   if(dvm_streq(name,"isEmpty"))RETI(!v || !v->size);
@@ -216,8 +216,8 @@ static bool vector_contains(struct dvm *vm,dvm_ref self,const union dvm_value *a
 }
 static bool vector_remove(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
-  const char *name=builtin_name();
-  if(dvm_streq(name,"removeElementAt") || !strcmp(builtin_sig(),"(I)Ljava/lang/Object;"))return vector_remove_at(vm,self,ARG(0).i,out);
+  const char *name=builtin_name(vm);
+  if(dvm_streq(name,"removeElementAt") || !strcmp(builtin_sig(vm),"(I)Ljava/lang/Object;"))return vector_remove_at(vm,self,ARG(0).i,out);
   if(dvm_streq(name,"remove"))return am_vcall(vm,self,"removeElement","(Ljava/lang/Object;)Z",args,nargs,out);
   struct rt_list *v=list_of(vm,self);
   if(v)++v->mod_count;
@@ -246,7 +246,7 @@ static bool vector_resize(struct dvm *vm,dvm_ref self,const union dvm_value *arg
 {
   (void)nargs;
   struct rt_list *v=list_of(vm,self);
-  const char *name=builtin_name();
+  const char *name=builtin_name(vm);
   if(dvm_streq(name,"trimToSize")) {
     if(v)++v->mod_count;
     if(!vector_capacity_set(vm,self,v?v->size:0))return false;
@@ -471,7 +471,7 @@ static bool vector_iterator_step(struct dvm *vm,dvm_ref self,const union dvm_val
   (void)nargs;
   union dvm_value target= {0};
   (dvm_get_field)(vm,self,"target","Ljava/lang/Object;",&target);
-  const char *name=builtin_name();
+  const char *name=builtin_name(vm);
   bool enumeration=dvm_object_class(vm,self)==dvm_find_class(vm,"lunaria/util/VectorEnumeration");
   struct rt_list *v=list_of(vm,target.l);
   int32_t size=v?(int32_t)v->size:0,at=rt_get_int(vm,self,"index"),last=rt_get_int(vm,self,"last");
@@ -671,7 +671,7 @@ static bool array_list_search(struct dvm *vm,dvm_ref self,const union dvm_value 
 {
   (void)nargs;
   int index=-1;
-  const char *name=builtin_name();
+  const char *name=builtin_name(vm);
   if(!array_list_find(vm,self,ARG(0).l,dvm_streq(name,"lastIndexOf"),&index))return false;
   RETI(dvm_streq(name,"contains") ? index>=0 : index);
 }
@@ -798,7 +798,7 @@ static bool array_list_value(struct dvm *vm,dvm_ref self,const union dvm_value *
 static bool array_list_function(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
   (void)nargs;
-  const char *name=builtin_name();
+  const char *name=builtin_name(vm);
   bool replace=dvm_streq(name,"replaceAll"),remove=dvm_streq(name,"removeIf");
   if(!ARG(0).l) {
     dvm__throw(vm,"java/lang/NullPointerException","action");

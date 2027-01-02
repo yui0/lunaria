@@ -290,7 +290,7 @@ static bool vv_control(struct dvm *vm,dvm_ref self,const union dvm_value *args,
 {
   (void)args;
   (void)nargs;
-  const char *name=builtin_name();
+  const char *name=builtin_name(vm);
   if (dvm_streq(name,"resume")) {
     if (!vv_open(vm,self,out)) return false;
   }
@@ -304,7 +304,7 @@ static bool vv_control(struct dvm *vm,dvm_ref self,const union dvm_value *args,
 static bool vv_query(struct dvm *vm,dvm_ref self,const union dvm_value *args,
                      int nargs,union dvm_value *out)
 {
-  const char *name=builtin_name();
+  const char *name=builtin_name(vm);
   if (dvm_streq(name,"canPause")) RETI(ui_int(vm,self,"mCanPause"));
   if (dvm_streq(name,"canSeekBackward")) RETI(ui_int(vm,self,"mCanSeekBack"));
   if (dvm_streq(name,"canSeekForward")) RETI(ui_int(vm,self,"mCanSeekForward"));
@@ -321,7 +321,7 @@ static bool vv_set_listener(struct dvm *vm,dvm_ref self,const union dvm_value *a
                             int nargs,union dvm_value *out)
 {
   (void)nargs;
-  const char *name=builtin_name();
+  const char *name=builtin_name(vm);
   if (dvm_streq(name,"setOnPreparedListener"))
     vv_ref(vm,self,"mOnPreparedListener","Landroid/media/MediaPlayer$OnPreparedListener;",ARG(0).l);
   else if (dvm_streq(name,"setOnCompletionListener"))
@@ -402,7 +402,7 @@ static bool vv_callback(struct dvm *vm,dvm_ref self,const union dvm_value *args,
                         int nargs,union dvm_value *out)
 {
   dvm_ref view=ui_obj(vm,self,"owner","Landroid/widget/VideoView;");
-  const char *name=builtin_name();
+  const char *name=builtin_name(vm);
   if (!view) RETV();
   if (dvm_streq(name,"surfaceCreated")) {
     vv_ref(vm,view,"mSurfaceHolder","Landroid/view/SurfaceHolder;",ARG(0).l);

@@ -481,6 +481,15 @@ bool dex_code(const struct dex_file *d, uint32_t off, struct dex_code *out)
   uint64_t insns_off = (uint64_t)off + 16u;
   if (insns_off + (uint64_t)out->insns_size * 2u > d->len) return false;
   out->insns = (const uint16_t *)(const void *)(d->p + insns_off);
+  /* The interpreter reads an instruction's operands, at most four units, without
+   * asking whether the method ends before them.  Only code right at the end of
+   * the file needs a copy for that; like the mapping it stays for good. */
+  if (insns_off + (uint64_t)out->insns_size * 2u + 8u > d->len) {
+    uint16_t *copy = calloc((size_t)out->insns_size + 4u, sizeof *copy);
+    if (!copy) return false;
+    memcpy(copy, out->insns, (size_t)out->insns_size * 2u);
+    out->insns = copy;
+  }
 
   if (out->tries_size) {
     uint64_t t = insns_off + (uint64_t)out->insns_size * 2u;

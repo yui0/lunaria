@@ -600,7 +600,7 @@ static bool mr_remove(struct dvm *vm,dvm_ref router,dvm_ref route)
 static bool mr_manager(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
   if(!mr_ensure(vm,self,0))return false;
-  const char *name=builtin_name();
+  const char *name=builtin_name(vm);
   if(dvm_streq(name,"getDefaultRoute"))RETL(mr_obj(vm,self,"defaultRoute",MR_ROUTE));
   if(dvm_streq(name,"getSelectedRoute")) {
     int types=nargs ? ARG(0).i : MR_ANY;
@@ -665,7 +665,7 @@ static bool mr_manager(struct dvm *vm,dvm_ref self,const union dvm_value *args,i
     mr_put(vm,category,"router",MR_ROUTER,self);
     rt_set_int(vm,category,"types",MR_USER);
     rt_set_int(vm,category,"groupable",ARG(1).i!=0);
-    if(builtin_sig()[1]=='I')rt_set_int(vm,category,"nameRes",ARG(0).i);
+    if(builtin_sig(vm)[1]=='I')rt_set_int(vm,category,"nameRes",ARG(0).i);
     else mr_put(vm,category,"name","Ljava/lang/CharSequence;",ARG(0).l);
     RETL(category);
   }
@@ -707,7 +707,7 @@ static bool mr_name(struct dvm *vm,dvm_ref self,const union dvm_value *args,int 
 }
 static bool mr_category(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
-  const char *name=builtin_name();
+  const char *name=builtin_name(vm);
   if(dvm_streq(name,"getName"))return mr_name(vm,self,args,nargs,out);
   if(dvm_streq(name,"isGroupable"))RETI(rt_get_int(vm,self,"groupable"));
   if(dvm_streq(name,"isSystem"))RETI(rt_get_int(vm,self,"system"));
@@ -769,7 +769,7 @@ static bool mr_group_name(struct dvm *vm,dvm_ref self,const union dvm_value *arg
 }
 static bool mr_group_method(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
-  const char *name=builtin_name();
+  const char *name=builtin_name(vm);
   dvm_ref list=mr_list(vm,self,"members"),router=mr_obj(vm,self,"router",MR_ROUTER);
   struct rt_list *l=list_of(vm,list);
   if(dvm_streq(name,"getRouteCount"))RETI(l ? l->size : 0);
@@ -790,7 +790,7 @@ static bool mr_group_method(struct dvm *vm,dvm_ref self,const union dvm_value *a
   }
   if(dvm_streq(name,"removeRoute")) {
     dvm_ref route=ARG(0).l;
-    if(builtin_sig()[1]=='I') {
+    if(builtin_sig(vm)[1]=='I') {
       if(!l || ARG(0).i<0 || (uint32_t)ARG(0).i>=l->size) {
         dvm__throw(vm,"java/lang/IndexOutOfBoundsException","route group index");
         return false;
@@ -824,7 +824,7 @@ static bool mr_group_method(struct dvm *vm,dvm_ref self,const union dvm_value *a
 }
 static bool mr_route(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
-  const char *name=builtin_name();
+  const char *name=builtin_name(vm);
   dvm_ref router=mr_obj(vm,self,"router",MR_ROUTER);
   if(dvm_streq(name,"getName"))return mr_name(vm,self,args,nargs,out);
   if(dvm_streq(name,"isSelected"))RETI(self==mr_obj(vm,router,"selectedRoute",MR_ROUTE));
@@ -871,7 +871,7 @@ static bool mr_route(struct dvm *vm,dvm_ref self,const union dvm_value *args,int
     RETV();
   }
   if(dvm_streq(name,"setName")) {
-    if(builtin_sig()[1]=='I') {
+    if(builtin_sig(vm)[1]=='I') {
       rt_set_int(vm,self,"nameRes",ARG(0).i);
       mr_put(vm,self,"name","Ljava/lang/CharSequence;",0);
     }

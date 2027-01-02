@@ -8,30 +8,157 @@
 [![Guests](https://img.shields.io/badge/guest-ARM32%20%7C%20ARM64-20232a.svg)](#how-it-works)
 [![Sponsor](https://img.shields.io/badge/sponsor-%E2%99%A5-ea4aaa.svg)](https://github.com/sponsors/yui0)
 
-[Install](#install) · [Usage](#usage) · [Gallery](#gallery) · [Compatibility](COMPATIBILITY.md) · [日本語](README.ja.md)
+[Gallery](#gallery) · [Install](#install) · [Usage](#usage) · [Compatibility](COMPATIBILITY.md) · [日本語](README.ja.md)
 
 <p align="center">
-  <img src="shots/genshin-mondstadt-night.png" width="100%" alt="Genshin Impact: Lumine glides past the windmills of Mondstadt at night, with the full touch HUD">
+  <img src="shots/cross-worlds-lighthouse.png" width="100%" alt="Ni no Kuni: Cross Worlds: running past a lighthouse at sunset, with the full HUD">
 </p>
 
 <p align="center">
-  <img src="shots/sonic-4-splash-hill.png" width="24%" alt="Sonic 4 on iOS: Sonic spin-jumps through Splash Hill Zone">
-  <img src="shots/cross-worlds-lighthouse.png" width="24%" alt="Ni no Kuni: Cross Worlds: running past a lighthouse at sunset, with the quest list and skill ring">
-  <img src="shots/madoka-exedra-bow.png" width="24%" alt="Magia Exedra: Madoka draws her glowing pink bow in battle">
-  <img src="shots/blue-archive-battle-complete.png" width="24%" alt="Blue Archive: Yuuka and two teammates on the Battle Complete screen">
+  <img src="shots/madoka-exedra-bow.png" width="49%" alt="Magia Exedra: Madoka draws her glowing pink bow in battle">
+  <img src="shots/genshin-glide-coast.png" width="49%" alt="Genshin Impact: Lumine glides toward a green coastline">
 </p>
 
-<p align="center"><sub>Genshin Impact (top) · Sonic 4 (iOS) · Ni no Kuni: Cross Worlds · Magia Exedra · Blue Archive</sub></p>
+<p align="center"><sub>Ni no Kuni: Cross Worlds · Magia Exedra · Genshin Impact, running on Linux</sub></p>
 
-Lunaria opens an app package and runs it in a window, without booting Android or iOS. ARM code runs through a JIT, graphics go to your GPU, and the app's Java code runs in a built-in Dalvik interpreter.
+Lunaria runs Android and iOS packages in a desktop window. No emulator image, no phone, no changes to the app.
 
 - **Open the original file:** `.apk`, `.apkm`, `.xapk`, `.apks`, `.aab` or `.ipa`
-- **Play with a keyboard and mouse:** live-switchable key maps, macros, record and replay
-- **Keep accounts apart:** one install, separate data per profile
-- **Tune while you play:** right-click for resolution, sound, graphics API and a performance HUD
+- **Install once:** start games from the launcher or a desktop shortcut
+- **Keyboard and mouse:** key maps, macros, record and replay
+- **Several accounts:** separate data for each profile
+- **Right-click to tune:** resolution, sound, graphics API, performance HUD
 
 > [!IMPORTANT]
-> **Experimental.** Some titles are playable; others stop at a menu or a download. See [what works](COMPATIBILITY.md). Every screenshot here is real Lunaria output.
+> **Experimental.** Some games are playable; others stop at a menu or a download. See [what works](COMPATIBILITY.md).
+
+## Gallery
+
+Real Lunaria output. The caption shows how far each game gets.
+
+### Ni no Kuni: Cross Worlds
+
+Login, voiced cutscenes and field play.
+
+<p align="center">
+  <img src="shots/cross-worlds-heroes.png" width="49%" alt="The five heroes together under a blue sky">
+  <img src="shots/cross-worlds-battlefield.png" width="49%" alt="A level 32 hero on a crystal floor, with the full HUD">
+</p>
+
+<p align="center">
+  <img src="shots/cross-worlds-gatling.png" width="49%" alt="A red-haired heroine levels a huge gatling gun amid flames">
+  <img src="shots/cross-worlds-portal.png" width="49%" alt="A blue portal opens in a golden hall">
+</p>
+
+<p align="center">
+  <img src="shots/cross-worlds-evermore.png" width="49%" alt="Arriving in Evermore with Chloe">
+  <img src="shots/cross-worlds-chloe.png" width="49%" alt="Chloe talks among autumn trees">
+</p>
+
+### Magia Exedra
+
+Opening movie, 3D field and battles, through to the Result screen.
+
+<p align="center">
+  <img src="shots/madoka-exedra-opening.png" width="49%" alt="Madoka and Homura hold hands under a golden sky">
+  <img src="shots/madoka-exedra-homura-shield.png" width="49%" alt="Homura holds out her shield in a battle skill cut-in">
+</p>
+
+<p align="center">
+  <img src="shots/madoka-exedra-homura.png" width="49%" alt="Close-up of Homura in violet light">
+  <img src="shots/madoka-exedra-result.png" width="49%" alt="Madoka on the Result screen">
+</p>
+
+### Genshin Impact
+
+Open-world Mondstadt: exploring, gliding, swimming and story scenes. About 18–22 fps in the field on one test PC.
+
+<p align="center">
+  <img src="shots/genshin-mondstadt-night.png" width="49%" alt="Lumine glides past the windmills of Mondstadt at night">
+  <img src="shots/genshin-wings.png" width="49%" alt="Lumine with her wings open against a blue sky">
+</p>
+
+<p align="center">
+  <img src="shots/genshin-prologue.png" width="49%" alt="Lumine and Paimon beside a glowing red crystal">
+  <img src="shots/genshin-lisa-obtained.png" width="49%" alt="Lisa on the new character screen">
+</p>
+
+<p align="center">
+  <img src="shots/genshin-lakeshore.png" width="49%" alt="Lumine on a lakeshore among autumn trees">
+  <img src="shots/genshin-jean.png" width="49%" alt="Jean and Lisa in the library">
+</p>
+
+### More games
+
+<table>
+  <tr>
+    <td align="center" width="33%"><img src="shots/no-mans-sky-mining-beam.png" alt="A red-suited explorer fires a mining beam on an alien plain"><br><sub><b>No Man's Sky</b><br>playable, unofficial port</sub></td>
+    <td align="center" width="33%"><img src="shots/blue-archive-battle-complete.png" alt="Yuuka and two teammates on the Battle Complete screen"><br><sub><b>Blue Archive</b><br>story, first battle cleared</sub></td>
+    <td align="center" width="33%"><img src="shots/dungeon-slasher-combat.png" alt="The hero slashes through monsters in a brick dungeon"><br><sub><b>Dungeon Slasher</b><br>lobby, combat</sub></td>
+  </tr>
+  <tr>
+    <td align="center" width="33%"><img src="shots/ender-lilies-awakening.png" alt="Lily wakes, glowing, on a stone altar"><br><sub><b>Ender Lilies</b><br>opening area</sub></td>
+    <td align="center" width="33%"><img src="shots/scourgebringer-gate.png" alt="A towering blue crystal in a ruined chamber"><br><sub><b>ScourgeBringer</b><br>prologue, first room</sub></td>
+    <td align="center" width="33%"><img src="shots/vohenn-moonlit-voyage.png" alt="A white-haired sailor under the moon, in pixel art"><br><sub><b>Vohenn</b><br>intro, tutorial</sub></td>
+  </tr>
+  <tr>
+    <td align="center" width="33%"><img src="shots/where-winds-meet-character-creation.png" alt="A heroine in black, red and gold before a crescent moon"><br><sub><b>Where Winds Meet</b><br>character creation</sub></td>
+    <td align="center" width="33%"><img src="shots/alchemia-story-title.png" alt="Title screen with the full cast"><br><sub><b>Alchemia Story</b><br>story, character creation</sub></td>
+    <td align="center" width="33%"><img src="shots/another-eden-dialogue.png" alt="Aldo speaks in his bedroom"><br><sub><b>Another Eden</b><br>story</sub></td>
+  </tr>
+  <tr>
+    <td align="center" width="33%"><img src="shots/royal-revolt-2-tutorial.png" alt="The crowned hero in the first stage"><br><sub><b>Royal Revolt 2</b><br>tutorial</sub></td>
+    <td align="center" width="33%"><img src="shots/layton-brothers-dialogue.png" alt="Two detectives talk in a hallway"><br><sub><b>Layton Brothers: Mystery Room</b><br>story</sub></td>
+    <td align="center" width="33%"><img src="shots/black-clover-gameplay.png" alt="Asta fights an enemy in a red forest"><br><sub><b>Black Clover: Asta Fight</b><br>gameplay</sub></td>
+  </tr>
+</table>
+
+<details>
+<summary>Even more</summary>
+
+<table>
+  <tr>
+    <td align="center" width="25%"><img src="shots/dokkan-battle-title.png" alt="Dragon Ball Z Dokkan Battle title screen"><br><sub><b>Dokkan Battle</b><br>title</sub></td>
+    <td align="center" width="25%"><img src="shots/shironeko-life-or-love.png" alt="Life or Love event art"><br><sub><b>Shironeko Project</b><br>first stage</sub></td>
+    <td align="center" width="25%"><img src="shots/gakumas-setup.png" alt="Title screen during first setup"><br><sub><b>Gakuen Idolmaster</b><br>first download</sub></td>
+    <td align="center" width="25%"><img src="shots/tsum-tsum-title.png" alt="Title screen"><br><sub><b>Disney Tsum Tsum</b><br>title</sub></td>
+  </tr>
+</table>
+
+<table>
+  <tr>
+    <td align="center" width="33%"><img src="shots/maple-story-m-sia-download.png" alt="Sia, shown while data downloads"><br><sub><b>MapleStory M</b><br>downloading</sub></td>
+    <td align="center" width="33%"><img src="shots/disney-magic-kingdoms-loading.png" alt="Minnie and Mickey on the loading screen"><br><sub><b>Disney Magic Kingdoms</b><br>loading</sub></td>
+    <td align="center" width="33%"><img src="shots/kingdoms-lords-village.png" alt="Lisa welcomes the player"><br><sub><b>Kingdoms &amp; Lords</b><br>village</sub></td>
+  </tr>
+  <tr>
+    <td align="center" width="33%"><img src="shots/kikyu-title.png" alt="A pixel-art heroine under a crescent moon"><br><sub><b><a href="https://github.com/yui0/Kikyu">Kikyu! Aeronaut</a></b><br>title</sub></td>
+    <td align="center" width="33%"><img src="shots/between-two-worlds.png" alt="Main menu"><br><sub><b>Between Two Worlds</b><br>playable on ARMv7</sub></td>
+    <td align="center" width="33%"><img src="shots/trickcal-server-loading.jpg" alt="Loading the server configuration"><br><sub><b>Trickcal Chibi+Go</b><br>loading</sub></td>
+  </tr>
+</table>
+
+</details>
+
+### iOS
+
+**Sonic 4: Episode I**, **Ms. PAC-MAN** and **Temple Run 2**, from their IPAs. Linux only.
+
+<p align="center">
+  <img src="shots/sonic-4-splash-hill.png" width="58%" alt="Sonic spin-jumps through Splash Hill Zone">
+  <img src="shots/ms-pac-man-stage-1.png" width="18%" alt="Ms. PAC-MAN stage 1, chased by ghosts">
+  <img src="shots/temple-run-2-run.png" width="18%" alt="Temple Run 2: running toward a stone bridge above the clouds">
+</p>
+
+### Apps
+
+**TVer** plays full episodes. **LINE** shows news and official-account messages.
+
+<p align="center">
+  <img src="shots/tver-episode-54-doorway.png" width="23%" alt="TVer playing episode 54 of The Apothecary Diaries">
+  <img src="shots/tver-series-episode-1.png" width="23%" alt="TVer series page with episode 1 playing">
+  <img src="shots/line-news-feed.png" width="23%" alt="LINE recipe news feed">
+</p>
 
 ## Install
 
@@ -71,7 +198,7 @@ lunaria com.example.game      # start an installed app by its package name
 ```
 
 <p align="center">
-  <img src="shots/launcher.png" width="48%" alt="The Lunaria launcher: a drop target for packages, with data folder, cache and device settings">
+  <img src="shots/launcher.png" width="48%" alt="The Lunaria launcher: icons of installed games, a drop target and the APKPure search">
   <img src="shots/host-menu.png" width="48%" alt="The right-click menu over a running game, with the keyboard controls submenu open">
 </p>
 
@@ -86,12 +213,20 @@ lunaria com.example.game      # start an installed app by its package name
 | Find and download an app | Type its name under *Find an app on APKPure* in the launcher. Check the package ID before opening it. |
 | Start an app without its file | Install it with `--install`, in the launcher (choose a file → **Install**) or from Google Play. Its icon then appears in the launcher. |
 | Open a file you used before | Click it under *Recent files* in the launcher. It starts with the profile you last used. |
+| Use a second account | `lunaria --profile account2 game.xapk`, or `--choose-profile` to pick at launch |
+
+<details>
+<summary>More options</summary>
+
+| To do this | Do this |
+|---|---|
 | Uninstall, switch profile or make a shortcut | Right-click the icon in the launcher, or press **⋯**. Shortcuts go to the application menu (Linux), the desktop and Start menu (Windows) or `~/Applications/Lunaria Apps` (macOS). |
 | Manage apps from a terminal | `lunaria --list-installed`, `--create-shortcut PACKAGE`, `--uninstall PACKAGE` (keeps the app's data; add `--delete-data` to remove it) |
-| Use a second account | `lunaria --profile account2 game.xapk`, or `--choose-profile` to pick at launch |
 | Present a different device | `lunaria --device pixel7 game.xapk`; `--list-devices` shows them all |
 | Choose where app data is stored | `lunaria --data-root /mnt/games game.xapk` |
 | Choose an ABI | `LUNARIA_ARCH=arm64-v8a lunaria game.apk` |
+
+</details>
 
 App data and `lunaria.conf` live in the directory you start Lunaria from. Copy [`lunaria.conf.sample`](lunaria.conf.sample) to `lunaria.conf` to set permanent options. Environment variables override the file, and command-line options override both.
 
@@ -137,152 +272,6 @@ Coordinates run from 0 to 1 across the screen; the radius is relative to the sho
 Most apps need no setup. For those that need Google Play services, install your own genuine packages from right-click → **Google services**, sign in there, and restart the app. The sign-in can be reused by other apps.
 
 Lunaria ships no Google software, and Google Play billing does not work.
-
-## Gallery
-
-### Genshin Impact
-
-Open-world play in Mondstadt: exploring, gliding, swimming and story scenes.
-
-<p align="center">
-  <img src="shots/genshin-wings.png" width="48%" alt="Lumine with her glider wings open against a blue sky">
-  <img src="shots/genshin-glide-coast.png" width="48%" alt="Gliding toward a green coastline, with the party list and touch HUD">
-</p>
-
-<p align="center">
-  <img src="shots/genshin-prologue.png" width="48%" alt="Lumine and Paimon beside a glowing red crystal">
-  <img src="shots/genshin-lisa-obtained.png" width="48%" alt="Lisa joins the party on the new character screen">
-</p>
-
-<p align="center">
-  <img src="shots/genshin-lakeshore.png" width="48%" alt="The Traveler on a lakeshore among autumn trees">
-  <img src="shots/genshin-swim.png" width="48%" alt="Swimming at sunset outside Mondstadt">
-</p>
-
-### Ni no Kuni: Cross Worlds
-
-From character creation to voiced cutscenes and field play.
-
-<p align="center">
-  <img src="shots/cross-worlds-portal.png" width="48%" alt="A blue portal opens in a golden hall">
-  <img src="shots/cross-worlds-gatling.png" width="48%" alt="A red-haired heroine levels a huge gatling gun amid flames">
-</p>
-
-<p align="center">
-  <img src="shots/cross-worlds-battlefield.png" width="48%" alt="A level 32 character among monsters on a crystal floor, with the full HUD">
-  <img src="shots/cross-worlds-characters.png" width="48%" alt="Character selection: five heroes around a picnic table">
-</p>
-
-### Magia Exedra
-
-Opening movie, 3D field, and battles through to the Result screen.
-
-<p align="center">
-  <img src="shots/madoka-exedra-intro.png" width="48%" alt="Madoka and Homura hold hands under a golden sky in the opening movie">
-  <img src="shots/madoka-exedra-battle.png" width="48%" alt="Homura holds out her shield in a battle skill cut-in">
-</p>
-
-<p align="center">
-  <img src="shots/madoka-exedra-field.png" width="48%" alt="Madoka on a checkered floor crossed by long shadows">
-  <img src="shots/madoka-exedra-result.png" width="48%" alt="Madoka on the Result screen, player level 2">
-</p>
-
-### Blue Archive
-
-Story scenes and a completed battle.
-
-<p align="center">
-  <img src="shots/blue-archive-yuuka.png" width="48%" alt="Yuuka in front of a blue wall of equations">
-  <img src="shots/blue-archive-arona-dialogue.png" width="48%" alt="Arona sniffles in a flooded classroom, with AUTO and MENU buttons above the dialogue">
-</p>
-
-### Dungeon Slasher
-
-Lobby, story and live combat.
-
-<p align="center">
-  <img src="shots/dungeon-slasher-heroine.png" width="48%" alt="Title art: a white-haired swordswoman before a gothic skyline">
-  <img src="shots/dungeon-slasher-combat.png" width="48%" alt="The hero slashes through monsters in a brick dungeon">
-</p>
-
-### iOS
-
-**Sonic 4: Episode I**, **Ms. PAC-MAN** and **Temple Run 2**, from their IPAs. iOS support runs on Linux only.
-
-<p align="center">
-  <img src="shots/sonic-4-title.png" width="48%" alt="Sonic 4: Episode I title screen">
-  <img src="shots/sonic-4-act-1.png" width="48%" alt="Splash Hill Zone Act 1 stage card">
-</p>
-
-<p align="center">
-  <img src="shots/ms-pac-man-title.png" width="23%" alt="Ms. PAC-MAN title screen">
-  <img src="shots/ms-pac-man-stage-1.png" width="23%" alt="Ms. PAC-MAN stage 1, chased by ghosts">
-  <img src="shots/temple-run-2-menu.png" width="23%" alt="Temple Run 2 title screen with the golden idol">
-  <img src="shots/temple-run-2-run.png" width="23%" alt="Temple Run 2: running toward a stone bridge above the clouds">
-</p>
-
-### Apps
-
-**TVer** streams full episodes. **LINE** shows its news feed and official-account messages.
-
-<p align="center">
-  <img src="shots/tver-welcome.png" width="23%" alt="TVer welcome screen">
-  <img src="shots/tver-episode-54-doorway.png" width="23%" alt="TVer playing episode 54 of The Apothecary Diaries">
-  <img src="shots/tver-series-portrait-playing-ep1.png" width="23%" alt="TVer series page with episode 1 playing above the episode list">
-  <img src="shots/line-news-feed.png" width="23%" alt="LINE recipe news feed">
-</p>
-
-### More titles
-
-<p align="center">
-  <img src="shots/where-winds-meet-character-creation.png" width="48%" alt="Where Winds Meet character creation: a heroine in black, red and gold before a crescent moon">
-  <img src="shots/alchemia-story-title.png" width="48%" alt="Alchemia Story title screen with the full cast">
-</p>
-
-<p align="center">
-  <img src="shots/royal-revolt-2-tutorial.png" width="48%" alt="Royal Revolt 2: the crowned hero in the first tutorial stage">
-  <img src="shots/layton-brothers-dialogue.png" width="48%" alt="Layton Brothers: two detectives talking in a hallway">
-</p>
-
-<p align="center">
-  <img src="shots/another-eden-dialogue.png" width="48%" alt="Another Eden: Aldo speaks in his bedroom">
-  <img src="shots/black-clover-gameplay.png" width="48%" alt="Black Clover: Asta fights an enemy in a red forest">
-</p>
-
-<p align="center"><sub>Where Winds Meet · Alchemia Story · Royal Revolt 2 · Layton Brothers: Mystery Room · Another Eden · Black Clover: Asta Fight</sub></p>
-
-<p align="center">
-  <img src="shots/dokkan-battle-title.png" width="23%" alt="Dragon Ball Z Dokkan Battle title screen, TAP TO START over Goku and friends">
-  <img src="shots/shironeko-life-or-love.png" width="23%" alt="Shironeko Project: Life or Love event art">
-  <img src="shots/gakumas-setup.png" width="23%" alt="Gakuen Idolmaster title screen during first setup">
-  <img src="shots/tsum-tsum-title.png" width="23%" alt="Disney Tsum Tsum title screen">
-</p>
-
-<p align="center"><sub>Dragon Ball Z Dokkan Battle · Shironeko Project · Gakuen Idolmaster · Disney Tsum Tsum</sub></p>
-
-<details>
-<summary>Even more</summary>
-
-<p align="center">
-  <img src="shots/maple-story-m-sia-download.png" width="48%" alt="MapleStory M: Sia, shown while game data downloads">
-  <img src="shots/disney-magic-kingdoms-loading.png" width="48%" alt="Disney Magic Kingdoms: Minnie and Mickey on the loading screen">
-</p>
-
-<p align="center">
-  <img src="shots/kingdoms-lords-village.png" width="48%" alt="Kingdoms &amp; Lords: Lisa welcomes the player to a village">
-  <img src="shots/trickcal-server-loading.jpg" width="48%" alt="Trickcal Chibi+Go loading its server configuration">
-</p>
-
-<p align="center">
-  <img src="shots/kikyu-title.png" width="48%" alt="Kikyu! Aeronaut title screen: a pixel-art heroine under a crescent moon">
-  <img src="shots/between-two-worlds.png" width="48%" alt="Between Two Worlds main menu">
-</p>
-
-<p align="center"><sub>MapleStory M · Disney Magic Kingdoms · Kingdoms &amp; Lords · Trickcal Chibi+Go · <a href="https://github.com/yui0/Kikyu">Kikyu! Aeronaut</a> · Between Two Worlds</sub></p>
-
-</details>
-
-A title screen here does not mean the game is playable. [COMPATIBILITY.md](COMPATIBILITY.md) lists how far each one gets.
 
 ## Project status
 

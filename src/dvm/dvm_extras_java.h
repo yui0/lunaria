@@ -100,7 +100,7 @@ static bool x_bitset_modify(struct dvm *vm, dvm_ref self, const union dvm_value 
                             int nargs, union dvm_value *out)
 {
   (void)out;
-  const char *name = builtin_name(), *sig = builtin_sig();
+  const char *name = builtin_name(vm), *sig = builtin_sig(vm);
   struct rt_bitset *b = x_bits(vm, self);
   if (!b) RETV();
   const bool is_set = dvm_streq(name,"set"), is_flip = dvm_streq(name,"flip");
@@ -171,7 +171,7 @@ static bool x_bitset_scan(struct dvm *vm, dvm_ref self, const union dvm_value *a
                           int nargs, union dvm_value *out)
 {
   (void)nargs;
-  const char *name = builtin_name();
+  const char *name = builtin_name(vm);
   const struct rt_bitset *b = x_bits(vm, self);
   const int32_t from = ARG(0).i;
   const bool forward = !strncmp(name, "next", 4), want = strstr(name, "Set") != NULL;
@@ -200,7 +200,7 @@ static bool x_bitset_combine(struct dvm *vm, dvm_ref self, const union dvm_value
 {
   (void)nargs;
   (void)out;
-  const char *name = builtin_name();
+  const char *name = builtin_name(vm);
   struct rt_bitset *a = x_bits(vm, self);
   struct rt_bitset *o = ARG(0).l ? x_bits(vm, ARG(0).l) : NULL;
   if (!ARG(0).l) {
@@ -385,7 +385,7 @@ static bool x_date_field(struct dvm *vm, dvm_ref self, const union dvm_value *ar
   arg.j = millis.j;
   union dvm_value ignored = { 0 };
   if (!am_vcall(vm, cal.l, "setTimeInMillis", "(J)V", &arg, 1, &ignored)) return false;
-  const char *name = builtin_name();
+  const char *name = builtin_name(vm);
   static const struct {
     const char *name;
     int field, bias;
@@ -596,7 +596,7 @@ static bool x_prop_load(struct dvm *vm, dvm_ref self, const union dvm_value *arg
     dvm__throw(vm, "java/lang/NullPointerException", "inStream");
     return false;
   }
-  const bool reader = strstr(builtin_sig(), "Reader") != NULL;
+  const bool reader = strstr(builtin_sig(vm), "Reader") != NULL;
   struct rt_bytes all = { 0 };
   bool good = x_read_all(vm, ARG(0).l, reader, &all);
   if (good && !reader) {
@@ -688,7 +688,7 @@ static bool x_prop_store(struct dvm *vm, dvm_ref self, const union dvm_value *ar
     dvm__throw(vm, "java/lang/NullPointerException", "out");
     return false;
   }
-  const bool writer = strstr(builtin_sig(), "Writer") != NULL;
+  const bool writer = strstr(builtin_sig(vm), "Writer") != NULL;
   struct rt_bytes text = { 0 };
   const char *comments = ARG(1).l ? dvm_string_utf8(vm, ARG(1).l) : NULL;
   if (comments) {
@@ -1026,7 +1026,7 @@ static bool ni_find(struct dvm *vm, dvm_ref self, const union dvm_value *args,
 {
   (void)self;
   (void)nargs;
-  const char *what = builtin_name(), *sig = builtin_sig();
+  const char *what = builtin_name(vm), *sig = builtin_sig(vm);
   const bool by_name = dvm_streq(what,"getByName"), by_index = dvm_streq(what,"getByIndex");
   const char *name = by_name && args[0].l ? dvm_string_utf8(vm, args[0].l) : NULL;
   if (by_name && !name) {
@@ -1072,7 +1072,7 @@ static bool ni_get(struct dvm *vm, dvm_ref self, const union dvm_value *args,
 {
   (void)args;
   (void)nargs;
-  const char *n = builtin_name();
+  const char *n = builtin_name(vm);
   union dvm_value v = { 0 };
   if (dvm_streq(n,"getName") || dvm_streq(n,"getDisplayName")) {
     (void)(dvm_get_field)(vm, self, "name", "Ljava/lang/String;", &v);
@@ -1285,7 +1285,7 @@ static bool https_initialize(struct dvm *vm,dvm_ref self)
 }
 static bool https_configuration(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
-  const char *name=builtin_name();
+  const char *name=builtin_name(vm);
   bool global=strstr(name,"Default")!=NULL,factory=strstr(name,"SocketFactory")!=NULL;
   dvm_ref target=global ? https_defaults(vm) : self;
   if(!target)return false;
@@ -1558,7 +1558,7 @@ static bool lang_bool_op(struct dvm *vm, dvm_ref self, const union dvm_value *ar
   (void)vm;
   (void)self;
   (void)nargs;
-  const char *n = builtin_name();
+  const char *n = builtin_name(vm);
   const bool a = args[0].i != 0, b = args[1].i != 0;
   RETI(dvm_streq(n,"logicalAnd") ? a && b : dvm_streq(n,"logicalOr") ? a || b : a != b);
 }
@@ -1569,7 +1569,7 @@ static bool lang_unsigned_int(struct dvm *vm, dvm_ref self, const union dvm_valu
   (void)vm;
   (void)self;
   (void)nargs;
-  const char *n = builtin_name(), *sig = builtin_sig();
+  const char *n = builtin_name(vm), *sig = builtin_sig(vm);
   if (dvm_streq(n,"toUnsignedInt"))                /* Short / Byte */
     RETI(sig[1] == 'S' ? (uint16_t)args[0].i : (uint8_t)args[0].i);
   RETI(0);
@@ -1582,7 +1582,7 @@ static bool lang_int_arith(struct dvm *vm, dvm_ref self, const union dvm_value *
 {
   (void)self;
   (void)nargs;
-  const char *n = builtin_name();
+  const char *n = builtin_name(vm);
   const int32_t a = args[0].i, b = args[1].i;
   if (dvm_streq(n,"sum")) RETI((int32_t)((uint32_t)a + (uint32_t)b));
   if (dvm_streq(n,"max")) RETI(a > b ? a : b);
@@ -1602,7 +1602,7 @@ static bool lang_long_arith(struct dvm *vm, dvm_ref self, const union dvm_value 
 {
   (void)self;
   (void)nargs;
-  const char *n = builtin_name();
+  const char *n = builtin_name(vm);
   const int64_t a = args[0].j, b = args[1].j;
   if (dvm_streq(n,"sum")) RETJ((int64_t)((uint64_t)a + (uint64_t)b));
   if (dvm_streq(n,"max")) RETJ(a > b ? a : b);
@@ -1630,7 +1630,7 @@ static bool lang_unsigned_string(struct dvm *vm, dvm_ref self, const union dvm_v
                                  int nargs, union dvm_value *out)
 {
   (void)self;
-  const bool wide = builtin_sig()[1] == 'J';
+  const bool wide = builtin_sig(vm)[1] == 'J';
   const uint64_t v = wide ? (uint64_t)args[0].j : (uint32_t)args[0].i;
   int radix = nargs > 1 ? args[1].i : 10;
   if (radix < 2 || radix > 36) radix = 10;
@@ -1651,7 +1651,7 @@ static bool lang_parse_unsigned(struct dvm *vm, dvm_ref self, const union dvm_va
                                 int nargs, union dvm_value *out)
 {
   (void)self;
-  const char *sig = builtin_sig();
+  const char *sig = builtin_sig(vm);
   const bool wide = sig[strlen(sig) - 1] == 'J';
   const char *s = args[0].l ? dvm_string_utf8(vm, args[0].l) : NULL;
   const int radix = nargs > 1 ? args[1].i : 10;
@@ -1675,7 +1675,7 @@ static bool m_copy_sign(struct dvm *vm, dvm_ref self, const union dvm_value *arg
   (void)vm;
   (void)self;
   (void)nargs;
-  if (builtin_sig()[1] == 'F') RETF(copysignf(args[0].f, args[1].f));
+  if (builtin_sig(vm)[1] == 'F') RETF(copysignf(args[0].f, args[1].f));
   RETD(copysign(args[0].d, args[1].d));
 }
 
@@ -1695,7 +1695,7 @@ static bool m_hyper(struct dvm *vm, dvm_ref self, const union dvm_value *args,
   (void)vm;
   (void)self;
   (void)nargs;
-  const char *n = builtin_name();
+  const char *n = builtin_name(vm);
   const double x = args[0].d;
   RETD(dvm_streq(n,"sinh") ? sinh(x) : dvm_streq(n,"cosh") ? cosh(x) : dvm_streq(n,"tanh") ? tanh(x)
        : dvm_streq(n,"log1p") ? log1p(x) : expm1(x));
@@ -1707,7 +1707,7 @@ static bool m_ulp(struct dvm *vm, dvm_ref self, const union dvm_value *args,
   (void)vm;
   (void)self;
   (void)nargs;
-  if (builtin_sig()[1] == 'F') {
+  if (builtin_sig(vm)[1] == 'F') {
     const float f = fabsf(args[0].f);
     RETF(isfinite(f) ? nextafterf(f, INFINITY) - f : f);
   }
@@ -1722,7 +1722,7 @@ static bool m_next(struct dvm *vm, dvm_ref self, const union dvm_value *args,
   (void)self;
   (void)nargs;
   const bool up = builtin_is("nextUp");
-  if (builtin_sig()[1] == 'F') RETF(nextafterf(args[0].f, up ? INFINITY : -INFINITY));
+  if (builtin_sig(vm)[1] == 'F') RETF(nextafterf(args[0].f, up ? INFINITY : -INFINITY));
   RETD(nextafter(args[0].d, up ? INFINITY : -INFINITY));
 }
 
@@ -1741,7 +1741,7 @@ static bool m_get_exponent(struct dvm *vm, dvm_ref self, const union dvm_value *
   (void)vm;
   (void)self;
   (void)nargs;
-  const bool f = builtin_sig()[1] == 'F';
+  const bool f = builtin_sig(vm)[1] == 'F';
   const double x = f ? (double)args[0].f : args[0].d;
   if (!isfinite(x)) RETI(f ? 128 : 1024);
   if (x == 0) RETI(f ? -127 : -1023);
@@ -1756,7 +1756,7 @@ static bool m_fma(struct dvm *vm, dvm_ref self, const union dvm_value *args,
   (void)vm;
   (void)self;
   (void)nargs;
-  if (builtin_sig()[1] == 'F') RETF(fmaf(args[0].f, args[1].f, args[2].f));
+  if (builtin_sig(vm)[1] == 'F') RETF(fmaf(args[0].f, args[1].f, args[2].f));
   RETD(fma(args[0].d, args[1].d, args[2].d));
 }
 
@@ -1771,7 +1771,7 @@ static bool m_floor_div_mod(struct dvm *vm, dvm_ref self, const union dvm_value 
 {
   (void)self;
   (void)nargs;
-  const char *n = builtin_name(), *sig = builtin_sig();
+  const char *n = builtin_name(vm), *sig = builtin_sig(vm);
   const bool mod = dvm_streq(n,"floorMod");
   const bool wide_a = sig[1] == 'J';
   const bool wide_b = sig[2] == 'J';
@@ -1799,7 +1799,7 @@ static bool m_exact(struct dvm *vm, dvm_ref self, const union dvm_value *args,
                     int nargs, union dvm_value *out)
 {
   (void)self;
-  const char *n = builtin_name(), *sig = builtin_sig();
+  const char *n = builtin_name(vm), *sig = builtin_sig(vm);
   const bool wide = sig[1] == 'J';
   if (dvm_streq(n,"toIntExact")) {
     if (args[0].j < INT32_MIN || args[0].j > INT32_MAX) return lang_overflow(vm, "integer");

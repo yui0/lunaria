@@ -313,7 +313,7 @@ static dvm_ref heap_alloc(struct dvm *vm)
   o->live = DVM_LIVE;
   vm->heap_allocated += sizeof *o;
   if (vm->invoke_frame && vm->invoke_frame->method && vm->invoke_frame->method->builtin)
-    o->builtin_frame = vm->invoke_frame->serial;
+    o->builtin_frame = dvm__frame_tag(vm->invoke_frame->serial);
   return r;
 }
 
@@ -340,9 +340,11 @@ void dvm_unpin(struct dvm *vm, dvm_ref ref)
 static void object_release(struct dvm_object *o)
 {
   free(o->utf8);
-  free(o->string_units);
-  if (o->data_destroy) o->data_destroy(o->data_owner ? o->data_owner : o->data);
+  const struct dvm_object_extra *extra = dvm__extra(o);
+  if (o->data_destroy) o->data_destroy(extra->data_owner ? extra->data_owner : o->data);
   else free(o->data);
+  free(extra->string_units);
+  free(o->extra);
   free(o->slots);
 }
 
@@ -393,6 +395,7 @@ dvm_ref dvm_new_object(struct dvm *vm, struct dvm_class *cls)
       heap_free(vm, r);
       return 0;
     }
+    vm->heap_allocated += (uint64_t)cls->islots * sizeof *o->slots;
   }
   return r;
 }
@@ -610,8 +613,15 @@ static struct dvm_class *class_lookup(struct dvm *vm, const char *desc)
   return NULL;
 }
 
+static uint64_t next_cache_generation(void)
+{
+  static _Atomic uint64_t generation = 1;
+  return atomic_fetch_add_explicit(&generation, 1, memory_order_relaxed);
+}
+
 static struct dvm_class *class_register(struct dvm *vm, const char *desc)
 {
+  ++vm->class_epoch;
   struct dvm_class *c = calloc(1, sizeof *c);
   if (!c) return NULL;
   c->desc = strdup(desc);
@@ -740,6 +750,9 @@ struct dvm_class *(dvm__class_by_desc)(struct dvm *vm, const char *desc)
           c->external = true;
           c->init_state = 2;
         }
+        /* What was answered for this class or through it came from the stub. */
+        vm->field_cache_generation = next_cache_generation();
+        ++vm->class_epoch;
         break;
       }
     }
@@ -1030,6 +1043,7 @@ static bool class_load_from_dex(struct dvm *vm, struct dvm_class *c,
     }
   }
 
+  ++vm->class_epoch;
   dex_class_data_release(&data);
   return true;
 }
@@ -1297,7 +1311,6 @@ static inline struct dvm_vm_state *dvm_vmst(void)
 #define g_pump_clock (dvm_vmst()->g_pump_clock)
 #define g_dex_epoch (dvm_vmst()->g_dex_epoch)
 
-static _Atomic uint64_t field_cache_generation = 1;
 
 static struct dvm_field *class_find_field(struct dvm *vm, struct dvm_class *cls,
     const char *name, const char *type, bool statics)
@@ -1970,7 +1983,6 @@ struct frame {
   struct dvm_method *m;
   uint32_t *regs;
   uint32_t nregs;
-  uint32_t pc;
   uint64_t result;   /* the pseudo-register move-result reads */
 };
 
@@ -2083,6 +2095,35 @@ static bool class_assignable_slow(struct dvm *vm, struct dvm_class *from,
   return false;
 }
 
+/* The method a receiver of class `rc` runs for a call to `name` `sig`.  A call
+ * site sees the same few receiver classes over and over, and the lookup hashes
+ * both strings, so the answers are remembered by the strings' addresses (they
+ * belong to the dex or to the method table).  "No such method" is remembered
+ * too, until another class is defined. */
+static struct dvm_method *receiver_method(struct dvm *vm, struct dvm_class *rc,
+                                          const char *name, const char *sig)
+{
+  static struct {
+    const struct dvm_class *rc;
+    const char *name, *sig;
+    struct dvm_method *m;
+    uint64_t epoch;
+  } cache[2048];
+  static uint64_t generation;
+  DVM_CACHE_SYNC(vm, cache, generation);
+  const size_t slot = (((uintptr_t)rc >> 4) * 2654435761u ^ (uintptr_t)name * 40503u ^
+                       (uintptr_t)sig >> 3) * 2246822519u >> 12 & 2047u;
+  if (cache[slot].rc == rc && cache[slot].name == name && cache[slot].sig == sig &&
+      (cache[slot].m || cache[slot].epoch == vm->class_epoch)) return cache[slot].m;
+  struct dvm_method *m = dvm_find_method(vm, rc, name, sig);
+  cache[slot].rc = rc;
+  cache[slot].name = name;
+  cache[slot].sig = sig;
+  cache[slot].m = m;
+  cache[slot].epoch = vm->class_epoch;
+  return m;
+}
+
 /* Resolves the target of an invoke-virtual / -interface at the receiver's
  * actual class. */
 static struct dvm_method *virtual_target(struct dvm *vm, dvm_ref self,
@@ -2090,20 +2131,8 @@ static struct dvm_method *virtual_target(struct dvm *vm, dvm_ref self,
 {
   struct dvm_object *o = dvm__obj(vm, self);
   if (!o || !o->cls || o->cls == decl->cls) return decl;
-  /* Inline cache on the declared method: a call site sees the same few
-   * receiver classes over and over, and the lookup below hashes the name and
-   * the signature on every call.  Method tables are fixed once a class is
-   * built, so a (receiver class, declared method) answer never goes stale. */
-  struct dvm_class *rc = o->cls;
-  if (decl->vt_cls[0] == rc) return decl->vt_m[0];
-  if (decl->vt_cls[1] == rc) return decl->vt_m[1];
-  struct dvm_method *m = dvm_find_method(vm, rc, decl->name, decl->sig);
-  if (!m) m = decl;
-  decl->vt_cls[1] = decl->vt_cls[0];
-  decl->vt_m[1] = decl->vt_m[0];
-  decl->vt_cls[0] = rc;
-  decl->vt_m[0] = m;
-  return m;
+  struct dvm_method *m = receiver_method(vm, o->cls, decl->name, decl->sig);
+  return m ? m : decl;
 }
 
 bool dvm__call_out(struct dvm *vm, struct dvm_class *cls, const char *name,
@@ -2271,11 +2300,10 @@ static int find_catchall_handler(struct dvm_method *m, uint32_t pc,
 }
 
 /* Reads the 35c/3rc argument registers into `slots`. */
-static int gather_args(const uint16_t *insns, uint32_t nins, uint32_t pc, bool range,
-                       uint32_t *regs, uint32_t nregs, uint32_t *slots)
+static inline int gather_args(const uint16_t *insn, bool range,
+                              const uint32_t *regs, uint32_t nregs, uint32_t *slots)
 {
-  uint16_t u0 = insns[pc];
-  uint16_t cccc = (pc + 2 < nins) ? insns[pc + 2] : 0;
+  const uint16_t u0 = insn[0], cccc = insn[2];
   if (range) {
     int n = AA(u0);
     uint16_t first = cccc;
@@ -2284,15 +2312,12 @@ static int gather_args(const uint16_t *insns, uint32_t nins, uint32_t pc, bool r
     return n;
   }
   int n = B4(u0);
-  uint16_t g = A4(u0);
-  uint16_t fedc = cccc;
-  uint16_t idx[5] = {
-    (uint16_t)(fedc & 0xf), (uint16_t)((fedc >> 4) & 0xf),
-    (uint16_t)((fedc >> 8) & 0xf), (uint16_t)((fedc >> 12) & 0xf), g
-  };
   if (n > 5) n = 5;
-  for (int i = 0; i < n; ++i)
-    slots[i] = idx[i] < nregs ? regs[idx[i]] : 0;
+  const uint32_t list = cccc | (uint32_t)A4(u0) << 16;   /* C D E F G, four bits each */
+  for (int i = 0; i < n; ++i) {
+    const uint32_t reg = list >> (4 * i) & 0xf;
+    slots[i] = reg < nregs ? regs[reg] : 0;
+  }
   return n;
 }
 
@@ -2319,6 +2344,26 @@ static struct dvm_method *resolve_method_slow(struct dvm *vm, struct dvm_dex *dd
     uint32_t idx, struct dvm_class **out_cls,
     const char **out_name, const char **out_sig)
 {
+  /* References that resolve to nothing at the declared class are common: an
+   * interface does not list Object's methods, and a class the host answers for
+   * lists none.  Only the receiver tells what they mean, so remember the parts. */
+  static struct {
+    const struct dvm_dex *dd;
+    uint32_t idx;
+    uint64_t epoch;
+    struct dvm_class *cls;
+    const char *name, *sig;
+  } cache[1024];
+  static uint64_t generation;
+  DVM_CACHE_SYNC(vm, cache, generation);
+  const size_t slot = (idx ^ ((uintptr_t)dd >> 6) * 2654435761u) & 1023u;
+  if (cache[slot].dd == dd && cache[slot].idx == idx && cache[slot].epoch == vm->class_epoch) {
+    *out_cls = cache[slot].cls;
+    *out_name = cache[slot].name;
+    *out_sig = cache[slot].sig;
+    return NULL;
+  }
+
   struct dex_method_id mid;
   if (!dex_method_id(&dd->file, idx, &mid)) return NULL;
   const char *cd = dex_type(&dd->file, mid.class_idx);
@@ -2341,8 +2386,16 @@ static struct dvm_method *resolve_method_slow(struct dvm *vm, struct dvm_dex *dd
   if (!cls) return NULL;
 
   struct dvm_method *m = dvm_find_method(vm, cls, name, *out_sig);
-  if (m && dd->method_cache && idx < dd->file.method_ids_size)
-    dd->method_cache[idx] = m;
+  if (m) {
+    if (dd->method_cache && idx < dd->file.method_ids_size) dd->method_cache[idx] = m;
+  } else {
+    cache[slot].dd = dd;
+    cache[slot].idx = idx;
+    cache[slot].epoch = vm->class_epoch;
+    cache[slot].cls = cls;
+    cache[slot].name = name;
+    cache[slot].sig = *out_sig;
+  }
   return m;
 }
 
@@ -2475,12 +2528,118 @@ static bool array_check(struct dvm *vm, struct dvm_object *a, uint32_t idx)
   return true;
 }
 
+static bool trace_call_enabled(struct dvm *vm, const struct dvm_method *m,
+                               const struct dvm_call_frame *caller)
+{
+  if (!vm->trace) return false;
+  const char *filter = dvm__env_trace_class();
+  if (!filter) return true;
+  if (m && m->cls && m->cls->name && strstr(m->cls->name, filter)) return true;
+  return caller && caller->method && caller->method->cls &&
+         caller->method->cls->name && strstr(caller->method->cls->name, filter);
+}
+
+/* Integer division as Java has it: MIN / -1 is MIN, without a trap. */
+static inline int32_t java_div(int32_t a, int32_t b) {
+  return b == -1 ? (int32_t)(0u - (uint32_t)a) : a / b;
+}
+static inline int32_t java_rem(int32_t a, int32_t b) {
+  return b == -1 ? 0 : a % b;
+}
+static inline int64_t java_div_long(int64_t a, int64_t b) {
+  return b == -1 ? (int64_t)(0ull - (uint64_t)a) : a / b;
+}
+static inline int64_t java_rem_long(int64_t a, int64_t b) {
+  return b == -1 ? 0 : a % b;
+}
+
+/* LUNARIA_DVM_TRACE=2 prints every instruction, 3 the registers as well. */
+static __attribute__((noinline, cold))
+void trace_instruction(struct dvm *vm, const struct dvm_method *m, uint32_t pc,
+                       const uint32_t *r, uint32_t nregs)
+{
+  const uint16_t *insns = m->code.insns + pc;
+  const uint32_t left = m->code.insns_size - pc;
+  fprintf(stderr, "[dvm]   %s.%s @%04x op=%02x words=%04x,%04x,%04x\n",
+          m->cls->name, m->name, pc, OPCODE(insns[0]), insns[0],
+          left > 1 ? insns[1] : 0, left > 2 ? insns[2] : 0);
+  if (vm->trace < 3) return;
+  fprintf(stderr, "[dvm]     regs");
+  for (uint32_t i = 0; i < nregs; ++i)
+    fprintf(stderr, " v%u=%08x", i, r[i]);
+  fputc('\n', stderr);
+}
+
+/* The work that is due every DVM_AEL_YIELD_STEPS instructions.  False when the
+ * method has to unwind: the process is stopping, or an exception is pending.
+ *
+ * It runs at the top of the dispatch loop, the one place in a call where
+ * nothing but frames, registers and dex mappings are live, and none of those
+ * move when another thread allocates. */
+static __attribute__((noinline)) bool refuel(struct dvm *vm, struct dvm_method *m)
+{
+  /* Offer the lock up periodically.  Nothing preempts bytecode, so without
+   * this a thread in a long loop starves every other one for as long as it
+   * runs. */
+  if ((vm->steps & (DVM_GIL_YIELD_STEPS - 1)) == 0) {
+    if (luna_guest_paused()) {
+      unsigned ael = arm_lock_unlock_all();
+      unsigned gil = dvm_gil_unlock_all(vm);
+      const struct timespec interval = {0, 10000000};
+      while (luna_guest_paused() && !dvm_is_stopping(vm)) {
+        arm_exec_pause_poll();
+        nanosleep(&interval, NULL);
+      }
+      dvm_gil_relock(vm, gil);
+      arm_lock_relock(ael);
+    }
+    dvm_gil_yield(vm);
+    if (dvm_is_stopping(vm)) return false;
+  }
+  /* And the *execution* lock with it, more often.
+   *
+   * Java reached from guest native code (dvm_jni_invoke) runs with the ARM
+   * execution lock still held, because the SVC handler that called in is
+   * holding it.  Every guest thread in the process is therefore stopped
+   * for as long as that Java call runs -- measured on Cross Worlds: a
+   * single JNI call into the security module's Java side held it for
+   * 1037 ms, and the main-Looper tick that the frame pump drives (and
+   * with it that module's own heartbeat callback) came 691 ms late.  On a
+   * device a JNI transition stops nothing.
+   *
+   * Lock order here is interpreter-outside, execution-inside, so giving
+   * the inner lock back while holding the outer one is the safe
+   * direction.  arm_lock_yield() is one relaxed load when nobody is waiting,
+   * which is why this can afford the shorter interval. */
+  arm_lock_yield();
+  if (vm->fuel <= 0) {   /* unless a thread that had the lock meanwhile did it */
+    vm->fuel = vm->trace >= 2 ? 1 : (int32_t)DVM_AEL_YIELD_STEPS;
+    vm->steps += (uint32_t)vm->fuel;
+  }
+  if (!vm->step_limit || (vm->call_steps += (uint32_t)vm->fuel) <= vm->step_limit) return true;
+  fprintf(stderr, "[dvm] step limit reached in %s.%s — aborting the call "
+                  "(%llu steps, depth=%d, limit=%llu); call stack:\n",
+          m->cls->name, m->name, (unsigned long long)vm->call_steps,
+          vm->depth, (unsigned long long)vm->step_limit);
+  for (int i = vm->ncallstack - 1, shown = 0; i >= 0 && shown < 12; --i, ++shown) {
+    const struct dvm_method *f = vm->callstack[i];
+    if (!f) continue;
+    fprintf(stderr, "[dvm]   #%d %s.%s%s\n", shown,
+            f->cls ? f->cls->name : "?", f->name, f->sig ? f->sig : "");
+  }
+  dvm__throw(vm, "java/lang/Error", "dvm step limit");
+  return false;
+}
+
+/* GCC folds the tails of the handlers back into one shared indirect jump,
+ * which is exactly what threaded dispatch is there to avoid. */
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((optimize("no-crossjumping", "no-gcse")))
+#endif
 static bool execute(struct dvm *vm, struct frame *fr, union dvm_value *out)
 {
   struct dvm_method *m = fr->m;
-  const char *trace_class = dvm__env_trace_class();
-  bool trace_this = !trace_class ||
-                    (m->cls && m->cls->name && strstr(m->cls->name, trace_class));
+  const bool trace_this = trace_call_enabled(vm, m, NULL);
   const uint16_t *insns = m->code.insns;
   uint32_t nins = m->code.insns_size;
   uint32_t nregs = fr->nregs;
@@ -2505,15 +2664,15 @@ static bool execute(struct dvm *vm, struct frame *fr, union dvm_value *out)
 
   memset(out, 0, sizeof *out);
 
-  /* Operand fetch.  A truncated method would otherwise read past the end of the
-   * instruction array; the dex is third-party input, so read zero instead. */
-#define IU(k) ((pc + (uint32_t)(k) < nins) ? insns[pc + (uint32_t)(k)] : (uint16_t)0)
+  /* Operand fetch: dex_code() saw to it that an instruction cut off by the end
+   * of the method can be read. */
+#define IU(k) insns[pc + (uint32_t)(k)]
 #define REQ(reg) do { if ((uint32_t)(reg) >= nregs) { \
       dvm__throw(vm, "java/lang/VerifyError", "%s.%s register %u of %u", \
                  m->cls->name, m->name, (unsigned)(reg), nregs); \
       goto exception; } } while (0)
 
-  uint32_t pc;
+  uint32_t pc, next = 0;   /* this instruction, and the one to run after it */
   uint16_t u0;
   uint8_t op;
   /* Threaded dispatch.  Every handler that finishes normally ends in
@@ -2522,7 +2681,8 @@ static bool execute(struct dvm *vm, struct frame *fr, union dvm_value *out)
    * shared jump at the top of the loop, so the CPU predicts each opcode's
    * successor separately.  The rare work (lock hand-over, step budget,
    * tracing, the end of the method) stays at the top of the loop, and
-   * DISPATCH() falls back to it whenever any of that is due. */
+   * DISPATCH() falls back to it when the method ends or vm->fuel, the number
+   * of instructions until that work is due, runs out. */
   static const void *const dtab[256] = {
     [0x00] = &&L_00,
     [0x01] = &&L_01,
@@ -2586,7 +2746,7 @@ static bool execute(struct dvm *vm, struct frame *fr, union dvm_value *out)
     [0x3b] = &&L_3b,
     [0x3c] = &&L_3c,
     [0x3d] = &&L_3d,
-    [0x3e ... 0x43] = &&L_switch,
+    [0x3e ... 0x43] = &&L_bad,
     [0x44] = &&L_44,
     [0x45] = &&L_45,
     [0x46] = &&L_46,
@@ -2634,13 +2794,13 @@ static bool execute(struct dvm *vm, struct frame *fr, union dvm_value *out)
     [0x70] = &&L_70,
     [0x71] = &&L_71,
     [0x72] = &&L_72,
-    [0x73] = &&L_switch,
+    [0x73] = &&L_bad,
     [0x74] = &&L_74,
     [0x75] = &&L_75,
     [0x76] = &&L_76,
     [0x77] = &&L_77,
     [0x78] = &&L_78,
-    [0x79 ... 0x7a] = &&L_switch,
+    [0x79 ... 0x7a] = &&L_bad,
     [0x7b] = &&L_7b,
     [0x7c] = &&L_7c,
     [0x7d] = &&L_7d,
@@ -2745,7 +2905,7 @@ static bool execute(struct dvm *vm, struct frame *fr, union dvm_value *out)
     [0xe0] = &&L_e0,
     [0xe1] = &&L_e1,
     [0xe2] = &&L_e2,
-    [0xe3 ... 0xf9] = &&L_switch,
+    [0xe3 ... 0xf9] = &&L_bad,
     [0xfa] = &&L_fa,
     [0xfb] = &&L_fb,
     [0xfc] = &&L_fc,
@@ -2754,14 +2914,9 @@ static bool execute(struct dvm *vm, struct frame *fr, union dvm_value *out)
     [0xff] = &&L_ff
   };
 #define DISPATCH() { \
-      pc = fr->pc; \
-      if (__builtin_expect(pc >= nins || vm->trace || \
-            ((vm->steps + 1u) & (DVM_AEL_YIELD_STEPS - 1u)) == 0, 0)) continue; \
-      if (vm->step_limit) { \
-         if (vm->call_steps >= vm->step_limit) continue; \
-         ++vm->call_steps; \
-      } \
-      ++vm->steps; \
+      pc = next; \
+      if (__builtin_expect(pc >= nins || vm->fuel <= 0, 0)) continue; \
+      --vm->fuel; \
       u0 = insns[pc]; \
       op = OPCODE(u0); \
       vm->cur_pc = pc; \
@@ -2772,252 +2927,163 @@ static bool execute(struct dvm *vm, struct frame *fr, union dvm_value *out)
    * names this method. */
   vm->cur_method = m;
   for (;;) {
-    pc = fr->pc;
+    pc = next;
     if (__builtin_expect(pc >= nins, 0)) {
       dvm__throw(vm, "java/lang/VerifyError", "%s.%s ran past the end",
                  m->cls->name, m->name);
       goto exception;
     }
-    ++vm->steps;
-    /* Offer the lock up periodically.  Nothing preempts bytecode, so without
-     * this a thread in a long loop starves every other one for as long as it
-     * runs.  The top of the dispatch loop is the one place in a call where
-     * nothing but frames, registers and dex mappings are live, and none of
-     * those move when another thread allocates. */
-    if ((vm->steps & (DVM_GIL_YIELD_STEPS - 1)) == 0) {
-      if (luna_guest_paused()) {
-        unsigned ael = arm_lock_unlock_all();
-        unsigned gil = dvm_gil_unlock_all(vm);
-        const struct timespec interval = {0, 10000000};
-        while (luna_guest_paused() && !dvm_is_stopping(vm)) {
-          arm_exec_pause_poll();
-          nanosleep(&interval, NULL);
-        }
-        dvm_gil_relock(vm, gil);
-        arm_lock_relock(ael);
-      }
-      dvm_gil_yield(vm);
-      if (dvm_is_stopping(vm)) return false;
-    }
-    /* And the *execution* lock with it, more often.
-     *
-     * Java reached from guest native code (dvm_jni_invoke) runs with the ARM
-     * execution lock still held, because the SVC handler that called in is
-     * holding it.  Every guest thread in the process is therefore stopped
-     * for as long as that Java call runs -- measured on Cross Worlds: a
-     * single JNI call into the security module's Java side held it for
-     * 1037 ms, and the main-Looper tick that the frame pump drives (and
-     * with it that module's own heartbeat callback) came 691 ms late.  On a
-     * device a JNI transition stops nothing.
-     *
-     * Lock order here is interpreter-outside, execution-inside, so giving
-     * the inner lock back while holding the outer one is the safe
-     * direction, and the top of the dispatch loop is the same safe point
-     * the GIL yield above uses.  arm_lock_yield() is one relaxed load when
-     * nobody is waiting, which is why this can afford the shorter
-     * interval. */
-    if ((vm->steps & (DVM_AEL_YIELD_STEPS - 1)) == 0) arm_lock_yield();
-    if (vm->step_limit && ++vm->call_steps > vm->step_limit) {
-      fprintf(stderr, "[dvm] step limit reached in %s.%s — aborting the call "
-                      "(%llu steps, depth=%d, limit=%llu); call stack:\n",
-              m->cls->name, m->name, (unsigned long long)vm->call_steps,
-              vm->depth, (unsigned long long)vm->step_limit);
-      for (int i = vm->ncallstack - 1, shown = 0; i >= 0 && shown < 12; --i, ++shown) {
-        const struct dvm_method *f = vm->callstack[i];
-        if (!f) continue;
-        fprintf(stderr, "[dvm]   #%d %s.%s%s\n", shown,
-                f->cls ? f->cls->name : "?", f->name, f->sig ? f->sig : "");
-      }
-      dvm__throw(vm, "java/lang/Error", "dvm step limit");
-      goto exception;
-    }
+    if (vm->fuel <= 0 && !refuel(vm, m)) goto exception;
+    --vm->fuel;
 
     u0 = insns[pc];
     op = OPCODE(u0);
     vm->cur_pc = pc;
 
-    if (vm->trace >= 2 && trace_this)
-      fprintf(stderr, "[dvm]   %s.%s @%04x op=%02x words=%04x,%04x,%04x\n",
-              m->cls->name, m->name, pc, op, u0, IU(1), IU(2));
-    if (vm->trace >= 3 && trace_this) {
-      fprintf(stderr, "[dvm]     regs");
-      for (uint32_t i = 0; i < nregs; ++i)
-        fprintf(stderr, " v%u=%08x", i, r[i]);
-      fputc('\n', stderr);
-    }
+    if (__builtin_expect(trace_this, 0) && vm->trace >= 2) trace_instruction(vm, m, pc, r, nregs);
 
-L_switch:
-    switch (op) {
-    case 0x00:
+    goto *dtab[op];
 L_00: /* nop, and the payload pseudo-ops when reached by accident */
-      fr->pc = pc + 1;
+      next = pc + 1;
       DISPATCH();
 
     /* --- moves --- */
-    case 0x01:
 L_01:
       REQ(A4(u0));
       REQ(B4(u0));
       r[A4(u0)] = r[B4(u0)];
-      fr->pc = pc + 1;
+      next = pc + 1;
       DISPATCH();
-    case 0x07:
 L_07:
       REQ(A4(u0));
       REQ(B4(u0));
       r[A4(u0)] = r[B4(u0)];
-      fr->pc = pc + 1;
+      next = pc + 1;
       DISPATCH();
-    case 0x02:
 L_02:
-    case 0x08:
 L_08:
       REQ(AA(u0));
       REQ(IU(1));
       r[AA(u0)] = r[IU(1)];
-      fr->pc = pc + 2;
-      break;
-    case 0x03:
+      next = pc + 2;
+      DISPATCH();
 L_03:
-    case 0x09:
 L_09:
       REQ(IU(1));
       REQ(IU(2));
       r[IU(1)] = r[IU(2)];
-      fr->pc = pc + 3;
-      break;
-    case 0x04:
+      next = pc + 3;
+      DISPATCH();
 L_04:
       REQ(A4(u0) + 1);
       REQ(B4(u0) + 1);
       sw(r, A4(u0), rw(r, B4(u0)));
-      fr->pc = pc + 1;
-      break;
-    case 0x05:
+      next = pc + 1;
+      DISPATCH();
 L_05:
       REQ(AA(u0) + 1);
       REQ(IU(1) + 1);
       sw(r, AA(u0), rw(r, IU(1)));
-      fr->pc = pc + 2;
-      break;
-    case 0x06:
+      next = pc + 2;
+      DISPATCH();
 L_06:
       REQ(IU(1) + 1);
       REQ(IU(2) + 1);
       sw(r, IU(1), rw(r, IU(2)));
-      fr->pc = pc + 3;
-      break;
+      next = pc + 3;
+      DISPATCH();
 
-    case 0x0a:
 L_0a: /* move-result */
-    case 0x0c:
 L_0c: /* move-result-object */
       REQ(AA(u0));
       r[AA(u0)] = (uint32_t)fr->result;
-      fr->pc = pc + 1;
+      next = pc + 1;
       DISPATCH();
-    case 0x0b:
 L_0b: /* move-result-wide */
       REQ(AA(u0) + 1);
       sw(r, AA(u0), fr->result);
-      fr->pc = pc + 1;
+      next = pc + 1;
       DISPATCH();
-    case 0x0d:
 L_0d: /* move-exception */
       REQ(AA(u0));
       /* The handler entry already cleared the pending exception; the
        * object itself is kept in exc_ref for exactly this instruction. */
       r[AA(u0)] = vm->exception ? vm->exception : vm->exc_ref;
       vm->exception = 0;
-      fr->pc = pc + 1;
+      next = pc + 1;
       DISPATCH();
 
     /* --- returns --- */
-    case 0x0e:
 L_0e:
       return true;
-    case 0x0f:
 L_0f:
-    case 0x11:
 L_11:
       REQ(AA(u0));
       out->u = r[AA(u0)];
       return true;
-    case 0x10:
 L_10:
       REQ(AA(u0) + 1);
       out->ju = rw(r, AA(u0));
       return true;
 
     /* --- constants --- */
-    case 0x12:
 L_12: { /* const/4 */
         REQ(A4(u0));
         int32_t v = (int32_t)(int8_t)(uint8_t)(B4(u0) << 4) >> 4;
         r[A4(u0)] = (uint32_t)v;
-        fr->pc = pc + 1;
+        next = pc + 1;
         DISPATCH();
       }
-    case 0x13:
 L_13: /* const/16 */
       REQ(AA(u0));
       r[AA(u0)] = (uint32_t)(int32_t)(int16_t)IU(1);
-      fr->pc = pc + 2;
+      next = pc + 2;
       DISPATCH();
-    case 0x14:
 L_14: /* const */
       REQ(AA(u0));
       r[AA(u0)] = (uint32_t)IU(1) | ((uint32_t)IU(2) << 16);
-      fr->pc = pc + 3;
+      next = pc + 3;
       DISPATCH();
-    case 0x15:
 L_15: /* const/high16 */
       REQ(AA(u0));
       r[AA(u0)] = (uint32_t)IU(1) << 16;
-      fr->pc = pc + 2;
+      next = pc + 2;
       DISPATCH();
-    case 0x16:
 L_16: /* const-wide/16 */
       REQ(AA(u0) + 1);
       sw(r, AA(u0), (uint64_t)(int64_t)(int16_t)IU(1));
-      fr->pc = pc + 2;
+      next = pc + 2;
       DISPATCH();
-    case 0x17:
 L_17: /* const-wide/32 */
       REQ(AA(u0) + 1);
       sw(r, AA(u0), (uint64_t)(int64_t)(int32_t)
          ((uint32_t)IU(1) | ((uint32_t)IU(2) << 16)));
-      fr->pc = pc + 3;
+      next = pc + 3;
       DISPATCH();
-    case 0x18:
 L_18: { /* const-wide */
         REQ(AA(u0) + 1);
         uint64_t v = 0;
         for (int i = 0; i < 4; ++i) v |= (uint64_t)IU(1 + i) << (16 * i);
         sw(r, AA(u0), v);
-        fr->pc = pc + 5;
+        next = pc + 5;
         DISPATCH();
       }
-    case 0x19:
 L_19: /* const-wide/high16 */
       REQ(AA(u0) + 1);
       sw(r, AA(u0), (uint64_t)IU(1) << 48);
-      fr->pc = pc + 2;
+      next = pc + 2;
       DISPATCH();
-    case 0x1a:
 L_1a: /* const-string */
       REQ(AA(u0));
       r[AA(u0)] = dd ? const_string(vm, dd, IU(1)) : 0;
-      fr->pc = pc + 2;
+      next = pc + 2;
       DISPATCH();
-    case 0x1b:
 L_1b: /* const-string/jumbo */
       REQ(AA(u0));
       r[AA(u0)] = dd ? const_string(vm, dd,
                                     (uint32_t)IU(1) | ((uint32_t)IU(2) << 16)) : 0;
-      fr->pc = pc + 3;
+      next = pc + 3;
       DISPATCH();
-    case 0x1c:
 L_1c: { /* const-class */
         REQ(AA(u0));
         /* A type the loader cannot produce is NoClassDefFoundError, not a
@@ -3035,25 +3101,22 @@ L_1c: { /* const-class */
           goto exception;
         }
         r[AA(u0)] = dvm_class_object(vm, t);
-        fr->pc = pc + 2;
+        next = pc + 2;
         DISPATCH();
       }
 
-    case 0x1d:
 L_1d: /* monitor-enter */
       REQ(AA(u0));
       if (!dvm__monitor_enter(vm, r[AA(u0)])) goto exception;
-      fr->pc = pc + 1;
+      next = pc + 1;
       DISPATCH();
-    case 0x1e:
 L_1e: /* monitor-exit */
       REQ(AA(u0));
       /* Dalvik selects the exception handler from the following PC. */
-      fr->pc = pc + 1;
+      next = pc + 1;
       if (!dvm__monitor_exit(vm, r[AA(u0)])) goto exception;
       DISPATCH();
 
-    case 0x1f:
 L_1f: { /* check-cast */
         REQ(AA(u0));
         struct dvm_class *t = dd ? resolve_type(vm, dd, IU(1)) : NULL;
@@ -3061,7 +3124,7 @@ L_1f: { /* check-cast */
         if (o && t && !class_assignable(vm, o->cls, t)) {
           fprintf(stderr, "[dvm] check-cast at %s.%s%s pc=%u: %s to %s\n",
                   m->cls->name, m->name, m->sig ? m->sig : "",
-                  fr->pc, o->cls ? o->cls->name : "?", t->name);
+                  next, o->cls ? o->cls->name : "?", t->name);
           if (dvm__env("LUNARIA_DVM_CASTVAL") && o->cls && !strcmp(o->cls->name, "java/lang/String")) {
             const char *sv = dvm_string_utf8(vm, r[AA(u0)]);
             fprintf(stderr, "[dvm]   value=%.200s\n", sv ? sv : "?");
@@ -3070,20 +3133,18 @@ L_1f: { /* check-cast */
                      o->cls ? o->cls->name : "?", t->name);
           goto exception;
         }
-        fr->pc = pc + 2;
+        next = pc + 2;
         DISPATCH();
       }
-    case 0x20:
 L_20: { /* instance-of */
         REQ(A4(u0));
         REQ(B4(u0));
         struct dvm_class *t = dd ? resolve_type(vm, dd, IU(1)) : NULL;
         struct dvm_object *o = obj_fast(vm, r[B4(u0)]);
         r[A4(u0)] = (o && t && class_assignable(vm, o->cls, t)) ? 1u : 0u;
-        fr->pc = pc + 2;
+        next = pc + 2;
         DISPATCH();
       }
-    case 0x21:
 L_21: { /* array-length */
         REQ(A4(u0));
         REQ(B4(u0));
@@ -3093,10 +3154,9 @@ L_21: { /* array-length */
           goto exception;
         }
         r[A4(u0)] = o->length;
-        fr->pc = pc + 1;
+        next = pc + 1;
         DISPATCH();
       }
-    case 0x22:
 L_22: { /* new-instance */
         REQ(AA(u0));
         struct dvm_class *t = dd ? resolve_type(vm, dd, IU(1)) : NULL;
@@ -3112,10 +3172,9 @@ L_22: { /* new-instance */
         } else {
           r[AA(u0)] = dvm_new_object(vm, t);
         }
-        fr->pc = pc + 2;
+        next = pc + 2;
         DISPATCH();
       }
-    case 0x23:
 L_23: { /* new-array */
         REQ(A4(u0));
         REQ(B4(u0));
@@ -3127,17 +3186,15 @@ L_23: { /* new-array */
         }
         const char *ed = (t && t->desc[0] == '[') ? t->desc + 1 : "I";
         r[A4(u0)] = dvm_new_array(vm, dvm__kind_of(ed), ed, (uint32_t)len);
-        fr->pc = pc + 2;
+        next = pc + 2;
         DISPATCH();
       }
-    case 0x24:
 L_24:
-    case 0x25:
 L_25: { /* filled-new-array[/range] */
         bool range = (op == 0x25);
         struct dvm_class *t = dd ? resolve_type(vm, dd, IU(1)) : NULL;
         uint32_t slots[256];
-        int n = gather_args(insns, nins, pc, range, r, nregs, slots);
+        int n = gather_args(insns + pc, range, r, nregs, slots);
         const char *ed = (t && t->desc[0] == '[') ? t->desc + 1 : "I";
         char kind = dvm__kind_of(ed);
         dvm_ref arr = dvm_new_array(vm, kind, ed, (uint32_t)n);
@@ -3158,10 +3215,9 @@ L_25: { /* filled-new-array[/range] */
           }
         }
         fr->result = arr;
-        fr->pc = pc + 3;
+        next = pc + 3;
         DISPATCH();
       }
-    case 0x26:
 L_26: { /* fill-array-data */
         REQ(AA(u0));
         int32_t off = (int32_t)((uint32_t)IU(1) | ((uint32_t)IU(2) << 16));
@@ -3171,7 +3227,7 @@ L_26: { /* fill-array-data */
           dvm__throw(vm, "java/lang/NullPointerException", "fill-array-data");
           goto exception;
         }
-        if (poff + 4 <= nins && insns[poff] == 0x0300) {
+        if ((uint64_t)poff + 4u <= nins && insns[poff] == 0x0300) {
           uint16_t width = insns[poff + 1];
           uint32_t count = (uint32_t)insns[poff + 2] | ((uint32_t)insns[poff + 3] << 16);
           uint32_t n = count < ao->length ? count : ao->length;
@@ -3181,10 +3237,9 @@ L_26: { /* fill-array-data */
           if (poff + 4u + units <= nins && width == (uint16_t)dvm__elem_width(ao->elem_kind))
             memcpy(ao->data, (const uint8_t *)&insns[poff + 4], (size_t)n * width);
         }
-        fr->pc = pc + 3;
+        next = pc + 3;
         DISPATCH();
       }
-    case 0x27:
 L_27: /* throw */
       REQ(AA(u0));
       if (!r[AA(u0)]) {
@@ -3243,36 +3298,31 @@ L_27: /* throw */
       goto exception;
 
     /* --- branches --- */
-    case 0x28:
 L_28: { /* goto */
         int32_t off = (int8_t)AA(u0);
         if (!off) {
           dvm__throw(vm, "java/lang/VerifyError", "goto 0");
           goto exception;
         }
-        fr->pc = (uint32_t)((int32_t)pc + off);
+        next = (uint32_t)((int32_t)pc + off);
         DISPATCH();
       }
-    case 0x29:
 L_29:
-      fr->pc = (uint32_t)((int32_t)pc + (int16_t)IU(1));
-      break;
-    case 0x2a:
+      next = (uint32_t)((int32_t)pc + (int16_t)IU(1));
+      DISPATCH();
 L_2a:
-      fr->pc = (uint32_t)((int32_t)pc + (int32_t)
+      next = (uint32_t)((int32_t)pc + (int32_t)
                           ((uint32_t)IU(1) | ((uint32_t)IU(2) << 16)));
-      break;
+      DISPATCH();
 
-    case 0x2b:
 L_2b:
-    case 0x2c:
 L_2c: { /* packed-switch / sparse-switch */
         REQ(AA(u0));
         int32_t off = (int32_t)((uint32_t)IU(1) | ((uint32_t)IU(2) << 16));
         uint32_t poff = pc + (uint32_t)off;
         int32_t val = (int32_t)r[AA(u0)];
         uint32_t target = pc + 3;
-        if (poff + 2 <= nins) {
+        if ((uint64_t)poff + 2u <= nins) {
           uint16_t ident = insns[poff];
           uint16_t size = insns[poff + 1];
           if (ident == 0x0100 && op == 0x2b &&
@@ -3299,14 +3349,12 @@ L_2c: { /* packed-switch / sparse-switch */
             }
           }
         }
-        fr->pc = target;
+        next = target;
         DISPATCH();
       }
 
     /* --- comparisons --- */
-    case 0x2d:
 L_2d:
-    case 0x2e:
 L_2e: { /* cmpl-float / cmpg-float */
         REQ(AA(u0));
         uint16_t bc = IU(1);
@@ -3319,12 +3367,10 @@ L_2e: { /* cmpl-float / cmpg-float */
         else if (isless(a, b)) v = -1;
         else v = 0;
         r[AA(u0)] = (uint32_t)v;
-        fr->pc = pc + 2;
+        next = pc + 2;
         DISPATCH();
       }
-    case 0x2f:
 L_2f:
-    case 0x30:
 L_30: { /* cmpl-double / cmpg-double */
         REQ(AA(u0));
         uint16_t bc = IU(1);
@@ -3337,10 +3383,9 @@ L_30: { /* cmpl-double / cmpg-double */
         else if (isless(a, b)) v = -1;
         else v = 0;
         r[AA(u0)] = (uint32_t)v;
-        fr->pc = pc + 2;
+        next = pc + 2;
         DISPATCH();
       }
-    case 0x31:
 L_31: { /* cmp-long */
         REQ(AA(u0));
         uint16_t bc = IU(1);
@@ -3348,200 +3393,71 @@ L_31: { /* cmp-long */
         REQ((bc >> 8) + 1);
         int64_t a = (int64_t)rw(r, bc & 0xff), b = (int64_t)rw(r, bc >> 8);
         r[AA(u0)] = (uint32_t)(a > b ? 1 : (a == b ? 0 : -1));
-        fr->pc = pc + 2;
+        next = pc + 2;
         DISPATCH();
       }
 
-    case 0x32:
-L_32:
-    case 0x33:
-L_33:
-    case 0x34:
-L_34:
-    case 0x35:
-L_35:
-    case 0x36:
-L_36:
-    case 0x37:
-L_37: {
-        REQ(A4(u0));
-        REQ(B4(u0));
-        int32_t a = (int32_t)r[A4(u0)], b = (int32_t)r[B4(u0)];
-        bool t;
-        switch (op) {
-        case 0x32:
-          t = (a == b);
-          break;
-        case 0x33:
-          t = (a != b);
-          break;
-        case 0x34:
-          t = (a < b);
-          break;
-        case 0x35:
-          t = (a >= b);
-          break;
-        case 0x36:
-          t = (a > b);
-          break;
-        default:
-          t = (a <= b);
-          break;
-        }
-        fr->pc = t ? (uint32_t)((int32_t)pc + (int16_t)IU(1)) : pc + 2;
-        DISPATCH();
-      }
-    case 0x38:
-L_38:
-    case 0x39:
-L_39:
-    case 0x3a:
-L_3a:
-    case 0x3b:
-L_3b:
-    case 0x3c:
-L_3c:
-    case 0x3d:
-L_3d: {
-        REQ(AA(u0));
-        int32_t a = (int32_t)r[AA(u0)];
-        bool t;
-        switch (op) {
-        case 0x38:
-          t = (a == 0);
-          break;
-        case 0x39:
-          t = (a != 0);
-          break;
-        case 0x3a:
-          t = (a < 0);
-          break;
-        case 0x3b:
-          t = (a >= 0);
-          break;
-        case 0x3c:
-          t = (a > 0);
-          break;
-        default:
-          t = (a <= 0);
-          break;
-        }
-        fr->pc = t ? (uint32_t)((int32_t)pc + (int16_t)IU(1)) : pc + 2;
-        DISPATCH();
-      }
+    /* if-test vA, vB and if-testz vAA */
+#define IF_OP(test, testz, cmp) \
+L_##test: \
+    REQ(A4(u0)); \
+    REQ(B4(u0)); \
+    next = pc + ((int32_t)r[A4(u0)] cmp (int32_t)r[B4(u0)] ? (uint32_t)(int16_t)IU(1) : 2u); \
+    DISPATCH(); \
+L_##testz: \
+    REQ(AA(u0)); \
+    next = pc + ((int32_t)r[AA(u0)] cmp 0 ? (uint32_t)(int16_t)IU(1) : 2u); \
+    DISPATCH();
+    IF_OP(32, 38, ==)
+    IF_OP(33, 39, !=)
+    IF_OP(34, 3a, <)
+    IF_OP(35, 3b, >=)
+    IF_OP(36, 3c, >)
+    IF_OP(37, 3d, <=)
+#undef IF_OP
 
     /* --- arrays --- */
-    case 0x44:
-L_44:
-    case 0x45:
-L_45:
-    case 0x46:
-L_46:
-    case 0x47:
-L_47:
-    case 0x48:
-L_48:
-    case 0x49:
-L_49:
-    case 0x4a:
-L_4a: {
-        REQ(AA(u0));
-        uint16_t bc = IU(1);
-        REQ(bc & 0xff);
-        REQ(bc >> 8);
-        struct dvm_object *a = obj_fast(vm, r[bc & 0xff]);
-        uint32_t idx = r[bc >> 8];
-        if (!array_check(vm, a, idx)) goto exception;
-        switch (op) {
-        case 0x44:
-          r[AA(u0)] = ((uint32_t *)a->data)[idx];
-          break;
-        case 0x45:
-          REQ(AA(u0) + 1);
-          sw(r, AA(u0), ((uint64_t *)a->data)[idx]);
-          break;
-        case 0x46:
-          r[AA(u0)] = ((uint32_t *)a->data)[idx];
-          break;
-        case 0x47:
-          r[AA(u0)] = ((uint8_t *)a->data)[idx] ? 1u : 0u;
-          break;
-        case 0x48:
-          r[AA(u0)] = (uint32_t)(int32_t)(int8_t)((uint8_t *)a->data)[idx];
-          break;
-        case 0x49:
-          r[AA(u0)] = ((uint16_t *)a->data)[idx];
-          break;
-        default:
-          r[AA(u0)] = (uint32_t)(int32_t)(int16_t)((uint16_t *)a->data)[idx];
-          break;
-        }
-        fr->pc = pc + 2;
-        DISPATCH();
-      }
-    case 0x4b:
-L_4b:
-    case 0x4c:
-L_4c:
-    case 0x4d:
-L_4d:
-    case 0x4e:
-L_4e:
-    case 0x4f:
-L_4f:
-    case 0x50:
-L_50:
-    case 0x51:
-L_51: {
-        REQ(AA(u0));
-        uint16_t bc = IU(1);
-        REQ(bc & 0xff);
-        REQ(bc >> 8);
-        struct dvm_object *a = obj_fast(vm, r[bc & 0xff]);
-        uint32_t idx = r[bc >> 8];
-        if (!array_check(vm, a, idx)) goto exception;
-        switch (op) {
-        case 0x4b:
-          ((uint32_t *)a->data)[idx] = r[AA(u0)];
-          break;
-        case 0x4c:
-          REQ(AA(u0) + 1);
-          ((uint64_t *)a->data)[idx] = rw(r, AA(u0));
-          break;
-        case 0x4d:
-          ((uint32_t *)a->data)[idx] = r[AA(u0)];
-          break;
-        case 0x4e:
-          ((uint8_t *)a->data)[idx] = r[AA(u0)] ? 1u : 0u;
-          break;
-        case 0x4f:
-          ((uint8_t *)a->data)[idx] = (uint8_t)r[AA(u0)];
-          break;
-        case 0x50:
-          ((uint16_t *)a->data)[idx] = (uint16_t)r[AA(u0)];
-          break;
-        default:
-          ((uint16_t *)a->data)[idx] = (uint16_t)r[AA(u0)];
-          break;
-        }
-        fr->pc = pc + 2;
-        DISPATCH();
-      }
+#define ARRAY_OP(op, value_reg, type, access) \
+L_##op: { \
+      REQ(value_reg); \
+      const uint16_t bc = IU(1); \
+      REQ(bc & 0xff); \
+      REQ(bc >> 8); \
+      struct dvm_object *a = obj_fast(vm, r[bc & 0xff]); \
+      const uint32_t idx = r[bc >> 8]; \
+      if (!array_check(vm, a, idx)) goto exception; \
+      type *const cell = (type *)a->data + idx; \
+      access; \
+      next = pc + 2; \
+      DISPATCH(); \
+    }
+#define ARRAY_GET(op, type) ARRAY_OP(op, AA(u0), type, r[AA(u0)] = (uint32_t)*cell)
+#define ARRAY_PUT(op, type) ARRAY_OP(op, AA(u0), type, *cell = (type)r[AA(u0)])
+    ARRAY_GET(44, uint32_t)
+    ARRAY_OP(45, AA(u0) + 1, uint64_t, sw(r, AA(u0), *cell))
+    ARRAY_GET(46, uint32_t)
+    ARRAY_OP(47, AA(u0), uint8_t, r[AA(u0)] = *cell != 0)
+    ARRAY_GET(48, int8_t)
+    ARRAY_GET(49, uint16_t)
+    ARRAY_GET(4a, int16_t)
+    ARRAY_PUT(4b, uint32_t)
+    ARRAY_OP(4c, AA(u0) + 1, uint64_t, *cell = rw(r, AA(u0)))
+    ARRAY_PUT(4d, uint32_t)
+    ARRAY_OP(4e, AA(u0), uint8_t, *cell = r[AA(u0)] != 0)
+    ARRAY_PUT(4f, uint8_t)
+    ARRAY_PUT(50, uint16_t)
+    ARRAY_PUT(51, uint16_t)
+#undef ARRAY_PUT
+#undef ARRAY_GET
+#undef ARRAY_OP
 
     /* --- instance fields --- */
-    case 0x52:
 L_52:
-    case 0x53:
 L_53:
-    case 0x54:
 L_54:
-    case 0x55:
 L_55:
-    case 0x56:
 L_56:
-    case 0x57:
 L_57:
-    case 0x58:
 L_58: {
         REQ(A4(u0));
         REQ(B4(u0));
@@ -3570,7 +3486,7 @@ L_58: {
         union dvm_value v = { 0 };
         if (f && o->slots && f->slot < (o->cls ? o->cls->islots : 0))
           v = o->slots[f->slot];
-        if (vm->trace && trace_this && op == 0x54)
+        if (trace_this && op == 0x54)
           fprintf(stderr, "[dvm] %*siget-object @%x.%s:%s -> @%x\n",
                   vm->depth * 2, "", r[B4(u0)], fn ? fn : "?",
                   ft ? ft : "?", v.l);
@@ -3579,22 +3495,15 @@ L_58: {
           sw(r, A4(u0), v.ju);
         }
         else r[A4(u0)] = v.u;
-        fr->pc = pc + 2;
+        next = pc + 2;
         DISPATCH();
       }
-    case 0x59:
 L_59:
-    case 0x5a:
 L_5a:
-    case 0x5b:
 L_5b:
-    case 0x5c:
 L_5c:
-    case 0x5d:
 L_5d:
-    case 0x5e:
 L_5e:
-    case 0x5f:
 L_5f: {
         REQ(A4(u0));
         REQ(B4(u0));
@@ -3618,28 +3527,21 @@ L_5f: {
         else v.u = r[A4(u0)];
         if (f && o->slots && f->slot < (o->cls ? o->cls->islots : 0))
           o->slots[f->slot] = v;
-        if (vm->trace && trace_this && op == 0x5b)
+        if (trace_this && op == 0x5b)
           fprintf(stderr, "[dvm] %*siput-object @%x.%s:%s <- @%x\n",
                   vm->depth * 2, "", r[B4(u0)], fn ? fn : "?",
                   ft ? ft : "?", v.l);
-        fr->pc = pc + 2;
+        next = pc + 2;
         DISPATCH();
       }
 
     /* --- static fields --- */
-    case 0x60:
 L_60:
-    case 0x61:
 L_61:
-    case 0x62:
 L_62:
-    case 0x63:
 L_63:
-    case 0x64:
 L_64:
-    case 0x65:
 L_65:
-    case 0x66:
 L_66: {
         REQ(AA(u0));
         struct dvm_class *fc = NULL;
@@ -3690,7 +3592,7 @@ L_66: {
             goto exception;
           }
         }
-        if (vm->trace && trace_this && op == 0x62)
+        if (trace_this && op == 0x62)
           fprintf(stderr, "[dvm] %*ssget-object %s.%s:%s -> @%x\n",
                   vm->depth * 2, "", fc ? fc->name : "?", fn ? fn : "?",
                   ft ? ft : "?", v.l);
@@ -3699,22 +3601,15 @@ L_66: {
           sw(r, AA(u0), v.ju);
         }
         else r[AA(u0)] = v.u;
-        fr->pc = pc + 2;
+        next = pc + 2;
         DISPATCH();
       }
-    case 0x67:
 L_67:
-    case 0x68:
 L_68:
-    case 0x69:
 L_69:
-    case 0x6a:
 L_6a:
-    case 0x6b:
 L_6b:
-    case 0x6c:
 L_6c:
-    case 0x6d:
 L_6d: {
         REQ(AA(u0));
         struct dvm_class *fc;
@@ -3732,34 +3627,24 @@ L_6d: {
           if (f->cls->sslots && f->slot < f->cls->nsslots)
             f->cls->sslots[f->slot] = v;
         }
-        if (vm->trace && trace_this && op == 0x69)
+        if (trace_this && op == 0x69)
           fprintf(stderr, "[dvm] %*ssput-object %s.%s:%s <- @%x\n",
                   vm->depth * 2, "", fc ? fc->name : "?", fn ? fn : "?",
                   ft ? ft : "?", v.l);
-        fr->pc = pc + 2;
+        next = pc + 2;
         DISPATCH();
       }
 
     /* --- invokes --- */
-    case 0x6e:
 L_6e:
-    case 0x6f:
 L_6f:
-    case 0x70:
 L_70:
-    case 0x71:
 L_71:
-    case 0x72:
 L_72:
-    case 0x74:
 L_74:
-    case 0x75:
 L_75:
-    case 0x76:
 L_76:
-    case 0x77:
 L_77:
-    case 0x78:
 L_78: {
         bool range = (op >= 0x74);
         uint8_t kind = range ? (uint8_t)(op - 0x74 + 0x6e) : op;
@@ -3770,12 +3655,12 @@ L_78: {
         struct dvm_method *target =
           dd ? resolve_method(vm, dd, midx, &cls, &name, &sigbuf) : NULL;
 
-        if (vm->trace >= 2 && trace_this)
+        if (__builtin_expect(trace_this, 0) && vm->trace >= 2)
           fprintf(stderr, "[dvm]     invoke %s.%s%s\n",
                   cls ? cls->name : "?", name ? name : "?", sigbuf);
 
         uint32_t slots[256];
-        int n = gather_args(insns, nins, pc, range, r, nregs, slots);
+        int n = gather_args(insns + pc, range, r, nregs, slots);
 
         bool is_static = (kind == 0x71);
         dvm_ref self = 0;
@@ -3808,7 +3693,7 @@ L_78: {
          * Interface super calls retain their declared interface target. */
         if (kind == 0x6f && cls && !(cls->access & DEX_ACC_INTERFACE) &&
             m->cls && m->cls->super)
-          target = dvm_find_method(vm, m->cls->super, name, sigbuf);
+          target = receiver_method(vm, m->cls->super, name, sigbuf);
 
         /* invoke-virtual / -interface re-dispatch on the receiver. */
         if (target && (kind == 0x6e || kind == 0x72))
@@ -3823,7 +3708,7 @@ L_78: {
            * itself declares nothing the VM can see. */
           struct dvm_object *ro = dvm__obj(vm, self);
           if (ro && ro->cls)
-            target = dvm_find_method(vm, ro->cls, name, sigbuf);
+            target = receiver_method(vm, ro->cls, name, sigbuf);
         }
 
         union dvm_value ret;
@@ -3851,97 +3736,84 @@ L_78: {
         if (!ok || vm->exception) goto exception;
 
         fr->result = ret.ju;
-        fr->pc = pc + 3;   /* 35c and 3rc are both three code units */
+        next = pc + 3;   /* 35c and 3rc are both three code units */
         DISPATCH();
       }
 
     /* --- unary --- */
-    case 0x7b:
 L_7b:
       REQ(A4(u0));
       REQ(B4(u0));
       r[A4(u0)] = (uint32_t)(-(int32_t)r[B4(u0)]);
-      fr->pc = pc + 1;
+      next = pc + 1;
       DISPATCH();
-    case 0x7c:
 L_7c:
       REQ(A4(u0));
       REQ(B4(u0));
       r[A4(u0)] = ~r[B4(u0)];
-      fr->pc = pc + 1;
+      next = pc + 1;
       DISPATCH();
-    case 0x7d:
 L_7d:
       REQ(A4(u0) + 1);
       REQ(B4(u0) + 1);
       sw(r, A4(u0), (uint64_t)(-(int64_t)rw(r, B4(u0))));
-      fr->pc = pc + 1;
+      next = pc + 1;
       DISPATCH();
-    case 0x7e:
 L_7e:
       REQ(A4(u0) + 1);
       REQ(B4(u0) + 1);
       sw(r, A4(u0), ~rw(r, B4(u0)));
-      fr->pc = pc + 1;
+      next = pc + 1;
       DISPATCH();
-    case 0x7f:
 L_7f:
       REQ(A4(u0));
       REQ(B4(u0));
       r[A4(u0)] = f_to_bits(-bits_to_f(r[B4(u0)]));
-      fr->pc = pc + 1;
+      next = pc + 1;
       DISPATCH();
-    case 0x80:
 L_80:
       REQ(A4(u0) + 1);
       REQ(B4(u0) + 1);
       sw(r, A4(u0), d_to_bits(-bits_to_d(rw(r, B4(u0)))));
-      fr->pc = pc + 1;
-      break;
+      next = pc + 1;
+      DISPATCH();
 
-    case 0x81:
 L_81:
       REQ(A4(u0) + 1);
       REQ(B4(u0));
       sw(r, A4(u0), (uint64_t)(int64_t)(int32_t)r[B4(u0)]);
-      fr->pc = pc + 1;
+      next = pc + 1;
       DISPATCH();
-    case 0x82:
 L_82:
       REQ(A4(u0));
       REQ(B4(u0));
       r[A4(u0)] = f_to_bits((float)(int32_t)r[B4(u0)]);
-      fr->pc = pc + 1;
+      next = pc + 1;
       DISPATCH();
-    case 0x83:
 L_83:
       REQ(A4(u0) + 1);
       REQ(B4(u0));
       sw(r, A4(u0), d_to_bits((double)(int32_t)r[B4(u0)]));
-      fr->pc = pc + 1;
+      next = pc + 1;
       DISPATCH();
-    case 0x84:
 L_84:
       REQ(A4(u0));
       REQ(B4(u0) + 1);
       r[A4(u0)] = (uint32_t)rw(r, B4(u0));
-      fr->pc = pc + 1;
+      next = pc + 1;
       DISPATCH();
-    case 0x85:
 L_85:
       REQ(A4(u0));
       REQ(B4(u0) + 1);
       r[A4(u0)] = f_to_bits((float)(int64_t)rw(r, B4(u0)));
-      fr->pc = pc + 1;
+      next = pc + 1;
       DISPATCH();
-    case 0x86:
 L_86:
       REQ(A4(u0) + 1);
       REQ(B4(u0) + 1);
       sw(r, A4(u0), d_to_bits((double)(int64_t)rw(r, B4(u0))));
-      fr->pc = pc + 1;
+      next = pc + 1;
       DISPATCH();
-    case 0x87:
 L_87: { /* float-to-int, with Java's saturating semantics */
         REQ(A4(u0));
         REQ(B4(u0));
@@ -3952,10 +3824,9 @@ L_87: { /* float-to-int, with Java's saturating semantics */
         else if (f <= -2147483648.0f) v = INT32_MIN;
         else v = (int32_t)f;
         r[A4(u0)] = (uint32_t)v;
-        fr->pc = pc + 1;
+        next = pc + 1;
         DISPATCH();
       }
-    case 0x88:
 L_88: {
         REQ(A4(u0) + 1);
         REQ(B4(u0));
@@ -3966,17 +3837,15 @@ L_88: {
         else if (f <= -9223372036854775808.0f) v = INT64_MIN;
         else v = (int64_t)f;
         sw(r, A4(u0), (uint64_t)v);
-        fr->pc = pc + 1;
+        next = pc + 1;
         DISPATCH();
       }
-    case 0x89:
 L_89:
       REQ(A4(u0) + 1);
       REQ(B4(u0));
       sw(r, A4(u0), d_to_bits((double)bits_to_f(r[B4(u0)])));
-      fr->pc = pc + 1;
+      next = pc + 1;
       DISPATCH();
-    case 0x8a:
 L_8a: {
         REQ(A4(u0));
         REQ(B4(u0) + 1);
@@ -3987,10 +3856,9 @@ L_8a: {
         else if (f <= -2147483648.0) v = INT32_MIN;
         else v = (int32_t)f;
         r[A4(u0)] = (uint32_t)v;
-        fr->pc = pc + 1;
+        next = pc + 1;
         DISPATCH();
       }
-    case 0x8b:
 L_8b: {
         REQ(A4(u0) + 1);
         REQ(B4(u0) + 1);
@@ -4001,652 +3869,171 @@ L_8b: {
         else if (f <= -9223372036854775808.0) v = INT64_MIN;
         else v = (int64_t)f;
         sw(r, A4(u0), (uint64_t)v);
-        fr->pc = pc + 1;
+        next = pc + 1;
         DISPATCH();
       }
-    case 0x8c:
 L_8c:
       REQ(A4(u0));
       REQ(B4(u0) + 1);
       r[A4(u0)] = f_to_bits((float)bits_to_d(rw(r, B4(u0))));
-      fr->pc = pc + 1;
+      next = pc + 1;
       DISPATCH();
-    case 0x8d:
 L_8d:
       REQ(A4(u0));
       REQ(B4(u0));
       r[A4(u0)] = (uint32_t)(int32_t)(int8_t)r[B4(u0)];
-      fr->pc = pc + 1;
+      next = pc + 1;
       DISPATCH();
-    case 0x8e:
 L_8e:
       REQ(A4(u0));
       REQ(B4(u0));
       r[A4(u0)] = (uint16_t)r[B4(u0)];
-      fr->pc = pc + 1;
+      next = pc + 1;
       DISPATCH();
-    case 0x8f:
 L_8f:
       REQ(A4(u0));
       REQ(B4(u0));
       r[A4(u0)] = (uint32_t)(int32_t)(int16_t)r[B4(u0)];
-      fr->pc = pc + 1;
-      break;
+      next = pc + 1;
+      DISPATCH();
 
-    /* --- binary op vAA, vBB, vCC --- */
-    case 0x90:
-L_90:
-    case 0x91:
-L_91:
-    case 0x92:
-L_92:
-    case 0x93:
-L_93:
-    case 0x94:
-L_94:
-    case 0x95:
-L_95:
-    case 0x96:
-L_96:
-    case 0x97:
-L_97:
-    case 0x98:
-L_98:
-    case 0x99:
-L_99:
-    case 0x9a:
-L_9a: {
-        REQ(AA(u0));
-        uint16_t bc = IU(1);
-        REQ(bc & 0xff);
-        REQ(bc >> 8);
-        int32_t a = (int32_t)r[bc & 0xff], b = (int32_t)r[bc >> 8];
-        int32_t v = 0;
-        switch (op) {
-        case 0x90:
-          v = (int32_t)((uint32_t)a + (uint32_t)b);
-          break;
-        case 0x91:
-          v = (int32_t)((uint32_t)a - (uint32_t)b);
-          break;
-        case 0x92:
-          v = (int32_t)((uint32_t)a * (uint32_t)b);
-          break;
-        case 0x93:
-          if (!b) {
-            dvm__throw(vm, "java/lang/ArithmeticException", "divide by zero");
-            goto exception;
-          }
-          v = (a == INT32_MIN && b == -1) ? INT32_MIN : a / b;
-          break;
-        case 0x94:
-          if (!b) {
-            dvm__throw(vm, "java/lang/ArithmeticException", "divide by zero");
-            goto exception;
-          }
-          v = (a == INT32_MIN && b == -1) ? 0 : a % b;
-          break;
-        case 0x95:
-          v = a & b;
-          break;
-        case 0x96:
-          v = a | b;
-          break;
-        case 0x97:
-          v = a ^ b;
-          break;
-        case 0x98:
-          v = (int32_t)((uint32_t)a << (b & 31));
-          break;
-        case 0x99:
-          v = a >> (b & 31);
-          break;
-        default:
-          v = (int32_t)((uint32_t)a >> (b & 31));
-          break;
-        }
-        r[AA(u0)] = (uint32_t)v;
-        fr->pc = pc + 2;
-        DISPATCH();
-      }
-    case 0x9b:
-L_9b:
-    case 0x9c:
-L_9c:
-    case 0x9d:
-L_9d:
-    case 0x9e:
-L_9e:
-    case 0x9f:
-L_9f:
-    case 0xa0:
-L_a0:
-    case 0xa1:
-L_a1:
-    case 0xa2:
-L_a2:
-    case 0xa3:
-L_a3:
-    case 0xa4:
-L_a4:
-    case 0xa5:
-L_a5: {
-        REQ(AA(u0) + 1);
-        uint16_t bc = IU(1);
-        bool shift = (op >= 0xa3);
-        REQ((bc & 0xff) + 1);
-        REQ(shift ? (uint32_t)(bc >> 8) : (uint32_t)((bc >> 8) + 1));
-        int64_t a = (int64_t)rw(r, bc & 0xff);
-        int64_t b = shift ? (int32_t)r[bc >> 8] : (int64_t)rw(r, bc >> 8);
-        int64_t v = 0;
-        switch (op) {
-        case 0x9b:
-          v = (int64_t)((uint64_t)a + (uint64_t)b);
-          break;
-        case 0x9c:
-          v = (int64_t)((uint64_t)a - (uint64_t)b);
-          break;
-        case 0x9d:
-          v = (int64_t)((uint64_t)a * (uint64_t)b);
-          break;
-        case 0x9e:
-          if (!b) {
-            dvm__throw(vm, "java/lang/ArithmeticException", "divide by zero");
-            goto exception;
-          }
-          v = (a == INT64_MIN && b == -1) ? INT64_MIN : a / b;
-          break;
-        case 0x9f:
-          if (!b) {
-            dvm__throw(vm, "java/lang/ArithmeticException", "divide by zero");
-            goto exception;
-          }
-          v = (a == INT64_MIN && b == -1) ? 0 : a % b;
-          break;
-        case 0xa0:
-          v = a & b;
-          break;
-        case 0xa1:
-          v = a | b;
-          break;
-        case 0xa2:
-          v = a ^ b;
-          break;
-        case 0xa3:
-          v = (int64_t)((uint64_t)a << (b & 63));
-          break;
-        case 0xa4:
-          v = a >> (b & 63);
-          break;
-        default:
-          v = (int64_t)((uint64_t)a >> (b & 63));
-          break;
-        }
-        sw(r, AA(u0), (uint64_t)v);
-        fr->pc = pc + 2;
-        DISPATCH();
-      }
-    case 0xa6:
-L_a6:
-    case 0xa7:
-L_a7:
-    case 0xa8:
-L_a8:
-    case 0xa9:
-L_a9:
-    case 0xaa:
-L_aa: {
-        REQ(AA(u0));
-        uint16_t bc = IU(1);
-        REQ(bc & 0xff);
-        REQ(bc >> 8);
-        float a = bits_to_f(r[bc & 0xff]), b = bits_to_f(r[bc >> 8]), v;
-        switch (op) {
-        case 0xa6:
-          v = a + b;
-          break;
-        case 0xa7:
-          v = a - b;
-          break;
-        case 0xa8:
-          v = a * b;
-          break;
-        case 0xa9:
-          v = a / b;
-          break;
-        default:
-          v = fmodf(a, b);
-          break;
-        }
-        r[AA(u0)] = f_to_bits(v);
-        fr->pc = pc + 2;
-        DISPATCH();
-      }
-    case 0xab:
-L_ab:
-    case 0xac:
-L_ac:
-    case 0xad:
-L_ad:
-    case 0xae:
-L_ae:
-    case 0xaf:
-L_af: {
-        REQ(AA(u0) + 1);
-        uint16_t bc = IU(1);
-        REQ((bc & 0xff) + 1);
-        REQ((bc >> 8) + 1);
-        double a = bits_to_d(rw(r, bc & 0xff)), b = bits_to_d(rw(r, bc >> 8)), v;
-        switch (op) {
-        case 0xab:
-          v = a + b;
-          break;
-        case 0xac:
-          v = a - b;
-          break;
-        case 0xad:
-          v = a * b;
-          break;
-        case 0xae:
-          v = a / b;
-          break;
-        default:
-          v = fmod(a, b);
-          break;
-        }
-        sw(r, AA(u0), d_to_bits(v));
-        fr->pc = pc + 2;
-        DISPATCH();
-      }
+    /* --- arithmetic ---
+     *
+     * Every operation comes as op vAA, vBB, vCC and as op/2addr vA, vB.
+     * `hi` is 1 where the operand is a register pair. */
+#define BINARY(op3, op2, hi, hi_b, type, load_a, load_b, check, store) \
+L_##op3: { \
+      const uint32_t d = AA(u0), x = IU(1) & 0xffu, y = IU(1) >> 8; \
+      REQ(d + hi); \
+      REQ(x + hi); \
+      REQ(y + hi_b); \
+      const type a = load_a, b = load_b; \
+      check; \
+      store; \
+      next = pc + 2; \
+      DISPATCH(); \
+    } \
+L_##op2: { \
+      const uint32_t d = A4(u0), x = d, y = B4(u0); \
+      REQ(d + hi); \
+      REQ(y + hi_b); \
+      const type a = load_a, b = load_b; \
+      check; \
+      store; \
+      next = pc + 1; \
+      DISPATCH(); \
+    }
+#define NONZERO(b) do { if (!(b)) { \
+      dvm__throw(vm, "java/lang/ArithmeticException", "divide by zero"); \
+      goto exception; } } while (0)
+#define INT_OP(op3, op2, check, value) \
+    BINARY(op3, op2, 0, 0, int32_t, (int32_t)r[x], (int32_t)r[y], check, r[d] = (uint32_t)(value))
+#define LONG_OP(op3, op2, check, value) \
+    BINARY(op3, op2, 1, 1, int64_t, (int64_t)rw(r, x), (int64_t)rw(r, y), check, sw(r, d, (uint64_t)(value)))
+#define LONG_SHIFT(op3, op2, value) /* the distance is an int */ \
+    BINARY(op3, op2, 1, 0, int64_t, (int64_t)rw(r, x), (int32_t)r[y], (void)0, sw(r, d, (uint64_t)(value)))
+#define FLOAT_OP(op3, op2, value) \
+    BINARY(op3, op2, 0, 0, float, bits_to_f(r[x]), bits_to_f(r[y]), (void)0, r[d] = f_to_bits(value))
+#define DOUBLE_OP(op3, op2, value) \
+    BINARY(op3, op2, 1, 1, double, bits_to_d(rw(r, x)), bits_to_d(rw(r, y)), (void)0, sw(r, d, d_to_bits(value)))
 
-    /* --- binary op/2addr --- */
-    case 0xb0:
-L_b0:
-    case 0xb1:
-L_b1:
-    case 0xb2:
-L_b2:
-    case 0xb3:
-L_b3:
-    case 0xb4:
-L_b4:
-    case 0xb5:
-L_b5:
-    case 0xb6:
-L_b6:
-    case 0xb7:
-L_b7:
-    case 0xb8:
-L_b8:
-    case 0xb9:
-L_b9:
-    case 0xba:
-L_ba: {
-        REQ(A4(u0));
-        REQ(B4(u0));
-        int32_t a = (int32_t)r[A4(u0)], b = (int32_t)r[B4(u0)];
-        int32_t v = 0;
-        switch (op) {
-        case 0xb0:
-          v = (int32_t)((uint32_t)a + (uint32_t)b);
-          break;
-        case 0xb1:
-          v = (int32_t)((uint32_t)a - (uint32_t)b);
-          break;
-        case 0xb2:
-          v = (int32_t)((uint32_t)a * (uint32_t)b);
-          break;
-        case 0xb3:
-          if (!b) {
-            dvm__throw(vm, "java/lang/ArithmeticException", "divide by zero");
-            goto exception;
-          }
-          v = (a == INT32_MIN && b == -1) ? INT32_MIN : a / b;
-          break;
-        case 0xb4:
-          if (!b) {
-            dvm__throw(vm, "java/lang/ArithmeticException", "divide by zero");
-            goto exception;
-          }
-          v = (a == INT32_MIN && b == -1) ? 0 : a % b;
-          break;
-        case 0xb5:
-          v = a & b;
-          break;
-        case 0xb6:
-          v = a | b;
-          break;
-        case 0xb7:
-          v = a ^ b;
-          break;
-        case 0xb8:
-          v = (int32_t)((uint32_t)a << (b & 31));
-          break;
-        case 0xb9:
-          v = a >> (b & 31);
-          break;
-        default:
-          v = (int32_t)((uint32_t)a >> (b & 31));
-          break;
-        }
-        r[A4(u0)] = (uint32_t)v;
-        fr->pc = pc + 1;
-        DISPATCH();
-      }
-    case 0xbb:
-L_bb:
-    case 0xbc:
-L_bc:
-    case 0xbd:
-L_bd:
-    case 0xbe:
-L_be:
-    case 0xbf:
-L_bf:
-    case 0xc0:
-L_c0:
-    case 0xc1:
-L_c1:
-    case 0xc2:
-L_c2:
-    case 0xc3:
-L_c3:
-    case 0xc4:
-L_c4:
-    case 0xc5:
-L_c5: {
-        bool shift = (op >= 0xc3);
-        REQ(A4(u0) + 1);
-        REQ(shift ? (uint32_t)B4(u0) : (uint32_t)(B4(u0) + 1));
-        int64_t a = (int64_t)rw(r, A4(u0));
-        int64_t b = shift ? (int32_t)r[B4(u0)] : (int64_t)rw(r, B4(u0));
-        int64_t v = 0;
-        switch (op) {
-        case 0xbb:
-          v = (int64_t)((uint64_t)a + (uint64_t)b);
-          break;
-        case 0xbc:
-          v = (int64_t)((uint64_t)a - (uint64_t)b);
-          break;
-        case 0xbd:
-          v = (int64_t)((uint64_t)a * (uint64_t)b);
-          break;
-        case 0xbe:
-          if (!b) {
-            dvm__throw(vm, "java/lang/ArithmeticException", "divide by zero");
-            goto exception;
-          }
-          v = (a == INT64_MIN && b == -1) ? INT64_MIN : a / b;
-          break;
-        case 0xbf:
-          if (!b) {
-            dvm__throw(vm, "java/lang/ArithmeticException", "divide by zero");
-            goto exception;
-          }
-          v = (a == INT64_MIN && b == -1) ? 0 : a % b;
-          break;
-        case 0xc0:
-          v = a & b;
-          break;
-        case 0xc1:
-          v = a | b;
-          break;
-        case 0xc2:
-          v = a ^ b;
-          break;
-        case 0xc3:
-          v = (int64_t)((uint64_t)a << (b & 63));
-          break;
-        case 0xc4:
-          v = a >> (b & 63);
-          break;
-        default:
-          v = (int64_t)((uint64_t)a >> (b & 63));
-          break;
-        }
-        sw(r, A4(u0), (uint64_t)v);
-        fr->pc = pc + 1;
-        DISPATCH();
-      }
-    case 0xc6:
-L_c6:
-    case 0xc7:
-L_c7:
-    case 0xc8:
-L_c8:
-    case 0xc9:
-L_c9:
-    case 0xca:
-L_ca: {
-        REQ(A4(u0));
-        REQ(B4(u0));
-        float a = bits_to_f(r[A4(u0)]), b = bits_to_f(r[B4(u0)]), v;
-        switch (op) {
-        case 0xc6:
-          v = a + b;
-          break;
-        case 0xc7:
-          v = a - b;
-          break;
-        case 0xc8:
-          v = a * b;
-          break;
-        case 0xc9:
-          v = a / b;
-          break;
-        default:
-          v = fmodf(a, b);
-          break;
-        }
-        r[A4(u0)] = f_to_bits(v);
-        fr->pc = pc + 1;
-        DISPATCH();
-      }
-    case 0xcb:
-L_cb:
-    case 0xcc:
-L_cc:
-    case 0xcd:
-L_cd:
-    case 0xce:
-L_ce:
-    case 0xcf:
-L_cf: {
-        REQ(A4(u0) + 1);
-        REQ(B4(u0) + 1);
-        double a = bits_to_d(rw(r, A4(u0))), b = bits_to_d(rw(r, B4(u0))), v;
-        switch (op) {
-        case 0xcb:
-          v = a + b;
-          break;
-        case 0xcc:
-          v = a - b;
-          break;
-        case 0xcd:
-          v = a * b;
-          break;
-        case 0xce:
-          v = a / b;
-          break;
-        default:
-          v = fmod(a, b);
-          break;
-        }
-        sw(r, A4(u0), d_to_bits(v));
-        fr->pc = pc + 1;
-        DISPATCH();
-      }
+    INT_OP(90, b0, (void)0, (uint32_t)a + (uint32_t)b)
+    INT_OP(91, b1, (void)0, (uint32_t)a - (uint32_t)b)
+    INT_OP(92, b2, (void)0, (uint32_t)a * (uint32_t)b)
+    INT_OP(93, b3, NONZERO(b), java_div(a, b))
+    INT_OP(94, b4, NONZERO(b), java_rem(a, b))
+    INT_OP(95, b5, (void)0, a & b)
+    INT_OP(96, b6, (void)0, a | b)
+    INT_OP(97, b7, (void)0, a ^ b)
+    INT_OP(98, b8, (void)0, (uint32_t)a << (b & 31))
+    INT_OP(99, b9, (void)0, a >> (b & 31))
+    INT_OP(9a, ba, (void)0, (uint32_t)a >> (b & 31))
+    LONG_OP(9b, bb, (void)0, (uint64_t)a + (uint64_t)b)
+    LONG_OP(9c, bc, (void)0, (uint64_t)a - (uint64_t)b)
+    LONG_OP(9d, bd, (void)0, (uint64_t)a * (uint64_t)b)
+    LONG_OP(9e, be, NONZERO(b), java_div_long(a, b))
+    LONG_OP(9f, bf, NONZERO(b), java_rem_long(a, b))
+    LONG_OP(a0, c0, (void)0, a & b)
+    LONG_OP(a1, c1, (void)0, a | b)
+    LONG_OP(a2, c2, (void)0, a ^ b)
+    LONG_SHIFT(a3, c3, (uint64_t)a << (b & 63))
+    LONG_SHIFT(a4, c4, a >> (b & 63))
+    LONG_SHIFT(a5, c5, (uint64_t)a >> (b & 63))
+    FLOAT_OP(a6, c6, a + b)
+    FLOAT_OP(a7, c7, a - b)
+    FLOAT_OP(a8, c8, a * b)
+    FLOAT_OP(a9, c9, a / b)
+    FLOAT_OP(aa, ca, fmodf(a, b))
+    DOUBLE_OP(ab, cb, a + b)
+    DOUBLE_OP(ac, cc, a - b)
+    DOUBLE_OP(ad, cd, a * b)
+    DOUBLE_OP(ae, ce, a / b)
+    DOUBLE_OP(af, cf, fmod(a, b))
+#undef DOUBLE_OP
+#undef FLOAT_OP
+#undef LONG_SHIFT
+#undef LONG_OP
+#undef INT_OP
+#undef BINARY
 
-    /* --- literal ops --- */
-    case 0xd0:
-L_d0:
-    case 0xd1:
-L_d1:
-    case 0xd2:
-L_d2:
-    case 0xd3:
-L_d3:
-    case 0xd4:
-L_d4:
-    case 0xd5:
-L_d5:
-    case 0xd6:
-L_d6:
-    case 0xd7:
-L_d7: {
-        REQ(A4(u0));
-        REQ(B4(u0));
-        int32_t a = (int32_t)r[B4(u0)];
-        int32_t b = (int16_t)IU(1);
-        int32_t v = 0;
-        switch (op) {
-        case 0xd0:
-          v = (int32_t)((uint32_t)a + (uint32_t)b);
-          break;
-        case 0xd1:
-          v = (int32_t)((uint32_t)b - (uint32_t)a);
-          break;  /* rsub */
-        case 0xd2:
-          v = (int32_t)((uint32_t)a * (uint32_t)b);
-          break;
-        case 0xd3:
-          if (!b) {
-            dvm__throw(vm, "java/lang/ArithmeticException", "divide by zero");
-            goto exception;
-          }
-          v = (a == INT32_MIN && b == -1) ? INT32_MIN : a / b;
-          break;
-        case 0xd4:
-          if (!b) {
-            dvm__throw(vm, "java/lang/ArithmeticException", "divide by zero");
-            goto exception;
-          }
-          v = (a == INT32_MIN && b == -1) ? 0 : a % b;
-          break;
-        case 0xd5:
-          v = a & b;
-          break;
-        case 0xd6:
-          v = a | b;
-          break;
-        default:
-          v = a ^ b;
-          break;
-        }
-        r[A4(u0)] = (uint32_t)v;
-        fr->pc = pc + 2;
-        DISPATCH();
-      }
-    case 0xd8:
-L_d8:
-    case 0xd9:
-L_d9:
-    case 0xda:
-L_da:
-    case 0xdb:
-L_db:
-    case 0xdc:
-L_dc:
-    case 0xdd:
-L_dd:
-    case 0xde:
-L_de:
-    case 0xdf:
-L_df:
-    case 0xe0:
-L_e0:
-    case 0xe1:
-L_e1:
-    case 0xe2:
-L_e2: {
-        REQ(AA(u0));
-        uint16_t bc = IU(1);
-        REQ(bc & 0xff);
-        int32_t a = (int32_t)r[bc & 0xff];
-        int32_t b = (int8_t)(uint8_t)(bc >> 8);
-        int32_t v = 0;
-        switch (op) {
-        case 0xd8:
-          v = (int32_t)((uint32_t)a + (uint32_t)b);
-          break;
-        case 0xd9:
-          v = (int32_t)((uint32_t)b - (uint32_t)a);
-          break;
-        case 0xda:
-          v = (int32_t)((uint32_t)a * (uint32_t)b);
-          break;
-        case 0xdb:
-          if (!b) {
-            dvm__throw(vm, "java/lang/ArithmeticException", "divide by zero");
-            goto exception;
-          }
-          v = (a == INT32_MIN && b == -1) ? INT32_MIN : a / b;
-          break;
-        case 0xdc:
-          if (!b) {
-            dvm__throw(vm, "java/lang/ArithmeticException", "divide by zero");
-            goto exception;
-          }
-          v = (a == INT32_MIN && b == -1) ? 0 : a % b;
-          break;
-        case 0xdd:
-          v = a & b;
-          break;
-        case 0xde:
-          v = a | b;
-          break;
-        case 0xdf:
-          v = a ^ b;
-          break;
-        case 0xe0:
-          v = (int32_t)((uint32_t)a << (b & 31));
-          break;
-        case 0xe1:
-          v = a >> (b & 31);
-          break;
-        default:
-          v = (int32_t)((uint32_t)a >> (b & 31));
-          break;
-        }
-        r[AA(u0)] = (uint32_t)v;
-        fr->pc = pc + 2;
-        DISPATCH();
-      }
+    /* op/lit16 vA, vB, #CCCC and op/lit8 vAA, vBB, #CC */
+#define LITERAL(op, dst, src, literal, check, value) \
+L_##op: { \
+      const uint32_t d = dst, x = src; \
+      REQ(d); \
+      REQ(x); \
+      const int32_t a = (int32_t)r[x], b = literal; \
+      check; \
+      r[d] = (uint32_t)(value); \
+      next = pc + 2; \
+      DISPATCH(); \
+    }
+#define LIT8_OP(op8, check, value) \
+    LITERAL(op8, AA(u0), IU(1) & 0xffu, (int8_t)(IU(1) >> 8), check, value)
+#define LIT_OP(op16, op8, check, value) \
+    LITERAL(op16, A4(u0), B4(u0), (int16_t)IU(1), check, value) \
+    LIT8_OP(op8, check, value)
+    LIT_OP(d0, d8, (void)0, (uint32_t)a + (uint32_t)b)
+    LIT_OP(d1, d9, (void)0, (uint32_t)b - (uint32_t)a)
+    LIT_OP(d2, da, (void)0, (uint32_t)a * (uint32_t)b)
+    LIT_OP(d3, db, NONZERO(b), java_div(a, b))
+    LIT_OP(d4, dc, NONZERO(b), java_rem(a, b))
+    LIT_OP(d5, dd, (void)0, a & b)
+    LIT_OP(d6, de, (void)0, a | b)
+    LIT_OP(d7, df, (void)0, a ^ b)
+    LIT8_OP(e0, (void)0, (uint32_t)a << (b & 31))
+    LIT8_OP(e1, (void)0, a >> (b & 31))
+    LIT8_OP(e2, (void)0, (uint32_t)a >> (b & 31))
+#undef LIT_OP
+#undef LIT8_OP
+#undef LITERAL
+#undef NONZERO
 
     /* --- invoke-polymorphic / -custom, const-method-*: these need a
      * MethodHandle runtime.  Java 8 lambdas in an APK are desugared by d8
      * into ordinary classes, so this only shows up in code that reflects on
      * method handles.  Skip the call and yield zero rather than derail the
      * whole method. */
-    case 0xfa:
 L_fa:
-    case 0xfb:
 L_fb:
-      fr->pc = pc + 4;
+      next = pc + 4;
       fr->result = 0;
       DISPATCH();
-    case 0xfc:
 L_fc:
-    case 0xfd:
 L_fd:
-      fr->pc = pc + 3;
+      next = pc + 3;
       fr->result = 0;
       DISPATCH();
-    case 0xfe:
 L_fe:
-    case 0xff:
 L_ff:
       REQ(AA(u0));
       r[AA(u0)] = 0;
-      fr->pc = pc + 2;
-      break;
+      next = pc + 2;
+      DISPATCH();
 
-    default:
+L_bad:
       dvm__throw(vm, "java/lang/VerifyError", "%s.%s: opcode %02x at %04x",
                  m->cls->name, m->name, op, pc);
-      goto exception;
-    }
-    continue;
 
 exception:
     {
@@ -4664,15 +4051,15 @@ exception:
        * otherwise put it straight back on the empty queue it just parked
        * on, and spin for the whole time slice. */
       if (vm->parked) {
-        if (find_catchall_handler(m, fr->pc, &handler) == 0) {
+        if (find_catchall_handler(m, next, &handler) == 0) {
           vm->exc_ref = vm->exception;
           vm->exception = 0;
-          fr->pc = handler;
+          next = handler;
           continue;
         }
         return false;
       }
-      if (find_handler(vm, m, fr->pc, eo ? eo->cls : NULL, &handler) == 0) {
+      if (find_handler(vm, m, next, eo ? eo->cls : NULL, &handler) == 0) {
         /* Dalvik clears the pending exception when control reaches the
          * handler; move-exception only *retrieves* it, and dx omits that
          * instruction entirely when the catch variable is unused.  Leaving
@@ -4683,7 +4070,7 @@ exception:
          * reachable for a move-exception that does follow. */
         vm->exc_ref = vm->exception;
         vm->exception = 0;
-        fr->pc = handler;
+        next = handler;
         continue;
       }
       return false;
@@ -4692,9 +4079,6 @@ exception:
 #undef REQ
 #undef THROW_AND_DISPATCH
 }
-static _Thread_local struct dvm_method *g_builtin_method
-    __attribute__((tls_model("global-dynamic")));
-
 static bool annotation_value_to_dvm(struct dvm *vm, struct dex_file *dex,
                                     const struct dex_value *value,
                                     const char *expected,
@@ -4742,8 +4126,7 @@ static bool annotation_value_to_dvm(struct dvm *vm, struct dex_file *dex,
     dvm_ref ref = cls ? dvm_new_object(vm, cls) : 0;
     struct dvm_object *obj = dvm__obj(vm, ref);
     if (!obj) return false;
-    obj->annotation_dex = dex;
-    obj->annotation_off = (uint32_t)value->bits;
+    if (!dvm__annotate(obj, dex, (uint32_t)value->bits)) return false;
     out->l = ref;
     return true;
   }
@@ -4807,11 +4190,11 @@ static bool annotation_element_builtin(struct dvm *vm, dvm_ref self,
 {
   (void)args;
   (void)nargs;
-  struct dvm_method *method = g_builtin_method;
+  struct dvm_method *method = dvm__builtin_method(vm);
   struct dvm_object *obj = dvm__obj(vm, self);
   struct dex_value value;
   if (!method || !method->name || !method->sig || !obj ||
-      !obj->annotation_dex || !obj->annotation_off) {
+      !dvm__extra(obj)->annotation_dex || !dvm__extra(obj)->annotation_off) {
     dvm__throw(vm, "java/lang/annotation/IncompleteAnnotationException",
                "annotation element has no encoded value");
     return false;
@@ -4820,9 +4203,9 @@ static bool annotation_element_builtin(struct dvm *vm, dvm_ref self,
    * the use site left out takes the default declared on the annotation
    * type, which may live in another dex of a multidex APK; decoding it
    * against the use site's dex read unrelated bytes as nested arrays. */
-  struct dex_file *value_dex = obj->annotation_dex;
-  bool found = dex_annotation_element(obj->annotation_dex,
-                                      obj->annotation_off,
+  struct dex_file *value_dex = dvm__extra(obj)->annotation_dex;
+  bool found = dex_annotation_element(value_dex,
+                                      dvm__extra(obj)->annotation_off,
                                       method->name, &value);
   if (!found && method->cls && method->cls->dex) {
     found = dex_annotation_default(method->cls->dex,
@@ -4878,9 +4261,14 @@ bool dvm__monitor_try_enter(struct dvm *vm, dvm_ref ref)
     dvm__throw(vm, "java/lang/OutOfMemoryError", "monitor thread identity");
     return false;
   }
-  if (o->monitor_owner && o->monitor_owner != me) return false;
-  o->monitor_owner = me;
-  ++o->monitor_depth;
+  struct dvm_object_extra *monitor = dvm__need_extra(o);
+  if (!monitor) {
+    dvm__throw(vm, "java/lang/OutOfMemoryError", "monitor");
+    return false;
+  }
+  if (monitor->monitor_owner && monitor->monitor_owner != me) return false;
+  monitor->monitor_owner = me;
+  ++monitor->monitor_depth;
   return true;
 }
 
@@ -4903,7 +4291,8 @@ bool dvm__monitor_enter(struct dvm *vm, dvm_ref ref)
 bool dvm__monitor_held(struct dvm *vm, dvm_ref ref)
 {
   struct dvm_object *o = dvm__obj(vm, ref);
-  return o && o->monitor_depth && o->monitor_owner == monitor_thread_token(vm);
+  return o && dvm__extra(o)->monitor_depth &&
+         dvm__extra(o)->monitor_owner == monitor_thread_token(vm);
 }
 
 bool dvm__monitor_exit(struct dvm *vm, dvm_ref ref)
@@ -4914,7 +4303,8 @@ bool dvm__monitor_exit(struct dvm *vm, dvm_ref ref)
     return false;
   }
   const uint64_t me = monitor_thread_token(vm);
-  if (o->monitor_owner != me || !o->monitor_depth) {
+  struct dvm_object_extra *monitor = o->extra;
+  if (!monitor || monitor->monitor_owner != me || !monitor->monitor_depth) {
     /* A wait that the end of the process cut short did not take the monitor
      * back, and its caller is unwinding: there is nothing to give up. */
     if (dvm_is_stopping(vm)) return false;
@@ -4922,8 +4312,8 @@ bool dvm__monitor_exit(struct dvm *vm, dvm_ref ref)
                "monitor-exit without ownership");
     return false;
   }
-  if (--o->monitor_depth) return true;
-  o->monitor_owner = 0;
+  if (--monitor->monitor_depth) return true;
+  monitor->monitor_owner = 0;
   dvm_gil_notify_one_for(monitor_channel(ref, 1));
   return true;
 }
@@ -4933,7 +4323,8 @@ bool dvm__monitor_wait(struct dvm *vm, dvm_ref ref, uint64_t timeout_ms,
 {
   struct dvm_object *o = dvm__obj(vm, ref);
   const uint64_t me = monitor_thread_token(vm);
-  if (!o || o->monitor_owner != me || !o->monitor_depth) {
+  struct dvm_object_extra *monitor = o ? o->extra : NULL;
+  if (!monitor || monitor->monitor_owner != me || !monitor->monitor_depth) {
     dvm__throw(vm, "java/lang/IllegalMonitorStateException",
                "wait without monitor ownership");
     return false;
@@ -4942,11 +4333,11 @@ bool dvm__monitor_wait(struct dvm *vm, dvm_ref ref, uint64_t timeout_ms,
     dvm__throw(vm, "java/lang/InterruptedException", "wait interrupted");
     return false;
   }
-  const uint32_t saved_depth = o->monitor_depth;
-  const uint64_t seen = o->monitor_seq;
+  const uint32_t saved_depth = monitor->monitor_depth;
+  const uint64_t seen = monitor->monitor_seq;
   const uint64_t deadline = timeout_ms ? monitor_now_ms() + timeout_ms : 0;
-  o->monitor_owner = 0;
-  o->monitor_depth = 0;
+  monitor->monitor_owner = 0;
+  monitor->monitor_depth = 0;
   dvm_gil_notify_one_for(monitor_channel(ref, 1));
 
   bool signalled = false, interrupted = false;
@@ -4967,7 +4358,7 @@ bool dvm__monitor_wait(struct dvm *vm, dvm_ref ref, uint64_t timeout_ms,
       dvm__throw(vm, "java/lang/NullPointerException", "waited object freed");
       return false;
     }
-    if (o->monitor_seq != seen) {
+    if (dvm__extra(o)->monitor_seq != seen) {
       signalled = true;
       break;
     }
@@ -4977,8 +4368,7 @@ bool dvm__monitor_wait(struct dvm *vm, dvm_ref ref, uint64_t timeout_ms,
     }
   }
   if (!dvm__monitor_enter(vm, ref)) return false;
-  o = dvm__obj(vm, ref);
-  o->monitor_depth = saved_depth;
+  dvm__obj(vm, ref)->extra->monitor_depth = saved_depth;
   if (notified) *notified = signalled;
   /* The monitor is owned again before the interrupt is reported, as
    * Object.wait() specifies. */
@@ -4992,12 +4382,13 @@ bool dvm__monitor_wait(struct dvm *vm, dvm_ref ref, uint64_t timeout_ms,
 bool dvm__monitor_notify(struct dvm *vm, dvm_ref ref, bool all)
 {
   struct dvm_object *o = dvm__obj(vm, ref);
-  if (!o || o->monitor_owner != monitor_thread_token(vm) || !o->monitor_depth) {
+  struct dvm_object_extra *monitor = o ? o->extra : NULL;
+  if (!monitor || monitor->monitor_owner != monitor_thread_token(vm) || !monitor->monitor_depth) {
     dvm__throw(vm, "java/lang/IllegalMonitorStateException",
                "notify without monitor ownership");
     return false;
   }
-  ++o->monitor_seq;
+  ++monitor->monitor_seq;
   if (all) dvm_gil_notify_for(monitor_channel(ref, 2));
   else     dvm_gil_notify_one_for(monitor_channel(ref, 2));
   return true;
@@ -5007,20 +4398,15 @@ bool dvm__monitor_state(struct dvm *vm, dvm_ref ref, bool current,
                         uint32_t *depth)
 {
   struct dvm_object *o = dvm__obj(vm, ref);
-  if (depth) *depth = o ? o->monitor_depth : 0;
-  if (!o || !o->monitor_owner) return false;
-  return !current || o->monitor_owner == monitor_thread_token(vm);
-}
-
-/* noinline: under -flto, inlining this TLS read into other TUs makes GCC (x86_64 cross)
- * ICE with "'%&' used without any local dynamic TLS references". */
-__attribute__((noinline)) struct dvm_method *dvm__builtin_method(void) {
-  return g_builtin_method;
+  const struct dvm_object_extra *monitor = o ? o->extra : NULL;
+  if (depth) *depth = monitor ? monitor->monitor_depth : 0;
+  if (!monitor || !monitor->monitor_owner) return false;
+  return !current || monitor->monitor_owner == monitor_thread_token(vm);
 }
 
 void dvm__warn_placeholder(struct dvm *vm)
 {
-  struct dvm_method *m = g_builtin_method;
+  struct dvm_method *m = dvm__builtin_method(vm);
   if (!m || m->placeholder_warned) return;
   m->placeholder_warned = true;
   /* Name the caller too.  "Paint.<init> is a no-op" is a fact about the
@@ -5034,10 +4420,6 @@ void dvm__warn_placeholder(struct dvm *vm)
           from && from->cls && from->cls->name ? from->cls->name : "?",
           from && from->name ? from->name : "?");
 }
-
-static bool invoke_body(struct dvm *vm, struct dvm_method *m, dvm_ref self,
-                        const uint32_t *slots, int nslots, union dvm_value *out);
-
 
 /* LUNARIA_DVM_TRACE: what a traced method returned, next to the "call" line
  * that printed its arguments.  A String shows its text, any other object its
@@ -5084,30 +4466,279 @@ static void trace_return(struct dvm *vm, const struct dvm_method *m, char kind,
   }
 }
 
-static bool trace_call_enabled(struct dvm *vm, const struct dvm_method *m,
-                               const struct dvm_call_frame *caller)
+static __attribute__((noinline, cold))
+void trace_call(struct dvm *vm, const struct dvm_method *m, dvm_ref self,
+                const uint32_t *slots, int nslots)
 {
-  if (!vm->trace) return false;
-  const char *filter = dvm__env_trace_class();
-  if (!filter) return true;
-  if (m && m->cls && m->cls->name && strstr(m->cls->name, filter)) return true;
-  return caller && caller->method && caller->method->cls &&
-         caller->method->cls->name && strstr(caller->method->cls->name, filter);
+  fprintf(stderr, "[dvm] %*scall %s.%s%s", vm->depth * 2, "",
+          m->cls ? m->cls->name : "?", m->name, m->sig ? m->sig : "");
+  if (self) fprintf(stderr, " on @%x", (unsigned)self);
+  fputc('\n', stderr);
+  /* What the reference arguments are: the declared type says little
+   * when the caller passes a subclass (which Throwable reached an error
+   * handler, which listener was registered). */
+  char one[256];
+  for (int i = 0, slot = 0; m->sig && slot < nslots &&
+       dvm__sig_param(m->sig, i, one, sizeof one); ++i) {
+    const bool wide = one[0] == 'J' || one[0] == 'D';
+    if ((one[0] == 'L' || one[0] == '[') && slots[slot]) {
+      struct dvm_object *o = dvm__obj(vm, (dvm_ref)slots[slot]);
+      char desc[384] = "";
+      if (o && o->cls && o->kind != DVM_OBJ_STRING)
+        dvm_describe_exception(vm, (dvm_ref)slots[slot], desc,
+                               sizeof desc);
+      fprintf(stderr, "[dvm] %*s  arg%d = %s%s%s\n", vm->depth * 2, "", i,
+              o && o->kind == DVM_OBJ_STRING ? "\""
+              : o && o->cls && o->cls->name ? o->cls->name : "?",
+              o && o->kind == DVM_OBJ_STRING
+              ? (dvm_string_utf8(vm, (dvm_ref)slots[slot]) ?: "") : "",
+              o && o->kind == DVM_OBJ_STRING ? "\"" : "");
+      if (desc[0] && (strstr(desc, "Exception") || strstr(desc, "Error")))
+        fprintf(stderr, "[dvm] %*s    (%s)\n", vm->depth * 2, "", desc);
+      if (one[0] == '[' && one[1] == 'L') {
+        /* Reflection hands its real arguments over in an Object[]. */
+        const uint32_t n = dvm_array_length(vm, (dvm_ref)slots[slot]);
+        const dvm_ref *items = dvm_array_data(vm, (dvm_ref)slots[slot]);
+        for (uint32_t k = 0; items && k < n && k < 8; ++k) {
+          struct dvm_object *e = items[k] ? dvm__obj(vm, items[k]) : NULL;
+          fprintf(stderr, "[dvm] %*s    [%u] = %s%s%s\n", vm->depth * 2, "", k,
+                  !e ? "null" : e->kind == DVM_OBJ_STRING ? "\""
+                  : e->cls && e->cls->name ? e->cls->name : "?",
+                  e && e->kind == DVM_OBJ_STRING
+                  ? (dvm_string_utf8(vm, items[k]) ?: "") : "",
+                  e && e->kind == DVM_OBJ_STRING ? "\"" : "");
+        }
+      }
+    } else if (one[0] != 'L' && one[0] != '[') {
+      union dvm_value value = {0};
+      value.ju = slots[slot];
+      if (wide && slot + 1 < nslots) value.ju |= (uint64_t)slots[slot + 1] << 32;
+      if (one[0] == 'F')
+        fprintf(stderr, "[dvm] %*s  arg%d = %.9g (float)\n", vm->depth * 2, "", i, (double)value.f);
+      else if (one[0] == 'D')
+        fprintf(stderr, "[dvm] %*s  arg%d = %.17g (double)\n", vm->depth * 2, "", i, value.d);
+      else if (one[0] == 'J')
+        fprintf(stderr, "[dvm] %*s  arg%d = %lld (wide)\n", vm->depth * 2, "", i, (long long)value.j);
+      else
+        fprintf(stderr, "[dvm] %*s  arg%d = %d\n", vm->depth * 2, "", i, value.i);
+    }
+    slot += wide ? 2 : 1;
+  }
 }
 
-static void call_histogram(const struct dvm_method *m);
+static bool g_call_histogram;   /* LUNARIA_CALL_HISTO */
+/* LUNARIA_CALL_HISTO=1: which Java methods native code (or the scheduler)
+ * calls most, top 12 every 10 seconds.  The counts are advisory: a lost
+ * increment under a race costs a diagnostic one tick. */
+static void call_histogram(const struct dvm_method *m)
+{
+  static struct {
+    const struct dvm_method *m;
+    uint64_t n;
+  } slot[512];
+  static uint64_t last_report;
+  size_t h = ((uintptr_t)m >> 4) & 511;
+  for (size_t k = 0; k < 512; ++k, h = (h + 1) & 511) {
+    if (slot[h].m == m) {
+      ++slot[h].n;
+      break;
+    }
+    if (!slot[h].m) {
+      slot[h].m = m;
+      slot[h].n = 1;
+      break;
+    }
+  }
+  const uint64_t now = dvm__now_ms();
+  if (!last_report) last_report = now;
+  if (now - last_report < 10000) return;
+  last_report = now;
+  for (int pass = 0; pass < 12; ++pass) {
+    size_t best = 512;
+    for (size_t i = 0; i < 512; ++i)
+      if (slot[i].m && (best == 512 || slot[i].n > slot[best].n)) best = i;
+    if (best == 512 || !slot[best].n) break;
+    fprintf(stderr, "[call-histo] %8llu %s.%s%s\n", (unsigned long long)slot[best].n,
+            slot[best].m->cls ? slot[best].m->cls->name : "?", slot[best].m->name,
+            slot[best].m->sig ? slot[best].m->sig : "");
+    slot[best].n = 0;
+  }
+  fprintf(stderr, "[call-histo] ----\n");
+}
+
+/* What a call has to know about the method besides its code.  It follows from
+ * the name and the signature, so it is worked out on the first call only. */
+enum {
+  CALL_CLASSIFIED = 1,
+  CALL_INITS = 2,      /* initialises the class: static, or a constructor */
+  CALL_UNCAUGHT = 4,   /* an UncaughtExceptionHandler: log what it is given */
+  CALL_NARROW = 8,     /* no long or double among the parameters */
+};
+
+static __attribute__((noinline)) unsigned classify_call(struct dvm_method *m)
+{
+  unsigned flags = CALL_CLASSIFIED;
+  if (m->cls && ((m->access & DEX_ACC_STATIC) || (m->name && !strcmp(m->name, "<init>"))))
+    flags |= CALL_INITS;
+  if (m->name && m->sig && !strcmp(m->name, "uncaughtException") &&
+      !strcmp(m->sig, "(Ljava/lang/Thread;Ljava/lang/Throwable;)V"))
+    flags |= CALL_UNCAUGHT;
+  const int count = dvm_sig_arg_count(m->sig);
+  if (count == m->arg_count && count == dvm_sig_arg_slots(m->sig) && count <= 64)
+    flags |= CALL_NARROW;
+  return m->call_flags = (uint8_t)flags;
+}
+
+static __attribute__((noinline, cold)) bool stack_overflow(struct dvm *vm)
+{
+  if (dvm__env("LUNARIA_DVM_STACK")) {
+    unsigned depth = 0;
+    for (const struct dvm_call_frame *f = vm->invoke_frame;
+         f && depth <= (unsigned)vm->depth + 1u; f = f->previous, ++depth) {
+      const struct dvm_method *method = f->method;
+      fprintf(stderr, "[dvm-stack] %u %s.%s%s\n", depth,
+              method && method->cls ? method->cls->name : "?",
+              method ? method->name : "?", method && method->sig ? method->sig : "");
+    }
+  }
+  dvm__throw(vm, "java/lang/StackOverflowError", "%d frames", vm->depth);
+  return false;
+}
+
+static bool invoke_builtin(struct dvm *vm, struct dvm_method *m, dvm_ref self,
+                           const uint32_t *slots, int nslots, union dvm_value *out)
+{
+  union dvm_value args[64];
+  int nargs = nslots;
+  if ((m->call_flags & CALL_NARROW) && nslots == m->arg_count)
+    for (int i = 0; i < nslots; ++i) args[i].ju = slots[i];
+  else
+    nargs = slots_to_values(m->sig, slots, nslots, args, 64);
+  return m->builtin(vm, self, args, nargs, out);
+}
+
+static bool invoke_bytecode(struct dvm *vm, struct dvm_method *m, dvm_ref self,
+                            const uint32_t *slots, int nslots, union dvm_value *out)
+{
+  uint16_t nregs = m->code.registers_size;
+  uint16_t nins = m->code.ins_size;
+  if (nregs < nins) nregs = nins;
+
+  uint32_t stackbuf[64];
+  uint32_t *regs = nregs <= 64 ? stackbuf : malloc(nregs * sizeof *regs);
+  if (!regs) {
+    dvm__throw(vm, "java/lang/OutOfMemoryError", "%u registers", nregs);
+    return false;
+  }
+
+  /* Parameters occupy the last ins_size registers, `this` first. */
+  int w = (int)nregs - (int)nins;
+  for (int i = 0; i < w; ++i) regs[i] = 0;
+  if (!(m->access & DEX_ACC_STATIC) && w < nregs) regs[w++] = self;
+  for (int i = 0; i < nslots && w < nregs; ++i) regs[w++] = slots[i];
+  while (w < nregs) regs[w++] = 0;
+
+  struct frame fr = { .m = m, .regs = regs, .nregs = nregs };
+  struct dvm_call_frame *roots = vm->invoke_frame;
+  roots->registers = regs;
+  roots->register_count = nregs;
+  roots->result = &fr.result;
+  bool pushed = vm->ncallstack <
+                (int)(sizeof vm->callstack / sizeof vm->callstack[0]);
+  if (pushed) vm->callstack[vm->ncallstack++] = m;
+  bool ok = execute(vm, &fr, out);
+  roots->registers = NULL;
+  roots->register_count = 0;
+  roots->result = NULL;
+  if (pushed) --vm->ncallstack;
+
+  /* Record the frames the exception passes on its way out, innermost first. */
+  if (!ok && vm->exception && m != vm->exc_trace[0] &&
+      vm->nexc_trace < (int)(sizeof vm->exc_trace / sizeof vm->exc_trace[0]))
+    vm->exc_trace[vm->nexc_trace++] = m;
+  if (regs != stackbuf) free(regs);
+  return ok;
+}
+
+/* The part of a call that runs with the callee's frame in place. */
+static bool invoke_framed(struct dvm *vm, struct dvm_method *m, dvm_ref self,
+                          const uint32_t *slots, int nslots, union dvm_value *out)
+{
+  /* Java and native calls share this host thread's stack. Leave room to
+   * construct the exception and unwind rather than limiting Java depth.
+   * Reading the stack bounds costs a thread-local lookup, and one call level
+   * uses a few kilobytes against the 64 KB kept in reserve, so every fourth
+   * level is looked at -- the margin still covers the ones in between. */
+  if ((vm->depth & 3) == 0) {
+    const size_t left = luna_os_stack_remaining();
+    if (left < 64u * 1024u || (left == SIZE_MAX && vm->depth >= DVM_MAX_FRAMES))
+      return stack_overflow(vm);
+  }
+
+  if (__builtin_expect(m->call_flags & CALL_UNCAUGHT, 0) && nslots >= 2)
+    log_forwarded_uncaught(vm, (dvm_ref)slots[1], m);
+
+  const bool is_static = (m->access & DEX_ACC_STATIC) != 0;
+  const bool is_native = (m->access & DEX_ACC_NATIVE) != 0;
+  if (!is_static && !self && !is_native) {
+    /* "self" marks the callee-side check, so a null receiver can be told
+     * apart from the call-site one below. */
+    dvm__throw(vm, "java/lang/NullPointerException", "self %s.%s%s",
+               m->cls->name, m->name, m->sig ? m->sig : "");
+    return false;
+  }
+
+  dvm_ref monitor = 0;
+  if (m->access & DEX_ACC_SYNCHRONIZED) {
+    monitor = is_static ? dvm_class_object(vm, m->cls) : self;
+    if (!dvm__monitor_enter(vm, monitor)) return false;
+  }
+
+  if (__builtin_expect(vm->trace, 0) && trace_call_enabled(vm, m, vm->invoke_frame->previous))
+    trace_call(vm, m, self, slots, nslots);
+
+  bool ok;
+  ++vm->depth;
+  if (m->builtin)
+    ok = invoke_builtin(vm, m, self, slots, nslots, out) && !vm->exception;
+  else if (m->has_code)
+    ok = invoke_bytecode(vm, m, self, slots, nslots, out);
+  else
+    ok = dvm__call_out(vm, m->cls, m->name, m->sig, is_static, is_native,
+                       self, slots, nslots, out) && !vm->exception;
+  --vm->depth;
+  if ((m->access & DEX_ACC_SYNCHRONIZED) && !dvm__monitor_exit(vm, monitor)) ok = false;
+  return ok;
+}
 
 static bool invoke(struct dvm *vm, struct dvm_method *m, dvm_ref self,
                    const uint32_t *slots, int nslots, union dvm_value *out)
 {
-  call_histogram(m);
-  /* A class is initialised by the caller's first static call or construction, before the
-   * callee has a frame: a stack trace taken inside <clinit> shows the caller beneath it,
-   * not the method whose call triggered the initialisation (code that inspects its own
-   * call chain reads exactly this). */
-  if (m && m->cls && m->cls->init_state != 2 &&
-      ((m->access & DEX_ACC_STATIC) || (m->name && !strcmp(m->name, "<init>"))) &&
-      !dvm_init_class(vm, m->cls)) return false;
+  /* The return slot is defined before the callee runs.
+   *
+   * Dalvik's result register always holds a value: a void method leaves it
+   * zero, and a method returning int leaves the upper half of the wide view
+   * zero rather than whatever was there.  Here it is a `union dvm_value ret`
+   * declared on the interpreter's own stack at every call site, and the
+   * builtin path writes only as many bytes as the return type has -- RETI
+   * writes four, RETV writes none -- so without this the caller's
+   * `fr->result` carries the bytes that happened to be in that stack slot.
+   * move-result truncates and hides it; anything that reads the wide value,
+   * or a builtin that returns nothing at all, does not.  That is how a 400
+   * from getResponseCode() reached Volley as 0xb021_0000_0190. */
+  memset(out, 0, sizeof *out);
+  if (!m) return true;
+  if (__builtin_expect(g_call_histogram, 0)) call_histogram(m);
+  const unsigned flags = m->call_flags ? m->call_flags : classify_call(m);
+  /* A class is initialised by its first static call or its first construction.
+   * A host that builds an object through JNI (AllocObject + constructor, as the
+   * process Application is) never executes new-instance, so its <clinit> --
+   * System.loadLibrary of the app's own natives, say -- has to run here.
+   *
+   * It runs before the callee has a frame: a stack trace taken inside <clinit>
+   * shows the caller beneath it, not the method whose call triggered the
+   * initialisation (code that inspects its own call chain reads exactly this). */
+  if ((flags & CALL_INITS) && m->cls->init_state != 2 && !dvm_init_class(vm, m->cls)) return false;
   struct dvm_call_frame frame = {
     .method=m, .previous=vm->invoke_frame, .self=self,
     .arguments=slots, .argument_count=nslots>0 ? (uint32_t)nslots : 0,
@@ -5118,11 +4749,11 @@ static bool invoke(struct dvm *vm, struct dvm_method *m, dvm_ref self,
   struct dvm_method *caller = vm->cur_method;
   const uint32_t caller_pc = vm->cur_pc;
   vm->invoke_frame = &frame;
-  bool ok = invoke_body(vm, m, self, slots, nslots, out);
-  if (ok && m && trace_call_enabled(vm, m, frame.previous))
+  bool ok = !dvm_is_stopping(vm) && invoke_framed(vm, m, self, slots, nslots, out);
+  if (__builtin_expect(vm->trace, 0) && ok && trace_call_enabled(vm, m, frame.previous))
     trace_return(vm, m, m->ret_kind, out);
   vm->invoke_frame = frame.previous;
-  if (ok && m && m->ret_kind=='L' && out->l && frame.previous &&
+  if (ok && m->ret_kind=='L' && out->l && frame.previous &&
       frame.previous->method && frame.previous->method->builtin) {
     struct dvm_local_root *root=malloc(sizeof *root);
     if (root) {
@@ -5142,214 +4773,6 @@ static bool invoke(struct dvm *vm, struct dvm_method *m, dvm_ref self,
    * misattributes later builtin exceptions and can outlive the method. */
   vm->cur_method = caller;
   vm->cur_pc = caller_pc;
-  return ok;
-}
-
-static bool invoke_body(struct dvm *vm, struct dvm_method *m, dvm_ref self,
-                        const uint32_t *slots, int nslots, union dvm_value *out)
-{
-  memset(out, 0, sizeof *out);
-  if (dvm_is_stopping(vm)) return false;
-  if (!m) return true;
-
-  /* The return slot is defined before the callee runs.
-   *
-   * Dalvik's result register always holds a value: a void method leaves it
-   * zero, and a method returning int leaves the upper half of the wide view
-   * zero rather than whatever was there.  Here it is a `union dvm_value ret`
-   * declared on the interpreter's own stack at every call site, and the
-   * builtin path writes only as many bytes as the return type has -- RETI
-   * writes four, RETV writes none -- so without this the caller's
-   * `fr->result` carries the bytes that happened to be in that stack slot.
-   * move-result truncates and hides it; anything that reads the wide value,
-   * or a builtin that returns nothing at all, does not.  That is how a 400
-   * from getResponseCode() reached Volley as 0xb021_0000_0190.
-   *
-   * dvm__call_out() already did this for the calls that leave the VM; doing
-   * it here covers every callee kind at the one point they share. */
-  memset(out, 0, sizeof *out);
-
-  /* Java and native calls share this host thread's stack. Leave room to
-   * construct the exception and unwind rather than limiting Java depth. */
-  /* Reading the stack bounds costs a thread-local lookup, and one call level
-   * uses a few kilobytes against the 64 KB kept in reserve, so every fourth
-   * level is looked at -- the margin still covers the ones in between. */
-  size_t stack_remaining = (vm->depth & 3) == 0 ? luna_os_stack_remaining() : SIZE_MAX - 1;
-  if (stack_remaining < 64u * 1024u ||
-      (stack_remaining == SIZE_MAX && vm->depth >= DVM_MAX_FRAMES)) {
-    if (dvm__env("LUNARIA_DVM_STACK")) {
-      unsigned depth = 0;
-      for (const struct dvm_call_frame *f = vm->invoke_frame;
-           f && depth <= (unsigned)vm->depth + 1u; f = f->previous, ++depth) {
-        const struct dvm_method *method = f->method;
-        fprintf(stderr, "[dvm-stack] %u %s.%s%s\n", depth,
-                method && method->cls ? method->cls->name : "?",
-                method ? method->name : "?", method && method->sig ? method->sig : "");
-      }
-    }
-    dvm__throw(vm, "java/lang/StackOverflowError", "%d frames", vm->depth);
-    return false;
-  }
-
-  /* Every call passes through here: test the first character before comparing names. */
-  if (nslots >= 2 && m->name && m->name[0] == 'u' && m->sig &&
-      !strcmp(m->name, "uncaughtException") &&
-      !strcmp(m->sig, "(Ljava/lang/Thread;Ljava/lang/Throwable;)V"))
-    log_forwarded_uncaught(vm, (dvm_ref)slots[1], m);
-
-  bool is_static = (m->access & DEX_ACC_STATIC) != 0;
-  if (!is_static && !self && !(m->access & DEX_ACC_NATIVE)) {
-    /* "self" marks the callee-side check, so a null receiver can be told
-     * apart from the call-site one below. */
-    dvm__throw(vm, "java/lang/NullPointerException", "self %s.%s%s",
-               m->cls->name, m->name, m->sig ? m->sig : "");
-    return false;
-  }
-
-  /* A class is initialised by its first static call or its first
-   * construction.  A host that builds an object through JNI (AllocObject +
-   * constructor, as the process Application is) never executes new-instance,
-   * so its <clinit> -- System.loadLibrary of the app's own natives, say --
-   * has to run here, before the constructor. */
-  if (m->cls && (is_static || (m->name && m->name[0] == '<' && !strcmp(m->name, "<init>"))) &&
-      !dvm_init_class(vm, m->cls)) return false;
-
-  const bool synchronized = (m->access & DEX_ACC_SYNCHRONIZED) != 0;
-  dvm_ref monitor = 0;
-  if (synchronized) {
-    monitor = is_static ? dvm_class_object(vm, m->cls) : self;
-    if (!dvm__monitor_enter(vm, monitor)) return false;
-  }
-
-  bool trace_this = trace_call_enabled(vm, m,
-                                       vm->invoke_frame ? vm->invoke_frame->previous : NULL);
-  if (vm->trace && trace_this) {
-    fprintf(stderr, "[dvm] %*scall %s.%s%s", vm->depth * 2, "",
-            m->cls ? m->cls->name : "?", m->name, m->sig ? m->sig : "");
-    if (self) fprintf(stderr, " on @%x", (unsigned)self);
-    fputc('\n', stderr);
-    /* What the reference arguments are: the declared type says little
-     * when the caller passes a subclass (which Throwable reached an error
-     * handler, which listener was registered). */
-    char one[256];
-    for (int i = 0, slot = 0; m->sig && slot < nslots &&
-         dvm__sig_param(m->sig, i, one, sizeof one); ++i) {
-      const bool wide = one[0] == 'J' || one[0] == 'D';
-      if ((one[0] == 'L' || one[0] == '[') && slots[slot]) {
-        struct dvm_object *o = dvm__obj(vm, (dvm_ref)slots[slot]);
-        char desc[384] = "";
-        if (o && o->cls && o->kind != DVM_OBJ_STRING)
-          dvm_describe_exception(vm, (dvm_ref)slots[slot], desc,
-                                 sizeof desc);
-        fprintf(stderr, "[dvm] %*s  arg%d = %s%s%s\n", vm->depth * 2, "", i,
-                o && o->kind == DVM_OBJ_STRING ? "\""
-                : o && o->cls && o->cls->name ? o->cls->name : "?",
-                o && o->kind == DVM_OBJ_STRING
-                ? (dvm_string_utf8(vm, (dvm_ref)slots[slot]) ?: "") : "",
-                o && o->kind == DVM_OBJ_STRING ? "\"" : "");
-        if (desc[0] && (strstr(desc, "Exception") || strstr(desc, "Error")))
-          fprintf(stderr, "[dvm] %*s    (%s)\n", vm->depth * 2, "", desc);
-        if (one[0] == '[' && one[1] == 'L') {
-          /* Reflection hands its real arguments over in an Object[]. */
-          const uint32_t n = dvm_array_length(vm, (dvm_ref)slots[slot]);
-          const dvm_ref *items = dvm_array_data(vm, (dvm_ref)slots[slot]);
-          for (uint32_t k = 0; items && k < n && k < 8; ++k) {
-            struct dvm_object *e = items[k] ? dvm__obj(vm, items[k]) : NULL;
-            fprintf(stderr, "[dvm] %*s    [%u] = %s%s%s\n", vm->depth * 2, "", k,
-                    !e ? "null" : e->kind == DVM_OBJ_STRING ? "\""
-                    : e->cls && e->cls->name ? e->cls->name : "?",
-                    e && e->kind == DVM_OBJ_STRING
-                    ? (dvm_string_utf8(vm, items[k]) ?: "") : "",
-                    e && e->kind == DVM_OBJ_STRING ? "\"" : "");
-          }
-        }
-      } else if (one[0] != 'L' && one[0] != '[') {
-        union dvm_value value = {0};
-        value.ju = slots[slot];
-        if (wide && slot + 1 < nslots) value.ju |= (uint64_t)slots[slot + 1] << 32;
-        if (one[0] == 'F')
-          fprintf(stderr, "[dvm] %*s  arg%d = %.9g (float)\n", vm->depth * 2, "", i, (double)value.f);
-        else if (one[0] == 'D')
-          fprintf(stderr, "[dvm] %*s  arg%d = %.17g (double)\n", vm->depth * 2, "", i, value.d);
-        else if (one[0] == 'J')
-          fprintf(stderr, "[dvm] %*s  arg%d = %lld (wide)\n", vm->depth * 2, "", i, (long long)value.j);
-        else
-          fprintf(stderr, "[dvm] %*s  arg%d = %d\n", vm->depth * 2, "", i, value.i);
-      }
-      slot += wide ? 2 : 1;
-    }
-  }
-
-  if (m->builtin) {
-    union dvm_value args[64];
-    int nargs;
-    if (m->sig && m->sig[0] == '(' && m->sig[1] == ')')
-      nargs = 0;          /* nothing to unpack */
-    else
-      nargs = slots_to_values(m->sig, slots, nslots, args, 64);
-    ++vm->depth;
-    struct dvm_method *previous_builtin = g_builtin_method;
-    g_builtin_method = m;
-    bool ok = m->builtin(vm, self, args, nargs, out);
-    g_builtin_method = previous_builtin;
-    --vm->depth;
-    if (synchronized && !dvm__monitor_exit(vm, monitor)) ok = false;
-    return ok && !vm->exception;
-  }
-
-  if (!m->has_code) {
-    bool native = (m->access & DEX_ACC_NATIVE) != 0;
-    ++vm->depth;
-    bool ok = dvm__call_out(vm, m->cls, m->name, m->sig, is_static, native,
-                            self, slots, nslots, out);
-    --vm->depth;
-    if (synchronized && !dvm__monitor_exit(vm, monitor)) ok = false;
-    return ok && !vm->exception;
-  }
-
-  uint16_t nregs = m->code.registers_size;
-  uint16_t nins = m->code.ins_size;
-  if (nregs < nins) nregs = nins;
-
-  uint32_t stackbuf[64];
-  uint32_t *regs = nregs <= 64 ? stackbuf : calloc(nregs ? nregs : 1, sizeof *regs);
-  if (!regs) {
-    dvm__throw(vm, "java/lang/OutOfMemoryError", "%u registers", nregs);
-    if (synchronized) (void)dvm__monitor_exit(vm, monitor);
-    return false;
-  }
-  memset(regs, 0, (size_t)nregs * sizeof *regs);
-
-  /* Parameters occupy the last ins_size registers, `this` first. */
-  int base = (int)nregs - (int)nins;
-  int w = base;
-  if (!is_static && w < nregs) regs[w++] = self;
-  for (int i = 0; i < nslots && w < nregs; ++i)
-    regs[w++] = slots[i];
-
-  struct frame fr = { .m = m, .regs = regs, .nregs = nregs, .pc = 0 };
-  struct dvm_call_frame *roots=vm->invoke_frame;
-  roots->registers=regs;
-  roots->register_count=nregs;
-  roots->result=&fr.result;
-  ++vm->depth;
-  bool pushed = vm->ncallstack <
-                (int)(sizeof vm->callstack / sizeof vm->callstack[0]);
-  if (pushed) vm->callstack[vm->ncallstack++] = m;
-  bool ok = execute(vm, &fr, out);
-  roots->registers=NULL;
-  roots->register_count=0;
-  roots->result=NULL;
-  if (pushed) --vm->ncallstack;
-  --vm->depth;
-
-  /* Record the frames the exception passes on its way out, innermost first. */
-  if (!ok && vm->exception && m != vm->exc_trace[0] &&
-      vm->nexc_trace < (int)(sizeof vm->exc_trace / sizeof vm->exc_trace[0]))
-    vm->exc_trace[vm->nexc_trace++] = m;
-
-  if (regs != stackbuf) free(regs);
-  if (synchronized && !dvm__monitor_exit(vm, monitor)) ok = false;
   return ok;
 }
 
@@ -5535,7 +4958,7 @@ static int drain_pending(struct dvm *vm, bool nested, bool stop_at_display)
       }
       if (dvm_method_runnable(run) || proxy_run) {
         union dvm_value ret;
-        uint64_t before = vm->steps;
+        uint64_t before = dvm_instructions(vm);
         const bool profile = looper_trace && !is_thread[i];
         struct timespec looper_t0 = {0};
         if (profile) clock_gettime(CLOCK_MONOTONIC, &looper_t0);
@@ -5604,7 +5027,7 @@ static int drain_pending(struct dvm *vm, bool nested, bool stop_at_display)
             ++top[slot].runs;
             top[slot].ns += (uint64_t)(t1.tv_sec - looper_t0.tv_sec) * 1000000000ull +
                             (uint64_t)(t1.tv_nsec - looper_t0.tv_nsec);
-            top[slot].steps += vm->steps - before;
+            top[slot].steps += dvm_instructions(vm) - before;
           }
           if (t1.tv_sec - looper_last.tv_sec >= 5) {
             for (int k = 0; k < 24; ++k)
@@ -5649,14 +5072,14 @@ static int drain_pending(struct dvm *vm, bool nested, bool stop_at_display)
         } else if (dvm__sched_trace_for(c ? c->name : NULL)) {
           fprintf(stderr, "[sched] ran %s.run() depth=%d steps=%llu\n",
                   c && c->name ? c->name : "?", vm->drain_depth,
-                  (unsigned long long)(vm->steps - before));
+                  (unsigned long long)(dvm_instructions(vm) - before));
         }
         const bool failed = how[0] != '\0';
         const bool report = failed || vm->trace;
         if (report)
           fprintf(stderr, "[dvm] thread %s.run() ran %llu steps%s%s\n",
                   c && c->name ? c->name : "?",
-                  (unsigned long long)(vm->steps - before),
+                  (unsigned long long)(dvm_instructions(vm) - before),
                   how[0] ? " — " : "", how[0] ? how : "");
         /* A Runnable that died of an exception is the interesting case, and
          * the class of the Runnable says nothing about where it died — the
@@ -6757,48 +6180,6 @@ void dvm_gil_yield(struct dvm *vm)
   dvm_gil_relock(vm, d);
 }
 
-/* LUNARIA_CALL_HISTO=1: which Java methods native code (or the scheduler)
- * calls most, top 12 every 10 seconds.  The counts are advisory: a lost
- * increment under a race costs a diagnostic one tick. */
-static void call_histogram(const struct dvm_method *m)
-{
-  static int enabled = -1;
-  static struct {
-    const struct dvm_method *m;
-    uint64_t n;
-  } slot[512];
-  static uint64_t last_report;
-  if (enabled < 0) enabled = getenv("LUNARIA_CALL_HISTO") != NULL;
-  if (!enabled) return;
-  size_t h = ((uintptr_t)m >> 4) & 511;
-  for (size_t k = 0; k < 512; ++k, h = (h + 1) & 511) {
-    if (slot[h].m == m) {
-      ++slot[h].n;
-      break;
-    }
-    if (!slot[h].m) {
-      slot[h].m = m;
-      slot[h].n = 1;
-      break;
-    }
-  }
-  const uint64_t now = dvm__now_ms();
-  if (!last_report) last_report = now;
-  if (now - last_report < 10000) return;
-  last_report = now;
-  for (int pass = 0; pass < 12; ++pass) {
-    size_t best = 512;
-    for (size_t i = 0; i < 512; ++i)
-      if (slot[i].m && (best == 512 || slot[i].n > slot[best].n)) best = i;
-    if (best == 512 || !slot[best].n) break;
-    fprintf(stderr, "[call-histo] %8llu %s.%s%s\n", (unsigned long long)slot[best].n,
-            slot[best].m->cls ? slot[best].m->cls->name : "?", slot[best].m->name,
-            slot[best].m->sig ? slot[best].m->sig : "");
-    slot[best].n = 0;
-  }
-  fprintf(stderr, "[call-histo] ----\n");
-}
-
 bool dvm_call(struct dvm *vm, struct dvm_method *m, dvm_ref self,
               const union dvm_value *args, int nargs, union dvm_value *out)
 {
@@ -6931,7 +6312,7 @@ static void prof_report(void)
   {
     static unsigned long long steps_last, throws_last;
     const struct dvm *vm = g_gil_vm;
-    const unsigned long long steps = vm ? vm->steps : 0ull;
+    const unsigned long long steps = dvm_instructions(vm);
     fprintf(stderr, "[dvmprof] %llu samples: %.0f%% in the VM, %.0f%% idle, "
                     "%.1fM bytecodes/s, %llu exceptions\n",
             total, 100.0 * (double)g_prof_busy / (double)total,
@@ -7014,7 +6395,7 @@ struct dvm *dvm_create(const struct dvm_hooks *hooks)
 {
   struct dvm *vm = calloc(1, sizeof *vm);
   if (!vm) return NULL;
-  vm->field_cache_generation = atomic_fetch_add_explicit(&field_cache_generation, 1, memory_order_relaxed);
+  vm->field_cache_generation = next_cache_generation();
   vm->process_start_elapsed_ms = (int64_t)(luna_os_boottime_ns() / 1000000ULL);
   vm->process_start_uptime_ms = (int64_t)(luna_os_uptime_ns() / 1000000ULL);
   vm->main_host_thread=luna_os_thread_token();
@@ -7037,11 +6418,12 @@ struct dvm *dvm_create(const struct dvm_hooks *hooks)
   /* The least to allocate between two collections. LUNARIA_DVM_GC=<MB> collects
    * more often, to bring out a reference the collector misses; 0 never does. */
   const char *step = getenv("LUNARIA_DVM_GC");
-  vm->heap_step = (step && *step ? strtoull(step, NULL, 10) : 48) << 20;
+  vm->heap_step = (step && *step ? strtoull(step, NULL, 10) : 16) << 20;
   vm->heap_limit = vm->heap_step ? vm->heap_step : UINT64_MAX;
 
   const char *t = dvm__env("LUNARIA_DVM_TRACE");
   if (t) vm->trace = atoi(t);
+  g_call_histogram = getenv("LUNARIA_CALL_HISTO") != NULL;
 
   dvm_runtime_install(vm);
   g_gil_vm = vm;
@@ -7194,6 +6576,7 @@ static struct dvm_dex *dex_publish(struct dvm *vm, struct luna_view view, const 
     vm->dexes_cap = cap;
   }
   vm->dexes[vm->ndexes++] = dd;
+  ++vm->class_epoch;
   atomic_fetch_add_explicit(&g_dex_epoch, 1, memory_order_relaxed);
   fprintf(stderr, "[dvm] loaded %s (%zu bytes): %u classes, %u methods\n",
           name, view.size, file->class_defs_size, file->method_ids_size);
@@ -7326,7 +6709,7 @@ int dvm_add_apk_dir(struct dvm *vm, const char *dir)
 }
 
 uint64_t dvm_instructions(const struct dvm *vm) {
-  return vm ? vm->steps : 0;
+  return vm ? vm->steps - (uint64_t)(int64_t)vm->fuel : 0;
 }
 void dvm_set_step_limit(struct dvm *vm, uint64_t limit) {
   if (vm) vm->step_limit = limit;

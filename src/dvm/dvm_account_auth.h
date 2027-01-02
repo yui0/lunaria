@@ -1055,7 +1055,7 @@ static bool accman_getAuthToken(struct dvm *vm, dvm_ref self, const union dvm_va
   /* (Account, String, Bundle, Activity|boolean, callback, handler) */
   const char *name, *type;
   if (!acct_of(vm, args[0].l, &name, &type)) return false;
-  bool with_activity = !strcmp(dvm__builtin_method()->sig,
+  bool with_activity = !strcmp(dvm__builtin_method(vm)->sig,
                                "(Landroid/accounts/Account;Ljava/lang/String;Landroid/os/Bundle;Landroid/app/Activity;Landroid/accounts/AccountManagerCallback;Landroid/os/Handler;)Landroid/accounts/AccountManagerFuture;");
   dvm_ref activity = with_activity ? args[3].l : 0;
   dvm_ref cached = aa_cached_token_result(vm, args[0].l, args[1].l);
@@ -1101,7 +1101,7 @@ static bool accman_removeAccount(struct dvm *vm, dvm_ref self, const union dvm_v
   (void)nargs;
   const char *name, *type;
   if (!acct_of(vm, args[0].l, &name, &type)) return false;
-  const bool with_activity = !strcmp(dvm__builtin_method()->sig,
+  const bool with_activity = !strcmp(dvm__builtin_method(vm)->sig,
                                      "(Landroid/accounts/Account;Landroid/app/Activity;Landroid/accounts/AccountManagerCallback;Landroid/os/Handler;)Landroid/accounts/AccountManagerFuture;");
   dvm_ref activity = with_activity ? args[1].l : 0;
   dvm_ref callback = with_activity ? args[2].l : args[1].l;

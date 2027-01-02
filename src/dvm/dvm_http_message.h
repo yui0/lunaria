@@ -83,7 +83,7 @@ static bool http_params_typed_get(struct dvm *vm,dvm_ref self,const union dvm_va
     *out=ARG(1);
     return true;
   }
-  const char *name=builtin_name(),*type=strstr(name,"Long") ? "java/lang/Long" : strstr(name,"Double") ? "java/lang/Double" : strstr(name,"Int") ? "java/lang/Integer" : "java/lang/Boolean";
+  const char *name=builtin_name(vm),*type=strstr(name,"Long") ? "java/lang/Long" : strstr(name,"Double") ? "java/lang/Double" : strstr(name,"Int") ? "java/lang/Integer" : "java/lang/Boolean";
   if(!object_is_a(vm,found.l,type)) {
     dvm__throw(vm,"java/lang/ClassCastException","HTTP parameter is not %s",type);
     return false;
@@ -95,7 +95,7 @@ static bool http_params_typed_get(struct dvm *vm,dvm_ref self,const union dvm_va
 static bool http_params_typed_set(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
   (void)nargs;
-  const char *name=builtin_name(),*type=strstr(name,"Long") ? "Ljava/lang/Long;" : strstr(name,"Double") ? "Ljava/lang/Double;" : strstr(name,"Int") ? "Ljava/lang/Integer;" : "Ljava/lang/Boolean;";
+  const char *name=builtin_name(vm),*type=strstr(name,"Long") ? "Ljava/lang/Long;" : strstr(name,"Double") ? "Ljava/lang/Double;" : strstr(name,"Int") ? "Ljava/lang/Integer;" : "Ljava/lang/Boolean;";
   union dvm_value pair[2]= {ARG(0),{0}},ignored= {0};
   if(strstr(name,"Boolean")) {
     struct dvm_class *boolean=dvm_find_class(vm,"java/lang/Boolean");
@@ -195,7 +195,7 @@ static bool http_defaulted_get(struct dvm *vm,dvm_ref self,const union dvm_value
 static bool http_defaulted_mutate(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
   dvm_ref local=http_params_field(vm,self,"local","Lorg/apache/http/params/HttpParams;");
-  return am_vcall(vm,local,builtin_name(),builtin_sig(),args,nargs,out);
+  return am_vcall(vm,local,builtin_name(vm),builtin_sig(vm),args,nargs,out);
 }
 static bool http_defaulted_defaults(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
@@ -223,7 +223,7 @@ static bool http_connection_parameter(struct dvm *vm,dvm_ref self,const union dv
     dvm__throw(vm,"java/lang/IllegalArgumentException","HTTP parameters may not be null");
     return false;
   }
-  const char *name=builtin_name();
+  const char *name=builtin_name(vm);
   bool setter=!strncmp(name,"set",3);
   const char *field_name=setter || !strncmp(name,"get",3) ? name+3 : NULL;
   const struct {
@@ -405,9 +405,9 @@ static bool http_entity_header_set(struct dvm *vm,dvm_ref self,const union dvm_v
 {
   (void)nargs;
   (void)out;
-  const char *method=builtin_name();
+  const char *method=builtin_name(vm);
   bool type=dvm_streq(method,"setContentType");
-  if(strstr(builtin_sig(),"Ljava/lang/String;")) {
+  if(strstr(builtin_sig(vm),"Ljava/lang/String;")) {
     union dvm_value header= {.l=ARG(0).l ? http_header_new(vm,type ? "Content-Type" : "Content-Encoding",ARG(0).l) : 0},ignored= {0};
     if(ARG(0).l && !header.l)return false;
     return am_vcall(vm,self,method,"(Lorg/apache/http/Header;)V",&header,1,&ignored);
@@ -742,7 +742,7 @@ static bool http_version_get(struct dvm *vm,dvm_ref self,const union dvm_value *
 {
   (void)args;
   (void)nargs;
-  const char *name=builtin_name();
+  const char *name=builtin_name(vm);
   return (dvm_get_field)(vm,self,dvm_streq(name,"getProtocol") ? "protocol" : dvm_streq(name,"getMajor") ? "major" : "minor",dvm_streq(name,"getProtocol") ? "Ljava/lang/String;" : "I",out);
 }
 static bool http_version_text(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
@@ -793,7 +793,7 @@ static bool http_line_get(struct dvm *vm,dvm_ref self,const union dvm_value *arg
 {
   (void)args;
   (void)nargs;
-  const char *name=builtin_name();
+  const char *name=builtin_name(vm);
   if(dvm_streq(name,"getProtocolVersion"))return (dvm_get_field)(vm,self,"version","Lorg/apache/http/ProtocolVersion;",out);
   if(dvm_streq(name,"getStatusCode"))return (dvm_get_field)(vm,self,"statusCode","I",out);
   return (dvm_get_field)(vm,self,dvm_streq(name,"getMethod") ? "method" : dvm_streq(name,"getUri") ? "uri" : "reasonPhrase","Ljava/lang/String;",out);
@@ -892,7 +892,7 @@ static bool http_message_get_headers(struct dvm *vm,dvm_ref self,const union dvm
     if(match && !list_add(vm,selected,&r,1,&ignored))return false;
   }
   struct rt_list *values=list_of(vm,selected);
-  const char *name=builtin_name();
+  const char *name=builtin_name(vm);
   if(dvm_streq(name,"containsHeader"))RETI(values && values->size!=0);
   if(dvm_streq(name,"getFirstHeader") || dvm_streq(name,"getLastHeader"))RETL(values && values->size ? values->items[dvm_streq(name,"getFirstHeader") ? 0 : values->size-1] : 0);
   dvm_ref array=dvm_new_array(vm,'L',"Lorg/apache/http/Header;",values ? values->size : 0);
@@ -905,7 +905,7 @@ static bool http_message_mutate_headers(struct dvm *vm,dvm_ref self,const union 
   (void)out;
   dvm_ref list=http_message_headers(vm,self);
   if(!list)return false;
-  const char *name=builtin_name();
+  const char *name=builtin_name(vm);
   union dvm_value ignored= {0};
   if(dvm_streq(name,"setHeaders")) {
     if(!list_clear(vm,list,NULL,0,&ignored))return false;
@@ -970,7 +970,7 @@ static bool http_request_init(struct dvm *vm,dvm_ref self,const union dvm_value 
   (void)out;
   if(nargs) {
     union dvm_value uri=ARG(0);
-    if(strstr(builtin_sig(),"Ljava/lang/String;")) {
+    if(strstr(builtin_sig(vm),"Ljava/lang/String;")) {
       if(!juri_create(vm,0,args,1,&uri))return false;
     }
     (dvm_set_field)(vm,self,"uri","Ljava/net/URI;",uri);

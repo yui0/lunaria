@@ -197,7 +197,7 @@ static bool x_trust_anchor_init(struct dvm *vm, dvm_ref self, const union dvm_va
                                 int nargs, union dvm_value *out)
 {
   (void)nargs;
-  const char *sig = dvm__builtin_method()->sig;
+  const char *sig = dvm__builtin_method(vm)->sig;
   if (!strncmp(sig, "(Ljava/security/cert/X509Certificate;", 37)) {
     if (!args[0].l) {
       dvm__throw(vm, "java/lang/NullPointerException", "the trustedCert parameter must be non-null");
@@ -222,7 +222,7 @@ static bool x_trust_anchor_get(struct dvm *vm, dvm_ref self, const union dvm_val
 {
   (void)args;
   (void)nargs;
-  const char *name = dvm__builtin_method()->name;
+  const char *name = dvm__builtin_method(vm)->name;
   union dvm_value v = { 0 };
   if (!strcmp(name, "getTrustedCert")) (void)(dvm_get_field)(vm, self, "cert", "Ljava/security/cert/X509Certificate;", &v);
   else if (!strcmp(name, "getCAName")) (void)(dvm_get_field)(vm, self, "name", "Ljava/lang/String;", &v);
@@ -305,7 +305,7 @@ static bool x_heap_allocated(struct dvm *vm, dvm_ref self, const union dvm_value
   (void)self;
   (void)args;
   (void)nargs;
-  const char *name = dvm__builtin_method()->name;
+  const char *name = dvm__builtin_method(vm)->name;
 #ifdef __GLIBC__ /* mallinfo2 is glibc-only; other hosts report zeros. */
   const struct mallinfo2 mi = mallinfo2();
   RETJ(!strcmp(name, "getNativeHeapFreeSize") ? (int64_t)mi.fordblks :
@@ -364,7 +364,7 @@ static bool x_xml_attribute_int(struct dvm *vm, dvm_ref self, const union dvm_va
 {
   (void)nargs;
   union dvm_value text = { 0 };
-  const bool by_name = dvm__builtin_method()->sig[1] == 'L';
+  const bool by_name = dvm__builtin_method(vm)->sig[1] == 'L';
   const int32_t fallback = by_name ? args[2].i : args[1].i;
   if (by_name) {
     if (!am_vcall(vm, self, "getAttributeValue", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;", args, 2, &text)) return false;
@@ -518,7 +518,7 @@ static bool host_session_context_method(struct dvm *vm, dvm_ref self, const unio
                                         union dvm_value *out)
 {
   (void)nargs;
-  const char *name = dvm__builtin_method()->name;
+  const char *name = dvm__builtin_method(vm)->name;
   if (!strcmp(name, "getSessionCacheSize")) RETI(rt_get_int(vm, self, "cacheSize"));
   if (!strcmp(name, "getSessionTimeout")) RETI(rt_get_int(vm, self, "timeout"));
   if (!strcmp(name, "setSessionCacheSize") || !strcmp(name, "setSessionTimeout")) {
@@ -552,7 +552,7 @@ static bool x_ssl_context_delegate(struct dvm *vm, dvm_ref self, const union dvm
                                    int nargs, union dvm_value *out)
 {
   dvm_ref spi = ssl_spi_of(vm, self);
-  const struct dvm_method *m = dvm__builtin_method();
+  const struct dvm_method *m = dvm__builtin_method(vm);
   /* Sockets are the host's TLS (the platform's own socket layer); what the
    * built-in context cannot make -- an SSLEngine, session contexts, the
    * parameter sets -- is the provider's. */
@@ -728,7 +728,7 @@ static bool x_barrier_get(struct dvm *vm, dvm_ref self, const union dvm_value *a
 {
   (void)args;
   (void)nargs;
-  const char *name = dvm__builtin_method()->name;
+  const char *name = dvm__builtin_method(vm)->name;
   if (!strcmp(name, "getParties")) RETI(x_barrier_int(vm, self, "parties"));
   if (!strcmp(name, "getNumberWaiting")) RETI(x_barrier_int(vm, self, "waiting"));
   RETI(rt_get_int(vm, self, "broken") != 0);                    /* isBroken */

@@ -95,7 +95,7 @@ static bool x_group_dispatch_state(struct dvm *vm, dvm_ref self, const union dvm
     union dvm_value skip = { 0 }, ignored = { 0 };
     (void)(dvm_get_field)(vm, kids[i], "saveFromParentDisabled", "Z", &skip);
     if (skip.i) continue;
-    if (!am_vcall(vm, kids[i], builtin_name(), "(Landroid/util/SparseArray;)V", args, 1, &ignored)) return false;
+    if (!am_vcall(vm, kids[i], builtin_name(vm), "(Landroid/util/SparseArray;)V", args, 1, &ignored)) return false;
   }
   RETV();
 }
@@ -126,7 +126,7 @@ static bool x_saved_init(struct dvm *vm, dvm_ref self, const union dvm_value *ar
 {
   (void)out;
   dvm_ref super = x_empty_saved_state(vm);
-  if (!strstr(builtin_sig(), "Parcel;") && !strstr(builtin_sig(), "Parcel;Ljava")) {
+  if (!strstr(builtin_sig(vm), "Parcel;") && !strstr(builtin_sig(vm), "Parcel;Ljava")) {
     if (!ARG(0).l) {
       dvm__throw(vm, "java/lang/IllegalArgumentException", "superState must not be null");
       return false;
@@ -229,7 +229,7 @@ static bool x_view_scroll_compute(struct dvm *vm, dvm_ref self, const union dvm_
 {
   (void)args;
   (void)nargs;
-  const char *name = builtin_name();
+  const char *name = builtin_name(vm);
   const bool vertical = strstr(name, "Vertical") != NULL;
   if (strstr(name, "Offset")) RETI(ui_int(vm, self, vertical ? "scrollY" : "scrollX"));
   RETI(x_view_size(vm, self, vertical));       /* range and extent: the view's own size */
@@ -622,7 +622,7 @@ static bool x_gesture_init(struct dvm *vm, dvm_ref self, const union dvm_value *
                            int nargs, union dvm_value *out)
 {
   (void)out;
-  const char *sig = builtin_sig();
+  const char *sig = builtin_sig(vm);
   dvm_ref listener = 0, handler = 0, context = 0;
   if (!strncmp(sig, "(Landroid/content/Context;", 26)) {
     context = ARG(0).l;
@@ -697,7 +697,7 @@ static bool x_gesture_setters(struct dvm *vm, dvm_ref self, const union dvm_valu
   (void)nargs;
   struct x_gesture *g = x_gesture_of(vm, self);
   if (!g) RETV();
-  const char *name = builtin_name();
+  const char *name = builtin_name(vm);
   if (dvm_streq(name,"setOnDoubleTapListener")) {
     x_gesture_pin(vm, &g->double_tap, ARG(0).l);
     RETV();
@@ -955,7 +955,7 @@ static bool x_flag_bool(struct dvm *vm, dvm_ref self, const union dvm_value *arg
                         int nargs, union dvm_value *out)
 {
   (void)nargs;
-  const char *name = builtin_name();
+  const char *name = builtin_name(vm);
   const char *field = strstr(name, "TransitionGroup") ? "transitionGroup" :
                       strstr(name, "TouchscreenBlocksFocus") ? "touchscreenBlocksFocus" : "keyboardCluster";
   if (!strncmp(name, "set", 3)) {
@@ -1017,7 +1017,7 @@ static bool x_view_backgroundTint(struct dvm *vm, dvm_ref self, const union dvm_
                                   int nargs, union dvm_value *out)
 {
   (void)nargs;
-  const char *name = builtin_name();
+  const char *name = builtin_name(vm);
   const bool mode = strstr(name, "Mode") != NULL;
   const char *field = mode ? "bgTintMode" : "bgTintList";
   const char *type = mode ? "Landroid/graphics/PorterDuff$Mode;" : "Landroid/content/res/ColorStateList;";
@@ -1032,7 +1032,7 @@ static bool x_image_tint_alpha(struct dvm *vm, dvm_ref self, const union dvm_val
                                int nargs, union dvm_value *out)
 {
   (void)nargs;
-  const char *name = builtin_name();
+  const char *name = builtin_name(vm);
   dvm_ref drawable = ui_obj(vm, self, "drawable", "Landroid/graphics/drawable/Drawable;");
   union dvm_value list = { 0 }, mode = { 0 }, ignored = { 0 };
   if (dvm_streq(name,"setImageAlpha")) {
@@ -1252,7 +1252,7 @@ static const struct rt_method rt_x_view_more[] = {
 static bool x_image_max_size(struct dvm *vm, dvm_ref self, const union dvm_value *args,
                              int nargs, union dvm_value *out)
 {
-  const char *name = builtin_name();
+  const char *name = builtin_name(vm);
   const char *field = strstr(name, "Width") ? "maxWidth" : "maxHeight";
   (void)nargs;
   if (name[0] == 's') {
@@ -1316,7 +1316,7 @@ static bool x_vto_listener(struct dvm *vm, dvm_ref self, const union dvm_value *
 {
   (void)nargs;
   (void)out;
-  const char *name = builtin_name();
+  const char *name = builtin_name(vm);
   const bool remove = !strncmp(name, "remove", 6);
   if (!ARG(0).l) {
     if (remove) RETV();
@@ -1371,7 +1371,7 @@ static bool x_window_frameMetrics(struct dvm *vm, dvm_ref self, const union dvm_
 {
   (void)nargs;
   (void)out;
-  const bool remove = !strncmp(builtin_name(), "remove", 6);
+  const bool remove = !strncmp(builtin_name(vm), "remove", 6);
   dvm_ref list = x_if_list(vm, self, "frameMetricsListeners", !remove);
   union dvm_value ignored = { 0 };
   if (remove) {
@@ -1392,7 +1392,7 @@ static bool x_a11y_listener(struct dvm *vm, dvm_ref self, const union dvm_value 
                             int nargs, union dvm_value *out)
 {
   (void)nargs;
-  const char *name = builtin_name();
+  const char *name = builtin_name(vm);
   const bool remove = !strncmp(name, "remove", 6);
   const char *field = strstr(name, "TouchExploration") ? "touchListeners" : "stateListeners";
   dvm_ref list = x_if_list(vm, self, field, !remove);
@@ -1449,7 +1449,7 @@ static bool x_cursor_builder(struct dvm *vm, dvm_ref self, const union dvm_value
                              int nargs, union dvm_value *out)
 {
   (void)nargs;
-  const char *name = builtin_name();
+  const char *name = builtin_name(vm);
   if (dvm_streq(name,"<init>")) {
     rt_set_int(vm, self, "selectionStart", -1);
     rt_set_int(vm, self, "selectionEnd", -1);
@@ -1496,7 +1496,7 @@ static bool x_cursor_get(struct dvm *vm, dvm_ref self, const union dvm_value *ar
 {
   (void)args;
   (void)nargs;
-  const char *name = builtin_name();
+  const char *name = builtin_name(vm);
   if (dvm_streq(name,"getSelectionStart")) RETI(rt_get_int(vm, self, "selectionStart"));
   if (dvm_streq(name,"getSelectionEnd")) RETI(rt_get_int(vm, self, "selectionEnd"));
   if (dvm_streq(name,"getComposingTextStart")) RETI(rt_get_int(vm, self, "composingStart"));
@@ -1600,7 +1600,7 @@ static bool x_typed_value_complex(struct dvm *vm, dvm_ref self, const union dvm_
     return false;
   }
   const float f = x_complex_to_dimension(vm, ARG(0).i, ARG(1).l);
-  const char *name = builtin_name();
+  const char *name = builtin_name(vm);
   if (dvm_streq(name,"complexToDimension")) RETF(f);
   if (dvm_streq(name,"complexToDimensionPixelOffset")) RETI((int32_t)f);
   const int32_t rounded = (int32_t)(f >= 0 ? f + .5f : f - .5f);
@@ -1765,7 +1765,7 @@ static bool x_va_get(struct dvm *vm, dvm_ref self, const union dvm_value *args,
 {
   (void)args;
   (void)nargs;
-  const char *name = builtin_name();
+  const char *name = builtin_name(vm);
   if (dvm_streq(name,"getRepeatCount")) RETI(rt_get_int(vm, self, "repeatCount"));
   if (dvm_streq(name,"getRepeatMode")) RETI(rt_get_int(vm, self, "repeatMode") ? rt_get_int(vm, self, "repeatMode") : 1);
   if (dvm_streq(name,"getInterpolator")) return (dvm_get_field)(vm, self, "interpolator", "Landroid/animation/TimeInterpolator;", out);

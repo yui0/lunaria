@@ -272,7 +272,7 @@ static bool x_sysprop_get_number(struct dvm *vm, dvm_ref self, const union dvm_v
   (void)nargs;
   const char *key = args[0].l ? dvm_string_utf8(vm, args[0].l) : NULL;
   const char *v = key ? android_system_property(key) : NULL;
-  const bool is_long = dvm__builtin_method()->sig[strlen(dvm__builtin_method()->sig) - 1] == 'J';
+  const bool is_long = dvm__builtin_method(vm)->sig[strlen(dvm__builtin_method(vm)->sig) - 1] == 'J';
   char *end = NULL;
   if (v && *v) {
     const long long n = strtoll(v, &end, 0);
@@ -543,7 +543,7 @@ static bool work_get(struct dvm *vm, dvm_ref self, const union dvm_value *args,
     dvm__throw(vm, "java/lang/ArrayIndexOutOfBoundsException", "%d", index);
     return false;
   }
-  const char *method = builtin_name();
+  const char *method = builtin_name(vm);
   if (dvm_streq(method,"get") || dvm_streq(method,"getUid")) {
     const int32_t *uids = dvm_array_data(vm, work_field(vm, self, "mUids", "[I").l);
     RETI(uids[index]);
@@ -996,7 +996,7 @@ static bool ssl_engine_wrap(struct dvm *vm, dvm_ref self, const union dvm_value 
 {
   (void)nargs;
   dvm_ref sources = ARG(0).l;
-  const char *sig = builtin_sig();
+  const char *sig = builtin_sig(vm);
   if (!strncmp(sig, "(Ljava/nio/ByteBuffer;", 22)) sources = ssl_engine_one(vm, ARG(0).l);
   if (!sources) return false;
   dvm_pin(vm, sources);
@@ -1016,7 +1016,7 @@ static bool ssl_engine_unwrap(struct dvm *vm, dvm_ref self, const union dvm_valu
 {
   (void)nargs;
   dvm_ref sinks = ARG(1).l;
-  const char *sig = builtin_sig();
+  const char *sig = builtin_sig(vm);
   if (!strncmp(sig, "(Ljava/nio/ByteBuffer;Ljava/nio/ByteBuffer;)", 46)) sinks = ssl_engine_one(vm, ARG(1).l);
   if (!sinks) return false;
   dvm_pin(vm, sinks);
@@ -1496,7 +1496,7 @@ static bool x_hse_mode(struct dvm *vm, dvm_ref self, const union dvm_value *args
   (void)nargs;
   struct host_engine *h = host_engine_of(vm, self);
   if (!h) return false;
-  const char *name = builtin_name();
+  const char *name = builtin_name(vm);
   if (dvm_streq(name,"setUseClientMode")) {
     if (h->tls) {
       dvm__throw(vm, "java/lang/IllegalArgumentException", "Cannot change mode after handshake has started");

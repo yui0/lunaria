@@ -75,7 +75,7 @@ struct dvm_field {
 
 #define DVM_FIELD_MISSING 0xffffu /* slot of a cached negative lookup */
 
-/* Grouped by size so there is no interior padding (176 -> 152 bytes); a
+/* Grouped by size so there is no interior padding (120 bytes); a
  * class's whole method table is allocated up front, so this is paid for every
  * method of every loaded class. */
 struct dvm_method {
@@ -87,24 +87,22 @@ struct dvm_method {
   struct dex_file *dex;
   dvm_builtin_fn builtin;
   struct dvm_dex *dd_cache; /* the dex that owns `dex`, found once */
-  /* virtual_target()'s two-entry inline cache: receiver class -> override. */
-  struct dvm_class *vt_cls[2];
-  struct dvm_method *vt_m[2];
   struct dex_code code;
   /* 4-byte */
   uint32_t access;
   uint32_t dex_method_index, dex_code_offset;
   uint32_t name_hash;   /* dvm_fnv1a(name) | 1, filled on first use; 0 = not yet */
   /* 16 bits are enough (a dex method has at most 65535 registers) and keep the
-   * struct at 152 bytes with name_hash. */
+   * struct free of padding. */
   uint16_t arg_slots; /* parameter registers, excluding `this` */
   uint16_t arg_count; /* declared parameters */
   /* 1-byte */
   bool has_code;
   bool placeholder_warned; /* a no-op scaffold has reported itself once */
   char ret_kind;
+  uint8_t call_flags;  /* classify_call() in dvm.c; 0 until the first call */
 };
-_Static_assert(sizeof(struct dvm_method) <= 152 || sizeof(void *) != 8,
+_Static_assert(sizeof(struct dvm_method) <= 120 || sizeof(void *) != 8,
                "struct dvm_method grew: keep fields grouped by size");
 
 /* Whether run() has something to execute: bytecode, a host builtin, or a JNI
@@ -197,51 +195,56 @@ enum dvm_obj_kind {
  * carries no interior padding: 168 bytes became 144 per object, and every
  * object in a 4096-slot heap block pays it.  Keep new fields in their size
  * group; the assertion below catches a layout that reintroduces padding. */
-struct dvm_object {
-  /* 8-byte */
-  struct dvm_class *cls;
-  uint64_t builtin_frame; /* native temporaries live until their builtin returns */
-  char *utf8;             /* strings */
-  uint16_t *string_units; /* lazy immutable String index; NULL for ASCII */
-  void *data;             /* arrays */
-  /* Builtin payloads may own nested allocations. The callback releases
-   * those allocations and the payload itself; plain arrays use free(). */
-  void (*data_destroy)(void *);
-  /* Optional owner passed to data_destroy when data is an interior pointer
-   * (for example an unaligned window into a file mapping). */
-  void *data_owner;
-  /* java.lang.Class */
-  struct dvm_class *klass;
-  /* A materialised DEX annotation.  Its object class is the annotation
-   * interface, while annotation_dex and annotation_off identify the encoded
-   * element values.  Keeping the immutable mapping reference on the object
-   * avoids a global side table and needs no lock beyond the VM GIL. */
-  struct dex_file *annotation_dex;
-  /* instance fields */
-  union dvm_value *slots;
+/* What only a few objects ever need; allocated on first use. */
+struct dvm_object_extra {
   /* Java object monitor.  VM state is inspected while GIL is held; waits
    * release GIL through dvm_gil_wait_for(), so no host mutex is needed per
    * object.  The owner is a small process-local thread token, not pthread_t,
    * keeping this representation plain C and comparable. */
   uint64_t monitor_owner;
   uint64_t monitor_seq;
+  uint32_t monitor_depth;
+  /* A materialised DEX annotation.  Its object class is the annotation
+   * interface, while annotation_dex and annotation_off identify the encoded
+   * element values.  Keeping the immutable mapping reference on the object
+   * avoids a global side table and needs no lock beyond the VM GIL. */
+  uint32_t annotation_off;
+  struct dex_file *annotation_dex;
+  /* Optional owner passed to data_destroy when data is an interior pointer
+   * (for example an unaligned window into a file mapping). */
+  void *data_owner;
+  uint16_t *string_units; /* lazy immutable String index; NULL for ASCII */
+};
+
+struct dvm_object {
+  /* 8-byte */
+  struct dvm_class *cls;
+  char *utf8;             /* strings */
+  void *data;             /* arrays */
+  /* Builtin payloads may own nested allocations. The callback releases
+   * those allocations and the payload itself; plain arrays use free(). */
+  void (*data_destroy)(void *);
+  /* java.lang.Class */
+  struct dvm_class *klass;
+  /* instance fields */
+  union dvm_value *slots;
+  struct dvm_object_extra *extra; /* read through dvm__extra() */
 
   /* 4-byte */
-  enum dvm_obj_kind kind;
   union {
     uint32_t pins;       /* live slots */
     dvm_ref next_free;   /* dead slots only */
   };
+  uint32_t builtin_frame; /* native temporaries live until their builtin returns */
   uint32_t host_handle;   /* jobject, for DVM_OBJ_EXTERNAL and lazily bound */
   uint32_t utf8_len;
   uint32_t builder_capacity; /* bytes including NUL; mutable builders only */
   uint32_t string_length;
   int32_t string_hash;
   uint32_t length;           /* arrays */
-  uint32_t annotation_off;
-  uint32_t monitor_depth;
 
   /* 1-byte */
+  uint8_t kind;            /* enum dvm_obj_kind */
   bool managed_retained;   /* managed edges protect temporary storage, not GC roots */
   bool host_binding_owned; /* one bridge global/pin, not a managed root */
   bool string_index_ready;
@@ -253,8 +256,34 @@ struct dvm_object {
 /* A collection condemns what it cannot reach and the next one frees it. Until
  * then dvm__obj() brings back an object that somebody still names. */
 enum dvm_live { DVM_FREE, DVM_LIVE, DVM_CONDEMNED };
-_Static_assert(sizeof(struct dvm_object) <= 144 || sizeof(void *) != 8,
+_Static_assert(sizeof(struct dvm_object) <= 96 || sizeof(void *) != 8,
                "struct dvm_object grew: keep fields grouped by size");
+
+/* A call in 32 bits, never zero.  Two live calls with one tag only keep a
+ * temporary a little longer. */
+static inline uint32_t dvm__frame_tag(uint64_t serial) { return (uint32_t)serial | 1u << 31; }
+
+/* Reading: an object without the extra part has all of it zero. */
+static inline const struct dvm_object_extra *dvm__extra(const struct dvm_object *o)
+{
+  static const struct dvm_object_extra none;
+  return o->extra ? o->extra : &none;
+}
+/* Writing: NULL only when out of memory. */
+static inline struct dvm_object_extra *dvm__need_extra(struct dvm_object *o)
+{
+  if (!o->extra) o->extra = calloc(1, sizeof *o->extra);
+  return o->extra;
+}
+
+static inline bool dvm__annotate(struct dvm_object *o, struct dex_file *dex, uint32_t off)
+{
+  struct dvm_object_extra *extra = dvm__need_extra(o);
+  if (!extra) return false;
+  extra->annotation_dex = dex;
+  extra->annotation_off = off;
+  return true;
+}
 
 /* Objects per heap block.  Big enough that growth is rare, small enough that
  * a VM which allocates a handful of objects does not reserve a megabyte. */
@@ -315,6 +344,7 @@ struct dvm {
   dvm_ref legacy_http_class_loader;
   bool http_redirects_disabled; /* VM default under the GIL, initially follow. */
   uint64_t field_cache_generation;
+  uint64_t class_epoch; /* moves whenever a class or a dex arrives: remembered misses end */
   /* Android's default-network InetAddress cache, MRU last, under the GIL.
    * Both references are pinned; the result is InetAddress[] or an error String. */
   struct {
@@ -473,7 +503,10 @@ struct dvm {
   int64_t process_start_elapsed_ms;
   int64_t process_start_uptime_ms;
   int32_t date_parse_century_start;
-  uint64_t steps;       /* since dvm_create, for diagnostics */
+  /* Instructions until the interpreter looks at its locks and limits again, and
+   * how many will have run by then since dvm_create: see refuel() in dvm.c. */
+  int32_t fuel;
+  uint64_t steps;
   uint64_t call_steps;  /* since the outermost dvm_call, for the step limit */
   uint64_t step_limit;
 
@@ -552,7 +585,12 @@ void dvm__warn_placeholder(struct dvm *vm);
 /* The builtin whose body is running, for the handful of handlers bound to
  * several overloads at once (Field.get/getInt/..., Field.set/setInt/...)
  * whose behaviour differs by which one the caller named. */
-struct dvm_method *dvm__builtin_method(void);
+static inline struct dvm_method *dvm__builtin_method(const struct dvm *vm)
+{
+  const struct dvm_call_frame *f = vm ? vm->invoke_frame : NULL;
+  while (f && !(f->method && f->method->builtin)) f = f->previous;
+  return f ? f->method : NULL;
+}
 
 /* Field resolution starts at the class named by the accessing code, rather
  * than at the receiver's runtime class. The caller supplies an owner from the

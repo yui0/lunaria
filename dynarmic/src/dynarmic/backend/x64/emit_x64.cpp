@@ -199,19 +199,6 @@ void EmitX64::EmitGetNZFromOp(EmitContext& ctx, IR::Inst* inst) {
     ctx.reg_alloc.DefineValue(inst, nz);
 }
 
-bool EmitContext::IsFoldedAddress(const IR::Inst* inst) const {
-    return std::find(folded_addresses.begin(), folded_addresses.end(), inst) != folded_addresses.end();
-}
-
-bool EmitContext::IsFoldedShift(const IR::Inst* inst) const {
-    return std::find(folded_shifts.begin(), folded_shifts.end(), inst) != folded_shifts.end();
-}
-
-s32 EmitContext::FoldedDisplacement(const IR::Value& address) const {
-    if (address.IsImmediate() || !IsFoldedAddress(address.GetInst())) return 0;
-    return static_cast<s32>(address.GetInst()->GetArg(1).GetU64());
-}
-
 bool EmitContext::IsNZCVForExit(const IR::Inst* nzcv) const {
     if (!nzcv || nzcv->UseCount() != 1) return false;
     const auto next = std::next(IR::Block::iterator(const_cast<IR::Inst*>(nzcv)));
@@ -398,8 +385,8 @@ bool EmitX64::BeforeInst(EmitContext& ctx, const IR::Inst& inst) {
     if (!MayRunUnderStandardFPCR(inst)) {
         LeaveStandardFPCR(ctx);
     }
-    const bool scaled_add = inst.GetOpcode() == IR::Opcode::Add64 && !inst.GetArg(1).IsImmediate() && ctx.IsFoldedShift(inst.GetArg(1).GetInst());
-    const bool keep_flags = GuestFlagsLive() && (OnlyMovesData(inst.GetOpcode()) || scaled_add || ctx.IsFoldedShift(&inst));
+    const bool scaled_add = inst.GetOpcode() == IR::Opcode::Add64 && !inst.GetArg(1).IsImmediate() && IsFoldedShift(inst.GetArg(1).GetInst());
+    const bool keep_flags = GuestFlagsLive() && (OnlyMovesData(inst.GetOpcode()) || scaled_add || IsFoldedShift(&inst));
     ctx.reg_alloc.PreserveHostFlags(keep_flags);
     return keep_flags;
 }

@@ -1173,7 +1173,7 @@ static bool bm_flag(struct dvm *vm, dvm_ref self,
   (void)args;
   (void)nargs;
   struct rt_bitmap *bm = bitmap_of(vm, self);
-  const char *n = builtin_name();
+  const char *n = builtin_name(vm);
   if (dvm_streq(n,"isRecycled")) RETI(!bm || bm->recycled);
   if (dvm_streq(n,"isMutable")) RETI(bm && bm->is_mutable);
   if (dvm_streq(n,"hasAlpha")) RETI(bm && bm->has_alpha);
@@ -1465,7 +1465,7 @@ static bool matrix_op(struct dvm *vm, dvm_ref self,
 {
   float *m = matrix_values(vm, self);
   if (!m) return false;
-  const char *n = builtin_name();
+  const char *n = builtin_name(vm);
   if (dvm_streq(n,"setConcat") || dvm_streq(n,"preConcat") ||
       dvm_streq(n,"postConcat")) {
     float *a = ARG(0).l ? matrix_values(vm, ARG(0).l) : NULL;
@@ -1535,7 +1535,7 @@ static bool matrix_copy(struct dvm *vm, dvm_ref self,
 {
   (void)nargs;
   (void)out;
-  const char *n = builtin_name();
+  const char *n = builtin_name(vm);
   float *m = matrix_values(vm, self);
   if (dvm_streq(n,"set")) {
     if (!ARG(0).l) return matrix_reset(vm, self, args, 0, out);
@@ -1903,7 +1903,7 @@ static bool canvas_save_api(struct dvm *vm, dvm_ref self,
   (void)nargs;
   struct canvas_state *s = canvas_state(vm, self);
   if (!s) return false;
-  const char *name = builtin_name();
+  const char *name = builtin_name(vm);
   if (dvm_streq(name,"getSaveCount")) RETI((int32_t)s->count+1);
   if (dvm_streq(name,"save")) {
     if(!canvas_push_state(vm,self,s)) return false;
@@ -1937,7 +1937,7 @@ static bool canvas_transform(struct dvm *vm, dvm_ref self,
 {
   (void)nargs;
   float current[9], op[9] = {1,0,0,0,1,0,0,0,1};
-  const char *name = builtin_name();
+  const char *name = builtin_name(vm);
   if (dvm_streq(name,"concat")) {
     if (!ARG(0).l) RETV();
     const float *matrix = matrix_values(vm,ARG(0).l);
@@ -2349,7 +2349,7 @@ static bool canvas_rect_args(struct dvm *vm, const union dvm_value *args,
                              int nargs, float rect[4])
 {
   if (nargs>=4) {
-    const struct dvm_method *method=dvm__builtin_method();
+    const struct dvm_method *method=dvm__builtin_method(vm);
     bool ints=method && method->sig[1]=='I';
     for (int i=0; i<4; ++i) rect[i]=ints ? (float)args[i].i : args[i].f;
   } else {
@@ -2370,8 +2370,8 @@ static bool canvas_rect_args(struct dvm *vm, const union dvm_value *args,
 
 static bool canvas_clip_operation(struct dvm *vm,const union dvm_value *args,int nargs,int *operation)
 {
-  *operation=!strncmp(builtin_name(),"clipOut",7) ? 0 : 1;
-  if(!strstr(builtin_sig(),"Landroid/graphics/Region$Op;")) return true;
+  *operation=!strncmp(builtin_name(vm),"clipOut",7) ? 0 : 1;
+  if(!strstr(builtin_sig(vm),"Landroid/graphics/Region$Op;")) return true;
   dvm_ref op=args[nargs-1].l;
   union dvm_value value= {0};
   if(op && !(dvm_get_field)(vm,op,"nativeInt","I",&value)) return false;
@@ -2597,7 +2597,7 @@ static bool canvas_save_layer(struct dvm *vm,dvm_ref self,const union dvm_value 
 {
   struct canvas_state *s=canvas_state(vm,self);
   if(!s) return false;
-  bool alpha_only=builtin_is("saveLayerAlpha"),rect=builtin_sig()[1]=='L';
+  bool alpha_only=builtin_is("saveLayerAlpha"),rect=builtin_sig(vm)[1]=='L';
   int paint_index=rect ? 1 : 4,plain_count=paint_index+1;
   if(nargs>plain_count && lunaria_app_target_sdk()>=28 && args[nargs-1].i!=31) {
     dvm__throw(vm,"java/lang/IllegalArgumentException","Invalid Layer Save Flag - only ALL_SAVE_FLAGS is allowed");
@@ -2658,7 +2658,7 @@ static bool shader_matrix(struct dvm *vm,dvm_ref self,const union dvm_value *arg
 {
   (void)nargs;
   union dvm_value stored= {0};
-  if(builtin_name()[0]=='s') {
+  if(builtin_name(vm)[0]=='s') {
     if(ARG(0).l) {
       float *source=matrix_values(vm,ARG(0).l);
       if(!source) return false;
@@ -2721,7 +2721,7 @@ static bool gradient_construct(struct dvm *vm,dvm_ref self,const union dvm_value
     dvm__throw(vm,"java/lang/OutOfMemoryError","gradient");
     return false;
   }
-  const char *sig=dvm__builtin_method()->sig;
+  const char *sig=dvm__builtin_method(vm)->sig;
   const bool array=strstr(sig,"[I")!=NULL || strstr(sig,"[J")!=NULL;
   const bool wide=strstr(sig,"[J")!=NULL || strstr(sig,"JJ")!=NULL;
   const bool sweep=type==2;
@@ -3769,7 +3769,7 @@ static bool canvas_fill(struct dvm *vm, dvm_ref self,
                         const union dvm_value *args, int nargs,
                         union dvm_value *out)
 {
-  const char *name=builtin_name();
+  const char *name=builtin_name(vm);
   bool rect_draw=dvm_streq(name,"drawRect");
   float rect[4]= {0},stroke=0;
   uint32_t color=0;
@@ -3866,14 +3866,14 @@ static bool canvas_size(struct dvm *vm, dvm_ref self,
   (void)nargs;
   struct canvas_state *state=canvas_state(vm,self);
   if(state && state->recording) {
-    const char *name=builtin_name();
+    const char *name=builtin_name(vm);
     RETI(dvm_streq(name,"getWidth") ? state->viewport_width :
          dvm_streq(name,"getHeight") ? state->viewport_height : 0);
   }
   union dvm_value bitmap = {0};
   (void)(dvm_get_field)(vm, self, "bitmap", "Landroid/graphics/Bitmap;", &bitmap);
   struct rt_bitmap *bm = bitmap_of(vm, bitmap.l);
-  const char *name = builtin_name();
+  const char *name = builtin_name(vm);
   RETI(!bm ? 0 : dvm_streq(name,"getWidth") ? bm->w :
        dvm_streq(name,"getHeight") ? bm->h : bm->density);
 }
@@ -4077,7 +4077,8 @@ static void canvas_blit_scaled(const struct rt_bitmap *src, struct rt_bitmap *ds
           unsigned c2 = a00 * (p00 & 255) + a10 * (p10 & 255) +
                         a01 * (p01 & 255) + a11 * (p11 & 255);
           unsigned alpha = (a + 32768) >> 16;      /* weights sum to 65536 */
-          s = (alpha > 255 ? 255u : alpha) << 24 | ((c0 + a / 2) / a) << 16 |
+          /* Only texels of weight zero may be visible: then a is 0 as well. */
+          s = !a ? 0 : (alpha > 255 ? 255u : alpha) << 24 | ((c0 + a / 2) / a) << 16 |
               ((c1 + a / 2) / a) << 8 | ((c2 + a / 2) / a);
         }
       }
@@ -4490,7 +4491,7 @@ static bool canvas_draw_text_run(struct dvm *vm,dvm_ref self,const union dvm_val
     dvm__throw(vm,"java/lang/NullPointerException",!args[0].l ? "text" : "paint");
     return false;
   }
-  bool array=builtin_sig()[1]=='[';
+  bool array=builtin_sig(vm)[1]=='[';
   struct rt_text_units text= {0};
   if(!text_read_units(vm,args[0].l,array,"java/lang/NullPointerException",&text)) return false;
   int64_t start=args[1].i,end=array ? start+(int64_t)args[2].i : args[2].i;
@@ -4719,7 +4720,7 @@ static bool layout_draw(struct dvm *vm,dvm_ref self,const union dvm_value *args,
 static bool canvas_draw_text(struct dvm *vm,dvm_ref self,const union dvm_value *args,
                              int nargs,union dvm_value *out)
 {
-  bool array=builtin_sig()[1]=='[',ranged=nargs==6;
+  bool array=builtin_sig(vm)[1]=='[',ranged=nargs==6;
   int position=ranged ? 3 : 1;
   dvm_ref paint=ARG(position+2).l;
   if(!paint) {
@@ -4904,7 +4905,7 @@ static bool picture_init(struct dvm *vm,dvm_ref self,const union dvm_value *args
 }
 static bool picture_call(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
-  const char *name=builtin_name();
+  const char *name=builtin_name(vm);
   dvm_ref node=picture_node(vm,self);
   if(!node) {
     dvm__throw(vm,"java/lang/IllegalStateException","Picture is not initialised");
@@ -4944,7 +4945,7 @@ static bool canvas_draw_picture(struct dvm *vm,dvm_ref self,const union dvm_valu
   bool good=true;
   if(nargs>1 && args[1].l) {
     float l,t,r,b;
-    const bool is_float=!strcmp(builtin_sig(),"(Landroid/graphics/Picture;Landroid/graphics/RectF;)V");
+    const bool is_float=!strcmp(builtin_sig(vm),"(Landroid/graphics/Picture;Landroid/graphics/RectF;)V");
     union dvm_value v[4]= {{0}};
     union dvm_value iv= {0};
     const char *names[4]= {"left","top","right","bottom"};
@@ -5212,7 +5213,7 @@ static bool recording_canvas_call(struct dvm *vm,dvm_ref self,
     dvm__throw(vm,"java/lang/IllegalStateException","RecordingCanvas is not recording");
     return false;
   }
-  const char *name=builtin_name(),*sig=builtin_sig();
+  const char *name=builtin_name(vm),*sig=builtin_sig(vm);
   if(dvm_streq(name,"isHardwareAccelerated")) RETI(1);
   struct dvm_method *method=dvm_find_method(vm,dvm_find_class(vm,"android/graphics/Canvas"),name,sig);
   if(!method) return false;
@@ -5410,7 +5411,7 @@ static void render_node_matrix(struct dvm *vm,dvm_ref self,float matrix[9])
 static bool render_node_transform(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
   (void)nargs;
-  const char *name=builtin_name();
+  const char *name=builtin_name(vm);
   if(dvm_streq(name,"getMatrix") || dvm_streq(name,"hasIdentityMatrix")) {
     float matrix[9];
     render_node_matrix(vm,self,matrix);
@@ -5478,7 +5479,7 @@ static bool render_node_record(struct dvm *vm,dvm_ref self,const union dvm_value
   union dvm_value current= {0},list= {0};
   (dvm_get_field)(vm,self,"recording","Landroid/graphics/RecordingCanvas;",&current);
   (dvm_get_field)(vm,self,"displayList","Landroid/graphics/RecordingCanvas;",&list);
-  const char *name=builtin_name();
+  const char *name=builtin_name(vm);
   if(dvm_streq(name,"hasDisplayList")) RETI(list.l!=0);
   if(dvm_streq(name,"discardDisplayList")) {
     (dvm_set_field)(vm,self,"displayList","Landroid/graphics/RecordingCanvas;",(union dvm_value) {
@@ -6431,7 +6432,7 @@ static bool vector_property(struct dvm *vm,dvm_ref self,const union dvm_value *a
 {
   (void)nargs;
   struct vector_data *vector=vector_of(vm,self);
-  const char *name=builtin_name();
+  const char *name=builtin_name(vm);
   if(dvm_streq(name,"<init>")) {
     if(!vector) {
       vector=calloc(1,sizeof *vector);
@@ -7214,8 +7215,8 @@ static bool bm_create(struct dvm *vm, dvm_ref self,
                       union dvm_value *out)
 {
   (void)self;
-  const char *sig = builtin_sig();
-  const char *name = builtin_name();
+  const char *sig = builtin_sig(vm);
+  const char *name = builtin_name(vm);
   if (dvm_streq(name,"createScaledBitmap")) {
     struct rt_bitmap *src = bitmap_of(vm, ARG(0).l);
     if (!bitmap_live(vm, src)) return false;
@@ -7653,7 +7654,7 @@ static bool bd_init(struct dvm *vm, dvm_ref self,
 {
   union dvm_value ignored = {0};
   if (!drawable_init(vm, self, NULL, 0, &ignored)) return false;
-  bool resource_ctor=strstr(builtin_sig(),"Landroid/content/res/Resources;")!=NULL;
+  bool resource_ctor=strstr(builtin_sig(vm),"Landroid/content/res/Resources;")!=NULL;
   union dvm_value b= {.l=nargs>=2 ? ARG(1).l : nargs && !resource_ctor ? ARG(0).l : 0};
   (void)(dvm_set_field)(vm,self,"bitmap","Landroid/graphics/Bitmap;",b);
   (void)(dvm_set_field)(vm,self,"gravity","I",(union dvm_value) {
@@ -7700,13 +7701,13 @@ static bool bd_intrinsic(struct dvm *vm, dvm_ref self,
 {
   (void)args;
   (void)nargs;
-  RETI(ui_int(vm,self,strstr(builtin_name(),"Width") ? "bitmapWidth" : "bitmapHeight"));
+  RETI(ui_int(vm,self,strstr(builtin_name(vm),"Width") ? "bitmapWidth" : "bitmapHeight"));
 }
 static bool bd_color_filter(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
   union dvm_value paint= {0},filter= {0};
   if(!bd_get_paint(vm,self,NULL,0,&paint))return false;
-  if(builtin_name()[0]=='s') {
+  if(builtin_name(vm)[0]=='s') {
     filter=nargs ? ARG(0) : filter;
     union dvm_value previous = {0};
     (dvm_get_field)(vm,paint.l,"colorFilter","Landroid/graphics/ColorFilter;",&previous);
@@ -7722,7 +7723,7 @@ static bool bd_property(struct dvm *vm,dvm_ref self,const union dvm_value *args,
                         int nargs,union dvm_value *out)
 {
   (void)nargs;
-  const char *name=builtin_name();
+  const char *name=builtin_name(vm);
   if (dvm_streq(name,"setBitmap")) {
     if (ui_obj(vm,self,"bitmap","Landroid/graphics/Bitmap;")!=ARG(0).l) {
       (void)(dvm_set_field)(vm,self,"bitmap","Landroid/graphics/Bitmap;",ARG(0));
@@ -7733,13 +7734,13 @@ static bool bd_property(struct dvm *vm,dvm_ref self,const union dvm_value *args,
   }
   if (dvm_streq(name,"setTargetDensity")) {
     int32_t density=ARG(0).i;
-    if (strstr(builtin_sig(),"DisplayMetrics")) {
+    if (strstr(builtin_sig(vm),"DisplayMetrics")) {
       if (!ARG(0).l) {
         dvm__throw(vm,"java/lang/NullPointerException","metrics");
         return false;
       }
       density=ui_int(vm,ARG(0).l,"densityDpi");
-    } else if (strstr(builtin_sig(),"Canvas")) {
+    } else if (strstr(builtin_sig(vm),"Canvas")) {
       union dvm_value result= {0};
       if (!am_vcall(vm,ARG(0).l,"getDensity","()I",NULL,0,&result)) return false;
       density=result.i;
@@ -8247,7 +8248,7 @@ static bool gd_set_int(struct dvm *vm, dvm_ref self,
 {
   (void)nargs;
   (void)out;
-  const char *n = builtin_name();
+  const char *n = builtin_name(vm);
   const char *field = dvm_streq(n,"setShape") ? "shape"
                       : dvm_streq(n,"setGradientType") ? "gradientType"
                       : dvm_streq(n,"setAlpha") ? "alpha" : NULL;
@@ -8358,7 +8359,7 @@ static bool gd_get_int(struct dvm *vm, dvm_ref self,
 {
   (void)args;
   (void)nargs;
-  const char *n = builtin_name();
+  const char *n = builtin_name(vm);
   RETI(rt_get_int(vm, self, dvm_streq(n,"getShape") ? "shape"
                   : dvm_streq(n,"getGradientType") ? "gradientType"
                   : "alpha"));
@@ -8748,7 +8749,7 @@ static bool rotate_init(struct dvm *vm,dvm_ref self,const union dvm_value *args,
 }
 static bool rotate_property(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
-  const char *name=builtin_name();
+  const char *name=builtin_name(vm);
   const char *field=strstr(name,"FromDegrees") ? "fromDegrees" :
                     strstr(name,"ToDegrees") ? "toDegrees" : strstr(name,"PivotX") ? "pivotX" : "pivotY";
   const bool relative=strstr(name,"Relative")!=NULL;
@@ -8850,7 +8851,7 @@ static bool animated_rotate_init(struct dvm *vm,dvm_ref self,const union dvm_val
 }
 static bool animated_rotate_control(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
-  const char *name=builtin_name();
+  const char *name=builtin_name(vm);
   if(dvm_streq(name,"isRunning")) RETI(rt_get_int(vm,self,"running"));
   if(dvm_streq(name,"setFramesCount") || dvm_streq(name,"setFramesDuration")) {
     rt_set_int(vm,self,dvm_streq(name,"setFramesCount") ? "framesCount" : "frameDuration",ARG(0).i);

@@ -36,7 +36,7 @@ static bool http_client_unsupported(struct dvm *vm,dvm_ref self,const union dvm_
   (void)args;
   (void)nargs;
   (void)out;
-  dvm__throw(vm,"java/lang/UnsupportedOperationException","Legacy HTTP API not implemented: %s",builtin_name());
+  dvm__throw(vm,"java/lang/UnsupportedOperationException","Legacy HTTP API not implemented: %s",builtin_name(vm));
   return false;
 }
 static bool http_client_init(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
@@ -197,7 +197,7 @@ static bool http_client_stream_read(struct dvm *vm,dvm_ref self,const union dvm_
   (dvm_get_field)(vm,client,"readers","I",&readers);
   ++readers.i;
   (dvm_set_field)(vm,client,"readers","I",readers);
-  bool good=am_vcall(vm,delegate,builtin_name(),builtin_sig(),args,nargs,out);
+  bool good=am_vcall(vm,delegate,builtin_name(vm),builtin_sig(vm),args,nargs,out);
   dvm_ref failure=dvm_exception(vm);
   if(good && request && !am_vcall(vm,request,"isAborted","()Z",NULL,0,&aborted)) {
     good=false;
@@ -648,7 +648,7 @@ static bool http_typed_params(struct dvm *vm,dvm_ref self,const union dvm_value 
     dvm__throw(vm,"java/lang/IllegalArgumentException","HTTP parameters may not be null");
     return false;
   }
-  const char *method=builtin_name(),*key=NULL;
+  const char *method=builtin_name(vm),*key=NULL;
   char kind=0;
   union dvm_value dflt= {0},query[2]= {{0},{0}},r= {0};
   if(!http_param_key(vm,method,&key,&kind,&dflt))return false;
@@ -687,7 +687,7 @@ static const struct rt_field rt_http_conn_per_route_fields[]= {{"max","I"},F_END
 static const struct rt_field rt_http_conn_bean_fields[]= {{"params","Lorg/apache/http/params/HttpParams;"},F_END};
 static bool http_conn_per_route(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
-  const char *name=builtin_name();
+  const char *name=builtin_name(vm);
   union dvm_value max= {0};
   if(!strcmp(name,"<init>")) {
     (dvm_set_field)(vm,self,"max","I",nargs ? ARG(0) : (union dvm_value) {
@@ -709,7 +709,7 @@ static bool http_conn_per_route(struct dvm *vm,dvm_ref self,const union dvm_valu
 static bool http_conn_manager_bean(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
   (void)out;
-  const char *name=builtin_name();
+  const char *name=builtin_name(vm);
   if(!strcmp(name,"<init>")) {
     (dvm_set_field)(vm,self,"params","Lorg/apache/http/params/HttpParams;",ARG(0));
     RETV();
@@ -742,7 +742,7 @@ static const struct rt_field rt_http_scheme_fields[]= {
 };
 static bool http_scheme(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
-  const char *name=builtin_name();
+  const char *name=builtin_name(vm);
   union dvm_value v= {0};
   if(!strcmp(name,"<init>")) {
     if(!ARG(0).l || !ARG(1).l) {
@@ -785,7 +785,7 @@ static const struct rt_method rt_http_scheme[]= {
 static const struct rt_field rt_http_scheme_registry_fields[]= {{"schemes","Ljava/util/ArrayList;"},F_END};
 static bool http_scheme_registry(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
-  const char *name=builtin_name();
+  const char *name=builtin_name(vm);
   dvm_ref list=http_params_field(vm,self,"schemes","Ljava/util/ArrayList;");
   if(!list) {
     list=coll_new_list(vm,"Ljava/util/ArrayList;");
@@ -851,7 +851,7 @@ static const struct rt_field rt_http_tsccm_fields[]= {
 };
 static bool http_tsccm(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
-  const char *name=builtin_name();
+  const char *name=builtin_name(vm);
   if(!strcmp(name,"<init>")) {
     if(!ARG(0).l || !ARG(1).l) {
       dvm__throw(vm,"java/lang/IllegalArgumentException","%s may not be null",ARG(0).l ? "Scheme registry" : "HTTP parameters");

@@ -22,7 +22,7 @@
 static bool x_canvas_shape(struct dvm *vm, dvm_ref self, const union dvm_value *args,
                            int nargs, union dvm_value *out)
 {
-  const char *name = builtin_name(), *sig = builtin_sig();
+  const char *name = builtin_name(vm), *sig = builtin_sig(vm);
   dvm_ref paint = args[nargs - 1].l;
   luna_path path = { 0 };
   bool good = true;
@@ -180,7 +180,7 @@ static bool x_color_from_argb(struct dvm *vm,dvm_ref self,const union dvm_value 
 static bool x_color_value(struct dvm *vm,dvm_ref self,const union dvm_value *args,
                            int nargs,union dvm_value *out)
 {
-  const char *name=builtin_name();
+  const char *name=builtin_name(vm);
   const uint32_t argb=(uint32_t)rt_get_int(vm,self,"argb");
   if (dvm_streq(name,"toArgb")) RETI((int32_t)argb);
   if (dvm_streq(name,"getColorSpace")) RETL(color_space_named(vm,0));
@@ -271,7 +271,7 @@ static bool x_cm_init(struct dvm *vm, dvm_ref self, const union dvm_value *args,
   float *m = x_cm(vm, self);
   if (!m) return false;
   if (nargs && ARG(0).l) {
-    const char *sig = builtin_sig();
+    const char *sig = builtin_sig(vm);
     const float *src;
     if (strchr(sig, '[')) {
       struct dvm_object *a = dvm__obj(vm, ARG(0).l);
@@ -292,7 +292,7 @@ static bool x_cm_method(struct dvm *vm, dvm_ref self, const union dvm_value *arg
 {
   (void)nargs;
   (void)out;
-  const char *name = builtin_name();
+  const char *name = builtin_name(vm);
   float *m = x_cm(vm, self);
   if (!m) return false;
   if (dvm_streq(name,"reset")) {
@@ -301,7 +301,7 @@ static bool x_cm_method(struct dvm *vm, dvm_ref self, const union dvm_value *arg
   }
   if (dvm_streq(name,"set")) {
     const float *src;
-    if (strchr(builtin_sig(), '[')) {
+    if (strchr(builtin_sig(vm), '[')) {
       struct dvm_object *a = ARG(0).l ? dvm__obj(vm, ARG(0).l) : NULL;
       if (!a || a->length < 20) {
         dvm__throw(vm, "java/lang/ArrayIndexOutOfBoundsException", "src");
@@ -428,7 +428,7 @@ static bool x_cmcf_init(struct dvm *vm, dvm_ref self, const union dvm_value *arg
     return false;
   }
   const float *src;
-  if (strchr(builtin_sig(), '[')) {
+  if (strchr(builtin_sig(vm), '[')) {
     struct dvm_object *a = dvm__obj(vm, ARG(0).l);
     if (!a || a->length < 20) {
       dvm__throw(vm, "java/lang/ArrayIndexOutOfBoundsException", "colorMatrix");
@@ -489,7 +489,7 @@ static bool x_outline_set(struct dvm *vm, dvm_ref self, const union dvm_value *a
                           int nargs, union dvm_value *out)
 {
   (void)out;
-  const char *name = builtin_name(), *sig = builtin_sig();
+  const char *name = builtin_name(vm), *sig = builtin_sig(vm);
   if (dvm_streq(name,"setEmpty")) {
     rt_set_int(vm, self, "shape", X_OUTLINE_EMPTY);
     (void)(dvm_set_field)(vm, self, "path", "Landroid/graphics/Path;", (union dvm_value) {
@@ -540,7 +540,7 @@ static bool x_outline_query(struct dvm *vm, dvm_ref self, const union dvm_value 
                             int nargs, union dvm_value *out)
 {
   (void)nargs;
-  const char *name = builtin_name();
+  const char *name = builtin_name(vm);
   const int shape = rt_get_int(vm, self, "shape");
   if (dvm_streq(name,"isEmpty")) RETI(shape == X_OUTLINE_EMPTY);
   if (dvm_streq(name,"canClip")) RETI(shape == X_OUTLINE_RECT || shape == X_OUTLINE_ROUND || shape == X_OUTLINE_OVAL || shape == X_OUTLINE_PATH);
@@ -652,7 +652,7 @@ static bool x_vop_bounds(struct dvm *vm, dvm_ref self, const union dvm_value *ar
   if (!ARG(0).l || !ARG(1).l) RETV();
   const struct ui_node *n = ui_node(vm, ARG(0).l);
   int32_t box[4] = { 0, 0, n ? n->w : 0, n ? n->h : 0 };
-  if (!strcmp(dvm__builtin_method()->cls->name, "android/view/ViewOutlineProvider$3")) {
+  if (!strcmp(dvm__builtin_method(vm)->cls->name, "android/view/ViewOutlineProvider$3")) {
     int32_t pad[4];
     ui_pad(vm, ARG(0).l, pad);
     box[0] = pad[0];
@@ -767,7 +767,7 @@ static bool x_rn_set(struct dvm *vm, dvm_ref self, const union dvm_value *args,
                      int nargs, union dvm_value *out)
 {
   (void)nargs;
-  const char *name = builtin_name();
+  const char *name = builtin_name(vm);
   union dvm_value old = { 0 };
   const char *field = dvm_streq(name,"setOutline") ? "outline" : dvm_streq(name,"setClipToOutline") ? "clipToOutline" :
                       dvm_streq(name,"setHasOverlappingRendering") ? "hasOverlappingRendering" : "usesCompositingLayer";
@@ -946,7 +946,7 @@ static bool x_region_init(struct dvm *vm, dvm_ref self, const union dvm_value *a
   (void)out;
   struct x_region *g = x_region_of(vm, self);
   if (!g) return false;
-  const char *sig = builtin_sig();
+  const char *sig = builtin_sig(vm);
   bool good = true;
   struct x_rect r;
   if (nargs == 4) good = x_region_set_rect(g, (struct x_rect) {
@@ -971,7 +971,7 @@ static bool x_region_init(struct dvm *vm, dvm_ref self, const union dvm_value *a
 static bool x_region_op(struct dvm *vm, dvm_ref self, const union dvm_value *args,
                         int nargs, union dvm_value *out)
 {
-  const char *name = builtin_name(), *sig = builtin_sig();
+  const char *name = builtin_name(vm), *sig = builtin_sig(vm);
   struct x_region *g = x_region_of(vm, self);
   if (!g) return false;
   struct x_region operand = { 0 }, scratch = { 0 };
@@ -1040,7 +1040,7 @@ static bool x_region_query(struct dvm *vm, dvm_ref self, const union dvm_value *
                            int nargs, union dvm_value *out)
 {
   (void)nargs;
-  const char *name = builtin_name();
+  const char *name = builtin_name(vm);
   struct x_region *g = x_region_of(vm, self);
   if (!g) return false;
   if (dvm_streq(name,"isEmpty")) RETI(g->n == 0);
@@ -1137,7 +1137,7 @@ static bool x_drawable_tint(struct dvm *vm, dvm_ref self, const union dvm_value 
 {
   (void)nargs;
   (void)out;
-  const char *name = builtin_name();
+  const char *name = builtin_name(vm);
   (void)(dvm_set_field)(vm, self, "tintSet", "Z", (union dvm_value) {
     .i = 1
   });

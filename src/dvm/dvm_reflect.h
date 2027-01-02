@@ -1287,9 +1287,9 @@ static const struct rt_method rt_runnable[] = {
 /* The primitive kind the Field accessor overload the caller named works in.
  * Field.get/set take and answer Object, so the value crosses boxed; getInt,
  * setLong and the rest take and answer the primitive directly. */
-static char rf_accessor_kind(void)
+static char rf_accessor_kind(const struct dvm *vm)
 {
-  struct dvm_method *m = dvm__builtin_method();
+  struct dvm_method *m = dvm__builtin_method(vm);
   const char *n = m ? m->name : NULL;
   if (!n) return 'L';
   if (!strcmp(n, "get") || !strcmp(n, "set")) return 'L';
@@ -1385,7 +1385,7 @@ static bool rf_get(struct dvm *vm, dvm_ref self,
   }
   /* Field.get() answers Object, so a primitive field comes back boxed; the
      typed getters answer the primitive itself. */
-  const char want = rf_accessor_kind();
+  const char want = rf_accessor_kind(vm);
   for (struct dvm_class *c = target; c; c = c->super) {
     for (int i = 0; i < c->nsfields; ++i) {
       struct dvm_field *f = &c->sfields[i];
@@ -1492,7 +1492,7 @@ static bool rf_set(struct dvm *vm, dvm_ref self,
    * means — and storing the box's *reference* into an int field is how a
    * reflective deserialiser (gson binding EnvConfig.env here) filled every
    * primitive with a handle instead of the number it had just parsed. */
-  const char given = rf_accessor_kind();
+  const char given = rf_accessor_kind(vm);
   for (struct dvm_class *c = target; c; c = c->super) {
     for (int i = 0; i < c->nsfields; ++i) {
       struct dvm_field *f = &c->sfields[i];
@@ -1578,9 +1578,7 @@ static dvm_ref field_annotation(struct dvm *vm, dvm_ref self, dvm_ref ann_ref)
     dvm_ref ref = dvm_new_object(vm, ann);
     struct dvm_object *obj = dvm__obj(vm, ref);
     if (!obj) return 0;
-    obj->annotation_dex = c->dex;
-    obj->annotation_off = encoded_off;
-    return ref;
+    return dvm__annotate(obj, c->dex, encoded_off) ? ref : 0;
   }
   return 0;
 }
@@ -1717,17 +1715,13 @@ static struct dvm_field *unsafe_reflected_field(struct dvm *vm, dvm_ref ref)
  * Offsets describe that layout, not the lifetime or allocation order of a
  * java.lang.reflect.Field. Inherited fields retain their superclass slots. */
 #define UNSAFE_OBJECT_HEADER 16u
-static struct dvm_field *unsafe_field(struct dvm *vm, dvm_ref object, int64_t offset)
+static union dvm_value *unsafe_slot(struct dvm *vm, dvm_ref object, int64_t offset)
 {
-  if (offset < UNSAFE_OBJECT_HEADER ||
-      (uint64_t)(offset - UNSAFE_OBJECT_HEADER) % sizeof(union dvm_value)) return NULL;
-  uint64_t slot = (uint64_t)(offset - UNSAFE_OBJECT_HEADER) / sizeof(union dvm_value);
-  struct dvm_class *cls = dvm_object_class(vm, object);
-  if (!cls || cls->islots <= 0 || slot >= (uint64_t)cls->islots) return NULL;
-  for (struct dvm_class *c = cls; c; c = c->super)
-    for (int i = 0; i < c->nifields; ++i)
-      if (c->ifields[i].slot == slot) return &c->ifields[i];
-  return NULL;
+  const struct dvm_object *o = dvm__obj(vm, object);
+  const uint64_t at = (uint64_t)offset - UNSAFE_OBJECT_HEADER;
+  if (!o || !o->cls || !o->slots || offset < UNSAFE_OBJECT_HEADER ||
+      at % sizeof *o->slots || at / sizeof *o->slots >= (uint64_t)o->cls->islots) return NULL;
+  return &o->slots[at / sizeof *o->slots];
 }
 
 static bool unsafe_objectFieldOffset(struct dvm *vm, dvm_ref self,
@@ -1761,10 +1755,8 @@ static bool unsafe_get_prim(struct dvm *vm, dvm_ref self,
 {
   (void)self;
   (void)nargs;
-  struct dvm_field *f = unsafe_field(vm, ARG(0).l, ARG(1).j);
-  union dvm_value value = { 0 };
-  if (f) (void)(dvm__get_field_from)(vm, ARG(0).l, f->cls, f->name, f->type, &value);
-  *out = value;
+  const union dvm_value *slot = unsafe_slot(vm, ARG(0).l, ARG(1).j);
+  *out = slot ? *slot : (union dvm_value) { 0 };
   return true;
 }
 
@@ -1774,8 +1766,8 @@ static bool unsafe_put_prim(struct dvm *vm, dvm_ref self,
 {
   (void)self;
   (void)nargs;
-  struct dvm_field *f = unsafe_field(vm, ARG(0).l, ARG(1).j);
-  if (f) (void)(dvm__set_field_from)(vm, ARG(0).l, f->cls, f->name, f->type, args[2]);
+  union dvm_value *slot = unsafe_slot(vm, ARG(0).l, ARG(1).j);
+  if (slot) *slot = ARG(2);
   RETV();
 }
 
@@ -1981,12 +1973,9 @@ static bool unsafe_cas_int(struct dvm *vm, dvm_ref self,
     items[index] = ARG(3).i;
     RETI(1);
   }
-  struct dvm_field *f = unsafe_field(vm, object, ARG(1).j);
-  union dvm_value current = { 0 };
-  if (!f || !(dvm__get_field_from)(vm, object, f->cls, f->name, f->type, &current)) RETI(0);
-  if (current.i != ARG(2).i) RETI(0);
-  union dvm_value update = { .i = ARG(3).i };
-  (void)(dvm__set_field_from)(vm, object, f->cls, f->name, f->type, update);
+  union dvm_value *slot = unsafe_slot(vm, object, ARG(1).j);
+  if (!slot || slot->i != ARG(2).i) RETI(0);
+  *slot = (union dvm_value) { .i = ARG(3).i };
   RETI(1);
 }
 
@@ -1996,12 +1985,9 @@ static bool unsafe_cas_long(struct dvm *vm, dvm_ref self,
 {
   (void)self;
   (void)nargs;
-  struct dvm_field *f = unsafe_field(vm, ARG(0).l, ARG(1).j);
-  union dvm_value current = { 0 };
-  if (!f || !(dvm__get_field_from)(vm, ARG(0).l, f->cls, f->name, f->type, &current)) RETI(0);
-  if (current.j != ARG(2).j) RETI(0);
-  union dvm_value update = { .j = ARG(3).j };
-  (void)(dvm__set_field_from)(vm, ARG(0).l, f->cls, f->name, f->type, update);
+  union dvm_value *slot = unsafe_slot(vm, ARG(0).l, ARG(1).j);
+  if (!slot || slot->j != ARG(2).j) RETI(0);
+  *slot = (union dvm_value) { .j = ARG(3).j };
   RETI(1);
 }
 
@@ -2022,12 +2008,9 @@ static bool unsafe_cas_object(struct dvm *vm, dvm_ref self,
     dvm_pin(vm, ARG(3).l);
     RETI(1);
   }
-  struct dvm_field *f = unsafe_field(vm, object, ARG(1).j);
-  union dvm_value current = { 0 };
-  if (!f || !(dvm__get_field_from)(vm, object, f->cls, f->name, f->type, &current)) RETI(0);
-  if (current.l != ARG(2).l) RETI(0);
-  union dvm_value update = { .l = ARG(3).l };
-  (void)(dvm__set_field_from)(vm, object, f->cls, f->name, f->type, update);
+  union dvm_value *slot = unsafe_slot(vm, object, ARG(1).j);
+  if (!slot || slot->l != ARG(2).l) RETI(0);
+  *slot = (union dvm_value) { .l = ARG(3).l };
   RETI(1);
 }
 
@@ -2044,10 +2027,8 @@ static bool unsafe_get_object(struct dvm *vm, dvm_ref self,
     RETL(items && index >= 0 && (uint64_t)index < dvm_array_length(vm, ARG(0).l)
          ? items[index] : 0);
   }
-  struct dvm_field *f = unsafe_field(vm, ARG(0).l, ARG(1).j);
-  union dvm_value value = { 0 };
-  if (f) (void)(dvm__get_field_from)(vm, ARG(0).l, f->cls, f->name, f->type, &value);
-  RETL(value.l);
+  const union dvm_value *slot = unsafe_slot(vm, ARG(0).l, ARG(1).j);
+  RETL(slot ? slot->l : 0);
 }
 
 static bool unsafe_put_object(struct dvm *vm, dvm_ref self,
@@ -2065,11 +2046,8 @@ static bool unsafe_put_object(struct dvm *vm, dvm_ref self,
       items[index] = ARG(2).l;
     RETV();
   }
-  struct dvm_field *f = unsafe_field(vm, ARG(0).l, ARG(1).j);
-  if (f) {
-    union dvm_value value = { .l = ARG(2).l };
-    (void)(dvm__set_field_from)(vm, ARG(0).l, f->cls, f->name, f->type, value);
-  }
+  union dvm_value *slot = unsafe_slot(vm, ARG(0).l, ARG(1).j);
+  if (slot) *slot = (union dvm_value) { .l = ARG(2).l };
   RETV();
 }
 
@@ -3022,9 +3000,7 @@ static dvm_ref class_annotation(struct dvm *vm, dvm_ref class_ref,
     dvm_ref ref = dvm_new_object(vm, annotation);
     struct dvm_object *obj = dvm__obj(vm, ref);
     if (!obj) return 0;
-    obj->annotation_dex = c->dex;
-    obj->annotation_off = encoded_off;
-    return ref;
+    return dvm__annotate(obj, c->dex, encoded_off) ? ref : 0;
   }
   return 0;
 }
@@ -3131,9 +3107,7 @@ static dvm_ref class_declared_annotations(struct dvm *vm, dvm_ref class_ref)
     dvm_ref ref = dvm_new_object(vm, ac);
     struct dvm_object *obj = dvm__obj(vm, ref);
     if (!obj) continue;
-    obj->annotation_dex = target->dex;
-    obj->annotation_off = offs[i];
-    items[i] = ref;
+    if (dvm__annotate(obj, target->dex, offs[i])) items[i] = ref;
   }
   return arr;
 }
@@ -3190,9 +3164,7 @@ static dvm_ref class_all_annotations(struct dvm *vm, dvm_ref class_ref)
     dvm_ref ref = dvm_new_object(vm, ac);
     struct dvm_object *obj = dvm__obj(vm, ref);
     if (!obj) continue;
-    obj->annotation_dex = dexes[i];
-    obj->annotation_off = offs[i];
-    items[i] = ref;
+    if (dvm__annotate(obj, dexes[i], offs[i])) items[i] = ref;
   }
   return arr;
 }
@@ -3996,9 +3968,7 @@ static dvm_ref refl_annotation_object(struct dvm *vm, struct dex_file *dex,
   dvm_ref ref = ac ? dvm_new_object(vm, ac) : 0;
   struct dvm_object *obj = ref ? dvm__obj(vm, ref) : NULL;
   if (!obj) return 0;
-  obj->annotation_dex = dex;
-  obj->annotation_off = off;
-  return ref;
+  return dvm__annotate(obj, dex, off) ? ref : 0;
 }
 
 static dvm_ref refl_annotation_array(struct dvm *vm, struct dex_file *dex,
@@ -4544,7 +4514,7 @@ static bool reflect_array_get(struct dvm *vm, dvm_ref self,
   struct dvm_object *a = reflect_array_at(vm, ARG(0).l, ARG(1).i);
   if (!a) return false;
   uint32_t index = (uint32_t)ARG(1).i;
-  char kind = a->elem_kind, wanted = rf_accessor_kind();
+  char kind = a->elem_kind, wanted = rf_accessor_kind(vm);
   union dvm_value value = {0};
   switch (kind) {
   case 'B':
@@ -4593,7 +4563,7 @@ static bool reflect_array_set(struct dvm *vm, dvm_ref self,
   struct dvm_object *a = reflect_array_at(vm, ARG(0).l, ARG(1).i);
   if (!a) return false;
   uint32_t index = (uint32_t)ARG(1).i;
-  char kind = a->elem_kind, given = rf_accessor_kind();
+  char kind = a->elem_kind, given = rf_accessor_kind(vm);
   union dvm_value value = ARG(2);
   if (kind == 'L' || kind == '[') {
     struct dvm_class *element = a->cls ? a->cls->elem : NULL;
@@ -5049,7 +5019,7 @@ static bool memory_dex_init(struct dvm *vm, dvm_ref self,
                             const union dvm_value *args, int nargs,
                             union dvm_value *out)
 {
-  bool single = builtin_sig()[1] != '[';
+  bool single = builtin_sig(vm)[1] != '[';
   dvm_ref buffers = ARG(0).l;
   if (!buffers) {
     dvm__throw(vm, "java/lang/NullPointerException", "dexBuffers");

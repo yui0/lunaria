@@ -107,7 +107,7 @@ static bool x_vm_builder(struct dvm *vm, dvm_ref self, const union dvm_value *ar
 {
   (void)args;
   (void)nargs;
-  const char *name = builtin_name();
+  const char *name = builtin_name(vm);
   int32_t mask = rt_get_int(vm, self, "mask");
   if (dvm_streq(name,"<init>")) RETV();
   if (dvm_streq(name,"build")) {
@@ -216,7 +216,7 @@ static bool x_if_add(struct dvm *vm, dvm_ref self, const union dvm_value *args,
 {
   (void)nargs;
   (void)out;
-  const char *name = builtin_name();
+  const char *name = builtin_name(vm);
   /* IntentFilter(String action) has the same action semantics as addAction,
    * including null rejection. A constructor name is not a data-path API. */
   if (!strcmp(name, "<init>")) name = "addAction";
@@ -254,7 +254,7 @@ static bool x_if_has(struct dvm *vm, dvm_ref self, const union dvm_value *args,
                      int nargs, union dvm_value *out)
 {
   (void)nargs;
-  const char *name = builtin_name();
+  const char *name = builtin_name(vm);
   const char *s = ARG(0).l ? dvm_string_utf8(vm, ARG(0).l) : NULL;
   RETI(s && x_if_str_in(vm, x_if_list(vm, self, x_if_field_for(name), false), s, dvm_streq(name,"hasDataType")));
 }
@@ -264,7 +264,7 @@ static bool x_if_count(struct dvm *vm, dvm_ref self, const union dvm_value *args
 {
   (void)args;
   (void)nargs;
-  struct rt_list *l = list_of(vm, x_if_list(vm, self, x_if_field_for(builtin_name()), false));
+  struct rt_list *l = list_of(vm, x_if_list(vm, self, x_if_field_for(builtin_name(vm)), false));
   RETI(l ? (int32_t)l->size : 0);
 }
 
@@ -272,7 +272,7 @@ static bool x_if_get(struct dvm *vm, dvm_ref self, const union dvm_value *args,
                      int nargs, union dvm_value *out)
 {
   (void)nargs;
-  struct rt_list *l = list_of(vm, x_if_list(vm, self, x_if_field_for(builtin_name()), false));
+  struct rt_list *l = list_of(vm, x_if_list(vm, self, x_if_field_for(builtin_name(vm)), false));
   if (!l || ARG(0).i < 0 || (uint32_t)ARG(0).i >= l->size) {
     dvm__throw(vm, "java/lang/IndexOutOfBoundsException", "Index: %d", ARG(0).i);
     return false;
@@ -285,7 +285,7 @@ static bool x_if_iterator(struct dvm *vm, dvm_ref self, const union dvm_value *a
 {
   (void)args;
   (void)nargs;
-  dvm_ref list = x_if_list(vm, self, x_if_field_for(builtin_name()), false);
+  dvm_ref list = x_if_list(vm, self, x_if_field_for(builtin_name(vm)), false);
   if (!list) {
     list = coll_new_list(vm, "Ljava/util/ArrayList;");
     if (!list) return false;
@@ -499,7 +499,7 @@ static bool x_if_match(struct dvm *vm, dvm_ref self, const union dvm_value *args
   (void)nargs;
   const char *action, *type, *scheme;
   dvm_ref data, categories;
-  if (strstr(builtin_sig(), "Intent;")) {              /* (ContentResolver, Intent, boolean, String) */
+  if (strstr(builtin_sig(vm), "Intent;")) {              /* (ContentResolver, Intent, boolean, String) */
     dvm_ref intent = ARG(1).l;
     if (!intent) {
       dvm__throw(vm, "java/lang/NullPointerException", "intent");
@@ -729,7 +729,7 @@ static bool x_lp_get(struct dvm *vm, dvm_ref self, const union dvm_value *args,
 {
   (void)args;
   (void)nargs;
-  const char *name = builtin_name();
+  const char *name = builtin_name(vm);
   if (dvm_streq(name,"getInterfaceName")) return (dvm_get_field)(vm, self, "interfaceName", "Ljava/lang/String;", out);
   if (dvm_streq(name,"getDnsServers")) return (dvm_get_field)(vm, self, "dnsServers", "Ljava/util/List;", out);
   if (dvm_streq(name,"getHttpProxy") || dvm_streq(name,"getPrivateDnsServerName") || dvm_streq(name,"getDomains") ||
@@ -1466,7 +1466,7 @@ static bool x_resolver_operation(struct dvm *vm,dvm_ref self,const union dvm_val
                                  int nargs,union dvm_value *out)
 {
   (void)self;
-  const struct dvm_method *operation=dvm__builtin_method();
+  const struct dvm_method *operation=dvm__builtin_method(vm);
   if (!ARG(0).l) {
     dvm__throw(vm,"java/lang/NullPointerException","uri");
     return false;
@@ -1536,7 +1536,7 @@ static bool x_resolver_acquire(struct dvm *vm, dvm_ref self, const union dvm_val
   }
   dvm_ref authority = ARG(0).l;
   union dvm_value got = {0};
-  if (!strcmp(builtin_sig(), "(Landroid/net/Uri;)Landroid/content/ContentProviderClient;")) {
+  if (!strcmp(builtin_sig(vm), "(Landroid/net/Uri;)Landroid/content/ContentProviderClient;")) {
     if (!am_vcall(vm, ARG(0).l, "getAuthority", "()Ljava/lang/String;", NULL, 0, &got)) return false;
     authority = got.l;
   }
@@ -1664,7 +1664,7 @@ static bool x_ws_setting(struct dvm *vm, dvm_ref self, const union dvm_value *ar
                          int nargs, union dvm_value *out)
 {
   (void)nargs;
-  const char *name = builtin_name();
+  const char *name = builtin_name(vm);
   const bool set = !strncmp(name, "set", 3);
   const char *key = name + (set || !strncmp(name, "get", 3) ? 3 : 2);
   size_t index = SIZE_MAX;
@@ -2030,7 +2030,7 @@ static bool af_builder_set(struct dvm *vm, dvm_ref self, const union dvm_value *
                            int nargs, union dvm_value *out)
 {
   (void)nargs;
-  const char *n = builtin_name();
+  const char *n = builtin_name(vm);
   if (dvm_streq(n,"setEncoding")) rt_set_int(vm, self, "encoding", args[0].i);
   else if (dvm_streq(n,"setSampleRate")) {
     if (args[0].i <= 0) {
@@ -2060,7 +2060,7 @@ static bool af_get(struct dvm *vm, dvm_ref self, const union dvm_value *args,
 {
   (void)args;
   (void)nargs;
-  const char *n = builtin_name();
+  const char *n = builtin_name(vm);
   if (dvm_streq(n,"getSampleRate")) RETI(rt_get_int(vm, self, "rate"));
   if (dvm_streq(n,"getEncoding")) RETI(rt_get_int(vm, self, "encoding"));
   if (dvm_streq(n,"getChannelCount")) RETI(audiotrack_channel_count(rt_get_int(vm, self, "mask")));
@@ -2122,7 +2122,7 @@ static bool atb_set(struct dvm *vm, dvm_ref self, const union dvm_value *args,
                     int nargs, union dvm_value *out)
 {
   (void)nargs;
-  const char *n = builtin_name();
+  const char *n = builtin_name(vm);
   if (dvm_streq(n,"setAudioFormat")) (void)(dvm_set_field)(vm, self, "format", "Landroid/media/AudioFormat;", args[0]);
   else if (dvm_streq(n,"setBufferSizeInBytes")) rt_set_int(vm, self, "size", args[0].i);
   else if (dvm_streq(n,"setTransferMode")) rt_set_int(vm, self, "mode", args[0].i);
@@ -2612,7 +2612,7 @@ static bool alarm_set(struct dvm *vm,dvm_ref self,const union dvm_value *args,in
 {
   (void)self;
   (void)out;
-  struct dvm_method *method=dvm__builtin_method();
+  struct dvm_method *method=dvm__builtin_method(vm);
   const char *name=method->name,*sig=method->sig;
   bool repeating=!strcmp(name,"setRepeating") || !strcmp(name,"setInexactRepeating");
   bool window=!strcmp(name,"setWindow"),direct=strstr(sig,"OnAlarmListener;")!=NULL;
@@ -2673,7 +2673,7 @@ static bool alarm_cancel(struct dvm *vm,dvm_ref self,const union dvm_value *args
 {
   (void)self;
   (void)nargs;
-  const struct dvm_method *method=dvm__builtin_method();
+  const struct dvm_method *method=dvm__builtin_method(vm);
   bool direct=strstr(method->sig,"OnAlarmListener;")!=NULL;
   if(!ARG(0).l) {
     if(direct || lunaria_app_target_sdk()>=24) {
@@ -2716,7 +2716,7 @@ static bool qb_field(struct dvm *vm,dvm_ref self,const char *name,const char *ty
 static bool qb_property(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
   (void)nargs;
-  const char *method=builtin_name();
+  const char *method=builtin_name(vm);
   const char *name=dvm_streq(method,"setProjectionMap") ? "projection" :
                    strstr(method,"Distinct") ? "distinct" : "tables";
   const char *type=!strcmp(name,"projection") ? "Ljava/util/Map;" :
@@ -2730,7 +2730,7 @@ static bool qb_property(struct dvm *vm,dvm_ref self,const union dvm_value *args,
 static bool qb_append_where(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
   (void)nargs;
-  const char *method=builtin_name();
+  const char *method=builtin_name(vm);
   bool escape=dvm_streq(method,"appendWhereEscapeString"),standalone=dvm_streq(method,"appendWhereStandalone");
   union dvm_value previous= {0},chunk= {0};
   if(!ARG(0).l) {
@@ -3453,7 +3453,7 @@ static bool shortcut_property(struct dvm *vm,dvm_ref self,const union dvm_value 
                                int nargs,union dvm_value *out)
 {
   (void)nargs;
-  const char *name=builtin_name();
+  const char *name=builtin_name(vm);
   char field[64];
   snprintf(field,sizeof field,"%s",name+3);
   field[0]=(char)tolower((unsigned char)field[0]);

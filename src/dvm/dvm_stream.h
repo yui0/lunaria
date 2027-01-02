@@ -228,7 +228,7 @@ static bool st_filter_map(struct dvm *vm, dvm_ref self, const union dvm_value *a
                           int nargs, union dvm_value *out)
 {
   (void)nargs;
-  const char *name = builtin_name();
+  const char *name = builtin_name(vm);
   bool filter = dvm_streq(name,"filter"), flat = dvm_streq(name,"flatMap"),
        peek = dvm_streq(name,"peek"), to_int = dvm_streq(name,"mapToInt");
   struct rt_list *src = st_items(vm, self);
@@ -278,7 +278,7 @@ static bool st_match(struct dvm *vm, dvm_ref self, const union dvm_value *args,
                      int nargs, union dvm_value *out)
 {
   (void)nargs;
-  const char *name = builtin_name();
+  const char *name = builtin_name(vm);
   bool any = dvm_streq(name,"anyMatch"), all = dvm_streq(name,"allMatch");
   struct rt_list *src = st_items(vm, self);
   for (uint32_t i = 0; src && i < src->size; ++i) {
@@ -507,7 +507,7 @@ static bool cls_make(struct dvm *vm, dvm_ref self, const union dvm_value *args,
                      int nargs, union dvm_value *out)
 {
   (void)self;
-  const char *name = builtin_name();
+  const char *name = builtin_name(vm);
   if (dvm_streq(name,"toList")) RETL(cl_make(vm, CK_LIST, 0, 0, 0, 0));
   if (dvm_streq(name,"toSet")) RETL(cl_make(vm, CK_SET, 0, 0, 0, 0));
   if (dvm_streq(name,"toCollection")) RETL(cl_make(vm, CK_COLLECTION, ARG(0).l, 0, 0, 0));

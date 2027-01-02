@@ -89,7 +89,7 @@ static bool break_set_text(struct dvm *vm,dvm_ref self,const union dvm_value *ar
     dvm__throw(vm,"java/lang/NullPointerException","text");
     return false;
   }
-  if(!strcmp(builtin_sig(),"(Ljava/lang/String;)V")) {
+  if(!strcmp(builtin_sig(vm),"(Ljava/lang/String;)V")) {
     if(!text_read_units(vm,text,false,"java/lang/NullPointerException",&units)) return false;
   } else {
     union dvm_value first={0},end={0},ch={0};
@@ -136,7 +136,7 @@ fail:
 static bool break_move(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
   struct rt_break_cursor *c=dvm__obj(vm,self)->data;
-  const char *name=builtin_name();
+  const char *name=builtin_name(vm);
   if(dvm_streq(name,"first")) RETI(c->position=c->begin);
   if(dvm_streq(name,"last")) RETI(c->position=c->end);
   if(dvm_streq(name,"current")) RETI(c->position);
@@ -283,7 +283,7 @@ static bool decsym_clone(struct dvm *vm,dvm_ref self,const union dvm_value *args
 }
 static bool decsym_char(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
-  const char *name=builtin_name();
+  const char *name=builtin_name(vm);
   const char *field=strstr(name,"ZeroDigit") ? "zeroDigit" : strstr(name,"DecimalSeparator") ? "decimalSeparator" :
                     strstr(name,"GroupingSeparator") ? "groupingSeparator" : "minusSign";
   union dvm_value value= {0};
@@ -742,7 +742,7 @@ static const struct rt_field rt_field_position_fields[]= {
 };
 static bool field_position_init(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
-  bool attribute=dvm__builtin_method()->sig[1]=='L';
+  bool attribute=dvm__builtin_method(vm)->sig[1]=='L';
   rt_set_int(vm,self,"field",attribute ? nargs>1 ? args[1].i : -1 : args[0].i);
   (dvm_set_field)(vm,self,"attribute","Ljava/text/Format$Field;",(union dvm_value) {
     .l=attribute ? args[0].l : 0
@@ -753,7 +753,7 @@ static bool field_position_init(struct dvm *vm,dvm_ref self,const union dvm_valu
 }
 static bool field_position_access(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
-  const char *name=dvm__builtin_method()->name;
+  const char *name=dvm__builtin_method(vm)->name;
   if (!strcmp(name,"getFieldAttribute")) {
     union dvm_value value= {0};
     (dvm_get_field)(vm,self,"attribute","Ljava/text/Format$Field;",&value);
@@ -814,12 +814,12 @@ static bool numfmt_string(struct dvm *vm,dvm_ref self,union dvm_value number,boo
 static bool numfmt_primitive(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
   (void)nargs;
-  return numfmt_string(vm,self,args[0],dvm__builtin_method()->sig[1]=='J',out);
+  return numfmt_string(vm,self,args[0],dvm__builtin_method(vm)->sig[1]=='J',out);
 }
 static bool decfmt_buffer(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
   (void)nargs;
-  bool integral=dvm__builtin_method()->sig[1]=='J';
+  bool integral=dvm__builtin_method(vm)->sig[1]=='J';
   union dvm_value text= {0},length= {0};
   if (!args[1].l) {
     dvm__throw(vm,"java/lang/NullPointerException","toAppendTo");
@@ -899,7 +899,7 @@ static bool numfmt_factory(struct dvm *vm,dvm_ref self,const union dvm_value *ar
   dvm_pin(vm,format);
   bool good=(dvm_set_field)(vm,format,"symbols","Ljava/text/DecimalFormatSymbols;",symbols);
   if(good) {
-    const char *name=builtin_name();
+    const char *name=builtin_name(vm);
     const bool indian=rt_get_int(vm,symbols.l,"secondaryGroup")==2;
     const char *pattern=indian ? "#,##,##0.###" : "#,##0.###";
     if(dvm_streq(name,"getIntegerInstance")) {
@@ -992,7 +992,7 @@ static bool choice_get(struct dvm *vm,dvm_ref self,const union dvm_value *args,i
 {
   (void)args;
   (void)nargs;
-  bool limits=!strcmp(dvm__builtin_method()->name,"getLimits");
+  bool limits=!strcmp(dvm__builtin_method(vm)->name,"getLimits");
   union dvm_value field= {0};
   (dvm_get_field)(vm,self,limits ? "choiceLimits" : "choiceFormats",limits ? "[D" : "[Ljava/lang/String;",&field);
   if (limits) return o_clone(vm,field.l,NULL,0,out);
@@ -1109,7 +1109,7 @@ done:
 }
 static bool choice_format(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
-  double value=dvm__builtin_method()->sig[1]=='J' ? (double)args[0].j : args[0].d;
+  double value=dvm__builtin_method(vm)->sig[1]=='J' ? (double)args[0].j : args[0].d;
   union dvm_value limits= {0},formats= {0};
   (dvm_get_field)(vm,self,"choiceLimits","[D",&limits);
   (dvm_get_field)(vm,self,"choiceFormats","[Ljava/lang/String;",&formats);
@@ -1135,7 +1135,7 @@ static bool choice_format(struct dvm *vm,dvm_ref self,const union dvm_value *arg
 static bool choice_next(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
   (void)self;
-  bool up=strcmp(dvm__builtin_method()->name,"previousDouble")!=0;
+  bool up=strcmp(dvm__builtin_method(vm)->name,"previousDouble")!=0;
   if (nargs>1) up=args[1].i!=0;
   RETD(isnan(args[0].d) ? args[0].d : nextafter(args[0].d,up ? INFINITY : -INFINITY));
 }
@@ -1193,7 +1193,7 @@ static const struct rt_field rt_parse_position_fields[]= {
 };
 static bool parse_position_field(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
-  const char *name=dvm__builtin_method()->name;
+  const char *name=dvm__builtin_method(vm)->name;
   if (!strcmp(name,"<init>")) {
     rt_set_int(vm,self,"index",args[0].i);
     rt_set_int(vm,self,"errorIndex",-1);
@@ -1256,8 +1256,8 @@ static bool choice_parse(struct dvm *vm,dvm_ref self,const union dvm_value *args
     size_t n=text->string_length;
     bool match=start>=0 && (uint32_t)start<=source->string_length && n<=source->string_length-(uint32_t)start;
     for (size_t k=0; match && k<n; ++k) {
-      uint16_t a=source->string_units ? source->string_units[start+k] : (unsigned char)source->utf8[start+k];
-      uint16_t b=text->string_units ? text->string_units[k] : (unsigned char)text->utf8[k];
+      uint16_t a=dvm__extra(source)->string_units ? dvm__extra(source)->string_units[start+k] : (unsigned char)source->utf8[start+k];
+      uint16_t b=dvm__extra(text)->string_units ? dvm__extra(text)->string_units[k] : (unsigned char)text->utf8[k];
       match=a==b;
     }
     if (match && (size_t)start+n>(size_t)furthest) {
@@ -1676,7 +1676,7 @@ static bool message_locale(struct dvm *vm,dvm_ref self,const union dvm_value *ar
 }
 static bool message_formats(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
-  const char *name=dvm__builtin_method()->name;
+  const char *name=dvm__builtin_method(vm)->name;
   bool by_argument=strstr(name,"ByArgumentIndex")!=NULL;
   union dvm_value formats= {0},indices= {0};
   (dvm_get_field)(vm,self,"formats","[Ljava/text/Format;",&formats);
@@ -1900,7 +1900,7 @@ static bool td_is_rtl(struct dvm *vm,dvm_ref self,const union dvm_value *args,
   const char *ascii=NULL;
   struct dvm_method *char_at=NULL;
   struct dvm_object *o=dvm__obj(vm,text);
-  bool array=builtin_sig()[1]=='[';
+  bool array=builtin_sig(vm)[1]=='[';
   if(!o) {
     if(array) {
       dvm__throw(vm,"java/lang/NullPointerException","array == null");
@@ -1915,7 +1915,7 @@ static bool td_is_rtl(struct dvm *vm,dvm_ref self,const union dvm_value *args,
   } else if(o->kind==DVM_OBJ_STRING) {
     if(!string_index(vm,o)) return false;
     length=(int32_t)o->string_length;
-    units=o->string_units;
+    units=dvm__extra(o)->string_units;
     ascii=units ? NULL : o->utf8;
   } else {
     struct dvm_class *c=dvm_object_class(vm,text);
@@ -2191,7 +2191,7 @@ static bool static_builder_set(struct dvm *vm,dvm_ref self,
     {"setWidth","width","I"},{"setPaint","paint","Landroid/text/TextPaint;"},
     {"setLineBreakConfig","lineBreakConfig",LINE_BREAK_CONFIG}
   };
-  const char *name=builtin_name();
+  const char *name=builtin_name(vm);
   if(dvm_streq(name,"setLineBreakConfig") && !ARG(0).l) {
     dvm__throw(vm,"java/lang/NullPointerException","lineBreakConfig");
     return false;
@@ -2591,7 +2591,7 @@ static bool boring_layout_property(struct dvm *vm,dvm_ref self,
   (void)nargs;
   struct textview_layout *layout=layout_data(vm,self);
   if (!layout) return false;
-  const char *name=builtin_name();
+  const char *name=builtin_name(vm);
   if (dvm_streq(name,"getLineStart")) RETI(ARG(0).i ? layout->source_end : 0);
   if (dvm_streq(name,"getLineTop")) RETI(ARG(0).i ? (int)layout->height : 0);
   if (dvm_streq(name,"getLineDescent")) RETI((int)layout->lines[0].descent);

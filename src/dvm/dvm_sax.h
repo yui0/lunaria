@@ -22,7 +22,7 @@ static bool sax_locator_get(struct dvm *vm,dvm_ref self,const union dvm_value *a
 {
   (void)args;
   (void)nargs;
-  const char *name=builtin_name();
+  const char *name=builtin_name(vm);
   if(dvm_streq(name,"getLineNumber"))RETI(dom_int(vm,self,"lineNumber","I"));
   if(dvm_streq(name,"getColumnNumber"))RETI(dom_int(vm,self,"columnNumber","I"));
   RETL(dom_ref(vm,self,dvm_streq(name,"getPublicId") ? "publicId" : "systemId","Ljava/lang/String;"));
@@ -92,7 +92,7 @@ static bool sax_get_reader(struct dvm *vm,dvm_ref self,const union dvm_value *ar
 }
 static bool sax_handler(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
-  const char *name=builtin_name(),*field,*type;
+  const char *name=builtin_name(vm),*field,*type;
   if(strstr(name,"ContentHandler")) {
     field="contentHandler";
     type="Lorg/xml/sax/ContentHandler;";
@@ -152,7 +152,7 @@ static bool sax_attributes_get(struct dvm *vm,dvm_ref self,const union dvm_value
 {
   struct rt_list *values=list_of(vm,dom_ref(vm,self,"values","Ljava/util/List;"));
   int count=values ? (int)values->size : 0;
-  const char *name=builtin_name(),*sig=builtin_sig();
+  const char *name=builtin_name(vm),*sig=builtin_sig(vm);
   if(!nargs)RETI(count);
   int index=-1;
   bool numeric=sig && sig[1]=='I';
