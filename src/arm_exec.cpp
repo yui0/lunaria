@@ -4344,9 +4344,13 @@ static size_t guest_a32_span(uint32_t va) {
   /* ARM32 images are not confined to A64_IMAGE_END. UE4's read-only
    * strings live above 64 MiB and can cross pages inside a PT_LOAD.
    * Use the mapped image extent rather than truncating at the next page. */
-  for (const auto &r : g_loaded_regions)
-    if (va >= r.lo && va < r.hi)
-      return r.hi - va;
+  {
+    std::shared_lock<std::shared_mutex> region_lk(g_loaded_regions_mu);
+    const uint32_t process_pid = a64_current_guest_pid();
+    for (const auto &r : g_loaded_regions)
+      if (r.process_pid == process_pid && va >= r.lo && va < r.hi)
+        return r.hi - va;
+  }
   if (va < A64_IMAGE_END) return A64_IMAGE_END - va;
   if (va >= HEAP_BASE && va < HEAP_BASE + g_heap_size)
     return HEAP_BASE + g_heap_size - va;
@@ -8032,6 +8036,11 @@ static uint32_t guest_pid(void)
   return GUEST_TID_BASE;
 }
 
+uint32_t a64_current_guest_pid(void)
+{
+  return guest_pid();
+}
+
 static uint32_t current_guest_ppid(void)
 {
   const ArmThread *thread = thread_slot_by_tid(g_current_tid);
@@ -8726,14 +8735,17 @@ static uint64_t guest_maps_key(uint32_t heap_top)
   mix(g_mmap2_base);
   mix(g_mmap2_next);
   mix(g_cb_stack_mapped.load(std::memory_order_acquire));
-  for (const auto &r : g_loaded_regions) {
-    mix(r.lo);
-    mix(r.hi);
-    mix(r.flags);
-    mix(r.file_off);
-    mix(r.file_hi);
-    mix(r.backing_inode);
-    mix(r.process_pid);
+  {
+    std::shared_lock<std::shared_mutex> region_lk(g_loaded_regions_mu);
+    for (const auto &r : g_loaded_regions) {
+      mix(r.lo);
+      mix(r.hi);
+      mix(r.flags);
+      mix(r.file_off);
+      mix(r.file_hi);
+      mix(r.backing_inode);
+      mix(r.process_pid);
+    }
   }
   for (const auto &t : g_threads) {
     if (!t.id || t.finished || !t.stack_base || !t.stack_size) continue;
@@ -8872,6 +8884,8 @@ static const char *synth_guest_maps(void) {
     std::string name;
   };
   std::vector<MapEnt> ents;
+  const std::vector<LoadedRegion> loaded_regions =
+      a64_loaded_regions_snapshot(guest_pid());
   auto emit_a64 = [&](GuestVA lo, GuestVA hi, const char *perm,
                       uint64_t off, unsigned maj, unsigned min,
   unsigned long long ino, const char *name) {
@@ -8893,8 +8907,7 @@ static const char *synth_guest_maps(void) {
     emit_a64(lo, hi, perm, 0, 0, 0, 0, name);
   };
 
-  for (const auto &r : g_loaded_regions) {
-    if (r.process_pid != guest_pid()) continue;
+  for (const auto &r : loaded_regions) {
     char perm[5];
     perm[0] = (r.flags & 4u) ? 'r' : '-';
     perm[1] = (r.flags & 2u) ? 'w' : '-';
@@ -9099,8 +9112,7 @@ static const char *synth_guest_maps(void) {
         if (at < host_lo && next > host_lo) next = host_lo;
         if (at < brk_used && next > brk_used && next > brk_lo && at < brk_hi) next = brk_used;
         bool named = false;
-        for (const auto &r : g_loaded_regions) {
-          if (r.process_pid != guest_pid()) continue;
+        for (const auto &r : loaded_regions) {
           const GuestVA rlo = a64_guest_va(r.lo), rhi = a64_guest_va(r.hi);
           if (rhi <= at) continue;
           if (rlo <= at) {
@@ -9825,7 +9837,10 @@ static uint64_t synth_task_digest(uint32_t pid, uint32_t sched_tid, unsigned liv
   if (which != SYNTH_TASK_COMM) {
     mix(signal_mask_load(sched_tid));
     mix(g_a64_maps_gen.load(std::memory_order_acquire));   /* Vm* totals */
-    mix(g_loaded_regions.size());                           /* VmExe / VmLib */
+    {
+      std::shared_lock<std::shared_mutex> region_lk(g_loaded_regions_mu);
+      mix(g_loaded_regions.size());                         /* VmExe / VmLib */
+    }
   }
   return h;
 }
@@ -10180,16 +10195,19 @@ static int format_guest_status(char *text, size_t capacity,
    * them from the modules actually mapped: the largest executable image is the
    * one the process was started from. */
   unsigned long long exe_kb = 0, lib_kb = 0;
-  for (const auto &r : g_loaded_regions) {
-    if (r.process_pid != tgid) continue;
-    if (!(r.flags & 1u) || r.hi <= r.lo) continue;
-    const unsigned long long kb = (unsigned long long)(r.hi - r.lo) / 1024ull;
-    if (kb > exe_kb) {
-      lib_kb += exe_kb;
-      exe_kb = kb;
-    }
-    else             {
-      lib_kb += kb;
+  {
+    std::shared_lock<std::shared_mutex> region_lk(g_loaded_regions_mu);
+    for (const auto &r : g_loaded_regions) {
+      if (r.process_pid != tgid) continue;
+      if (!(r.flags & 1u) || r.hi <= r.lo) continue;
+      const unsigned long long kb = (unsigned long long)(r.hi - r.lo) / 1024ull;
+      if (kb > exe_kb) {
+        lib_kb += exe_kb;
+        exe_kb = kb;
+      }
+      else             {
+        lib_kb += kb;
+      }
     }
   }
   /* Asked once: it reads the environment, and an app may read this file thousands of times a second. */
@@ -35196,7 +35214,10 @@ static void host_fork_child_enter(uint32_t parent_guest_pid, pid_t parent_host_p
   GUEST_TID_BASE = (uint32_t)getpid();
   GUEST_PPID = parent_guest_pid;
   signal_handlers_fork_copy(old_pid, GUEST_TID_BASE);
-  for (auto &r : g_loaded_regions) if (r.process_pid == old_pid) r.process_pid = GUEST_TID_BASE;
+  {
+    std::unique_lock<std::shared_mutex> region_lk(g_loaded_regions_mu);
+    for (auto &r : g_loaded_regions) if (r.process_pid == old_pid) r.process_pid = GUEST_TID_BASE;
+  }
   for (auto &m : g_module_phdrs) if (m.process_pid == old_pid) m.process_pid = GUEST_TID_BASE;
   /* Only the caller survives: every other guest thread of the parent is gone. */
   for (auto &t : g_threads) {
@@ -35243,8 +35264,15 @@ static int a64_guest_munmap(ArmExecCtx *ctx, GuestVA address, uint64_t length)
   /* The fixed image arena also contains the emulator ABI. Dynamic mappings
    * outside it are the ranges backed by independent host reservations. */
   if (lo < A64_GUEST_BASE + A64_GUEST_SIZE && hi > A64_GUEST_BASE) {
-    if (lo >= A64_GUEST_BASE && hi <= A64_GUEST_BASE + A64_GUEST_SIZE)
+    if (lo >= A64_GUEST_BASE && hi <= A64_GUEST_BASE + A64_GUEST_SIZE) {
+      const bool removed_exec = a64_map_remove((GuestVA)lo, (GuestVA)hi,
+                                             /*release=*/false);
+      if (removed_exec) a64_code_changed(*ctx, (GuestVA)lo, (size_t)(hi - lo));
+      if (LUNARIA_ENV("LUNARIA_TRACE_MMAP"))
+        fprintf(stderr, "[munmap] image 0x%llx+%llu\n",
+                (unsigned long long)lo, (unsigned long long)(hi - lo));
       return 0;
+    }
     return EINVAL;
   }
   std::vector<std::pair<uint64_t, uint64_t>> pieces{{lo, hi}};
@@ -35297,8 +35325,11 @@ static uint64_t a32_mapped_end(uint64_t at)
   };
   for (size_t i = 0; i < g_a32_vmas.n; ++i)
     in(g_a32_vmas.v[i].lo, g_a32_vmas.v[i].hi);
-  for (const auto &r : g_loaded_regions)
-    if (r.process_pid == guest_pid()) in(r.lo, r.hi);
+  {
+    std::shared_lock<std::shared_mutex> region_lk(g_loaded_regions_mu);
+    for (const auto &r : g_loaded_regions)
+      if (r.process_pid == guest_pid()) in(r.lo, r.hi);
+  }
   in(HEAP_BASE, (uint64_t)HEAP_BASE + g_heap_size);
   in(STACK_BASE, (uint64_t)STACK_BASE + STACK_SIZE);
   for (const auto &t : g_threads)
@@ -35331,14 +35362,17 @@ static bool guest_memory_access(struct ArmExecCtx *ctx, GuestVA va, size_t size,
     uint64_t end = a32_mapped_end(at);
     if (end <= at) return false;
     uint32_t prot = 3u; /* anonymous heap and stacks */
-    for (size_t i = 0; i < g_loaded_regions.size(); ++i) {
-      const struct LoadedRegion *r = &g_loaded_regions[i];
-      if (r->process_pid != guest_pid()) continue;
-      if (r->lo > at && r->lo < end) end = r->lo;
-      if (at >= r->lo && at < r->hi) {
-        prot = ((r->flags & 4u) ? 1u : 0u) |
-               ((r->flags & 2u) ? 2u : 0u);
-        if (r->hi < end) end = r->hi;
+    {
+      std::shared_lock<std::shared_mutex> region_lk(g_loaded_regions_mu);
+      for (size_t i = 0; i < g_loaded_regions.size(); ++i) {
+        const struct LoadedRegion *r = &g_loaded_regions[i];
+        if (r->process_pid != guest_pid()) continue;
+        if (r->lo > at && r->lo < end) end = r->lo;
+        if (at >= r->lo && at < r->hi) {
+          prot = ((r->flags & 4u) ? 1u : 0u) |
+                 ((r->flags & 2u) ? 2u : 0u);
+          if (r->hi < end) end = r->hi;
+        }
       }
     }
     const struct luna_vma_table *tables[2] = { &g_a32_image_prot, &g_a32_vmas };
@@ -35382,10 +35416,13 @@ static int a32_guest_mprotect(ArmExecCtx &ctx, uint32_t address,
   prot &= 7u;
   if (luna_vma_protect(&g_a32_vmas, lo, hi, prot)) return ENOMEM;
   ++g_a32_vma_gen;
-  for (const auto &r : g_loaded_regions)
-    if (r.hi > lo && r.lo < hi)
-      luna_vma_map(&g_a32_image_prot, std::max<uint64_t>(r.lo, lo),
-                   std::min<uint64_t>(r.hi, hi), true, prot, true);
+  {
+    std::shared_lock<std::shared_mutex> region_lk(g_loaded_regions_mu);
+    for (const auto &r : g_loaded_regions)
+      if (r.hi > lo && r.lo < hi)
+        luna_vma_map(&g_a32_image_prot, std::max<uint64_t>(r.lo, lo),
+                     std::min<uint64_t>(r.hi, hi), true, prot, true);
+  }
   /* Making a page executable is the point at which the translation of what
    * used to be there stops being allowed to live. */
   if (prot & 4u /* PROT_EXEC */) {
@@ -35478,8 +35515,10 @@ static int a32_guest_munmap(ArmExecCtx &ctx, uint32_t address, uint32_t length)
  * touch, which is how a packed library discards and re-faults its own code. */
 static void a32_dontneed_refill(uint32_t lo, uint32_t hi, ArmExecCtx &ctx)
 {
-  for (const auto &r : g_loaded_regions) {
-    if (r.process_pid != guest_pid() || r.hi <= lo || r.lo >= hi) continue;
+  const std::vector<LoadedRegion> regions =
+      a64_loaded_regions_snapshot(guest_pid());
+  for (const auto &r : regions) {
+    if (r.hi <= lo || r.lo >= hi) continue;
     const uint32_t from = std::max(r.lo, lo), to = std::min(r.hi, hi);
     const int fd = luna_file_open(r.path.c_str(), O_RDONLY | LUNA_FILE_CLOEXEC, 0);
     if (fd < 0) continue;
@@ -43449,7 +43488,9 @@ __attribute__((noinline)) static void dispatch_svc_general(ArmExecCtx &ctx, uint
       bool found_guest = false;
       if (handle == next_handle) {
         ln64_module *caller = NULL;
-        for (const auto &region : g_loaded_regions)
+        const std::vector<LoadedRegion> regions =
+            a64_loaded_regions_snapshot(guest_pid());
+        for (const auto &region : regions)
           if (lr >= region.lo && lr < region.hi) {
             caller = ln64_module_by_path(region.path.c_str());
             break;
@@ -52236,6 +52277,8 @@ aaudio_write_retry:
       if (r3 & 0x10u) {
         const GuestVA lo = a64_mapping_va(got);
         const size_t size = (size_t)((len + 4095u) & ~4095ull);
+        if (uint64_t hi = (uint64_t)lo + size; hi >= lo)
+          a64_loaded_regions_unmap(lo, hi);
         a64_code_changed(ctx, lo, size);
       }
       ret64(got);
@@ -53037,6 +53080,130 @@ aaudio_write_retry:
         ret32(0);
       }
       break;
+    }
+#endif
+#if defined(_WIN32)
+    /* MADV_DONTNEED on the Windows arena.  The arena holds module images as
+     * anonymous memcpy copies with no file backing to re-fault from, so read-only
+     * and executable PT_LOAD pages must be preserved.  Writable data/BSS and
+     * ordinary anonymous pages still follow DONTNEED semantics.  Split the
+     * request by page: one overlapping .text page must not preserve adjacent
+     * heap pages or writable GOT/data. */
+    if (advice == 4 /* MADV_DONTNEED */ && ctx.is_arm64) {
+      if (a & 4095ull) {
+        arm_set_errno(ctx, EINVAL);
+        ret32(~0u);
+        break;
+      }
+      if (len > UINT64_MAX - 4095ull) {
+        arm_set_errno(ctx, ENOMEM);
+        ret32(~0u);
+        break;
+      }
+      const uint64_t rounded_len = (len + 4095ull) & ~4095ull;
+      if (a > UINT64_MAX - rounded_len) {
+        arm_set_errno(ctx, ENOMEM);
+        ret32(~0u);
+        break;
+      }
+      const GuestVA lo = a64_mapping_va(a);
+      const GuestVA hi = lo + rounded_len;
+      GuestVA unmapped_fault = 0;
+      if (a64_access_fault_for_prot(lo, (size_t)rounded_len, 0u,
+                                     &unmapped_fault) != 0) {
+        arm_set_errno(ctx, ENOMEM);
+        ret32(~0u);
+        break;
+      }
+      const std::vector<LoadedRegion> regions =
+          a64_loaded_regions_snapshot(guest_pid());
+      const bool trace_madvise_split = LUNARIA_ENV("LUNARIA_TRACE_MMAP") != nullptr;
+      auto page_preserve = [&](GuestVA page) {
+        const GuestVA page_end = page + 4096ull;
+        bool in_module = false;
+        bool region_exec = false;
+        bool region_readonly = false;
+        for (const LoadedRegion &r : regions) {
+          const GuestVA region_lo = a64_guest_va(r.lo);
+          const GuestVA region_hi = a64_guest_va(r.hi);
+          if (page_end <= region_lo || page >= region_hi) continue;
+          in_module = true;
+          if (r.flags & 1u) region_exec = true;
+          if (!(r.flags & 2u)) region_readonly = true;
+        }
+
+        const A64MappedSpan *map = a64_cached_span(page);
+        bool preserve = false;
+        const char *reason = "anonymous";
+        /* Anonymous memory, including anonymous JIT pages, is not backed by
+         * the loaded module image and must be discarded/zeroed. */
+        if (in_module) {
+          /* Live VMA permissions win after mprotect().  Writable data/GOT/BSS
+           * is discarded; executable and read-only module pages remain. */
+          if (map) {
+            if (map->prot & 4u) {
+              preserve = true;
+              reason = "exec-vma";
+            } else if ((map->prot & 1u) && !(map->prot & 2u)) {
+              preserve = true;
+              reason = "readonly-vma";
+            } else {
+              /* The image loader may keep its backing VMA RW until the
+               * guest linker applies protections.  A non-writable PT_LOAD
+               * (R-X text or R-- rodata) is still file-backed image content;
+               * RW data/BSS remains discardable. */
+              preserve = region_exec || region_readonly;
+              reason = preserve ? "writable-vma-image-fallback"
+                                : "writable-vma";
+            }
+          } else {
+            /* Fallback for a page missing from the VMA cache: PF_X code or
+             * non-writable PT_LOAD data. */
+            preserve = region_exec || region_readonly;
+            reason = "ptload-fallback";
+          }
+        }
+        if (trace_madvise_split) {
+          fprintf(stderr,
+                  "[madvise-split] page=0x%llx pid=%u regions=%zu in_module=%d "
+                  "region_x=%d region_ro=%d vma=%p vma_prot=0x%x "
+                  "preserve=%d reason=%s\n",
+                  (unsigned long long)page, guest_pid(), regions.size(),
+                  (int)in_module, (int)region_exec, (int)region_readonly,
+                  (const void *)map, map ? map->prot : 0u, (int)preserve, reason);
+        }
+        return preserve;
+      };
+      bool failed = false;
+      for (GuestVA page = lo; page < hi && !failed;) {
+        const bool preserve = page_preserve(page);
+        const GuestVA page_end = page + 4096ull;
+        GuestVA group_end = page_end;
+        while (group_end < hi) {
+          if (page_preserve(group_end) != preserve) break;
+          group_end += 4096ull;
+        }
+        const size_t span = (size_t)(group_end - page);
+        void *host_page = ctx.mem.try_ptr(page, span);
+        if (!host_page) {
+          arm_set_errno(ctx, ENOMEM);
+          ret32(~0u);
+          failed = true;
+          break;
+        }
+        if (!preserve &&
+            luna_os_memory_advise(host_page, span, 4 /* MADV_DONTNEED */) != 0) {
+          arm_set_errno(ctx, errno);
+          ret32(~0u);
+          failed = true;
+          break;
+        }
+        page = group_end;
+      }
+      if (!failed) {
+        ret32(0);
+        break;
+      }
     }
 #endif
     if (luna_os_memory_advise(p, len, advice) != 0) {
@@ -72116,12 +72283,15 @@ static bool load_elf(ArmExecCtx &ctx, const char *path,
     }
     if(!is_exidx) {
       // Record each PT_LOAD with accurate ELF permissions so synth_guest_maps can mark code r-xp and data rw-p.
-      g_loaded_regions.push_back({va & ~0xfffu, ((va+msz)+0xfffu) & ~0xfffu,
-                                  phdrs[i].p_flags,
-                                  (uint64_t)phdrs[i].p_offset & ~0xfffull,
-                                  fsz ? (uint32_t)((va + fsz + 0xfffu) & ~0xfffull) : (va & ~0xfffu),
-                                  path, (uint64_t)st.st_ino});
-      guest_rx_bounds_refresh();
+      {
+        std::unique_lock<std::shared_mutex> region_lk(g_loaded_regions_mu);
+        g_loaded_regions.push_back({va & ~0xfffu, ((va+msz)+0xfffu) & ~0xfffu,
+                                    phdrs[i].p_flags,
+                                    (uint64_t)phdrs[i].p_offset & ~0xfffull,
+                                    fsz ? (uint32_t)((va + fsz + 0xfffu) & ~0xfffull) : (va & ~0xfffu),
+                                    path, (uint64_t)st.st_ino});
+        guest_rx_bounds_refresh_locked();
+      }
     }
   }
   if (exidx_va)
@@ -72212,19 +72382,22 @@ static bool load_elf(ArmExecCtx &ctx, const char *path,
       fprintf(stderr, "[arm32] cannot locate symbol %s referenced by %s\n", name, path);
       guest_dl_error("cannot locate symbol", name);
       ln64_remove(lnmod);
-      for (const auto &region : g_loaded_regions)
-        if (region.path == path) luna_vma_map(&g_a32_image_prot, region.lo, region.hi, false, 0, false);
-      ++g_a32_vma_gen;
-      g_loaded_regions.erase(std::remove_if(g_loaded_regions.begin(), g_loaded_regions.end(),
-      [path](const LoadedRegion &region) {
-        return region.path == path;
-      }), g_loaded_regions.end());
+      {
+        std::unique_lock<std::shared_mutex> region_lk(g_loaded_regions_mu);
+        for (const auto &region : g_loaded_regions)
+          if (region.path == path) luna_vma_map(&g_a32_image_prot, region.lo, region.hi, false, 0, false);
+        ++g_a32_vma_gen;
+        g_loaded_regions.erase(std::remove_if(g_loaded_regions.begin(), g_loaded_regions.end(),
+        [path](const LoadedRegion &region) {
+          return region.path == path;
+        }), g_loaded_regions.end());
+        guest_rx_bounds_refresh_locked();
+      }
       natives_changed();
       g_module_phdrs.erase(std::remove_if(g_module_phdrs.begin(), g_module_phdrs.end(),
       [base_addr](const ModulePhdr &module) {
         return module.load_bias == base_addr;
       }), g_module_phdrs.end());
-      guest_rx_bounds_refresh();
       return false;
     }
   }
@@ -73146,6 +73319,7 @@ extern "C" int arm_exec_a32_image_call(uint32_t fn, uint32_t argc, uint32_t argv
 extern "C" int arm_exec_a32_image_share(uint32_t address, uint32_t size,
                                         int fd, uint64_t offset) {
   if (!g_ctx || (address | size | offset) & 4095 || !size) return EINVAL;
+  std::unique_lock<std::shared_mutex> region_lk(g_loaded_regions_mu);
   for (auto &region : g_loaded_regions) {
     if (region.lo != address || region.hi != (uint64_t)address + size ||
         region.path != "[anonymous]") continue;
@@ -73162,42 +73336,47 @@ extern "C" int arm_exec_a32_image_share(uint32_t address, uint32_t size,
 #endif
 
 extern "C" void arm_exec_a32_image_deallocate(uint32_t lo, uint64_t hi) {
-  for (size_t i = 0; i < g_loaded_regions.size();) {
-    auto &r = g_loaded_regions[i];
-    if (r.hi <= lo || hi <= r.lo) { ++i; continue; }
-    uint32_t from = std::max(lo, r.lo);
-    uint32_t to = (uint32_t)std::min<uint64_t>(hi, r.hi);
+  bool changed = false;
+  {
+    std::unique_lock<std::shared_mutex> region_lk(g_loaded_regions_mu);
+    for (size_t i = 0; i < g_loaded_regions.size();) {
+      auto &r = g_loaded_regions[i];
+      if (r.hi <= lo || hi <= r.lo) { ++i; continue; }
+      uint32_t from = std::max(lo, r.lo);
+      uint32_t to = (uint32_t)std::min<uint64_t>(hi, r.hi);
 #ifdef __linux__
-    if (r.path == "[shared memory]") {
-      if (mmap(g_ctx->mem.ptr(from), to-from, PROT_READ | PROT_WRITE,
-               MAP_ANONYMOUS | MAP_PRIVATE | MAP_FIXED, -1, 0) == MAP_FAILED)
-        return;
-    } else
+      if (r.path == "[shared memory]") {
+        if (mmap(g_ctx->mem.ptr(from), to-from, PROT_READ | PROT_WRITE,
+                 MAP_ANONYMOUS | MAP_PRIVATE | MAP_FIXED, -1, 0) == MAP_FAILED)
+          return;
+      } else
 #endif
-    memset(g_ctx->mem.ptr(from), 0, to - from);
-    if (g_ctx->jit) g_ctx->jit->InvalidateCacheRange(from, to - from);
-    if (from == r.lo && to == r.hi) {
-      g_loaded_regions.erase(g_loaded_regions.begin() + i);
-    } else if (from == r.lo) {
-      r.file_off += to - r.lo;
-      r.file_hi = std::max(r.file_hi, to);
-      r.lo = to;
-      ++i;
-    } else {
-      auto right = r;
-      r.hi = from;
-      r.file_hi = std::min(r.file_hi, from);
-      if (to < right.hi) {
-        right.file_off += to - right.lo;
-        right.lo = to;
-        right.file_hi = std::max(right.file_hi, to);
-        g_loaded_regions.push_back(std::move(right));
+      memset(g_ctx->mem.ptr(from), 0, to - from);
+      if (g_ctx->jit) g_ctx->jit->InvalidateCacheRange(from, to - from);
+      if (from == r.lo && to == r.hi) {
+        g_loaded_regions.erase(g_loaded_regions.begin() + i);
+      } else if (from == r.lo) {
+        r.file_off += to - r.lo;
+        r.file_hi = std::max(r.file_hi, to);
+        r.lo = to;
+        ++i;
+      } else {
+        auto right = r;
+        r.hi = from;
+        r.file_hi = std::min(r.file_hi, from);
+        if (to < right.hi) {
+          right.file_off += to - right.lo;
+          right.lo = to;
+          right.file_hi = std::max(right.file_hi, to);
+          g_loaded_regions.push_back(std::move(right));
+        }
+        ++i;
       }
-      ++i;
+      changed = true;
     }
+    if (changed) guest_rx_bounds_refresh_locked();
   }
   a32_vma_map(lo, hi, false, 0);
-  guest_rx_bounds_refresh();
 }
 
 extern "C" int arm_exec_a32_image_protect(uint32_t address, uint32_t length, uint32_t prot) {
@@ -73218,6 +73397,8 @@ extern "C" uint64_t arm_exec_a32_image_virtual_size(void)
 
 extern "C" const char *arm_exec_a32_image_region(uint32_t addr, uint32_t *base,
     uint32_t *size, uint32_t *prot, uint64_t *offset) {
+  static thread_local std::string region_path;
+  std::shared_lock<std::shared_mutex> region_lk(g_loaded_regions_mu);
   for (const auto &region : g_loaded_regions) {
     if (addr < region.lo || addr >= region.hi) continue;
     *base = region.lo;
@@ -73225,7 +73406,8 @@ extern "C" const char *arm_exec_a32_image_region(uint32_t addr, uint32_t *base,
     *prot = ((region.flags & PF_R) ? 1u : 0u) | ((region.flags & PF_W) ? 2u : 0u) |
             ((region.flags & PF_X) ? 4u : 0u);
     *offset = region.file_off;
-    return region.path.c_str();
+    region_path = region.path;
+    return region_path.c_str();
   }
   return nullptr;
 }
@@ -73301,16 +73483,22 @@ extern "C" int arm_exec_a32_image_segment(void *path, uint32_t address,
   if (!g_ctx || !path || file_size > size || end > UINT32_MAX ||
       (protection & ~7u)) return -1;
   if (!size) return 0;
-  for (const auto &region : g_loaded_regions)
-    if (address < region.hi && end > region.lo) return -1;
+  {
+    std::shared_lock<std::shared_mutex> region_lk(g_loaded_regions_mu);
+    for (const auto &region : g_loaded_regions)
+      if (address < region.hi && end > region.lo) return -1;
+  }
   g_ctx->mem.map(address, file_size, bytes);
   a32_vma_map(address, end, true, protection, file_size != 0);
   const uint32_t flags = ((protection & 1) ? PF_R : 0) |
                          ((protection & 2) ? PF_W : 0) |
                          ((protection & 4) ? PF_X : 0);
-  g_loaded_regions.push_back({address, (uint32_t)end, flags, file_offset,
-                              address + file_size, (const char *)path, 0});
-  guest_rx_bounds_refresh();
+  {
+    std::unique_lock<std::shared_mutex> region_lk(g_loaded_regions_mu);
+    g_loaded_regions.push_back({address, (uint32_t)end, flags, file_offset,
+                                address + file_size, (const char *)path, 0});
+    guest_rx_bounds_refresh_locked();
+  }
   return 0;
 }
 
@@ -73324,9 +73512,12 @@ extern "C" int arm_exec_a32_image_map(uint32_t *address, uint32_t size,
     candidate = (candidate + mask) & ~(uint64_t)mask;
     if (!candidate || candidate + size > STACK_BASE) return -1;
     uint32_t next = 0;
-    for (const auto &region : g_loaded_regions) {
-      if (candidate < region.hi && candidate + size > region.lo)
-        next = std::max(next, region.hi);
+    {
+      std::shared_lock<std::shared_mutex> region_lk(g_loaded_regions_mu);
+      for (const auto &region : g_loaded_regions) {
+        if (candidate < region.hi && candidate + size > region.lo)
+          next = std::max(next, region.hi);
+      }
     }
     if (!next) break;
     if (!anywhere) return -1;
@@ -78065,7 +78256,9 @@ public:
           }
         }
         /* Loaded images too: a protector decrypts its own text in place. */
-        for (const auto &lr : g_loaded_regions) {
+        const std::vector<LoadedRegion> dump_regions =
+            a64_loaded_regions_snapshot(guest_pid());
+        for (const auto &lr : dump_regions) {
           if (lr.hi <= lr.lo || lr.hi - lr.lo > 0x8000000u) continue;
           const char *base = strrchr(lr.path.c_str(), '/');
           char name[PATH_MAX];
@@ -85017,6 +85210,17 @@ static void decode_relr(const uint64_t *relr, size_t n,
   }
 }
 
+static bool arm_elf_buffer_read(void *user, uint64_t offset, void *buffer,
+                                size_t length)
+{
+  const auto *file = static_cast<const ElfFile *>(user);
+  if (!file || !file->data() || offset > file->size() ||
+      length > file->size() - offset)
+    return false;
+  std::memcpy(buffer, file->data() + offset, length);
+  return true;
+}
+
 // load_elf64 — load an AArch64 ELF shared object into the guest address space.
 static bool load_elf64(ArmExecCtx &ctx, const char *path,
                        uint64_t &jni_onload_va, uint64_t &base_addr,
@@ -85127,6 +85331,19 @@ static bool load_elf64(ArmExecCtx &ctx, const char *path,
 
   // Map PT_LOAD segments.
   uint32_t lib_lo = UINT32_MAX, lib_hi = 0;
+  struct LoadedRegionRollback {
+    std::string path;
+    bool committed = false;
+    ~LoadedRegionRollback() {
+      if (committed) return;
+      std::unique_lock<std::shared_mutex> lk(g_loaded_regions_mu);
+      g_loaded_regions.erase(
+          std::remove_if(g_loaded_regions.begin(), g_loaded_regions.end(),
+                        [this](const LoadedRegion &r) { return r.path == path; }),
+          g_loaded_regions.end());
+      guest_rx_bounds_refresh_locked();
+    }
+  } region_rollback{path};
   for (int i = 0; i < ehdr->e_phnum; ++i) {
     if (phdrs[i].p_type != PT_LOAD) continue;
     if (phdrs[i].p_memsz == 0) continue;
@@ -85136,20 +85353,26 @@ static bool load_elf64(ArmExecCtx &ctx, const char *path,
     buf.place(ctx.mem, va, phdrs[i].p_offset, fsz, msz);
     if (va < lib_lo) lib_lo = va;
     if (va + msz > lib_hi) lib_hi = va + msz;
-    g_loaded_regions.push_back({va & ~0xfffu, ((va+msz)+0xfffu)&~0xfffu,
-                                (uint32_t)phdrs[i].p_flags,
-                                (uint64_t)phdrs[i].p_offset & ~0xfffull,
-                                fsz ? (uint32_t)((va + fsz + 0xfffu) & ~0xfffull) : (va & ~0xfffu),
-                                path, (uint64_t)st.st_ino});
-    guest_rx_bounds_refresh();
+    {
+      std::unique_lock<std::shared_mutex> region_lk(g_loaded_regions_mu);
+      g_loaded_regions.push_back({va & ~0xfffu, ((va+msz)+0xfffu)&~0xfffu,
+                                  (uint32_t)phdrs[i].p_flags,
+                                  (uint64_t)phdrs[i].p_offset & ~0xfffull,
+                                  fsz ? (uint32_t)((va + fsz + 0xfffu) & ~0xfffull) : (va & ~0xfffu),
+                                  path, (uint64_t)st.st_ino});
+      guest_rx_bounds_refresh_locked();
+    }
   }
   /* PT_GNU_RELRO: bionic's linker mprotect()s [start of page, end rounded up) read-only. */
-  for (int i = 0; i < ehdr->e_phnum; ++i) {
-    if (phdrs[i].p_type != 0x6474e552u || !phdrs[i].p_memsz) continue;
-    const uint32_t lo = (backing_base + (uint32_t)phdrs[i].p_vaddr) & ~0xfffu;
-    const uint32_t hi = (backing_base + (uint32_t)(phdrs[i].p_vaddr + phdrs[i].p_memsz) + 0xfffu) & ~0xfffu;
-    for (auto &r : g_loaded_regions)
-      if (r.path == path && r.lo <= lo && hi <= r.hi && (r.flags & 2u)) { r.relro_lo = lo; r.relro_hi = hi; }
+  {
+    std::unique_lock<std::shared_mutex> region_lk(g_loaded_regions_mu);
+    for (int i = 0; i < ehdr->e_phnum; ++i) {
+      if (phdrs[i].p_type != 0x6474e552u || !phdrs[i].p_memsz) continue;
+      const uint32_t lo = (backing_base + (uint32_t)phdrs[i].p_vaddr) & ~0xfffu;
+      const uint32_t hi = (backing_base + (uint32_t)(phdrs[i].p_vaddr + phdrs[i].p_memsz) + 0xfffu) & ~0xfffu;
+      for (auto &r : g_loaded_regions)
+        if (r.path == path && r.lo <= lo && hi <= r.hi && (r.flags & 2u)) { r.relro_lo = lo; r.relro_hi = hi; }
+    }
   }
   register_module_phdr(ctx, path, guest_base, phdrs,
                        (uint16_t)ehdr->e_phnum, true);
@@ -85187,6 +85410,7 @@ static bool load_elf64(ArmExecCtx &ctx, const char *path,
     if (g_map_image_only)
       fprintf(stderr, "[arm64] %s: runtime image mapped (base=0x%llx lo=0x%x hi=0x%x)\n",
               path, (unsigned long long)base_addr, lib_lo, lib_hi);
+    region_rollback.committed = true;
     return true;
   }
 
@@ -85239,6 +85463,8 @@ static bool load_elf64(ArmExecCtx &ctx, const char *path,
   const Elf64_Sym *dynsym = nullptr;
   size_t           dynsym_n = 0;
   const char      *dynstr = nullptr;
+  size_t           dynstr_size = 0;
+  uint64_t         dynversym_count = 0;
   GuestVA bionic_init_tls_va = 0;
   GuestVA bionic_init_thread_va = 0;
   GuestVA bionic_thread_add_va = 0;
@@ -85277,7 +85503,8 @@ static bool load_elf64(ArmExecCtx &ctx, const char *path,
       }
       return nullptr;
     };
-    uint64_t d_symtab = 0, d_strtab = 0, d_hash = 0, d_gnu_hash = 0;
+    uint64_t d_symtab = 0, d_strtab = 0, d_strsz = 0;
+    uint64_t d_hash = 0, d_gnu_hash = 0, d_versym = 0;
     uint64_t d_rela = 0, d_relasz = 0, d_jmprel = 0, d_pltrelsz = 0;
     uint64_t d_arela = 0, d_arelasz = 0, d_relr = 0, d_relrsz = 0;
     for (int i = 0; i < ehdr->e_phnum; ++i) {
@@ -85294,8 +85521,14 @@ static bool load_elf64(ArmExecCtx &ctx, const char *path,
         case DT_STRTAB:
           d_strtab = v;
           break;
+        case DT_STRSZ:
+          d_strsz = v;
+          break;
         case DT_HASH:
           d_hash = v;
+          break;
+        case DT_VERSYM:
+          d_versym = v;
           break;
         case DT_GNU_HASH:
           d_gnu_hash = v;
@@ -85341,8 +85574,12 @@ static bool load_elf64(ArmExecCtx &ctx, const char *path,
     /* The symbol count is not a dynamic entry: DT_HASH has it as nchain;
      * with only DT_GNU_HASH it is one past the last chain's end. */
     size_t nsyms = 0;
+    uint64_t hash_nchain = 0;
     if (d_hash) {
-      if (const auto *h = (const uint32_t *)file_ptr(d_hash, 8)) nsyms = h[1];
+      if (const auto *h = (const uint32_t *)file_ptr(d_hash, 8)) {
+        hash_nchain = h[1];
+        nsyms = h[1];
+      }
     } else if (d_gnu_hash) {
       const auto *h = (const uint32_t *)file_ptr(d_gnu_hash, 16);
       if (h) {
@@ -85365,12 +85602,63 @@ static bool load_elf64(ArmExecCtx &ctx, const char *path,
     } else if (d_symtab && d_strtab > d_symtab) {
       nsyms = (size_t)((d_strtab - d_symtab) / sizeof(Elf64_Sym));
     }
+    /* Packer shells (ACE/tprt and friends) append their own imports to
+     * .dynsym after building .hash, so DT_HASH's nchain can undercount the
+     * table: CN BlueArchive's libunity.so ships nchain=356 with 369 dynsym
+     * entries, and the appended imports (getpagesize, mprotect,
+     * g_tprt_pfn_array, ...) index 356..368.  nchain bounds *name lookups*
+     * only — relocation symbol indices address symtab directly, and bionic
+     * resolves them fine — so a naive `si >= dynsym_n` guard here silently
+     * skipped those JUMP_SLOTs, left their GOT entries authored (raw,
+     * load-bias-less), and the shell crashed on its first PLT call the
+     * moment BIND_NOW handed control to DT_INIT.  The section headers carry
+     * the authoritative .dynsym size; take it when they are sane. */
+    struct ln64_section_bounds sections{};
+    const bool sections_ok = ln64_parse_elf64_sections(
+        arm_elf_buffer_read, &buf, (uint64_t)buf.size(),
+        d_symtab, d_versym, d_strtab, &sections);
+    if (sections_ok && sections.has_dynsym &&
+        sections.dynsym_count > nsyms &&
+        file_ptr(d_symtab, (uint64_t)sections.dynsym_count * sizeof(Elf64_Sym))) {
+      nsyms = sections.dynsym_count;
+    }
+    if (sections_ok && sections.has_versym)
+      dynversym_count = sections.versym_count;
+    else if (d_versym)
+      dynversym_count = hash_nchain ? std::min<uint64_t>(hash_nchain, nsyms)
+                                    : nsyms;
+
+    uint64_t effective_strsz = d_strsz;
+    if (!effective_strsz && sections_ok && sections.has_strtab)
+      effective_strsz = sections.strtab_size;
     if (d_symtab && d_strtab && nsyms &&
         file_ptr(d_symtab, nsyms * sizeof(Elf64_Sym))) {
-      dynsym   = (const Elf64_Sym *)file_ptr(d_symtab, nsyms * sizeof(Elf64_Sym));
-      dynsym_n = nsyms;
-      dynstr   = (const char *)file_ptr(d_strtab, 1);
+      const uint8_t *str_base = file_ptr(
+          d_strtab, effective_strsz ? effective_strsz : 1);
+      if (str_base && !effective_strsz) {
+        for (int i = 0; i < ehdr->e_phnum; ++i) {
+          const Elf64_Phdr &ph = phdrs[i];
+          if (ph.p_type != PT_LOAD || d_strtab < ph.p_vaddr ||
+              d_strtab >= ph.p_vaddr + ph.p_filesz)
+            continue;
+          const uint64_t off = ph.p_offset + (d_strtab - ph.p_vaddr);
+          const uint64_t file_avail = off < buf.size() ? buf.size() - off : 0;
+          effective_strsz = std::min<uint64_t>(
+              ph.p_filesz - (d_strtab - ph.p_vaddr), file_avail);
+          break;
+        }
+      }
+      if (effective_strsz > SIZE_MAX) effective_strsz = SIZE_MAX;
+      if (str_base && effective_strsz &&
+          file_ptr(d_strtab, effective_strsz)) {
+        dynsym   = (const Elf64_Sym *)file_ptr(d_symtab, nsyms * sizeof(Elf64_Sym));
+        dynsym_n = nsyms;
+        dynstr   = (const char *)str_base;
+        dynstr_size = (size_t)std::min<uint64_t>(effective_strsz, SIZE_MAX);
+      }
     }
+    if (lnmod)
+      ln64_module_set_bounds(lnmod, nsyms, dynstr_size, dynversym_count);
     auto add_rela = [&](uint64_t va, uint64_t size) {
       const auto *r = (const Elf64_Rela *)file_ptr(va, size);
       if (r && size >= sizeof(Elf64_Rela))
@@ -85433,19 +85721,23 @@ static bool load_elf64(ArmExecCtx &ctx, const char *path,
 
   auto reject_relocation = [&]() {
     ln64_remove(lnmod);
-    for (const auto &region : g_loaded_regions)
-      if (region.path == path) luna_vma_map(&g_a32_image_prot, region.lo, region.hi, false, 0, false);
-    ++g_a32_vma_gen;
-    g_loaded_regions.erase(std::remove_if(g_loaded_regions.begin(), g_loaded_regions.end(),
-    [path](const LoadedRegion &region) {
-      return region.path == path;
-    }), g_loaded_regions.end());
+    {
+      std::unique_lock<std::shared_mutex> region_lk(g_loaded_regions_mu);
+      for (const auto &region : g_loaded_regions)
+        if (region.path == path) luna_vma_map(&g_a32_image_prot, region.lo, region.hi, false, 0, false);
+      ++g_a32_vma_gen;
+      g_loaded_regions.erase(std::remove_if(g_loaded_regions.begin(), g_loaded_regions.end(),
+      [path](const LoadedRegion &region) {
+        return region.path == path;
+      }), g_loaded_regions.end());
+      guest_rx_bounds_refresh_locked();
+    }
+    region_rollback.committed = true;
     natives_changed();
     g_module_phdrs.erase(std::remove_if(g_module_phdrs.begin(), g_module_phdrs.end(),
     [guest_base](const ModulePhdr &module) {
       return module.load_bias == guest_base;
     }), g_module_phdrs.end());
-    guest_rx_bounds_refresh();
     return false;
   };
 
@@ -85496,6 +85788,13 @@ static bool load_elf64(ArmExecCtx &ctx, const char *path,
     tls_module = ctx.a64_tls_module_count + 1u;
   }
 
+  auto dynstr_name = [&](uint32_t st_name) -> const char * {
+    if (!dynstr || !dynstr_size || st_name >= dynstr_size) return nullptr;
+    const char *name = dynstr + st_name;
+    if (!std::memchr(name, '\0', dynstr_size - st_name)) return nullptr;
+    return name;
+  };
+
   /* The module and in-module offset a TLS relocation names. A weak reference
    * nobody defines succeeds with module 0 and the addend as its value. */
   auto tls_symbol = [&](uint32_t index, int64_t addend, struct A64TlsModule &module,
@@ -85510,7 +85809,9 @@ static bool load_elf64(ArmExecCtx &ctx, const char *path,
       const bool local = symbol.st_shndx != SHN_UNDEF &&
           (ELF64_ST_BIND(symbol.st_info) == STB_LOCAL ||
            ELF64_ST_VISIBILITY(symbol.st_other) != STV_DEFAULT);
-      if (!local && lnmod && ln64_lookup(lnmod, dynstr + symbol.st_name, index, &resolved)) {
+      const char *symbol_name = dynstr_name(symbol.st_name);
+      if (!symbol_name) return false;
+      if (!local && lnmod && ln64_lookup(lnmod, symbol_name, index, &resolved)) {
         if (ELF64_ST_TYPE(resolved.info) != STT_TLS) return false;
         owner = ln64_module_bias(resolved.owner);
         symbol_offset = resolved.value - owner;
@@ -85554,14 +85855,15 @@ static bool load_elf64(ArmExecCtx &ctx, const char *path,
     if (!dynsym || !dynstr) continue;
     const Elf64_Sym *symbols = dynsym;
     const size_t count = dynsym_n;
-    const char *names = dynstr;
     for (size_t k = 0; k < rs.n; ++k) {
       const size_t index = ELF64_R_SYM(rs.relas[k].r_info);
       const uint32_t type = (uint32_t)ELF64_R_TYPE(rs.relas[k].r_info);
       if (type >= tls_dtpmod && type <= tls_desc) {
         if (tls_relocatable(rs.relas[k])) continue;
+        const char *tls_name = index && index < count
+                                   ? dynstr_name(symbols[index].st_name) : nullptr;
         fprintf(stderr, "[arm64] cannot resolve TLS relocation %u (%s) in %s\n", type,
-                index && index < count ? names + symbols[index].st_name : "local", path);
+                tls_name ? tls_name : "local", path);
         guest_dl_error("cannot resolve TLS relocation", path);
         return reject_relocation();
       }
@@ -85569,7 +85871,11 @@ static bool load_elf64(ArmExecCtx &ctx, const char *path,
       const Elf64_Sym *symbol = &symbols[index];
       if (symbol->st_shndx != SHN_UNDEF || ELF64_ST_BIND(symbol->st_info) == STB_WEAK)
         continue;
-      const char *name = names + symbol->st_name;
+      const char *name = dynstr_name(symbol->st_name);
+      if (!name) {
+        guest_dl_error("invalid symbol name", path);
+        return reject_relocation();
+      }
       struct ln64_sym found;
       if (g_guest_provider.count(name) || lookup_symbol_direct_va(name) ||
           lookup_symbol_svc(name) != UINT32_MAX ||
@@ -85609,7 +85915,7 @@ static bool load_elf64(ArmExecCtx &ctx, const char *path,
   if (dynsym && dynstr) {
     // Collect exported symbols
     for (size_t i = 0; i < dynsym_n; ++i) {
-      const char *n = dynstr + dynsym[i].st_name;
+      const char *n = dynstr_name(dynsym[i].st_name);
       if (!n || !*n) continue;
       if (luna_streq(n, "JNI_OnLoad") && dynsym[i].st_value)
         jni_onload_va = guest_base + dynsym[i].st_value;
@@ -85636,7 +85942,7 @@ static bool load_elf64(ArmExecCtx &ctx, const char *path,
      * they share with the emulator is published into its two variables. */
     if (!std::strcmp(image_name, "liblunaria_guest.so")) {
       for (size_t i = 0; i < dynsym_n; ++i) {
-        const char *n = dynstr + dynsym[i].st_name;
+        const char *n = dynstr_name(dynsym[i].st_name);
         if (!n || !*n || dynsym[i].st_shndx == SHN_UNDEF ||
             !dynsym[i].st_value)
           continue;
@@ -85744,7 +86050,6 @@ static bool load_elf64(ArmExecCtx &ctx, const char *path,
     for (auto &rs : rela_secs) {
       if (!dynsym || !dynstr) continue;
       const auto *stab = dynsym;
-      const char *str  = dynstr;
       for (size_t j = 0; j < rs.n; ++j) {
         const auto &rela = rs.relas[j];
         uint32_t si = (uint32_t)ELF64_R_SYM(rela.r_info);
@@ -85780,9 +86085,24 @@ static bool load_elf64(ArmExecCtx &ctx, const char *path,
             warn_unknown_reloc("arm64-reloc", rt, nullptr);
           continue;
         }
-        if (si >= dynsym_n) continue;
+        if (si >= dynsym_n) {
+          /* Out-of-range relocation symbols used to be skipped silently;
+           * that hid the packed-shell .hash/.dynsym mismatch for days. */
+          static std::atomic<unsigned> warned{0};
+          if (warned.fetch_add(1, std::memory_order_relaxed) < 8)
+            fprintf(stderr, "[arm64] %s: relocation symbol index %u >= "
+                    "dynsym count %zu — skipped\n", path, si, dynsym_n);
+          continue;
+        }
 
-        const char *sname = str + stab[si].st_name;
+        const char *sname = dynstr_name(stab[si].st_name);
+        if (!sname) {
+          static std::atomic<unsigned> bad_name_warned{0};
+          if (bad_name_warned.fetch_add(1, std::memory_order_relaxed) < 8)
+            fprintf(stderr, "[arm64] %s: relocation symbol %u has invalid name\n",
+                    path, si);
+          continue;
+        }
         uint64_t sym_va = 0;
         struct ln64_sym scoped {};
 
@@ -86081,15 +86401,29 @@ static bool load_elf64(ArmExecCtx &ctx, const char *path,
       fprintf(stderr, "[arm64] skipping INIT_ARRAY for %s%s\n", path,
               pure_libc_image ? " (pure-code provider)" :
               " (requested libc++ diagnostic mode)");
+    const bool diag_unity_got =
+        LUNARIA_ENV("LUNARIA_DIAG_UNITY_GOT") != nullptr &&
+        std::strstr(path, "libunity.so") != nullptr;
     struct ConstructorCall64 {
       decltype(run_ctor) *run;
-    } call = { &run_ctor };
+      ArmExecCtx *ctx;
+      bool diag_unity_got;
+    } call = { &run_ctor, &ctx, diag_unity_got };
     auto invoke_ctor = [](uint32_t fn, void *user) -> bool {
       auto *call = static_cast<ConstructorCall64 *>(user);
       const GuestVA previous_entry = g_active_ctor64;
       const uint32_t previous_tid = g_active_ctor64_tid;
       g_active_ctor64 = a64_guest_va(fn);
       g_active_ctor64_tid = g_current_tid;
+      if (call->diag_unity_got && call->ctx) {
+        constexpr uint32_t kDiagGotSlot = 0x116ab640u;
+        uint64_t v = 0;
+        if (void *slot = call->ctx->mem.try_ptr(kDiagGotSlot, sizeof(v)))
+          std::memcpy(&v, slot, sizeof(v));
+        fprintf(stderr, "[diag] pre-ctor fn=0x%x tid=%u ctx=%p GOT=0x%llx\n",
+                fn, g_current_tid, (void *)call->ctx,
+                (unsigned long long)v);
+      }
       const bool ok = (*call->run)(g_active_ctor64, "ctor", 0, 1);
       g_active_ctor64 = previous_entry;
       g_active_ctor64_tid = previous_tid;
@@ -86097,32 +86431,198 @@ static bool load_elf64(ArmExecCtx &ctx, const char *path,
     };
     ln64_module *module = ln64_module_by_path(path);
     if (skip_init) ln64_mark_initialized(module);
+    /* Pre-init verification.  A mismatch before any constructor runs means
+     * the relocation write or memory mapping itself is wrong; it must not be
+     * classified as a later shell hook.  The expensive guest-VA view check
+     * and per-slot logging are diagnostics only. */
+    {
+      unsigned pre_init_corrupt = 0;
+      for (const auto &rel : applied_got_relocs) {
+        uint64_t actual = 0;
+        void *slot = ctx.mem.try_ptr(rel.addr, sizeof(actual));
+        if (!slot) {
+          ++pre_init_corrupt;
+          if (pre_init_corrupt <= 16)
+            fprintf(stderr, "[arm64] pre-init GOT unmapped: %s slot=0x%08x "
+                    "expected=0x%llx (%s)\n", path, rel.addr,
+                    (unsigned long long)rel.value, rel.symbol.c_str());
+          continue;
+        }
+        std::memcpy(&actual, slot, sizeof(actual));
+        if (diag_unity_got) {
+          uint64_t actual_guest = 0;
+          if (void *guest_slot = ctx.mem.try_ptr(
+                  (GuestVA)(A64_GUEST_BASE + rel.addr), sizeof(actual_guest)))
+            std::memcpy(&actual_guest, guest_slot, sizeof(actual_guest));
+          if (actual_guest != actual)
+            fprintf(stderr, "[arm64] pre-init VIEW SPLIT: %s slot=0x%08x "
+                    "narrow=0x%llx guest=0x%llx (%s)\n", path, rel.addr,
+                    (unsigned long long)actual,
+                    (unsigned long long)actual_guest, rel.symbol.c_str());
+        }
+        if (actual != rel.value) {
+          ++pre_init_corrupt;
+          if (pre_init_corrupt <= 16)
+            fprintf(stderr, "[arm64] pre-init GOT mismatch: %s slot=0x%08x "
+                    "expected=0x%llx actual=0x%llx (%s)\n", path, rel.addr,
+                    (unsigned long long)rel.value,
+                    (unsigned long long)actual, rel.symbol.c_str());
+        }
+      }
+      if (pre_init_corrupt) {
+        fprintf(stderr, "[arm64] %s: rejecting image: %u GOT slot(s) "
+                "diverged before INIT (A64_GUEST_BASE=0x%llx)\n", path,
+                pre_init_corrupt, (unsigned long long)A64_GUEST_BASE);
+        return reject_relocation();
+      }
+      if (diag_unity_got)
+        fprintf(stderr, "[arm64] %s: pre-init GOT readback: %zu slot(s) "
+                "applied, 0 diverged\n", path, applied_got_relocs.size());
+    }
     if (!skip_init && module && !ln64_call_init(module, invoke_ctor, &call))
-      return false;
+      return reject_relocation();
   }
 
   /* PT_GNU_RELRO makes these words read-only on Android before application
-   * code runs.  A changed word here proves that Lunaria's constructor path
-   * has violated the loader/memory contract; report every early mismatch
-   * and reject the image rather than converting it into an endless NULL
-   * call/retry loop. */
-  unsigned corrupt_got = 0;
+   * code runs.  A changed word here used to prove that Lunaria's
+   * constructor path violated the loader/memory contract — but packer
+   * shells legitimately rewrite their own GOT from DT_INIT: ACE/tprt's
+   * ELF_HOOK machinery shifted 342 libc JUMP_SLOTs in CN BlueArchive's
+   * libunity.so during its shell INIT, and a device's bionic accepts that
+   * without question.  Rejecting the image on any change turned the guard
+   * that catches Lunaria's own execution/memory boundary bugs into a
+   * packer killer.  Warn with the slot details and accept by default;
+   * LUNARIA_STRICT_CTOR_GOT=1 restores the reject for boundary debugging. */
+  unsigned corrupt_got = 0, hook_got = 0, invalid_hook_got = 0;
+  const bool strict_got = LUNARIA_ENV("LUNARIA_STRICT_CTOR_GOT") != nullptr;
+  const char *hook_policy = std::getenv("LUNARIA_ALLOW_CTOR_GOT_HOOK");
+  const bool allow_all_hooks = hook_policy &&
+      (!std::strcmp(hook_policy, "1") || !std::strcmp(hook_policy, "all") ||
+       !std::strcmp(hook_policy, "yes"));
+  const bool deny_all_hooks = strict_got ||
+      (hook_policy && (!std::strcmp(hook_policy, "0") ||
+                       !std::strcmp(hook_policy, "deny")));
+
+  std::vector<std::pair<uint64_t, uint64_t>> known_hook_ranges;
+  if (const char *ranges = std::getenv("LUNARIA_SHELL_HOOK_RANGES")) {
+    const char *cursor = ranges;
+    while (*cursor) {
+      char *end = nullptr;
+      uint64_t lo = std::strtoull(cursor, &end, 0);
+      if (!end || end == cursor || *end != '-') break;
+      cursor = end + 1;
+      uint64_t hi = std::strtoull(cursor, &end, 0);
+      if (!end || end == cursor || hi < lo) break;
+      known_hook_ranges.emplace_back(lo, hi);
+      cursor = end;
+      if (*cursor == ',') ++cursor;
+    }
+  }
+
+  const std::vector<LoadedRegion> got_regions =
+      a64_loaded_regions_snapshot(guest_pid());
+  auto slot_in_module = [&](uint32_t slot) {
+    for (const LoadedRegion &r : got_regions)
+      if (r.path == path && r.lo <= slot &&
+          (uint64_t)slot + sizeof(uint64_t) <= r.hi)
+        return true;
+    return false;
+  };
+  auto hook_target_valid = [&](uint64_t target, uint32_t &prot,
+                               uint32_t &region_flags, const char *&reason) {
+    prot = 0;
+    region_flags = 0;
+    reason = "unmapped";
+    if (!target || (target & 3u)) {
+      reason = "null-or-misaligned";
+      return false;
+    }
+    const GuestVA mapped_va = a64_mapping_va((GuestVA)target);
+    const A64MappedSpan *span = a64_cached_span(mapped_va);
+    if (!span) return false;
+    prot = span->prot;
+    if (span->prot & 4u) {
+      reason = "executable";
+      return true;
+    }
+
+    uint64_t target_off = UINT64_MAX;
+    if (target < A64_GUEST_SIZE) target_off = target;
+    else if (target >= A64_GUEST_BASE &&
+             target < A64_GUEST_BASE + A64_GUEST_SIZE)
+      target_off = target - A64_GUEST_BASE;
+
+    if (target_off != UINT64_MAX) {
+      for (const LoadedRegion &r : got_regions) {
+        if (r.path != path || target_off < r.lo || target_off >= r.hi)
+          continue;
+        region_flags = r.flags;
+        if (r.flags & 1u) {
+          reason = "module-executable";
+          return true;
+        }
+      }
+    }
+    for (const auto &range : known_hook_ranges) {
+      if (target >= range.first && target < range.second) {
+        reason = "known-shell-range";
+        return true;
+      }
+    }
+    reason = "non-executable-and-not-known-shell-range";
+    return false;
+  };
+
   for (const auto &rel : applied_got_relocs) {
     uint64_t actual = 0;
-    std::memcpy(&actual, ctx.mem.ptr(rel.addr), sizeof actual);
+    void *slot = ctx.mem.try_ptr(rel.addr, sizeof(actual));
+    if (slot) std::memcpy(&actual, slot, sizeof(actual));
     if (actual == rel.value) continue;
-    if (corrupt_got++ < 16)
-      fprintf(stderr, "[arm64] relocation corrupted during constructors: "
-                      "%s slot=0x%08x expected=0x%llx actual=0x%llx (%s)\n",
-              path, rel.addr, (unsigned long long)rel.value,
-              (unsigned long long)actual, rel.symbol.c_str());
+
+    const bool slot_ok = slot_in_module(rel.addr);
+    uint32_t target_prot = 0;
+    uint32_t target_region_flags = 0;
+    const char *target_reason = "not-checked";
+    const bool target_ok = actual != 0 &&
+        hook_target_valid(actual, target_prot, target_region_flags,
+                          target_reason);
+    const bool accepted = !deny_all_hooks && actual != 0 &&
+        (allow_all_hooks || (slot_ok && target_ok));
+
+    if (!accepted) {
+      ++corrupt_got;
+      if (corrupt_got <= 16)
+        fprintf(stderr, "[arm64] GOT rewrite rejected during constructors: "
+                        "%s slot=0x%08x expected=0x%llx actual=0x%llx "
+                        "slot_in_module=%d target_prot=0x%x "
+                        "target_region_flags=0x%x target=%s (%s)\n",
+                path, rel.addr, (unsigned long long)rel.value,
+                (unsigned long long)actual, slot_ok, target_prot,
+                target_region_flags, target_reason, rel.symbol.c_str());
+      continue;
+    }
+
+    ++hook_got;
+    if (!slot_ok || !target_ok) ++invalid_hook_got;
+    if (hook_got <= 8)
+      fprintf(stderr, "[arm64] %s: GOT slot rewritten by constructor "
+                      "(shell hook): slot=0x%08x expected=0x%llx "
+                      "actual=0x%llx slot_in_module=%d target_prot=0x%x "
+                      "target_region_flags=0x%x target=%s (%s)\n", path,
+              rel.addr, (unsigned long long)rel.value,
+              (unsigned long long)actual, slot_ok, target_prot,
+              target_region_flags, target_reason, rel.symbol.c_str());
   }
   if (corrupt_got) {
     fprintf(stderr, "[arm64] %s: rejecting image: %u linker-owned GOT "
-                    "slot(s) changed during constructor execution\n", path,
-            corrupt_got);
-    return false;
+                    "slot(s) NULLed, invalid, or denied during constructor "
+                    "execution\n", path, corrupt_got);
+    return reject_relocation();
   }
+  if (hook_got)
+    fprintf(stderr, "[arm64] %s: %u linker-owned GOT slot(s) rewritten by "
+                    "constructors — accepted (%u unvalidated by policy)\n",
+            path, hook_got, invalid_hook_got);
 
   fprintf(stderr, "[arm64] %s loaded: base=0x%llx lo=0x%08x hi=0x%08x\n",
           path, (unsigned long long)base_addr, lib_lo, lib_hi);
@@ -86143,12 +86643,13 @@ static bool load_elf64(ArmExecCtx &ctx, const char *path,
     for (size_t i = 0; i < dynsym_n; ++i) {
       if (dynsym[i].st_shndx == SHN_UNDEF || !dynsym[i].st_value ||
           ELF64_ST_TYPE(dynsym[i].st_info) != STT_FUNC) continue;
-      const char *name = dynstr + dynsym[i].st_name;
-      if (luna_streq(name, "dlopen") || luna_streq(name, "android_dlopen_ext"))
+      const char *name = dynstr_name(dynsym[i].st_name);
+      if (name && (luna_streq(name, "dlopen") || luna_streq(name, "android_dlopen_ext")))
         g_guest_provider[name] = guest_base + dynsym[i].st_value;
     }
   }
   g_loaded_lib_paths.insert(path);
+  region_rollback.committed = true;
   return true;
 }
 
@@ -87306,7 +87807,10 @@ static bool guest_program_load(ArmExecCtx &ctx,
      * operation; take the emulator's execution lock for the same scope. */
     ArmLockGuard linker_lock;
     base = ctx.is_arm64 ? 0 : a32_next_image_base();
-    img.first_region = g_loaded_regions.size();
+    {
+      std::shared_lock<std::shared_mutex> region_lk(g_loaded_regions_mu);
+      img.first_region = g_loaded_regions.size();
+    }
     img.first_module = g_module_phdrs.size();
     uint32_t onload32=0;
     bool loaded=ctx.is_arm64 ? load_elf64(ctx,host,onload_va,base,true,true)
@@ -87315,7 +87819,10 @@ static bool guest_program_load(ArmExecCtx &ctx,
       fprintf(stderr, "[exec] %s: could not be mapped\n", words[0].c_str());
       return false;
     }
-    img.region_count = g_loaded_regions.size() - img.first_region;
+    {
+      std::shared_lock<std::shared_mutex> region_lk(g_loaded_regions_mu);
+      img.region_count = g_loaded_regions.size() - img.first_region;
+    }
     img.module_count = g_module_phdrs.size() - img.first_module;
   }
   /* load_elf64() accepts a backing offset, but an AArch64 process executes and
@@ -87353,8 +87860,11 @@ static bool guest_program_become(const std::vector<std::string> &words)
     if (g_threads[i].process_pid == self->process_pid) g_threads[i].process_execed = true;
   signal_handlers_exec_reset(self->process_pid);
   guest_dumpable_store(self->process_pid, 1);
-  for (size_t i = 0; i < img.region_count; ++i)
-    g_loaded_regions[img.first_region + i].process_pid = self->process_pid;
+  {
+    std::unique_lock<std::shared_mutex> region_lk(g_loaded_regions_mu);
+    for (size_t i = 0; i < img.region_count; ++i)
+      g_loaded_regions[img.first_region + i].process_pid = self->process_pid;
+  }
   for (size_t i = 0; i < img.module_count; ++i)
     g_module_phdrs[img.first_module + i].process_pid = self->process_pid;
   set_process_comm(*self, words.empty() ? nullptr : words[0].c_str());
@@ -87425,8 +87935,11 @@ static int guest_program_spawn(const std::vector<std::string> &words,
   t.process_execed = true;
   signal_handlers_exec_reset(t.process_pid);
   guest_dumpable_store(t.process_pid, 1);
-  for (size_t i = 0; i < img.region_count; ++i)
-    g_loaded_regions[img.first_region + i].process_pid = t.process_pid;
+  {
+    std::unique_lock<std::shared_mutex> region_lk(g_loaded_regions_mu);
+    for (size_t i = 0; i < img.region_count; ++i)
+      g_loaded_regions[img.first_region + i].process_pid = t.process_pid;
+  }
   for (size_t i = 0; i < img.module_count; ++i)
     g_module_phdrs[img.first_module + i].process_pid = t.process_pid;
   set_process_comm(t, words.empty() ? nullptr : words[0].c_str());
